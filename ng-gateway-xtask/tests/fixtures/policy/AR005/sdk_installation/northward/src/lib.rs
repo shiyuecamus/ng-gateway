@@ -152,7 +152,7 @@ impl Session for BrokerSession {
     async fn init(&mut self, context: &SessionContext) -> NorthwardResult<()> {
         let (_client, mut events) = mqtt(
             self.0.settings.endpoint,
-            format!("phase01-probe-{}", context.attempt),
+            format!("foundation-probe-{}", context.attempt),
         )?;
         loop {
             if let Event::Incoming(Packet::ConnAck(ack)) =
@@ -233,7 +233,7 @@ impl PublishHandle {
         body.truncate(used);
         let (client, mut events) = mqtt(
             self.settings.endpoint,
-            format!("phase01-{}", request.delivery_id),
+            format!("foundation-{}", request.delivery_id),
         )
         .map_err(|error| DeliveryError::ConfigurationRejected(error.to_string()))?;
         client
@@ -285,7 +285,7 @@ fn metadata() -> PluginConfigSchemas {
 ng_gateway_sdk::ng_plugin_factory!(
     name = "Independent MQTT Consumer",
     description = "Publishes received SDK batches and waits for their broker acknowledgement",
-    plugin_type = "phase01-reference-mqtt",
+    plugin_type = "foundation-reference-mqtt",
     component = Publisher,
     metadata_fn = metadata,
     model_convert = Configuration,

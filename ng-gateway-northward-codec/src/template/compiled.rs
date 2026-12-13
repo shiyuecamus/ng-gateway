@@ -1,4 +1,4 @@
-//! Activation-time compiled stream routing templates with constant folding (P06.9–P06.10).
+//! Activation-time compiled stream routing templates with constant folding.
 //!
 //! Parses and validates the stable identity-only routing grammar **once** at activation/config
 //! time, folds app-invariant variables (`app_id`, `app_name`, `plugin_type`, `event_kind`) into

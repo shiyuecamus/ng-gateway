@@ -456,7 +456,7 @@ impl_downcast!(sync PluginConfig);
 /// # Async runtime semantics
 ///
 /// `create_plugin` is asynchronous. When the host loads a `cdylib` plugin,
-/// the macro-generated entrypoint (`ng_gateway_plugin_v2`) wraps the
+/// the macro-generated entrypoint (`ng_gateway_plugin_v3`) wraps the
 /// concrete factory in [`crate::ffi::runtime_aware::RuntimeAwarePluginFactory`], which:
 ///
 /// - spawns the inner construction future onto the plugin's own

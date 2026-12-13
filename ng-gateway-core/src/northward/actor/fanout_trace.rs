@@ -15,7 +15,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const OUTPUT_ENV: &str = "NG_PHASE01_FANOUT_ACTOR_TRACE";
+const OUTPUT_ENV: &str = "NG_MEASURE_FANOUT_ACTOR_TRACE";
 const MAX_ROWS: usize = 32_768;
 static CAPTURE: OnceLock<Option<Capture>> = OnceLock::new();
 

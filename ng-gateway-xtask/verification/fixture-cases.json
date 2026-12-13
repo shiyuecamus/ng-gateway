@@ -64,9 +64,6 @@
       ],
       "locked": true
     },
-    "FD001/names": {
-      "kind": "rust"
-    },
     "FD002/factory_owner": {
       "kind": "cargo"
     },
@@ -207,22 +204,6 @@
     },
     {
       "rules": [
-        "FD001"
-      ],
-      "inputs": [
-        "ng-gateway-xtask/src/architecture/authored/mod.rs",
-        "ng-gateway-xtask/tests/fixtures/policy/FD001/names/source.rs",
-        "ng-gateway-xtask/tests/fixtures/policy/FD001/names/expected.json"
-      ],
-      "case": {
-        "package": "ng-gateway-xtask",
-        "target": "ng-gateway-xtask",
-        "source": "ng-gateway-xtask/src/main.rs",
-        "case": "architecture::authored::tests::function_names_bind_exact_items"
-      }
-    },
-    {
-      "rules": [
         "AR009"
       ],
       "inputs": [
@@ -278,8 +259,7 @@
         "ng-gateway-repository/src/writer/queue.rs",
         "ng-gateway-repository/tests/unit/writer.rs",
         "ng-gateway-xtask/verification/architecture/resource-contracts.json",
-        "ng-gateway-xtask/verification/system/system-baseline-cases.json",
-        "ng-gateway-xtask/verification/system/system-current-cases.json"
+        "ng-gateway-xtask/src/verify/cases/foundation.rs"
       ],
       "case": {
         "package": "ng-gateway-core",

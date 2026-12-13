@@ -41,7 +41,7 @@ def observer_inputs(registry):
                                                 "stage_observer.py", "observe_zero_rules.py",
                                                 "observe_mapped_json.py", "ingress.py")),
         PROTOCOL_TESTS / "fixtures/peers/modbus_tcp.c",
-        ROOT / registry["baseline_reference"]["observer_sources"][SCOPE],
+        Path(__file__).with_name("stage_observer.py"),
     }
 
 
@@ -126,7 +126,7 @@ def check_build_profiles(baseline, candidate, registry):
 
 def summarize(index, rows, registry):
     return {
-        "phase": "P01", "scope": SCOPE, "profile": registry["host_profile"], "scales": rows,
+        "suite": "foundation", "scope": SCOPE, "profile": registry["host_profile"], "scales": rows,
         "source_sha256": index["source_sha256"]["candidate"], "baseline_commit": index["baseline_commit"],
         "baseline_source_sha256": index["source_sha256"]["baseline"],
         "baseline_overlay_sha256": index["baseline_overlay_sha256"], "compiler": index["compiler"],
@@ -275,7 +275,7 @@ def main():
     args = parser.parse_args()
     try:
         registry = read_receipt(REGISTRY)
-        with TemporaryDirectory(prefix="p01-websocket-", dir=ROOT / "target") as directory:
+        with TemporaryDirectory(prefix="foundation-websocket-", dir=ROOT / "target") as directory:
             folder = Path(directory)
             result = paired_monitor(folder / WORK_DIRECTORY, registry, args.modbus_peer.resolve(strict=True),
                                     args.validator.resolve(strict=True), selected=args.subscribers, pairs=args.pairs)

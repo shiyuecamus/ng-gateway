@@ -7,31 +7,17 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from check import DIRECTORY, RUN_SCOPES, require
-from system.baseline import read_json
+from check import RUN_SCOPES, require
+from catalogue import REGISTRY, catalogue
 from execution import run_verifier
 from rust_cases import WORKER_TIMEOUT, run_cases, write_report
 
-REGISTRY = DIRECTORY / "contracts/schema-cases.json"
-REQUIRED = {
-    "fresh-installation", "file-integrity-and-reopen", "legacy-database-rejected",
-    "foreign-view-rejected", "catalog-drift-rejected", "compatible-build-reopen",
-    "durability-physical-pool", "unresolved-fixed-query-plan", "history-cursor-and-owner-scope",
-}
-
-
 def worker(directory):
     """Execute each committed schema obligation through its actual Rust test target."""
-    registry = read_json(REGISTRY)
-    require(registry["schema_version"] == 1 and registry["phase"] == "P01"
-            and registry["scope"] == RUN_SCOPES["schema"],
-            "Invalid schema case registry")
-    cases = registry["cases"]
-    require({case["id"] for case in cases} == REQUIRED and len(cases) == len(REQUIRED),
-            "Schema case registry omits or repeats a required obligation")
+    cases = catalogue("schema")
     report = run_cases(directory, "schema", cases, {REGISTRY, Path(__file__).resolve()})
     complete = report["passed"] == len(cases) and not report["missing_source_scenarios"]
-    report.update(scope=registry["scope"], coverage="complete" if complete else "incomplete")
+    report.update(scope=RUN_SCOPES["schema"], coverage="complete" if complete else "incomplete")
     write_report(directory, report)
     print(f"SQLite verification executed {report['passed']} of {len(cases)} registered cases")
     require(report["passed"] == len(cases), "Required SQLite verification did not pass")

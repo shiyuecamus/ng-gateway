@@ -62,3 +62,6 @@ workspace = true
 
 [dev-dependencies.ng-gateway-test-support]
 path = "../tests/support"
+
+[lints]
+workspace = true

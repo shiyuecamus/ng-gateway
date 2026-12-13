@@ -1179,7 +1179,7 @@ pub fn apply_southward_settings(
 
 /// Apply + persist collector settings.
 ///
-/// Phase 2 supports collector retry semantics, dynamic concurrency, and outbound queue rebuild.
+/// Runtime changes support collector retry semantics, dynamic concurrency, and outbound queue rebuild.
 pub fn apply_collector_settings(
     settings: &Settings,
     mut req: PatchCollectorSettingsRequest,

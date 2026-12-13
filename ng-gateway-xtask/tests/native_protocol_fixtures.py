@@ -30,7 +30,7 @@ def mosquitto(directory):
     configuration = directory / "mosquitto.conf"
     configuration.write_text("listener 1883 0.0.0.0\nallow_anonymous true\npersistence false\n")
     docker = ["docker", "--config", str(credentials), "--host", endpoint]
-    container_config = "/tmp/ng-gateway-phase01-mosquitto.conf"
+    container_config = "/tmp/ng-gateway-foundation-mosquitto.conf"
     broker = subprocess.check_output(
         docker
         + [
@@ -55,7 +55,7 @@ def mosquitto(directory):
         ).strip()
         if not re.fullmatch(r"127\.0\.0\.1:[1-9][0-9]{0,4}", address):
             raise ValueError("The owned Mosquitto broker is missing its loopback port")
-        ready = docker + ["exec", broker, "mosquitto_pub", "-h", "127.0.0.1", "-q", "1", "-t", "phase01-ready", "-n"]
+        ready = docker + ["exec", broker, "mosquitto_pub", "-h", "127.0.0.1", "-q", "1", "-t", "foundation-ready", "-n"]
         deadline = time.monotonic() + 5
         while True:
             remaining = deadline - time.monotonic()
@@ -100,9 +100,9 @@ def held_puback(directory, broker_port):
             if report["broker_port"] != broker_port or type(port) is not int or not 0 < port < 65536:
                 raise ValueError("The MQTT relay announced an invalid endpoint")
             yield {
-                "NG_PHASE01_THINGSBOARD_MQTT_PORT": str(port),
-                "NG_PHASE01_MQTT_PUBLISH_SEEN": str(seen),
-                "NG_PHASE01_MQTT_RELEASE_PUBACK": str(release),
+                "NG_TEST_THINGSBOARD_MQTT_PORT": str(port),
+                "NG_TEST_MQTT_PUBLISH_SEEN": str(seen),
+                "NG_TEST_MQTT_RELEASE_PUBACK": str(release),
             }
             if not (seen.is_file() and len(seen.read_bytes()) == 2 and release.is_file()):
                 raise ValueError("The native test did not observe and release the original broker PUBACK")
@@ -127,7 +127,7 @@ def signed_material(directory, executable, environment):
     matches = [row.removesuffix(": test") for row in cases if row.endswith(f"::{MATERIAL_OWNER}: test")]
     if len(matches) != 1:
         raise ValueError("The current IEC 61850 test binary omitted the signed material owner")
-    environment = {**environment, "TMPDIR": str(directory), "NG_PHASE01_MMS_FIXTURE_ROOT": str(directory)}
+    environment = {**environment, "TMPDIR": str(directory), "NG_TEST_MMS_FIXTURE_ROOT": str(directory)}
     command = [executable, matches[0], "--exact", "--ignored", "--show-output", "--test-threads=1"]
     with (
         (directory / "owner.log").open("xb") as log,

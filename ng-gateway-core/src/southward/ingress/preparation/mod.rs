@@ -45,6 +45,7 @@ impl<'a> PollingResult<'a> {
         }
     }
 
+    #[cfg(ng_measurement)]
     pub(super) fn point_key_copy_bytes(self) -> u64 {
         match self {
             Self::Native(result) => result.point_key_copy_bytes(),
@@ -360,6 +361,7 @@ impl<'work> PreparedBatches<'work> {
             self.updates.push(StagedSlotUpdate {
                 local_slot: prepared.local_slot,
                 local_device_idx: prepared.local_device_idx,
+                #[cfg(ng_measurement)]
                 point_id: prepared.sample.point_id,
                 next_state,
                 old_logical_bytes,
@@ -399,6 +401,7 @@ impl<'work> PreparedBatches<'work> {
         self.updates.push(StagedSlotUpdate {
             local_slot: meta.local_slot,
             local_device_idx: meta.local_device_idx,
+            #[cfg(ng_measurement)]
             point_id: point.point_id,
             next_state,
             old_logical_bytes,
@@ -516,6 +519,7 @@ mod tests {
             updates: vec![StagedSlotUpdate {
                 local_slot: 0,
                 local_device_idx: 0,
+                #[cfg(ng_measurement)]
                 point_id: 7,
                 next_state: slot,
                 old_logical_bytes: 0,

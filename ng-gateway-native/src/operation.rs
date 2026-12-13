@@ -1,11 +1,12 @@
 //! Host-side lifetime and result ownership of native asynchronous operations.
 
+#[cfg(ng_measurement)]
+use crate::collection_observation::{self, Event as CollectionEvent};
 use crate::{
     budget::HostBudgetProvider,
     capability_invoke::CapabilityCallbacks,
     capability_response::CapabilityResponseProvider,
     collection::{CollectionCallbacks, ReceivedCollection, VisitCollection},
-    collection_observation::{self, Event as CollectionEvent},
     control_progress::{ControlProgressProvider, HostControlContext},
     factory::FactoryError,
     northward_instance::{DeliveryQuote, NorthwardServices},
@@ -73,8 +74,15 @@ use ng_gateway_sdk::{
         concurrency::CollectorConcurrencyProfile, types::DataPointType, CollectionGroupKey,
     },
 };
+#[cfg(ng_measurement)]
 use std::{
     env,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        OnceLock,
+    },
+};
+use std::{
     ffi::c_void,
     fmt::{Debug, Formatter, Result as FmtResult},
     io::ErrorKind as StdErrorKind,
@@ -82,10 +90,7 @@ use std::{
     panic::{catch_unwind, AssertUnwindSafe},
     ptr::{self, NonNull},
     slice, str,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, OnceLock,
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{runtime::Handle, time};
@@ -162,6 +167,7 @@ pub struct NativeObject {
     delivery: Option<TicketRoute>,
     southward_lifecycle: Option<SouthwardLifecycle>,
     collection_visit: Option<VisitCollection>,
+    #[cfg(ng_measurement)]
     observed_collection: Option<CollectionIdentity>,
     material_bytes: Option<RetainedBytes>,
 }
@@ -210,6 +216,7 @@ impl NativeObject {
             delivery: None,
             southward_lifecycle: None,
             collection_visit: None,
+            #[cfg(ng_measurement)]
             observed_collection: None,
             material_bytes: None,
         })
@@ -388,16 +395,19 @@ pub struct CollectionPrepareCall {
     /// Whether execution reached the actual C callback.
     pub entered: bool,
     /// Entry order, including calls outside a marked phase while image observation is active.
+    #[cfg(ng_measurement)]
     pub ordinal: Option<u64>,
 }
 
 impl CollectionPrepareCall {
     fn enter(&mut self) {
+        #[cfg(ng_measurement)]
         static IMAGE_TRACE: OnceLock<bool> = OnceLock::new();
+        #[cfg(ng_measurement)]
         static CALLBACKS: AtomicU64 = AtomicU64::new(0);
         self.entered = true;
-        if *IMAGE_TRACE.get_or_init(|| env::var_os("NG_GATEWAY_P01_COLLECTION_IMAGE_TSV").is_some())
-        {
+        #[cfg(ng_measurement)]
+        if *IMAGE_TRACE.get_or_init(|| env::var_os("NG_MEASURE_COLLECTION_IMAGE_TSV").is_some()) {
             self.ordinal = CALLBACKS
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |previous| {
                     previous.checked_add(1)
@@ -549,6 +559,7 @@ impl Drop for NativeObject {
     fn drop(&mut self) {
         // SAFETY: Only this final owner returns the original tagged address to its image.
         let status = unsafe { (self.release)(self.borrow()) };
+        #[cfg(ng_measurement)]
         if let Some(identity) = self.observed_collection {
             CollectionEvent::Release { status }.record(identity, Instant::now());
         }
@@ -1295,6 +1306,7 @@ impl NativeOperation {
                     ) => {
                         match callbacks.collection {
                             Some(collection) => {
+                                #[cfg(ng_measurement)]
                                 let started = collection_observation::start();
                                 // SAFETY: The original instance, exact plan and deadline are retained through dispatch.
                                 let status = unsafe {
@@ -1311,6 +1323,7 @@ impl NativeOperation {
                                         output,
                                     )
                                 };
+                                #[cfg(ng_measurement)]
                                 if let Some(started) = started {
                                     let finished = Instant::now();
                                     CollectionEvent::Entry {
@@ -1798,6 +1811,7 @@ unsafe fn receive(
                     }
                     _ => None,
                 },
+                #[cfg(ng_measurement)]
                 observed_collection: match &reception.input {
                     OperationInput::Collect { identity, .. } => Some(*identity),
                     _ => None,

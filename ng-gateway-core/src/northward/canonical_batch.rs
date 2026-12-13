@@ -1,6 +1,6 @@
 //! Shared immutable canonical sample batches constructed once from southward state
 //! and fanned out to 1/4/16 subscribed sinks without per-sink sample cloning or
-//! per-sink JSON sizing (P06.2).
+//! per-sink JSON sizing.
 
 use crate::southward::state::snapshot::{DefaultStateVersion, SlotView};
 use chrono::{DateTime, Utc};
@@ -81,8 +81,6 @@ pub(crate) struct CanonicalPointEntry {
     pub(crate) point_key: PointKey,
     /// Fixed point scope bound at configuration activation.
     pub(crate) scope: SnapshotScope,
-    /// Point database identifier.
-    pub(crate) point_id: i32,
     /// Authoritative revision coordinate for fencing and coalescing.
     pub(crate) token: RevisionToken,
     /// Immutable point sample (already carries `RetainedBacking` for long String/Binary).
@@ -195,7 +193,7 @@ impl CurrentSource {
 }
 
 /// Single immutable canonical sample batch constructed once from southward state
-/// and shared across all subscribed northward sinks (P06.2).
+/// and shared across all subscribed northward sinks.
 #[derive(Debug)]
 pub(crate) struct CanonicalSampleBatch {
     /// Owning device database identifier.
@@ -207,6 +205,7 @@ pub(crate) struct CanonicalSampleBatch {
     /// Pre-computed whole-batch serialized byte estimate across all scopes.
     pub(crate) batch_encoded_bytes: usize,
     /// Count of distinct logical envelopes (1 for telemetry-only or attributes-only, 2 for both).
+    #[cfg(ng_measurement)]
     pub(crate) envelope_count: usize,
 }
 
@@ -282,7 +281,6 @@ impl CanonicalSampleBatch {
                 device_key: dev.key,
                 point_key: view.meta.key,
                 scope,
-                point_id: view.meta.point_id,
                 token: RevisionToken {
                     origin: sample.origin.clone(),
                     semantic: rev.revision,
@@ -337,6 +335,7 @@ impl CanonicalSampleBatch {
             current_source,
             entries: entries.into_boxed_slice(),
             batch_encoded_bytes,
+            #[cfg(ng_measurement)]
             envelope_count,
         }))
     }
@@ -392,7 +391,6 @@ impl CanonicalSampleBatch {
                         .ok_or("invalid fixture incarnation")?,
                 ),
                 scope,
-                point_id: sample.point_id,
                 token: RevisionToken {
                     origin: sample.origin.clone(),
                     semantic,
@@ -411,12 +409,14 @@ impl CanonicalSampleBatch {
         let batch_encoded_bytes = overhead
             .saturating_add(total_sample_bytes)
             .saturating_add(comma_overhead);
+        #[cfg(ng_measurement)]
         let envelope_count = usize::from(!entries.is_empty());
         Ok(Arc::new(Self {
             device_id,
             current_source,
             entries: entries.into_boxed_slice(),
             batch_encoded_bytes,
+            #[cfg(ng_measurement)]
             envelope_count,
         }))
     }

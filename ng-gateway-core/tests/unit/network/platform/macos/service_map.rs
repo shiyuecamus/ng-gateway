@@ -14,7 +14,7 @@ fn maps_only_enabled_services() -> Result<(), Box<dyn Error>> {
 <dict>
 	<key>NetworkServices</key>
 	<dict>
-		<key>ng-p01-disabled</key>
+		<key>ng-foundation-disabled</key>
 		<dict>
 			<key>Interface</key>
 			<dict>
@@ -32,7 +32,7 @@ fn maps_only_enabled_services() -> Result<(), Box<dyn Error>> {
 			<key>__INACTIVE__</key>
 			<true/>
 		</dict>
-		<key>ng-p01-enabled</key>
+		<key>ng-foundation-enabled</key>
 		<dict>
 			<key>Interface</key>
 			<dict>

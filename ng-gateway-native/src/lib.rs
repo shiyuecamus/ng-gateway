@@ -7,6 +7,7 @@ mod capability_invoke;
 pub mod capability_manifest;
 pub mod capability_response;
 pub mod collection;
+#[cfg(ng_measurement)]
 pub mod collection_observation;
 pub mod control_progress;
 mod driver_conversion;

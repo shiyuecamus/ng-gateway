@@ -14,6 +14,9 @@ pub mod ffi;
 pub mod ingress;
 pub mod installation;
 pub mod log;
+#[cfg(any(test, ng_measurement))]
+#[doc(hidden)]
+pub mod measurement;
 pub mod mqtt;
 pub mod northward;
 pub mod retry;
@@ -30,3 +33,7 @@ pub mod ui_schema;
 pub mod sdk {
     include!(concat!(env!("OUT_DIR"), "/sdk_build_identity.rs"));
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/allocation_windows.rs"]
+mod allocation_windows;

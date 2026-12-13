@@ -4,6 +4,7 @@
 import argparse
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -14,7 +15,7 @@ import tomllib
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from check import DIRECTORY, ROOT, digest, require
-from system.baseline import read_json
+from catalogue import read_json
 from build_receipt import BuildReceipt, build_events, workspace_inputs
 from architecture.capture_native_test_macros import MODE as TEST_MODE
 from command_receipt import command_inputs
@@ -25,7 +26,7 @@ ANALYSIS_TIMEOUT_SECONDS = 750
 FIXTURE_TIMEOUT_SECONDS = 1200
 SEMANTIC_FIXTURES = ROOT / "ng-gateway-xtask/semantic/tests"
 POLICY_FIXTURES = ROOT / "ng-gateway-xtask/tests/fixtures/policy"
-TEST_LAYOUT_REGISTRY = DIRECTORY / "architecture/test-layout-queries.json"
+RULES = DIRECTORY / "architecture/semantic.toml"
 SEMANTIC_WORKSPACE = ROOT / "ng-gateway-xtask/semantic"
 
 
@@ -74,6 +75,60 @@ def rust_use_sites_scope(layout, *, audit_tools=False):
         "files": [{"file": entry["file"], "queries": [{"kind": "crate_rust_use_sites"}]}
                   for entry in [*layout["files"], *tool["files"]]],
     }
+
+
+SITE_KINDS = {
+    "expand_macro": "macro", "resolve_call": "call", "resolve_method": "method",
+    "resolve_type": "type", "resolve_path": "path", "inspect_function_body": "body",
+    "inspect_serde_flow": "body", "inspect_error_conversion": "impl",
+}
+
+
+def syntax_inventory(paths, inspector=None):
+    if inspector is None:
+        binary = os.environ.get("NG_GATEWAY_VERIFIER")
+        inspector = [binary] if binary else ["cargo", "xtask"]
+    raw = subprocess.check_output([*inspector, "verify", "discover", *paths], cwd=ROOT, timeout=300)
+    require(len(raw) <= MAXIMUM_LOG_BYTES, "Syntax inventory exceeds verification budget")
+    discovered = [json.loads(line) for line in raw.splitlines()]
+    require([name for name, _ in discovered] == paths, "Incomplete or repeated syntax inventory")
+    return dict(discovered)
+
+
+def discover_scopes(registry, *, inspector=None):
+    """Use Rust syntax to select actual methods, calls, declarations and macro invocations."""
+    scopes = tomllib.loads(registry.read_text())["scopes"]
+    paths = sorted({entry["file"] for group in scopes.values() for entry in group["targets"]
+                    if any("symbol" in query for query in entry["checks"])})
+    inventory = syntax_inventory(paths, inspector)
+    selected = {}
+    for name, group in scopes.items():
+        files = []
+        for target in group["targets"]:
+            file = target["file"]
+            queries = []
+            for specification in target["checks"]:
+                query = dict(specification)
+                if "symbol" not in query:
+                    require(query["kind"] not in SITE_KINDS, "Missing required semantic selector")
+                    queries.append(query)
+                    continue
+                symbol, owner = query.pop("symbol"), query.pop("owner", None)
+                matches = [site for site in inventory[file] if site["kind"] == SITE_KINDS[query["kind"]]
+                           and site["name"] == symbol and (owner is None or owner == site["owner"])]
+                count = query.pop("count", 1)
+                require(type(count) is int and count > 0 and len(matches) == count,
+                        f"Missing or ambiguous semantic selector {name}/{file}: {owner}/{symbol}")
+                indices = query.pop("indices", list(range(count)))
+                require(indices and len(set(indices)) == len(indices)
+                        and all(type(index) is int and 0 <= index < count for index in indices),
+                        f"Invalid selector cardinality in {file}")
+                for index in indices:
+                    item = matches[index]
+                    queries.append({**query, "span": {"start": item["start"], "end": item["end"]}})
+            files.append({"file": file, "queries": queries})
+        selected[name] = {"sources": group["sources"], "files": files}
+    return {"scopes": selected}
 
 
 def make_request(registry):
@@ -147,24 +202,6 @@ def write_json(path, contents):
         stream.write("\n")
 
 
-def bind_query(file, source, query):
-    """Locate one authored site and emit the byte range expected by the analyzer."""
-    if "site" not in query:
-        return query
-    site = query["site"]
-    require("span" not in query and "text" in site and set(site) <= {"text", "before", "after"},
-            f"Invalid semantic site in {file}")
-    prefix = site.get("before", "").encode()
-    selected = site["text"].encode()
-    pattern = prefix + selected + site.get("after", "").encode()
-    position = source.find(pattern)
-    require(selected and position >= 0 and source.find(pattern, position + 1) < 0,
-            f"Semantic site is missing or ambiguous in {file}: {site['text'].splitlines()[0] if selected else ''}")
-    start = position + len(prefix)
-    return {**{key: value for key, value in query.items() if key != "site"},
-            "span": {"start": start, "end": start + len(selected)}}
-
-
 def qualify(tool, output):
     facts = output / "rule-qualifications.json"
     task = output / "rule-qualification"
@@ -184,10 +221,10 @@ def qualify(tool, output):
             "sdk_use_sites_sha256": digest(sdk / "terminal.json") if status == 0 else None}
 
 
-def capture(tool, registry, output, *, qualify_rules=False, mode=None):
+def capture(tool, registry, output, *, qualify_rules=False, mode=None, test_scopes=None):
     """Run the semantic tool on stable inputs before exposing scoped reports."""
     require(registry.stat().st_size <= MAXIMUM_LOG_BYTES, "Semantic query registry exceeds its read limit")
-    configuration = read_json(registry)
+    configuration = {"scopes": test_scopes} if mode is not None else discover_scopes(registry)
     if qualify_rules:
         require(mode is None and "module-layout" not in configuration["scopes"],
                 "Default module-layout roots come directly from Cargo")
@@ -210,7 +247,7 @@ def capture(tool, registry, output, *, qualify_rules=False, mode=None):
     required = {Path(__file__).resolve(), registry, ROOT / "Cargo.toml",
                 ROOT / ".cargo/config.toml", ROOT / "ng-gateway-xtask/semantic/Cargo.lock",
                 ROOT / "ng-gateway-sdk/boot-contract", DIRECTORY / "check.py",
-                DIRECTORY / "system/baseline.py", DIRECTORY / "rust_cases.py"}
+                DIRECTORY / "catalogue.py", DIRECTORY / "rust_cases.py"}
     for sources, _ in selections.values():
         required.update(sources)
     if qualify_rules:
@@ -224,7 +261,7 @@ def capture(tool, registry, output, *, qualify_rules=False, mode=None):
         source = source_path.read_bytes()
         require(sha256(source).hexdigest() == before[file["file"]],
                 f"Semantic query input changed: {file['file']}")
-        file["queries"] = [bind_query(file["file"], source, query) for query in file["queries"]]
+        require(all("site" not in query for query in file["queries"]), "Text-anchored queries are not supported")
 
     request_path = output / "request.json"
     inference = output / "inference.json"
@@ -251,7 +288,7 @@ def capture(tool, registry, output, *, qualify_rules=False, mode=None):
     verify_callees(request, results, callees)
 
     manifest = output / "workspace-inputs.json"
-    write_json(manifest, {"phase": "P01", "source_scope": "workspace_rust_and_cargo",
+    write_json(manifest, {"suite": "foundation", "source_scope": "workspace_rust_and_cargo",
                           "inputs_sha256": before})
     identity = {
         "compiler_run_path": inference.relative_to(ROOT).as_posix(),
@@ -274,20 +311,46 @@ def capture(tool, registry, output, *, qualify_rules=False, mode=None):
         print(scope, sum(len(row["results"]) for row in scoped), "compiled queries")
 
 
+def test_macro_scope(sources, test_roots):
+    """Select test declarations from the AST, excluding sites already bound to the ordinary product graph."""
+    default = discover_scopes(RULES)
+    covered = {(item["file"], query["span"]["start"], query["span"]["end"])
+               for scope in default["scopes"].values() for item in scope["files"] for query in item["queries"]
+               if query["kind"] == "expand_macro"}
+    # Only a prefilter. Comments and strings cannot become compiler queries.
+    symbols = {"thread_local", "tokio::task_local", "decode_json_object"}
+    candidates = sorted(name for name, sha in sources.items() if sha and name.endswith(".rs")
+                        and not name.startswith(("third-party/", "ng-gateway-xtask/tests/fixtures/"))
+                        and re.search(rb"\b(?:thread_local|task_local|decode_json_object)\b", (ROOT / name).read_bytes()))
+    files, units = [], {}
+    for name, inventory in syntax_inventory(candidates).items():
+        queries = [{"kind": "expand_macro", "span": {"start": site["start"], "end": site["end"]}}
+                   for site in inventory if site["kind"] == "macro" and site["name"] in symbols
+                   and (name, site["start"], site["end"]) not in covered]
+        if not queries:
+            continue
+        if name in test_roots:
+            unit = name
+        else:
+            matching = [root for root, owner in test_roots.items()
+                        if owner is not None and (ROOT / name).is_relative_to(owner)]
+            require(len(matching) == 1, f"Missing or ambiguous Cargo test owner for {name}: {matching}")
+            unit, = matching
+        units[name] = unit
+        files.append({"file": name, "queries": [{"kind": "module_contexts"}, *queries]})
+    require(files and units.get("ng-gateway-sdk/src/measurement.rs") == "ng-gateway-sdk/src/lib.rs",
+            "The isolated SDK allocation macro must have a real test consumer")
+    return {"source_units": units, "scopes": {"layout-in-tests": {
+        "sources": ["ng-gateway-xtask/semantic/src/expansions.rs"], "files": files,
+    }}}
+
+
 def test_layout_mode(output):
     """Select the actual first-party Release test roots and their compiled features."""
-    registry = read_json(TEST_LAYOUT_REGISTRY)
-    require(set(registry) == {"schema_version", "units", "source_units", "scopes"}
-            and registry["schema_version"] == 1 and set(registry["scopes"]) == {"layout-in-tests"},
-            "Invalid test module layout registry")
-    expected_sources = {entry["file"] for entry in registry["scopes"]["layout-in-tests"]["files"]}
-    require(expected_sources and expected_sources == set(registry["source_units"])
-            and set(registry["source_units"].values()) == set(registry["units"]),
-            "Test macro registry does not reconcile with its Cargo units")
     build = BuildReceipt.load(output, copy_events=False)
     require(build is not None and "workspace_tests_sha256" in build.manifest
             and "--workspace" in build.manifest["command"], "Test layout requires the current workspace Release tests")
-    tests = {}
+    tests, test_roots = {}, {}
     features = {"serde_json/arbitrary_precision"}
     packages = {}
     for event in build_events(build.events):
@@ -304,11 +367,11 @@ def test_layout_mode(output):
         unit = target["name"] if {"test", "bin", "example", "bench"}.intersection(target["kind"]) else "lib"
         require(source not in tests and event["executable"] in build.manifest["executables_sha256"],
                 f"Ambiguous or unbound first-party Release test unit: {source}")
+        test_roots[source] = manifest.parent if unit == "lib" else None
         tests[source] = {"package": package, "target": unit, "features": sorted(event["features"])}
         features.update(f"{package}/{name}" for name in event["features"])
-    require(tests and all(source in tests and all(tests[source][key] == value for key, value in role.items())
-                          for source, role in registry["units"].items()),
-            "The Release omitted a registered test macro Cargo unit")
+    require(tests, "The Release did not compile any first-party test units")
+    registry = test_macro_scope(build.manifest["inputs_sha256"], test_roots)
     mode = {**TEST_MODE, "features": sorted(features)}
     identity = {**build.identity, "mode": mode, "test_units": tests}
     return registry, mode, identity
@@ -380,11 +443,11 @@ def main():
                 "Semantic output must be an existing directory in the main worktree")
         registry = main_path(args.registry)
         if args.test_layout:
-            require(registry == TEST_LAYOUT_REGISTRY and not args.qualify_rules,
+            require(registry == RULES and not args.qualify_rules,
                     "Test layout capture uses only the registered test macro sources")
-            _, mode, identity = test_layout_mode(output)
+            selection, mode, identity = test_layout_mode(output)
             write_json(output / "test-layout-mode.json", identity)
-            capture(main_path(args.binary), registry, output, mode=mode)
+            capture(main_path(args.binary), registry, output, mode=mode, test_scopes=selection["scopes"])
             verify_test_layout(output)
         else:
             capture(main_path(args.binary), registry, output, qualify_rules=args.qualify_rules)

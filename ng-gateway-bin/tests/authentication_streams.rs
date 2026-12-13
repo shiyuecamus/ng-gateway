@@ -766,8 +766,8 @@ async fn real_gateway_role_page_enforces_window_and_projects_sqlite_rows() -> Te
             "/role",
             &admin,
             Some(json!({
-                "name": "Phase 01 Role Observer",
-                "code": "PHASE01_ROLE_OBSERVER",
+                "name": "foundation Role Observer",
+                "code": "foundation_ROLE_OBSERVER",
                 "type": 1,
             })),
         )
@@ -780,7 +780,7 @@ async fn real_gateway_role_page_enforces_window_and_projects_sqlite_rows() -> Te
     let filtered = gateway
         .ok(
             Method::GET,
-            "/role/page?code=PHASE01_ROLE_OBSERVER&page_size=500",
+            "/role/page?code=foundation_ROLE_OBSERVER&page_size=500",
             &admin,
             None,
         )
@@ -792,7 +792,7 @@ async fn real_gateway_role_page_enforces_window_and_projects_sqlite_rows() -> Te
         .as_array()
         .ok_or("role page rows are missing")?;
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["code"], "PHASE01_ROLE_OBSERVER");
+    assert_eq!(rows[0]["code"], "foundation_ROLE_OBSERVER");
     assert_eq!(rows[0]["type"], 1);
     assert!(rows[0].get("additional_info").is_some());
     assert!(field(&rows[0], "created_at")?.ends_with('Z'));
@@ -834,10 +834,10 @@ async fn real_gateway_user_page_keeps_filtered_identity_and_decimal_count() -> T
             "/user",
             &admin,
             Some(json!({
-                "username": "phase01_user_observer",
-                "nickname": "Phase 01 User Observer",
+                "username": "foundation_user_observer",
+                "nickname": "foundation User Observer",
                 "password": "Independent user fixture only 123",
-                "email": "phase01-observer@example.invalid",
+                "email": "foundation-observer@example.invalid",
             })),
         )
         .await?;
@@ -849,7 +849,7 @@ async fn real_gateway_user_page_keeps_filtered_identity_and_decimal_count() -> T
     let filtered = gateway
         .ok(
             Method::GET,
-            "/user/page?username=phase01_user_observer&email=example.invalid&page_size=500",
+            "/user/page?username=foundation_user_observer&email=example.invalid&page_size=500",
             &admin,
             None,
         )
@@ -861,15 +861,15 @@ async fn real_gateway_user_page_keeps_filtered_identity_and_decimal_count() -> T
         .as_array()
         .ok_or("user page rows are missing")?;
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["username"], "phase01_user_observer");
-    assert_eq!(rows[0]["email"], "phase01-observer@example.invalid");
+    assert_eq!(rows[0]["username"], "foundation_user_observer");
+    assert_eq!(rows[0]["email"], "foundation-observer@example.invalid");
     assert!(rows[0].get("additional_info").is_some());
     assert!(field(&rows[0], "created_at")?.ends_with('Z'));
     assert!(rows[0].get("createdAt").is_none() && rows[0].get("password").is_none());
     let beyond = gateway
         .ok(
             Method::GET,
-            "/user/page?username=phase01_user_observer&page=2&page_size=1",
+            "/user/page?username=foundation_user_observer&page=2&page_size=1",
             &admin,
             None,
         )

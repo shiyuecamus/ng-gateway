@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Bounded original-backed documentary inputs for the pure source profile compiler.
 
 use ng_gateway_sdk::{

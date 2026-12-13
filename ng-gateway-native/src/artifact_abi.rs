@@ -107,11 +107,13 @@ impl<'image> ArtifactApi<'image> {
         // SAFETY: A non-null trusted v3 result lends its descriptor and size header.
         // Read only that header before considering the full callback table.
         let descriptor = unsafe { pointer.cast::<NgPluginDescriptor>().read() };
+        // SAFETY: The entry contract guarantees a readable fixed prefix through table_size.
         let table_size = unsafe {
             base.add(offset_of!(NgPluginApiV3, table_size))
                 .cast::<u32>()
                 .read()
         };
+        // SAFETY: The original bootstrap prefix includes the reserved field at its C offset.
         let reserved = unsafe {
             base.add(offset_of!(NgPluginApiV3, reserved))
                 .cast::<u32>()
@@ -539,6 +541,7 @@ unsafe extern "C" fn receive_identity(
 ) -> u32 {
     // SAFETY: ArtifactApi::read_identity supplies this exact receiver state and a synchronous reply.
     let decoder = |view: &NgPluginIdentityV3, limit| unsafe { decode_identity(view, limit) };
+    // SAFETY: The caller lends the reply buffers and exclusive decoder until this callback returns.
     unsafe { accept_reply(context, data, decoder) }
 }
 
@@ -549,6 +552,7 @@ unsafe extern "C" fn receive_metadata<Schemas: DeserializeOwned>(
     // SAFETY: ArtifactApi::metadata supplies this exact receiver state and a synchronous reply.
     let decoder =
         |view: &NgPluginMetadataV3, limit| unsafe { decode_metadata::<Schemas>(view, limit) };
+    // SAFETY: The original receiver and decoder remain live for the synchronous reply.
     unsafe { accept_reply(context, data, decoder) }
 }
 
@@ -602,6 +606,7 @@ unsafe fn strict_text(
     value: &NgByteSlice,
     limit: u64,
 ) -> Result<String, ReadError> {
+    // SAFETY: The caller lends the complete field and bytes checks its declared bound.
     let data = unsafe { bytes(field, value, limit) }?.ok_or(ReadError::Required(field))?;
     str::from_utf8(data)
         .map(str::to_owned)
@@ -612,6 +617,7 @@ unsafe fn decode_identity(
     data: &NgPluginIdentityV3,
     limit: u64,
 ) -> Result<PluginBuildIdentity, ReadError> {
+    // SAFETY: The descriptor owns the boot text throughout this synchronous identity check.
     let boot = unsafe { strict_text("boot_contract", &data.boot_contract, limit) }?;
     if boot != SDK_BOOT_CONTRACT {
         return Err(PluginIdentityError::BootContract {
@@ -620,6 +626,7 @@ unsafe fn decode_identity(
         }
         .into());
     }
+    // SAFETY: The same retained descriptor backs the SDK version bytes.
     let sdk = unsafe { strict_text("sdk_version", &data.sdk_version, limit) }?;
     if sdk != SDK_VERSION {
         return Err(PluginIdentityError::SdkVersion {
@@ -631,6 +638,7 @@ unsafe fn decode_identity(
     let identity = PluginBuildIdentity {
         boot_contract: boot,
         sdk_version: sdk,
+        // SAFETY: The descriptor remains borrowed until the build identifier has been copied.
         build_id: unsafe { strict_text("build_id", &data.build_id, limit) }?,
     };
     identity.validate()?;
@@ -638,6 +646,7 @@ unsafe fn decode_identity(
 }
 
 unsafe fn label(field: &'static str, value: &NgByteSlice, limit: u64) -> Result<String, ReadError> {
+    // SAFETY: The incoming field storage remains live until the owned label has been constructed.
     let source = unsafe { bytes(field, value, limit) }?.ok_or(ReadError::Required(field))?;
     Ok(String::from_utf8_lossy(source).into_owned())
 }
@@ -646,11 +655,16 @@ unsafe fn decode_metadata<Schemas: DeserializeOwned>(
     data: &NgPluginMetadataV3,
     limit: u64,
 ) -> Result<ArtifactMetadata<Schemas>, ReadError> {
+    // SAFETY: The borrowed descriptor holds the component type through the label copy.
     let component_type = unsafe { label("type", &data.component_type, limit) }?;
+    // SAFETY: The descriptor retains the name bytes until the copy completes.
     let name = unsafe { label("name", &data.name, limit) }?;
+    // SAFETY: The optional description refers to the same live descriptor storage.
     let description = unsafe { bytes("description", &data.description, limit) }?
         .map(|text| String::from_utf8_lossy(text).into_owned());
+    // SAFETY: The descriptor retains the version bytes for the duration of this call.
     let version = unsafe { label("version", &data.version, limit) }?;
+    // SAFETY: The descriptor owns the bounded schema payload until parsing finishes.
     let json = unsafe { bytes("schemas_json", &data.schemas_json, limit) }?
         .filter(|source| !source.is_empty())
         .ok_or(ReadError::Required("schemas_json"))?;

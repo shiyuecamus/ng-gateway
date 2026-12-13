@@ -393,7 +393,7 @@ fn inspect_module_boundary(package: &Member, driver: bool) -> AnyhowResult<()> {
     Ok(())
 }
 
-/// This narrow source gate enforces module/export ownership, not runtime behavior or all P01 rules.
+/// This narrow source gate enforces module/export ownership, not runtime behavior or all foundation rules.
 struct ModulePolicy {
     driver: bool,
     violations: Vec<&'static str>,

@@ -417,6 +417,7 @@ where
         let reply_confirmation = confirmation.clone();
         // SAFETY: Both contexts are kept live by the host until retained here.
         let input = unsafe { Input::open(request.input, budget.limit()) }?;
+        // SAFETY: The original receiver remains valid until this synchronous retention succeeds.
         let receiver = unsafe { Receiver::open(request.receiver) }?;
         let worker = cancel.clone();
         let key = request.key;

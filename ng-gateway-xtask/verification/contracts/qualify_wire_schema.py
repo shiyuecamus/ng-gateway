@@ -56,7 +56,7 @@ def qualify(output):
     for schemas, declarations in profiles:
         results = run(schemas, ["cargo", "test", "--locked", "--offline", "--lib", "-j", "2",
                                "--", "--exact", "tests::emits_directional_wire_and_runs_real_serde"],
-                      NG_P01_CT007_SCHEMA_OUTPUT=str(workspace / schemas))
+                      NG_FOUNDATION_CT007_SCHEMA_OUTPUT=str(workspace / schemas))
         require("test tests::emits_directional_wire_and_runs_real_serde ... ok" in results,
                 "Rust wire and schema fixture ran zero selected tests")
         run(declarations, ["node", "generate.mjs", schemas, declarations])

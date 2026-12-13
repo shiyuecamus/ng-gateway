@@ -12,3 +12,6 @@ maitake-sync.workspace = true
 ng-gateway-runtime.workspace = true
 ng-gateway-sdk.workspace = true
 tracing.workspace = true
+
+[lints]
+workspace = true

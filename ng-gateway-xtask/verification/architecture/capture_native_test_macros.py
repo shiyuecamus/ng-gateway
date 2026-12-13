@@ -19,7 +19,7 @@ from build_receipt import (
     workspace_inputs,
     workspace_test_readback,
 )
-from check import DIRECTORY, ROOT, digest, require, source_bindings_identity, unique_object
+from check import ROOT, digest, require, source_bindings_identity, unique_object
 from execution import execute, save
 
 ME = Path(__file__).resolve()
@@ -66,7 +66,7 @@ def bounds(span):
 
 
 def request_for(architecture, features):
-    require(architecture["phase"] == "P01" and architecture["scope"] in
+    require(architecture["suite"] == "foundation" and architecture["scope"] in
             {"first_party_architecture", "function_review_audit"}
             and architecture["coverage"] in {"incomplete", "complete"},
             "Expected the normal architecture source inventory for this checkout")
@@ -127,13 +127,10 @@ def macro_declarations(architecture):
     """Keep the behavior obligations attached to these exact authored macro items."""
     items = {(row["file"], row["native_item"]["byte_start"], row["native_item"]["byte_end"])
              for row in architecture["native_macro_candidates"] if row["file"] in FILES}
-    registry = read(DIRECTORY / "architecture/native-boundary-reviews.json")
-    selected = {}
-    for review in registry["reviews"]:
-        owner = (review["file"], review["item"]["start"], review["item"]["end"])
-        if owner in items:
-            require(owner not in selected and review["tests"], f"Ambiguous or empty macro owner: {owner}")
-            selected[owner] = {case_key(case) for case in review["tests"]}
+    from architecture.native_test_cases import native_cases_by_owner
+
+    owners = native_cases_by_owner()
+    selected = {item: {case_key(row) for row in owners[item[0]]} for item in items if item[0] in owners}
     require(items and selected.keys() == items, "A test macro owner lacks a matching current native review")
     return set().union(*selected.values())
 
@@ -261,7 +258,7 @@ def capture_for_release(*, tool, build, architecture, catalogue, output, behavio
             and all(digest(ROOT / v["path"]) == v["sha256"] for v in fixed.values()),
             "Test macro inputs changed while the actual compiler ran")
     manifest = out / "workspace-inputs.json"
-    save(manifest, {"phase": "P01", "source_scope": "workspace_rust_and_cargo", "inputs_sha256": before})
+    save(manifest, {"suite": "foundation", "source_scope": "workspace_rust_and_cargo", "inputs_sha256": before})
     evidence = out / "native-test-macros.json"
     save(evidence, {
         "schema_version": 1,

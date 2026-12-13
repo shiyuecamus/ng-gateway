@@ -34,6 +34,7 @@ async fn native_transport_reports_actual_bytes_to_its_original_channel(
     let add = raw.add.ok_or("missing meter callback")?;
     // SAFETY: Both the provider and the retained meter keep this exact original context live.
     assert_eq!(
+        // SAFETY: The live meter owns the callback context and the invalid integer is rejected before accounting.
         unsafe { add(raw.owner.context, u32::MAX, 99) },
         NG_STATUS_INVALID_BUFFER
     );

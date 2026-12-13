@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 mod connection;
 pub mod connector;
 mod control;
@@ -14,9 +15,13 @@ mod write;
 use connector::ModbusConnector;
 use converter::ModbusConverter;
 use metadata::build_metadata;
-use ng_gateway_sdk::{ffi::allocation_observation::ObservedAllocator, ng_driver_factory};
+#[cfg(ng_measurement)]
+use ng_gateway_sdk::measurement::ObservedAllocator;
+use ng_gateway_sdk::ng_driver_factory;
+#[cfg(ng_measurement)]
 use std::alloc::System;
 
+#[cfg(ng_measurement)]
 #[global_allocator]
 static OBSERVED: ObservedAllocator<System> = ObservedAllocator::image(System);
 

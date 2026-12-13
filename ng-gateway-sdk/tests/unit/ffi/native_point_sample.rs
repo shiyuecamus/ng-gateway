@@ -113,6 +113,7 @@ fn native_point_sample_refusal_drops_partial_copies_before_returning(
     bad.state_changed_at.present = 0;
     // SAFETY: The original sample still owns all bytes; only the fixed presence tag was altered.
     assert!(matches!(
+        // SAFETY: The malformed descriptor retains live borrowed storage throughout validation.
         unsafe { bad.receive_into(&mut existing) },
         Err(NG_STATUS_INVALID_BUFFER)
     ));
@@ -125,6 +126,7 @@ fn native_point_sample_refusal_drops_partial_copies_before_returning(
         .ok_or("missing pressure fixture")?;
     // SAFETY: The original source and its borrowed labels remain live through the refusal.
     assert!(matches!(
+        // SAFETY: The sample buffers remain live while the receiver refuses the insufficient credit.
         unsafe { raw.receive_into(&mut existing) },
         Err(NG_STATUS_RESOURCE_LIMIT)
     ));
@@ -166,6 +168,7 @@ fn registered_key_reuse_requires_identical_borrowed_bytes_and_preserves_errors(
     for registered in [Some(&other), None] {
         // SAFETY: The same foreign fields remain borrowed, including when credit is refused.
         assert!(matches!(
+            // SAFETY: The test owns all sample and key storage while the admission callback refuses the copy.
             unsafe { raw.copy_with(4096, registered, &mut |_| false) },
             Err(NG_STATUS_RESOURCE_LIMIT)
         ));
@@ -178,6 +181,7 @@ fn registered_key_reuse_requires_identical_borrowed_bytes_and_preserves_errors(
     }
     // SAFETY: The original live byte range exceeds the receiving limit.
     assert!(matches!(
+        // SAFETY: The original key and sample remain borrowed until the length check returns.
         unsafe { raw.copy_with(1, Some(&key), &mut |_| true) },
         Err(NG_STATUS_RESOURCE_LIMIT)
     ));
@@ -186,12 +190,14 @@ fn registered_key_reuse_requires_identical_borrowed_bytes_and_preserves_errors(
     raw.point_key.len = 1;
     // SAFETY: The invalid UTF-8 byte remains live for this call.
     assert!(matches!(
+        // SAFETY: Both the incompatible key and the original buffers remain live throughout validation.
         unsafe { raw.copy_with(4096, Some(&key), &mut |_| true) },
         Err(NG_STATUS_INVALID_BUFFER)
     ));
     raw.point_key.data = ptr::null();
     // SAFETY: A missing pointer is rejected before attempting a borrow.
     assert!(matches!(
+        // SAFETY: The fixture retains the backing during the invalid metadata check.
         unsafe { raw.copy_with(4096, Some(&key), &mut |_| true) },
         Err(NG_STATUS_INVALID_BUFFER)
     ));

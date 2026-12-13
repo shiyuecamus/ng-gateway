@@ -8,7 +8,7 @@ use std::borrow::Cow;
 pub const NG_ABI_MAJOR: u16 = 3;
 pub const NG_ABI_MINOR: u16 = 0;
 pub const NG_SDK_CONTRACT_MAJOR: u16 = 0;
-pub const NG_SDK_CONTRACT_MINOR: u16 = 4;
+pub const NG_SDK_CONTRACT_MINOR: u16 = 5;
 pub const NG_SDK_CONTRACT_PATCH: u16 = 0;
 pub const NG_NORTHWARD_ENCODING_CANONICAL_BINARY: u32 = 1;
 

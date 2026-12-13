@@ -1,5 +1,5 @@
 {
-  "name": "p01-directional-schema",
+  "name": "foundation-directional-schema",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@10.28.2",

@@ -481,7 +481,7 @@ pub enum RuntimeDelta {
 /// # Async runtime semantics
 ///
 /// `create_driver` is asynchronous. When the host loads a `cdylib` driver,
-/// the macro-generated entrypoint (`ng_gateway_plugin_v2`) wraps the
+/// the macro-generated entrypoint (`ng_gateway_plugin_v3`) wraps the
 /// concrete factory in [`crate::ffi::runtime_aware::RuntimeAwareDriverFactory`], which:
 ///
 /// - spawns the inner construction future onto the driver's own

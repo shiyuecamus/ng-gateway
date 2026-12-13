@@ -82,6 +82,8 @@ docker run -d --name ng-gateway \
 
 ## 🛠️ 从源码运行
 
+[工程验证入口](ng-gateway-xtask/verification/README.md) · [架构规范](docs/architecture/engineering.md) · [发行资格](docs/release/qualification.md)
+
 > 完整的开发工作流（`cargo xtask` / UI dev server / 代理联调）见文档：[本地开发](https://ng-gateway.com/dev/local-dev)
 
 在仓库根目录：

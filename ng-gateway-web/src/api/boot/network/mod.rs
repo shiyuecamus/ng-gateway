@@ -1,9 +1,9 @@
 //! Network configuration REST API handlers.
 //!
-//! Phase 1: interface enumeration and capabilities detection.
-//! Phase 2: interface IP configuration (DNS is per-interface via `IpConfig`).
-//! Phase 3: Wi-Fi scanning and connection.
-//! Phase 4: AP hotspot management.
+//! interface enumeration and capabilities detection.
+//! interface IP configuration (DNS is per-interface via `IpConfig`).
+//! Wi-Fi scanning and connection.
+//! AP hotspot management.
 
 use commands::{
     ConfigureApRequest as CommandsConfigureApRequest,
@@ -48,7 +48,7 @@ type NetworkReply<T> = WebResult<RequestInput<WebResult<WebResponse<NetworkBody<
 /// Configure network routes.
 pub(crate) fn configure_routes(cfg: &mut ServiceConfig) {
     cfg
-        // Phase 1: Discovery
+        // Discovery
         .route(
             "/interfaces",
             web::get().to(handler::RetainedHandler(list_interfaces)),
@@ -66,12 +66,12 @@ pub(crate) fn configure_routes(cfg: &mut ServiceConfig) {
             "/wired/status",
             web::get().to(handler::RetainedHandler(wired_status)),
         )
-        // Phase 2: Interface configuration
+        // Interface configuration
         .route(
             "/interfaces/{name}",
             web::put().to(handler::RetainedHandler(configure_interface)),
         )
-        // Phase 3: Wi-Fi
+        // Wi-Fi
         .route(
             "/wifi/scan",
             web::get().to(handler::RetainedHandler(scan_wifi)),
@@ -100,7 +100,7 @@ pub(crate) fn configure_routes(cfg: &mut ServiceConfig) {
             "/wifi/saved/{uuid}",
             web::delete().to(handler::RetainedHandler(forget_wifi)),
         )
-        // Phase 4: AP Hotspot
+        // AP Hotspot
         .route(
             "/ap",
             web::get().to(handler::RetainedHandler(get_ap_status)),
@@ -215,7 +215,7 @@ pub(crate) async fn init_rbac_rules(
     Ok(())
 }
 
-// ─── Phase 1: Discovery ───
+// ─── Discovery ───
 
 /// `GET /network/interfaces` — List all network interfaces.
 #[instrument(name = "network-list-interfaces", skip_all)]
@@ -315,7 +315,7 @@ async fn wired_status(
         .await)
 }
 
-// ─── Phase 2: Interface Configuration ───
+// ─── Interface Configuration ───
 
 /// Move a decoded addressing selection into the platform command.
 fn ip_command(request: IpConfigRequest) -> IpConfig {
@@ -384,7 +384,7 @@ async fn configure_interface(
         .await
 }
 
-// ─── Phase 3: Wi-Fi ───
+// ─── Wi-Fi ───
 
 /// `GET /network/wifi/scan` — Scan for Wi-Fi access points.
 #[instrument(name = "network-wifi-scan", skip_all)]
@@ -576,7 +576,7 @@ async fn forget_wifi(
         .await)
 }
 
-// ─── Phase 4: AP Hotspot ───
+// ─── AP Hotspot ───
 
 /// `GET /network/ap` — Get AP hotspot status.
 #[instrument(name = "network-ap-status", skip_all)]

@@ -1,4 +1,4 @@
-//! Static JMESPath AST dependency extraction for minimal input projection (P06.13).
+//! Static JMESPath AST dependency extraction for minimal input projection.
 //!
 //! Analyzes compiled [`jmespath::Expression`] ASTs once at activation time to determine:
 //! 1. Which top-level roots (`boot_contract`, `event_kind`, `ts_ms`, `app`, `device`, `data`)

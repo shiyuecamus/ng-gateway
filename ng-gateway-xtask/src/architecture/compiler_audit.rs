@@ -29,7 +29,7 @@ const MAX_ARGUMENT_FILE_BYTES: u64 = 1024 * 1024;
 #[derive(Serialize)]
 struct Invocation<'a> {
     schema_version: u32,
-    phase: &'static str,
+    suite: &'static str,
     package: String,
     package_version: String,
     package_directory: &'a Path,
@@ -155,7 +155,7 @@ fn inspect<'a>(
     let (crate_root, edition) = cargo_root(compiler, arguments)?;
     let receipt = Invocation {
         schema_version: 2,
-        phase: "P01",
+        suite: "foundation",
         package: env::var("CARGO_PKG_NAME")
             .context("Cargo did not identify the compiled package")?,
         package_version: env::var("CARGO_PKG_VERSION")

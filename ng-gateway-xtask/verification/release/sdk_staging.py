@@ -26,60 +26,48 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from check import ROOT, digest, require
 from fixture_inputs import CASE_ROOT, materialize
-from release.public_release import PACKAGES
-
-VERSION = "0.4.0"
-ABI_HEADER = "abi/ng_gateway_plugin_v3.h"
+from release.identity import ABI_HEADER, PACKAGES, VERSION
 
 FIXTURES = ROOT / CASE_ROOT / "AR005" / "sdk_installation"
 IMAGE_DIGEST = re.compile(r"[^\s]+@sha256:[0-9a-f]{64}")
 
 
+def validate(data):
+    """Pass structured metadata to the same Rust verifier that owns the SDK release contract."""
+    binary = os.environ.get("NG_GATEWAY_VERIFIER")
+    cmd = [binary] if binary else ["cargo", "xtask"]
+    result = subprocess.run([*cmd, "sdk", "validate"], cwd=ROOT, input=json.dumps(data).encode(),
+                            capture_output=True, timeout=240, check=False)
+    require(result.returncode == 0, result.stderr.decode(errors="replace")[-2048:])
+
+
 def check_archived_sources(packages, sources, *, version=VERSION, header=ABI_HEADER):
-    """Bind the staged Rust sources and original manifests to the shared Release inputs."""
-    checksums = {}
+    """Stream the Cargo tar members without extracting paths to the filesystem."""
+    checksums, members = {}, {}
     for name in PACKAGES:
         prefix = f"{name}-{version}"
         archive = packages / (prefix + ".crate")
         checksums[name] = digest(archive)
+        entries = members[name] = {}
+        total = 0
         with tarfile.open(archive) as package:
-            members = [entry for entry in package.getmembers()
-                       if entry.isfile() and entry.name.startswith(prefix + "/")]
-            inputs = {entry.name.removeprefix(prefix + "/"): entry for entry in members}
-            require(len(inputs) == len(members), f"Duplicate package paths in {prefix}")
-            required = {"Cargo.toml.orig", "src/lib.rs"}
-            if name == "ng-gateway-sdk":
-                required.update({header, "boot-contract"})
-            require(required <= inputs.keys(), f"Missing original sources in {prefix}")
-            if name == "ng-gateway-sdk":
-                require({path for path in inputs if path.startswith("abi/") and path.endswith(".h")} == {header},
-                        f"The SDK archive exposes an unqualified native ABI header: {prefix}")
-            for path, entry in inputs.items():
-                authored = f"{name}/" + ("Cargo.toml" if path == "Cargo.toml.orig" else path)
-                if path.endswith(".rs") or path == "Cargo.toml.orig" or authored in sources and path != "Cargo.toml":
-                    with package.extractfile(entry) as stream:
-                        actual = sha256(stream.read()).hexdigest()
-                    require(sources.get(authored) == actual, f"Staged SDK source differs from current {authored}")
+            for entry in package:
+                if entry.isdir():
+                    continue
+                path = entry.name.removeprefix(prefix + "/")
+                total += entry.size
+                require(entry.isfile() and path != entry.name and path not in entries
+                        and Path(path).as_posix() == path and not Path(path).is_absolute() and ".." not in Path(path).parts
+                        and 0 <= entry.size and total <= 64 * 1024 * 1024, f"Invalid package member in {prefix}")
+                with package.extractfile(entry) as stream:
+                    entries[path] = sha256(stream.read()).hexdigest()
+        require(checksums[name] == digest(archive), f"Archive changed during inspection: {name}")
+    validate({"kind": "archives", "version": version, "header": header, "members": members, "sources": sources})
     return checksums
 
 
 def verify_workspace_graph(metadata):
-    """Reject a second SDK graph before staging any external consumer."""
-    members = set(metadata["workspace_members"])
-    resolved = {node["id"] for node in metadata["resolve"]["nodes"]}
-    for name in PACKAGES:
-        instances = [package for package in metadata["packages"] if package["name"] == name]
-        require(len(instances) == 1, f"SDK dependency graph must contain exactly one {name}")
-        (package,) = instances
-        require(package["version"] == VERSION and package["source"] is None and package["id"] in members & resolved
-                and Path(package["manifest_path"]) == ROOT / name / "Cargo.toml",
-                f"The build resolved another {name} source or version")
-    for package in metadata["packages"]:
-        if package["id"] in members:
-            for dependency in package["dependencies"]:
-                if dependency["name"] in PACKAGES:
-                    require(dependency["req"] == f"={VERSION}",
-                            f"{package['name']} must select the exact released dependency {dependency['name']}")
+    validate({"kind": "graph", "metadata": metadata})
 
 
 @contextmanager
@@ -144,12 +132,12 @@ def stage_consumer(role, work, index):
         direct = f'{name} = "={VERSION}"'
         if direct in contents:
             contents = contents.replace(
-                direct, f'{name} = {{ version = "={VERSION}", registry = "phase01" }}'
+                direct, f'{name} = {{ version = "={VERSION}", registry = "foundation" }}'
             )
     manifest.write_text(contents)
     config = work / ".cargo"
     config.mkdir()
-    (config / "config.toml").write_text(f'[registries.phase01]\nindex = "{index}"\n')
+    (config / "config.toml").write_text(f'[registries.foundation]\nindex = "{index}"\n')
     return paths
 
 
@@ -200,7 +188,7 @@ def build_consumer(role, work, index, sums, compiler, *, target=None, intermedia
     (artifact,) = [
         file
         for file in release.iterdir()
-        if file.stem == f"libphase01_sdk_{role}_consumer" and file.suffix in {".dylib", ".so"}
+        if file.stem == f"libfoundation_sdk_{role}_consumer" and file.suffix in {".dylib", ".so"}
     ]
     return artifact, {"inputs_sha256": paths, "lock_sha256": digest(lock), "image_sha256": digest(artifact)}
 
@@ -218,7 +206,7 @@ def exercise(work, host, driver, plugin, peer, validator, broker):
     host_sha = digest(host)
     plugin_sha = digest(plugin)
     driver_sha = digest(driver)
-    topic = "phase01/reference/native-batch"
+    topic = "foundation/reference/native-batch"
 
     def until(check, description, timeout=25):
         deadline = time.monotonic() + timeout
@@ -370,12 +358,12 @@ enabled = false
                 assert api("POST", "/driver/probe", file=driver) is not None
                 assert api("POST", "/driver/install", file=driver) is True
                 (plugin_record,) = [
-                    row for row in api("GET", "/plugin/list") if row["pluginType"] == "phase01-reference-mqtt"
+                    row for row in api("GET", "/plugin/list") if row["pluginType"] == "foundation-reference-mqtt"
                 ]
                 (modbus,) = [
                     row
                     for row in api("GET", "/driver/list")
-                    if row["driverType"] == "phase01-reference-modbus"
+                    if row["driverType"] == "foundation-reference-modbus"
                 ]
                 api(
                     "POST",
@@ -564,7 +552,7 @@ enabled = false
                 assert (reopened.st_dev, reopened.st_ino) == (original.st_dev, original.st_ino)
                 assert point_views() == original_point
                 (installed,) = [
-                    row for row in api("GET", "/plugin/list") if row["pluginType"] == "phase01-reference-mqtt"
+                    row for row in api("GET", "/plugin/list") if row["pluginType"] == "foundation-reference-mqtt"
                 ]
                 assert installed["id"] == plugin_record["id"]
                 recovered = receive(542)
@@ -598,7 +586,7 @@ enabled = false
                 broker_log = subprocess.check_output(
                     docker + ["logs", container], stderr=subprocess.STDOUT, text=True, timeout=10
                 )
-                assert "Sending PUBACK to phase01-" in broker_log
+                assert "Sending PUBACK to foundation-" in broker_log
                 require(
                     (digest(host), digest(driver), digest(plugin)) == (host_sha, driver_sha, plugin_sha),
                     "The local host or consumer changed during execution",

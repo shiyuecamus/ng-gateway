@@ -1,13 +1,14 @@
 //! Authorized latest-state and multi-version delta monitoring over `RuntimeObservationPort`
-//! with shared effective-permission body caching and ACK-gated cursor advancement (P06.15–20).
+//! with shared effective-permission body caching and ACK-gated cursor advancement.
 
 use super::{
     common::{self, Connection, Event},
     shared_cache::{SharedWsBodyCache, SharedWsBodyKey, SubscriberGuard},
 };
+#[cfg(ng_measurement)]
+use crate::snapshot_observation::{self, RetainedReader};
 use crate::{
     response::error::WebError,
-    snapshot_observation::{self, RetainedReader},
     streams::{
         traffic::{TrafficPeak, TrafficRefusal},
         Endpoint,
@@ -48,7 +49,7 @@ use web::{Data, Payload};
 const MONITOR_FORMAT_VERSION: u16 = 2;
 
 /// Borrowed point map serializer reading directly from a detached immutable [`ObservedDeviceState`]
-/// outside any southward collection critical section (zero lock-held cloning, P06.15).
+/// outside any southward collection critical section (zero lock-held cloning, delivery.15).
 struct ObservedScopeMap<'a> {
     state: &'a dyn ObservedDeviceState,
     scope: SnapshotScope,
@@ -250,8 +251,9 @@ async fn run(connection: &mut Connection) -> Result<(), WebError> {
     let mut devices: BTreeMap<i32, DeviceSubscription> = BTreeMap::new();
     let mut projections = Vec::new();
     let mut request_id = String::new();
+    #[cfg(ng_measurement)]
     let mut retained: Option<RetainedReader> = None;
-    // Active subscriber guard registered only while `devices` is non-empty (P06.18/20).
+    // Active subscriber guard registered only while `devices` is non-empty.
     let mut _subscriber_guard: Option<SubscriberGuard> = None;
     // Pending cursors for the one unacknowledged inflight batch `(sequence, [(device_id, cursor)])`.
     let mut inflight_cursors: Option<(u64, Vec<(i32, ObservationCursor)>)> = None;
@@ -260,7 +262,7 @@ async fn run(connection: &mut Connection) -> Result<(), WebError> {
         match connection.event().await? {
             Event::Closed => return Ok(()),
             Event::Ack(sequence) => {
-                // Advance per-device ACKed cursor ONLY when the exact inflight batch is confirmed (P06.17/19).
+                // Advance per-device ACKed cursor ONLY when the exact inflight batch is confirmed.
                 if let Some((expected, updates)) = inflight_cursors.take() {
                     if expected == sequence {
                         for (device_id, cursor) in updates {
@@ -338,6 +340,7 @@ async fn run(connection: &mut Connection) -> Result<(), WebError> {
                             .streams
                             .traffic
                             .observe(TrafficPeak::Subscriptions, devices.len());
+                        #[cfg(ng_measurement)]
                         connection.record_subscription(&next_id);
                         request_id = next_id;
                     }
@@ -354,6 +357,7 @@ async fn run(connection: &mut Connection) -> Result<(), WebError> {
                         inflight_cursors = None;
                         // Immediately retire subscriber registration so idle cache drops to 0 bytes.
                         _subscriber_guard = None;
+                        #[cfg(ng_measurement)]
                         snapshot_observation::release(&mut retained, &request_id);
                         request_id = next_id;
                     }
@@ -392,6 +396,9 @@ async fn run(connection: &mut Connection) -> Result<(), WebError> {
                     let Some(sub) = devices.get(id) else {
                         continue;
                     };
+                    #[cfg(not(ng_measurement))]
+                    let observed = observation.observe_device(*id, sub.acked);
+                    #[cfg(ng_measurement)]
                     let (observed, read_cost) = snapshot_observation::measure(|| {
                         observation.observe_device(*id, sub.acked)
                     });
@@ -452,6 +459,7 @@ async fn run(connection: &mut Connection) -> Result<(), WebError> {
                             version: state.version(),
                         },
                     ));
+                    #[cfg(ng_measurement)]
                     snapshot_observation::observe(
                         &mut retained,
                         &request_id,
@@ -548,7 +556,7 @@ mod tests {
 
     /// Assembling a per-connection batch item from `SharedSnapshotBody` / `SharedDeltaBody`
     /// must match `MonitorResponse::Snapshot` / `MonitorResponse::Delta` JSON identically, and
-    /// encoding must operate on immutable handles detached from subsequent state mutations (P06.15–17).
+    /// encoding must operate on immutable handles detached from subsequent state mutations.
     #[tokio::test]
     async fn shared_monitor_body_matches_contract_and_encodes_detached_immutable_state(
     ) -> Result<(), Box<dyn Error>> {

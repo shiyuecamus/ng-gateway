@@ -106,7 +106,7 @@ def receipt_pool(receipt_dir, registry, raw_digests=None):
         receipt = json.loads(raw)
         if raw_digests is not None:
             raw_digests[path] = sha256(raw).hexdigest()
-        if (receipt["schema_version"] != 2 or receipt["phase"] != "P01"
+        if (receipt["schema_version"] != 2 or receipt["suite"] != "foundation"
                 or receipt["lint_registry_sha256"] != registry):
             raise ValueError(f"Compiler receipt provenance is invalid in {path}")
         if receipt["findings"] or receipt["suppressions"] or receipt["clippy_suppressions"]:
@@ -311,7 +311,7 @@ def verify(events_path, receipt_dir, registry_path, compiler, *, workspace=ROOT,
             raise ValueError("RS006 raw matcher inputs changed while recording")
         report = {
             "schema_version": 1,
-            "phase": "P01",
+            "suite": "foundation",
             "rule_id": "RS006",
             "scope": "selected_first_party_cargo_invocation",
             "state": "incomplete_match" if errors else "matched_observed_new_units",

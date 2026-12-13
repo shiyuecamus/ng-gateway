@@ -297,7 +297,7 @@ pub trait AuthenticationAuthority: Send + Sync {
         permission: &Permission,
     ) -> Result<AuthorizationDecision, AuthError>;
     /// Evaluate current authorization and canonical cache projection from the lock-free published
-    /// policy snapshot with zero mutex contention and zero database I/O (P06.16, P06.18, P06.20).
+    /// policy snapshot with zero mutex contention and zero database I/O.
     ///
     /// Fails closed if the service is shutting down, the session lease is cancelled or expired,
     /// or no published policy snapshot is currently installed.

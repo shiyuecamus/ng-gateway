@@ -51,10 +51,12 @@ use rust_ethernet_ip::{
     error::EtherNetIpError,
     EipClient, PlcValue, Result as RustEthernetIpResult, RoutePath, TagPath,
 };
+use serde::Deserialize;
 use std::{
     future::Future,
     io::Result as StdResult,
     pin::Pin,
+    str::from_utf8,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
@@ -528,6 +530,111 @@ async fn local_string_limit_rejects_only_its_leaf_and_preserves_numeric_collecti
     assert_eq!(values[0].value, Some(NGValue::Int32(17)));
     assert!(fixture.pool.check().is_ok());
     assert!(fixture.pool.clients[0].client.lock().await.is_some());
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct PackedVector {
+    logical_index: u32,
+    native_write_target: String,
+    native_bit: u8,
+    native_request_path: String,
+}
+
+#[derive(Deserialize)]
+struct WriteVector {
+    tag: String,
+    bit: u8,
+    width: usize,
+    request: String,
+    set: bool,
+}
+
+#[derive(Deserialize)]
+struct ReferenceVectors<T> {
+    vectors: Vec<T>,
+}
+
+fn reference_octets(text: &str) -> AnyhowResult<Vec<u8>> {
+    let (pairs, remainder) = text.as_bytes().as_chunks::<2>();
+    anyhow::ensure!(
+        remainder.is_empty() && !pairs.is_empty(),
+        "Incomplete reference octet"
+    );
+    pairs
+        .iter()
+        .map(|pair| Ok(u8::from_str_radix(from_utf8(pair)?, 16)?))
+        .collect()
+}
+
+#[test]
+fn packed_boolean_paths_match_independent_producer() -> AnyhowResult<()> {
+    let fixture: ReferenceVectors<PackedVector> = serde_json::from_str(include_str!(
+        "../../fixtures/native-vectors/pycomm3-packed-bools.json"
+    ))?;
+    assert_eq!(fixture.vectors.len(), 8);
+    for vector in fixture.vectors {
+        let logical = TagPath::parse(&format!("Flags[{}]", vector.logical_index))?;
+        let address = TagSelection::try_from((&logical, AddressKind::PackedBoolean))?;
+        assert_eq!(address.name(), vector.native_write_target);
+        assert_eq!(address.bit(), Some(vector.native_bit));
+        let request = reference_octets(&vector.native_request_path)?;
+        assert_eq!(usize::from(request[0]) * 2, address.path().len());
+        assert_eq!(&request[1..], address.path());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn atomic_updates_match_independent_storage_masks() -> AnyhowResult<()> {
+    let fixture: ReferenceVectors<WriteVector> = serde_json::from_str(include_str!(
+        "../../fixtures/native-vectors/libplctag-rmw.json"
+    ))?;
+    assert_eq!(fixture.vectors.len(), 8);
+    for vector in fixture.vectors {
+        let (client, mut peer) = connected(MessagingMode::DirectCip).await?;
+        let selector = format!("{}.{}", vector.tag, vector.bit);
+        let expected = reference_octets(&vector.request)?;
+        let target = async {
+            let read = data_request(&mut peer).await?;
+            assert_eq!(read[40], 0x4c);
+            let code = match vector.width {
+                1 => 0xc2,
+                2 => 0xc3,
+                4 => 0xc4,
+                8 => 0xc5,
+                _ => anyhow::bail!("Unknown integer width"),
+            };
+            let mut profile = vec![0xcc, 0, 0, 0, code, 0];
+            profile.resize(6 + vector.width, 0);
+            reply(&mut peer, &read, Some(&profile)).await?;
+            let request = data_request(&mut peer).await?;
+            assert_eq!(&request[40..], expected.as_slice(), "{selector}");
+            write_reply(&mut peer, &request, &[0xce, 0, 0, 0]).await?;
+            Ok::<_, AnyhowError>(())
+        };
+        let write = async {
+            let completion = execute_native_control(
+                client,
+                &selector,
+                PlcValue::Bool(vector.set),
+                options(
+                    MessagingMode::DirectCip,
+                    Instant::now() + Duration::from_secs(3),
+                )?,
+            )
+            .await?;
+            assert_eq!(
+                (completion.status.service, completion.status.status),
+                (0xce, 0)
+            );
+            Ok::<_, AnyhowError>(())
+        };
+        time::timeout(Duration::from_secs(5), async {
+            tokio::try_join!(target, write)
+        })
+        .await??;
+    }
     Ok(())
 }
 

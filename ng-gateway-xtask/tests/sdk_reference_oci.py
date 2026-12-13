@@ -21,6 +21,7 @@ from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "verification"))
 from check import digest, require
+from release.identity import VERSION
 from release.public_release import DIGEST, consumer_inputs
 
 BROKER_IMAGE = re.compile(r"[^\s]+@sha256:[0-9a-f]{64}")
@@ -141,13 +142,13 @@ def replay(docker, work, broker, mqtt_port, peer, modules, arch, image, version,
     catalog = json.loads((modules / f"linux_{arch}/staging.json").read_bytes())
     binaries = {}
     for role in ("southward", "northward"):
-        lib = modules / f"linux_{arch}/libphase01_sdk_{role}_consumer.so"
+        lib = modules / f"linux_{arch}/libfoundation_sdk_{role}_consumer.so"
         expected = catalog["consumers"][role]
         require(digest(lib) == expected["module_sha256"], f"Linux {arch} {role} module changed")
         _, inputs = consumer_inputs(role, commit, version, staged=expected["staged"])
         require(expected["inputs"] == inputs, f"Linux {arch} {role} release or compiled inputs changed")
         binaries[role] = lib
-    topic = f"phase01/sdk/{arch}/{uuid4().hex}"
+    topic = f"foundation/sdk/{arch}/{uuid4().hex}"
     data = work / f"{arch}-data"
     data.mkdir(mode=0o700)
     # Native Linux Docker and the two independent peers can share host loopback.
@@ -165,14 +166,12 @@ def replay(docker, work, broker, mqtt_port, peer, modules, arch, image, version,
         ).strip()
         == arch
     )
-    current_contract = version in ("0.3.0", "0.4.0")
-    require(current_contract or version == "0.2.0", "No qualified reference journey exists for this SDK version")
-    if current_contract:
-        subprocess.run(docker + [
-            "run", "--rm", "--network", "none", "--pull", "never", "--platform", f"linux/{arch}",
-            "--mount", f"type=bind,src={data},dst=/app/data", image,
-            "./bin/ng-gateway-bin", "--init-empty", "--config", "/app/gateway.toml",
-        ], check=True, stdout=subprocess.DEVNULL, timeout=90)
+    require(version == VERSION, "Reference host version differs from current SDK")
+    subprocess.run(docker + [
+        "run", "--rm", "--network", "none", "--pull", "never", "--platform", f"linux/{arch}",
+        "--mount", f"type=bind,src={data},dst=/app/data", image,
+        "./bin/ng-gateway-bin", "--init-empty", "--config", "/app/gateway.toml",
+    ], check=True, stdout=subprocess.DEVNULL, timeout=90)
     container = subprocess.check_output(
         docker
         + [
@@ -219,25 +218,7 @@ def replay(docker, work, broker, mqtt_port, peer, modules, arch, image, version,
         with urlopen(Request(origin + path, data=body, headers=headers, method=method), timeout=16) as result:
             return result.status, result.read()
 
-    def management_fields(fields):
-        if current_contract:
-            return fields
-        historical = {}
-        for key, value in fields.items():
-            old_key = re.sub(r"_([a-z])", lambda match: match[1].upper(), key)
-            if key == "connection_policy":
-                value = management_fields(value)
-            elif key in {"connect_timeout_ms", "read_timeout_ms", "write_timeout_ms"}:
-                value = int(value)
-            historical[old_key] = value
-        return historical
-
     def api(method, path, payload=None, file=None):
-        if payload is not None and (method, path) in {
-            ("POST", "/channel"), ("POST", "/device"), ("POST", "/point"),
-            ("POST", "/northward-sub"), ("POST", "/auth/login"), ("PUT", "/auth/password"),
-        }:
-            payload = management_fields(payload)
         try:
             status, body = connectivity(method, "/api" + path, payload, file)
         except HTTPError as failure:
@@ -252,10 +233,7 @@ def replay(docker, work, broker, mqtt_port, peer, modules, arch, image, version,
             connectivity("POST", "/api/driver/install", file=file)
         except HTTPError as failure:
             with failure:
-                assert (
-                    failure.code == (409 if current_contract else 400)
-                    and (current_contract or b"duplicate entity for driver type and version" in failure.read(2048))
-                )
+                require(failure.code == 409, "Duplicate install did not return a conflict")
             return
         raise ValueError("The already installed driver version was accepted twice")
 
@@ -270,7 +248,7 @@ def replay(docker, work, broker, mqtt_port, peer, modules, arch, image, version,
 
         def healthy():
             try:
-                with urlopen(target + ("/health/ready" if current_contract else "/health"), timeout=2) as check:
+                with urlopen(target + "/health/ready", timeout=2) as check:
                     return check.status == 200
             except (OSError, URLError):
                 return False
@@ -368,10 +346,10 @@ def replay(docker, work, broker, mqtt_port, peer, modules, arch, image, version,
                 (external_driver,) = [
                     row
                     for row in api("GET", "/driver/list")
-                    if row["driverType"] == "phase01-reference-modbus"
+                    if row["driverType"] == "foundation-reference-modbus"
                 ]
                 (external_plugin,) = [
-                    row for row in api("GET", "/plugin/list") if row["pluginType"] == "phase01-reference-mqtt"
+                    row for row in api("GET", "/plugin/list") if row["pluginType"] == "foundation-reference-mqtt"
                 ]
                 assert external_driver["checksum"] == digest(binaries["southward"])
                 assert external_plugin["checksum"] == digest(binaries["northward"])
@@ -460,7 +438,7 @@ def replay(docker, work, broker, mqtt_port, peer, modules, arch, image, version,
                 revision = api("GET", f"/channel/detail/{channel_id}")["configuration"]
                 assert (
                     revision["state"] == "active"
-                    and revision["applied_revision" if current_contract else "appliedRevision"] == revision["desired_revision" if current_contract else "desiredRevision"]
+                    and revision["applied_revision"] == revision["desired_revision"]
                 )
                 (point,) = api("GET", "/point/list")
                 authority = str(uuid4())
@@ -502,7 +480,7 @@ def replay(docker, work, broker, mqtt_port, peer, modules, arch, image, version,
                 control = {
                     "expectedChannelId": channel_id,
                     "expectedDeviceId": device["id"],
-                    "expectedConfigurationRevision": revision["applied_revision" if current_contract else "appliedRevision"],
+                    "expectedConfigurationRevision": revision["applied_revision"],
                     "pointId": point["id"],
                     "value": 542,
                     "timeoutMs": 8000,
@@ -542,7 +520,7 @@ def replay(docker, work, broker, mqtt_port, peer, modules, arch, image, version,
                 )
                 assert command("sha256sum", "bin/ng-gateway-bin").split()[0] == source
                 records = [
-                    row for row in api("GET", "/plugin/list") if row["pluginType"] == "phase01-reference-mqtt"
+                    row for row in api("GET", "/plugin/list") if row["pluginType"] == "foundation-reference-mqtt"
                 ]
                 assert [row["id"] for row in records] == [external_plugin["id"]]
                 returned = sample(542)
@@ -553,7 +531,7 @@ def replay(docker, work, broker, mqtt_port, peer, modules, arch, image, version,
                 broker_log = subprocess.check_output(
                     docker + ["logs", broker], stderr=subprocess.STDOUT, text=True, timeout=13
                 )
-                assert "Sending PUBACK to phase01-" in broker_log
+                assert "Sending PUBACK to foundation-" in broker_log
                 api("PUT", "/channel/change-status", {"id": channel_id, "status": 1})
                 durable = api("GET", f"/control/operations/{operation}")["operation"]
                 assert durable["state"] == "serviceAccepted"
@@ -708,7 +686,7 @@ def replay_images(docker, work, peer, broker_image, images, modules, *, version,
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--sdk-version", choices=("0.2.0", "0.3.0", "0.4.0"), required=True)
+    parser.add_argument("--sdk-version", choices=(VERSION,), required=True)
     parser.add_argument("--archive", type=Path, required=True)
     parser.add_argument("--index", required=True)
     parser.add_argument(
@@ -721,7 +699,7 @@ def main():
     parser.add_argument("--broker-image", required=True)
     args = parser.parse_args()
     try:
-        with TemporaryDirectory(prefix="phase01-linux-sdk-journey-") as directory:
+        with TemporaryDirectory(prefix="foundation-linux-sdk-journey-") as directory:
             work = Path(directory).resolve()
             docker = anonymous_docker(work)
             images = pin_images(args.archive.resolve(strict=True), args.index, docker)

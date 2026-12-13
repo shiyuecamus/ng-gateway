@@ -5,7 +5,7 @@
 //! - Routing/selection is performed by `event.kind`.
 //! - Uplink encoders (`EnvelopeJson`, `Kv`, `TimeseriesRows`) borrow directly from
 //!   [`DeliveryView`] with zero `BTreeMap`, zero `Box<dyn Iterator>`, and zero `#[serde(flatten)]`
-//!   intermediate buffering (P06.11).
+//!   intermediate buffering.
 
 use crate::mapping::MappingError;
 use chrono::Utc;

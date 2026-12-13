@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from build_receipt import input_paths, source_identity, workspace_inputs
 from check import ROOT, digest, require
-from system.baseline import read_json
+from catalogue import read_json
 from execution import execute, save
 from performance.collection_prepare import SCOPE, verify_preparation_pairs
 from performance.stage_observer import stage_baseline
@@ -103,7 +103,7 @@ def paired_preparation(work, registry, modbus_peer, validator):
         Path(__file__).with_name("collection_prepare.py"),
         Path(__file__).with_name("observe_zero_rules.py"),
         Path(__file__).with_name("stage_observer.py"),
-        ROOT / registry["baseline_reference"]["observer_sources"][SCOPE],
+        Path(__file__).with_name("stage_observer.py"),
     }
     sources = workspace_inputs(work / "source-before", required)
     checkout = work / "baseline"
@@ -148,9 +148,9 @@ def paired_preparation(work, registry, modbus_peer, validator):
         "profile": registry["host_profile"], "machine": machine, "toolchain": toolchain, "target": target,
         "feature_selection": {role: data[1] for role, data in roles.items()},
         "observer": {name: digest(ROOT / name) for name in (
-            registry["baseline_reference"]["observer_sources"][SCOPE],
+            "ng-gateway-xtask/verification/performance/stage_observer.py",
             "ng-gateway-core/src/collector/preparation_observer.rs",
-            "ng-gateway-sdk/src/ffi/preparation_observer.rs",
+            "ng-gateway-sdk/src/ffi/preparation_measurement.rs",
         )},
     }
     recipe = work / "recipe.json"
@@ -192,7 +192,7 @@ def main():
     args = parser.parse_args()
     try:
         registry = read_json(REGISTRY)
-        with TemporaryDirectory(prefix="p01-preparation-", dir=ROOT / "target") as directory:
+        with TemporaryDirectory(prefix="foundation-preparation-", dir=ROOT / "target") as directory:
             report, _ = paired_preparation(Path(directory) / "workload", registry,
                                            args.modbus_peer.resolve(strict=True), args.validator.resolve(strict=True))
             print(json.dumps(report, sort_keys=True))

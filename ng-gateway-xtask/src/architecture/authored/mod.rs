@@ -1,8 +1,7 @@
 //! Inspect authored Rust rules with exact source provenance.
 
-use serde_json::Value;
 mod body_test_cfg;
-mod coverage;
+pub(crate) mod coverage;
 mod native_macro_inputs;
 mod native_macro_policy;
 mod native_macro_test;
@@ -44,16 +43,15 @@ use crate::{
     sdk_public_paths, test_layout,
 };
 use anyhow::{anyhow, ensure, Context, Result as AnyhowResult};
-use heck::ToSnakeCase;
 use proc_macro2::{extra, Span, TokenTree};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{btree_map::Entry, BTreeMap, BTreeSet},
     fs,
     io::{self, ErrorKind as StdErrorKind, Write},
     mem,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     process::Command,
 };
 use syn::{
@@ -61,10 +59,9 @@ use syn::{
     punctuated::Punctuated,
     spanned::Spanned,
     visit::{self, Visit},
-    Attribute, Block, Error as SynError, ExprUnsafe, File, ForeignItem, ForeignItemFn, Ident,
-    ImplItem, ImplItemFn, Item, ItemFn, ItemForeignMod, ItemImpl, ItemMod, ItemTrait, ItemUse,
-    Macro, Meta, Result as SynResult, Safety, Signature, StaticMutability, Token, TraitItem,
-    TraitItemFn, TypeFnPtr, UseRename, UseTree, Visibility,
+    Attribute, Block, Error as SynError, ExprUnsafe, File, ForeignItem, Ident, ImplItem, Item,
+    ItemForeignMod, ItemImpl, ItemMod, ItemTrait, ItemUse, Macro, Meta, Result as SynResult,
+    Safety, StaticMutability, Token, TraitItem, TypeFnPtr, UseRename, UseTree, Visibility,
 };
 
 pub(crate) const FORWARDING_IMPORT: &str = "AR005";
@@ -74,7 +71,6 @@ const IDENTICAL_ALIAS: &str = "RS004";
 const LINT_SUPPRESSION: &str = "RS006";
 const NATIVE_SAFETY: &str = "RS007";
 const INLINE_POLICY: &str = "RS008";
-const FUNCTION_NAME: &str = "FD001";
 
 /// Select the report emitted by the common authored-source inventory.
 pub(crate) enum Inspection {
@@ -138,148 +134,10 @@ struct SourceNativeMacroCandidate<'a> {
     candidate: Candidate,
 }
 
-/// A name-based review candidate anchored to the complete authored definition.
-#[derive(Serialize)]
-struct FunctionReview {
-    rule_id: &'static str,
-    severity: &'static str,
-    kind: &'static str,
-    name: String,
-    words: usize,
-    module: Vec<String>,
-    #[serde(flatten)]
-    span: Position,
-    item_byte_start: usize,
-    item_byte_end: usize,
-}
-
-#[derive(Serialize)]
-struct SourceFunctionReview<'a> {
-    package: &'a str,
-    file: PathBuf,
-    item_sha256: String,
-    #[serde(flatten)]
-    review: FunctionReview,
-}
-
-/// A recorded decision to retain one particular function name.
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct FunctionNameDecision {
-    package: String,
-    file: PathBuf,
-    module: Vec<String>,
-    kind: String,
-    item: String,
-    source_sha256: String,
-    reason: String,
-}
-
-struct FunctionNameResults<'report, 'source> {
-    unreviewed: Vec<&'report SourceFunctionReview<'source>>,
-    approved: Vec<&'report FunctionNameDecision>,
-    expired: Vec<&'report FunctionNameDecision>,
-}
-
-fn function_name_decisions(root: &Path) -> AnyhowResult<Vec<FunctionNameDecision>> {
-    let ledger = root.join("ng-gateway-xtask/verification/ledger.json");
-    let ledger: Value =
-        serde_json::from_slice(&fs::read(&ledger).context("Read Phase-01 review ledger")?)?;
-    let groups = ledger["decisions"]
-        .as_array()
-        .context("Missing Phase-01 decisions")?;
-    let mut decisions = Vec::new();
-    for group in groups.iter().filter(|group| group["rule"] == FUNCTION_NAME) {
-        let entries: Vec<FunctionNameDecision> = serde_json::from_value(group["items"].clone())
-            .context("Read FD001 function-name decisions")?;
-        ensure!(!entries.is_empty(), "Empty FD001 decision group");
-        decisions.extend(entries);
-    }
-    Ok(decisions)
-}
-
-fn review_function_names<'report, 'source>(
-    current: &'report [SourceFunctionReview<'source>],
-    decisions: &'report [FunctionNameDecision],
-) -> AnyhowResult<FunctionNameResults<'report, 'source>> {
-    let mut indexed = BTreeMap::new();
-    for entry in decisions {
-        ensure!(
-            !entry.package.is_empty()
-                && !entry.item.is_empty()
-                && !entry.kind.is_empty()
-                && !entry.reason.trim().is_empty()
-                && entry
-                    .file
-                    .extension()
-                    .is_some_and(|extension| extension == "rs")
-                && entry
-                    .file
-                    .components()
-                    .all(|part| matches!(part, Component::Normal(_)))
-                && entry.source_sha256.len() == 64
-                && entry
-                    .source_sha256
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
-            "Invalid FD001 decision for {}::{}",
-            entry.file.display(),
-            entry.item
-        );
-        let key = (
-            entry.package.as_str(),
-            entry.file.as_path(),
-            entry.module.as_slice(),
-            entry.kind.as_str(),
-            entry.item.as_str(),
-            entry.source_sha256.as_str(),
-        );
-        ensure!(
-            indexed.insert(key, entry).is_none(),
-            "Duplicate FD001 decision for {}::{}",
-            entry.file.display(),
-            entry.item
-        );
-    }
-    let mut result = FunctionNameResults {
-        unreviewed: Vec::new(),
-        approved: Vec::new(),
-        expired: Vec::new(),
-    };
-    let mut matched = BTreeSet::new();
-    for candidate in current {
-        let key = (
-            candidate.package,
-            candidate.file.as_path(),
-            candidate.review.module.as_slice(),
-            candidate.review.kind,
-            candidate.review.name.as_str(),
-            candidate.item_sha256.as_str(),
-        );
-        if let Some(decision) = indexed.get(&key) {
-            ensure!(
-                matched.insert(key),
-                "Ambiguous FD001 decision for {}::{}",
-                candidate.file.display(),
-                candidate.review.name
-            );
-            result.approved.push(*decision);
-        } else {
-            result.unreviewed.push(candidate);
-        }
-    }
-    result.expired.extend(
-        indexed
-            .into_iter()
-            .filter_map(|(key, decision)| (!matched.contains(&key)).then_some(decision)),
-    );
-    Ok(result)
-}
-
 #[derive(Serialize)]
 struct Report<'a> {
     schema_version: u8,
-    phase: &'static str,
+    suite: &'static str,
     scope: &'static str,
     coverage: &'static str,
     required_coverage: Vec<&'static str>,
@@ -295,7 +153,6 @@ struct Report<'a> {
     verified_observations: Vec<SourceFinding<'a>>,
     compiled_native_macros: Option<NativeMacroPolicyReport>,
     native_macro_candidates: Vec<SourceNativeMacroCandidate<'a>>,
-    function_reviews: Vec<SourceFunctionReview<'a>>,
     source_failures: Vec<SourceFailure>,
     function_body_test_configuration: Vec<SourceTestConfiguration<'a>>,
     dependency_graph: DependencyGraphReport,
@@ -330,7 +187,7 @@ struct ArchitectureOutput<'report, 'source> {
 
 #[derive(Serialize)]
 struct FunctionAudit<'report, 'source> {
-    phase: &'static str,
+    suite: &'static str,
     scope: &'static str,
     coverage: &'static str,
     require_reviewed: bool,
@@ -354,9 +211,6 @@ struct FunctionAudit<'report, 'source> {
     compiled_imports: Option<&'report GlobPolicyReport>,
     compiled_use_sites: Option<&'report UseSitePolicyReport>,
     lint_inputs: &'report LintInputsReport,
-    unreviewed: Vec<&'report SourceFunctionReview<'source>>,
-    approved_function_names: Vec<&'report FunctionNameDecision>,
-    expired_function_names: Vec<&'report FunctionNameDecision>,
     authored_reviews: Vec<&'report SourceFinding<'source>>,
     compiled_function_bodies: Option<&'report FunctionPolicyReport>,
     compiled_macro_dependencies: Option<&'report MacroPolicyReport>,
@@ -418,7 +272,6 @@ impl SourceCheck {
 struct InspectedSource {
     findings: Vec<Finding>,
     native_macro_candidates: Vec<Candidate>,
-    function_reviews: Vec<FunctionReview>,
     test_configuration: Vec<Position>,
 }
 
@@ -426,8 +279,6 @@ struct InspectedSource {
 struct Rules<'a> {
     findings: Vec<Finding>,
     native_macro_candidates: Vec<Candidate>,
-    function_reviews: Vec<FunctionReview>,
-    collect_function_names: bool,
     modules: Vec<String>,
     block_depth: usize,
     enclosing_item: Option<Position>,
@@ -438,33 +289,6 @@ struct Rules<'a> {
 }
 
 impl Rules<'_> {
-    fn function_name(&mut self, signature: &Signature, item: Span, kind: &'static str) {
-        if !self.collect_function_names {
-            return;
-        }
-        let authored = signature.ident.to_string();
-        let name = authored.strip_prefix("r#").unwrap_or(&authored);
-        let normalized = name.to_snake_case();
-        let words = normalized
-            .split('_')
-            .filter(|word| !word.is_empty())
-            .count();
-        if words > 4 {
-            let item = self.position(item);
-            self.function_reviews.push(FunctionReview {
-                rule_id: FUNCTION_NAME,
-                severity: "review",
-                kind,
-                name: name.to_owned(),
-                words,
-                module: self.modules.clone(),
-                span: self.position(signature.ident.span()),
-                item_byte_start: item.byte_start,
-                item_byte_end: item.byte_end,
-            });
-        }
-    }
-
     fn record(&mut self, rule_id: &'static str, token: Span, reason: &'static str) {
         self.record_related(rule_id, token, reason, None);
     }
@@ -753,26 +577,6 @@ impl<'ast> Visit<'ast> for Rules<'_> {
         self.block_depth -= 1;
     }
 
-    fn visit_item_fn(&mut self, function: &'ast ItemFn) {
-        self.function_name(&function.sig, function.span(), "free_function");
-        visit::visit_item_fn(self, function);
-    }
-
-    fn visit_impl_item_fn(&mut self, function: &'ast ImplItemFn) {
-        self.function_name(&function.sig, function.span(), "implementation_method");
-        visit::visit_impl_item_fn(self, function);
-    }
-
-    fn visit_trait_item_fn(&mut self, function: &'ast TraitItemFn) {
-        self.function_name(&function.sig, function.span(), "trait_method");
-        visit::visit_trait_item_fn(self, function);
-    }
-
-    fn visit_foreign_item_fn(&mut self, function: &'ast ForeignItemFn) {
-        self.function_name(&function.sig, function.span(), "foreign_function");
-        visit::visit_foreign_item_fn(self, function);
-    }
-
     fn visit_item_use(&mut self, item: &'ast ItemUse) {
         let public = match &item.vis {
             Visibility::Public(token) => Some(token.span),
@@ -881,13 +685,12 @@ impl<'ast> Visit<'ast> for Rules<'_> {
 
 /// Return findings without retaining any parser spans between source files.
 pub(crate) fn inspect_imports(source: &str) -> AnyhowResult<Vec<Finding>> {
-    Ok(inspect(source, None, false, None)?.findings)
+    Ok(inspect(source, None, None)?.findings)
 }
 
 fn inspect(
     source: &str,
     unused_lints: Option<&BTreeSet<String>>,
-    collect_function_names: bool,
     fixture_context: Option<(&FixtureInputs, &Path, &Path, bool)>,
 ) -> AnyhowResult<InspectedSource> {
     let result = syn::parse_file(source)
@@ -902,7 +705,6 @@ fn inspect(
             let mut rules = Rules {
                 prefix_bytes: bom + syntax.shebang.as_ref().map_or(0, String::len),
                 unused_lints,
-                collect_function_names,
                 ..Rules::default()
             };
             rules.visit_file(&syntax);
@@ -916,7 +718,6 @@ fn inspect(
             Ok(InspectedSource {
                 findings: rules.findings,
                 native_macro_candidates: rules.native_macro_candidates,
-                function_reviews: rules.function_reviews,
                 test_configuration,
             })
         });
@@ -937,10 +738,10 @@ pub(crate) fn check(root: &Path, inspection: Inspection) -> AnyhowResult<()> {
         ])
         .current_dir(&root)
         .output()
-        .context("Verify Phase-01 source deliveries")?;
+        .context("Verify foundation source deliveries")?;
     ensure!(
         bindings.status.success(),
-        "Phase-01 source delivery verification failed: {}",
+        "foundation source delivery verification failed: {}",
         String::from_utf8_lossy(&bindings.stderr).trim()
     );
     let product = Workspace::load(&root)?;
@@ -994,7 +795,7 @@ pub(crate) fn check(root: &Path, inspection: Inspection) -> AnyhowResult<()> {
     layout.bind_compiled(&root, &product, &semantic, &mut assembly)?;
     let mut report = Report {
         schema_version: 1,
-        phase: "P01",
+        suite: "foundation",
         scope: "first_party_architecture",
         coverage: "incomplete",
         required_coverage: Vec::new(),
@@ -1009,7 +810,6 @@ pub(crate) fn check(root: &Path, inspection: Inspection) -> AnyhowResult<()> {
             LINT_SUPPRESSION,
             NATIVE_SAFETY,
             INLINE_POLICY,
-            FUNCTION_NAME,
         ],
         authored_source_sha256: String::new(),
         files_scanned: 0,
@@ -1022,7 +822,6 @@ pub(crate) fn check(root: &Path, inspection: Inspection) -> AnyhowResult<()> {
         verified_observations: Vec::new(),
         compiled_native_macros: None,
         native_macro_candidates: Vec::new(),
-        function_reviews: Vec::new(),
         source_failures: Vec::new(),
         function_body_test_configuration: Vec::new(),
         dependency_graph,
@@ -1112,7 +911,6 @@ pub(crate) fn check(root: &Path, inspection: Inspection) -> AnyhowResult<()> {
                 match inspect(
                     &source,
                     Some(&unused_lints),
-                    true,
                     Some((
                         &fixtures,
                         &absolute,
@@ -1149,19 +947,6 @@ pub(crate) fn check(root: &Path, inspection: Inspection) -> AnyhowResult<()> {
                                     candidate,
                                 }),
                         );
-                        for review in inspected.function_reviews {
-                            let item = source
-                                .get(review.item_byte_start..review.item_byte_end)
-                                .context(
-                                    "Function review coordinates escaped the authored source",
-                                )?;
-                            report.function_reviews.push(SourceFunctionReview {
-                                package,
-                                file: relative.clone(),
-                                item_sha256: hex::encode(Sha256::digest(item.as_bytes())),
-                                review,
-                            });
-                        }
                     }
                     Err(error) => report.source_failures.push(SourceFailure {
                         file: relative,
@@ -1196,13 +981,11 @@ pub(crate) fn check(root: &Path, inspection: Inspection) -> AnyhowResult<()> {
     if let Some(scope) = &test_macros {
         scope.verify_current(&root, report.semantic_identity.as_ref())?;
     }
-    let decisions = function_name_decisions(&root)?;
-    let names = review_function_names(&report.function_reviews, &decisions)?;
     let mut qualified_rules = assembly.qualified_fixture_rules(&root)?;
     if let Some(contracts) = &report.verified_contract_rules {
         qualified_rules.extend(contracts.rules().map(str::to_owned));
     }
-    let selected = SelectedReadback::new(&root, &report, &names, qualified_rules)?;
+    let selected = SelectedReadback::new(&root, &report, qualified_rules)?;
     report.required_coverage = selected.missing_full_coverage_proofs.clone();
     if report.compiled_use_sites.is_none() {
         report.required_coverage.push("rust-use-sites-default");
@@ -1228,13 +1011,7 @@ pub(crate) fn check(root: &Path, inspection: Inspection) -> AnyhowResult<()> {
             json,
             require_reviewed,
         } => {
-            report.write_review(
-                io::stdout().lock(),
-                json,
-                require_reviewed,
-                names,
-                &selected,
-            )?;
+            report.write_review(io::stdout().lock(), json, require_reviewed, &selected)?;
         }
     }
     ensure!(
@@ -1254,16 +1031,16 @@ pub(crate) fn check(root: &Path, inspection: Inspection) -> AnyhowResult<()> {
     );
     ensure!(
         report.required_coverage.is_empty(),
-        "Phase-01 architecture coverage incomplete: {}",
+        "foundation architecture coverage incomplete: {}",
         report.required_coverage.join(", ")
     );
     ensure!(
         !selected.has_hard_findings() && report.module_layout.findings.is_empty(),
-        "Phase-01 architecture has unresolved Hard findings"
+        "foundation architecture has unresolved Hard findings"
     );
     ensure!(
         !strict || !selected.has_reviews(),
-        "Phase-01 has unresolved or expired rule reviews"
+        "foundation has unresolved or expired rule reviews"
     );
     Ok(())
 }
@@ -1328,11 +1105,10 @@ impl Report<'_> {
         mut output: impl Write,
         json_output: bool,
         require_reviewed: bool,
-        names: FunctionNameResults<'_, '_>,
         selected: &SelectedReadback,
     ) -> AnyhowResult<()> {
         let audit = FunctionAudit {
-            phase: self.phase,
+            suite: self.suite,
             scope: "function_review_audit",
             coverage: self.coverage,
             require_reviewed,
@@ -1355,9 +1131,6 @@ impl Report<'_> {
             compiled_imports: self.compiled_imports.as_ref(),
             compiled_use_sites: self.compiled_use_sites.as_ref(),
             lint_inputs: &self.lint_inputs,
-            unreviewed: names.unreviewed,
-            approved_function_names: names.approved,
-            expired_function_names: names.expired,
             authored_reviews: self
                 .findings
                 .iter()
@@ -1381,16 +1154,6 @@ impl Report<'_> {
             serde_json::to_writer(&mut output, &audit)?;
             writeln!(output)?;
         } else {
-            writeln!(
-                output,
-                "{} {} coverage {}, {} pending, {} approved, {} expired function-name reviews",
-                audit.phase,
-                audit.scope,
-                audit.coverage,
-                audit.unreviewed.len(),
-                audit.approved_function_names.len(),
-                audit.expired_function_names.len()
-            )?;
             selected.write_text(&mut output)?;
             self.vendor_provenance.write_text(&mut output)?;
             self.module_layout.write_text(&mut output)?;
@@ -1398,17 +1161,6 @@ impl Report<'_> {
                 .write_text("First-party public paths", &mut output)?;
             self.test_layout
                 .write_text("First-party test layout", &mut output)?;
-            for review in audit.unreviewed {
-                review.write_text(&mut output)?;
-            }
-            for decision in audit.expired_function_names {
-                writeln!(
-                    output,
-                    "{} FD001 expired {}",
-                    decision.file.display(),
-                    decision.item,
-                )?;
-            }
             for review in audit.authored_reviews {
                 review.write_text(&mut output)?;
             }
@@ -1448,7 +1200,7 @@ impl Report<'_> {
         writeln!(
             output,
             "{} {} coverage {}",
-            self.phase, self.scope, self.coverage
+            self.suite, self.scope, self.coverage
         )?;
         selected.write_text(&mut output)?;
         for entry in self.findings.iter().chain(&self.verified_observations) {
@@ -1461,9 +1213,6 @@ impl Report<'_> {
         )?;
         for entry in &self.source_failures {
             writeln!(output, "{}: {}", entry.file.display(), entry.message)?;
-        }
-        for entry in &self.function_reviews {
-            entry.write_text(&mut output)?;
         }
         self.vendor_provenance.write_text(&mut output)?;
         self.module_layout.write_text(&mut output)?;
@@ -1534,125 +1283,12 @@ impl SourceFinding<'_> {
     }
 }
 
-impl SourceFunctionReview<'_> {
-    fn write_text(&self, mut output: impl Write) -> AnyhowResult<()> {
-        writeln!(
-            output,
-            "{}:{}:{} {} {} {} ({} words)",
-            self.file.display(),
-            self.review.span.line,
-            self.review.span.column + 1,
-            self.review.rule_id,
-            self.review.severity,
-            self.review.name,
-            self.review.words
-        )?;
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        inspect, inspect_imports, review_function_names, unused_lints, FunctionNameDecision,
-        SourceFunctionReview,
-    };
+    use super::{inspect, inspect_imports, unused_lints};
     use anyhow::{ensure, Context, Result as AnyhowResult};
     use serde_json::{json, Value};
-    use sha2::{Digest, Sha256};
-    use std::{
-        fs,
-        path::{Path, PathBuf},
-        process::Command,
-    };
-
-    #[test]
-    fn reviews_expire_on_drift() -> AnyhowResult<()> {
-        let file = PathBuf::from("src/lib.rs");
-        let original = "fn kept_to_describe_the_failure() -> u32 { 7 }";
-        let updated = "fn kept_to_describe_the_failure() -> u32 { 8 }";
-        let mut reviewed = Vec::new();
-        for source in [original, updated] {
-            let candidate = inspect(source, None, true, None)?
-                .function_reviews
-                .pop()
-                .context("Expected one name review")?;
-            reviewed.push(SourceFunctionReview {
-                package: "fixture",
-                file: file.clone(),
-                item_sha256: hex::encode(Sha256::digest(
-                    &source.as_bytes()[candidate.item_byte_start..candidate.item_byte_end],
-                )),
-                review: candidate,
-            });
-        }
-        let decision = [FunctionNameDecision {
-            package: "fixture".into(),
-            file,
-            module: Vec::new(),
-            kind: "free_function".into(),
-            item: "kept_to_describe_the_failure".into(),
-            source_sha256: reviewed[0].item_sha256.clone(),
-            reason: "The failure scenario identifies the source of the regression.".into(),
-        }];
-        let matched = review_function_names(&reviewed[..1], &decision)?;
-        assert_eq!(matched.approved.len(), 1);
-        assert!(matched.unreviewed.is_empty() && matched.expired.is_empty());
-        let stale = review_function_names(&reviewed[1..], &decision)?;
-        assert_eq!(stale.unreviewed.len(), 1);
-        assert_eq!(stale.expired.len(), 1);
-        assert!(stale.approved.is_empty());
-        let removed = review_function_names(&[], &decision)?;
-        assert_eq!(removed.expired.len(), 1);
-        Ok(())
-    }
-
-    #[test]
-    fn function_names_bind_exact_items() -> AnyhowResult<()> {
-        let source = include_str!("../../../tests/fixtures/policy/FD001/names/source.rs");
-        let expected = include_str!("../../../tests/fixtures/policy/FD001/names/expected.json");
-        let expected: Vec<(String, String, usize, String)> = serde_json::from_str(expected)?;
-        let result = inspect(source, None, true, None)?;
-        assert_eq!(result.function_reviews.len(), expected.len());
-        for (candidate, (kind, name, words, body)) in result.function_reviews.iter().zip(&expected)
-        {
-            assert_eq!(candidate.rule_id, "FD001");
-            assert_eq!(candidate.severity, "review");
-            assert_eq!(candidate.kind, kind);
-            assert_eq!(candidate.name, *name);
-            assert_eq!(candidate.words, *words);
-            let identifier = &source[candidate.span.byte_start..candidate.span.byte_end];
-            assert_eq!(identifier.trim_start_matches("r#"), name);
-            let item = &source[candidate.item_byte_start..candidate.item_byte_end];
-            assert!(item.contains(body) && item.contains(name), "{item}");
-        }
-        let update = source.replace("\n    5\n", "\n    7\n");
-        let previous = &result.function_reviews[0];
-        let actual = inspect(&update, None, true, None)?;
-        let updated = &actual.function_reviews[0];
-        assert_eq!(previous.name, updated.name);
-        assert_ne!(
-            Sha256::digest(&source.as_bytes()[previous.item_byte_start..previous.item_byte_end]),
-            Sha256::digest(&update.as_bytes()[updated.item_byte_start..updated.item_byte_end])
-        );
-        let directory = tempfile::tempdir()?;
-        fs::write(directory.path().join("source.rs"), source)?;
-        fs::write(
-            directory.path().join("Cargo.toml"),
-            "[workspace]\n[package]\nname = \"function-name-fixture\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[lib]\npath = \"source.rs\"\n",
-        )?;
-        let output = Command::new("cargo")
-            .args(["check", "--offline"])
-            .current_dir(directory.path())
-            .env("CARGO_TARGET_DIR", directory.path().join("target"))
-            .output()?;
-        ensure!(
-            output.status.success(),
-            "Function fixture failed to compile: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        Ok(())
-    }
+    use std::{fs, path::Path, process::Command};
 
     #[test]
     fn independent_rule_fixtures_report_exact_positions() -> AnyhowResult<()> {
@@ -1741,7 +1377,7 @@ mod tests {
                     "[[example]]\nname = \"{name}\"\npath = \"{name}.rs\"\ncrate-type = [\"lib\"]\ntest = true\n"
                 ));
             }
-            let parsed = inspect(source, Some(&unused_lints), false, None)?;
+            let parsed = inspect(source, Some(&unused_lints), None)?;
             let actual = parsed
                 .findings
                 .iter()

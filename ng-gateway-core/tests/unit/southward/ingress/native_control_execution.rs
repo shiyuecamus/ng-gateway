@@ -409,7 +409,7 @@ async fn read_write(
 async fn actual_core_modbus_control_records_its_grant_before_the_write(
 ) -> Result<(), Box<dyn Error>> {
     let path = PathBuf::from(
-        env::var_os("NG_PHASE01_MODBUS_IMAGE").ok_or("missing the actual Modbus image")?,
+        env::var_os("NG_TEST_MODBUS_IMAGE").ok_or("missing the actual Modbus image")?,
     );
     let size = path.metadata()?.len();
     let original = ByteBudget::try_new(256 * 1024 * 1024)?;

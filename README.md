@@ -81,6 +81,8 @@ docker run -d --name ng-gateway \
 
 ## 🛠️ Run from source
 
+[Verification commands](ng-gateway-xtask/verification/README.md) · [Engineering rules](docs/architecture/engineering.md) · [Release qualification](docs/release/qualification.md)
+
 > See [Local Development](https://ng-gateway.com/dev/local-dev) for `cargo xtask`, UI dev server, and proxy setup.
 
 From repo root:

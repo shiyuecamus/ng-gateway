@@ -11,8 +11,8 @@ fn main() -> StdResult<()> {
         .ok_or_else(|| IoError::new(StdErrorKind::NotFound, "OUT_DIR missing"))?;
     let generated = PathBuf::from(directory).join("generated.rs");
     fs::write(generated, "pub struct BuildGenerated;")?;
-    println!("cargo:rustc-check-cfg=cfg(p01_generated)");
-    println!("cargo:rustc-cfg=p01_generated");
+    println!("cargo:rustc-check-cfg=cfg(foundation_generated)");
+    println!("cargo:rustc-cfg=foundation_generated");
     println!("cargo:rerun-if-changed=build.rs");
     Ok(())
 }

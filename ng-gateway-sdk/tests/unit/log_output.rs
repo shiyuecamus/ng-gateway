@@ -21,6 +21,7 @@ struct Destination {
 unsafe extern "C" fn receive(context: *mut c_void, bytes: *const u8, len: u64) {
     // SAFETY: The test retains this destination and the caller exclusively lends the payload.
     let destination = unsafe { &*context.cast::<Destination>() };
+    // SAFETY: The logging caller lends the validated byte range until this callback returns.
     let bytes = unsafe { slice::from_raw_parts(bytes, len as usize) };
     if let Ok(mut raw) = destination.raw.lock() {
         raw.extend_from_slice(bytes);

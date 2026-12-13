@@ -44,7 +44,7 @@ use tokio::{
 const CHILD_CASE: &str =
     "northward::extension::tests::native_instance::capability::isolated_certificate_child";
 const APP_ID: i32 = 702;
-const CERTIFICATE_KEY: &str = "phase01-boot-certificate";
+const CERTIFICATE_KEY: &str = "foundation-boot-certificate";
 const CERTIFICATE: &str = "pki/plugin/702/own/cert.der";
 const PRIVATE_KEY: &str = "pki/plugin/702/private/private.pem";
 const CHILD_ARTIFACTS: [&str; 3] = [
@@ -125,12 +125,12 @@ fn workspace_pki(path: &Path) -> StdResult<Vec<Option<FileStamp>>> {
 fn actual_opcua_boot_capability_retains_original_public_certificate() -> TestResult {
     let workspace = workspace()?;
     assert_eq!(env::current_dir()?.canonicalize()?, workspace);
-    let image = PathBuf::from(env::var_os("NG_PHASE01_OPCUA_IMAGE").ok_or("missing OPC UA image")?);
+    let image = PathBuf::from(env::var_os("NG_TEST_OPCUA_IMAGE").ok_or("missing OPC UA image")?);
     if !image.is_absolute() || !image.is_file() || image.canonicalize()? != image {
         return Err("expected the canonical same-source OPC UA Server image".into());
     }
     let disposable = tempfile::tempdir()?;
-    let evidence = match env::var_os("NG_PHASE01_OPCUA_EVIDENCE") {
+    let evidence = match env::var_os("NG_TEST_OPCUA_EVIDENCE") {
         Some(path) => PathBuf::from(path),
         None => disposable.path().canonicalize()?,
     };
@@ -159,9 +159,9 @@ fn actual_opcua_boot_capability_retains_original_public_certificate() -> TestRes
         .current_dir(&runtime)
         .env_clear()
         .env("TMPDIR", &temporary)
-        .env("NG_PHASE01_OPCUA_OUTPUT_ROOT", &evidence)
-        .env("NG_PHASE01_OPCUA_CHILD_ROOT", &sandbox_path)
-        .env("NG_PHASE01_OPCUA_IMAGE", &image)
+        .env("NG_TEST_OPCUA_OUTPUT_ROOT", &evidence)
+        .env("NG_TEST_OPCUA_CHILD_ROOT", &sandbox_path)
+        .env("NG_TEST_OPCUA_IMAGE", &image)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let argv = iter::once(command.get_program())
@@ -271,11 +271,11 @@ fn actual_opcua_boot_capability_retains_original_public_certificate() -> TestRes
 #[ignore = "invoked only by the OPC UA capability fixture parent"]
 async fn isolated_certificate_child() -> TestResult {
     let sandbox = PathBuf::from(
-        env::var_os("NG_PHASE01_OPCUA_CHILD_ROOT").ok_or("missing private child sandbox")?,
+        env::var_os("NG_TEST_OPCUA_CHILD_ROOT").ok_or("missing private child sandbox")?,
     );
     canonical_directory(&sandbox)?;
     let output = PathBuf::from(
-        env::var_os("NG_PHASE01_OPCUA_OUTPUT_ROOT").ok_or("missing parent's private output")?,
+        env::var_os("NG_TEST_OPCUA_OUTPUT_ROOT").ok_or("missing parent's private output")?,
     );
     canonical_directory(&output)?;
     let runtime = sandbox.join("runtime");
@@ -286,7 +286,7 @@ async fn isolated_certificate_child() -> TestResult {
     {
         return Err("OPC UA child requires its untouched private runtime".into());
     }
-    let path = PathBuf::from(env::var_os("NG_PHASE01_OPCUA_IMAGE").ok_or("missing OPC UA image")?);
+    let path = PathBuf::from(env::var_os("NG_TEST_OPCUA_IMAGE").ok_or("missing OPC UA image")?);
     if !path.is_absolute() || !path.is_file() || path.canonicalize()? != path {
         return Err("expected the canonical same-source OPC UA Server image".into());
     }
@@ -308,9 +308,9 @@ async fn isolated_certificate_child() -> TestResult {
     let config = serde_json::json!({
         "bind_addr": "127.0.0.1:4840",
         "advertised_endpoints": ["opc.tcp://127.0.0.1:4840/"],
-        "application_uri": "urn:ng-gateway:phase01-native-certificate",
-        "product_uri": "urn:ng-gateway:phase01",
-        "namespace_uri": "urn:ng-gateway:phase01:namespace",
+        "application_uri": "urn:ng-gateway:foundation-native-certificate",
+        "product_uri": "urn:ng-gateway:foundation",
+        "namespace_uri": "urn:ng-gateway:foundation:namespace",
     });
     let conversion = factory.start_configuration(operation(1), &config)?;
     let converted = timeout(Duration::from_secs(10), conversion.outcome()).await?;

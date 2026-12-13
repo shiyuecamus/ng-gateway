@@ -14,17 +14,17 @@ from performance.paired_receipt import (ACTIVE_ABI_HEADER, FROZEN_ABI_HEADER, RO
                                         inside, read_receipt, source_input, verified_executable, verified_reference)
 from performance.stage_observer import baseline_sources
 
-RECEIPT_ENV = "NG_GATEWAY_P01_COLLECTION_PREPARE_RECEIPT"
+RECEIPT_ENV = "NG_GATEWAY_COLLECTION_PREPARE_RECEIPT"
 LOCAL_RECEIPT = "collection-prepare-receipt.json"
 SCOPE = "collection_prepare"
 SCHEMA = b"ng-gateway.p01.collection-prepare.v1\n"
-SCHEMA_V2 = b"ng-gateway.p01.collection-prepare.v2\n"
+SCHEMA_V2 = b"ng-gateway.foundation.collection-prepare.v2\n"
 COLUMNS = (
     b"event\tphase\tpreparation_id\tconfig_epoch\tsession_epoch\tattempt\tstarted_ns\tfinished_ns\toutcome"
     b"\thost_allocations\thost_allocated_bytes\timage_allocations\timage_allocated_bytes\tcallbacks\n"
 )
 COLUMNS_V2 = COLUMNS.removesuffix(b"\n") + b"\tcallback_ordinal\n"
-IMAGE_SCHEMA = b"ng-gateway.p01.collection-image.v1\nordinal\tallocations\tallocated_bytes\n"
+IMAGE_SCHEMA = b"ng-gateway.foundation.collection-image.v1\nordinal\tallocations\tallocated_bytes\n"
 PHASES = ("initial", "steady", "reconnect", "reconfigured")
 EVENTS = {"host_coverage", "first_use", "native_prepare"}
 MAX_EVENTS = 131_072
@@ -434,7 +434,7 @@ def verify_preparation_pairs(index, registry, *, sources=None, candidate_sha=Non
     baseline, candidate = manifests["baseline"], manifests["candidate"]
     require(baseline["origin_source_sha256"] != candidate["origin_source_sha256"]
             and baseline["interface"] == "rust_dynamic" and candidate["interface"] == "native_c_v3",
-            "Preparation pair does not distinguish the frozen P00 and candidate interfaces")
+            "Preparation pair does not distinguish the frozen reference and candidate interfaces")
     if candidate_sha is not None:
         require(candidate["origin_source_sha256"] == candidate_sha, "Preparation run belongs to another candidate source")
     verify_products(baseline, "baseline", baseline_sources(registry, SCOPE))

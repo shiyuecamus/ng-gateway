@@ -6,7 +6,6 @@ import os
 import re
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -105,29 +104,30 @@ def check_settings(binary, file, output, settings):
     require(raw == b"Configuration is valid\n", "Gateway configuration test omitted its positive result")
 
 
+def render_settings(document):
+    tool = os.environ.get("NG_GATEWAY_VERIFIER")
+    cmd = [tool] if tool else ["cargo", "xtask"]
+    return json.loads(command([*cmd, "verify", "rendered-config"], input_bytes=json.dumps(document).encode()))
+
+
 def docker_compose(binary, output, template):
     """Trace actual Compose port declarations and settings without loading the operator file."""
-    with template.open("rb") as config:
-        configured = tomllib.load(config)
-    current_port = configured["web"]["port"]
     environment = {name: os.environ[name] for name in ("HOME", "PATH") if name in os.environ}
     rows = []
     for relative in COMPOSE:
-        raw = command(["docker", "compose", "--env-file", "/dev/null", "--project-name", "p01-config",
+        raw = command(["docker", "compose", "--env-file", "/dev/null", "--project-name", "foundation-config",
                        "-f", str(ROOT / relative), "config", "--no-env-resolution", "--format", "json"],
                       env=environment)
-        service = json.loads(raw)["services"]["gateway"]
-        ports = {(int(port["target"]), int(port["published"])) for port in service["ports"]}
-        require((current_port, 8978) in ports, f"Compose HTTP port differs from the Docker template: {relative}")
-        settings = {key: str(value) for key, value in service.get("environment", {}).items() if key.startswith("NG__")}
+        rendered = render_settings({"source": "compose", "document": json.loads(raw)})
+        settings = rendered.pop("settings")
         check_settings(binary, template, output, settings)
-        rows.append({"file": relative, "ports": sorted(ports), "settings_keys": sorted(settings)})
+        rows.append({"file": relative, "settings_keys": sorted(settings), **rendered})
     return rows
 
 
 def helm_document(name, overrides):
     """Ask the actual Helm chart renderer for one document and parse safe YAML."""
-    raw = command(["helm", "template", "p01-config", str(ROOT / "deploy/helm/ng-gateway"),
+    raw = command(["helm", "template", "foundation-config", str(ROOT / "deploy/helm/ng-gateway"),
                    "--show-only", f"templates/{name}.yaml", "--set",
                    "gateway.runtimeEnv.enabled=" + str(overrides).lower()])
     return json.loads(command(["ruby", "-r", "yaml", "-r", "json", "-e",
@@ -140,24 +140,10 @@ def helm_chart(binary, output, template):
     for overrides in (False, True):
         config = helm_document("configmap", overrides)
         deployment = helm_document("deployment", overrides)
-        require((config["kind"], deployment["kind"]) == ("ConfigMap", "Deployment"), "Helm omitted a configuration resource")
-        containers = deployment["spec"]["template"]["spec"]["containers"]
-        gateway = [container for container in containers if container["name"] == "gateway"]
-        require(len(gateway) == 1, "Helm must expose one Gateway container")
-        container = gateway[0]
-        name = config["metadata"]["name"]
-        references = {source["configMapRef"]["name"] for source in container.get("envFrom", [])
-                      if "configMapRef" in source}
-        require(name in references, "Helm deployment selects a different runtime configuration")
-        settings = {key: value for key, value in config["data"].items() if key.startswith("NG__")}
-        require(settings and all(isinstance(value, str) for value in settings.values()),
-                "Helm did not produce explicit string settings")
-        for port in container["ports"]:
-            key = {"http": "NG__WEB__PORT", "https": "NG__WEB__TLS__PORT"}.get(port["name"])
-            if key in settings:
-                require(int(settings[key]) == port["containerPort"], "Helm listener differs from its typed settings")
+        rendered = render_settings({"source": "helm", "config": config, "deployment": deployment})
+        settings = rendered.pop("settings")
         check_settings(binary, template, output, settings)
-        rows.append({"runtime_overrides": overrides, "settings_keys": sorted(settings), "configmap": name})
+        rows.append({"runtime_overrides": overrides, "settings_keys": sorted(settings), **rendered})
     return rows
 
 
@@ -207,7 +193,7 @@ def worker(output):
         case: {"state": "PASSED", "artifact": str(executables[BUILD_TARGET]),
                "artifact_sha256": before[BUILD_TARGET]} for case in tests
     })
-    report = {"phase": "P01", "scope": "deployed_configuration",
+    report = {"suite": "foundation", "scope": "deployed_configuration",
               "coverage": "incomplete" if missing else "complete",
               "tests": tests, "compose": compose, "helm": helm,
               "executables_sha256": {str(path): before[name] for name, path in executables.items()},

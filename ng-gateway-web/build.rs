@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Cargo entry point for the canonical embedded-UI build support.
 
 use std::error::Error as StdError;

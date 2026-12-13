@@ -16,7 +16,6 @@ anyhow = "1.0.104"
 cap-fs-ext = { workspace = true }
 cap-std = { workspace = true }
 clap = { version = "4.6.7", features = ["derive"] }
-heck = "=0.5.0"
 ng-gateway-ui-artifact = { workspace = true }
 proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
 serde = { version = "1.0.229", features = ["derive"] }
@@ -28,3 +27,6 @@ toml_edit = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
+
+[lints]
+workspace = true

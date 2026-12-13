@@ -172,6 +172,8 @@ RUN target="$(rustc -vV | sed -n 's/^host: //p')" && \
 # Build the SDK reference independently so only its two modules enter its release cohort.
 FROM build-base AS sdk-reference-builder
 ARG TARGETARCH
+ARG SDK_VERSION
+ARG CARGO_BUILD_JOBS
 WORKDIR /app
 COPY . .
 COPY --from=ui-builder /app/ng-gateway-ui/apps/web-antd/dist/ /tmp/ng-ui-dist/
@@ -180,6 +182,7 @@ ENV RUSTFLAGS="-C strip=symbols"
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,id=ng-gateway-sdk-reference-${TARGETARCH},target=/app/target,sharing=locked \
+    python3 -c 'import os, tomllib; v=tomllib.load(open("ng-gateway-sdk/Cargo.toml","rb"))["package"]["version"]; raise SystemExit(v != os.environ["SDK_VERSION"])' && \
     cargo xtask stage-ui --dist-dir /tmp/ng-ui-dist --out-dir ng-gateway-web/ui-dist && \
     cargo xtask verify-ui --dir ng-gateway-web/ui-dist && \
     cargo xtask build --sdk-reference --profile release --without-ui --no-deploy \
@@ -192,8 +195,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
       --output /app/sdk-reference-release/libexec --cache-dir /app/target/xsd-runtime/build
 
 FROM ${BASE_IMAGE} AS sdk-reference
+ARG SDK_VERSION
 LABEL org.opencontainers.image.title="NG Gateway SDK reference host" \
-      org.opencontainers.image.version="0.3.0"
+      org.opencontainers.image.version="${SDK_VERSION}"
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates util-linux && \
     rm -rf /var/lib/apt/lists/*

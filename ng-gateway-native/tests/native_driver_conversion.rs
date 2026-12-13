@@ -47,7 +47,7 @@ use std::{
 async fn modbus_conversion_retains_original_models_and_rejects_invalid_configuration(
 ) -> Result<(), Box<dyn StdError + Send + Sync>> {
     let path =
-        PathBuf::from(env::var_os("NG_PHASE01_MODBUS_IMAGE").ok_or("missing actual Modbus image")?);
+        PathBuf::from(env::var_os("NG_TEST_MODBUS_IMAGE").ok_or("missing actual Modbus image")?);
     let size = path.metadata()?.len();
     let original = ByteBudget::try_new(64 * 1024 * 1024)?;
     let images = NativeImageRegistry::process(
@@ -318,7 +318,7 @@ async fn modbus_conversion_retains_original_models_and_rejects_invalid_configura
 #[ignore = "requires all fourteen independently built product images from one candidate"]
 async fn all_product_images_admit_their_exact_c_factory_and_manifest(
 ) -> Result<(), Box<dyn StdError + Send + Sync>> {
-    let order = env::var("NG_PHASE01_ALL_NATIVE_IMAGES")?;
+    let order = env::var("NG_TEST_ALL_NATIVE_IMAGES")?;
     let requested: Vec<(String, String, PathBuf)> = serde_json::from_str(&order)?;
     assert_eq!(requested.len(), 14);
     let mut unique = BTreeSet::new();

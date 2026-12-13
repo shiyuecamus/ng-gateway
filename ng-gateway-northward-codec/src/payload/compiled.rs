@@ -1,13 +1,14 @@
-//! Activation-time pre-compiled uplink payload and routing plans (P06.9–P06.13).
+//! Activation-time pre-compiled uplink payload and routing plans.
 //!
 //! Compiles routing templates (with app-invariant constant folding) and JMESPath `MappedJson`
 //! specs **once** when a plugin activates, charging retained plan memory against the plugin's
 //! original [`ByteBudget`]. Hot-path deliveries execute zero template parsing and zero JMESPath
 //! expression compilation.
 
+#[cfg(ng_measurement)]
+use super::mapping_observer::MappingObservation;
 use super::{
-    encode_mapped_output, mapping_observer::MappingObservation, ControlledWriter, RenderContext,
-    UplinkEventKind, UplinkPayloadConfig,
+    encode_mapped_output, ControlledWriter, RenderContext, UplinkEventKind, UplinkPayloadConfig,
 };
 use crate::{
     codec::{encode_uplink, EncodeError, NorthwardUplinkFormat},
@@ -59,11 +60,18 @@ impl CompiledUplinkPayload {
                 include_meta: *include_meta,
             }),
             UplinkPayloadConfig::MappedJson { config, limits } => {
-                let (mut compiled, trace) = MappingObservation::compile(|| {
+                let compile = || {
                     limits.validate_config(config)?;
                     CompiledMappedJson::compile_config(config, limits, control)
-                })?;
-                compiled.activation_trace = trace;
+                };
+                #[cfg(ng_measurement)]
+                let compiled = {
+                    let (mut compiled, trace) = MappingObservation::compile(compile)?;
+                    compiled.activation_trace = trace;
+                    compiled
+                };
+                #[cfg(not(ng_measurement))]
+                let compiled = compile()?;
                 Ok(Self::MappedJson {
                     compiled: Arc::new(compiled),
                 })
@@ -123,6 +131,7 @@ impl CompiledUplinkPayload {
                 output,
             ),
             Self::MappedJson { compiled } => {
+                #[cfg(ng_measurement)]
                 let observation =
                     MappingObservation::begin(|| (ctx.app_id, view, compiled.activation_trace));
                 let mapped = compiled
@@ -134,6 +143,7 @@ impl CompiledUplinkPayload {
                         &ctx.control,
                     )
                     .map_err(EncodeError::Mapping);
+                #[cfg(ng_measurement)]
                 if let Some(observer) = observation {
                     return observer.encode(output, |writer| {
                         mapped.and_then(|value| encode_mapped_output(value, view, writer))

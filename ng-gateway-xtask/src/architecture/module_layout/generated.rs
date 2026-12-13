@@ -40,7 +40,7 @@ pub(super) fn sdk_layout(root: &Path, deferred: &[Finding]) -> AnyhowResult<Opti
     }) else {
         return Ok(None);
     };
-    if env::var_os("NG_GATEWAY_P01_BUILD_RECEIPT").is_none() {
+    if env::var_os("NG_GATEWAY_BUILD_RECEIPT").is_none() {
         return Ok(None);
     }
     let sdk = syn::parse_file(&fs::read_to_string(root.join(SDK_SOURCE))?)?;

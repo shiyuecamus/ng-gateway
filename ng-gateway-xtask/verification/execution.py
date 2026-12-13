@@ -1,4 +1,4 @@
-"""Run one Phase-01 verifier in an owned process group."""
+"""Run one foundation verifier in an owned process group."""
 
 from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
@@ -17,9 +17,9 @@ import time
 
 from check import ROOT, digest, require, unique_object
 
-RECEIPT_ENV = "NG_GATEWAY_P01_BUILD_RECEIPT"
-WORKER_ROOT_ENV = "NG_GATEWAY_P01_CURRENT_WORKER_ROOT"
-CONTRACT_RULES_ENV = "NG_GATEWAY_P01_CONTRACT_RULE_EVIDENCE"
+RECEIPT_ENV = "NG_GATEWAY_BUILD_RECEIPT"
+WORKER_ROOT_ENV = "NG_GATEWAY_CURRENT_WORKER_ROOT"
+CONTRACT_RULES_ENV = "NG_GATEWAY_CONTRACT_RULE_EVIDENCE"
 POLL_SECONDS = 0.25
 DISK_SAMPLE_SECONDS = 2
 MAXIMUM_LOG_BYTES = 64 * 1024 * 1024
@@ -102,7 +102,7 @@ def retire(worker):
             if leader_exited(worker) and not live_descendants(worker):
                 return worker.wait()
             time.sleep(POLL_SECONDS)
-    raise TimeoutError("Phase-01 verifier did not retire its process group")
+    raise TimeoutError("foundation verifier did not retire its process group")
 
 
 def observe_free_bytes(target):
@@ -170,7 +170,7 @@ def execute(command, directory, target, timeout, *, separate_stderr=False, log_n
                     if finished:
                         leaked = live_descendants(worker)
                         if leaked:
-                            error = "Phase-01 verifier exited with live descendants"
+                            error = "foundation verifier exited with live descendants"
                         break
                     if now - start > timeout:
                         reason = "ENVIRONMENT_DECLARED_OPERATION_TIMEOUT"
@@ -234,7 +234,7 @@ def run_verifier(script, name, *, timeout, worker_args=()):
         directory.mkdir(parents=True)
         storage = nullcontext(directory)
     else:
-        storage = TemporaryDirectory(prefix=f"p01-{name}-", dir=target)
+        storage = TemporaryDirectory(prefix=f"foundation-{name}-", dir=target)
     with storage as directory:
         directory = Path(directory)
         command = [sys.executable, "-B", str(script), *worker_args, "--worker", str(directory)]
@@ -255,7 +255,7 @@ def print_verifier_outcome(directory, result):
     path = directory / "report.json"
     if path.is_file() and path.stat().st_size <= MAXIMUM_LOG_BYTES:
         report = json.loads(path.read_bytes(), object_pairs_hook=unique_object)
-        summary.update({key: report[key] for key in ("phase", "scope", "coverage", "passed", "remaining",
+        summary.update({key: report[key] for key in ("suite", "scope", "coverage", "passed", "remaining",
                         "missing_source_scenarios", "invariants_outside_registry", "native_abi_layout",
                         "native_abi_remaining", "publication_remaining", "retired_paths_remaining") if key in report})
         if "external" in report:
@@ -271,13 +271,13 @@ def print_verifier_outcome(directory, result):
             lines = stream.read().decode(errors="replace").strip().splitlines()
         if lines:
             summary["diagnostic"] = lines[-1].replace(str(directory) + "/", "")
-    if "external" in summary and summary["phase"] in {"P05", "P06"}:
-        phase = summary["phase"]
-        destination = ROOT / "ng-gateway-xtask/verification/results" / (phase.lower() + "-system")
+    if "external" in summary and summary["suite"] in {"collection", "delivery", "lifecycle"}:
+        suite = summary["suite"]
+        destination = ROOT / "ng-gateway-xtask/verification/results" / (suite.lower() + "-system")
         tests = {case["id"]: {"state": case["state"], "artifact_sha256": case["artifact_sha256"]}
                  for case in report["cases"]}
         retain_summary(destination, {**summary, "component_cases": tests,
-            "command": ["cargo", "xtask", "system", "verify", "--phase", phase],
+            "command": ["cargo", "xtask", "verify", "system", "--suite", suite],
             "worker_argv": result["argv"], "started_at": result["at_utc"],
             "elapsed_seconds": result["elapsed_seconds"]}, stem="results")
     print(json.dumps(summary, ensure_ascii=False))

@@ -1,4 +1,4 @@
-//! Bounded shared serialized WebSocket body cache keyed by effective permission projection (P06.16–18, P06.20).
+//! Bounded shared serialized WebSocket body cache keyed by effective permission projection.
 //!
 //! All entries live inside the host's [`ByteBudget`] with hard entry-count, byte, and TTL caps.
 //! - Key includes `(cache_projection_key, policy_generation, activation_generation, device_id,
@@ -32,7 +32,7 @@ const DEFAULT_ENTRY_TTL: Duration = Duration::from_secs(10);
 /// Maximum single cached body size (protects cache from one oversized snapshot evicting everything).
 const DEFAULT_MAX_ENTRY_BYTES: usize = 2 * 1024 * 1024;
 
-/// Canonical lookup key for a shared serialized monitor payload body (P06.16).
+/// Canonical lookup key for a shared serialized monitor payload body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct SharedWsBodyKey {
     /// SHA-256 canonical digest of effective permission projection (never role name or user ID).
@@ -340,7 +340,7 @@ impl Drop for SubscriberGuard {
         let mut state = self.cache.lock_state();
         let previous = self.cache.active_subscribers.fetch_sub(1, Ordering::AcqRel);
         if previous == 1 {
-            // Last subscriber left: purge all retained bodies immediately so idle fan-out holds 0 bytes (P06.18, P06.20).
+            // Last subscriber left: purge all retained bodies immediately so idle fan-out holds 0 bytes.
             self.cache
                 .evictions
                 .fetch_add(state.clear(), Ordering::Relaxed);
@@ -442,7 +442,7 @@ impl SharedWsBodyCache {
 
     /// Look up a valid cached body or encode once outside the cache lock and admit into the cache.
     ///
-    /// Never caches while `active_subscribers == 0` (P06.18). Fails closed with `OutOfMemory` if
+    /// Never caches while `active_subscribers == 0`. Fails closed with `OutOfMemory` if
     /// the host [`ByteBudget`] cannot admit the encoded body.
     pub(crate) async fn get_or_encode(
         &self,

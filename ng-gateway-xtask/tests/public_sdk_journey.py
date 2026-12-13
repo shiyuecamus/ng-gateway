@@ -18,7 +18,8 @@ from urllib.request import Request, urlopen
 
 from check import ROOT, digest, exact_keys, require
 from native_protocol_fixtures import MOSQUITTO
-from release.public_release import DIGEST, INDEX_TYPES, PACKAGES, VERSION, consumer_inputs, publication_commit, request
+from release.identity import ABI_HEADER
+from release.public_release import DIGEST, INDEX_TYPES, PACKAGES, VERSION, consumer_inputs, frozen_commit, request
 from sdk_reference_oci import anonymous_docker, blob_path, pin_images, replay_images
 from release.sdk_staging import check_archived_sources, registry
 
@@ -31,7 +32,7 @@ def identity(value):
     return sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def package_checksums(packages, commit, sources, *, version=VERSION, header="abi/ng_gateway_plugin_v1.h"):
+def package_checksums(packages, commit, sources, *, version=VERSION, header=ABI_HEADER):
     """Use the actual clean Cargo archives from the exact checkout under acceptance."""
     checksums = check_archived_sources(packages, sources, version=version, header=header)
     for name in PACKAGES:
@@ -136,7 +137,7 @@ def build_consumers(work, docker, compiler, arch, checksums, commit, version, *,
                 "/bin/bash",
                 "-ceu",
                 'test "$(uname -m)" = "$1"; cargo generate-lockfile; cargo build --release --locked --quiet; uname -m',
-                "phase01",
+                "foundation",
                 cpu,
             ],
             text=True,
@@ -163,7 +164,7 @@ def build_consumers(work, docker, compiler, arch, checksums, commit, version, *,
                 and package["checksum"] == checksum,
                 f"The {role} Linux consumer resolved another {name} {version} archive",
             )
-        lib = f"libphase01_sdk_{role}_consumer.so"
+        lib = f"libfoundation_sdk_{role}_consumer.so"
         artifact = crate / "target" / "release" / lib
         with artifact.open("rb") as source:
             data = source.read(20)
@@ -241,7 +242,7 @@ def exercise(peer, checksums, index, children, manifests, blob_url, authorizatio
              version=VERSION, retained_workspace=None, local_archive=None, staged_packages=None):
     """Run the exact pulled hosts and separately compiled public Cargo roles."""
     context = (nullcontext(retained_workspace) if retained_workspace is not None
-               else TemporaryDirectory(prefix="phase01-public-sdk-"))
+               else TemporaryDirectory(prefix="foundation-public-sdk-"))
     with context as directory:
         work = Path(directory).resolve()
         require(
@@ -254,7 +255,7 @@ def exercise(peer, checksums, index, children, manifests, blob_url, authorizatio
             pull_empty_archive(archive, manifests, blob_url, authorization)
         docker = anonymous_docker(work)
         images = pin_images(archive, index, docker)
-        commit = release_commit or publication_commit()
+        commit = release_commit or frozen_commit()
         compilers = resolve_compilers(commit)
         index_context = nullcontext((None, checksums))
         if local_archive is not None:

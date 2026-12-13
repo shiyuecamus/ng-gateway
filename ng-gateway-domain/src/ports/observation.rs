@@ -1,4 +1,4 @@
-//! Immutable latest-state and multi-version delta observation port (P06.15).
+//! Immutable latest-state and multi-version delta observation port.
 //!
 //! Replaces lock-held `MonitorSnapshots` callbacks with detached `Arc<dyn ObservedDeviceState>`
 //! handles backed directly by immutable `Arc<ChannelStateVersion>` snapshots so WebSocket

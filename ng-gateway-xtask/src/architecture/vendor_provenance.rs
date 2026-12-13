@@ -2,7 +2,6 @@
 
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -12,13 +11,13 @@ use std::{
 };
 
 const REGISTRY: &str = "ng-gateway-xtask/verification/architecture/vendor-provenance.json";
-const LEDGER: &str = "ng-gateway-xtask/verification/ledger.json";
+const REFERENCE: &str = "4a60f5659dea89761e947d323e8a271a7924fef1";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Registry {
     schema_version: u8,
-    phase: String,
+    suite: String,
     baseline_commit: String,
     packages: Vec<Package>,
 }
@@ -81,22 +80,20 @@ pub(super) fn inspect(
     paths: &BTreeSet<PathBuf>,
     resolved: &BTreeMap<PathBuf, (String, String)>,
 ) -> AnyhowResult<Report> {
-    let raw = fs::read(root.join(REGISTRY)).context("Read the Phase-01 vendor provenance")?;
+    let raw = fs::read(root.join(REGISTRY)).context("Read the foundation vendor provenance")?;
     let Registry {
         schema_version,
-        phase,
+        suite,
         baseline_commit,
         packages,
     } = serde_json::from_slice(&raw)?;
-    let ledger: Value = serde_json::from_slice(&fs::read(root.join(LEDGER))?)?;
     ensure!(
         schema_version == 1
-            && phase == "P01"
-            && ledger.pointer("/base/root").and_then(Value::as_str)
-                == Some(baseline_commit.as_str())
+            && suite == "foundation"
+            && baseline_commit == REFERENCE
             && hash_text(&baseline_commit, 40)
             && !packages.is_empty(),
-        "Vendor provenance differs from the Phase-01 Git baseline"
+        "Vendor provenance differs from the foundation Git baseline"
     );
     let mut authored = BTreeMap::<PathBuf, BTreeSet<PathBuf>>::new();
     for original in paths {

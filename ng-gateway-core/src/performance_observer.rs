@@ -1,7 +1,9 @@
-//! Capture process-local ingress samples for the Phase-01 dynamic-host comparison.
+//! Capture process-local ingress samples for the foundation dynamic-host comparison.
 
-use ng_gateway_native::collection_observation::ingress_output;
-use ng_gateway_sdk::ffi::allocation_observation::{AllocationCounts, HostAllocationScope};
+#[cfg(ng_measurement)]
+use ng_gateway_sdk::measurement::{ingress_output, AllocationCounts, HostAllocationScope};
+#[cfg(all(test, not(ng_measurement)))]
+use ng_gateway_test_support::measurement::{ingress_output, AllocationCounts, HostAllocationScope};
 use std::{
     fs::File,
     io::{BufWriter, Error as IoError, ErrorKind as StdErrorKind, Result as StdResult, Write},
@@ -173,6 +175,7 @@ impl Capture {
 }
 
 /// Record the batch after the original publication and session guards have been released.
+#[cfg(ng_measurement)]
 pub(crate) fn record(publication: Publication, accepted: usize, failed: usize) {
     let Some(path) = ingress_output() else { return };
     let capture = if accepted > 0 && failed == 0 {
@@ -201,8 +204,12 @@ pub fn write_samples() -> StdResult<()> {
 #[cfg(test)]
 mod tests {
     use super::{write_samples, Capture, IngressCounts, IngressStart, Publication, END, WARMUP};
-    use ng_gateway_native::collection_observation::ingress_output;
-    use ng_gateway_sdk::ffi::allocation_observation::{AllocationCounts, ObservedAllocator};
+    #[cfg(ng_measurement)]
+    use ng_gateway_sdk::measurement::{ingress_output, AllocationCounts, ObservedAllocator};
+    #[cfg(all(test, not(ng_measurement)))]
+    use ng_gateway_test_support::measurement::{
+        ingress_output, AllocationCounts, ObservedAllocator,
+    };
     use std::{
         alloc::{GlobalAlloc, Layout, System},
         io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},

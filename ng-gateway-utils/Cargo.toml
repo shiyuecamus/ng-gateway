@@ -53,3 +53,6 @@ workspace = true
 version = "=0.5.0"
 [dependencies.parking_lot]
 workspace = true
+
+[lints]
+workspace = true

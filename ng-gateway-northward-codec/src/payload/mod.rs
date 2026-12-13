@@ -1,9 +1,10 @@
 //! Bounded uplink payload configuration, borrowed render context, and pre-compiled encoding.
 
 pub mod compiled;
+#[cfg(ng_measurement)]
 mod mapping_observer;
-#[cfg(test)]
-#[path = "../../tests/unit/p06_performance_profile.rs"]
+#[cfg(all(test, ng_measurement))]
+#[path = "../../tests/unit/encoding_profile.rs"]
 mod performance_profile;
 mod properties;
 

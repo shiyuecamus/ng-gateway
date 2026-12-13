@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![warn(missing_docs)]
 //! Bounded OPC UA generation artifacts owned by the engineering entrypoint.
 

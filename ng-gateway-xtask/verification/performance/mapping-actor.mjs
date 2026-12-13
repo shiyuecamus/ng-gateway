@@ -38,7 +38,7 @@ export async function installMapping(api, token, recipe, devices, upload, subscr
     .find(item => item.pluginType === 'kafka');
   if (!plugin) throw new Error('The original Kafka plugin is absent from the Gateway');
   const app = {
-    name: 'p01-mapped-json',
+    name: 'foundation-mapped-json',
     description: 'Registered native mapped JSON performance input',
     config: kafkaMapping(recipe, 'a'),
     retryPolicy: {},

@@ -57,6 +57,7 @@ impl NativeRuntimeApi {
         // SAFETY: Both exact contexts remain published through their retained handoff.
         let metadata =
             unsafe { NativePointMetadata::from_abi(metadata, original) }.map_err(callback_error)?;
+        // SAFETY: The host lends the notice owner until the retained reference has been acquired.
         let notice_provider = unsafe { Retained::open(notices.owner) }.map_err(callback_error)?;
         Ok(Self {
             metadata,

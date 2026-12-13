@@ -5,22 +5,22 @@ use super::{
     preparation::{BatchInput, PollingResult, PreparedBatches},
     ChannelSampleIngress, PublicationAuthority, SessionFence,
 };
+use crate::southward::{
+    state::{slots::ChannelTopologySnapshot, snapshot::DefaultStateVersion, ChannelStateStore},
+    SouthwardRuntime,
+};
+#[cfg(ng_measurement)]
 use crate::{
     collector::preparation_observer::Probe,
     dirty_observation::DirtyBatch,
     performance_observer::{self, IngressCounts, IngressStart},
-    southward::{
-        snapshot_observation,
-        state::{
-            pages::SlotValue, slots::ChannelTopologySnapshot, snapshot::DefaultStateVersion,
-            ChannelStateStore,
-        },
-        SouthwardRuntime,
-    },
+    southward::{snapshot_observation, state::pages::SlotValue},
 };
 use chrono::Utc;
 use ng_gateway_models::sample::Freshness;
-use ng_gateway_native::{collection_observation, operation::NativeObject};
+#[cfg(ng_measurement)]
+use ng_gateway_native::collection_observation;
+use ng_gateway_native::operation::NativeObject;
 use ng_gateway_sdk::{
     collection::{
         plan::{CollectionPlan, CollectionPointSpec},
@@ -57,6 +57,7 @@ impl CollectionAttempt {
             &self.context,
             outcome.identity(),
             PollingResult::Rust(&outcome),
+            #[cfg(ng_measurement)]
             IngressStart::observe(),
         );
         self.settle(result)
@@ -67,6 +68,7 @@ impl CollectionAttempt {
         mut self,
         outcome: &NativeObject,
     ) -> Result<CollectionReceipt, IngressError> {
+        #[cfg(ng_measurement)]
         let ingress_started = IngressStart::observe();
         let result = (|| {
             let runtime = self.ingress.runtime()?;
@@ -99,6 +101,7 @@ impl CollectionAttempt {
                 &self.context,
                 self.context.identity(),
                 PollingResult::Native(&decoded),
+                #[cfg(ng_measurement)]
                 ingress_started,
             )
         })();
@@ -146,7 +149,7 @@ impl ChannelSampleIngress {
     pub(crate) fn collection_plan(
         &self,
         items: &[CollectItem],
-        probe: Option<Probe>,
+        #[cfg(ng_measurement)] probe: Option<Probe>,
     ) -> Result<Arc<CollectionPlan>, IngressError> {
         let runtime = self.runtime()?;
         let store = self.require_state_store()?;
@@ -195,6 +198,11 @@ impl ChannelSampleIngress {
                     },
                 )
             };
+            #[cfg(not(ng_measurement))]
+            {
+                build()
+            }
+            #[cfg(ng_measurement)]
             match probe {
                 Some(probe) => probe.coverage(build),
                 None => build(),
@@ -259,6 +267,7 @@ impl ChannelSampleIngress {
     }
 
     /// Preview the next positive collection attempt identifier for preparation tracing.
+    #[cfg(any(test, ng_measurement))]
     pub(crate) fn peek_next_attempt(&self) -> Result<u64, IngressError> {
         let session = self.session.lock().map_err(|_| IngressError::Unavailable)?;
         session
@@ -366,7 +375,7 @@ impl ChannelSampleIngress {
         context: &CollectionContext,
         identity: CollectionIdentity,
         result: PollingResult<'_>,
-        ingress_started: Option<IngressStart>,
+        #[cfg(ng_measurement)] ingress_started: Option<IngressStart>,
     ) -> Result<CollectionReceipt, IngressError> {
         let runtime = self.runtime()?;
         let store = self.require_state_store()?;
@@ -376,6 +385,7 @@ impl ChannelSampleIngress {
             return Err(IngressError::CollectionExpired);
         }
         let coverage = result.coverage();
+        #[cfg(ng_measurement)]
         let mut ingress = ingress_started.map(|start| {
             (
                 start,
@@ -391,6 +401,7 @@ impl ChannelSampleIngress {
                 .iter()
                 .zip(context.expected())
                 .all(|(actual, expected)| {
+                    #[cfg(ng_measurement)]
                     if let Some((_, counts)) = &mut ingress {
                         counts.checks += 1;
                     }
@@ -410,6 +421,7 @@ impl ChannelSampleIngress {
         let mut failed_points = 0;
         let mut observations = 0;
         for (coverage, point) in coverage.iter().zip(context.expected()) {
+            #[cfg(ng_measurement)]
             if let Some((_, counts)) = &mut ingress {
                 counts.dispositions += 1;
             }
@@ -427,16 +439,21 @@ impl ChannelSampleIngress {
         if context.remaining().is_err() {
             return Err(IngressError::CollectionExpired);
         }
+        #[cfg(ng_measurement)]
         let devices = snapshot_observation::publication_devices(|| batches.device_count);
+        #[cfg(ng_measurement)]
         let mut dirty = DirtyBatch::offered(self.channel_id, || context.identity());
-        let committed = self.commit_batches(
+        let _committed = self.commit_batches(
             &runtime,
             &store,
             batches,
             PublicationAuthority::Poll(context),
+            #[cfg(ng_measurement)]
             dirty.as_mut(),
         )?;
+        #[cfg(ng_measurement)]
         let ingress_published = ingress.map(|(start, counts)| start.published(counts));
+        #[cfg(ng_measurement)]
         let (dirty, native_at) = {
             let mut at = ingress_published.as_ref().map(|sample| sample.published);
             let dirty = dirty.map(|capture| (capture, *at.get_or_insert_with(Instant::now)));
@@ -447,6 +464,7 @@ impl ChannelSampleIngress {
         }
         self.bus.notify();
         {
+            #[cfg(ng_measurement)]
             if let Some(devices) = devices {
                 let latest = store.load();
                 snapshot_observation::published(context, devices, observations, |_, point| {
@@ -458,14 +476,16 @@ impl ChannelSampleIngress {
                 });
             }
             drop(session);
+            #[cfg(ng_measurement)]
             if let Some((dirty, at)) = dirty {
                 dirty.committed(
                     observations,
                     failed_points,
-                    committed.receipt.changed_samples,
+                    _committed.receipt.changed_samples,
                     at,
                 );
             }
+            #[cfg(ng_measurement)]
             if let Some(at) = native_at {
                 collection_observation::published(context.identity(), at, observations, || {
                     let Some(first) = context.expected().first() else {
@@ -489,6 +509,7 @@ impl ChannelSampleIngress {
                         .count()
                 });
             }
+            #[cfg(ng_measurement)]
             if let Some(published) = ingress_published {
                 performance_observer::record(published, observations, failed_points);
             }

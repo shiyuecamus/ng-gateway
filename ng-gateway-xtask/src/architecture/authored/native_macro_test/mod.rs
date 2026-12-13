@@ -200,7 +200,7 @@ impl Scope {
         let compiler = current_compiler(root)?;
         ensure!(
             build.schema_version == 1
-                && build.phase == "P01"
+                && build.suite == "foundation"
                 && build.root == root
                 && build.profile == "release"
                 && build.feature_selection == "all-features"
@@ -969,7 +969,7 @@ fn helper() {
             cfg_flags: BTreeSet::new(),
             cfg_values: BTreeMap::new(),
         };
-        let inspected = authored::inspect(source, None, false, None)?;
+        let inspected = authored::inspect(source, None, None)?;
         let selectors = inspected
             .native_macro_candidates
             .iter()

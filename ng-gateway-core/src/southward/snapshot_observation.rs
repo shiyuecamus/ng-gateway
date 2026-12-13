@@ -10,7 +10,7 @@ use std::{
     time::Instant,
 };
 
-const OUTPUT_ENV: &str = "NG_PHASE01_SNAPSHOT_PUBLICATIONS";
+const OUTPUT_ENV: &str = "NG_MEASURE_SNAPSHOT_PUBLICATIONS";
 const MAX_PUBLICATIONS: usize = 8192;
 static CAPTURE: OnceLock<Option<Capture>> = OnceLock::new();
 

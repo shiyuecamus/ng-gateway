@@ -8,11 +8,11 @@ unsafe impl NativeContract for NativeItem {}
 pub type Callback = unsafe extern "C" fn(u8) -> u8;
 
 extern "C" {
-    pub fn p01_original_foreign_symbol();
+    pub fn foundation_original_foreign_symbol();
 }
 
 unsafe extern "C" {
-    pub unsafe static P01_READ_ONLY_NATIVE_FIXTURE: u32;
+    pub unsafe static FOUNDATION_READ_ONLY_NATIVE_FIXTURE: u32;
 }
 
 pub static mut COUNT: u32 = 0;
@@ -24,6 +24,6 @@ pub unsafe fn native_value() -> u8 {
 }
 
 #[cfg_attr(all(), unsafe(no_mangle))]
-pub extern "C" fn p01_audited_export_fixture() -> u32 {
+pub extern "C" fn foundation_audited_export_fixture() -> u32 {
     3
 }

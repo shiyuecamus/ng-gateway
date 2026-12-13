@@ -10,8 +10,9 @@
 //! reports `session_capabilities() == None` (handshake or capability discovery
 //! incomplete), cached plans are invalidated and reuse is strictly refused.
 
+#[cfg(ng_measurement)]
+use crate::collector::preparation_observer::Probe;
 use crate::{
-    collector::preparation_observer::Probe,
     native_operation::ComponentBackend,
     southward::{ingress::ChannelSampleIngress, native_driver::RuntimeDriver, NGSouthwardManager},
 };
@@ -19,13 +20,14 @@ use ng_gateway_domain::error::{NGError, NGResult};
 use ng_gateway_models::collection::CollectionPlanCacheKey;
 use ng_gateway_native::operation::{CollectionPrepareCall, NativeCollectionPlan};
 use ng_gateway_runtime::allocation::Shared;
+#[cfg(ng_measurement)]
+use ng_gateway_sdk::collection::CollectionIdentity;
 use ng_gateway_sdk::{
     admission::ByteLease,
     allocation::Buffer,
     collection::{
         compiled::{CompiledProtocolPlan, PlanLayout},
         plan::CollectionPlan,
-        CollectionIdentity,
     },
     ingress::IngressGeneration,
     southward::{types::Status, CollectItem},
@@ -57,9 +59,11 @@ pub(crate) struct CompiledGroupPlan {
     /// Compiled protocol-level batching/addressing plan.
     pub(crate) backend: CompiledGroupBackend,
     /// Optional preparation probe captured on compile miss for first-use observation.
+    #[cfg(ng_measurement)]
     pub(crate) first_use_probe: Mutex<Option<Probe>>,
 }
 
+#[cfg(ng_measurement)]
 impl CompiledGroupPlan {
     /// Claim the one-shot first-use probe if this compiled plan has not yet executed.
     pub(crate) fn take_first_use_probe(&self) -> Option<Probe> {
@@ -245,9 +249,14 @@ fn compile_channel_plan(request: CollectionPlanRequest<'_>) -> NGResult<Arc<Comp
     let mut backend_bytes = 0usize;
     for range in ranges {
         let group = &items[range];
+        #[cfg(ng_measurement)]
         let probe = Probe::offer();
         let expected = ingress
-            .collection_plan(group, probe)
+            .collection_plan(
+                group,
+                #[cfg(ng_measurement)]
+                probe,
+            )
             .map_err(|error| NGError::DriverError(error.to_string()))?;
         let mut device_ids = Buffer::try_with_capacity(sdk_budget, group.len())?;
         for (dev, _) in group {
@@ -256,9 +265,11 @@ fn compile_channel_plan(request: CollectionPlanRequest<'_>) -> NGResult<Arc<Comp
 
         let (backend, group_bytes) = match driver.backend() {
             ComponentBackend::Native(native) => {
+                #[cfg(ng_measurement)]
                 let next_attempt = ingress
                     .peek_next_attempt()
                     .map_err(|error| NGError::DriverError(error.to_string()))?;
+                #[cfg(ng_measurement)]
                 let compile_identity = CollectionIdentity {
                     generation,
                     attempt: next_attempt,
@@ -272,11 +283,15 @@ fn compile_channel_plan(request: CollectionPlanRequest<'_>) -> NGResult<Arc<Comp
                         callback,
                     )
                 };
+                #[cfg(not(ng_measurement))]
+                let native_plan = prepare(&mut CollectionPrepareCall::default());
+                #[cfg(ng_measurement)]
                 let native_plan = match probe {
                     Some(probe) => probe.native(compile_identity, prepare),
                     None => prepare(&mut CollectionPrepareCall::default()),
-                }
-                .map_err(|error| NGError::DriverError(error.to_string()))?;
+                };
+                let native_plan =
+                    native_plan.map_err(|error| NGError::DriverError(error.to_string()))?;
                 let bytes = native_plan.retained_bytes();
                 (CompiledGroupBackend::Native(native_plan), bytes)
             }
@@ -294,6 +309,7 @@ fn compile_channel_plan(request: CollectionPlanRequest<'_>) -> NGResult<Arc<Comp
             device_ids,
             expected,
             backend,
+            #[cfg(ng_measurement)]
             first_use_probe: Mutex::new(probe),
         })?;
     }

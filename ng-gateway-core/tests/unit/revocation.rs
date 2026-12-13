@@ -91,6 +91,7 @@ async fn native_crl_check_reads_the_original_sqlite_floor_without_a_write() -> R
     )?;
     // SAFETY: The original authority publishes the exact retained table for this test.
     let sdk = HostBudgetProvider::retained_sdk(&original)?;
+    // SAFETY: The revocation provider remains live during the retention handshake.
     let native = unsafe { NativeRevocationAuthority::from_abi(provider.callbacks(), &sdk) }
         .map_err(|status| format!("native CRL retain status {status}"))?;
     native.check(&[installed])?;
@@ -147,6 +148,7 @@ async fn native_revocation_admission_retains_its_original_sqlite_commit_after_wa
     )?;
     // SAFETY: This fixture retains the complete original authority through initial installation.
     let sdk = HostBudgetProvider::retained_sdk(&original)?;
+    // SAFETY: The fixture holds the provider across creation of this revocation adapter.
     let native = unsafe { NativeRevocationAuthority::from_abi(provider.callbacks(), &sdk) }
         .map_err(|status| format!("native CRL admission installation status {status}"))?;
     let native = Arc::new(native);
@@ -208,6 +210,7 @@ async fn native_revocation_admission_retains_its_original_sqlite_commit_after_wa
         RevocationProvider::new(&original, runtime, Arc::<Revocations>::clone(&restored))?;
     // SAFETY: This table belongs to the same original host restored from the private SQLite file.
     let restored_budget = HostBudgetProvider::retained_sdk(&original)?;
+    // SAFETY: The restored provider owns the callback context during the new handshake.
     let restored_native = unsafe {
         NativeRevocationAuthority::from_abi(restored_provider.callbacks(), &restored_budget)
     }

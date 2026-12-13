@@ -390,7 +390,9 @@ fn disk_total_used_bytes() -> (u64, u64) {
 #[cfg(target_os = "macos")]
 fn disk_usage_bytes() -> Option<(u64, u64)> {
     let c_path = CString::new("/").ok()?;
+    // SAFETY: The platform statfs record contains only zero-initializable scalar fields and arrays.
     let mut s: statfs = unsafe { mem::zeroed() };
+    // SAFETY: The NUL-terminated path and writable statfs storage outlive this synchronous call.
     let rc = unsafe { libc::statfs(c_path.as_ptr(), &mut s as *mut statfs) };
     if rc != 0 {
         return None;

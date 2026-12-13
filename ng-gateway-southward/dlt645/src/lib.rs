@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 // DL/T 645 southward driver library entry.
 //
 // This crate implements a production-grade DL/T 645 protocol driver for the

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Measure the northward mapping stages with a fixed telemetry workload.
 
 use ng_gateway_models::{sample::PointSample, value::NGValue};
@@ -59,7 +60,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 let compiled = CompiledMappedJson::compile(black_box(&spec), &control)?;
                 let compiled_at = Instant::now();
                 let input = build_mapping_input(
-                    "p00-fixture",
+                    "reference-fixture",
                     1,
                     "mapping-baseline",
                     black_box(&data),

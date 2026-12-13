@@ -29,3 +29,6 @@ ng-gateway-storage = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 sea-orm = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
+
+[lints]
+workspace = true

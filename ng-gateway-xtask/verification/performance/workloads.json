@@ -1,7 +1,5 @@
 {
   "schema_version": 1,
-  "phase": "P01",
-  "baseline_work": "P00.6",
   "host_profile": {
     "cargo_profile": "release",
     "opt_level": "s",
@@ -258,14 +256,14 @@
     },
     "observer_sources": {
       "zero_rules": "ng-gateway-core/src/performance_observer.rs",
-      "collection_prepare": "ng-gateway-xtask/verification/performance/archive/baseline-collection-prepare-observer.patch",
-      "mapped_json": "ng-gateway-xtask/verification/performance/archive/baseline-mapped-json-observer.patch",
-      "snapshot": "ng-gateway-xtask/verification/performance/archive/baseline-snapshot-observer.patch",
-      "native_abi": "ng-gateway-xtask/verification/performance/archive/baseline-native-abi-observer.patch",
-      "sparse_dirty": "ng-gateway-xtask/verification/performance/archive/baseline-dirty-observer.patch",
-      "fixed_dirty": "ng-gateway-xtask/verification/performance/archive/baseline-dirty-observer.patch",
-      "fan_out": "ng-gateway-xtask/verification/performance/archive/baseline-fan-out-observer.patch",
-      "websocket": "ng-gateway-xtask/verification/performance/archive/baseline-websocket-observer.patch"
+      "collection_prepare": "048665535885804f0814604091861e25f307e05e",
+      "mapped_json": "84848cca1b09f57918420bc036188e0c56b90813",
+      "snapshot": "3c3451445d3de26850053c6fc5c8ea0b92f07ff5",
+      "native_abi": "1a62249be42808be3db3862e6a68bd3c4f69e6d5",
+      "sparse_dirty": "a2529b44701f617b3e25722c0e82e8edcc4325ed",
+      "fixed_dirty": "a2529b44701f617b3e25722c0e82e8edcc4325ed",
+      "fan_out": "5d00ab8933f4612c5b6071cb2fee69f8e8e24935",
+      "websocket": "6a0abfd2e9651dd9035377b7cf6d3604d10042f9"
     }
   }
 }

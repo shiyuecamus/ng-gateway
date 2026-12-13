@@ -1,6 +1,6 @@
 # ng-gateway 代理约定
 
-阶段实施、验证和清理时，构建目录与证据留存以 [build-artifacts.md](ng-gateway-xtask/verification/build-artifacts.md) 为准。
+开发、验证和清理时，构建目录与证据留存以 [build-artifacts.md](docs/architecture/build-artifacts.md) 为准。
 
 - 长期 Cargo 缓存只有仓库根 `target/`。不要设置会在进程结束后留下来的 `CARGO_TARGET_DIR`。
 - 隔离构建用临时目录，进程结束必须删除。不保留最近 1–2 份完整编译目录。

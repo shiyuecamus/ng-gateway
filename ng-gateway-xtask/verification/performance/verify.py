@@ -1,5 +1,5 @@
 #!/usr/bin/env python3.13
-"""Run the registered Phase-01 performance observations."""
+"""Run the registered foundation performance observations."""
 import argparse
 from collections import defaultdict
 import csv
@@ -14,8 +14,9 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from build_receipt import source_identity, workspace_inputs
-from check import ROOT, digest, gate_source_items, read_ledger, require, source_bindings_identity
-from system.baseline import read_json
+from performance.paired_receipt import REFERENCE
+from check import ROOT, digest, gate_source_items, require, source_bindings_identity
+from catalogue import read_json
 from command_receipt import command_inputs, compact_performance
 from execution import MAXIMUM_LOG_BYTES, WORKER_ROOT_ENV, run_recorded, run_verifier, save
 from performance import collection_prepare
@@ -47,7 +48,7 @@ from performance.observe_snapshot import (
 )
 from performance.observe_zero_rules import (
     BUILD_TIMEOUT_SECONDS, DIRECTORY as ZERO_DIRECTORY, PEER_ENV, RECEIPT as ZERO_RECEIPT,
-    P03_CANCELLATION_POLICY, ROUND_TIMEOUT_SECONDS, SCALES, SCOPE as ZERO_SCOPE, VALIDATOR_ENV,
+    LIFECYCLE_CANCELLATION_POLICY, ROUND_TIMEOUT_SECONDS, SCALES, SCOPE as ZERO_SCOPE, VALIDATOR_ENV,
     paired_observations, verify_zero_rules,
     ZERO_REUSE_ENV,
 )
@@ -61,8 +62,8 @@ TRIALS = 5
 ITERATIONS = 64
 STAGES = ("compile_ns", "materialize_input_ns", "apply_ns")
 REGISTRY = Path(__file__).resolve().with_name("workloads.json")
-RESUME_ENV = "NG_GATEWAY_P03_RESUME_FROM"
-RESUME_SCRIPT = ROOT / "ng-gateway-xtask/tests/p03_performance_resume.py"
+RESUME_ENV = "NG_GATEWAY_COMPARISON_RESUME_FROM"
+RESUME_SCRIPT = ROOT / "ng-gateway-xtask/tests/resume_comparison.py"
 
 def trials(records):
     """Reject missing, repeated, and unusable measurement coordinates."""
@@ -143,7 +144,7 @@ def measurement_timeout():
     return zero + preparation + mapping + delivery + monitor + snapshot + native_abi + dirty
 
 
-def live_zero_rules(directory, registry, sources, *, phase="P01"):
+def live_zero_rules(directory, registry, sources, *, suite="foundation"):
     """Collect current pairs from the actual standalone Modbus peer and release hosts."""
     peer = os.environ.get(PEER_ENV)
     validator = os.environ.get(VALIDATOR_ENV)
@@ -153,10 +154,10 @@ def live_zero_rules(directory, registry, sources, *, phase="P01"):
     required = registry["comparison"]["minimum_pairs"]
     try:
         retained = os.environ.get(ZERO_REUSE_ENV)
-        require(not retained or phase == "P01", "Phase-03 requires current zero-rule windows at every scale")
+        require(not retained or suite == "foundation", "lifecycle requires current zero-rule windows at every scale")
         selected = (1000, 10_000) if retained else None
         result = paired_observations(directory / ZERO_DIRECTORY, registry, Path(peer), Path(validator),
-                                     selected, required, phase=phase)
+                                     selected, required, suite=suite)
         ready = retained and len(result["scales"]) == len(selected) and all(
             row["thermally_matched_pairs"] >= required and row["comparison"]["meets_minimum_throughput"] is True
             for row in result["scales"]
@@ -168,12 +169,12 @@ def live_zero_rules(directory, registry, sources, *, phase="P01"):
                 index = read_json(receipt)
                 index["retained_100000"] = str(inside(retained))
                 receipt.write_text(json.dumps(index))
-                combined = verify_zero_rules(receipt, registry, sources, phase=phase)
+                combined = verify_zero_rules(receipt, registry, sources, suite=suite)
                 require(combined["scales"][:len(selected)] == result["scales"],
                         "Current zero-rule scopes differ from their independently replayed observations")
                 result = combined
             else:
-                require(result == verify_zero_rules(receipt, registry, sources, phase=phase),
+                require(result == verify_zero_rules(receipt, registry, sources, suite=suite),
                         "Zero-rule report differs from independently replayed observations")
     except (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
         return None, [f"zero_rules capture failed: {error}"]
@@ -345,7 +346,7 @@ def live_native_abi(directory, registry, sources):
     return result, remaining
 
 
-def live_dirty(directory, registry, sources, *, phase="P01"):
+def live_dirty(directory, registry, sources, *, suite="foundation"):
     """Qualify the real changed identities and ready scans at the approved coordinates."""
     missing = [key for key in (PEER_ENV, VALIDATOR_ENV) if not os.environ.get(key)]
     if missing:
@@ -353,11 +354,11 @@ def live_dirty(directory, registry, sources, *, phase="P01"):
         return None, {scope: [detail] for scope in DIRTY_SCOPES}
     try:
         retained = os.environ.get(FIXED_REUSE_ENV)
-        require(not retained or phase == "P01", "Phase-03 requires current fixed-change windows")
+        require(not retained or suite == "foundation", "lifecycle requires current fixed-change windows")
         selected = [shape for shape in dirty_shapes(registry) if shape["scope"] == "sparse_dirty"] if retained else None
         result = paired_dirty(directory / DIRTY_DIRECTORY, registry,
                               Path(os.environ[PEER_ENV]).resolve(strict=True),
-                              Path(os.environ[VALIDATOR_ENV]).resolve(strict=True), selected=selected, phase=phase)
+                              Path(os.environ[VALIDATOR_ENV]).resolve(strict=True), selected=selected, suite=suite)
         receipt = directory / DIRTY_RECEIPT
         if retained and len(result["observations"]) == len(selected) and all(
             complete_observation(row, registry["comparison"]["minimum_pairs"]) for row in result["observations"]
@@ -365,9 +366,9 @@ def live_dirty(directory, registry, sources, *, phase="P01"):
             index = read_json(receipt)
             index["retained_fixed"] = str(inside(retained))
             receipt.write_text(json.dumps(index))
-            result = verify_dirty_pairs(receipt, registry, sources, phase=phase)
+            result = verify_dirty_pairs(receipt, registry, sources, suite=suite)
         elif result["complete"]:
-            require(result == verify_dirty_pairs(directory / DIRTY_RECEIPT, registry, sources, phase=phase),
+            require(result == verify_dirty_pairs(directory / DIRTY_RECEIPT, registry, sources, suite=suite),
                     "The dirty report differs from its independently replayed observations")
         if result["complete"]:
             return result, {scope: [] for scope in DIRTY_SCOPES}
@@ -400,26 +401,25 @@ def live_dirty(directory, registry, sources, *, phase="P01"):
     return result, remaining
 
 
-def worker(directory, *, phase="P01"):
+def worker(directory, *, suite="foundation"):
     """Measure the registered dynamic-host workload matrix for the named product stage."""
-    require(phase in ("P01", "P03"), "Unknown performance stage")
+    require(suite in ("foundation", "lifecycle"), "Unknown performance stage")
     registry = read_json(REGISTRY)
     required = command_inputs("performance")
-    if phase == "P03":
+    if suite == "lifecycle":
         required = set(required) | {
             ROOT / "ng-gateway-xtask/verification/system/verify_lifecycle.py",
-            ROOT / "docs/architecture-refactor/phases/phase-03-application-and-lifecycle.md",
-            P03_CANCELLATION_POLICY, RESUME_SCRIPT,
+            LIFECYCLE_CANCELLATION_POLICY, RESUME_SCRIPT,
         }
     sources = workspace_inputs(directory / "source-tree-before", required)
     bindings = source_bindings_identity()
     if origin := os.environ.get(RESUME_ENV):
-        require(phase == "P03", "Only P03 can resume a failed 1,000/100 cohort")
+        require(suite == "lifecycle", "Only lifecycle can resume a failed 1,000/100 cohort")
         require(not any(os.environ.get(name) for name in (
             RECEIPT_ENV, ZERO_REUSE_ENV, FIXED_REUSE_ENV, collection_prepare.RECEIPT_ENV,
-        )), "A P03 continuation must use a single original outer batch")
+        )), "A lifecycle continuation must use a single original outer batch")
         sys.path.insert(0, str(RESUME_SCRIPT.parent))
-        from p03_performance_resume import run_resume
+        from resume_comparison import run_resume
 
         return run_resume(directory, origin, registry, sources, required, bindings, trials)
     executable, events = binary_artifact(directory)
@@ -434,7 +434,7 @@ def worker(directory, *, phase="P01"):
     items, _ = gate_source_items("performance", {})
     index = os.environ.get(RECEIPT_ENV)
     paired = None
-    live, zero_remaining = live_zero_rules(directory, registry, sources, phase=phase)
+    live, zero_remaining = live_zero_rules(directory, registry, sources, suite=suite)
     if index and not os.environ.get(PEER_ENV):
         paired = verify_pairs(index, registry, sources)
     preparation = None
@@ -458,7 +458,7 @@ def worker(directory, *, phase="P01"):
     monitor, monitor_remaining = live_monitor(directory, registry, sources)
     snapshot, snapshot_remaining = live_snapshot(directory, registry, sources)
     native_abi, native_abi_remaining = live_native_abi(directory, registry, sources)
-    dirty, dirty_remaining = live_dirty(directory, registry, sources, phase=phase)
+    dirty, dirty_remaining = live_dirty(directory, registry, sources, suite=suite)
     remaining = []
     for workload in registry["workloads"]:
         if workload == "zero_rules" and paired is not None:
@@ -487,7 +487,7 @@ def worker(directory, *, phase="P01"):
             remaining.append(f"Missing complete paired observations for {workload}")
     require(sources == workspace_inputs(directory / "source-tree-completed", required)
             and bindings == source_bindings_identity(), "Current performance inputs changed during paired observations")
-    if phase == "P03" and dirty is not None:
+    if suite == "lifecycle" and dirty is not None:
         for row in dirty["observations"]:
             if row["scope"] == "fixed_dirty" and row.get("baseline_status") != "limited":
                 if row.get("meets_minimum_confirmed_throughput") is not True:
@@ -509,11 +509,11 @@ def worker(directory, *, phase="P01"):
                 "A registered performance workload is missing its current raw receipt")
         save(directory / "paired-measurements.json", {
             "candidate_source_sha256": source_identity(sources),
-            "baseline_source_sha256": read_ledger()["base"]["freeze_sha256"], "profile": "release",
+            "baseline_source_sha256": REFERENCE["freeze_sha256"], "profile": "release",
             "workloads": {scope: {"receipt": receipt} for scope, receipt in receipts.items()},
         })
     write_report(directory, {
-        "phase": phase, "scope": "paired_dynamic_host", "coverage": coverage,
+        "suite": suite, "scope": "paired_dynamic_host", "coverage": coverage,
         "features": ["modbus"], "profile": "release", "artifact_sha256": binary_sha,
         "cargo_events_sha256": digest(events), "raw_measurements_sha256": digest(measurement),
         "inputs_sha256": sources, "measured_iterations": len(POINTS) * TRIALS * ITERATIONS,
@@ -535,23 +535,23 @@ def worker(directory, *, phase="P01"):
 def main():
     """Keep release performance open until the complete workload matrix is verified."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--phase", choices=("P01", "P03"), default="P01")
+    parser.add_argument("--contract", choices=("foundation", "lifecycle"), default="foundation")
     parser.add_argument("--worker", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     try:
         if os.environ.get(RESUME_ENV):
-            require(args.phase == "P03" and os.environ.get(WORKER_ROOT_ENV),
-                    "P03 continuation requires a new retained worker output directory")
-        if args.phase == "P03":
-            # Reuse the single workspace target. See verification/build-artifacts.md.
+            require(args.contract == "lifecycle" and os.environ.get(WORKER_ROOT_ENV),
+                    "lifecycle continuation requires a new retained worker output directory")
+        if args.contract == "lifecycle":
+            # Reuse the single workspace target. See docs/architecture/build-artifacts.md.
             os.environ.setdefault("CARGO_TARGET_DIR", str(ROOT / "target"))
         if args.worker:
-            return worker(args.worker, phase=args.phase)
-        registered = args.phase == "P03"
+            return worker(args.worker, suite=args.contract)
+        registered = args.contract == "lifecycle"
         status, receipt = run_verifier(
-            Path(__file__).resolve(), "phase-three-performance" if registered else "performance",
+            Path(__file__).resolve(), "lifecycle-performance" if registered else "performance",
             timeout=WORKER_TIMEOUT + measurement_timeout(),
-            worker_args=("--phase", args.phase) if registered else ())
+            worker_args=("--contract", args.contract) if registered else ())
         if receipt is not None:
             print(f"Performance receipts: {receipt}")
         return status

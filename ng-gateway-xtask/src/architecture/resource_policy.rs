@@ -4,7 +4,10 @@ use super::{
     semantic_receipt::{Assembly, Callee, Receipt, Span},
     workspace::Workspace,
 };
-use crate::architecture::dependency_graph::Report as DependencyGraphReport;
+use crate::{
+    architecture::dependency_graph::Report as DependencyGraphReport,
+    verify::cases::foundation_sources,
+};
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -18,8 +21,7 @@ use std::{
 pub(super) const RULE: &str = "AR008";
 const REPORT_FILE: &str = "resources.json";
 const REGISTRY: &str = "ng-gateway-xtask/verification/architecture/resource-contracts.json";
-const BASELINE_BEHAVIOR: &str = "ng-gateway-xtask/verification/system/system-baseline-cases.json";
-const CURRENT_BEHAVIOR: &str = "ng-gateway-xtask/verification/system/system-current-cases.json";
+const BEHAVIOR: &str = "ng-gateway-xtask/src/verify/cases/foundation.rs";
 const OBSERVATION_QUEUE: &str = "southward::observations::ObservationQueue::new";
 const OBSERVATION_SOURCE: &str = "ng-gateway-core/src/southward/observations.rs";
 const OBSERVATION_BACKING: &[&str] = &[
@@ -47,28 +49,9 @@ enum Query {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Registry {
-    phase: String,
+    suite: String,
     schema_version: u8,
     sites: Vec<Descriptor>,
-}
-
-#[derive(Deserialize)]
-struct BehaviorRegistry {
-    schema_version: u8,
-    phase: String,
-    scope: String,
-    cases: Vec<BehaviorCase>,
-}
-
-#[derive(Deserialize)]
-struct BehaviorCase {
-    id: String,
-    source: PathBuf,
-}
-
-struct CaseBinding {
-    registry: &'static str,
-    current_source: Option<PathBuf>,
 }
 
 struct ObservationQueueSite<'a> {
@@ -169,10 +152,10 @@ impl Report {
         let raw = fs::read(root.join(REGISTRY))?;
         let registry: Registry = serde_json::from_slice(&raw)?;
         ensure!(
-            registry.phase == "P01" && registry.schema_version == 2,
+            registry.suite == "foundation" && registry.schema_version == 2,
             "Invalid resource contract registry"
         );
-        let cases = behavior_cases(root)?;
+        let cases = foundation_sources()?;
         let queue_site = ObservationQueueSite::from_workspace(workspace)?;
         let mut declared = BTreeMap::new();
         for descriptor in registry.sites {
@@ -335,44 +318,16 @@ fn is_tokio_resource(definition: &str) -> bool {
     bounded_channel || blocking
 }
 
-fn behavior_cases(root: &Path) -> AnyhowResult<BTreeMap<String, CaseBinding>> {
-    let mut selected = BTreeMap::new();
-    for (catalog, scope) in [
-        (BASELINE_BEHAVIOR, "p00_archived_rust_behavior"),
-        (CURRENT_BEHAVIOR, "p01_current_rust_behavior"),
-    ] {
-        let behavior: BehaviorRegistry = serde_json::from_slice(&fs::read(root.join(catalog))?)?;
-        ensure!(
-            behavior.phase == "P01" && behavior.schema_version == 1 && behavior.scope == scope,
-            "Wrong resource behavior registry: {catalog}"
-        );
-        for case in behavior.cases {
-            let binding = CaseBinding {
-                registry: catalog,
-                current_source: (catalog == CURRENT_BEHAVIOR).then_some(case.source),
-            };
-            ensure!(
-                !case.id.is_empty() && selected.insert(case.id, binding).is_none(),
-                "Repeated or empty resource behavior case"
-            );
-        }
-    }
-    Ok(selected)
-}
-
 impl Descriptor {
-    fn binds_cases(&self, cases: &BTreeMap<String, CaseBinding>) -> bool {
+    fn binds_cases(&self, cases: &BTreeMap<String, PathBuf>) -> bool {
         let required: BTreeSet<_> = self.behavior_cases.iter().collect();
         !required.is_empty()
+            && self.source_sha256.contains_key(Path::new(BEHAVIOR))
             && required.len() == self.behavior_cases.len()
             && required.iter().all(|id| {
-                cases.get(*id).is_some_and(|case| {
-                    self.source_sha256.contains_key(Path::new(case.registry))
-                        && case
-                            .current_source
-                            .as_ref()
-                            .is_none_or(|path| self.source_sha256.contains_key(path))
-                })
+                cases
+                    .get(*id)
+                    .is_some_and(|path| self.source_sha256.contains_key(path))
             })
     }
 

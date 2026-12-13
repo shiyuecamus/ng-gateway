@@ -1,5 +1,5 @@
 {
-  "phase": "P01",
+  "suite": "foundation",
   "schema_version": 2,
   "sites": [
     {
@@ -20,14 +20,13 @@
         "ng-gateway-core/src/northward/extension/mod.rs": "aa4a96cedd7ea3371a5fd28850a31a823a199439ca03445ed77ef3228c190f6d",
         "ng-gateway-core/src/northward/extension/capacity.rs": "9f468e7e0ec093d1c3db4d8ff7f60e61d7dd2d1b0e68704b571840458021e234",
         "ng-gateway-domain/src/settings.rs": "bd170360f84b314d9583447c65f430a48b7a7a6e45079d267ebcabe9f4d43bac",
-        "ng-gateway-core/tests/unit/northward/extension/mod.rs": "8e2201b9ac1c2a6387e02925e8ec20438699530be666b2b3463b842e0517130d",
-        "Cargo.lock": "f81af25a05b77070912942db7b40acc5d72a39fcb125fa78cf5a06263b9ca225",
-        "ng-gateway-xtask/verification/system/system-baseline-cases.json": "df22e798acd3cc873d52a6d89afe044ca091e39fed2f64fd8052372939a69d71",
+        "ng-gateway-core/tests/unit/northward/extension/mod.rs": "61224e76ad45f6b390818e092aae8e6461fc1098ca64bf1e2152a088324d6f35",
+        "Cargo.lock": "8b2b47c8949f9affd1584c1c55c9581ed57029ab729c34f92ea8948e0c8feb33",
         "ng-gateway-repository/src/app_ext.rs": "bc84142681d1a92e8c561d1f604d59609191805544b872923efef795643dbaa9",
         "ng-gateway-repository/src/writer/mod.rs": "4e6c7c5770c4e6edfad629f94a3a80255066de4788a4783be29a64892d80694b",
         "ng-gateway-repository/src/writer/queue.rs": "a8ca9b4bcda64a664987d7ea4d2774b22cb9ab315f39f680e8f456b61e4abb58",
         "ng-gateway-repository/tests/unit/writer.rs": "6bc0ab8340e35db4cd90681f1bbdfd857a009e8440de7ab7231c099ac5f90fb6",
-        "ng-gateway-xtask/verification/system/system-current-cases.json": "4b46b9f55d77a4e39a3fff8e27c456103dcb866017ed4b87a94a0a90f5af8693"
+        "ng-gateway-xtask/src/verify/cases/foundation.rs": "7f259e01e27245aa8ee400a9c98506959019c09fcf627d4ced4374669bff970e"
       },
       "behavior_cases": [
         "queued-and-started-sql-retirement",
@@ -37,8 +36,8 @@
     {
       "file": "ng-gateway-core/src/southward/state/mod.rs",
       "span": {
-        "start": 5153,
-        "end": 5202
+        "start": 5307,
+        "end": 5356
       },
       "callee": "southward::observations::ObservationQueue::new",
       "owner": "southward::state::ChannelStateStore",
@@ -54,18 +53,18 @@
         "observation-queue-retirement"
       ],
       "source_sha256": {
-        "Cargo.lock": "f81af25a05b77070912942db7b40acc5d72a39fcb125fa78cf5a06263b9ca225",
-        "ng-gateway-core/Cargo.toml": "b66035969698bbe0b2bd563623ca520c75ab6e437180237482a18395c08b9369",
-        "ng-gateway-core/src/lib.rs": "7a6948275b5fa33e750f744e14f86f9ba21fccb5b9a5eb1f95dbdc295dc39d4a",
+        "Cargo.lock": "8b2b47c8949f9affd1584c1c55c9581ed57029ab729c34f92ea8948e0c8feb33",
+        "ng-gateway-core/Cargo.toml": "e5fc55f56fe1751dbd68fe179d0418720bbc8692910a660f9c97ab0608d2d150",
+        "ng-gateway-core/src/lib.rs": "baf59bc602cb2b0ea29881856407790e2dc8461b888c6587e5206244b3e9dadf",
         "ng-gateway-core/src/southward/observations.rs": "45a04d1caa68ff22334daf2fd1b25a24f95bd4ce2b2f77fb97e93cbfc7975f36",
-        "ng-gateway-core/src/southward/state/mod.rs": "cb334a08ce54fdc0789ca6a83e3283d6696aa590c2888adf91f37eb67d2421ad",
+        "ng-gateway-core/src/southward/state/mod.rs": "c3fabecf59915d3c9efb5694aa3c661a5a6d44a7216e486ed7beff6563b46716",
         "ng-gateway-core/src/southward/state/slots.rs": "7dce1c954efff452524a12938843c74ac6d1f9ff28d8b8972b3b35d84c331363",
         "ng-gateway-core/tests/unit/southward/ingress/collection_publication.rs": "9edeed4a3332bf2c6c4ebb8586dc22796e6932d3c9bcf5955e1ea4b5c67b03ff",
-        "ng-gateway-core/tests/unit/southward/ingress/mod.rs": "71248926b0dc62d446155150637e9ded1a0ad803a70aeb145d48b3c167ae6c1d",
+        "ng-gateway-core/tests/unit/southward/ingress/mod.rs": "12cd6fa23b5b0d532f3301e1ae0ac3955053567920641ba8662d4d6ab4fc3efe",
         "ng-gateway-runtime/src/admission/mod.rs": "7b0bfcb8ede24b06c45242392493291d08b20a5c1005152a66da362c4f9fc5c0",
         "ng-gateway-runtime/src/allocation/mod.rs": "7ce6f9f672cdeb670eb0756abe8e9504350c357e1b3c18fbd74de8f7726193a2",
         "ng-gateway-runtime/src/allocation/mutable.rs": "162e18e1e713c023be653013cebbd943e7c3c9d524b5afd72c28780d616bf93c",
-        "ng-gateway-xtask/verification/system/system-current-cases.json": "4b46b9f55d77a4e39a3fff8e27c456103dcb866017ed4b87a94a0a90f5af8693"
+        "ng-gateway-xtask/src/verify/cases/foundation.rs": "7f259e01e27245aa8ee400a9c98506959019c09fcf627d4ced4374669bff970e"
       }
     }
   ]

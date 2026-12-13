@@ -292,17 +292,17 @@ async fn installed(
 #[ignore = "requires the exact candidate's ThingsBoard cdylib and independent loopback peer"]
 async fn actual_native_thingsboard_delivery_waits_for_original_puback() -> TestResult {
     let path = PathBuf::from(
-        env::var_os("NG_PHASE01_THINGSBOARD_IMAGE")
+        env::var_os("NG_TEST_THINGSBOARD_IMAGE")
             .ok_or("missing the actual separately built ThingsBoard image")?,
     );
-    let port: u16 = env::var("NG_PHASE01_THINGSBOARD_MQTT_PORT")?.parse()?;
+    let port: u16 = env::var("NG_TEST_THINGSBOARD_MQTT_PORT")?.parse()?;
     let peer_observed = PathBuf::from(
-        env::var_os("NG_PHASE01_MQTT_PUBLISH_SEEN").ok_or("missing peer observation path")?,
+        env::var_os("NG_TEST_MQTT_PUBLISH_SEEN").ok_or("missing peer observation path")?,
     );
     let peer_release = PathBuf::from(
-        env::var_os("NG_PHASE01_MQTT_RELEASE_PUBACK").ok_or("missing peer release path")?,
+        env::var_os("NG_TEST_MQTT_RELEASE_PUBACK").ok_or("missing peer release path")?,
     );
-    let tight_store = env::var_os("NG_PHASE01_MQTT_TIGHT_STORE").is_some();
+    let tight_store = env::var_os("NG_TEST_MQTT_TIGHT_STORE").is_some();
     let original = ByteBudget::try_new(128 * 1024 * 1024)?;
     let (factory, provider, checksum, images) = mapped_factory(&path, &original).await?;
     let config = serde_json::json!({
@@ -572,14 +572,13 @@ async fn actual_native_thingsboard_delivery_waits_for_original_puback() -> TestR
 #[ignore = "requires the separately built ThingsBoard image and independent MQTT peer"]
 async fn actual_core_northward_app_records_only_the_native_puback_and_joins_shutdown() -> TestResult
 {
-    let image = PathBuf::from(
-        env::var_os("NG_PHASE01_THINGSBOARD_IMAGE").ok_or("missing ThingsBoard image")?,
-    );
-    let port: u16 = env::var("NG_PHASE01_THINGSBOARD_MQTT_PORT")?.parse()?;
+    let image =
+        PathBuf::from(env::var_os("NG_TEST_THINGSBOARD_IMAGE").ok_or("missing ThingsBoard image")?);
+    let port: u16 = env::var("NG_TEST_THINGSBOARD_MQTT_PORT")?.parse()?;
     let seen =
-        PathBuf::from(env::var_os("NG_PHASE01_MQTT_PUBLISH_SEEN").ok_or("missing peer signal")?);
+        PathBuf::from(env::var_os("NG_TEST_MQTT_PUBLISH_SEEN").ok_or("missing peer signal")?);
     let release = PathBuf::from(
-        env::var_os("NG_PHASE01_MQTT_RELEASE_PUBACK").ok_or("missing acknowledgement signal")?,
+        env::var_os("NG_TEST_MQTT_RELEASE_PUBACK").ok_or("missing acknowledgement signal")?,
     );
     let fixture = Fixture::with_original_runtime(ByteBudget::try_new(128 * 1024 * 1024)?).await?;
     let original = &fixture.original_runtime;
@@ -787,10 +786,9 @@ async fn actual_core_northward_app_records_only_the_native_puback_and_joins_shut
 #[ignore = "requires the separately built v3 ThingsBoard cdylib and independent MQTT broker/relay"]
 async fn actual_v3_northward_real_delivery_lifecycle_telemetry_and_stale_session_fencing(
 ) -> TestResult {
-    let image = PathBuf::from(
-        env::var_os("NG_PHASE01_THINGSBOARD_IMAGE").ok_or("missing ThingsBoard image")?,
-    );
-    let port: u16 = env::var("NG_PHASE01_THINGSBOARD_MQTT_PORT")?.parse()?;
+    let image =
+        PathBuf::from(env::var_os("NG_TEST_THINGSBOARD_IMAGE").ok_or("missing ThingsBoard image")?);
+    let port: u16 = env::var("NG_TEST_THINGSBOARD_MQTT_PORT")?.parse()?;
     let seen1 = PathBuf::from(
         env::var_os("NG_V3_MQTT_SEEN_1").ok_or("missing telemetry #1 observation path")?,
     );
@@ -1308,10 +1306,9 @@ impl DriverFactory for Step3FixtureDriverFactory {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires the separately built v3 ThingsBoard cdylib and independent Mosquitto peer"]
 async fn actual_step3_generation_switch_ingress_forwarder_native_peer_readback() -> TestResult {
-    let image = PathBuf::from(
-        env::var_os("NG_PHASE01_THINGSBOARD_IMAGE").ok_or("missing ThingsBoard image")?,
-    );
-    let port: u16 = env::var("NG_PHASE01_THINGSBOARD_MQTT_PORT")?.parse()?;
+    let image =
+        PathBuf::from(env::var_os("NG_TEST_THINGSBOARD_IMAGE").ok_or("missing ThingsBoard image")?);
+    let port: u16 = env::var("NG_TEST_THINGSBOARD_MQTT_PORT")?.parse()?;
 
     let fixture = Fixture::with_original_runtime(ByteBudget::try_new(128 * 1024 * 1024)?).await?;
     let original = &fixture.original_runtime;
@@ -1694,19 +1691,19 @@ async fn actual_step3_generation_switch_ingress_forwarder_native_peer_readback()
     scenario
 }
 
-/// Phase-06 real-peer test for ThingsBoard QoS 2 (`PUBLISH -> PUBREC -> PUBREL -> PUBCOMP`):
+/// delivery real-peer test for ThingsBoard QoS 2 (`PUBLISH -> PUBREC -> PUBREL -> PUBCOMP`):
 /// verifies host completion waits strictly for `PUBCOMP` and never completes on `PUBREC`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires separately built v3 ThingsBoard cdylib and independent MQTT broker/QoS2 relay"]
 async fn actual_v3_thingsboard_qos2_waits_for_pubcomp() -> TestResult {
-    let image = PathBuf::from(
-        env::var_os("NG_PHASE01_THINGSBOARD_IMAGE").ok_or("missing ThingsBoard image")?,
+    let image =
+        PathBuf::from(env::var_os("NG_TEST_THINGSBOARD_IMAGE").ok_or("missing ThingsBoard image")?);
+    let port: u16 = env::var("NG_DELIVERY_TB_QOS2_MQTT_PORT")?.parse()?;
+    let pubcomp_seen = PathBuf::from(
+        env::var_os("NG_DELIVERY_TB_QOS2_SEEN").ok_or("missing QoS2 PUBCOMP seen path")?,
     );
-    let port: u16 = env::var("NG_P06_TB_QOS2_MQTT_PORT")?.parse()?;
-    let pubcomp_seen =
-        PathBuf::from(env::var_os("NG_P06_TB_QOS2_SEEN").ok_or("missing QoS2 PUBCOMP seen path")?);
     let pubcomp_release = PathBuf::from(
-        env::var_os("NG_P06_TB_QOS2_RELEASE").ok_or("missing QoS2 PUBCOMP release path")?,
+        env::var_os("NG_DELIVERY_TB_QOS2_RELEASE").ok_or("missing QoS2 PUBCOMP release path")?,
     );
 
     let fixture = Fixture::with_original_runtime(ByteBudget::try_new(128 * 1024 * 1024)?).await?;
@@ -1778,17 +1775,17 @@ async fn actual_v3_thingsboard_qos2_waits_for_pubcomp() -> TestResult {
         ExtensionStoreSettings::default(),
     )?;
     manager.extension_store_hub.start(&startup()?).await?;
-    let (sender, _receiver) = bounded(&metrics, "p06-tb-qos2-events", 4)?;
+    let (sender, _receiver) = bounded(&metrics, "delivery-tb-qos2-events", 4)?;
     let events = Arc::new(NorthwardEventsBus::new(sender, &Northward::default())?);
     let activation = fixture
         .repository()
         .app_configuration_store()
         .create(NewApp {
             plugin_id,
-            name: "p06-tb-qos2-app".into(),
+            name: "delivery-tb-qos2-app".into(),
             description: None,
             config: serde_json::json!({
-                "connection": {"mode": "token", "host": "127.0.0.1", "port": port, "access_token": "p06-qos2-token"},
+                "connection": {"mode": "token", "host": "127.0.0.1", "port": port, "access_token": "delivery-qos2-token"},
                 "communication": {"qos": 2}
             }),
             retry_policy: RetryPolicy::default(),
@@ -1865,7 +1862,7 @@ async fn actual_v3_thingsboard_qos2_waits_for_pubcomp() -> TestResult {
         .await
         .map_err(|_| "QoS 2 telemetry did not confirm after PUBCOMP release")?;
         println!(
-            "OBSERVED_P06_TB_QOS2\tchecksum={checksum}\theld_acks={}\tconfirmed_acks={}",
+            "OBSERVED_DELIVERY_TB_QOS2\tchecksum={checksum}\theld_acks={}\tconfirmed_acks={}",
             held.progress.completions.broker_acknowledged.0,
             confirmed.progress.completions.broker_acknowledged.0
         );
@@ -1881,16 +1878,16 @@ async fn actual_v3_thingsboard_qos2_waits_for_pubcomp() -> TestResult {
     scenario
 }
 
-/// Phase-06 real-peer test for Kafka v3 dynamic plugin: loads Release `libng_plugin_kafka.dylib`,
+/// delivery real-peer test for Kafka v3 dynamic plugin: loads Release `libng_plugin_kafka.dylib`,
 /// sends lifecycle (`EnvelopeJson`) + telemetry (`MappedJson` with wide i64/u64 + JSON escaping),
 /// and verifies host `BrokerAcknowledged` completions against an independent Kafka 4.2.1 broker.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires separately built v3 Kafka cdylib and independent Apache Kafka broker"]
 async fn actual_v3_kafka_real_broker_delivery_and_mapped_json() -> TestResult {
-    let image = PathBuf::from(env::var_os("NG_P06_KAFKA_IMAGE").ok_or("missing Kafka image")?);
-    let bootstrap = env::var("NG_P06_KAFKA_BOOTSTRAP")?;
-    let lifecycle_topic = env::var("NG_P06_KAFKA_LIFECYCLE_TOPIC")?;
-    let telemetry_topic = env::var("NG_P06_KAFKA_TELEMETRY_TOPIC")?;
+    let image = PathBuf::from(env::var_os("NG_DELIVERY_KAFKA_IMAGE").ok_or("missing Kafka image")?);
+    let bootstrap = env::var("NG_DELIVERY_KAFKA_BOOTSTRAP")?;
+    let lifecycle_topic = env::var("NG_DELIVERY_KAFKA_LIFECYCLE_TOPIC")?;
+    let telemetry_topic = env::var("NG_DELIVERY_KAFKA_TELEMETRY_TOPIC")?;
 
     let fixture = Fixture::with_original_runtime(ByteBudget::try_new(128 * 1024 * 1024)?).await?;
     let original = &fixture.original_runtime;
@@ -1961,14 +1958,14 @@ async fn actual_v3_kafka_real_broker_delivery_and_mapped_json() -> TestResult {
         ExtensionStoreSettings::default(),
     )?;
     manager.extension_store_hub.start(&startup()?).await?;
-    let (sender, _receiver) = bounded(&metrics, "p06-kafka-events", 4)?;
+    let (sender, _receiver) = bounded(&metrics, "delivery-kafka-events", 4)?;
     let events = Arc::new(NorthwardEventsBus::new(sender, &Northward::default())?);
     let activation = fixture
         .repository()
         .app_configuration_store()
         .create(NewApp {
             plugin_id,
-            name: "p06-kafka-app".into(),
+            name: "delivery-kafka-app".into(),
             description: None,
             config: serde_json::json!({
                 "connection": {
@@ -2085,7 +2082,7 @@ async fn actual_v3_kafka_real_broker_delivery_and_mapped_json() -> TestResult {
         .await
         .map_err(|_| "Kafka v3 lifecycle + mapped_json telemetry did not reach broker ACK")?;
         println!(
-            "OBSERVED_P06_KAFKA\tchecksum={checksum}\tacks={}",
+            "OBSERVED_DELIVERY_KAFKA\tchecksum={checksum}\tacks={}",
             done.progress.completions.broker_acknowledged.0
         );
         Ok(())
@@ -2100,15 +2097,16 @@ async fn actual_v3_kafka_real_broker_delivery_and_mapped_json() -> TestResult {
     scenario
 }
 
-/// Phase-06 real-peer test for Pulsar v3 dynamic plugin: loads Release `libng_plugin_pulsar.dylib`,
+/// delivery real-peer test for Pulsar v3 dynamic plugin: loads Release `libng_plugin_pulsar.dylib`,
 /// sends lifecycle (`EnvelopeJson`) + telemetry (`MappedJson` with wide i64),
 /// and verifies host `BrokerAcknowledged` completions against an independent Pulsar 4.0.6 broker.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires separately built v3 Pulsar cdylib and independent Apache Pulsar broker"]
 async fn actual_v3_pulsar_real_broker_delivery() -> TestResult {
-    let image = PathBuf::from(env::var_os("NG_P06_PULSAR_IMAGE").ok_or("missing Pulsar image")?);
-    let service_url = env::var("NG_P06_PULSAR_URL")?;
-    let telemetry_topic = env::var("NG_P06_PULSAR_TELEMETRY_TOPIC")?;
+    let image =
+        PathBuf::from(env::var_os("NG_DELIVERY_PULSAR_IMAGE").ok_or("missing Pulsar image")?);
+    let service_url = env::var("NG_DELIVERY_PULSAR_URL")?;
+    let telemetry_topic = env::var("NG_DELIVERY_PULSAR_TELEMETRY_TOPIC")?;
 
     let fixture = Fixture::with_original_runtime(ByteBudget::try_new(128 * 1024 * 1024)?).await?;
     let original = &fixture.original_runtime;
@@ -2179,14 +2177,14 @@ async fn actual_v3_pulsar_real_broker_delivery() -> TestResult {
         ExtensionStoreSettings::default(),
     )?;
     manager.extension_store_hub.start(&startup()?).await?;
-    let (sender, _receiver) = bounded(&metrics, "p06-pulsar-events", 4)?;
+    let (sender, _receiver) = bounded(&metrics, "delivery-pulsar-events", 4)?;
     let events = Arc::new(NorthwardEventsBus::new(sender, &Northward::default())?);
     let activation = fixture
         .repository()
         .app_configuration_store()
         .create(NewApp {
             plugin_id,
-            name: "p06-pulsar-app".into(),
+            name: "delivery-pulsar-app".into(),
             description: None,
             config: serde_json::json!({
                 "connection": {
@@ -2261,7 +2259,7 @@ async fn actual_v3_pulsar_real_broker_delivery() -> TestResult {
         .await
         .map_err(|_| "Pulsar v3 mapped_json telemetry did not reach broker ACK")?;
         println!(
-            "OBSERVED_P06_PULSAR\tchecksum={checksum}\tacks={}",
+            "OBSERVED_DELIVERY_PULSAR\tchecksum={checksum}\tacks={}",
             done.progress.completions.broker_acknowledged.0
         );
         Ok(())
@@ -2276,7 +2274,7 @@ async fn actual_v3_pulsar_real_broker_delivery() -> TestResult {
     scenario
 }
 
-/// Phase-06 real-peer test for OPC UA Server v3 dynamic plugin: loads Release
+/// delivery real-peer test for OPC UA Server v3 dynamic plugin: loads Release
 /// `libng_plugin_opcua_server.dylib`, materializes a real southward point via `NGSouthwardManager`,
 /// delivers telemetry through `AppActor`, verifies `AppliedLocally`, and holds the endpoint open
 /// until an independent `async-opcua-client` process reads back the exact published value.
@@ -2284,13 +2282,13 @@ async fn actual_v3_pulsar_real_broker_delivery() -> TestResult {
 #[ignore = "requires separately built v3 OPC UA Server cdylib and independent OPC UA client probe"]
 async fn actual_v3_opcua_server_real_client_readback() -> TestResult {
     let image = PathBuf::from(
-        env::var_os("NG_P06_OPCUA_SERVER_IMAGE").ok_or("missing OPC UA Server image")?,
+        env::var_os("NG_DELIVERY_OPCUA_SERVER_IMAGE").ok_or("missing OPC UA Server image")?,
     );
-    let port: u16 = env::var("NG_P06_OPCUA_SERVER_PORT")?.parse()?;
+    let port: u16 = env::var("NG_DELIVERY_OPCUA_SERVER_PORT")?.parse()?;
     let ready_file =
-        PathBuf::from(env::var_os("NG_P06_OPCUA_READY_FILE").ok_or("missing ready file")?);
+        PathBuf::from(env::var_os("NG_DELIVERY_OPCUA_READY_FILE").ok_or("missing ready file")?);
     let done_file =
-        PathBuf::from(env::var_os("NG_P06_OPCUA_DONE_FILE").ok_or("missing done file")?);
+        PathBuf::from(env::var_os("NG_DELIVERY_OPCUA_DONE_FILE").ok_or("missing done file")?);
 
     let install_dir = TempDir::new()?;
     let fixture = Fixture::with_original_runtime(ByteBudget::try_new(192 * 1024 * 1024)?).await?;
@@ -2373,21 +2371,21 @@ async fn actual_v3_opcua_server_real_client_readback() -> TestResult {
         ExtensionStoreSettings::default(),
     )?;
     manager.extension_store_hub.start(&startup()?).await?;
-    let (sender, _receiver) = bounded(&metrics, "p06-opcua-events", 4)?;
+    let (sender, _receiver) = bounded(&metrics, "delivery-opcua-events", 4)?;
     let events = Arc::new(NorthwardEventsBus::new(sender, &Northward::default())?);
     let activation = fixture
         .repository()
         .app_configuration_store()
         .create(NewApp {
             plugin_id,
-            name: "p06-opcua-server-app".into(),
+            name: "delivery-opcua-server-app".into(),
             description: None,
             config: serde_json::json!({
                 "bind_addr": format!("127.0.0.1:{port}"),
                 "advertised_endpoints": [format!("opc.tcp://127.0.0.1:{port}/")],
-                "application_uri": "urn:ng:p06:opcua-server",
-                "product_uri": "urn:ng:p06:opcua-server",
-                "namespace_uri": "urn:ng:p06:points",
+                "application_uri": "urn:ng:delivery:opcua-server",
+                "product_uri": "urn:ng:delivery:opcua-server",
+                "namespace_uri": "urn:ng:delivery:points",
                 "allow_no_security_endpoint": true
             }),
             retry_policy: RetryPolicy::default(),
@@ -2457,7 +2455,7 @@ async fn actual_v3_opcua_server_real_client_readback() -> TestResult {
         .await
         .map_err(|_| "independent OPC UA client readback did not complete in time")?;
         println!(
-            "OBSERVED_P06_OPCUA_SERVER\tchecksum={checksum}\tapplied_locally={}",
+            "OBSERVED_DELIVERY_OPCUA_SERVER\tchecksum={checksum}\tapplied_locally={}",
             done.progress.completions.applied_locally.0
         );
         Ok(())

@@ -14,7 +14,7 @@ export async function subscribeMonitor(api, token, origin, channel, device, subs
     const client = new WebSocket(origin.replace('http:', 'ws:') + '/api/ws/monitor', {
       protocols: [ticket.protocol, role === 'baseline' ? ticket.ticketProtocol : ticket.ticket_protocol], headers: {Origin: origin},
     });
-    const id = 'phase01-' + number;
+    const id = 'foundation-' + number;
     const reader = {client, number, id, requestKey, sequence: 0n, subscribed: false, batches: []};
     readers.push(reader);
     const reply = once(client, 'message', {signal: AbortSignal.timeout(4000)});

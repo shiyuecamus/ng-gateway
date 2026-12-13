@@ -61,7 +61,7 @@ def run_round(directory, role, products, inputs, mapping, peers):
     directory.mkdir()
     owner, endpoint, image = peers
     broker = {"container": owner, "endpoint": endpoint, "image_sha256": image}
-    topic = "p01-mapped-" + uuid4().hex
+    topic = "foundation-mapped-" + uuid4().hex
     plan = directory / "schedule.json"
     data = round_plan(role, products, inputs, mapping, broker, topic)
     save(plan, data)
@@ -262,7 +262,7 @@ def observer_inputs(registry):
         REGISTRY, Path(__file__).resolve(), *BENCHMARK_INPUTS,
         *(BENCHMARK.with_name(name) for name in ("mapped_json.py", "mapped_delivery.py", "kafka_peer.py",
                                                 "stage_observer.py", "observe_zero_rules.py", "ingress.py")),
-        ROOT / registry["baseline_reference"]["observer_sources"][SCOPE],
+        Path(__file__).with_name("stage_observer.py"),
     }
 
 
@@ -297,7 +297,7 @@ def check_build_configurations(configurations):
 def summarize(index, observations, registry):
     """Derive the comparison from the recorded measurements and inputs."""
     return {
-        "phase": "P01", "scope": SCOPE, "profile": registry["host_profile"], "scales": observations,
+        "suite": "foundation", "scope": SCOPE, "profile": registry["host_profile"], "scales": observations,
         "source_sha256": index["source_sha256"]["candidate"], "baseline_commit": index["baseline_commit"],
         "baseline_source_sha256": index["source_sha256"]["baseline"],
         "baseline_overlay_sha256": index["baseline_overlay_sha256"],
@@ -464,7 +464,7 @@ def main():
     args = parser.parse_args()
     try:
         registry = read_receipt(REGISTRY)
-        with TemporaryDirectory(prefix="p01-mapped-json-", dir=ROOT / "target") as directory:
+        with TemporaryDirectory(prefix="foundation-mapped-json-", dir=ROOT / "target") as directory:
             directory = Path(directory)
             result = paired_mapping(directory / WORK_DIRECTORY, registry,
                                     args.modbus_peer.resolve(strict=True), args.validator.resolve(strict=True),

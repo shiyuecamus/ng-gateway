@@ -21,3 +21,6 @@ thiserror = "2.0.21"
 
 [dev-dependencies]
 tokio = { version = "1.53.3", features = ["macros", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

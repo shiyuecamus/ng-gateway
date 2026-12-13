@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use uuid::Uuid;
 pub mod authentication;
 pub mod core;

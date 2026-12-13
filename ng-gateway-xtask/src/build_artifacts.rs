@@ -92,15 +92,42 @@ pub(super) fn open_regular(
 fn checksum(file: &mut File, mut destination: Option<&mut FsFile>) -> AnyhowResult<String> {
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
+    // Preserve enough tail bytes to recognize a marker split between two physical reads.
+    const MARKERS: [&[u8]; 4] = [
+        b"NG_MEASURE_",
+        b"NG_GATEWAY_MAPPING_DELIVERY_TRACE",
+        b"NG_GATEWAY_OBSERVATION_STATUS",
+        b"NG_GATEWAY_ISOLATED_ABORT_TRIGGER",
+    ];
+    let overlap = MARKERS
+        .iter()
+        .map(|needle| needle.len())
+        .max()
+        .context("Missing private build markers")?
+        - 1;
+    let mut tail = 0;
     loop {
-        let count = file.read(&mut buffer)?;
+        let count = file.read(&mut buffer[tail..])?;
         if count == 0 {
             break;
         }
-        hasher.update(&buffer[..count]);
-        if let Some(output) = destination.as_deref_mut() {
-            output.write_all(&buffer[..count])?;
+        let end = tail + count;
+        let window = &buffer[..end];
+        for (start, byte) in window.iter().enumerate() {
+            if *byte == b'N'
+                && MARKERS
+                    .iter()
+                    .any(|marker| window[start..].starts_with(marker))
+            {
+                bail!("The selected image contains internal measurement or fault injection code");
+            }
         }
+        hasher.update(&buffer[tail..end]);
+        if let Some(output) = destination.as_deref_mut() {
+            output.write_all(&buffer[tail..end])?;
+        }
+        tail = end.min(overlap);
+        buffer.copy_within(end - tail..end, 0);
     }
     Ok(hex::encode(hasher.finalize()))
 }
@@ -449,6 +476,23 @@ mod tests {
     struct Fixture {
         inputs: BuildInputs,
         expected: BTreeMap<String, bool>,
+    }
+
+    #[test]
+    fn refuse_instrumented_images_across_read_boundaries() -> AnyhowResult<()> {
+        let root = tempfile::tempdir()?;
+        let directory = Dir::open_ambient_dir(root.path(), ambient_authority())?;
+        let name = OsStr::new("ng-gateway-bin");
+        let mut bytes = vec![0; 64 * 1024 - 3];
+        bytes.extend_from_slice(b"NG_GATEWAY_OBSERVATION_STATUS");
+        fs::write(root.path().join(name), &bytes)?;
+        assert!(ArtifactReceipt::capture(&directory, name).is_err());
+        bytes.truncate(64 * 1024 - 3);
+        bytes.extend_from_slice(b"NG_GATEWAY_REGULAR_OBSERVATION");
+        fs::write(root.path().join(name), &bytes)?;
+        let (receipt, _) = ArtifactReceipt::capture(&directory, name)?;
+        assert_eq!(receipt.sha256, hex::encode(Sha256::digest(&bytes)));
+        Ok(())
     }
 
     impl Fixture {

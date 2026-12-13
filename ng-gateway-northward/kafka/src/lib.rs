@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Apache Kafka northward plugin for ng-gateway.
 //!
 //! This crate is compiled as a dynamic library (`cdylib`) and loaded by the gateway at runtime.

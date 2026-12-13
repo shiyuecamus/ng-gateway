@@ -10,10 +10,9 @@ use super::{
     pages::{SlotState, DEFAULT_PAGE_SIZE},
     slots::{ChannelTopologySnapshot, DeviceSlotMeta, PointStaticMeta},
 };
-use crate::{
-    dirty_observation, northward::canonical_batch::CanonicalSampleBatch,
-    southward::NGSouthwardManager,
-};
+#[cfg(ng_measurement)]
+use crate::dirty_observation;
+use crate::{northward::canonical_batch::CanonicalSampleBatch, southward::NGSouthwardManager};
 use chrono::{DateTime, Utc};
 use ng_gateway_domain::{
     error::{NGError, NGResult},
@@ -834,6 +833,7 @@ impl NGSouthwardManager {
                 report_type,
                 filter,
             ) {
+                #[cfg(ng_measurement)]
                 dirty_observation::built(
                     drained.device_id,
                     || canonical.entries.len(),

@@ -994,7 +994,7 @@ def verify_sdk_use_sites(binary, output, compiler):
     expected = check_archived_sources(packages, release.manifest["inputs_sha256"])
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(("NG_", "CARGO_", "RUSTUP_", "RUSTFLAGS"))}
-    env.update(RUSTUP_TOOLCHAIN=compiler, CARGO_BUILD_JOBS="2", CARGO_TARGET_DIR=str(target / "sdk-use-sites-cargo"))
+    env.update(RUSTUP_TOOLCHAIN=compiler, CARGO_BUILD_JOBS="2", CARGO_TARGET_DIR=str(output / "consumer-target"))
     # All three workspaces resolve the same original SDK source and the four staged archives.
     cargo_home = output / "cargo-home"
     cargo_home.mkdir()
@@ -1133,7 +1133,7 @@ def main():
                        check=True, timeout=85)
         case = "tests::forwarding_adjustments_are_observable"
         behavior = cargo_output(workspace, env, "test", "--locked", "--offline",
-                                "-p", "p01_semantic_consumer", "--lib", case, "--", "--exact")
+                                "-p", "foundation_semantic_consumer", "--lib", case, "--", "--exact")
         assert behavior.returncode == 0, behavior.stderr.decode()
         assert f"test {case} ... ok".encode() in behavior.stdout.splitlines(), behavior.stdout
         assert b"test result: ok. 1 passed; 0 failed; 0 ignored;" in behavior.stdout
@@ -1214,7 +1214,7 @@ def main():
         contexts = output["files"][2]["results"][0]["contexts"]
         assert [row["segments"] for row in contexts] == [["first_view"], ["second_view"]]
         assert all(row["crate_root"].endswith("/consumer/src/lib.rs") and row["edition"] == "2021"
-                   and "p01_generated" in row["cfg_flags"] for row in contexts)
+                   and "foundation_generated" in row["cfg_flags"] for row in contexts)
         present, mapped_contexts, missing, feature_only = output["files"][3]["results"]
         assert present["kind"] == "module_bindings"
         mapped_bindings = present["contexts"]

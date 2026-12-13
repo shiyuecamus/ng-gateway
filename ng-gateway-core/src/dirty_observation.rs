@@ -15,7 +15,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const OUTPUT_ENV: &str = "NG_PHASE01_DIRTY_TRACE";
+const OUTPUT_ENV: &str = "NG_MEASURE_DIRTY_TRACE";
 const MAX_ROWS: usize = 200_000;
 pub(crate) const MAX_CHANGED_POINTS: usize = 100;
 static CAPTURE: OnceLock<Option<Capture>> = OnceLock::new();

@@ -202,6 +202,7 @@ impl ResidentImage {
         }
         for name in names {
             let pointer =
+                // SAFETY: The image stays mapped and this lookup treats the export as an opaque address.
                 *unsafe { self.library.get::<*const c_void>(*name) }.map_err(|error| {
                     NativeImageError::Identity(format!(
                         "Missing native export {}: {error}",
@@ -929,6 +930,7 @@ impl NativeImageRegistry {
         // SAFETY: only explicitly trusted artifacts reach this boundary. Every
         // returned Library is rooted before metadata or runtime code is invoked.
         let mapped_path = snapshot_path.canonicalize()?;
+        // SAFETY: The selected immutable image stays owned by this resident through all symbol use.
         let library = unsafe { Library::new(&mapped_path) }
             .map_err(|error| NativeImageError::Load(error.to_string()))?;
         let image = Arc::new(ResidentImage {
@@ -1012,6 +1014,7 @@ fn coordinate(root: &Path) -> Result<File, NativeImageError> {
 
 fn prepare_cache() -> Result<PathBuf, NativeImageError> {
     #[cfg(unix)]
+    // SAFETY: Reading the effective user ID takes no pointers or ownership.
     let root = env::temp_dir().join(format!("ng-gateway-native-images-{}", unsafe {
         libc::geteuid()
     }));
@@ -1032,6 +1035,7 @@ fn prepare_cache() -> Result<PathBuf, NativeImageError> {
         ));
     }
     #[cfg(unix)]
+    // SAFETY: The process credential query has no pointer or initialization requirements.
     if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
         return Err(NativeImageError::Owner(
             "native snapshot cache must be owned by the current user with private permissions"
@@ -1092,6 +1096,7 @@ fn remove_stale_directory(directory: &Path) -> Result<(), NativeImageError> {
 #[cfg(unix)]
 fn validate_mapped_origin(library: &Library, snapshot: &Path) -> Result<(), NativeImageError> {
     let expected = snapshot.canonicalize()?;
+    // SAFETY: The retained library owns the entry and the lookup only reads its address.
     let pointer = *unsafe { library.get::<*const c_void>(ENTRY_V3) }.map_err(|error| {
         NativeImageError::Identity(format!(
             "Missing native export ng_gateway_plugin_v3: {error}"
@@ -1103,17 +1108,20 @@ fn validate_mapped_origin(library: &Library, snapshot: &Path) -> Result<(), Nati
 #[cfg(unix)]
 fn verify_address_origin(pointer: *const c_void, expected: &Path) -> Result<(), NativeImageError> {
     let mut information = MaybeUninit::<Dl_info>::uninit();
+    // SAFETY: The pointer belongs to the retained image and information is writable output storage.
     if unsafe { libc::dladdr(pointer, information.as_mut_ptr()) } == 0 {
         return Err(NativeImageError::Identity(
             "the native export has no mapped image origin".into(),
         ));
     }
+    // SAFETY: A successful dladdr call initializes its output record.
     let information = unsafe { information.assume_init() };
     if information.dli_fname.is_null() {
         return Err(NativeImageError::Identity(
             "native loader returned an empty image origin".into(),
         ));
     }
+    // SAFETY: The loader owns the non-null terminated filename while this image is resident.
     let bytes = unsafe { CStr::from_ptr(information.dli_fname) }.to_bytes();
     let actual = Path::new(OsStr::from_bytes(bytes));
     // The loader received a canonical absolute path. It remains a witness after

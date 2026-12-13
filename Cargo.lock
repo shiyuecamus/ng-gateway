@@ -4235,7 +4235,7 @@ dependencies = [
 
 [[package]]
 name = "ng-gateway-error"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4255,7 +4255,7 @@ dependencies = [
 
 [[package]]
 name = "ng-gateway-models"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -4354,7 +4354,7 @@ dependencies = [
 
 [[package]]
 name = "ng-gateway-plugin-wire"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4408,7 +4408,7 @@ dependencies = [
 
 [[package]]
 name = "ng-gateway-sdk"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4619,7 +4619,6 @@ dependencies = [
  "cap-fs-ext",
  "cap-std",
  "clap",
- "heck 0.5.0",
  "hex",
  "libc",
  "ng-gateway-ui-artifact",

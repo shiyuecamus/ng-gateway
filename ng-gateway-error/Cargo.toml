@@ -1,6 +1,6 @@
 [package]
 name = "ng-gateway-error"
-version = "0.4.0"
+version = "0.5.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -12,3 +12,6 @@ description = "Stable Gateway request and native-extension failure contracts"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+
+[lints]
+workspace = true

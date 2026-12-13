@@ -1,5 +1,5 @@
 #!/usr/bin/env python3.13
-"""Consume a frozen SDK v2 release on both Linux architectures."""
+"""Consume a frozen SDK release on both Linux architectures."""
 import argparse
 import json
 import os
@@ -14,9 +14,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from build_receipt import PROTOCOL_TESTS, source_identity, workspace_inputs
 from check import ROOT, digest, require
-from release.public_release import (DIGEST, PACKAGES, REPOSITORY, REVISION_LABEL, UI_GITLINK_LABEL, check_consumers,
+from release.public_release import (DIGEST, PACKAGES, REPOSITORY, REVISION_LABEL, UI_GITLINK_LABEL, VERSION_LABEL, check_consumers,
                                     check_public_crates, frozen_commit, public_manifests)
-from release.sdk_staging import ABI_HEADER, VERSION
+from release.identity import ABI_HEADER, ABI_MAJOR, VERSION
 
 sys.path.append(str(PROTOCOL_TESTS))
 from public_sdk_journey import exercise, package_checksums
@@ -37,6 +37,8 @@ def staged_manifests(archive, index, commit, *, ui_commit=None):
             require(config.get("architecture") == arch and config.get("os") == "linux"
                     and config["config"]["Labels"][REVISION_LABEL] == commit,
                     f"The staged linux/{arch} image differs from the frozen release")
+            require(config["config"]["Labels"].get(VERSION_LABEL) == VERSION,
+                    f"The staged linux/{arch} SDK image has the wrong version")
             if ui_commit is not None:
                 require(config["config"]["Labels"].get(UI_GITLINK_LABEL) == ui_commit,
                         f"The staged linux/{arch} SDK image differs from its UI gitlink")
@@ -45,8 +47,7 @@ def staged_manifests(archive, index, commit, *, ui_commit=None):
 
 def verify(args):
     """Read registries anonymously, then build and exercise independently pinned consumers."""
-    require(__debug__ and VERSION == "0.4.0" and ABI_HEADER == "abi/ng_gateway_plugin_v3.h",
-            "The Phase-03 public verifier requires the reviewed SDK/ABI and enabled assertions")
+    require(__debug__, "SDK verification requires enabled assertions")
     require(DIGEST.fullmatch(args.index), "Expected a full immutable SHA-256 OCI index")
     require(DIGEST.fullmatch(args.arm64) and DIGEST.fullmatch(args.amd64),
             "Both approved Linux child manifest digests are required")
@@ -78,7 +79,7 @@ def verify(args):
     require(peer.is_file() and os.access(peer, os.X_OK), "Independent native Modbus peer is unavailable")
     peer_sha = digest(peer)
     scope = "local_staging" if local else "public_consumption"
-    workspace = Path(mkdtemp(prefix=f"ng-sdk-0.3-{scope}-")).resolve()
+    workspace = Path(mkdtemp(prefix=f"ng-sdk-{scope}-")).resolve()
     with (directory / "consumer-inputs.json").open("x") as output:
         json.dump({"commit": commit, "ui_commit": ui, "crates": crates, "index": args.index, "scope": scope,
                    "children": children, "workspace": str(workspace), "modbus_peer_sha256": peer_sha,
@@ -96,7 +97,7 @@ def verify(args):
             "Public qualification inputs changed while the consumers were running")
     raw_result = directory / "journey-results.json"
     copyfile(workspace / "journey-results.json", raw_result)
-    return {"sdk": VERSION, "abi": 3, "commit": commit, "ui_commit": ui, "scope": scope,
+    return {"sdk": VERSION, "abi": ABI_MAJOR, "commit": commit, "ui_commit": ui, "scope": scope,
             "source_sha256": source_identity(sources), "local_archive_sha256": archive_sha,
             "crates": crates, "image": {"repository": REPOSITORY, "index_digest": args.index, "manifests": children},
             "modbus_peer_sha256": peer_sha, "consumers": consumers,

@@ -129,6 +129,7 @@ fn native_point_patch_refuses_inconsistent_presence_without_charge() -> Result<(
     let mut credit = ByteLease::new(original.clone());
     // SAFETY: Only the fixed presence tag differs; all source references stay valid.
     assert!(matches!(
+        // SAFETY: The patch fixtures own their nested buffers throughout this synchronous rejection.
         unsafe { raw.receive_into(&mut credit) },
         Err(NG_STATUS_INVALID_BUFFER)
     ));

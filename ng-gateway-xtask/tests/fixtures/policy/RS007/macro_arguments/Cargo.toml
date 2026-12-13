@@ -1,5 +1,5 @@
 [package]
-name = "p01_native_macro_arguments"
+name = "foundation_native_macro_arguments"
 version = "0.0.0"
 edition = "2021"
 publish = false

@@ -28,15 +28,15 @@ impl ObservationRun {
     pub fn start() -> Option<Self> {
         let enabled = [
             "NG_GATEWAY_OBSERVATION_STATUS",
-            "NG_GATEWAY_P01_INGRESS_SAMPLES",
-            "NG_GATEWAY_P01_COLLECTION_PREPARE_TSV",
-            "NG_PHASE01_NATIVE_ABI_TRACE",
-            "NG_PHASE01_FANOUT_ACTOR_TRACE",
-            "NG_PHASE01_DIRTY_TRACE",
+            "NG_MEASURE_INGRESS_SAMPLES",
+            "NG_MEASURE_COLLECTION_PREPARE_TSV",
+            "NG_MEASURE_NATIVE_ABI_TRACE",
+            "NG_MEASURE_FANOUT_ACTOR_TRACE",
+            "NG_MEASURE_DIRTY_TRACE",
             "NG_GATEWAY_MAPPING_DELIVERY_TRACE",
-            "NG_PHASE01_SNAPSHOT_PUBLICATIONS",
-            "NG_PHASE01_SNAPSHOT_READERS",
-            "NG_PHASE01_MONITOR_TRACE",
+            "NG_MEASURE_SNAPSHOT_PUBLICATIONS",
+            "NG_MEASURE_SNAPSHOT_READERS",
+            "NG_MEASURE_MONITOR_TRACE",
         ]
         .into_iter()
         .any(|name| env::var_os(name).is_some());

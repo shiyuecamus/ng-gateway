@@ -418,7 +418,7 @@ if __name__ == "__main__":
         work.mkdir(mode=0o700)
         result = exercise(work, host, images, managed_mib=opts.managed_mib)
     else:
-        with TemporaryDirectory(prefix="native-registration-p03-") as directory:
+        with TemporaryDirectory(prefix="native-registration-lifecycle-") as directory:
             result = exercise(Path(directory).resolve(), host, images, managed_mib=opts.managed_mib)
     assert all(checksum(Path(path)) == value for path, value in products.items())
     if opts.managed_mib is not None:

@@ -1,4 +1,4 @@
-"""Copy the declared native inputs of an independent Phase-01 fixture."""
+"""Copy the declared native inputs of an independent foundation fixture."""
 
 import json
 import shutil
@@ -16,7 +16,7 @@ REGISTRY = DIRECTORY / "fixture-cases.json"
 def delivered_files():
     """Discover the inputs of the declared cases from their native Cargo and Git layout."""
     data = json.loads(REGISTRY.read_bytes(), object_pairs_hook=unique_object)
-    require(data["schema_version"] == 1 and data["policy_cases"], "Unknown Phase-01 fixture case inventory")
+    require(data["schema_version"] == 1 and data["policy_cases"], "Unknown foundation fixture case inventory")
     cases = {CASE_ROOT / name: row for name, row in data["policy_cases"].items()}
     cases[COMPILER_CASE] = {"kind": "cargo"}
     raw = subprocess.check_output(["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--",

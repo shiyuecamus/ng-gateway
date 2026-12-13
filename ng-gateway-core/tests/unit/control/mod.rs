@@ -82,6 +82,7 @@ async fn native_receipt_requires_a_committed_control_operation() -> Result<(), B
     // SAFETY: This test keeps the installed original host sink alive through the receipt.
     let receiving_budget = HostBudgetProvider::retained_sdk(&original)?;
     let native =
+        // SAFETY: The test keeps both ingress callbacks and their receiving budget live through installation.
         unsafe { NativeNorthwardIngress::from_abi(provider.callbacks(), &receiving_budget) }?;
     let event = NorthwardEvent::WritePoint(WritePoint {
         received_at: TimeInstant::now(),

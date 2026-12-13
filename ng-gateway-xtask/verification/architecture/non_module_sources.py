@@ -109,7 +109,7 @@ def contracted_rules(root):
             "Contract rules require this run's workspace Release")
     terminal, log, manifest = (directory / name for name in
                                ("terminal.json", "command.log", "workspace-inputs.json"))
-    verify_command("cargo xtask contracts check", read_json(terminal), log, manifest)
+    verify_command("cargo xtask verify contracts", read_json(terminal), log, manifest)
     command_inputs = read_json(manifest)["inputs_sha256"]
     require(all(command_inputs.get(path) == sha for path, sha in build.manifest["inputs_sha256"].items()),
             "Contract rule verification used a different workspace source")

@@ -2340,7 +2340,7 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
             connection_policy: ConnectionPolicy::default(),
             driver_config: serde_json::to_value(ChannelConfig::Goose(Box::new(policy.clone())))?,
         };
-        if env::var_os("NG_PHASE01_IEC61850_IMAGE").is_some() {
+        if env::var_os("NG_TEST_IEC61850_IMAGE").is_some() {
             native_material::exercise_goose_material(
                 &auth.original_runtime,
                 auth.repository().revocation_store(),

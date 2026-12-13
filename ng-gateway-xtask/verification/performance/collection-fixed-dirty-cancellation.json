@@ -1,0 +1,9 @@
+{
+  "id": "collection-fixed-dirty-100000-cancellation",
+  "baseline_commit": "4a60f5659dea89761e947d323e8a271a7924fef1",
+  "patch_sha256": "3b8b90b06ce35ec3e04cc3e7f59869e04b589de3a7008ae98f963749ee040b44",
+  "coordinates": [
+    {"scope": "fixed_dirty", "points": 100000, "changed": 1},
+    {"scope": "fixed_dirty", "points": 100000, "changed": 100}
+  ]
+}

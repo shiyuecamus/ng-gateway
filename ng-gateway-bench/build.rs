@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Validate the single statically linked driver for every benchmark binary.
 
 use std::io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult};

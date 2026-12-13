@@ -21,6 +21,7 @@ use super::{
     },
     SouthwardRuntime,
 };
+#[cfg(ng_measurement)]
 use crate::dirty_observation::DirtyBatch;
 use arc_swap::ArcSwapOption;
 use chrono::Utc;
@@ -778,6 +779,7 @@ impl ChannelSampleIngress {
                     &store,
                     prepared,
                     PublicationAuthority::Push(None),
+                    #[cfg(ng_measurement)]
                     None,
                 )
                 .map(|accepted| accepted.receipt);
@@ -829,6 +831,7 @@ impl ChannelSampleIngress {
             store,
             prepared,
             PublicationAuthority::Push(deadline),
+            #[cfg(ng_measurement)]
             None,
         )
     }
@@ -839,10 +842,11 @@ impl ChannelSampleIngress {
         store: &ChannelStateStore,
         batches: PreparedBatches<'_>,
         authority: PublicationAuthority<'_>,
-        observation: Option<&mut DirtyBatch>,
+        #[cfg(ng_measurement)] observation: Option<&mut DirtyBatch>,
     ) -> Result<TimedIngressReceipt, IngressError> {
         let mut admitted_at = Instant::now();
         let pause = self.commit_pause.get();
+        #[cfg(ng_measurement)]
         let record_changes = observation.is_some();
         let updates = batches.updates;
         let commit_receipt = store.commit_updates(
@@ -856,8 +860,10 @@ impl ChannelSampleIngress {
                 }
                 Ok(())
             },
+            #[cfg(ng_measurement)]
             record_changes,
         )?;
+        #[cfg(ng_measurement)]
         if let Some(observer) = observation {
             for change in commit_receipt.changes {
                 observer.changed(change.point_id, change.uint16_value);

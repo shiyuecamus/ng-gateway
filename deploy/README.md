@@ -6,7 +6,7 @@
 
 ---
 
-## Phase-03 管理客户端迁移
+## 管理客户端迁移
 
 宿主和内嵌 UI 应按同一发布批次切换。客户端登录提交 `request_id`，改密提交 `old_password` 和 `new_password`，从登录及 `/user/userinfo` 读取 `must_change_password`。WebSocket 票据响应包含 `protocol`、`ticket_protocol` 与十进制毫秒字符串 `expires_in_ms`。登录响应的 `exp`、`nbf`、`iat` 和 `access_token_expire` 为十进制秒数字符串。签发 JWT 内的 NumericDate 使用 JSON 数字。已发布的 SDK 0.2.0 参考镜像按其冻结版本的管理字段验收。
 

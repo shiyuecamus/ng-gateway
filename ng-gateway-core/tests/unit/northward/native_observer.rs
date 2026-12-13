@@ -31,6 +31,7 @@ fn native_reports_preserve_app_state_and_metrics() -> Result<(), Box<dyn Error>>
     let provider = ObserverProvider::new(&original, owner)?;
     // SAFETY: The provider stays installed while this SDK observer retains its table.
     let sdk = HostBudgetProvider::retained_sdk(&original)?;
+    // SAFETY: The observer provider is retained while its SDK adapter acquires the callback context.
     let observer = unsafe { NativeObserver::from_abi(provider.callbacks(), &sdk) }
         .map_err(|status| format!("fixture observer retain status {status}"))?;
     let exact = (1 << 53) + 17;
@@ -75,6 +76,7 @@ fn native_reports_preserve_app_state_and_metrics() -> Result<(), Box<dyn Error>>
         .ok_or("fixture observer report callback is missing")?;
     // SAFETY: The retained observer keeps the actual context live during both borrows.
     assert_eq!(
+        // SAFETY: The observer remains installed and the payload lives through the synchronous report.
         unsafe {
             report(
                 callbacks.owner.context,
@@ -90,6 +92,7 @@ fn native_reports_preserve_app_state_and_metrics() -> Result<(), Box<dyn Error>>
         .ok_or("fixture budget pressure refused")?;
     // SAFETY: The original context remains retained while admission rejects this input.
     assert_eq!(
+        // SAFETY: The retained observer owns this callback context until the report returns.
         unsafe {
             report(
                 callbacks.owner.context,

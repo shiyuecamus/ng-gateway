@@ -1,6 +1,8 @@
 //! Decode a borrowed producer batch into the original host's pending ingress domain.
 
-use crate::{budget::HostBudgetProvider, collection_observation, endpoint::Endpoint};
+#[cfg(ng_measurement)]
+use crate::collection_observation;
+use crate::{budget::HostBudgetProvider, endpoint::Endpoint};
 use ng_gateway_models::sample::PointSample;
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease},
@@ -202,6 +204,7 @@ unsafe extern "C" fn open_work(
 pub(crate) struct ReceivedBatch {
     entries: Buffer<ReceivedSampleEnvelope>,
     _samples: ByteLease,
+    #[cfg(ng_measurement)]
     pub(crate) point_key_copy_bytes: u64,
 }
 
@@ -210,6 +213,7 @@ impl ReceivedBatch {
         &self.entries
     }
 
+    #[cfg(ng_measurement)]
     pub(crate) fn admitted_bytes(&self) -> usize {
         let sample_arrays = self
             .entries
@@ -236,7 +240,9 @@ impl ReceivedBatch {
         let count =
             usize::try_from(source.envelope_count).map_err(|_| abi::NG_STATUS_SAMPLE_CAPACITY)?;
         let mut values = ByteLease::new(pending.clone());
+        #[cfg(ng_measurement)]
         let measure_copies = collection_observation::measure_copies();
+        #[cfg(ng_measurement)]
         let mut point_key_copy_bytes = 0_u64;
         let mut entries = Buffer::try_with_capacity(pending, count)
             .map_err(|_| abi::NG_STATUS_SAMPLE_CAPACITY)?;
@@ -293,6 +299,7 @@ impl ReceivedBatch {
                                 })
                         .then_some(&point.point_key)
                     });
+                    // SAFETY: The callback lends the sample and all nested slices until the admitted copy returns.
                     let sample = unsafe {
                         raw.copy_with(limit, registered, &mut |bytes| credit.grow(bytes))
                     }
@@ -303,6 +310,7 @@ impl ReceivedBatch {
                             code
                         }
                     })?;
+                    #[cfg(ng_measurement)]
                     if measure_copies
                         && !registered.is_some_and(|key| Arc::ptr_eq(key, &sample.point_key))
                     {
@@ -327,6 +335,7 @@ impl ReceivedBatch {
         Ok(Self {
             entries,
             _samples: values,
+            #[cfg(ng_measurement)]
             point_key_copy_bytes,
         })
     }
@@ -359,6 +368,7 @@ impl ReceivedPatches {
             // SAFETY: The record contains only zero-valid C fields; source bytes remain live.
             let mut credit = ByteLease::new(values.budget().clone());
             let limit = credit.budget().limit();
+            // SAFETY: The successful producer call initialized this slot before returning it.
             let patch = unsafe {
                 raw.assume_init()
                     .copy_with(limit, &mut |bytes| credit.grow(bytes))

@@ -1,8 +1,14 @@
+#![forbid(unsafe_code)]
+#[cfg(ng_abort_test)]
+#[path = "../tests/fixtures/abort_after_ready.rs"]
+mod abort_after_ready;
+
 use clap::Parser;
+#[cfg(ng_measurement)]
+use ng_gateway_app::observations::ObservationRun;
 use ng_gateway_app::{
     application::{deadline::ProcessDeadline, Application},
     installation,
-    observations::ObservationRun,
 };
 use ng_gateway_domain::{
     error::{lifecycle::StartupInterrupted, NGError, NGResult},
@@ -10,8 +16,12 @@ use ng_gateway_domain::{
     settings::Settings,
 };
 use ng_gateway_runtime::execution::{ProcessMemory, RuntimeOwner};
-use ng_gateway_sdk::{ffi::allocation_observation::ObservedAllocator, sdk::SDK_BUILD_ID};
-#[cfg(not(target_os = "linux"))]
+#[cfg(ng_measurement)]
+use ng_gateway_sdk::measurement::ObservedAllocator;
+use ng_gateway_sdk::sdk::SDK_BUILD_ID;
+#[cfg(all(test, not(ng_measurement)))]
+use ng_gateway_test_support::measurement::ObservedAllocator;
+#[cfg(all(any(test, ng_measurement), not(target_os = "linux")))]
 use std::alloc::System;
 use std::{
     io::Error as IoError, path::PathBuf, process, sync::Arc, thread::Builder as ThreadBuilder,
@@ -38,11 +48,15 @@ use tokio::runtime::Builder;
 /// mismatch (host frees with jemalloc what the cdylib allocated with
 /// system malloc), leading to immediate SEGFAULT on driver/plugin load.
 /// macOS's built-in allocator is already efficient, so no action is needed.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(any(test, ng_measurement))))]
+#[global_allocator]
+static GLOBAL: Jemalloc = Jemalloc;
+
+#[cfg(all(target_os = "linux", any(test, ng_measurement)))]
 #[global_allocator]
 static GLOBAL: ObservedAllocator<Jemalloc> = ObservedAllocator::host(Jemalloc);
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(not(target_os = "linux"), any(test, ng_measurement)))]
 #[global_allocator]
 static GLOBAL: ObservedAllocator<System> = ObservedAllocator::host(System);
 
@@ -102,6 +116,8 @@ fn main() -> NGResult<()> {
             memory,
         ));
     }
+    #[cfg(ng_abort_test)]
+    abort_after_ready::arm()?;
     let deadline = Arc::new(ProcessDeadline::new(&settings.general)?);
     with_process_deadline(deadline, |deadline| serve(settings, host_build, deadline))
 }
@@ -149,6 +165,7 @@ fn serve(
 ) -> NGResult<()> {
     let (owner, memory) = build_runtime(&settings)?;
     let execution = owner.context().clone();
+    #[cfg(ng_measurement)]
     let observations = ObservationRun::start();
     let outcome = owner.runtime().block_on(async {
         let application = Application::start(
@@ -174,6 +191,7 @@ fn serve(
             "process failed ({primary}); its terminal receipt could not be published ({publication})"
         )).into()),
     };
+    #[cfg(ng_measurement)]
     if let Some(observations) = observations {
         if let Some(until) = deadline.retired() {
             observations.finish_before(outcome.is_ok(), until);
@@ -189,7 +207,10 @@ mod tests {
     };
     use ng_gateway_domain::error::lifecycle::ProcessStateError;
     use ng_gateway_runtime::admission::ByteBudget;
-    use ng_gateway_sdk::ffi::allocation_observation::HostAllocationScope;
+    #[cfg(ng_measurement)]
+    use ng_gateway_sdk::measurement::HostAllocationScope;
+    #[cfg(not(ng_measurement))]
+    use ng_gateway_test_support::measurement::HostAllocationScope;
     use std::{env, hint::black_box, io::Error as IoError};
     use uuid::Uuid;
 

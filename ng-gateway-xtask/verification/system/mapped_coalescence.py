@@ -4,13 +4,14 @@ from pathlib import Path
 from threading import Event
 from time import monotonic, monotonic_ns
 import json
+import os
 import subprocess
 
 from build_receipt import source_identity, workspace_inputs
-from check import require
+from check import ROOT, require
 from performance.kafka_peer import kafka_command, kafka_peer
-from performance.observe_mapped_json import SCOPE, observer_inputs, recipe_for, run_round
-from performance.observe_zero_rules import REGISTRY, artifact, installed_role, workbook
+from performance.observe_mapped_json import IMAGE_SPEC, SCOPE, observer_inputs, recipe_for, run_round
+from performance.observe_zero_rules import MODBUS_IMAGE, REGISTRY, artifact, build, installed_role, verify_build, workbook
 
 
 POINTS = 1000
@@ -86,8 +87,8 @@ def qualify(work, cohort, peer, validator):
               "validator": artifact(Path(validator)), "channel": {"channel": 1, "point_rows": POINTS, **artifact(table)}}
     native = {path.stem: path for path in cohort.iterdir() if path.suffix in (".so", ".dylib")}
     require({"libng_driver_modbus", "libng_plugin_kafka"} <= native.keys(), "The mapped convergence cohort is incomplete")
-    products = {"host": artifact(cohort / "ng-gateway-bin"), "image": artifact(native["libng_driver_modbus"]),
-                "kafka": artifact(native["libng_plugin_kafka"])}
+    env = {**os.environ, "CARGO_TARGET_DIR": str(ROOT / "target")}
+    products, profile = build(work / "instrumented", ROOT, env, features=(), additional_images={"kafka": IMAGE_SPEC})
     run = work / "mapped"
     with kafka_peer() as broker, ThreadPoolExecutor(max_workers=1) as workers:
         cancelled = Event()
@@ -98,6 +99,8 @@ def qualify(work, cohort, peer, validator):
             cancelled.set()
         witness = pause.result()
     require(outcome["state"] == "PASSED", "Real mapped convergence failed: " + outcome.get("detail", ""))
+    require(verify_build(work / "instrumented", ROOT, ROOT / "target", (), {"image": MODBUS_IMAGE, "kafka": IMAGE_SPEC},
+                         products) == profile, "Mapped observation artifacts changed during the run")
     coverage = outcome["delivery_coverage"]
     observed = coverage["routes"]["a"]
     require(observed["superseded_at_source"] + observed["superseded_in_ledger"] > 0

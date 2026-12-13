@@ -65,7 +65,7 @@ struct Envelope {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SourceManifest {
-    phase: String,
+    suite: String,
     source_scope: String,
     pub(super) inputs_sha256: BTreeMap<PathBuf, Option<String>>,
 }
@@ -260,7 +260,7 @@ impl<Query> SemanticReport<Query> {
 impl SourceManifest {
     pub(super) fn verify(&self, root: &Path) -> AnyhowResult<()> {
         ensure!(
-            self.phase == "P01" && self.source_scope == "workspace_rust_and_cargo",
+            self.suite == "foundation" && self.source_scope == "workspace_rust_and_cargo",
             "Unexpected semantic source manifest"
         );
         for name in [

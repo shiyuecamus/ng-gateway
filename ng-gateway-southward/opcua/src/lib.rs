@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 mod capacity;
 pub mod connector;
 mod converter;

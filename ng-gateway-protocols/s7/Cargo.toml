@@ -9,3 +9,6 @@ publish = false
 bytes.workspace = true
 thiserror.workspace = true
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
+
+[lints]
+workspace = true

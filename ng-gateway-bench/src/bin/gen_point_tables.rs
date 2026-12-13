@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use tracing::Level;
 #[path = "support/template_metadata.rs"]
 mod template_metadata;

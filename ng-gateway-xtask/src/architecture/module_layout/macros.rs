@@ -521,6 +521,40 @@ impl CallerContexts {
     }
 }
 
+/// The SDK test and the test-support allocator compile a single physical macro.
+/// The Cargo profile verifier also checks the exact two consumers from rustc dep-info.
+fn authored_occurrence(
+    file: &Path,
+    invocation_line: usize,
+    callee_line: usize,
+    deferred: &[Finding],
+) -> AnyhowResult<Option<usize>> {
+    let mut site = None;
+    let mut consumers = BTreeSet::new();
+    for row in deferred.iter().filter(|row| {
+        row.source == file
+            && row.kind == "macro_items_require_expansion"
+            && (invocation_line..=callee_line).contains(&row.line)
+    }) {
+        ensure!(
+            site.is_none_or(|line| line == row.line) && consumers.insert(row.package.as_str()),
+            "Ambiguous macro occurrence in {} at line {}",
+            file.display(),
+            row.line
+        );
+        site = Some(row.line);
+    }
+    if consumers.len() > 1 {
+        ensure!(
+            file == Path::new("ng-gateway-sdk/src/measurement.rs")
+                && consumers == BTreeSet::from(["ng-gateway-sdk", "ng-gateway-test-support"]),
+            "Macro occurrence has unchecked consumers in {}",
+            file.display()
+        );
+    }
+    Ok(site)
+}
+
 impl Expansion {
     fn inspect(
         raw: &[u8],
@@ -617,16 +651,8 @@ impl Expansion {
         let line = |offset| raw[..offset].iter().filter(|&&byte| byte == b'\n').count() + 1;
         let callee_line = line(callee.start);
         let invocation_line = line(first.invocation.start);
-        let mut matches = deferred.iter().filter(|row| {
-            row.source == file
-                && row.kind == "macro_items_require_expansion"
-                && (invocation_line..=callee_line).contains(&row.line)
-        });
-        let matched_authored_deferred_line = matches.next().map(|row| row.line);
-        ensure!(
-            matches.next().is_none(),
-            "Ambiguous authored macro-layout occurrence line"
-        );
+        let matched_authored_deferred_line =
+            authored_occurrence(file, invocation_line, callee_line, deferred)?;
         Ok(Self {
             callee,
             callee_line,
@@ -714,8 +740,30 @@ fn valid_span(span: Span, end: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::DeriveOutcome;
+    use super::{authored_occurrence, DeriveOutcome, Finding};
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn shared_allocator_has_one_macro_site_and_two_independent_consumers() {
+        let file = Path::new("ng-gateway-sdk/src/measurement.rs");
+        let item = |owner: &str, line| Finding {
+            kind: "macro_items_require_expansion",
+            package: owner.to_owned(),
+            line,
+            source: file.into(),
+            expected: None,
+            detail: String::new(),
+        };
+        let sdk = "ng-gateway-sdk";
+        let support = "ng-gateway-test-support";
+        assert!(matches!(
+            authored_occurrence(file, 12, 12, &[item(sdk, 12), item(support, 12)]),
+            Ok(Some(12))
+        ));
+        for invalid in [item(sdk, 12), item(support, 13), item("unrelated", 12)] {
+            assert!(authored_occurrence(file, 12, 13, &[item(sdk, 12), invalid]).is_err());
+        }
+    }
 
     #[test]
     fn builtin_source_matters() {

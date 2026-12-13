@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 mod auto_uuid;
 mod seed;
 

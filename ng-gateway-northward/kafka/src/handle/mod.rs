@@ -5,7 +5,11 @@
 //! to the session publisher task via a bounded queue, and all routing templates and
 //! JMESPath mappings are pre-compiled once at activation time in [`CompiledUplinkPlan`].
 
+#[cfg(ng_measurement)]
 use mapping_observer::Sample;
+#[cfg(ng_measurement)]
+use ng_gateway_sdk::delivery_view::DeliveryView;
+#[cfg(ng_measurement)]
 mod mapping_observer;
 
 use async_trait::async_trait;
@@ -18,7 +22,6 @@ use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
 use ng_gateway_sdk::{
     cancellation::Cancellation,
     delivery::{DeliveryCompletion, DeliveryConfirmation, DeliveryRequest, DeliveryTicket},
-    delivery_view::DeliveryView,
     error::{NorthwardError, NorthwardResult},
     northward::{runtime_api::NorthwardRuntimeApi, supervised::NorthwardHandle},
 };
@@ -217,6 +220,7 @@ impl NorthwardHandle for KafkaHandle {
                 .saturating_sub(routing_bytes)
                 .saturating_sub(property_bytes),
         );
+        #[cfg(ng_measurement)]
         let observation = Sample::begin(|| {
             let first = match view {
                 DeliveryView::Telemetry(data) => data.values.get(0),
@@ -235,6 +239,7 @@ impl NorthwardHandle for KafkaHandle {
         let encoded = route
             .payload
             .encode(&ctx, view, self.runtime.as_ref(), &mut payload);
+        #[cfg(ng_measurement)]
         if let Some(observation) = observation {
             observation.finish(encoded.is_ok());
         }

@@ -13,7 +13,7 @@ workspace = true
 [dependencies.ng-gateway-domain]
 workspace = true
 [dependencies.ng-gateway-sdk]
-version = "=0.4.0"
+version = "=0.5.0"
 
 [dependencies.ng-gateway-runtime]
 workspace = true
@@ -80,3 +80,6 @@ workspace = true
 [dev-dependencies.ng-gateway-test-support]
 path = "../tests/support"
 features = ["sqlite"]
+
+[lints]
+workspace = true

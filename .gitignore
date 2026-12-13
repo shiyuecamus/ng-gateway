@@ -73,13 +73,14 @@ dist/
 # Roadmap documents (local only)
 /roadmap/
 
-# Local docs (deployment guides, etc.)
+# Local investigations and historical source material stay private.
 /docs/**
-# The phase gates and their implementation plans must accompany a clean checkout.
-!/docs/architecture-refactor/
-!/docs/architecture-refactor/phases/
-!/docs/architecture-refactor/phases/phase-01-engineering-foundation.md
-!/docs/architecture-refactor/phases/phase-03-application-and-lifecycle.md
+!/docs/architecture/
+!/docs/architecture/*.md
+!/docs/design/
+!/docs/design/*.md
+!/docs/release/
+!/docs/release/*.md
 
 # By default, don't ignore .github directory!
 !.github/

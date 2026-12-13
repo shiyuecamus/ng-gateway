@@ -37,11 +37,12 @@ unsafe extern "C" fn observe(context: *mut c_void, usage: NgBudgetUsage) -> u32 
 fn separately_linked_budget_keeps_original_charge_and_refuses_closed_admission(
 ) -> Result<(), Box<dyn Error>> {
     let image = PathBuf::from(
-        env::var_os("NG_PHASE01_PORTABLE_BUDGET_IMAGE").ok_or("missing built budget image")?,
+        env::var_os("NG_TEST_PORTABLE_BUDGET_IMAGE").ok_or("missing built budget image")?,
     )
     .canonicalize()?;
     // SAFETY: The path points to the isolated product test image built from the SDK storage source.
     let library = unsafe { Library::new(image) }?;
+    // SAFETY: The pinned budget fixture exports this exact C signature and the library remains retained.
     let exercise: Symbol<Exercise> = unsafe { library.get(b"ng_observe_sdk_storage\0") }?;
     let original = ByteBudget::try_new(32 * 1024)?;
     let provider = HostBudgetProvider::new(&original)?;

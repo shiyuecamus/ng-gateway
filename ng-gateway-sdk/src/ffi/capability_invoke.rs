@@ -53,6 +53,7 @@ impl Target {
                 .map(Self::Southward),
             // SAFETY: Only this issuing table allocated the original app owner.
             NG_OBJECT_NORTHWARD_INSTANCE => {
+                // SAFETY: The northward tag identifies the original live shared application handle.
                 unsafe { owned::borrow::<Shared<Instance>>(raw.handle) }
                     .cloned()
                     .map(Self::Northward)

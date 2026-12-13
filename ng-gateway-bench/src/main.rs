@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #[cfg(feature = "modbus")]
 use crate::protocol::modbus::{self, ModbusChannelRuntimeArgs};
 #[cfg(feature = "opcua")]

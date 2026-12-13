@@ -18,6 +18,7 @@ pub(crate) mod native_models;
 pub mod observations;
 pub mod observer;
 mod queries;
+#[cfg(ng_measurement)]
 pub mod snapshot_observation;
 pub(crate) mod state;
 pub(crate) mod topology;

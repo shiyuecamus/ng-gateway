@@ -89,7 +89,7 @@ def frozen_runner_paths(sources, *names):
 
 
 def replay_large_zero_scale(receipt, registry):
-    """Replay the five already measured 100,000-point pairs and their repaired P00 Release."""
+    """Replay the five already measured 100,000-point pairs and their repaired reference Release."""
     commit = frozen_sampling_contract(registry)
     work, index = zero.read_zero_index(inside(receipt), registry, 100_000, archived=True)
     source = verify_sampling_sources(
@@ -132,7 +132,7 @@ def raw_dirty_result(work, index, shape, role, recipe, prior, frozen_tools):
 
 
 def replay_fixed(directory, registry):
-    """Keep the original P00 results and reread the real additional candidate windows."""
+    """Keep the original reference results and reread the real additional candidate windows."""
     work = inside(directory)
     commit = frozen_sampling_contract(registry)
     raw = read_receipt(work / "fixed-readback.json")
@@ -153,11 +153,11 @@ def replay_fixed(directory, registry):
     runners = frozen_runner_paths(prepared["sources"], "admit-workbooks.mjs", "mqtt_fanout.py")
     base, original, _, overlay = baseline_sources(registry, "sparse_dirty")
     staged = {**original, **overlay}
-    checkout = work.parent / "p00"
+    checkout = work.parent / "reference"
     require(base == index["baseline_commit"] and source_identity(original) == index["source_sha256"]["baseline"]
             and source_identity(staged) == index["baseline_observed_source_sha256"]
             and all(digest(checkout / name) == sha for name, sha in staged.items()),
-            "The retained fixed-change run lost the original P00 sources")
+            "The retained fixed-change run lost the original reference sources")
     old = zero.verify_build(work.parent / "original-build", checkout, work.parent / "cargo-target",
                             (FROZEN_OBSERVATION_FEATURE,), dirty.IMAGES, index["products"]["baseline"])
     current = zero.verify_build(work / "candidate-build", ROOT, ROOT / "target",
@@ -214,7 +214,7 @@ def replay_fixed(directory, registry):
         failures = [{"pair": row["pair"], "detail": row["results"]["baseline"]["detail"]}
                     for row in trials if row["results"]["baseline"]["state"] == "FAILED"]
         require(result["thermally_matched_pairs"] == limit["original_valid_pairs"] and len(failures) == 1,
-                "The original P00 count or failed terminal changed")
+                "The original reference count or failed terminal changed")
         original_pair_subset = {
             "valid_pairs": result["thermally_matched_pairs"],
             "throughput_ratio": result["throughput_ratio"],
@@ -256,4 +256,4 @@ if __name__ == "__main__":
                           "observations": [{key: value for key, value in row.items()
                                             if key not in {"pairs", "candidate_rounds"}} for row in rows]}))
     except (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError) as failure:
-        parser.exit(1, f"Historical Phase-01 performance replay failed: {failure}\n")
+        parser.exit(1, f"Historical foundation performance replay failed: {failure}\n")

@@ -10,20 +10,21 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from check import ROOT, SHA256, exact_keys, read_ledger, require
-from release.frozen_product import archived_release_inputs, verify_frozen_ancestor
+from check import ROOT, SHA256, exact_keys, require
+from performance.reference_history import archived_release_inputs
 from source_policy import OBLIGATIONS
 
-PACKAGES = ("ng-gateway-error", "ng-gateway-models", "ng-gateway-plugin-wire", "ng-gateway-sdk")
-VERSION = "0.2.0"
+from release.identity import PACKAGES, VERSION
+
 REPOSITORY = "shiyuecamus/ng-gateway"
-TAG = "sdk-0.2.0"
+TAG = f"sdk-{VERSION}"
 LINUX = {"linux/amd64", "linux/arm64"}
 ROLES = {"southward", "northward"}
 CONSUMER_CASES = {"build", "install", "business", "same_database_restart", "rollback"}
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 INDEX_TYPES = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json"
 MANIFEST_TYPES = "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
+VERSION_LABEL = "org.opencontainers.image.version"
 REVISION_LABEL = "org.opencontainers.image.revision"
 UI_GITLINK_LABEL = "com.ng-gateway.ui.gitlink"
 
@@ -57,16 +58,6 @@ def consumer_inputs(role, commit, version, *, staged):
         release[Path(path).relative_to(fixture).as_posix()] = data
     exact_keys(release, {"Cargo.toml", "src/lib.rs"}, f"{role} standalone SDK consumer inputs")
     manifest = release["Cargo.toml"]
-    if version == VERSION:
-        approved = (Path(__file__).parent / "p01-consumers" / f"{role}.toml").read_bytes()
-        expected = tomllib.loads(manifest.decode())
-        serde = expected["dependencies"]["serde"]
-        require(serde == {"version": "=1.0.229", "features": ["derive"]},
-                "The frozen P01 consumer changed its direct serde declaration")
-        serde["version"] = "1.0.229"
-        require(tomllib.loads(approved.decode()) == expected,
-                f"The approved {role} manifest may update only the frozen serde requirement")
-        manifest = approved
     dependencies = tomllib.loads(manifest.decode())["dependencies"]
     for name in ("ng-gateway-sdk", "ng-gateway-models"):
         if name == "ng-gateway-models" and name not in dependencies:
@@ -121,23 +112,6 @@ def frozen_commit(checkout=ROOT):
                                            text=True, timeout=15),
             "The installed UI checkout differs from the frozen gitlink")
     return commit
-
-
-def publication_commit():
-    """Resolve the actual published revision while later approval files evolve."""
-    release = read_ledger()["effective_scope"]["public_sdk_release"]
-    approved = release.get("frozen_commit")
-    return frozen_commit() if approved is None else verify_frozen_ancestor(approved)
-
-
-def download_packages(directory):
-    """Fetch the registry's original archive bytes without a Cargo cache."""
-    directory.mkdir()
-    for name in PACKAGES:
-        filename = f"{name}-{VERSION}.crate"
-        _, contents = request(f"https://static.crates.io/crates/{name}/{filename}")
-        with (directory / filename).open("xb") as output:
-            output.write(contents)
 
 
 def indexed_version(name, version):
@@ -218,6 +192,7 @@ def public_manifests(index, commit, *, tag=TAG, ui_commit=None):
         labels = runtime.get("Labels") if isinstance(runtime, dict) else None
         require(isinstance(labels, dict) and labels.get(REVISION_LABEL) == commit,
                 f"Public {platform} SDK image lacks revision {commit}")
+        require(labels.get(VERSION_LABEL) == VERSION, f"Public {platform} SDK image has the wrong version")
         if ui_commit is not None:
             require(labels.get(UI_GITLINK_LABEL) == ui_commit, f"Public {platform} SDK image differs from its UI gitlink")
     return children, manifests, blob_url, authorization
@@ -234,8 +209,8 @@ def verify_publication(result, source_sha256):
     children = image.get("manifests", {})
     exact_keys(children.keys(), LINUX, "public SDK reference platforms")
     require(all(DIGEST.fullmatch(value) for value in children.values()), "Missing public SDK platform manifest digest")
-    commit = publication_commit()
-    require(result["source_commit"] == commit, "The public release belongs to another frozen checkout")
+    commit = frozen_commit()
+    require(result["commit"] == commit, "The public release belongs to another frozen checkout")
     check_consumers(result.get("consumers", []), index, children, commit=commit, version=VERSION, staged=False)
     if "release_inputs_sha256" in result:
         from build_receipt import source_identity

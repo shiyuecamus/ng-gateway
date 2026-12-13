@@ -2,7 +2,7 @@
 
 use ng_gateway_domain::ports::observation::ObservedDeviceState;
 use ng_gateway_models::{key::SnapshotScope, sample::PointSample, value::NGValue};
-use ng_gateway_sdk::ffi::allocation_observation::{AllocationCounts, HostAllocationScope};
+use ng_gateway_sdk::measurement::{AllocationCounts, HostAllocationScope};
 use std::{
     alloc::Layout,
     env,
@@ -14,7 +14,7 @@ use std::{
     time::Instant,
 };
 
-const OUTPUT_ENV: &str = "NG_PHASE01_SNAPSHOT_READERS";
+const OUTPUT_ENV: &str = "NG_MEASURE_SNAPSHOT_READERS";
 const MAX_ROWS: usize = 8192;
 static CAPTURE: OnceLock<Option<Capture>> = OnceLock::new();
 
@@ -75,7 +75,7 @@ pub(crate) fn observe(
         return;
     };
     current.record(label, "read");
-    if label == "phase01-0" {
+    if label == "foundation-0" {
         if let Some(held) = retained.as_ref() {
             if let Some(original) = held.sample() {
                 original.record(label, "held");
@@ -154,7 +154,7 @@ impl Reading {
     fn record(self, label: &str, stage: &'static str) {
         let Some(owner) = capture() else { return };
         let Some(reader) = label
-            .strip_prefix("phase01-")
+            .strip_prefix("foundation-")
             .and_then(|text| text.parse().ok())
         else {
             return;

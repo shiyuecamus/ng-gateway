@@ -634,7 +634,7 @@ fn metadata() -> DriverSchemas {
 ng_gateway_sdk::ng_driver_factory!(
     name = "Independent Modbus Consumer",
     description = "Reads and writes one holding register through the public SDK",
-    driver_type = "phase01-reference-modbus",
+    driver_type = "foundation-reference-modbus",
     component = RegisterReader,
     metadata_fn = metadata,
     model_convert = Configuration

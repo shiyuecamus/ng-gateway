@@ -63,7 +63,7 @@ def observer_inputs(registry):
                                                 "observe_zero_rules.py", "observe_mapped_json.py", "ingress.py")),
         *(PROTOCOL_TESTS / name for name in ("native_protocol_fixtures.py", "mqtt_ack_relay.py",
                                              "fixtures/peers/modbus_tcp.c")),
-        ROOT / registry["baseline_reference"]["observer_sources"]["fan_out"],
+        Path(__file__).with_name("stage_observer.py"),
     }
 
 
@@ -107,7 +107,7 @@ def relay(directory, broker_port, shape):
 
 def plan_for(directory, role, inputs, products, shape, recipe, mqtt):
     # A fresh local database cannot resume another benchmark round's persistent broker session.
-    client_prefix = "p01" + sha256(directory.name.encode()).hexdigest()[:16]
+    client_prefix = "foundation" + sha256(directory.name.encode()).hexdigest()[:16]
     return {
         "role": role, "points": 1, "period_ms": recipe["period_ms"], "source_sha256": inputs["source_sha256"],
         **selection_contract(inputs),
@@ -213,7 +213,7 @@ def read_round(directory, role, inputs, products, shape, recipe, broker_port):
     queue = read_receipt(output / "delivery-queues.json")
     apps = [item["id"] for item in queue["apps"]]
     require(len(apps) == len(set(apps)) == shape["destinations"]
-            and [item["name"] for item in queue["apps"]] == [f"p01-fan-out-{lane}" for lane in range(len(apps))],
+            and [item["name"] for item in queue["apps"]] == [f"foundation-fan-out-{lane}" for lane in range(len(apps))],
             "The delivery observation does not cover the selected independent destinations")
     actor = actor_attempts(trace, set(apps))
     observed = [independent_receipts(directory / "broker" / f"lane-{lane}.jsonl", lane,
@@ -286,7 +286,7 @@ def compare_builds(configurations, registry, *, archived=False):
 
 def summary(index, observations, registry):
     return {
-        "phase": "P01", "scope": list(SCOPES), "profile": registry["host_profile"],
+        "suite": "foundation", "scope": list(SCOPES), "profile": registry["host_profile"],
         "source_sha256": index["source_sha256"]["candidate"], "baseline_commit": index["baseline_commit"],
         "baseline_source_sha256": index["source_sha256"]["baseline"],
         "baseline_overlay_sha256": index["baseline_overlay_sha256"], "compiler": index["compiler"],
@@ -445,7 +445,7 @@ def main():
         registry = read_receipt(REGISTRY)
         selected = [shape for shape in shapes(registry) if shape["destinations"] in args.destinations] \
             if args.destinations else None
-        with TemporaryDirectory(prefix="p01-delivery-", dir=ROOT / "target") as temporary:
+        with TemporaryDirectory(prefix="foundation-delivery-", dir=ROOT / "target") as temporary:
             directory = Path(temporary)
             result = paired_delivery(directory / WORK_DIRECTORY, registry, args.modbus_peer.resolve(strict=True),
                                      args.validator.resolve(strict=True), selected=selected, pairs=args.pairs)

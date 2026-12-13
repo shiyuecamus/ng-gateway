@@ -8,18 +8,21 @@ from statistics import median
 import subprocess
 
 from build_receipt import source_identity
-from check import ROOT, digest, read_ledger, require, unique_object
+from check import ROOT, digest, require, unique_object
 from execution import MAXIMUM_LOG_BYTES
 from performance.ingress import ingress_samples
 
-RECEIPT_ENV = "NG_GATEWAY_P01_MODBUS_PAIR_RECEIPT"
+RECEIPT_ENV = "NG_GATEWAY_MODBUS_PAIR_RECEIPT"
+REFERENCE = {
+    "root": "4a60f5659dea89761e947d323e8a271a7924fef1",
+    "ui": "e8791646573211ea979dce0b1c69499b19da1568",
+    "freeze_sha256": "a07da52b712c650d795e2af0f5b764ab6c70c401b7b0fe978c05e00ccb816d08"
+}
+FROZEN_PRODUCT = "f96e681e65d67238898affaa2caae858a83c048b"
 ROUNDS = {"baseline", "candidate"}
 COLLECTION = "ng-gateway-core/src/southward/ingress/collection.rs"
 OBSERVER = "ng-gateway-core/src/performance_observer.rs"
-ARCHIVED_INGRESS = Path(__file__).resolve().with_name("archive") / "p00-ingress.json"
-require(digest(ARCHIVED_INGRESS) == "3aff0c30bd3fea1ceeeaa26cdb1954399a79e766095d1c24c9bd4b907474614d",
-        "Frozen ingress feature manifest changed")
-FROZEN_OBSERVATION_FEATURE, = json.loads(ARCHIVED_INGRESS.read_bytes())["cargo_features"]
+FROZEN_OBSERVATION_FEATURE = "ng-gateway-bin/phase01-observation"
 ACTIVE_ABI_HEADER = "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h"
 FROZEN_ABI_HEADER = "ng-gateway-sdk/abi/ng_gateway_plugin_v1.h"
 RAW_FILES = {"ingress.tsv", "peer.jsonl", "start.prom", "end.prom", "process-resources.json", "terminal.json"}
@@ -28,7 +31,7 @@ RAW_FILES = {"ingress.tsv", "peer.jsonl", "start.prom", "end.prom", "process-res
 def approved_baseline(registry):
     """Use the Git reference approved independently of the workload recipe."""
     reference = registry["baseline_reference"]
-    approved = read_ledger()["base"]
+    approved = REFERENCE
     require(reference["gateway_commit"] == approved["root"] and reference["ui_commit"] == approved["ui"],
             "The performance recipe must use the approved immutable Gateway and UI commits")
     return approved["root"]
@@ -288,7 +291,7 @@ def verify_pairs(index, registry, sources):
                 and len(order) == 2 and order != previous,
                 "Fixed Modbus pairs must have unique coordinates and alternating execution order")
         for name in order:
-            frame, trace_digest, binding = one_round(pair["results"][name], f"p01-{number}-{name}",
+            frame, trace_digest, binding = one_round(pair["results"][name], f"foundation-{number}-{name}",
                                                      observer, topology, paths[name], manifests[name])
             round_bindings.append(binding)
             require(trace_digest not in trace_digests, "Repeated fixed Modbus ingress trace")

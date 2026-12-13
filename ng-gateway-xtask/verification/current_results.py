@@ -1,8 +1,7 @@
-"""Capture and verify a single current Phase-01 result summary."""
+"""Capture and verify a single current foundation result summary."""
 
 from contextlib import nullcontext
 from datetime import UTC, datetime
-from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -20,16 +19,16 @@ from architecture.capture_native_test_macros import (
 )
 from architecture.capture_semantic import ANALYSIS_TIMEOUT_SECONDS, FIXTURE_TIMEOUT_SECONDS
 from check import (COMMANDS_BY_GATE, DIRECTORY, PLAN_COMMANDS, PLAN_INVARIANTS, PLAN_RULES, PLAN_SOURCE_ITEMS, ROOT, SHA256,
-                   digest, exact_keys, read_ledger, require, source_bindings_identity, unique_object)
+                   digest, exact_keys, require, source_bindings_identity, unique_object)
 from command_receipt import COMMAND_TIMEOUT_SECONDS, command_inputs, read_json, record, verify_command, worker_outcome
 from execution import CONTRACT_RULES_ENV, RECEIPT_ENV, WORKER_ROOT_ENV, execute
 import legal_cargo
 from architecture.native_test_cases import CATALOGUE_ENV as NATIVE_TESTS_ENV, capture as capture_native_cases
 from source_policy import OBLIGATIONS
-from performance.snapshot_checkout import checkout_digest
+from checkout import checkout_digest
 
 SEMANTIC_ENV = "NG_GATEWAY_SEMANTIC_EVIDENCE"
-TEST_LAYOUT_ENV = "NG_GATEWAY_P01_TEST_LAYOUT_EVIDENCE"
+TEST_LAYOUT_ENV = "NG_GATEWAY_TEST_LAYOUT_EVIDENCE"
 TEST_RESULT = re.compile(rb"^test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;")
 
 
@@ -38,7 +37,7 @@ def target():
 
 
 def summary_path():
-    return target() / "phase-01" / "current-results.json"
+    return target() / "foundation" / "current-results.json"
 
 
 def read(path):
@@ -68,8 +67,7 @@ def identity(scratch, name):
     inputs = workspace_inputs(scratch / name, input_paths())
     verification = {path.relative_to(ROOT).as_posix(): digest(path) for path in command_inputs("contracts")
                     if path.relative_to(ROOT).as_posix() not in inputs}
-    decisions = json.dumps(read_ledger()["decisions"], sort_keys=True, separators=(",", ":")).encode()
-    verification["ledger.json#decisions"] = sha256(decisions).hexdigest()
+    verification["source_policy.py"] = digest(DIRECTORY / "source_policy.py")
     return {"source_sha256": source_identity(inputs), "toolchain": toolchain(),
             "source_bindings_sha256": source_bindings_identity(),
             "verification_inputs_sha256": source_identity(verification), "ui_checkout": ui_checkout()}, inputs
@@ -81,7 +79,7 @@ def source_claims(gate):
 
 def completed_claims(command, report):
     """Read the actual coverage already validated by the normal command verifier."""
-    gate = command.split()[2]
+    gate = command.split()[3]
     expected = source_claims(gate)
     if gate != "architecture":
         sources = report["source_items"]
@@ -109,6 +107,17 @@ def unresolved(report):
                 if case["state"] != "PASSED"]
     if failures:
         remaining["cases"] = failures
+    layout = report.get("module_layout") or {}
+    for name, proof in (("default", report.get("compiled_use_sites")),
+                        ("test", layout.get("compiled_test_use_sites"))):
+        findings = (proof or {}).get("findings", [])
+        if findings:
+            remaining.setdefault("rust_use_sites", {})[name] = {
+                "count": len(findings),
+                "locations": [{key: row[key] for key in ("rule", "rule_id", "file", "line", "column",
+                                                         "cargo_root", "expected_name") if key in row}
+                              for row in findings[:256]],
+            }
     if "family_reports" in report:
         remaining["architecture_findings"] = {
             family: {
@@ -117,7 +126,6 @@ def unresolved(report):
             }
             for family, counts in report["family_reports"].items()
         }
-        remaining["function_name_reviews"] = report["selected_function_name_reviews"]
         native = report["native_reviews"]
         remaining["native_reviews"] = {"accepted": len(native["accepted"]), "rejected": len(native["rejected"]),
                                        "unreviewed_sites": native["unreviewed_sites"]}
@@ -130,9 +138,15 @@ def summarize(command, output, common):
     outer, snapshot = read(terminal), read(manifest)
     require(all(snapshot["inputs_sha256"].get(name) == sha for name, sha in common.items()),
             f"The command used another checkout snapshot: {command}")
-    gate = command.split()[2]
+    gate = command.split()[3]
     observed = {"command": command, "exit_code": outer["exit_code"], "state": outer["state"],
                 "worker_exit": None, "coverage": "incomplete", "report_sha256": None}
+    if gate == "architecture" and outer["exit_code"] != 0:
+        stderr = output / "command.stderr"
+        if stderr.is_file() and stderr.stat().st_size <= MAXIMUM_LOG_BYTES:
+            errors = [line for line in stderr.read_text(errors="replace").splitlines() if "Error:" in line]
+            if errors:
+                observed["diagnostic"] = errors[-1][:512].replace(str(ROOT) + "/", "")
     try:
         report = stdout
         payload = None
@@ -152,12 +166,12 @@ def summarize(command, output, common):
                 observed["rule_reviews"] = {
                     rule: {**families[rule[:2]]["rules"][rule],
                            "cases_qualified": rule in payload["qualified_rule_ids"]}
-                    for rule in ("FD001", "FD004", "FD005", "RS007")
+                    for rule in ("FD004", "FD005", "RS007")
                 }
             if "cases" in payload:
                 observed["cases"] = {"passed": payload["passed"], "registered": len(payload["cases"])}
             if gate == "system":
-                for field in ("native_abi_layout", "publication"):
+                for field in ("native_abi_layout", "retired_paths"):
                     if field in payload:
                         observed[field] = payload[field]
             if gate == "performance" and (mapping := payload.get("mapped_json")) is not None:
@@ -287,7 +301,7 @@ def capture_semantics(scratch, target_dir):
     output = scratch / "compiled-scopes"
     output.mkdir()
     args = [sys.executable, "-B", str(DIRECTORY / "architecture/capture_semantic.py"), str(executable),
-            str(DIRECTORY / "architecture/semantic-queries.json"), str(output), "--qualify-rules"]
+            str(DIRECTORY / "architecture/semantic.toml"), str(output), "--qualify-rules"]
     terminal = execute(args, output, target_dir, ANALYSIS_TIMEOUT_SECONDS + FIXTURE_TIMEOUT_SECONDS + 100,
                        separate_stderr=True)
     if terminal["state"] != "PASSED":
@@ -297,7 +311,8 @@ def capture_semantics(scratch, target_dir):
     os.environ[SEMANTIC_ENV] = str(output)
     qualification = read(output / "rule-qualification-terminal.json")
     callers = read(output / "function-callers.json")["report"]["files"]
-    return {"state": "PASSED", "exit_code": 0, "inference_sha256": digest(output / "inference.json"),
+    return {"state": "PASSED" if qualification["exit_code"] == 0 else "INCOMPLETE",
+            "exit_code": terminal["exit_code"], "inference_sha256": digest(output / "inference.json"),
             "cargo_events_sha256": digest(cargo_log),
             "reviewed_call_sites": sum(len(file["results"]) for file in callers),
             "fixture_qualification_exit": qualification["exit_code"]}
@@ -316,7 +331,7 @@ def capture_test_macros(scratch, target_dir, build, catalogue):
     require(terminal["exit_code"] in (0, 1) and terminal["state"] in {"PASSED", "FAILED"},
             "The native macro inventory command did not finish")
     inventory_report = read(inventory / "command.log")
-    require(inventory_report["phase"] == "P01" and inventory_report["scope"] == "first_party_architecture",
+    require(inventory_report["suite"] == "foundation" and inventory_report["scope"] == "first_party_architecture",
             "The native macro inventory belongs to a different command")
     evidence = capture_for_release(tool=target_dir / "debug" / "ng-gateway-semantic",
                                    build=build, architecture=inventory_report, catalogue=catalogue,
@@ -341,7 +356,7 @@ def capture_test_layout(scratch, target_dir):
     output = scratch / "compiled-test-layout"
     output.mkdir()
     args = [sys.executable, "-B", str(DIRECTORY / "architecture/capture_semantic.py"), str(executable),
-            str(DIRECTORY / "architecture/test-layout-queries.json"), str(output), "--test-layout"]
+            str(DIRECTORY / "architecture/semantic.toml"), str(output), "--test-layout"]
     terminal = execute(args, output, target_dir, ANALYSIS_TIMEOUT_SECONDS + 120, separate_stderr=True)
     if terminal["state"] != "PASSED":
         detail = (output / "command.stderr").read_text(errors="replace").strip().splitlines()
@@ -404,12 +419,17 @@ def capture_storage(output, target_dir, retained):
     require(parent.is_absolute() and target_dir in parent.parents and parent.resolve() == parent,
             "Current verification output escaped the build target")
     parent.mkdir(parents=True, exist_ok=True)
-    return nullcontext(mkdtemp(prefix="phase-one-", dir=parent))
+    return nullcontext(mkdtemp(prefix="qualification-", dir=parent))
 
 
-def capture():
-    """Run the seven normal commands on one shared Release, keeping raw receipts when requested."""
-    output = summary_path()
+ARCHITECTURE_GATES = ("contracts", "architecture", "audit")
+
+
+def capture(*, architecture_only=False):
+    """Execute related commands on one shared Release. A scoped run never replaces full results."""
+    suite = "architecture" if architecture_only else "foundation"
+    gates = ARCHITECTURE_GATES if architecture_only else tuple(COMMANDS_BY_GATE)
+    output = target() / suite / "current-results.json" if architecture_only else summary_path()
     output.parent.mkdir(parents=True, exist_ok=True)
     target_dir = target()
     old = {key: os.environ.get(key) for key in (
@@ -426,7 +446,7 @@ def capture():
             release = scratch / "release"
             release.mkdir()
             path = release / "build-receipt.json"
-            result = {"schema_version": 1, "phase": "P01", "at_utc": datetime.now(UTC).isoformat(), **current}
+            result = {"schema_version": 1, "suite": suite, "at_utc": datetime.now(UTC).isoformat(), **current}
             try:
                 prior = None
                 if old[RECEIPT_ENV]:
@@ -450,8 +470,8 @@ def capture():
                 result["release"] = {"exit_code": terminal.get("exit_code"), "state": "UNVERIFIED",
                                      "source_sha256": current["source_sha256"], "cargo_events_sha256": None,
                                      "detail": str(failure).replace(str(scratch) + "/", "")}
-                result["commands"] = [{"command": command, "exit_code": None, "state": "NOT_RUN",
-                                       "coverage": "incomplete"} for command in COMMANDS_BY_GATE.values()]
+                result["commands"] = [{"command": COMMANDS_BY_GATE[name], "exit_code": None, "state": "NOT_RUN",
+                                       "coverage": "incomplete"} for name in gates]
                 return save_current(output, result)
             build = read(path)
             require(all(build[key] == current[key] for key in ("source_sha256", "toolchain", "source_bindings_sha256")),
@@ -473,12 +493,12 @@ def capture():
                     native = {"state": "UNVERIFIED", "detail": str(failure).replace(str(ROOT) + "/", "")}
             os.environ.pop(SEMANTIC_ENV, None)
             semantic = capture_semantics(scratch, target_dir)
-            if catalogue is not None and semantic["state"] == "PASSED":
+            if catalogue is not None and semantic.get("inference_sha256"):
                 try:
                     native["test_macros"] = capture_test_macros(scratch, target_dir, path, catalogue)
                 except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as failure:
                     native["test_macros"] = {"state": "UNVERIFIED", "detail": str(failure).replace(str(ROOT) + "/", "")}
-            if semantic["state"] == "PASSED":
+            if semantic.get("inference_sha256"):
                 semantic["test_layout"] = capture_test_layout(scratch, target_dir)
             directory = scratch / "legal-cargo"
             cargo_profiles = {"state": "UNVERIFIED"}
@@ -494,7 +514,7 @@ def capture():
                 quality = {"detail": str(failure).replace(str(scratch) + "/", "")}
             reports = {}
             # The architecture entry reuses the actual OPC UA compiler cases from Contracts.
-            order = ["contracts", *(name for name in COMMANDS_BY_GATE if name != "contracts")]
+            order = ["contracts", *(name for name in gates if name != "contracts")]
             for name in order:
                 command = COMMANDS_BY_GATE[name]
                 try:
@@ -512,7 +532,7 @@ def capture():
             result.update(release={"exit_code": code, "source_sha256": build["source_sha256"],
                                    "cargo_events_sha256": build["cargo_events_sha256"], "tests": test_totals(release),
                                    "ui_tree": build.get("external_inputs", {}).get("ui_tree")},
-                          commands=[reports[name] for name in COMMANDS_BY_GATE],
+                          commands=[reports[name] for name in gates],
                           native_tests=native, semantic_scopes=semantic, cargo_profiles=cargo_profiles,
                           quality_checks=quality)
             if after != current:
@@ -526,23 +546,17 @@ def capture():
                 os.environ[key] = value
 
 
-def verify_structure(result, current, *, commands=PLAN_COMMANDS):
+def verify_structure(result, current, *, commands=PLAN_COMMANDS, suite="foundation"):
     """Validate source and command identities in the retained summary without raw artifacts."""
     require(not result.get("input_changes"),
-            "Phase-01 inputs changed during the recorded run: " + ", ".join(result.get("input_changes", ())))
-    require(result["schema_version"] == 1 and result["phase"] == "P01"
+            "foundation inputs changed during the recorded run: " + ", ".join(result.get("input_changes", ())))
+    require(result["schema_version"] == 1 and result["suite"] == suite
             and all(result.get(key) == value for key, value in current.items()),
             "Current result summary is from different source or toolchain inputs")
     release = result["release"]
     rows = result["commands"]
     exact_keys((row["command"] for row in rows), commands, "current command result set")
-    frozen = result.get("frozen_nonperformance")
-    if frozen is not None:
-        from release.public_release import publication_commit
-
-        require(frozen["commit"] == publication_commit() and
-                all(SHA256.fullmatch(frozen[field]) for field in ("source_sha256", "verification_inputs_sha256")),
-                "The retained non-performance evidence is for another product or verification identity")
+    require("frozen_nonperformance" not in result, "Mixed source qualification is not supported")
     require(release["source_sha256"] == current["source_sha256"], "Current shared Release uses different source inputs")
     if release.get("state") == "UNVERIFIED":
         require(release["cargo_events_sha256"] is None and release["detail"]
@@ -557,7 +571,7 @@ def verify_structure(result, current, *, commands=PLAN_COMMANDS):
             require(row["state"] == "PASSED" and type(row["exit_code"]) is int and row["exit_code"] == 0
                     and bool(SHA256.fullmatch(row.get("report_sha256") or "")),
                     f"Complete coverage lacks a verified successful result: {row['command']}")
-            gate = row["command"].split()[2]
+            gate = row["command"].split()[3]
             if gate != "architecture":
                 require(type(row.get("worker_exit")) is int and row["worker_exit"] == 0,
                         f"Complete coverage lacks a successful {gate} worker")
@@ -570,58 +584,35 @@ def verify_structure(result, current, *, commands=PLAN_COMMANDS):
                        f"{gate} verified invariants")
 
 
-def combine_frozen_local(frozen, frozen_identity, local, system_log, publication, performance, current):
-    """Assemble the normal outcomes from the same product and the current Performance decision."""
-    from release.public_release import publication_commit, verify_publication
-    from system.verify_foundation import registered_cases
-
-    commands = PLAN_COMMANDS - {COMMANDS_BY_GATE["system"], COMMANDS_BY_GATE["performance"]}
-    verify_structure(frozen, frozen_identity, commands=commands)
-    recorded = {row["command"]: row for row in frozen["commands"]}
-    retained = {COMMANDS_BY_GATE[name] for name in ("config", "schema")
-                if recorded[COMMANDS_BY_GATE[name]]["coverage"] == "complete"}
-    verify_structure(local, current, commands=commands - retained)
-    commit = publication_commit()
-    records = [json.loads(line) for line in system_log.read_text().splitlines() if line.startswith("{")]
-    (system,) = [record for record in records if record.get("phase") == "P01"]
-    require(system["state"] == "PASSED" and system["exit_code"] == 0 and system["coverage"] == "complete"
-            and system["scope"] == "current_registered_baseline_cases"
-            and system["passed"] == len(registered_cases())
-            and system["missing_source_scenarios"] == [] and system["invariants_outside_registry"] == []
-            and system["failed_cases"] == {} and all(not system[key] for key in (
-                "environment_stop", "runner_error",
-            )), "The frozen System input is not a completed normal command")
-    abi = system["native_abi_layout"]
-    require(abi["structures"] > 0 and abi["field_offsets"] > 0 and SHA256.fullmatch(abi["cargo_events_sha256"]),
-            "The frozen System outcome lacks the actual C and Rust layout")
-    verify_publication(publication, frozen_identity["source_sha256"])
-    system_row = {
-        "command": COMMANDS_BY_GATE["system"], "state": "PASSED", "exit_code": system["exit_code"],
-        "worker_exit": 0, "scope": system["scope"], "coverage": system["coverage"],
-        "report_sha256": digest(system_log), "native_abi_layout": abi, "publication": publication,
-        "claims": {"sources": sorted(source_claims("system")), "rules": [], "invariants": sorted(PLAN_INVARIANTS)},
-    }
-    rows = {row["command"]: row for row in (*local["commands"], system_row, performance)}
-    rows.update({name: recorded[name] for name in retained})
-    result = {
-        **local, **current, "commands": [rows[name] for name in COMMANDS_BY_GATE.values()],
-        "frozen_nonperformance": {"commit": commit, **{key: frozen_identity[key] for key in (
-            "source_sha256", "verification_inputs_sha256",
-        )}, "retained_commands": sorted({system_row["command"], *retained})},
-    }
-    verify_structure(result, current)
-    return result
+def qualify_architecture():
+    result = capture(architecture_only=True)
+    with TemporaryDirectory(dir=target()) as scratch:
+        current, _ = identity(Path(scratch), "recheck")
+    verify_structure(result, current, commands={COMMANDS_BY_GATE[key] for key in ARCHITECTURE_GATES},
+                     suite="architecture")
+    require_terminals(result)
+    require_quality(result)
+    print("Architecture qualified on current workspace sources. Performance and external suites are separate.")
 
 
-def require_complete_commands(result):
+def require_terminals(result):
     require(not result.get("input_changes"),
-            "Phase-01 inputs changed during the recorded run: " + ", ".join(result.get("input_changes", ())))
+            "foundation inputs changed during the recorded run: " + ", ".join(result.get("input_changes", ())))
     release = result["release"]
     require(release.get("state") != "UNVERIFIED" and release["exit_code"] == 0,
             "The current shared Release failed: " + release.get("detail", f"exit {release['exit_code']}"))
+    semantic = result.get("semantic_scopes", {})
+    require(semantic.get("state") == "PASSED" and semantic.get("fixture_qualification_exit") == 0,
+            "Compiler evidence is incomplete: " + str(semantic.get("detail") or f"fixture exit {semantic.get('fixture_qualification_exit')}"))
     remaining = [f"{row['command']} (exit {row['exit_code']})"
                  for row in result["commands"] if row["coverage"] != "complete"]
     require(not remaining, "Current commands are incomplete: " + ", ".join(remaining))
+
+
+def require_complete_commands(result):
+    require(result["suite"] == "foundation", "Scoped results cannot certify the complete foundation")
+    exact_keys((row["command"] for row in result["commands"]), PLAN_COMMANDS, "complete command inventory")
+    require_terminals(result)
     from performance.observe_dirty import approved_baseline_limits
     from performance.observe_zero_rules import REGISTRY
 
@@ -643,6 +634,15 @@ def require_complete_commands(result):
                     and row["original_pair_subset"] == {"valid_pairs": pairs, **limit["original_pair_subset"]}
                     and row["throughput_ratio"] is None and row["confirmed_throughput_ratio"] is None,
                     "An approved fixed-change exception lacks its actual candidate or historical result")
+    require_quality(result)
+    ui = result.get("ui_checkout", {})
+    require(ui.get("clean") is True and ui.get("head") == ui.get("gitlink")
+            and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", ui.get("head") or ""),
+            "Current UI checkout must match the clean recorded Gitlink")
+
+
+def require_quality(result):
+    release = result["release"]
     totals = release.get("tests", {})
     require(totals.get("suites", 0) > 0 and totals.get("passed", 0) > 0 and totals.get("failed") == 0,
             "Current Release lacks its successful workspace test results")
@@ -651,10 +651,6 @@ def require_complete_commands(result):
             and all(row.get("roots", 0) > 0 and row.get("units", 0) > 0
                     and SHA256.fullmatch(row.get("events_sha256", "")) for row in profiles["profiles"].values()),
             "Current Release lacks the four strict Clippy profile outcomes")
-    ui = result.get("ui_checkout", {})
-    require(ui.get("clean") is True and ui.get("head") == ui.get("gitlink")
-            and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", ui.get("head") or ""),
-            "Current UI checkout must match the clean recorded Gitlink")
     checks = result.get("quality_checks", {})
     for name in ("fmt", "ui_artifact", "ui_lint", "ui_unit", "ui_typecheck", "ui_e2e_typecheck"):
         row = checks.get(name, {})
@@ -671,7 +667,7 @@ def verify(*, required=False):
     """Read the actual current result summary and report any incomplete gates."""
     output = summary_path()
     if not output.is_file():
-        require(not required, "Current Phase-01 results are missing. Run check.py --run from the main checkout")
+        require(not required, "Current foundation results are missing. Run check.py --run from the main checkout")
         return None
     result = read(output)
     with TemporaryDirectory(prefix="source-", dir=output.parent) as directory:
@@ -679,12 +675,6 @@ def verify(*, required=False):
     verify_structure(result, current)
     if required:
         require_complete_commands(result)
-        from release.public_release import verify_publication
-
-        system = next(row for row in result["commands"] if row["command"] == COMMANDS_BY_GATE["system"])
-        frozen = result.get("frozen_nonperformance")
-        source = result["release"]["source_sha256"] if frozen is None else frozen["source_sha256"]
-        release_sources = verify_publication(system.get("publication"), source)
         sources = {identity for row in result["commands"] for identity in row["claims"]["sources"]}
-        exact_keys(sources | release_sources, PLAN_SOURCE_ITEMS, "verified Phase-01 source items")
+        exact_keys(sources, PLAN_SOURCE_ITEMS, "verified source items")
     return result

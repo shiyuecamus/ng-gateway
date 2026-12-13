@@ -36,6 +36,7 @@ fn install(
             .map_err(|_| DriverError::DataAdmission)?;
     // SAFETY: The exact installed provider remains alive while its borrowed table is retained.
     let sdk = HostBudgetProvider::retained_sdk(&budget).map_err(|_| DriverError::DataAdmission)?;
+    // SAFETY: The test keeps the control provider alive until the native progress adapter has retained it.
     let native = unsafe { NativeControlProgress::from_abi(provider.callbacks(), &sdk) }
         .map_err(|_| DriverError::DataAdmission)?;
     Ok((provider, native))

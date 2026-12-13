@@ -112,12 +112,14 @@ impl NorthwardLoader {
     pub fn set_max_level(&self, plugin_id: i32, level: u8) -> bool {
         self.registry
             .get(&plugin_id)
+            // SAFETY: The registry entry retains the verified image while invoking its level callback.
             .is_some_and(|entry| unsafe { (entry.set_max_level)(level) == 0 })
     }
     /// Apply a log threshold and count images that accepted it.
     pub fn set_max_level_all(&self, level: u8) -> usize {
         self.registry
             .iter()
+            // SAFETY: The registry entry retains the verified image while invoking its level callback.
             .filter(|entry| unsafe { (entry.set_max_level)(level) == 0 })
             .count()
     }
@@ -199,6 +201,7 @@ impl NorthwardLoader {
                             .capability_manifest()
                             .map_err(|error| NativeImageError::Initialization(error.to_string()))?;
                         let desired = u8::from(logging.overrides().effective_global_level());
+                        // SAFETY: The verified factory image is still resident and desired is a valid logging level.
                         if unsafe { set_max_level(desired) } != 0 {
                             return Err(NativeImageError::Initialization(
                                 "plugin rejected its initial log level".into(),

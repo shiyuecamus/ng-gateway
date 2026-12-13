@@ -20,7 +20,9 @@ use ng_gateway_sdk::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Error as JsonError, Map, Value};
-use std::{collections::BTreeMap, num::NonZeroU64, sync::Arc};
+#[cfg(ng_measurement)]
+use std::num::NonZeroU64;
+use std::{collections::BTreeMap, sync::Arc};
 use thiserror::Error;
 
 /// One mapping rule: write `expr(input)` into `out_path`.
@@ -196,6 +198,7 @@ pub enum MappingError {
 #[derive(Debug, Clone)]
 pub struct CompiledMappedJson {
     /// Identifies this compiled activation when the isolated encoder observation is enabled.
+    #[cfg(ng_measurement)]
     pub(crate) activation_trace: Option<NonZeroU64>,
     rules: Arc<[CompiledRule]>,
     conflict_policy: OutPathConflictPolicy,
@@ -359,6 +362,7 @@ impl CompiledMappedJson {
 
         let dependency = MappingDependency::analyze(out.iter().map(|rule| &rule.compiled));
         Ok(Self {
+            #[cfg(ng_measurement)]
             activation_trace: None,
             rules: Arc::from(out.into_boxed_slice()),
             conflict_policy,

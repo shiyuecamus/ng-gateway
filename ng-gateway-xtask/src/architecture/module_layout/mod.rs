@@ -34,8 +34,8 @@ use syn::{
     ItemMod, Lit, LitStr, Meta, Token,
 };
 
-const TEST_LAYOUT_ENV: &str = "NG_GATEWAY_P01_TEST_LAYOUT_EVIDENCE";
-const CARGO_PROFILE_ENV: &str = "NG_GATEWAY_P01_CARGO_PROFILE_EVIDENCE";
+const TEST_LAYOUT_ENV: &str = "NG_GATEWAY_TEST_LAYOUT_EVIDENCE";
+const CARGO_PROFILE_ENV: &str = "NG_GATEWAY_CARGO_PROFILE_EVIDENCE";
 const CARGO_PROFILES: [&str; 4] = [
     "workspace_default",
     "workspace_all_features",

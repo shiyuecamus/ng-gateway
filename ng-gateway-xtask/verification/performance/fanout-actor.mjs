@@ -9,7 +9,7 @@ export async function installDestinations(api, token, fixture, devices, upload, 
   const payloadLimit = ['sparse_dirty', 'fixed_dirty'].includes(fixture.scope) ? 32768 : 262144;
   const plugin = (await api('GET', '/api/plugin/list', undefined, token)).find(row => row.pluginType === 'thingsboard');
   if (!plugin) throw new Error('The installed ThingsBoard image was absent');
-  const names = fixture.ports.map((_, index) => 'p01-fan-out-' + index);
+  const names = fixture.ports.map((_, index) => 'foundation-fan-out-' + index);
   for (let index = 0; index < names.length; ++index) {
     const created = await api('POST', '/api/northward-app', {
       pluginId: plugin.id, name: names[index],

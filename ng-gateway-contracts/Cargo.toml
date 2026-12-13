@@ -20,3 +20,6 @@ validator.workspace = true
 
 [dev-dependencies]
 schemars = "=1.1.0"
+
+[lints]
+workspace = true

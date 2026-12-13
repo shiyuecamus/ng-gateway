@@ -1,5 +1,5 @@
 [package]
-name = "p01_semantic_shapes"
+name = "foundation_semantic_shapes"
 version = "0.0.0"
 edition = "2021"
 publish = false

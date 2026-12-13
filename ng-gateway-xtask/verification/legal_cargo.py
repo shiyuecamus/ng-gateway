@@ -11,7 +11,7 @@ from build_receipt import SCOPED_BUILD_TIMEOUT_SECONDS, BuildReceipt, build_even
 from check import ROOT, digest, require, unique_object
 from execution import MAXIMUM_LOG_BYTES, execute, save
 
-ENVIRONMENT = "NG_GATEWAY_P01_CARGO_PROFILE_EVIDENCE"
+ENVIRONMENT = "NG_GATEWAY_CARGO_PROFILE_EVIDENCE"
 BENCHMARK = "ng-gateway-bench"
 PROFILES = {
     "workspace_default": ("--workspace",),
@@ -102,6 +102,7 @@ def inspect_profile(profile, directory, packages, build):
                  and packages[row["package_id"]]["name"] == "ng-gateway-sdk"}
     observed, compiled_units, dependency_hashes = set(), set(), {}
     actual_sources = set()
+    allocator_owners = set()
     for event in events:
         if event["reason"] != "compiler-artifact" or event["package_id"] not in packages:
             continue
@@ -117,7 +118,16 @@ def inspect_profile(profile, directory, packages, build):
         require(dep_file not in compiled_units, f"Repeated Cargo unit dependency file in {profile}: {dep_file}")
         compiled_units.add(dep_file)
         dependency_hashes[dep_file.relative_to(target).as_posix()] = digest(dep_file)
+        if ROOT / "ng-gateway-sdk/src/measurement.rs" in inputs:
+            owner = Path(event["target"]["src_path"]).relative_to(ROOT).as_posix()
+            require(owner == "tests/support/src/lib.rs"
+                    or (owner == "ng-gateway-sdk/src/lib.rs" and event["profile"]["test"] is True),
+                    f"Measurement code entered a product target in {profile}: {owner}")
+            allocator_owners.add(owner)
         actual_sources.update(inputs)
+    if bench_driver is None:
+        require(allocator_owners == {"tests/support/src/lib.rs", "ng-gateway-sdk/src/lib.rs"},
+                f"Missing compiler evidence for the SDK and test allocator owners in {profile}")
     require(expected and observed == expected,
             f"{profile} omitted Cargo targets: {sorted(target[1][2] for target in expected - observed)}")
     authored = {ROOT / name for name, sha in build.manifest["inputs_sha256"].items()

@@ -68,7 +68,7 @@ def monitor_window(trace, readers, stimuli, ingress, observation):
     clients = []
     for number, reader in enumerate(readers):
         actual = encoded[number]
-        require(reader["number"] == number and reader["id"] == f"phase01-{number}"
+        require(reader["number"] == number and reader["id"] == f"foundation-{number}"
                 and reader["subscribed"] is True and reader["unsubscribed"] is True
                 and reader["error"] is None and reader["close"] == 1000
                 and reader["sequence"] == str(len(actual)) and len(reader["batches"]) == len(actual)

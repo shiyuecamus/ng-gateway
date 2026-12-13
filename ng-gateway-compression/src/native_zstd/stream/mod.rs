@@ -46,6 +46,7 @@ impl<W: Write> ZstdWriter<W> {
         }
         // Unlike estimateCCtxSize, this includes the streaming history and
         // internal input/output buffers for unknown-length level3 input.
+        // SAFETY: The size query takes a valid compression level and accesses no caller buffers.
         let bytes = checked(unsafe { zstd_sys::ZSTD_estimateCStreamSize(3) })?;
         bytes
             .checked_add(7)

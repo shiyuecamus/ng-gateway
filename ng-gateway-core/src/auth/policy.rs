@@ -104,7 +104,7 @@ impl PolicySnapshot {
 
     /// Evaluate authorization and compute the canonical SHA-256 effective permission projection
     /// key over `(policy_generation, effective_visibility_outcomes)` without hashing raw role codes
-    /// or user identifiers (P06.16, P06.20).
+    /// or user identifiers.
     pub fn effective_projection(
         &self,
         user_id: i32,
@@ -405,7 +405,7 @@ mod tests {
 
     /// Two users with distinct role names granting identical effective device monitor visibility
     /// share the exact same `cache_projection_key`, while policy generation advance or revocation
-    /// isolates the projection immediately (P06.16, P06.20).
+    /// isolates the projection immediately.
     #[test]
     fn effective_projection_shares_across_roles_and_isolates_policy_generation_or_revocation(
     ) -> Result<(), AuthError> {

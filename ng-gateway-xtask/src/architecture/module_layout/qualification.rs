@@ -9,12 +9,12 @@ use std::{
 };
 use tempfile::TempDir;
 
-const PACKAGE: &str = "phase01-module-layout-fixture";
+const PACKAGE: &str = "foundation-module-layout-fixture";
 const MANIFEST: &str = r#"
 [workspace]
 
 [package]
-name = "phase01-module-layout-fixture"
+name = "foundation-module-layout-fixture"
 version = "0.0.0"
 edition = "2021"
 "#;

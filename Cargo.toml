@@ -90,6 +90,12 @@ inputs = ["Cargo.lock", "Cargo.toml", "rust-toolchain.toml", "Cross.toml", ".car
 # Explicit optional global native toolchain values; absence and empty values differ.
 env = ["CC", "CXX", "AR", "CFLAGS", "CXXFLAGS", "LDFLAGS", "PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR", "PKG_CONFIG_SYSROOT_DIR"]
 
+[workspace.lints.rust]
+unexpected_cfgs = { level = "deny", check-cfg = ["cfg(ng_measurement)", "cfg(ng_abort_test)"] }
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
 [workspace.package]
 authors = ["shiyuecamus <shiyuecamus@gmail.com>"]
 edition = "2021"
@@ -168,16 +174,16 @@ pkcs5 = { path = "./third-party/pkcs5" }
 path = "./ng-gateway-storage"
 [workspace.dependencies.ng-gateway-error]
 path = "./ng-gateway-error"
-version = "=0.4.0"
+version = "=0.5.0"
 [workspace.dependencies.ng-gateway-utils]
 path = "./ng-gateway-utils"
 [workspace.dependencies.ng-gateway-models]
 path = "./ng-gateway-models"
-version = "=0.4.0"
+version = "=0.5.0"
 
 [workspace.dependencies.ng-gateway-plugin-wire]
 path = "./ng-gateway-plugin-wire"
-version = "=0.4.0"
+version = "=0.5.0"
 
 [workspace.dependencies.ng-gateway-plugin-runtime]
 path = "./ng-gateway-plugin-runtime"
@@ -217,7 +223,7 @@ default-features = false
 
 [workspace.dependencies.ng-gateway-sdk]
 path = "./ng-gateway-sdk"
-version = "=0.4.0"
+version = "=0.5.0"
 
 # SCL tokenization uses an audited, already resolved XML reader without async/serde.
 [workspace.dependencies.quick-xml]
@@ -563,6 +569,12 @@ opt-level = 3
 # Goal: smallest possible binary with near-peak performance.
 # Full LTO + "s" produces aggressive cross-crate DCE and inlining,
 # often yielding a binary that is BOTH smaller AND competitive with O3.
+[profile.fault-injection]
+inherits = "release"
+
+[profile.measurement]
+inherits = "release"
+
 [profile.release]
 # Optimize for size while preserving near-O2 performance.
 # Unlike "z" (which disables inlining entirely), "s" still allows

@@ -1,8 +1,10 @@
 //! Per-app event ordering and latest-state delivery with independently polled receipts.
 
 use bytes::Bytes;
+#[cfg(ng_measurement)]
 use fanout_trace::{Activity, Selected};
 use parking_lot::Mutex as ParkingLotMutex;
+#[cfg(ng_measurement)]
 pub mod fanout_trace;
 
 use super::{
@@ -438,7 +440,7 @@ impl AppActor {
         Ok(())
     }
 
-    /// Synchronously prune revoked devices and advance the authoritative route generation (P06.4).
+    /// Synchronously prune revoked devices and advance the authoritative route generation.
     pub(crate) fn revoke_scope(
         &self,
         generation: RouteGeneration,
@@ -641,7 +643,7 @@ impl AppActor {
     /// Non-blocking synchronous event admission for the shared forwarder and lifecycle reconciler.
     ///
     /// Unlike `send_data().await`, this never blocks on `DropPolicy::Block` so one slow or
-    /// full destination cannot stall lifecycle or telemetry fan-out for healthy sinks (P06.3).
+    /// full destination cannot stall lifecycle or telemetry fan-out for healthy sinks.
     pub(crate) fn try_send_data_immediate(&self, data: Arc<NorthwardData>) -> NGResult<bool> {
         self.ensure_running()?;
         let connected = self.conn_state.latest.load().phase.is_connected();
@@ -1537,6 +1539,7 @@ impl Worker {
                         }
                     };
                     let Some(request) = request else { break };
+                    #[cfg(ng_measurement)]
                     let observed = Selected::from_request(&request);
                     spawn_attempt(
                         &mut tickets,
@@ -1545,6 +1548,7 @@ impl Worker {
                         request,
                         AttemptKind::Latest,
                     );
+                    #[cfg(ng_measurement)]
                     if let Some(observed) = observed {
                         let (limit, available) = self.data_tx.mailbox_slots();
                         Activity {
@@ -1675,6 +1679,7 @@ impl Worker {
             ),
         };
         if let Some(owner) = owners.remove(&task_id) {
+            #[cfg(ng_measurement)]
             if fanout_trace::enabled() && matches!(owner.kind, AttemptKind::Latest) {
                 let (limit, available) = self.data_tx.mailbox_slots();
                 Activity {

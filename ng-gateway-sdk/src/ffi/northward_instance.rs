@@ -113,13 +113,16 @@ impl Services {
         // SAFETY: Each retained context is part of the same installing application's service bundle.
         let extension = unsafe { NativeExtensionStore::from_abi(request.extension, original) }?;
         let metadata =
+            // SAFETY: The metadata and change callbacks belong to the still-live installation request.
             unsafe { NativeRuntimeApi::from_abi(request.metadata, request.changes, original) }?;
         let observer =
+            // SAFETY: The installing host retains the observer context until the adapter acquires its own reference.
             unsafe { NativeObserver::from_abi(request.observer, original) }.map_err(|code| {
                 NorthwardError::RuntimeError {
                     reason: format!("native observer installation returned status {code}"),
                 }
             })?;
+        // SAFETY: The installing host keeps the ingress owner and callbacks live during the handoff.
         let ingress = unsafe { NativeNorthwardIngress::from_abi(request.ingress, original) }?;
         let ingress =
             Shared::try_new(original, || ingress).map_err(|_| NorthwardError::out_of_memory())?;

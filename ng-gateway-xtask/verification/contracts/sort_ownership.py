@@ -124,7 +124,7 @@ def main():
     try:
         build = json.loads(args.release_receipt.read_bytes(), object_pairs_hook=unique_object)
         events = args.release_receipt.with_name("cargo-artifacts.stdout")
-        require(build["phase"] == "P01" and build["profile"] == "release" and build["toolchain"] == toolchain()
+        require(build["suite"] == "foundation" and build["profile"] == "release" and build["toolchain"] == toolchain()
                 and build["cargo_events_sha256"] == digest(events), "Invalid Release build for sorting inputs")
         args.output.parent.mkdir(parents=True, exist_ok=True)
         current = workspace_inputs(args.output.with_name(args.output.name + "-source").with_suffix(".log"), set())

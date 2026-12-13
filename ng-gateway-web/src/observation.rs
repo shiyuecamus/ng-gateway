@@ -11,7 +11,7 @@ use std::{
     time::Instant,
 };
 
-const OUTPUT_ENV: &str = "NG_PHASE01_MONITOR_TRACE";
+const OUTPUT_ENV: &str = "NG_MEASURE_MONITOR_TRACE";
 const MAX_ROWS: usize = 65_536;
 static RECORDING: OnceLock<Option<Recorder>> = OnceLock::new();
 
@@ -99,7 +99,7 @@ impl Monitor {
     /// Record only an actual authorized workload subscription.
     pub(crate) fn subscribed(label: &str, credential: impl FnOnce() -> i64) -> Option<Self> {
         let owner = recorder()?;
-        let client = label.strip_prefix("phase01-")?.parse().ok()?;
+        let client = label.strip_prefix("foundation-")?.parse().ok()?;
         let instance = owner.generation.fetch_add(1, Ordering::Relaxed) + 1;
         let monitor = Self {
             client,

@@ -16,3 +16,6 @@ sha2.workspace = true
 syn = { workspace = true, features = ["full"] }
 hex = "0.4.3"
 tempfile.workspace = true
+
+[lints]
+workspace = true

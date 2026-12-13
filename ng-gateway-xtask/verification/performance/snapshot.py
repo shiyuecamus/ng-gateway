@@ -119,7 +119,7 @@ def verify_snapshots(output, clients, devices, physical, observation, ingress, r
     for reader, client in enumerate(clients):
         device = devices[reader]
         bodies = client["batches"]
-        require(client["number"] == reader and client["id"] == f"phase01-{reader}"
+        require(client["number"] == reader and client["id"] == f"foundation-{reader}"
                 and client["subscribed"] is True and client["unsubscribed"] is True
                 and client["error"] is None and client["close"] == 1000
                 and len(bodies) == len(encoded[reader]) and client["sequence"] == str(len(bodies)),

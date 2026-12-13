@@ -66,7 +66,7 @@ type Result<T> = GenericResult<T, Box<dyn Error>>;
 #[ignore = "paired with the isolated Core native material verification"]
 fn retain_signed_fixture_through_native_material_verification() -> Result<()> {
     let runtime =
-        PathBuf::from(env::var_os("NG_PHASE01_MMS_FIXTURE_ROOT").ok_or("missing fixture root")?);
+        PathBuf::from(env::var_os("NG_TEST_MMS_FIXTURE_ROOT").ok_or("missing fixture root")?);
     let fixture = Fixture::new(false, false)?;
     let staging = runtime.join("policy.tmp");
     let ready = runtime.join("policy.json");

@@ -100,7 +100,7 @@ mod tests {
     #[test]
     fn emits_directional_wire_and_runs_real_serde() -> Result<(), Box<dyn Error>> {
         let output =
-            env::var_os("NG_P01_CT007_SCHEMA_OUTPUT").ok_or("Missing schema output path")?;
+            env::var_os("NG_FOUNDATION_CT007_SCHEMA_OUTPUT").ok_or("Missing schema output path")?;
         let output = Path::new(&output);
         fs::create_dir(output)?;
         let on_wire = include_bytes!("../request.json");

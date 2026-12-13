@@ -133,6 +133,7 @@ async fn native_queue_retains_control_time_and_requires_its_receipt() -> Result<
     )?;
     // SAFETY: The actual host provider remains installed while the SDK retains its table.
     let sdk = HostBudgetProvider::retained_sdk(&original)?;
+    // SAFETY: The test provider retains the event bus and its context during adapter creation.
     let ingress = unsafe { NativeNorthwardIngress::from_abi(provider.callbacks(), &sdk) }?;
     let ingress = NorthwardEventSender::Native(Shared::try_new(&sdk, || ingress)?);
     let event = write_event(NGValue::UInt64(u64::MAX));
@@ -190,6 +191,7 @@ async fn native_reservation_owns_the_real_app_slot() -> Result<(), Box<dyn Error
     )?;
     // SAFETY: The installed original queue remains retained through the native reservation.
     let sdk = HostBudgetProvider::retained_sdk(&original)?;
+    // SAFETY: The ingress provider outlives the synchronous callback retention.
     let native = unsafe { NativeNorthwardIngress::from_abi(provider.callbacks(), &sdk) }?;
     let native = NorthwardEventSender::Native(Shared::try_new(&sdk, || native)?);
     sender.try_send(write_event(NGValue::Boolean(false)).into())?;

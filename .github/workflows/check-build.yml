@@ -1,6 +1,7 @@
 name: Rust CI
 
 on:
+  workflow_dispatch:
   push:
     branches: ["main"]
     paths-ignore: ["README.md"]
@@ -19,6 +20,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Select the job Cargo target
         run: printf 'CARGO_TARGET_DIR=%s/ng-gateway-semantic\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - uses: actions-rust-lang/setup-rust-toolchain@v1
@@ -28,11 +31,20 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
-      - name: Verify the Phase-01 ledger
+      - name: Build the verifier before external tests
+        run: |
+          cargo build --locked -p ng-gateway-xtask
+          echo "NG_GATEWAY_VERIFIER=$CARGO_TARGET_DIR/debug/ng-gateway-xtask" >> "$GITHUB_ENV"
+          mkdir -p target
+      - name: Run verification tool regressions
+        run: |
+          python3.13 -B -m unittest discover -s ng-gateway-xtask/tests
+          node --test ng-gateway-xtask/tests/*.mjs
+      - name: Verify source obligations
         run: python3.13 -B ng-gateway-xtask/verification/check.py --verify-bindings
       - name: Compile authored Rust and verify independent rule expectations
         run: |
-          cargo test --locked -p ng-gateway-xtask 'architecture::'
+          cargo test --locked -p ng-gateway-xtask
           cargo build --locked -p ng-gateway-xtask
           python3.13 -B ng-gateway-xtask/verification/architecture/qualify_compiler_audit.py \
             "$CARGO_TARGET_DIR/debug/ng-gateway-xtask"
@@ -66,6 +78,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Check out the recorded UI commit
         run: git -c submodule.ng-gateway-ui.url=https://github.com/shiyuecamus/ng-gateway-ui.git submodule update --init ng-gateway-ui
       - name: Select the job Cargo target
@@ -267,7 +281,7 @@ jobs:
             ng-gateway-xtask/tests/fixtures/peers/modbus_tcp.c \
             "$source/libmodbus-3.2.0/src/.libs/libmodbus.a" \
             -o "$peers/libmodbus-3.2.0-peer"
-          printf 'NG_GATEWAY_P01_MODBUS_REFERENCE_PEER=%s\n' "$peers/libmodbus-3.2.0-peer" >> "$GITHUB_ENV"
+          printf 'NG_GATEWAY_MODBUS_REFERENCE_PEER=%s\n' "$peers/libmodbus-3.2.0-peer" >> "$GITHUB_ENV"
 
       - uses: actions/setup-node@v4
         with:
@@ -288,19 +302,23 @@ jobs:
           pnpm --dir ng-gateway-ui run postinstall
           pnpm --dir ng-gateway-ui/apps/web-antd run typecheck
           pnpm --dir ng-gateway-ui run build:antd
-          store="$CARGO_TARGET_DIR/phase-01-ui"
+          store="$CARGO_TARGET_DIR/foundation-ui"
           cargo xtask stage-ui --dist-dir ng-gateway-ui/apps/web-antd/dist --out-dir "$store"
           cargo xtask verify-ui --dir "$store"
           printf 'NG_UI_ARTIFACT_STORE=%s\n' "$store" >> "$GITHUB_ENV"
           printf 'NG_UI_ARTIFACT_TREE=%s\n' "$(cat "$store/CURRENT")" >> "$GITHUB_ENV"
 
+      - name: Verify SDK package pinning and compiled C/Rust layout
+        run: |
+          cargo xtask sdk check
+          cargo xtask verify abi
       - name: Build the current semantic analyzer
         run: cargo build --locked --manifest-path ng-gateway-xtask/semantic/Cargo.toml
 
       - name: Run workspace tests
         run: |
           scope="$RUNNER_TEMP/ng-gateway-compiler-audit"
-          release="$RUNNER_TEMP/ng-gateway-phase01-release"
+          release="$RUNNER_TEMP/ng-gateway-foundation-release"
           export NG_GATEWAY_RUSTC_AUDIT_RECEIPTS="$scope/release"
           if [[ -e "$release" ]]; then
             printf '%s\n' 'Release evidence directory already exists' >&2
@@ -311,23 +329,168 @@ jobs:
           if [[ -f "$release/build-receipt.json" ]]; then
             python3.13 -B ng-gateway-xtask/verification/architecture/check_compiler_receipts.py \
               "$release/cargo-artifacts.stdout" "$scope/release" "$scope/lint-registry.txt" rustc
-            printf 'NG_GATEWAY_P01_BUILD_RECEIPT=%s/build-receipt.json\n' "$release" >> "$GITHUB_ENV"
+            printf 'NG_GATEWAY_BUILD_RECEIPT=%s/build-receipt.json\n' "$release" >> "$GITHUB_ENV"
           elif [[ "$test_status" -eq 0 ]]; then
             printf '%s\n' 'Workspace Cargo test did not produce a Release build receipt' >&2
             exit 1
           fi
           exit "$test_status"
 
-      - name: Run the seven Phase-01 commands from this Release
-        if: ${{ !cancelled() && env.NG_GATEWAY_P01_BUILD_RECEIPT != '' }}
-        env:
-          NG_GATEWAY_P01_SDK_PUBLIC_INDEX: ${{ vars.NG_GATEWAY_P01_SDK_PUBLIC_INDEX }}
-        run: python3.13 -B ng-gateway-xtask/verification/check.py --run
+      - name: Run the seven foundation commands from this Release
+        if: ${{ !cancelled() && env.NG_GATEWAY_BUILD_RECEIPT != '' }}
+        run: |
+          python3.13 -B ng-gateway-xtask/verification/check.py --run
+          python3.13 -B ng-gateway-xtask/verification/check.py --require-complete
 
-      - name: Preserve the current Phase-01 result
+      - name: Preserve the current foundation result
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
-          name: phase-01-current-results-${{ matrix.os }}
-          path: ${{ github.workspace }}/target/phase-01/current-results.json
+          name: foundation-current-results-${{ matrix.os }}
+          path: ${{ github.workspace }}/target/foundation/current-results.json
           if-no-files-found: ignore
+
+  system-qualification:
+    name: System, recovery and independent protocol peers
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    needs: [lint-build-test, architecture-fixtures]
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check out the recorded UI commit
+        run: git -c submodule.ng-gateway-ui.url=https://github.com/shiyuecamus/ng-gateway-ui.git submodule update --init ng-gateway-ui
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.21.1'
+      - uses: pnpm/action-setup@v4
+        with:
+          version: '10.28.2'
+      - name: Prepare live protocol peers and browser
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libarchive-tools libsasl2-dev protobuf-compiler cmake
+          pnpm --dir ng-gateway-ui install --frozen-lockfile --ignore-scripts
+          pnpm --dir ng-gateway-ui run postinstall
+          pnpm --dir ng-gateway-ui/apps/web-antd exec playwright install --with-deps chromium
+          pnpm --dir ng-gateway-ui run build:antd
+          cargo xtask stage-ui --dist-dir ng-gateway-ui/apps/web-antd/dist --out-dir target/e2e-ui
+          cargo xtask verify-ui --dir target/e2e-ui
+          python3.13 -B ng-gateway-xtask/tests/build_reference_peers.py --output target/reference-peers
+          python3.13 -m venv target/reference-peers/python
+          target/reference-peers/python/bin/pip install asyncua==1.1.5 -r ng-gateway-ui/apps/web-antd/tests/e2e/fixtures/broker-time-requirements.txt
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          python3.13 scripts/build-xsd-validator.py --target "$host" --output "target/xsd-validator/$host"
+          {
+            echo "NG__GENERAL__ENGINEERING__VALIDATOR_PATH=$PWD/target/xsd-validator/$host/xmllint"
+            echo "NG_GATEWAY_MODBUS_REFERENCE_PEER=$PWD/target/reference-peers/libmodbus-3.2.0-peer"
+            echo "NG_UI_ARTIFACT_STORE=$PWD/target/e2e-ui"
+            echo "NG_UI_ARTIFACT_TREE=$(cat target/e2e-ui/CURRENT)"
+          } >> "$GITHUB_ENV"
+      - name: Require a functioning user service manager
+        run: systemctl --user show-environment >/dev/null
+      - name: Run all live suites
+        run: cargo xtask verify system --suite all
+
+  performance-qualification:
+    name: Paired gateway and component performance
+    if: github.event_name == 'workflow_dispatch'
+    needs: system-qualification
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check out the recorded UI commit with baseline history
+        run: git -c submodule.ng-gateway-ui.url=https://github.com/shiyuecamus/ng-gateway-ui.git submodule update --init ng-gateway-ui
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.21.1'
+      - uses: pnpm/action-setup@v4
+        with:
+          version: '10.28.2'
+      - name: Prepare measurements and verify all required windows
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsasl2-dev protobuf-compiler cmake
+          pnpm --dir ng-gateway-ui install --frozen-lockfile --ignore-scripts
+          pnpm --dir ng-gateway-ui run postinstall
+          pnpm --dir ng-gateway-ui run build:antd
+          cargo xtask stage-ui --dist-dir ng-gateway-ui/apps/web-antd/dist --out-dir target/e2e-ui
+          cargo xtask verify-ui --dir target/e2e-ui
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          python3.13 scripts/build-xsd-validator.py --target "$host" --output "target/xsd-validator/$host"
+          python3.13 -B ng-gateway-xtask/tests/build_reference_peers.py --peer modbus --output target/reference-peers
+          export NG__GENERAL__ENGINEERING__VALIDATOR_PATH="$PWD/target/xsd-validator/$host/xmllint"
+          export NG_GATEWAY_MODBUS_REFERENCE_PEER="$PWD/target/reference-peers/libmodbus-3.2.0-peer"
+          export NG_UI_ARTIFACT_STORE="$PWD/target/e2e-ui"
+          export NG_UI_ARTIFACT_TREE="$(cat target/e2e-ui/CURRENT)"
+          cargo fetch --locked
+          cargo xtask verify performance --suite all
+
+  sdk-qualification:
+    name: SDK archives and dual Linux installation rehearsal
+    if: github.event_name == 'workflow_dispatch'
+    needs: lint-build-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check out the recorded UI commit
+        run: git -c submodule.ng-gateway-ui.url=https://github.com/shiyuecamus/ng-gateway-ui.git submodule update --init ng-gateway-ui
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@v3
+      - name: Validate the SDK candidate without publishing
+        run: |
+          set -euo pipefail
+          cargo xtask sdk check
+          cargo xtask verify abi
+          cargo package --locked --registry crates-io -p ng-gateway-error -p ng-gateway-models -p ng-gateway-plugin-wire -p ng-gateway-sdk
+          python3.13 -B ng-gateway-xtask/tests/build_reference_peers.py --peer modbus --output target/reference-peers
+          version="$(python3.13 -c 'import tomllib; print(tomllib.load(open("ng-gateway-sdk/Cargo.toml","rb"))["package"]["version"])')"
+          commit="$(git rev-parse HEAD)"
+          ui="$(git rev-parse HEAD:ng-gateway-ui)"
+          out="$RUNNER_TEMP/sdk"
+          mkdir -p "$out/source/ng-gateway-ui"
+          git archive "$commit" | tar -xf - -C "$out/source"
+          git -C ng-gateway-ui archive "$ui" | tar -xf - -C "$out/source/ng-gateway-ui"
+          docker buildx build --platform linux/amd64,linux/arm64 --target sdk-reference --build-arg SDK_VERSION="$version" \
+            -f "$out/source/deploy/docker/gateway.Dockerfile" --tag "sdk-reference:$commit" \
+            --label "org.opencontainers.image.revision=$commit" --label "com.ng-gateway.ui.gitlink=$ui" \
+            --metadata-file "$out/meta.json" --output "type=oci,dest=$out/sdk.tar" "$out/source"
+          index="$(jq -er '.["containerimage.digest"]' "$out/meta.json")"
+          tar -xOf "$out/sdk.tar" "blobs/sha256/${index#sha256:}" > "$out/index.json"
+          child() {
+            jq -er --arg arch "$1" '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest] | if length==1 then .[0] else error("ambiguous platform") end' "$out/index.json"
+          }
+          packages=()
+          for package in ng-gateway-error ng-gateway-models ng-gateway-plugin-wire ng-gateway-sdk; do
+            hash="$(sha256sum "target/package/$package-$version.crate" | cut -d' ' -f1)"
+            packages+=(--crate "$package=$hash")
+          done
+          cargo xtask sdk verify --commit "$commit" --ui-commit "$ui" --index "$index" \
+            --amd64 "$(child amd64)" --arm64 "$(child arm64)" "${packages[@]}" \
+            --local-archive "$out/sdk.tar" --packages "$PWD/target/package" \
+            --modbus-peer "$PWD/target/reference-peers/libmodbus-3.2.0-peer" --output "$out/stage"

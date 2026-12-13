@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import tomllib
 from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
@@ -18,7 +19,7 @@ from rust_cases import artifact_paths, cargo_binary_bindings, cargo_test_environ
 sys.path.insert(0, str(PROTOCOL_TESTS))
 from native_protocol_fixtures import held_puback, mosquitto, signed_material
 
-MODBUS = {"NG_PHASE01_MODBUS_IMAGE": "ng-gateway-southward/modbus"}
+MODBUS = {"NG_TEST_MODBUS_IMAGE": "ng-gateway-southward/modbus"}
 OPCUA = "ng-gateway-northward/opcua-server"
 IEC61850 = "ng-gateway-southward/iec61850"
 MATERIAL_CASE = "southward::ingress::tests::native_driver::native_material::actual_iec61850_prepared_material_survives_same_image_installation"
@@ -28,28 +29,39 @@ MQTT_CASES = {
     "northward::extension::tests::native_instance::actual_core_northward_app_records_only_the_native_puback_and_joins_shutdown",
 }
 PRODUCT_ROOTS = {"ng-gateway-southward": "southward", "ng-gateway-northward": "northward"}
-CATALOGUE_ENV = "NG_GATEWAY_P01_CURRENT_NATIVE_TESTS"
+CATALOGUE_ENV = "NG_GATEWAY_CURRENT_NATIVE_TESTS"
 ALL_IMAGES = "all_product_images_admit_their_exact_c_factory_and_manifest"
-MODBUS_ALLOCATOR_CASE = "southward::ingress::tests::native_driver::actual_core_southward_collector_owns_native_channel_and_transported_value"
-MODBUS_ALLOCATOR_ENV = "NG_GATEWAY_P01_COLLECTION_IMAGE_TSV"
+MODBUS_COLLECTION_CASE = "southward::ingress::tests::native_driver::actual_core_southward_collector_owns_native_channel_and_transported_value"
+MODBUS_ALLOCATOR_ENV = "NG_MEASURE_COLLECTION_IMAGE_TSV"
 IMAGE_CASES = {
     "northward::extension::tests::native_instance::capability::actual_opcua_boot_capability_retains_original_public_certificate": {
-        "NG_PHASE01_OPCUA_IMAGE": OPCUA,
+        "NG_TEST_OPCUA_IMAGE": OPCUA,
     },
-    MODBUS_ALLOCATOR_CASE: MODBUS,
+    MODBUS_COLLECTION_CASE: MODBUS,
     "southward::ingress::tests::native_driver::actual_modbus_lifecycle_joins_independent_tcp_peer": MODBUS,
     "southward::ingress::tests::native_driver::control_execution::actual_core_modbus_control_records_its_grant_before_the_write": MODBUS,
     "southward::ingress::tests::native_driver::native_material::actual_iec61850_preparation_quote_preserves_original_tls_policy": {
-        "NG_PHASE01_IEC61850_IMAGE": IEC61850,
+        "NG_TEST_IEC61850_IMAGE": IEC61850,
     },
-    MATERIAL_CASE: {"NG_PHASE01_IEC61850_IMAGE": IEC61850},
-    **{case: {"NG_PHASE01_THINGSBOARD_IMAGE": "ng-gateway-northward/thingsboard"} for case in MQTT_CASES},
+    MATERIAL_CASE: {"NG_TEST_IEC61850_IMAGE": IEC61850},
+    **{case: {"NG_TEST_THINGSBOARD_IMAGE": "ng-gateway-northward/thingsboard"} for case in MQTT_CASES},
     "modbus_conversion_retains_original_models_and_rejects_invalid_configuration": MODBUS,
     "factory_manifest_uses_original_definitions_and_host_storage": {
-        "NG_PHASE01_OPCUA_SERVER_IMAGE": OPCUA,
-        "NG_PHASE01_THINGSBOARD_IMAGE": "ng-gateway-northward/thingsboard",
+        "NG_TEST_OPCUA_SERVER_IMAGE": OPCUA,
+        "NG_TEST_THINGSBOARD_IMAGE": "ng-gateway-northward/thingsboard",
     },
 }
+
+
+def native_cases_by_owner():
+    registry = tomllib.loads((DIRECTORY / "architecture/native-cases.toml").read_text())
+    fields = ("package", "target", "source", "case")
+    available = {name: dict(zip(fields, row, strict=True)) for name, row in registry["cases"].items()}
+    assignments = {}
+    for owner in registry["boundary"]:
+        require(owner["file"] not in assignments and owner["tests"], "Empty or repeated native owner")
+        assignments[owner["file"]] = [available[key] for key in owner["tests"]]
+    return assignments
 
 
 def read(path):
@@ -93,7 +105,7 @@ def case_runtime(name, images, build):
         counts = Counter(direction for direction, _, _ in roles)
         require(counts == {"southward": 10, "northward": 4},
                 f"Expected 10 southward and 4 northward images, actual {dict(counts)}")
-        return {"NG_PHASE01_ALL_NATIVE_IMAGES": json.dumps(roles)}, list(images.values())
+        return {"NG_TEST_ALL_NATIVE_IMAGES": json.dumps(roles)}, list(images.values())
     if name == PORTABLE_BUDGET:
         fixture = build.get("portable_budget", {})
         require("image" in fixture, fixture.get("detail", "Missing the independently built staging SDK budget image"))
@@ -101,7 +113,7 @@ def case_runtime(name, images, build):
         require(image.resolve(strict=True) == image and fixture["image_sha256"] == digest(image)
                 and build["native_images_sha256"].get(str(image)) == fixture["image_sha256"],
                 "The separately built staging SDK budget image changed")
-        return {"NG_PHASE01_PORTABLE_BUDGET_IMAGE": str(image)}, [image]
+        return {"NG_TEST_PORTABLE_BUDGET_IMAGE": str(image)}, [image]
     selected = IMAGE_CASES.get(name, {})
     missing = set(selected.values()) - images.keys()
     require(not missing, "Missing same-Release images: " + ", ".join(sorted(missing)))
@@ -158,13 +170,11 @@ def capture(build_path, output):
     products = build_events(events)
     programs = cargo_binary_bindings(products, build_path.with_name(RELEASE_ARTIFACTS))
     native_products = build_events(native_events)
-    registry = read(DIRECTORY / "architecture/native-boundary-reviews.json")
-    require(registry["schema_version"] == 2, "Unexpected native review catalogue")
     declarations = {}
-    for review in registry["reviews"]:
-        for row in review["tests"]:
-            key = (row["package"], row["target"], row["case"])
-            require(declarations.setdefault(key, row) == row, "Conflicting source declarations for a native case")
+    for row in native_cases_by_owner().values():
+        for test in row:
+            key = (test["package"], test["target"], test["case"])
+            require(declarations.setdefault(key, test) == test, "Conflicting declarations for a native case")
     native_cases = set(declarations)
     qualifications = read(DIRECTORY / "fixture-cases.json")["architecture_rule_cases"]
     for row in qualifications:
@@ -219,11 +229,9 @@ def capture(build_path, output):
             environment = cargo_test_environment(programs.get(selected[package, unit][0]["manifest_path"], {}))
             if used_images:
                 environment = {key: value for key, value in environment.items()
-                               if not key.startswith("NG_PHASE01_") and key != MODBUS_ALLOCATOR_ENV}
+                               if not key.startswith("NG_TEST_") and key != MODBUS_ALLOCATOR_ENV}
                 environment.update(runtime)
                 args.extend(("--ignored", "--show-output"))
-                if name == MODBUS_ALLOCATOR_CASE:
-                    environment[MODBUS_ALLOCATOR_ENV] = str(folder / "preparation-image.tsv")
             fixture_runtime = None
             if name == IDENTITY_TEMPLATE_CASE:
                 fixture_runtime = folder / "fixture-runtime"
@@ -242,12 +250,9 @@ def capture(build_path, output):
             require(all(artifact["sha256"] == build["native_images_sha256"][str(image)]
                         for image, artifact in zip(used_images, terminal["native_images"], strict=True)),
                     f"Native image changed during test {name}")
-        if name == MODBUS_ALLOCATOR_CASE and terminal["state"] == "PASSED":
-            trace = folder / "preparation-image.tsv"
-            if trace.is_file() and trace.stat().st_size > 0:
-                terminal["image_allocations"] = ref(trace)
-            else:
-                terminal["image_allocations_missing"] = True
+        if name == MODBUS_COLLECTION_CASE and terminal["state"] == "PASSED":
+            output_bytes = (folder / "command.log").read_bytes()
+            terminal["native_value_verified"] = b"OBSERVED_CORE_MODBUS_C_ABI\t" in output_bytes
         if fixture_runtime is not None:
             terminal["fixture_runtime_retired"] = (
                 terminal["state"] == "PASSED" and retire_identity_fixture(fixture_runtime)
@@ -255,7 +260,7 @@ def capture(build_path, output):
         path = folder / "terminal.json"
         save(path, terminal)
         if (terminal["state"] == "PASSED" and terminal.get("fixture_runtime_retired", True)
-                and not terminal.get("image_allocations_missing")
+                and terminal.get("native_value_verified", True)
                 and not terminal.get("protocol_fixture_error")
                 and verify_case(folder / "command.log", name)):
             passed[group] += 1
@@ -269,8 +274,8 @@ def capture(build_path, output):
                       else f"{terminal['state']}, exit {terminal['exit_code']}")
             if terminal.get("fixture_runtime_retired") is False:
                 detail = "The identity template left an owned fixture directory"
-            if terminal.get("image_allocations_missing"):
-                detail = "The actual native Modbus case omitted image allocations"
+            if not terminal.get("native_value_verified", True):
+                detail = "The native Modbus case omitted its independent readback"
             if error := terminal.get("protocol_fixture_error"):
                 detail = f"{terminal['state']}, exit {terminal['exit_code']}. {error}"
             pending[group].append({**coordinate, "detail": detail})

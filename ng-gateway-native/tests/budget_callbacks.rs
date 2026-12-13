@@ -67,6 +67,7 @@ fn closure_allows_credit_return() -> Result<(), Box<dyn Error>> {
     let base = original.used_bytes();
     // SAFETY: Both providers are retained until every local handle is dropped.
     let budget = unsafe { HostBudget::from_abi(provider.callbacks()) }?;
+    // SAFETY: The independent provider stays live until its foreign credit has been returned.
     let foreign = unsafe { HostBudget::from_abi(other.callbacks()) }?;
     let mut here = budget.reserve(128)?;
     let mut there = foreign.reserve(256)?;
@@ -78,6 +79,7 @@ fn closure_allows_credit_return() -> Result<(), Box<dyn Error>> {
     assert!(matches!(budget.try_clone(), Err(BudgetError::Retired)));
     assert!(matches!(here.grow(1), Err(BudgetError::Retired)));
     assert!(matches!(
+        // SAFETY: The closed provider still owns the callback table when retention is refused.
         unsafe { HostBudget::from_abi(provider.callbacks()) },
         Err(BudgetError::Retired)
     ));
@@ -207,7 +209,9 @@ fn plugin_credit_checks_source_generation_for_split_merge_and_release() -> Resul
     let baseline = original.used_bytes();
     // SAFETY: Both providers stay in scope, with the original call handles retained from their ABI.
     let first = PluginBudget::from_host(unsafe { HostBudget::from_abi(provider.callbacks()) }?)?;
+    // SAFETY: The provider retains its original domain for the complete admission test.
     let same = PluginBudget::from_host(unsafe { HostBudget::from_abi(provider.callbacks()) }?)?;
+    // SAFETY: The distinct provider owns its callbacks through the final cross-domain refusal.
     let other = PluginBudget::from_host(unsafe { HostBudget::from_abi(foreign.callbacks()) }?)?;
     let controls = original.used_bytes();
     assert!(first.is_same_domain(&same));

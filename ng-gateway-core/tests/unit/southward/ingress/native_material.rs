@@ -78,7 +78,7 @@ async fn material_factory(
     Box<dyn Error>,
 > {
     let path =
-        PathBuf::from(env::var_os("NG_PHASE01_IEC61850_IMAGE").ok_or("missing IEC 61850 image")?);
+        PathBuf::from(env::var_os("NG_TEST_IEC61850_IMAGE").ok_or("missing IEC 61850 image")?);
     let size = path.metadata()?.len();
     let registry = NativeImageRegistry::process(
         NativeImageLimits {
@@ -364,7 +364,7 @@ async fn actual_iec61850_preparation_quote_preserves_original_tls_policy(
 async fn actual_iec61850_prepared_material_survives_same_image_installation(
 ) -> Result<(), Box<dyn Error>> {
     let directory = PathBuf::from(
-        env::var_os("NG_PHASE01_MMS_FIXTURE_ROOT").ok_or("missing the signed fixture root")?,
+        env::var_os("NG_TEST_MMS_FIXTURE_ROOT").ok_or("missing the signed fixture root")?,
     )
     .canonicalize()?;
     let policy: Value = serde_json::from_slice(&fs::read(directory.join("policy.json"))?)?;

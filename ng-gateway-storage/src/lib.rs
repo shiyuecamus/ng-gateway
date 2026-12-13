@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use crate::installation::{InstallationLease, InstallationLock};
 pub mod installation;
 mod sql;

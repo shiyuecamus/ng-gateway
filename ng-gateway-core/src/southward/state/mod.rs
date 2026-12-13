@@ -11,12 +11,14 @@ pub(crate) mod pages;
 pub(crate) mod slots;
 pub(crate) mod snapshot;
 
+#[cfg(ng_measurement)]
+use self::pages::SlotValue;
 #[cfg(test)]
 use self::snapshot::ChannelStateVersion;
 use self::{
     directory::SlotMutation,
     dirty::DirtyQueue,
-    pages::{SampleRejection, SlotState, SlotValue},
+    pages::{SampleRejection, SlotState},
     slots::ChannelTopologySnapshot,
     snapshot::{DefaultStateVersion, PreparedEmptyVersion, SlotView},
 };
@@ -24,6 +26,7 @@ use super::{
     ingress::capacity::{BatchReservation, ChannelRetainedBudget, RetainedStateQuotaOwner},
     observations::ObservationQueue,
 };
+#[cfg(ng_measurement)]
 use crate::northward::mapped_delivery_observation::MappingDeliveryTrace;
 use arc_swap::{ArcSwap, ArcSwapOption, Guard};
 use chrono::{DateTime, Utc};
@@ -53,6 +56,7 @@ pub(crate) struct StagedSlotUpdate {
     /// Channel-local dense device offset.
     pub(crate) local_device_idx: u32,
     /// Database point identifier.
+    #[cfg(ng_measurement)]
     pub(crate) point_id: i32,
     /// Fully projected replacement slot state.
     pub(crate) next_state: SlotState,
@@ -66,10 +70,11 @@ pub(crate) struct StagedSlotUpdate {
 
 /// Per-point change summary returned by an atomic commit for observability traces.
 #[derive(Clone, Copy, Debug)]
+#[cfg(ng_measurement)]
 pub(crate) struct CommittedChangeRecord {
     /// Database point identifier.
     pub(crate) point_id: i32,
-    /// Optional `u16` scalar value (used by P01/P05 dirty observation proofs).
+    /// Optional `u16` scalar value (used by foundation/collection dirty observation proofs).
     pub(crate) uint16_value: Option<u16>,
 }
 
@@ -81,6 +86,7 @@ pub(crate) struct StateCommitReceipt {
     /// Number of slots whose semantic state changed.
     pub(crate) changed_samples: usize,
     /// Semantic change records emitted during publication.
+    #[cfg(ng_measurement)]
     pub(crate) changes: Vec<CommittedChangeRecord>,
 }
 
@@ -248,7 +254,7 @@ impl ChannelStateStore {
         quota_owner: &RetainedStateQuotaOwner,
         mut updates: Vec<StagedSlotUpdate>,
         admit_check: impl FnOnce() -> Result<(), IngressError>,
-        record_changes: bool,
+        #[cfg(ng_measurement)] record_changes: bool,
     ) -> Result<StateCommitReceipt, IngressError> {
         let _writer = self.write_lock.lock();
         if updates.is_empty() {
@@ -256,6 +262,7 @@ impl ChannelStateStore {
             return Ok(StateCommitReceipt {
                 accepted_samples: 0,
                 changed_samples: 0,
+                #[cfg(ng_measurement)]
                 changes: Vec::new(),
             });
         }
@@ -287,6 +294,7 @@ impl ChannelStateStore {
         let accepted_samples = updates.len();
         let mut touched_devices: Vec<u32> = Vec::with_capacity(accepted_samples);
         let mut mutations = Vec::with_capacity(accepted_samples);
+        #[cfg(ng_measurement)]
         let mut changes = if record_changes {
             Vec::with_capacity(changed_samples)
         } else {
@@ -299,6 +307,7 @@ impl ChannelStateStore {
         for mut item in updates.drain(..) {
             if item.semantic_changed {
                 item.next_state.state_changed_at = commit_now;
+                #[cfg(ng_measurement)]
                 if record_changes {
                     let uint16_value = match item.next_state.value {
                         SlotValue::UInt16(v) => Some(v),
@@ -342,12 +351,14 @@ impl ChannelStateStore {
 
         // Final authority recheck right before visibility: expiry/cancellation drops
         // `next_version` and `reservation` with zero observable mutation.
+        #[cfg(ng_measurement)]
         let trace = MappingDeliveryTrace::active().map(MappingDeliveryTrace::publication);
         admit_check()?;
 
         // Single atomic publication point: readers never observe a partial cross-device update.
         let handoff = frame.map(|(queue, frame)| (queue, frame, Instant::now()));
         self.current.store(Arc::clone(&next_version));
+        #[cfg(ng_measurement)]
         if let Some(mut trace) = trace {
             trace.published(
                 &current,
@@ -380,6 +391,7 @@ impl ChannelStateStore {
         Ok(StateCommitReceipt {
             accepted_samples,
             changed_samples,
+            #[cfg(ng_measurement)]
             changes,
         })
     }
@@ -606,5 +618,5 @@ pub(crate) fn map_sample_rejection(reason: SampleRejection) -> IngressError {
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/southward/p05_performance_profile.rs"]
+#[path = "../../../tests/unit/southward/state_and_dirty_profile.rs"]
 mod performance_profile;

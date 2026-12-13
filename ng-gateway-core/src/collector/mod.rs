@@ -1,9 +1,11 @@
 #[path = "../collector_concurrency.rs"]
 mod concurrency;
+#[cfg(ng_measurement)]
 pub mod preparation_observer;
+#[cfg(ng_measurement)]
+use crate::dirty_observation;
 use crate::{
     collection::plan::{CollectionPlanRequest, CompiledChannelPlan, CompiledGroupBackend},
-    dirty_observation,
     native_operation::ComponentBackend,
     southward::{
         ingress::{collection::CollectionAttempt, ChannelSampleIngress},
@@ -24,7 +26,9 @@ use ng_gateway_domain::{
     settings::Collector,
 };
 use ng_gateway_models::{collection::CollectionPlanCacheKey, generation::SessionGeneration};
-use ng_gateway_native::{collection_observation, operation::NativeObject};
+#[cfg(ng_measurement)]
+use ng_gateway_native::collection_observation;
+use ng_gateway_native::operation::NativeObject;
 use ng_gateway_runtime::allocation::Shared;
 use ng_gateway_sdk::{
     collection::{CollectionOutcome, CollectionReceipt},
@@ -32,10 +36,12 @@ use ng_gateway_sdk::{
     ingress::{IngressGeneration, SampleIngress},
     retry::{RetryController, RetryDecision, RetryPolicy},
 };
+#[cfg(ng_measurement)]
 use preparation_observer::FirstUse;
+#[cfg(ng_measurement)]
+use std::io::Result as StdResult;
 use std::{
     collections::HashMap,
-    io::Result as StdResult,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -49,6 +55,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, instrument, warn, Instrument};
 
 /// Flush collection preparation and native ABI traces after the owning runtime has retired.
+#[cfg(ng_measurement)]
 pub fn write_observations() -> StdResult<()> {
     preparation_observer::write()
         .and(collection_observation::write())
@@ -314,6 +321,7 @@ impl NGCollector {
         let group = &channel_plan.groups[group_idx];
         let expected = Arc::clone(&group.expected);
         let identity = initial.context().identity();
+        #[cfg(ng_measurement)]
         let mut first_use = FirstUse::new(group.take_first_use_probe(), identity);
         let mut attempt = Some(initial);
         let mut retry =
@@ -345,6 +353,7 @@ impl NGCollector {
                     let _permit = sem.acquire().await?;
                     match (&driver.backend(), &group.backend) {
                         (ComponentBackend::Native(native), CompiledGroupBackend::Native(plan)) => {
+                            #[cfg(ng_measurement)]
                             first_use.observe(context.identity());
                             native
                                 .collect(plan, &context)
@@ -355,6 +364,7 @@ impl NGCollector {
                             ComponentBackend::Fixture(_),
                             CompiledGroupBackend::Fixture(protocol_plan),
                         ) => {
+                            #[cfg(ng_measurement)]
                             first_use.observe(context.identity());
                             driver
                                 .execute_fixture_plan(protocol_plan, context.clone())

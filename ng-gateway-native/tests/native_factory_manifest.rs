@@ -26,11 +26,10 @@ use std::{
 async fn factory_manifest_uses_original_definitions_and_host_storage(
 ) -> Result<(), Box<dyn StdError + Send + Sync>> {
     let opcua = PathBuf::from(
-        env::var_os("NG_PHASE01_OPCUA_SERVER_IMAGE").ok_or("missing OPC UA Server image")?,
+        env::var_os("NG_TEST_OPCUA_SERVER_IMAGE").ok_or("missing OPC UA Server image")?,
     );
-    let thingsboard = PathBuf::from(
-        env::var_os("NG_PHASE01_THINGSBOARD_IMAGE").ok_or("missing ThingsBoard image")?,
-    );
+    let thingsboard =
+        PathBuf::from(env::var_os("NG_TEST_THINGSBOARD_IMAGE").ok_or("missing ThingsBoard image")?);
     let opcua_bytes = opcua.metadata()?.len();
     let thingsboard_bytes = thingsboard.metadata()?.len();
     let original = ByteBudget::try_new(128 * 1024 * 1024)?;

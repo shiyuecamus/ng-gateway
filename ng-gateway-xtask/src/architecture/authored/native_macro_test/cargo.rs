@@ -14,7 +14,7 @@ use std::{
 #[derive(Deserialize)]
 pub(super) struct Build {
     pub(super) schema_version: u8,
-    pub(super) phase: String,
+    pub(super) suite: String,
     pub(super) root: PathBuf,
     pub(super) target: PathBuf,
     pub(super) artifact_target: PathBuf,

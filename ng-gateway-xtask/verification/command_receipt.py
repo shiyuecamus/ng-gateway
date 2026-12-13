@@ -1,5 +1,5 @@
 #!/usr/bin/env python3.13
-"""Record and verify terminal evidence from the public Phase-01 commands."""
+"""Record and verify terminal evidence from the public foundation commands."""
 
 import json
 import os
@@ -9,8 +9,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from build_receipt import build_events, input_paths, source_identity, toolchain, workspace_inputs
+from performance.paired_receipt import REFERENCE
+from catalogue import catalogue
 from check import (DIRECTORY, PLAN_COMMANDS, PLAN_INVARIANTS, PLAN_RULES, ROOT, RUN_SCOPES, SHA256,
-                   digest, exact_keys, read_ledger, require, source_bindings_identity, unique_object)
+                   digest, exact_keys, require, source_bindings_identity, unique_object)
 from execution import MAXIMUM_LOG_BYTES, execute, save
 from performance.ingress import ingress_samples
 from performance.paired_receipt import zero_rule_summary
@@ -22,12 +24,6 @@ WORKERS = {
     "system": ("system/verify_foundation.py", "System", RUN_SCOPES["system"]),
     "performance": ("performance/verify.py", "Performance", "paired_dynamic_host"),
 }
-CASE_REGISTRIES = {
-    "contracts": "contracts/contract-cases.json",
-    "schema": "contracts/schema-cases.json",
-}
-
-
 COMMAND_TIMEOUT_SECONDS = 2500
 
 
@@ -42,13 +38,13 @@ def command_inputs(gate=None):
     raw = subprocess.check_output([
         "git", "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--",
         "ng-gateway-xtask/verification", "ng-gateway-xtask/semantic/tests", "ng-gateway-xtask/tests/fixtures",
-        "ng-gateway-xtask/tests/command_receipt.py",
+        "ng-gateway-xtask/tests/test_command_receipt.py",
         "gateway.toml", "deploy/compose/*.yaml", "deploy/helm/ng-gateway", "deploy/docker/resources/gateway.toml",
         "deploy/linux/resources/gateway.toml", "deploy/homebrew/resources/gateway.toml",
         "deploy/homebrew/scripts/gateway_config.rb", "deploy/homebrew/Formula/ng-gateway.rb.tmpl",
     ], cwd=ROOT, timeout=30)
     files = {ROOT / os.fsdecode(name) for name in raw.split(b"\0") if name}
-    required = input_paths() | {path for path in files if path.is_file() and path != DIRECTORY / "ledger.json"}
+    required = input_paths() | {path for path in files if path.is_file()}
     if gate == "contracts":
         from contracts.page_contract_codegen import qualification_inputs
 
@@ -91,13 +87,13 @@ def worker_artifacts(directory, gate):
 
 def record(command, directory):
     """Run the exact Cargo command, retain separate streams and freeze its evidence."""
-    require(command in PLAN_COMMANDS, f"Unknown P01 command: {command}")
+    require(command in PLAN_COMMANDS, f"Unknown foundation command: {command}")
     target = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "target").resolve()
     require(ROOT in directory.parents or target in directory.parents,
             "Current command output must be in its checkout or build target")
     directory.mkdir(parents=True)
     target.mkdir(parents=True, exist_ok=True)
-    gate = command.split()[2]
+    gate = command.split()[3]
     required = command_inputs(gate)
     before = workspace_inputs(directory / "inputs-before", required)
     compiler, bindings = toolchain(), source_bindings_identity()
@@ -111,7 +107,7 @@ def record(command, directory):
     if before != after or compiler != toolchain() or bindings != source_bindings_identity():
         terminal.update(state="INPUTS_CHANGED")
     source = directory / "workspace-inputs.json"
-    save(source, {"phase": "P01", "source_scope": "workspace_rust_and_cargo",
+    save(source, {"suite": "foundation", "source_scope": "workspace_rust_and_cargo",
                   "inputs_sha256": before, "source_sha256": source_identity(before), "toolchain": compiler,
                   "source_bindings_sha256": bindings})
     terminal["workspace_source_report_sha256"] = digest(source)
@@ -129,7 +125,7 @@ def record(command, directory):
 def verify_architecture(report, strict):
     """Verify the normal Rust report after checking the command's source snapshot."""
     scope = "function_review_audit" if strict else "first_party_architecture"
-    require(report["phase"] == "P01" and report["scope"] == scope and report["coverage"] == "complete",
+    require(report["suite"] == "foundation" and report["scope"] == scope and report["coverage"] == "complete",
             f"Incomplete command report: {scope}")
     require(SHA256.fullmatch(report["authored_source_sha256"])
             and report["source_failures"] == [] and report["missing_semantic_scopes"] == []
@@ -162,8 +158,7 @@ def verify_architecture(report, strict):
                 and all(finding["severity"] == "review" for finding in report["findings"]),
                 "Architecture report omits rules or contains unresolved failures")
     else:
-        require(report["require_reviewed"] is True and report["unreviewed"] == []
-                and report["expired_function_names"] == [] and report["findings"] == [],
+        require(report["require_reviewed"] is True and report["authored_reviews"] == [] and report["findings"] == [],
                 "Strict audit has pending or expired reviews")
     families = report["family_reports"]
     exact_keys(families, {"AR", "RS", "FD", "CT"}, f"{scope} family reports")
@@ -187,7 +182,7 @@ def verify_rust_cases(gate, report, output, events, target):
 
         registry = registered_cases()
     else:
-        registry = read_json(DIRECTORY / CASE_REGISTRIES[gate])["cases"]
+        registry = catalogue("foundation" if gate == "system" else gate)
     required = {row["id"]: row for row in registry}
     require(required and len(required) == len(registry), f"Empty or repeated {gate} cases in registry")
     exact_keys((row["id"] for row in report["cases"]), required.keys(), f"{gate} case results")
@@ -212,9 +207,9 @@ def verify_rust_cases(gate, report, output, events, target):
 
         require(report["inv11_selected_path_witnesses"] == selected_path_witnesses(report["cases"]),
                 "System report differs from the same-run public path parser witnesses")
-        require(not report["invariants_outside_registry"], "System report omits Phase-01 invariants")
+        require(not report["invariants_outside_registry"], "System report omits foundation invariants")
         require(invariant_registrations(registry) == PLAN_INVARIANTS,
-                "System case registry does not cover every Phase-01 invariant")
+                "System case registry does not cover every foundation invariant")
         require(report.get("retired_paths") == compile_paths(events, target),
                 "System report differs from the current Release external compiler outcomes")
         with TemporaryDirectory(prefix="sdk-abi-", dir=target) as directory:
@@ -240,11 +235,13 @@ def verify_rust_cases(gate, report, output, events, target):
 
 def verify_contract_obligations(observed):
     """Require each wire rule's exact registered evidence assignment."""
-    from contracts.contracts_check import CONTRACT_CASE_OBLIGATIONS
+    from contracts.contracts_check import contract_obligations
+
+    expected_cases = contract_obligations(catalogue("contracts"))
 
     require(isinstance(observed, dict), "Invalid contract obligations map")
-    exact_keys(observed, set(CONTRACT_CASE_OBLIGATIONS), "contract obligations")
-    for rule, expected in CONTRACT_CASE_OBLIGATIONS.items():
+    exact_keys(observed, set(expected_cases), "contract obligations")
+    for rule, expected in expected_cases.items():
         cases = observed[rule]
         require(isinstance(cases, list) and all(isinstance(case, str) for case in cases),
                 f"Invalid case list for contract obligation {rule}")
@@ -484,7 +481,7 @@ def verify_worker(gate, terminal, log, manifest):
     require(output("command.log") == Path(worker["log"]["path"])
             and files["command.log"] == worker["log"]["sha256"], f"Wrong {gate} worker log")
     report = read_json(output("report.json"))
-    require(report["phase"] == "P01" and report.get("coverage") == "complete"
+    require(report["suite"] == "foundation" and report.get("coverage") == "complete"
             and report["scope"] == WORKERS[gate][2] and not report.get("remaining"),
             f"Incomplete command report: {gate}")
     observed, expected = report["inputs_sha256"], manifest["inputs_sha256"]
@@ -492,7 +489,7 @@ def verify_worker(gate, terminal, log, manifest):
             and all(name in expected and expected[name] == sha for name, sha in observed.items()),
             f"{gate} report uses different source inputs")
     if gate == "performance":
-        verify_performance(report, output, manifest["source_sha256"], read_ledger()["base"]["freeze_sha256"],
+        verify_performance(report, output, manifest["source_sha256"], REFERENCE["freeze_sha256"],
                            manifest["inputs_sha256"])
         return
     require(not report["missing_source_scenarios"], f"{gate} report omits required source scenarios")
@@ -527,11 +524,11 @@ def verify_command(command, terminal, log, source):
             f"Final command diagnostics are missing or changed: {command}")
     manifest = read_json(source)
     inputs = manifest["inputs_sha256"]
-    require({path.relative_to(ROOT).as_posix() for path in command_inputs(tokens[2])} <= inputs.keys()
+    require({path.relative_to(ROOT).as_posix() for path in command_inputs(tokens[3])} <= inputs.keys()
             and manifest["source_sha256"] == source_identity(inputs) and manifest["toolchain"] == toolchain()
             and manifest["source_bindings_sha256"] == source_bindings_identity(),
             f"Final command has expired source, policy or toolchain inputs: {command}")
-    if tokens[2] == "architecture":
-        verify_architecture(read_json(log), strict=tokens[3] == "audit-functions")
+    if tokens[3] == "architecture":
+        verify_architecture(read_json(log), strict="--require-reviewed" in tokens)
     else:
-        verify_worker(tokens[2], terminal, log, manifest)
+        verify_worker(tokens[3], terminal, log, manifest)

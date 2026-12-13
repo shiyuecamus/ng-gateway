@@ -1,10 +1,12 @@
 //! Per-destination latest-state delivery ledger with group-indexed fair scheduling,
 //! bounded replaceable retry timers, shared canonical sample admission, and full
-//! generation fencing (P06.2–P06.8).
+//! generation fencing.
 
+#[cfg(ng_measurement)]
 use super::mapped_delivery_observation::MappingDeliveryTrace;
+#[cfg(ng_measurement)]
+use crate::dirty_observation;
 use crate::{
-    dirty_observation,
     native_operation::ComponentBackend,
     northward::canonical_batch::{
         measure_json_bytes, CanonicalPointEntry, CanonicalSampleBatch, RevisionToken,
@@ -21,11 +23,12 @@ use ng_gateway_domain::{
     },
     error::{NGError, NGResult},
 };
+#[cfg(ng_measurement)]
+use ng_gateway_models::value::NGValue;
 use ng_gateway_models::{
     generation::{RepairGeneration, RouteGeneration, SessionGeneration},
     key::{DeviceKey, PointKey, SnapshotScope},
     sample::SampleOrigin,
-    value::NGValue,
 };
 use ng_gateway_runtime::{admission::DataLease, allocation::Shared};
 use ng_gateway_sdk::{
@@ -57,7 +60,7 @@ const MAX_POINTS_PER_QUANTUM: usize = 256;
 
 /// Compatibility group key guaranteeing all ready points inside one [`ReadyGroup`]
 /// can be batched together without scanning incompatible devices, scopes, frozen
-/// contexts, or configuration/session generations (P06.5).
+/// contexts, or configuration/session generations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct DeliveryGroupKey {
     device_id: i32,
@@ -123,7 +126,7 @@ struct ReadyGroup {
 }
 
 /// Bounded, replaceable retry timer index visiting only due entries in `O(due * log D)`
-/// and guaranteeing at most one timer entry per point slot (P06.6).
+/// and guaranteeing at most one timer entry per point slot.
 #[derive(Default)]
 struct RetryTimerIndex {
     /// Ordered by earliest `retry_at`, tie-broken by monotonic sequence and key.
@@ -805,7 +808,7 @@ impl LatestDelivery {
     }
 
     /// Admit a shared [`CanonicalSampleBatch`] atomically without cloning per-point samples
-    /// or re-running JSON sizing per sink (P06.2).
+    /// or re-running JSON sizing per sink.
     pub(crate) fn admit(&mut self, batch: &CanonicalSampleBatch, now: Instant) -> NGResult<bool> {
         if batch.entries.len() > self.policy.latest_capacity as usize {
             let refusals = &mut self.observations.refusals.latest_slots.0;
@@ -889,6 +892,7 @@ impl LatestDelivery {
             self.reclaimable.remove(&key);
         }
         self.snapshot_admissions = self.snapshot_admissions.saturating_add(1);
+        #[cfg(ng_measurement)]
         if let Some(trace) = MappingDeliveryTrace::active() {
             let accepted = batch.entries.iter().filter_map(|entry| {
                 let previous = self
@@ -942,6 +946,7 @@ impl LatestDelivery {
                             .min(MAX_POINTS_PER_QUANTUM);
                     }
                     self.reclaimable.remove(&key);
+                    #[cfg(ng_measurement)]
                     if dirty_observation::enabled() {
                         if let (
                             true,
@@ -957,7 +962,7 @@ impl LatestDelivery {
                         ) {
                             dirty_observation::superseded(
                                 slot.in_flight,
-                                entry.point_id,
+                                entry.sample.point_id,
                                 *previous,
                                 *next,
                                 now,
@@ -1182,7 +1187,7 @@ impl LatestDelivery {
     }
 
     /// Select one bounded batch in O(batch_size) from the front runnable group
-    /// without scanning incompatible groups or non-due retry timers (P06.5–P06.6).
+    /// without scanning incompatible groups or non-due retry timers.
     pub(crate) fn next_attempt(&mut self, now: Instant) -> Option<DeliveryRequest> {
         let fencing = self.current_fencing()?;
         if self.attempts.len() >= self.policy.delivery_max_in_flight as usize {
@@ -1191,6 +1196,7 @@ impl LatestDelivery {
         self.promote_due_retries(now);
 
         let max_payload = self.policy.delivery_max_payload_bytes as usize;
+        #[cfg(ng_measurement)]
         let mut visited = 0usize;
         let mut selected: Vec<Arc<CanonicalPointEntry>> = Vec::new();
         let mut first_entry: Option<Arc<CanonicalPointEntry>> = None;
@@ -1213,7 +1219,10 @@ impl LatestDelivery {
                 let Some(key) = group.points.pop_front() else {
                     break;
                 };
-                visited += 1;
+                #[cfg(ng_measurement)]
+                {
+                    visited += 1;
+                }
                 let Some(slot) = self.points.get_mut(&key) else {
                     continue;
                 };
@@ -1279,6 +1288,7 @@ impl LatestDelivery {
             }
         }
 
+        #[cfg(ng_measurement)]
         if dirty_observation::enabled() {
             dirty_observation::scanned(visited, 0, selected.len(), now);
         }
@@ -1291,6 +1301,7 @@ impl LatestDelivery {
             }
             revisions.push((entry.point_key, entry.token.clone()));
         }
+        #[cfg(ng_measurement)]
         if let Some(trace) = MappingDeliveryTrace::active() {
             trace.selected(
                 self.app_instance_id.get(),
@@ -1299,6 +1310,7 @@ impl LatestDelivery {
                 &selected,
             );
         }
+        #[cfg(ng_measurement)]
         dirty_observation::submitted(id, selected.iter().map(|entry| &entry.sample), now);
         let data: Arc<dyn DeliverySelection> = Arc::new(SelectedPoints {
             context: first,
@@ -1351,6 +1363,7 @@ impl LatestDelivery {
             }
             other => other,
         };
+        #[cfg(ng_measurement)]
         if dirty_observation::enabled() {
             dirty_observation::completed(
                 id,
@@ -1438,7 +1451,8 @@ impl LatestDelivery {
                 Err(_) => {
                     slot.dirty = true;
                     schedule_retry = true;
-                    dirty_observation::scheduled_retry(latest.point_id, now);
+                    #[cfg(ng_measurement)]
+                    dirty_observation::scheduled_retry(latest.sample.point_id, now);
                 }
             }
             let mut enqueue_group = None;
@@ -1537,7 +1551,7 @@ impl LatestDelivery {
         self.refresh_pending_period(|| now);
     }
 
-    /// Synchronously fence out revoked devices and advance the authoritative route generation (P06.4).
+    /// Synchronously fence out revoked devices and advance the authoritative route generation.
     pub(crate) fn revoke_scope(
         &mut self,
         generation: RouteGeneration,
@@ -2263,7 +2277,7 @@ mod tests {
         assert!(ledger.retain_snapshots(
             ledger.snapshot_admissions(),
             |_| true,
-            |p| p.scope == SnapshotScope::Telemetry && p.point_id == 1
+            |p| p.scope == SnapshotScope::Telemetry && p.sample.point_id == 1
         ));
 
         assert_eq!(ledger.points.len(), 24);
@@ -2273,7 +2287,7 @@ mod tests {
             .points
             .values()
             .filter_map(|slot| slot.latest.as_ref())
-            .all(|key| key.scope == SnapshotScope::Telemetry && key.point_id == 1));
+            .all(|key| key.scope == SnapshotScope::Telemetry && key.sample.point_id == 1));
         assert!(ledger.latest_bytes < previous_bytes);
         assert_eq!(
             ledger.latest_bytes,

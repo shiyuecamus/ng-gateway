@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 pub mod connection;
 mod connector;
 mod control;

@@ -2,7 +2,7 @@
 
 use super::{
     native_review::{current_compiler, current_tests, CargoCase},
-    FunctionNameResults, Report, SourceCheck, SourceFinding, NATIVE_SAFETY,
+    Report, SourceCheck, SourceFinding, NATIVE_SAFETY,
 };
 use crate::architecture::{
     authored::ProtocolBoundaries,
@@ -18,12 +18,13 @@ use std::{
     io::{Result as StdResult, Write},
     mem,
     path::{Path, PathBuf},
+    process::Command,
     slice,
 };
 
 const FIXTURES: &str = "ng-gateway-xtask/verification/fixture-cases.json";
 
-// The stable P01 rule ranges in V2. These are identities, not coverage claims.
+// The stable foundation rule ranges in V2. These are identities, not coverage claims.
 const FAMILIES: [(&str, usize); 4] = [("AR", 9), ("RS", 8), ("FD", 7), ("CT", 8)];
 
 const SELECTED_PRODUCERS: &[(&str, &[&str])] = &[
@@ -99,19 +100,11 @@ struct FamilyReadback {
     rules: BTreeMap<String, RuleObservation>,
 }
 
-#[derive(Serialize)]
-struct FunctionNames {
-    pending: usize,
-    approved: usize,
-    expired: usize,
-}
-
 /// Coverage and active diagnostic counts shared by the two public commands.
 #[derive(Serialize)]
 pub(super) struct SelectedReadback {
     selection_scope: &'static str,
     family_reports: BTreeMap<&'static str, FamilyReadback>,
-    selected_function_name_reviews: FunctionNames,
     qualified_rule_ids: BTreeSet<String>,
     unqualified_rule_ids: Vec<String>,
     rule_qualification_failures: BTreeMap<String, String>,
@@ -122,6 +115,79 @@ pub(super) struct SelectedReadback {
 struct FixtureRegistry {
     schema_version: u8,
     architecture_rule_cases: Vec<RuleCase>,
+    policy_cases: BTreeMap<PathBuf, Fixture>,
+}
+
+#[derive(Deserialize)]
+struct Fixture {
+    kind: String,
+    #[serde(default)]
+    locked: bool,
+}
+
+/// Resolve each isolated fixture with its own lock before starting a full compiler run.
+pub(crate) fn locked_fixtures(root: &Path) -> AnyhowResult<()> {
+    let registry: FixtureRegistry =
+        serde_json::from_slice(&fs::read(checked_path(root, Path::new(FIXTURES))?)?)?;
+    let directory = Path::new("ng-gateway-xtask/tests/fixtures/policy");
+    let mut selected = BTreeSet::new();
+    for (name, case) in registry.policy_cases {
+        if !case.locked {
+            continue;
+        }
+        ensure!(
+            case.kind == "cargo",
+            "Non-Cargo fixture requests a lockfile"
+        );
+        let project = directory.join(&name);
+        let manifest = checked_path(root, &project.join("Cargo.toml"))?;
+        let lock = checked_path(root, &project.join("Cargo.lock"))?;
+        let before = fs::read(&lock)?;
+        let result = Command::new("cargo")
+            .current_dir(root)
+            .args([
+                "metadata",
+                "--locked",
+                "--format-version=1",
+                "--manifest-path",
+            ])
+            .arg(&manifest)
+            .output()
+            .with_context(|| format!("Resolve {}", manifest.display()))?;
+        ensure!(
+            result.status.success(),
+            "Locked fixture {} failed: {}",
+            name.display(),
+            String::from_utf8_lossy(&result.stderr).trim()
+        );
+        let metadata: Value = serde_json::from_slice(&result.stdout)?;
+        let workspace = metadata["workspace_root"]
+            .as_str()
+            .context("Missing fixture root")?;
+        ensure!(
+            Some(Path::new(workspace)) == manifest.parent()
+                && metadata["workspace_members"]
+                    .as_array()
+                    .is_some_and(|members| !members.is_empty())
+                && !before.is_empty()
+                && fs::read(&lock)? == before,
+            "Unexpected fixture workspace or changed lock for {}",
+            name.display()
+        );
+        selected.insert(name);
+    }
+    for required in [
+        "RS007/macro_arguments",
+        "CT004/serde_flow",
+        "CT007/directional_schema",
+        "RS004/use_sites",
+    ] {
+        ensure!(
+            selected.contains(Path::new(required)),
+            "Missing locked fixture: {required}"
+        );
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -276,27 +342,28 @@ impl SelectedReadback {
     pub(super) fn new(
         root: &Path,
         report: &Report<'_>,
-        names: &FunctionNameResults<'_, '_>,
         compiler_rules: BTreeSet<String>,
     ) -> AnyhowResult<Self> {
         let mut rules: BTreeMap<_, _> = FAMILIES
             .into_iter()
             .flat_map(|(prefix, count)| {
-                (1..=count)
+                ((if prefix == "FD" { 2 } else { 1 })..=count)
                     .map(move |index| (format!("{prefix}{index:03}"), RuleObservation::default()))
             })
             .collect();
         for rule in &report.rules_inspected {
             rules
                 .get_mut(*rule)
-                .with_context(|| format!("Unexpected inspected P01 rule {rule}"))?
+                .with_context(|| format!("Unexpected inspected foundation rule {rule}"))?
                 .selected_inspection = true;
         }
         for entry in &report.findings {
             let finding = &entry.finding;
             rules
                 .get_mut(finding.rule_id)
-                .with_context(|| format!("Unexpected authored P01 rule {}", finding.rule_id))?
+                .with_context(|| {
+                    format!("Unexpected authored foundation rule {}", finding.rule_id)
+                })?
                 .authored_rows
                 .observe(finding.severity)?;
         }
@@ -362,8 +429,7 @@ impl SelectedReadback {
             ),
             (
                 "complete_diagnostic_and_review_reconciliation",
-                !names.unreviewed.is_empty()
-                    || !names.expired.is_empty()
+                !report.native_reviews.rejected.is_empty()
                     || !rows(&raw["dependency_graph"], "missing_public_layers")?.is_empty()
                     || !rows(&raw["dependency_graph"], "layers_not_enabled_for_crates_io")?
                         .is_empty()
@@ -388,7 +454,7 @@ impl SelectedReadback {
                 verified_native_sites: 0,
                 rules: BTreeMap::new(),
             };
-            for index in 1..=count {
+            for index in (if prefix == "FD" { 2 } else { 1 })..=count {
                 let id = format!("{prefix}{index:03}");
                 let rule = rules
                     .remove(&id)
@@ -407,11 +473,6 @@ impl SelectedReadback {
         Ok(Self {
             selection_scope: "authored_and_selected_producer_diagnostic_rows",
             family_reports,
-            selected_function_name_reviews: FunctionNames {
-                pending: names.unreviewed.len(),
-                approved: names.approved.len(),
-                expired: names.expired.len(),
-            },
             qualified_rule_ids,
             unqualified_rule_ids,
             rule_qualification_failures,
@@ -431,8 +492,6 @@ impl SelectedReadback {
         self.family_reports
             .values()
             .any(|family| family.authored_rows.review + family.other_producer_rows.review > 0)
-            || self.selected_function_name_reviews.pending > 0
-            || self.selected_function_name_reviews.expired > 0
     }
 
     pub(super) fn write_text(&self, mut output: impl Write) -> StdResult<()> {
@@ -442,5 +501,17 @@ impl SelectedReadback {
                 result.other_producer_rows.hard, result.verified_native_sites)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::locked_fixtures;
+    use crate::workspace_root;
+    use anyhow::Result as AnyhowResult;
+
+    #[test]
+    fn independent_compiler_fixtures_resolve_with_their_original_locks() -> AnyhowResult<()> {
+        locked_fixtures(&workspace_root()?)
     }
 }

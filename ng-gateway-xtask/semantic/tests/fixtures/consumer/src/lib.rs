@@ -29,7 +29,7 @@ pub mod third_view;
 #[cfg(feature = "extra-module")]
 pub mod only_with_feature {}
 
-#[cfg(p01_generated)]
+#[cfg(foundation_generated)]
 include!(concat!(env!("OUT_DIR"), "/generated.rs"));
 
 macro_rules! generated_export {

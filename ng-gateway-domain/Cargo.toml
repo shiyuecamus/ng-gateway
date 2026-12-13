@@ -13,7 +13,7 @@ workspace = true
 [dependencies.ng-gateway-error]
 workspace = true
 [dependencies.ng-gateway-sdk]
-version = "=0.4.0"
+version = "=0.5.0"
 
 # Date and Time
 [dependencies.chrono]
@@ -89,4 +89,7 @@ version = "=0.5.2"
 default-features = false
 
 [dependencies.anyhow]
+workspace = true
+
+[lints]
 workspace = true

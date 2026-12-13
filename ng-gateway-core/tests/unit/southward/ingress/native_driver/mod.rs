@@ -165,7 +165,7 @@ async fn installed(fixture: &Fixture) -> Result<InstalledSouthward, Box<dyn StdE
 async fn actual_modbus_lifecycle_joins_independent_tcp_peer() -> Result<(), Box<dyn StdError>> {
     let fixture = Fixture::new(DataType::UInt16, Southward::default())?;
     let path = PathBuf::from(
-        env::var_os("NG_PHASE01_MODBUS_IMAGE").ok_or("missing the actual Modbus image")?,
+        env::var_os("NG_TEST_MODBUS_IMAGE").ok_or("missing the actual Modbus image")?,
     );
     let size = path.metadata()?.len();
     let original = &fixture.manager.allocation_budget;
@@ -808,7 +808,7 @@ fn assert_register(fixture: &Fixture, freshness: Freshness) -> Result<(), Box<dy
 async fn actual_core_southward_collector_owns_native_channel_and_transported_value(
 ) -> Result<(), Box<dyn StdError>> {
     let path = PathBuf::from(
-        env::var_os("NG_PHASE01_MODBUS_IMAGE").ok_or("missing the actual Modbus image")?,
+        env::var_os("NG_TEST_MODBUS_IMAGE").ok_or("missing the actual Modbus image")?,
     );
     let size = path.metadata()?.len();
     let original = ByteBudget::try_new(256 * 1024 * 1024)?;
@@ -937,10 +937,13 @@ async fn actual_core_southward_collector_owns_native_channel_and_transported_val
     .await??;
     assert!(manager.get_channel(1).is_none());
     let transaction = received?;
-    if let Some(path) = env::var_os("NG_GATEWAY_P01_COLLECTION_IMAGE_TSV") {
+    if let Some(path) = env::var_os("NG_MEASURE_COLLECTION_IMAGE_TSV") {
         let trace = fs::read_to_string(path)?;
         let mut rows = trace.lines();
-        assert_eq!(rows.next(), Some("ng-gateway.p01.collection-image.v1"));
+        assert_eq!(
+            rows.next(),
+            Some("ng-gateway.foundation.collection-image.v1")
+        );
         assert_eq!(rows.next(), Some("ordinal\tallocations\tallocated_bytes"));
         let mut callbacks = 0usize;
         for row in rows {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3.13
-"""Run Phase-03 qualification on the current host, plugins and selected UI source."""
+"""Run lifecycle qualification on the current host, plugins and selected UI source."""
 import argparse
 import json
 import os
@@ -11,34 +11,27 @@ DIRECTORY = Path(__file__).resolve().parent
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from build_receipt import workspace_inputs
+from catalogue import REGISTRY, catalogue
 from check import ROOT, digest, require, unique_object
+from checkout import checkout_identity
 from execution import run_recorded, run_verifier
 from performance.observe_delivery import THINGSBOARD
 from performance.observe_zero_rules import BUILD_TIMEOUT_SECONDS, MODBUS_IMAGE, build, verify_build
 from rust_cases import WORKER_TIMEOUT, run_cases, write_report
 
-CASES = DIRECTORY / "lifecycle-cases.json"
-PLAN = ROOT / "docs/architecture-refactor/phases/phase-03-application-and-lifecycle.md"
 NATIVE_JOURNEY = ROOT / "ng-gateway-xtask/tests/native_artifact_installation.py"
+ABORT_JOURNEY = ROOT / "ng-gateway-xtask/tests/process_release_abort.py"
 SYSTEMD_JOURNEY = ROOT / "ng-gateway-xtask/tests/process_systemd.py"
 SYSTEMD_UNIT = ROOT / "deploy/linux/systemd/ng-gateway.service"
 NATIVE_INSTALLATION_TIMEOUT = 600
 NATIVE_PROFILE_TIMEOUT = 180
 NATIVE_MEMORY_PROFILES = (64, 512)
-REQUIRED = {
-    "publication", "management", "process-deadline", "http-startup", "cpu-admission",
-    "installation-ownership", "session-retirement", "startup-rollback", "supervision",
-    "watchdog", "forwarding-watermark", "writer-recovery", "native-installation",
-    "operator-diagnostics",
-}
-
-
 def native_journey(directory, inputs):
     """Exercise current cdylibs, interrupted registration and resident resource limits."""
     environment = {**os.environ, "CARGO_TARGET_DIR": str(Path(os.environ["CARGO_TARGET_DIR"]).resolve())}
     compiled = directory / "native-installation-build"
     images = {"image": MODBUS_IMAGE, "thingsboard": THINGSBOARD}
-    artifacts, profile = build(compiled, ROOT, environment, features=(), additional_images={"thingsboard": THINGSBOARD})
+    artifacts, profile = build(compiled, ROOT, environment, features=(), instrument=False, additional_images={"thingsboard": THINGSBOARD})
     require(all(not unit["features"] for unit in profile.values()),
             "The native lifecycle system case requires ordinary product artifacts")
     products = {item["path"]: item["sha256"] for item in artifacts.values()}
@@ -82,7 +75,7 @@ def native_journey(directory, inputs):
                 and int(admission["overlap"]["http"]["requests"]["used"]) >= 2,
                 f"Native resource profile {mib} MiB has incomplete admission or process evidence")
         resource_profiles.append({"managed_mib": mib, "receipt": str(profile_path), "sha256": digest(profile_path)})
-    require(verify_build(compiled, ROOT, Path(environment["CARGO_TARGET_DIR"]), (), images, artifacts) == profile,
+    require(verify_build(compiled, ROOT, Path(environment["CARGO_TARGET_DIR"]), (), images, artifacts, instrument=False) == profile,
             "Native system build provenance changed")
     required = {ROOT / name for name, sha in inputs.items() if sha is not None}
     require(workspace_inputs(directory / "source-tree-after-native", required) == inputs,
@@ -93,34 +86,98 @@ def native_journey(directory, inputs):
             "cargo_events_sha256": digest(compiled / "cargo.jsonl")}
 
 
+def process_recovery(directory, host, validator):
+    """Exercise interruption using a dedicated panic=abort executable, never the shipping binary."""
+    command = ["cargo", "rustc", "--locked", "--profile", "fault-injection", "-p", "ng-gateway-bin",
+               "--bin", "ng-gateway-bin", "--message-format=json-render-diagnostics", "--", "--cfg", "ng_abort_test"]
+    status, events = run_recorded(command, directory / "fault-build", timeout=BUILD_TIMEOUT_SECONDS)
+    require(status == 0, "Could not build the isolated panic executable")
+    from build_receipt import build_events
+
+    binaries = [Path(event["executable"]) for event in build_events(events)
+                if event.get("reason") == "compiler-artifact" and event.get("executable")
+                and event["target"]["name"] == "ng-gateway-bin" and not event["profile"]["test"]]
+    fault, = binaries
+    require(fault == Path(os.environ["CARGO_TARGET_DIR"]) / "fault-injection" / "ng-gateway-bin"
+            and fault.resolve(strict=True) == fault, "Unexpected fault executable")
+    work = directory / "abort-recovery"
+    status, _ = run_recorded([sys.executable, "-B", str(ABORT_JOURNEY), "--host", str(host),
+                              "--fault", str(fault), "--validator", str(validator), "--output", str(work)],
+                             directory / "release-abort", timeout=240)
+    require(status == 0, "Release abort and same-database recovery failed")
+    record = json.loads((work / "terminal.json").read_bytes(), object_pairs_hook=unique_object)
+    require(record["exit_code"] == 0 and record["aborted"]["executable_sha256"] == digest(fault)
+            and record["original"]["executable_sha256"] == record["recovered"]["executable_sha256"] == digest(host),
+            "Abort recovery used a different binary")
+    return record
+
+
+def service_manager(directory, host, validator):
+    require(sys.platform == "linux", "Linux systemd user manager required for service qualification")
+    evidence = {}
+    for name in ("lifecycle", "watchdog", "startup-deadline", "shutdown-deadline"):
+        output = directory / f"{name}.json"
+        status, _ = run_recorded([sys.executable, "-B", str(SYSTEMD_JOURNEY), "--host", str(host),
+                                  "--unit", str(SYSTEMD_UNIT), "--validator", str(validator),
+                                  "--case", name, "--output", str(output)], directory / name, timeout=420)
+        require(status == 0, f"systemd {name} failed")
+        result = json.loads(output.read_bytes(), object_pairs_hook=unique_object)
+        require(result["case"] == name and result["manager"], f"Missing systemd result for {name}")
+        evidence[name] = result
+    return evidence
+
+
+def process_results(report):
+    """Keep binary identities and process exits without copying raw SQLite readbacks or private paths."""
+    verified = {}
+    if native := report.get("native_installation"):
+        verified["native_installation"] = {
+            "sha256": native["sha256"],
+            "products": {role: item["sha256"] for role, item in native["products"].items()},
+            "profiles": [{key: row[key] for key in ("managed_mib", "sha256")} for row in native["resource_profiles"]],
+        }
+    if abort := report.get("abort_recovery"):
+        verified["abort_recovery"] = {
+            "db_inode": abort["db_inode"],
+            "validator_sha256": abort["validator_sha256"],
+            "processes": {role: {key: abort[role][key] for key in ("exit", "executable_sha256")}
+                          for role in ("original", "aborted", "recovered")},
+        }
+    if manager := report.get("systemd"):
+        verified["systemd"] = sorted(manager)
+    return {"verified": verified}
+
+
 def system(directory):
-    registry = json.loads(CASES.read_bytes(), object_pairs_hook=unique_object)
-    require(set(registry) == REQUIRED, "System scenario groups differ from the Phase-03 obligations")
-    by_target = {}
-    for group, entries in registry.items():
-        for case in entries:
-            key = (case["package"], case["target"], case["name"])
-            existing = by_target.get(key)
-            if existing is None:
-                by_target[key] = {**case, "groups": [group], "id": f"{case['package']}-{case['name'].split('::')[-1].replace('_','-')}"}
-            else:
-                require(existing["source"] == case["source"] and group not in existing["groups"],
-                        f"Conflicting or duplicated obligation for {key}")
-                existing["groups"].append(group)
-    cases = list(by_target.values())
-    require(cases and len({row["id"] for row in cases}) == len(cases), "Empty or ambiguous system cases")
+    checkout = checkout_identity()
+    cases = catalogue("lifecycle")
     report = run_cases(directory, "system", cases,
-                       {CASES, PLAN, NATIVE_JOURNEY, SYSTEMD_JOURNEY, SYSTEMD_UNIT, Path(__file__).resolve()},
-                       all_features=False, phase="P03")
-    remaining = [name for name, entries in registry.items() if not entries]
+                       {REGISTRY, NATIVE_JOURNEY, ABORT_JOURNEY, SYSTEMD_JOURNEY, SYSTEMD_UNIT, Path(__file__).resolve()},
+                       all_features=False, suite="lifecycle")
+    remaining = []
     remaining.extend(row["id"] for row in report["cases"] if row["state"] != "PASSED")
     try:
         report["native_installation"] = native_journey(directory, report["inputs_sha256"])
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         remaining.append(f"native-installation: {error}")
-    report.update(coverage="incomplete" if remaining else "complete", remaining=remaining)
+    if "native_installation" in report:
+        product = report["native_installation"]["products"]["host"]
+        host = Path(product["path"])
+        for name, run in (("abort_recovery", process_recovery), ("systemd", service_manager)):
+            try:
+                validator = Path(os.environ["NG__GENERAL__ENGINEERING__VALIDATOR_PATH"]).resolve(strict=True)
+                report[name] = run(directory, host, validator)
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+                remaining.append(f"{name}: {error}")
+        require(digest(host) == product["sha256"], "Lifecycle host changed during process verification")
+        inputs = report["inputs_sha256"]
+        required = {ROOT / name for name, sha in inputs.items() if sha is not None}
+        require(workspace_inputs(directory / "after-recovery", required) == inputs, "Recovery inputs changed")
+    require(checkout == checkout_identity(), "Source inputs changed during lifecycle qualification")
+    report.update(checkout=checkout, component_passed=report["passed"], external=process_results(report),
+                  coverage="incomplete" if remaining else "complete", remaining=remaining)
     write_report(directory, report)
-    print(f"Phase-03 system: {report['passed']}/{len(cases)} executed cases passed; open: {', '.join(remaining)}")
+    print(f"lifecycle system: {report['passed']}/{len(cases)} executed cases passed; open: {', '.join(remaining)}")
     return int(bool(remaining))
 
 
@@ -128,14 +185,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--worker", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
-    # Reuse the single workspace target. See verification/build-artifacts.md.
+    # Reuse the single workspace target. See docs/architecture/build-artifacts.md.
     os.environ.setdefault("CARGO_TARGET_DIR", str(ROOT / "target"))
     try:
         if args.worker:
             return system(args.worker)
-        limit = (WORKER_TIMEOUT + BUILD_TIMEOUT_SECONDS + NATIVE_INSTALLATION_TIMEOUT
+        limit = (WORKER_TIMEOUT + 2 * BUILD_TIMEOUT_SECONDS + 1920 + NATIVE_INSTALLATION_TIMEOUT
                  + len(NATIVE_MEMORY_PROFILES) * NATIVE_PROFILE_TIMEOUT)
-        status, _ = run_verifier(Path(__file__).resolve(), "phase-three-system", timeout=limit)
+        status, _ = run_verifier(Path(__file__).resolve(), "lifecycle-system", timeout=limit)
         return status
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as cause:
         parser.exit(1, f"Lifecycle system verification failed: {cause}\n")

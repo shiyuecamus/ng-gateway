@@ -5,7 +5,7 @@
 //! - Wi-Fi scanning via `Device.Wireless.RequestScan()` + `GetAllAccessPoints()`
 //! - Wi-Fi connection via `AddAndActivateConnection()`
 //! - Interface configuration via connection profile updates
-//! - AP hotspot management (Phase 4)
+//! - AP hotspot management
 //!
 //! All D-Bus operations are asynchronous via `zbus` + tokio runtime.
 

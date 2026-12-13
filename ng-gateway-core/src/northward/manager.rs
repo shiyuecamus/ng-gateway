@@ -239,7 +239,7 @@ impl NGNorthwardManager {
     /// using the pre-compiled `ArcSwap` route table without awaiting or re-dirtying southward state.
     ///
     /// A slow, full, or unannounced sink records only its own local `repair_devices` marker,
-    /// leaving healthy sinks completely isolated from backpressure or network stalls (P06.1–P06.3).
+    /// leaving healthy sinks completely isolated from backpressure or network stalls.
     pub(crate) fn route_canonical_batch(&self, batch: &Arc<CanonicalSampleBatch>) -> bool {
         let device_id = batch.device_id;
         let table = self.router.load_table();

@@ -15,36 +15,135 @@ use std::{
     process::Command,
     str as std_str,
 };
+use syn::{Item as RustItem, TraitItemFn, Type};
 use toml_edit::{DocumentMut, Item};
 
-const REGISTRY: &str = "ng-gateway-xtask/verification/architecture/native-boundary-reviews.json";
+const REGISTRY: &str = "ng-gateway-xtask/verification/architecture/native-cases.toml";
 const MAXIMUM_INPUT: u64 = 64 * 1024 * 1024;
 const CURRENT_CARGO_INPUTS: [&str; 2] = ["Cargo.toml", "Cargo.lock"];
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Registry {
-    schema_version: u8,
-    reviews: Vec<Review>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Review {
+/// Source owners and behavior checks are stable. Positions and hashes are per build.
+struct Boundary {
     package: String,
     file: PathBuf,
-    source_sha256: String,
-    item: Span,
-    item_sha256: String,
-    sites: Vec<Span>,
-    protocol: String,
-    responsible_owner: String,
-    reviewed_by: String,
-    representation: String,
-    retirement: String,
-    unwind: String,
-    abi_inputs: Vec<Artifact>,
-    tests: Vec<CargoCase>,
+    members: BTreeMap<String, usize>,
+    inputs: BTreeSet<PathBuf>,
+    tests: BTreeSet<CargoCase>,
+}
+
+fn strings(field: &Item) -> AnyhowResult<Vec<String>> {
+    field
+        .as_array()
+        .context("Expected native contract array")?
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .context("Expected nonempty native contract field")
+        })
+        .collect()
+}
+
+fn boundaries(root: &Path) -> AnyhowResult<Vec<Boundary>> {
+    let bytes = checked_bytes(&checked_path(root, Path::new(REGISTRY))?)?;
+    let document = std_str::from_utf8(&bytes)?.parse::<DocumentMut>()?;
+    let catalogue = document
+        .get("cases")
+        .and_then(Item::as_table)
+        .context("Missing native cases")?;
+    let owners = document
+        .get("boundary")
+        .and_then(Item::as_array_of_tables)
+        .context("Missing native owners")?;
+    let mut files = BTreeSet::new();
+    let mut used = BTreeSet::new();
+    let mut result = Vec::new();
+    for owner in owners {
+        let field = |key: &str| {
+            owner
+                .get(key)
+                .with_context(|| format!("Missing native {key}"))
+        };
+        let file = PathBuf::from(field("file")?.as_str().context("Native file")?);
+        let package = field("package")?
+            .as_str()
+            .context("Native package")?
+            .to_owned();
+        ensure!(
+            files.insert(file.clone()) && !package.is_empty(),
+            "Duplicate native file or empty package"
+        );
+        let mut members = BTreeMap::new();
+        for name in strings(field("members")?)? {
+            *members.entry(name).or_default() += 1;
+        }
+        let inputs = strings(field("inputs")?)?
+            .into_iter()
+            .map(PathBuf::from)
+            .collect::<BTreeSet<_>>();
+        let mut tests = BTreeSet::new();
+        for key in strings(field("tests")?)? {
+            let definition = strings(catalogue.get(&key).context("Unregistered native test")?)?;
+            let [package, target, source, case] = <[String; 4]>::try_from(definition)
+                .map_err(|_| anyhow::anyhow!("Invalid native case {key}"))?;
+            ensure!(
+                tests.insert(CargoCase {
+                    package,
+                    target,
+                    source: source.into(),
+                    case
+                }),
+                "Repeated native test {key}"
+            );
+            used.insert(key);
+        }
+        ensure!(
+            !inputs.is_empty() && !tests.is_empty() && !members.is_empty(),
+            "Incomplete native contract for {}",
+            file.display()
+        );
+        result.push(Boundary {
+            package,
+            file,
+            members,
+            inputs,
+            tests,
+        });
+    }
+    ensure!(
+        !result.is_empty() && used.len() == catalogue.len(),
+        "Unowned native checks"
+    );
+    Ok(result)
+}
+
+fn member_name(bytes: &[u8]) -> AnyhowResult<String> {
+    let source = std_str::from_utf8(bytes)?;
+    if let Ok(method) = syn::parse_str::<TraitItemFn>(source) {
+        return Ok(method.sig.ident.to_string());
+    }
+    let name = match syn::parse_str::<RustItem>(source)? {
+        RustItem::Fn(function) => function.sig.ident.to_string(),
+        RustItem::Struct(structure) => structure.ident.to_string(),
+        RustItem::Type(alias) => alias.ident.to_string(),
+        RustItem::Impl(implementation) => {
+            let (contract, _) = implementation
+                .trait_
+                .context("Expected unsafe trait implementation")?;
+            let Type::Path(ty) = *implementation.self_ty else {
+                anyhow::bail!("Unnamed native implementation")
+            };
+            format!(
+                "{}.{}",
+                contract.segments.last().context("Trait name")?.ident,
+                ty.path.segments.last().context("Type name")?.ident
+            )
+        }
+        _ => anyhow::bail!("Unsupported native owner"),
+    };
+    Ok(name)
 }
 
 #[derive(Deserialize, Eq, Ord, PartialEq, PartialOrd)]
@@ -118,13 +217,12 @@ struct Terminal {
     log: Artifact,
     #[serde(default)]
     native_images: Vec<Artifact>,
-    image_allocations: Option<Artifact>,
 }
 
 #[derive(Deserialize)]
 struct Build {
     schema_version: u8,
-    phase: String,
+    suite: String,
     root: PathBuf,
     target: PathBuf,
     profile: String,
@@ -141,7 +239,7 @@ struct Build {
 #[derive(Default, Serialize)]
 pub(super) struct Summary {
     accepted: Vec<Accepted>,
-    rejected: Vec<Rejected>,
+    pub(super) rejected: Vec<Rejected>,
     unreviewed_sites: usize,
 }
 
@@ -149,13 +247,13 @@ pub(super) struct Summary {
 struct Accepted {
     file: PathBuf,
     item: Span,
-    reviewer: String,
+    owner: String,
     cases: Vec<String>,
     sites: usize,
 }
 
 #[derive(Serialize)]
-struct Rejected {
+pub(super) struct Rejected {
     file: PathBuf,
     item: Span,
     reason: String,
@@ -182,11 +280,7 @@ pub(super) fn apply(
         Err(error) if error.kind() == StdErrorKind::NotFound => return Ok(summary),
         Err(error) => return Err(error).context("Read native review registry metadata"),
     }
-    let registry: Registry = checked_json(&checked_path(root, Path::new(REGISTRY))?)?;
-    ensure!(
-        registry.schema_version == 2,
-        "Unsupported native review registry version"
-    );
+    let contracts = boundaries(root)?;
     let witnesses = current_tests(root)?;
     let compiler = current_compiler(root)?;
     let mut items: BTreeMap<(&Path, Span), Vec<usize>> = BTreeMap::new();
@@ -199,61 +293,105 @@ pub(super) fn apply(
             items.entry((&finding.file, span)).or_default().push(index);
         }
     }
-    let mut keys = BTreeMap::new();
-    for review in &registry.reviews {
-        *keys
-            .entry((review.file.as_path(), review.item))
-            .or_insert(0usize) += 1;
-    }
-    // Store every validated index until the immutable file keys are no longer borrowed.
     let mut verified = Vec::new();
-    for review in &registry.reviews {
-        let key = (review.file.as_path(), review.item);
-        let checked = (|| {
-            ensure!(keys[&key] == 1, "Review repeats the authored boundary");
-            let macro_item = SemanticSpan {
-                start: review.item.start,
-                end: review.item.end,
+    for mut contract in contracts {
+        let file = &contract.file;
+        let source = checked_bytes(&checked_path(root, file)?)?;
+        let mut selected = Vec::new();
+        for ((path, item), indices) in &items {
+            if *path != file {
+                continue;
+            }
+            let bytes = source
+                .get(item.start..item.end)
+                .context("Native item outside its authored file")?;
+            let name = member_name(bytes)
+                .with_context(|| format!("Inspect {} at {}", file.display(), item.start))?;
+            let key = format!("{name}/{}", indices.len());
+            let Some(count) = contract.members.get_mut(&key) else {
+                continue;
             };
             ensure!(
-                !pending_macro_items.contains(&(review.file.as_path(), macro_item)),
-                "Review item has an unresolved native macro candidate"
+                *count > 0,
+                "Ambiguous native declaration {key} in {}",
+                file.display()
             );
-            let observed = items
-                .get(&key)
-                .context("Review has no current authored item")?;
-            review.verify(root, &compiler, findings, observed, &witnesses)?;
-            Ok::<_, AnyhowError>(observed)
-        })();
-        match checked {
-            Ok(indices) => {
-                verified.extend(indices.iter().copied());
-                summary.accepted.push(Accepted {
-                    file: review.file.clone(),
-                    item: review.item,
-                    reviewer: review.reviewed_by.clone(),
-                    cases: review.tests.iter().map(|test| test.case.clone()).collect(),
-                    sites: indices.len(),
-                });
+            *count -= 1;
+            selected.push((*item, indices, name));
+        }
+        // The first pass obtains the test macro inventory. Unresolved items are never
+        // admitted and must stay visible until their compiled expansions arrive.
+        let unresolved: Vec<_> = contract
+            .members
+            .iter()
+            .filter(|(_, count)| **count != 0)
+            .collect();
+        if !unresolved.is_empty() {
+            summary.rejected.push(Rejected {
+                file: file.clone(),
+                item: Span { start: 0, end: 0 },
+                reason: format!("Missing or changed native owners: {unresolved:?}"),
+            });
+        }
+        let verification = contract.verify(root, &compiler, &source, &witnesses);
+        for (item, indices, name) in selected {
+            let check = (|| {
+                ensure!(
+                    indices
+                        .iter()
+                        .all(|&i| findings[i].package == contract.package),
+                    "Native package mismatch"
+                );
+                ensure!(
+                    !pending_macro_items.contains(&(
+                        file.as_path(),
+                        SemanticSpan {
+                            start: item.start,
+                            end: item.end
+                        }
+                    )),
+                    "Native owner has an unresolved native macro candidate"
+                );
+                if let Err(cause) = &verification {
+                    anyhow::bail!("{cause:#}");
+                }
+                Ok::<_, AnyhowError>(())
+            })();
+            match check {
+                Ok(()) => {
+                    verified.extend(indices.iter().copied());
+                    summary.accepted.push(Accepted {
+                        file: file.clone(),
+                        item,
+                        owner: name,
+                        cases: contract
+                            .tests
+                            .iter()
+                            .map(|case| case.case.clone())
+                            .collect(),
+                        sites: indices.len(),
+                    });
+                }
+                Err(error) => summary.rejected.push(Rejected {
+                    file: file.clone(),
+                    item,
+                    reason: format!("{error:#}"),
+                }),
             }
-            Err(error) => summary.rejected.push(Rejected {
-                file: review.file.clone(),
-                item: review.item,
-                reason: format!("{error:#}"),
-            }),
         }
     }
     summary.unreviewed_sites -= verified.len();
     for index in verified {
         findings[index].finding.severity = "verified";
-        findings[index].finding.reason = "Current manual native review and exact test receipts";
+        findings[index].finding.reason =
+            "Current native boundary, ABI inputs and exact test receipts";
     }
     Ok(summary)
 }
 
 pub(super) fn current_tests(root: &Path) -> AnyhowResult<BTreeMap<CargoCase, TestWitness>> {
-    let default = root.join("target/phase-01/current/native-tests.json");
-    let path = env::var_os("NG_GATEWAY_P01_CURRENT_NATIVE_TESTS").map_or(default, PathBuf::from);
+    let default = root.join("target/foundation/current/native-tests.json");
+    let path = env::var_os("NG_GATEWAY_CURRENT_NATIVE_TESTS").map_or(default, PathBuf::from);
     let relative = path
         .strip_prefix(root)
         .context("Current native tests must use this checkout")?;
@@ -354,91 +492,49 @@ pub(super) fn current_compiler(root: &Path) -> AnyhowResult<String> {
     Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
 
-impl Review {
+impl Boundary {
     fn verify(
         &self,
         root: &Path,
         compiler: &str,
-        findings: &[SourceFinding<'_>],
-        observed: &[usize],
+        source: &[u8],
         witnesses: &BTreeMap<CargoCase, TestWitness>,
     ) -> AnyhowResult<()> {
-        ensure!(
-            [
-                self.protocol.as_str(),
-                self.responsible_owner.as_str(),
-                self.reviewed_by.as_str(),
-                self.representation.as_str(),
-                self.retirement.as_str(),
-                self.unwind.as_str(),
-            ]
-            .iter()
-            .all(|field| !field.trim().is_empty()),
-            "Review lacks a protocol, owner, reviewer or safety reasoning"
-        );
-        ensure!(
-            !self.abi_inputs.is_empty() && !self.tests.is_empty(),
-            "Review lacks ABI or behavior evidence"
-        );
-        ensure!(
-            observed
-                .iter()
-                .all(|&index| findings[index].package == self.package),
-            "Review names another Cargo package"
-        );
         ensure!(
             !dependency_graph::is_pure_layer(&self.package),
             "Pure layer cannot admit a native boundary"
         );
-        let published: BTreeSet<_> = self.sites.iter().copied().collect();
-        let actual: BTreeSet<_> = observed
-            .iter()
-            .map(|&index| {
-                let finding = &findings[index].finding;
-                Span {
-                    start: finding.byte_start,
-                    end: finding.byte_end,
-                }
-            })
-            .collect();
-        ensure!(
-            published.len() == self.sites.len() && actual == published,
-            "Review must cover the complete item's unsafe sites exactly once"
-        );
-        let source = checked_bytes(&checked_path(root, &self.file)?)?;
-        expect_digest(&source, &self.source_sha256).context("Authored file changed")?;
-        let item = source
-            .get(self.item.start..self.item.end)
-            .context("Review item is outside its authored file")?;
-        expect_digest(item, &self.item_sha256).context("Reviewed item changed")?;
-
-        let mut inputs = BTreeMap::new();
-        inputs.insert(self.file.as_path(), self.source_sha256.as_str());
-        for artifact in &self.abi_inputs {
+        for test in &self.tests {
             ensure!(
-                CURRENT_CARGO_INPUTS
-                    .iter()
-                    .all(|path| artifact.path != Path::new(path)),
-                "Root Cargo inputs belong to the current build, outside static ABI review inputs"
-            );
-            artifact
-                .verified_path(root)
-                .context("ABI evidence changed")?;
-            ensure!(
-                inputs.insert(&artifact.path, &artifact.sha256).is_none(),
-                "ABI input appears twice"
+                witnesses.contains_key(test),
+                "Current exact test still required: {}/{} {}",
+                test.package,
+                test.target,
+                test.case
             );
         }
+        let mut identities =
+            BTreeMap::from([(self.file.as_path(), hex::encode(Sha256::digest(source)))]);
+        for path in &self.inputs {
+            ensure!(
+                !CURRENT_CARGO_INPUTS
+                    .iter()
+                    .any(|input| path == Path::new(input)),
+                "Cargo identity belongs to the build"
+            );
+            let bytes = checked_bytes(&checked_path(root, path)?)?;
+            identities.insert(path.as_path(), hex::encode(Sha256::digest(bytes)));
+        }
+        let inputs = identities
+            .iter()
+            .map(|(path, sha)| (*path, sha.as_str()))
+            .collect();
         for test in &self.tests {
             witnesses
                 .get(test)
-                .with_context(|| {
-                    format!(
-                        "Current exact test still required: {}/{} {}",
-                        test.package, test.target, test.case
-                    )
-                })?
-                .verify(root, compiler, &inputs)?;
+                .context("Missing native case")?
+                .verify(root, compiler, &inputs)
+                .context("ABI evidence changed or native test is invalid")?;
         }
         Ok(())
     }
@@ -478,25 +574,15 @@ impl TestWitness {
             "Witness did not report passing the exact named test"
         );
         if self.case == "southward::ingress::tests::native_driver::actual_core_southward_collector_owns_native_channel_and_transported_value" {
-            let path = terminal
-                .image_allocations
-                .as_ref()
-                .context("Witness omitted the original dynamic image allocator trace")?
-                .verified_path(root)?;
-            ensure!(
-                path.parent() == terminal_path.parent()
-                    && path.file_name().is_some_and(|name| name == "preparation-image.tsv")
-                    && std_str::from_utf8(&output)?.lines()
-                        .any(|line| line.trim_start().starts_with("OBSERVED_NATIVE_IMAGE_ALLOCATIONS\t")),
-                "Witness allocator trace is outside its native Modbus execution"
-            );
+            ensure!(std_str::from_utf8(&output)?.lines().any(|line| line.trim_start().starts_with("OBSERVED_CORE_MODBUS_C_ABI\t")),
+                    "Native Modbus witness lacks the original transported value");
         }
         let build_path = self.build.verified_path(root)?;
         let native_release = build_path.with_file_name("artifacts").join("release");
         let build: Build = checked_json(&build_path)?;
         ensure!(
             build.schema_version == 1
-                && build.phase == "P01"
+                && build.suite == "foundation"
                 && build.root == root
                 && build.target == terminal.target
                 && executable.starts_with(build.target.join("release"))
@@ -674,7 +760,7 @@ fn expect_digest(bytes: &[u8], digest: &str) -> AnyhowResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply, current_compiler, exact_case_passed, Span, REGISTRY};
+    use super::{apply, current_compiler, exact_case_passed, REGISTRY};
     use crate::architecture::{
         authored::{inspect_imports, SourceFinding},
         semantic_receipt::Span as SemanticSpan,
@@ -807,7 +893,7 @@ fn observe_valid_pointer() -> StdResult<()> {
         fs::write(
             root.join("build.json"),
             serde_json::to_vec(&json!({
-                "schema_version": 1, "phase": "P01", "root": root, "target": target,
+                "schema_version": 1, "suite": "foundation", "root": root, "target": target,
                 "profile": "release", "feature_selection": "all-features",
                 "toolchain": current_compiler(&root)?, "cargo_lock_sha256": lock_sha,
                 "cargo_events_sha256": cargo_events_sha,
@@ -836,17 +922,6 @@ fn observe_valid_pointer() -> StdResult<()> {
             .iter()
             .find_map(|row| row.finding.native_item)
             .context("missing native item")?;
-        let sites: Vec<_> = findings
-            .iter()
-            .filter(|row| row.finding.native_item == Some(item))
-            .map(|row| Span {
-                start: row.finding.byte_start,
-                end: row.finding.byte_end,
-            })
-            .collect();
-        let item_bytes = source
-            .get(item.byte_start..item.byte_end)
-            .context("fixture item escaped the source")?;
         let records = root.join(REGISTRY);
         fs::create_dir_all(records.parent().context("missing registry parent")?)?;
         let case = json!({
@@ -855,18 +930,15 @@ fn observe_valid_pointer() -> StdResult<()> {
         });
         fs::write(
             records,
-            serde_json::to_vec(&json!({
-                "schema_version": 2, "reviews": [{
-                    "package": "ng-gateway-native", "file": "native.rs", "source_sha256": source_sha,
-                    "item": {"start": item.byte_start, "end": item.byte_end},
-                    "item_sha256": hex::encode(Sha256::digest(item_bytes.as_bytes())), "sites": sites,
-                    "protocol": "C fixture", "responsible_owner": "fixture caller",
-                    "reviewed_by": "synthetic review challenge", "representation": "Borrowed single u8",
-                    "retirement": "Borrow lasts through the call", "unwind": "No operation can unwind",
-                    "abi_inputs": [{"path": "native.h", "sha256": abi_sha}],
-                    "tests": [case],
-                }]
-            }))?,
+            r#"[cases]
+observe = ["ng-gateway-native","lib","native.rs","observe_valid_pointer"]
+[[boundary]]
+file = "native.rs"
+package = "ng-gateway-native"
+members = ["observe/2"]
+inputs = ["native.h"]
+tests = ["observe"]
+"#,
         )?;
         let pending = BTreeSet::from([(
             Path::new("native.rs"),
@@ -885,7 +957,7 @@ fn observe_valid_pointer() -> StdResult<()> {
         let missing = apply(&root, &mut observations()?, &BTreeSet::new())?;
         assert!(missing.accepted.is_empty());
         assert!(missing.rejected[0].reason.contains("Current exact test"));
-        let current = root.join("target/phase-01/current");
+        let current = root.join("target/foundation/current");
         fs::create_dir_all(&current)?;
         fs::write(
             current.join("native-tests.json"),

@@ -13,7 +13,8 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from check import DIRECTORY, ROOT, digest, exact_keys, require, unique_object
+from catalogue import REGISTRY as CASE_REGISTRY, catalogue
+from check import DIRECTORY, ROOT, digest, exact_keys, require
 
 LOCKED_TOOL = ROOT / "ng-gateway-xtask/tests/fixtures/policy/CT007/directional_schema"
 TOOL_FILES = {
@@ -30,7 +31,6 @@ SHARED_RESOURCES = {"network", "ws-monitor", "ws-metrics"}
 LOG_RESOURCES = {"system-logs", "system-log-cleanup", "system-log-download"}
 BINARY_RESPONSE = "system-log-download"
 CONTRACTS = ROOT / "ng-gateway-contracts"
-CASE_REGISTRY = DIRECTORY / "contracts/contract-cases.json"
 DIRECTIONAL_CONTRACTS = {
     "lifecycle": ("lifecycle", "status"),
     "action-create": ("action", "create"),
@@ -87,7 +87,7 @@ RESOURCES = (
 @cache
 def registered_cases():
     """Read the cases also used by the Contracts entry and its final verifier."""
-    rows = json.loads(CASE_REGISTRY.read_bytes(), object_pairs_hook=unique_object)["cases"]
+    rows = catalogue("contracts")
     cases = {row["id"]: row for row in rows}
     require(len(cases) == len(rows), "Duplicate registered contract case")
     return cases

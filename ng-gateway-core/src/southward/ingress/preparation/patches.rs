@@ -231,6 +231,7 @@ impl PreparedBatches<'static> {
                 owner.updates.push(StagedSlotUpdate {
                     local_slot: target.local_slot,
                     local_device_idx: target.local_device_idx,
+                    #[cfg(ng_measurement)]
                     point_id: patch.point_id,
                     next_state,
                     old_logical_bytes,

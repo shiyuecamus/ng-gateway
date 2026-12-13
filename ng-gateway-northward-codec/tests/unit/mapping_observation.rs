@@ -38,12 +38,12 @@ fn measurement_is_lazy_and_preserves_the_encoder_result() -> StdResult<()> {
                 let mut child = Command::new(&exe);
                 child.args(["--exact", "payload::mapping_observer::tests::measurement_is_lazy_and_preserves_the_encoder_result"])
                     .env(CASE, case).env("NG_GATEWAY_IMAGE_OBSERVATION_VALID", &witness)
-                    .env_remove("NG_PHASE01_MAPPING_OBSERVATION");
+                    .env_remove("NG_MEASURE_MAPPING_OBSERVATION");
                 if case != "disabled" {
                     if case != "open-failed" {
                         File::create_new(&trace)?;
                     }
-                    child.env("NG_PHASE01_MAPPING_OBSERVATION", &trace);
+                    child.env("NG_MEASURE_MAPPING_OBSERVATION", &trace);
                 }
                 let done = child.output()?;
                 assert!(
@@ -99,7 +99,7 @@ fn measurement_is_lazy_and_preserves_the_encoder_result() -> StdResult<()> {
     if case == "write-failed" {
         // Exercise a genuine EBADF while the underlying encoder still succeeds.
         let read_only = File::open(PathBuf::from(
-            env::var_os("NG_PHASE01_MAPPING_OBSERVATION").ok_or(StdErrorKind::NotFound)?,
+            env::var_os("NG_MEASURE_MAPPING_OBSERVATION").ok_or(StdErrorKind::NotFound)?,
         ))?;
         sample
             .as_mut()

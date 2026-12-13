@@ -1,7 +1,6 @@
 //! Host-owned validation of a retained native collection result.
 
 use crate::{
-    collection_observation::{self, Event as CollectionEvent},
     plugin_identity::resident::ResidentImage,
     sample_batch::{PendingIngress, ReceivedBatch, ReceivedSampleEnvelope},
 };
@@ -26,8 +25,12 @@ use std::{
     panic::{catch_unwind, AssertUnwindSafe},
     ptr,
     sync::Arc,
-    time::Instant,
 };
+
+#[cfg(ng_measurement)]
+use crate::collection_observation::{self, Event as CollectionEvent};
+#[cfg(ng_measurement)]
+use std::time::Instant;
 
 pub(crate) type VisitCollection = unsafe extern "C" fn(NgNativeObject, NgCollectionReceiver) -> u32;
 
@@ -56,6 +59,7 @@ struct Receiver<'a> {
     context: &'a CollectionContext,
     pending: &'a ByteBudget,
     result: Option<ReceivedCollection>,
+    #[cfg(ng_measurement)]
     callbacks: Option<usize>,
 }
 
@@ -71,6 +75,7 @@ impl ReceivedCollection {
     }
 
     /// Retained point-key bytes copied by the actual C sample decoder.
+    #[cfg(ng_measurement)]
     pub fn point_key_copy_bytes(&self) -> u64 {
         self.batch.point_key_copy_bytes
     }
@@ -92,8 +97,10 @@ impl ReceivedCollection {
             context,
             pending: pending.host(),
             result: None,
+            #[cfg(ng_measurement)]
             callbacks: collection_observation::enabled().then_some(0),
         };
+        #[cfg(ng_measurement)]
         let started = collection_observation::start();
         // SAFETY: The verified visitor borrows the exact object and exclusive synchronous receiver.
         let status = unsafe {
@@ -109,6 +116,7 @@ impl ReceivedCollection {
             return Err(status);
         }
         let result = receiver.result.ok_or(NG_STATUS_INVALID_BUFFER)?;
+        #[cfg(ng_measurement)]
         if let Some((started, callbacks)) = started.zip(receiver.callbacks) {
             let finished = Instant::now();
             let entries = result.batch.entries();
@@ -244,6 +252,7 @@ unsafe extern "C" fn receive(context: *mut c_void, raw: NgCollectionResult) -> u
     let Some(receiver) = (unsafe { context.cast::<Receiver<'_>>().as_mut() }) else {
         return NG_STATUS_INVALID_BUFFER;
     };
+    #[cfg(ng_measurement)]
     if let Some(callbacks) = &mut receiver.callbacks {
         *callbacks = callbacks.saturating_add(1);
     }

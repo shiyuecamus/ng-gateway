@@ -4,7 +4,7 @@ use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, env, path::Path, process::Command};
 
-const EVIDENCE_ENV: &str = "NG_GATEWAY_P01_CONTRACT_RULE_EVIDENCE";
+const EVIDENCE_ENV: &str = "NG_GATEWAY_CONTRACT_RULE_EVIDENCE";
 const RULES: [&str; 7] = [
     "CT001", "CT002", "CT003", "CT005", "CT006", "CT007", "CT008",
 ];

@@ -65,6 +65,7 @@ unsafe impl GlobalAlloc for ObservedAllocator {
         if REFUSE.try_with(|flag| flag.replace(false)).unwrap_or(false) {
             return ptr::null_mut();
         }
+        // SAFETY: The global allocator forwards the nonzero layout without modification.
         let pointer = unsafe { System.alloc(layout) };
         if observe && !pointer.is_null() {
             // Unexpected additional allocations are counted and diagnosed outside GlobalAlloc.
@@ -87,6 +88,7 @@ unsafe impl GlobalAlloc for ObservedAllocator {
         // SAFETY: Observed payloads retain the root through the free. A root observation
         // reads its pinned counter only before the underlying allocation is freed.
         if !original.is_null() {
+            // SAFETY: The budget owner outlives this synchronous deallocation callback.
             BEFORE_FREE.store(unsafe { &*original }.used_bytes(), Ordering::Relaxed);
         }
         // SAFETY: Preserve the caller's exact System allocation/layout pair.

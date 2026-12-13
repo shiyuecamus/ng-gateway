@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Produce one source-bound artifact from one original admitted configuration generation.
 use ng_gateway_opcua_codegen::{batch::BatchLimits, prepare_generation};
 use ng_gateway_runtime::{admission::ByteBudget, cancellation::Cancellation};

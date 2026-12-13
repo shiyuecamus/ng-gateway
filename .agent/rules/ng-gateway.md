@@ -7,7 +7,7 @@ trigger: always_on
 
 ### 通用规则 (General Rules)
 
-架构重构 Phase-01 在主仓和 UI 子模块直接实现、验收与修复。主仓构建复用一个 Cargo `target`，测试所需的临时目录随运行清理。保留可重跑的源码、固定输入与一份当前结果摘要。六项完成条件全部通过后关闭本阶段。[工程基础规范](../../docs/architecture-refactor/phases/phase-01-engineering-foundation.md)与 [P03 最终冻结顺序](../../docs/architecture-refactor/phases/phase-03-application-and-lifecycle.md#p03-final-freeze)规定后续候选的验收。
+主仓和 UI 遵循[工程规范](../../docs/architecture/engineering.md)及[构建留存规则](../../docs/architecture/build-artifacts.md)。
 
 **沟通语言**：所有回复均使用**中文**，技术术语（如 crate 名、协议名）可保留英文
 **代码生成**：所有的生成的代码(struct，trait，function，field，enum等等)必须包含标准的rust英文注释，确保代码通过内联注释和 Rustdoc 进行了详细记录，并且使用英文
@@ -45,11 +45,11 @@ trigger: always_on
 
 ### 首方 Rust 导入与使用点
 
-在模块头从定义模块树形导入。字段、参数、返回值、泛型及函数体直接用类型短名，调用写作 `function()`、`module::function()` 或 `Type::member()`。使用 `StdResult`、`StdErrorKind`、`AnyhowResult` 三个私有导入名，其他同名项用 `as` 按真实来源消歧。完整例子、关联类型、宏卫生与门禁见[代码范式 §5.2](../../docs/architecture-refactor/phases/phase-01-engineering-foundation.md#rust-use-sites)。
+在模块头从定义模块树形导入。字段、参数、返回值、泛型及函数体直接用类型短名，调用写作 `function()`、`module::function()` 或 `Type::member()`。使用 `StdResult`、`StdErrorKind`、`AnyhowResult` 三个私有导入名，其他同名项用 `as` 按真实来源消歧。完整例子、关联类型、宏卫生与门禁见[工程规范](../../docs/architecture/engineering.md)。
 
 ### 首方 Rust 函数体与测试
 
-函数、方法、闭包及其嵌套块内禁止 `#[cfg(test)]` 和等价的测试模式分叉。测试夹具经业务入口验证原行为，模块级 `#[cfg(test)] mod tests;` 可以保留。见[代码范式 §5.3](../../docs/architecture-refactor/phases/phase-01-engineering-foundation.md#rust-function-test-cfg)。
+函数、方法、闭包及其嵌套块内禁止 `#[cfg(test)]` 和等价的测试模式分叉。测试夹具经业务入口验证原行为，模块级 `#[cfg(test)] mod tests;` 可以保留。见[工程规范](../../docs/architecture/engineering.md)。
 
 ### 代码质量与安全
 **错误处理**：**严禁**使用 `unwrap()` 或 `expect()` 处理可能出现的错误（如网络连接失败、数据库查询错误、设备无响应）。必须使用 `Result` 和 `?` 运算符，或者 `match` 进行显式错误处理，并提供有价值的错误上下文信息

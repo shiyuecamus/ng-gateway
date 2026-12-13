@@ -17,7 +17,7 @@ from performance.observe_monitor import (
     check_build_profiles, compare, execution_order, observer_inputs as monitor_inputs, recipe_for,
 )
 from performance.observe_zero_rules import (
-    BENCHMARK, MODBUS_IMAGE, REGISTRY, artifact, baseline_build_environment, build, installed_role, release_profile, selection_contract,
+    BENCHMARK, MODBUS_IMAGE, artifact, baseline_build_environment, build, installed_role, release_profile, selection_contract,
     verify_build, write_workbook,
 )
 from performance.paired_receipt import FROZEN_OBSERVATION_FEATURE, inside, read_receipt, verified_executable, verified_reference
@@ -34,7 +34,7 @@ OBSERVERS = ("ng-gateway-core/src/southward/snapshot_observation.rs", "ng-gatewa
 def observer_inputs(registry):
     return monitor_inputs(registry) | {
         Path(__file__).resolve(), BENCHMARK.with_name("snapshot.py"),
-        ROOT / registry["baseline_reference"]["observer_sources"][SCOPE],
+        Path(__file__).with_name("stage_observer.py"),
     }
 
 
@@ -129,7 +129,7 @@ def read_round(directory, plan):
 
 def summary(index, pairs, registry):
     counts = compare(pairs, registry["comparison"])
-    return {"phase": "P01", "scope": SCOPE, "source_sha256": index["source_sha256"]["candidate"],
+    return {"suite": "foundation", "scope": SCOPE, "source_sha256": index["source_sha256"]["candidate"],
             "baseline_commit": index["baseline_commit"], "baseline_source_sha256": index["source_sha256"]["baseline"],
             "baseline_overlay_sha256": index["baseline_overlay_sha256"], "profile": registry["host_profile"],
             "cargo_events_sha256": index["cargo_events_sha256"],

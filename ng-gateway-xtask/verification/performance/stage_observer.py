@@ -55,12 +55,12 @@ def current_recipe(workloads):
     recipe = workloads["baseline_reference"]
     repair = recipe["zero_rules_cancellation_repair"]
     return {
-        **workloads,
+        **{k: value for k, value in workloads.items() if k not in ("phase", "baseline_work")},
         "baseline_reference": {
             **recipe,
             "zero_rules_cancellation_repair": {**repair, "patch": str(CURRENT_OBSERVERS / "archive" / Path(repair["patch"]).name)},
             "observer_sources": {
-                scope: str(CURRENT_OBSERVERS / "archive" / Path(name).name) if name.endswith(".patch") else name
+                scope: git(ROOT, "rev-parse", f"{TOOLS_REVISION}:{name}").decode().strip() if name.endswith(".patch") else name
                 for scope, name in recipe["observer_sources"].items()
             },
         },
@@ -68,9 +68,12 @@ def current_recipe(workloads):
 
 
 def archived_ingress():
-    """Read a fixed P00 overlay and bind its authored preimage and measured postimage."""
+    """Read a fixed reference overlay and bind its authored preimage and measured postimage."""
     directory = Path(__file__).resolve().with_name("archive")
-    archived = json.loads((directory / "p00-ingress.json").read_bytes(), object_pairs_hook=unique_object)
+    raw = (directory / "ingress.json").read_bytes()
+    require(sha256(raw).hexdigest() == "3aff0c30bd3fea1ceeeaa26cdb1954399a79e766095d1c24c9bd4b907474614d",
+            "Frozen ingress feature manifest changed")
+    archived = json.loads(raw, object_pairs_hook=unique_object)
     require(archived["schema_version"] == 1 and archived["verification_revision"] == TOOLS_REVISION
             and archived["p01_product_revision"] == PRODUCT_REVISION
             and archived["p00_commit"] == approved_baseline(current_recipe(frozen_workloads(TOOLS_REVISION, TOOL_WORKLOAD_BLOB))),
@@ -90,9 +93,9 @@ def archived_ingress():
     fragment = git(ROOT, "cat-file", "blob", f"{PRODUCT_REVISION}:{observer}")
     require(sha256(fragment).hexdigest() == after[observer],
             "The common ingress overlay differs from its measured preimage or postimage")
-    path = directory / "p00-ingress-observer.patch"
+    path = directory / "ingress-observer.patch"
     patch = path.read_bytes()
-    require(archived["patch"] == path.name
+    require(archived["patch"].endswith("-" + path.name)
             and sha256(patch).hexdigest() == archived["patch_sha256"]
             == "29a4f19de4994c5128b3e28bd66f08824e9d5898f79d81efd2a40e71763a96f0",
             "The archived ingress patch bytes changed")
@@ -118,13 +121,13 @@ def apply(destination):
 
 
 def cancellation_repair_patch(registry):
-    """Locate the approved two-file P00 cancellation patch by its original registration."""
+    """Locate the approved two-file reference cancellation patch by its original registration."""
     repair = registry["baseline_reference"]["zero_rules_cancellation_repair"]
     require(set(repair) == {"points", "patch", "sha256"} and repair["points"] == [100_000],
             "The original zero-rule cancellation registration changed")
     patch = inside(repair["patch"])
     require(patch.is_file() and digest(patch) == repair["sha256"],
-            "The recorded P00 cancellation repair changed")
+            "The recorded reference cancellation repair changed")
     return patch
 
 
@@ -156,7 +159,7 @@ def baseline_sources(registry, scope, *, cancellation_repair=False):
                                        cwd=ROOT, text=True, timeout=15).strip()
     require(resolved == commit, "The workload needs the immutable approved baseline commit")
     patches = observer_patches(registry, scope, cancellation_repair=cancellation_repair)
-    with TemporaryDirectory(prefix="p01-observer-input-") as temporary:
+    with TemporaryDirectory(prefix="foundation-observer-input-") as temporary:
         source = Path(temporary)
         paths = set()
         repair_hash = registry["baseline_reference"]["zero_rules_cancellation_repair"]["sha256"] if cancellation_repair else None
@@ -178,7 +181,7 @@ def baseline_sources(registry, scope, *, cancellation_repair=False):
                 affected.add(name)
             if repair_hash is not None and sha256(patch).hexdigest() == repair_hash:
                 require(affected == CANCELLATION_REPAIR_FILES,
-                        "The P00 cancellation repair must preserve the ingress timing and configuration files")
+                        "The reference cancellation repair must preserve the ingress timing and configuration files")
             paths.update(affected)
         uses_ingress = scope in INGRESS_WORKLOADS
         preimages = paths | INGRESS_PREIMAGES if uses_ingress else paths

@@ -1,0 +1,1032 @@
+# Executed Cargo tests and ABI inputs for each native source owner.
+# Member keys name the enclosing item and its number of unsafe sites.
+[cases]
+actual_allocation_refusal_and_retirement_preserve_original_domain = ["ng-gateway-runtime", "admitted_future_storage", "ng-gateway-runtime/tests/admitted_future_storage.rs", "tests::actual_allocation_refusal_and_retirement_preserve_original_domain"]
+actual_core_modbus_control_records_its_grant_before_the_write = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "southward::ingress::tests::native_driver::control_execution::actual_core_modbus_control_records_its_grant_before_the_write"]
+actual_core_northward_app_records_only_the_native_puback_and_joins_shutdown = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "northward::extension::tests::native_instance::actual_core_northward_app_records_only_the_native_puback_and_joins_shutdown"]
+actual_core_southward_collector_owns_native_channel_and_transported_value = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "southward::ingress::tests::native_driver::actual_core_southward_collector_owns_native_channel_and_transported_value"]
+actual_iec61850_preparation_quote_preserves_original_tls_policy = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "southward::ingress::tests::native_driver::native_material::actual_iec61850_preparation_quote_preserves_original_tls_policy"]
+actual_iec61850_prepared_material_survives_same_image_installation = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "southward::ingress::tests::native_driver::native_material::actual_iec61850_prepared_material_survives_same_image_installation"]
+actual_modbus_lifecycle_joins_independent_tcp_peer = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "southward::ingress::tests::native_driver::actual_modbus_lifecycle_joins_independent_tcp_peer"]
+actual_native_thingsboard_delivery_waits_for_original_puback = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "northward::extension::tests::native_instance::actual_native_thingsboard_delivery_waits_for_original_puback"]
+actual_opcua_boot_capability_retains_original_public_certificate = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "northward::extension::tests::native_instance::capability::actual_opcua_boot_capability_retains_original_public_certificate"]
+actual_owner_first_admission_and_sdk_response_cold64_trace = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "configuration::tests::capability_tests::actual_owner_first_admission_and_sdk_response_cold64_trace"]
+actual_policy_query_returns_revision_and_reports_allocation_phases = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "configuration::tests::capability_tests::actual_policy_query_returns_revision_and_reports_allocation_phases"]
+actual_policy_sqlite_pool_keeps_revision_through_executor_and_connection_return = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "configuration::tests::capability_tests::actual_policy_sqlite_pool_keeps_revision_through_executor_and_connection_return"]
+admitted_capture_survives_stop_and_output_bytes_remain_charged_through_callback = ["ng-gateway-sdk", "lib", "ng-gateway-sdk/src/lib.rs", "log::output::tests::admitted_capture_survives_stop_and_output_bytes_remain_charged_through_callback"]
+all_product_images_admit_their_exact_c_factory_and_manifest = ["ng-gateway-native", "native_driver_conversion", "ng-gateway-native/tests/native_driver_conversion.rs", "all_product_images_admit_their_exact_c_factory_and_manifest"]
+both_native_callbacks_retire_with_their_original_logging_run = ["ng-gateway-common", "native_log_generation", "ng-gateway-common/tests/native_log_generation.rs", "both_native_callbacks_retire_with_their_original_logging_run"]
+cancellation_keeps_original_generation = ["ng-gateway-sdk", "lib", "ng-gateway-sdk/src/lib.rs", "ffi::operation::tests::cancellation_keeps_original_generation"]
+cancelled_shutdown_retains_worker_lease_and_closed_admission = ["ng-driver-iec61850", "lib", "ng-gateway-southward/iec61850/src/lib.rs", "goose::capture::tests::cancelled_shutdown_retains_worker_lease_and_closed_admission"]
+closure_allows_credit_return = ["ng-gateway-native", "budget_callbacks", "ng-gateway-native/tests/budget_callbacks.rs", "closure_allows_credit_return"]
+complete_workspace_quota_refusal_recovers_in_the_same_original_domain = ["ng-gateway-compression", "lib", "ng-gateway-compression/src/lib.rs", "native_zstd::stream::tests::complete_workspace_quota_refusal_recovers_in_the_same_original_domain"]
+constructor_and_workspace_quota_refusal_call_no_allocator_and_recover = ["ng-gateway-compression", "brotli_stream_allocations", "ng-gateway-compression/tests/brotli_stream_allocations.rs", "constructor_and_workspace_quota_refusal_call_no_allocator_and_recover"]
+counts_original_allocations = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "performance_observer::tests::counts_original_allocations"]
+custom_registration_checks_persisted_identity_before_factory = ["ng-gateway-core", "native_metadata_identity", "ng-gateway-core/tests/native_metadata_identity.rs", "custom_registration_checks_persisted_identity_before_factory"]
+delegated_owners_use_host_credit = ["ng-gateway-native", "budget_callbacks", "ng-gateway-native/tests/budget_callbacks.rs", "delegated_owners_use_host_credit"]
+disconnect_input_without_original_output_cannot_start_a_native_callback = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "network::platform::native_input_tests::disconnect_input_without_original_output_cannot_start_a_native_callback"]
+drop_fences_retained_completion = ["ng-gateway-native", "lib", "ng-gateway-native/src/lib.rs", "operation::reception_cases::drop_fences_retained_completion"]
+dropped_open_waiter_does_not_detach_preceding_activation = ["ng-driver-iec61850", "lib", "ng-gateway-southward/iec61850/src/lib.rs", "goose::capture::tests::dropped_open_waiter_does_not_detach_preceding_activation"]
+each_role_accepts_identity = ["ng-gateway-native", "plugin_identity_gate", "ng-gateway-native/tests/plugin_identity_gate.rs", "each_role_accepts_identity"]
+every_codec_refuses_workspace_before_construction_and_can_recover = ["ng-gateway-compression", "lib", "ng-gateway-compression/src/lib.rs", "tests::every_codec_refuses_workspace_before_construction_and_can_recover"]
+factory_manifest_uses_original_definitions_and_host_storage = ["ng-gateway-native", "native_factory_manifest", "ng-gateway-native/tests/native_factory_manifest.rs", "factory_manifest_uses_original_definitions_and_host_storage"]
+factory_preserves_native_errno = ["ng-gateway-native", "factory_ownership", "ng-gateway-native/tests/factory_ownership.rs", "factory_preserves_native_errno"]
+factory_refuses_then_releases = ["ng-gateway-native", "factory_ownership", "ng-gateway-native/tests/factory_ownership.rs", "factory_refuses_then_releases"]
+failed_initialization_keeps_callback_and_identity_fence_until_process_exit = ["ng-gateway-native", "native_initialization", "ng-gateway-native/tests/native_initialization.rs", "failed_initialization_keeps_callback_and_identity_fence_until_process_exit"]
+first_writer_error_is_preserved_and_finish_drop_cannot_retry = ["ng-gateway-compression", "lib", "ng-gateway-compression/src/lib.rs", "native_zstd::stream::tests::first_writer_error_is_preserved_and_finish_drop_cannot_retry"]
+host_counts_original_allocations = ["ng-gateway-bin", "ng-gateway-bin", "ng-gateway-bin/src/main.rs", "tests::host_counts_original_allocations"]
+known_zstd_input_workspace_covers_tiers_without_universal_large_state = ["ng-gateway-compression", "lib", "ng-gateway-compression/src/lib.rs", "tests::known_zstd_input_workspace_covers_tiers_without_universal_large_state"]
+late_poll_fences_peers = ["ng-gateway-native", "lib", "ng-gateway-native/src/lib.rs", "plugin_identity::log_retirement::tests::late_poll_fences_peers"]
+loaders_reject_incompatible_plugins_before_logging_and_runtime = ["ng-gateway-core", "plugin_identity_gate", "ng-gateway-core/tests/plugin_identity_gate.rs", "loaders_reject_incompatible_plugins_before_logging_and_runtime"]
+malformed_identity_rejected = ["ng-gateway-native", "plugin_identity_gate", "ng-gateway-native/tests/plugin_identity_gate.rs", "malformed_identity_rejected"]
+maps_only_enabled_services = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "network::platform::macos::service_map_tests::maps_only_enabled_services"]
+missing_original_output_refuses_before_any_native_callback = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "network::platform::native_input_tests::missing_original_output_refuses_before_any_native_callback"]
+modbus_conversion_retains_original_models_and_rejects_invalid_configuration = ["ng-gateway-native", "native_driver_conversion", "ng-gateway-native/tests/native_driver_conversion.rs", "modbus_conversion_retains_original_models_and_rejects_invalid_configuration"]
+native_abandonment_preserves_started_sql = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "northward::extension::tests::native_abandonment_preserves_started_sql"]
+native_c_compilation_keeps_original_worker_and_result_reservation = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "engineering::service::native_compilation_tests::native_c_compilation_keeps_original_worker_and_result_reservation"]
+native_control_grant_is_committed_and_revocation_refuses_dispatch = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "control::tests::native_progress::native_control_grant_is_committed_and_revocation_refuses_dispatch"]
+native_credit_stays_original = ["ng-gateway-native", "budget_callbacks", "ng-gateway-native/tests/budget_callbacks.rs", "native_credit_stays_original"]
+native_crl_check_reads_the_original_sqlite_floor_without_a_write = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "revocation::tests::native_crl_check_reads_the_original_sqlite_floor_without_a_write"]
+native_delivery_requires_waiter_consumption = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "northward::extension::tests::native_delivery_requires_waiter_consumption"]
+native_engineering_original_retains_exact_digest_role_and_output_credit = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "engineering::service::native_original::native_engineering_original_retains_exact_digest_role_and_output_credit"]
+native_ethernet_admission_preserves_original_interface_exclusion_and_bytes = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "southward::observer::native_ethernet_admission_tests::native_ethernet_admission_preserves_original_interface_exclusion_and_bytes"]
+native_late_termination_is_durable_after_the_waiter_retires = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "control::tests::native_progress::native_late_termination_is_durable_after_the_waiter_retires"]
+native_lookups_recheck_original_app_scope = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "northward::runtime_api::tests::native_lookups_recheck_original_app_scope"]
+native_model_inputs_keep_namespace_roles_and_original_bytes = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "engineering::service::nsd_service_tests::native_model_inputs_keep_namespace_roles_and_original_bytes"]
+native_network_readback = ["ng-gateway-bin", "authentication_streams", "ng-gateway-bin/tests/authentication_streams.rs", "native_network_readback"]
+native_point_batches_commit_only_through_the_original_channel = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "southward::ingress::tests::native_point_batches_commit_only_through_the_original_channel"]
+native_point_changes_disclose_only_authorized_ids = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "northward::runtime_api::tests::native_point_changes_disclose_only_authorized_ids"]
+native_point_patch_keeps_unchanged_reported_and_unavailable_evidence = ["ng-gateway-sdk", "lib", "ng-gateway-sdk/src/lib.rs", "ffi::point_sample::patch_tests::native_point_patch_keeps_unchanged_reported_and_unavailable_evidence"]
+native_point_patch_refuses_inconsistent_presence_without_charge = ["ng-gateway-sdk", "lib", "ng-gateway-sdk/src/lib.rs", "ffi::point_sample::patch_tests::native_point_patch_refuses_inconsistent_presence_without_charge"]
+native_point_patches_keep_the_original_baseline_and_atomic_merge_rule = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "southward::ingress::tests::native_point_patches_keep_the_original_baseline_and_atomic_merge_rule"]
+native_point_sample_preserves_all_clock_and_quality_evidence = ["ng-gateway-sdk", "lib", "ng-gateway-sdk/src/lib.rs", "ffi::point_sample::tests::native_point_sample_preserves_all_clock_and_quality_evidence"]
+native_point_sample_refusal_drops_partial_copies_before_returning = ["ng-gateway-sdk", "lib", "ng-gateway-sdk/src/lib.rs", "ffi::point_sample::tests::native_point_sample_refusal_drops_partial_copies_before_returning"]
+native_queue_retains_control_time_and_requires_its_receipt = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "northward::bus::tests::native_queue_retains_control_time_and_requires_its_receipt"]
+native_receipt_requires_a_committed_control_operation = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "control::tests::native_receipt_requires_a_committed_control_operation"]
+native_reports_preserve_app_state_and_metrics = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "northward::observer::tests::native_reports_preserve_app_state_and_metrics"]
+native_reservation_owns_the_real_app_slot = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "northward::bus::tests::native_reservation_owns_the_real_app_slot"]
+native_response_retains_original_admission_through_last_body_alias = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "capability::native_response::native_response_retains_original_admission_through_last_body_alias"]
+native_returned_name_refuses_before_owned_copy_and_retains_actual_receiver = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "network::platform::native_input_tests::native_returned_name_refuses_before_owned_copy_and_retains_actual_receiver"]
+native_reusable_work_keeps_original_pending_capacity_until_retirement = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "southward::ingress::tests::native_reusable_work_keeps_original_pending_capacity_until_retirement"]
+native_revocation_admission_retains_its_original_sqlite_commit_after_waiter_loss = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "revocation::tests::native_revocation_admission_retains_its_original_sqlite_commit_after_waiter_loss"]
+native_sample_deadline_covers_the_gate_and_keeps_a_late_receipt = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "southward::ingress::tests::native_sample_deadline_covers_the_gate_and_keeps_a_late_receipt"]
+native_sample_ingress_reuses_only_the_installed_sources_working_credit = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "southward::ingress::tests::native_sample_ingress_reuses_only_the_installed_sources_working_credit"]
+native_scalar_receives_exact_bits_and_returns_original_credit = ["ng-gateway-sdk", "lib", "ng-gateway-sdk/src/lib.rs", "ffi::scalar::tests::native_scalar_receives_exact_bits_and_returns_original_credit"]
+native_scalar_refuses_noncanonical_values_and_unadmitted_dynamic_copy = ["ng-gateway-sdk", "lib", "ng-gateway-sdk/src/lib.rs", "ffi::scalar::tests::native_scalar_refuses_noncanonical_values_and_unadmitted_dynamic_copy"]
+native_scl_model_input_keeps_verified_utf16_bytes_profile_and_limits = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "engineering::service::native_original::native_scl_model_input_keeps_verified_utf16_bytes_profile_and_limits"]
+native_scope_notices_rescan_lag_and_end = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "northward::runtime_api::tests::native_scope_notices_rescan_lag_and_end"]
+native_set_record_receiving_preserves_official_iteration_and_same_domain_recovery = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "network::platform::native_input_tests::native_set_record_receiving_preserves_official_iteration_and_same_domain_recovery"]
+native_source_retains_complete_captured_declarations_and_reverifies_originals = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "engineering::service::goose_source_tests::native_source_retains_complete_captured_declarations_and_reverifies_originals"]
+native_source_retirement_keeps_the_next_generation_current = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "southward::ingress::tests::native_source_retirement_keeps_the_next_generation_current"]
+native_storage_distinguishes_null_and_app_scope = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "northward::extension::tests::native_storage_distinguishes_null_and_app_scope"]
+native_text_copies_admit_before_growth_and_transfer_the_actual_utf8_backing = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "network::platform::macos::data::tests::native_text_copies_admit_before_growth_and_transfer_the_actual_utf8_backing"]
+native_transport_reports_actual_bytes_to_its_original_channel = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "southward::observer::native_transport_meter_tests::native_transport_reports_actual_bytes_to_its_original_channel"]
+nested_or_abandoned_windows_only_count_while_a_worker_has_an_owner = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "performance_observer::tests::nested_or_abandoned_windows_only_count_while_a_worker_has_an_owner"]
+ng-gateway-common-refusal_keeps_queued_credit = ["ng-gateway-common", "lib", "ng-gateway-common/src/lib.rs", "log::plugin::tests::refusal_keeps_queued_credit"]
+ng-gateway-compression-observer_resets_on_unwind = ["ng-gateway-compression", "zstd_stream_allocations", "ng-gateway-compression/tests/zstd_stream_allocations.rs", "observer_resets_on_unwind"]
+observer_resets_on_unwind = ["ng-gateway-compression", "brotli_stream_allocations", "ng-gateway-compression/tests/brotli_stream_allocations.rs", "observer_resets_on_unwind"]
+observer_retires_on_unwind = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "capability::cold_allocation_tests::observer_retires_on_unwind"]
+official_profile_workspace_and_staging_cover_observed_capacity_and_recover = ["ng-gateway-compression", "brotli_stream_allocations", "ng-gateway-compression/tests/brotli_stream_allocations.rs", "official_profile_workspace_and_staging_cover_observed_capacity_and_recover"]
+plugin_credit_checks_source_generation_for_split_merge_and_release = ["ng-gateway-native", "budget_callbacks", "ng-gateway-native/tests/budget_callbacks.rs", "plugin_credit_checks_source_generation_for_split_merge_and_release"]
+plugin_projection_keeps_host_credit_through_concurrent_final_aliases = ["ng-gateway-native", "budget_callbacks", "ng-gateway-native/tests/budget_callbacks.rs", "plugin_projection_keeps_host_credit_through_concurrent_final_aliases"]
+probes_reject_before_calling_any_metadata_or_initialization = ["ng-gateway-native", "plugin_identity_gate", "ng-gateway-native/tests/plugin_identity_gate.rs", "probes_reject_before_calling_any_metadata_or_initialization"]
+queued_revocation_cancels_without_committing = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "revocation::tests::queued_revocation_cancels_without_committing"]
+queued_revocation_expires_without_committing = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "revocation::tests::queued_revocation_expires_without_committing"]
+real_core_reservation_and_sdk_response_outlive_the_last_alias = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "capability::cold_allocation_tests::real_core_reservation_and_sdk_response_outlive_the_last_alias"]
+real_darwin_snapshot_matches_original_system_provider = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "network::platform::macos::snapshot::tests::real_darwin_snapshot_matches_original_system_provider"]
+reception_requires_both_releases = ["ng-gateway-native", "lib", "ng-gateway-native/src/lib.rs", "operation::reception_cases::reception_requires_both_releases"]
+refusal_keeps_queued_credit = ["ng-gateway-common", "lib", "ng-gateway-common/src/lib.rs", "log::driver::tests::refusal_keeps_queued_credit"]
+refused_dispatch_retires_partial_retention = ["ng-gateway-sdk", "lib", "ng-gateway-sdk/src/lib.rs", "ffi::operation::tests::refused_dispatch_retires_partial_retention"]
+refused_dispatch_returns_reference = ["ng-gateway-native", "lib", "ng-gateway-native/src/lib.rs", "operation::reception_cases::refused_dispatch_returns_reference"]
+refused_result_releases_original_object = ["ng-gateway-sdk", "lib", "ng-gateway-sdk/src/lib.rs", "ffi::operation::tests::refused_result_releases_original_object"]
+registered_key_reuse_requires_identical_borrowed_bytes_and_preserves_errors = ["ng-gateway-sdk", "lib", "ng-gateway-sdk/src/lib.rs", "ffi::point_sample::tests::registered_key_reuse_requires_identical_borrowed_bytes_and_preserves_errors"]
+registration_owns_descriptor = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "network::capability::probe::link::registration::registration_owns_descriptor"]
+rejects_partial_workspace_word = ["ng-gateway-compression", "lib", "ng-gateway-compression/src/lib.rs", "native_zstd::tests::rejects_partial_workspace_word"]
+released_handle_preserves_input_until_terminal = ["ng-gateway-sdk", "lib", "ng-gateway-sdk/src/lib.rs", "ffi::operation::tests::released_handle_preserves_input_until_terminal"]
+root_disk_reports_bytes = ["ng-gateway-common", "lib", "ng-gateway-common/src/lib.rs", "metrics::system::tests::root_disk_reports_bytes"]
+scan_requires_original_output = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "network::platform::native_input_tests::scan_requires_original_output"]
+scan_retains_diagnostics = ["ng-gateway-core", "lib", "ng-gateway-core/src/lib.rs", "network::service::tests::scan_retains_diagnostics"]
+separately_linked_budget_keeps_original_charge_and_refuses_closed_admission = ["ng-gateway-native", "portable_budget_image", "ng-gateway-native/tests/portable_budget_image.rs", "separately_linked_budget_keeps_original_charge_and_refuses_closed_admission"]
+source_mutation_probe_rejection_cancellation_and_registration_preserve_one_budgeted_owner = ["ng-gateway-native", "native_residency", "ng-gateway-native/tests/native_residency.rs", "source_mutation_probe_rejection_cancellation_and_registration_preserve_one_budgeted_owner"]
+stale_snapshot_cleanup_never_removes_another_live_process_lease = ["ng-gateway-native", "native_snapshot_cache", "ng-gateway-native/tests/native_snapshot_cache.rs", "stale_snapshot_cleanup_never_removes_another_live_process_lease"]
+streaming_allocator_null_destroys_partial_buffers_and_preserves_original_domain = ["ng-gateway-compression", "zstd_stream_allocations", "ng-gateway-compression/tests/zstd_stream_allocations.rs", "streaming_allocator_null_destroys_partial_buffers_and_preserves_original_domain"]
+streaming_workspace_is_admitted_before_allocation_until_physical_free = ["ng-gateway-compression", "zstd_stream_allocations", "ng-gateway-compression/tests/zstd_stream_allocations.rs", "streaming_workspace_is_admitted_before_allocation_until_physical_free"]
+unsafe_marker_or_artifact_paths_never_retire_other_files = ["ng-gateway-repository", "lib", "ng-gateway-repository/src/lib.rs", "artifact_journal::tests::unsafe_marker_or_artifact_paths_never_retire_other_files"]
+worker_borrows_original_slices = ["ng-gateway-sdk", "lib", "ng-gateway-sdk/src/lib.rs", "log::tests::worker_borrows_original_slices"]
+
+[[boundary]]
+file = "ng-gateway-common/src/log/driver.rs"
+package = "ng-gateway-common"
+members = ["host_emit/3", "refusal_keeps_queued_credit/1"]
+inputs = ["ng-gateway-common/Cargo.toml", "ng-gateway-common/src/log/ingress.rs", "ng-gateway-common/src/log/mod.rs", "ng-gateway-common/src/log/queue.rs", "ng-gateway-common/tests/native_log_generation.rs", "ng-gateway-core/src/southward/loader.rs", "ng-gateway-native/src/artifact_abi.rs", "ng-gateway-native/src/plugin_identity/resident.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-runtime/src/allocation/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/log/mod.rs", "rust-toolchain.toml"]
+tests = ["both_native_callbacks_retire_with_their_original_logging_run", "refusal_keeps_queued_credit"]
+
+[[boundary]]
+file = "ng-gateway-common/src/log/plugin.rs"
+package = "ng-gateway-common"
+members = ["host_emit/3", "refusal_keeps_queued_credit/1"]
+inputs = ["ng-gateway-common/Cargo.toml", "ng-gateway-common/src/log/ingress.rs", "ng-gateway-common/src/log/mod.rs", "ng-gateway-common/src/log/queue.rs", "ng-gateway-common/tests/native_log_generation.rs", "ng-gateway-core/src/northward/loader.rs", "ng-gateway-native/src/artifact_abi.rs", "ng-gateway-native/src/plugin_identity/resident.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-runtime/src/allocation/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/log/mod.rs", "rust-toolchain.toml"]
+tests = ["both_native_callbacks_retire_with_their_original_logging_run", "ng-gateway-common-refusal_keeps_queued_credit"]
+
+[[boundary]]
+file = "ng-gateway-common/src/metrics/system.rs"
+package = "ng-gateway-common"
+members = ["disk_usage_bytes/2"]
+inputs = ["ng-gateway-common/src/lib.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "rust-toolchain.toml"]
+tests = ["root_disk_reports_bytes"]
+
+[[boundary]]
+file = "ng-gateway-common/tests/native_log_generation.rs"
+package = "ng-gateway-common"
+members = ["emit/1"]
+inputs = ["ng-gateway-common/src/log/driver.rs", "ng-gateway-common/src/log/host.rs", "ng-gateway-common/src/log/ingress.rs", "ng-gateway-common/src/log/mod.rs", "ng-gateway-common/src/log/plugin.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h"]
+tests = ["both_native_callbacks_retire_with_their_original_logging_run"]
+
+[[boundary]]
+file = "ng-gateway-compression/src/native_zstd/mod.rs"
+package = "ng-gateway-compression"
+members = ["checked/1", "encode/3", "workspace_bytes/2"]
+inputs = ["ng-gateway-compression/Cargo.toml", "ng-gateway-compression/build.rs", "ng-gateway-compression/src/lib.rs", "ng-gateway-compression/src/native_zstd/stream/mod.rs", "ng-gateway-compression/tests/support/unit.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "rust-toolchain.toml"]
+tests = ["every_codec_refuses_workspace_before_construction_and_can_recover", "known_zstd_input_workspace_covers_tiers_without_universal_large_state", "rejects_partial_workspace_word"]
+
+[[boundary]]
+file = "ng-gateway-compression/src/native_zstd/stream/mod.rs"
+package = "ng-gateway-compression"
+members = ["allocation_bytes/2", "new_admitted/2", "process/1"]
+inputs = ["ng-gateway-compression/Cargo.toml", "ng-gateway-compression/build.rs", "ng-gateway-compression/src/lib.rs", "ng-gateway-compression/src/native_zstd/mod.rs", "ng-gateway-compression/tests/unit/native_zstd/stream.rs", "ng-gateway-compression/tests/zstd_stream_allocations.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "rust-toolchain.toml"]
+tests = ["complete_workspace_quota_refusal_recovers_in_the_same_original_domain", "first_writer_error_is_preserved_and_finish_drop_cannot_retry", "streaming_workspace_is_admitted_before_allocation_until_physical_free"]
+
+[[boundary]]
+file = "ng-gateway-compression/tests/brotli_stream_allocations.rs"
+package = "ng-gateway-compression"
+members = ["GlobalAlloc.ObservedAllocator/1", "alloc/3", "dealloc/3"]
+inputs = ["ng-gateway-compression/build.rs", "ng-gateway-compression/src/brotli/mod.rs", "ng-gateway-compression/src/brotli/stream/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "rust-toolchain.toml"]
+tests = ["constructor_and_workspace_quota_refusal_call_no_allocator_and_recover", "observer_resets_on_unwind", "official_profile_workspace_and_staging_cover_observed_capacity_and_recover"]
+
+[[boundary]]
+file = "ng-gateway-compression/tests/zstd_stream_allocations.rs"
+package = "ng-gateway-compression"
+members = ["GlobalAlloc.ObservedAllocator/1", "alloc/3", "dealloc/3"]
+inputs = ["ng-gateway-compression/build.rs", "ng-gateway-compression/src/native_zstd/mod.rs", "ng-gateway-compression/src/native_zstd/stream/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "rust-toolchain.toml"]
+tests = ["ng-gateway-compression-observer_resets_on_unwind", "streaming_allocator_null_destroys_partial_buffers_and_preserves_original_domain", "streaming_workspace_is_admitted_before_allocation_until_physical_free"]
+
+[[boundary]]
+file = "ng-gateway-core/src/network/capability/probe/link/mod.rs"
+package = "ng-gateway-core"
+members = ["register/1"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/lib.rs", "ng-gateway-core/src/network/capability/probe/mod.rs", "ng-gateway-core/src/network/platform/mod.rs", "ng-gateway-core/tests/unit/network/capability/registration.rs", "third-party/tokio/src/io/async_fd.rs"]
+tests = ["registration_owns_descriptor"]
+
+[[boundary]]
+file = "ng-gateway-core/src/network/platform/macos/mod.rs"
+package = "ng-gateway-core"
+members = ["connect_wifi/9", "convert_cw_network/6", "copy_cf_string_array/2", "detect_network_security/1", "disconnect_wifi/4", "forget_wifi/3", "get_cf_dict_string/1", "list_saved_wifi_connections/7", "read/12", "received_cf_text/2", "received_ns_text/1", "sc_service_name/2", "scan_wifi/5", "service_map/1", "wifi_interface_names/3"]
+inputs = ["ng-gateway-bin/tests/authentication_streams.rs", "ng-gateway-core/Cargo.toml", "ng-gateway-core/src/lib.rs", "ng-gateway-core/src/network/platform/mod.rs", "ng-gateway-core/src/network/platform/settings_data.rs", "ng-gateway-core/src/network/service/mod.rs", "ng-gateway-core/tests/unit/network/platform/macos/data.rs", "ng-gateway-core/tests/unit/network/platform/macos/service_map.rs", "ng-gateway-core/tests/unit/network/service.rs", "ng-gateway-core/tests/unit/request_input.rs", "ng-gateway-domain/src/ports/network.rs", "ng-gateway-domain/src/web/input.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-web/src/api/boot/network/mod.rs", "ng-gateway-web/src/api/boot/network/projection.rs", "rust-toolchain.toml"]
+tests = ["disconnect_input_without_original_output_cannot_start_a_native_callback", "maps_only_enabled_services", "missing_original_output_refuses_before_any_native_callback", "native_network_readback", "native_returned_name_refuses_before_owned_copy_and_retains_actual_receiver", "native_set_record_receiving_preserves_official_iteration_and_same_domain_recovery", "native_text_copies_admit_before_growth_and_transfer_the_actual_utf8_backing", "scan_requires_original_output", "scan_retains_diagnostics"]
+
+[[boundary]]
+file = "ng-gateway-core/src/network/platform/macos/snapshot/mod.rs"
+package = "ng-gateway-core"
+members = ["sysctl_interfaces/1"]
+inputs = ["ng-gateway-core/src/lib.rs", "ng-gateway-core/tests/unit/network/platform/macos/snapshot.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "rust-toolchain.toml"]
+tests = ["real_darwin_snapshot_matches_original_system_provider"]
+
+[[boundary]]
+file = "ng-gateway-core/src/northward/loader.rs"
+package = "ng-gateway-core"
+members = ["SetMaxLevel/1", "load_library/2", "set_max_level/1", "set_max_level_all/1"]
+inputs = ["ng-gateway-common/src/log/driver.rs", "ng-gateway-common/src/log/ingress.rs", "ng-gateway-common/src/log/plugin.rs", "ng-gateway-core/src/gateway/mod.rs", "ng-gateway-core/src/lib.rs", "ng-gateway-core/tests/native_metadata_identity.rs", "ng-gateway-core/tests/unit/northward/native_northward_instance/mod.rs", "ng-gateway-native/src/artifact_abi.rs", "ng-gateway-native/src/factory.rs", "ng-gateway-native/src/plugin_identity/resident.rs", "ng-gateway-northward/thingsboard/Cargo.toml", "ng-gateway-northward/thingsboard/src/lib.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/log/mod.rs", "ng-gateway-sdk/src/northward/log.rs", "ng-gateway-sdk/tests/unit/log.rs", "rust-toolchain.toml"]
+tests = ["actual_core_northward_app_records_only_the_native_puback_and_joins_shutdown", "actual_opcua_boot_capability_retains_original_public_certificate", "custom_registration_checks_persisted_identity_before_factory"]
+
+[[boundary]]
+file = "ng-gateway-core/src/northward/native.rs"
+package = "ng-gateway-core"
+members = ["lifecycle/1"]
+inputs = ["ng-gateway-core/src/lib.rs", "ng-gateway-core/src/northward/loader.rs", "ng-gateway-core/tests/unit/northward/native_northward_instance/mod.rs", "ng-gateway-native/src/artifact_abi.rs", "ng-gateway-native/src/factory.rs", "ng-gateway-native/src/northward_instance.rs", "ng-gateway-native/src/operation.rs", "ng-gateway-native/src/plugin_identity/resident.rs", "ng-gateway-northward/thingsboard/Cargo.toml", "ng-gateway-northward/thingsboard/src/connector.rs", "ng-gateway-northward/thingsboard/src/lib.rs", "ng-gateway-northward/thingsboard/src/mqtt.rs", "ng-gateway-northward/thingsboard/src/protocol_store/live.rs", "ng-gateway-northward/thingsboard/src/protocol_store/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/build.rs", "ng-gateway-sdk/build_identity/mod.rs", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/northward_delivery.rs", "ng-gateway-sdk/src/ffi/northward_instance.rs", "ng-gateway-sdk/src/ffi/object.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "ng-gateway-sdk/src/northward/mod.rs", "rust-toolchain.toml"]
+tests = ["actual_core_northward_app_records_only_the_native_puback_and_joins_shutdown"]
+
+[[boundary]]
+file = "ng-gateway-core/src/performance_observer.rs"
+package = "ng-gateway-core"
+members = ["counts_original_allocations/1", "nested_or_abandoned_windows_only_count_while_a_worker_has_an_owner/1"]
+inputs = ["ng-gateway-bin/src/main.rs", "ng-gateway-northward/kafka/src/handle/mapping_observer.rs", "ng-gateway-sdk/src/ffi/preparation_measurement.rs", "ng-gateway-sdk/src/measurement.rs", "ng-gateway-southward/modbus/src/lib.rs", "rust-toolchain.toml"]
+tests = ["counts_original_allocations", "nested_or_abandoned_windows_only_count_while_a_worker_has_an_owner"]
+
+[[boundary]]
+file = "ng-gateway-core/src/southward/loader.rs"
+package = "ng-gateway-core"
+members = ["SetMaxLevel/1", "load_driver_library/2", "set_max_level/1", "set_max_level_all/1"]
+inputs = ["ng-gateway-common/src/log/driver.rs", "ng-gateway-common/src/log/plugin.rs", "ng-gateway-core/src/gateway/mod.rs", "ng-gateway-core/src/lib.rs", "ng-gateway-core/tests/native_metadata_identity.rs", "ng-gateway-native/src/artifact_abi.rs", "ng-gateway-native/src/plugin_identity/resident.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/log/mod.rs", "ng-gateway-sdk/src/southward/log.rs", "ng-gateway-sdk/tests/unit/log.rs"]
+tests = ["actual_core_southward_collector_owns_native_channel_and_transported_value", "actual_modbus_lifecycle_joins_independent_tcp_peer", "custom_registration_checks_persisted_identity_before_factory"]
+
+[[boundary]]
+file = "ng-gateway-core/src/southward/native_driver.rs"
+package = "ng-gateway-core"
+members = ["lifecycle/1"]
+inputs = ["ng-gateway-core/src/southward/topology.rs", "ng-gateway-core/tests/unit/southward/ingress/native_control_execution.rs", "ng-gateway-core/tests/unit/southward/ingress/native_driver/mod.rs", "ng-gateway-native/src/operation.rs", "ng-gateway-native/src/plugin_identity/resident.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/southward/mod.rs", "ng-gateway-southward/modbus/src/lib.rs"]
+tests = ["actual_core_modbus_control_records_its_grant_before_the_write", "actual_core_southward_collector_owns_native_channel_and_transported_value"]
+
+[[boundary]]
+file = "ng-gateway-core/tests/unit/capability/cold_allocation.rs"
+package = "ng-gateway-core"
+members = ["GlobalAlloc.Observer/1", "alloc/2", "dealloc/2"]
+inputs = ["ng-gateway-core/src/capability/mod.rs", "ng-gateway-core/src/lib.rs", "ng-gateway-core/tests/unit/configuration_capability.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "rust-toolchain.toml"]
+tests = ["actual_owner_first_admission_and_sdk_response_cold64_trace", "actual_policy_query_returns_revision_and_reports_allocation_phases", "actual_policy_sqlite_pool_keeps_revision_through_executor_and_connection_return", "observer_retires_on_unwind", "real_core_reservation_and_sdk_response_outlive_the_last_alias"]
+
+[[boundary]]
+file = "ng-gateway-core/tests/unit/capability/native_response.rs"
+package = "ng-gateway-core"
+members = ["native_response_retains_original_admission_through_last_body_alias/2"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/lib.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/capability_response.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/capability/mod.rs", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/capability_response.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/lease.rs", "rust-toolchain.toml"]
+tests = ["native_response_retains_original_admission_through_last_body_alias"]
+
+[[boundary]]
+file = "ng-gateway-core/tests/unit/control/mod.rs"
+package = "ng-gateway-core"
+members = ["native_receipt_requires_a_committed_control_operation/1"]
+inputs = ["ng-gateway-core/src/lib.rs", "ng-gateway-core/src/northward/bus/mod.rs", "ng-gateway-core/src/northward/topology.rs", "ng-gateway-native/src/ingress.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/ingress.rs", "ng-gateway-sdk/src/ffi/object.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "rust-toolchain.toml"]
+tests = ["native_receipt_requires_a_committed_control_operation"]
+
+[[boundary]]
+file = "ng-gateway-core/tests/unit/control/native_progress.rs"
+package = "ng-gateway-core"
+members = ["install/1"]
+inputs = ["ng-gateway-core/src/lib.rs", "ng-gateway-native/src/control_progress.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/control_progress.rs", "rust-toolchain.toml"]
+tests = ["native_control_grant_is_committed_and_revocation_refuses_dispatch", "native_late_termination_is_durable_after_the_waiter_retires"]
+
+[[boundary]]
+file = "ng-gateway-core/tests/unit/engineering/goose_service.rs"
+package = "ng-gateway-core"
+members = ["native_source_retains_complete_captured_declarations_and_reverifies_originals/2"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/lib.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-native/src/engineering_compilation.rs", "ng-gateway-native/src/engineering_model.rs", "ng-gateway-native/src/engineering_original.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/engineering_compilation/job.rs", "ng-gateway-sdk/src/ffi/engineering_compilation/mod.rs", "ng-gateway-sdk/src/ffi/engineering_model.rs", "ng-gateway-sdk/src/ffi/engineering_original/mod.rs", "ng-gateway-sdk/src/ffi/engineering_original/provenance.rs", "ng-gateway-sdk/src/ffi/lease.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "rust-toolchain.toml"]
+tests = ["native_source_retains_complete_captured_declarations_and_reverifies_originals"]
+
+[[boundary]]
+file = "ng-gateway-core/tests/unit/engineering/native_compilation.rs"
+package = "ng-gateway-core"
+members = ["native_c_compilation_keeps_original_worker_and_result_reservation/2"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/lib.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-native/src/engineering_compilation.rs", "ng-gateway-native/src/engineering_model.rs", "ng-gateway-native/src/engineering_original.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/engineering_compilation/job.rs", "ng-gateway-sdk/src/ffi/engineering_compilation/mod.rs", "ng-gateway-sdk/src/ffi/engineering_model.rs", "ng-gateway-sdk/src/ffi/engineering_original/mod.rs", "ng-gateway-sdk/src/ffi/engineering_original/provenance.rs", "ng-gateway-sdk/src/ffi/lease.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "rust-toolchain.toml"]
+tests = ["native_c_compilation_keeps_original_worker_and_result_reservation"]
+
+[[boundary]]
+file = "ng-gateway-core/tests/unit/engineering/native_original.rs"
+package = "ng-gateway-core"
+members = ["native_engineering_original_retains_exact_digest_role_and_output_credit/2", "native_scl_model_input_keeps_verified_utf16_bytes_profile_and_limits/2"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/lib.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-native/src/engineering_compilation.rs", "ng-gateway-native/src/engineering_model.rs", "ng-gateway-native/src/engineering_original.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/engineering_compilation/job.rs", "ng-gateway-sdk/src/ffi/engineering_compilation/mod.rs", "ng-gateway-sdk/src/ffi/engineering_model.rs", "ng-gateway-sdk/src/ffi/engineering_original/mod.rs", "ng-gateway-sdk/src/ffi/engineering_original/provenance.rs", "ng-gateway-sdk/src/ffi/lease.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "rust-toolchain.toml"]
+tests = ["native_engineering_original_retains_exact_digest_role_and_output_credit", "native_scl_model_input_keeps_verified_utf16_bytes_profile_and_limits"]
+
+[[boundary]]
+file = "ng-gateway-core/tests/unit/engineering/nsd_service.rs"
+package = "ng-gateway-core"
+members = ["native_model_inputs_keep_namespace_roles_and_original_bytes/2"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/lib.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-native/src/engineering_compilation.rs", "ng-gateway-native/src/engineering_model.rs", "ng-gateway-native/src/engineering_original.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/engineering_compilation/job.rs", "ng-gateway-sdk/src/ffi/engineering_compilation/mod.rs", "ng-gateway-sdk/src/ffi/engineering_model.rs", "ng-gateway-sdk/src/ffi/engineering_original/mod.rs", "ng-gateway-sdk/src/ffi/engineering_original/provenance.rs", "ng-gateway-sdk/src/ffi/lease.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "rust-toolchain.toml"]
+tests = ["native_model_inputs_keep_namespace_roles_and_original_bytes"]
+
+[[boundary]]
+file = "ng-gateway-core/tests/unit/northward/bus.rs"
+package = "ng-gateway-core"
+members = ["native_queue_retains_control_time_and_requires_its_receipt/1", "native_reservation_owns_the_real_app_slot/1"]
+inputs = ["ng-gateway-core/src/lib.rs", "ng-gateway-core/src/northward/bus/mod.rs", "ng-gateway-core/src/northward/topology.rs", "ng-gateway-native/src/ingress.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/ingress.rs", "ng-gateway-sdk/src/ffi/object.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "rust-toolchain.toml"]
+tests = ["native_queue_retains_control_time_and_requires_its_receipt", "native_reservation_owns_the_real_app_slot"]
+
+[[boundary]]
+file = "ng-gateway-core/tests/unit/northward/extension/mod.rs"
+package = "ng-gateway-core"
+members = ["native_abandonment_preserves_started_sql/1", "native_delivery_requires_waiter_consumption/1", "native_storage_distinguishes_null_and_app_scope/4"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/lib.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-native/src/extension.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/extension.rs", "ng-gateway-sdk/src/ffi/lease.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "rust-toolchain.toml"]
+tests = ["native_abandonment_preserves_started_sql", "native_delivery_requires_waiter_consumption", "native_storage_distinguishes_null_and_app_scope"]
+
+[[boundary]]
+file = "ng-gateway-core/tests/unit/northward/native_capability.rs"
+package = "ng-gateway-core"
+members = ["isolated_certificate_child/1"]
+inputs = ["ng-gateway-core/src/lib.rs", "ng-gateway-core/tests/unit/northward/native_northward_instance/mod.rs", "ng-gateway-native/src/capability_invoke.rs", "ng-gateway-native/src/factory.rs", "ng-gateway-native/src/operation.rs", "ng-gateway-northward/opcua-server/src/connector.rs", "ng-gateway-northward/opcua-server/src/lib.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/capability_invoke.rs", "ng-gateway-sdk/src/ffi/capability_response.rs", "ng-gateway-sdk/src/ffi/northward_instance.rs", "ng-gateway-sdk/src/ffi/northward_runtime.rs", "ng-gateway-sdk/src/ffi/owned.rs", "rust-toolchain.toml"]
+tests = ["actual_opcua_boot_capability_retains_original_public_certificate"]
+
+[[boundary]]
+file = "ng-gateway-core/tests/unit/northward/native_northward_instance/mod.rs"
+package = "ng-gateway-core"
+members = ["actual_native_thingsboard_delivery_waits_for_original_puback/4", "mapped_factory/1"]
+inputs = ["ng-gateway-core/src/lib.rs", "ng-gateway-core/src/northward/loader.rs", "ng-gateway-core/src/northward/native.rs", "ng-gateway-native/src/artifact_abi.rs", "ng-gateway-native/src/factory.rs", "ng-gateway-native/src/northward_instance.rs", "ng-gateway-native/src/operation.rs", "ng-gateway-native/src/plugin_identity/resident.rs", "ng-gateway-northward/thingsboard/Cargo.toml", "ng-gateway-northward/thingsboard/src/connector.rs", "ng-gateway-northward/thingsboard/src/lib.rs", "ng-gateway-northward/thingsboard/src/mqtt.rs", "ng-gateway-northward/thingsboard/src/protocol_store/live.rs", "ng-gateway-northward/thingsboard/src/protocol_store/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/build.rs", "ng-gateway-sdk/build_identity/mod.rs", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/northward_delivery.rs", "ng-gateway-sdk/src/ffi/northward_instance.rs", "ng-gateway-sdk/src/ffi/object.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "ng-gateway-sdk/src/northward/mod.rs", "rust-toolchain.toml", "tests/support/src/lib.rs", "tests/support/src/native_logging.rs"]
+tests = ["actual_native_thingsboard_delivery_waits_for_original_puback", "actual_opcua_boot_capability_retains_original_public_certificate"]
+
+[[boundary]]
+file = "ng-gateway-core/tests/unit/northward/native_observer.rs"
+package = "ng-gateway-core"
+members = ["native_reports_preserve_app_state_and_metrics/3"]
+inputs = ["ng-gateway-core/src/northward/observer/mod.rs", "ng-gateway-native/src/observer.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/observer.rs", "ng-gateway-sdk/src/supervision/observer.rs", "rust-toolchain.toml"]
+tests = ["native_reports_preserve_app_state_and_metrics"]
+
+[[boundary]]
+file = "ng-gateway-core/tests/unit/northward/native_runtime_scope.rs"
+package = "ng-gateway-core"
+members = ["native_lookups_recheck_original_app_scope/1", "native_point_changes_disclose_only_authorized_ids/1", "native_scope_notices_rescan_lag_and_end/1"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/lib.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-native/src/point_metadata.rs", "ng-gateway-native/src/runtime_changes.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/lease.rs", "ng-gateway-sdk/src/ffi/northward_runtime.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "ng-gateway-sdk/src/ffi/point_metadata.rs", "ng-gateway-sdk/src/ffi/runtime_changes.rs", "rust-toolchain.toml"]
+tests = ["native_lookups_recheck_original_app_scope", "native_point_changes_disclose_only_authorized_ids", "native_scope_notices_rescan_lag_and_end"]
+
+[[boundary]]
+file = "ng-gateway-core/tests/unit/revocation.rs"
+package = "ng-gateway-core"
+members = ["native_crl_check_reads_the_original_sqlite_floor_without_a_write/1", "native_revocation_admission_retains_its_original_sqlite_commit_after_waiter_loss/2"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/lib.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-native/src/revocation.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/lease.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "ng-gateway-sdk/src/ffi/revocation.rs", "rust-toolchain.toml"]
+tests = ["native_crl_check_reads_the_original_sqlite_floor_without_a_write", "native_revocation_admission_retains_its_original_sqlite_commit_after_waiter_loss"]
+
+[[boundary]]
+file = "ng-gateway-core/tests/unit/southward/ingress/mod.rs"
+package = "ng-gateway-core"
+members = ["native_point_batches_commit_only_through_the_original_channel/1", "native_point_patches_keep_the_original_baseline_and_atomic_merge_rule/1", "native_reusable_work_keeps_original_pending_capacity_until_retirement/1", "native_sample_deadline_covers_the_gate_and_keeps_a_late_receipt/1", "native_sample_ingress_reuses_only_the_installed_sources_working_credit/2", "native_source_retirement_keeps_the_next_generation_current/1"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/lib.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-native/src/sample_batch.rs", "ng-gateway-native/src/sample_generation.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/point_sample/mod.rs", "ng-gateway-sdk/src/ffi/sample_batch.rs", "ng-gateway-sdk/src/ffi/sample_generation.rs", "ng-gateway-sdk/src/ffi/sample_ingress.rs", "ng-gateway-sdk/src/ffi/sample_work.rs", "ng-gateway-sdk/src/ffi/scalar/mod.rs", "rust-toolchain.toml"]
+tests = ["native_point_batches_commit_only_through_the_original_channel", "native_point_patches_keep_the_original_baseline_and_atomic_merge_rule", "native_reusable_work_keeps_original_pending_capacity_until_retirement", "native_sample_deadline_covers_the_gate_and_keeps_a_late_receipt", "native_sample_ingress_reuses_only_the_installed_sources_working_credit", "native_source_retirement_keeps_the_next_generation_current"]
+
+[[boundary]]
+file = "ng-gateway-core/tests/unit/southward/ingress/native_driver/mod.rs"
+package = "ng-gateway-core"
+members = ["actual_modbus_lifecycle_joins_independent_tcp_peer/5"]
+inputs = ["ng-gateway-core/src/lib.rs", "ng-gateway-core/src/southward/native_driver.rs", "ng-gateway-native/src/operation.rs", "ng-gateway-native/src/plugin_identity/resident.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/southward_instance/mod.rs", "ng-gateway-southward/modbus/Cargo.toml", "ng-gateway-southward/modbus/src/lib.rs", "rust-toolchain.toml", "tests/support/src/lib.rs", "tests/support/src/native_logging.rs"]
+tests = ["actual_modbus_lifecycle_joins_independent_tcp_peer"]
+
+[[boundary]]
+file = "ng-gateway-core/tests/unit/southward/ingress/native_material.rs"
+package = "ng-gateway-core"
+members = ["actual_iec61850_prepared_material_survives_same_image_installation/1", "material_factory/1"]
+inputs = ["ng-gateway-native/src/artifact_abi.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/factory.rs", "ng-gateway-native/src/operation.rs", "ng-gateway-native/src/plugin_identity/resident.rs", "ng-gateway-native/src/revocation.rs", "ng-gateway-native/src/southward_instance.rs", "ng-gateway-native/src/southward_material.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/factory.rs", "ng-gateway-sdk/src/ffi/lifecycle.rs", "ng-gateway-sdk/src/ffi/object.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "ng-gateway-sdk/src/ffi/revocation.rs", "ng-gateway-sdk/src/ffi/southward_instance/mod.rs", "ng-gateway-sdk/src/ffi/southward_material.rs", "ng-gateway-southward/iec61850/Cargo.toml", "ng-gateway-southward/iec61850/src/connector.rs", "ng-gateway-southward/iec61850/src/dispatch.rs", "ng-gateway-southward/iec61850/src/lib.rs", "ng-gateway-southward/iec61850/src/tls/mod.rs", "ng-gateway-southward/iec61850/tests/unit/tls.rs", "rust-toolchain.toml", "tests/support/src/lib.rs", "tests/support/src/native_logging.rs"]
+tests = ["actual_iec61850_preparation_quote_preserves_original_tls_policy", "actual_iec61850_prepared_material_survives_same_image_installation"]
+
+[[boundary]]
+file = "ng-gateway-core/tests/unit/southward/native_ethernet_admission.rs"
+package = "ng-gateway-core"
+members = ["native_ethernet_admission_preserves_original_interface_exclusion_and_bytes/2"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/lib.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-native/src/ethernet_capture.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/ethernet_capture.rs", "ng-gateway-sdk/src/ffi/lease.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "ng-gateway-sdk/src/southward/transport/ethernet.rs", "rust-toolchain.toml"]
+tests = ["native_ethernet_admission_preserves_original_interface_exclusion_and_bytes"]
+
+[[boundary]]
+file = "ng-gateway-core/tests/unit/southward/native_transport_meter.rs"
+package = "ng-gateway-core"
+members = ["native_transport_reports_actual_bytes_to_its_original_channel/2"]
+inputs = ["ng-gateway-core/src/southward/observer/mod.rs", "ng-gateway-native/src/transport_meter.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/transport_meter.rs", "ng-gateway-sdk/src/southward/transport/stream.rs", "rust-toolchain.toml"]
+tests = ["native_transport_reports_actual_bytes_to_its_original_channel"]
+
+[[boundary]]
+file = "ng-gateway-native/src/artifact_abi.rs"
+package = "ng-gateway-native"
+members = ["accept_reply/3", "bytes/2", "decode_identity/4", "decode_metadata/6", "label/2", "load/6", "metadata/1", "read_identity/1", "receive_identity/3", "receive_metadata/3", "strict_text/2"]
+inputs = ["ng-gateway-core/tests/native_metadata_identity.rs", "ng-gateway-native/Cargo.toml", "ng-gateway-native/src/factory.rs", "ng-gateway-native/src/plugin_identity/mod.rs", "ng-gateway-native/src/plugin_identity/resident.rs", "ng-gateway-native/tests/native_driver_conversion.rs", "ng-gateway-native/tests/plugin_identity_gate.rs", "ng-gateway-sdk/Cargo.toml", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/factory.rs", "rust-toolchain.toml", "tests/support/Cargo.toml", "tests/support/src/identity.rs", "tests/support/src/identity/native_plugin_identity.rs", "tests/support/src/lib.rs"]
+tests = ["all_product_images_admit_their_exact_c_factory_and_manifest", "custom_registration_checks_persisted_identity_before_factory", "each_role_accepts_identity", "malformed_identity_rejected", "probes_reject_before_calling_any_metadata_or_initialization"]
+
+[[boundary]]
+file = "ng-gateway-native/src/budget/mod.rs"
+package = "ng-gateway-native"
+members = ["release_context/2", "relinquish/2", "reserve/2", "retain_context/2", "retained_sdk/1", "usage/2"]
+inputs = ["ng-gateway-core/src/lib.rs", "ng-gateway-core/tests/unit/northward/native_runtime_scope.rs", "ng-gateway-native/Cargo.toml", "ng-gateway-native/tests/budget_callbacks.rs", "ng-gateway-native/tests/portable_budget_image.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-runtime/src/allocation/mod.rs", "ng-gateway-sdk/Cargo.toml", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/admission/mod.rs", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "rust-toolchain.toml"]
+tests = ["closure_allows_credit_return", "native_lookups_recheck_original_app_scope", "separately_linked_budget_keeps_original_charge_and_refuses_closed_admission"]
+
+[[boundary]]
+file = "ng-gateway-native/src/capability_invoke.rs"
+package = "ng-gateway-native"
+members = ["CapabilityCallbacks/2", "Send.ForeignBody/1", "Sync.ForeignBody/1", "as_ref/1", "retain_body/2"]
+inputs = ["ng-gateway-core/src/capability/mod.rs", "ng-gateway-core/src/lib.rs", "ng-gateway-core/tests/unit/northward/native_capability.rs", "ng-gateway-core/tests/unit/northward/native_northward_instance/mod.rs", "ng-gateway-native/src/artifact_abi.rs", "ng-gateway-native/src/capability_response.rs", "ng-gateway-native/src/operation.rs", "ng-gateway-native/src/plugin_identity/resident.rs", "ng-gateway-northward/opcua-server/Cargo.toml", "ng-gateway-northward/opcua-server/src/connector.rs", "ng-gateway-northward/opcua-server/src/lib.rs", "ng-gateway-northward/opcua-server/src/pki.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/capability/mod.rs", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/capability_invoke.rs", "ng-gateway-sdk/src/ffi/capability_response.rs", "ng-gateway-sdk/src/ffi/northward_instance.rs", "ng-gateway-sdk/src/ffi/owned.rs", "ng-gateway-sdk/src/northward/mod.rs", "rust-toolchain.toml"]
+tests = ["actual_opcua_boot_capability_retains_original_public_certificate", "native_response_retains_original_admission_through_last_body_alias"]
+
+[[boundary]]
+file = "ng-gateway-native/src/capability_manifest.rs"
+package = "ng-gateway-native"
+members = ["VisitCapabilities/1", "add/2", "copied_text/2", "read/2", "receive/4"]
+inputs = ["ng-gateway-core/src/northward/loader.rs", "ng-gateway-core/src/southward/loader.rs", "ng-gateway-native/src/artifact_abi.rs", "ng-gateway-native/src/factory.rs", "ng-gateway-native/src/plugin_identity/resident.rs", "ng-gateway-native/tests/native_driver_conversion.rs", "ng-gateway-native/tests/native_factory_manifest.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/build.rs", "ng-gateway-sdk/build_identity/mod.rs", "ng-gateway-sdk/src/capability/mod.rs", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/factory.rs", "ng-gateway-sdk/src/ffi/owned.rs", "ng-gateway-sdk/src/ffi/runtime.rs", "ng-gateway-sdk/src/northward/mod.rs", "ng-gateway-sdk/src/southward/mod.rs", "rust-toolchain.toml"]
+tests = ["all_product_images_admit_their_exact_c_factory_and_manifest", "factory_manifest_uses_original_definitions_and_host_storage"]
+
+[[boundary]]
+file = "ng-gateway-native/src/capability_response.rs"
+package = "ng-gateway-native"
+members = ["reserve/4"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/lib.rs", "ng-gateway-core/tests/unit/capability/native_response.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/capability/mod.rs", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/capability_response.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/lease.rs", "rust-toolchain.toml"]
+tests = ["native_response_retains_original_admission_through_last_body_alias"]
+
+[[boundary]]
+file = "ng-gateway-native/src/collection.rs"
+package = "ng-gateway-native"
+members = ["CollectionCallbacks/2", "VisitCollection/1", "decode/3", "read/2", "receive/3"]
+inputs = ["ng-gateway-core/src/lib.rs", "ng-gateway-core/tests/unit/southward/ingress/native_driver/mod.rs", "ng-gateway-native/src/operation.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/southward_instance/collection.rs", "ng-gateway-southward/modbus/Cargo.toml", "ng-gateway-southward/modbus/src/lib.rs", "rust-toolchain.toml"]
+tests = ["actual_modbus_lifecycle_joins_independent_tcp_peer"]
+
+[[boundary]]
+file = "ng-gateway-native/src/control_progress.rs"
+package = "ng-gateway-native"
+members = ["start/5"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/lib.rs", "ng-gateway-core/tests/unit/control/native_progress.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/control_progress.rs", "ng-gateway-sdk/src/ffi/lease.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "rust-toolchain.toml"]
+tests = ["native_control_grant_is_committed_and_revocation_refuses_dispatch", "native_late_termination_is_durable_after_the_waiter_retires"]
+
+[[boundary]]
+file = "ng-gateway-native/src/driver_conversion.rs"
+package = "ng-gateway-native"
+members = ["Convert/1", "Converter/1", "Reception/1", "accept/3", "drop/1", "execute/3", "read/2"]
+inputs = ["ng-gateway-core/src/lib.rs", "ng-gateway-core/src/southward/native_models.rs", "ng-gateway-core/tests/unit/southward/ingress/native_control_execution.rs", "ng-gateway-core/tests/unit/southward/ingress/native_driver/mod.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/driver_properties.rs", "ng-gateway-native/src/factory.rs", "ng-gateway-native/src/operation.rs", "ng-gateway-native/tests/native_driver_conversion.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/driver_conversion.rs", "ng-gateway-sdk/src/ffi/driver_properties.rs", "ng-gateway-sdk/src/ffi/object.rs", "ng-gateway-sdk/src/ffi/owned.rs", "ng-gateway-sdk/src/ffi/southward_instance/mod.rs", "ng-gateway-southward/modbus/Cargo.toml", "ng-gateway-southward/modbus/src/lib.rs", "rust-toolchain.toml"]
+tests = ["actual_core_modbus_control_records_its_grant_before_the_write", "actual_core_southward_collector_owns_native_channel_and_transported_value", "modbus_conversion_retains_original_models_and_rejects_invalid_configuration"]
+
+[[boundary]]
+file = "ng-gateway-native/src/driver_properties.rs"
+package = "ng-gateway-native"
+members = ["Project/1", "project/2", "read/2", "receive/3"]
+inputs = ["ng-gateway-native/src/driver_conversion.rs", "ng-gateway-native/src/factory.rs", "ng-gateway-native/src/operation.rs", "ng-gateway-native/tests/native_driver_conversion.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/driver_conversion.rs", "ng-gateway-sdk/src/ffi/driver_properties.rs", "ng-gateway-sdk/src/ffi/object.rs", "ng-gateway-sdk/src/ffi/owned.rs", "ng-gateway-southward/modbus/Cargo.toml", "ng-gateway-southward/modbus/src/lib.rs", "rust-toolchain.toml"]
+tests = ["modbus_conversion_retains_original_models_and_rejects_invalid_configuration"]
+
+[[boundary]]
+file = "ng-gateway-native/src/endpoint.rs"
+package = "ng-gateway-native"
+members = ["accepting/2", "release/2", "retain/2", "retained/2"]
+inputs = ["ng-gateway-core/src/lib.rs", "ng-gateway-core/tests/unit/northward/native_runtime_scope.rs", "ng-gateway-core/tests/unit/southward/native_transport_meter.rs", "ng-gateway-native/src/operation.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/lease.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "rust-toolchain.toml"]
+tests = ["native_lookups_recheck_original_app_scope", "native_scope_notices_rescan_lag_and_end", "native_transport_reports_actual_bytes_to_its_original_channel"]
+
+[[boundary]]
+file = "ng-gateway-native/src/engineering_compilation.rs"
+package = "ng-gateway-native"
+members = ["start/6"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/lib.rs", "ng-gateway-core/tests/unit/engineering/native_compilation.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-native/src/engineering_model.rs", "ng-gateway-native/src/engineering_original.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/engineering_compilation/job.rs", "ng-gateway-sdk/src/ffi/engineering_compilation/mod.rs", "ng-gateway-sdk/src/ffi/engineering_model.rs", "ng-gateway-sdk/src/ffi/engineering_original/mod.rs", "ng-gateway-sdk/src/ffi/engineering_original/provenance.rs", "ng-gateway-sdk/src/ffi/lease.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "rust-toolchain.toml"]
+tests = ["native_c_compilation_keeps_original_worker_and_result_reservation"]
+
+[[boundary]]
+file = "ng-gateway-native/src/engineering_model.rs"
+package = "ng-gateway-native"
+members = ["read/5"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/lib.rs", "ng-gateway-core/tests/unit/engineering/goose_service.rs", "ng-gateway-core/tests/unit/engineering/native_original.rs", "ng-gateway-core/tests/unit/engineering/nsd_service.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-native/src/engineering_compilation.rs", "ng-gateway-native/src/engineering_original.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/engineering_compilation/job.rs", "ng-gateway-sdk/src/ffi/engineering_compilation/mod.rs", "ng-gateway-sdk/src/ffi/engineering_model.rs", "ng-gateway-sdk/src/ffi/engineering_original/mod.rs", "ng-gateway-sdk/src/ffi/engineering_original/provenance.rs", "ng-gateway-sdk/src/ffi/lease.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "rust-toolchain.toml"]
+tests = ["native_model_inputs_keep_namespace_roles_and_original_bytes", "native_scl_model_input_keeps_verified_utf16_bytes_profile_and_limits", "native_source_retains_complete_captured_declarations_and_reverifies_originals"]
+
+[[boundary]]
+file = "ng-gateway-native/src/engineering_original.rs"
+package = "ng-gateway-native"
+members = ["read/5"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/lib.rs", "ng-gateway-core/tests/unit/engineering/native_original.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-native/src/engineering_compilation.rs", "ng-gateway-native/src/engineering_model.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/engineering_compilation/job.rs", "ng-gateway-sdk/src/ffi/engineering_compilation/mod.rs", "ng-gateway-sdk/src/ffi/engineering_model.rs", "ng-gateway-sdk/src/ffi/engineering_original/mod.rs", "ng-gateway-sdk/src/ffi/engineering_original/provenance.rs", "ng-gateway-sdk/src/ffi/lease.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "rust-toolchain.toml"]
+tests = ["native_engineering_original_retains_exact_digest_role_and_output_credit"]
+
+[[boundary]]
+file = "ng-gateway-native/src/ethernet_capture.rs"
+package = "ng-gateway-native"
+members = ["acquire/4", "observe/3"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/lib.rs", "ng-gateway-core/tests/unit/southward/native_ethernet_admission.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/ethernet_capture.rs", "ng-gateway-sdk/src/ffi/lease.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "ng-gateway-sdk/src/southward/transport/ethernet.rs", "rust-toolchain.toml"]
+tests = ["native_ethernet_admission_preserves_original_interface_exclusion_and_bytes"]
+
+[[boundary]]
+file = "ng-gateway-native/src/extension.rs"
+package = "ng-gateway-native"
+members = ["start/4"]
+inputs = ["ng-gateway-core/src/lib.rs", "ng-gateway-core/tests/unit/northward/extension/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/extension.rs", "rust-toolchain.toml"]
+tests = ["native_abandonment_preserves_started_sql", "native_delivery_requires_waiter_consumption", "native_storage_distinguishes_null_and_app_scope"]
+
+[[boundary]]
+file = "ng-gateway-native/src/factory.rs"
+package = "ng-gateway-native"
+members = ["FactoryCallbacks/1", "PreparationBytes/1", "Release/1", "Send.NativeFactory/1", "Sync.NativeFactory/1", "capability_manifest/1", "convert_driver_model/1", "create/1", "driver_properties/1", "release/1", "southward_preparation_bytes/1"]
+inputs = ["ng-gateway-core/tests/unit/southward/ingress/native_material.rs", "ng-gateway-native/src/artifact_abi.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/capability_manifest.rs", "ng-gateway-native/src/driver_conversion.rs", "ng-gateway-native/src/driver_properties.rs", "ng-gateway-native/src/operation.rs", "ng-gateway-native/src/plugin_identity/resident.rs", "ng-gateway-native/src/southward_material.rs", "ng-gateway-native/tests/factory_ownership.rs", "ng-gateway-native/tests/native_driver_conversion.rs", "ng-gateway-native/tests/native_factory_manifest.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/build.rs", "ng-gateway-sdk/build_identity/mod.rs", "ng-gateway-sdk/src/capability/mod.rs", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/driver_conversion.rs", "ng-gateway-sdk/src/ffi/driver_properties.rs", "ng-gateway-sdk/src/ffi/factory.rs", "ng-gateway-sdk/src/ffi/object.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "ng-gateway-sdk/src/ffi/runtime.rs", "ng-gateway-sdk/src/ffi/southward_material.rs", "ng-gateway-sdk/src/northward/mod.rs", "ng-gateway-sdk/src/southward/mod.rs", "ng-gateway-southward/iec61850/Cargo.toml", "ng-gateway-southward/iec61850/src/connector.rs", "ng-gateway-southward/iec61850/src/dispatch.rs", "ng-gateway-southward/iec61850/src/lib.rs", "ng-gateway-southward/iec61850/src/tls/mod.rs", "ng-gateway-southward/iec61850/tests/unit/tls.rs", "ng-gateway-southward/modbus/Cargo.toml", "ng-gateway-southward/modbus/src/lib.rs", "rust-toolchain.toml"]
+tests = ["actual_iec61850_preparation_quote_preserves_original_tls_policy", "actual_iec61850_prepared_material_survives_same_image_installation", "all_product_images_admit_their_exact_c_factory_and_manifest", "factory_manifest_uses_original_definitions_and_host_storage", "factory_preserves_native_errno", "factory_refuses_then_releases", "modbus_conversion_retains_original_models_and_rejects_invalid_configuration"]
+
+[[boundary]]
+file = "ng-gateway-native/src/ingress.rs"
+package = "ng-gateway-native"
+members = ["now_ns/3", "publish_reserved/4", "reserve/4", "submit/4"]
+inputs = ["ng-gateway-core/src/lib.rs", "ng-gateway-core/src/northward/bus/mod.rs", "ng-gateway-core/src/northward/topology.rs", "ng-gateway-core/tests/unit/control/mod.rs", "ng-gateway-core/tests/unit/northward/bus.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/ingress.rs", "ng-gateway-sdk/src/ffi/object.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "rust-toolchain.toml"]
+tests = ["native_queue_retains_control_time_and_requires_its_receipt", "native_receipt_requires_a_committed_control_operation", "native_reservation_owns_the_real_app_slot"]
+
+[[boundary]]
+file = "ng-gateway-native/src/observer.rs"
+package = "ng-gateway-native"
+members = ["report/3"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/lib.rs", "ng-gateway-core/tests/unit/northward/native_observer.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/lease.rs", "ng-gateway-sdk/src/ffi/observer.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "rust-toolchain.toml"]
+tests = ["native_reports_preserve_app_state_and_metrics"]
+
+[[boundary]]
+file = "ng-gateway-native/src/operation.rs"
+package = "ng-gateway-native"
+members = ["NativeObject/1", "OperationCallbacks/10", "Send.NativeCollectionPlan/1", "Send.NativeObject/1", "Send.NativeOperation/1", "Sync.NativeCollectionPlan/1", "Sync.NativeObject/1", "Sync.NativeOperation/1", "cancel/1", "cancel_fixture/1", "cancelled/1", "complete/3", "converted/2", "delivery_remaining_ns/3", "drop/1", "drop/1", "drop/1", "drop/1", "execute_southward_control/1", "invoke_capability/3", "northward_lifecycle/1", "prepare/1", "receive/3", "receive_collection/1", "release/2", "release_fixture/1", "resolve_control_binding/1", "retain/1", "retain/2", "retained_material_bytes/1", "southward_collection_schedule/1", "southward_lifecycle/1", "southward_session_capabilities/1", "start/1", "start/8"]
+inputs = ["ng-gateway-core/src/collector/mod.rs", "ng-gateway-core/src/lib.rs", "ng-gateway-core/src/northward/loader.rs", "ng-gateway-core/src/northward/native.rs", "ng-gateway-core/src/southward/native_driver.rs", "ng-gateway-core/tests/unit/northward/native_capability.rs", "ng-gateway-core/tests/unit/northward/native_northward_instance/mod.rs", "ng-gateway-core/tests/unit/southward/ingress/mod.rs", "ng-gateway-core/tests/unit/southward/ingress/native_driver/mod.rs", "ng-gateway-core/tests/unit/southward/ingress/native_material.rs", "ng-gateway-native/Cargo.toml", "ng-gateway-native/src/artifact_abi.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/capability_invoke.rs", "ng-gateway-native/src/capability_response.rs", "ng-gateway-native/src/collection.rs", "ng-gateway-native/src/driver_conversion.rs", "ng-gateway-native/src/driver_properties.rs", "ng-gateway-native/src/factory.rs", "ng-gateway-native/src/lib.rs", "ng-gateway-native/src/northward_instance.rs", "ng-gateway-native/src/plugin_identity/resident.rs", "ng-gateway-native/src/southward_control.rs", "ng-gateway-native/src/southward_material.rs", "ng-gateway-native/tests/native_driver_conversion.rs", "ng-gateway-native/tests/plugin_identity_gate.rs", "ng-gateway-northward/opcua-server/Cargo.toml", "ng-gateway-northward/opcua-server/src/connector.rs", "ng-gateway-northward/opcua-server/src/lib.rs", "ng-gateway-northward/opcua-server/src/pki.rs", "ng-gateway-northward/thingsboard/Cargo.toml", "ng-gateway-northward/thingsboard/src/connector.rs", "ng-gateway-northward/thingsboard/src/lib.rs", "ng-gateway-northward/thingsboard/src/mqtt.rs", "ng-gateway-northward/thingsboard/src/protocol_store/live.rs", "ng-gateway-northward/thingsboard/src/protocol_store/mod.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/build.rs", "ng-gateway-sdk/build_identity/mod.rs", "ng-gateway-sdk/src/capability/mod.rs", "ng-gateway-sdk/src/collection/plan.rs", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/capability_invoke.rs", "ng-gateway-sdk/src/ffi/capability_response.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/control_binding.rs", "ng-gateway-sdk/src/ffi/driver_conversion.rs", "ng-gateway-sdk/src/ffi/driver_properties.rs", "ng-gateway-sdk/src/ffi/factory.rs", "ng-gateway-sdk/src/ffi/northward_delivery.rs", "ng-gateway-sdk/src/ffi/northward_instance.rs", "ng-gateway-sdk/src/ffi/object.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "ng-gateway-sdk/src/ffi/preparation_measurement.rs", "ng-gateway-sdk/src/ffi/southward_instance/collection.rs", "ng-gateway-sdk/src/ffi/southward_instance/control.rs", "ng-gateway-sdk/src/ffi/southward_instance/mod.rs", "ng-gateway-sdk/src/ffi/southward_material.rs", "ng-gateway-sdk/src/northward/mod.rs", "ng-gateway-sdk/tests/unit/ffi/operation.rs", "ng-gateway-southward/iec61850/Cargo.toml", "ng-gateway-southward/iec61850/src/connector.rs", "ng-gateway-southward/iec61850/src/dispatch.rs", "ng-gateway-southward/iec61850/src/lib.rs", "ng-gateway-southward/iec61850/src/tls/mod.rs", "ng-gateway-southward/iec61850/tests/unit/tls.rs", "ng-gateway-southward/modbus/Cargo.toml", "ng-gateway-southward/modbus/src/handle/mod.rs", "ng-gateway-southward/modbus/src/lib.rs", "rust-toolchain.toml", "tests/support/src/identity.rs", "tests/support/src/identity/native_plugin_identity.rs"]
+tests = ["actual_core_modbus_control_records_its_grant_before_the_write", "actual_core_northward_app_records_only_the_native_puback_and_joins_shutdown", "actual_core_southward_collector_owns_native_channel_and_transported_value", "actual_iec61850_prepared_material_survives_same_image_installation", "actual_modbus_lifecycle_joins_independent_tcp_peer", "actual_native_thingsboard_delivery_waits_for_original_puback", "actual_opcua_boot_capability_retains_original_public_certificate", "all_product_images_admit_their_exact_c_factory_and_manifest", "cancellation_keeps_original_generation", "drop_fences_retained_completion", "each_role_accepts_identity", "modbus_conversion_retains_original_models_and_rejects_invalid_configuration", "probes_reject_before_calling_any_metadata_or_initialization", "reception_requires_both_releases", "refused_dispatch_retires_partial_retention", "refused_dispatch_returns_reference", "refused_result_releases_original_object", "released_handle_preserves_input_until_terminal"]
+
+[[boundary]]
+file = "ng-gateway-native/src/plugin_identity/log_retirement/mod.rs"
+package = "ng-gateway-native"
+members = ["Callback/1", "poll_callbacks/1"]
+inputs = ["ng-gateway-native/src/artifact_abi.rs", "ng-gateway-native/src/plugin_identity/resident.rs", "ng-gateway-native/tests/unit/log_retirement.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "rust-toolchain.toml"]
+tests = ["failed_initialization_keeps_callback_and_identity_fence_until_process_exit", "late_poll_fences_peers"]
+
+[[boundary]]
+file = "ng-gateway-native/src/plugin_identity/resident.rs"
+package = "ng-gateway-native"
+members = ["NativeLogCallbacks/3", "RegisteredRuntime/1", "map_snapshot/1", "prepare_cache/2", "remember_log_retirement/1", "validate_mapped_origin/1", "verify_address_origin/3", "verify_exports/1", "with_image/1"]
+inputs = ["ng-gateway-common/src/log/driver.rs", "ng-gateway-common/src/log/plugin.rs", "ng-gateway-core/src/northward/loader.rs", "ng-gateway-core/src/southward/loader.rs", "ng-gateway-core/tests/plugin_identity_gate.rs", "ng-gateway-native/Cargo.toml", "ng-gateway-native/src/artifact_abi.rs", "ng-gateway-native/src/lib.rs", "ng-gateway-native/src/plugin_identity/log_retirement/mod.rs", "ng-gateway-native/tests/native_driver_conversion.rs", "ng-gateway-native/tests/native_residency.rs", "ng-gateway-native/tests/native_snapshot_cache.rs", "ng-gateway-native/tests/plugin_identity_gate.rs", "ng-gateway-native/tests/unit/log_retirement.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/build.rs", "ng-gateway-sdk/build_identity/mod.rs", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/log/mod.rs", "ng-gateway-sdk/tests/unit/log.rs", "rust-toolchain.toml", "tests/support/src/identity.rs", "tests/support/src/identity/native_plugin_identity.rs"]
+tests = ["all_product_images_admit_their_exact_c_factory_and_manifest", "each_role_accepts_identity", "failed_initialization_keeps_callback_and_identity_fence_until_process_exit", "late_poll_fences_peers", "loaders_reject_incompatible_plugins_before_logging_and_runtime", "source_mutation_probe_rejection_cancellation_and_registration_preserve_one_budgeted_owner", "stale_snapshot_cleanup_never_removes_another_live_process_lease"]
+
+[[boundary]]
+file = "ng-gateway-native/src/point_metadata.rs"
+package = "ng-gateway-native"
+members = ["lookup/6", "query_text/2"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/lib.rs", "ng-gateway-core/src/northward/runtime_api/mod.rs", "ng-gateway-core/src/northward/topology.rs", "ng-gateway-core/tests/unit/northward/native_runtime_scope.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-native/src/runtime_changes.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/lease.rs", "ng-gateway-sdk/src/ffi/northward_runtime.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "ng-gateway-sdk/src/ffi/point_metadata.rs", "ng-gateway-sdk/src/ffi/runtime_changes.rs", "ng-gateway-sdk/src/northward/runtime_api.rs", "rust-toolchain.toml"]
+tests = ["native_lookups_recheck_original_app_scope"]
+
+[[boundary]]
+file = "ng-gateway-native/src/revocation.rs"
+package = "ng-gateway-native"
+members = ["admit/5", "check/3"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/lib.rs", "ng-gateway-core/src/revocation/mod.rs", "ng-gateway-core/src/southward/native_material.rs", "ng-gateway-core/tests/unit/revocation.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-repository/src/revocation.rs", "ng-gateway-repository/src/writer/mod.rs", "ng-gateway-repository/src/writer/queue.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/lease.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "ng-gateway-sdk/src/ffi/revocation.rs", "rust-toolchain.toml"]
+tests = ["native_crl_check_reads_the_original_sqlite_floor_without_a_write", "native_revocation_admission_retains_its_original_sqlite_commit_after_waiter_loss", "queued_revocation_cancels_without_committing", "queued_revocation_expires_without_committing"]
+
+[[boundary]]
+file = "ng-gateway-native/src/runtime_changes.rs"
+package = "ng-gateway-native"
+members = ["subscribe/4"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/lib.rs", "ng-gateway-core/src/northward/runtime_api/mod.rs", "ng-gateway-core/src/northward/topology.rs", "ng-gateway-core/tests/unit/northward/native_runtime_scope.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-native/src/point_metadata.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/lease.rs", "ng-gateway-sdk/src/ffi/northward_runtime.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "ng-gateway-sdk/src/ffi/point_metadata.rs", "ng-gateway-sdk/src/ffi/runtime_changes.rs", "ng-gateway-sdk/src/northward/runtime_api.rs", "rust-toolchain.toml"]
+tests = ["native_point_changes_disclose_only_authorized_ids", "native_scope_notices_rescan_lag_and_end"]
+
+[[boundary]]
+file = "ng-gateway-native/src/sample_batch.rs"
+package = "ng-gateway-native"
+members = ["accept/2", "accept_before/2", "accept_patches/2", "accept_with_work/2", "decode/3", "decode/6", "open_work/4", "with_generation/3"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/lib.rs", "ng-gateway-core/src/southward/ingress/mod.rs", "ng-gateway-core/tests/unit/southward/ingress/mod.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-native/src/sample_generation.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/point_sample/mod.rs", "ng-gateway-sdk/src/ffi/sample_batch.rs", "ng-gateway-sdk/src/ffi/sample_generation.rs", "ng-gateway-sdk/src/ffi/sample_ingress.rs", "ng-gateway-sdk/src/ffi/sample_work.rs", "ng-gateway-sdk/src/ffi/scalar/mod.rs", "rust-toolchain.toml"]
+tests = ["native_point_batches_commit_only_through_the_original_channel", "native_point_patches_keep_the_original_baseline_and_atomic_merge_rule", "native_reusable_work_keeps_original_pending_capacity_until_retirement", "native_sample_deadline_covers_the_gate_and_keeps_a_late_receipt", "native_sample_ingress_reuses_only_the_installed_sources_working_credit"]
+
+[[boundary]]
+file = "ng-gateway-native/src/sample_generation.rs"
+package = "ng-gateway-native"
+members = ["current/4", "retire/2"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/lib.rs", "ng-gateway-core/src/southward/ingress/mod.rs", "ng-gateway-core/tests/unit/southward/ingress/mod.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-native/src/sample_batch.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/point_sample/mod.rs", "ng-gateway-sdk/src/ffi/sample_batch.rs", "ng-gateway-sdk/src/ffi/sample_generation.rs", "ng-gateway-sdk/src/ffi/sample_ingress.rs", "ng-gateway-sdk/src/ffi/sample_work.rs", "ng-gateway-sdk/src/ffi/scalar/mod.rs", "rust-toolchain.toml"]
+tests = ["native_source_retirement_keeps_the_next_generation_current"]
+
+[[boundary]]
+file = "ng-gateway-native/src/southward_control.rs"
+package = "ng-gateway-native"
+members = ["ResolveBinding/1", "StartControl/1", "binding/2", "receive/3", "receive_diagnostic/3", "resolve/2"]
+inputs = ["ng-gateway-core/src/lib.rs", "ng-gateway-core/tests/unit/southward/ingress/native_driver/mod.rs", "ng-gateway-native/src/operation.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/control_binding.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/southward_instance/control.rs", "ng-gateway-southward/modbus/Cargo.toml", "ng-gateway-southward/modbus/src/lib.rs", "rust-toolchain.toml"]
+tests = ["actual_core_modbus_control_records_its_grant_before_the_write", "actual_modbus_lifecycle_joins_independent_tcp_peer"]
+
+[[boundary]]
+file = "ng-gateway-native/src/southward_material.rs"
+package = "ng-gateway-native"
+members = ["MaterialCallbacks/1", "RetainedBytes/1"]
+inputs = ["ng-gateway-core/tests/unit/southward/ingress/native_material.rs", "ng-gateway-native/src/artifact_abi.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/factory.rs", "ng-gateway-native/src/operation.rs", "ng-gateway-native/src/plugin_identity/resident.rs", "ng-gateway-native/src/revocation.rs", "ng-gateway-native/src/southward_instance.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/factory.rs", "ng-gateway-sdk/src/ffi/lifecycle.rs", "ng-gateway-sdk/src/ffi/object.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "ng-gateway-sdk/src/ffi/revocation.rs", "ng-gateway-sdk/src/ffi/southward_instance/mod.rs", "ng-gateway-sdk/src/ffi/southward_material.rs", "ng-gateway-southward/iec61850/Cargo.toml", "ng-gateway-southward/iec61850/src/connector.rs", "ng-gateway-southward/iec61850/src/dispatch.rs", "ng-gateway-southward/iec61850/src/lib.rs", "ng-gateway-southward/iec61850/src/tls/mod.rs", "ng-gateway-southward/iec61850/tests/unit/tls.rs", "rust-toolchain.toml"]
+tests = ["actual_iec61850_prepared_material_survives_same_image_installation"]
+
+[[boundary]]
+file = "ng-gateway-native/src/transport_meter.rs"
+package = "ng-gateway-native"
+members = ["add/2"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/lib.rs", "ng-gateway-core/tests/unit/southward/native_transport_meter.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/lease.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "ng-gateway-sdk/src/ffi/transport_meter.rs", "rust-toolchain.toml"]
+tests = ["native_transport_reports_actual_bytes_to_its_original_channel"]
+
+[[boundary]]
+file = "ng-gateway-native/tests/budget_callbacks.rs"
+package = "ng-gateway-native"
+members = ["closure_allows_credit_return/3", "delegated_owners_use_host_credit/3", "native_credit_stays_original/1", "plugin_credit_checks_source_generation_for_split_merge_and_release/3", "plugin_projection_keeps_host_credit_through_concurrent_final_aliases/1"]
+inputs = ["ng-gateway-native/Cargo.toml", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "rust-toolchain.toml"]
+tests = ["closure_allows_credit_return", "delegated_owners_use_host_credit", "native_credit_stays_original", "plugin_credit_checks_source_generation_for_split_merge_and_release", "plugin_projection_keeps_host_credit_through_concurrent_final_aliases"]
+
+[[boundary]]
+file = "ng-gateway-native/tests/factory_ownership.rs"
+package = "ng-gateway-native"
+members = ["factory_preserves_native_errno/1", "factory_refuses_then_releases/2"]
+inputs = ["ng-gateway-native/Cargo.toml", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/factory.rs", "ng-gateway-sdk/src/ffi/owned.rs", "ng-gateway-sdk/src/ffi/runtime.rs", "rust-toolchain.toml"]
+tests = ["factory_preserves_native_errno", "factory_refuses_then_releases"]
+
+[[boundary]]
+file = "ng-gateway-native/tests/native_driver_conversion.rs"
+package = "ng-gateway-native"
+members = ["all_product_images_admit_their_exact_c_factory_and_manifest/1", "modbus_conversion_retains_original_models_and_rejects_invalid_configuration/1"]
+inputs = ["ng-gateway-native/src/plugin_identity/resident.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "tests/support/src/lib.rs", "tests/support/src/native_logging.rs"]
+tests = ["all_product_images_admit_their_exact_c_factory_and_manifest", "modbus_conversion_retains_original_models_and_rejects_invalid_configuration"]
+
+[[boundary]]
+file = "ng-gateway-native/tests/native_factory_manifest.rs"
+package = "ng-gateway-native"
+members = ["factory_manifest_uses_original_definitions_and_host_storage/1"]
+inputs = ["ng-gateway-native/src/plugin_identity/resident.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "tests/support/src/lib.rs", "tests/support/src/native_logging.rs"]
+tests = ["factory_manifest_uses_original_definitions_and_host_storage"]
+
+[[boundary]]
+file = "ng-gateway-native/tests/native_residency.rs"
+package = "ng-gateway-native"
+members = ["NativeObject/1", "source_mutation_probe_rejection_cancellation_and_registration_preserve_one_budgeted_owner/2"]
+inputs = ["ng-gateway-native/src/artifact_abi.rs", "ng-gateway-native/src/plugin_identity/resident.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "rust-toolchain.toml", "tests/support/src/identity.rs", "tests/support/src/identity/native_plugin_identity.rs"]
+tests = ["source_mutation_probe_rejection_cancellation_and_registration_preserve_one_budgeted_owner"]
+
+[[boundary]]
+file = "ng-gateway-native/tests/native_snapshot_cache.rs"
+package = "ng-gateway-native"
+members = ["stale_snapshot_cleanup_never_removes_another_live_process_lease/1"]
+inputs = ["ng-gateway-native/Cargo.toml", "ng-gateway-native/src/plugin_identity/resident.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/build.rs", "ng-gateway-sdk/src/ffi/abi.rs", "rust-toolchain.toml", "tests/support/src/identity.rs", "tests/support/src/identity/native_plugin_identity.rs"]
+tests = ["stale_snapshot_cleanup_never_removes_another_live_process_lease"]
+
+[[boundary]]
+file = "ng-gateway-native/tests/portable_budget_image.rs"
+package = "ng-gateway-native"
+members = ["Exercise/1", "Observe/1", "observe/2", "separately_linked_budget_keeps_original_charge_and_refuses_closed_admission/4"]
+inputs = ["ng-gateway-native/src/budget/mod.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "rust-toolchain.toml"]
+tests = ["separately_linked_budget_keeps_original_charge_and_refuses_closed_admission"]
+
+[[boundary]]
+file = "ng-gateway-repository/src/artifact_journal/files.rs"
+package = "ng-gateway-repository"
+members = ["inspect/1"]
+inputs = ["ng-gateway-repository/Cargo.toml", "ng-gateway-repository/src/artifact_journal/mod.rs", "ng-gateway-repository/src/lib.rs", "ng-gateway-repository/tests/unit/artifact_journal.rs"]
+tests = ["unsafe_marker_or_artifact_paths_never_retire_other_files"]
+
+[[boundary]]
+file = "ng-gateway-runtime/tests/admitted_future_storage.rs"
+package = "ng-gateway-runtime"
+members = ["GlobalAlloc.ObservedAllocator/1", "alloc/2", "dealloc/4"]
+inputs = ["ng-gateway-runtime/src/allocation/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "rust-toolchain.toml"]
+tests = ["actual_allocation_refusal_and_retirement_preserve_original_domain"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/capability/mod.rs"
+package = "ng-gateway-sdk"
+members = ["accept_native_body/1"]
+inputs = ["ng-gateway-core/src/lib.rs", "ng-gateway-core/tests/unit/northward/native_capability.rs", "ng-gateway-core/tests/unit/northward/native_northward_instance/mod.rs", "ng-gateway-native/src/artifact_abi.rs", "ng-gateway-native/src/capability_invoke.rs", "ng-gateway-native/src/capability_response.rs", "ng-gateway-native/src/operation.rs", "ng-gateway-native/src/plugin_identity/resident.rs", "ng-gateway-northward/opcua-server/Cargo.toml", "ng-gateway-northward/opcua-server/src/connector.rs", "ng-gateway-northward/opcua-server/src/lib.rs", "ng-gateway-northward/opcua-server/src/pki.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/capability_invoke.rs", "ng-gateway-sdk/src/ffi/capability_response.rs", "ng-gateway-sdk/src/ffi/northward_instance.rs", "ng-gateway-sdk/src/ffi/owned.rs", "ng-gateway-sdk/src/northward/mod.rs", "rust-toolchain.toml"]
+tests = ["actual_opcua_boot_capability_retains_original_public_certificate"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/ffi/abi.rs"
+package = "ng-gateway-sdk"
+members = ["NgCapabilityVisitor/1", "NgCollectionReceiver/1", "NgCollectionResult/1", "NgControlBindingReceiver/2", "NgControlBindingView/1", "NgDeadline/1", "NgDriverConversionReceiver/1", "NgDriverPropertiesReceiver/1", "NgEngineeringCompileContext/1", "NgEngineeringCompileJob/2", "NgHostBudget/5", "NgHostCapabilityResponse/2", "NgHostControlProgress/3", "NgHostEngineeringCompiler/5", "NgHostEngineeringModelInputs/5", "NgHostEngineeringOriginals/5", "NgHostEthernetCapture/3", "NgHostExtensionStore/4", "NgHostNorthwardIngress/7", "NgHostObserver/1", "NgHostPointMetadata/1", "NgHostRevocationAuthority/4", "NgHostRevocationRead/1", "NgHostRuntimeChanges/3", "NgHostSampleBatch/4", "NgHostSampleGeneration/2", "NgHostSampleWork/3", "NgHostTransportMeter/1", "NgIdentityReceiver/1", "NgLogSink/2", "NgMetadataReceiver/1", "NgNorthwardOperationRequest/1", "NgOperationReceiver/1", "NgPluginApiV3/30", "NgPluginEntryV3/1", "NgPointPatchSource/1", "NgPointReceiver/1", "NgRetainedContext/2", "NgRuntimeSink/1", "NgSampleBatchSource/2"]
+inputs = ["ng-gateway-common/Cargo.toml", "ng-gateway-common/src/log/driver.rs", "ng-gateway-common/src/log/ingress.rs", "ng-gateway-common/src/log/mod.rs", "ng-gateway-common/src/log/plugin.rs", "ng-gateway-common/src/log/queue.rs", "ng-gateway-core/src/lib.rs", "ng-gateway-core/src/northward/bus/mod.rs", "ng-gateway-core/src/northward/loader.rs", "ng-gateway-core/src/northward/native.rs", "ng-gateway-core/src/northward/topology.rs", "ng-gateway-core/tests/native_metadata_identity.rs", "ng-gateway-core/tests/unit/capability/native_response.rs", "ng-gateway-core/tests/unit/control/mod.rs", "ng-gateway-core/tests/unit/control/native_progress.rs", "ng-gateway-core/tests/unit/engineering/native_compilation.rs", "ng-gateway-core/tests/unit/engineering/native_original.rs", "ng-gateway-core/tests/unit/engineering/nsd_service.rs", "ng-gateway-core/tests/unit/northward/bus.rs", "ng-gateway-core/tests/unit/northward/extension/mod.rs", "ng-gateway-core/tests/unit/northward/native_northward_instance/mod.rs", "ng-gateway-core/tests/unit/northward/native_observer.rs", "ng-gateway-core/tests/unit/northward/native_runtime_scope.rs", "ng-gateway-core/tests/unit/revocation.rs", "ng-gateway-core/tests/unit/southward/ingress/mod.rs", "ng-gateway-core/tests/unit/southward/ingress/native_driver/mod.rs", "ng-gateway-core/tests/unit/southward/native_ethernet_admission.rs", "ng-gateway-core/tests/unit/southward/native_transport_meter.rs", "ng-gateway-native/src/artifact_abi.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/capability_manifest.rs", "ng-gateway-native/src/capability_response.rs", "ng-gateway-native/src/collection.rs", "ng-gateway-native/src/control_progress.rs", "ng-gateway-native/src/driver_conversion.rs", "ng-gateway-native/src/driver_properties.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-native/src/extension.rs", "ng-gateway-native/src/factory.rs", "ng-gateway-native/src/ingress.rs", "ng-gateway-native/src/northward.rs", "ng-gateway-native/src/northward_instance.rs", "ng-gateway-native/src/observer.rs", "ng-gateway-native/src/operation.rs", "ng-gateway-native/src/plugin_identity/resident.rs", "ng-gateway-native/src/point_metadata.rs", "ng-gateway-native/src/revocation.rs", "ng-gateway-native/src/runtime_changes.rs", "ng-gateway-native/src/sample_batch.rs", "ng-gateway-native/src/southward.rs", "ng-gateway-native/src/southward_control.rs", "ng-gateway-native/src/southward_material.rs", "ng-gateway-native/src/transport_meter.rs", "ng-gateway-native/tests/budget_callbacks.rs", "ng-gateway-native/tests/native_driver_conversion.rs", "ng-gateway-native/tests/native_factory_manifest.rs", "ng-gateway-native/tests/plugin_identity_gate.rs", "ng-gateway-native/tests/portable_budget_image.rs", "ng-gateway-northward/thingsboard/Cargo.toml", "ng-gateway-northward/thingsboard/src/connector.rs", "ng-gateway-northward/thingsboard/src/lib.rs", "ng-gateway-northward/thingsboard/src/mqtt.rs", "ng-gateway-northward/thingsboard/src/protocol_store/live.rs", "ng-gateway-northward/thingsboard/src/protocol_store/mod.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-runtime/src/allocation/mod.rs", "ng-gateway-sdk/Cargo.toml", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/build.rs", "ng-gateway-sdk/build_identity/mod.rs", "ng-gateway-sdk/src/admission/mod.rs", "ng-gateway-sdk/src/capability/mod.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/capability_response.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/control_binding.rs", "ng-gateway-sdk/src/ffi/control_progress.rs", "ng-gateway-sdk/src/ffi/driver_conversion.rs", "ng-gateway-sdk/src/ffi/driver_properties.rs", "ng-gateway-sdk/src/ffi/extension.rs", "ng-gateway-sdk/src/ffi/factory.rs", "ng-gateway-sdk/src/ffi/ingress.rs", "ng-gateway-sdk/src/ffi/lease.rs", "ng-gateway-sdk/src/ffi/northward_delivery.rs", "ng-gateway-sdk/src/ffi/northward_instance.rs", "ng-gateway-sdk/src/ffi/northward_runtime.rs", "ng-gateway-sdk/src/ffi/object.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "ng-gateway-sdk/src/ffi/revocation.rs", "ng-gateway-sdk/src/ffi/runtime.rs", "ng-gateway-sdk/src/ffi/sample_batch.rs", "ng-gateway-sdk/src/ffi/sample_work.rs", "ng-gateway-sdk/src/ffi/southward_instance/collection.rs", "ng-gateway-sdk/src/ffi/southward_instance/control.rs", "ng-gateway-sdk/src/ffi/transport_meter.rs", "ng-gateway-sdk/src/northward/mod.rs", "ng-gateway-sdk/src/southward/mod.rs", "ng-gateway-sdk/src/ui_schema/mod.rs", "ng-gateway-sdk/tests/unit/ffi/operation.rs", "ng-gateway-southward/modbus/Cargo.toml", "ng-gateway-southward/modbus/src/lib.rs", "rust-toolchain.toml", "tests/support/src/identity.rs", "tests/support/src/identity/native_plugin_identity.rs", "tests/support/src/lib.rs"]
+tests = ["actual_core_modbus_control_records_its_grant_before_the_write", "actual_core_northward_app_records_only_the_native_puback_and_joins_shutdown", "actual_core_southward_collector_owns_native_channel_and_transported_value", "actual_modbus_lifecycle_joins_independent_tcp_peer", "actual_native_thingsboard_delivery_waits_for_original_puback", "all_product_images_admit_their_exact_c_factory_and_manifest", "cancellation_keeps_original_generation", "closure_allows_credit_return", "custom_registration_checks_persisted_identity_before_factory", "each_role_accepts_identity", "factory_manifest_uses_original_definitions_and_host_storage", "malformed_identity_rejected", "modbus_conversion_retains_original_models_and_rejects_invalid_configuration", "native_c_compilation_keeps_original_worker_and_result_reservation", "native_crl_check_reads_the_original_sqlite_floor_without_a_write", "native_engineering_original_retains_exact_digest_role_and_output_credit", "native_ethernet_admission_preserves_original_interface_exclusion_and_bytes", "native_late_termination_is_durable_after_the_waiter_retires", "native_lookups_recheck_original_app_scope", "native_model_inputs_keep_namespace_roles_and_original_bytes", "native_point_batches_commit_only_through_the_original_channel", "native_point_patches_keep_the_original_baseline_and_atomic_merge_rule", "native_queue_retains_control_time_and_requires_its_receipt", "native_receipt_requires_a_committed_control_operation", "native_reports_preserve_app_state_and_metrics", "native_reservation_owns_the_real_app_slot", "native_response_retains_original_admission_through_last_body_alias", "native_reusable_work_keeps_original_pending_capacity_until_retirement", "native_revocation_admission_retains_its_original_sqlite_commit_after_waiter_loss", "native_sample_deadline_covers_the_gate_and_keeps_a_late_receipt", "native_scope_notices_rescan_lag_and_end", "native_source_retirement_keeps_the_next_generation_current", "native_storage_distinguishes_null_and_app_scope", "native_transport_reports_actual_bytes_to_its_original_channel", "ng-gateway-common-refusal_keeps_queued_credit", "probes_reject_before_calling_any_metadata_or_initialization", "refusal_keeps_queued_credit", "refused_dispatch_retires_partial_retention", "released_handle_preserves_input_until_terminal", "separately_linked_budget_keeps_original_charge_and_refuses_closed_admission"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/ffi/budget.rs"
+package = "ng-gateway-sdk"
+members = ["ChargeCallback/1", "ContextCallback/1", "HostBudget/1", "Send.HostBudget/1", "Sync.HostBudget/1", "charge/1", "drop/1", "from_abi/2", "return_credit/1", "try_clone/1", "usage/1"]
+inputs = ["ng-gateway-native/Cargo.toml", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/tests/budget_callbacks.rs", "ng-gateway-native/tests/portable_budget_image.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/Cargo.toml", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "rust-toolchain.toml"]
+tests = ["closure_allows_credit_return", "delegated_owners_use_host_credit", "native_credit_stays_original", "plugin_credit_checks_source_generation_for_split_merge_and_release", "plugin_projection_keeps_host_credit_through_concurrent_final_aliases", "separately_linked_budget_keeps_original_charge_and_refuses_closed_admission"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/ffi/capability_invoke.rs"
+package = "ng-gateway-sdk"
+members = ["body/3", "borrow/3", "start/8"]
+inputs = ["ng-gateway-core/src/lib.rs", "ng-gateway-core/tests/unit/northward/native_capability.rs", "ng-gateway-core/tests/unit/northward/native_northward_instance/mod.rs", "ng-gateway-native/src/artifact_abi.rs", "ng-gateway-native/src/capability_invoke.rs", "ng-gateway-native/src/capability_response.rs", "ng-gateway-native/src/operation.rs", "ng-gateway-native/src/plugin_identity/resident.rs", "ng-gateway-northward/opcua-server/Cargo.toml", "ng-gateway-northward/opcua-server/src/connector.rs", "ng-gateway-northward/opcua-server/src/lib.rs", "ng-gateway-northward/opcua-server/src/pki.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/capability/mod.rs", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/capability_response.rs", "ng-gateway-sdk/src/ffi/northward_instance.rs", "ng-gateway-sdk/src/ffi/owned.rs", "ng-gateway-sdk/src/ffi/southward_instance/mod.rs", "ng-gateway-sdk/src/northward/mod.rs", "rust-toolchain.toml"]
+tests = ["actual_opcua_boot_capability_retains_original_public_certificate"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/ffi/capability_response.rs"
+package = "ng-gateway-sdk"
+members = ["Release/1", "Reserve/1", "Send.NativeResponseLease/1", "Sync.NativeResponseLease/1", "drop/1", "from_native_response/2", "receive/2", "release/2", "reserve_response/1"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/lib.rs", "ng-gateway-core/tests/unit/capability/native_response.rs", "ng-gateway-core/tests/unit/northward/native_capability.rs", "ng-gateway-core/tests/unit/northward/native_northward_instance/mod.rs", "ng-gateway-native/src/artifact_abi.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/capability_invoke.rs", "ng-gateway-native/src/capability_response.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-native/src/factory.rs", "ng-gateway-native/src/operation.rs", "ng-gateway-native/src/plugin_identity/resident.rs", "ng-gateway-northward/opcua-server/Cargo.toml", "ng-gateway-northward/opcua-server/src/connector.rs", "ng-gateway-northward/opcua-server/src/lib.rs", "ng-gateway-northward/opcua-server/src/pki.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/capability/mod.rs", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/capability_invoke.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/factory.rs", "ng-gateway-sdk/src/ffi/lease.rs", "ng-gateway-sdk/src/ffi/northward_instance.rs", "ng-gateway-sdk/src/ffi/object.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "ng-gateway-sdk/src/ffi/runtime.rs", "rust-toolchain.toml"]
+tests = ["actual_opcua_boot_capability_retains_original_public_certificate", "native_response_retains_original_admission_through_last_body_alias"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/ffi/client.rs"
+package = "ng-gateway-sdk"
+members = ["Release/1", "ReleaseObject/1", "Send.Call/1", "Send.HostBytes/1", "Send.HostObject/1", "Signal/1", "Sync.Call/1", "Sync.HostObject/1", "as_ref/1", "borrow/2", "complete/3", "confirm_consumption/1", "copy_reply/2", "drop/1", "drop/2", "into_bytes/1", "receive_output/2", "shared_bytes/1"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/engineering/service/mod.rs", "ng-gateway-core/src/lib.rs", "ng-gateway-core/tests/unit/engineering/goose_service.rs", "ng-gateway-core/tests/unit/engineering/native_compilation.rs", "ng-gateway-core/tests/unit/engineering/native_original.rs", "ng-gateway-core/tests/unit/northward/extension/mod.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-native/src/engineering_compilation.rs", "ng-gateway-native/src/engineering_model.rs", "ng-gateway-native/src/engineering_original.rs", "ng-gateway-native/src/extension.rs", "ng-gateway-native/src/operation.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/engineering_compilation/job.rs", "ng-gateway-sdk/src/ffi/engineering_compilation/mod.rs", "ng-gateway-sdk/src/ffi/engineering_model.rs", "ng-gateway-sdk/src/ffi/engineering_original/mod.rs", "ng-gateway-sdk/src/ffi/engineering_original/provenance.rs", "ng-gateway-sdk/src/ffi/extension.rs", "ng-gateway-sdk/src/ffi/lease.rs", "ng-gateway-sdk/src/ffi/northward_runtime.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "ng-gateway-sdk/src/ffi/runtime_changes.rs", "rust-toolchain.toml"]
+tests = ["native_abandonment_preserves_started_sql", "native_c_compilation_keeps_original_worker_and_result_reservation", "native_delivery_requires_waiter_consumption", "native_engineering_original_retains_exact_digest_role_and_output_credit", "native_point_changes_disclose_only_authorized_ids", "native_scope_notices_rescan_lag_and_end", "native_source_retains_complete_captured_declarations_and_reverifies_originals", "native_storage_distinguishes_null_and_app_scope"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/ffi/control_binding.rs"
+package = "ng-gateway-sdk"
+members = ["copy_text/2", "copy_with/4", "footprint/3", "receive/2"]
+inputs = ["ng-gateway-core/src/lib.rs", "ng-gateway-core/tests/unit/southward/ingress/native_driver/mod.rs", "ng-gateway-native/src/operation.rs", "ng-gateway-native/src/southward_control.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/southward_instance/control.rs", "ng-gateway-southward/modbus/Cargo.toml", "ng-gateway-southward/modbus/src/lib.rs", "rust-toolchain.toml"]
+tests = ["actual_modbus_lifecycle_joins_independent_tcp_peer"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/ffi/control_progress.rs"
+package = "ng-gateway-sdk"
+members = ["Start/1", "from_abi/2", "submit/1"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/lib.rs", "ng-gateway-core/tests/unit/control/native_progress.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/control_progress.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/lease.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "rust-toolchain.toml"]
+tests = ["native_control_grant_is_committed_and_revocation_refuses_dispatch", "native_late_termination_is_durable_after_the_waiter_retires"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/ffi/deadline.rs"
+package = "ng-gateway-sdk"
+members = ["read/2", "remaining_ns/3"]
+inputs = ["ng-gateway-core/src/lib.rs", "ng-gateway-core/src/southward/ingress/mod.rs", "ng-gateway-core/tests/unit/southward/ingress/mod.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-native/src/sample_batch.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/sample_batch.rs", "ng-gateway-sdk/src/ffi/sample_ingress.rs", "ng-gateway-sdk/src/ffi/sample_work.rs", "ng-gateway-sdk/src/ingress/mod.rs", "ng-gateway-southward/dnp3/src/handler.rs", "ng-gateway-southward/iec61850/src/gi_owner.rs", "rust-toolchain.toml"]
+tests = ["native_sample_deadline_covers_the_gate_and_keeps_a_late_receipt", "native_sample_ingress_reuses_only_the_installed_sources_working_credit"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/ffi/driver_conversion.rs"
+package = "ng-gateway-sdk"
+members = ["convert/4"]
+inputs = ["ng-gateway-native/src/driver_conversion.rs", "ng-gateway-native/src/driver_properties.rs", "ng-gateway-native/src/factory.rs", "ng-gateway-native/src/operation.rs", "ng-gateway-native/tests/native_driver_conversion.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/driver_properties.rs", "ng-gateway-sdk/src/ffi/object.rs", "ng-gateway-sdk/src/ffi/owned.rs", "ng-gateway-southward/modbus/Cargo.toml", "ng-gateway-southward/modbus/src/lib.rs", "rust-toolchain.toml"]
+tests = ["modbus_conversion_retains_original_models_and_rejects_invalid_configuration"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/ffi/driver_properties.rs"
+package = "ng-gateway-sdk"
+members = ["project/3"]
+inputs = ["ng-gateway-native/src/driver_conversion.rs", "ng-gateway-native/src/driver_properties.rs", "ng-gateway-native/src/factory.rs", "ng-gateway-native/src/operation.rs", "ng-gateway-native/tests/native_driver_conversion.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/driver_conversion.rs", "ng-gateway-sdk/src/ffi/object.rs", "ng-gateway-sdk/src/ffi/owned.rs", "ng-gateway-southward/modbus/Cargo.toml", "ng-gateway-southward/modbus/src/lib.rs", "rust-toolchain.toml"]
+tests = ["modbus_conversion_retains_original_models_and_rejects_invalid_configuration"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/ffi/engineering_compilation/job.rs"
+package = "ng-gateway-sdk"
+members = ["Execute/1", "Send.NativeArtifact/1", "cancelled/2", "drop/1", "execute/2", "execute/6", "from_abi/2"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/engineering/service/mod.rs", "ng-gateway-core/src/lib.rs", "ng-gateway-core/tests/unit/engineering/native_compilation.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-native/src/engineering_compilation.rs", "ng-gateway-native/src/engineering_model.rs", "ng-gateway-native/src/engineering_original.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/engineering_compilation/mod.rs", "ng-gateway-sdk/src/ffi/engineering_model.rs", "ng-gateway-sdk/src/ffi/engineering_original/mod.rs", "ng-gateway-sdk/src/ffi/engineering_original/provenance.rs", "ng-gateway-sdk/src/ffi/lease.rs", "ng-gateway-sdk/src/ffi/object.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "rust-toolchain.toml"]
+tests = ["native_c_compilation_keeps_original_worker_and_result_reservation"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/ffi/engineering_compilation/mod.rs"
+package = "ng-gateway-sdk"
+members = ["Claim/1", "Start/1", "claim/3", "compile/4", "from_abi/2"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/lib.rs", "ng-gateway-core/tests/unit/engineering/native_compilation.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-native/src/engineering_compilation.rs", "ng-gateway-native/src/engineering_model.rs", "ng-gateway-native/src/engineering_original.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/engineering_compilation/job.rs", "ng-gateway-sdk/src/ffi/engineering_model.rs", "ng-gateway-sdk/src/ffi/engineering_original/mod.rs", "ng-gateway-sdk/src/ffi/engineering_original/provenance.rs", "ng-gateway-sdk/src/ffi/lease.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "rust-toolchain.toml"]
+tests = ["native_c_compilation_keeps_original_worker_and_result_reservation"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/ffi/engineering_model.rs"
+package = "ng-gateway-sdk"
+members = ["Read/1", "View/1", "from_abi/2", "read/6", "receive_contract/2", "view/3"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/lib.rs", "ng-gateway-core/tests/unit/engineering/goose_service.rs", "ng-gateway-core/tests/unit/engineering/native_original.rs", "ng-gateway-core/tests/unit/engineering/nsd_service.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-native/src/engineering_compilation.rs", "ng-gateway-native/src/engineering_model.rs", "ng-gateway-native/src/engineering_original.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/engineering_compilation/job.rs", "ng-gateway-sdk/src/ffi/engineering_compilation/mod.rs", "ng-gateway-sdk/src/ffi/engineering_original/mod.rs", "ng-gateway-sdk/src/ffi/engineering_original/provenance.rs", "ng-gateway-sdk/src/ffi/lease.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "rust-toolchain.toml"]
+tests = ["native_model_inputs_keep_namespace_roles_and_original_bytes", "native_scl_model_input_keeps_verified_utf16_bytes_profile_and_limits", "native_source_retains_complete_captured_declarations_and_reverifies_originals"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/ffi/engineering_original/mod.rs"
+package = "ng-gateway-sdk"
+members = ["Read/1", "View/1", "from_abi/2", "read/5", "view/3"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/lib.rs", "ng-gateway-core/tests/unit/engineering/native_original.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-native/src/engineering_compilation.rs", "ng-gateway-native/src/engineering_model.rs", "ng-gateway-native/src/engineering_original.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/engineering_compilation/job.rs", "ng-gateway-sdk/src/ffi/engineering_compilation/mod.rs", "ng-gateway-sdk/src/ffi/engineering_model.rs", "ng-gateway-sdk/src/ffi/engineering_original/provenance.rs", "ng-gateway-sdk/src/ffi/lease.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "rust-toolchain.toml"]
+tests = ["native_engineering_original_retains_exact_digest_role_and_output_credit"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/ffi/engineering_original/provenance.rs"
+package = "ng-gateway-sdk"
+members = ["receive/4", "receive_provenance/3", "receive_text/2"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/lib.rs", "ng-gateway-core/tests/unit/engineering/goose_service.rs", "ng-gateway-core/tests/unit/engineering/native_original.rs", "ng-gateway-core/tests/unit/engineering/nsd_service.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-native/src/engineering_compilation.rs", "ng-gateway-native/src/engineering_model.rs", "ng-gateway-native/src/engineering_original.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/engineering_compilation/job.rs", "ng-gateway-sdk/src/ffi/engineering_compilation/mod.rs", "ng-gateway-sdk/src/ffi/engineering_model.rs", "ng-gateway-sdk/src/ffi/engineering_original/mod.rs", "ng-gateway-sdk/src/ffi/lease.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "rust-toolchain.toml"]
+tests = ["native_engineering_original_retains_exact_digest_role_and_output_credit", "native_model_inputs_keep_namespace_roles_and_original_bytes", "native_scl_model_input_keeps_verified_utf16_bytes_profile_and_limits", "native_source_retains_complete_captured_declarations_and_reverifies_originals"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/ffi/engineering_sources.rs"
+package = "ng-gateway-sdk"
+members = ["from_abi/2"]
+inputs = ["ng-gateway-core/tests/unit/southward/ingress/native_material.rs", "ng-gateway-native/src/artifact_abi.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-native/src/engineering_compilation.rs", "ng-gateway-native/src/engineering_model.rs", "ng-gateway-native/src/engineering_original.rs", "ng-gateway-native/src/factory.rs", "ng-gateway-native/src/operation.rs", "ng-gateway-native/src/plugin_identity/resident.rs", "ng-gateway-native/src/revocation.rs", "ng-gateway-native/src/southward_instance.rs", "ng-gateway-native/src/southward_material.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/engineering_compilation/mod.rs", "ng-gateway-sdk/src/ffi/engineering_model.rs", "ng-gateway-sdk/src/ffi/engineering_original/mod.rs", "ng-gateway-sdk/src/ffi/factory.rs", "ng-gateway-sdk/src/ffi/lifecycle.rs", "ng-gateway-sdk/src/ffi/object.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "ng-gateway-sdk/src/ffi/revocation.rs", "ng-gateway-sdk/src/ffi/southward_instance/mod.rs", "ng-gateway-sdk/src/ffi/southward_material.rs", "ng-gateway-southward/iec61850/Cargo.toml", "ng-gateway-southward/iec61850/src/connector.rs", "ng-gateway-southward/iec61850/src/dispatch.rs", "ng-gateway-southward/iec61850/src/lib.rs", "ng-gateway-southward/iec61850/src/tls/mod.rs", "ng-gateway-southward/iec61850/tests/unit/tls.rs", "rust-toolchain.toml"]
+tests = ["actual_iec61850_prepared_material_survives_same_image_installation"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/ffi/ethernet_capture.rs"
+package = "ng-gateway-sdk"
+members = ["Acquire/1", "Observe/1", "Release/1", "Send.NativeEthernetLease/1", "Sync.NativeEthernetLease/1", "acquire/1", "from_abi/2", "observation/1", "release/2", "retire/1"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/lib.rs", "ng-gateway-core/tests/unit/southward/native_ethernet_admission.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-native/src/ethernet_capture.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/lease.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "ng-gateway-sdk/src/southward/transport/ethernet.rs", "rust-toolchain.toml"]
+tests = ["native_ethernet_admission_preserves_original_interface_exclusion_and_bytes"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/ffi/extension.rs"
+package = "ng-gateway-sdk"
+members = ["Start/1", "dispatch/1", "from_abi/2"]
+inputs = ["ng-gateway-core/src/lib.rs", "ng-gateway-core/tests/unit/northward/extension/mod.rs", "ng-gateway-native/src/extension.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "rust-toolchain.toml"]
+tests = ["native_abandonment_preserves_started_sql", "native_delivery_requires_waiter_consumption", "native_storage_distinguishes_null_and_app_scope"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/ffi/factory.rs"
+package = "ng-gateway-sdk"
+members = ["create/4", "preparation_bytes/5", "release/2", "start/4", "start_plugin/3", "visit_capabilities/2", "visit_driver_capabilities/3", "visit_plugin_capabilities/3"]
+inputs = ["ng-gateway-core/src/lib.rs", "ng-gateway-native/Cargo.toml", "ng-gateway-native/src/artifact_abi.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/capability_manifest.rs", "ng-gateway-native/src/factory.rs", "ng-gateway-native/src/plugin_identity/resident.rs", "ng-gateway-native/tests/factory_ownership.rs", "ng-gateway-native/tests/native_driver_conversion.rs", "ng-gateway-native/tests/native_factory_manifest.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/build.rs", "ng-gateway-sdk/build_identity/mod.rs", "ng-gateway-sdk/src/capability/mod.rs", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/object.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "ng-gateway-sdk/src/ffi/runtime.rs", "ng-gateway-sdk/src/lib.rs", "ng-gateway-sdk/src/northward/mod.rs", "ng-gateway-sdk/src/southward/mod.rs", "rust-toolchain.toml"]
+tests = ["actual_iec61850_preparation_quote_preserves_original_tls_policy", "all_product_images_admit_their_exact_c_factory_and_manifest", "factory_manifest_uses_original_definitions_and_host_storage", "factory_preserves_native_errno", "factory_refuses_then_releases", "refused_dispatch_retires_partial_retention"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/ffi/ingress.rs"
+package = "ng-gateway-sdk"
+members = ["Now/1", "PublishReserved/1", "Reserve/1", "Submit/1", "dispatch/1", "encode/1", "from_abi/2", "is_closed/1", "reserve/1", "send/1"]
+inputs = ["ng-gateway-core/src/lib.rs", "ng-gateway-core/src/northward/bus/mod.rs", "ng-gateway-core/src/northward/topology.rs", "ng-gateway-core/tests/unit/control/mod.rs", "ng-gateway-core/tests/unit/northward/bus.rs", "ng-gateway-native/src/ingress.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/lease.rs", "ng-gateway-sdk/src/ffi/object.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "rust-toolchain.toml"]
+tests = ["native_queue_retains_control_time_and_requires_its_receipt", "native_receipt_requires_a_committed_control_operation", "native_reservation_owns_the_real_app_slot"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/ffi/lease.rs"
+package = "ng-gateway-sdk"
+members = ["accepting/2", "release/2", "retain/2", "retained/2"]
+inputs = ["ng-gateway-core/src/lib.rs", "ng-gateway-core/tests/unit/northward/extension/mod.rs", "ng-gateway-native/src/control_progress.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-native/src/operation.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "rust-toolchain.toml"]
+tests = ["native_delivery_requires_waiter_consumption", "native_late_termination_is_durable_after_the_waiter_retires", "native_storage_distinguishes_null_and_app_scope"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/ffi/northward_delivery.rs"
+package = "ng-gateway-sdk"
+members = ["submit/2", "wait/3"]
+inputs = ["ng-gateway-core/src/lib.rs", "ng-gateway-core/src/northward/loader.rs", "ng-gateway-core/src/northward/native.rs", "ng-gateway-core/tests/unit/northward/native_northward_instance/mod.rs", "ng-gateway-native/src/artifact_abi.rs", "ng-gateway-native/src/factory.rs", "ng-gateway-native/src/northward_instance.rs", "ng-gateway-native/src/operation.rs", "ng-gateway-native/src/plugin_identity/resident.rs", "ng-gateway-northward/thingsboard/Cargo.toml", "ng-gateway-northward/thingsboard/src/connector.rs", "ng-gateway-northward/thingsboard/src/lib.rs", "ng-gateway-northward/thingsboard/src/mqtt.rs", "ng-gateway-northward/thingsboard/src/protocol_store/live.rs", "ng-gateway-northward/thingsboard/src/protocol_store/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/build.rs", "ng-gateway-sdk/build_identity/mod.rs", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/northward_instance.rs", "ng-gateway-sdk/src/ffi/object.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "ng-gateway-sdk/src/northward/mod.rs", "rust-toolchain.toml"]
+tests = ["actual_core_northward_app_records_only_the_native_puback_and_joins_shutdown", "actual_native_thingsboard_delivery_waits_for_original_puback"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/ffi/northward_instance.rs"
+package = "ng-gateway-sdk"
+members = ["create/6", "retain/5", "start_operation/6"]
+inputs = ["ng-gateway-core/src/lib.rs", "ng-gateway-core/src/northward/loader.rs", "ng-gateway-core/src/northward/native.rs", "ng-gateway-core/tests/unit/northward/native_capability.rs", "ng-gateway-core/tests/unit/northward/native_northward_instance/mod.rs", "ng-gateway-native/src/artifact_abi.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/factory.rs", "ng-gateway-native/src/northward_instance.rs", "ng-gateway-native/src/operation.rs", "ng-gateway-native/src/plugin_identity/resident.rs", "ng-gateway-northward/opcua-server/src/connector.rs", "ng-gateway-northward/opcua-server/src/lib.rs", "ng-gateway-northward/thingsboard/Cargo.toml", "ng-gateway-northward/thingsboard/src/connector.rs", "ng-gateway-northward/thingsboard/src/lib.rs", "ng-gateway-northward/thingsboard/src/mqtt.rs", "ng-gateway-northward/thingsboard/src/protocol_store/live.rs", "ng-gateway-northward/thingsboard/src/protocol_store/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/build.rs", "ng-gateway-sdk/build_identity/mod.rs", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/extension.rs", "ng-gateway-sdk/src/ffi/ingress.rs", "ng-gateway-sdk/src/ffi/lifecycle.rs", "ng-gateway-sdk/src/ffi/northward_delivery.rs", "ng-gateway-sdk/src/ffi/northward_runtime.rs", "ng-gateway-sdk/src/ffi/object.rs", "ng-gateway-sdk/src/ffi/observer.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "ng-gateway-sdk/src/ffi/runtime_changes.rs", "ng-gateway-sdk/src/northward/mod.rs", "rust-toolchain.toml"]
+tests = ["actual_core_northward_app_records_only_the_native_puback_and_joins_shutdown", "actual_native_thingsboard_delivery_waits_for_original_puback", "actual_opcua_boot_capability_retains_original_public_certificate"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/ffi/northward_runtime.rs"
+package = "ng-gateway-sdk"
+members = ["Send.NativeRuntimeApi/1", "Sync.NativeRuntimeApi/1", "from_abi/3", "subscribe/1"]
+inputs = ["ng-gateway-core/src/lib.rs", "ng-gateway-core/src/northward/runtime_api/mod.rs", "ng-gateway-core/src/northward/topology.rs", "ng-gateway-core/tests/unit/northward/native_capability.rs", "ng-gateway-core/tests/unit/northward/native_northward_instance/mod.rs", "ng-gateway-core/tests/unit/northward/native_runtime_scope.rs", "ng-gateway-native/src/artifact_abi.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/factory.rs", "ng-gateway-native/src/northward_instance.rs", "ng-gateway-native/src/operation.rs", "ng-gateway-native/src/plugin_identity/resident.rs", "ng-gateway-native/src/point_metadata.rs", "ng-gateway-native/src/runtime_changes.rs", "ng-gateway-northward/opcua-server/Cargo.toml", "ng-gateway-northward/opcua-server/src/connector.rs", "ng-gateway-northward/opcua-server/src/lib.rs", "ng-gateway-northward/thingsboard/Cargo.toml", "ng-gateway-northward/thingsboard/src/connector.rs", "ng-gateway-northward/thingsboard/src/lib.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/factory.rs", "ng-gateway-sdk/src/ffi/northward_delivery.rs", "ng-gateway-sdk/src/ffi/northward_instance.rs", "ng-gateway-sdk/src/ffi/object.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "ng-gateway-sdk/src/ffi/point_metadata.rs", "ng-gateway-sdk/src/ffi/runtime.rs", "ng-gateway-sdk/src/ffi/runtime_changes.rs", "ng-gateway-sdk/src/northward/runtime_api.rs", "rust-toolchain.toml"]
+tests = ["actual_core_northward_app_records_only_the_native_puback_and_joins_shutdown", "actual_native_thingsboard_delivery_waits_for_original_puback", "actual_opcua_boot_capability_retains_original_public_certificate", "native_lookups_recheck_original_app_scope", "native_point_changes_disclose_only_authorized_ids", "native_scope_notices_rescan_lag_and_end"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/ffi/object.rs"
+package = "ng-gateway-sdk"
+members = ["Send.OfferedObject/1", "driver_model/2", "drop/1", "plugin_config/2", "release/17", "take_ingress_reservation/2"]
+inputs = ["ng-gateway-core/src/lib.rs", "ng-gateway-core/src/northward/bus/mod.rs", "ng-gateway-core/src/northward/loader.rs", "ng-gateway-core/src/northward/native.rs", "ng-gateway-core/src/northward/topology.rs", "ng-gateway-core/tests/unit/northward/bus.rs", "ng-gateway-core/tests/unit/northward/native_northward_instance/mod.rs", "ng-gateway-native/src/artifact_abi.rs", "ng-gateway-native/src/driver_conversion.rs", "ng-gateway-native/src/driver_properties.rs", "ng-gateway-native/src/factory.rs", "ng-gateway-native/src/ingress.rs", "ng-gateway-native/src/northward_instance.rs", "ng-gateway-native/src/operation.rs", "ng-gateway-native/src/plugin_identity/resident.rs", "ng-gateway-native/tests/native_driver_conversion.rs", "ng-gateway-northward/thingsboard/Cargo.toml", "ng-gateway-northward/thingsboard/src/connector.rs", "ng-gateway-northward/thingsboard/src/lib.rs", "ng-gateway-northward/thingsboard/src/mqtt.rs", "ng-gateway-northward/thingsboard/src/protocol_store/live.rs", "ng-gateway-northward/thingsboard/src/protocol_store/mod.rs", "ng-gateway-sdk/Cargo.toml", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/build.rs", "ng-gateway-sdk/build_identity/mod.rs", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/driver_conversion.rs", "ng-gateway-sdk/src/ffi/driver_properties.rs", "ng-gateway-sdk/src/ffi/ingress.rs", "ng-gateway-sdk/src/ffi/northward_delivery.rs", "ng-gateway-sdk/src/ffi/northward_instance.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "ng-gateway-sdk/src/lib.rs", "ng-gateway-sdk/src/northward/mod.rs", "ng-gateway-sdk/tests/unit/ffi/operation.rs", "ng-gateway-southward/modbus/Cargo.toml", "ng-gateway-southward/modbus/src/lib.rs", "rust-toolchain.toml"]
+tests = ["actual_core_northward_app_records_only_the_native_puback_and_joins_shutdown", "actual_modbus_lifecycle_joins_independent_tcp_peer", "actual_native_thingsboard_delivery_waits_for_original_puback", "modbus_conversion_retains_original_models_and_rejects_invalid_configuration", "native_reservation_owns_the_real_app_slot", "refused_result_releases_original_object"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/ffi/observer.rs"
+package = "ng-gateway-sdk"
+members = ["Report/1", "deliver/1", "from_abi/2"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/lib.rs", "ng-gateway-core/tests/unit/northward/native_observer.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-native/src/observer.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/lease.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "rust-toolchain.toml"]
+tests = ["native_reports_preserve_app_state_and_metrics"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/ffi/operation/mod.rs"
+package = "ng-gateway-sdk"
+members = ["ContextCall/1", "Finish/1", "Send.Input/1", "Send.Retained/1", "Sync.Retained/1", "acknowledge/2", "bytes/1", "cancel/2", "deliver/1", "dispatch/5", "drop/1", "open/2", "open/2", "open/2", "release/2", "start/2", "start_durable/2"]
+inputs = ["ng-gateway-core/src/lib.rs", "ng-gateway-core/tests/unit/control/native_progress.rs", "ng-gateway-core/tests/unit/northward/extension/mod.rs", "ng-gateway-core/tests/unit/northward/native_capability.rs", "ng-gateway-core/tests/unit/northward/native_northward_instance/mod.rs", "ng-gateway-native/src/artifact_abi.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/control_progress.rs", "ng-gateway-native/src/extension.rs", "ng-gateway-native/src/factory.rs", "ng-gateway-native/src/operation.rs", "ng-gateway-native/src/plugin_identity/resident.rs", "ng-gateway-northward/opcua-server/Cargo.toml", "ng-gateway-northward/opcua-server/src/connector.rs", "ng-gateway-northward/opcua-server/src/lib.rs", "ng-gateway-northward/thingsboard/Cargo.toml", "ng-gateway-northward/thingsboard/src/connector.rs", "ng-gateway-northward/thingsboard/src/lib.rs", "ng-gateway-sdk/Cargo.toml", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/control_progress.rs", "ng-gateway-sdk/src/ffi/extension.rs", "ng-gateway-sdk/src/ffi/factory.rs", "ng-gateway-sdk/src/ffi/lease.rs", "ng-gateway-sdk/src/ffi/northward_delivery.rs", "ng-gateway-sdk/src/ffi/northward_instance.rs", "ng-gateway-sdk/src/ffi/object.rs", "ng-gateway-sdk/src/ffi/owned.rs", "ng-gateway-sdk/src/ffi/runtime.rs", "ng-gateway-sdk/src/lib.rs", "ng-gateway-sdk/tests/unit/ffi/operation.rs", "rust-toolchain.toml"]
+tests = ["actual_core_northward_app_records_only_the_native_puback_and_joins_shutdown", "actual_native_thingsboard_delivery_waits_for_original_puback", "actual_opcua_boot_capability_retains_original_public_certificate", "cancellation_keeps_original_generation", "native_delivery_requires_waiter_consumption", "native_late_termination_is_durable_after_the_waiter_retires", "refused_dispatch_retires_partial_retention", "refused_result_releases_original_object", "released_handle_preserves_input_until_terminal"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/ffi/owned.rs"
+package = "ng-gateway-sdk"
+members = ["borrow/2", "retire/2", "take/2"]
+inputs = ["ng-gateway-core/src/northward/actor/mod.rs", "ng-gateway-core/src/northward/native.rs", "ng-gateway-core/tests/unit/northward/native_capability.rs", "ng-gateway-core/tests/unit/northward/native_northward_instance/mod.rs", "ng-gateway-native/src/artifact_abi.rs", "ng-gateway-native/src/factory.rs", "ng-gateway-native/src/operation.rs", "ng-gateway-native/src/plugin_identity/resident.rs", "ng-gateway-native/tests/factory_ownership.rs", "ng-gateway-northward/opcua-server/Cargo.toml", "ng-gateway-northward/opcua-server/src/connector.rs", "ng-gateway-northward/opcua-server/src/lib.rs", "ng-gateway-northward/thingsboard/Cargo.toml", "ng-gateway-northward/thingsboard/src/connector.rs", "ng-gateway-northward/thingsboard/src/lib.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/capability_invoke.rs", "ng-gateway-sdk/src/ffi/factory.rs", "ng-gateway-sdk/src/ffi/northward_delivery.rs", "ng-gateway-sdk/src/ffi/northward_instance.rs", "ng-gateway-sdk/src/ffi/object.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/lib.rs", "ng-gateway-sdk/src/northward/mod.rs", "ng-gateway-sdk/tests/unit/ffi/operation.rs", "rust-toolchain.toml"]
+tests = ["actual_native_thingsboard_delivery_waits_for_original_puback", "actual_opcua_boot_capability_retains_original_public_certificate", "factory_refuses_then_releases", "refused_result_releases_original_object"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/ffi/point_metadata.rs"
+package = "ng-gateway-sdk"
+members = ["Lookup/1", "copy_point/2", "copy_text/2", "from_abi/2", "query/1", "receive/4"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/lib.rs", "ng-gateway-core/src/northward/runtime_api/mod.rs", "ng-gateway-core/src/northward/topology.rs", "ng-gateway-core/tests/unit/northward/native_runtime_scope.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-native/src/point_metadata.rs", "ng-gateway-native/src/runtime_changes.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/lease.rs", "ng-gateway-sdk/src/ffi/northward_runtime.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "ng-gateway-sdk/src/ffi/runtime_changes.rs", "ng-gateway-sdk/src/northward/runtime_api.rs", "rust-toolchain.toml"]
+tests = ["native_lookups_recheck_original_app_scope"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/ffi/point_sample/mod.rs"
+package = "ng-gateway-sdk"
+members = ["borrowed/2", "copy/2", "copy/2", "copy/2", "copy/2", "copy_optional_value/2", "copy_text/2", "copy_with/2", "copy_with/2", "receive/2", "receive_into/2", "receive_into/2"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/lib.rs", "ng-gateway-core/tests/unit/southward/ingress/mod.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-native/src/sample_batch.rs", "ng-gateway-native/src/sample_generation.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/Cargo.toml", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/collection/plan.rs", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/sample_batch.rs", "ng-gateway-sdk/src/ffi/sample_generation.rs", "ng-gateway-sdk/src/ffi/sample_ingress.rs", "ng-gateway-sdk/src/ffi/sample_work.rs", "ng-gateway-sdk/src/ffi/scalar/mod.rs", "ng-gateway-sdk/src/lib.rs", "ng-gateway-sdk/tests/unit/ffi/native_point_patch.rs", "ng-gateway-sdk/tests/unit/ffi/native_point_sample.rs", "rust-toolchain.toml"]
+tests = ["native_point_patch_keeps_unchanged_reported_and_unavailable_evidence", "native_point_patch_refuses_inconsistent_presence_without_charge", "native_point_patches_keep_the_original_baseline_and_atomic_merge_rule", "native_point_sample_preserves_all_clock_and_quality_evidence", "native_point_sample_refusal_drops_partial_copies_before_returning", "registered_key_reuse_requires_identical_borrowed_bytes_and_preserves_errors"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/ffi/revocation.rs"
+package = "ng-gateway-sdk"
+members = ["Admit/1", "Check/1", "admit/1", "check/1", "from_abi/2", "from_abi/2"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/lib.rs", "ng-gateway-core/src/revocation/mod.rs", "ng-gateway-core/src/southward/native_material.rs", "ng-gateway-core/tests/unit/revocation.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-native/src/revocation.rs", "ng-gateway-repository/src/revocation.rs", "ng-gateway-repository/src/writer/mod.rs", "ng-gateway-repository/src/writer/queue.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/lease.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "rust-toolchain.toml"]
+tests = ["native_crl_check_reads_the_original_sqlite_floor_without_a_write", "native_revocation_admission_retains_its_original_sqlite_commit_after_waiter_loss", "queued_revocation_cancels_without_committing", "queued_revocation_expires_without_committing"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/ffi/runtime_changes.rs"
+package = "ng-gateway-sdk"
+members = ["Cancel/1", "Release/1", "Send.NativeRuntimeChanges/1", "Sync.NativeRuntimeChanges/1", "copy_ids/2", "copy_notice/1", "copy_notice/1", "copy_notice/2", "deliver/3", "drop/2", "subscribe/3", "terminal/2"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/lib.rs", "ng-gateway-core/src/northward/runtime_api/mod.rs", "ng-gateway-core/src/northward/topology.rs", "ng-gateway-core/tests/unit/northward/native_runtime_scope.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-native/src/point_metadata.rs", "ng-gateway-native/src/runtime_changes.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/lease.rs", "ng-gateway-sdk/src/ffi/northward_runtime.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "ng-gateway-sdk/src/ffi/point_metadata.rs", "ng-gateway-sdk/src/northward/runtime_api.rs", "rust-toolchain.toml"]
+tests = ["native_point_changes_disclose_only_authorized_ids", "native_scope_notices_rescan_lag_and_end"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/ffi/sample_batch.rs"
+package = "ng-gateway-sdk"
+members = ["Accept/1", "AcceptBefore/1", "AcceptWithWork/1", "accept/1", "accept_before/1", "accept_patches/1", "accept_with_work/1", "envelope/3", "from_abi/2", "patch/3", "point/3"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/lib.rs", "ng-gateway-core/src/southward/ingress/mod.rs", "ng-gateway-core/tests/unit/southward/ingress/mod.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-native/src/sample_batch.rs", "ng-gateway-native/src/sample_generation.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/point_sample/mod.rs", "ng-gateway-sdk/src/ffi/sample_generation.rs", "ng-gateway-sdk/src/ffi/sample_ingress.rs", "ng-gateway-sdk/src/ffi/sample_work.rs", "ng-gateway-sdk/src/ffi/scalar/mod.rs", "rust-toolchain.toml"]
+tests = ["native_point_batches_commit_only_through_the_original_channel", "native_point_patches_keep_the_original_baseline_and_atomic_merge_rule", "native_sample_deadline_covers_the_gate_and_keeps_a_late_receipt", "native_sample_ingress_reuses_only_the_installed_sources_working_credit"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/ffi/sample_generation.rs"
+package = "ng-gateway-sdk"
+members = ["Current/1", "Retire/1", "current/1", "from_abi/2", "retire/1"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/lib.rs", "ng-gateway-core/src/southward/ingress/mod.rs", "ng-gateway-core/tests/unit/southward/ingress/mod.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-native/src/sample_batch.rs", "ng-gateway-native/src/sample_generation.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/point_sample/mod.rs", "ng-gateway-sdk/src/ffi/sample_batch.rs", "ng-gateway-sdk/src/ffi/sample_ingress.rs", "ng-gateway-sdk/src/ffi/sample_work.rs", "ng-gateway-sdk/src/ffi/scalar/mod.rs", "rust-toolchain.toml"]
+tests = ["native_source_retirement_keeps_the_next_generation_current"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/ffi/sample_ingress.rs"
+package = "ng-gateway-sdk"
+members = ["from_abi/2"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/lib.rs", "ng-gateway-core/tests/unit/southward/ingress/mod.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-native/src/sample_batch.rs", "ng-gateway-native/src/sample_generation.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/point_sample/mod.rs", "ng-gateway-sdk/src/ffi/sample_batch.rs", "ng-gateway-sdk/src/ffi/sample_generation.rs", "ng-gateway-sdk/src/ffi/sample_work.rs", "ng-gateway-sdk/src/ffi/scalar/mod.rs", "rust-toolchain.toml"]
+tests = ["native_sample_ingress_reuses_only_the_installed_sources_working_credit"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/ffi/sample_work.rs"
+package = "ng-gateway-sdk"
+members = ["Open/1", "Release/1", "Resize/1", "Send.NativeSampleWork/1", "Sync.NativeSampleWork/1", "adjust/1", "drop/1", "from_abi/2", "open/1", "release/2", "resize/4", "with_scope/2"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/lib.rs", "ng-gateway-core/tests/unit/southward/ingress/mod.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-native/src/sample_batch.rs", "ng-gateway-native/src/sample_generation.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/point_sample/mod.rs", "ng-gateway-sdk/src/ffi/sample_batch.rs", "ng-gateway-sdk/src/ffi/sample_generation.rs", "ng-gateway-sdk/src/ffi/sample_ingress.rs", "ng-gateway-sdk/src/ffi/scalar/mod.rs", "rust-toolchain.toml"]
+tests = ["native_reusable_work_keeps_original_pending_capacity_until_retirement", "native_sample_ingress_reuses_only_the_installed_sources_working_credit"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/ffi/scalar/mod.rs"
+package = "ng-gateway-sdk"
+members = ["copy_with/2", "dynamic_bytes/2", "receive/2", "receive_into/2"]
+inputs = ["ng-gateway-native/src/sample_batch.rs", "ng-gateway-sdk/Cargo.toml", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/point_sample/mod.rs", "ng-gateway-sdk/src/ffi/sample_batch.rs", "ng-gateway-sdk/src/ffi/sample_generation.rs", "ng-gateway-sdk/src/ffi/sample_ingress.rs", "ng-gateway-sdk/src/ffi/sample_work.rs", "ng-gateway-sdk/src/lib.rs", "ng-gateway-sdk/tests/unit/ffi/native_scalar.rs", "rust-toolchain.toml"]
+tests = ["native_scalar_receives_exact_bits_and_returns_original_credit", "native_scalar_refuses_noncanonical_values_and_unadmitted_dynamic_copy"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/ffi/southward_instance/collection.rs"
+package = "ng-gateway-sdk"
+members = ["coverage/3", "from_abi/6", "prepare/5", "start/6", "visit/3"]
+inputs = ["ng-gateway-core/src/lib.rs", "ng-gateway-core/tests/unit/southward/ingress/native_driver/mod.rs", "ng-gateway-native/src/collection.rs", "ng-gateway-native/src/operation.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/preparation_measurement.rs", "ng-gateway-southward/modbus/Cargo.toml", "ng-gateway-southward/modbus/src/lib.rs", "rust-toolchain.toml"]
+tests = ["actual_core_southward_collector_owns_native_channel_and_transported_value", "actual_modbus_lifecycle_joins_independent_tcp_peer"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/ffi/southward_instance/control.rs"
+package = "ng-gateway-sdk"
+members = ["read/6", "receive_control/6", "receive_text/2", "resolve/6", "start/5"]
+inputs = ["ng-gateway-core/src/lib.rs", "ng-gateway-core/tests/unit/southward/ingress/native_driver/mod.rs", "ng-gateway-native/src/operation.rs", "ng-gateway-native/src/southward_control.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/control_binding.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-southward/modbus/Cargo.toml", "ng-gateway-southward/modbus/src/lib.rs", "rust-toolchain.toml"]
+tests = ["actual_modbus_lifecycle_joins_independent_tcp_peer"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/ffi/southward_instance/mod.rs"
+package = "ng-gateway-sdk"
+members = ["borrow/2", "capabilities/4", "copy/6", "create/6", "install/3", "run/4", "schedule/5", "view/2"]
+inputs = ["ng-gateway-core/src/lib.rs", "ng-gateway-core/src/southward/native_driver.rs", "ng-gateway-core/tests/unit/southward/ingress/native_driver/mod.rs", "ng-gateway-native/src/operation.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-southward/modbus/Cargo.toml", "ng-gateway-southward/modbus/src/lib.rs", "rust-toolchain.toml"]
+tests = ["actual_modbus_lifecycle_joins_independent_tcp_peer"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/ffi/southward_material.rs"
+package = "ng-gateway-sdk"
+members = ["borrow/2", "receive/3", "retained_bytes/3", "start/8"]
+inputs = ["ng-gateway-core/src/lib.rs", "ng-gateway-core/tests/unit/southward/ingress/native_material.rs", "ng-gateway-native/src/artifact_abi.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/factory.rs", "ng-gateway-native/src/operation.rs", "ng-gateway-native/src/plugin_identity/resident.rs", "ng-gateway-native/src/revocation.rs", "ng-gateway-native/src/southward_instance.rs", "ng-gateway-native/src/southward_material.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/factory.rs", "ng-gateway-sdk/src/ffi/lifecycle.rs", "ng-gateway-sdk/src/ffi/object.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "ng-gateway-sdk/src/ffi/revocation.rs", "ng-gateway-sdk/src/ffi/southward_instance/mod.rs", "ng-gateway-southward/iec61850/Cargo.toml", "ng-gateway-southward/iec61850/src/connector.rs", "ng-gateway-southward/iec61850/src/dispatch.rs", "ng-gateway-southward/iec61850/src/lib.rs", "ng-gateway-southward/iec61850/src/tls/mod.rs", "ng-gateway-southward/iec61850/tests/unit/tls.rs", "rust-toolchain.toml"]
+tests = ["actual_iec61850_preparation_quote_preserves_original_tls_policy", "actual_iec61850_prepared_material_survives_same_image_installation"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/ffi/transport_meter.rs"
+package = "ng-gateway-sdk"
+members = ["Add/1", "from_abi/2", "record/1"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/lib.rs", "ng-gateway-core/tests/unit/southward/native_transport_meter.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-native/src/transport_meter.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/lease.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "rust-toolchain.toml"]
+tests = ["native_transport_reports_actual_bytes_to_its_original_channel"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/log/mod.rs"
+package = "ng-gateway-sdk"
+members = ["InstalledLogSink/2", "Send.InstalledLogSink/1", "Sync.InstalledLogSink/1", "emit_batch/1", "emit_event/1", "new/1"]
+inputs = ["ng-gateway-common/src/log/driver.rs", "ng-gateway-common/src/log/plugin.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/lib.rs", "ng-gateway-sdk/src/log/output/mod.rs", "ng-gateway-sdk/src/northward/log.rs", "ng-gateway-sdk/src/southward/log.rs", "ng-gateway-sdk/tests/unit/log.rs", "ng-gateway-sdk/tests/unit/log_output.rs"]
+tests = ["admitted_capture_survives_stop_and_output_bytes_remain_charged_through_callback", "worker_borrows_original_slices"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/measurement.rs"
+package = "ng-gateway-sdk"
+members = ["GlobalAlloc.ObservedAllocator/1", "alloc/2", "alloc_zeroed/2", "dealloc/2", "realloc/2"]
+inputs = ["ng-gateway-bin/src/main.rs", "ng-gateway-core/src/performance_observer.rs", "ng-gateway-core/tests/unit/southward/ingress/native_driver/mod.rs", "ng-gateway-northward/kafka/src/handle/mapping_observer.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/preparation_measurement.rs", "ng-gateway-southward/modbus/src/lib.rs", "rust-toolchain.toml"]
+tests = ["actual_core_southward_collector_owns_native_channel_and_transported_value", "counts_original_allocations", "host_counts_original_allocations"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/northward/log.rs"
+package = "ng-gateway-sdk"
+members = ["set_log_sink/2"]
+inputs = ["ng-gateway-common/src/log/plugin.rs", "ng-gateway-core/src/lib.rs", "ng-gateway-core/src/northward/loader.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/lib.rs", "ng-gateway-sdk/src/log/mod.rs"]
+tests = ["actual_core_northward_app_records_only_the_native_puback_and_joins_shutdown", "worker_borrows_original_slices"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/southward/log.rs"
+package = "ng-gateway-sdk"
+members = ["set_log_sink/2"]
+inputs = ["ng-gateway-common/src/log/driver.rs", "ng-gateway-core/src/lib.rs", "ng-gateway-core/src/southward/loader.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/lib.rs", "ng-gateway-sdk/src/log/mod.rs"]
+tests = ["actual_modbus_lifecycle_joins_independent_tcp_peer", "worker_borrows_original_slices"]
+
+[[boundary]]
+file = "ng-gateway-sdk/src/southward/transport/ethernet.rs"
+package = "ng-gateway-sdk"
+members = ["from_abi/2"]
+inputs = ["ng-gateway-core/Cargo.toml", "ng-gateway-core/src/lib.rs", "ng-gateway-core/tests/unit/southward/native_ethernet_admission.rs", "ng-gateway-native/src/budget/mod.rs", "ng-gateway-native/src/endpoint.rs", "ng-gateway-native/src/ethernet_capture.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/budget.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/ethernet_capture.rs", "ng-gateway-sdk/src/ffi/lease.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "rust-toolchain.toml"]
+tests = ["native_ethernet_admission_preserves_original_interface_exclusion_and_bytes"]
+
+[[boundary]]
+file = "ng-gateway-sdk/tests/unit/ffi/native_point_patch.rs"
+package = "ng-gateway-sdk"
+members = ["native_point_patch_keeps_unchanged_reported_and_unavailable_evidence/3", "native_point_patch_refuses_inconsistent_presence_without_charge/1"]
+inputs = ["ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/point_sample/mod.rs", "ng-gateway-sdk/src/ingress/mod.rs", "ng-gateway-sdk/src/lib.rs", "rust-toolchain.toml"]
+tests = ["native_point_patch_keeps_unchanged_reported_and_unavailable_evidence", "native_point_patch_refuses_inconsistent_presence_without_charge"]
+
+[[boundary]]
+file = "ng-gateway-sdk/tests/unit/ffi/native_point_sample.rs"
+package = "ng-gateway-sdk"
+members = ["native_point_sample_preserves_all_clock_and_quality_evidence/2", "native_point_sample_refusal_drops_partial_copies_before_returning/3", "registered_key_reuse_requires_identical_borrowed_bytes_and_preserves_errors/6"]
+inputs = ["ng-gateway-models/src/sample/mod.rs", "ng-gateway-native/src/sample_batch.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/Cargo.toml", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/admission/mod.rs", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/point_sample/mod.rs", "ng-gateway-sdk/src/ffi/sample_batch.rs", "ng-gateway-sdk/src/ffi/sample_generation.rs", "ng-gateway-sdk/src/ffi/sample_ingress.rs", "ng-gateway-sdk/src/ffi/sample_work.rs", "ng-gateway-sdk/src/ffi/scalar/mod.rs", "ng-gateway-sdk/src/lib.rs", "rust-toolchain.toml"]
+tests = ["native_point_sample_preserves_all_clock_and_quality_evidence", "native_point_sample_refusal_drops_partial_copies_before_returning", "registered_key_reuse_requires_identical_borrowed_bytes_and_preserves_errors"]
+
+[[boundary]]
+file = "ng-gateway-sdk/tests/unit/ffi/native_scalar.rs"
+package = "ng-gateway-sdk"
+members = ["native_scalar_receives_exact_bits_and_returns_original_credit/1", "native_scalar_refuses_noncanonical_values_and_unadmitted_dynamic_copy/4"]
+inputs = ["ng-gateway-native/src/sample_batch.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-sdk/Cargo.toml", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/point_sample/mod.rs", "ng-gateway-sdk/src/ffi/sample_batch.rs", "ng-gateway-sdk/src/ffi/sample_generation.rs", "ng-gateway-sdk/src/ffi/sample_ingress.rs", "ng-gateway-sdk/src/ffi/sample_work.rs", "ng-gateway-sdk/src/ffi/scalar/mod.rs", "ng-gateway-sdk/src/ingress/scalar/mod.rs", "ng-gateway-sdk/src/lib.rs", "rust-toolchain.toml"]
+tests = ["native_scalar_receives_exact_bits_and_returns_original_credit", "native_scalar_refuses_noncanonical_values_and_unadmitted_dynamic_copy"]
+
+[[boundary]]
+file = "ng-gateway-sdk/tests/unit/ffi/operation.rs"
+package = "ng-gateway-sdk"
+members = ["cancellation_keeps_original_generation/4", "refused_dispatch_retires_partial_retention/1", "refused_result_releases_original_object/2", "release_host/2", "released_handle_preserves_input_until_terminal/2", "retain/2", "terminal/2"]
+inputs = ["ng-gateway-native/src/operation.rs", "ng-gateway-sdk/Cargo.toml", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/ffi/client.rs", "ng-gateway-sdk/src/ffi/object.rs", "ng-gateway-sdk/src/ffi/operation/mod.rs", "ng-gateway-sdk/src/ffi/owned.rs", "ng-gateway-sdk/src/ffi/runtime.rs", "ng-gateway-sdk/src/lib.rs", "rust-toolchain.toml"]
+tests = ["cancellation_keeps_original_generation", "refused_dispatch_retires_partial_retention", "refused_result_releases_original_object", "released_handle_preserves_input_until_terminal"]
+
+[[boundary]]
+file = "ng-gateway-sdk/tests/unit/log.rs"
+package = "ng-gateway-sdk"
+members = ["worker_borrows_original_slices/1"]
+inputs = ["ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/lib.rs", "ng-gateway-sdk/src/log/mod.rs"]
+tests = ["worker_borrows_original_slices"]
+
+[[boundary]]
+file = "ng-gateway-sdk/tests/unit/log_output.rs"
+package = "ng-gateway-sdk"
+members = ["admitted_capture_survives_stop_and_output_bytes_remain_charged_through_callback/1", "receive/3"]
+inputs = ["ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "ng-gateway-sdk/src/lib.rs", "ng-gateway-sdk/src/log/mod.rs", "ng-gateway-sdk/src/log/output/mod.rs", "ng-gateway-sdk/src/log/producer/mod.rs"]
+tests = ["admitted_capture_survives_stop_and_output_bytes_remain_charged_through_callback"]
+
+[[boundary]]
+file = "ng-gateway-southward/iec61850/src/goose/capture.rs"
+package = "ng-driver-iec61850"
+members = ["open/1"]
+inputs = ["ng-gateway-southward/iec61850/Cargo.toml", "ng-gateway-southward/iec61850/src/lib.rs", "ng-gateway-southward/iec61850/tests/linux_goose_capture.rs", "ng-gateway-southward/iec61850/tests/macos_goose_capture.rs", "third-party/tokio/src/io/async_fd.rs"]
+tests = ["cancelled_shutdown_retains_worker_lease_and_closed_admission", "dropped_open_waiter_does_not_detach_preceding_activation"]
+
+[[boundary]]
+file = "tests/support/src/identity/native_plugin_identity.rs"
+package = "ng-gateway-test-support"
+members = ["identity/2", "log_level/1", "log_sink/1", "metadata/2", "ng_gateway_plugin_v3/1", "poll_logs/1"]
+inputs = ["ng-gateway-core/tests/native_metadata_identity.rs", "ng-gateway-native/src/artifact_abi.rs", "ng-gateway-native/src/plugin_identity/resident.rs", "ng-gateway-native/tests/plugin_identity_gate.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/boot-contract", "ng-gateway-sdk/src/ffi/abi.rs", "rust-toolchain.toml", "tests/support/src/identity.rs"]
+tests = ["custom_registration_checks_persisted_identity_before_factory", "each_role_accepts_identity", "malformed_identity_rejected", "probes_reject_before_calling_any_metadata_or_initialization", "source_mutation_probe_rejection_cancellation_and_registration_preserve_one_budgeted_owner"]
+
+[[boundary]]
+file = "tests/support/src/native_logging.rs"
+package = "ng-gateway-test-support"
+members = ["install_counting_sink/3"]
+inputs = ["ng-gateway-core/tests/unit/northward/native_northward_instance/mod.rs", "ng-gateway-core/tests/unit/southward/ingress/native_material.rs", "ng-gateway-native/src/plugin_identity/resident.rs", "ng-gateway-native/tests/native_driver_conversion.rs", "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h", "ng-gateway-sdk/src/ffi/abi.rs", "tests/support/src/lib.rs"]
+tests = ["actual_iec61850_prepared_material_survives_same_image_installation", "actual_native_thingsboard_delivery_waits_for_original_puback", "all_product_images_admit_their_exact_c_factory_and_manifest"]

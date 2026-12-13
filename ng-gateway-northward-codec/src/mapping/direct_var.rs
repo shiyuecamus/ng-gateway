@@ -1,4 +1,4 @@
-//! Direct zero-JSON-round-trip `DeliveryView` -> `jmespath::Variable` builder (P06.13).
+//! Direct zero-JSON-round-trip `DeliveryView` -> `jmespath::Variable` builder.
 //!
 //! Replaces the 4-stage `MappingInput -> serde_json::to_writer -> PayloadBuffer -> serde_json::Value
 //! -> native_mapping_input -> jmespath::Variable` pipeline with a single bounded direct pass

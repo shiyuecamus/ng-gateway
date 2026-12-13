@@ -1,7 +1,7 @@
 //! Observe allocator requests made by the isolated Kafka image's encoding thread.
 
 use ng_gateway_northward_codec::observation::TraceFile;
-use ng_gateway_sdk::ffi::allocation_observation::{ImageAllocationScope, ObservedAllocator};
+use ng_gateway_sdk::measurement::{ImageAllocationScope, ObservedAllocator};
 use std::{
     alloc::System,
     fs::File,
@@ -17,7 +17,7 @@ use std::{
 #[global_allocator]
 static OBSERVED: ObservedAllocator<System> = ObservedAllocator::image(System);
 
-static TRACE: TraceFile = TraceFile::new("NG_PHASE01_MAPPING_ALLOCATION_TRACE");
+static TRACE: TraceFile = TraceFile::new("NG_MEASURE_MAPPING_ALLOCATION_TRACE");
 static START: OnceLock<Instant> = OnceLock::new();
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 

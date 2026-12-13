@@ -92,6 +92,7 @@ impl NgEngineeringOriginalView {
             NG_ORIGINAL_SCL => {
                 // SAFETY: The original lends the complete role-specific profile.
                 Provenance::Scl {
+                    // SAFETY: The caller lends the SCL profile through conversion and the receiver checks its length.
                     profile: unsafe { receive_text(self.profile_or_schema, &mut credit) }?,
                 }
             }

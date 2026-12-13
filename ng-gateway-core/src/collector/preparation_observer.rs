@@ -2,9 +2,7 @@
 
 use crate::performance_observer::{IngressCounts, IngressStart, Publication};
 use ng_gateway_native::operation::CollectionPrepareCall;
-use ng_gateway_sdk::{
-    collection::CollectionIdentity, ffi::allocation_observation::AllocationCounts,
-};
+use ng_gateway_sdk::{collection::CollectionIdentity, measurement::AllocationCounts};
 use std::{
     env,
     fs::{File, OpenOptions},
@@ -17,11 +15,11 @@ use std::{
     time::Instant,
 };
 
-const OUTPUT_ENV: &str = "NG_GATEWAY_P01_COLLECTION_PREPARE_TSV";
-const PHASE_ENV: &str = "NG_GATEWAY_P01_COLLECTION_PREPARE_PHASE";
+const OUTPUT_ENV: &str = "NG_MEASURE_COLLECTION_PREPARE_TSV";
+const PHASE_ENV: &str = "NG_MEASURE_COLLECTION_PREPARE_PHASE";
 const MAX_EVENTS: usize = 131_072;
 const HEADER: &str = concat!(
-    "ng-gateway.p01.collection-prepare.v2\n",
+    "ng-gateway.foundation.collection-prepare.v2\n",
     "event\tphase\tpreparation_id\tconfig_epoch\tsession_epoch\tattempt\tstarted_ns\tfinished_ns\toutcome",
     "\thost_allocations\thost_allocated_bytes\timage_allocations\timage_allocated_bytes\tcallbacks\tcallback_ordinal\n",
 );

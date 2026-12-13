@@ -656,6 +656,7 @@ async fn native_storage_distinguishes_null_and_app_scope() -> TestResult {
     )?;
     // SAFETY: Both installed providers stay alive while their clients retain this table.
     let first = unsafe { NativeExtensionStore::from_abi(left.callbacks(), &sdk) }?;
+    // SAFETY: The second store is backed by the separate right-hand provider throughout this call.
     let second = unsafe { NativeExtensionStore::from_abi(right.callbacks(), &sdk) }?;
     let native = thread::spawn(move || {
         assert!(RuntimeHandle::try_current().is_err());

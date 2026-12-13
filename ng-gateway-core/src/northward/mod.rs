@@ -7,6 +7,7 @@ pub(crate) mod extension;
 mod latest_delivery;
 pub mod loader;
 pub mod manager;
+#[cfg(ng_measurement)]
 pub mod mapped_delivery_observation;
 mod native;
 pub(crate) mod observer;
@@ -16,5 +17,5 @@ mod subscription_sync;
 mod topology;
 
 #[cfg(test)]
-#[path = "../../tests/unit/northward/p06_performance_profile.rs"]
+#[path = "../../tests/unit/northward/delivery_profile.rs"]
 mod performance_profile;

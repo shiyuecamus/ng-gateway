@@ -18,7 +18,7 @@ from check import ROOT, digest, require, unique_object
 from execution import execute, save
 from release.public_release import (INDEX_TYPES, PACKAGES, REPOSITORY, check_consumers, frozen_commit,
                                     indexed_version, public_manifests, public_registry, request)
-from release.sdk_staging import VERSION
+from release.identity import ABI_MAJOR, VERSION
 from release.verify_sdk import staged_manifests
 
 
@@ -73,7 +73,7 @@ def recorded(out, name, checkout, argv, *, allowed=(0,)):
 
 def staged_inputs(args):
     staged = json.loads(args.staged_receipt.read_bytes(), object_pairs_hook=unique_object)
-    require((staged["scope"], staged["sdk"], staged["abi"]) == ("local_staging", VERSION, 2),
+    require((staged["scope"], staged["sdk"], staged["abi"]) == ("local_staging", VERSION, ABI_MAJOR),
             "Expected a qualified local SDK staging receipt")
     commit, ui = staged["commit"], staged["ui_commit"]
     require(frozen_commit(args.checkout) == commit and git(args.checkout, "rev-parse", "HEAD:ng-gateway-ui") == ui,

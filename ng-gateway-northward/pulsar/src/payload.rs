@@ -73,7 +73,7 @@ mod tests {
     };
 
     /// Peak doubling budget is reserved during write, then shrunk to exact physical backing capacity
-    /// on handoff and released only when the final opaque owner drops (P06.14).
+    /// on handoff and released only when the final opaque owner drops.
     #[test]
     fn encoded_capacity_shrinks_to_actual_backing_and_retires_with_last_owner(
     ) -> Result<(), Box<dyn Error>> {

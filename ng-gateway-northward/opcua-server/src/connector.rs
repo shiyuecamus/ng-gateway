@@ -176,7 +176,7 @@ impl OpcuaServerConnector {
                 message: "Failed to downcast to OpcuaServerPluginConfig".to_string(),
             })?;
         config.validate_resource_limits()?;
-        // Delegate plugin memory accounting to the host's original ByteBudget rather than a detached root (P06.14).
+        // Delegate plugin memory accounting to the host's original ByteBudget rather than a detached root.
         let allocation_budget = native_budget(&ctx.allocation_budget)
             .map_err(|error| NorthwardError::MemoryAdmission { kind: error.kind() })?;
 
@@ -532,7 +532,7 @@ mod tests {
     }
 
     /// `OpcuaServerConnector::from_init` must delegate native runtime storage directly into
-    /// the caller's original host `ByteBudget` rather than creating a detached root (P06.14).
+    /// the caller's original host `ByteBudget` rather than creating a detached root.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn from_init_delegates_allocation_budget_to_original_host_domain(
     ) -> Result<(), Box<dyn StdError>> {

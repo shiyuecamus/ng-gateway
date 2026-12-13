@@ -1,27 +1,18 @@
 //! Observations of collection boundaries for the registered dynamic-image workload.
 
-use ng_gateway_sdk::collection::CollectionIdentity;
+use ng_gateway_sdk::{collection::CollectionIdentity, measurement::ingress_output};
 use std::{
     env,
     fs::OpenOptions,
     io::{BufWriter, Error as IoError, Result as StdResult, Write},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Mutex, OnceLock},
     time::Instant,
 };
 
-const OUTPUT_ENV: &str = "NG_PHASE01_NATIVE_ABI_TRACE";
+const OUTPUT_ENV: &str = "NG_MEASURE_NATIVE_ABI_TRACE";
 const MAX_ROWS: usize = 32_768;
 static CAPTURE: OnceLock<Option<Capture>> = OnceLock::new();
-static INGRESS_OUTPUT: OnceLock<Option<PathBuf>> = OnceLock::new();
-
-/// Select the host ingress trace whose allocation and copy counters span the native decoder.
-pub fn ingress_output() -> Option<&'static Path> {
-    INGRESS_OUTPUT
-        .get_or_init(|| env::var_os("NG_GATEWAY_P01_INGRESS_SAMPLES").map(PathBuf::from))
-        .as_deref()
-}
-
 /// Copy-byte accounting serves both the ingress trace and the native ABI trace.
 pub(crate) fn measure_copies() -> bool {
     ingress_output().is_some() || enabled()

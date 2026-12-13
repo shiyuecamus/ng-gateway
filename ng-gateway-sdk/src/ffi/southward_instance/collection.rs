@@ -1,6 +1,8 @@
 //! Execute a host-prepared polling group and retain the real result until disposition.
 
 use super::{driver_failure, view, DriverInstance};
+#[cfg(ng_measurement)]
+use crate::ffi::preparation_measurement::Capture;
 use crate::{
     admission::{ByteBudget, ByteLease},
     allocation::{Buffer, Shared},
@@ -24,7 +26,6 @@ use crate::{
         object::{self, DriverModel, OfferedObject},
         operation::{self, AcknowledgementMode, Reply},
         owned::{self, Prepared},
-        preparation_observer::Capture,
         sample_batch::Source,
     },
     southward::{types::DataPointType, CollectItem, RuntimePoint},
@@ -241,6 +242,7 @@ pub unsafe extern "C" fn prepare(
     raw: NgSouthwardCollectionPlan,
     output: *mut NgNativeObject,
 ) -> u32 {
+    #[cfg(ng_measurement)]
     let _allocations = Capture::begin();
     if output.is_null() || !output.is_aligned() {
         return NG_STATUS_INVALID_BUFFER;

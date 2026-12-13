@@ -322,7 +322,10 @@ pub unsafe extern "C" fn release(object: NgNativeObject) -> u32 {
         NG_OBJECT_DRIVER_CHANNEL
         | NG_OBJECT_DRIVER_DEVICE
         | NG_OBJECT_DRIVER_POINT
-        | NG_OBJECT_DRIVER_ACTION => unsafe { owned::retire::<DriverModelOwner>(object.handle) },
+        | NG_OBJECT_DRIVER_ACTION => {
+            // SAFETY: All four driver tags carry a DriverModelOwner and transfer release here.
+            unsafe { owned::retire::<DriverModelOwner>(object.handle) }
+        }
         // SAFETY: The original owner supplies the issued role and relinquishes this handle.
         NG_OBJECT_PLUGIN_CONFIG => unsafe { owned::retire::<Arc<dyn PluginConfig>>(object.handle) },
         // SAFETY: The peer returns the issued host slot before publishing an event.

@@ -23,11 +23,29 @@ fn retired_architecture_commands_are_rejected() -> Result<(), Box<dyn Error>> {
     for command in [
         ["architecture", "check"],
         ["architecture", "audit-functions"],
-        ["contracts", "check"],
         ["config", "check"],
+        ["contracts", "check"],
         ["schema", "verify"],
         ["system", "verify"],
         ["performance", "run"],
+    ] {
+        let rejected = Command::new(&tool).args(command).output()?;
+        assert_eq!(rejected.status.code(), Some(2), "{command:?}");
+    }
+    for suite in ["system", "performance"] {
+        let rejected = Command::new(&tool)
+            .args(["verify", suite, "--phase", "P01"])
+            .output()?;
+        assert_eq!(rejected.status.code(), Some(2));
+    }
+    for command in [
+        ["verify", "architecture"],
+        ["verify", "contracts"],
+        ["verify", "config"],
+        ["verify", "schema"],
+        ["verify", "abi"],
+        ["verify", "system"],
+        ["verify", "performance"],
     ] {
         let outcome = Command::new(&tool).args(command).arg("--help").output()?;
         assert!(outcome.status.success(), "{command:?}");

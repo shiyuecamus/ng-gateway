@@ -1,5 +1,5 @@
 #!/usr/bin/env python3.13
-"""Freeze one Release build and verify its reuse across the Phase-01 gates."""
+"""Freeze one Release build and verify its reuse across the foundation gates."""
 
 import argparse
 import hashlib
@@ -13,14 +13,11 @@ import tarfile
 import tomllib
 from tempfile import TemporaryDirectory
 
-from check import (DIRECTORY, EXIT_CRITERIA, ROOT, RUST_INPUTS_COMMAND, digest, require, rust_input_names,
+from catalogue import REGISTRY, catalogue
+from check import (DIRECTORY, ROOT, RUST_INPUTS_COMMAND, digest, require, rust_input_names,
                    source_bindings_identity, unique_object)
 from execution import MAXIMUM_LOG_BYTES, RECEIPT_ENV, execute, hosted_temp, on_verifier_volume, run_recorded, save
 
-CASE_REGISTRIES = (
-    "contracts/contract-cases.json", "contracts/schema-cases.json",
-    "system/system-baseline-cases.json", "system/system-current-cases.json",
-)
 SCOPED_BUILD_TIMEOUT_SECONDS = 30 * 60
 WORKSPACE_BUILD_TIMEOUT_SECONDS = 90 * 60
 PROTOCOL_TESTS = ROOT / "ng-gateway-xtask" / "tests"
@@ -31,16 +28,16 @@ RELEASE_ARTIFACTS = "artifacts"
 def workspace_inputs(log, required):
     """Capture Rust and Cargo inputs from the actual Git delivery tree."""
     status, listing = run_recorded(RUST_INPUTS_COMMAND, log)
-    require(status == 0, "Could not enumerate Phase-01 source inputs")
+    require(status == 0, "Could not enumerate foundation source inputs")
     paths = {ROOT / name for name in rust_input_names(listing.read_bytes())} | required
     result = {}
     for path in sorted(paths):
         relative = path.relative_to(ROOT).as_posix()
-        require(path.resolve() == path, f"Phase-01 source is aliased: {relative}")
+        require(path.resolve() == path, f"foundation source is aliased: {relative}")
         if path.is_file():
             result[relative] = digest(path)
         else:
-            require(path not in required and not path.exists(), f"Phase-01 input is missing: {relative}")
+            require(path not in required and not path.exists(), f"foundation input is missing: {relative}")
             result[relative] = None
     return result
 
@@ -52,20 +49,18 @@ def input_paths():
     return {
         ROOT / "Cargo.toml", ROOT / "Cargo.lock", ROOT / ".cargo/config.toml",
         ROOT / "rust-toolchain.toml", ROOT / ".github/workflows/check-build.yml",
-        ROOT / EXIT_CRITERIA, DIRECTORY / "performance/workloads.json",
+        DIRECTORY / "performance/workloads.json",
         ROOT / "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h",
         ROOT / "ng-gateway-sdk/boot-contract",
-        DIRECTORY / "release/p01-consumers/northward.toml", DIRECTORY / "release/p01-consumers/southward.toml",
         fixtures, *(ROOT / name for case in architecture_cases for name in case["inputs"]),
-        DIRECTORY / "architecture/semantic-queries.json", DIRECTORY / "architecture/native-boundary-reviews.json",
+        DIRECTORY / "architecture/semantic.toml", DIRECTORY / "architecture/native-cases.toml",
         DIRECTORY / "architecture/vendor-provenance.json",
-        DIRECTORY / "architecture/test-layout-queries.json",
         ROOT / "deploy/docker/gateway.Dockerfile",
         *(PROTOCOL_TESTS / name for name in (
             "mqtt_ack_relay.py", "native_protocol_fixtures.py", "public_sdk_journey.py",
-            "sdk_abi_layout.py", "sdk_reference_oci.py",
+            "sdk_reference_oci.py",
         )),
-        *DIRECTORY.rglob("*.py"), *(DIRECTORY / name for name in CASE_REGISTRIES),
+        *DIRECTORY.rglob("*.py"), *REGISTRY.parent.glob("*.rs"),
     }
 
 
@@ -172,9 +167,8 @@ def cargo_selection(full_workspace):
         return ["--workspace", "--exclude", "ng-gateway-bench"]
     packages = {"ng-gateway-bin"}
     targets = {"config_check"}
-    for name in CASE_REGISTRIES:
-        registry = json.loads((DIRECTORY / name).read_bytes(), object_pairs_hook=unique_object)
-        for case in registry["cases"]:
+    for suite in ("contracts", "schema", "foundation"):
+        for case in catalogue(suite):
             packages.add(case["package"])
             targets.add(case["target"])
     return [token for package in sorted(packages) for token in ("-p", package)] + [
@@ -265,7 +259,7 @@ def prepare_portable_budget(directory, target, sources):
         require(status == 0, "Current staged SDK archive preparation failed")
         sums = check_archived_sources(packages, sources)
     compiler = subprocess.check_output(["rustup", "show", "active-toolchain"], cwd=ROOT, text=True, timeout=15).split()[0]
-    with TemporaryDirectory(prefix="phase01-portable-budget-") as temp, registry(packages) as (index, read_back):
+    with TemporaryDirectory(prefix="foundation-portable-budget-") as temp, registry(packages) as (index, read_back):
         require(sums == read_back, "Staged SDK archive checksums changed before independent compilation")
         image, build = build_consumer("budget", Path(temp).resolve() / "consumer", index, sums, compiler,
                                      target=directory / RELEASE_ARTIFACTS, intermediates=target)
@@ -346,9 +340,9 @@ def prepare(directory, full_workspace, *, run_tests=False):
     require(snapshot == workspace_inputs(directory / "source-after", required)
             and compiler == toolchain() and external == external_inputs()
             and bindings == source_bindings_identity(),
-            "Phase-01 inputs changed during the Release build")
+            "foundation inputs changed during the Release build")
     manifest = {
-        "schema_version": 1, "phase": "P01", "root": str(ROOT), "target": str(target),
+        "schema_version": 1, "suite": "foundation", "root": str(ROOT), "target": str(target),
         "artifact_target": str(artifacts), "source_scope": "workspace_rust_and_cargo", "inputs_sha256": snapshot,
         "source_sha256": source, "cargo_lock_sha256": snapshot["Cargo.lock"],
         "toolchain": compiler, "external_inputs": external, "profile": "release",
@@ -384,15 +378,15 @@ class BuildReceipt:
         """Match the job or local release batch with the currently running verifier."""
         requested, temporary = os.environ.get(RECEIPT_ENV), hosted_temp()
         if not requested:
-            require(temporary is None, f"Hosted Phase-01 requires {RECEIPT_ENV}")
+            require(temporary is None, f"Hosted foundation requires {RECEIPT_ENV}")
             return None
         path = Path(requested).resolve(strict=True)
         target = Path(os.environ["CARGO_TARGET_DIR"]).resolve(strict=True)
         require(on_verifier_volume(path, target),
-                "Hosted Phase-01 build receipt escaped the job volume")
+                "Hosted foundation build receipt escaped the job volume")
         require(path.stat().st_size <= MAXIMUM_LOG_BYTES, "Release receipt exceeds its evidence size limit")
         data = json.loads(path.read_bytes(), object_pairs_hook=unique_object)
-        require(data["schema_version"] == 1 and data["phase"] == "P01" and data["root"] == str(ROOT)
+        require(data["schema_version"] == 1 and data["suite"] == "foundation" and data["root"] == str(ROOT)
                 and data["target"] == str(target)
                 and data["profile"] == "release" and data["feature_selection"] == "all-features",
                 "Release receipt belongs to another workspace, target or profile")
@@ -439,7 +433,7 @@ def main():
         directory.mkdir(parents=True)
         return prepare(directory, args.workspace, run_tests=args.run_tests)
     except (KeyError, OSError, ValueError, subprocess.SubprocessError) as error:
-        parser.exit(1, f"Phase-01 build receipt failed: {error}\n")
+        parser.exit(1, f"foundation build receipt failed: {error}\n")
 
 
 if __name__ == "__main__":

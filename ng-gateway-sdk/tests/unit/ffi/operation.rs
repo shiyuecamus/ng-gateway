@@ -109,6 +109,7 @@ fn cancellation_keeps_original_generation() -> StdResult<()> {
     };
     // SAFETY: The original issued handle is not released while either call borrows it.
     assert_eq!(unsafe { cancel(handle, stale) }, NG_STATUS_RESOURCE_RETIRED);
+    // SAFETY: The fixture retains this operation handle until cancellation has returned.
     assert_eq!(unsafe { cancel(handle, KEY) }, NG_STATUS_OK);
     runtime.block_on(async { task::yield_now().await });
     assert!(!called.load(Ordering::Acquire));

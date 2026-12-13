@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Web server module for the NG Gateway application
 use ng_gateway_models::lifecycle::{StartupStage, TaskRole};
 use rustls::ServerConfig;
@@ -8,9 +9,11 @@ mod capability;
 mod extractors;
 mod history_cursor;
 mod middleware;
+#[cfg(ng_measurement)]
 pub mod observation;
 mod rbac;
 mod response;
+#[cfg(ng_measurement)]
 pub mod snapshot_observation;
 mod static_ui;
 mod streams;
@@ -227,7 +230,7 @@ pub struct ManagementServices {
     engineering_publication: Arc<dyn EngineeringPublication>,
     metrics: Arc<dyn MetricsSource>,
     runtime_observation: Arc<dyn RuntimeObservationPort>,
-    /// Process-wide bounded shared body cache for monitor WS fan-out (P06.16).
+    /// Process-wide bounded shared body cache for monitor WS fan-out.
     monitor_body_cache: Arc<SharedWsBodyCache>,
     /// The subscription mutation capability used by its HTTP handlers.
     app_subscriptions: Arc<dyn AppSubRuntimeCmd>,

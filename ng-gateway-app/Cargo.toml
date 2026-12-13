@@ -31,3 +31,6 @@ libc = { workspace = true }
 
 [features]
 ui-embedded = ["ng-gateway-web/ui-embedded"]
+
+[lints]
+workspace = true

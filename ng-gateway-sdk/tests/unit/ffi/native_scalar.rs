@@ -81,6 +81,7 @@ fn native_scalar_refuses_noncanonical_values_and_unadmitted_dynamic_copy(
     raw.inline_bytes[0] = 2;
     // SAFETY: Inline values do not borrow any raw backing.
     assert!(matches!(
+        // SAFETY: The fixture retains the scalar payload for the duration of the validation.
         unsafe { raw.receive(&original) },
         Err(NG_STATUS_INVALID_BUFFER)
     ));
@@ -88,6 +89,7 @@ fn native_scalar_refuses_noncanonical_values_and_unadmitted_dynamic_copy(
     raw.inline_bytes[15] = 1;
     // SAFETY: Inline values do not borrow any raw backing.
     assert!(matches!(
+        // SAFETY: The descriptor uses live fixture storage even on this invalid tag path.
         unsafe { raw.receive(&original) },
         Err(NG_STATUS_INVALID_BUFFER)
     ));
@@ -98,6 +100,7 @@ fn native_scalar_refuses_noncanonical_values_and_unadmitted_dynamic_copy(
         .ok_or("missing pressure fixture")?;
     // SAFETY: The original bytes remain borrowed and live through the refusal.
     assert!(matches!(
+        // SAFETY: The payload is borrowed from the fixture until the quota refusal returns.
         unsafe { raw.receive(&original) },
         Err(NG_STATUS_RESOURCE_LIMIT)
     ));

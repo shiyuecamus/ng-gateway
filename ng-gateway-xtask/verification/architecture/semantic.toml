@@ -1,0 +1,1794 @@
+# Named compiler obligations. Discover syntax locations from the current Cargo sources.
+# Ambiguous expressions require an enclosing function or a checked occurrence count.
+
+[scopes.function-callers]
+sources = ["ng-gateway-protocols/iec61850/src/asn1/mod.rs", "ng-gateway-native/src/plugin_identity/resident.rs", "ng-gateway-native/src/southward.rs", "ng-gateway-native/src/northward.rs", "ng-gateway-domain/src/domain/resource_quota/mod.rs"]
+[[scopes.function-callers.targets]]
+file = "ng-gateway-northward/kafka/src/handle/mod.rs"
+checks = [
+  { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-northward-codec/src/lib.rs", definition = "payload::compiled::CompiledUplinkPayload::encode" }, symbol = "encode" },
+]
+[[scopes.function-callers.targets]]
+file = "ng-gateway-northward/pulsar/src/handle/mod.rs"
+checks = [
+  { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-northward-codec/src/lib.rs", definition = "payload::compiled::CompiledUplinkPayload::encode" }, symbol = "encode" },
+]
+[[scopes.function-callers.targets]]
+file = "ng-gateway-northward-codec/src/payload/compiled.rs"
+checks = [
+  { kind = "resolve_call", expect_callee = { crate_root = "ng-gateway-northward-codec/src/lib.rs", definition = "codec::encode_uplink" }, symbol = "encode_uplink", owner = "encode", count = 3, indices = [1] },
+]
+[[scopes.function-callers.targets]]
+file = "ng-gateway-northward-codec/src/codec/mod.rs"
+checks = [
+  { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-sdk/src/lib.rs", definition = "northward::runtime_api::NorthwardRuntimeApi::get_point_meta" }, symbol = "get_point_meta" },
+]
+[[scopes.function-callers.targets]]
+file = "ng-gateway-protocols/cjt188/src/record.rs"
+checks = [
+  { kind = "resolve_call", expect_callee = { crate_root = "ng-gateway-protocols/cjt188/src/lib.rs", definition = "record::Field::quantity" }, symbol = "Field::quantity", count = 48, indices = [19] },
+  { kind = "resolve_call", expect_callee = { crate_root = "ng-gateway-protocols/cjt188/src/lib.rs", definition = "record::Field::money" }, symbol = "Field::money", count = 6, indices = [3] },
+]
+[[scopes.function-callers.targets]]
+file = "ng-gateway-models/src/value/mod.rs"
+checks = [
+  { kind = "resolve_call", expect_callee = { crate_root = "ng-gateway-models/src/lib.rs", definition = "value::NGValueCastError::invalid_binary_length" }, symbol = "NGValueCastError::invalid_binary_length", owner = "try_from" },
+]
+[[scopes.function-callers.targets]]
+file = "ng-gateway-protocols/iec61850/src/presentation/codec.rs"
+checks = [
+  { kind = "resolve_call", expect_callee = { crate_root = "ng-gateway-protocols/iec61850/src/lib.rs", definition = "asn1::string_octets" }, symbol = "string_octets", owner = "user_data", count = 2, indices = [1] },
+]
+[[scopes.function-callers.targets]]
+file = "ng-gateway-core/src/gateway/mod.rs"
+checks = [
+  { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-native/src/lib.rs", definition = "plugin_identity::resident::NativeImageRegistry::probe_driver" }, symbol = "probe_driver" },
+  { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-native/src/lib.rs", definition = "plugin_identity::resident::NativeImageRegistry::probe_plugin" }, symbol = "probe_plugin" },
+]
+[[scopes.function-callers.targets]]
+file = "ng-gateway-core/src/capability/quota.rs"
+checks = [
+  { kind = "resolve_call", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "domain::resource_quota::QuotaUsage::new" }, symbol = "QuotaUsage::new", owner = "slots" },
+  { kind = "resolve_call", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "domain::resource_quota::QuotaUsage::new" }, symbol = "QuotaUsage::new", owner = "backing" },
+]
+
+[scopes.public-surface]
+sources = ["ng-gateway-contracts/src/management/app_queue/mod.rs", "ng-gateway-contracts/src/management/app_sub.rs", "ng-gateway-domain/src/domain/app_sub.rs", "ng-gateway-domain/src/lib.rs", "ng-gateway-domain/src/lifecycle/mod.rs", "ng-gateway-domain/src/ports/action.rs", "ng-gateway-domain/src/ports/app_read.rs", "ng-gateway-domain/src/ports/app_sub.rs", "ng-gateway-domain/src/ports/authentication.rs", "ng-gateway-domain/src/ports/branding.rs", "ng-gateway-domain/src/ports/control_binding.rs", "ng-gateway-domain/src/ports/control_history.rs", "ng-gateway-domain/src/ports/engineering_publication.rs", "ng-gateway-domain/src/ports/observation.rs", "ng-gateway-domain/src/ports/quota_alarm.rs", "ng-gateway-domain/src/ports/quota_journal.rs", "ng-gateway-domain/src/ports/role.rs", "ng-gateway-domain/src/ports/user_profile.rs", "ng-gateway-domain/src/settings.rs", "ng-gateway-models/src/change.rs", "ng-gateway-plugin-wire/src/envelope.rs", "ng-gateway-repository/src/action/read.rs", "ng-gateway-repository/src/branding/mod.rs", "ng-gateway-repository/src/engineering_publication/capture.rs", "ng-gateway-repository/src/engineering_publication/configuration.rs", "ng-gateway-repository/src/engineering_publication/mod.rs", "ng-gateway-repository/src/installation.rs", "ng-gateway-repository/src/persistence/auth_session.rs", "ng-gateway-repository/src/persistence/menu.rs", "ng-gateway-repository/src/persistence/resource_quota.rs", "ng-gateway-repository/src/persistence/role.rs", "ng-gateway-repository/src/user/mod.rs", "ng-gateway-repository/src/user/read.rs", "ng-gateway-sdk/src/lib.rs", "ng-gateway-xtask/semantic/src/public_surface.rs", "ng-gateway-xtask/src/architecture/public_surface_policy.rs", "ng-gateway-domain/src/ports/capability.rs", "ng-gateway-domain/src/ports/engineering.rs", "ng-gateway-domain/src/ports/runtime_quotas.rs"]
+[[scopes.public-surface.targets]]
+file = "ng-gateway-error/src/lib.rs"
+checks = [
+  { kind = "public_surface" },
+]
+[[scopes.public-surface.targets]]
+file = "ng-gateway-contracts/src/lib.rs"
+checks = [
+  { kind = "public_surface" },
+  { kind = "public_surface", module_prefix = ["management", "app_queue"] },
+]
+[[scopes.public-surface.targets]]
+file = "ng-gateway-domain/src/lib.rs"
+checks = [
+  { kind = "public_surface" },
+  { kind = "public_surface", module_prefix = ["ports", "branding"] },
+  { kind = "public_surface", module_prefix = ["ports", "menu"] },
+  { kind = "public_surface", module_prefix = ["ports", "role"] },
+  { kind = "public_surface", module_prefix = ["ports", "app_sub"] },
+  { kind = "public_surface", module_prefix = ["ports", "quota_journal"] },
+  { kind = "public_surface", module_prefix = ["ports", "user_profile"] },
+  { kind = "public_surface", module_prefix = ["ports", "observation"] },
+  { kind = "public_surface", module_prefix = ["ports", "authentication"] },
+  { kind = "public_surface", module_prefix = ["ports", "control_binding"] },
+  { kind = "public_surface", module_prefix = ["ports", "control_history"] },
+  { kind = "public_surface", module_prefix = ["ports", "engineering_publication"] },
+  { kind = "public_surface", module_prefix = ["ports", "quota_alarm"] },
+  { kind = "public_surface", module_prefix = ["ports", "action"] },
+  { kind = "public_surface", module_prefix = ["ports", "app_read"] },
+]
+[[scopes.public-surface.targets]]
+file = "ng-gateway-models/src/lib.rs"
+checks = [
+  { kind = "public_surface" },
+]
+[[scopes.public-surface.targets]]
+file = "ng-gateway-plugin-wire/src/lib.rs"
+checks = [
+  { kind = "public_surface" },
+]
+[[scopes.public-surface.targets]]
+file = "ng-gateway-repository/src/lib.rs"
+checks = [
+  { kind = "public_surface" },
+  { kind = "public_surface", module_prefix = ["installation"] },
+]
+[[scopes.public-surface.targets]]
+file = "ng-gateway-sdk/src/lib.rs"
+checks = [
+  { kind = "public_surface" },
+]
+
+[scopes.ambient-calls]
+sources = ["ng-gateway-common/src/lib.rs", "ng-gateway-app/src/application/process/mod.rs", "ng-gateway-domain/src/lifecycle/mod.rs", "ng-gateway-repository/src/lib.rs", "ng-gateway-xtask/src/architecture/ambient_policy.rs", "ng-gateway-repository/src/app_sub/mod.rs", "ng-gateway-repository/src/topology.rs", "ng-gateway-repository/src/installation.rs", "ng-gateway-domain/src/ports/topology.rs", "ng-gateway-app/src/application/mod.rs", "ng-gateway-app/src/build.rs", "ng-gateway-app/src/bundles.rs"]
+[[scopes.ambient-calls.targets]]
+file = "ng-gateway-common/src/lib.rs"
+checks = [
+  { kind = "resolve_module_binding", name = "NGAppContext", expect = "absent" },
+]
+[[scopes.ambient-calls.targets]]
+file = "ng-gateway-repository/src/lib.rs"
+checks = [
+  { kind = "resolve_module_binding", name = "get_db_connection", expect = "absent" },
+]
+[[scopes.ambient-calls.targets]]
+file = "ng-gateway-repository/src/topology.rs"
+checks = [
+  { kind = "resolve_call", symbol = "Channel::find_by_id" },
+  { kind = "resolve_call", symbol = "Device::find_by_id" },
+]
+
+[scopes.function-bodies]
+sources = ["ng-gateway-xtask/semantic/src/function_body/mod.rs", "ng-gateway-xtask/semantic/src/function_body/multiple_inputs.rs", "ng-gateway-northward-codec/Cargo.toml", "ng-gateway-northward-codec/src/lib.rs", "ng-gateway-core/src/southward/index.rs", "ng-gateway-sdk/src/mqtt/router.rs", "ng-gateway-sdk/src/supervision/handle.rs"]
+[[scopes.function-bodies.targets]]
+file = "ng-gateway-models/src/control/binding.rs"
+checks = [
+  { kind = "inspect_function_body", symbol = "validate", owner = "validate", count = 2, indices = [0] },
+  { kind = "inspect_function_body", symbol = "overlaps" },
+  { kind = "inspect_function_body", symbol = "supports_operator_cancellation" },
+]
+[[scopes.function-bodies.targets]]
+file = "ng-gateway-web/src/ingress/decode/mod.rs"
+checks = [
+  { kind = "inspect_function_body", symbol = "copy_for_validation" },
+]
+[[scopes.function-bodies.targets]]
+file = "ng-gateway-web/src/tls/crypto/mod.rs"
+checks = [
+  { kind = "inspect_function_body", symbol = "try_from" },
+]
+[[scopes.function-bodies.targets]]
+file = "ng-gateway-common/src/metrics/northward.rs"
+checks = [
+  { kind = "inspect_function_body", symbol = "series_index" },
+]
+[[scopes.function-bodies.targets]]
+file = "ng-gateway-common/src/log/queue.rs"
+checks = [
+  { kind = "inspect_function_body", symbol = "enqueue" },
+  { kind = "inspect_function_body", symbol = "grow" },
+]
+[[scopes.function-bodies.targets]]
+file = "ng-gateway-northward-codec/src/mapping/input.rs"
+checks = [
+  { kind = "inspect_function_body", symbol = "decode" },
+]
+[[scopes.function-bodies.targets]]
+file = "ng-gateway-northward-codec/src/downlink.rs"
+checks = [
+  { kind = "inspect_function_body", symbol = "decode" },
+]
+[[scopes.function-bodies.targets]]
+file = "ng-gateway-core/src/southward/index.rs"
+checks = [
+  { kind = "inspect_function_body", symbol = "default" },
+]
+[[scopes.function-bodies.targets]]
+file = "ng-gateway-sdk/src/mqtt/router.rs"
+checks = [
+  { kind = "inspect_function_body", symbol = "default" },
+]
+[[scopes.function-bodies.targets]]
+file = "ng-gateway-sdk/src/supervision/handle.rs"
+checks = [
+  { kind = "inspect_function_body", symbol = "default" },
+]
+
+[scopes.macro-dependencies]
+sources = ["ng-gateway-sdk/src/northward/mod.rs", "ng-gateway-sdk/src/southward/mod.rs", "ng-gateway-xtask/semantic/src/expansions.rs"]
+[[scopes.macro-dependencies.targets]]
+file = "ng-gateway-northward/kafka/src/lib.rs"
+checks = [
+  { kind = "expand_macro", symbol = "ng_plugin_factory" },
+]
+[[scopes.macro-dependencies.targets]]
+file = "ng-gateway-northward/opcua-server/src/lib.rs"
+checks = [
+  { kind = "expand_macro", symbol = "ng_plugin_factory" },
+]
+[[scopes.macro-dependencies.targets]]
+file = "ng-gateway-northward/pulsar/src/lib.rs"
+checks = [
+  { kind = "expand_macro", symbol = "ng_plugin_factory" },
+]
+[[scopes.macro-dependencies.targets]]
+file = "ng-gateway-northward/thingsboard/src/lib.rs"
+checks = [
+  { kind = "expand_macro", symbol = "ng_plugin_factory" },
+]
+[[scopes.macro-dependencies.targets]]
+file = "ng-gateway-southward/cjt188/src/lib.rs"
+checks = [
+  { kind = "expand_macro", symbol = "ng_driver_factory" },
+]
+[[scopes.macro-dependencies.targets]]
+file = "ng-gateway-southward/dlt645/src/lib.rs"
+checks = [
+  { kind = "expand_macro", symbol = "ng_driver_factory" },
+]
+[[scopes.macro-dependencies.targets]]
+file = "ng-gateway-southward/dnp3/src/lib.rs"
+checks = [
+  { kind = "expand_macro", symbol = "ng_driver_factory" },
+]
+[[scopes.macro-dependencies.targets]]
+file = "ng-gateway-southward/ethernet-ip/src/lib.rs"
+checks = [
+  { kind = "expand_macro", symbol = "ng_driver_factory" },
+]
+[[scopes.macro-dependencies.targets]]
+file = "ng-gateway-southward/iec104/src/lib.rs"
+checks = [
+  { kind = "expand_macro", symbol = "ng_driver_factory" },
+]
+[[scopes.macro-dependencies.targets]]
+file = "ng-gateway-southward/iec61850/src/lib.rs"
+checks = [
+  { kind = "expand_macro", symbol = "ng_driver_factory" },
+]
+[[scopes.macro-dependencies.targets]]
+file = "ng-gateway-southward/mc/src/lib.rs"
+checks = [
+  { kind = "expand_macro", symbol = "ng_driver_factory" },
+]
+[[scopes.macro-dependencies.targets]]
+file = "ng-gateway-southward/modbus/src/lib.rs"
+checks = [
+  { kind = "expand_macro", symbol = "ng_driver_factory" },
+]
+[[scopes.macro-dependencies.targets]]
+file = "ng-gateway-southward/opcua/src/lib.rs"
+checks = [
+  { kind = "expand_macro", symbol = "ng_driver_factory" },
+]
+[[scopes.macro-dependencies.targets]]
+file = "ng-gateway-southward/s7/src/lib.rs"
+checks = [
+  { kind = "expand_macro", symbol = "ng_driver_factory" },
+]
+
+[scopes.resources]
+sources = ["ng-gateway-core/src/lib.rs", "ng-gateway-runtime/src/allocation/mod.rs", "ng-gateway-runtime/src/admission/task.rs", "ng-gateway-runtime/src/admission/future.rs", "ng-gateway-core/src/southward/observations.rs", "ng-gateway-core/src/southward/state/slots.rs", "ng-gateway-runtime/src/allocation/mutable.rs", "ng-gateway-runtime/src/admission/mod.rs"]
+[[scopes.resources.targets]]
+file = "ng-gateway-core/src/northward/extension/mod.rs"
+checks = [
+  { kind = "resolve_call", symbol = "mpsc::channel" },
+]
+[[scopes.resources.targets]]
+file = "ng-gateway-core/src/southward/state/mod.rs"
+checks = [
+  { kind = "resolve_call", symbol = "ObservationQueue::new" },
+]
+
+[scopes.fallible-methods]
+sources = []
+[[scopes.fallible-methods.targets]]
+file = "ng-gateway-web/src/api/boot/device/mod.rs"
+checks = [
+  { kind = "resolve_method", symbol = "device_name_exists" },
+]
+[[scopes.fallible-methods.targets]]
+file = "ng-gateway-web/src/api/boot/point/mod.rs"
+checks = [
+  { kind = "resolve_method", symbol = "point_key_exists" },
+]
+
+[scopes.error-conversions]
+sources = ["ng-gateway-xtask/semantic/src/error_conversions.rs"]
+[[scopes.error-conversions.targets]]
+file = "ng-gateway-domain/src/error/engineering.rs"
+checks = [
+  { kind = "inspect_error_conversion", symbol = "From" },
+]
+[[scopes.error-conversions.targets]]
+file = "ng-gateway-repository/src/driver/mod.rs"
+checks = [
+  { kind = "inspect_error_conversion", symbol = "From" },
+]
+
+[scopes.serde-flows]
+sources = ["ng-gateway-xtask/semantic/src/serde_flow.rs"]
+[[scopes.serde-flows.targets]]
+file = "ng-gateway-domain/src/json_copy/mod.rs"
+checks = [
+  { kind = "inspect_serde_flow", symbol = "construct_into" },
+  { kind = "inspect_serde_flow", symbol = "to_string" },
+  { kind = "inspect_serde_flow", symbol = "parse" },
+  { kind = "inspect_serde_flow", symbol = "receive" },
+]
+[[scopes.serde-flows.targets]]
+file = "ng-gateway-web/src/api/boot/app/policy.rs"
+checks = [
+  { kind = "inspect_serde_flow", symbol = "decode" },
+]
+
+[scopes.globs]
+sources = ["ng-gateway-xtask/semantic/src/import_origins.rs"]
+[[scopes.globs.targets]]
+file = "ng-gateway-app/src/banner.rs"
+checks = [
+  { kind = "authored_import_globs" },
+]
+[[scopes.globs.targets]]
+file = "ng-gateway-repository/src/persistence/point.rs"
+checks = [
+  { kind = "authored_import_globs" },
+]
+[[scopes.globs.targets]]
+file = "ng-gateway-repository/tests/control_operation/discovery.rs"
+checks = [
+  { kind = "authored_import_globs" },
+]
+[[scopes.globs.targets]]
+file = "ng-gateway-repository/src/persistence/action.rs"
+checks = [
+  { kind = "authored_import_globs" },
+]
+[[scopes.globs.targets]]
+file = "ng-gateway-repository/src/persistence/app.rs"
+checks = [
+  { kind = "authored_import_globs" },
+]
+[[scopes.globs.targets]]
+file = "ng-gateway-repository/src/persistence/channel.rs"
+checks = [
+  { kind = "authored_import_globs" },
+]
+[[scopes.globs.targets]]
+file = "ng-gateway-repository/src/persistence/channel_configuration.rs"
+checks = [
+  { kind = "authored_import_globs" },
+]
+[[scopes.globs.targets]]
+file = "ng-gateway-repository/src/persistence/device.rs"
+checks = [
+  { kind = "authored_import_globs" },
+]
+[[scopes.globs.targets]]
+file = "ng-gateway-repository/src/persistence/driver.rs"
+checks = [
+  { kind = "authored_import_globs" },
+]
+[[scopes.globs.targets]]
+file = "ng-gateway-repository/src/persistence/menu.rs"
+checks = [
+  { kind = "authored_import_globs" },
+]
+[[scopes.globs.targets]]
+file = "ng-gateway-repository/src/persistence/plugin.rs"
+checks = [
+  { kind = "authored_import_globs" },
+]
+[[scopes.globs.targets]]
+file = "ng-gateway-repository/src/persistence/relation.rs"
+checks = [
+  { kind = "authored_import_globs" },
+]
+[[scopes.globs.targets]]
+file = "ng-gateway-repository/src/persistence/role.rs"
+checks = [
+  { kind = "authored_import_globs" },
+]
+[[scopes.globs.targets]]
+file = "ng-gateway-repository/src/persistence/user.rs"
+checks = [
+  { kind = "authored_import_globs" },
+]
+
+[scopes.queue-growth-callers]
+sources = []
+[[scopes.queue-growth-callers.targets]]
+file = "ng-gateway-common/src/log/queue.rs"
+checks = [
+  { kind = "resolve_method", symbol = "try_reserve_exact" },
+  { kind = "resolve_method", symbol = "reserve", owner = "grow", count = 2, indices = [0] },
+]
+
+[scopes.role-code-wiring]
+sources = ["ng-gateway-domain/src/lib.rs", "ng-gateway-domain/src/lifecycle/mod.rs", "ng-gateway-repository/src/installation.rs", "ng-gateway-web/src/lib.rs"]
+[[scopes.role-code-wiring.targets]]
+file = "ng-gateway-web/src/api/boot/role/mod.rs"
+checks = [
+  { kind = "resolve_method", symbol = "conflicts" },
+  { kind = "resolve_method", symbol = "validate", owner = "create" },
+  { kind = "resolve_method", symbol = "validate", owner = "update" },
+]
+[[scopes.role-code-wiring.targets]]
+file = "ng-gateway-app/src/bundles.rs"
+checks = [
+  { kind = "resolve_method", symbol = "role_code_conflicts" },
+]
+[[scopes.role-code-wiring.targets]]
+file = "ng-gateway-repository/src/role/mod.rs"
+checks = [
+  { kind = "resolve_module_binding", name = "SqliteRoleReader" },
+  { kind = "resolve_module_binding", name = "RoleCodeConflicts" },
+]
+[[scopes.role-code-wiring.targets]]
+file = "ng-gateway-domain/src/ports/role.rs"
+checks = [
+  { kind = "resolve_module_binding", name = "RoleCodeConflicts" },
+  { kind = "resolve_module_binding", name = "RoleCodeProbe" },
+]
+
+[scopes.app-sub-wiring]
+sources = ["ng-gateway-domain/src/lib.rs", "ng-gateway-domain/src/lifecycle/mod.rs", "ng-gateway-repository/src/lib.rs", "ng-gateway-repository/src/app_sub/read.rs", "ng-gateway-web/src/api/boot/app_sub/device_directory.rs"]
+[[scopes.app-sub-wiring.targets]]
+file = "ng-gateway-app/src/bundles.rs"
+checks = [
+  { kind = "resolve_method", symbol = "app_sub_reader" },
+]
+[[scopes.app-sub-wiring.targets]]
+file = "ng-gateway-domain/src/ports/app_sub.rs"
+checks = [
+  { kind = "resolve_module_binding", name = "AppSubReader" },
+  { kind = "resolve_module_binding", name = "AppSubRows" },
+  { kind = "resolve_module_binding", name = "AppSubIdsDecoder" },
+]
+[[scopes.app-sub-wiring.targets]]
+file = "ng-gateway-repository/src/installation.rs"
+checks = [
+  { kind = "resolve_module_binding", name = "AppSubReader" },
+  { kind = "resolve_module_binding", name = "AppSubStore" },
+  { kind = "resolve_module_binding", name = "AppSubRepository" },
+]
+[[scopes.app-sub-wiring.targets]]
+file = "ng-gateway-web/src/lib.rs"
+checks = [
+  { kind = "resolve_call", symbol = "AppSubReads::new" },
+]
+[[scopes.app-sub-wiring.targets]]
+file = "ng-gateway-web/src/api/boot/app_sub/mod.rs"
+checks = [
+  { kind = "resolve_method", symbol = "read" },
+  { kind = "resolve_method", symbol = "receive", owner = "list" },
+]
+[[scopes.app-sub-wiring.targets]]
+file = "ng-gateway-repository/src/app_sub/mod.rs"
+checks = [
+  { kind = "resolve_module_binding", name = "AppSubReader" },
+  { kind = "resolve_module_binding", name = "AppSubRepository" },
+  { kind = "resolve_call", symbol = "AppSubSnapshot::list" },
+  { kind = "resolve_call", symbol = "AppSubSnapshot::page" },
+]
+[[scopes.app-sub-wiring.targets]]
+file = "ng-gateway-web/src/api/boot/app_sub/receiver.rs"
+checks = [
+  { kind = "resolve_method", symbol = "fields_at" },
+]
+[[scopes.app-sub-wiring.targets]]
+file = "ng-gateway-web/src/api/boot/app_sub/device_directory.rs"
+checks = [
+  { kind = "resolve_method", symbol = "device_directory" },
+]
+
+[scopes.native-macro-production]
+sources = ["ng-gateway-xtask/semantic/src/expansions.rs", "ng-gateway-xtask/semantic/src/native_macro_blocks.rs", "ng-gateway-xtask/src/architecture/authored/native_macro_policy.rs", "ng-gateway-xtask/src/architecture/authored/native_review.rs"]
+[[scopes.native-macro-production.targets]]
+file = "ng-gateway-native/src/plugin_identity/resident.rs"
+checks = [
+  { kind = "expand_macro", native_blocks = true, symbol = "format", owner = "prepare_cache" },
+]
+
+[scopes.fd-downlink-edge]
+sources = ["ng-gateway-northward-codec/src/lib.rs", "ng-gateway-northward-codec/Cargo.toml", "ng-gateway-northward-codec/src/mapping/mod.rs", "ng-gateway-northward-codec/src/mapping/input.rs"]
+[[scopes.fd-downlink-edge.targets]]
+file = "ng-gateway-northward-codec/src/downlink.rs"
+checks = [
+  { kind = "resolve_call", symbol = "mapping_input::decode" },
+]
+
+[scopes.engineering-writer-wiring]
+sources = ["ng-gateway-common/src/lib.rs", "ng-gateway-core/src/gateway/mod.rs", "ng-gateway-repository/src/installation.rs", "ng-gateway-repository/src/engineering_publication/configuration.rs", "ng-gateway-domain/src/lifecycle/mod.rs", "ng-gateway-app/src/bundles.rs", "ng-gateway-core/src/gateway/persistence.rs", "ng-gateway-domain/src/ports/engineering.rs", "ng-gateway-domain/src/ports/engineering_publication.rs"]
+[[scopes.engineering-writer-wiring.targets]]
+file = "ng-gateway-app/src/build.rs"
+checks = [
+  { kind = "resolve_call", expect_callee = { crate_root = "ng-gateway-core/src/lib.rs", definition = "gateway::NGGateway::prepare" }, symbol = "NGGateway::prepare" },
+  { kind = "resolve_call", expect_callee = { crate_root = "ng-gateway-app/src/lib.rs", definition = "bundles::gateway_persistence" }, symbol = "bundles::gateway_persistence" },
+]
+[[scopes.engineering-writer-wiring.targets]]
+file = "ng-gateway-app/src/bundles.rs"
+checks = [
+  { kind = "resolve_method", symbol = "publication_writer" },
+]
+
+[scopes.action-reader-wiring]
+sources = ["ng-gateway-domain/src/ports/action.rs", "ng-gateway-common/src/lib.rs", "ng-gateway-web/src/lib.rs", "ng-gateway-web/src/api/boot/action/mod.rs", "ng-gateway-repository/src/installation.rs", "ng-gateway-repository/src/action/read.rs"]
+[[scopes.action-reader-wiring.targets]]
+file = "ng-gateway-app/src/bundles.rs"
+checks = [
+  { kind = "resolve_method", symbol = "action_reader" },
+]
+[[scopes.action-reader-wiring.targets]]
+file = "ng-gateway-web/src/lib.rs"
+checks = [
+  { kind = "resolve_call", symbol = "ActionReads::new" },
+]
+[[scopes.action-reader-wiring.targets]]
+file = "ng-gateway-web/src/api/boot/action/mod.rs"
+checks = [
+  { kind = "resolve_method", symbol = "receive", owner = "get_by_id" },
+]
+[[scopes.action-reader-wiring.targets]]
+file = "ng-gateway-web/src/api/boot/action/receiver.rs"
+checks = [
+  { kind = "resolve_method", symbol = "fields_at" },
+]
+
+[scopes.control-status-wiring]
+sources = ["ng-gateway-core/src/gateway/mod.rs", "ng-gateway-core/src/control/mod.rs", "ng-gateway-domain/src/domain/control_request/mod.rs"]
+[[scopes.control-status-wiring.targets]]
+file = "ng-gateway-core/src/gateway/mod.rs"
+checks = [
+  { kind = "resolve_method", symbol = "status_with_credentials" },
+]
+[[scopes.control-status-wiring.targets]]
+file = "ng-gateway-core/src/control/mod.rs"
+checks = [
+  { kind = "resolve_method", symbol = "apply_credential_readiness" },
+]
+
+[scopes.startup-web-quota-wiring]
+sources = ["ng-gateway-common/src/lib.rs", "ng-gateway-web/src/lib.rs", "ng-gateway-core/src/gateway/mod.rs", "ng-gateway-app/src/application/process/mod.rs", "ng-gateway-domain/src/lib.rs"]
+[[scopes.startup-web-quota-wiring.targets]]
+file = "ng-gateway-app/src/build.rs"
+checks = [
+  { kind = "resolve_method", symbol = "bind_http_quotas" },
+  { kind = "resolve_method", symbol = "http_ingress_quota_source" },
+  { kind = "resolve_method", symbol = "quota_management_source" },
+]
+
+[scopes.startup-driver-catalog-wiring]
+sources = ["ng-gateway-core/src/gateway/mod.rs", "ng-gateway-domain/src/domain/driver.rs", "ng-gateway-domain/src/ports/driver_registration.rs", "ng-gateway-repository/src/driver/mod.rs"]
+[[scopes.startup-driver-catalog-wiring.targets]]
+file = "ng-gateway-core/src/gateway/mod.rs"
+checks = [
+  { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "ports::driver_registration::DriverArtifactReader::startup" }, symbol = "startup" },
+]
+
+[scopes.retained-control-history-wiring]
+sources = ["ng-gateway-core/src/gateway/mod.rs", "ng-gateway-core/src/control_runtime/mod.rs", "ng-gateway-domain/src/ports/control_history.rs", "ng-gateway-core/src/control/mod.rs", "ng-gateway-repository/src/control_operation/history/mod.rs"]
+[[scopes.retained-control-history-wiring.targets]]
+file = "ng-gateway-core/src/control_runtime/mod.rs"
+checks = [
+  { kind = "resolve_method", symbol = "snapshot" },
+]
+
+[scopes.native-history-reply-wiring]
+sources = ["ng-gateway-core/src/gateway/mod.rs", "ng-gateway-repository/src/control_operation/mod.rs", "ng-gateway-repository/src/installation.rs", "ng-gateway-repository/src/control_operation/history/mod.rs"]
+[[scopes.native-history-reply-wiring.targets]]
+file = "ng-gateway-core/src/gateway/mod.rs"
+checks = [
+  { kind = "resolve_method", symbol = "read_snapshot" },
+]
+
+[scopes.action-transaction-write-wiring]
+sources = ["ng-gateway-repository/Cargo.toml", "ng-gateway-repository/src/lib.rs", "ng-gateway-repository/src/action/mod.rs", "third-party/sea-orm/src/entity/active_model.rs", "third-party/sea-orm/src/database/transaction.rs"]
+[[scopes.action-transaction-write-wiring.targets]]
+file = "ng-gateway-repository/src/configuration_change/mod.rs"
+checks = [
+  { kind = "resolve_type", symbol = "DatabaseTransaction" },
+  { kind = "resolve_call", symbol = "ActionRepository::create_many" },
+  { kind = "resolve_method", symbol = "update", owner = "stage", count = 6, indices = [5] },
+  { kind = "resolve_call", symbol = "ActionRepository::delete_ids" },
+]
+
+[scopes.app-queue-installed-wiring]
+sources = ["ng-gateway-domain/src/lib.rs", "ng-gateway-domain/src/ports/app.rs", "ng-gateway-domain/src/domain/app.rs", "ng-gateway-domain/src/lifecycle/mod.rs", "ng-gateway-repository/Cargo.toml", "ng-gateway-repository/src/app/mod.rs", "ng-gateway-repository/src/persistence/app_configuration.rs", "ng-gateway-web/src/lib.rs", "third-party/sea-orm/src/database/transaction.rs", "ng-gateway-app/src/bundles.rs", "ng-gateway-repository/src/writer/witness.rs"]
+[[scopes.app-queue-installed-wiring.targets]]
+file = "ng-gateway-app/src/bundles.rs"
+checks = [
+  { kind = "resolve_method", symbol = "app_queue_reader" },
+  { kind = "resolve_method", symbol = "app_deletion" },
+]
+[[scopes.app-queue-installed-wiring.targets]]
+file = "ng-gateway-app/src/build.rs"
+checks = [
+  { kind = "resolve_call", symbol = "NGWebServer::new" },
+]
+[[scopes.app-queue-installed-wiring.targets]]
+file = "ng-gateway-repository/src/installation.rs"
+checks = [
+  { kind = "resolve_call", symbol = "AppRepository::new" },
+]
+[[scopes.app-queue-installed-wiring.targets]]
+file = "ng-gateway-web/src/api/boot/system/resource_quotas/app_queue.rs"
+checks = [
+  { kind = "resolve_method", symbol = "source", owner = "catalog" },
+  { kind = "resolve_method", symbol = "status", owner = "by_request" },
+]
+[[scopes.app-queue-installed-wiring.targets]]
+file = "ng-gateway-core/src/northward/configuration/mod.rs"
+checks = [
+  { kind = "resolve_method", symbol = "commit", owner = "change_queue_quota_locked" },
+]
+[[scopes.app-queue-installed-wiring.targets]]
+file = "ng-gateway-repository/src/app/queue_quota.rs"
+checks = [
+  { kind = "resolve_method", symbol = "begin", owner = "execute", count = 2, indices = [0] },
+  { kind = "resolve_call", symbol = "AppConfigurationRepository::advance" },
+  { kind = "resolve_call", symbol = "AppQueueQuotaRecord::register" },
+  { kind = "resolve_method", symbol = "conclude", owner = "execute", count = 2, indices = [0] },
+]
+[[scopes.app-queue-installed-wiring.targets]]
+file = "ng-gateway-repository/src/lib.rs"
+checks = [
+  { kind = "public_surface", module_prefix = ["installation"] },
+]
+
+[scopes.engineering-assets-installed-wiring]
+sources = ["ng-gateway-domain/src/lib.rs", "ng-gateway-domain/src/ports/engineering_publication.rs", "ng-gateway-domain/src/domain/engineering.rs", "ng-gateway-core/src/lib.rs", "ng-gateway-repository/src/engineering_publication/mod.rs", "ng-gateway-repository/src/persistence/engineering_asset.rs", "ng-gateway-repository/Cargo.toml", "ng-gateway-app/src/bundles.rs", "ng-gateway-domain/src/ports/capability.rs", "ng-gateway-domain/src/ports/engineering.rs"]
+[[scopes.engineering-assets-installed-wiring.targets]]
+file = "ng-gateway-core/src/gateway/mod.rs"
+checks = [
+  { kind = "resolve_call", symbol = "EngineeringService::new" },
+]
+[[scopes.engineering-assets-installed-wiring.targets]]
+file = "ng-gateway-core/src/engineering/service/mod.rs"
+checks = [
+  { kind = "resolve_method", symbol = "list" },
+  { kind = "resolve_method", symbol = "get", owner = "info" },
+  { kind = "resolve_method", symbol = "get", owner = "persist" },
+  { kind = "resolve_method", symbol = "usage", owner = "refresh_asset_usage" },
+]
+[[scopes.engineering-assets-installed-wiring.targets]]
+file = "ng-gateway-repository/src/installation.rs"
+checks = [
+  { kind = "resolve_call", symbol = "SqlitePublicationStore::new" },
+  { kind = "resolve_call", symbol = "Arc::clone", owner = "engineering_asset_reader" },
+]
+[[scopes.engineering-assets-installed-wiring.targets]]
+file = "ng-gateway-repository/src/engineering_publication/assets.rs"
+checks = [
+  { kind = "resolve_path", symbol = "EngineeringAssetReader" },
+  { kind = "resolve_call", symbol = "get" },
+  { kind = "resolve_call", symbol = "list" },
+  { kind = "resolve_call", symbol = "usage" },
+]
+[[scopes.engineering-assets-installed-wiring.targets]]
+file = "ng-gateway-repository/src/engineering_publication/capture.rs"
+checks = [
+  { kind = "resolve_call", symbol = "assets::insert" },
+]
+[[scopes.engineering-assets-installed-wiring.targets]]
+file = "ng-gateway-repository/src/engineering_publication/configuration.rs"
+checks = [
+  { kind = "resolve_call", symbol = "assets::get", owner = "snapshot_in" },
+  { kind = "resolve_call", symbol = "assets::get", owner = "commit_in" },
+]
+[[scopes.engineering-assets-installed-wiring.targets]]
+file = "ng-gateway-repository/src/lib.rs"
+checks = [
+  { kind = "public_surface", module_prefix = ["engineering_publication"] },
+]
+[[scopes.engineering-assets-installed-wiring.targets]]
+file = "ng-gateway-app/src/bundles.rs"
+checks = [
+  { kind = "resolve_method", symbol = "engineering_asset_reader" },
+]
+
+[scopes.quota-alarm-installed-wiring]
+sources = ["ng-gateway-domain/src/lib.rs", "ng-gateway-repository/src/lib.rs", "ng-gateway-core/src/lib.rs", "ng-gateway-web/src/lib.rs", "ng-gateway-common/src/lib.rs", "ng-gateway-domain/src/ports/quota_alarm.rs", "ng-gateway-domain/src/domain/resource_quota/mod.rs", "ng-gateway-domain/src/authentication.rs", "ng-gateway-web/src/ingress/mod.rs", "ng-gateway-repository/src/resource_alarm/app_queue/mod.rs", "ng-gateway-core/tests/unit/northward/extension/mod.rs", "ng-gateway-repository/tests/unit/resource_alarm/app_queue.rs", "ng-gateway-repository/tests/unit/resource_alarm/reads.rs", "ng-gateway-bin/tests/authentication_streams/alarm_history.rs", "ng-gateway-core/tests/unit/auth.rs", "ng-gateway-repository/Cargo.toml", "ng-gateway-core/Cargo.toml", "ng-gateway-web/Cargo.toml", "ng-gateway-app/src/bundles.rs", "ng-gateway-domain/src/ports/runtime_quotas.rs", "ng-gateway-repository/src/writer/witness.rs"]
+[[scopes.quota-alarm-installed-wiring.targets]]
+file = "ng-gateway-repository/src/installation.rs"
+checks = [
+  { kind = "resolve_call", symbol = "SqliteQuotaAlarms::new" },
+  { kind = "resolve_call", symbol = "Arc::clone", owner = "quota_alarm_reader" },
+  { kind = "resolve_call", symbol = "Arc::clone", owner = "quota_alarm_writer" },
+]
+[[scopes.quota-alarm-installed-wiring.targets]]
+file = "ng-gateway-repository/src/resource_alarm/read.rs"
+checks = [
+  { kind = "resolve_path", symbol = "QuotaAlarmReader" },
+]
+[[scopes.quota-alarm-installed-wiring.targets]]
+file = "ng-gateway-repository/src/resource_alarm/mod.rs"
+checks = [
+  { kind = "resolve_path", symbol = "QuotaAlarmWriter" },
+  { kind = "resolve_method", symbol = "begin", owner = "execute", count = 3, indices = [0] },
+  { kind = "resolve_method", symbol = "check", owner = "execute", count = 2, indices = [0] },
+  { kind = "resolve_method", symbol = "conclude", owner = "execute", count = 3, indices = [0] },
+  { kind = "resolve_method", symbol = "begin", owner = "execute", count = 3, indices = [1] },
+  { kind = "resolve_method", symbol = "check", owner = "execute", count = 2, indices = [1] },
+  { kind = "resolve_method", symbol = "conclude", owner = "execute", count = 3, indices = [1] },
+]
+[[scopes.quota-alarm-installed-wiring.targets]]
+file = "ng-gateway-repository/src/app/mod.rs"
+checks = [
+  { kind = "resolve_call", symbol = "SqliteQuotaAlarms::archive_app" },
+]
+[[scopes.quota-alarm-installed-wiring.targets]]
+file = "ng-gateway-core/src/gateway/mod.rs"
+checks = [
+  { kind = "resolve_call", symbol = "Arc::clone", owner = "start", count = 7, indices = [0] },
+  { kind = "resolve_method", symbol = "initialize_topology" },
+]
+[[scopes.quota-alarm-installed-wiring.targets]]
+file = "ng-gateway-core/src/northward/configuration/mod.rs"
+checks = [
+  { kind = "resolve_method", symbol = "initialize_topology" },
+]
+[[scopes.quota-alarm-installed-wiring.targets]]
+file = "ng-gateway-core/src/northward/topology.rs"
+checks = [
+  { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "ports::app::AppConfigurationStore::next_startup_app" }, symbol = "next_startup_app" },
+  { kind = "resolve_method", symbol = "start", owner = "initialize_topology", count = 2, indices = [1] },
+]
+[[scopes.quota-alarm-installed-wiring.targets]]
+file = "ng-gateway-core/src/northward/alarm_monitor.rs"
+checks = [
+  { kind = "resolve_method", symbol = "verify" },
+  { kind = "resolve_call", symbol = "sample" },
+  { kind = "resolve_method", symbol = "observe", owner = "sample", count = 2, indices = [1] },
+  { kind = "resolve_call", symbol = "sample_app_catalog" },
+  { kind = "resolve_method", symbol = "observe_app_page" },
+  { kind = "resolve_method", symbol = "queue_quota_snapshot" },
+  { kind = "resolve_method", symbol = "app_notifications" },
+  { kind = "resolve_method", symbol = "record_app_quota_alarm" },
+]
+[[scopes.quota-alarm-installed-wiring.targets]]
+file = "ng-gateway-web/src/api/boot/system/resource_quotas/alarms.rs"
+checks = [
+  { kind = "resolve_method", symbol = "run_input", owner = "acknowledge" },
+  { kind = "resolve_method", symbol = "quota_alarm_writer", owner = "acknowledge" },
+  { kind = "resolve_call", symbol = "current_grant", owner = "acknowledge" },
+  { kind = "resolve_method", symbol = "administer" },
+  { kind = "resolve_method", symbol = "check", owner = "acknowledge" },
+  { kind = "resolve_method", symbol = "run_input", owner = "edit_rule" },
+  { kind = "resolve_method", symbol = "quota_alarm_writer", owner = "edit_rule" },
+  { kind = "resolve_call", symbol = "current_grant", owner = "edit_rule" },
+  { kind = "resolve_method", symbol = "edit_rule" },
+  { kind = "resolve_method", symbol = "check", owner = "edit_rule" },
+  { kind = "resolve_method", symbol = "quota_alarm_reader", owner = "latest", count = 2 },
+]
+[[scopes.quota-alarm-installed-wiring.targets]]
+file = "ng-gateway-web/src/api/boot/system/resource_quotas/changes.rs"
+checks = [
+  { kind = "resolve_method", symbol = "session_lease" },
+  { kind = "resolve_method", symbol = "policy_events" },
+  { kind = "resolve_call", symbol = "QuotaPublicationGrant::new" },
+]
+[[scopes.quota-alarm-installed-wiring.targets]]
+file = "ng-gateway-app/src/bundles.rs"
+checks = [
+  { kind = "resolve_method", symbol = "quota_alarms" },
+]
+
+[scopes.application-web-stop-wiring]
+sources = ["ng-gateway-common/src/lib.rs", "ng-gateway-app/src/application/process/mod.rs", "ng-gateway-app/src/application/shutdown/mod.rs", "ng-gateway-core/src/lib.rs", "ng-gateway-core/src/network/platform/bus/mod.rs", "ng-gateway-core/src/network/service/mod.rs", "ng-gateway-domain/src/lib.rs", "ng-gateway-domain/src/lifecycle/mod.rs", "ng-gateway-web/src/lib.rs", "third-party/actix-server/src/handle.rs", "third-party/actix-server/src/lib.rs", "third-party/tokio/src/lib.rs", "third-party/tokio/src/time/instant.rs"]
+[[scopes.application-web-stop-wiring.targets]]
+file = "ng-gateway-app/src/application/process/mod.rs"
+checks = [
+  { kind = "resolve_method", symbol = "request_stop", owner = "supervise", count = 3, indices = [2] },
+  { kind = "resolve_method", symbol = "drain", owner = "supervise", count = 3, indices = [2] },
+]
+[[scopes.application-web-stop-wiring.targets]]
+file = "ng-gateway-app/src/build.rs"
+checks = [
+  { kind = "resolve_method", symbol = "into_std", owner = "drain", count = 2, indices = [0] },
+  { kind = "resolve_method", symbol = "stop", owner = "drain", count = 2, indices = [0] },
+]
+[[scopes.application-web-stop-wiring.targets]]
+file = "ng-gateway-web/src/lib.rs"
+checks = [
+  { kind = "resolve_method", symbol = "lock", owner = "stop", count = 2, indices = [0] },
+  { kind = "resolve_method", symbol = "retire" },
+  { kind = "resolve_method", symbol = "stop", owner = "drain", count = 4, indices = [3] },
+]
+[[scopes.application-web-stop-wiring.targets]]
+file = "ng-gateway-core/src/network/service/mod.rs"
+checks = [
+  { kind = "resolve_method", symbol = "retire" },
+]
+
+[scopes.web-quota-locator-wiring]
+sources = ["ng-gateway-common/src/lib.rs", "ng-gateway-domain/src/lib.rs", "ng-gateway-domain/src/lifecycle/mod.rs", "ng-gateway-domain/src/ports/quota_alarm.rs", "ng-gateway-repository/src/installation.rs", "ng-gateway-repository/src/lib.rs", "ng-gateway-web/src/api/boot/mod.rs", "ng-gateway-web/src/api/boot/system/mod.rs", "ng-gateway-web/src/api/boot/system/resource_quotas/alarms.rs", "ng-gateway-web/src/api/boot/system/resource_quotas/changes.rs", "ng-gateway-web/src/lib.rs", "ng-gateway-domain/src/ports/runtime_quotas.rs"]
+[[scopes.web-quota-locator-wiring.targets]]
+file = "ng-gateway-app/src/bundles.rs"
+checks = [
+  { kind = "resolve_method", symbol = "quota_alarm_writer" },
+]
+[[scopes.web-quota-locator-wiring.targets]]
+file = "ng-gateway-web/src/lib.rs"
+checks = [
+  { kind = "resolve_method", symbol = "is_ready", owner = "quota_alarm_writer" },
+  { kind = "resolve_method", symbol = "is_ready", owner = "quota_alarm_reader" },
+]
+[[scopes.web-quota-locator-wiring.targets]]
+file = "ng-gateway-web/src/api/boot/system/resource_quotas/changes.rs"
+checks = [
+  { kind = "resolve_method", symbol = "current", owner = "apply", count = 3, indices = [0] },
+  { kind = "resolve_call", symbol = "current_grant", owner = "apply", count = 3, indices = [0] },
+]
+[[scopes.web-quota-locator-wiring.targets]]
+file = "ng-gateway-web/src/api/boot/system/mod.rs"
+checks = [
+  { kind = "resolve_method", symbol = "is_ready", owner = "current", count = 2, indices = [0] },
+]
+[[scopes.web-quota-locator-wiring.targets]]
+file = "ng-gateway-repository/src/lib.rs"
+checks = [
+  { kind = "resolve_module_binding", name = "get_db_connection", expect = "absent" },
+]
+
+[scopes.installed-revocation-wiring]
+sources = ["ng-gateway-core/src/lib.rs", "ng-gateway-repository/src/lib.rs", "ng-gateway-storage/src/lib.rs", "ng-gateway-core/Cargo.toml", "ng-gateway-repository/Cargo.toml", "ng-gateway-repository/src/persistence/installation/revocation.rs", "ng-gateway-domain/src/domain/revocation.rs", "ng-gateway-core/tests/unit/revocation.rs", "ng-gateway-core/tests/unit/southward/ingress/native_driver/mod.rs", "ng-gateway-core/tests/unit/southward/ingress/native_material.rs", "ng-gateway-core/tests/unit/engineering/goose_service.rs", "ng-gateway-app/src/bundles.rs", "ng-gateway-repository/src/writer/witness.rs"]
+[[scopes.installed-revocation-wiring.targets]]
+file = "ng-gateway-repository/src/installation.rs"
+checks = [
+  { kind = "resolve_method", symbol = "connection", owner = "revocation_store" },
+  { kind = "resolve_call", symbol = "RevocationStore::new" },
+]
+[[scopes.installed-revocation-wiring.targets]]
+file = "ng-gateway-core/src/gateway/mod.rs"
+checks = [
+  { kind = "resolve_call", symbol = "Revocations::new" },
+]
+[[scopes.installed-revocation-wiring.targets]]
+file = "ng-gateway-core/src/revocation/mod.rs"
+checks = [
+  { kind = "resolve_method", symbol = "list" },
+  { kind = "resolve_method", symbol = "admit", owner = "admit", count = 2, indices = [1] },
+]
+[[scopes.installed-revocation-wiring.targets]]
+file = "ng-gateway-repository/src/revocation.rs"
+checks = [
+  { kind = "resolve_method", symbol = "begin" },
+  { kind = "resolve_call", symbol = "RevocationStore::admit_in" },
+  { kind = "resolve_method", symbol = "conclude" },
+]
+[[scopes.installed-revocation-wiring.targets]]
+file = "ng-gateway-app/src/bundles.rs"
+checks = [
+  { kind = "resolve_method", symbol = "revocation_store" },
+]
+[[scopes.installed-revocation-wiring.targets]]
+file = "ng-gateway-repository/src/writer/witness.rs"
+checks = [
+  { kind = "resolve_method", symbol = "finish" },
+  { kind = "resolve_method", symbol = "abort", owner = "conclude" },
+]
+
+[scopes.installed-control-action-read-wiring]
+sources = ["ng-gateway-repository/src/lib.rs", "ng-gateway-core/src/lib.rs", "ng-gateway-domain/src/lib.rs", "ng-gateway-runtime/src/lib.rs", "ng-gateway-repository/src/action/mod.rs", "ng-gateway-repository/tests/unit/control_model_receiving.rs", "ng-gateway-core/tests/unit/control/mod.rs", "ng-gateway-core/tests/unit/southward/ingress/native_control_execution.rs", "ng-gateway-domain/src/ports/action.rs", "ng-gateway-runtime/src/admission/mod.rs", "ng-gateway-app/src/bundles.rs"]
+[[scopes.installed-control-action-read-wiring.targets]]
+file = "ng-gateway-repository/src/installation.rs"
+checks = [
+  { kind = "resolve_call", symbol = "SqliteActionReader::new" },
+  { kind = "resolve_call", symbol = "Arc::clone", owner = "control_actions" },
+  { kind = "resolve_call", symbol = "Arc::clone", owner = "action_reader" },
+]
+[[scopes.installed-control-action-read-wiring.targets]]
+file = "ng-gateway-core/src/gateway/mod.rs"
+checks = [
+  { kind = "resolve_call", expect_callee = { crate_root = "ng-gateway-core/src/lib.rs", definition = "control_runtime::ControlRuntime::new" }, symbol = "ControlRuntime::new" },
+]
+[[scopes.installed-control-action-read-wiring.targets]]
+file = "ng-gateway-core/src/control_runtime/mod.rs"
+checks = [
+  { kind = "resolve_method", symbol = "get_runtime_point" },
+]
+[[scopes.installed-control-action-read-wiring.targets]]
+file = "ng-gateway-repository/src/action/read.rs"
+checks = [
+  { kind = "resolve_call", symbol = "receive_by_id" },
+  { kind = "resolve_call", symbol = "ActionSnapshot::detail", owner = "receive_by_id" },
+  { kind = "resolve_method", symbol = "receive", owner = "receive_by_id" },
+]
+[[scopes.installed-control-action-read-wiring.targets]]
+file = "ng-gateway-app/src/bundles.rs"
+checks = [
+  { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-repository/src/lib.rs", definition = "installation::SqliteRepository::control_actions" }, symbol = "control_actions" },
+]
+
+[scopes.web-quota-retired-module-bindings]
+sources = ["ng-gateway-web/Cargo.toml", "ng-gateway-web/src/api/boot/system/resource_quotas/alarms.rs", "ng-gateway-web/src/api/boot/system/resource_quotas/changes.rs", "ng-gateway-web/src/lib.rs"]
+[[scopes.web-quota-retired-module-bindings.targets]]
+file = "ng-gateway-web/src/api/boot/system/resource_quotas/alarms.rs"
+checks = [
+  { kind = "module_contexts" },
+  { kind = "resolve_module_binding", name = "ManagementServices" },
+  { kind = "resolve_module_binding", name = "NGAppContext", expect = "absent" },
+  { kind = "resolve_module_binding", name = "ready_alarm_database", expect = "absent" },
+]
+[[scopes.web-quota-retired-module-bindings.targets]]
+file = "ng-gateway-web/src/api/boot/system/resource_quotas/changes.rs"
+checks = [
+  { kind = "module_contexts" },
+  { kind = "resolve_module_binding", name = "ManagementServices" },
+  { kind = "resolve_module_binding", name = "NGAppContext", expect = "absent" },
+  { kind = "resolve_module_binding", name = "ready_alarm_database", expect = "absent" },
+]
+
+[scopes.installed-extension-store-wiring]
+sources = ["ng-gateway-core/src/gateway/mod.rs", "ng-gateway-core/src/lib.rs", "ng-gateway-core/src/northward/extension/mod.rs", "ng-gateway-repository/src/app/mod.rs", "ng-gateway-repository/src/app_ext.rs", "ng-gateway-repository/src/installation.rs", "ng-gateway-repository/src/lib.rs", "ng-gateway-app/src/bundles.rs"]
+[[scopes.installed-extension-store-wiring.targets]]
+file = "ng-gateway-repository/src/installation.rs"
+checks = [
+  { kind = "resolve_call", symbol = "AppExtensionStore::new" },
+]
+[[scopes.installed-extension-store-wiring.targets]]
+file = "ng-gateway-repository/src/app/mod.rs"
+checks = [
+  { kind = "resolve_call", symbol = "clear_app" },
+]
+[[scopes.installed-extension-store-wiring.targets]]
+file = "ng-gateway-core/src/northward/extension/mod.rs"
+checks = [
+  { kind = "resolve_method", symbol = "delete" },
+  { kind = "resolve_method", symbol = "exists" },
+  { kind = "resolve_method", symbol = "keys" },
+  { kind = "resolve_method", symbol = "clear" },
+  { kind = "resolve_method", symbol = "count" },
+  { kind = "resolve_method", symbol = "upsert" },
+  { kind = "resolve_method", symbol = "get_many", owner = "handle_msg", count = 2 },
+]
+[[scopes.installed-extension-store-wiring.targets]]
+file = "ng-gateway-app/src/bundles.rs"
+checks = [
+  { kind = "resolve_method", symbol = "app_extensions" },
+]
+
+[scopes.installed-channel-activation-wiring]
+sources = ["ng-gateway-core/src/configuration/mod.rs", "ng-gateway-core/src/control_runtime/mod.rs", "ng-gateway-core/src/gateway/mod.rs", "ng-gateway-core/src/lib.rs", "ng-gateway-domain/src/ports/channel_activation.rs", "ng-gateway-domain/src/ports/channel_restoration.rs", "ng-gateway-domain/src/ports/configuration_write.rs", "ng-gateway-repository/src/channel_configuration/mod.rs", "ng-gateway-repository/src/channel_configuration/activation.rs", "ng-gateway-repository/src/channel_configuration/read.rs", "ng-gateway-repository/src/channel_configuration/restoration.rs", "ng-gateway-repository/src/channel_configuration/write_change.rs", "ng-gateway-repository/src/configuration_change/mod.rs", "ng-gateway-repository/src/installation.rs", "ng-gateway-repository/src/lib.rs", "ng-gateway-app/src/bundles.rs", "ng-gateway-repository/src/writer/witness.rs"]
+[[scopes.installed-channel-activation-wiring.targets]]
+file = "ng-gateway-core/src/control_runtime/mod.rs"
+checks = [
+  { kind = "resolve_method", symbol = "read" },
+  { kind = "resolve_method", symbol = "active_at" },
+]
+[[scopes.installed-channel-activation-wiring.targets]]
+file = "ng-gateway-core/src/configuration/mod.rs"
+checks = [
+  { kind = "resolve_method", symbol = "prepare_startup" },
+  { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "ports::channel_restoration::ChannelRestoration::prepare_reactivation" }, symbol = "prepare_reactivation" },
+  { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "ports::configuration_write::ConfigurationWriter::affected_channels" }, symbol = "affected_channels", owner = "commit_change", count = 2, indices = [0] },
+  { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "ports::configuration_write::ConfigurationWriter::commit" }, symbol = "commit" },
+  { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "ports::configuration_write::ConfigurationWriter::material_inputs" }, symbol = "material_inputs" },
+  { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "ports::channel_restoration::ChannelRestoration::material_input" }, symbol = "material_input" },
+  { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "ports::channel_activation::ChannelActivationStore::view" }, symbol = "view" },
+]
+[[scopes.installed-channel-activation-wiring.targets]]
+file = "ng-gateway-repository/src/channel_configuration/activation.rs"
+checks = [
+  { kind = "resolve_call", expect_callee = { crate_root = "ng-gateway-repository/src/lib.rs", definition = "channel_configuration::ChannelConfigurationRepository::mark_active" }, symbol = "ChannelConfigurationRepository::mark_active" },
+]
+[[scopes.installed-channel-activation-wiring.targets]]
+file = "ng-gateway-repository/src/channel_configuration/write_change.rs"
+checks = [
+  { kind = "resolve_call", expect_callee = { crate_root = "ng-gateway-repository/src/lib.rs", definition = "configuration_change::ConfigurationMutation::stage" }, symbol = "ConfigurationMutation::stage" },
+  { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-repository/src/lib.rs", definition = "writer::WriteCommit::conclude" }, symbol = "conclude" },
+]
+[[scopes.installed-channel-activation-wiring.targets]]
+file = "ng-gateway-repository/src/channel_configuration/restoration.rs"
+checks = [
+  { kind = "resolve_call", symbol = "ChannelConfigurationRepository::list" },
+  { kind = "resolve_call", symbol = "ChannelConfigurationRepository::mark_pending" },
+  { kind = "resolve_method", symbol = "conclude", owner = "execute", count = 2, indices = [0] },
+  { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "ports::channel_restoration::ReactivationRuntime::validate" }, symbol = "validate" },
+  { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-repository/src/lib.rs", definition = "writer::WriteCommit::conclude" }, symbol = "conclude", owner = "execute", count = 2, indices = [1] },
+]
+[[scopes.installed-channel-activation-wiring.targets]]
+file = "ng-gateway-app/src/bundles.rs"
+checks = [
+  { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-repository/src/lib.rs", definition = "installation::SqliteRepository::channel_activation" }, symbol = "channel_activation" },
+  { kind = "resolve_method", symbol = "channel_restoration" },
+  { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-repository/src/lib.rs", definition = "installation::SqliteRepository::configuration_writer" }, symbol = "configuration_writer" },
+  { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-repository/src/lib.rs", definition = "installation::SqliteRepository::channel_activation_store" }, symbol = "channel_activation_store" },
+]
+
+[scopes.layout-downcast]
+sources = ["ng-gateway-xtask/semantic/src/expansions.rs", "ng-gateway-xtask/semantic/src/main.rs"]
+[[scopes.layout-downcast.targets]]
+file = "ng-gateway-sdk/src/collection/compiled.rs"
+checks = [
+  { kind = "expand_macro", symbol = "impl_downcast" },
+]
+[[scopes.layout-downcast.targets]]
+file = "ng-gateway-sdk/src/engineering/mod.rs"
+checks = [
+  { kind = "expand_macro", symbol = "impl_downcast", count = 2 },
+]
+[[scopes.layout-downcast.targets]]
+file = "ng-gateway-sdk/src/northward/extension.rs"
+checks = [
+  { kind = "expand_macro", symbol = "impl_downcast" },
+]
+[[scopes.layout-downcast.targets]]
+file = "ng-gateway-sdk/src/northward/mod.rs"
+checks = [
+  { kind = "expand_macro", symbol = "impl_downcast", count = 3 },
+]
+[[scopes.layout-downcast.targets]]
+file = "ng-gateway-sdk/src/northward/supervised/mod.rs"
+checks = [
+  { kind = "expand_macro", symbol = "impl_downcast" },
+]
+[[scopes.layout-downcast.targets]]
+file = "ng-gateway-sdk/src/southward/mod.rs"
+checks = [
+  { kind = "expand_macro", symbol = "impl_downcast", count = 8 },
+]
+[[scopes.layout-downcast.targets]]
+file = "ng-gateway-sdk/src/southward/preparation.rs"
+checks = [
+  { kind = "expand_macro", symbol = "impl_downcast" },
+]
+[[scopes.layout-downcast.targets]]
+file = "ng-gateway-sdk/src/southward/supervised.rs"
+checks = [
+  { kind = "expand_macro", symbol = "impl_downcast" },
+]
+
+[scopes.layout-json-object]
+sources = ["ng-gateway-xtask/semantic/src/expansions.rs", "ng-gateway-xtask/semantic/src/main.rs"]
+[[scopes.layout-json-object.targets]]
+file = "ng-gateway-web/src/api/boot/action/mod.rs"
+checks = [
+  { kind = "expand_macro", symbol = "decode_json_object" },
+]
+[[scopes.layout-json-object.targets]]
+file = "ng-gateway-web/src/ingress/decode/types.rs"
+checks = [
+  { kind = "expand_macro", symbol = "decode_json_object", count = 72, indices = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 10, 11] },
+]
+
+[scopes.layout-quota-payloads]
+sources = ["ng-gateway-xtask/semantic/src/expansions.rs", "ng-gateway-xtask/semantic/src/main.rs"]
+[[scopes.layout-quota-payloads.targets]]
+file = "ng-gateway-web/src/ingress/decode/types.rs"
+checks = [
+  { kind = "expand_macro", symbol = "quota_payloads", count = 32 },
+]
+
+[scopes.module-layout-factories]
+sources = ["ng-gateway-xtask/semantic/src/expansions.rs", "ng-gateway-xtask/semantic/src/main.rs"]
+[[scopes.module-layout-factories.targets]]
+file = "ng-gateway-northward/kafka/src/lib.rs"
+checks = [
+  { kind = "expand_macro", symbol = "ng_plugin_factory" },
+]
+[[scopes.module-layout-factories.targets]]
+file = "ng-gateway-northward/opcua-server/src/lib.rs"
+checks = [
+  { kind = "expand_macro", symbol = "ng_plugin_factory" },
+]
+[[scopes.module-layout-factories.targets]]
+file = "ng-gateway-northward/pulsar/src/lib.rs"
+checks = [
+  { kind = "expand_macro", symbol = "ng_plugin_factory" },
+]
+[[scopes.module-layout-factories.targets]]
+file = "ng-gateway-northward/thingsboard/src/lib.rs"
+checks = [
+  { kind = "expand_macro", symbol = "ng_plugin_factory" },
+]
+[[scopes.module-layout-factories.targets]]
+file = "ng-gateway-southward/cjt188/src/lib.rs"
+checks = [
+  { kind = "expand_macro", symbol = "ng_driver_factory" },
+]
+[[scopes.module-layout-factories.targets]]
+file = "ng-gateway-southward/dlt645/src/lib.rs"
+checks = [
+  { kind = "expand_macro", symbol = "ng_driver_factory" },
+]
+[[scopes.module-layout-factories.targets]]
+file = "ng-gateway-southward/dnp3/src/lib.rs"
+checks = [
+  { kind = "expand_macro", symbol = "ng_driver_factory" },
+]
+[[scopes.module-layout-factories.targets]]
+file = "ng-gateway-southward/ethernet-ip/src/lib.rs"
+checks = [
+  { kind = "expand_macro", symbol = "ng_driver_factory" },
+]
+[[scopes.module-layout-factories.targets]]
+file = "ng-gateway-southward/iec104/src/lib.rs"
+checks = [
+  { kind = "expand_macro", symbol = "ng_driver_factory" },
+]
+[[scopes.module-layout-factories.targets]]
+file = "ng-gateway-southward/iec61850/src/lib.rs"
+checks = [
+  { kind = "expand_macro", symbol = "ng_driver_factory" },
+]
+[[scopes.module-layout-factories.targets]]
+file = "ng-gateway-southward/mc/src/lib.rs"
+checks = [
+  { kind = "expand_macro", symbol = "ng_driver_factory" },
+]
+[[scopes.module-layout-factories.targets]]
+file = "ng-gateway-southward/modbus/src/lib.rs"
+checks = [
+  { kind = "expand_macro", symbol = "ng_driver_factory" },
+]
+[[scopes.module-layout-factories.targets]]
+file = "ng-gateway-southward/opcua/src/lib.rs"
+checks = [
+  { kind = "expand_macro", symbol = "ng_driver_factory" },
+]
+[[scopes.module-layout-factories.targets]]
+file = "ng-gateway-southward/s7/src/lib.rs"
+checks = [
+  { kind = "expand_macro", symbol = "ng_driver_factory" },
+]
+
+[scopes.layout-caller-contexts]
+sources = ["ng-gateway-xtask/semantic/src/main.rs"]
+[[scopes.layout-caller-contexts.targets]]
+file = "ng-gateway-northward/kafka/src/lib.rs"
+checks = [
+  { kind = "module_contexts" },
+]
+[[scopes.layout-caller-contexts.targets]]
+file = "ng-gateway-northward/opcua-server/src/lib.rs"
+checks = [
+  { kind = "module_contexts" },
+]
+[[scopes.layout-caller-contexts.targets]]
+file = "ng-gateway-northward/pulsar/src/lib.rs"
+checks = [
+  { kind = "module_contexts" },
+]
+[[scopes.layout-caller-contexts.targets]]
+file = "ng-gateway-northward/thingsboard/src/lib.rs"
+checks = [
+  { kind = "module_contexts" },
+]
+[[scopes.layout-caller-contexts.targets]]
+file = "ng-gateway-sdk/src/engineering/mod.rs"
+checks = [
+  { kind = "module_contexts" },
+]
+[[scopes.layout-caller-contexts.targets]]
+file = "ng-gateway-sdk/src/northward/extension.rs"
+checks = [
+  { kind = "module_contexts" },
+]
+[[scopes.layout-caller-contexts.targets]]
+file = "ng-gateway-sdk/src/northward/mod.rs"
+checks = [
+  { kind = "module_contexts" },
+]
+[[scopes.layout-caller-contexts.targets]]
+file = "ng-gateway-sdk/src/northward/supervised/mod.rs"
+checks = [
+  { kind = "module_contexts" },
+]
+[[scopes.layout-caller-contexts.targets]]
+file = "ng-gateway-sdk/src/southward/mod.rs"
+checks = [
+  { kind = "module_contexts" },
+]
+[[scopes.layout-caller-contexts.targets]]
+file = "ng-gateway-sdk/src/southward/preparation.rs"
+checks = [
+  { kind = "module_contexts" },
+]
+[[scopes.layout-caller-contexts.targets]]
+file = "ng-gateway-sdk/src/southward/supervised.rs"
+checks = [
+  { kind = "module_contexts" },
+]
+[[scopes.layout-caller-contexts.targets]]
+file = "ng-gateway-southward/cjt188/src/lib.rs"
+checks = [
+  { kind = "module_contexts" },
+]
+[[scopes.layout-caller-contexts.targets]]
+file = "ng-gateway-southward/dlt645/src/lib.rs"
+checks = [
+  { kind = "module_contexts" },
+]
+[[scopes.layout-caller-contexts.targets]]
+file = "ng-gateway-southward/dnp3/src/lib.rs"
+checks = [
+  { kind = "module_contexts" },
+]
+[[scopes.layout-caller-contexts.targets]]
+file = "ng-gateway-southward/ethernet-ip/src/lib.rs"
+checks = [
+  { kind = "module_contexts" },
+]
+[[scopes.layout-caller-contexts.targets]]
+file = "ng-gateway-southward/iec104/src/lib.rs"
+checks = [
+  { kind = "module_contexts" },
+]
+[[scopes.layout-caller-contexts.targets]]
+file = "ng-gateway-southward/iec61850/src/lib.rs"
+checks = [
+  { kind = "module_contexts" },
+]
+[[scopes.layout-caller-contexts.targets]]
+file = "ng-gateway-southward/mc/src/lib.rs"
+checks = [
+  { kind = "module_contexts" },
+]
+[[scopes.layout-caller-contexts.targets]]
+file = "ng-gateway-southward/modbus/src/lib.rs"
+checks = [
+  { kind = "module_contexts" },
+]
+[[scopes.layout-caller-contexts.targets]]
+file = "ng-gateway-southward/opcua/src/lib.rs"
+checks = [
+  { kind = "module_contexts" },
+]
+[[scopes.layout-caller-contexts.targets]]
+file = "ng-gateway-southward/s7/src/lib.rs"
+checks = [
+  { kind = "module_contexts" },
+]
+[[scopes.layout-caller-contexts.targets]]
+file = "ng-gateway-web/src/api/boot/action/mod.rs"
+checks = [
+  { kind = "module_contexts" },
+]
+[[scopes.layout-caller-contexts.targets]]
+file = "ng-gateway-web/src/ingress/decode/types.rs"
+checks = [
+  { kind = "module_contexts" },
+]
+[[scopes.layout-caller-contexts.targets]]
+file = "ng-gateway-contracts/src/management/app_queue/mod.rs"
+checks = [
+  { kind = "module_contexts" },
+]
+[[scopes.layout-caller-contexts.targets]]
+file = "ng-gateway-core/src/southward/internal.rs"
+checks = [
+  { kind = "module_contexts" },
+]
+[[scopes.layout-caller-contexts.targets]]
+file = "ng-gateway-domain/src/domain/resource_quota/web_template_workbook.rs"
+checks = [
+  { kind = "module_contexts" },
+]
+[[scopes.layout-caller-contexts.targets]]
+file = "ng-gateway-domain/src/ports/quota_journal.rs"
+checks = [
+  { kind = "module_contexts" },
+]
+[[scopes.layout-caller-contexts.targets]]
+file = "ng-gateway-models/src/control/state.rs"
+checks = [
+  { kind = "module_contexts" },
+]
+[[scopes.layout-caller-contexts.targets]]
+file = "ng-gateway-repository/src/persistence/integer_enum.rs"
+checks = [
+  { kind = "module_contexts" },
+]
+[[scopes.layout-caller-contexts.targets]]
+file = "ng-gateway-runtime/src/admission/output.rs"
+checks = [
+  { kind = "module_contexts" },
+]
+[[scopes.layout-caller-contexts.targets]]
+file = "ng-gateway-sdk/src/ffi/point_sample/mod.rs"
+checks = [
+  { kind = "module_contexts" },
+]
+[[scopes.layout-caller-contexts.targets]]
+file = "ng-gateway-ui-manifest/src/lib.rs"
+checks = [
+  { kind = "module_contexts" },
+]
+[[scopes.layout-caller-contexts.targets]]
+file = "ng-gateway-web/src/capability/certificate.rs"
+checks = [
+  { kind = "module_contexts" },
+]
+[[scopes.layout-caller-contexts.targets]]
+file = "ng-gateway-web/src/ingress/mod.rs"
+checks = [
+  { kind = "module_contexts" },
+]
+[[scopes.layout-caller-contexts.targets]]
+file = "ng-gateway-models/src/generation.rs"
+checks = [
+  { kind = "module_contexts" },
+]
+[[scopes.layout-caller-contexts.targets]]
+file = "ng-gateway-sdk/src/collection/compiled.rs"
+checks = [
+  { kind = "module_contexts" },
+]
+
+[scopes.installed-app-catalog-wiring]
+sources = ["ng-gateway-common/src/lib.rs", "ng-gateway-domain/src/lib.rs", "ng-gateway-domain/src/ports/app_read.rs", "ng-gateway-repository/src/app/mod.rs", "ng-gateway-repository/src/app/read.rs", "ng-gateway-repository/src/installation.rs", "ng-gateway-repository/src/lib.rs", "ng-gateway-web/src/api/boot/app/mod.rs", "ng-gateway-web/src/api/boot/app/receiver.rs", "ng-gateway-web/src/api/boot/opcua_server/mod.rs", "ng-gateway-web/src/lib.rs"]
+[[scopes.installed-app-catalog-wiring.targets]]
+file = "ng-gateway-app/src/bundles.rs"
+checks = [
+  { kind = "resolve_method", symbol = "app_reader" },
+]
+[[scopes.installed-app-catalog-wiring.targets]]
+file = "ng-gateway-web/src/lib.rs"
+checks = [
+  { kind = "resolve_call", symbol = "AppReads::new" },
+]
+[[scopes.installed-app-catalog-wiring.targets]]
+file = "ng-gateway-repository/src/installation.rs"
+checks = [
+  { kind = "resolve_call", symbol = "AppRepository::new" },
+]
+[[scopes.installed-app-catalog-wiring.targets]]
+file = "ng-gateway-web/src/api/boot/app/mod.rs"
+checks = [
+  { kind = "resolve_method", symbol = "read", owner = "read" },
+  { kind = "resolve_method", symbol = "read", owner = "list" },
+  { kind = "resolve_method", symbol = "read", owner = "page" },
+  { kind = "resolve_method", symbol = "read", owner = "get_by_id" },
+]
+[[scopes.installed-app-catalog-wiring.targets]]
+file = "ng-gateway-web/src/api/boot/opcua_server/mod.rs"
+checks = [
+  { kind = "resolve_method", symbol = "read", owner = "load_public_certificate" },
+  { kind = "resolve_method", symbol = "read", owner = "export_points" },
+]
+[[scopes.installed-app-catalog-wiring.targets]]
+file = "ng-gateway-repository/src/app/mod.rs"
+checks = [
+  { kind = "resolve_call", symbol = "AppSnapshot::select_page" },
+  { kind = "resolve_call", symbol = "AppSnapshot::select_list" },
+  { kind = "resolve_call", symbol = "AppSnapshot::select_detail" },
+]
+
+[scopes.installed-app-reference-wiring]
+sources = ["ng-gateway-common/src/lib.rs", "ng-gateway-domain/src/lib.rs", "ng-gateway-domain/src/lifecycle/mod.rs", "ng-gateway-domain/src/ports/app.rs", "ng-gateway-repository/src/app/mod.rs", "ng-gateway-repository/src/installation.rs", "ng-gateway-web/src/api/boot/app/mod.rs", "ng-gateway-web/src/api/boot/plugin/mod.rs", "ng-gateway-app/src/bundles.rs"]
+[[scopes.installed-app-reference-wiring.targets]]
+file = "ng-gateway-app/src/bundles.rs"
+checks = [
+  { kind = "resolve_method", symbol = "app_reference_reader" },
+]
+[[scopes.installed-app-reference-wiring.targets]]
+file = "ng-gateway-web/src/api/boot/app/mod.rs"
+checks = [
+  { kind = "resolve_method", symbol = "references_plugin" },
+]
+[[scopes.installed-app-reference-wiring.targets]]
+file = "ng-gateway-web/src/api/boot/plugin/mod.rs"
+checks = [
+  { kind = "resolve_method", symbol = "references_plugin" },
+]
+
+[scopes.installed-plugin-catalogue-wiring]
+sources = ["ng-gateway-common/src/lib.rs", "ng-gateway-domain/src/lib.rs", "ng-gateway-domain/src/ports/plugin_read.rs", "ng-gateway-repository/src/installation.rs", "ng-gateway-repository/src/plugin/mod.rs", "ng-gateway-repository/src/plugin/read.rs", "ng-gateway-web/src/api/boot/opcua_server/mod.rs", "ng-gateway-web/src/api/boot/plugin/mod.rs", "ng-gateway-web/src/lib.rs"]
+[[scopes.installed-plugin-catalogue-wiring.targets]]
+file = "ng-gateway-app/src/bundles.rs"
+checks = [
+  { kind = "resolve_method", symbol = "plugin_reader" },
+]
+[[scopes.installed-plugin-catalogue-wiring.targets]]
+file = "ng-gateway-web/src/lib.rs"
+checks = [
+  { kind = "resolve_call", symbol = "PluginCatalog::new" },
+]
+[[scopes.installed-plugin-catalogue-wiring.targets]]
+file = "ng-gateway-repository/src/installation.rs"
+checks = [
+  { kind = "resolve_call", symbol = "InstalledPluginCatalog::new" },
+]
+[[scopes.installed-plugin-catalogue-wiring.targets]]
+file = "ng-gateway-repository/src/plugin/mod.rs"
+checks = [
+  { kind = "resolve_call", symbol = "PluginSnapshot::page" },
+  { kind = "resolve_call", symbol = "PluginSnapshot::list" },
+  { kind = "resolve_call", symbol = "PluginSnapshot::detail" },
+]
+[[scopes.installed-plugin-catalogue-wiring.targets]]
+file = "ng-gateway-web/src/api/boot/plugin/mod.rs"
+checks = [
+  { kind = "resolve_method", symbol = "receive", owner = "list" },
+  { kind = "resolve_method", symbol = "receive", owner = "page" },
+  { kind = "resolve_method", symbol = "receive", owner = "get_by_id" },
+]
+[[scopes.installed-plugin-catalogue-wiring.targets]]
+file = "ng-gateway-web/src/api/boot/opcua_server/mod.rs"
+checks = [
+  { kind = "resolve_method", symbol = "receive" },
+]
+
+[scopes.installed-plugin-artifact-wiring]
+sources = ["ng-gateway-core/src/gateway/mod.rs", "ng-gateway-core/src/northward/loader.rs", "ng-gateway-domain/src/domain/plugin.rs", "ng-gateway-domain/src/lib.rs", "ng-gateway-domain/src/ports/plugin_read.rs", "ng-gateway-repository/src/installation.rs", "ng-gateway-repository/src/plugin/mod.rs", "ng-gateway-app/src/bundles.rs"]
+[[scopes.installed-plugin-artifact-wiring.targets]]
+file = "ng-gateway-core/src/gateway/mod.rs"
+checks = [
+  { kind = "resolve_method", symbol = "platform_artifacts" },
+  { kind = "resolve_method", symbol = "artifact" },
+  { kind = "resolve_method", symbol = "load_library", owner = "prepare" },
+  { kind = "resolve_method", symbol = "load_library", owner = "install_plugin" },
+]
+[[scopes.installed-plugin-artifact-wiring.targets]]
+file = "ng-gateway-repository/src/installation.rs"
+checks = [
+  { kind = "resolve_call", symbol = "Arc::clone", owner = "plugin_artifacts" },
+]
+[[scopes.installed-plugin-artifact-wiring.targets]]
+file = "ng-gateway-app/src/bundles.rs"
+checks = [
+  { kind = "resolve_method", symbol = "plugin_artifacts", owner = "gateway_persistence" },
+]
+
+[scopes.installed-plugin-metadata-wiring]
+sources = ["ng-gateway-common/src/lib.rs", "ng-gateway-domain/src/ports/plugin_read.rs", "ng-gateway-repository/src/plugin/mod.rs", "ng-gateway-web/src/api/boot/plugin/mod.rs", "ng-gateway-web/src/lib.rs"]
+[[scopes.installed-plugin-metadata-wiring.targets]]
+file = "ng-gateway-app/src/bundles.rs"
+checks = [
+  { kind = "resolve_method", symbol = "plugin_artifacts", owner = "web_startup" },
+]
+[[scopes.installed-plugin-metadata-wiring.targets]]
+file = "ng-gateway-web/src/api/boot/plugin/mod.rs"
+checks = [
+  { kind = "resolve_method", symbol = "artifact", owner = "uninstall" },
+  { kind = "resolve_method", symbol = "artifact", owner = "artifact" },
+  { kind = "resolve_method", symbol = "metadata", owner = "get_metadata_by_id" },
+  { kind = "resolve_method", symbol = "metadata", owner = "metadata" },
+]
+
+[scopes.installed-plugin-and-builtin-transaction-wiring]
+sources = ["ng-gateway-common/src/lib.rs", "ng-gateway-core/src/artifacts.rs", "ng-gateway-core/src/gateway/mod.rs", "ng-gateway-domain/src/ports/builtin_artifacts.rs", "ng-gateway-domain/src/ports/plugin_registration.rs", "ng-gateway-repository/src/installation.rs", "ng-gateway-repository/src/persistence/artifact_catalog.rs", "ng-gateway-web/src/api/boot/plugin/mod.rs", "ng-gateway-web/src/lib.rs", "ng-gateway-repository/src/writer/witness.rs"]
+[[scopes.installed-plugin-and-builtin-transaction-wiring.targets]]
+file = "ng-gateway-app/src/bundles.rs"
+checks = [
+  { kind = "resolve_method", symbol = "plugin_registrations" },
+]
+[[scopes.installed-plugin-and-builtin-transaction-wiring.targets]]
+file = "ng-gateway-web/src/api/boot/plugin/mod.rs"
+checks = [
+  { kind = "resolve_method", symbol = "has_version" },
+  { kind = "resolve_method", symbol = "register", owner = "install" },
+  { kind = "resolve_method", symbol = "uninstall_plugin" },
+]
+[[scopes.installed-plugin-and-builtin-transaction-wiring.targets]]
+file = "ng-gateway-core/src/artifacts.rs"
+checks = [
+  { kind = "resolve_method", symbol = "synchronize" },
+]
+[[scopes.installed-plugin-and-builtin-transaction-wiring.targets]]
+file = "ng-gateway-core/src/gateway/mod.rs"
+checks = [
+  { kind = "resolve_call", symbol = "BuiltinArtifacts::sync" },
+]
+[[scopes.installed-plugin-and-builtin-transaction-wiring.targets]]
+file = "ng-gateway-repository/src/persistence/artifact_catalog.rs"
+checks = [
+  { kind = "resolve_method", symbol = "submit" },
+]
+
+[scopes.installed-driver-template-metadata-and-commit-wiring]
+sources = ["ng-gateway-common/src/lib.rs", "ng-gateway-domain/src/ports/driver_template.rs", "ng-gateway-repository/src/driver/mod.rs", "ng-gateway-repository/src/installation.rs", "ng-gateway-web/src/api/boot/channel/mod.rs", "ng-gateway-web/src/api/boot/device/mod.rs", "ng-gateway-web/src/api/boot/driver/mod.rs", "ng-gateway-web/src/lib.rs"]
+[[scopes.installed-driver-template-metadata-and-commit-wiring.targets]]
+file = "ng-gateway-app/src/bundles.rs"
+checks = [
+  { kind = "resolve_method", symbol = "driver_template_reader" },
+]
+[[scopes.installed-driver-template-metadata-and-commit-wiring.targets]]
+file = "ng-gateway-web/src/api/boot/driver/mod.rs"
+checks = [
+  { kind = "resolve_method", symbol = "template_source", owner = "get_metadata_by_id" },
+  { kind = "resolve_method", symbol = "template_source", owner = "download_template" },
+]
+[[scopes.installed-driver-template-metadata-and-commit-wiring.targets]]
+file = "ng-gateway-web/src/api/boot/channel/mod.rs"
+checks = [
+  { kind = "resolve_method", symbol = "channel_template", owner = "import_device_preview" },
+  { kind = "resolve_method", symbol = "channel_template", owner = "import_device_commit" },
+  { kind = "resolve_method", symbol = "channel_template", owner = "import_device_points_preview" },
+  { kind = "resolve_method", symbol = "channel_template", owner = "import_device_points_commit" },
+]
+[[scopes.installed-driver-template-metadata-and-commit-wiring.targets]]
+file = "ng-gateway-web/src/api/boot/device/mod.rs"
+checks = [
+  { kind = "resolve_method", symbol = "device_template", owner = "import_point_preview" },
+  { kind = "resolve_method", symbol = "device_template", owner = "import_point_commit" },
+  { kind = "resolve_method", symbol = "device_template", owner = "import_action_preview" },
+  { kind = "resolve_method", symbol = "device_template", owner = "import_action_commit" },
+]
+
+[scopes.installed-darwin-corewlan-interface-names]
+sources = ["ng-gateway-core/src/network/platform/macos/mod.rs"]
+[[scopes.installed-darwin-corewlan-interface-names.targets]]
+file = "ng-gateway-core/src/network/platform/macos/mod.rs"
+checks = [
+  { kind = "resolve_call", symbol = "wifi_interface_names", owner = "detect_capabilities" },
+  { kind = "resolve_call", symbol = "wifi_interface_names", owner = "received_wifi_names" },
+]
+
+[scopes.installed-web-owned-response-finalization]
+sources = ["ng-gateway-web/src/api/boot/opcua_server/mod.rs", "ng-gateway-web/src/response/handler.rs", "ng-gateway-web/src/response/owned.rs"]
+[[scopes.installed-web-owned-response-finalization.targets]]
+file = "ng-gateway-web/src/api/boot/opcua_server/mod.rs"
+checks = [
+  { kind = "resolve_method", symbol = "retain_response", owner = "public_certificate_info" },
+  { kind = "resolve_method", symbol = "retain_response", owner = "download_public_certificate" },
+  { kind = "resolve_method", symbol = "retain_response", owner = "export_points", count = 4 },
+]
+
+[scopes.installed-platform-network-management]
+sources = ["ng-gateway-web/src/lib.rs", "ng-gateway-web/src/api/boot/network/mod.rs", "ng-gateway-core/src/gateway/mod.rs", "ng-gateway-domain/src/ports/network.rs", "ng-gateway-core/src/network/service/mod.rs", "ng-gateway-common/src/lib.rs", "ng-gateway-xtask/src/verify/cases/contracts.rs", "ng-gateway-xtask/verification/contracts/contracts_check.py", "ng-gateway-xtask/verification/source_policy.py"]
+[[scopes.installed-platform-network-management.targets]]
+file = "ng-gateway-web/src/api/boot/network/mod.rs"
+checks = [
+  { kind = "resolve_method", symbol = "list_interfaces" },
+  { kind = "resolve_method", symbol = "get_interface" },
+  { kind = "resolve_method", symbol = "capabilities" },
+  { kind = "resolve_method", symbol = "wired_status" },
+  { kind = "resolve_method", symbol = "configure_interface" },
+  { kind = "resolve_method", symbol = "scan_wifi_result" },
+  { kind = "resolve_method", symbol = "wifi_connect_preflight" },
+  { kind = "resolve_method", symbol = "connect_wifi" },
+  { kind = "resolve_method", symbol = "disconnect_wifi" },
+  { kind = "resolve_method", symbol = "wifi_sta_status" },
+  { kind = "resolve_method", symbol = "list_saved_wifi_connections" },
+  { kind = "resolve_method", symbol = "forget_wifi" },
+  { kind = "resolve_method", symbol = "ap_status" },
+  { kind = "resolve_method", symbol = "configure_ap" },
+  { kind = "resolve_method", symbol = "start_ap" },
+  { kind = "resolve_method", symbol = "stop_ap" },
+]
+[[scopes.installed-platform-network-management.targets]]
+file = "ng-gateway-web/src/lib.rs"
+checks = [
+  { kind = "resolve_method", symbol = "capabilities" },
+  { kind = "resolve_method", symbol = "retire" },
+]
+[[scopes.installed-platform-network-management.targets]]
+file = "ng-gateway-core/src/gateway/mod.rs"
+checks = [
+  { kind = "resolve_call", symbol = "NetworkService::new" },
+]
+
+[scopes.installed-driver-catalogue-projections]
+sources = ["ng-gateway-common/src/lib.rs", "ng-gateway-web/src/api/boot/driver/mod.rs", "ng-gateway-web/src/api/boot/driver/receiver.rs", "ng-gateway-repository/src/driver/mod.rs", "ng-gateway-domain/src/ports/driver_read.rs", "ng-gateway-repository/src/driver/read.rs", "ng-gateway-repository/src/installation.rs"]
+[[scopes.installed-driver-catalogue-projections.targets]]
+file = "ng-gateway-app/src/bundles.rs"
+checks = [
+  { kind = "resolve_method", symbol = "driver_reader" },
+]
+[[scopes.installed-driver-catalogue-projections.targets]]
+file = "ng-gateway-web/src/api/boot/driver/mod.rs"
+checks = [
+  { kind = "resolve_method", symbol = "read", owner = "receive" },
+  { kind = "resolve_method", symbol = "read", owner = "uninstall" },
+  { kind = "resolve_method", symbol = "installation_source" },
+]
+[[scopes.installed-driver-catalogue-projections.targets]]
+file = "ng-gateway-web/src/api/boot/driver/receiver.rs"
+checks = [
+  { kind = "resolve_method", symbol = "visit" },
+  { kind = "resolve_method", symbol = "record" },
+]
+[[scopes.installed-driver-catalogue-projections.targets]]
+file = "ng-gateway-repository/src/driver/mod.rs"
+checks = [
+  { kind = "resolve_call", symbol = "DriverSnapshot::page" },
+  { kind = "resolve_call", symbol = "DriverSnapshot::list" },
+  { kind = "resolve_call", symbol = "DriverSnapshot::detail", owner = "read" },
+]
+
+[scopes.installed-network-startup-and-owned-command]
+sources = ["ng-gateway-web/src/lib.rs", "ng-gateway-core/src/gateway/mod.rs", "ng-gateway-core/src/network/service/mod.rs", "ng-gateway-common/src/lib.rs", "ng-gateway-domain/src/ports/network.rs", "ng-gateway-domain/src/lifecycle/mod.rs", "ng-gateway-web/src/api/boot/network/mod.rs"]
+[[scopes.installed-network-startup-and-owned-command.targets]]
+file = "ng-gateway-web/src/lib.rs"
+checks = [
+  { kind = "resolve_method", symbol = "start_network" },
+]
+[[scopes.installed-network-startup-and-owned-command.targets]]
+file = "ng-gateway-core/src/gateway/mod.rs"
+checks = [
+  { kind = "resolve_call", symbol = "NetworkService::new" },
+]
+[[scopes.installed-network-startup-and-owned-command.targets]]
+file = "ng-gateway-core/src/network/service/mod.rs"
+checks = [
+  { kind = "resolve_call", symbol = "Self::retain_wifi_input", owner = "connect_wifi" },
+  { kind = "resolve_call", symbol = "Self::retain_wifi_input", owner = "disconnect_wifi" },
+  { kind = "resolve_call", symbol = "Self::retain_wifi_input", owner = "forget_wifi" },
+]
+
+[scopes.installed-driver-registration]
+sources = ["ng-gateway-domain/src/lib.rs", "ng-gateway-domain/src/lifecycle/mod.rs", "ng-gateway-domain/src/ports/driver_read.rs", "ng-gateway-domain/src/ports/driver_registration.rs", "ng-gateway-repository/src/installation.rs", "ng-gateway-repository/src/driver/mutation/mod.rs", "ng-gateway-web/src/lib.rs", "ng-gateway-repository/src/driver/registration.rs", "ng-gateway-repository/src/writer/witness.rs"]
+[[scopes.installed-driver-registration.targets]]
+file = "ng-gateway-app/src/bundles.rs"
+checks = [
+  { kind = "resolve_method", symbol = "driver_registrations", owner = "web_startup" },
+]
+[[scopes.installed-driver-registration.targets]]
+file = "ng-gateway-web/src/api/boot/driver/mod.rs"
+checks = [
+  { kind = "resolve_method", symbol = "has_version" },
+  { kind = "resolve_method", symbol = "register", owner = "install" },
+  { kind = "resolve_method", symbol = "is_referenced" },
+]
+[[scopes.installed-driver-registration.targets]]
+file = "ng-gateway-repository/src/driver/registration.rs"
+checks = [
+  { kind = "resolve_call", symbol = "mutation::create" },
+]
+
+[scopes.installed-action-command-wiring]
+sources = ["ng-gateway-domain/src/ports/action.rs", "ng-gateway-repository/src/installation.rs", "ng-gateway-web/src/lib.rs", "ng-gateway-web/src/ingress/decode/mod.rs"]
+[[scopes.installed-action-command-wiring.targets]]
+file = "ng-gateway-web/src/api/boot/action/mod.rs"
+checks = [
+  { kind = "resolve_method", symbol = "command_exists" },
+  { kind = "resolve_method", symbol = "ids_by_device" },
+]
+[[scopes.installed-action-command-wiring.targets]]
+file = "ng-gateway-repository/src/action/read.rs"
+checks = [
+  { kind = "resolve_call", symbol = "ActionSnapshot::read_rows" },
+  { kind = "resolve_method", symbol = "transfer", owner = "ids_by_device" },
+]
+
+[scopes.installed-user-identity-check]
+sources = ["ng-gateway-domain/src/ports/user_profile.rs", "ng-gateway-repository/src/user/mod.rs", "ng-gateway-repository/src/installation.rs", "ng-gateway-web/src/lib.rs"]
+[[scopes.installed-user-identity-check.targets]]
+file = "ng-gateway-web/src/api/boot/user/mod.rs"
+checks = [
+  { kind = "resolve_method", symbol = "identity_conflicts" },
+  { kind = "resolve_method", symbol = "require_unique", owner = "create" },
+  { kind = "resolve_method", symbol = "require_unique", owner = "update" },
+]
+
+[scopes.installed-topology-conflicts]
+sources = ["ng-gateway-domain/src/ports/configuration_conflicts.rs", "ng-gateway-repository/src/configuration_conflicts.rs", "ng-gateway-repository/src/installation.rs", "ng-gateway-web/src/lib.rs"]
+[[scopes.installed-topology-conflicts.targets]]
+file = "ng-gateway-web/src/api/boot/device/mod.rs"
+checks = [
+  { kind = "resolve_method", symbol = "device_name_exists" },
+]
+[[scopes.installed-topology-conflicts.targets]]
+file = "ng-gateway-web/src/api/boot/point/mod.rs"
+checks = [
+  { kind = "resolve_method", symbol = "point_key_exists" },
+]
+[[scopes.installed-topology-conflicts.targets]]
+file = "ng-gateway-app/src/bundles.rs"
+checks = [
+  { kind = "resolve_method", symbol = "configuration_conflicts" },
+]
+
+[scopes.installed-managed-topology]
+sources = ["ng-gateway-domain/src/ports/topology.rs", "ng-gateway-domain/src/ports/channel_read.rs", "ng-gateway-domain/src/lifecycle/mod.rs", "ng-gateway-repository/src/topology.rs", "ng-gateway-repository/src/installation.rs", "ng-gateway-web/src/api/boot/topology.rs", "ng-gateway-web/src/api/boot/channel/receiver.rs", "ng-gateway-web/src/lib.rs"]
+[[scopes.installed-managed-topology.targets]]
+file = "ng-gateway-app/src/bundles.rs"
+checks = [
+  { kind = "resolve_method", symbol = "topology_reader" },
+]
+[[scopes.installed-managed-topology.targets]]
+file = "ng-gateway-repository/src/installation.rs"
+checks = [
+  { kind = "resolve_call", symbol = "SqliteTopologyReader::new" },
+]
+[[scopes.installed-managed-topology.targets]]
+file = "ng-gateway-web/src/api/boot/device/mod.rs"
+checks = [
+  { kind = "resolve_method", symbol = "device_exists" },
+]
+[[scopes.installed-managed-topology.targets]]
+file = "ng-gateway-web/src/api/boot/channel/mod.rs"
+checks = [
+  { kind = "resolve_method", symbol = "channel_exists" },
+]
+[[scopes.installed-managed-topology.targets]]
+file = "ng-gateway-web/src/api/boot/point/mod.rs"
+checks = [
+  { kind = "resolve_module_binding", name = "PointRepository", expect = "absent" },
+  { kind = "resolve_method", symbol = "points", owner = "list" },
+]
+
+[scopes.application-bundles]
+sources = ["ng-gateway-app/src/application/mod.rs", "ng-gateway-app/src/build.rs", "ng-gateway-app/src/bundles.rs", "ng-gateway-app/src/application/process/mod.rs", "ng-gateway-domain/src/lifecycle/mod.rs", "ng-gateway-bin/src/main.rs", "ng-gateway-repository/src/installation.rs", "ng-gateway-runtime/src/admission/task.rs", "ng-gateway-domain/src/lib.rs", "ng-gateway-storage/src/lib.rs"]
+[[scopes.application-bundles.targets]]
+file = "ng-gateway-app/src/application/mod.rs"
+checks = [
+  { kind = "resolve_call", symbol = "AppProcess::activate" },
+]
+[[scopes.application-bundles.targets]]
+file = "ng-gateway-app/src/build.rs"
+checks = [
+  { kind = "resolve_call", symbol = "bundles::web_startup" },
+  { kind = "resolve_call", expect_callee = { crate_root = "ng-gateway-repository/src/lib.rs", definition = "installation::SqliteRepository::open" }, symbol = "SqliteRepository::open" },
+]
+[[scopes.application-bundles.targets]]
+file = "ng-gateway-repository/src/installation.rs"
+checks = [
+  { kind = "resolve_call", expect_callee = { crate_root = "ng-gateway-storage/src/lib.rs", definition = "SqliteStorage::connect" }, symbol = "SqliteStorage::connect" },
+]
+[[scopes.application-bundles.targets]]
+file = "ng-gateway-app/src/application/process/mod.rs"
+checks = [
+  { kind = "resolve_method", symbol = "supervise" },
+  { kind = "resolve_module_binding", name = "PROCESS", expect = "absent" },
+  { kind = "resolve_call", symbol = "RuntimeTaskId::from", owner = "retain_supervisor" },
+]
+[[scopes.application-bundles.targets]]
+file = "ng-gateway-domain/src/lib.rs"
+checks = [
+  { kind = "resolve_module_binding", name = "Gateway", expect = "absent" },
+  { kind = "resolve_module_binding", name = "DbManager", expect = "absent" },
+]
+[[scopes.application-bundles.targets]]
+file = "ng-gateway-bin/src/main.rs"
+checks = [
+  { kind = "resolve_method", symbol = "into_result" },
+]
+
+[scopes.layout-production-macros]
+sources = ["ng-gateway-xtask/semantic/src/expansions.rs"]
+[[scopes.layout-production-macros.targets]]
+file = "ng-gateway-contracts/src/management/app_queue/mod.rs"
+checks = [
+  { kind = "expand_macro", symbol = "named_object", count = 3 },
+]
+[[scopes.layout-production-macros.targets]]
+file = "ng-gateway-core/src/southward/internal.rs"
+checks = [
+  { kind = "expand_macro", symbol = "thread_local" },
+]
+[[scopes.layout-production-macros.targets]]
+file = "ng-gateway-domain/src/domain/resource_quota/web_template_workbook.rs"
+checks = [
+  { kind = "expand_macro", nested_derives = true, symbol = "workbook_policy" },
+]
+[[scopes.layout-production-macros.targets]]
+file = "ng-gateway-domain/src/ports/quota_journal.rs"
+checks = [
+  { kind = "expand_macro", symbol = "quota_intent_families" },
+]
+[[scopes.layout-production-macros.targets]]
+file = "ng-gateway-models/src/control/state.rs"
+checks = [
+  { kind = "expand_macro", nested_derives = true, symbol = "control_operation_states" },
+]
+[[scopes.layout-production-macros.targets]]
+file = "ng-gateway-models/src/generation.rs"
+checks = [
+  { kind = "expand_macro", nested_derives = true, symbol = "define_generation", count = 6 },
+]
+[[scopes.layout-production-macros.targets]]
+file = "ng-gateway-repository/src/persistence/integer_enum.rs"
+checks = [
+  { kind = "expand_macro", nested_derives = true, symbol = "stored_integer", count = 11 },
+]
+[[scopes.layout-production-macros.targets]]
+file = "ng-gateway-runtime/src/admission/output.rs"
+checks = [
+  { kind = "expand_macro", symbol = "tokio::task_local" },
+]
+[[scopes.layout-production-macros.targets]]
+file = "ng-gateway-sdk/src/ffi/point_sample/mod.rs"
+checks = [
+  { kind = "expand_macro", symbol = "sample_tags", count = 5 },
+]
+[[scopes.layout-production-macros.targets]]
+file = "ng-gateway-ui-manifest/src/lib.rs"
+checks = [
+  { kind = "expand_macro", nested_derives = true, symbol = "sha256_identity", count = 2 },
+]
+[[scopes.layout-production-macros.targets]]
+file = "ng-gateway-web/src/capability/certificate.rs"
+checks = [
+  { kind = "expand_macro", symbol = "object", count = 2 },
+]
+[[scopes.layout-production-macros.targets]]
+file = "ng-gateway-web/src/ingress/decode/types.rs"
+checks = [
+  { kind = "expand_macro", symbol = "decode_json_object", count = 72, indices = [27] },
+]
+[[scopes.layout-production-macros.targets]]
+file = "ng-gateway-web/src/ingress/mod.rs"
+checks = [
+  { kind = "expand_macro", symbol = "pin_project", count = 2 },
+]

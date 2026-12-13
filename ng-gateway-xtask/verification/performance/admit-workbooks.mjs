@@ -50,7 +50,7 @@ if (dirty && (!window || preparation || singleDevice || snapshot ||
     !((dirty.scope === 'sparse_dirty' && plan.points === 1000 && dirty.changed === 1) ||
       (dirty.scope === 'fixed_dirty' && [1, 100].includes(dirty.changed))) ||
     dirty.ports.length !== 1 || !Number.isInteger(dirty.ports[0]) || dirty.ports[0] <= 0 || dirty.ports[0] > 65535 ||
-    !/^p01[0-9a-f]{16}$/.test(dirty.client_prefix))) {
+    !/^foundation[0-9a-f]{16}$/.test(dirty.client_prefix))) {
   throw new Error('Change-only delivery requires the registered fixed physical and broker coordinates');
 }
 if (window && (window.warmup_seconds !== 5 || window.measurement_seconds !== 20 || !plan.align_peer_start)) {
@@ -65,7 +65,7 @@ if (mapping && (window || preparation || !plan.align_peer_start ||
     mapping.warmup_seconds !== 5 || mapping.measurement_seconds !== 20 ||
     !/^127\.0\.0\.1:[1-9]\d{0,4}$/.test(mapping.broker) ||
     !/^[0-9a-f]{64}$/.test(mapping.broker_container) ||
-    !/^p01-mapped-[0-9a-f]{32}$/.test(mapping.topic))) {
+    !/^foundation-mapped-[0-9a-f]{32}$/.test(mapping.topic))) {
   throw new Error('Mapped JSON requires the registered single-device loopback broker workload');
 }
 if (fanout) {
@@ -74,7 +74,7 @@ if (fanout) {
     (scope === 'slow_sink' && destinations === 2 && delay === 500);
   if (!validShape || window || preparation || mapping || !plan.align_peer_start ||
       fanout.warmup_seconds !== 5 || fanout.measurement_seconds !== 20 ||
-      !/^p01[0-9a-f]{16}$/.test(fanout.client_prefix) ||
+      !/^foundation[0-9a-f]{16}$/.test(fanout.client_prefix) ||
       ports.length !== destinations || new Set(ports).size !== destinations ||
       ports.some(port => !Number.isInteger(port) || port < 1 || port > 65535)) {
     throw new Error('Delivery requires the registered independent loopback destinations');
@@ -517,7 +517,7 @@ async function capturePreparation(api, token, pid, selected, configuration) {
 }
 
 await checkArtifacts();
-const runtime = await mkdtemp(join(tmpdir(), 'ng-p01-modbus-scale-'));
+const runtime = await mkdtemp(join(tmpdir(), 'ng-foundation-modbus-scale-'));
 const port = await loopbackPort();
 const origin = `http://127.0.0.1:${port}`;
 function numericTable(path, fields) {
@@ -583,26 +583,36 @@ if (mapping && contractRole === 'candidate') {
   env.NG_GATEWAY_IMAGE_OBSERVATION_VALID = imageWitness;
   env.NG_GATEWAY_MAPPING_DELIVERY_TRACE = mappedDeliveryTrace;
 }
-if (dirty) env.NG_PHASE01_DIRTY_TRACE = dirtyTrace;
-if (nativeAbi) env.NG_PHASE01_NATIVE_ABI_TRACE = abiTrace;
-if (window || fanout || monitor || snapshot) env.NG_GATEWAY_P01_INGRESS_SAMPLES = ingress;
-if (fanout) env.NG_PHASE01_FANOUT_ACTOR_TRACE = deliveryTrace;
-if (monitor || snapshot) env.NG_PHASE01_MONITOR_TRACE = monitorTrace;
+if (dirty) env.NG_MEASURE_DIRTY_TRACE = dirtyTrace;
+if (nativeAbi) env.NG_MEASURE_NATIVE_ABI_TRACE = abiTrace;
+if (window || fanout || monitor || snapshot) env.NG_MEASURE_INGRESS_SAMPLES = ingress;
+if (fanout) env.NG_MEASURE_FANOUT_ACTOR_TRACE = deliveryTrace;
+if (monitor || snapshot) env.NG_MEASURE_MONITOR_TRACE = monitorTrace;
 if (snapshot) {
-  env.NG_PHASE01_SNAPSHOT_PUBLICATIONS = snapshotPublications;
-  env.NG_PHASE01_SNAPSHOT_READERS = snapshotReads;
+  env.NG_MEASURE_SNAPSHOT_PUBLICATIONS = snapshotPublications;
+  env.NG_MEASURE_SNAPSHOT_READERS = snapshotReads;
 }
 if (preparation) {
   await markPreparation('off');
-  env.NG_GATEWAY_P01_COLLECTION_PREPARE_PHASE = preparationMarker;
-  env.NG_GATEWAY_P01_COLLECTION_PREPARE_TSV = preparationTrace;
-  if (preparation.image_allocations) env.NG_GATEWAY_P01_COLLECTION_IMAGE_TSV = preparationImageTrace;
+  env.NG_MEASURE_COLLECTION_PREPARE_PHASE = preparationMarker;
+  env.NG_MEASURE_COLLECTION_PREPARE_TSV = preparationTrace;
+  if (preparation.image_allocations) env.NG_MEASURE_COLLECTION_IMAGE_TSV = preparationImageTrace;
 }
 if (mapping) {
   await writeFile(codecTrace, '', { flag: 'wx', mode: 0o600 });
   await writeFile(allocatorTrace, '', { flag: 'wx', mode: 0o600 });
-  env.NG_PHASE01_MAPPING_OBSERVATION = codecTrace;
-  env.NG_PHASE01_MAPPING_ALLOCATION_TRACE = allocatorTrace;
+  env.NG_MEASURE_MAPPING_OBSERVATION = codecTrace;
+  env.NG_MEASURE_MAPPING_ALLOCATION_TRACE = allocatorTrace;
+}
+if (contractRole === 'baseline') {
+  // These names are part of the immutable historical observer protocol.
+  for (const [key, value] of Object.entries(env)) {
+    if (!key.startsWith('NG_MEASURE_')) continue;
+    const signal = key.slice('NG_MEASURE_'.length);
+    const prefix = /^(INGRESS_SAMPLES|COLLECTION_)/.test(signal) ? 'NG_GATEWAY_P01_' : 'NG_PHASE01_';
+    env[prefix + signal] = value;
+    delete env[key];
+  }
 }
 const child = spawn(plan.host.path, ['--config', cfg], { cwd: runtime, env, stdio: ['ignore', log.fd, log.fd] });
 const gateway = { child, done: outcome(child) };
@@ -667,7 +677,7 @@ try {
       peer = relay.coordinates;
       if (preparation) relay.release();
     }
-    const name = `p01-scale-${input.channel}`;
+    const name = `foundation-scale-${input.channel}`;
     const configuration = {
       name, driverId: driver.id, collectionType: 1, period: plan.period_ms, reportType: singleDevice || snapshot ? 1 : 0,
       connectionPolicy: { connectTimeoutMs: 1000, readTimeoutMs: fieldReadTimeoutMs, writeTimeoutMs: 1000 },

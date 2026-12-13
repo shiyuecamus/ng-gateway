@@ -65,7 +65,7 @@ def qualify(executable, workspace):
         records = [json.loads(path.read_bytes()) for path in logs.glob("rustc-*.json")]
         assert len(records) == (1 if should_fail else 2), (name, records, result.stderr)
         for record in records:
-            assert record["phase"] == "P01" and record["package"] == "lint-receipt-fixture"
+            assert record["suite"] == "foundation" and record["package"] == "lint-receipt-fixture"
             assert record["package_directory"] == "" and record["crate_name"] == "lint_receipt_fixture"
             assert Path(record["compiler"]).stem == ("clippy-driver" if operation == "clippy" else "rustc")
             assert record["lint_registry_sha256"] == hashlib.sha256(lint_help.read_bytes()).hexdigest()

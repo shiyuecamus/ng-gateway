@@ -34,7 +34,7 @@ def observer_inputs(registry):
         *(BENCHMARK.with_name(name) for name in ("native_abi.py", "observe_zero_rules.py", "ingress.py",
                                                 "observe_mapped_json.py", "observe_monitor.py", "stage_observer.py")),
         PROTOCOL_TESTS / "fixtures/peers/modbus_tcp.c",
-        ROOT / registry["baseline_reference"]["observer_sources"][SCOPE],
+        Path(__file__).with_name("stage_observer.py"),
     }
 
 
@@ -107,7 +107,7 @@ def measured_pairs(work, index, registry, *, replay):
 
 def summarize(index, pairs, registry):
     return {
-        "phase": "P01", "scope": SCOPE, "points": index["points"], "profile": registry["host_profile"],
+        "suite": "foundation", "scope": SCOPE, "points": index["points"], "profile": registry["host_profile"],
         "source_sha256": index["source_sha256"]["candidate"], "baseline_commit": index["baseline_commit"],
         "baseline_source_sha256": index["source_sha256"]["baseline"],
         "baseline_overlay_sha256": index["baseline_overlay_sha256"], "compiler": index["compiler"],

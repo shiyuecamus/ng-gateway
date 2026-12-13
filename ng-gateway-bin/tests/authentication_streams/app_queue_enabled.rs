@@ -20,11 +20,11 @@ use tempfile::TempDir;
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
-const IMAGE: &str = "NG_PHASE01_APP_QUEUE_OPCUA_IMAGE";
-const IMAGE_SHA: &str = "NG_PHASE01_APP_QUEUE_OPCUA_SHA256";
-const PROOF: &str = "NG_PHASE01_APP_QUEUE_ENABLED_PROOF";
+const IMAGE: &str = "NG_TEST_APP_QUEUE_OPCUA_IMAGE";
+const IMAGE_SHA: &str = "NG_TEST_APP_QUEUE_OPCUA_SHA256";
+const PROOF: &str = "NG_TEST_APP_QUEUE_ENABLED_PROOF";
 const PLUGIN: &str = "opcua-server";
-const APPLICATION_URI: &str = "urn:ng-gateway:phase01:enabled-queue";
+const APPLICATION_URI: &str = "urn:ng-gateway:foundation:enabled-queue";
 const OPERATOR: &str = "scoped_queue_operator";
 const ROLE: &str = "SCOPED_QUEUE_OPERATOR";
 const INITIAL: &str = "Initial isolated queue operator 123";
@@ -184,8 +184,8 @@ async fn discover(endpoint: &str, pki: &Path) -> TestResult {
         .ok_or("test peer budget overflow")?;
     let client = ClientBuilder::new(pki, ByteBudget::try_new(total)?)
         .application_name("Independent app queue discovery")
-        .application_uri("urn:ng-gateway:phase01:queue-observer")
-        .product_uri("urn:ng-gateway:phase01:queue-observer")
+        .application_uri("urn:ng-gateway:foundation:queue-observer")
+        .product_uri("urn:ng-gateway:foundation:queue-observer")
         .create_sample_keypair(false)
         .trust_server_certs(false)
         .verify_server_certs(true)
@@ -256,8 +256,8 @@ async fn exercise_enabled_queue(reopen: bool) -> TestResult {
                     "bind_addr": address,
                     "advertised_endpoints": [endpoint],
                     "application_uri": APPLICATION_URI,
-                    "product_uri": "urn:ng-gateway:phase01",
-                    "namespace_uri": "urn:ng-gateway:phase01:enabled-queue:points",
+                    "product_uri": "urn:ng-gateway:foundation",
+                    "namespace_uri": "urn:ng-gateway:foundation:enabled-queue:points",
                     "allow_no_security_endpoint": true
                 },
                 "retryPolicy": RetryPolicy::default(),

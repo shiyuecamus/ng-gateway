@@ -253,6 +253,7 @@ unsafe extern "C" fn execute(
             return Err(NG_STATUS_EXPIRED);
         }
         // The synchronous job cannot retain the borrowed cancellation outside this scope.
+        // SAFETY: The job borrows the callback and cancellation context only for this synchronous call.
         let cancelled = || unsafe { cancelled(context.cancellation_context) != 0 };
         let scope = CompileContext::new(deadline, pending.bytes, pending.work, &cancelled);
         scope.check().map_err(compile_status)?;

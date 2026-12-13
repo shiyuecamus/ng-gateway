@@ -5,12 +5,11 @@ import json
 import os
 from pathlib import Path
 import re
-import subprocess
 
 from build_receipt import (BuildReceipt, build_events, external_inputs, input_paths,
                            source_identity, toolchain, workspace_inputs)
 from check import ROOT, digest, gate_source_items, require, source_bindings_identity
-from system.baseline import cargo_targets, read_json
+from catalogue import REGISTRY, catalogue, cargo_targets, read_json
 from execution import run_recorded
 
 WORKER_TIMEOUT = 2400
@@ -85,16 +84,6 @@ def artifact_paths(output, selected, target_directory):
     return paths
 
 
-def listed_cases(output):
-    """Collect the exact case identifiers reported by libtest for this artifact."""
-    names = []
-    for line in output.read_text().splitlines():
-        if match := LIBTEST_CASE.fullmatch(line):
-            names.append(match["name"])
-    require(names and len(set(names)) == len(names), "Libtest listed zero or duplicate test names")
-    return set(names)
-
-
 def verify_case(output, name):
     """Accept only one actual successful execution of this exact required test."""
     lines = output.read_text().splitlines()
@@ -118,10 +107,9 @@ def verify_case(output, name):
             and intervening.count("ok") == 1)
 
 
-def run_cases(directory, gate, cases, required_inputs, *, all_features=True, phase="P01"):
+def run_cases(directory, gate, cases, required_inputs, *, all_features=True, suite="foundation"):
     """Build the actual Cargo packages, enumerate cases, and retain every outcome."""
     bindings = current_packages(directory, cases)
-    roots = {key: Path(package["manifest_path"]).parent for key, (package, _) in bindings.items()}
     paths = input_paths() | required_inputs
     paths.update(ROOT / case["source"] for case in cases)
     paths.update(target.source for _, target in bindings.values())
@@ -129,15 +117,9 @@ def run_cases(directory, gate, cases, required_inputs, *, all_features=True, pha
 
     sources = workspace_inputs(directory / "source-tree-before", paths)
     def binding_identity():
-        if phase == "P01":
+        if suite == "foundation":
             return source_bindings_identity()
-        phase_registries = {
-            "P03": "ng-gateway-xtask/verification/system/lifecycle-cases.json",
-            "P05": "ng-gateway-xtask/verification/system/phase-five-cases.json",
-            "P06": "ng-gateway-xtask/verification/system/phase-six-cases.json",
-        }
-        require(phase in phase_registries, f"Unknown system case phase: {phase}")
-        return digest(ROOT / phase_registries[phase])
+        return source_identity({path.name: digest(path) for path in REGISTRY.parent.glob("*.rs")})
 
     source_bindings = binding_identity()
     selectors = [part for package in sorted({key[0] for key in bindings}) for part in ("-p", package)]
@@ -152,7 +134,7 @@ def run_cases(directory, gate, cases, required_inputs, *, all_features=True, pha
     features = ["--all-features"] if all_features else []
     build = ["cargo", "test", "--locked", "--release", *features, "--no-run",
              "--message-format=json-render-diagnostics", "-j", "2", *selectors, *target_selectors]
-    receipt = BuildReceipt.load(directory) if phase == "P01" else None
+    receipt = BuildReceipt.load(directory) if suite == "foundation" else None
     if receipt is None:
         status, events = run_recorded(build, directory / "cargo-artifacts", timeout=WORKER_TIMEOUT - 600)
         require(status == 0, "The current test build failed")
@@ -178,28 +160,19 @@ def run_cases(directory, gate, cases, required_inputs, *, all_features=True, pha
     binaries = artifact_inputs()
     if receipt is not None:
         receipt.verify_executables(binaries)
-    inventory = {}
-    for key, path in artifacts.items():
-        status, output = run_recorded([str(path), "--list", "--format", "terse"],
-                                      directory / f"list-{key[0]}-{key[1]}", cwd=roots[key])
-        require(status == 0, f"Could not enumerate system tests for {key}")
-        inventory[key] = listed_cases(output)
-    rows = []
-    for case in cases:
-        key = case["package"], case["target"]
-        path = artifacts[key]
-        outcome = "MISSING"
-        if case["name"] in inventory[key]:
-            try:
-                status, output = run_recorded(
-                    [str(path), case["name"], "--exact", "--test-threads=1"],
-                    directory / f"case-{case['id']}", cwd=roots[key], environment=cargo_test_environment(by_case[key]),
-                )
-            except subprocess.TimeoutExpired:
-                outcome = "TIMEOUT"
-            else:
-                outcome = "FAILED" if status else ("PASSED" if verify_case(output, case["name"]) else "NO_PASS")
-        rows.append({**case, "state": outcome, "artifact": str(path), "artifact_sha256": binaries[path]})
+    selected = [{"package": key[0], "target": key[1], "package_id": package["id"],
+                 "source": str(unit.source), "manifest": package["manifest_path"],
+                 "programs": {name: str(path) for name, path in by_case[key].items()}}
+                for key, (package, unit) in bindings.items()]
+    with (directory / "bindings.json").open("x") as manifest:
+        json.dump(selected, manifest)
+    rows = catalogue(suite if gate == "system" else gate, directory)
+    require(len(rows) == len(cases), "Unexpected result count")
+    for case, row in zip(cases, rows, strict=True):
+        key = (case["package"], case["target"])
+        require(all(row.get(name) == value for name, value in case.items())
+                and row["artifact"] == str(artifacts[key]) and row["artifact_sha256"] == binaries[artifacts[key]],
+                "Case runner disagrees with the original Cargo selection")
     require(sources == workspace_inputs(directory / "source-tree-after", paths)
             and binaries == artifact_inputs() and source_bindings == binding_identity(),
             "System verification inputs changed during execution")
@@ -209,14 +182,14 @@ def run_cases(directory, gate, cases, required_inputs, *, all_features=True, pha
         require(identity["external_inputs"] == external_inputs(), "Test build external inputs changed")
     passed = [row for row in rows if row["state"] == "PASSED"]
     items, missing = {}, []
-    if phase == "P01":
+    if suite == "foundation":
         items, missing = gate_source_items(gate, {
             row["id"]: {key: row[key] for key in ("state", "package", "target", "name",
                                                  "artifact", "artifact_sha256")}
             for row in rows
         })
     return {
-        "phase": phase, "selected_profile": "release",
+        "suite": suite, "selected_profile": "release",
         "feature_selection": identity["feature_selection"], "build": identity,
         "cargo_target_selectors": target_selectors, "source_scope": "workspace_rust_and_cargo",
         "inputs_sha256": sources,

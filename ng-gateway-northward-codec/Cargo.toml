@@ -21,3 +21,6 @@ tracing.workspace = true
 [dev-dependencies]
 ng-gateway-error.workspace = true
 tokio-util.workspace = true
+
+[lints]
+workspace = true

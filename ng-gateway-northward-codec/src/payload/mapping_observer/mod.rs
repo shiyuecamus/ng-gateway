@@ -1,9 +1,7 @@
 //! Capture the measured mapped encoder stages in isolated native benchmark images.
 
 use crate::observation::TraceFile;
-use ng_gateway_sdk::{
-    delivery_view::DeliveryView, ffi::allocation_observation::ImageAllocationScope,
-};
+use ng_gateway_sdk::{delivery_view::DeliveryView, measurement::ImageAllocationScope};
 use std::{
     fmt::Arguments,
     fs::File,
@@ -17,7 +15,7 @@ use std::{
     time::Instant,
 };
 
-static TRACE: TraceFile = TraceFile::new("NG_PHASE01_MAPPING_OBSERVATION");
+static TRACE: TraceFile = TraceFile::new("NG_MEASURE_MAPPING_OBSERVATION");
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static PLAN_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static ORIGIN: OnceLock<Instant> = OnceLock::new();

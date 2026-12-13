@@ -12,8 +12,7 @@ import sqlite3
 import subprocess
 from tempfile import TemporaryDirectory
 import time
-from urllib.error import URLError
-from urllib.request import urlopen
+from http.client import HTTPConnection, HTTPException
 from uuid import uuid4
 
 
@@ -74,11 +73,16 @@ def original_pid(run_state, host):
 
 
 def probe(port, kind):
+    """Contact only the owned loopback socket, regardless of inherited proxy settings."""
+    connection = HTTPConnection("127.0.0.1", port, timeout=2)
     try:
-        with urlopen(f"http://127.0.0.1:{port}/health/{kind}", timeout=2) as response:
+        connection.request("GET", f"/health/{kind}")
+        with connection.getresponse() as response:
             return response.status == 200 and response.read(3) == b"OK"
-    except (TimeoutError, URLError):
+    except (OSError, HTTPException):
         return False
+    finally:
+        connection.close()
 
 
 def records(database):
@@ -95,7 +99,7 @@ def cleanup(name):
 def exercise(host, unit_file, validator, work, *, stop_for_watchdog=False):
     properties = unit_policy(unit_file)
     port, config, database = install(host, validator, work)
-    name = f"ng-p03-{uuid4().hex}.service"
+    name = f"ng-lifecycle-{uuid4().hex}.service"
     ctl = ("systemctl", "--user")
     observed = ("MainPID", "ActiveState", "SubState", "NRestarts", "WatchdogTimestampMonotonic",
                 "WatchdogUSec", "TimeoutStartUSec", "TimeoutStopUSec", "Result", "Type", "NotifyAccess")
@@ -122,7 +126,7 @@ def exercise(host, unit_file, validator, work, *, stop_for_watchdog=False):
         first = state()
         pid = original_pid(first, host)
         if not (pid and first["ActiveState"] == "active" and first["SubState"] == "running" and probe(port, "ready")):
-            raise ValueError("Systemd readiness and the HTTP owner disagree")
+            raise ValueError(f"Systemd readiness and the HTTP owner disagree: {first}, owned pid={pid}")
         baseline = records(database)
         inode = database.stat().st_ino
         footprint = threads(pid)
@@ -174,8 +178,8 @@ def verify_deadline(host, unit_file, validator, work, *, startup):
     properties["Restart"] = "no"
     port, config, database = install(host, validator, work)
     inode = database.stat().st_ino
-    name = f"ng-p03-limit-{uuid4().hex}.service"
-    recovery = f"ng-p03-recovery-{uuid4().hex}.service"
+    name = f"ng-lifecycle-limit-{uuid4().hex}.service"
+    recovery = f"ng-lifecycle-recovery-{uuid4().hex}.service"
     keys = ("MainPID", "ActiveState", "SubState", "TimeoutStartUSec", "TimeoutStopUSec", "WatchdogUSec",
             "Result", "ExecMainCode", "ExecMainStatus")
 
@@ -266,7 +270,7 @@ def main():
     parser.add_argument("--case", choices=("lifecycle", "watchdog", "startup-deadline", "shutdown-deadline"),
                         default="lifecycle")
     args = parser.parse_args()
-    with TemporaryDirectory(prefix="ng-p03-systemd-") as directory:
+    with TemporaryDirectory(prefix="ng-lifecycle-systemd-") as directory:
         inputs = (args.host.resolve(strict=True), args.unit.resolve(strict=True),
                   args.validator.resolve(strict=True), Path(directory))
         if args.case in ("startup-deadline", "shutdown-deadline"):

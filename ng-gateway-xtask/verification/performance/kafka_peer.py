@@ -26,7 +26,7 @@ def kafka_command(owner, tool, *arguments, timeout=30, check=True, stdout=subpro
 @contextmanager
 def kafka_peer(*, restartable=False):
     """Own a resource-limited KRaft broker with no mounts or public listener."""
-    owner = "ng-p01-mapped-" + uuid4().hex
+    owner = "ng-foundation-mapped-" + uuid4().hex
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         local_port = listener.getsockname()[1]
@@ -53,7 +53,7 @@ def kafka_peer(*, restartable=False):
         "--health-interval", "2s", "--health-timeout", "3s", "--health-retries", "30",
     ]
     started = subprocess.run(
-        ["docker", "run", *lifecycle, "--detach", "--name", owner, "--label", "io.ng-gateway.p01=mapped-json",
+        ["docker", "run", *lifecycle, "--detach", "--name", owner, "--label", "io.ng-gateway.foundation=mapped-json",
          "--cpus", "2", "--memory", "2g", "--publish", f"127.0.0.1:{local_port}:{PORT}",
          *(arg for item in environment.items() for arg in ("--env", "=".join(item))), IMAGE],
         capture_output=True, check=True, timeout=90, text=True,
@@ -61,7 +61,7 @@ def kafka_peer(*, restartable=False):
     identity = started.stdout.strip()
     try:
         details = json.loads(subprocess.check_output(["docker", "inspect", identity], timeout=15))[0]
-        require(details["Config"]["Image"] == IMAGE and details["Config"]["Labels"]["io.ng-gateway.p01"] == "mapped-json"
+        require(details["Config"]["Image"] == IMAGE and details["Config"]["Labels"]["io.ng-gateway.foundation"] == "mapped-json"
                 and details["NetworkSettings"]["Ports"][f"{PORT}/tcp"] ==
                 [{"HostIp": "127.0.0.1", "HostPort": str(local_port)}],
                 "The actual broker does not have the registered image or private loopback binding")

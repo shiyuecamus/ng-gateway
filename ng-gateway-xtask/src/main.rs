@@ -1,12 +1,10 @@
-use crate::architecture::{
-    authored::{self, Inspection},
-    compiler_audit,
-};
+#![forbid(unsafe_code)]
+use crate::{architecture::compiler_audit, sdk::Action, verify::Check};
 use anyhow::{Context, Result as AnyhowResult};
 use build_artifacts::{BuildManifest, BuildOutput};
 use build_cohort::{BuildPublication, CohortKind, PublishedBuild};
 use build_inputs::BuildInputs;
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand};
 use ng_gateway_ui_artifact::{UiArtifactStore, UiBuildLimits};
 use std::{
     collections::BTreeSet,
@@ -22,8 +20,10 @@ mod build_cohort;
 mod build_environment;
 mod build_inputs;
 mod protocol_boundary;
+mod sdk;
 mod sdk_public_paths;
 mod test_layout;
+mod verify;
 
 #[derive(Parser)]
 #[command(name = "ng-gateway-xtask")]
@@ -35,35 +35,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Evaluate the Phase-01 engineering policy against the workspace inputs.
-    Architecture {
+    /// Validate engineering, system, deployment and performance contracts.
+    Verify {
         #[command(subcommand)]
-        command: ArchitectureCommand,
+        command: Check,
     },
-    /// Validate deployed configuration with the Gateway startup parser.
-    Config {
+    /// Stage, consume or publish the four SDK packages and their reference image.
+    Sdk {
         #[command(subcommand)]
-        command: ConfigCommand,
-    },
-    /// Verify the management and plugin wire contracts.
-    Contracts {
-        #[command(subcommand)]
-        command: ContractsCommand,
-    },
-    /// Verify SQLite boot and repository schema behavior.
-    Schema {
-        #[command(subcommand)]
-        command: SchemaCommand,
-    },
-    /// Execute the required system scenarios for an implementation phase.
-    System {
-        #[command(subcommand)]
-        command: SystemCommand,
-    },
-    /// Execute the performance workloads for an implementation phase.
-    Performance {
-        #[command(subcommand)]
-        command: PerformanceCommand,
+        command: Action,
     },
     /// Publish an existing public UI dist as an immutable build input.
     StageUi {
@@ -184,76 +164,6 @@ enum Commands {
     },
 }
 
-#[derive(Subcommand)]
-enum ArchitectureCommand {
-    /// Report architecture findings and incomplete policy coverage.
-    Check {
-        #[arg(long, value_enum, default_value_t = ArchitectureFormat::Text)]
-        format: ArchitectureFormat,
-    },
-    /// Audit function ownership and pending source-bound architecture reviews.
-    AuditFunctions {
-        #[arg(long, value_enum, default_value_t = ArchitectureFormat::Text)]
-        format: ArchitectureFormat,
-        #[arg(long)]
-        require_reviewed: bool,
-    },
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum ArchitectureFormat {
-    Text,
-    Json,
-}
-
-#[derive(Subcommand)]
-enum ConfigCommand {
-    /// Run configuration tests and the deployment renderers.
-    Check,
-}
-
-#[derive(Subcommand)]
-enum ContractsCommand {
-    /// Run the registered wire contract cases against current code.
-    Check,
-}
-
-#[derive(Subcommand)]
-enum SchemaCommand {
-    /// Run the registered SQLite cases against the current product crates.
-    Verify,
-}
-
-#[derive(Subcommand)]
-enum SystemCommand {
-    /// Run actual Cargo system cases and record their terminal outcomes.
-    Verify {
-        #[arg(long, value_enum)]
-        phase: VerificationPhase,
-    },
-}
-
-#[derive(Subcommand)]
-enum PerformanceCommand {
-    /// Execute the actual performance tests and retain their raw measurements.
-    Run {
-        #[arg(long, value_enum)]
-        phase: VerificationPhase,
-    },
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum VerificationPhase {
-    #[value(name = "P01")]
-    P01,
-    #[value(name = "P03")]
-    P03,
-    #[value(name = "P05")]
-    P05,
-    #[value(name = "P06")]
-    P06,
-}
-
 /// Arguments for the `xtask build` command.
 ///
 /// Clippy note:
@@ -291,56 +201,8 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
 
     let result = match cli.command {
-        Commands::Architecture {
-            command: ArchitectureCommand::Check { format },
-        } => workspace_root().and_then(|root| {
-            authored::check(
-                &root,
-                Inspection::Architecture {
-                    json: matches!(format, ArchitectureFormat::Json),
-                },
-            )
-        }),
-        Commands::Architecture {
-            command:
-                ArchitectureCommand::AuditFunctions {
-                    format,
-                    require_reviewed,
-                },
-        } => workspace_root().and_then(|root| {
-            authored::check(
-                &root,
-                Inspection::FunctionAudit {
-                    json: matches!(format, ArchitectureFormat::Json),
-                    require_reviewed,
-                },
-            )
-        }),
-        Commands::Config {
-            command: ConfigCommand::Check,
-        } => run_verifier("contracts/config_check.py", &[]),
-        Commands::Contracts {
-            command: ContractsCommand::Check,
-        } => run_verifier("contracts/contracts_check.py", &[]),
-        Commands::Schema {
-            command: SchemaCommand::Verify,
-        } => run_verifier("contracts/schema_verify.py", &[]),
-        Commands::System {
-            command: SystemCommand::Verify { phase },
-        } => match phase {
-            VerificationPhase::P01 => run_verifier("system/verify_foundation.py", &[]),
-            VerificationPhase::P03 => run_verifier("system/verify_lifecycle.py", &[]),
-            VerificationPhase::P05 => run_verifier("system/verify_phase_five.py", &[]),
-            VerificationPhase::P06 => run_verifier("system/verify_phase_six.py", &[]),
-        },
-        Commands::Performance {
-            command: PerformanceCommand::Run { phase },
-        } => match phase {
-            VerificationPhase::P01 => run_verifier("performance/verify.py", &[]),
-            VerificationPhase::P03 => run_verifier("performance/verify.py", &["--phase", "P03"]),
-            VerificationPhase::P05 => run_verifier("performance/verify_phase_five.py", &[]),
-            VerificationPhase::P06 => run_verifier("performance/verify_phase_six.py", &[]),
-        },
+        Commands::Verify { command } => command.run(),
+        Commands::Sdk { command } => command.run(),
         Commands::StageUi { dist_dir, out_dir } => workspace_root().and_then(|root| {
             let input = if dist_dir.is_absolute() {
                 dist_dir
@@ -439,6 +301,7 @@ fn run_verifier(script: &str, arguments: &[&str]) -> AnyhowResult<()> {
     let root = workspace_root()?;
     let status = Command::new("python3.13")
         .arg("-B")
+        .env("NG_GATEWAY_VERIFIER", env::current_exe()?)
         .arg(root.join("ng-gateway-xtask/verification").join(script))
         .args(arguments)
         .current_dir(root)

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use anyhow::Result as AnyhowResult;
 use tracing::Level;
 #[path = "support/template_metadata.rs"]

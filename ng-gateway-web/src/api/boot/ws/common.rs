@@ -1,7 +1,8 @@
 //! Shared flow control: one unacknowledged latest-state batch and no detached writers.
+#[cfg(ng_measurement)]
+use crate::observation::Monitor;
 use crate::{
     ingress,
-    observation::Monitor,
     response::error::WebError,
     streams::{
         traffic::{AcknowledgementSlot, StreamTraffic, TrafficPeak, TrafficRefusal},
@@ -60,6 +61,7 @@ pub(super) struct Connection {
     pub state: Data<ManagementServices>,
     endpoint: Endpoint,
     inflight: Option<AcknowledgementWait>,
+    #[cfg(ng_measurement)]
     observed_monitor: Option<Monitor>,
     admission: StreamAdmission,
     authority: Arc<dyn AuthenticationAuthority>,
@@ -108,6 +110,7 @@ async fn admit_when_ready<S: Sink<Message> + Unpin>(
 }
 
 impl Connection {
+    #[cfg(ng_measurement)]
     pub(super) fn record_subscription(&mut self, label: &str) {
         self.observed_monitor = Monitor::subscribed(label, || {
             self.admission.session.principal.credential_generation
@@ -119,7 +122,7 @@ impl Connection {
     }
 
     /// Lock-free effective permission projection against the published immutable policy snapshot
-    /// (zero mutex locking and zero SQLite I/O on the WS hot path, P06.16/18/20).
+    /// (zero mutex locking and zero SQLite I/O on the WS hot path, delivery.16/18/20).
     pub(super) fn effective_projection(
         &self,
         permission: &Permission,
@@ -215,8 +218,10 @@ impl Connection {
             ));
         }
         let sequence = batch.sequence;
+        #[cfg(ng_measurement)]
         let measured = self.observed_monitor.map(|monitor| (monitor, batch.count));
         let text = batch.finish()?;
+        #[cfg(ng_measurement)]
         if let Some((monitor, count)) = measured {
             monitor.encoded(sequence, count, text.len(), text.capacity());
         }
@@ -395,6 +400,7 @@ impl Connection {
                                     return Err(frame_error());
                                 }
                                 self.inflight = None;
+                                #[cfg(ng_measurement)]
                                 if let Some(monitor) = self.observed_monitor {
                                     monitor.acknowledged(parsed);
                                 }
@@ -437,7 +443,7 @@ impl Connection {
         let Some(deadline) = Instant::now().checked_add(self.state.streams.close_timeout) else {
             return;
         };
-        let retired = if time::timeout_at(deadline.into(), self.session.close(Some(reason)))
+        let _retired = if time::timeout_at(deadline.into(), self.session.close(Some(reason)))
             .await
             .is_ok_and(|result| result.is_ok())
         {
@@ -448,8 +454,9 @@ impl Connection {
         } else {
             false
         };
+        #[cfg(ng_measurement)]
         if let Some(monitor) = self.observed_monitor {
-            monitor.closed(failed, retired, self.sequence);
+            monitor.closed(failed, _retired, self.sequence);
         }
     }
 }
@@ -508,6 +515,7 @@ where
         expires: Instant::now() + Duration::from_secs(remaining),
         sequence: 0,
         inflight: None,
+        #[cfg(ng_measurement)]
         observed_monitor: None,
         rate_window: Instant::now(),
         messages_received: 0,

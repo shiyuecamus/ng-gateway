@@ -445,14 +445,17 @@ impl PlatformNetworkManager for MacosNetworkManager {
             let client = unsafe { CWWiFiClient::sharedWiFiClient() };
             let iface = if let Some(name) = name {
                 let ns = NSString::from_str(&name);
+                // SAFETY: The retained client and borrowed NSString live until the named interface is retained.
                 unsafe { client.interfaceWithName(Some(&ns)) }.ok_or_else(|| {
                     NetworkError::InterfaceNotFound(format!("Wi-Fi interface '{name}' not found"))
                 })?
             } else {
+                // SAFETY: The client remains retained while CoreWLAN returns its optional default interface.
                 unsafe { client.interface() }.ok_or_else(|| {
                     NetworkError::InterfaceNotFound("No Wi-Fi interface".to_owned())
                 })?
             };
+            // SAFETY: The interface remains retained through the synchronous scan and error conversion.
             let scan_set: Retained<NSSet<CWNetwork>> = unsafe {
                 iface.scanForNetworksWithSSID_error(None)
             }
@@ -461,6 +464,7 @@ impl PlatformNetworkManager for MacosNetworkManager {
                 reason: format!("{error}"),
             })?;
             receiving.check().map_err(NGError::network_admission)?;
+            // SAFETY: The interface remains retained while its optional SSID is acquired.
             let current_ssid = unsafe { iface.ssid() }
                 .map(|ssid| received_ns_text(receiving, &ssid))
                 .transpose()?;
@@ -499,24 +503,28 @@ impl PlatformNetworkManager for MacosNetworkManager {
     ) -> NGResult<RequestInput<WifiStaStatus>> {
         info!(ssid = %request.ssid, bssid = ?request.bssid, "Connecting to Wi-Fi via CoreWLAN");
 
-        // Phase 1: Scan for the target network and connect via CoreWLAN.
+        // Scan for the target network and connect via CoreWLAN.
         let connect_iface_name = platform::native_input(request.clone(), |request| {
             let ssid = &request.ssid;
             let password = &request.password;
             let bssid = &request.bssid;
             let iface_name = &request.interface_name;
+            // SAFETY: The linked CoreWLAN class returns a retained client inside this autorelease pool.
             let client = unsafe { CWWiFiClient::sharedWiFiClient() };
             let iface = if let Some(name) = iface_name {
                 let ns = NSString::from_str(name);
+                // SAFETY: The retained client and borrowed NSString live until the named interface is retained.
                 unsafe { client.interfaceWithName(Some(&ns)) }.ok_or(
                     NetworkError::InterfaceNotFound(format!("Wi-Fi interface '{name}' not found")),
                 )?
             } else {
+                // SAFETY: The client remains retained while CoreWLAN returns its optional default interface.
                 unsafe { client.interface() }.ok_or(NetworkError::InterfaceNotFound(
                     "No Wi-Fi interface".to_string(),
                 ))?
             };
 
+            // SAFETY: The live interface owns the name until the returned string is retained.
             let native_name = unsafe { iface.interfaceName() };
             let resolved_name = request
                 .derive(|| {
@@ -534,8 +542,10 @@ impl PlatformNetworkManager for MacosNetworkManager {
                 .value;
 
             // Ensure Wi-Fi power is on.
+            // SAFETY: The retained interface is queried synchronously on the platform worker.
             let power_on = unsafe { iface.powerOn() };
             if !power_on {
+                // SAFETY: The interface outlives the call and the binding manages the error out-parameter.
                 unsafe { iface.setPower_error(true) }.map_err(|e| {
                     NetworkError::WifiError(format!("Failed to enable Wi-Fi power: {e}"))
                 })?;
@@ -543,6 +553,7 @@ impl PlatformNetworkManager for MacosNetworkManager {
 
             // Scan to find the target network.
             let ssid_data = NSData::with_bytes(ssid.as_bytes());
+            // SAFETY: The interface remains retained through the synchronous scan and error conversion.
             let scan_set: Retained<NSSet<CWNetwork>> = unsafe {
                 iface.scanForNetworksWithSSID_error(Some(&ssid_data))
             }
@@ -569,6 +580,7 @@ impl PlatformNetworkManager for MacosNetworkManager {
             let mut target = networks.first();
             if let Some(target_bssid) = bssid {
                 for network in networks.iter() {
+                    // SAFETY: The scan collection retains this network while its BSSID is copied.
                     if let Some(native_bssid) = unsafe { network.bssid() } {
                         let mut credit =
                             ByteLease::new(request.origin().allocation_budget().clone());
@@ -591,6 +603,7 @@ impl PlatformNetworkManager for MacosNetworkManager {
 
             // Connect using CoreWLAN native API.
             let ns_password = password.as_deref().map(NSString::from_str);
+            // SAFETY: The selected network, interface and optional password stay live throughout association.
             unsafe { iface.associateToNetwork_password_error(target, ns_password.as_deref()) }
                 .map_err(|e| {
                     NetworkError::WifiError(format!("CoreWLAN association failed: {e}"))
@@ -600,7 +613,7 @@ impl PlatformNetworkManager for MacosNetworkManager {
         })
         .await?;
 
-        // Phase 2: Poll until the association is confirmed and IP is ready.
+        // Poll until the association is confirmed and IP is ready.
         let connect_deadline = Instant::now() + Duration::from_secs(15);
         let mut status = loop {
             let current = self
@@ -619,7 +632,7 @@ impl PlatformNetworkManager for MacosNetworkManager {
             time::sleep(Duration::from_millis(500)).await;
         };
 
-        // Phase 3: Apply static IP if requested.
+        // Apply static IP if requested.
         if let Some(ref ip_config) = request.ip_config {
             self.configure_interface(&connect_iface_name, ip_config, &request.context())
                 .await?;
@@ -640,17 +653,21 @@ impl PlatformNetworkManager for MacosNetworkManager {
         info!(interface = ?request.interface_name, "Disconnecting Wi-Fi via CoreWLAN");
 
         let completed = platform::native_input(request, |request| {
+            // SAFETY: The linked CoreWLAN class returns a retained client inside this autorelease pool.
             let client = unsafe { CWWiFiClient::sharedWiFiClient() };
             let iface = if let Some(name) = request.interface_name.as_deref() {
                 let ns = NSString::from_str(name);
+                // SAFETY: The retained client and borrowed NSString live until the named interface is retained.
                 unsafe { client.interfaceWithName(Some(&ns)) }.ok_or(
                     NetworkError::InterfaceNotFound(format!("Wi-Fi interface '{name}' not found")),
                 )?
             } else {
+                // SAFETY: The client remains retained while CoreWLAN returns its optional default interface.
                 unsafe { client.interface() }.ok_or(NetworkError::InterfaceNotFound(
                     "No Wi-Fi interface".to_string(),
                 ))?
             };
+            // SAFETY: The platform worker retains the interface through disassociation.
             unsafe { iface.disassociate() };
             Ok(())
         })
@@ -696,24 +713,29 @@ impl PlatformNetworkManager for MacosNetworkManager {
         let saved = platform::native_input(
             request,
             move |request| -> NGResult<Vec<SavedWifiConnection>> {
+                // SAFETY: The linked CoreWLAN class returns a retained client inside this autorelease pool.
                 let client = unsafe { CWWiFiClient::sharedWiFiClient() };
+                // SAFETY: The client remains retained while CoreWLAN returns its optional default interface.
                 let iface = unsafe { client.interface() }.ok_or(
                     NetworkError::InterfaceNotFound("No Wi-Fi interface".to_string()),
                 )?;
 
                 let config: Retained<CWConfiguration> =
+                    // SAFETY: The live interface returns an independently retained configuration snapshot.
                     unsafe { iface.configuration() }.ok_or(NetworkError::CommandFailed {
                         command: "CWInterface::configuration".to_string(),
                         reason: "Failed to get Wi-Fi configuration".to_string(),
                     })?;
 
                 let profiles: Retained<NSOrderedSet<CWNetworkProfile>> =
+                    // SAFETY: The retained configuration owns an ordered set of CWNetworkProfile objects.
                     unsafe { config.networkProfiles() };
 
                 let current_ssid = current_status.as_ref().and_then(|s| s.ssid.as_deref());
 
                 // Iterate via objectEnumerator since NSOrderedSet doesn't
                 // expose to_vec() in objc2-foundation.
+                // SAFETY: The immutable set is kept alive and unchanged for the entire enumeration.
                 let enumerator = unsafe { profiles.objectEnumerator() };
                 let mut connections = SavedConnections::new(request.origin().allocation_budget());
                 loop {
@@ -722,6 +744,7 @@ impl PlatformNetworkManager for MacosNetworkManager {
                         None => break,
                     };
 
+                    // SAFETY: The enumerator returned a retained network profile of the declared class.
                     let Some(native_ssid) = (unsafe { profile.ssid() }) else {
                         continue;
                     };
@@ -736,6 +759,7 @@ impl PlatformNetworkManager for MacosNetworkManager {
                         .reserve_row()
                         .map_err(NGError::network_admission)?;
                     let is_active = current_ssid == Some(ssid.as_str());
+                    // SAFETY: The enumerated profile remains live through this scalar read.
                     let security = corewlan_wifi_security(unsafe { profile.security() });
 
                     let ip_config = if is_active {
@@ -784,10 +808,13 @@ impl PlatformNetworkManager for MacosNetworkManager {
     async fn forget_wifi(&self, request: Shared<RequestInput<ForgetWifiRequest>>) -> NGResult<()> {
         info!(ssid = %request.uuid, "Forgetting Wi-Fi network via CoreWLAN");
         let iface = platform::native_input(request.clone(), |request| {
+            // SAFETY: The linked CoreWLAN class returns a retained client inside this autorelease pool.
             let client = unsafe { CWWiFiClient::sharedWiFiClient() };
+            // SAFETY: The client remains retained while CoreWLAN returns its optional default interface.
             let iface = unsafe { client.interface() }.ok_or(NetworkError::InterfaceNotFound(
                 "No Wi-Fi interface".to_string(),
             ))?;
+            // SAFETY: The live interface owns the name until the returned string is retained.
             let native_name = unsafe { iface.interfaceName() }.ok_or_else(|| {
                 NetworkError::InterfaceNotFound("Wi-Fi interface name unknown".to_string())
             })?;
@@ -877,11 +904,14 @@ impl CoreWlanIfaceStatus {
         let name_owned = interface_name
             .map(|name| received_text(receiving, name))
             .transpose()?;
+        // SAFETY: The linked CoreWLAN class returns a retained client inside this autorelease pool.
         let client = unsafe { CWWiFiClient::sharedWiFiClient() };
         let iface = if let Some(ref name) = name_owned {
             let ns = NSString::from_str(name);
+            // SAFETY: The retained client and borrowed NSString live until the named interface is retained.
             unsafe { client.interfaceWithName(Some(&ns)) }
         } else {
+            // SAFETY: The client remains retained while CoreWLAN returns its optional default interface.
             unsafe { client.interface() }
         };
 
@@ -904,27 +934,32 @@ impl CoreWlanIfaceStatus {
             }
         };
 
+        // SAFETY: The live interface owns the name until the returned string is retained.
         let resolved_name = unsafe { iface.interfaceName() }
             .as_ref()
             .map(|value| received_ns_text(receiving, value))
             .transpose()?
             .or(name_owned);
+        // SAFETY: The interface remains retained while its optional SSID is acquired.
         let ssid = unsafe { iface.ssid() }
             .as_ref()
             .map(|value| received_ns_text(receiving, value))
             .transpose()?;
+        // SAFETY: The interface remains retained while its optional BSSID is acquired.
         let bssid = unsafe { iface.bssid() }
             .as_ref()
             .map(|value| received_ns_text(receiving, value))
             .transpose()?;
         let connected = ssid.is_some();
         let security = if connected {
+            // SAFETY: The receiver is a retained CWInterface and returns a scalar security identifier.
             Some(corewlan_wifi_security(unsafe { iface.security() }))
         } else {
             None
         };
 
         let rssi = if connected {
+            // SAFETY: The retained CoreWLAN object outlives this scalar signal-strength query.
             Some(unsafe { iface.rssiValue() } as i32)
         } else {
             None
@@ -932,6 +967,7 @@ impl CoreWlanIfaceStatus {
         let signal_quality = rssi.map(platform::rssi_to_quality);
 
         let tx_rate = if connected {
+            // SAFETY: The retained interface is valid for this synchronous scalar rate query.
             let rate = unsafe { iface.transmitRate() };
             if rate > 0.0 {
                 Some(rate as u32)
@@ -942,8 +978,11 @@ impl CoreWlanIfaceStatus {
             None
         };
 
+        // SAFETY: The receiver remains live while the optional channel object is retained.
         let (channel_num, band, frequency) = if let Some(ch) = unsafe { iface.wlanChannel() } {
+            // SAFETY: The channel belongs to the retained result and is non-null in this branch.
             let num = unsafe { ch.channelNumber() } as u32;
+            // SAFETY: The same retained channel is used for both its number and its band.
             let band_enum = unsafe { ch.channelBand() };
             let band = match band_enum {
                 CWChannelBand::Band2GHz => Some(WifiBand::Band2_4Ghz),
@@ -979,6 +1018,7 @@ fn convert_cw_network(
     net: &CWNetwork,
     current_ssid: Option<&str>,
 ) -> NGResult<Option<WifiAccessPoint>> {
+    // SAFETY: The retained scan result lends its optional network name through this read.
     let Some(native_ssid) = (unsafe { net.ssid() }) else {
         return Ok(None);
     };
@@ -987,15 +1027,20 @@ fn convert_cw_network(
         return Ok(None);
     }
 
+    // SAFETY: The scan result remains alive until the BSSID has been retained.
     let bssid = unsafe { net.bssid() }
         .map(|value| received_ns_text(receiving, &value))
         .transpose()?
         .unwrap_or_default();
+    // SAFETY: The retained CoreWLAN object outlives this scalar signal-strength query.
     let rssi = unsafe { net.rssiValue() } as i32;
     let signal_quality = platform::rssi_to_quality(rssi);
 
+    // SAFETY: The receiver remains live while the optional channel object is retained.
     let (channel, band, frequency) = if let Some(ch) = unsafe { net.wlanChannel() } {
+        // SAFETY: The channel belongs to the retained result and is non-null in this branch.
         let num = unsafe { ch.channelNumber() } as u32;
+        // SAFETY: The same retained channel is used for both its number and its band.
         let band_enum = unsafe { ch.channelBand() };
         let band = match band_enum {
             CWChannelBand::Band2GHz => WifiBand::Band2_4Ghz,
@@ -1028,24 +1073,22 @@ fn convert_cw_network(
 
 /// Detect security type of a `CWNetwork` by probing supported security modes.
 fn detect_network_security(net: &CWNetwork) -> WifiSecurity {
+    // SAFETY: The scan retains the network throughout these synchronous security queries.
+    let supports = |mode| unsafe { net.supportsSecurity(mode) };
     // Probe in order of preference (strongest first).
-    if unsafe { net.supportsSecurity(CWSecurity::WPA3Personal) } {
+    if supports(CWSecurity::WPA3Personal) {
         WifiSecurity::Wpa3Sae
-    } else if unsafe { net.supportsSecurity(CWSecurity::WPA2Enterprise) } {
+    } else if supports(CWSecurity::WPA2Enterprise) {
         WifiSecurity::Wpa2Enterprise
-    } else if unsafe { net.supportsSecurity(CWSecurity::WPA2Personal) } {
+    } else if supports(CWSecurity::WPA2Personal) {
         WifiSecurity::Wpa2Psk
-    } else if unsafe { net.supportsSecurity(CWSecurity::WPAEnterprise) }
-        || unsafe { net.supportsSecurity(CWSecurity::WPAEnterpriseMixed) }
-    {
+    } else if supports(CWSecurity::WPAEnterprise) || supports(CWSecurity::WPAEnterpriseMixed) {
         WifiSecurity::WpaEnterprise
-    } else if unsafe { net.supportsSecurity(CWSecurity::WPAPersonal) }
-        || unsafe { net.supportsSecurity(CWSecurity::WPAPersonalMixed) }
-    {
+    } else if supports(CWSecurity::WPAPersonal) || supports(CWSecurity::WPAPersonalMixed) {
         WifiSecurity::WpaPsk
-    } else if unsafe { net.supportsSecurity(CWSecurity::WEP) } {
+    } else if supports(CWSecurity::WEP) {
         WifiSecurity::Wep
-    } else if unsafe { net.supportsSecurity(CWSecurity::None) } {
+    } else if supports(CWSecurity::None) {
         WifiSecurity::Open
     } else {
         WifiSecurity::Unknown

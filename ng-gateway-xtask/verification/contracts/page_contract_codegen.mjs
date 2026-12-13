@@ -245,7 +245,7 @@ function checkMonitor() {
   assert.equal(validateOutput(frame({
     ...sample, value_type: 14, value: '170141183460469231731687303715884105728',
   })), false);
-  // Validate P06.15/17 Delta frame contract alongside Snapshot.
+  // Validate delivery.15/17 Delta frame contract alongside Snapshot.
   const delta = {
     type: 'delta',
     request_id: 'device',

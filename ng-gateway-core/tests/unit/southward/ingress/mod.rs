@@ -3798,7 +3798,11 @@ fn collection_metadata_denial_stales_coverage_fences_old_results_and_recovers(
     let items = [(device, points)];
     let old = fixture.ingress.begin_collection(
         fixture.ingress.generation()?,
-        fixture.ingress.collection_plan(&items, None)?,
+        fixture.ingress.collection_plan(
+            &items,
+            #[cfg(ng_measurement)]
+            None,
+        )?,
         Instant::now() + Duration::from_secs(2),
         CancellationToken::new(),
     )?;
@@ -3816,7 +3820,11 @@ fn collection_metadata_denial_stales_coverage_fences_old_results_and_recovers(
         .reserve(budget.limit() - budget.used_bytes())
         .ok_or("remaining metadata capacity denied")?;
     assert!(matches!(
-        fixture.ingress.collection_plan(&items, None,),
+        fixture.ingress.collection_plan(
+            &items,
+            #[cfg(ng_measurement)]
+            None,
+        ),
         Err(IngressError::BudgetExceeded {
             scope: "collection metadata",
             ..
@@ -3870,7 +3878,11 @@ fn collection_metadata_denial_stales_coverage_fences_old_results_and_recovers(
     }
     let recovered = fixture.ingress.begin_collection(
         fixture.ingress.generation()?,
-        fixture.ingress.collection_plan(&items, None)?,
+        fixture.ingress.collection_plan(
+            &items,
+            #[cfg(ng_measurement)]
+            None,
+        )?,
         Instant::now() + Duration::from_secs(2),
         CancellationToken::new(),
     )?;
@@ -4812,6 +4824,7 @@ fn empty_batch_enforces_deadline_and_cancellation() -> Result<(), Box<dyn Error>
             &fixture.manager.runtime.retained_state_quota,
             Vec::new(),
             || Err(IngressError::AdmissionExpired),
+            #[cfg(ng_measurement)]
             false,
         ),
         Err(IngressError::AdmissionExpired)
@@ -4820,6 +4833,7 @@ fn empty_batch_enforces_deadline_and_cancellation() -> Result<(), Box<dyn Error>
         &fixture.manager.runtime.retained_state_quota,
         Vec::new(),
         || Ok(()),
+        #[cfg(ng_measurement)]
         false,
     )?;
     assert_eq!(receipt.accepted_samples, 0);

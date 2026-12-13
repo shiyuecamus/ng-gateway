@@ -48,6 +48,7 @@ fn stale_snapshot_cleanup_never_removes_another_live_process_lease() -> TestResu
     )?;
     let cache = temporary_root
         .path()
+        // SAFETY: The effective user ID query takes no pointer arguments.
         .join(format!("ng-gateway-native-images-{}", unsafe {
             libc::geteuid()
         }));
