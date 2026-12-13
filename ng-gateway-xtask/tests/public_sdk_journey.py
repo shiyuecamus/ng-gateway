@@ -19,12 +19,12 @@ from urllib.request import Request, urlopen
 from check import ROOT, digest, exact_keys, require
 from native_protocol_fixtures import MOSQUITTO
 from release.identity import ABI_HEADER
-from release.public_release import DIGEST, INDEX_TYPES, PACKAGES, VERSION, consumer_inputs, frozen_commit, request
+from release.public_release import DIGEST, INDEX_TYPES, PACKAGES, ROLES, VERSION, consumer_inputs, request
 from sdk_reference_oci import anonymous_docker, blob_path, pin_images, replay_images
-from release.sdk_staging import check_archived_sources, registry
+from release.sdk_staging import PLAN_ADMISSION, budget_proof, budget_sources, check_archived_sources, registry, validate
+from rust_cases import verify_case
 
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
-ROLES = ("southward", "northward")
 ARCHITECTURES = {"amd64": ("x86_64", 62), "arm64": ("aarch64", 183)}
 
 
@@ -114,6 +114,20 @@ def build_consumers(work, docker, compiler, arch, checksums, commit, version, *,
             (crate / ".cargo/config.toml").write_text(f'[registries.sdk-stage]\nindex = "{staging_index}"\n')
             if sys.platform == "linux":
                 network = ["--network", "host"]
+        probe = []
+        after_build = ""
+        if role == "southward":
+            after_build = (f"cargo test --locked --offline --release --lib {PLAN_ADMISSION} "
+                           "-- --exact --test-threads=1 > target/plan-admission.log; ")
+        if role == "budget":
+            owner = work / f"budget-host-{arch}"
+            budget_sources(owner)
+            probe = ["--mount", f"type=bind,src={owner},dst=/witness,readonly"]
+            after_build = (
+                "cc -std=c11 -O2 -Wall -Wextra -Werror /witness/budget_host.c "
+                "target/release/libfoundation_sdk_budget_consumer.so -Wl,-rpath,/source/target/release "
+                "-o target/budget-host; ./target/budget-host > target/budget-result.json; "
+            )
         container = subprocess.check_output(
             docker
             + [
@@ -121,6 +135,7 @@ def build_consumers(work, docker, compiler, arch, checksums, commit, version, *,
                 "--platform",
                 f"linux/{arch}",
                 *network,
+                *probe,
                 "--user",
                 f"{os.getuid()}:{os.getgid()}",
                 "--mount",
@@ -136,7 +151,7 @@ def build_consumers(work, docker, compiler, arch, checksums, commit, version, *,
                 compiler,
                 "/bin/bash",
                 "-ceu",
-                'test "$(uname -m)" = "$1"; cargo generate-lockfile; cargo build --release --locked --quiet; uname -m',
+                'test "$(uname -m)" = "$1"; cargo generate-lockfile; cargo build --release --locked --quiet; ' + after_build + 'uname -m',
                 "foundation",
                 cpu,
             ],
@@ -185,6 +200,14 @@ def build_consumers(work, docker, compiler, arch, checksums, commit, version, *,
             "lock_sha256": digest(lock),
             "module_sha256": digest(modules / lib),
         }
+        if role == "southward":
+            admission = crate / "target/plan-admission.log"
+            require(verify_case(admission, PLAN_ADMISSION), "Missing exact compiled plan admission result")
+            consumers[role]["admission_sha256"] = digest(admission)
+        if role == "budget":
+            consumers[role]["budget"] = budget_proof(
+                owner, crate / "target/budget-host", (crate / "target/budget-result.json").read_bytes()
+            )
     (modules / "staging.json").write_text(json.dumps({"consumers": consumers}))
     return consumers
 
@@ -218,6 +241,9 @@ def pull_empty_archive(path, manifests, blob_url, authorization):
 
 def consumer_cases(role, run, build):
     """Retain compact case digests from the process, field peer and broker readbacks."""
+    if role == "budget":
+        return {name: {"exit_code": 0, "result_sha256": identity(value)}
+                for name, value in (("build", build), ("cross_image_storage", build["budget"]))}
     values = {
         "build": build,
         "install": {"module_sha256": run["installed"][role], "host_sha256": run["host_sha256"]},
@@ -238,12 +264,38 @@ def consumer_cases(role, run, build):
     return {case: {"exit_code": 0, "result_sha256": identity(result)} for case, result in values.items()}
 
 
-def exercise(peer, checksums, index, children, manifests, blob_url, authorization, *, release_commit=None,
-             version=VERSION, retained_workspace=None, local_archive=None, staged_packages=None):
+def qualified_consumers(builds, runs, index, children, *, staged):
+    """Project only validated, identity-matched installation and independent storage executions."""
+    validate({"kind": "journey", "report": {"builds": builds, "runs": runs, "staged": staged}})
+    consumers = []
+    for run in runs:
+        platform = run["platform"]
+        for role in ROLES:
+            built = builds[platform.split("/", 1)[1]][role]
+            consumers.append(
+                {
+                    "platform": platform,
+                    "role": role,
+                    "anonymous": True,
+                    "empty_cache": True,
+                    "outside_workspace": True,
+                    "index_digest": index,
+                    "manifest_digest": children[platform],
+                    "consumer_inputs": built["inputs"],
+                    "resolved_serde": built["serde"],
+                    "consumer_lock_sha256": built["lock_sha256"],
+                    **({"budget_host_sha256": built["budget"]["host_sha256"]} if role == "budget"
+                       else {"host_run_id": run["host_run_id"]}),
+                    "cases": consumer_cases(role, run, built),
+                }
+            )
+    return consumers
+
+
+def exercise(peer, checksums, index, children, manifests, blob_url, authorization, *, release_commit,
+             results, version=VERSION, local_archive=None, staged_packages=None):
     """Run the exact pulled hosts and separately compiled public Cargo roles."""
-    context = (nullcontext(retained_workspace) if retained_workspace is not None
-               else TemporaryDirectory(prefix="foundation-public-sdk-"))
-    with context as directory:
+    with TemporaryDirectory(prefix="gateway-sdk-consumers-") as directory:
         work = Path(directory).resolve()
         require(
             not work.is_relative_to(ROOT) and work.is_dir() and not any(work.iterdir()),
@@ -255,7 +307,7 @@ def exercise(peer, checksums, index, children, manifests, blob_url, authorizatio
             pull_empty_archive(archive, manifests, blob_url, authorization)
         docker = anonymous_docker(work)
         images = pin_images(archive, index, docker)
-        commit = release_commit or frozen_commit()
+        commit = release_commit
         compilers = resolve_compilers(commit)
         index_context = nullcontext((None, checksums))
         if local_archive is not None:
@@ -268,30 +320,10 @@ def exercise(peer, checksums, index, children, manifests, blob_url, authorizatio
                                              staging_index=staging_index)
                       for arch in ARCHITECTURES}
         runs = replay_images(docker, work, peer, MOSQUITTO, images, work / "modules", version=version, commit=commit)
-        consumers = []
-        for run in runs:
-            platform = run["platform"]
-            for role, built in builds[platform.split("/", 1)[1]].items():
-                consumers.append(
-                    {
-                        "platform": platform,
-                        "role": role,
-                        "anonymous": True,
-                        "empty_cache": True,
-                        "outside_workspace": True,
-                        "index_digest": index,
-                        "manifest_digest": children[platform],
-                        "consumer_inputs": built["inputs"],
-                        "resolved_serde": built["serde"],
-                        "consumer_lock_sha256": built["lock_sha256"],
-                        "host_run_id": run["host_run_id"],
-                        "cases": consumer_cases(role, run, built),
-                    }
-                )
-        if retained_workspace is not None:
-            with (work / "journey-results.json").open("x") as output:
-                json.dump({"version": version, "commit": commit, "crates": checksums, "index": index,
-                           "children": children, "compilers": compilers, "builds": builds, "runs": runs,
-                           "consumers": consumers}, output, sort_keys=True, indent=2)
-                output.write("\n")
+        consumers = qualified_consumers(builds, runs, index, children, staged=local_archive is not None)
+        with results.open("x") as output:
+            json.dump({"version": version, "commit": commit, "crates": checksums, "index": index,
+                       "children": children, "compilers": compilers, "builds": builds, "runs": runs,
+                       "consumers": consumers}, output, sort_keys=True, indent=2)
+            output.write("\n")
         return consumers

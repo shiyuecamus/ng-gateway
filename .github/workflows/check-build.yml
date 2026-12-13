@@ -81,7 +81,7 @@ jobs:
         with:
           fetch-depth: 0
       - name: Check out the recorded UI commit
-        run: git -c submodule.ng-gateway-ui.url=https://github.com/shiyuecamus/ng-gateway-ui.git submodule update --init ng-gateway-ui
+        run: git submodule update --init --checkout ng-gateway-ui
       - name: Select the job Cargo target
         run: printf 'CARGO_TARGET_DIR=%s/ng-gateway-wire-contract-build\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - uses: actions-rust-lang/setup-rust-toolchain@v1
@@ -131,7 +131,7 @@ jobs:
         with:
           fetch-depth: 0
       - name: Check out the recorded UI commit
-        run: git -c submodule.ng-gateway-ui.url=https://github.com/shiyuecamus/ng-gateway-ui.git submodule update --init ng-gateway-ui
+        run: git submodule update --init --checkout ng-gateway-ui
       - name: Select the job Cargo target
         run: printf 'CARGO_TARGET_DIR=%s/target\n' "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
 
@@ -361,7 +361,7 @@ jobs:
         with:
           fetch-depth: 0
       - name: Check out the recorded UI commit
-        run: git -c submodule.ng-gateway-ui.url=https://github.com/shiyuecamus/ng-gateway-ui.git submodule update --init ng-gateway-ui
+        run: git submodule update --init --checkout ng-gateway-ui
       - uses: actions-rust-lang/setup-rust-toolchain@v1
       - uses: actions/setup-python@v7
         with:
@@ -409,7 +409,7 @@ jobs:
         with:
           fetch-depth: 0
       - name: Check out the recorded UI commit with baseline history
-        run: git -c submodule.ng-gateway-ui.url=https://github.com/shiyuecamus/ng-gateway-ui.git submodule update --init ng-gateway-ui
+        run: git submodule update --init --checkout ng-gateway-ui
       - uses: actions-rust-lang/setup-rust-toolchain@v1
       - uses: actions/setup-python@v7
         with:
@@ -453,7 +453,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Check out the recorded UI commit
-        run: git -c submodule.ng-gateway-ui.url=https://github.com/shiyuecamus/ng-gateway-ui.git submodule update --init ng-gateway-ui
+        run: git submodule update --init --checkout ng-gateway-ui
       - uses: actions-rust-lang/setup-rust-toolchain@v1
       - uses: actions/setup-python@v7
         with:

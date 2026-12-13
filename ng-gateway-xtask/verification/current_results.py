@@ -21,7 +21,7 @@ from architecture.capture_semantic import ANALYSIS_TIMEOUT_SECONDS, FIXTURE_TIME
 from check import (COMMANDS_BY_GATE, DIRECTORY, PLAN_COMMANDS, PLAN_INVARIANTS, PLAN_RULES, PLAN_SOURCE_ITEMS, ROOT, SHA256,
                    digest, exact_keys, require, source_bindings_identity, unique_object)
 from command_receipt import COMMAND_TIMEOUT_SECONDS, command_inputs, read_json, record, verify_command, worker_outcome
-from execution import CONTRACT_RULES_ENV, RECEIPT_ENV, WORKER_ROOT_ENV, execute
+from execution import CONTRACT_RULES_ENV, MAXIMUM_LOG_BYTES, RECEIPT_ENV, WORKER_ROOT_ENV, execute
 import legal_cargo
 from architecture.native_test_cases import CATALOGUE_ENV as NATIVE_TESTS_ENV, capture as capture_native_cases
 from source_policy import OBLIGATIONS
@@ -383,6 +383,12 @@ def quality_checks(directory, target_dir, build):
         checks.update({
             "ui_artifact": ["cargo", "xtask", "verify-ui", "--dir", store],
             "ui_lint": ["pnpm", "--dir", str(ui_root), "run", "lint"],
+            "ui_declarations": [
+                "pnpm", "--dir", str(ui_root), "exec", "vue-tsc", "--project",
+                "packages/@core/ui-kit/tabs-ui/tsconfig.json", "--declaration", "--emitDeclarationOnly",
+                "--noEmit", "false", "--declarationMap", "false", "--incremental", "false",
+                "--outDir", str(directory / "ui_declarations/out"),
+            ],
             "ui_unit": ["pnpm", "--dir", str(ui_root), "exec", "vitest", "run", "--dom", "--reporter=json"],
             "ui_typecheck": ["pnpm", "--dir", str(ui), "run", "typecheck"],
             "ui_e2e_typecheck": ["pnpm", "--dir", str(ui), "run", "typecheck:e2e"],
@@ -401,6 +407,13 @@ def quality_checks(directory, target_dir, build):
                 observed.update(tree=tree, files=int(parsed[2]), content_bytes=int(parsed[3]))
             else:
                 observed.update(state="UNVERIFIED", detail="Verified UI artifact differs from the Release UI tree")
+        if name == "ui_declarations" and outcome["state"] == "PASSED":
+            declarations = work / "out/use-tabs-view-scroll.d.ts"
+            if (not declarations.is_file() or declarations.is_symlink()
+                    or "export declare function useTabsViewScroll" not in declarations.read_text()):
+                observed.update(state="UNVERIFIED", detail="Missing emitted scroll viewport declaration")
+            else:
+                observed["artifact_sha256"] = digest(declarations)
         if name == "ui_unit" and outcome["state"] == "PASSED":
             summary = read_json(Path(outcome["log"]["path"]))
             if (summary["success"] is True and summary["numPassedTestSuites"] > 0 and summary["numPassedTests"] > 0
@@ -652,11 +665,13 @@ def require_quality(result):
                     and SHA256.fullmatch(row.get("events_sha256", "")) for row in profiles["profiles"].values()),
             "Current Release lacks the four strict Clippy profile outcomes")
     checks = result.get("quality_checks", {})
-    for name in ("fmt", "ui_artifact", "ui_lint", "ui_unit", "ui_typecheck", "ui_e2e_typecheck"):
+    for name in ("fmt", "ui_artifact", "ui_lint", "ui_unit", "ui_typecheck", "ui_e2e_typecheck", "ui_declarations"):
         row = checks.get(name, {})
         require(row.get("state") == "PASSED" and type(row.get("exit_code")) is int and row["exit_code"] == 0
                 and SHA256.fullmatch(row.get("stdout_sha256", "")),
                 f"Missing current successful {name} outcome")
+    require(SHA256.fullmatch(checks["ui_declarations"].get("artifact_sha256", "")),
+            "Missing compiled UI declaration artifact")
     require(checks["ui_unit"].get("suites", 0) > 0 and checks["ui_unit"].get("tests", 0) > 0,
             "The current UI unit test command lacks real successful cases")
     require(SHA256.fullmatch(release.get("ui_tree") or "") and release["ui_tree"] == checks["ui_artifact"].get("tree"),

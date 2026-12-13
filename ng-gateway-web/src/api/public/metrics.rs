@@ -23,11 +23,7 @@ pub fn configure_metrics_routes(cfg: &mut ServiceConfig) {
     );
 }
 
-/// Prometheus scrape handler.
-///
-/// # Notes
-/// - For Phase 0, system metrics are updated right before encoding.
-/// - All other metrics registered into the global registry will be included automatically.
+/// Export the current resource quotas and registered metrics after the scrape refresh.
 async fn metrics_handler(state: Data<ManagementServices>) -> HttpResponse {
     match state.metrics.export_prometheus_metrics().await {
         Ok(payload) => HttpResponse::Ok()

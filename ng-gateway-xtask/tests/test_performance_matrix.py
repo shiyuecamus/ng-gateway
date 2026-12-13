@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "verification"))
-from performance.collection_prepare import COLUMNS_V2, SCHEMA_V2, parse_preparation
+from performance.collection_prepare import FROZEN_COLUMNS, FROZEN_SCHEMA, NATIVE_COLUMNS, NATIVE_SCHEMA, parse_preparation
 from performance.observe_dirty import (
     BASELINE_COLLECTOR_RESAMPLES, baseline_method, coordinate, make_observations, plan_for, shapes, verify_baseline_method,
 )
@@ -293,14 +293,24 @@ class PerformanceMatrix(unittest.TestCase):
         changed = batch("reconfigured", 4, 2, 1)
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "trace.tsv"
-            path.write_bytes(SCHEMA_V2 + COLUMNS_V2 + initial + reconnect + changed)
+            path.write_bytes(NATIVE_SCHEMA + NATIVE_COLUMNS + initial + reconnect + changed)
             result = parse_preparation(path, "candidate", persistent=True)
             self.assertEqual(result["phases"]["steady"]["host_coverage"]["count"], 0)
             self.assertIsNone(result["phases"]["steady"]["host_coverage"]["p99_ns"])
             for invalid in (initial + steady + reconnect + changed, initial + changed):
-                path.write_bytes(SCHEMA_V2 + COLUMNS_V2 + invalid)
+                path.write_bytes(NATIVE_SCHEMA + NATIVE_COLUMNS + invalid)
                 with self.assertRaisesRegex(ValueError, "Persistent Modbus"):
                     parse_preparation(path, "candidate", persistent=True)
+
+    def test_preparation_cannot_substitute_the_other_roles_schema(self):
+        with TemporaryDirectory() as tmp:
+            trace = Path(tmp) / "events.tsv"
+            for role, wrong in (("baseline", NATIVE_SCHEMA + NATIVE_COLUMNS),
+                                ("candidate", FROZEN_SCHEMA + FROZEN_COLUMNS),
+                                ("candidate", NATIVE_SCHEMA + FROZEN_COLUMNS)):
+                trace.write_bytes(wrong)
+                with self.subTest(role=role, header=wrong), self.assertRaisesRegex(ValueError, "trace schema"):
+                    parse_preparation(trace, role)
 
     def test_all_unknown_coordinates_with_correct_cardinality_are_refused(self):
         rows = [{"_suite": suite["id"], "workload": f"unregistered_{i}", "run": trial}

@@ -34,6 +34,35 @@ OBSERVER_INPUTS = (COLLECTION, "ng-gateway-core/Cargo.toml", "ng-gateway-core/sr
 
 
 class DeliveryInputs(unittest.TestCase):
+    def test_machine_selection_never_skips_or_substitutes_a_systemd_case(self):
+        from system import verify_lifecycle as lifecycle
+
+        with tempfile.TemporaryDirectory() as raw:
+            directory = Path(raw)
+            host, validator = directory / "host", directory / "validator"
+            host.write_bytes(b"ordinary gateway")
+            validator.write_bytes(b"validation executable")
+            with patch.object(lifecycle.sys, "platform", "darwin"):
+                with self.assertRaisesRegex(ValueError, "Linux user manager"):
+                    lifecycle.service_manager(directory, host, validator, None)
+                for name in ["", "-m", ".", "guest/other", "one two"]:
+                    with self.assertRaisesRegex(ValueError, "named local"):
+                        lifecycle.guest_release(directory, name)
+
+            def terminal(command, _log, *, timeout):
+                case = command[command.index("--case") + 1]
+                result = {"case": case, "manager": "systemd", "host_sha256": lifecycle.digest(host),
+                          "unit_sha256": lifecycle.digest(lifecycle.SYSTEMD_UNIT), "validator_sha256": lifecycle.digest(validator)}
+                if case == "shutdown-deadline":
+                    result["host_sha256"] = "0" * 64
+                Path(command[command.index("--output") + 1]).write_text(json.dumps(result))
+                return 0, None
+            with (patch.object(lifecycle, "guest_release", return_value=(["python3"], host, validator)),
+                  patch.object(lifecycle, "run_recorded", side_effect=terminal) as execute):
+                with self.assertRaisesRegex(ValueError, "Unbound systemd result for shutdown-deadline"):
+                    lifecycle.service_manager(directory, host, validator, "guest")
+                self.assertEqual(execute.call_count, 4)
+
     def test_loopback_readiness_rejects_redirects_and_ignores_inherited_proxies(self):
         from process_systemd import probe
 

@@ -40,7 +40,7 @@ use ng_gateway_sdk::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use std::{mem, net::SocketAddr, sync::Arc, time::Duration};
+use std::{alloc::Layout, mem, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     net::TcpStream,
     sync::Semaphore,
@@ -262,6 +262,87 @@ struct CompiledRegisterPlan {
     lease: ByteLease,
 }
 
+impl Point {
+    fn for_device<'a>(
+        channel_id: i32,
+        device: &dyn RuntimeDevice,
+        point: &'a dyn RuntimePoint,
+    ) -> DriverResult<(u8, &'a Point)> {
+        let device = device
+            .downcast_ref::<Device>()
+            .ok_or_else(|| invalid("Unexpected Modbus unit"))?;
+        let point = point
+            .downcast_ref::<Point>()
+            .ok_or_else(|| invalid("Unexpected Modbus register"))?;
+        if device.channel_id() != channel_id || device.id() != point.device_id() {
+            return Err(invalid("The register is outside the device route"));
+        }
+        Ok((device.1, point))
+    }
+}
+
+impl CompiledRegisterPlan {
+    fn compile(
+        channel_id: i32,
+        items: &[CollectItem],
+        cache_key: CollectionPlanCacheKey,
+        budget: &ByteBudget,
+    ) -> DriverResult<Arc<dyn CompiledProtocolPlan>> {
+        let denied = || DriverError::DataAdmission;
+        let arc_header = Layout::new::<[usize; 2]>();
+        let (owner, _) = arc_header
+            .extend(Layout::new::<Self>())
+            .map_err(|_| denied())?;
+        let mut retained = owner.pad_to_align().size();
+        let mut count = 0usize;
+        for (device, points) in items {
+            count = count
+                .checked_add(points.iter().filter(|p| p.readable()).count())
+                .ok_or_else(denied)?;
+            let (name, _) = arc_header
+                .extend(Layout::for_value(device.device_name()))
+                .map_err(|_| denied())?;
+            retained = retained
+                .checked_add(mem::size_of::<(i32, Arc<str>)>())
+                .and_then(|total| total.checked_add(name.pad_to_align().size()))
+                .ok_or_else(denied)?;
+        }
+        let storage = Layout::array::<CompiledRegisterItem>(count).map_err(|_| denied())?;
+        let lease = budget
+            .reserve(retained.checked_add(storage.size()).ok_or_else(denied)?)
+            .ok_or_else(denied)?;
+        let mut devices = Vec::new();
+        let mut reads = Vec::new();
+        devices
+            .try_reserve_exact(items.len())
+            .map_err(|_| denied())?;
+        reads.try_reserve_exact(count).map_err(|_| denied())?;
+        for (device, points) in items {
+            devices.push((device.id(), Arc::from(device.device_name())));
+            for point in points.iter().filter(|point| point.readable()) {
+                let (unit, point) = Point::for_device(channel_id, device.as_ref(), point.as_ref())?;
+                if reads.len() == count {
+                    return Err(denied());
+                }
+                reads.push(CompiledRegisterItem {
+                    unit,
+                    point_id: point.id(),
+                    address: point.1,
+                });
+            }
+        }
+        if reads.len() != count {
+            return Err(denied());
+        }
+        Ok(Arc::new(Self {
+            cache_key,
+            devices: devices.into_boxed_slice(),
+            reads: reads.into_boxed_slice(),
+            lease,
+        }))
+    }
+}
+
 impl CompiledProtocolPlan for CompiledRegisterPlan {
     fn cache_key(&self) -> CollectionPlanCacheKey {
         self.cache_key
@@ -353,23 +434,6 @@ impl RegisterHandle {
             Slave(unit),
         ))
     }
-
-    fn point<'a>(
-        &self,
-        device: &dyn RuntimeDevice,
-        point: &'a dyn RuntimePoint,
-    ) -> DriverResult<(u8, &'a Point)> {
-        let device = device
-            .downcast_ref::<Device>()
-            .ok_or_else(|| invalid("Unexpected Modbus unit"))?;
-        let point = point
-            .downcast_ref::<Point>()
-            .ok_or_else(|| invalid("Unexpected Modbus register"))?;
-        if device.channel_id() != self.channel.id() || device.id() != point.device_id() {
-            return Err(invalid("The register is outside the device route"));
-        }
-        Ok((device.1, point))
-    }
 }
 
 #[async_trait::async_trait]
@@ -387,7 +451,7 @@ impl SouthwardHandle for RegisterHandle {
         else {
             return Err(invalid("This reference driver exposes point writes"));
         };
-        let (unit, point) = self.point(device, point)?;
+        let (unit, point) = Point::for_device(self.channel.id(), device, point)?;
         if !point.writable() || !matches!(value, NGValue::UInt16(_)) {
             return Err(invalid(
                 "Expected a writable UInt16 Modbus holding register",
@@ -421,44 +485,7 @@ impl SouthwardHandle for RegisterHandle {
         plan_key: CollectionPlanCacheKey,
         budget: &ByteBudget,
     ) -> DriverResult<Arc<dyn CompiledProtocolPlan>> {
-        let count: usize = items
-            .iter()
-            .map(|(_, points)| points.iter().filter(|p| p.readable()).count())
-            .sum();
-        let mut retained = mem::size_of::<CompiledRegisterPlan>() + 2 * mem::size_of::<usize>();
-        for (device, _) in items {
-            retained = retained
-                .saturating_add(mem::size_of::<(i32, Arc<str>)>())
-                .saturating_add(
-                    (device.device_name().len() + 2 * mem::size_of::<usize>())
-                        .next_multiple_of(mem::align_of::<usize>()),
-                );
-        }
-        retained =
-            retained.saturating_add(count.saturating_mul(mem::size_of::<CompiledRegisterItem>()));
-        let lease = budget.reserve(retained).ok_or(DriverError::DataAdmission)?;
-        let mut devices = Vec::with_capacity(items.len());
-        let mut reads = Vec::with_capacity(count);
-        for (device, points) in items {
-            let name: Arc<str> = Arc::from(device.device_name());
-            devices.push((device.id(), name));
-            for point in points.iter().filter(|point| point.readable()) {
-                let (unit, point) = self.point(device.as_ref(), point.as_ref())?;
-                reads.push(CompiledRegisterItem {
-                    unit,
-                    point_id: point.id(),
-                    address: point.1,
-                });
-            }
-        }
-        retained = retained.saturating_add(reads.len() * mem::size_of::<CompiledRegisterItem>());
-        let lease = budget.reserve(retained).ok_or(DriverError::DataAdmission)?;
-        Ok(Arc::new(CompiledRegisterPlan {
-            cache_key: plan_key,
-            devices: devices.into_boxed_slice(),
-            reads: reads.into_boxed_slice(),
-            lease,
-        }))
+        CompiledRegisterPlan::compile(self.channel.id(), items, plan_key, budget)
     }
 
     async fn execute_compiled_plan(
@@ -554,7 +581,7 @@ impl SouthwardHandle for RegisterHandle {
         let NGValue::UInt16(value) = value else {
             return Err(invalid("Expected UInt16"));
         };
-        let (unit, point) = self.point(device.as_ref(), point.as_ref())?;
+        let (unit, point) = Point::for_device(self.channel.id(), device.as_ref(), point.as_ref())?;
         let _attempt = self
             .one_attempt
             .try_acquire()
@@ -639,3 +666,79 @@ ng_gateway_sdk::ng_driver_factory!(
     metadata_fn = metadata,
     model_convert = Configuration
 );
+
+#[cfg(test)]
+mod admission {
+    use super::{
+        json, mem, AccessMode, Arc, ByteBudget, CollectItem, CollectionPlanCacheKey,
+        CompiledRegisterItem, CompiledRegisterPlan, DataPointType, DataType, Device, DeviceModel,
+        DriverError, Point, PointModel, RuntimePoint, SessionCapabilities, SnapshotScope, Status,
+        Transform,
+    };
+    use ng_gateway_models::generation::{ActivationGeneration, SessionGeneration};
+    use std::error::Error;
+
+    #[test]
+    fn one_plan_owns_one_exact_charge_until_the_last_reference() -> Result<(), Box<dyn Error>> {
+        let device = Device(
+            DeviceModel {
+                id: 1,
+                channel_id: 3,
+                device_name: "meter".to_owned(),
+                device_type: "test".to_owned(),
+                status: Status::Enabled,
+                driver_config: None,
+            },
+            7,
+        );
+        let point: Arc<dyn RuntimePoint> = Arc::new(Point(
+            PointModel {
+                id: 2,
+                device_id: 1,
+                name: "value".to_owned(),
+                key: "value".to_owned(),
+                r#type: DataPointType::Telemetry,
+                data_type: DataType::UInt16,
+                access_mode: AccessMode::Read,
+                unit: None,
+                min_value: None,
+                max_value: None,
+                transform: Transform::default(),
+                driver_config: json!({}),
+            },
+            0,
+            SnapshotScope::Telemetry,
+        ));
+        let items: [CollectItem; 1] = [(Arc::new(device), Arc::from([point]))];
+        let key = CollectionPlanCacheKey {
+            activation_generation: ActivationGeneration::initial(),
+            session_generation: SessionGeneration::initial(),
+            capabilities: SessionCapabilities::static_default(),
+            concurrency_profile: 1,
+        };
+        let word = mem::size_of::<usize>();
+        let retained = mem::size_of::<CompiledRegisterPlan>()
+            + 4 * word
+            + mem::size_of::<(i32, Arc<str>)>()
+            + 5usize.next_multiple_of(word)
+            + mem::size_of::<CompiledRegisterItem>();
+        let base = ByteBudget::control_bytes()?;
+        let short = ByteBudget::try_new(base + retained - 1)?;
+        assert!(matches!(
+            CompiledRegisterPlan::compile(3, &items, key, &short),
+            Err(DriverError::DataAdmission)
+        ));
+        assert_eq!(short.used_bytes(), base);
+        let exact = ByteBudget::try_new(base + retained)?;
+        assert!(CompiledRegisterPlan::compile(4, &items, key, &exact).is_err());
+        assert_eq!(exact.used_bytes(), base);
+        let plan = CompiledRegisterPlan::compile(3, &items, key, &exact)?;
+        assert_eq!(plan.retained_bytes(), retained);
+        let held = Arc::clone(&plan);
+        drop(plan);
+        assert_eq!(exact.used_bytes(), base + retained);
+        drop(held);
+        assert_eq!(exact.used_bytes(), base);
+        Ok(())
+    }
+}

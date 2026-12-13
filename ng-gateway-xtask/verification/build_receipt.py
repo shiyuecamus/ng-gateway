@@ -58,7 +58,7 @@ def input_paths():
         ROOT / "deploy/docker/gateway.Dockerfile",
         *(PROTOCOL_TESTS / name for name in (
             "mqtt_ack_relay.py", "native_protocol_fixtures.py", "public_sdk_journey.py",
-            "sdk_reference_oci.py",
+            "sdk_reference_oci.py", "fixtures/peers/budget_host.c",
         )),
         *DIRECTORY.rglob("*.py"), *REGISTRY.parent.glob("*.rs"),
     }

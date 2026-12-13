@@ -314,15 +314,13 @@ fn run_fixed_dirty_scale_devices(run_idx: usize) -> Result<(), Box<dyn Error>> {
         for tick in 2..(2 + iterations) {
             let held_prev = store.load_full();
             let before_bytes = memory.used_bytes();
-            let before_words = queue.bitmap_words_scanned();
             let t0 = Instant::now();
             commit_slot_range(&store, &quota, target_slot, 1, tick, |_, t| {
                 NGValue::UInt32(t as u32)
             })?;
-            let drained = queue.dequeue_batch(256);
+            let (drained, words) = queue.dequeue_counted(256);
             let elapsed = t0.elapsed().as_nanos() as u64;
             let after_bytes = memory.used_bytes();
-            let words = queue.bitmap_words_scanned().saturating_sub(before_words);
             if drained.len() != 1 || drained[0].dirty_offsets != vec![31] {
                 return Err("fixed-dirty scale-devices lost exact dirty offset".into());
             }
@@ -392,15 +390,13 @@ fn run_fixed_dirty_scale_points(run_idx: usize) -> Result<(), Box<dyn Error>> {
         for tick in 2..(2 + iterations) {
             let held_prev = store.load_full();
             let before_bytes = memory.used_bytes();
-            let before_words = queue.bitmap_words_scanned();
             let t0 = Instant::now();
             commit_slot_range(&store, &quota, target_slot, 1, tick, |_, t| {
                 NGValue::UInt32(t as u32)
             })?;
-            let drained = queue.dequeue_batch(64);
+            let (drained, words) = queue.dequeue_counted(64);
             let elapsed = t0.elapsed().as_nanos() as u64;
             let after_bytes = memory.used_bytes();
-            let words = queue.bitmap_words_scanned().saturating_sub(before_words);
             if drained.len() != 1 || drained[0].dirty_offsets != vec![target_slot] {
                 return Err("fixed-dirty scale-points lost exact dirty offset".into());
             }
@@ -464,18 +460,17 @@ fn run_batch_shapes(run_idx: usize) -> Result<(), Box<dyn Error>> {
         for tick in 2..(2 + iterations) {
             let held_prev = store.load_full();
             let before_bytes = memory.used_bytes();
-            let before_words = queue.bitmap_words_scanned();
             let t0 = Instant::now();
             commit_slot_range(&store, &quota, 0, count, tick, |slot, t| {
                 NGValue::UInt32(slot.wrapping_add(t as u32))
             })?;
-            let drained = queue.dequeue_batch(64);
+            let (drained, words) = queue.dequeue_counted(64);
             let elapsed = t0.elapsed().as_nanos() as u64;
             let after_bytes = memory.used_bytes();
             if drained.len() != 1 || drained[0].dirty_offsets.len() != count as usize {
                 return Err(format!("{name}: unexpected drained offset count").into());
             }
-            words_max = words_max.max(queue.bitmap_words_scanned().saturating_sub(before_words));
+            words_max = words_max.max(words);
             cow_delta_max = cow_delta_max.max(after_bytes.saturating_sub(before_bytes));
             peak_retained = peak_retained.max(after_bytes);
             latencies.push(elapsed);

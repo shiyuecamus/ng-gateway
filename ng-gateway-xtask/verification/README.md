@@ -48,7 +48,7 @@ cargo xtask verify system --suite all
 cargo xtask verify performance --suite all
 ```
 
-`system` 支持 `foundation`、`lifecycle`、`collection`、`delivery`。生命周期需要 Linux 用户服务管理器。采集和投递使用实际网关、独立对端、浏览器及 Broker。各套件运行条件不同，不能仅按测试数量互相替代。
+`system` 支持 `foundation`、`lifecycle`、`collection`、`delivery`。生命周期需要 Linux 用户服务管理器。在 Linux 上直接使用本机管理器。在 macOS 上，干净检出可以通过 `cargo xtask verify system --suite all --systemd-machine <已运行的机器名>` 选择 OrbStack Linux 虚拟机。此路径需要 Buildx、可读取工作区的 Linux 用户和 Python 3.11 或更新版本。工具会从同一对冻结提交构建匹配架构的 Linux 宿主和校验器，再执行四条独立的服务管理用例。缺少服务、机器或制品身份会使套件失败。采集和投递使用实际网关、独立对端、浏览器及 Broker。各套件运行条件不同，不能仅按测试数量互相替代。
 
 `performance` 支持 `components` 和 `gateway`。限定 `--comparison` 的整机运行只覆盖指定对照。使用 `NG_GATEWAY_COMPARISON_RESUME_FROM` 恢复允许重测的生命周期固定变化时，同时指定新的 `NG_GATEWAY_CURRENT_WORKER_ROOT`。原始窗口、终端、锁文件、对端和制品身份必须可以重新核对。
 

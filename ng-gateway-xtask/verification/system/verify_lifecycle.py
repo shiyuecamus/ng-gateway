@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -17,6 +18,8 @@ from checkout import checkout_identity
 from execution import run_recorded, run_verifier
 from performance.observe_delivery import THINGSBOARD
 from performance.observe_zero_rules import BUILD_TIMEOUT_SECONDS, MODBUS_IMAGE, build, verify_build
+from release.identity import VERSION
+from release.public_release import frozen_commit
 from rust_cases import WORKER_TIMEOUT, run_cases, write_report
 
 NATIVE_JOURNEY = ROOT / "ng-gateway-xtask/tests/native_artifact_installation.py"
@@ -26,6 +29,10 @@ SYSTEMD_UNIT = ROOT / "deploy/linux/systemd/ng-gateway.service"
 NATIVE_INSTALLATION_TIMEOUT = 600
 NATIVE_PROFILE_TIMEOUT = 180
 NATIVE_MEMORY_PROFILES = (64, 512)
+SERVICE_BUILD_TIMEOUT = 7200
+SERVICE_CASES = ("lifecycle", "watchdog", "startup-deadline", "shutdown-deadline")
+
+
 def native_journey(directory, inputs):
     """Exercise current cdylibs, interrupted registration and resident resource limits."""
     environment = {**os.environ, "CARGO_TARGET_DIR": str(Path(os.environ["CARGO_TARGET_DIR"]).resolve())}
@@ -112,19 +119,58 @@ def process_recovery(directory, host, validator):
     return record
 
 
-def service_manager(directory, host, validator):
-    require(sys.platform == "linux", "Linux systemd user manager required for service qualification")
+def guest_release(directory, machine):
+    """Build the ordinary Linux host and validator from this exact frozen product and UI pair."""
+    require(sys.platform == "darwin" and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}", machine),
+            "A named local OrbStack machine requires macOS")
+    command = ["orbctl", "run", "-m", machine]
+    status, identity = run_recorded([*command, "uname", "-sm"], directory / "service-platform", timeout=30)
+    architecture = {"Linux aarch64": "arm64", "Linux x86_64": "amd64"}.get(identity.read_text().strip())
+    require(status == 0 and architecture, "The service machine is not a supported Linux target")
+    status, _ = run_recorded([*command, "systemctl", "--user", "show", "--property=Version", "--value"],
+                             directory / "service-manager", timeout=30)
+    require(status == 0, "Linux user service manager required for service qualification")
+    revision = frozen_commit()
+    ui = subprocess.check_output(["git", "rev-parse", f"{revision}:ng-gateway-ui"], cwd=ROOT, text=True).strip()
+    source, output = directory / "linux-source", directory / "linux-image"
+    for root, commit, dest in ((ROOT, revision, source), (ROOT / "ng-gateway-ui", ui, source / "ng-gateway-ui")):
+        dest.mkdir(exist_ok=True, parents=True)
+        archive = directory / (root.name + ".tar")
+        subprocess.run(["git", "--no-replace-objects", "archive", "--format=tar", "--output", str(archive), commit],
+                       cwd=root, check=True, timeout=120)
+        subprocess.run(["tar", "-xf", str(archive), "-C", str(dest)], check=True, timeout=180)
+        archive.unlink()
+    status, _ = run_recorded([
+        "docker", "buildx", "build", "--platform", f"linux/{architecture}", "--target", "sdk-reference",
+        "--build-arg", "CARGO_BUILD_JOBS=2", "--build-arg", f"SDK_VERSION={VERSION}",
+        "-f", str(source / "deploy/docker/gateway.Dockerfile"), "--output", f"type=local,dest={output}", str(source),
+    ], directory / "linux-build", timeout=SERVICE_BUILD_TIMEOUT)
+    require(status == 0 and frozen_commit() == revision, "Could not bind the Linux host to the frozen checkout")
+    return [*command, "python3"], output / "app/bin/ng-gateway-bin", output / "app/libexec/xmllint"
+
+
+def service_manager(directory, host, validator, machine):
+    if machine is None:
+        require(sys.platform == "linux", "A Linux user manager is required locally or via --systemd-machine")
+        command = [sys.executable]
+    else:
+        command, host, validator = guest_release(directory, machine)
+    expected = {"host_sha256": digest(host), "unit_sha256": digest(SYSTEMD_UNIT), "validator_sha256": digest(validator)}
     evidence = {}
-    for name in ("lifecycle", "watchdog", "startup-deadline", "shutdown-deadline"):
+    for name in SERVICE_CASES:
         output = directory / f"{name}.json"
-        status, _ = run_recorded([sys.executable, "-B", str(SYSTEMD_JOURNEY), "--host", str(host),
+        status, _ = run_recorded([*command, "-B", str(SYSTEMD_JOURNEY), "--host", str(host),
                                   "--unit", str(SYSTEMD_UNIT), "--validator", str(validator),
                                   "--case", name, "--output", str(output)], directory / name, timeout=420)
         require(status == 0, f"systemd {name} failed")
         result = json.loads(output.read_bytes(), object_pairs_hook=unique_object)
-        require(result["case"] == name and result["manager"], f"Missing systemd result for {name}")
-        evidence[name] = result
-    return evidence
+        require(result["case"] == name and result["manager"]
+                and all(result[key] == value for key, value in expected.items()),
+                f"Unbound systemd result for {name}")
+        evidence[name] = {"sha256": digest(output), "manager": result["manager"]}
+    require(digest(host) == expected["host_sha256"] and digest(validator) == expected["validator_sha256"],
+            "The Linux service artifacts changed during recovery")
+    return {**expected, "cases": evidence, "execution": "linux-guest" if machine else "local"}
 
 
 def process_results(report):
@@ -144,11 +190,11 @@ def process_results(report):
                           for role in ("original", "aborted", "recovered")},
         }
     if manager := report.get("systemd"):
-        verified["systemd"] = sorted(manager)
+        verified["systemd"] = manager
     return {"verified": verified}
 
 
-def system(directory):
+def system(directory, machine):
     checkout = checkout_identity()
     cases = catalogue("lifecycle")
     report = run_cases(directory, "system", cases,
@@ -163,10 +209,10 @@ def system(directory):
     if "native_installation" in report:
         product = report["native_installation"]["products"]["host"]
         host = Path(product["path"])
-        for name, run in (("abort_recovery", process_recovery), ("systemd", service_manager)):
+        for name, run, extra in (("abort_recovery", process_recovery, ()), ("systemd", service_manager, (machine,))):
             try:
                 validator = Path(os.environ["NG__GENERAL__ENGINEERING__VALIDATOR_PATH"]).resolve(strict=True)
-                report[name] = run(directory, host, validator)
+                report[name] = run(directory, host, validator, *extra)
             except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
                 remaining.append(f"{name}: {error}")
         require(digest(host) == product["sha256"], "Lifecycle host changed during process verification")
@@ -184,15 +230,20 @@ def system(directory):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--worker", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--systemd-machine")
     args = parser.parse_args()
     # Reuse the single workspace target. See docs/architecture/build-artifacts.md.
     os.environ.setdefault("CARGO_TARGET_DIR", str(ROOT / "target"))
     try:
         if args.worker:
-            return system(args.worker)
+            return system(args.worker, args.systemd_machine)
         limit = (WORKER_TIMEOUT + 2 * BUILD_TIMEOUT_SECONDS + 1920 + NATIVE_INSTALLATION_TIMEOUT
                  + len(NATIVE_MEMORY_PROFILES) * NATIVE_PROFILE_TIMEOUT)
-        status, _ = run_verifier(Path(__file__).resolve(), "lifecycle-system", timeout=limit)
+        selection = ()
+        if args.systemd_machine is not None:
+            limit += SERVICE_BUILD_TIMEOUT + 720
+            selection = ("--systemd-machine", args.systemd_machine)
+        status, _ = run_verifier(Path(__file__).resolve(), "lifecycle-system", timeout=limit, worker_args=selection)
         return status
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as cause:
         parser.exit(1, f"Lifecycle system verification failed: {cause}\n")

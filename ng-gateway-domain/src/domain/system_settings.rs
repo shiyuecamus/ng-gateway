@@ -205,10 +205,7 @@ pub struct SettingField<T> {
     pub env_key: Option<String>,
 }
 
-/// Strongly-typed key for runtime-editable settings (no magic strings).
-///
-/// # Scope (phase 1)
-/// Only includes collector keys required by the initial rollout.
+/// Stable identifier of a setting exposed by runtime configuration management.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeSettingKey {

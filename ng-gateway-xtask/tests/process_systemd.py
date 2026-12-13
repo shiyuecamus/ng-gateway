@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -271,13 +272,21 @@ def main():
                         default="lifecycle")
     args = parser.parse_args()
     with TemporaryDirectory(prefix="ng-lifecycle-systemd-") as directory:
-        inputs = (args.host.resolve(strict=True), args.unit.resolve(strict=True),
-                  args.validator.resolve(strict=True), Path(directory))
+        work = Path(directory)
+        # Run actual Linux executables from the guest filesystem. The source can be a shared mount.
+        host, validator = work / "ng-gateway-bin", work / "xmllint"
+        for src, dest in ((args.host, host), (args.validator, validator)):
+            shutil.copyfile(src.resolve(strict=True), dest)
+            dest.chmod(0o500)
+            if digest(dest) != digest(src):
+                raise ValueError("The installed Linux executable changed during transfer")
+        inputs = (host, args.unit.resolve(strict=True), validator, work)
         if args.case in ("startup-deadline", "shutdown-deadline"):
             result = verify_deadline(*inputs, startup=args.case == "startup-deadline")
         else:
             result = exercise(*inputs, stop_for_watchdog=args.case == "watchdog")
         result["case"] = args.case
+        result["validator_sha256"] = digest(validator)
     with args.output.open("x") as output:
         json.dump(result, output, indent=2)
         output.write("\n")

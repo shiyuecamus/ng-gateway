@@ -20,7 +20,7 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "verification"))
-from check import digest, require
+from check import digest, require, unique_object
 from release.identity import VERSION
 from release.public_release import DIGEST, consumer_inputs
 
@@ -49,7 +49,7 @@ def descriptor(archive, value):
         len(content) <= 8 * 1024 * 1024 and "sha256:" + hashlib.sha256(content).hexdigest() == value,
         f"OCI descriptor bytes differ from {value}",
     )
-    return json.loads(content)
+    return json.loads(content, object_pairs_hook=unique_object)
 
 
 class CheckedBlob:

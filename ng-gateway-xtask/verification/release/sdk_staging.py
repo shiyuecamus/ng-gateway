@@ -1,5 +1,5 @@
 #!/usr/bin/env python3.13
-"""Qualify both SDK consumer roles through the local staged Release journey."""
+"""Qualify the staged SDK, the independent budget host and both installation roles."""
 
 import argparse
 from contextlib import closing, contextmanager
@@ -24,10 +24,12 @@ from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from check import ROOT, digest, require
+from check import ROOT, digest, require, unique_object
 from fixture_inputs import CASE_ROOT, materialize
+from rust_cases import verify_case
 from release.identity import ABI_HEADER, PACKAGES, VERSION
 
+PLAN_ADMISSION = "admission::one_plan_owns_one_exact_charge_until_the_last_reference"
 FIXTURES = ROOT / CASE_ROOT / "AR005" / "sdk_installation"
 IMAGE_DIGEST = re.compile(r"[^\s]+@sha256:[0-9a-f]{64}")
 
@@ -190,7 +192,41 @@ def build_consumer(role, work, index, sums, compiler, *, target=None, intermedia
         for file in release.iterdir()
         if file.stem == f"libfoundation_sdk_{role}_consumer" and file.suffix in {".dylib", ".so"}
     ]
-    return artifact, {"inputs_sha256": paths, "lock_sha256": digest(lock), "image_sha256": digest(artifact)}
+    built = {"inputs_sha256": paths, "lock_sha256": digest(lock), "image_sha256": digest(artifact)}
+    if role == "southward":
+        outcome = work / "plan-admission.log"
+        with outcome.open("xb") as output:
+            subprocess.run(["cargo", "test", "--locked", "--offline", "--release", "--lib", PLAN_ADMISSION,
+                            "--", "--exact", "--test-threads=1"], cwd=work, env=environment,
+                           stdout=output, check=True, timeout=600)
+        require(verify_case(outcome, PLAN_ADMISSION) and digest(artifact) == built["image_sha256"],
+                "The staged Modbus consumer did not prove exact plan admission")
+        built["admission_sha256"] = digest(outcome)
+    return artifact, built
+
+
+def budget_sources(directory):
+    """Use the shipped ABI and the independent test program in an isolated compiler directory."""
+    directory.mkdir()
+    for name, source in (("sdk.h", ROOT / "ng-gateway-sdk" / ABI_HEADER),
+                         ("budget_host.c", ROOT / "ng-gateway-xtask/tests/fixtures/peers/budget_host.c")):
+        (directory / name).write_bytes(source.read_bytes())
+
+
+def budget_proof(directory, binary, data):
+    trace = json.loads(data, object_pairs_hook=unique_object)
+    validate({"kind": "budget", "trace": trace})
+    return {"trace": trace, "host_sha256": digest(binary),
+            "source_sha256": digest(directory / "budget_host.c"), "header_sha256": digest(directory / "sdk.h")}
+
+
+def local_budget(work, plugin):
+    directory, binary = work / "owner", work / "check-budget"
+    budget_sources(directory)
+    subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
+                    directory / "budget_host.c", plugin, f"-Wl,-rpath,{plugin.parent}", "-o", binary],
+                   check=True, timeout=90)
+    return budget_proof(directory, binary, subprocess.check_output([binary], cwd=work, timeout=30))
 
 
 def exercise(work, host, driver, plugin, peer, validator, broker):
@@ -644,8 +680,9 @@ def main():
         ):
             work = Path(directory).resolve()
             products, inputs = {}, {}
-            for role in ("southward", "northward"):
+            for role in ("southward", "northward", "budget"):
                 products[role], inputs[role] = build_consumer(role, work / role, index, sums, compiler)
+            inputs["budget"]["budget"] = local_budget(work, products["budget"])
             result = exercise(
                 work / "gateway",
                 args.host.resolve(strict=True),

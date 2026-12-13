@@ -1,6 +1,8 @@
 //! Validate SDK identity and the package graph independently of registry operations.
+use super::qualification::{Qualification, Trace};
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -49,6 +51,12 @@ struct Dependency {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Input {
+    Budget {
+        trace: Trace,
+    },
+    Journey {
+        report: Box<Qualification>,
+    },
     Graph {
         metadata: Graph,
     },
@@ -240,6 +248,19 @@ pub(super) fn validate_input(root: &Path) -> AnyhowResult<()> {
     let input: Input = serde_json::from_reader(io::stdin().lock().take(64 * 1024 * 1024))?;
     match input {
         Input::Graph { metadata } => contract.graph(root, &metadata),
+        Input::Budget { trace } => trace.verify(&fs::read_to_string(
+            root.join("ng-gateway-sdk").join(&contract.header),
+        )?),
+        Input::Journey { report } => {
+            let header = fs::read_to_string(root.join("ng-gateway-sdk").join(&contract.header))?;
+            let witness =
+                fs::read(root.join("ng-gateway-xtask/tests/fixtures/peers/budget_host.c"))?;
+            report.verify(
+                &header,
+                &hex::encode(Sha256::digest(header.as_bytes())),
+                &hex::encode(Sha256::digest(witness)),
+            )
+        }
         Input::Archives {
             version,
             header,

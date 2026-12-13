@@ -51,7 +51,7 @@ from performance.observe_mapped_json import physical_coverage
 from performance.observe_zero_rules import MODBUS_IMAGE, build, collector_window, observed_build_command
 from performance.paired_receipt import FROZEN_OBSERVATION_FEATURE, verify_legacy_summary, zero_rule_summary
 from release.public_release import PACKAGES, REVISION_LABEL, TAG, UI_GITLINK_LABEL, VERSION, VERSION_LABEL, public_manifests, verify_publication
-from public_sdk_journey import package_checksums
+from public_sdk_journey import package_checksums, qualified_consumers
 from release.sdk_staging import VERSION as STAGED_SDK_VERSION, verify_workspace_graph
 from rust_cases import cargo_binary_bindings, cargo_test_environment, verify_case
 from release.identity import ABI_HEADER, ABI_MAJOR, contract
@@ -661,11 +661,16 @@ class CommandReceipt(unittest.TestCase):
                 name: {"roots": 1, "units": 1, "events_sha256": sha} for name in PROFILES}},
             "quality_checks": {label: {"state": "PASSED", "exit_code": 0, "stdout_sha256": sha}
                                for label in ("fmt", "ui_artifact", "ui_lint", "ui_unit", "ui_typecheck",
-                                             "ui_e2e_typecheck")},
+                                             "ui_e2e_typecheck", "ui_declarations")},
         }
+        result["quality_checks"]["ui_declarations"]["artifact_sha256"] = sha
         result["quality_checks"]["ui_artifact"]["tree"] = sha
         result["quality_checks"]["ui_unit"].update(suites=1, tests=1)
         require_complete_commands(result)
+        incomplete = copy.deepcopy(result)
+        del incomplete["quality_checks"]["ui_declarations"]["artifact_sha256"]
+        with self.assertRaisesRegex(ValueError, "Missing compiled UI declaration"):
+            require_complete_commands(incomplete)
         with self.assertRaisesRegex(ValueError, "Compiler evidence is incomplete"):
             require_complete_commands({**result, "semantic_scopes": {"state": "PASSED", "fixture_qualification_exit": 1}})
         result["quality_checks"]["ui_artifact"]["tree"] = "c" * 64
@@ -1205,6 +1210,58 @@ class PublicSdkRelease(unittest.TestCase):
             for new in (changed, staged):
                 with self.subTest(new=new), self.assertRaisesRegex(ValueError, "product.rs"):
                     verify_input_changes(original, new, checkout)
+
+    def test_both_architectures_require_their_own_budget_and_installation_outcomes(self):
+        index = "sha256:" + "1" * 64
+        builds, runs, children = {}, [], {}
+        identifier = iter("123456")
+        for arch in ("amd64", "arm64"):
+            platform = "linux/" + arch
+            children[platform] = "sha256:" + sha256(arch.encode()).hexdigest()
+            modules = {}
+            for role in ("budget", "southward", "northward"):
+                modules[role] = {"module_sha256": next(identifier) * 64, "lock_sha256": "b" * 64,
+                                 "inputs": {}, "serde": {}, "staged": True}
+            modules["southward"]["admission_sha256"] = "f" * 64
+            modules["budget"]["budget"] = {
+                "source_sha256": digest(ROOT / "ng-gateway-xtask/tests/fixtures/peers/budget_host.c"),
+                "header_sha256": digest(ROOT / "ng-gateway-sdk" / ABI_HEADER), "host_sha256": "c" * 64,
+                "trace": {"observed": 2169, "charged": 2169, "released": 2169,
+                          "retained": 1, "dropped": 1, "limited": 3, "retired": 4},
+            }
+            builds[arch] = modules
+            runs.append({
+                "platform": platform, "image_config": children[platform], "host_sha256": "a" * 64,
+                "host_run_id": "d" * 64, "rollback_run_id": "e" * 64, "installation_sha256": "f" * 64,
+                "installed": {k: modules[k]["module_sha256"] for k in ("southward", "northward")},
+                "samples": [1, 2, 1], "physical_writes": 1, "broker_acknowledged": True,
+                "driver_duplicate_refused": True, "driver_reference_observed": True,
+                "same_sqlite": True, "operation_id": "96c9f1d9-88d6-4021-b26a-47b2056bcb90",
+                "same_operation_on_replay": True, "restore_matched_installation": True,
+            })
+        def verify(payload, observations):
+            return qualified_consumers(payload, observations, index, children, staged=True)
+        rows = verify(builds, runs)
+        self.assertEqual(len(rows), 6)
+        self.assertTrue(all("host_run_id" not in row and set(row["cases"]) == {"build", "cross_image_storage"}
+                            for row in rows if row["role"] == "budget"))
+        for attr, value in (("samples", [1, 0, 1]), ("physical_writes", 2), ("broker_acknowledged", False),
+                            ("same_sqlite", False), ("same_operation_on_replay", False),
+                            ("restore_matched_installation", False), ("platform", "linux/arm64")):
+            with self.subTest(attr=attr), self.assertRaises(ValueError):
+                verify(builds, [{**runs[0], attr: value}, runs[1]])
+        for fault in ("missing", "leak", "admission", "substitution"):
+            changed = copy.deepcopy(builds)
+            if fault == "missing":
+                del changed["arm64"]["budget"]
+            elif fault == "admission":
+                del changed["amd64"]["southward"]["admission_sha256"]
+            elif fault == "leak":
+                changed["amd64"]["budget"]["budget"]["trace"]["released"] -= 1
+            else:
+                changed["amd64"]["northward"]["module_sha256"] = "9" * 64
+            with self.subTest(fault=fault), self.assertRaises(ValueError):
+                verify(changed, runs)
 
     def test_release_rejects_stale_staging_contract_before_remote_writes(self):
         self.assertEqual(contract(ROOT), (VERSION, ABI_MAJOR, ABI_HEADER))

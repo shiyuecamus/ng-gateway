@@ -143,12 +143,16 @@ impl DeviceDirtySlot {
         }
     }
 
+    /// Claim a complete word with the same ordering at each summary level and the leaf.
+    fn take_word(word: &AtomicU64) -> u64 {
+        word.swap(0, Ordering::AcqRel)
+    }
+
     /// Consume all dirty bits top-down (`l0 -> l1 -> leaf`) under exclusive `STATE_DRAINING` ownership.
-    fn take_dirty_bits(&self) -> (bool, Vec<u32>, usize) {
+    fn take_dirty_bits(&self, take: &mut impl FnMut(&AtomicU64) -> u64) -> (bool, Vec<u32>) {
         let full = self.full_dirty.swap(false, Ordering::AcqRel);
-        let mut l0_bits = self.summary_l0.swap(0, Ordering::AcqRel);
+        let mut l0_bits = take(&self.summary_l0);
         let mut offsets = Vec::new();
-        let mut words_touched = 1usize;
         while l0_bits != 0 {
             let b0 = l0_bits.trailing_zeros() as usize;
             l0_bits &= l0_bits - 1;
@@ -161,15 +165,13 @@ impl DeviceDirtySlot {
                 self.summary_l1.len()
             };
             for l1_idx in b0..l1_end {
-                words_touched += 1;
-                let mut l1_bits = self.summary_l1[l1_idx].swap(0, Ordering::AcqRel);
+                let mut l1_bits = take(&self.summary_l1[l1_idx]);
                 while l1_bits != 0 {
                     let b1 = l1_bits.trailing_zeros() as usize;
                     l1_bits &= l1_bits - 1;
                     let word_idx = l1_idx * 64 + b1;
                     if let Some(word) = self.dirty_words.get(word_idx) {
-                        words_touched += 1;
-                        let mut bits = word.swap(0, Ordering::AcqRel);
+                        let mut bits = take(word);
                         if full {
                             continue;
                         }
@@ -182,7 +184,7 @@ impl DeviceDirtySlot {
                 }
             }
         }
-        (full, offsets, words_touched)
+        (full, offsets)
     }
 }
 
@@ -273,10 +275,6 @@ pub(crate) struct DirtyQueue {
     overflow_pending_count: AtomicUsize,
     /// Persistent rotating cursor for bounded overflow reconciliation.
     reconcile_cursor: AtomicUsize,
-    /// Monotonic fault telemetry counter incremented whenever the ring rejects enqueue.
-    overflow_events: AtomicU64,
-    /// Cumulative bitmap words touched across drains (for sparse O(dirty) observability).
-    bitmap_words_scanned: AtomicU64,
 }
 
 impl Default for DirtyQueue {
@@ -294,8 +292,6 @@ impl DirtyQueue {
             ring: Mutex::new(BoundedRing::new(MIN_RING_CAPACITY, false)),
             overflow_pending_count: AtomicUsize::new(0),
             reconcile_cursor: AtomicUsize::new(0),
-            overflow_events: AtomicU64::new(0),
-            bitmap_words_scanned: AtomicU64::new(0),
         }
     }
 
@@ -326,7 +322,6 @@ impl DirtyQueue {
         slot: &DeviceDirtySlot,
         before_overflow_publish: impl FnOnce(),
     ) {
-        self.overflow_events.fetch_add(1, Ordering::Relaxed);
         self.overflow_pending_count.fetch_add(1, Ordering::AcqRel);
         before_overflow_publish();
         slot.state.store(STATE_OVERFLOW, Ordering::SeqCst);
@@ -544,25 +539,22 @@ impl DirtyQueue {
 
     /// Dequeue and drain up to `max_devices` dirty devices in O(dirty) time.
     pub(crate) fn dequeue_batch(&self, max_devices: usize) -> Vec<DrainedDevice> {
-        self.dequeue_batch_step(max_devices, || {})
+        self.dequeue_batch_step(max_devices, || {}, DeviceDirtySlot::take_word)
     }
 
     fn dequeue_batch_step(
         &self,
         max_devices: usize,
         before_ring_pop: impl FnOnce(),
+        mut take: impl FnMut(&AtomicU64) -> u64,
     ) -> Vec<DrainedDevice> {
         if max_devices == 0 {
             return Vec::new();
         }
         let mut drained = Vec::new();
-        // Even if a concurrent activation swaps `self.slots` across `before_ring_pop()`,
-        // Phase 1 operates on each token's owned `Arc<DeviceDirtySlot>`, and Phase 2 loads
-        // a fresh table snapshot after Phase 1.
-        let _entry_slots = self.slots.load();
         before_ring_pop();
 
-        // Phase 1: pop uniquely queued tokens from the bounded ring.
+        // Each token owns its original slot. A new table is needed only to recover overflow.
         while drained.len() < max_devices {
             let token = self.ring.lock().pop();
             let Some(QueuedToken { device_key, slot }) = token else {
@@ -585,12 +577,12 @@ impl DirtyQueue {
             {
                 continue;
             }
-            if let Some(item) = self.drain_claimed_slot(device_key, &slot) {
+            if let Some(item) = self.drain_claimed_slot(device_key, &slot, &mut take) {
                 drained.push(item);
             }
         }
 
-        // Phase 2: bounded cursor reconciliation ONLY when ring overflow occurred.
+        // Bound the recovery scan and rotate its starting point to prevent starvation.
         if drained.len() < max_devices && self.overflow_pending_count.load(Ordering::Acquire) > 0 {
             let slots = self.slots.load();
             if !slots.is_empty() {
@@ -630,7 +622,7 @@ impl DirtyQueue {
                             slot.state.store(STATE_IDLE, Ordering::Release);
                             continue;
                         };
-                        if let Some(item) = self.drain_claimed_slot(device_key, slot) {
+                        if let Some(item) = self.drain_claimed_slot(device_key, slot, &mut take) {
                             drained.push(item);
                         }
                     }
@@ -646,10 +638,9 @@ impl DirtyQueue {
         &self,
         device_key: DeviceKey,
         slot: &Arc<DeviceDirtySlot>,
+        take: &mut impl FnMut(&AtomicU64) -> u64,
     ) -> Option<DrainedDevice> {
-        let (full_device, dirty_offsets, words_touched) = slot.take_dirty_bits();
-        self.bitmap_words_scanned
-            .fetch_add(words_touched as u64, Ordering::Relaxed);
+        let (full_device, dirty_offsets) = slot.take_dirty_bits(take);
 
         // LP_DONE_IDLE / LP_DONE_REQUEUE: release draining ownership atomically.
         match slot.state.compare_exchange(
@@ -700,16 +691,19 @@ impl DirtyQueue {
         self.ring.lock().len()
     }
 
-    /// Return total bounded-ring overflow fault count since startup.
+    /// Count the actual atomic claims in this drain without mixing work from other threads.
     #[cfg(test)]
-    pub(crate) fn overflow_events(&self) -> u64 {
-        self.overflow_events.load(Ordering::Relaxed)
-    }
-
-    /// Return cumulative hierarchical bitmap words touched across drains.
-    #[cfg(test)]
-    pub(crate) fn bitmap_words_scanned(&self) -> u64 {
-        self.bitmap_words_scanned.load(Ordering::Relaxed)
+    pub(crate) fn dequeue_counted(&self, limit: usize) -> (Vec<DrainedDevice>, u64) {
+        let mut words = 0;
+        let drained = self.dequeue_batch_step(
+            limit,
+            || {},
+            |word| {
+                words += 1;
+                DeviceDirtySlot::take_word(word)
+            },
+        );
+        (drained, words)
     }
 }
 
@@ -734,7 +728,7 @@ mod tests {
     use std::{
         collections::{HashMap, HashSet},
         sync::{
-            atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
             Arc, Barrier, Weak,
         },
         thread,
@@ -748,8 +742,6 @@ mod tests {
                 ring: Mutex::new(BoundedRing::new(capacity, true)),
                 overflow_pending_count: AtomicUsize::new(0),
                 reconcile_cursor: AtomicUsize::new(0),
-                overflow_events: AtomicU64::new(0),
-                bitmap_words_scanned: AtomicU64::new(0),
             }
         }
 
@@ -970,10 +962,15 @@ mod tests {
         let b1_cons = Arc::clone(&b_entered_old_table);
         let b2_cons = Arc::clone(&b_new_gen_enqueued);
         let consumer = thread::spawn(move || {
-            q_cons.dequeue_batch_step(16, || {
-                b1_cons.wait();
-                b2_cons.wait();
-            })
+            let _held_previous = q_cons.slots.load();
+            q_cons.dequeue_batch_step(
+                16,
+                || {
+                    b1_cons.wait();
+                    b2_cons.wait();
+                },
+                DeviceDirtySlot::take_word,
+            )
         });
 
         // Wait until consumer has entered `dequeue_batch` with the old `slots` table snapshot.
@@ -1033,7 +1030,7 @@ mod tests {
         b_overflow_counted.wait();
 
         // Recovery thread runs right in the middle of the window: drains device 0 from ring
-        // AND executes Phase 2 overflow scan while device 1 is still transitioning.
+        // and scans the overflow cursor while device 1 is still transitioning.
         let first_pass = queue.dequeue_batch(16);
         assert_eq!(first_pass.len(), 1);
         assert_eq!(first_pass[0].device_key, keys[0]);
@@ -1063,7 +1060,7 @@ mod tests {
         for (i, &key) in keys.iter().enumerate() {
             assert!(queue.mark_dirty(key, &[i as u32]));
         }
-        assert!(queue.overflow_events() >= 6);
+        assert_eq!(queue.overflow_pending_count.load(Ordering::Acquire), 6);
 
         let mut recovered = HashSet::new();
         for _ in 0..16 {
@@ -1090,12 +1087,10 @@ mod tests {
 
         // 1. 100,000-point device: single dirty point scans only 3 hierarchical words (l0 + l1 + leaf).
         let big_keys = setup_channel(&dir, &queue, 1, 1, 100_000);
-        let before_words = queue.bitmap_words_scanned();
         assert!(queue.mark_dirty(big_keys[0], &[99_999]));
-        let drained = queue.dequeue_batch(4);
+        let (drained, scanned) = queue.dequeue_counted(4);
         assert_eq!(drained.len(), 1);
         assert_eq!(drained[0].dirty_offsets, vec![99_999]);
-        let scanned = queue.bitmap_words_scanned() - before_words;
         assert_eq!(
             scanned, 3,
             "single dirty point on 100k device must touch l0+l1+leaf (3 words), scanned {scanned}"
@@ -1125,7 +1120,7 @@ mod tests {
         assert_eq!(queue.queued_len(), 0);
         // Drain claimed slot consumes bits and transitions DRAINING_REARMED -> QUEUED (strictly 1 re-queued token).
         let first = queue
-            .drain_claimed_slot(big_keys[0], &slot)
+            .drain_claimed_slot(big_keys[0], &slot, &mut DeviceDirtySlot::take_word)
             .expect("drained bits");
         assert_eq!(first.dirty_offsets, vec![10, 20, 30]);
         assert_eq!(queue.queued_len(), 1);

@@ -1,6 +1,7 @@
 //! Keep SDK publication separate from product release packaging.
 use crate::{run_verifier, workspace_root};
 mod contract;
+mod qualification;
 use anyhow::Result as AnyhowResult;
 use clap::Subcommand;
 

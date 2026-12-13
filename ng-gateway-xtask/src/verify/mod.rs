@@ -95,6 +95,9 @@ pub(super) enum Check {
     System {
         #[arg(long, value_enum)]
         suite: System,
+        /// Run mandatory service tests on a named Linux OrbStack guest from a macOS checkout.
+        #[arg(long)]
+        systemd_machine: Option<String>,
     },
     /// Run release profilers, paired host trials, or both.
     Performance {
@@ -137,17 +140,30 @@ impl Check {
             Self::Config => run_verifier("contracts/config_check.py", &[]),
             Self::Schema => run_verifier("contracts/schema_verify.py", &[]),
             Self::Abi { events } => abi::run(events),
-            Self::System { suite } => suite.run(),
+            Self::System {
+                suite,
+                systemd_machine,
+            } => {
+                ensure!(
+                    systemd_machine.is_none() || matches!(suite, System::All | System::Lifecycle),
+                    "A service manager is only used by lifecycle or all"
+                );
+                suite.run(systemd_machine.as_deref())
+            }
             Self::Performance { suite, comparison } => suite.run(comparison),
         }
     }
 }
 
 impl System {
-    fn run(self) -> AnyhowResult<()> {
+    fn run(self, systemd_machine: Option<&str>) -> AnyhowResult<()> {
         match self {
             Self::Foundation => run_verifier("system/verify_foundation.py", &[]),
-            Self::Lifecycle => run_verifier("system/verify_lifecycle.py", &[]),
+            Self::Lifecycle => {
+                let machine = systemd_machine.map(|name| ["--systemd-machine", name]);
+                let args = machine.as_ref().map_or(&[][..], |values| values.as_slice());
+                run_verifier("system/verify_lifecycle.py", args)
+            }
             Self::Collection => run_verifier("system/verify_peers.py", &["--suite", "collection"]),
             Self::Delivery => run_verifier("system/verify_peers.py", &["--suite", "delivery"]),
             Self::All => {
@@ -158,7 +174,7 @@ impl System {
                     Self::Delivery,
                     Self::Lifecycle,
                 ] {
-                    if let Err(error) = suite.run() {
+                    if let Err(error) = suite.run(systemd_machine) {
                         errors.push(error.to_string());
                     }
                 }

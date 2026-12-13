@@ -19,7 +19,7 @@ from execution import execute, save
 from release.public_release import (INDEX_TYPES, PACKAGES, REPOSITORY, check_consumers, frozen_commit,
                                     indexed_version, public_manifests, public_registry, request)
 from release.identity import ABI_MAJOR, VERSION
-from release.verify_sdk import staged_manifests
+from release.verify_sdk import staged_manifests, verify_staged_journey
 
 
 def git(checkout, *arguments):
@@ -88,6 +88,7 @@ def staged_inputs(args):
     children = staged_manifests(args.oci_archive, index, commit, ui_commit=ui)
     require(staged["image"]["repository"] == REPOSITORY and children == staged["image"]["manifests"],
             "The reference repository or Linux child digests differ from staging")
+    verify_staged_journey(args.staged_receipt, staged, checksums, children, args.oci_archive)
     check_consumers(staged["consumers"], index, children, commit=commit, version=VERSION, staged=True)
     return staged, checksums, index, children
 

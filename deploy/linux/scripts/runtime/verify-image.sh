@@ -70,7 +70,7 @@ phase_header() {
   [[ ${JSON_MODE} -eq 0 ]] && echo "" && echo "━━━ Phase $1: $2 ━━━"
 }
 
-# ─── Phase 1: Boot Integrity ───
+# ─── Boot Integrity ───
 
 phase_header 1 "Boot Integrity"
 
@@ -133,7 +133,7 @@ else
   check_warn "boot" "Kernel issues detected" "${KERNEL_ERRORS} error(s) in dmesg"
 fi
 
-# ─── Phase 2: Service Health ───
+# ─── Service Health ───
 
 phase_header 2 "Service Health"
 
@@ -169,7 +169,7 @@ else
   check_fail "services" "HTTP health check" "HTTP ${HEALTH_STATUS} (expected 200)"
 fi
 
-# ─── Phase 3: Network ───
+# ─── Network ───
 
 phase_header 3 "Network"
 
@@ -209,7 +209,7 @@ if command -v nslookup >/dev/null 2>&1; then
   fi
 fi
 
-# ─── Phase 4: Data Integrity ───
+# ─── Data Integrity ───
 
 phase_header 4 "Data Integrity"
 
@@ -255,7 +255,7 @@ fi
 ROOT_USAGE=$(df -h / 2>/dev/null | awk 'NR==2{print $5}' || echo "unknown")
 check_pass "data" "Disk usage" "${ROOT_USAGE}"
 
-# ─── Phase 5: Uniqueness ───
+# ─── Uniqueness ───
 
 phase_header 5 "Uniqueness"
 

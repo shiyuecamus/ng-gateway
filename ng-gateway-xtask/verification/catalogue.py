@@ -61,5 +61,3 @@ def cargo_targets(metadata):
                                      runner=(source.relative_to(root).as_posix(),
                                              target["name"].replace("-", "_")))
     return found
-
-

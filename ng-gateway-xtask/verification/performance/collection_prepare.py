@@ -17,13 +17,13 @@ from performance.stage_observer import baseline_sources
 RECEIPT_ENV = "NG_GATEWAY_COLLECTION_PREPARE_RECEIPT"
 LOCAL_RECEIPT = "collection-prepare-receipt.json"
 SCOPE = "collection_prepare"
-SCHEMA = b"ng-gateway.p01.collection-prepare.v1\n"
-SCHEMA_V2 = b"ng-gateway.foundation.collection-prepare.v2\n"
-COLUMNS = (
+FROZEN_SCHEMA = b"ng-gateway.p01.collection-prepare.v1\n"
+NATIVE_SCHEMA = b"ng-gateway.foundation.collection-prepare.v2\n"
+FROZEN_COLUMNS = (
     b"event\tphase\tpreparation_id\tconfig_epoch\tsession_epoch\tattempt\tstarted_ns\tfinished_ns\toutcome"
     b"\thost_allocations\thost_allocated_bytes\timage_allocations\timage_allocated_bytes\tcallbacks\n"
 )
-COLUMNS_V2 = COLUMNS.removesuffix(b"\n") + b"\tcallback_ordinal\n"
+NATIVE_COLUMNS = FROZEN_COLUMNS.removesuffix(b"\n") + b"\tcallback_ordinal\n"
 IMAGE_SCHEMA = b"ng-gateway.foundation.collection-image.v1\nordinal\tallocations\tallocated_bytes\n"
 PHASES = ("initial", "steady", "reconnect", "reconfigured")
 EVENTS = {"host_coverage", "first_use", "native_prepare"}
@@ -126,11 +126,11 @@ def parse_preparation(path, role, *, image_events=None, full=False, persistent=F
     by_plan = {}
     with path.open("rb") as stream:
         schema, columns = stream.readline(), stream.readline()
-        require((schema, columns) in {(SCHEMA, COLUMNS), (SCHEMA_V2, COLUMNS_V2)},
-                "Expected the workload-specific collection preparation event schema")
+        expected = (NATIVE_SCHEMA, NATIVE_COLUMNS) if role == "candidate" else (FROZEN_SCHEMA, FROZEN_COLUMNS)
+        require((schema, columns) == expected, f"Unexpected preparation trace schema for {role}")
         for number, line in enumerate(stream, 1):
             require(number <= MAX_EVENTS, "Too many preparation events for one measured run")
-            row = event_record(line, schema == SCHEMA_V2)
+            row = event_record(line, schema == NATIVE_SCHEMA)
             if image and row[0] == "native_prepare" and row[9] == 1:
                 ordinal = row[10]
                 require(row[8] is None and ordinal in image and ordinal not in joined,

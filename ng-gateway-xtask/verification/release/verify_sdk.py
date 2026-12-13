@@ -4,22 +4,20 @@ import argparse
 import json
 import os
 from pathlib import Path
-from shutil import copyfile
 import subprocess
 import sys
 import tarfile
-from tempfile import mkdtemp
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from build_receipt import PROTOCOL_TESTS, source_identity, workspace_inputs
-from check import ROOT, digest, require
+from check import ROOT, digest, require, unique_object
 from release.public_release import (DIGEST, PACKAGES, REPOSITORY, REVISION_LABEL, UI_GITLINK_LABEL, VERSION_LABEL, check_consumers,
                                     check_public_crates, frozen_commit, public_manifests)
 from release.identity import ABI_HEADER, ABI_MAJOR, VERSION
 
 sys.path.append(str(PROTOCOL_TESTS))
-from public_sdk_journey import exercise, package_checksums
+from public_sdk_journey import exercise, package_checksums, qualified_consumers
 from sdk_reference_oci import descriptor
 
 
@@ -45,6 +43,28 @@ def staged_manifests(archive, index, commit, *, ui_commit=None):
     return {f"linux/{arch}": value for arch, value in linux}
 
 
+def verify_staged_journey(path, receipt, checksums, children, archive):
+    """Recompute the case digests and inspect both platform outcomes at the publication boundary."""
+    proof = receipt["journey_evidence"]
+    location = path.parent / "journey-results.json"
+    require(proof.get("file") == location.name and not location.is_symlink() and location.is_file()
+            and 0 < location.stat().st_size <= 20 * 1024 * 1024 and digest(location) == proof["sha256"],
+            "Missing or altered SDK journey evidence")
+    data = json.loads(location.read_bytes(), object_pairs_hook=unique_object)
+    index = receipt["image"]["index_digest"]
+    require(data["version"] == VERSION and data["commit"] == receipt["commit"]
+            and data["index"] == index and data["children"] == children and data["crates"] == checksums,
+            "SDK journey evidence belongs to another release")
+    with tarfile.open(archive) as source:
+        images = {platform: descriptor(source, digest_)["config"]["digest"]
+                  for platform, digest_ in children.items()}
+    require(all(images.get(row["platform"]) == row["image_config"] for row in data["runs"]),
+            "The exercised host differs from the staged image configuration")
+    consumers = qualified_consumers(data["builds"], data["runs"], index, children, staged=True)
+    require(consumers == receipt["consumers"] == data["consumers"], "SDK case digests differ from the actual journey")
+    require(digest(location) == proof["sha256"], "SDK journey changed while being checked")
+
+
 def verify(args):
     """Read registries anonymously, then build and exercise independently pinned consumers."""
     require(__debug__, "SDK verification requires enabled assertions")
@@ -59,7 +79,8 @@ def verify(args):
     directory.mkdir(exist_ok=False, parents=True)
     inputs = {Path(__file__).resolve(), ROOT / "ng-gateway-sdk" / ABI_HEADER, ROOT / "ng-gateway-sdk/boot-contract",
               ROOT / "deploy/docker/gateway.Dockerfile", ROOT / "rust-toolchain.toml",
-              PROTOCOL_TESTS / "public_sdk_journey.py", PROTOCOL_TESTS / "sdk_reference_oci.py"}
+              PROTOCOL_TESTS / "public_sdk_journey.py", PROTOCOL_TESTS / "sdk_reference_oci.py",
+              PROTOCOL_TESTS / "fixtures/peers/budget_host.c"}
     sources = workspace_inputs(directory / "initial-source", inputs)
     sums = package_checksums(args.packages.resolve(strict=True), commit, sources, version=VERSION, header=ABI_HEADER)
     approved = dict(pair.partition("=")[::2] for pair in args.crate)
@@ -79,15 +100,15 @@ def verify(args):
     require(peer.is_file() and os.access(peer, os.X_OK), "Independent native Modbus peer is unavailable")
     peer_sha = digest(peer)
     scope = "local_staging" if local else "public_consumption"
-    workspace = Path(mkdtemp(prefix=f"ng-sdk-{scope}-")).resolve()
+    raw_result = directory / "journey-results.json"
     with (directory / "consumer-inputs.json").open("x") as output:
         json.dump({"commit": commit, "ui_commit": ui, "crates": crates, "index": args.index, "scope": scope,
-                   "children": children, "workspace": str(workspace), "modbus_peer_sha256": peer_sha,
+                   "children": children, "modbus_peer_sha256": peer_sha,
                    "local_archive_sha256": archive_sha},
                   output, sort_keys=True, indent=2)
         output.write("\n")
     consumers = exercise(peer, sums, args.index, children, manifests, url, authorization,
-                         release_commit=commit, version=VERSION, retained_workspace=workspace,
+                         release_commit=commit, version=VERSION, results=raw_result,
                          local_archive=local, staged_packages=args.packages.resolve(strict=True) if local else None)
     check_consumers(consumers, args.index, children, commit=commit, version=VERSION, staged=local is not None)
     require(frozen_commit() == commit and workspace_inputs(directory / "final-source", inputs) == sources
@@ -95,13 +116,11 @@ def verify(args):
             and (local is None or digest(local) == archive_sha)
             and package_checksums(args.packages, commit, sources, version=VERSION, header=ABI_HEADER) == sums,
             "Public qualification inputs changed while the consumers were running")
-    raw_result = directory / "journey-results.json"
-    copyfile(workspace / "journey-results.json", raw_result)
     return {"sdk": VERSION, "abi": ABI_MAJOR, "commit": commit, "ui_commit": ui, "scope": scope,
             "source_sha256": source_identity(sources), "local_archive_sha256": archive_sha,
             "crates": crates, "image": {"repository": REPOSITORY, "index_digest": args.index, "manifests": children},
             "modbus_peer_sha256": peer_sha, "consumers": consumers,
-            "journey_evidence": {"path": str(raw_result), "sha256": digest(raw_result)}}
+            "journey_evidence": {"file": raw_result.name, "sha256": digest(raw_result)}}
 
 
 def main():

@@ -52,7 +52,7 @@ Docker Hub 使用对 `shiyuecamus/ng-gateway` 有推送权的身份。本机可�
 
 ### 1. 冻结并排练
 
-在干净的发布 checkout 中初始化固定的 UI 子模块。当前 `.gitmodules` 使用本机 SSH 别名 `github.com-shiyuecamus`。在托管 runner 上将它解析到正确的 GitHub 仓库，并给 checkout 身份读取该 UI 提交的权限。核对工具链、四个 manifest 和 Cargo.lock。以下命令在仓库根目录用 Bash 执行，使用 `shasum`、`jq` 和仓库固定的 Cargo。`out` 指向仓外的新目录，本次操作结束后保存其中的材料。[UI 子模块地址](../.gitmodules)
+在干净的发布 checkout 中运行 `git submodule update --init --checkout ng-gateway-ui`。托管 runner 需要读取 UI gitlink 所指提交的权限。核对工具链、四个 manifest 和 Cargo.lock。以下命令在仓库根目录用 Bash 执行，使用 `shasum`、`jq` 和仓库固定的 Cargo。`out` 指向仓外的新目录，本次操作结束后保存其中的材料。[UI 子模块地址](../.gitmodules)
 
 ```bash
 set -euo pipefail
@@ -75,7 +75,7 @@ for pkg in "${packages[@]}"; do
 done
 ```
 
-审查每个归档的成员、规范化 `Cargo.toml` 和实际公开依赖。把这四份归档作为一个批次，在隔离 registry 中由两个独立的仓外 `cdylib` 工程排练，分别作为南向驱动和北向插件。先冻结参考宿主，再构建两个扩展。记录提交、归档和两个独立锁文件的 SHA-256。隔离排练通过后，向发行人展示目标版本、归档摘要和待公开的镜像索引摘要。[SDK 原生入口与兼容边界](../ng-gateway-sdk/README.md) · [Cargo 发布](https://doc.rust-lang.org/cargo/reference/publishing.html)
+审查每个归档的成员、规范化 `Cargo.toml` 和实际公开依赖。先冻结参考宿主，再从同一批四份归档独立编译南向驱动、北向插件和预算消费者。前两者在网关安装，第三个由独立 C 程序通过发行头文件调用。记录所有独立的锁文件、制品、提交和归档 SHA-256。隔离排练通过后，向发行人展示目标版本、归档摘要和待公开的镜像索引摘要。[SDK 原生入口与兼容边界](../ng-gateway-sdk/README.md) · [Cargo 发布](https://doc.rust-lang.org/cargo/reference/publishing.html)
 
 ### 2. 准备双架构参考镜像
 
@@ -111,7 +111,7 @@ arm64_digest=$(linux_manifest arm64)
 printf '%s\n' "$index_digest" "$amd64_digest" "$arm64_digest" > "$out/oci-digests"
 ```
 
-从两份子清单的镜像配置回读 `org.opencontainers.image.revision`。完成下节的 Modbus 对端准备后，给同一验装命令加上 `--local-archive "$oci_archive"`，将 `--output` 设置为 `$out/staged-consumption`。验证器从本机归档加载镜像，为两种 Linux 架构分别用独立空缓存和本机暂存索引构建南、北向消费者。公开写入前，请发布人确认冻结的主仓和 UI SHA、四包 checksum、OCI index 以及两个 Linux 子清单摘要。[OCI 镜像配置](https://specs.opencontainers.org/image-spec/config/)
+回读两个平台镜像的主仓提交、UI gitlink 和 SDK 版本。按下节准备 Modbus 对端后，给验装命令加上 `--local-archive "$oci_archive"`，并将 `--output` 设为 `$out/staged-consumption`。发行前将 `staged-consumption.json` 与 `journey-results.json` 放在同一目录。检查器会核对平台、OCI 子清单和归档校验和，再从业务读回和预算记录重新计算每个用例的摘要。[OCI 镜像配置](https://specs.opencontainers.org/image-spec/config/)
 
 ### 3. 正式发布与匿名验装
 
@@ -168,7 +168,7 @@ cc -std=c11 -Wall -Wextra -Werror -O2 -I "$out/libmodbus-3.2.0/src" \
   "$out/libmodbus-3.2.0/src/.libs/libmodbus.a" -o "$modbus_peer"
 ```
 
-验证器获取公开镜像层，为四次 Cargo 构建各建空缓存。实际宿主验证安装、现场收发、同库操作 ID 重放恰好一次及匹配快照回退。收据记录外置原始验装目录及其结果摘要。[公开 SDK 验证器](../ng-gateway-xtask/verification/release/verify_sdk.py)
+两种 Linux 架构分别验证三个仓外消费者，共六次空缓存构建。网关实测安装、现场收发、同库操作 ID 重放恰好一次及匹配快照回退。独立预算宿主核对跨库持有、全额释放、容量不足和退役拒绝。退出时回收临时 registry、编译目录与消费者源码，保留两份关联的结果摘要。[公开 SDK 验证器](../ng-gateway-xtask/verification/release/verify_sdk.py)
 
 ```bash
 crate_args=()

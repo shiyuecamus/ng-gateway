@@ -378,7 +378,7 @@ impl EventUplink {
     }
 }
 
-/// Phase 2: Downlink (Pulsar -> Gateway)
+/// Configure Pulsar subscriptions and the routes used for inbound traffic.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DownlinkConfig {

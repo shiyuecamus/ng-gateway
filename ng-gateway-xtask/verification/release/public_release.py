@@ -19,7 +19,7 @@ from release.identity import PACKAGES, VERSION
 REPOSITORY = "shiyuecamus/ng-gateway"
 TAG = f"sdk-{VERSION}"
 LINUX = {"linux/amd64", "linux/arm64"}
-ROLES = {"southward", "northward"}
+ROLES = ("southward", "northward", "budget")
 CONSUMER_CASES = {"build", "install", "business", "same_database_restart", "rollback"}
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 INDEX_TYPES = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json"
@@ -89,12 +89,18 @@ def check_consumers(rows, index, children, *, commit, version, staged):
                 and SHA256.fullmatch(row["resolved_serde"]["checksum"])
                 and row["resolved_serde"]["source"] == "registry+https://github.com/rust-lang/crates.io-index"
                 and row["resolved_serde"]["version"]
-                and SHA256.fullmatch(row["consumer_lock_sha256"]) and row["host_run_id"],
+                and SHA256.fullmatch(row["consumer_lock_sha256"]),
                 f"Anonymous {platform} {role} build or test host identity is missing")
-        require(hosts.setdefault(platform, row["host_run_id"]) == row["host_run_id"],
-                f"The two {platform} consumers did not use the same reference host")
+        if role == "budget":
+            require("host_run_id" not in row and SHA256.fullmatch(row["budget_host_sha256"]),
+                    f"The {platform} storage exercise needs its own host, outside the installation")
+            expected = {"build", "cross_image_storage"}
+        else:
+            require(row["host_run_id"] and hosts.setdefault(platform, row["host_run_id"]) == row["host_run_id"],
+                    f"The two {platform} installed consumers did not use the same reference host")
+            expected = CONSUMER_CASES
         outcomes = row["cases"]
-        exact_keys(outcomes.keys(), CONSUMER_CASES, f"{platform} {role} business cases")
+        exact_keys(outcomes.keys(), expected, f"{platform} {role} business cases")
         for name, case in outcomes.items():
             require(type(case["exit_code"]) is int and case["exit_code"] == 0
                     and SHA256.fullmatch(case["result_sha256"]),

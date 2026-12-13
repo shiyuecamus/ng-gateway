@@ -276,8 +276,12 @@ def print_verifier_outcome(directory, result):
         destination = ROOT / "ng-gateway-xtask/verification/results" / (suite.lower() + "-system")
         tests = {case["id"]: {"state": case["state"], "artifact_sha256": case["artifact_sha256"]}
                  for case in report["cases"]}
+        command = ["cargo", "xtask", "verify", "system", "--suite", suite]
+        if suite == "lifecycle" and "--systemd-machine" in result["argv"]:
+            index = result["argv"].index("--systemd-machine")
+            command.extend(result["argv"][index:index + 2])
         retain_summary(destination, {**summary, "component_cases": tests,
-            "command": ["cargo", "xtask", "verify", "system", "--suite", suite],
+            "command": command,
             "worker_argv": result["argv"], "started_at": result["at_utc"],
             "elapsed_seconds": result["elapsed_seconds"]}, stem="results")
     print(json.dumps(summary, ensure_ascii=False))
