@@ -10,12 +10,9 @@ from tempfile import TemporaryDirectory
 
 from build_receipt import build_events, input_paths, source_identity, toolchain, workspace_inputs
 from performance.paired_receipt import REFERENCE
-from catalogue import catalogue
-from check import (DIRECTORY, PLAN_COMMANDS, PLAN_INVARIANTS, PLAN_RULES, ROOT, RUN_SCOPES, SHA256,
-                   digest, exact_keys, require, source_bindings_identity, unique_object)
+from catalogue import COMMANDS_BY_GATE, PLAN_INVARIANTS, RUN_SCOPES, catalogue
+from evidence import DIRECTORY, ROOT, SHA256, digest, exact_keys, require, evaluate, unique_object
 from execution import MAXIMUM_LOG_BYTES, execute, save
-from performance.ingress import ingress_samples
-from performance.paired_receipt import zero_rule_summary
 
 WORKERS = {
     "config": ("contracts/config_check.py", "Configuration", RUN_SCOPES["config"]),
@@ -87,7 +84,7 @@ def worker_artifacts(directory, gate):
 
 def record(command, directory):
     """Run the exact Cargo command, retain separate streams and freeze its evidence."""
-    require(command in PLAN_COMMANDS, f"Unknown foundation command: {command}")
+    require(command in COMMANDS_BY_GATE.values(), f"Unknown foundation command: {command}")
     target = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "target").resolve()
     require(ROOT in directory.parents or target in directory.parents,
             "Current command output must be in its checkout or build target")
@@ -96,7 +93,7 @@ def record(command, directory):
     gate = command.split()[3]
     required = command_inputs(gate)
     before = workspace_inputs(directory / "inputs-before", required)
-    compiler, bindings = toolchain(), source_bindings_identity()
+    compiler, bindings = toolchain(), evaluate("bindings")["sha256"]
     budget = COMMAND_TIMEOUT_SECONDS
     if gate == "performance":
         from performance.verify import measurement_timeout
@@ -104,7 +101,7 @@ def record(command, directory):
         budget += measurement_timeout()
     terminal = execute(command.split(), directory, target, budget, separate_stderr=True)
     after = workspace_inputs(directory / "inputs-after", command_inputs(gate))
-    if before != after or compiler != toolchain() or bindings != source_bindings_identity():
+    if before != after or compiler != toolchain() or bindings != evaluate("bindings")["sha256"]:
         terminal.update(state="INPUTS_CHANGED")
     source = directory / "workspace-inputs.json"
     save(source, {"suite": "foundation", "source_scope": "workspace_rust_and_cargo",
@@ -122,60 +119,9 @@ def record(command, directory):
     return 0 if terminal["state"] == "PASSED" and "report_error" not in terminal else 1
 
 
-def verify_architecture(report, strict):
-    """Verify the normal Rust report after checking the command's source snapshot."""
-    scope = "function_review_audit" if strict else "first_party_architecture"
-    require(report["suite"] == "foundation" and report["scope"] == scope and report["coverage"] == "complete",
-            f"Incomplete command report: {scope}")
-    require(SHA256.fullmatch(report["authored_source_sha256"])
-            and report["source_failures"] == [] and report["missing_semantic_scopes"] == []
-            and report["missing_full_coverage_proofs"] == [] and report["unqualified_rule_ids"] == []
-            and report["rule_qualification_failures"] == {},
-            f"Architecture report has failed or missing checks: {scope}")
-    exact_keys(report["qualified_rule_ids"], PLAN_RULES, f"{scope} qualified rule fixtures")
-    layout = report.get("module_layout")
-    require(isinstance(layout, dict) and layout.get("coverage") == "complete"
-            and layout.get("findings") == [] and layout.get("deferred") == []
-            and layout.get("unreached_sources") == []
-            and all(type(layout.get(key)) is int and layout[key] > 0
-                    for key in ("target_roots", "source_files", "named_contexts", "declarations_resolved")),
-            "Incomplete or noncompliant module layout report")
-    protocols = report.get("protocol_boundaries")
-    require(isinstance(protocols, dict) and protocols.get("status") == "checked"
-            and isinstance(protocols.get("overview"), dict),
-            "Missing or failed protocol boundary check")
-    for field, minimum in (("public_paths", 1), ("test_layout", 0)):
-        item = report.get(field)
-        require(isinstance(item, dict) and item.get("status") == "checked"
-                and type(item.get("count")) is int and item["count"] >= minimum,
-                f"Missing or failed {field} check")
-    if not strict:
-        static = {rule for rule in PLAN_RULES if not rule.startswith("CT")} | {"CT004", "CT005"}
-        rules = report["rules_inspected"]
-        require(static <= set(rules) <= PLAN_RULES and len(rules) == len(set(rules))
-                and report["files_scanned"] > 0 and not report["required_coverage"]
-                and report["vendor_sources_pending"] == 0
-                and all(finding["severity"] == "review" for finding in report["findings"]),
-                "Architecture report omits rules or contains unresolved failures")
-    else:
-        require(report["require_reviewed"] is True and report["authored_reviews"] == [] and report["findings"] == [],
-                "Strict audit has pending or expired reviews")
-    families = report["family_reports"]
-    exact_keys(families, {"AR", "RS", "FD", "CT"}, f"{scope} family reports")
-    severities = ("hard", "review") if strict else ("hard",)
-    for family, result in families.items():
-        require(result["coverage"] == "complete"
-                and all(type(result[producer][severity]) is int and result[producer][severity] == 0
-                        for producer in ("authored_rows", "other_producer_rows") for severity in severities),
-                f"{scope} lacks a complete {family} report")
-        if strict:
-            exact_keys(result["rules_inspected"], {rule for rule in PLAN_RULES if rule.startswith(family)},
-                       f"strict audit {family} rules")
-
-
 def verify_rust_cases(gate, report, output, events, target):
     """Replay execution proof for every exact case in the current registry."""
-    from rust_cases import artifact_paths, select_packages, verify_case
+    from rust_cases import select_units
 
     if gate == "system":
         from system.verify_foundation import invariant_registrations, registered_cases, selected_path_witnesses, verify_abi_layout
@@ -187,20 +133,21 @@ def verify_rust_cases(gate, report, output, events, target):
     require(required and len(required) == len(registry), f"Empty or repeated {gate} cases in registry")
     exact_keys((row["id"] for row in report["cases"]), required.keys(), f"{gate} case results")
     require(report["passed"] == len(required), f"Incomplete {gate} case execution")
-    packages = select_packages(read_json(output("cargo-metadata.stdout")), registry)
-    selected = artifact_paths(events, packages, target)
+    directory = output("cargo-metadata.stdout").parent
+    selected = select_units(directory, registry, events, target=target, outputs=read_json(output("product-root.json")),
+                            all_features=report["build"]["feature_selection"] == "all-features")
     executable_digests = {}
     for case in report["cases"]:
         case_id = case["id"]
         require(case["state"] == "PASSED" and all(case[key] == value for key, value in required[case_id].items()),
                 f"Wrong or failed {gate} case: {case_id}")
-        path = selected[(case["package"], case["target"])]
+        path = Path(selected[(case["package"], case["target"])]["artifact"])
         require(str(path) == case["artifact"],
                 f"{gate} case executable comes from a different Cargo target: {case_id}")
         if path not in executable_digests:
             executable_digests[path] = digest(path)
         require(executable_digests[path] == case["artifact_sha256"]
-                and verify_case(output(f"case-{case_id}.stdout"), case["name"]),
+                and evaluate("case", path=str(output(f"case-{case_id}.stdout")), name=case["name"]),
                 f"{gate} case lacks current execution evidence: {case_id}")
     if gate == "system":
         from architecture.retired_paths import compile_paths
@@ -222,7 +169,7 @@ def verify_rust_cases(gate, report, output, events, target):
         sorting = report.get("sort_ownership")
         require(sorting, "Contracts lack independent sorting compiler evidence")
         verify_report(sorting, output, events, target)
-        verify_contract_obligations(report["case_obligations"])
+        evaluate("wire_obligations", observed=report["case_obligations"])
         verify_contract_codegen(report, output)
         opcua = output(f"{OPCUA_COMPILE}/report.json")
         expected = opcua_compile_evidence(
@@ -233,36 +180,16 @@ def verify_rust_cases(gate, report, output, events, target):
                 "Contracts lack the same-run OPC UA macro compile evidence")
 
 
-def verify_contract_obligations(observed):
-    """Require each wire rule's exact registered evidence assignment."""
-    from contracts.contracts_check import contract_obligations
-
-    expected_cases = contract_obligations(catalogue("contracts"))
-
-    require(isinstance(observed, dict), "Invalid contract obligations map")
-    exact_keys(observed, set(expected_cases), "contract obligations")
-    for rule, expected in expected_cases.items():
-        cases = observed[rule]
-        require(isinstance(cases, list) and all(isinstance(case, str) for case in cases),
-                f"Invalid case list for contract obligation {rule}")
-        exact_keys(cases, set(expected), f"{rule} contract obligation cases")
-
-
 def verify_contract_codegen(report, output):
     """Replay directional roots, tool stages and generated UI declaration evidence."""
-    from contracts.contracts_check import REQUIRED_DIRECTIONAL_ROOTS
     from contracts.page_contract_codegen import (CONTRACTS, LOCKED_TOOL, RESOURCES, UI_WORKSPACE,
-                                      consumer_command, declaration_directory, declaration_names,
-                                      generate_command, qualification_inputs, root_coordinates,
-                                      schema_output_names)
-    from rust_cases import verify_case
+                                      consumer_command, generate_command, qualification_inputs, root_coordinates)
 
     path = output("schema-typescript/report.json")
     generated = read_json(path)
     summary = report["schema_codegen"]
     require(summary == {"state": "PASSED", "roots": list(RESOURCES), "report_sha256": digest(path)}
             and generated["state"] == "PASSED" and generated["roots"] == list(RESOURCES)
-            and REQUIRED_DIRECTIONAL_ROOTS <= set(generated["roots"])
             and generated["profile"] == "release" and len(generated["cases"]) == len(RESOURCES),
             "Incomplete directional Schema and TypeScript evidence")
     expected_paths = {file.relative_to(ROOT).as_posix() for file in qualification_inputs()}
@@ -288,7 +215,6 @@ def verify_contract_codegen(report, output):
             and tool["argv"] == [*pnpm, "install", "--frozen-lockfile", "--ignore-scripts"],
             "Directional contract did not install the pinned toolchain")
     actual_cases = {case["id"]: case for case in report["cases"]}
-    verified_outputs = {}
 
     for resource, observed in zip(RESOURCES, generated["cases"], strict=True):
         case_id, name, variable, prefix = root_coordinates(resource)
@@ -302,7 +228,7 @@ def verify_contract_codegen(report, output):
         rust = stage(relative + "/rust")
         require(rust["argv"] == ["env", f"{variable}={output_root / 'schema'}", case["artifact"],
                                   name, "--exact", "--test-threads=1"]
-                and rust["cwd"] == str(CONTRACTS) and verify_case(output(relative + "/rust.stdout"), name),
+                and rust["cwd"] == str(CONTRACTS) and evaluate("case", path=str(output(relative + "/rust.stdout")), name=name),
                 f"Directional contract did not execute its exact Rust case: {resource}")
         node = stage(relative + "/generator")
         tsc = stage(relative + "/consumer")
@@ -310,36 +236,16 @@ def verify_contract_codegen(report, output):
                 and node["cwd"] == str(UI_WORKSPACE)
                 and tsc["argv"] == consumer_command(pnpm, prefix) and tsc["cwd"] == str(tool_root),
                 f"Directional contract did not execute the expected generator and consumer: {resource}")
-        for name in schema_output_names(resource):
-            path_in_scope = f"{resource}/schema/{name}"
-            verified_outputs[path_in_scope] = digest(output(f"schema-typescript/{path_in_scope}"))
-        ui_declarations = declaration_directory(prefix)
-        for name in declaration_names(prefix):
-            path_in_scope = f"{resource}/typescript/{name}"
-            published = output(f"schema-typescript/{path_in_scope}")
-            verified_outputs[path_in_scope] = digest(published)
-            require(published.read_bytes() == (ui_declarations / name).read_bytes(),
-                    f"Directional declaration differs from its UI consumer: {name}")
-    require(verified_outputs == generated["outputs_sha256"], "Directional contract outputs changed")
+    actual = evaluate("wire_outputs", directory=str(path.parent), report=generated)
+    require(actual == generated["outputs_sha256"], "Directional contract outputs changed")
+    for name, expected in actual.items():
+        require(digest(output(f"schema-typescript/{name}")) == expected, f"Worker output changed: {name}")
 
 
 def verify_configuration(report, output, events, target):
     """Require the real startup test matrix and all deployment renderers."""
-    from contracts.config_check import COMPOSE, PACKAGE, TESTS, configuration_executables
-
-    exact_keys(report["tests"], TESTS, "configuration tests")
-    exact_keys((row["file"] for row in report["compose"]), set(COMPOSE), "Compose templates")
-    exact_keys((row["runtime_overrides"] for row in report["helm"]), {True, False}, "Helm modes")
-    executables = report["executables_sha256"]
-    products = Path(report["build"]["artifact_target"])
-    for name, path in configuration_executables(events, ROOT / PACKAGE / "Cargo.toml", target, products).items():
-        require(executables.get(str(path)) == digest(path),
-                f"Configuration executable differs from its current Release build: {name}")
-    raw = output("config-tests.stdout").read_text().splitlines()
-    require(all(raw.count(f"test {name} ... ok") == 1 for name in TESTS)
-            and sum(line.startswith(f"test result: ok. {len(TESTS)} passed; 0 failed; 0 ignored;")
-                    for line in raw) == 1,
-            "Configuration report lacks the exact startup test execution")
+    evaluate("config_verify", report=report, events=events, log=str(output("config-tests.stdout")),
+             products=report["build"]["artifact_target"], target=str(target))
 
 
 def performance_rows(report, output, source_sha256, baseline_sha256, contract):
@@ -396,7 +302,7 @@ def verify_zero_rule_observations(report, output, contract, pairs):
             sha = digest(path)
             require(sha not in seen_traces, f"Reused raw ingress observation: {identity}")
             seen_traces.add(sha)
-            actual = ingress_samples(path, contract["observation"])
+            actual = evaluate("gateway", kind="ingress", path=str(path), window=contract["observation"])
             expected = {"accepted": actual["accepted"], "duration_ns": actual["duration_ns"],
                         "ingress_p99_ns": actual["p99_ns"]}
             require(all(type(measurement.get(field)) is int and measurement[field] == value
@@ -404,7 +310,7 @@ def verify_zero_rule_observations(report, output, contract, pairs):
             require(actual["failed"] == 0 and actual["p99_ns"] > 0,
                     f"Zero-rule ingress observation contains failures or no measurable p99: {identity}")
             zero_rules[side].append(actual)
-    summary, _, _ = zero_rule_summary(zero_rules, contract["comparison"])
+    summary, _, _ = evaluate("zero_rules", frames=zero_rules, policy=contract["comparison"])
     require(json.dumps(report.get("zero_rules"), sort_keys=True) == json.dumps(summary, sort_keys=True),
             "Final zero-rule decision differs from its verified raw observations")
 
@@ -526,9 +432,9 @@ def verify_command(command, terminal, log, source):
     inputs = manifest["inputs_sha256"]
     require({path.relative_to(ROOT).as_posix() for path in command_inputs(tokens[3])} <= inputs.keys()
             and manifest["source_sha256"] == source_identity(inputs) and manifest["toolchain"] == toolchain()
-            and manifest["source_bindings_sha256"] == source_bindings_identity(),
+            and manifest["source_bindings_sha256"] == evaluate("bindings")["sha256"],
             f"Final command has expired source, policy or toolchain inputs: {command}")
     if tokens[3] == "architecture":
-        verify_architecture(read_json(log), strict="--require-reviewed" in tokens)
+        evaluate("architecture", report=read_json(log), strict="--require-reviewed" in tokens)
     else:
         verify_worker(tokens[3], terminal, log, manifest)

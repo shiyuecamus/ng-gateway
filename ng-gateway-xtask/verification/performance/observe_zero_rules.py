@@ -3,14 +3,11 @@
 
 import argparse
 from contextvars import ContextVar
-from fractions import Fraction
 from itertools import chain
 import json
 import os
 from pathlib import Path
 import platform
-import re
-from statistics import median
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -20,12 +17,11 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from build_receipt import PROTOCOL_TESTS, build_events, input_paths, source_identity, toolchain, workspace_inputs
-from check import ROOT, digest, require
+from evidence import ROOT, evaluate, digest, require
 from execution import MAXIMUM_LOG_BYTES, execute, ordered_measurement_end, save
 from performance.reference_history import verify_frozen_product
-from performance.ingress import ingress_samples
 from performance.paired_receipt import (
-    FROZEN_OBSERVATION_FEATURE, check_zero_rule_limits, inside, read_receipt, verified_executable, verified_reference,
+    FROZEN_OBSERVATION_FEATURE, inside, read_receipt, verified_executable, verified_reference,
 )
 from performance.stage_observer import baseline_sources, stage_baseline, cancellation_repair_patch
 
@@ -51,9 +47,6 @@ ROUND_TIMEOUT_SECONDS = 180
 REFERENCE_SHUTDOWN_POINTS = 10_000
 REFERENCE_SHUTDOWN_KEY = "original_shutdown_remeasurement"
 REFERENCE_SHUTDOWN_ERROR = 'Error: Owned Gateway failed to join: {"code":null,"signal":"SIGKILL"}'
-COLLECTOR_COUNT = re.compile(r'^ng_gateway_southward_collect_cycle_seconds_count\{([^}]*)\}\s+([0-9]+)$')
-CHANNEL_LABEL = re.compile(r'(?:^|,)channel_id="([0-9]+)"(?=,|$)')
-RESULT_LABEL = re.compile(r'(?:^|,)result="(success|failed|timeout)"(?=,|$)')
 
 
 def worksheet(rows):
@@ -291,43 +284,6 @@ def verify_build(directory, checkout, target, features, images, products, *, ins
     return configurations
 
 
-def collector_counts(path, channels):
-    """Read registered collection cycle counts for the exact admitted channels."""
-    expected = {(channel, state) for channel in channels for state in ("success", "failed", "timeout")}
-    result = {}
-    require(path.stat().st_size <= MAXIMUM_LOG_BYTES, f"Collector metrics exceed their size limit: {path}")
-    with path.open() as stream:
-        for line in stream:
-            if not (metric := COLLECTOR_COUNT.fullmatch(line.rstrip("\n"))):
-                continue
-            channel = CHANNEL_LABEL.search(metric[1])
-            state = RESULT_LABEL.search(metric[1])
-            if channel and state:
-                key = (int(channel[1]), state[1])
-                if key in expected:
-                    require(key not in result, f"Duplicate collection cycle series in {path}: {key}")
-                    result[key] = int(metric[2])
-    require(result.keys() == expected, f"Missing collection cycle series in {path}: {expected - result.keys()}")
-    return result
-
-
-def collector_window(output, channels, *, original_collector_failure=False):
-    """Recompute original collector counters, including an authenticated failed reference window."""
-    paths = {side: output / f"{side}.prom" for side in ("start", "end")}
-    start, end = (collector_counts(paths[side], channels) for side in paths)
-    deltas = {key: value - start[key] for key, value in end.items()}
-    if original_collector_failure:
-        require(all(count > 0 if key[1] == "success" else count >= 0 for key, count in deltas.items())
-                and any(count > 0 for key, count in deltas.items() if key[1] != "success"),
-                "The original input did not contain a measured collector failure or timeout")
-    else:
-        require(all(count > 0 if key[1] == "success" else count == 0 for key, count in deltas.items()),
-                f"The measured collectors failed, timed out, stalled, or reset: {deltas}")
-    counts = {state: sum(deltas[channel, state] for channel in channels)
-              for state in ("success", "failed", "timeout")}
-    return {**counts, "scrapes_sha256": {side: digest(path) for side, path in paths.items()}}
-
-
 def collect(work, role, coordinates, observation):
     """Run the actual registered workload and summarize the observed window."""
     plan = work / f"{role}.json"
@@ -386,7 +342,7 @@ def read_run(work, role, coordinates, observation, *, benchmark=BENCHMARK, origi
         and state["artifacts"] == configured_artifacts,
         f"Invalid {role} observation output",
     )
-    frame = ingress_samples(trace, observation)
+    frame = evaluate("gateway", kind="ingress", path=str(trace), window=observation)
     require(frame["failed"] == 0, f"The {role} window includes a failed observation")
     require(frame.get("committed_batch_ids"), f"The {role} ingress trace omitted actual batch identities")
     require({"allocated_bytes", "coverage_checks", "coverage_dispositions", "point_key_copy_bytes"} <= frame.keys(),
@@ -401,7 +357,8 @@ def read_run(work, role, coordinates, observation, *, benchmark=BENCHMARK, origi
             and all(row["points"] in {item["point_rows"] for item in coordinates["channels"]}
                     and row["devices"] == row["points"] // 1000 for row in actual_topology),
             f"The {role} workload used a different persisted physical topology")
-    collector = collector_window(output, channel_ids, original_collector_failure=original_collector_failure)
+    collector = evaluate("collector", directory=str(output), channels=sorted(channel_ids),
+                         mode="collector_failure" if original_collector_failure else "normal")
     resources = json.loads((output / "process-resources.json").read_bytes())
     start, end = (resources[key] for key in ("start", "end"))
     require(int(end["monotonic_ns"]) > int(start["monotonic_ns"])
@@ -510,7 +467,7 @@ def original_shutdown_failure(work, coordinates, benchmark):
             "The failed original role did not admit the registered topology")
     # Check the actual successful active collection window even though shutdown
     # prevented the original Gateway from flushing the scoreable ingress trace.
-    counters = collector_window(output, {applied["id"]})
+    counters = evaluate("collector", directory=str(output), channels=[applied["id"]], mode="normal")
     peer = output / "channel-1-peer.jsonl"
     require(peer.stat().st_size <= MAXIMUM_LOG_BYTES, "Original field output exceeds the trace bound")
     with peer.open("rb") as stream:
@@ -574,58 +531,18 @@ def measure_scale(work, points, pair_count, policy, roles, peer, validator, *, r
                 trace = folder / role / "ingress.tsv"
                 if trace.is_file():
                     try:
-                        failure.update(ingress=ingress_samples(trace, observation), ingress_sha256=digest(trace))
+                        failure.update(ingress=evaluate("gateway", kind="ingress", path=str(trace), window=observation), ingress_sha256=digest(trace))
                     except ValueError as invalid:
                         failure["ingress_error"] = str(invalid)
                 measured[role] = failure
         pairs.append({"pair": number, "order": order, "measured": measured})
         if not replay and any(run["state"] != "OBSERVED" for run in measured.values()):
             break
-    pairs_with_results = [row for row in pairs if all(run["state"] == "OBSERVED" for run in row["measured"].values())]
-    matching_pairs = []
-    for row in pairs_with_results:
-        thermal = [run["process"][edge]["thermal_state"]
-                   for run in row["measured"].values() for edge in ("start", "end")]
-        row["matching_thermal_observations"] = (len(set(thermal)) == 1 if all(thermal) else None)
-        if row["matching_thermal_observations"] is True:
-            matching_pairs.append(row)
-    summary = {}
-    comparison = {}
-    if pairs_with_results:
-        frames = {role: [row["measured"][role]["ingress"] for row in (matching_pairs or pairs_with_results)]
-                  for role in roles}
-        rates = {role: median(Fraction(run["accepted"] * 10**9, run["duration_ns"]) for run in rows)
-                 for role, rows in frames.items()}
-        latency = {role: median(Fraction(run["p99_ns"]) for run in rows) for role, rows in frames.items()}
-        require(all(value > 0 for value in (*rates.values(), *latency.values())),
-                "Zero-rule observations have no measurable throughput or ingress p99")
-        summary = {
-            role: {
-                "median_points_per_second": float(rates[role]),
-                "median_ingress_p99_ns": float(latency[role]),
-            }
-            for role in frames
-        }
-        throughput_ratio = rates["candidate"] / rates["baseline"]
-        latency_ratio = latency["candidate"] / latency["baseline"]
-        limits = policy["comparison"]
-        minimum = limits["throughput_retained_percent_minimum"]
-        target = limits["zero_rules_ingress_p99_optimization_target_percent"]
-        complete = len(matching_pairs) >= limits["minimum_pairs"]
-        comparison = {
-            "throughput_ratio": float(throughput_ratio), "ingress_p99_ratio": float(latency_ratio),
-            "ingress_p99_delta_ns": float(latency["candidate"] - latency["baseline"]),
-            "meets_minimum_throughput": throughput_ratio * 100 >= minimum if complete else None,
-            "meets_ingress_p99_target": latency_ratio * 100 <= target if complete else None,
-        }
+    result = evaluate("comparison", metric="ingress", pairs=pairs, policy=policy["comparison"])
     return {
         "points": points,
         "workbook_sha256": [row["sha256"] for row in channels],
-        "pairs": pairs,
-        "pair_medians": summary,
-        "observed_pairs": len(pairs_with_results),
-        "thermally_matched_pairs": len(matching_pairs),
-        "comparison": comparison,
+        **result,
     }
 
 
@@ -641,7 +558,7 @@ def release_profile(checkout):
 def observer_inputs(policy, *, suite="foundation"):
     """Bind the aligned physical observer, compiler and fixture used by all registered scales."""
     return input_paths() | ({LIFECYCLE_CANCELLATION_POLICY} if suite == "lifecycle" else set()) | {
-        Path(__file__).resolve(), *BENCHMARK_INPUTS, REGISTRY, BENCHMARK.with_name("ingress.py"),
+        Path(__file__).resolve(), *BENCHMARK_INPUTS, REGISTRY,
         BENCHMARK.with_name("stage_observer.py"), PROTOCOL_TESTS / "fixtures/peers/modbus_tcp.c",
         ROOT / policy["baseline_reference"]["observer_sources"][SCOPE],
         cancellation_repair_patch(policy),
@@ -650,7 +567,7 @@ def observer_inputs(policy, *, suite="foundation"):
 
 def registered_scales(policy):
     limits = policy["comparison"]
-    check_zero_rule_limits(limits)
+    evaluate("zero_policy", policy=limits)
     require(limits["execution_order"] == ["baseline,candidate", "candidate,baseline"]
             and limits["keep_failed_pairs"] is True, "Invalid zero-rule pair order or failure retention policy")
     fixture = policy["workloads"][SCOPE]
@@ -721,23 +638,10 @@ def baseline_role(policy, points, *, suite="foundation"):
 
 def lifecycle_original_rate_guard(scale, policy, method):
     """Never qualify only because the repaired denominator is slower."""
-    limits = policy["comparison"]
-    matched = [row for row in scale["pairs"] if row.get("matching_thermal_observations") is True]
-    centers = {name: median(Fraction(rate) for rate in cohort["original_points_per_second"])
-               for name, cohort in method["original_cohorts"].items()}
-    reference = max(centers.values())
-    floor = reference * Fraction(limits["throughput_retained_percent_minimum"], 100)
-    result = {"original_cohort_medians_points_per_second": {k: float(v) for k, v in centers.items()},
-              "reference_points_per_second": float(reference),
-              "minimum_candidate_points_per_second": float(floor), "meets_minimum": None}
-    if len(matched) >= limits["minimum_pairs"]:
-        samples = [row["measured"]["candidate"]["ingress"] for row in matched]
-        candidate = median(Fraction(r["accepted"] * 10**9, r["duration_ns"]) for r in samples)
-        result["meets_minimum"] = candidate >= floor
-        scale["comparison"]["meets_minimum_throughput"] = (
-            scale["comparison"]["meets_minimum_throughput"] is True and result["meets_minimum"]
-        )
-    scale["original_rate_guard"] = result
+    verdict = evaluate("lifecycle_rate", policy=policy["comparison"], scale=scale, method=method)
+    scale["original_rate_guard"] = verdict["original_rate_guard"]
+    if verdict["combined"] is not None:
+        scale["comparison"]["meets_minimum_throughput"] = verdict["combined"]
 
 
 def summary(index, policy, scales):

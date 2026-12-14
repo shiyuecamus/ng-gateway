@@ -2,7 +2,6 @@
 """Regression tests for final foundation command evidence."""
 
 import copy
-from collections import deque
 from contextlib import redirect_stdout
 from datetime import UTC, datetime, timedelta
 import errno
@@ -21,39 +20,38 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+INGRESS_HEADER = b"publication_offset_ns\tingress_latency_ns\taccepted\tfailed\n"
+ALLOCATING_INGRESS_HEADER = INGRESS_HEADER.rstrip(b"\n") + b"\tallocation_requests\tallocated_bytes\n"
+SCANNED_INGRESS_HEADER = (ALLOCATING_INGRESS_HEADER.rstrip(b"\n")
+                         + b"\tcoverage_checks\tcoverage_dispositions\tpoint_key_copy_bytes\n")
+IDENTIFIED_INGRESS_HEADER = b"batch_id\t" + SCANNED_INGRESS_HEADER
+
 POLICY = Path(__file__).resolve().parents[1] / "verification"
 sys.path.insert(0, str(POLICY))
 
-from check import (COMMANDS_BY_GATE, PLAN_INVARIANTS, PLAN_RULES, ROOT, source_items,
-                   digest, require_complete)
+from evidence import ROOT, digest
+from catalogue import COMMANDS_BY_GATE, INVENTORY, PLAN_INVARIANTS
 from build_receipt import NATIVE_CARGO_EVENTS, build_native_products
 from architecture.capture_semantic import discover_scopes, test_macro_scope
-from command_receipt import (performance_rows, read_json, verify_architecture, verify_command,
-                             verify_configuration, verify_contract_obligations, verify_performance,
+from command_receipt import (performance_rows, read_json, verify_command,
+                             verify_configuration, verify_performance,
                              verify_zero_rule_observations)
 from contracts.config_check import BUILD_TARGET, COMPOSE, PACKAGE, TESTS, configuration_artifacts
-from catalogue import catalogue
-from contracts.contracts_check import contract_obligations
-from current_results import capture, capture_storage, require_complete_commands, source_claims, unresolved, verify_structure
+from current_results import capture, capture_storage, unresolved
 from execution import RECEIPT_ENV, WORKER_ROOT_ENV, execute, ordered_measurement_end, run_verifier
 from performance.reference_history import LOCAL_CONFIGURATION, verify_input_changes
 from release import publish_sdk
-from legal_cargo import PROFILES
-from architecture.native_test_cases import selected_images
-from performance.ingress import (ALLOCATING_INGRESS_HEADER, IDENTIFIED_INGRESS_HEADER, INGRESS_HEADER,
-                                 SCANNED_INGRESS_HEADER, ingress_samples)
-from performance.delivery import delivery_rows
-from performance.dirty import broker_receipts, consume_acknowledgements, matched_observations, parse_trace
-from performance.mapped_json import mapped_round
-from performance.native_abi import actual_boundaries
+from evidence import evaluate
+
+PLAN_RULES = set(INVENTORY["rules"])
 from performance.observe_dirty import BASELINE_INPUT_LOSS_RESAMPLES, make_observations
 from performance.observe_mapped_json import physical_coverage
-from performance.observe_zero_rules import MODBUS_IMAGE, build, collector_window, observed_build_command
-from performance.paired_receipt import FROZEN_OBSERVATION_FEATURE, verify_legacy_summary, zero_rule_summary
+from performance.observe_zero_rules import MODBUS_IMAGE, build, observed_build_command
+from performance.paired_receipt import FROZEN_OBSERVATION_FEATURE, verify_legacy_summary
 from release.public_release import PACKAGES, REVISION_LABEL, TAG, UI_GITLINK_LABEL, VERSION, VERSION_LABEL, public_manifests, verify_publication
 from public_sdk_journey import package_checksums, qualified_consumers
 from release.sdk_staging import VERSION as STAGED_SDK_VERSION, verify_workspace_graph
-from rust_cases import cargo_binary_bindings, cargo_test_environment, verify_case
+from rust_cases import cargo_test_environment
 from release.identity import ABI_HEADER, ABI_MAJOR, contract
 
 PERFORMANCE_CONTRACT = read_json(POLICY / "performance/workloads.json")
@@ -234,8 +232,8 @@ class CommandReceipt(unittest.TestCase):
             for status, expected in (("ok", True), ("FAILED", False), ("FAILED\nok", False), ("ok\nok", False)):
                 with self.subTest(status=status):
                     output.write_text(headers + status + "\n" + summary)
-                    self.assertEqual(verify_case(output, name), expected)
-                    self.assertFalse(verify_case(output, "another_named_case"))
+                    self.assertEqual(evaluate("case", path=str(output), name=name), expected)
+                    self.assertFalse(evaluate("case", path=str(output), name="another_named_case"))
 
     def test_native_abi_requires_original_values_and_final_release(self):
         frames = {"accepted": 1000, "committed_batch_ids": [1], "point_key_copy_bytes": 8000}
@@ -251,16 +249,16 @@ class CommandReceipt(unittest.TestCase):
             trace = Path(temporary) / "native-abi.tsv"
             trace.write_text("".join(rows))
             observation = PERFORMANCE_CONTRACT["observation"]
-            actual = actual_boundaries(trace, "candidate", 1000, observation, frames)
+            actual = evaluate("gateway", kind="native", path=str(trace), role="candidate", points=1000, window=observation, ingress=frames, installed=False)
             self.assertEqual(actual["batch_and_lease_ids"], [[1, 1, 2]])
             self.assertEqual(actual["retirements"], 1)
             trace.write_text("".join(rows[:7] + rows[8:]))
             with self.assertRaisesRegex(ValueError, "withheld a returned owner"):
-                actual_boundaries(trace, "candidate", 1000, observation, frames)
+                evaluate("gateway", kind="native", path=str(trace), role="candidate", points=1000, window=observation, ingress=frames, installed=False)
             rows[6] = rows[6].removesuffix("\t1000\n") + "\t999\n"
             trace.write_text("".join(rows))
             with self.assertRaisesRegex(ValueError, "batch or receiving lease differs"):
-                actual_boundaries(trace, "candidate", 1000, observation, frames)
+                evaluate("gateway", kind="native", path=str(trace), role="candidate", points=1000, window=observation, ingress=frames, installed=False)
 
     def test_legacy_native_disposition_is_distinct_from_c_release(self):
         frames = {"accepted": 1000, "committed_batch_ids": [1], "point_key_copy_bytes": 0}
@@ -281,151 +279,13 @@ class CommandReceipt(unittest.TestCase):
                          f"receive\t{end + 2}\t1\t1\t4\t0\t0\t1\t1000\t16000\t0\n"
                          f"release\t{end + 3}\t1\t1\t4\t1\n")
             trace.write_text(prefix + discarded)
-            actual = actual_boundaries(trace, "baseline", 1000, observation, frames)
+            actual = evaluate("gateway", kind="native", path=str(trace), role="baseline", points=1000, window=observation, ingress=frames, installed=False)
             self.assertEqual(actual["discarded_legacy_outcomes_outside_window"], 1)
             with self.assertRaisesRegex(ValueError, "refused release or lost a measured disposition"):
-                actual_boundaries(trace, "candidate", 1000, observation, frames)
+                evaluate("gateway", kind="native", path=str(trace), role="candidate", points=1000, window=observation, ingress=frames, installed=False)
             trace.write_text(prefix + discarded.replace(f"\t{end + 2}\t", f"\t{end - 2}\t"))
             with self.assertRaisesRegex(ValueError, "refused release or lost a measured disposition"):
-                actual_boundaries(trace, "baseline", 1000, observation, frames)
-
-    def test_dirty_trace_requires_the_offered_attempt_and_selected_work(self):
-        rows = ["offer\t10\t1\t1\t1\t1\n", "commit\t11\t1\t1\t1\t1\t1000\t0\t1\t8=65534\n",
-                "build\t12\t3\t1000\t1\n", "scan\t13\t1\t0\t1\n"]
-        with tempfile.TemporaryDirectory() as temporary:
-            trace = Path(temporary) / "dirty-delivery.tsv"
-            trace.write_text("".join(rows))
-            offered, committed, _, scanned, _, _, _, _ = parse_trace(trace)
-            self.assertEqual(offered.keys(), committed.keys())
-            self.assertEqual(committed[(1, 1, 1, 1)][4], {8: 65534})
-            self.assertEqual(scanned, [(13, 1, 0, 1)])
-            trace.write_text("".join(rows[1:]))
-            with self.assertRaisesRegex(ValueError, "original offered attempt"):
-                parse_trace(trace)
-            trace.write_text("".join(rows[:-1]) + "scan\t13\t1\t0\t2\n")
-            with self.assertRaisesRegex(ValueError, "actual ready queue visits"):
-                parse_trace(trace)
-            trace.write_text("".join(rows) + "replace\t14\tready\t8\t65534\t65533\n")
-            self.assertEqual(parse_trace(trace)[-1][8, 65534], [(14, None, 65533)])
-
-    def test_dirty_delivery_consumes_each_actual_acknowledged_fragment_once(self):
-        first, second = ((1, 25), (3, 36)), ((2, 30),)
-        acknowledgements = {first: deque([(0, 18, 100)]), second: deque([(0, 19, 175)])}
-        self.assertEqual(consume_acknowledgements(acknowledgements, {1: 25, 2: 30, 3: 99}), [])
-        self.assertEqual(consume_acknowledgements(acknowledgements, {1: 25, 2: 30, 3: 36}),
-                         [(0, 18, 100), (0, 19, 175)])
-        self.assertEqual(consume_acknowledgements(acknowledgements, {1: 25, 2: 30, 3: 36}), [])
-
-    @staticmethod
-    def dirty_ack(packet, samples):
-        payload = {"meter": [{"ts": 1234, "values": {
-            name: {"value": value, "updateKind": kind, "freshness": freshness}
-            for name, (value, kind, freshness) in samples.items()
-        }}]}
-        return json.dumps({"connection": 1, "packet": packet, "lane": 0, "sent_ns": packet * 3,
-                           "broker_ack_ns": packet * 3 + 1, "ack_ns": packet * 3 + 2,
-                           "payload": json.dumps(payload)}) + "\n"
-
-    def test_dirty_observation_requires_the_right_ack_within_the_drain_boundary(self):
-        measured = "aaaaaaaa-0000-0000-0000-000000000001"
-        retirement = "aaaaaaaa-0000-0000-0000-000000000002"
-        observation = (65534, "observation", "current")
-        freshness = (65534, "freshness", "recovering")
-        delivered = self.dirty_ack(1, {"value": observation})
-        shutdown = self.dirty_ack(2, {"value": freshness})
-        other = self.dirty_ack(3, {"other": (65530, "observation", "current")})
-        dirty = {(8, 65534): 4}
-        with tempfile.TemporaryDirectory() as directory:
-            trace, broker = (Path(directory) / file for file in ("dirty-delivery.tsv", "broker.jsonl"))
-            trace.write_text(f"submit\t5\t{measured}\t1\t8=65534:observation:current\n"
-                             f"complete\t6\t{measured}\t1\n"
-                             f"submit\t25\t{retirement}\t1\t8=65534:freshness:recovering\n"
-                             f"complete\t26\t{retirement}\t1\n")
-            _, _, _, _, _, submissions, completions, _ = parse_trace(trace, typed_submissions=True)
-            broker.write_text(delivered + shutdown)
-            receipts, prefix, tail = broker_receipts(broker, "meter", {"value": 8, "other": 9}, len(delivered),
-                                                    typed_submissions=True)
-            observed, proved, _ = matched_observations(dirty, submissions, completions, receipts, typed_submissions=True)
-            self.assertEqual(observed, {(8, 65534): measured})
-            self.assertEqual([str(identity) for identity in proved], [measured])
-            self.assertEqual((prefix, tail), (1, 1))
-            for before_drain, after_drain in ((other, ""), (other + shutdown, ""), (other, delivered)):
-                with self.subTest(before_drain=before_drain, after_drain=after_drain):
-                    broker.write_text(before_drain + after_drain)
-                    receipts, _, _ = broker_receipts(broker, "meter", {"value": 8, "other": 9}, len(before_drain),
-                                                     typed_submissions=True)
-                    with self.assertRaisesRegex(ValueError, "lacks an independent retained broker ACK"):
-                        matched_observations(dirty, submissions, completions, receipts, typed_submissions=True)
-
-    def test_dirty_mixed_packet_scores_only_current_observations(self):
-        attempt = "bbbbbbbb-0000-0000-0000-000000000001"
-        values = {"value": (65534, "observation", "current"), "retiring": (65530, "freshness", "recovering")}
-        with tempfile.TemporaryDirectory() as directory:
-            trace, broker = (Path(directory) / file for file in ("dirty-delivery.tsv", "broker.jsonl"))
-            trace.write_text(f"submit\t5\t{attempt}\t2\t8=65534:observation:current\t9=65530:freshness:recovering\n"
-                             f"complete\t6\t{attempt}\t1\n")
-            _, _, _, _, _, submissions, completions, _ = parse_trace(trace, typed_submissions=True)
-            packet = self.dirty_ack(1, values)
-            broker.write_text(packet)
-            receipts, _, _ = broker_receipts(broker, "meter", {"value": 8, "retiring": 9}, len(packet),
-                                             typed_submissions=True)
-            delivered, _, _ = matched_observations({(8, 65534): 4, (9, 65530): 3}, submissions, completions, receipts,
-                                                typed_submissions=True)
-            self.assertEqual(delivered, {(8, 65534): attempt})
-            wrong = self.dirty_ack(1, {**values, "retiring": (65530, "observation", "current")})
-            broker.write_text(wrong)
-            receipts, _, _ = broker_receipts(broker, "meter", {"value": 8, "retiring": 9}, len(wrong),
-                                             typed_submissions=True)
-            with self.assertRaisesRegex(ValueError, "lacks an independent retained broker ACK"):
-                matched_observations({(8, 65534): 4}, submissions, completions, receipts, typed_submissions=True)
-            trace.write_text(f"submit\t5\t{attempt}\t2\t8=65534\t9=65530\n")
-            with self.assertRaisesRegex(ValueError, "original sample classification"):
-                parse_trace(trace, typed_submissions=True)
-
-    def test_dirty_mixed_submission_requires_each_pure_fragment_once(self):
-        mixed = "cccccccc-0000-0000-0000-000000000001"
-        pure_state = "cccccccc-0000-0000-0000-000000000002"
-        source_ack = self.dirty_ack(1, {"value": (65000, "observation", "current")})
-        state_ack = self.dirty_ack(2, {"state": (300, "freshness", "recovering")})
-        points = {"value": 8, "state": 9}
-        dirty = {(8, 65000): 4}
-        mixed_trace = (f"submit\t8\t{mixed}\t2\t8=65000:observation:current\t9=300:freshness:recovering\n"
-                       f"complete\t9\t{mixed}\t1\n")
-        with tempfile.TemporaryDirectory() as directory:
-            trace, broker = (Path(directory) / file for file in ("dirty-delivery.tsv", "broker.jsonl"))
-            trace.write_text(mixed_trace)
-            broker.write_text(source_ack + state_ack)
-            _, _, _, _, _, submitted, completed, _ = parse_trace(trace, typed_submissions=True)
-            receipts, _, _ = broker_receipts(broker, "meter", points, len(source_ack + state_ack), typed_submissions=True)
-            delivered, _, fragmented = matched_observations(dirty, submitted, completed, receipts, typed_submissions=True)
-            self.assertEqual((delivered, fragmented), ({(8, 65000): mixed}, 1))
-            self.assertFalse(any(receipts.values()))
-            for raw, cutoff in ((source_ack, len(source_ack)), (source_ack + state_ack, len(source_ack))):
-                with self.subTest(captured_bytes=len(raw)):
-                    broker.write_text(raw)
-                    receipts, _, _ = broker_receipts(broker, "meter", points, cutoff, typed_submissions=True)
-                    with self.assertRaisesRegex(ValueError, "lacks an independent retained broker ACK"):
-                        matched_observations(dirty, submitted, completed, receipts, typed_submissions=True)
-            trace.write_text(f"submit\t5\t{pure_state}\t1\t9=300:freshness:recovering\n"
-                             f"complete\t6\t{pure_state}\t1\n" + mixed_trace)
-            _, _, _, _, _, submitted, completed, _ = parse_trace(trace, typed_submissions=True)
-            broker.write_text(state_ack + source_ack)
-            receipts, _, _ = broker_receipts(broker, "meter", points, len(state_ack + source_ack), typed_submissions=True)
-            with self.assertRaisesRegex(ValueError, f"{mixed} lacks an independent retained broker ACK"):
-                matched_observations(dirty, submitted, completed, receipts, typed_submissions=True)
-
-    def test_legacy_dirty_ack_ignores_absent_values_on_freshness(self):
-        source_ack = self.dirty_ack(1, {"value": (65000, "observation", "current")})
-        state = json.loads(self.dirty_ack(2, {"other": (300, "freshness", "recovering")}))
-        payload = json.loads(state["payload"])
-        del payload["meter"][0]["values"]["other"]["value"]
-        state["payload"] = json.dumps(payload)
-        with tempfile.TemporaryDirectory() as directory:
-            broker = Path(directory) / "broker.jsonl"
-            broker.write_text(source_ack + json.dumps(state) + "\n")
-            receipts, prefix, tail = broker_receipts(broker, "meter", {"value": 8, "other": 9}, len(source_ack))
-            self.assertEqual((prefix, tail), (1, 1))
-            self.assertEqual(set(receipts), {((8, 65000),)})
+                evaluate("gateway", kind="native", path=str(trace), role="baseline", points=1000, window=observation, ingress=frames, installed=False)
 
     def test_semantic_site_survives_byte_shifts_and_rejects_ambiguity(self):
         with tempfile.TemporaryDirectory(dir=ROOT / "target") as folder:
@@ -449,6 +309,25 @@ class CommandReceipt(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Missing or ambiguous"):
                     discover_scopes(registry)
 
+    def test_scoped_call_checks_every_branch_and_rejects_another_definition(self):
+        from architecture.capture_semantic import make_request, verify_callees
+
+        registry = POLICY / "architecture/semantic.toml"
+        request, _, callees = make_request(discover_scopes(registry))
+        path = "ng-gateway-protocols/cjt188/src/record.rs"
+        hits = next(row["queries"] for row in request["files"] if row["file"] == path)
+        targets = {(file, i): target for (file, i), target in callees.items() if file == path}
+        rows = [{} for _ in hits]
+        for (_, i), (root, definition) in targets.items():
+            rows[i] = {"span": hits[i]["span"], "kind": "resolved_call",
+                       "callee": {"kind": "function", "crate_root": root, "definition": definition}}
+        verify_callees(request, {path: rows}, targets)
+        self.assertGreater(len(targets), 2)
+        _, last = max(targets)
+        rows[last]["callee"]["crate_root"] = "shadow/src/lib.rs"
+        with self.assertRaisesRegex(ValueError, "record.rs:[0-9]+ resolves to"):
+            verify_callees(request, {path: rows}, targets)
+
     def test_allocator_expansion_belongs_only_to_the_sdk_test_target(self):
         owner = "ng-gateway-sdk/src/lib.rs"
         source = "ng-gateway-sdk/src/measurement.rs"
@@ -471,10 +350,10 @@ class CommandReceipt(unittest.TestCase):
                       "manifest_path": str(ROOT / package / "Cargo.toml"),
                       "filenames": [str(image)]}
             images = {str(image): digest(image)}
-            self.assertEqual(selected_images([record], target, images), {package: image})
+            self.assertEqual(evaluate("cargo_libraries", events=[record], outputs=str(target), recorded=images), {package: str(image)})
             image.write_bytes(b"changed after the Release build")
             with self.assertRaisesRegex(ValueError, "differs from the current Release build"):
-                selected_images([record], target, images)
+                evaluate("cargo_libraries", events=[record], outputs=str(target), recorded=images)
 
     def test_replayed_integration_tests_select_the_producers_binary(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -489,12 +368,12 @@ class CommandReceipt(unittest.TestCase):
                 event = {"reason": "compiler-artifact", "manifest_path": manifest,
                          "executable": str(binary), "profile": {"test": False},
                          "target": {"name": "ng-gateway-bin", "kind": ["bin"]}}
-                selected[cohort] = cargo_binary_bindings([event], target)[manifest]
+                selected[cohort] = evaluate("cargo_binaries", events=[event], outputs=str(target))[manifest]
             key = "CARGO_BIN_EXE_ng-gateway-bin"
             with patch.dict(os.environ, {key: str(selected["first"]["ng-gateway-bin"])}):
                 self.assertEqual(Path(cargo_test_environment(selected["second"])[key]).read_bytes(), b"second")
             with self.assertRaisesRegex(ValueError, "escaped its build"):
-                cargo_binary_bindings([event], root / "first")
+                evaluate("cargo_binaries", events=[event], outputs=str(root / "first"))
 
     def test_native_products_pin_already_emitted_images_with_the_workspace_sdk(self):
         sdk = str(ROOT / "ng-gateway-sdk/Cargo.toml")
@@ -532,8 +411,8 @@ class CommandReceipt(unittest.TestCase):
                     build_native_products(root, root, tests, "2")
 
     def test_contract_rule_evidence_rejects_another_registered_case(self):
-        observed = contract_obligations(catalogue("contracts"))
-        verify_contract_obligations(observed)
+        observed = evaluate("wire_roots")["obligations"]
+        evaluate("wire_obligations", observed=observed)
 
         replaced = copy.deepcopy(observed)
         replaced["CT008"][0] = "app-delete-rollback-cause"
@@ -547,7 +426,7 @@ class CommandReceipt(unittest.TestCase):
         wrong_type = {**observed, "CT005": "app-delete-rollback-cause"}
         for malformed in (replaced, repeated, missing_case, missing_rule, additional, wrong_type):
             with self.subTest(malformed=malformed), self.assertRaisesRegex(ValueError, "contract obligation"):
-                verify_contract_obligations(malformed)
+                evaluate("wire_obligations", observed=malformed)
 
     def test_worker_wrong_command_and_nonzero_exit_are_rejected(self):
         command = "cargo xtask verify contracts"
@@ -640,15 +519,14 @@ class CommandReceipt(unittest.TestCase):
                    "release": {"source_sha256": source["source_sha256"], "exit_code": 0,
                                "cargo_events_sha256": "c" * 64},
                    "commands": commands}
-        verify_structure(summary, source)
+        evaluate("structure", result=summary, current=source, suite="foundation")
         with self.assertRaisesRegex(ValueError, "current command result set"):
-            verify_structure({**summary, "commands": commands[:-1]}, source)
+            evaluate("structure", result={**summary, "commands": commands[:-1]}, current=source, suite="foundation")
         commands[0].update(state="PASSED", exit_code=0, coverage="complete")
         with self.assertRaisesRegex(ValueError, "lacks a verified successful result"):
-            verify_structure(summary, source)
+            evaluate("structure", result=summary, current=source, suite="foundation")
 
-    @patch("performance.observe_dirty.approved_baseline_limits", return_value={})
-    def test_completion_requires_current_clippy_and_embedded_ui(self, _limits):
+    def test_completion_requires_current_clippy_and_embedded_ui(self):
         sha = "b" * 64
         checkout = "a" * 40
         result = {
@@ -658,7 +536,7 @@ class CommandReceipt(unittest.TestCase):
             "commands": [{"command": name, "coverage": "complete"} for name in COMMANDS_BY_GATE.values()],
             "ui_checkout": {"head": checkout, "gitlink": checkout, "clean": True},
             "cargo_profiles": {"state": "PASSED", "profiles": {
-                name: {"roots": 1, "units": 1, "events_sha256": sha} for name in PROFILES}},
+                name: {"roots": 1, "units": 1, "events_sha256": sha} for name in evaluate("clippy_commands")}},
             "quality_checks": {label: {"state": "PASSED", "exit_code": 0, "stdout_sha256": sha}
                                for label in ("fmt", "ui_artifact", "ui_lint", "ui_unit", "ui_typecheck",
                                              "ui_e2e_typecheck", "ui_declarations")},
@@ -666,25 +544,25 @@ class CommandReceipt(unittest.TestCase):
         result["quality_checks"]["ui_declarations"]["artifact_sha256"] = sha
         result["quality_checks"]["ui_artifact"]["tree"] = sha
         result["quality_checks"]["ui_unit"].update(suites=1, tests=1)
-        require_complete_commands(result)
+        evaluate("quality", result=result)
         incomplete = copy.deepcopy(result)
         del incomplete["quality_checks"]["ui_declarations"]["artifact_sha256"]
         with self.assertRaisesRegex(ValueError, "Missing compiled UI declaration"):
-            require_complete_commands(incomplete)
+            evaluate("quality", result=incomplete)
         with self.assertRaisesRegex(ValueError, "Compiler evidence is incomplete"):
-            require_complete_commands({**result, "semantic_scopes": {"state": "PASSED", "fixture_qualification_exit": 1}})
+            evaluate("completion", suite="foundation", result={**result, "semantic_scopes": {"state": "PASSED", "fixture_qualification_exit": 1}})
         result["quality_checks"]["ui_artifact"]["tree"] = "c" * 64
         with self.assertRaisesRegex(ValueError, "verified embedded UI tree"):
-            require_complete_commands(result)
+            evaluate("quality", result=result)
         result["cargo_profiles"]["profiles"].pop("bench_opcua")
         with self.assertRaisesRegex(ValueError, "four strict Clippy"):
-            require_complete_commands(result)
+            evaluate("quality", result=result)
 
     def test_architecture_result_cannot_replace_system_and_performance(self):
         with self.assertRaisesRegex(ValueError, "Scoped results"):
-            require_complete_commands({"suite": "architecture"})
+            evaluate("completion", suite="foundation", result={"suite": "architecture"})
         with self.assertRaisesRegex(ValueError, "command inventory"):
-            require_complete_commands({"suite": "foundation", "commands": [
+            evaluate("completion", suite="foundation", result={"suite": "foundation", "commands": [
                 {"command": COMMANDS_BY_GATE[name]} for name in ("contracts", "architecture", "audit")
             ]})
 
@@ -695,9 +573,8 @@ class CommandReceipt(unittest.TestCase):
             "semantic_scopes": {"state": "PASSED", "fixture_qualification_exit": 0},
             "commands": [{"command": name, "coverage": "complete"} for name in COMMANDS_BY_GATE.values()],
         }
-        with patch("performance.observe_dirty.approved_baseline_limits", return_value={(10_000, 1): {}}):
-            with self.assertRaisesRegex(ValueError, "lacks actual fixed-change outcomes"):
-                require_complete_commands(result)
+        with self.assertRaisesRegex(ValueError, "lacks actual fixed-change outcomes"):
+            evaluate("completion", result=result, suite="foundation")
 
     def test_capture_writes_all_commands_into_the_current_summary(self):
         current = {"source_sha256": "a" * 64, "toolchain": "fixture", "source_bindings_sha256": "b" * 64}
@@ -728,7 +605,7 @@ class CommandReceipt(unittest.TestCase):
                   patch("current_results.quality_checks", return_value={}),
                   patch("current_results.summarize", side_effect=summarize),
                   redirect_stdout(io.StringIO())):
-                result = capture()
+                result = capture("foundation", tuple(COMMANDS_BY_GATE))
             self.assertEqual(read_json(output), result)
             self.assertEqual(executed[0], COMMANDS_BY_GATE["contracts"])
             self.assertEqual([row["command"] for row in result["commands"]], list(COMMANDS_BY_GATE.values()))
@@ -738,18 +615,23 @@ class CommandReceipt(unittest.TestCase):
 
     def test_missing_current_results_remain_open(self):
         with tempfile.TemporaryDirectory() as directory:
-            empty = Path(directory) / "missing-current-results.json"
-            with (patch("current_results.summary_path", return_value=empty),
-                  self.assertRaisesRegex(ValueError, "results are missing")):
-                require_complete()
+            tool = os.environ.get("NG_GATEWAY_VERIFIER")
+            if not tool:
+                subprocess.run(["cargo", "build", "--locked", "-j", "2", "-p", "ng-gateway-xtask"], cwd=ROOT, check=True)
+                tool = ROOT / "target/debug/ng-gateway-xtask"
+            child = subprocess.run([tool, "verify", "foundation", "--recheck"], cwd=ROOT, capture_output=True,
+                                   env={**os.environ, "CARGO_TARGET_DIR": directory}, timeout=90)
+            self.assertNotEqual(child.returncode, 0)
+            self.assertIn(b"results are missing", child.stderr)
 
     def test_complete_requires_verified_commands_and_all_source_assignments(self):
-        with patch("current_results.verify") as verified:
-            require_complete()
-        verified.assert_called_once_with(required=True)
-        self.assertEqual(len(source_items()), 20)
-        with patch.dict("check.OBLIGATIONS", {}, clear=True), self.assertRaises(ValueError):
-            source_items()
+        items = evaluate("bindings")["items"]
+        self.assertEqual(len(items), 20)
+        covered = {item for gate, obligations in INVENTORY["sources"].items()
+                   if gate != "release" for item in obligations}
+        self.assertEqual(set(items), covered)
+        with self.assertRaisesRegex(ValueError, "No source items"):
+            evaluate("source_observations", gate="unassigned", observed={})
 
     def test_summary_distinguishes_test_and_product_paths_without_copying_raw_code(self):
         site = {"file": "example.rs", "line": 9, "column": 3, "rule_id": "RS001",
@@ -766,20 +648,20 @@ class CommandReceipt(unittest.TestCase):
         source = {"source_sha256": "a" * 64, "toolchain": "fixture", "source_bindings_sha256": "b" * 64}
         commands = [{"command": command, "state": "PASSED", "exit_code": 0, "worker_exit": 0,
                      "coverage": "complete", "report_sha256": "c" * 64, "claims": {
-                         "sources": sorted(source_claims(command.split()[3])),
+                         "sources": sorted(INVENTORY["sources"][command.split()[3]]),
                          "rules": sorted(PLAN_RULES) if gate == "audit" else [],
                          "invariants": sorted(PLAN_INVARIANTS) if gate == "system" else [],
                      }} for gate, command in COMMANDS_BY_GATE.items()]
         summary = {"schema_version": 1, "suite": "foundation", **source,
                    "release": {"source_sha256": source["source_sha256"], "exit_code": 0,
                                "cargo_events_sha256": "d" * 64}, "commands": commands}
-        verify_structure(summary, source)
+        evaluate("structure", result=summary, current=source, suite="foundation")
         for gate, key in (("contracts", "sources"), ("audit", "rules"), ("system", "invariants")):
             incomplete = copy.deepcopy(summary)
             row = next(row for row in incomplete["commands"] if row["command"] == COMMANDS_BY_GATE[gate])
             missing = row["claims"][key].pop()
             with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, missing):
-                verify_structure(incomplete, source)
+                evaluate("structure", result=incomplete, current=source, suite="foundation")
         with (patch("release.public_release.request") as lookup,
               self.assertRaisesRegex(ValueError, "Missing current public release results")):
             verify_publication(None, source["source_sha256"])
@@ -804,7 +686,7 @@ class CommandReceipt(unittest.TestCase):
                 for family in ("AR", "RS", "FD", "CT")
             },
         }
-        verify_architecture(report, strict=True)
+        evaluate("architecture", report=report, strict=True)
         for change, error in (
             (lambda row: row.update(coverage="incomplete"), "Incomplete command report"),
             (lambda row: row.pop("module_layout"), "module layout report"),
@@ -828,7 +710,7 @@ class CommandReceipt(unittest.TestCase):
             candidate = copy.deepcopy(report)
             change(candidate)
             with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
-                verify_architecture(candidate, strict=True)
+                evaluate("architecture", report=candidate, strict=True)
 
     def test_performance_records_latency_and_preserves_hard_gates(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -871,8 +753,8 @@ class CommandReceipt(unittest.TestCase):
                            ("historical_zero_rules_ingress_p99_ratio_percent_maximum", 106),
                            ("zero_rules_ingress_p99_optimization_target_percent", 111)):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, "policy differs"):
-                zero_rule_summary(frames, {**policy, key: value})
-        summary, rates, p99 = zero_rule_summary(frames, policy)
+                evaluate("zero_rules", frames=frames, policy={**policy, key: value})
+        summary, rates, p99 = evaluate("zero_rules", frames=frames, policy=policy)
         self.assertEqual(summary, expected_zero_rules(95, 106))
         old = {"baseline_medians": {"points_per_second": 100.0, "ingress_p99_ns": 100.0},
                "candidate_medians": {"points_per_second": 95.0, "ingress_p99_ns": 106.0},
@@ -918,7 +800,7 @@ class CommandReceipt(unittest.TestCase):
             path = Path(temporary) / "ingress.tsv"
             path.write_bytes(INGRESS_HEADER + b"5000000001\t15\t1\t1\n5000000000\t10\t2\t0\n"
                              b"5000000002\t999\t0\t3\n24999999999\t25\t7\t0\n")
-            self.assertEqual(ingress_samples(path, observation), {
+            self.assertEqual(evaluate("gateway", kind="ingress", path=str(path), window=observation), {
                 "accepted": 10, "failed": 4, "duration_ns": DURATION_NS,
                 "p50_ns": 15, "p95_ns": 25, "p99_ns": 25, "p100_ns": 25,
             })
@@ -933,7 +815,7 @@ class CommandReceipt(unittest.TestCase):
             ):
                 path.write_bytes(INGRESS_HEADER + row)
                 with self.subTest(row=row), self.assertRaisesRegex(ValueError, reason):
-                    ingress_samples(path, observation)
+                    evaluate("gateway", kind="ingress", path=str(path), window=observation)
 
     def test_ingress_counts_actual_allocation_columns(self):
         observation = PERFORMANCE_CONTRACT["observation"]
@@ -941,18 +823,18 @@ class CommandReceipt(unittest.TestCase):
             path = Path(temporary) / "ingress.tsv"
             first = b"5000000001\t15\t1\t0\t4\t512\n"
             path.write_bytes(ALLOCATING_INGRESS_HEADER + first + b"5000000002\t20\t2\t0\t3\t192\n")
-            report = ingress_samples(path, observation)
+            report = evaluate("gateway", kind="ingress", path=str(path), window=observation)
             self.assertEqual((report["allocation_requests"], report["allocated_bytes"]), (7, 704))
             path.write_bytes(ALLOCATING_INGRESS_HEADER + first + b"5000000002\t20\t2\t0\t0\t192\n")
             with self.assertRaisesRegex(ValueError, "Invalid actual allocator counters"):
-                ingress_samples(path, observation)
+                evaluate("gateway", kind="ingress", path=str(path), window=observation)
             path.write_bytes(SCANNED_INGRESS_HEADER + b"5000000000\t10\t2\t1\t2\t64\t3\t3\t12\n")
-            report = ingress_samples(path, observation)
+            report = evaluate("gateway", kind="ingress", path=str(path), window=observation)
             self.assertEqual((report["coverage_checks"], report["coverage_dispositions"],
                               report["point_key_copy_bytes"]), (3, 3, 12))
             path.write_bytes(SCANNED_INGRESS_HEADER + b"5000000000\t10\t2\t1\t2\t64\t2\t3\t12\n")
             with self.assertRaisesRegex(ValueError, "Actual coverage visits disagree"):
-                ingress_samples(path, observation)
+                evaluate("gateway", kind="ingress", path=str(path), window=observation)
 
 
     def test_collector_window_requires_complete_monotonic_series(self):
@@ -969,17 +851,17 @@ class CommandReceipt(unittest.TestCase):
             (directory / "start.prom").write_text(metrics(8, 3, 2))
             end = directory / "end.prom"
             end.write_text(metrics(18, 3, 2))
-            observed = collector_window(directory, {7})
+            observed = evaluate("collector", directory=str(directory), channels=[7], mode="normal")
             self.assertEqual({name: observed[name] for name in ("success", "failed", "timeout")},
                              {"success": 10, "failed": 0, "timeout": 0})
             for counts in (metrics(18, 4, 2), metrics(18, 3, 3), metrics(7, 3, 2)):
                 with self.subTest(counts=counts):
                     end.write_text(counts)
                     with self.assertRaisesRegex(ValueError, "collectors failed, timed out, stalled, or reset"):
-                        collector_window(directory, {7})
+                        evaluate("collector", directory=str(directory), channels=[7], mode="normal")
             end.write_text(metrics(18, 3, 2).splitlines()[0] + "\n")
             with self.assertRaisesRegex(ValueError, "Missing collection cycle series"):
-                collector_window(directory, {7})
+                evaluate("collector", directory=str(directory), channels=[7], mode="normal")
 
     def test_ingress_observation_requires_the_original_batch_sequence(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -987,12 +869,12 @@ class CommandReceipt(unittest.TestCase):
             observation = PERFORMANCE_CONTRACT["observation"]
             row = b"5000000000\t105\t10\t0\t2\t64\t10\t10\t12\n"
             trace.write_bytes(IDENTIFIED_INGRESS_HEADER + b"1\t" + row + b"2\t" + row)
-            self.assertEqual(ingress_samples(trace, observation)["committed_batch_ids"], [1, 2])
+            self.assertEqual(evaluate("gateway", kind="ingress", path=str(trace), window=observation)["committed_batch_ids"], [1, 2])
             for incorrect in (b"1\t", b"02\t", b"3\t"):
                 with self.subTest(incorrect=incorrect):
                     trace.write_bytes(IDENTIFIED_INGRESS_HEADER + b"1\t" + row + incorrect + row)
                     with self.assertRaisesRegex(ValueError, "Ingress batch identity differs"):
-                        ingress_samples(trace, observation)
+                        evaluate("gateway", kind="ingress", path=str(trace), window=observation)
 
     def test_mapped_json_requires_the_actual_delivery_for_each_encoder_result(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1024,18 +906,20 @@ class CommandReceipt(unittest.TestCase):
             allocations.write_text("".join(raw_allocations))
             a.write_text("\n".join(rows["a"]) + "\n")
             b.write_text("\n".join(rows["b"]) + "\n")
-            actual = mapped_round(codec, allocations, {"a": a, "b": b}, 1, 1, 1)
+            inputs = dict(kind="measure", timing=str(codec), allocations=str(allocations),
+                          broker={"a": str(a), "b": str(b)}, points=1, pid=1, app=1)
+            actual = evaluate("mapping", **inputs)
             self.assertEqual(actual["accepted_points"], 1)
             self.assertEqual(actual["physical_records"], {"a": 3, "b": 1})
             wrong_retirement = rows["a"][-1].replace(".000002Z", ".000003Z")
             a.write_text("\n".join([*rows["a"][:-1], wrong_retirement]) + "\n")
             with self.assertRaisesRegex(ValueError, "does not preserve its latest physical observation"):
-                mapped_round(codec, allocations, {"a": a, "b": b}, 1, 1, 1, complete_peer_scans=4)
-            newer = mapped_round(codec, allocations, {"a": a, "b": b}, 1, 1, 1, complete_peer_scans=5)
+                evaluate("mapping", **inputs, complete_peer_scans=4)
+            newer = evaluate("mapping", **inputs, complete_peer_scans=5)
             self.assertEqual(newer["newer_retained_observations"], 1)
             a.write_text("\n".join(rows["a"][1:]) + "\n")
             with self.assertRaisesRegex(ValueError, "A mapped delivery lost its encoder identity"):
-                mapped_round(codec, allocations, {"a": a, "b": b}, 1, 1, 1)
+                evaluate("mapping", **inputs)
 
     def test_mapped_json_requires_modbus_coverage_of_every_observed_register(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1052,40 +936,7 @@ class CommandReceipt(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "0 complete scans for 1 physical observations"):
                 physical_coverage(trace, 126, 1)
 
-    def test_fanout_counts_common_acknowledgements(self):
-        stimuli = {9: 0, 8: 6_000_000_000, 7: 6_100_000_000, 6: 6_200_000_000,
-                   5: 25_200_000_000, 4: 25_300_000_000}
-        sample_sets = [(9, 8, 6, 5), (9, 8, 7, 6, 5, 4)]
-        attempts, brokers = [], []
-        for lane, values in enumerate(sample_sets):
-            attempts.append([{
-                "attempt": f"{lane}-{value}", "device": 1, "value": value, "kind": "observation",
-                "submitted_ns": stimuli[value], "completed_ns": stimuli[value] + 150_000_000,
-                "submitted_counts": (1, 0, 0), "completed_counts": (0, 0, 0),
-            } for value in values])
-            brokers.append({(value, "observation"): {
-                "payload_sha256": str(value), "encoded_bytes": 1, "ack_ns": 2, "sent_ns": 1,
-            } for value in values})
-        report = delivery_rows(attempts, brokers, stimuli, 1, 5, 20, 0)
-        self.assertEqual(report["accepted_points"], 2)
-        self.assertEqual([row["accepted"] for row in report["destinations"]], [2, 3])
-        self.assertEqual(report["destinations"][0]["omitted_input_values"], [7])
-        self.assertEqual(report["post_window_confirmed_input"], 5)
-        self.assertEqual([row["last_acknowledged_input"] for row in report["destinations"]], [5, 4])
-        without_checkpoint = {key: row for key, row in brokers[1].items() if key[0] != 5}
-        checkpoint_attempts = [attempts[0], [row for row in attempts[1] if row["value"] != 5]]
-        with self.assertRaisesRegex(ValueError, "did not confirm a shared physical observation"):
-            delivery_rows(checkpoint_attempts, [brokers[0], without_checkpoint], stimuli, 1, 5, 20, 0)
-        brokers[1][6, "observation"]["payload_sha256"] = "different"
-        with self.assertRaisesRegex(ValueError, "Identical physical batches encoded differently"):
-            delivery_rows(attempts, brokers, stimuli, 1, 5, 20, 0)
-        brokers[1][6, "observation"]["payload_sha256"] = "6"
-        attempts[0][1]["completed_ns"] = 6_050_000_000
-        with self.assertRaisesRegex(ValueError, "No occupied attempt accounts for omitted input 7"):
-            delivery_rows(attempts, brokers, stimuli, 1, 5, 20, 0)
 
-
-class PublicSdkRelease(unittest.TestCase):
     def test_publication_resumes_at_the_first_missing_archive_and_rejects_collisions(self):
         with tempfile.TemporaryDirectory() as temporary:
             checkout = Path(temporary)

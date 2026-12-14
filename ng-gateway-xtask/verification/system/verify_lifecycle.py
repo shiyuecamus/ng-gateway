@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from build_receipt import workspace_inputs
 from catalogue import REGISTRY, catalogue
-from check import ROOT, digest, require, unique_object
+from evidence import evaluate, ROOT, digest, require, unique_object
 from checkout import checkout_identity
 from execution import run_recorded, run_verifier
 from performance.observe_delivery import THINGSBOARD
@@ -57,21 +57,7 @@ def native_journey(directory, inputs):
         return result, recorded
 
     result, recorded = run_case("native-installation", NATIVE_INSTALLATION_TIMEOUT)
-    require(recorded["registrations"].keys() == {"plugin", "driver"} and
-            all(row["reopened_and_removed"] and row["duplicate_http"] == 409 for row in recorded["registrations"].values()),
-            "Native system receipt did not close both issued artifacts")
-    crash = recorded["registrations"]["driver"]["interrupted_submission"]
-    require(crash["phase"] == "submitting" and crash["exit_signal"] == "SIGKILL" and crash["retained_after_restart"]
-            and crash["reissued"] is False, "The original unconfirmed native operation was not recovered")
-    authorization = recorded["authorization_storage"]
-    require(authorization["case"] == "installed-authorization-storage-recovers"
-            and authorization["before_http"] == authorization["identity_during_fault_http"] == authorization["restored_http"] == 200
-            and authorization["failure_http"] == 503 and authorization["sqlite_error"] == "invalid_policy_text"
-            and authorization["same_catalogue"] is True
-            and authorization["restored_policy_revision"] > authorization["policy_revision"]
-            and authorization["policy_revision"] > 0 and authorization["database_inode"] > 0,
-            "The original authorization storage failure or recovery was not observed")
-
+    authorization = evaluate("installation", recorded=recorded)
     resource_profiles = []
     for mib in NATIVE_MEMORY_PROFILES:
         profile_path, captured = run_case(f"native-resources-{mib}mib", NATIVE_PROFILE_TIMEOUT,
@@ -167,6 +153,7 @@ def service_manager(directory, host, validator, machine):
         require(result["case"] == name and result["manager"]
                 and all(result[key] == value for key, value in expected.items()),
                 f"Unbound systemd result for {name}")
+        evaluate("service", recorded=result)
         evidence[name] = {"sha256": digest(output), "manager": result["manager"]}
     require(digest(host) == expected["host_sha256"] and digest(validator) == expected["validator_sha256"],
             "The Linux service artifacts changed during recovery")
@@ -201,7 +188,6 @@ def system(directory, machine):
                        {REGISTRY, NATIVE_JOURNEY, ABORT_JOURNEY, SYSTEMD_JOURNEY, SYSTEMD_UNIT, Path(__file__).resolve()},
                        all_features=False, suite="lifecycle")
     remaining = []
-    remaining.extend(row["id"] for row in report["cases"] if row["state"] != "PASSED")
     try:
         report["native_installation"] = native_journey(directory, report["inputs_sha256"])
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
@@ -221,7 +207,9 @@ def system(directory, machine):
         require(workspace_inputs(directory / "after-recovery", required) == inputs, "Recovery inputs changed")
     require(checkout == checkout_identity(), "Source inputs changed during lifecycle qualification")
     report.update(checkout=checkout, component_passed=report["passed"], external=process_results(report),
-                  coverage="incomplete" if remaining else "complete", remaining=remaining)
+                  remaining=remaining)
+    report.update(evaluate("suite", suite="lifecycle", report=report))
+    remaining = report["remaining"]
     write_report(directory, report)
     print(f"lifecycle system: {report['passed']}/{len(cases)} executed cases passed; open: {', '.join(remaining)}")
     return int(bool(remaining))

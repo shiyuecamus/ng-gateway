@@ -2,13 +2,11 @@
 """Observe the registered native mapped Kafka path with the original independent peers."""
 
 import argparse
-from fractions import Fraction
 from itertools import accumulate
 import json
 import os
 from pathlib import Path
 import platform
-from statistics import median
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -16,11 +14,9 @@ from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from build_receipt import input_paths, source_identity, toolchain, workspace_inputs
-from check import ROOT, SHA256, digest, require
+from evidence import evaluate, ROOT, SHA256, digest, require
 from execution import execute, ordered_measurement_end, save
 from performance.kafka_peer import IMAGE, kafka_peer, read_topic, topics
-from performance.mapped_delivery import MappedDelivery
-from performance.mapped_json import ROUTES, mapped_round
 from performance.observe_zero_rules import (
     BENCHMARK_INPUTS,
     BENCHMARK, MODBUS_IMAGE, REGISTRY, artifact, baseline_build_environment, build, installed_role, release_profile,
@@ -29,6 +25,7 @@ from performance.observe_zero_rules import (
 from performance.paired_receipt import inside, read_receipt, verified_executable, verified_reference
 from performance.stage_observer import baseline_sources, stage_baseline
 
+ROUTES = ("a", "b")
 SCOPE = "mapped_json"
 WORK_DIRECTORY = "mapped-json"
 RECEIPT = "mapped-json-receipt.json"
@@ -199,9 +196,11 @@ def read_round(directory, role, products, inputs, mapping, broker):
     if role == "candidate":
         path = output / "mapping-delivery.tsv"
         require(digest(path) == report["delivery_sha256"], "Mapped source or destination witness changed")
-        lineage = MappedDelivery(path, mapping["points"])
-    samples = mapped_round(timing, allocation, observed, mapping["points"], revision["pid"], revision["app"],
-                           complete_peer_scans=physical["complete_scans"], lineage=lineage)
+        lineage = str(path)
+    samples = evaluate("mapping", kind="measure", timing=str(timing), allocations=str(allocation),
+                       broker={route: str(file) for route, file in observed.items()}, points=mapping["points"],
+                       pid=revision["pid"], app=revision["app"], complete_peer_scans=physical["complete_scans"],
+                       lineage=lineage)
     fences = output / "mapping-fences.json"
     require(digest(fences) == report["field_fences_sha256"], "The original mapped field cutoffs changed")
     cuts = verify_last_scans(peer_trace, read_receipt(fences), mapping["points"], physical["reads"], samples)
@@ -233,35 +232,12 @@ def read_round(directory, role, products, inputs, mapping, broker):
              "observations_sha256": observers, "physical_coverage": physical, "input_fences": cuts, **samples}
 
 
-def compare(pairs, comparison):
-    """Compare only matched interleaved windows, retaining scheduled failures."""
-    matched = []
-    for pair in pairs:
-        results = pair["results"].values()
-        temperatures = [side["thermal_state"] for row in results if row["state"] == "PASSED"
-                        for side in row["resources"].values()]
-        pair["thermal_match"] = len(temperatures) == 4 and all(temperatures) and len(set(temperatures)) == 1
-        if pair["thermal_match"]:
-            matched.append(pair)
-    ratio = None
-    if matched:
-        rates = {role: median(Fraction(item["results"][role]["accepted_points"],
-                                      item["results"][role]["window_ns"]) for item in matched)
-                 for role in ("baseline", "candidate")}
-        ratio = rates["candidate"] / rates["baseline"]
-    meets = ratio is not None and ratio * 100 >= comparison["throughput_retained_percent_minimum"]
-    return {"pairs": pairs, "thermally_matched_pairs": len(matched),
-            "throughput_ratio": float(ratio) if ratio is not None else None,
-            "meets_minimum_throughput": meets,
-            "complete": meets and len(matched) >= comparison["minimum_pairs"]}
-
-
 def observer_inputs(registry):
     """Bind the workload scripts and the original observer patch."""
     return input_paths() | {
         REGISTRY, Path(__file__).resolve(), *BENCHMARK_INPUTS,
-        *(BENCHMARK.with_name(name) for name in ("mapped_json.py", "mapped_delivery.py", "kafka_peer.py",
-                                                "stage_observer.py", "observe_zero_rules.py", "ingress.py")),
+        *(BENCHMARK.with_name(name) for name in ("kafka_peer.py",
+                                                "stage_observer.py", "observe_zero_rules.py")),
         Path(__file__).with_name("stage_observer.py"),
     }
 
@@ -370,7 +346,7 @@ def verify_mapping(receipt, registry, sources):
                 results[role] = read_round(directory, role, products[role], result_inputs,
                                            {**recipe, "points": points}, broker)
             pairs.append({"pair": number, "order": order, "results": results})
-        observations.append({"points": points, **compare(pairs, comparison)})
+        observations.append({"points": points, **evaluate("comparison", metric="accepted", pairs=pairs, policy=comparison)})
     return summarize(index, observations, registry)
 
 
@@ -437,7 +413,7 @@ def paired_mapping(work, registry, peer, validator, scales=None, pairs=None):
                 rows.append({"pair": number, "order": order, "results": results})
                 if any(result["state"] != "PASSED" for result in results.values()):
                     break
-            observations.append({"points": points, **compare(rows, comparison)})
+            observations.append({"points": points, **evaluate("comparison", metric="accepted", pairs=rows, policy=comparison)})
             if len(rows) != count or any(result["state"] != "PASSED" for result in rows[-1]["results"].values()):
                 break
     require(sources == workspace_inputs(work / "source-after", required),

@@ -10,7 +10,7 @@ DIRECTORY = Path(__file__).resolve().parent
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from catalogue import REGISTRY, catalogue
-from check import ROOT, require
+from evidence import ROOT, evaluate, require
 from execution import run_verifier
 from checkout import checkout_identity
 from system.peers import qualify
@@ -28,7 +28,6 @@ def system(directory, suite):
         suite=suite,
     )
     remaining = []
-    remaining.extend(row["id"] for row in report["cases"] if row["state"] != "PASSED")
     try:
         targets, external = qualify(directory, suite, report)
         remaining.extend(external)
@@ -37,7 +36,8 @@ def system(directory, suite):
         remaining.append(f"host and independent peer qualification: {error}")
     require(checkout == checkout_identity(), f"Source inputs changed during {suite} qualification")
     report.update(checkout=checkout, component_passed=report["passed"], external=targets)
-    report.update(coverage="incomplete" if remaining else "complete", remaining=remaining)
+    report.update(evaluate("suite", suite=suite, report={**report, "remaining": remaining}))
+    remaining = report["remaining"]
     write_report(directory, report)
     print(
         f"{suite} system: {report['passed']}/{len(cases)} executed cases passed; "

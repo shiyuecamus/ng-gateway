@@ -1,7 +1,10 @@
 //! Bind authored native boundaries to current ABI, manual review and test evidence.
 
 use super::{SourceFinding, NATIVE_SAFETY};
-use crate::architecture::{dependency_graph, semantic_receipt::Span as SemanticSpan};
+use crate::{
+    architecture::{dependency_graph, semantic_receipt::Span as SemanticSpan},
+    verify::cases::passed,
+};
 use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
@@ -570,7 +573,7 @@ impl TestWitness {
         );
         let output = terminal.log.verified_log(root)?;
         ensure!(
-            exact_case_passed(std_str::from_utf8(&output)?, &self.case),
+            passed(std_str::from_utf8(&output)?, &self.case),
             "Witness did not report passing the exact named test"
         );
         if self.case == "southward::ingress::tests::native_driver::actual_core_southward_collector_owns_native_channel_and_transported_value" {
@@ -636,53 +639,6 @@ impl TestWitness {
         }
         Ok(())
     }
-}
-
-fn exact_case_passed(output: &str, name: &str) -> bool {
-    let lines: Vec<_> = output.lines().collect();
-    let label = format!("test {name} ... ");
-    let panic_label = format!("test {name} - should panic ... ");
-    let starts: Vec<_> = lines
-        .iter()
-        .enumerate()
-        .filter_map(|(index, line)| (*line == "running 1 test").then_some(index))
-        .collect();
-    let completed: Vec<_> = lines
-        .iter()
-        .enumerate()
-        .filter_map(|(index, line)| {
-            line.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored; ")
-                .then_some(index)
-        })
-        .collect();
-    let named: Vec<_> = lines
-        .iter()
-        .enumerate()
-        .filter_map(|(index, line)| {
-            line.strip_prefix(&label)
-                .or_else(|| line.strip_prefix(&panic_label))
-                .map(|status| (index, status))
-        })
-        .collect();
-    let ([start], [(position, status)], [end]) =
-        (starts.as_slice(), named.as_slice(), completed.as_slice())
-    else {
-        return false;
-    };
-    if !(start < position && position < end) {
-        return false;
-    }
-    if *status == "ok" {
-        return true;
-    }
-    // Native writers can emit a line between libtest's exact label and standalone result.
-    let intervening = &lines[*position + 1..*end];
-    !status.starts_with("FAILED")
-        && !status.starts_with("ignored")
-        && !intervening
-            .iter()
-            .any(|line| *line == "FAILED" || line.starts_with("ignored"))
-        && intervening.iter().filter(|line| **line == "ok").count() == 1
 }
 
 impl Artifact {
@@ -760,7 +716,7 @@ fn expect_digest(bytes: &[u8], digest: &str) -> AnyhowResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply, current_compiler, exact_case_passed, REGISTRY};
+    use super::{apply, current_compiler, passed, REGISTRY};
     use crate::architecture::{
         authored::{inspect_imports, SourceFinding},
         semantic_receipt::Span as SemanticSpan,
@@ -790,8 +746,8 @@ mod tests {
             ("native sink closed\nok\nok", false),
         ] {
             let log = format!("{header}{status}{summary}");
-            assert_eq!(exact_case_passed(&log, name), expected, "{log}");
-            assert!(!exact_case_passed(&log, "some_other_case"));
+            assert_eq!(passed(&log, name), expected, "{log}");
+            assert!(!passed(&log, "some_other_case"));
         }
     }
 

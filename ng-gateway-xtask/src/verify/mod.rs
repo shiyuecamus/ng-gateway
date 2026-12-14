@@ -10,10 +10,20 @@ use clap::{Subcommand, ValueEnum};
 use std::{path::PathBuf, slice};
 
 mod abi;
+pub(crate) mod bindings;
+mod cargo;
 pub(crate) mod cases;
+mod ci;
 mod config;
+mod contracts;
 mod discovery;
+pub(crate) mod evidence;
+mod gateway;
 mod performance;
+pub(crate) mod profiles;
+mod qualification;
+mod system;
+mod terminal;
 
 #[derive(Clone, Copy, ValueEnum)]
 pub(super) enum Output {
@@ -47,6 +57,29 @@ pub(super) enum Comparison {
 
 #[derive(Subcommand)]
 pub(super) enum Check {
+    /// Run one required qualification on a frozen checkout and record its terminal.
+    Job {
+        job: String,
+        #[arg(last = true)]
+        inputs: Vec<String>,
+    },
+    /// Verify every job in this exact qualification run and reject partial attempts.
+    Signoff { directory: PathBuf },
+    /// Verify the full browser suite against the same installed collection cohort.
+    Browser,
+    /// Check the actual definitions, callers, retired paths and resource contracts.
+    Bindings,
+    /// Run the six shared Release gates without starting a paired comparison.
+    Engineering,
+    /// Run all foundational gates on one Release, including the paired gateway comparison.
+    Foundation {
+        /// Revalidate the saved terminal summary against this checkout.
+        #[arg(long)]
+        recheck: bool,
+    },
+    /// Evaluate raw worker observations against the compiled release policy.
+    #[command(hide = true)]
+    Evaluate,
     /// Inspect the actual rendered Compose or Helm document on standard input.
     #[command(hide = true)]
     RenderedConfig,
@@ -112,6 +145,21 @@ pub(super) enum Check {
 impl Check {
     pub(super) fn run(self) -> AnyhowResult<()> {
         match self {
+            Self::Job { job, inputs } => ci::run(&job, &inputs),
+            Self::Signoff { directory } => ci::signoff(directory),
+            Self::Browser => run_verifier("system/browser.py", &[]),
+            Self::Bindings => {
+                bindings::verify(&workspace_root()?.canonicalize()?)?;
+                println!(
+                    "Verified {} sources, {} rules and {} invariants",
+                    bindings::source_ids().len(),
+                    bindings::rules().len(),
+                    bindings::invariants().len()
+                );
+                Ok(())
+            }
+            Self::Foundation { recheck } => qualification::run("foundation", recheck),
+            Self::Engineering => qualification::run("engineering", false),
             Self::Architecture {
                 format,
                 qualify,
@@ -119,7 +167,7 @@ impl Check {
             } => {
                 if qualify {
                     locked_fixtures(&workspace_root()?)?;
-                    return run_verifier("check.py", &["--qualify-architecture"]);
+                    return qualification::run("architecture", false);
                 }
                 let json = matches!(format, Output::Json);
                 let inspection = if require_reviewed {
@@ -135,6 +183,7 @@ impl Check {
             Self::Discover { files } => discovery::inspect(&files),
             Self::Cases { suite, run_dir } => cases::run(suite, run_dir),
             Self::Measurements => performance::evaluate(),
+            Self::Evaluate => evidence::evaluate(),
             Self::RenderedConfig => config::check(),
             Self::Contracts => run_verifier("contracts/contracts_check.py", &[]),
             Self::Config => run_verifier("contracts/config_check.py", &[]),

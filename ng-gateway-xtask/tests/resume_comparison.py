@@ -7,7 +7,7 @@ import subprocess
 
 from build_receipt import build_events, source_identity, toolchain, workspace_inputs
 from performance.paired_receipt import REFERENCE
-from check import ROOT, digest, require, source_bindings_identity
+from evidence import ROOT, digest, require, evaluate
 from command_receipt import compact_performance
 from execution import ordered_measurement_end, save
 from performance import collection_prepare, observe_dirty as dirty
@@ -274,7 +274,7 @@ def run_resume(directory, gate, registry, sources, required, bindings, summarize
         for image in products.values():
             verified_reference(image)
     require(sources == workspace_inputs(directory / "source-tree-completed", required)
-            and bindings == source_bindings_identity(), "The lifecycle continuation inputs changed during measurement")
+            and bindings == evaluate("bindings")["sha256"], "The lifecycle continuation inputs changed during measurement")
     verify_sources(original["inputs_sha256"], sources, read_receipt(Path(evidence["inputs"]["path"]))["source"])
     rows = iter(retained)
     combined = dirty.summary(index, [fresh if shape == COORDINATE else next(rows)

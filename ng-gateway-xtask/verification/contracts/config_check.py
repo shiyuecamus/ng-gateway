@@ -3,7 +3,6 @@
 import argparse
 import json
 import os
-import re
 import subprocess
 import sys
 from pathlib import Path
@@ -12,24 +11,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from build_receipt import (BuildReceipt, build_events, external_inputs, input_paths,
                            source_identity, toolchain, workspace_inputs)
-from check import ROOT, digest, gate_source_items, require, source_bindings_identity
+from evidence import ROOT, digest, require, evaluate
 from execution import run_verifier
 
 PACKAGE = "ng-gateway-bin"
 BUILD_TARGET = "config_check"
 DOCKER_CONFIG = "deploy/docker/resources/gateway.toml"
-COMPOSE = (
-    "deploy/compose/docker-compose.single.yaml",
-    "deploy/compose/docker-compose.offline.yaml",
-    "deploy/compose/docker-compose.observability.yaml",
-)
-TESTS = {
-    "deployed_templates_use_the_startup_loader",
-    "homebrew_checks_the_formula_rendered_configuration",
-    "rejects_missing_malformed_and_unknown_configuration",
-    "environment_overrides_use_the_same_value_limits",
-    "launch_directory_and_missing_installation_suffix_resolve_independently",
-}
+DEPLOYMENTS = evaluate("config_templates")
+COMPOSE = DEPLOYMENTS["compose"]
+TESTS = set(DEPLOYMENTS["tests"])
 WORKER_TIMEOUT_SECONDS = 1200
 
 
@@ -44,24 +34,6 @@ def command(argv, *, cwd=ROOT, env=None, input_bytes=None, timeout=60, log=None)
         lines = result.stderr.decode(errors="replace").splitlines()
         raise RuntimeError(f"{argv[0]} returned {result.returncode}: {' '.join(lines[-5:])}")
     return result.stdout
-
-
-def configuration_executables(messages, manifest, target, products):
-    """Select the product binary and the configuration test harness from Cargo events."""
-    executables = {}
-    for name, kind, test_profile in ((PACKAGE, "bin", False), (BUILD_TARGET, "test", True)):
-        paths = {item["executable"] for item in messages if item["reason"] == "compiler-artifact"
-                 and item.get("executable") and item["manifest_path"] == str(manifest)
-                 and item["target"]["name"] == name and item["target"]["kind"] == [kind]
-                 and item["profile"]["test"] is test_profile}
-        require(len(paths) == 1, f"Cargo omitted or repeated executable {name}")
-        raw_path, = paths
-        path = Path(raw_path).resolve(strict=True)
-        owner = target / "release/deps" if test_profile else products / "release"
-        require(str(path) == raw_path and path.parent == owner and path.is_file(),
-                f"Executable escaped the Cargo target: {name}")
-        executables[name] = path
-    return executables
 
 
 def configuration_artifacts(output, receipt):
@@ -82,26 +54,21 @@ def configuration_artifacts(output, receipt):
     messages = [item for item in build_events(event_path) if item.get("package_id") == package["id"]]
     target = Path(os.environ["CARGO_TARGET_DIR"]).resolve(strict=True)
     products = Path(receipt.manifest["artifact_target"]) if receipt else target
-    return configuration_executables(messages, root / "Cargo.toml", target, products), root
+    paths = evaluate("config_artifacts", events=messages, products=str(products), target=str(target))
+    return {name: Path(path) for name, path in paths.items()}, root
 
 
 def configuration_tests(output, executables, root):
     """Verify the exact expected terminal outcomes for the registered product fixtures."""
-    raw = command([str(executables[BUILD_TARGET]), "--test-threads=1"], cwd=root, log=output / "config-tests",
+    command([str(executables[BUILD_TARGET]), "--test-threads=1"], cwd=root, log=output / "config-tests",
                   env={**os.environ, f"CARGO_BIN_EXE_{PACKAGE}": str(executables[PACKAGE])})
-    (output / "config-tests.log").write_bytes(raw)
-    ordinary = raw.decode("utf-8")
-    passed = re.findall(r"^test (\S+) \.\.\. ok$", ordinary, re.MULTILINE)
-    require(len(passed) == len(TESTS) and set(passed) == TESTS
-            and f"test result: ok. {len(TESTS)} passed; 0 failed; 0 ignored;" in ordinary,
-            "Configuration tests did not execute the exact required case set")
-    return sorted(TESTS)
+    return evaluate("config_cases", log=str(output / "config-tests.stdout"))
 
 
 def check_settings(binary, file, output, settings):
     """Pass rendered configuration through the same read-only product parser."""
     raw = command([str(binary), "--check-config", "--config", str(file)], cwd=output, env=settings, timeout=10)
-    require(raw == b"Configuration is valid\n", "Gateway configuration test omitted its positive result")
+    evaluate("config_parser", binary=str(binary), template=str(file), stdout=raw.decode())
 
 
 def render_settings(document):
@@ -160,7 +127,7 @@ def worker(output):
                    if path.suffix in (".yaml", ".tpl") and path.is_file())
     paths = input_paths() | set(sources)
     inputs = workspace_inputs(output / "source-tree-before", paths)
-    source_bindings = source_bindings_identity()
+    source_bindings = evaluate("bindings")["sha256"]
     receipt = BuildReceipt.load(output)
     executables, package_root = configuration_artifacts(output, receipt)
     before = {name: digest(path) for name, path in executables.items()}
@@ -184,12 +151,12 @@ def worker(output):
     helm = helm_chart(binary, output, template)
     require(before == {name: digest(path) for name, path in executables.items()}, "Gateway executable changed during verification")
     require(inputs == workspace_inputs(output / "source-tree-after", paths)
-            and source_bindings == source_bindings_identity()
+            and source_bindings == evaluate("bindings")["sha256"]
             and identity["external_inputs"] == external_inputs(),
             "Configuration inputs changed during verification")
     if receipt is not None:
         receipt.verify_executables({path: before[name] for name, path in executables.items()})
-    items, missing = gate_source_items("config", {
+    items, missing = evaluate("source_observations", gate="config", observed={
         case: {"state": "PASSED", "artifact": str(executables[BUILD_TARGET]),
                "artifact_sha256": before[BUILD_TARGET]} for case in tests
     })

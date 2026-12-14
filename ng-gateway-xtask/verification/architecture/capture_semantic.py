@@ -14,7 +14,7 @@ import tomllib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from check import DIRECTORY, ROOT, digest, require
+from evidence import DIRECTORY, ROOT, digest, evaluate, require
 from catalogue import read_json
 from build_receipt import BuildReceipt, build_events, workspace_inputs
 from architecture.capture_native_test_macros import MODE as TEST_MODE
@@ -77,13 +77,6 @@ def rust_use_sites_scope(layout, *, audit_tools=False):
     }
 
 
-SITE_KINDS = {
-    "expand_macro": "macro", "resolve_call": "call", "resolve_method": "method",
-    "resolve_type": "type", "resolve_path": "path", "inspect_function_body": "body",
-    "inspect_serde_flow": "body", "inspect_error_conversion": "impl",
-}
-
-
 def syntax_inventory(paths, inspector=None):
     if inspector is None:
         binary = os.environ.get("NG_GATEWAY_VERIFIER")
@@ -95,40 +88,9 @@ def syntax_inventory(paths, inspector=None):
     return dict(discovered)
 
 
-def discover_scopes(registry, *, inspector=None):
-    """Use Rust syntax to select actual methods, calls, declarations and macro invocations."""
-    scopes = tomllib.loads(registry.read_text())["scopes"]
-    paths = sorted({entry["file"] for group in scopes.values() for entry in group["targets"]
-                    if any("symbol" in query for query in entry["checks"])})
-    inventory = syntax_inventory(paths, inspector)
-    selected = {}
-    for name, group in scopes.items():
-        files = []
-        for target in group["targets"]:
-            file = target["file"]
-            queries = []
-            for specification in target["checks"]:
-                query = dict(specification)
-                if "symbol" not in query:
-                    require(query["kind"] not in SITE_KINDS, "Missing required semantic selector")
-                    queries.append(query)
-                    continue
-                symbol, owner = query.pop("symbol"), query.pop("owner", None)
-                matches = [site for site in inventory[file] if site["kind"] == SITE_KINDS[query["kind"]]
-                           and site["name"] == symbol and (owner is None or owner == site["owner"])]
-                count = query.pop("count", 1)
-                require(type(count) is int and count > 0 and len(matches) == count,
-                        f"Missing or ambiguous semantic selector {name}/{file}: {owner}/{symbol}")
-                indices = query.pop("indices", list(range(count)))
-                require(indices and len(set(indices)) == len(indices)
-                        and all(type(index) is int and 0 <= index < count for index in indices),
-                        f"Invalid selector cardinality in {file}")
-                for index in indices:
-                    item = matches[index]
-                    queries.append({**query, "span": {"start": item["start"], "end": item["end"]}})
-            files.append({"file": file, "queries": queries})
-        selected[name] = {"sources": group["sources"], "files": files}
-    return {"scopes": selected}
+def discover_scopes(registry):
+    """Read named obligations. The Rust inspector owns all syntax and scope selection."""
+    return evaluate("selectors", scopes=tomllib.loads(registry.read_text())["scopes"])
 
 
 def make_request(registry):
@@ -192,7 +154,7 @@ def verify_callees(request, results, callees):
                     f"Missing compiled function call in {name}")
             target = callee["crate_root"], callee["definition"]
         require(actual.get("span") == span and target == expected,
-                f"Call at {name}:{span['start']} resolves to {target}, expected {expected}")
+                f"Call at {name}:{(ROOT / name).read_bytes()[:span['start']].count(bytes([10])) + 1} resolves to {target}, expected {expected}")
 
 
 def write_json(path, contents):
@@ -246,7 +208,7 @@ def capture(tool, registry, output, *, qualify_rules=False, mode=None, test_scop
         request["additional_workspaces"] = [SEMANTIC_WORKSPACE.relative_to(ROOT).as_posix()]
     required = {Path(__file__).resolve(), registry, ROOT / "Cargo.toml",
                 ROOT / ".cargo/config.toml", ROOT / "ng-gateway-xtask/semantic/Cargo.lock",
-                ROOT / "ng-gateway-sdk/boot-contract", DIRECTORY / "check.py",
+                ROOT / "ng-gateway-sdk/boot-contract", DIRECTORY / "evidence.py",
                 DIRECTORY / "catalogue.py", DIRECTORY / "rust_cases.py"}
     for sources, _ in selections.values():
         required.update(sources)

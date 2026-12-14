@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import tomllib
 
-from check import DIRECTORY, ROOT, digest, require, unique_object
+from evidence import DIRECTORY, ROOT, digest, require, unique_object
 
 CASE_ROOT = Path("ng-gateway-xtask/tests/fixtures/policy")
 COMPILER_CASE = Path("ng-gateway-xtask/semantic/tests/fixtures")

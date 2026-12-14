@@ -1,7 +1,9 @@
 //! Validate SDK identity and the package graph independently of registry operations.
 use super::qualification::{Qualification, Trace};
+use crate::verify::evidence::{decode, valid_hash};
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::Deserialize;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -245,7 +247,7 @@ pub(super) fn check(root: &Path) -> AnyhowResult<()> {
 
 pub(super) fn validate_input(root: &Path) -> AnyhowResult<()> {
     let contract = Contract::read(root)?;
-    let input: Input = serde_json::from_reader(io::stdin().lock().take(64 * 1024 * 1024))?;
+    let input: Input = decode(io::stdin().lock().take(64 * 1024 * 1024))?;
     match input {
         Input::Graph { metadata } => contract.graph(root, &metadata),
         Input::Budget { trace } => trace.verify(&fs::read_to_string(
@@ -321,4 +323,121 @@ pub(super) fn validate_input(root: &Path) -> AnyhowResult<()> {
             Ok(())
         }
     }
+}
+
+fn oci(value: &Value) -> bool {
+    value
+        .as_str()
+        .and_then(|s| s.strip_prefix("sha256:"))
+        .is_some_and(|sha| valid_hash(&json!(sha)))
+}
+
+pub(crate) fn consumers(
+    rows: &Value,
+    index: &Value,
+    children: &Value,
+    inputs: Option<&Value>,
+) -> AnyhowResult<Value> {
+    let mut required = BTreeSet::new();
+    for platform in ["linux/amd64", "linux/arm64"] {
+        for role in ["northward", "southward", "budget"] {
+            required.insert((platform, role));
+        }
+        ensure!(oci(&children[platform]), "Missing {platform} OCI manifest");
+    }
+    ensure!(
+        oci(index)
+            && children["linux/amd64"] != children["linux/arm64"]
+            && children.as_object().is_some_and(|c| c.len() == 2),
+        "Invalid SDK index"
+    );
+    let mut hosts = BTreeMap::new();
+    for row in rows.as_array().context("Missing SDK consumers")? {
+        let platform = row["platform"].as_str().context("Missing platform")?;
+        let role = row["role"].as_str().context("Missing role")?;
+        ensure!(
+            required.remove(&(platform, role)),
+            "Repeated or unknown SDK consumer {platform}/{role}"
+        );
+        let serde = &row["resolved_serde"];
+        ensure!(
+            row["anonymous"] == true
+                && row["empty_cache"] == true
+                && row["outside_workspace"] == true
+                && row["index_digest"] == *index
+                && row["manifest_digest"] == children[platform]
+                && inputs.is_none_or(|i| i[role] == row["consumer_inputs"])
+                && valid_hash(&serde["checksum"])
+                && serde["source"] == "registry+https://github.com/rust-lang/crates.io-index"
+                && serde["version"].as_str().is_some_and(|s| !s.is_empty())
+                && valid_hash(&row["consumer_lock_sha256"]),
+            "Invalid SDK build {platform}/{role}"
+        );
+        let cases: &[&str] = if role == "budget" {
+            ensure!(
+                row.get("host_run_id").is_none() && valid_hash(&row["budget_host_sha256"]),
+                "Missing independent budget host"
+            );
+            &["build", "cross_image_storage"]
+        } else {
+            let host = &row["host_run_id"];
+            ensure!(
+                valid_hash(host)
+                    && hosts
+                        .insert(platform, host)
+                        .is_none_or(|previous| previous == host),
+                "Mismatched reference host {platform}"
+            );
+            &[
+                "build",
+                "install",
+                "business",
+                "same_database_restart",
+                "rollback",
+            ]
+        };
+        let actual = row["cases"]
+            .as_object()
+            .context("Missing consumer outcomes")?;
+        ensure!(
+            actual.len() == cases.len()
+                && cases.iter().all(|&case| actual
+                    .get(case)
+                    .is_some_and(|r| r["exit_code"] == 0 && valid_hash(&r["result_sha256"]))),
+            "Incomplete SDK journey {platform}/{role}"
+        );
+    }
+    ensure!(required.is_empty(), "Missing SDK consumers: {required:?}");
+    Ok(Value::Null)
+}
+
+pub(crate) fn staged(root: &Path, data: &Value) -> AnyhowResult<()> {
+    let contract = Contract::read(root)?;
+    ensure!(
+        data["scope"] == "local_staging"
+            && data["sdk"] == contract.version
+            && data["abi"] == contract.major
+            && valid_hash(&data["local_archive_sha256"])
+            && valid_hash(&data["journey_evidence"]["sha256"])
+            && valid_hash(&data["source_sha256"])
+            && valid_hash(&data["modbus_peer_sha256"]),
+        "Unqualified staged SDK identity"
+    );
+    let mut required = BTreeSet::from(PACKAGES);
+    for package in data["crates"].as_array().context("No crates")? {
+        ensure!(
+            required.remove(package["name"].as_str().context("No package name")?)
+                && package["version"] == contract.version
+                && valid_hash(&package["sha256"]),
+            "Incorrect staged archive set"
+        );
+    }
+    ensure!(required.is_empty(), "Missing crates");
+    consumers(
+        &data["consumers"],
+        &data["image"]["index_digest"],
+        &data["image"]["manifests"],
+        None,
+    )?;
+    Ok(())
 }

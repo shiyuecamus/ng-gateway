@@ -1,17 +1,19 @@
-//! Compare actual C and Rust representations, including the callback signature.
+//! Compare actual C and Rust representations, including every callback signature.
+use super::cargo;
 use crate::workspace_root;
 use anyhow::{ensure, Context, Result as AnyhowResult};
-use serde_json::{json, Value};
+use proc_macro2::Ident;
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     fs::{self, File},
-    io::{BufRead, BufReader, Read},
+    io::Read,
     path::{Path, PathBuf},
     process::Command,
 };
-use syn::{Item, Type, Visibility};
+use syn::{GenericArgument, Item, PathArguments, PointerMutability, ReturnType, Type, Visibility};
 
 pub(super) fn digest(path: &Path) -> AnyhowResult<String> {
     let mut hash = Sha256::new();
@@ -39,14 +41,8 @@ fn execute(cmd: &mut Command) -> AnyhowResult<String> {
 
 fn libraries(events: &Path, manifest: &Path) -> AnyhowResult<BTreeSet<PathBuf>> {
     let mut outputs = BTreeSet::new();
-    let mut finished = false;
-    for line in BufReader::new(File::open(events)?).lines() {
-        let row: Value = serde_json::from_str(&line?)?;
-        ensure!(!finished, "Trailing Cargo output");
-        if row["reason"] == "build-finished" {
-            ensure!(row["success"] == true, "SDK build failed");
-            finished = true;
-        } else if row["reason"] == "compiler-artifact"
+    for row in cargo::events(events)? {
+        if row["reason"] == "compiler-artifact"
             && row["profile"]["test"] == false
             && row["target"]["name"] == "ng_gateway_sdk"
             && row["manifest_path"].as_str() == manifest.to_str()
@@ -58,20 +54,92 @@ fn libraries(events: &Path, manifest: &Path) -> AnyhowResult<BTreeSet<PathBuf>> 
                         path.is_file() && path.canonicalize()? == path,
                         "Missing or redirected SDK artifact"
                     );
-                    outputs.insert(path);
+                    ensure!(outputs.insert(path), "Repeated SDK Release library");
                 }
             }
         }
     }
-    ensure!(
-        finished && !outputs.is_empty(),
-        "Incomplete SDK Cargo evidence"
-    );
+    ensure!(!outputs.is_empty(), "Incomplete SDK Cargo evidence");
     Ok(outputs)
+}
+
+/// Generate both compiler assertions from a single explicitly supported FFI vocabulary.
+fn ffi_type(ty: &Type) -> AnyhowResult<(String, String)> {
+    match ty {
+        Type::Ptr(pointer) => {
+            let (c, rust) = ffi_type(&pointer.elem)?;
+            Ok(if matches!(pointer.mutability, PointerMutability::Mut(_)) {
+                (format!("{c}*"), format!("*mut {rust}"))
+            } else {
+                (format!("const {c}*"), format!("*const {rust}"))
+            })
+        }
+        Type::Path(path) => {
+            let name = path
+                .path
+                .get_ident()
+                .context("Expected an ABI type")?
+                .to_string();
+            let c = match name.as_str() {
+                "u64" | "u32" | "u16" | "u8" => format!("uint{}_t", &name[1..]),
+                "i64" | "i32" | "i16" | "i8" => format!("int{}_t", &name[1..]),
+                "f64" => "double".to_owned(),
+                "f32" => "float".to_owned(),
+                "c_void" => "void".to_owned(),
+                value if value.starts_with("Ng") => value.to_owned(),
+                _ => anyhow::bail!("Unsupported ABI argument {name}"),
+            };
+            Ok((c, name))
+        }
+        _ => anyhow::bail!("Unsupported callback type"),
+    }
+}
+
+struct Signature {
+    c: String,
+    rust: String,
+}
+
+impl Signature {
+    fn parse(ty: &Type) -> AnyhowResult<Self> {
+        let Type::FnPtr(callback) = ty else {
+            anyhow::bail!("Expected callback pointer")
+        };
+        ensure!(
+            callback.unsafety.is_some()
+                && callback.variadic.is_none()
+                && callback
+                    .abi
+                    .as_ref()
+                    .and_then(|abi| abi.name.as_ref())
+                    .is_some_and(|name| name.value() == "C"),
+            "Expected an unsafe non-variadic C callback"
+        );
+        let mut c = Vec::new();
+        let mut rust = Vec::new();
+        for arg in &callback.inputs {
+            let (ct, rt) = ffi_type(&arg.ty)?;
+            c.push(ct);
+            rust.push(rt);
+        }
+        if c.is_empty() {
+            c.push("void".to_owned());
+        }
+        let (cr, rr) = match &callback.output {
+            ReturnType::Default => ("void".to_owned(), "()".to_owned()),
+            ReturnType::Type(_, ret) => ffi_type(ret)?,
+        };
+        Ok(Self {
+            c: format!("{cr} (*)({})", c.join(",")),
+            rust: format!("unsafe extern \"C\" fn({})->{rr}", rust.join(",")),
+        })
+    }
 }
 
 #[derive(Default)]
 struct Layout {
+    callbacks: BTreeMap<(String, String), Signature>,
+    entry: Option<Signature>,
     fields: BTreeMap<String, Vec<String>>,
     codes: BTreeSet<String>,
 }
@@ -85,6 +153,47 @@ impl Layout {
                     if matches!(ty.vis, Visibility::Public(_))
                         && ty.ident.to_string().starts_with("Ng") =>
                 {
+                    ensure!(
+                        ty.attrs.iter().any(|attr| attr.path().is_ident("repr")
+                            && attr.parse_args::<Ident>().is_ok_and(|id| id == "C")),
+                        "{} lacks repr(C)",
+                        ty.ident
+                    );
+                    for field in &ty.fields {
+                        ensure!(
+                            matches!(field.vis, Visibility::Public(_)) && field.ident.is_some(),
+                            "Opaque field in {}",
+                            ty.ident
+                        );
+                        if let Type::Path(path) = &field.ty {
+                            if let Some(option) = path
+                                .path
+                                .segments
+                                .last()
+                                .filter(|seg| seg.ident == "Option")
+                            {
+                                let PathArguments::AngleBracketed(params) = &option.arguments
+                                else {
+                                    anyhow::bail!("Missing callback argument")
+                                };
+                                let Some(GenericArgument::Type(pointer)) = params.args.first()
+                                else {
+                                    anyhow::bail!("Missing callback pointer")
+                                };
+                                let owner = (
+                                    ty.ident.to_string(),
+                                    field.ident.as_ref().context("Unnamed member")?.to_string(),
+                                );
+                                ensure!(
+                                    layout
+                                        .callbacks
+                                        .insert(owner, Signature::parse(pointer)?)
+                                        .is_none(),
+                                    "Repeated callback"
+                                );
+                            }
+                        }
+                    }
                     let members = ty
                         .fields
                         .iter()
@@ -97,6 +206,12 @@ impl Layout {
                             .insert(ty.ident.to_string(), members)
                             .is_none(),
                         "Duplicate SDK type"
+                    );
+                }
+                Item::Type(alias) if alias.ident == "NgPluginEntryV3" => {
+                    ensure!(
+                        layout.entry.replace(Signature::parse(&alias.ty)?).is_none(),
+                        "Repeated SDK entry"
                     );
                 }
                 Item::Const(c)
@@ -138,19 +253,41 @@ impl Layout {
                     .eq(layout.codes.iter().map(String::as_str)),
             "C and Rust status codes differ"
         );
+        ensure!(
+            layout.entry.is_some()
+                && !layout.callbacks.is_empty()
+                && layout.callbacks.contains_key(&(
+                    "NgControlBindingReceiver".to_owned(),
+                    "diagnostic".to_owned()
+                )),
+            "Missing SDK entry or callback"
+        );
         Ok(layout)
     }
 
     fn write_programs(&self, dir: &Path) -> AnyhowResult<()> {
-        let mut c=String::from("#include \"ng_gateway_plugin_v3.h\"\n#include <stddef.h>\n#include <stdio.h>\n_Static_assert(_Generic(((NgControlBindingReceiver*)0)->diagnostic, uint32_t (*)(void*, NgByteSlice): 1, default: 0), \"diagnostic callback ABI\");\nint main(void) {\n");
-        let names = self
-            .fields
-            .keys()
-            .chain(&self.codes)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(",");
-        let mut rust=format!("use ng_gateway_sdk::ffi::abi::{{{names}}};\nuse std::{{ffi::c_void, mem::{{size_of,align_of,offset_of}}}};\nfn diagnostic(r:&NgControlBindingReceiver)->Option<unsafe extern \"C\" fn(*mut c_void, NgByteSlice)->u32>{{r.diagnostic}}\nfn main() {{std::hint::black_box(diagnostic);\n");
+        let mut c = String::from(
+            "#include \"ng_gateway_plugin_v3.h\"\n#include <stddef.h>\n#include <stdio.h>\n",
+        );
+        let mut rust=String::from("use ng_gateway_sdk::ffi::abi::*;\nuse std::{ffi::c_void, mem::{size_of,align_of,offset_of}};\nfn main() {\n");
+        let entry = self.entry.as_ref().context("Missing SDK entry")?;
+        for expr in ["((NgPluginEntryV3)0)", "(&ng_gateway_plugin_v3)"] {
+            writeln!(
+                c,
+                "_Static_assert(_Generic({expr}, {}: 1, default: 0), \"SDK entry signature\");",
+                entry.c
+            )?;
+        }
+        writeln!(rust, "let _:fn(NgPluginEntryV3)->{}=|f|f;", entry.rust)?;
+        for ((owner, field), signature) in &self.callbacks {
+            writeln!(c,"_Static_assert(_Generic((({owner}*)0)->{field}, {}: 1, default: 0), \"{owner}.{field} callback ABI\");",signature.c)?;
+            writeln!(
+                rust,
+                "let _:fn(&{owner})->Option<{}>=|r|r.{field};",
+                signature.rust
+            )?;
+        }
+        c.push_str("int main(void) {\n");
         for (name, fields) in &self.fields {
             writeln!(
                 c,
@@ -277,7 +414,29 @@ pub(super) fn run(events: Option<PathBuf>) -> AnyhowResult<()> {
     hashes.sort();
     println!(
         "{}",
-        json!({"structures":layout.fields.len(),"field_offsets":layout.fields.values().map(Vec::len).sum::<usize>(),"status_codes":codes.len(),"header_sha256":inputs[&header],"rust_abi_sha256":inputs[&abi],"cargo_events_sha256":inputs[&events],"libraries_sha256":hashes})
+        json!({"callback_fields":layout.callbacks.len(),"entry_signature":"NgPluginEntryV3","structures":layout.fields.len(),"field_offsets":layout.fields.values().map(Vec::len).sum::<usize>(),"status_codes":codes.len(),"header_sha256":inputs[&header],"rust_abi_sha256":inputs[&abi],"cargo_events_sha256":inputs[&events],"libraries_sha256":hashes})
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Signature;
+    use anyhow::Result as AnyhowResult;
+    #[test]
+    fn callbacks_preserve_pointer_direction_and_result_width() -> AnyhowResult<()> {
+        let original = Signature::parse(&syn::parse_str(
+            "unsafe extern \"C\" fn(*const NgByteSlice, *mut u64) -> u32",
+        )?)?;
+        assert_eq!(original.c, "uint32_t (*)(const NgByteSlice*,uint64_t*)");
+        for changed in [
+            "unsafe fn(u32)",
+            "extern \"C\" fn(u32)",
+            "unsafe extern \"C\" fn(u64, ...)",
+            "unsafe extern \"C\" fn(String)",
+        ] {
+            assert!(Signature::parse(&syn::parse_str(changed)?).is_err());
+        }
+        Ok(())
+    }
 }

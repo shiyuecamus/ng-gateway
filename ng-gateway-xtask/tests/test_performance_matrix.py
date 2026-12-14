@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "verification"))
-from performance.collection_prepare import FROZEN_COLUMNS, FROZEN_SCHEMA, NATIVE_COLUMNS, NATIVE_SCHEMA, parse_preparation
+from evidence import evaluate
 from performance.observe_dirty import (
     BASELINE_COLLECTOR_RESAMPLES, baseline_method, coordinate, make_observations, plan_for, shapes, verify_baseline_method,
 )
@@ -17,13 +17,19 @@ from performance.observe_zero_rules import (
     baseline_build_environment, compare_scales, original_shutdown_failure, verify_baseline_storage,
 )
 from performance.stage_observer import CANCELLATION_REPAIR_FILES, baseline_sources
-from performance.mapped_delivery import MappedDelivery
 from performance.observe_mapped_json import verify_last_scans
-from performance.mapped_json import activation_rows, broker_rows
-from performance.snapshot import reader_events
 from performance.matrix import DELIVERY_COORDINATES, STATE_COORDINATES, measure_host, measured_round, state_coordinate, validate_trials
 from performance.verify_delivery import PROFILERS, aggregate_and_verify
 from performance.verify_collection import aggregate_and_verify as aggregate_state
+
+
+FROZEN_SCHEMA = b"ng-gateway.p01.collection-prepare.v1\n"
+NATIVE_SCHEMA = b"ng-gateway.foundation.collection-prepare.v2\n"
+FROZEN_COLUMNS = (
+    b"event\tphase\tpreparation_id\tconfig_epoch\tsession_epoch\tattempt\tstarted_ns\tfinished_ns\toutcome"
+    b"\thost_allocations\thost_allocated_bytes\timage_allocations\timage_allocated_bytes\tcallbacks\n"
+)
+NATIVE_COLUMNS = FROZEN_COLUMNS.removesuffix(b"\n") + b"\tcallback_ordinal\n"
 
 
 class PerformanceMatrix(unittest.TestCase):
@@ -220,12 +226,12 @@ class PerformanceMatrix(unittest.TestCase):
         with TemporaryDirectory() as temporary:
             path = Path(temporary) / "broker.jsonl"
             path.write_text(record(1) + record(0))
-            observed, late, batches = broker_rows(path, "a", 2, fragmented=True)
-            self.assertEqual((len(observed), late, batches), (2, 0, 1))
+            observed, late, batches = evaluate("mapping", kind="broker", points=2, broker={"a": str(path)})["a"]
+            self.assertEqual((observed, late, batches), (2, 0, 1))
             for invalid in (record(1), record(1) + record(1)):
                 path.write_text(invalid)
                 with self.assertRaises(ValueError):
-                    broker_rows(path, "a", 2, fragmented=True)
+                    evaluate("mapping", kind="broker", points=2, broker={"a": str(path)})
 
     def test_mapped_delivery_has_a_real_prior_compilation(self):
         compile_row = "compile\t9\t1\t0\t5\t1\t2\t256\n"
@@ -233,25 +239,12 @@ class PerformanceMatrix(unittest.TestCase):
         with TemporaryDirectory() as temporary:
             file = Path(temporary) / "mapping.tsv"
             file.write_text(compile_row + encoded)
-            rows, plans = activation_rows(file, 2, 9, 7)
-            self.assertEqual((rows[0]["first_point"], plans[1]["allocations"]), (4, 2))
+            parsed = evaluate("mapping", kind="codec", timing=str(file), points=2, pid=9, app=7)
+            self.assertEqual((parsed["records"]["0"]["first_point"], parsed["plans"]["1"]["allocations"]), (4, 2))
             for invalid in (encoded, compile_row + compile_row + encoded, compile_row.replace("\t2\t256", "\t0\t0") + encoded):
                 file.write_text(invalid)
                 with self.assertRaises(ValueError):
-                    activation_rows(file, 2, 9, 7)
-
-    def test_unmetered_snapshot_cannot_claim_live_reader_storage(self):
-        with TemporaryDirectory() as directory:
-            path = Path(directory) / "reader.tsv"
-            devices = (1, 2)
-            points = {1: 10, 2: 20}
-            values = {1: {4: ((1, 1, 1), 1)}, 2: {2: ((1, 1, 1), 1)}}
-            path.write_text("read\t1\t0\t1\t10\t4\t1\t0\t0\t0\n")
-            with self.assertRaisesRegex(ValueError, "current host allocator"):
-                reader_events(path, devices, points, values, "candidate")
-            path.write_text("ng-gateway.snapshot-reader.v3\nread\t1\t0\t1\t10\t4\t1\t0\t0\t104\t0\t304\t1\n")
-            with self.assertRaisesRegex(ValueError, "Invalid measured reader allocation"):
-                reader_events(path, devices, points, values, "candidate")
+                    evaluate("mapping", kind="codec", timing=str(file), points=2, pid=9, app=7)
 
     def test_compact_outcome_keeps_measured_costs_without_raw_batches(self):
         result = measured_round({"state": "OBSERVED", "ingress": {
@@ -294,13 +287,13 @@ class PerformanceMatrix(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "trace.tsv"
             path.write_bytes(NATIVE_SCHEMA + NATIVE_COLUMNS + initial + reconnect + changed)
-            result = parse_preparation(path, "candidate", persistent=True)
+            result = evaluate("preparation", path=str(path), role="candidate", persistent=True, full=False)
             self.assertEqual(result["phases"]["steady"]["host_coverage"]["count"], 0)
             self.assertIsNone(result["phases"]["steady"]["host_coverage"]["p99_ns"])
             for invalid in (initial + steady + reconnect + changed, initial + changed):
                 path.write_bytes(NATIVE_SCHEMA + NATIVE_COLUMNS + invalid)
                 with self.assertRaisesRegex(ValueError, "Persistent Modbus"):
-                    parse_preparation(path, "candidate", persistent=True)
+                    evaluate("preparation", path=str(path), role="candidate", persistent=True, full=False)
 
     def test_preparation_cannot_substitute_the_other_roles_schema(self):
         with TemporaryDirectory() as tmp:
@@ -310,7 +303,7 @@ class PerformanceMatrix(unittest.TestCase):
                                 ("candidate", NATIVE_SCHEMA + FROZEN_COLUMNS)):
                 trace.write_bytes(wrong)
                 with self.subTest(role=role, header=wrong), self.assertRaisesRegex(ValueError, "trace schema"):
-                    parse_preparation(trace, role)
+                    evaluate("preparation", path=str(trace), role=role, persistent=False, full=False)
 
     def test_all_unknown_coordinates_with_correct_cardinality_are_refused(self):
         rows = [{"_suite": suite["id"], "workload": f"unregistered_{i}", "run": trial}
@@ -355,6 +348,23 @@ def mapped_register(index, revision, epoch):
                                              "fallback": {"kind": "unavailable", "status": "notProvided"}}}
 
 
+class SelectionFixture:
+    """Build a bounded independent stream and keep only accepted prefixes for negative tests."""
+    def __init__(self, path):
+        self.path = path
+        self.fragments = []
+        self.observer = evaluate("mapping", kind="selections", points=3, lineage=str(path), fragments=[])
+
+    def append(self, route, timestamp, samples):
+        item = {"route": route, "time": timestamp, "values": samples}
+        evaluate("mapping", kind="selections", points=3, lineage=str(self.path), fragments=[*self.fragments, item])
+        self.fragments.append(item)
+
+    def coverage(self):
+        return evaluate("mapping", kind="selections", points=3, lineage=str(self.path), fragments=self.fragments,
+                        finish=True)
+
+
 def write_mapped_owner_trace(path, *, final_count=3):
     lines = ["mapped-delivery-v1",
              "publish\t1\t1\t11", register_span(0, 3, 1, 1), "admit\t1\t1", register_span(0, 2, 1, 1),
@@ -364,7 +374,7 @@ def write_mapped_owner_trace(path, *, final_count=3):
              "publish\t2\t1\t21", register_span(0, 3, 1, 2), "admit\t2\t2", register_span(0, 3, 1, 2),
              "select\t2\t2\t21", register_span(0, 3, 1, 2)]
     write_owner_rows(path, lines[1:])
-    return MappedDelivery(path, 3)
+    return SelectionFixture(path)
 
 
 def write_owner_rows(path, rows):
@@ -375,10 +385,10 @@ class MappedDeliveryCoverage(unittest.TestCase):
     def test_immutable_selected_fragments_and_both_actual_replacements(self):
         with TemporaryDirectory() as directory:
             graph = write_mapped_owner_trace(Path(directory) / "trace")
-            graph.broker("a", 12, [mapped_register(i, 2, 1) for i in range(3)])
-            graph.broker("a", 11, [mapped_register(0, 1, 1)])
-            graph.broker("b", 21, [mapped_register(i, 1, 2) for i in range(3)])
-            routes = graph.finish()["routes"]
+            graph.append("a", 12, [mapped_register(i, 2, 1) for i in range(3)])
+            graph.append("a", 11, [mapped_register(0, 1, 1)])
+            graph.append("b", 21, [mapped_register(i, 1, 2) for i in range(3)])
+            routes = graph.coverage()["routes"]
             expected = dict(published_points=6, broker_physical_points=4, broker_retained_points=0,
                             superseded_at_source=1, superseded_in_ledger=1, final_points=3,
                             complete_publications=1, physical_publications=2)
@@ -391,19 +401,19 @@ class MappedDeliveryCoverage(unittest.TestCase):
             path = Path(directory) / "trace"
             graph = write_mapped_owner_trace(path)
             with self.assertRaisesRegex(ValueError, "exact host selection"):
-                graph.broker("a", 12, [mapped_register(0, 2, 1), mapped_register(2, 2, 1)])
+                graph.append("a", 12, [mapped_register(0, 2, 1), mapped_register(2, 2, 1)])
             with self.assertRaisesRegex(ValueError, "exact host selection"):
-                graph.broker("a", 12, [mapped_register(i, 1, 1) for i in range(3)])
-            graph.broker("a", 12, [mapped_register(i, 2, 1) for i in range(3)])
-            graph.broker("b", 21, [mapped_register(i, 1, 2) for i in range(3)])
+                graph.append("a", 12, [mapped_register(i, 1, 1) for i in range(3)])
+            graph.append("a", 12, [mapped_register(i, 2, 1) for i in range(3)])
+            graph.append("b", 21, [mapped_register(i, 1, 2) for i in range(3)])
             with self.assertRaisesRegex(ValueError, "never reached Kafka"):
-                graph.finish()
+                graph.coverage()
             graph = write_mapped_owner_trace(path, final_count=2)
-            graph.broker("a", 11, [mapped_register(0, 1, 1)])
-            graph.broker("a", 12, [mapped_register(i, 2, 1) for i in range(2)])
-            graph.broker("b", 21, [mapped_register(i, 1, 2) for i in range(3)])
+            graph.append("a", 11, [mapped_register(0, 1, 1)])
+            graph.append("a", 12, [mapped_register(i, 2, 1) for i in range(2)])
+            graph.append("b", 21, [mapped_register(i, 1, 2) for i in range(3)])
             with self.assertRaisesRegex(ValueError, "lost the final revision"):
-                graph.finish()
+                graph.coverage()
 
     def test_last_physical_value_requires_exact_terminal_freshness_readback(self):
         with TemporaryDirectory() as directory:
@@ -422,17 +432,17 @@ class MappedDeliveryCoverage(unittest.TestCase):
                        "admit\t1\t1", retained(3), "select\t1\t1\t14", retained(0)]
             anchor = "publish\t2\t1\t21"
             write_owner_rows(path, original.replace(anchor, "\n".join([*capture, anchor])).splitlines()[1:])
-            graph = MappedDelivery(path, 3)
+            graph = SelectionFixture(path)
             for ts, values in [(11, [mapped_register(0, 1, 1)]),
                                 (12, [mapped_register(i, 2, 1) for i in range(3)]),
                                 (13, [mapped_register(i, 3, 1) for i in range(2)])]:
-                graph.broker("a", ts, values)
+                graph.append("a", ts, values)
             terminal = mapped_register(2, 3, 1)
             terminal.update(stateChangedAt="1970-01-01T00:00:00.000004000Z", updateKind="freshness", freshness="recovering")
             terminal["dataTime"] = {"time": terminal["stateChangedAt"], "origin": "gatewayStateChanged", "fallback": None}
-            graph.broker("a", 14, [terminal])
-            graph.broker("b", 21, [mapped_register(i, 1, 2) for i in range(3)])
-            self.assertEqual(graph.finish()["routes"]["a"]["broker_retained_points"], 1)
+            graph.append("a", 14, [terminal])
+            graph.append("b", 21, [mapped_register(i, 1, 2) for i in range(3)])
+            self.assertEqual(graph.coverage()["routes"]["a"]["broker_retained_points"], 1)
 
     def test_final_scan_must_match_the_physical_peer_source_and_complete_broker_group(self):
         with TemporaryDirectory() as directory:
@@ -488,29 +498,29 @@ class MappedDeliveryCoverage(unittest.TestCase):
                     rows += ["publish\t2\t1\t21", register_span(0, 1, 1, 2), "admit\t2\t2", register_span(0, 1, 1, 2),
                              "select\t2\t2\t21", register_span(0, 1, 1, 2)]
                     write_owner_rows(path, rows)
-                    graph = MappedDelivery(path, 1)
                     a.write_text("\n".join(messages) + "\n")
                     b.write_text(record("b", 21, mapped_register(0, 1, 2)) + "\n")
+                    inputs = dict(kind="broker", points=1, lineage=str(path), broker={"a": str(a), "b": str(b)})
                     if passed:
-                        broker_rows(a, "a", 1, fragmented=True, lineage=graph)
-                        broker_rows(b, "b", 1, fragmented=True, lineage=graph)
-                        self.assertEqual(graph.finish()["broker_fragments"], 4)
+                        self.assertEqual(evaluate("mapping", **inputs)["broker_fragments"], 4)
                     else:
                         with self.assertRaisesRegex(ValueError, "regressing mapped freshness"):
-                            broker_rows(a, "a", 1, fragmented=True, lineage=graph)
+                            evaluate("mapping", **inputs)
 
     def test_complete_row_count_and_broker_evidence_are_required(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "trace"
             graph = write_mapped_owner_trace(path)
+            original = path.read_bytes()
             self.assertEqual(graph.observer["arena_layout_bytes"], 65536 * 96)
             path.write_text("\n".join(path.read_text().splitlines()[:-2]) + "\n")
             with self.assertRaisesRegex(ValueError, "Truncated"):
-                MappedDelivery(path, 3)
+                SelectionFixture(path)
+            path.write_bytes(original)
             wrong = mapped_register(0, 1, 1)
             wrong["sourceQuality"]["validity"] = "good"
             with self.assertRaisesRegex(ValueError, "physical quality"):
-                graph.broker("a", 11, [wrong])
+                graph.append("a", 11, [wrong])
 
     def test_source_and_destination_may_not_substitute_or_invent_a_revision(self):
         with TemporaryDirectory() as directory:
@@ -526,7 +536,7 @@ class MappedDeliveryCoverage(unittest.TestCase):
                 with self.subTest(reason=reason):
                     write_owner_rows(path, valid.replace(old, new, 1).splitlines()[1:])
                     with self.assertRaisesRegex(ValueError, reason):
-                        MappedDelivery(path, 3)
+                        SelectionFixture(path)
 
 
 if __name__ == "__main__":

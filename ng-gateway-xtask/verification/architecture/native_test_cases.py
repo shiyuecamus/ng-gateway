@@ -11,10 +11,10 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from build_receipt import NATIVE_CARGO_EVENTS, RELEASE_ARTIFACTS, PROTOCOL_TESTS, build_events
-from check import DIRECTORY, ROOT, digest, require
+from evidence import evaluate, DIRECTORY, ROOT, digest, require
 from execution import execute, save
 from system.identity_template_proof import CASE as IDENTITY_TEMPLATE_CASE
-from rust_cases import artifact_paths, cargo_binary_bindings, cargo_test_environment, current_packages, verify_case
+from rust_cases import cargo_test_environment, select_units
 
 sys.path.insert(0, str(PROTOCOL_TESTS))
 from native_protocol_fixtures import held_puback, mosquitto, signed_material
@@ -70,31 +70,6 @@ def read(path):
 
 def ref(path):
     return {"path": path.relative_to(ROOT).as_posix(), "sha256": digest(path)}
-
-
-def selected_images(products, root, recorded):
-    """Select current Cargo dynamic libraries from the original product package roots."""
-    images = {}
-    for event in products:
-        if (event["reason"] != "compiler-artifact" or event["profile"]["test"]
-                or "cdylib" not in event["target"]["crate_types"]):
-            continue
-        manifest = Path(event["manifest_path"])
-        if not manifest.is_relative_to(ROOT):
-            continue
-        relative = manifest.relative_to(ROOT)
-        if len(relative.parts) != 3 or relative.parts[0] not in PRODUCT_ROOTS or relative.name != "Cargo.toml":
-            continue
-        package = relative.parent.as_posix()
-        for name in event["filenames"]:
-            image = Path(name)
-            if image.suffix not in {".so", ".dylib", ".dll"}:
-                continue
-            require(image.resolve(strict=True) == image and image.parent == root / "release"
-                    and recorded.get(str(image)) == digest(image),
-                    f"Native image differs from the current Release build: {package}")
-            require(images.setdefault(package, image) == image, f"Repeated native image: {package}")
-    return images
 
 
 def case_runtime(name, images, build):
@@ -168,7 +143,6 @@ def capture(build_path, output):
     require(all(digest(path) == expected for path, expected in evidence.items()),
             "The Release receipt or its Cargo event streams changed")
     products = build_events(events)
-    programs = cargo_binary_bindings(products, build_path.with_name(RELEASE_ARTIFACTS))
     native_products = build_events(native_events)
     declarations = {}
     for row in native_cases_by_owner().values():
@@ -185,9 +159,11 @@ def capture(build_path, output):
     output.mkdir()
     cases = [{"package": package, "target": unit, "name": case, "id": f"{package}/{unit}/{case}"}
              for package, unit, case in declarations]
-    selected = current_packages(output, cases)
+    select_units(output, cases)
     target = Path(build["target"])
-    executables = artifact_paths(events, selected, target)
+    artifacts = build_path.with_name(RELEASE_ARTIFACTS)
+    selected = select_units(output, cases, events, target=target, outputs=artifacts)
+    executables = {key: Path(row["artifact"]) for key, row in selected.items()}
     roots = {}
     for row in products:
         if row["reason"] == "compiler-artifact" and row["profile"]["test"] and row.get("executable"):
@@ -200,7 +176,9 @@ def capture(build_path, output):
         require(actual == expected,
                 f"{key[0]}/{key[1]}/{key[2]} uses Cargo root {actual}; "
                 f"the declaration names {expected}")
-    images = selected_images(native_products, build_path.with_name(RELEASE_ARTIFACTS), build["native_images_sha256"])
+    paths = evaluate("cargo_libraries", events=native_products, outputs=str(artifacts),
+                     recorded=build["native_images_sha256"])
+    images = {key: Path(path) for key, path in paths.items()}
     hashes = {file: digest(file) for file in executables.values()}
     material_producers = {Path(row["executable"]) for row in products if row["reason"] == "compiler-artifact"
                           and row["profile"]["test"] and row.get("executable")
@@ -226,7 +204,7 @@ def capture(build_path, output):
         terminal = None
         try:
             runtime, used_images = case_runtime(name, images, build)
-            environment = cargo_test_environment(programs.get(selected[package, unit][0]["manifest_path"], {}))
+            environment = cargo_test_environment(selected[package, unit]["unit"]["programs"])
             if used_images:
                 environment = {key: value for key, value in environment.items()
                                if not key.startswith("NG_TEST_") and key != MODBUS_ALLOCATOR_ENV}
@@ -262,7 +240,7 @@ def capture(build_path, output):
         if (terminal["state"] == "PASSED" and terminal.get("fixture_runtime_retired", True)
                 and terminal.get("native_value_verified", True)
                 and not terminal.get("protocol_fixture_error")
-                and verify_case(folder / "command.log", name)):
+                and evaluate("case", path=str(folder / "command.log"), name=name)):
             passed[group] += 1
             results.append({"declaration": declaration, "witness": {
                 "case": name, "terminal": ref(path), "executable": {"path": executable.relative_to(ROOT).as_posix(),

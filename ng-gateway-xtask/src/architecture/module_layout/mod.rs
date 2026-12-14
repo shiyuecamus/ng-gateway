@@ -1,13 +1,16 @@
 //! Resolve authored module files from declared Cargo entrypoints.
 
-use crate::architecture::{
-    module_layout::{
-        compiled::Report as CompiledReport,
-        generated::SdkLayout,
-        macros::{DefaultCoverage, Report as MacrosReport},
-        target_guards::InactiveMacro,
+use crate::{
+    architecture::{
+        module_layout::{
+            compiled::Report as CompiledReport,
+            generated::SdkLayout,
+            macros::{DefaultCoverage, Report as MacrosReport},
+            target_guards::InactiveMacro,
+        },
+        use_site_policy::Report as UseSitePolicyReport,
     },
-    use_site_policy::Report as UseSitePolicyReport,
+    verify::profiles,
 };
 mod compiled;
 mod generated;
@@ -36,13 +39,6 @@ use syn::{
 
 const TEST_LAYOUT_ENV: &str = "NG_GATEWAY_TEST_LAYOUT_EVIDENCE";
 const CARGO_PROFILE_ENV: &str = "NG_GATEWAY_CARGO_PROFILE_EVIDENCE";
-const CARGO_PROFILES: [&str; 4] = [
-    "workspace_default",
-    "workspace_all_features",
-    "bench_modbus",
-    "bench_opcua",
-];
-
 /// The authored graph is separate from the stable RS/AR rule families.
 #[derive(Default, Serialize)]
 pub(super) struct Report {
@@ -122,31 +118,8 @@ fn read_cargo_profiles(root: &Path) -> AnyhowResult<Option<BTreeMap<String, Carg
     let Some(directory) = env::var_os(CARGO_PROFILE_ENV) else {
         return Ok(None);
     };
-    let output = Command::new("python3.13")
-        .args(["-B", "ng-gateway-xtask/verification/legal_cargo.py"])
-        .arg(directory)
-        .current_dir(root)
-        .output()
-        .context("Verify the current legal Cargo compilation profiles")?;
-    ensure!(
-        output.status.success(),
-        "Invalid legal Cargo profile evidence: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let profiles: BTreeMap<String, CargoProfile> = serde_json::from_slice(&output.stdout)?;
-    ensure!(
-        profiles.keys().map(String::as_str).collect::<BTreeSet<_>>()
-            == BTreeSet::from(CARGO_PROFILES)
-            && profiles.values().all(|profile| profile.roots > 0
-                && profile.units >= profile.roots
-                && profile.authored_sources >= profile.roots
-                && profile.events_sha256.len() == 64
-                && profile
-                    .events_sha256
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))),
-        "Missing legal Cargo profile or its concrete compiler units"
-    );
+    let profiles: BTreeMap<String, CargoProfile> =
+        serde_json::from_value(profiles::inspect(root, Path::new(&directory), false)?)?;
     Ok(Some(profiles))
 }
 

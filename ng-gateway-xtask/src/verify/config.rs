@@ -1,4 +1,5 @@
 //! Check effective deployment settings before the Gateway startup parser consumes them.
+use super::{abi::digest, evidence::decode, terminal};
 use crate::workspace_root;
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::Deserialize;
@@ -7,6 +8,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Read},
+    path::Path,
 };
 use toml_edit::DocumentMut;
 
@@ -86,12 +88,29 @@ fn inspect(input: Deployment, default_port: u16) -> AnyhowResult<Value> {
             );
             let env = settings(&config["data"])?;
             ensure!(!env.is_empty(), "No explicit Helm settings");
+            if let Some(overrides) = gateway.get("env") {
+                for entry in overrides.as_array().context("Invalid Helm override list")? {
+                    let key = entry["name"].as_str().context("Unnamed Helm override")?;
+                    if key.starts_with("NG__") {
+                        let reference = &entry["valueFrom"]["configMapKeyRef"];
+                        ensure!(
+                            reference["name"] == name
+                                && reference["key"] == key
+                                && env.contains_key(key)
+                                && entry.get("value").is_none(),
+                            "Unverified Helm override {key}"
+                        );
+                    }
+                }
+            }
+            let mut listeners = BTreeSet::new();
             for entry in gateway["ports"].as_array().context("Missing ports")? {
                 let key = match entry["name"].as_str() {
                     Some("http") => "NG__WEB__PORT",
                     Some("https") => "NG__WEB__TLS__PORT",
                     _ => continue,
                 };
+                ensure!(listeners.insert(key), "Repeated Helm listener");
                 if let Some(configured) = env.get(key) {
                     ensure!(
                         configured.parse::<u16>()? == port(&entry["containerPort"])?,
@@ -99,6 +118,10 @@ fn inspect(input: Deployment, default_port: u16) -> AnyhowResult<Value> {
                     );
                 }
             }
+            ensure!(
+                listeners.contains("NG__WEB__PORT"),
+                "Missing Helm HTTP listener"
+            );
             Ok(json!({"settings":env,"configmap":name}))
         }
     }
@@ -116,11 +139,157 @@ pub(super) fn check() -> AnyhowResult<()> {
     println!(
         "{}",
         inspect(
-            serde_json::from_reader(io::stdin().lock().take(8 * 1024 * 1024))?,
+            decode(io::stdin().lock().take(8 * 1024 * 1024))?,
             default_port
         )?
     );
     Ok(())
+}
+
+const TESTS: [&str; 5] = [
+    "deployed_templates_use_the_startup_loader",
+    "homebrew_checks_the_formula_rendered_configuration",
+    "rejects_missing_malformed_and_unknown_configuration",
+    "environment_overrides_use_the_same_value_limits",
+    "launch_directory_and_missing_installation_suffix_resolve_independently",
+];
+const COMPOSE: [&str; 3] = [
+    "deploy/compose/docker-compose.single.yaml",
+    "deploy/compose/docker-compose.offline.yaml",
+    "deploy/compose/docker-compose.observability.yaml",
+];
+
+pub(super) fn templates() -> Value {
+    json!({"compose":COMPOSE,"tests":TESTS})
+}
+
+pub(super) fn executables(facts: &Value) -> AnyhowResult<Value> {
+    let manifest = workspace_root()?.join("ng-gateway-bin/Cargo.toml");
+    let mut selected = BTreeMap::new();
+    for (name, kind, test, dir) in [
+        ("ng-gateway-bin", "bin", false, "products"),
+        ("config_check", "test", true, "target"),
+    ] {
+        let mut candidates = facts["events"]
+            .as_array()
+            .context("Missing deployment events")?
+            .iter()
+            .filter(|row| {
+                row["reason"] == "compiler-artifact"
+                    && row["manifest_path"].as_str() == manifest.to_str()
+                    && row["target"]["name"] == name
+                    && row["target"]["kind"] == json!([kind])
+                    && row["profile"]["test"] == test
+            });
+        let event = candidates
+            .next()
+            .with_context(|| format!("Cargo omitted executable {name}"))?;
+        ensure!(
+            candidates.next().is_none(),
+            "Cargo repeated executable {name}"
+        );
+        let mut owner =
+            Path::new(facts[dir].as_str().context("Missing target path")?).join("release");
+        if test {
+            owner.push("deps");
+        }
+        let path = Path::new(event["executable"].as_str().context("No executable")?);
+        ensure!(
+            path.canonicalize()? == path && path.parent() == Some(&owner) && path.is_file(),
+            "Executable escaped the Cargo target: {name}"
+        );
+        selected.insert(name, path);
+    }
+    Ok(serde_json::to_value(selected)?)
+}
+
+pub(super) fn cases(path: &Path) -> AnyhowResult<Value> {
+    let raw = terminal::log(path)?;
+    let expected: BTreeSet<_> = TESTS.iter().copied().collect();
+    let mut observed = BTreeSet::new();
+    let mut finished = false;
+    for line in raw.lines() {
+        if let Some(case) = line
+            .strip_prefix("test ")
+            .and_then(|s| s.strip_suffix(" ... ok"))
+        {
+            ensure!(
+                !finished && observed.insert(case),
+                "Repeated configuration case: {case}"
+            );
+        } else if line.starts_with("test result:") {
+            ensure!(
+                !finished
+                    && line.starts_with(&format!(
+                        "test result: ok. {} passed; 0 failed; 0 ignored;",
+                        expected.len()
+                    ))
+                    && observed == expected,
+                "Incomplete configuration terminal"
+            );
+            finished = true;
+        } else {
+            ensure!(
+                !line.starts_with("test "),
+                "Unexpected configuration case: {line}"
+            );
+        }
+    }
+    ensure!(
+        finished,
+        "Configuration report lacks the exact startup test execution"
+    );
+    Ok(serde_json::to_value(observed)?)
+}
+
+pub(super) fn verify(facts: &Value) -> AnyhowResult<Value> {
+    let report = &facts["report"];
+    let paths = executables(facts)?;
+    for (key, value) in paths
+        .as_object()
+        .context("Missing configuration executables")?
+    {
+        let file = value.as_str().context("Missing executable path")?;
+        ensure!(
+            report["executables_sha256"][file] == digest(Path::new(file))?,
+            "Configuration executable differs from its current Release build: {key}"
+        );
+    }
+    ensure!(
+        report["tests"] == cases(Path::new(facts["log"].as_str().context("Missing log")?))?,
+        "Configuration tests changed"
+    );
+    let compose = report["compose"]
+        .as_array()
+        .context("Missing Compose templates")?;
+    let helm = report["helm"].as_array().context("Missing Helm modes")?;
+    ensure!(
+        compose.len() == COMPOSE.len() && compose.iter().zip(COMPOSE).all(|(a, b)| a["file"] == b),
+        "Missing or repeated Compose templates"
+    );
+    ensure!(
+        helm.len() == 2
+            && helm[0]["runtime_overrides"] == false
+            && helm[1]["runtime_overrides"] == true,
+        "Missing or repeated Helm modes"
+    );
+    Ok(Value::Null)
+}
+
+pub(super) fn parser(facts: &Value) -> AnyhowResult<Value> {
+    let root = workspace_root()?;
+    let template = root.join("deploy/docker/resources/gateway.toml");
+    ensure!(
+        facts["template"].as_str() == template.to_str()
+            && facts["stdout"] == "Configuration is valid\n",
+        "Unexpected startup configuration source or result"
+    );
+    let host = Path::new(facts["binary"].as_str().context("No parser host")?);
+    ensure!(
+        host.is_file() && host.canonicalize()? == host && host.ends_with("release/ng-gateway-bin"),
+        "Invalid startup binary"
+    );
+    Ok(Value::Null)
 }
 
 #[cfg(test)]

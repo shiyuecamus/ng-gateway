@@ -1,33 +1,29 @@
 """Run sparse and fixed change workloads through both original dynamic Gateways."""
 
-from fractions import Fraction
 from hashlib import sha256
 import json
 from math import isfinite
 import os
 from pathlib import Path
 import platform
-from statistics import median
 import subprocess
 import sys
-import tomllib
 
 from build_receipt import source_identity, toolchain, workspace_inputs
 from performance.paired_receipt import FROZEN_PRODUCT
-from check import ROOT, digest, require
-from execution import MAXIMUM_LOG_BYTES, ordered_measurement_end, save
+from evidence import evaluate, ROOT, digest, require
+from execution import ordered_measurement_end, save
 from performance.reference_history import verify_frozen_ancestor, verify_frozen_product
-from performance.dirty import verify_dirty
 from performance.mqtt_fanout import MAX_LANE_RECORDS, SCALED_LANE_RECORDS, SCALED_PENDING_PACKETS
 from performance.observe_delivery import (
     MOSQUITTO, RELAY, THINGSBOARD, compare_builds, mosquitto, observer_inputs as delivery_inputs, queue_windows,
     relay, relay_command,
 )
-from performance.observe_mapped_json import compare, execution_order, recipe_for
+from performance.observe_mapped_json import execution_order, recipe_for
 from performance.observe_zero_rules import (
     BENCHMARK_INPUTS,
     BENCHMARK, MODBUS_IMAGE, REGISTRY, artifact, baseline_build_environment, build, collect,
-    collector_counts, read_run,
+    read_run,
     installed_role, release_profile, selection_contract, verify_build, workbook,
 )
 from performance.paired_receipt import FROZEN_OBSERVATION_FEATURE, inside, read_receipt, verified_executable, verified_reference
@@ -42,10 +38,8 @@ FIXED_REUSE_ENV = "NG_GATEWAY_CURRENT_FIXED_OBSERVATIONS"
 OBSERVER = "ng-gateway-core/src/dirty_observation.rs"
 RELAY_SHAPE = {"destinations": 1, "slow_ack_delay_ms": 0}
 IMAGES = {"image": MODBUS_IMAGE, "thingsboard": THINGSBOARD}
-BASELINE_INPUT_LOSS_SCOPE = ("fixed_dirty", 10_000, 100)
 BASELINE_INPUT_LOSS_RESAMPLES = "baseline_input_loss_resamples"
 BASELINE_COLLECTOR_RESAMPLES = "baseline_collector_failure_resamples"
-HELD_REGISTER_TIMEOUT = "Error: Timed out waiting for an actual held-register response from the original peer"
 
 
 def shapes(registry):
@@ -130,89 +124,11 @@ def approved_baseline_limits(registry, *, suite="foundation"):
     return limits
 
 
-def candidate_scope(shape, limit, rounds, minimum):
-    """Qualify a limited coordinate using only real candidate windows."""
-    valid = []
-    for sample in rounds:
-        actual = sample["results"]["candidate"]
-        if actual["state"] == "PASSED":
-            temperatures = [actual["resources"][edge]["thermal_state"] for edge in ("start", "end")]
-            if all(temperatures) and temperatures[0] == temperatures[1]:
-                valid.append(actual)
-    medians = None
-    if valid:
-        medians = {
-            "committed_points_per_second": float(median(
-                Fraction(row["accepted_points"] * 10**9, row["window_ns"]) for row in valid)),
-            "mqtt_confirmed_points_per_second": float(median(
-                Fraction(row["confirmed_dirty_points"] * 10**9, row["window_ns"]) for row in valid)),
-            "subsequent_value_replacements": median(len(row["superseded_ids"]) for row in valid),
-            "ending_rss_bytes": median(row["resources"]["end"]["rss_bytes"] for row in valid),
-            "ending_threads": median(row["resources"]["end"]["threads"] for row in valid),
-            "ending_file_descriptors": median(row["resources"]["end"]["open_file_descriptors"] for row in valid),
-        }
-    original_pairs = limit["original_valid_pairs"]
-    return {
-        **shape, "baseline_status": "limited", "original_valid_pairs": original_pairs,
-        "original_failure": limit["original_failure"], "thermally_matched_pairs": original_pairs,
-        "original_pair_subset": {"valid_pairs": original_pairs, **limit["original_pair_subset"]},
-        "throughput_ratio": None, "confirmed_throughput_ratio": None, "candidate_rounds": rounds,
-        "successful_candidate_rounds": len(valid), "candidate_medians": medians,
-        "complete": len(valid) == len(rounds) and len(valid) >= minimum,
-    }
-
-
-def confirmation_minimum(shape, target):
-    """Select the named release tolerance only for its measured SDK and coordinate."""
-    tolerance = read_receipt(MQTT_CONFIRMATION_TOLERANCE)
-    if shape["scope"] != "fixed_dirty" or (
-        shape["points"], shape["changed"]
-    ) != (tolerance["points"], tolerance["changed"]):
-        return target
-    floor = tolerance["minimum_retained_percent"]
-    require(type(floor) is int and 0 < floor < target, "Invalid independent MQTT retention floor")
-    with (ROOT / "ng-gateway-sdk/Cargo.toml").open("rb") as manifest:
-        version = tomllib.load(manifest)["package"]["version"]
-    return floor if version == tolerance["sdk_version"] else target
-
-
 def paired_scope(shape, pairs, registry, *, require_confirmed_rate):
-    """Compare committed points and independently confirmed changes in matched windows."""
-    result = {**shape, **compare(pairs, registry["comparison"])}
-    rates = []
-    for pair in pairs:
-        if pair["thermal_match"]:
-            baseline, candidate = (pair["results"][role] for role in ("baseline", "candidate"))
-            rates.append((Fraction(baseline["confirmed_dirty_points"], baseline["window_ns"]),
-                          Fraction(candidate["confirmed_dirty_points"], candidate["window_ns"])))
-    confirmed = None
-    if rates:
-        reference = median(base for base, _ in rates)
-        if reference > 0:
-            confirmed = median(candidate for _, candidate in rates) / reference
-    result["confirmed_throughput_ratio"] = float(confirmed) if confirmed is not None else None
-    if require_confirmed_rate:
-        comparison = registry["comparison"]
-        target = comparison["throughput_retained_percent_minimum"]
-        floor = confirmation_minimum(shape, target)
-        supported = sum(base > 0 and candidate * 100 >= base * floor for base, candidate in rates)
-        if confirmed is None or len(rates) < comparison["minimum_pairs"]:
-            verdict = "insufficient_evidence"
-        elif confirmed * 100 >= target:
-            verdict = "target_met"
-        elif confirmed * 100 < floor:
-            verdict = "below_minimum"
-        elif supported * 2 <= len(rates):
-            verdict = "insufficient_pair_support"
-        else:
-            verdict = "within_release_tolerance"
-        result["mqtt_confirmation_policy"] = {
-            "target_percent": target, "minimum_percent": floor, "matched_pairs": len(rates),
-            "pairs_at_minimum": supported, "verdict": verdict,
-        }
-        result["meets_minimum_confirmed_throughput"] = verdict in ("target_met", "within_release_tolerance")
-        result["complete"] &= result["meets_minimum_confirmed_throughput"]
-    return result
+    """Bind the measured SDK and coordinate to the paired independent broker counts."""
+    return {**shape, **evaluate("comparison", metric="dirty", shape=shape, pairs=pairs,
+                                manifest=str(ROOT / "ng-gateway-sdk/Cargo.toml"),
+                                policy=registry["comparison"], require_confirmed=require_confirmed_rate)}
 
 
 def relay_shape(shape):
@@ -222,7 +138,7 @@ def relay_shape(shape):
 
 def observer_inputs(registry, *, suite="foundation"):
     inputs = delivery_inputs(registry) | {
-        Path(__file__).resolve(), REGISTRY, MQTT_CONFIRMATION_TOLERANCE, *BENCHMARK_INPUTS, BENCHMARK.with_name("dirty.py"),
+        Path(__file__).resolve(), REGISTRY, MQTT_CONFIRMATION_TOLERANCE, *BENCHMARK_INPUTS,
         Path(__file__).with_name("stage_observer.py"),
     }
     if suite == "collection":
@@ -296,9 +212,9 @@ def read_round(work, index, role, shape, recipe, *, measured=None, frozen_tools=
     apps = [row["id"] for row in queue["apps"]]
     require(len(apps) == 1, "The dirty workload needs one original application owner")
     physical = work / "broker/lane-0.jsonl"
-    facts = verify_dirty(output, physical, report, shape, recipe["observation"], measured["ingress"],
-                         read_receipt(output / "dirty-points.json"), drained_ack_bytes=drained_ack_bytes,
-                         typed_submissions=role == "candidate" and frozen_tools is None)
+    facts = evaluate("dirty", output=str(output), broker=str(physical), channels=report["channels"], shape=shape,
+                     window=recipe["observation"], ingress=measured["ingress"], drained_bytes=drained_ack_bytes,
+                     typed=role == "candidate" and frozen_tools is None)
     formal = queue_windows(queue, apps, [facts["acknowledged_deliveries"]])
     return {
         "state": "PASSED", "exit_code": 0, "resources": measured["process"],
@@ -316,10 +232,6 @@ def observe_round(work, index, role, shape, recipe):
     return read_round(work, index, role, shape, recipe, measured=measured)
 
 
-def input_loss_shape(shape):
-    return (shape["scope"], shape["points"], shape["changed"]) == BASELINE_INPUT_LOSS_SCOPE
-
-
 def baseline_input_loss(work, index, shape, recipe):
     """Authenticate the frozen baseline's measured silence before admitting a replacement pair."""
     terminal_path = work / "baseline-terminal.json"
@@ -332,10 +244,7 @@ def baseline_input_loss(work, index, shape, recipe):
             and terminal["cwd"] == str(ROOT) and terminal["target"] == str(ROOT / "target")
             and verified_reference(terminal["log"]) == work / "baseline.stdout",
             "Baseline took another path or still owns resources")
-    stderr = verified_reference(terminal["stderr"])
-    require(stderr == work / "baseline.stderr" and stderr.stat().st_size <= MAXIMUM_LOG_BYTES
-            and HELD_REGISTER_TIMEOUT in stderr.read_text().splitlines(),
-            "Baseline did not report the physical input-loss boundary")
+    require(verified_reference(terminal["stderr"]) == work / "baseline.stderr", "Different peer diagnostics")
     mqtt = read_receipt(work / "relay-ready.json")
     relay_terminal_path = work / "relay-terminal.json"
     require(read_receipt(relay_terminal_path) == {
@@ -349,24 +258,7 @@ def baseline_input_loss(work, index, shape, recipe):
     require(len(channel["roster"]) == shape["points"] // 1000
             and channel["workbook_sha256"] == plan["channels"][0]["sha256"],
             "Baseline stall lost the installed workload")
-    start_path, end_path = output / "start.prom", output / "end.prom"
-    start, end = (collector_counts(path, {channel["id"]}) for path in (start_path, end_path))
-    success = start[channel["id"], "success"]
-    require(success > 0 and start == end, "Baseline made progress in the registered measuring window")
-    trace = output / "channel-1-peer.jsonl"
-    require(trace.stat().st_size <= MAXIMUM_LOG_BYTES, "Baseline peer trace exceeds its evidence size limit")
-    reads = 0
-    with trace.open() as stream:
-        for line in stream:
-            row = json.loads(line)
-            require(not row.get("held") and row.get("writes", 0) == 0,
-                    "Baseline peer performed a physical hold or write")
-            reads += row.get("function") == 3
-    require(reads > 0, "Baseline peer never received real traffic")
-    return {"state": "FAILED", "exit_code": 1, "detail": HELD_REGISTER_TIMEOUT,
-            "successful_collector_cycles_at_start": success, "successful_collector_cycles_at_end": success,
-            "raw_sha256": {path.name: digest(path) for path in (terminal_path, stderr, relay_terminal_path,
-                                                                start_path, end_path, trace)}}
+    return evaluate("collector", directory=str(output), channels=[channel["id"]], mode="silence")
 
 
 def original_collector_failure(work, index, shape, recipe):
@@ -392,9 +284,10 @@ def original_collector_failure(work, index, shape, recipe):
 
 
 def reference_fault(shape, suite):
-    if input_loss_shape(shape):
+    reason = evaluate("retry", suite=suite, shape=shape)
+    if reason == "input_loss":
         return BASELINE_INPUT_LOSS_RESAMPLES, "discarded_baseline_input_loss", baseline_input_loss
-    if suite in {"foundation", "collection"} and (shape["scope"], shape["points"], shape["changed"]) == ("fixed_dirty", 1000, 100):
+    if reason == "collector_failure":
         return BASELINE_COLLECTOR_RESAMPLES, "discarded_original_collector_failure", original_collector_failure
     return None
 
@@ -471,13 +364,9 @@ def make_observations(work, index, registry, *, replay):
                 recorded_loss = replay and attempt <= recorded_count
                 results = attempt_roles(shape, pair, order, attempt,
                                         fault_reader=fault_reader, recorded_loss=recorded_loss)
-                replaceable = (fault is not None and results["baseline"]["state"] == "FAILED"
-                               and "raw_sha256" in results["baseline"]
-                               and results["candidate"]["state"] == "PASSED")
-                if recorded_loss:
-                    require(replaceable, "Recorded baseline input loss no longer matches the executed pair")
                 used = sum(sum(history.values()) for history in resamples.values())
-                if not (recorded_loss or (not replay and replaceable and used < resampling_capacity)):
+                if fault is None or not evaluate("retry", shape=shape, suite=suite, results=results, recorded=recorded_loss,
+                                                 replay=replay, used=used, limit=resampling_capacity):
                     break
                 candidate = results["candidate"]
                 discarded.append({"pair": pair, "attempt": attempt, "order": order,
@@ -491,7 +380,8 @@ def make_observations(work, index, registry, *, replay):
             if any(result["state"] != "PASSED" for result in results.values()):
                 break
         if limit:
-            measurements.append(candidate_scope(shape, limit, pairs, registry["comparison"]["minimum_pairs"]))
+            measurements.append({**shape, **evaluate("candidate_only", suite=suite, shape=shape, limit=limit,
+                                                      rounds=pairs, minimum=registry["comparison"]["minimum_pairs"])})
             continue
         measured = paired_scope(shape, pairs, registry, require_confirmed_rate=shape["scope"] == "fixed_dirty")
         if discarded:

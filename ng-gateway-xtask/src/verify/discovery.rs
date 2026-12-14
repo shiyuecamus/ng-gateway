@@ -2,13 +2,18 @@
 use crate::workspace_root;
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use proc_macro2::Span;
-use serde::Serialize;
-use std::{fs, mem, path::PathBuf};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs, mem,
+    path::{Path, PathBuf},
+};
 use syn::{
     spanned::Spanned,
     visit::{self, Visit},
-    Expr, ExprCall, ExprMethodCall, ImplItemFn, ItemFn, ItemImpl, Macro, Path, Signature,
-    TraitItemFn, Type, TypeReference,
+    Expr, ExprCall, ExprMethodCall, ImplItemFn, ItemFn, ItemImpl, Macro, Member, Path as RustPath,
+    Signature, TraitItemFn, Type, TypeReference,
 };
 
 #[derive(Serialize)]
@@ -16,6 +21,9 @@ struct Site {
     kind: &'static str,
     name: String,
     owner: String,
+    implementation: Option<String>,
+    receiver: Option<String>,
+    line: usize,
     start: usize,
     end: usize,
 }
@@ -25,6 +33,7 @@ struct Scanner {
     owner: String,
     sites: Vec<Site>,
     prefix: usize,
+    implementation: Option<String>,
 }
 
 impl Scanner {
@@ -34,6 +43,9 @@ impl Scanner {
             kind,
             name,
             owner: self.owner.clone(),
+            implementation: self.implementation.clone(),
+            receiver: None,
+            line: span.start().line,
             start: self.prefix + bytes.start,
             end: self.prefix + bytes.end,
         });
@@ -76,12 +88,18 @@ impl<'ast> Visit<'ast> for Scanner {
                 .collect::<Vec<_>>()
                 .join("::");
             self.record("call", name, call.span());
+            if let Some(site) = self.sites.last_mut() {
+                site.receiver = call.args.first().and_then(expression);
+            }
         }
         visit::visit_expr_call(self, call);
     }
 
     fn visit_expr_method_call(&mut self, call: &'ast ExprMethodCall) {
         self.record("method", call.method.to_string(), call.span());
+        if let Some(site) = self.sites.last_mut() {
+            site.receiver = expression(&call.receiver);
+        }
         visit::visit_expr_method_call(self, call);
     }
 
@@ -108,7 +126,14 @@ impl<'ast> Visit<'ast> for Scanner {
                 self.record("impl", segment.ident.to_string(), item.span());
             }
         }
+        let name = if let Type::Path(path) = item.self_ty.as_ref() {
+            path.path.segments.last().map(|s| s.ident.to_string())
+        } else {
+            None
+        };
+        let prior = mem::replace(&mut self.implementation, name);
         visit::visit_item_impl(self, item);
+        self.implementation = prior;
     }
 
     fn visit_type_reference(&mut self, reference: &'ast TypeReference) {
@@ -120,7 +145,7 @@ impl<'ast> Visit<'ast> for Scanner {
         visit::visit_type_reference(self, reference);
     }
 
-    fn visit_path(&mut self, path: &'ast Path) {
+    fn visit_path(&mut self, path: &'ast RustPath) {
         if let Some(name) = path.segments.last() {
             self.record("path", name.ident.to_string(), path.span());
         }
@@ -128,25 +153,239 @@ impl<'ast> Visit<'ast> for Scanner {
     }
 }
 
+fn expression(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Path(path) => path.path.segments.last().map(|s| s.ident.to_string()),
+        Expr::Field(field) => {
+            if let Member::Named(name) = &field.member {
+                Some(format!("{}.{name}", expression(&field.base)?))
+            } else {
+                None
+            }
+        }
+        Expr::Reference(reference) => expression(&reference.expr),
+        Expr::Struct(instance) => instance.path.segments.last().map(|s| s.ident.to_string()),
+        Expr::Paren(item) => expression(&item.expr),
+        _ => None,
+    }
+}
+
+fn scan(root: &Path, file: &Path) -> AnyhowResult<Vec<Site>> {
+    let path = root.join(file);
+    ensure!(
+        file.is_relative() && path.canonicalize()? == path && path.starts_with(root),
+        "Invalid Rust path {}",
+        file.display()
+    );
+    let source = fs::read_to_string(&path)?;
+    let syntax = syn::parse_file(&source).with_context(|| format!("Parse {}", path.display()))?;
+    let mut scanner = Scanner {
+        prefix: usize::from(source.starts_with('\u{feff}')) * 3
+            + syntax.shebang.as_ref().map_or(0, String::len),
+        ..Scanner::default()
+    };
+    scanner.visit_file(&syntax);
+    scanner.sites.sort_by_key(|s| (s.start, s.end));
+    Ok(scanner.sites)
+}
+
 pub(super) fn inspect(files: &[PathBuf]) -> AnyhowResult<()> {
     let root = workspace_root()?;
-    for file in files {
-        let path = root.join(file);
-        ensure!(
-            file.is_relative() && path.canonicalize()? == path && path.starts_with(&root),
-            "Invalid Rust path"
-        );
-        let source = fs::read_to_string(&path)?;
-        let syntax =
-            syn::parse_file(&source).with_context(|| format!("Parse {}", path.display()))?;
-        let mut scanner = Scanner {
-            prefix: usize::from(source.starts_with('\u{feff}')) * 3
-                + syntax.shebang.as_ref().map_or(0, String::len),
-            ..Scanner::default()
-        };
-        scanner.visit_file(&syntax);
-        scanner.sites.sort_by_key(|site| (site.start, site.end));
-        println!("{}", serde_json::to_string(&(file, scanner.sites))?);
+    for path in files {
+        println!("{}", serde_json::to_string(&(path, scan(&root, path)?))?);
     }
     Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Scope {
+    sources: Vec<String>,
+    targets: Vec<Selection>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Selection {
+    file: PathBuf,
+    checks: Vec<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Filter {
+    symbol: String,
+    owner: Option<String>,
+    implementation: Option<String>,
+    receiver: Option<String>,
+    #[serde(default)]
+    each: bool,
+}
+
+fn site_kind(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "expand_macro" => "macro",
+        "resolve_call" => "call",
+        "resolve_method" => "method",
+        "resolve_type" => "type",
+        "resolve_path" => "path",
+        "inspect_function_body" | "inspect_serde_flow" => "body",
+        "inspect_error_conversion" => "impl",
+        _ => return None,
+    })
+}
+
+impl Selection {
+    fn bind(self, sites: &[Site]) -> AnyhowResult<Value> {
+        let mut queries = Vec::new();
+        let mut selected = BTreeSet::new();
+        for mut check in self.checks {
+            let kind = check["kind"]
+                .as_str()
+                .context("Missing semantic rule")?
+                .to_owned();
+            let props = check.as_object_mut().context("Invalid semantic check")?;
+            ensure!(
+                !["span", "site", "indices", "count"]
+                    .iter()
+                    .any(|&k| props.contains_key(k)),
+                "Positional selector in {}",
+                self.file.display()
+            );
+            let Some(node) = site_kind(&kind) else {
+                ensure!(
+                    !props.contains_key("symbol"),
+                    "Unknown semantic selector {kind}"
+                );
+                queries.push(check);
+                continue;
+            };
+            let filter: Filter = serde_json::from_value(Value::Object(
+                ["owner", "symbol", "implementation", "receiver", "each"]
+                    .into_iter()
+                    .filter_map(|key| props.remove(key).map(|value| (key.to_owned(), value)))
+                    .collect(),
+            ))?;
+            let mut candidates = Vec::new();
+            let mut found = 0;
+            for site in sites
+                .iter()
+                .filter(|s| s.kind == node && s.name == filter.symbol)
+            {
+                candidates.push(site.line);
+                if filter
+                    .owner
+                    .as_ref()
+                    .is_some_and(|name| *name != site.owner)
+                    || filter
+                        .implementation
+                        .as_ref()
+                        .is_some_and(|name| Some(name) != site.implementation.as_ref())
+                    || filter
+                        .receiver
+                        .as_ref()
+                        .is_some_and(|name| Some(name) != site.receiver.as_ref())
+                {
+                    continue;
+                }
+                found += 1;
+                ensure!(
+                    selected.insert((kind.clone(), site.start, site.end)),
+                    "Overlapping semantic checks {}:{} for {}",
+                    self.file.display(),
+                    site.line,
+                    site.name
+                );
+                let mut query = check.clone();
+                query["span"] = json!({"start":site.start,"end":site.end});
+                queries.push(query);
+            }
+            ensure!(found==1||filter.each&&found>0,"Missing or ambiguous semantic selector {}:{candidates:?} {:?}::{}::{} ({found} matches)",self.file.display(),filter.implementation,filter.owner.as_deref().unwrap_or(""),filter.symbol);
+        }
+        ensure!(
+            !queries.is_empty(),
+            "Missing compiler queries for {}",
+            self.file.display()
+        );
+        Ok(json!({"file":self.file,"queries":queries}))
+    }
+}
+
+pub(super) fn discover(input: Value) -> AnyhowResult<Value> {
+    let root = workspace_root()?;
+    let inventory: BTreeMap<String, Scope> = serde_json::from_value(input)?;
+    let mut cache = BTreeMap::new();
+    let mut scopes = BTreeMap::new();
+    for (name, scope) in inventory {
+        let mut files = Vec::new();
+        for target in scope.targets {
+            let sites = if target.checks.iter().any(|q| q.get("symbol").is_some()) {
+                if !cache.contains_key(&target.file) {
+                    cache.insert(target.file.clone(), scan(&root, &target.file)?);
+                }
+                cache[&target.file].as_slice()
+            } else {
+                &[]
+            };
+            files.push(
+                target
+                    .bind(sites)
+                    .with_context(|| format!("Semantic scope {name}"))?,
+            );
+        }
+        scopes.insert(name, json!({"sources":scope.sources,"files":files}));
+    }
+    Ok(json!({"scopes":scopes}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Scanner, Selection};
+    use anyhow::Result as AnyhowResult;
+    use serde_json::{json, Value};
+    use syn::visit::Visit;
+
+    fn selected(body: &str, fields: Value) -> AnyhowResult<Vec<String>> {
+        let tree = syn::parse_file(body)?;
+        let mut scanner = Scanner::default();
+        scanner.visit_file(&tree);
+        let selection = Selection {
+            file: "lib.rs".into(),
+            checks: vec![fields],
+        };
+        let response = selection.bind(&scanner.sites)?;
+        Ok(response["queries"]
+            .as_array()
+            .expect("selected queries")
+            .iter()
+            .map(|q| {
+                let span = &q["span"];
+                body[span["start"].as_u64().expect("start") as usize
+                    ..span["end"].as_u64().expect("end") as usize]
+                    .to_owned()
+            })
+            .collect())
+    }
+
+    #[test]
+    fn owners_and_receivers_survive_insertions_and_reordering() -> AnyhowResult<()> {
+        let other = "impl Other {fn write(&self){self.db.begin();}} // self.db.begin()\n";
+        let writer =
+            "impl Writer {fn write(&self){self.actor.begin();self.db.begin();self.db.begin();}}";
+        let check = json!({"kind":"resolve_method","symbol":"begin","owner":"write","implementation":"Writer","receiver":"self.db","each":true});
+        for source in [format!("{other}{writer}"), format!("{writer}{other}")] {
+            assert_eq!(
+                selected(&source, check.clone())?,
+                ["self.db.begin()", "self.db.begin()"]
+            );
+        }
+        assert!(selected(other, check.clone()).is_err());
+        assert!(selected(&writer.replace("self.db", "self.fake"), check.clone()).is_err());
+        let mut ambiguous = check;
+        ambiguous["each"] = json!(false);
+        assert!(selected(writer, ambiguous.clone()).is_err());
+        ambiguous["indices"] = json!([1]);
+        assert!(selected(writer, ambiguous).is_err());
+        Ok(())
+    }
 }

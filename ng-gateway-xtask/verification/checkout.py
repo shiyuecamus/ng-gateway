@@ -6,7 +6,7 @@ from pathlib import Path
 import stat
 import subprocess
 
-from check import ROOT, digest
+from evidence import ROOT, digest
 
 PRIVATE_ROOTS = {".git", ".hermes", ".idea", "target", "roadmap", "data", "logs", "certs", "pki", "plugins", "drivers"}
 GENERATED = {"node_modules", ".turbo", ".cache", ".pnpm-store"}

@@ -10,7 +10,8 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from build_receipt import PROTOCOL_TESTS
-from check import DIRECTORY, PLAN_INVARIANTS, exact_keys, require
+from catalogue import PLAN_INVARIANTS
+from evidence import evaluate, DIRECTORY, exact_keys, require
 from catalogue import REGISTRY, catalogue
 from execution import run_verifier
 from architecture.retired_paths import compile_paths
@@ -75,20 +76,15 @@ def worker(directory):
     except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as error:
         report["retired_paths_remaining"] = [f"Current Release external paths: {error}"]
     missing_invariants = sorted(PLAN_INVARIANTS - invariant_registrations(cases))
-    complete = (report["passed"] == len(cases) and not report["missing_source_scenarios"]
-                and not missing_invariants and "native_abi_layout" in report
-                and "retired_paths" in report)
     report.update(
         scope="current_registered_baseline_cases",
-        coverage="complete" if complete else "incomplete",
         invariants_outside_registry=missing_invariants,
         inv11_selected_path_witnesses=selected_path_witnesses(report["cases"]),
     )
+    report.update(evaluate("suite", suite="foundation", report=report))
     write_report(directory, report)
     print(f"System verification executed {report['passed']} of {len(cases)} registered cases")
-    require(report["passed"] == len(cases), "Registered system cases failed or did not execute")
-    require(not report["missing_source_scenarios"], "Missing system source item scenarios")
-    return 0 if complete else 1
+    return int(report["coverage"] != "complete")
 
 
 def main():

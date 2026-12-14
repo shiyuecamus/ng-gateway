@@ -8,7 +8,7 @@ import os
 import subprocess
 
 from build_receipt import source_identity, workspace_inputs
-from check import ROOT, require
+from evidence import ROOT, require
 from performance.kafka_peer import kafka_command, kafka_peer
 from performance.observe_mapped_json import IMAGE_SPEC, SCOPE, observer_inputs, recipe_for, run_round
 from performance.observe_zero_rules import MODBUS_IMAGE, REGISTRY, artifact, build, installed_role, verify_build, workbook

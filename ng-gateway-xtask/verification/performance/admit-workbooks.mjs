@@ -18,6 +18,12 @@ import { ModbusScanFence } from './modbus-scan-fence.mjs';
 
 const command = promisify(execFile);
 const [request, outputArg] = process.argv.slice(2);
+if (request === '--check-thermal') {
+  const state = process.platform === 'linux' && await linuxThermalState();
+  if (!state) throw new Error('No complete Linux thermal counter set on this measurement host');
+  console.log(state);
+  process.exit(0);
+}
 const output = resolve(outputArg);
 const plan = JSON.parse(await readFile(request, 'utf8'));
 const roles = new Set(['baseline', 'candidate']);

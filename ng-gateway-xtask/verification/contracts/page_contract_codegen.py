@@ -2,7 +2,6 @@
 """Regenerate management declarations from the locked Rust wire roots."""
 
 import argparse
-from functools import cache
 import json
 import os
 import sys
@@ -13,8 +12,8 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from catalogue import REGISTRY as CASE_REGISTRY, catalogue
-from check import DIRECTORY, ROOT, digest, exact_keys, require
+from catalogue import REGISTRY as CASE_REGISTRY
+from evidence import evaluate, DIRECTORY, ROOT, digest, exact_keys, require
 
 LOCKED_TOOL = ROOT / "ng-gateway-xtask/tests/fixtures/policy/CT007/directional_schema"
 TOOL_FILES = {
@@ -24,95 +23,15 @@ TOOL_FILES = {
 }
 UI_WORKSPACE = ROOT / "ng-gateway-ui"
 UI = UI_WORKSPACE / "apps/web-antd"
-UI_TYPES = UI / "src/api/generated"
-LOG_TYPES = UI_WORKSPACE / "packages/effects/layouts/src/widgets/preferences/blocks/logging/generated"
-SHARED_TYPES = UI_WORKSPACE / "packages/types/src/generated"
-SHARED_RESOURCES = {"network", "ws-monitor", "ws-metrics"}
-LOG_RESOURCES = {"system-logs", "system-log-cleanup", "system-log-download"}
-BINARY_RESPONSE = "system-log-download"
 CONTRACTS = ROOT / "ng-gateway-contracts"
-DIRECTIONAL_CONTRACTS = {
-    "lifecycle": ("lifecycle", "status"),
-    "action-create": ("action", "create"),
-    "action-update": ("action", "update"),
-    "action-detail": ("action", "detail"),
-    "action-list": ("action", "list"),
-    "app-sub-create": ("app_sub", "create"),
-    "app-sub-update": ("app_sub", "update"),
-    "app-delete": ("app", "delete"),
-    "app-queue-change": ("app_queue", "change"),
-    "auth-login": ("identity", "login"),
-    "auth-password": ("identity", "password"),
-    "auth-ticket": ("identity", "ticket"),
-    "auth-profile": ("identity", "profile"),
-    "certificate": ("certificate", "preview"),
-    "channel-update": ("channel", "update"),
-    "channel-create": ("channel", "create"),
-    "channel-detail": ("channel", "detail"),
-    "channel-list": ("channel", "list"),
-    "device-update": ("device", "update"),
-    "device-create": ("device", "create"),
-    "device-detail": ("device", "detail"),
-    "device-list": ("device", "list"),
-    "device-directory": ("device_directory", "browse"),
-    "point-update": ("point", "update"),
-    "point-create": ("point", "create"),
-    "point-detail": ("point", "detail"),
-    "point-list": ("point", "list"),
-    "control-detail": ("control", "detail"),
-    "control-cancel": ("control", "cancel"),
-    "control-reconcile": ("control", "reconcile"),
-    "system-logs": ("system_logs", "list"),
-    "system-log-cleanup": ("system_logs", "cleanup"),
-    "system-log-download": ("system_logs", "download"),
-    "ws-monitor": ("monitor", "stream"),
-    "ws-metrics": ("metrics", "stream"),
-    "network": ("network", "configuration"),
-    "engineering-mapping": ("engineering::publication", "mapping"),
-    "engineering-publication": ("engineering::publication", "publication"),
-    "engineering-publish": ("engineering::publication", "publish"),
-    "engineering-contract": ("engineering::publication", "contract"),
-    "engineering-compare": ("engineering::comparison", "compare"),
-    "engineering-browse": ("engineering::browse", "browse"),
-    "engineering-capture": ("engineering", "capture"),
-    "engineering-commit": ("engineering", "commit"),
-    "engineering-preview": ("engineering", "preview"),
-}
-RESOURCES = (
-    "role", "user", "app-sub", "point", "device", "driver", "plugin", "action", "channel", "app",
-    "control-history", *DIRECTIONAL_CONTRACTS,
-)
-
-
-@cache
-def registered_cases():
-    """Read the cases also used by the Contracts entry and its final verifier."""
-    rows = catalogue("contracts")
-    cases = {row["id"]: row for row in rows}
-    require(len(cases) == len(rows), "Duplicate registered contract case")
-    return cases
+ROOTS = evaluate("wire_roots")["roots"]
+RESOURCES = tuple(ROOTS)
+DECLARATIONS = {row["prefix"]: row for row in ROOTS.values()}
 
 
 def root_coordinates(resource):
-    """Locate the registered Rust case, schema output variable and UI names."""
-    if resource in DIRECTIONAL_CONTRACTS:
-        module, operation = DIRECTIONAL_CONTRACTS[resource]
-        file_prefix = resource
-        case_id = "app-sub-patch" if resource == "app-sub-update" else resource
-    else:
-        module, operation, file_prefix = resource.replace("-", "_"), "page", f"{resource}-page"
-        case_id = resource if resource == "control-history" else file_prefix
-    case_id = f"{case_id}-directional-roots"
-    cases = registered_cases()
-    require(case_id in cases, f"Missing directional contract case: {case_id}")
-    case = cases[case_id]
-    schema_test = case["name"]
-    require(case["package"] == "ng-gateway-contracts" and case["target"] == "lib"
-            and schema_test.startswith(f"management::{module}::"),
-            f"Directional contract case has the wrong Cargo owner: {case_id}")
-    family = module.split("::", 1)[0].upper()
-    output_variable = f"NG_GATEWAY_{family}_{operation.upper()}_SCHEMA_OUTPUT"
-    return case_id, schema_test, output_variable, file_prefix
+    row = ROOTS[resource]
+    return row["id"], row["name"], row["schema_output_variable"], row["prefix"]
 
 
 def prepare_tool(tool):
@@ -135,28 +54,12 @@ def generate_command(tool, resource, directory):
 
 
 def declaration_directory(file_prefix):
-    """Locate the code that consumes each generated contract."""
-    if file_prefix in SHARED_RESOURCES:
-        return SHARED_TYPES
-    return LOG_TYPES if file_prefix in LOG_RESOURCES else UI_TYPES
-
-
-def declaration_names(file_prefix):
-    """Name the JSON directions of the actual endpoint."""
-    directions = ("request",) if file_prefix == BINARY_RESPONSE else ("request", "view")
-    return [f"{file_prefix}-{direction}.d.ts" for direction in directions]
-
-
-def schema_output_names(resource):
-    """List the Rust schema fixtures emitted by this endpoint."""
-    if resource == BINARY_RESPONSE:
-        return ("input.schema.json",)
-    return ("input.schema.json", "output.schema.json", "response.json")
+    return UI_WORKSPACE / DECLARATIONS[file_prefix]["directory"]
 
 
 def compare_declarations(directory, file_prefix):
     """Compare generated bytes with the actual UI declaration paths."""
-    for name in declaration_names(file_prefix):
+    for name in DECLARATIONS[file_prefix]["declarations"]:
         require((directory / "typescript" / name).read_bytes()
                 == (declaration_directory(file_prefix) / name).read_bytes(),
                 f"Generated UI declaration changed: {name}")
@@ -213,12 +116,11 @@ def qualification_inputs():
     management = CONTRACTS / "src/management"
     for resource in RESOURCES:
         case_id, _, _, prefix = root_coordinates(resource)
-        source = ROOT / registered_cases()[case_id]["source"]
+        source = ROOT / ROOTS[resource]["source"]
         require(source.is_relative_to(CONTRACTS) and source.resolve() == source and source.is_file(),
                 f"Directional contract source is missing or misplaced: {case_id}")
         inputs.add(source)
-        module = (DIRECTIONAL_CONTRACTS[resource][0] if resource in DIRECTIONAL_CONTRACTS
-                  else resource.replace("-", "_"))
+        module = ROOTS[resource]["module"]
         module_path = management.joinpath(*module.split("::"))
         definitions = [path for path in (module_path.with_suffix(".rs"), module_path / "mod.rs")
                        if path.is_file()]
@@ -226,7 +128,7 @@ def qualification_inputs():
         (definition,) = definitions
         inputs.add(definition)
         inputs.add(UI / "tests/types" / f"{prefix}.ts")
-        inputs.update(declaration_directory(prefix) / name for name in declaration_names(prefix))
+        inputs.update(declaration_directory(prefix) / name for name in DECLARATIONS[prefix]["declarations"])
     return inputs
 
 
@@ -255,7 +157,6 @@ def record_stage(argv, cwd, log, *, timeout=120):
 def qualify(directory, cases):
     """Generate and check all registered roots from the bound Contracts Release cases."""
     from execution import save
-    from rust_cases import verify_case
 
     directory = directory.resolve()
     directory.mkdir()
@@ -291,16 +192,10 @@ def qualify(directory, cases):
                      "--exact", "--test-threads=1"],
                     CONTRACTS, root / "rust",
                 )
-                require(verify_case(generation, schema_test),
+                require(evaluate("case", path=str(generation), name=schema_test),
                         f"Directional root did not execute its exact Rust case: {case_id}")
                 record_stage(generate_command(tool, resource, root), UI_WORKSPACE, root / "generator")
-                compare_declarations(root, prefix)
                 record_stage(consumer_command(pnpm, prefix), tool, root / "consumer")
-                outputs = [*(root / "schema" / name for name in schema_output_names(resource)),
-                           *(root / "typescript" / name for name in declaration_names(prefix))]
-                report["outputs_sha256"].update(
-                    (path.relative_to(directory).as_posix(), digest(path)) for path in outputs
-                )
                 report["roots"].append(resource)
                 report["cases"].append({"resource": resource, "id": case_id, "name": schema_test,
                                         "artifact": str(artifact), "artifact_sha256": binaries[artifact],
@@ -308,6 +203,7 @@ def qualify(directory, cases):
         require(all(digest(ROOT / name) == sha for name, sha in inputs.items())
                 and all(digest(path) == sha for path, sha in binaries.items()),
                 "Directional contract inputs changed during generation")
+        report["outputs_sha256"] = evaluate("wire_outputs", report=report, directory=str(directory))
         report["state"] = "PASSED"
     except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as error:
         report["error"] = str(error)

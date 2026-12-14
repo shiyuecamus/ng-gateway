@@ -115,15 +115,20 @@ def build_s7(work, output):
                     "-Wl,-rpath," + rpath, "-ldl", "-o", output / "snap7-peer"], check=True)
 
 
-def build_mms(work, output):
+def build_mms(work, output, *, tls=False):
     source = checkout(work, "libiec61850", "https://github.com/mz-automation/libiec61850.git",
                       "a13961110b8238d2d8ea577c1fb7592ba3017ad8")
+    if tls:
+        checkout(source / "third_party/mbedtls", "mbedtls-3.6.0", "https://github.com/Mbed-TLS/mbedtls.git",
+                 "2ca6c285a0dd3f33982dd57299012dacab1ff206")
     build = work / "mms-build"
     subprocess.run(["cmake", "-G", "Unix Makefiles", "-S", source, "-B", build, "-DBUILD_EXAMPLES=ON",
                     "-DCONFIG_INCLUDE_GOOSE_SUPPORT=OFF", "-DCONFIG_IEC61850_L2_GOOSE=OFF",
                     "-DCONFIG_IEC61850_L2_SMV=OFF", "-DCONFIG_IEC61850_R_GOOSE=OFF", "-DCONFIG_IEC61850_R_SMV=OFF",
                     "-DCONFIG_MMS_RAW_MESSAGE_LOGGING=ON", "-DCMAKE_POLICY_VERSION_MINIMUM=3.5"], check=True)
     subprocess.run(["cmake", "--build", build, "--target", "iec61850", "-j", "2"], check=True)
+    if tls:
+        return
     flags = (build / "examples/server_example_simple/CMakeFiles/server_example_simple.dir/flags.make").read_text()
     includes = shlex.split(next(line.partition("=")[2] for line in flags.splitlines() if line.startswith("C_INCLUDES =")))
     subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", *includes,

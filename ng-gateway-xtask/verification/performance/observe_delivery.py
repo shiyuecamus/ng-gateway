@@ -3,25 +3,22 @@
 
 import argparse
 from contextlib import contextmanager
-from fractions import Fraction
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import platform
 import select
-from statistics import median
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from build_receipt import PROTOCOL_TESTS, input_paths, source_identity, toolchain, workspace_inputs
-from check import ROOT, digest, require
+from evidence import ROOT, evaluate, digest, require
 from execution import execute, ordered_measurement_end, save
-from performance.delivery import METER, REGISTER, actor_attempts, delivery_rows, independent_receipts, physical_stimuli
-from performance.ingress import ingress_samples
-from performance.observe_mapped_json import compare, execution_order, recipe_for
+
+from performance.observe_mapped_json import execution_order, recipe_for
 from performance.observe_zero_rules import (
     BENCHMARK_INPUTS,
     BENCHMARK, MODBUS_IMAGE, REGISTRY, artifact, baseline_build_environment, build, installed_role, release_profile,
@@ -38,6 +35,8 @@ SCOPES = ("fan_out", "slow_sink")
 WORK_DIRECTORY = "delivery"
 RECEIPT = "delivery-receipt.json"
 ROUND_TIMEOUT_SECONDS = 210
+METER = "slow-sink-meter"
+REGISTER = "slow-sink-register"
 RELAY = Path(__file__).resolve().with_name("mqtt_fanout.py")
 THINGSBOARD = ("ng-plugin-thingsboard", "ng-gateway-northward/thingsboard", "ng_plugin_thingsboard")
 
@@ -59,8 +58,8 @@ def observer_inputs(registry):
     """Bind test admission, physical peer source, independent broker and original observer placement."""
     return input_paths() | {
         Path(__file__).resolve(), RELAY, REGISTRY, *BENCHMARK_INPUTS,
-        *(BENCHMARK.with_name(name) for name in ("delivery.py", "stage_observer.py",
-                                                "observe_zero_rules.py", "observe_mapped_json.py", "ingress.py")),
+        *(BENCHMARK.with_name(name) for name in ("stage_observer.py",
+                                                "observe_zero_rules.py", "observe_mapped_json.py")),
         *(PROTOCOL_TESTS / name for name in ("native_protocol_fixtures.py", "mqtt_ack_relay.py",
                                              "fixtures/peers/modbus_tcp.c")),
         Path(__file__).with_name("stage_observer.py"),
@@ -215,24 +214,10 @@ def read_round(directory, role, inputs, products, shape, recipe, broker_port):
     require(len(apps) == len(set(apps)) == shape["destinations"]
             and [item["name"] for item in queue["apps"]] == [f"foundation-fan-out-{lane}" for lane in range(len(apps))],
             "The delivery observation does not cover the selected independent destinations")
-    actor = actor_attempts(trace, set(apps))
-    observed = [independent_receipts(directory / "broker" / f"lane-{lane}.jsonl", lane,
-                                     shape["slow_ack_delay_ms"] if lane == 1 else 0) for lane in range(len(apps))]
-    stimuli = physical_stimuli(output / "channel-1-peer.jsonl")
     tail_path = output / "delivery-window-tail.json"
     require(report["delivery_tail_sha256"] == digest(tail_path), "Original post-window delivery proof changed")
-    tail = read_receipt(tail_path)
-    watermark, after = tail["watermark"], tail["after"]
-    acknowledgement = observed[0].get((after["value"], "observation"))
-    require(watermark["value"] in stimuli and after["value"] in stimuli
-            and watermark["generation"] == 65535 - watermark["value"]
-            and stimuli[after["value"]] > stimuli[watermark["value"]]
-            and acknowledgement is not None
-            and all(acknowledgement[key] == after[key] for key in ("connection", "packet")),
-            "The completed delivery window has no independent acknowledgement for a later physical reply")
-    samples = delivery_rows([actor[app] for app in apps], observed, stimuli, device,
-                            recipe["observation"]["warmup_seconds"], recipe["observation"]["measurement_seconds"],
-                            shape["slow_ack_delay_ms"])
+    delivery = evaluate("delivery", output=str(output), broker=str(directory / "broker"), apps=apps,
+                        device=device, window=recipe["observation"], delay_ms=shape["slow_ack_delay_ms"])
     residency = read_receipt(output / "resident-owners.json")
     require(all(int(row["native"]["images"]["used"]) >= 2 and int(row["native"]["bytes"]["used"]) > 0
                 and int(row["retained"]["retained"]["used"]) >= 0 for row in residency.values()),
@@ -245,30 +230,12 @@ def read_round(directory, role, inputs, products, shape, recipe, broker_port):
             "The original Gateway omitted usable process resource samples")
     ingress = output / "ingress.tsv"
     require(report["ingress_sha256"] == digest(ingress), "Original ingress trace changed")
-    ingress_summary = ingress_samples(ingress, recipe["observation"])
+    ingress_summary = evaluate("gateway", kind="ingress", path=str(ingress), window=recipe["observation"])
     require(ingress_summary["failed"] == 0 and ingress_summary["accepted"] > 0
             and ingress_summary.get("committed_batch_ids"), "The measured input lacked successful original publication")
     return {"state": "PASSED", "exit_code": 0, "source_sha256": inputs["source_sha256"],
             "ingress": ingress_summary, "resources": resources, "residency": residency,
-            "queues": queue_windows(queue, apps, list(map(len, observed))), **samples}
-
-def compare_delivery(pairs, shape, comparison):
-    """Apply the same throughput floor to the genuinely delayed destination."""
-    result = compare(pairs, comparison)
-    if shape["scope"] == "fan_out":
-        return result
-    matched = [pair for pair in pairs if pair["thermal_match"]]
-    ratio = None
-    if matched:
-        rates = {}
-        for role in ("baseline", "candidate"):
-            rounds = [pair["results"][role] for pair in matched]
-            rates[role] = median(Fraction(row["destinations"][1]["accepted"], row["window_ns"]) for row in rounds)
-        ratio = rates["candidate"] / rates["baseline"]
-    meets = ratio is not None and ratio * 100 >= comparison["throughput_retained_percent_minimum"]
-    return {**result, "slow_throughput_ratio": float(ratio) if ratio is not None else None,
-            "complete": result["complete"] and meets}
-
+            "queues": queue_windows(queue, apps, delivery["counts"]), **delivery["samples"]}
 
 def compare_builds(configurations, registry, *, archived=False):
     baseline, candidate = (configurations[role] for role in ("baseline", "candidate"))
@@ -354,7 +321,7 @@ def verify_delivery(receipt, registry, sources):
                             "source_sha256": index["source_sha256"][role], **installed_role(role)}
                 results[role] = read_round(directory, role, selected, products[role], shape, recipe, index["broker_port"])
             pairs.append({"pair": number, "order": order, "results": results})
-        observed.append({**shape, **compare_delivery(pairs, shape, comparison)})
+        observed.append({**shape, **evaluate("comparison", metric="slow" if shape["scope"] != "fan_out" else "accepted", pairs=pairs, policy=comparison)})
     return summary(index, observed, registry)
 
 
@@ -418,7 +385,7 @@ def paired_delivery(work, registry, peer, validator, *, selected=None, pairs=Non
                 rows.append({"pair": number, "order": order, "results": results})
                 if any(result["state"] != "PASSED" for result in results.values()):
                     break
-            observed.append({**shape, **compare_delivery(rows, shape, comparison)})
+            observed.append({**shape, **evaluate("comparison", metric="slow" if shape["scope"] != "fan_out" else "accepted", pairs=rows, policy=comparison)})
             if len(rows) != count or any(result["state"] != "PASSED" for result in rows[-1]["results"].values()):
                 break
     require(sources == workspace_inputs(work / "source-after", required),

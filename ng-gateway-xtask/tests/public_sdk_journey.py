@@ -16,13 +16,12 @@ from tempfile import TemporaryDirectory
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from check import ROOT, digest, exact_keys, require
+from evidence import evaluate, ROOT, digest, exact_keys, require
 from native_protocol_fixtures import MOSQUITTO
 from release.identity import ABI_HEADER
 from release.public_release import DIGEST, INDEX_TYPES, PACKAGES, ROLES, VERSION, consumer_inputs, request
 from sdk_reference_oci import anonymous_docker, blob_path, pin_images, replay_images
 from release.sdk_staging import PLAN_ADMISSION, budget_proof, budget_sources, check_archived_sources, registry, validate
-from rust_cases import verify_case
 
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 ARCHITECTURES = {"amd64": ("x86_64", 62), "arm64": ("aarch64", 183)}
@@ -202,7 +201,7 @@ def build_consumers(work, docker, compiler, arch, checksums, commit, version, *,
         }
         if role == "southward":
             admission = crate / "target/plan-admission.log"
-            require(verify_case(admission, PLAN_ADMISSION), "Missing exact compiled plan admission result")
+            require(evaluate("case", path=str(admission), name=PLAN_ADMISSION), "Missing exact compiled plan admission result")
             consumers[role]["admission_sha256"] = digest(admission)
         if role == "budget":
             consumers[role]["budget"] = budget_proof(

@@ -1,60 +1,34 @@
 #!/usr/bin/env python3.13
 """Execute and verify exact Release libtest cases from the current Cargo artifacts."""
-from collections import defaultdict
 import json
 import os
 from pathlib import Path
-import re
 
-from build_receipt import (BuildReceipt, build_events, external_inputs, input_paths,
+from build_receipt import (BuildReceipt, external_inputs, input_paths,
                            source_identity, toolchain, workspace_inputs)
-from check import ROOT, digest, gate_source_items, require, source_bindings_identity
-from catalogue import REGISTRY, catalogue, cargo_targets, read_json
+from evidence import ROOT, digest, require, evaluate
+from catalogue import REGISTRY, catalogue
 from execution import run_recorded
 
 WORKER_TIMEOUT = 2400
-CASE_TIMEOUT = 120
-LIBTEST_CASE = re.compile(r"(?P<name>\S+): test")
-LIBTEST_RESULT = re.compile(r"test result: ok\. 1 passed; 0 failed; 0 ignored; .*")
-
-def current_packages(directory, cases):
-    """Bind the registered target coordinates to the current locked Cargo workspace."""
-    status, output = run_recorded(
-        ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
-        directory / "cargo-metadata",
-    )
-    require(status == 0, "Could not read current Cargo workspace metadata")
-    return select_packages(read_json(output), cases)
 
 
-def select_packages(metadata, cases):
-    """Resolve the workspace package and target for each required case."""
-    require(metadata["version"] == 1 and Path(metadata["workspace_root"]).resolve() == ROOT,
-            "System metadata names a different workspace or schema")
-    membership = set(metadata["workspace_members"])
-    packages = {row["name"]: row for row in metadata["packages"] if row["id"] in membership}
-    targets = cargo_targets(metadata)
-    selected = {}
-    for case in cases:
-        key = case["package"], case["target"]
-        require(key in targets, f"Required system case lacks its declared target: {case['id']}")
-        selected[key] = (packages[case["package"]], targets[key])
-    return selected
-
-
-def cargo_binary_bindings(events, artifacts):
-    """Resolve each package's normal binaries for a direct Cargo libtest invocation."""
-    packages = defaultdict(dict)
-    for row in events:
-        if (row.get("reason") != "compiler-artifact" or not row.get("executable")
-                or row["profile"]["test"] or row["target"]["kind"] != ["bin"]):
-            continue
-        path = Path(row["executable"])
-        require(path.parent == artifacts / "release" and path.resolve(strict=True) == path and path.is_file(),
-                f"The selected package binary escaped its build: {path}")
-        programs = packages[row["manifest_path"]]
-        require(programs.setdefault(row["target"]["name"], path) == path, "Ambiguous Cargo package binary")
-    return packages
+def select_units(directory, cases, events=None, *, target=None, outputs=None, all_features=True):
+    """Exchange locked metadata and build products with the Rust selector."""
+    metadata = directory / "cargo-metadata.stdout"
+    if events is None:
+        status, metadata = run_recorded(
+            ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
+            directory / "cargo-metadata",
+        )
+        require(status == 0, "Could not read current Cargo workspace metadata")
+    selected = evaluate("cargo_targets", metadata=str(metadata),
+                        keys=sorted({(row["package"], row["target"]) for row in cases}),
+                        events=str(events) if events else None, target=str(target), outputs=str(outputs),
+                        all_features=all_features)
+    if events is None:
+        return {(row["package"], row["target"]): row for row in selected}
+    return {(row["unit"]["package"], row["unit"]["target"]): row for row in selected}
 
 
 def cargo_test_environment(programs):
@@ -63,72 +37,25 @@ def cargo_test_environment(programs):
             **{f"CARGO_BIN_EXE_{name}": str(path) for name, path in programs.items()}}
 
 
-def artifact_paths(output, selected, target_directory):
-    """Require one actual libtest executable in the expected Cargo profile and directory."""
-    entries = defaultdict(set)
-    for item in build_events(output):
-        if item.get("reason") == "compiler-artifact" and item.get("executable") and item["profile"]["test"]:
-            target = item["target"]
-            source = Path(target["src_path"]).resolve()
-            entries[(item["package_id"], source)].add(Path(item["executable"]))
-    paths = {}
-    for key, (package, target) in selected.items():
-        matches = entries[(package["id"], target.source)]
-        require(len(matches) == 1, f"Cargo omitted or repeated the libtest artifact for {key}")
-        artifact, = matches
-        artifact = artifact.resolve(strict=True)
-        require(target_directory in artifact.parents and artifact.is_file()
-                and artifact.parent.name == "deps" and artifact.parent.parent.name == "release",
-                f"System test artifact escaped the Cargo target: {key}")
-        paths[key] = artifact
-    return paths
-
-
-def verify_case(output, name):
-    """Accept only one actual successful execution of this exact required test."""
-    lines = output.read_text().splitlines()
-    starts = [index for index, line in enumerate(lines) if line == "running 1 test"]
-    completed = [index for index, line in enumerate(lines) if LIBTEST_RESULT.fullmatch(line)]
-    labels = (f"test {name} ... ", f"test {name} - should panic ... ")
-    named = [(index, line.removeprefix(label)) for index, line in enumerate(lines)
-             for label in labels if line.startswith(label)]
-    if len(starts) != 1 or len(named) != 1 or len(completed) != 1:
-        return False
-    (index, status), = named
-    if not starts[0] < index < completed[0]:
-        return False
-    # Native logging can write directly to stdout between libtest's case label
-    # and its result. The standalone result must still follow this exact case.
-    if status == "ok":
-        return True
-    intervening = lines[index + 1:completed[0]]
-    return (not status.startswith(("FAILED", "ignored"))
-            and not any(line == "FAILED" or line.startswith("ignored") for line in intervening)
-            and intervening.count("ok") == 1)
-
-
 def run_cases(directory, gate, cases, required_inputs, *, all_features=True, suite="foundation"):
     """Build the actual Cargo packages, enumerate cases, and retain every outcome."""
-    bindings = current_packages(directory, cases)
+    bindings = select_units(directory, cases)
     paths = input_paths() | required_inputs
     paths.update(ROOT / case["source"] for case in cases)
-    paths.update(target.source for _, target in bindings.values())
-    paths.update(Path(package["manifest_path"]) for package, _ in bindings.values())
+    paths.update(Path(unit["source"]) for unit in bindings.values())
+    paths.update(Path(unit["manifest"]) for unit in bindings.values())
 
     sources = workspace_inputs(directory / "source-tree-before", paths)
     def binding_identity():
         if suite == "foundation":
-            return source_bindings_identity()
+            return evaluate("bindings")["sha256"]
         return source_identity({path.name: digest(path) for path in REGISTRY.parent.glob("*.rs")})
 
     source_bindings = binding_identity()
     selectors = [part for package in sorted({key[0] for key in bindings}) for part in ("-p", package)]
     targets = {key[1] for key in bindings}
     target_selectors = ["--lib"] if "lib" in targets else []
-    binary_names = {
-        target["name"] for package, _ in bindings.values() for target in package["targets"]
-        if target["kind"] == ["bin"] and (package["name"], target["name"]) in bindings
-    }
+    binary_names = {row["target"] for row in bindings.values() if row["declaration"]["kind"] == ["bin"]}
     for name in sorted(targets - {"lib"}):
         target_selectors.extend(("--bin" if name in binary_names else "--test", name))
     features = ["--all-features"] if all_features else []
@@ -148,10 +75,11 @@ def run_cases(directory, gate, cases, required_inputs, *, all_features=True, sui
     else:
         identity, events = receipt.identity, directory / "cargo-artifacts.stdout"
     target = Path(os.environ["CARGO_TARGET_DIR"]).resolve(strict=True)
-    artifacts = artifact_paths(events, bindings, target)
     product_root = Path(receipt.manifest["artifact_target"]) if receipt else target
-    programs = cargo_binary_bindings(build_events(events), product_root)
-    by_case = {key: programs.get(package["manifest_path"], {}) for key, (package, _) in bindings.items()}
+    emitted = select_units(directory, cases, events, target=target, outputs=product_root, all_features=all_features)
+    artifacts = {key: Path(row["artifact"]) for key, row in emitted.items()}
+    by_case = {key: {name: Path(path) for name, path in row["unit"]["programs"].items()}
+               for key, row in emitted.items()}
     case_files = set(artifacts.values()) | {path for group in by_case.values() for path in group.values()}
 
     def artifact_inputs():
@@ -160,12 +88,8 @@ def run_cases(directory, gate, cases, required_inputs, *, all_features=True, sui
     binaries = artifact_inputs()
     if receipt is not None:
         receipt.verify_executables(binaries)
-    selected = [{"package": key[0], "target": key[1], "package_id": package["id"],
-                 "source": str(unit.source), "manifest": package["manifest_path"],
-                 "programs": {name: str(path) for name, path in by_case[key].items()}}
-                for key, (package, unit) in bindings.items()]
-    with (directory / "bindings.json").open("x") as manifest:
-        json.dump(selected, manifest)
+    with (directory / "product-root.json").open("x") as manifest:
+        json.dump(str(product_root), manifest)
     rows = catalogue(suite if gate == "system" else gate, directory)
     require(len(rows) == len(cases), "Unexpected result count")
     for case, row in zip(cases, rows, strict=True):
@@ -183,7 +107,7 @@ def run_cases(directory, gate, cases, required_inputs, *, all_features=True, sui
     passed = [row for row in rows if row["state"] == "PASSED"]
     items, missing = {}, []
     if suite == "foundation":
-        items, missing = gate_source_items(gate, {
+        items, missing = evaluate("source_observations", gate=gate, observed={
             row["id"]: {key: row[key] for key in ("state", "package", "target", "name",
                                                  "artifact", "artifact_sha256")}
             for row in rows

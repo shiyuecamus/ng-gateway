@@ -12,11 +12,10 @@ import tomllib
 from uuid import uuid4
 
 from build_receipt import PROTOCOL_TESTS
-from check import ROOT, digest, require
+from evidence import evaluate, ROOT, digest, require
 from performance.kafka_peer import kafka_peer
 from release.identity import VERSION
 from release.sdk_staging import exercise
-from rust_cases import verify_case
 from system.mapped_coalescence import qualify as qualify_mapped_coalescence
 
 sys.path.insert(0, str(PROTOCOL_TESTS))
@@ -56,9 +55,7 @@ def cohort(work):
             timeout=7200)
     directory = Path(dest.read_text().strip()).resolve(strict=True)
     files = {path.name: digest(path) for path in directory.iterdir() if path.is_file()}
-    require(sum(name.startswith("libng_driver_") for name in files) == 10 and
-            sum(name.startswith("libng_plugin_") for name in files) == 4 and "ng-gateway-bin" in files,
-            "The Release cohort must include the host, ten native drivers and four plugins")
+    evaluate("cohort", files=files)
     return directory, files
 
 
@@ -166,11 +163,8 @@ def browser(work, host, env, file, expected, *, pattern=None):
             reasons = [reason for suite in report["suites"] for reason in errors(suite)]
             raise ValueError(f"{file} browser failure: {reasons}") from failure
         raise
-    results = json.loads(outcome.read_bytes())
-    stats = results["stats"]
-    require(stats["expected"] == expected and not (stats["unexpected"] or stats["skipped"] or stats["flaky"]),
-            f"{file}: missing, skipped or failed browser journeys: {stats}")
-    return {"executed": expected, "report_sha256": digest(outcome), "fixture_sha256": digest(APP / "tests/e2e" / file)}
+    return {**evaluate("browser", path=str(outcome), expected=expected),
+            "fixture_sha256": digest(APP / "tests/e2e" / file)}
 
 
 def monitored_browser(work, host, env):
@@ -267,7 +261,7 @@ def acquisition(work, env, components):
             with context as inputs:
                 log = command([binary, name, "--ignored", "--exact", "--test-threads=1"], work / f"live-{driver}.stdout",
                               cwd=cwd, env={**env, **inputs}, timeout=360)
-            require(verify_case(log, name), f"No passing execution of {name}")
+            require(evaluate("case", path=str(log), name=name), f"No passing execution of {name}")
             result[driver] = {"case": name, "test_sha256": digest(binary), "output_sha256": digest(log)}
             result[driver]["peer_sha256"] = digest(peer)
         except (KeyError, OSError, ValueError, subprocess.SubprocessError) as error:
@@ -290,7 +284,7 @@ def thingsboard(work, component_report):
             def run(extra):
                 log = command([binary, name, "--exact", "--ignored", "--test-threads=1"], work / (case + ".stdout"),
                               cwd=ROOT / "ng-gateway-core", env={**base, **extra}, timeout=180)
-                require(verify_case(log, name), f"No execution of {name}")
+                require(evaluate("case", path=str(log), name=name), f"No execution of {name}")
             if hook:
                 with held_puback(work / "mqtt", port) as extra:
                     run(extra)
@@ -322,4 +316,6 @@ def qualify(work, suite, components):
             remaining.extend(f"{name}: {detail}" for detail in results[name].get("remaining", []))
         except (OSError, ValueError, RuntimeError, AssertionError, subprocess.SubprocessError) as error:
             remaining.append(f"{name}: {error}")
+    require(artifacts == {path.name: digest(path) for path in host.iterdir() if path.is_file()},
+            "Installed product cohort changed during peer execution")
     return {"cohort": artifacts, "verified": results}, remaining

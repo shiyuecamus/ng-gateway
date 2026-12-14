@@ -7,8 +7,8 @@ import subprocess
 from time import monotonic, sleep
 from uuid import uuid4
 
-from check import require
-from performance.mapped_json import MAXIMUM_TOPIC_BYTES
+from evidence import require
+MAXIMUM_TOPIC_BYTES = 512 * 1024 * 1024
 
 IMAGE = "apache/kafka@sha256:9916d60eca5d599550e2c320230808fda342124ba550bb4ac4ea8591803262a0"
 PORT = 39092

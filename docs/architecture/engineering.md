@@ -17,7 +17,7 @@ Rust 模块头按实际来源合并导入，使用点保留短类型名。重名
 ## 验证职责
 
 - 首方 Cargo target 继承工作区 lint。纯生产入口禁止 unsafe。原生边界见 [Native ABI](native-abi.md)。
-- [来源映射](../../ng-gateway-xtask/verification/source_policy.py) 约束 20 项定义、调用与退出行为。当前使用 31 条工程规则。语法树发现调用、声明和宏位置，HIR 验证实际类型、方法、来源及展开。
+- [来源映射](../../ng-gateway-xtask/src/verify/bindings.rs) 约束 20 项定义、调用与退出行为。当前使用 31 条工程规则。语法树发现调用、声明和宏位置，HIR 验证实际类型、方法、来源及展开。
 - [行为注册](../../ng-gateway-xtask/src/verify/cases/mod.rs) 声明精确 libtest 路径。一个方法可承担多个义务，缺失、重复、超时、被忽略或零测试均不能通过。系统基础覆盖 15 条不变量。
 - 文件所有权、默认与测试编译上下文、目标平台和公开消费者必须分别检查。语义证据不全时，单独运行架构检查可以返回未完成。正式验收使用同源 Release 的完整流程。
 

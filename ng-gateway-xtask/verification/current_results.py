@@ -5,7 +5,6 @@ from datetime import UTC, datetime
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 from tempfile import NamedTemporaryFile, TemporaryDirectory, mkdtemp
@@ -18,18 +17,16 @@ from architecture.capture_native_test_macros import (
     capture_for_release,
 )
 from architecture.capture_semantic import ANALYSIS_TIMEOUT_SECONDS, FIXTURE_TIMEOUT_SECONDS
-from check import (COMMANDS_BY_GATE, DIRECTORY, PLAN_COMMANDS, PLAN_INVARIANTS, PLAN_RULES, PLAN_SOURCE_ITEMS, ROOT, SHA256,
-                   digest, exact_keys, require, source_bindings_identity, unique_object)
+from evidence import DIRECTORY, ROOT, SHA256, digest, evaluate, require, unique_object
+from catalogue import COMMANDS_BY_GATE
 from command_receipt import COMMAND_TIMEOUT_SECONDS, command_inputs, read_json, record, verify_command, worker_outcome
 from execution import CONTRACT_RULES_ENV, MAXIMUM_LOG_BYTES, RECEIPT_ENV, WORKER_ROOT_ENV, execute
-import legal_cargo
 from architecture.native_test_cases import CATALOGUE_ENV as NATIVE_TESTS_ENV, capture as capture_native_cases
-from source_policy import OBLIGATIONS
 from checkout import checkout_digest
 
+CARGO_PROFILES_ENV = "NG_GATEWAY_CARGO_PROFILE_EVIDENCE"
 SEMANTIC_ENV = "NG_GATEWAY_SEMANTIC_EVIDENCE"
 TEST_LAYOUT_ENV = "NG_GATEWAY_TEST_LAYOUT_EVIDENCE"
-TEST_RESULT = re.compile(rb"^test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;")
 
 
 def target():
@@ -67,33 +64,9 @@ def identity(scratch, name):
     inputs = workspace_inputs(scratch / name, input_paths())
     verification = {path.relative_to(ROOT).as_posix(): digest(path) for path in command_inputs("contracts")
                     if path.relative_to(ROOT).as_posix() not in inputs}
-    verification["source_policy.py"] = digest(DIRECTORY / "source_policy.py")
     return {"source_sha256": source_identity(inputs), "toolchain": toolchain(),
-            "source_bindings_sha256": source_bindings_identity(),
+            "source_bindings_sha256": evaluate("bindings")["sha256"],
             "verification_inputs_sha256": source_identity(verification), "ui_checkout": ui_checkout()}, inputs
-
-
-def source_claims(gate):
-    return {identity: gates[gate] for identity, (_, _, _, gates) in OBLIGATIONS.items() if gate in gates}
-
-
-def completed_claims(command, report):
-    """Read the actual coverage already validated by the normal command verifier."""
-    gate = command.split()[3]
-    expected = source_claims(gate)
-    if gate != "architecture":
-        sources = report["source_items"]
-        exact_keys((item["id"] for item in sources), expected.keys(), f"{gate} source items")
-        for item in sources:
-            scenarios = item["scenarios"]
-            require([scenario["scenario"] for scenario in scenarios] == list(expected[item["id"]])
-                    and all(scenario["state"] == "PASSED" for scenario in scenarios),
-                    f"{gate} source {item['id']} lacks its current cases")
-    rules = []
-    if command == COMMANDS_BY_GATE["audit"]:
-        rules = [rule for family in report["family_reports"].values() for rule in family["rules_inspected"]]
-    invariants = sorted({case["invariant"] for case in report["cases"] if "invariant" in case}) if gate == "system" else []
-    return {"sources": sorted(expected), "rules": sorted(rules), "invariants": invariants}
 
 
 def unresolved(report):
@@ -230,7 +203,7 @@ def summarize(command, output, common):
         if outer["exit_code"] == 0:
             verify_command(command, outer, stdout, manifest)
             require(payload is not None, f"Missing {gate} command report")
-            observed["claims"] = completed_claims(command, payload)
+            observed["claims"] = evaluate("claims", command=command, report=payload)
             observed["coverage"] = "complete"
     except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as failure:
         observed["detail"] = str(failure).replace(str(ROOT) + "/", "")
@@ -250,28 +223,6 @@ def save_current(output, result):
         finally:
             temporary.unlink(missing_ok=True)
     return result
-
-
-def test_totals(release):
-    """Preserve the actual libtest totals from the shared Release without its stdout."""
-    terminal = read(release / "workspace-tests.json")
-    suites = passed = failed = ignored = 0
-    failed_cases = set()
-    with (release / "cargo-test.stdout").open("rb") as stream:
-        stream.seek(terminal["test_stdout_start_bytes"])
-        for line in stream:
-            if outcome := TEST_RESULT.match(line):
-                successes, failures, skips = map(int, outcome.groups())
-                suites += 1
-                passed += successes
-                failed += failures
-                ignored += skips
-            if line.startswith(b"test ") and line.rstrip().endswith(b" ... FAILED"):
-                failed_cases.add(line.rstrip().removeprefix(b"test ").removesuffix(b" ... FAILED").decode())
-    totals = {"suites": suites, "passed": passed, "failed": failed, "ignored": ignored}
-    if failed_cases:
-        totals["failed_cases"] = sorted(failed_cases)
-    return totals
 
 
 def capture_semantics(scratch, target_dir):
@@ -371,6 +322,31 @@ def capture_test_layout(scratch, target_dir):
             "inference_sha256": digest(output / "inference.json")}
 
 
+def capture_profiles(directory, target_dir):
+    """Run each compiler invocation once and retain its original terminal and compiler inputs."""
+    from execution import save
+
+    directory.mkdir()
+    for label, argv in evaluate("clippy_commands").items():
+        output = directory / label
+        output.mkdir()
+        env = os.environ.copy()
+        audit = label == "workspace_all_features" and "NG_GATEWAY_RUSTC_AUDIT_RECEIPTS" in env
+        if audit:
+            receipts = output / "compiler"
+            receipts.mkdir()
+            env["NG_GATEWAY_RUSTC_AUDIT_RECEIPTS"] = str(receipts)
+        outcome = execute(argv, output, target_dir, SCOPED_BUILD_TIMEOUT_SECONDS,
+                          separate_stderr=True, log_name="cargo.jsonl", environment=env)
+        save(output / "terminal.json", outcome)
+        require(outcome["state"] == "PASSED", f"Strict Cargo profile {label} ended {outcome['state']}")
+        if audit:
+            subprocess.run([sys.executable, "-B", str(DIRECTORY / "architecture/check_compiler_receipts.py"),
+                            str(output / "cargo.jsonl"), str(receipts), env["NG_GATEWAY_RUSTC_AUDIT_LINTS"],
+                            "clippy-driver"], check=True, cwd=ROOT, timeout=300)
+    return evaluate("clippy_profiles", directory=str(directory))
+
+
 def quality_checks(directory, target_dir, build):
     """Read formatting, embedded UI and the registered UI-check terminals."""
     directory.mkdir()
@@ -398,30 +374,11 @@ def quality_checks(directory, target_dir, build):
         work = directory / name
         work.mkdir()
         outcome = execute(command, work, target_dir, SCOPED_BUILD_TIMEOUT_SECONDS, separate_stderr=True)
-        observed = {key: outcome[key] for key in ("state", "exit_code")}
-        observed["stdout_sha256"] = outcome["log"]["sha256"]
-        if name == "ui_artifact" and outcome["state"] == "PASSED":
-            pattern = r"UI ([0-9a-f]{64}) verified: ([1-9][0-9]*) files, ([1-9][0-9]*) content bytes"
-            parsed = re.fullmatch(pattern, Path(outcome["log"]["path"]).read_text().strip())
-            if parsed is not None and parsed[1] == tree:
-                observed.update(tree=tree, files=int(parsed[2]), content_bytes=int(parsed[3]))
-            else:
-                observed.update(state="UNVERIFIED", detail="Verified UI artifact differs from the Release UI tree")
-        if name == "ui_declarations" and outcome["state"] == "PASSED":
-            declarations = work / "out/use-tabs-view-scroll.d.ts"
-            if (not declarations.is_file() or declarations.is_symlink()
-                    or "export declare function useTabsViewScroll" not in declarations.read_text()):
-                observed.update(state="UNVERIFIED", detail="Missing emitted scroll viewport declaration")
-            else:
-                observed["artifact_sha256"] = digest(declarations)
-        if name == "ui_unit" and outcome["state"] == "PASSED":
-            summary = read_json(Path(outcome["log"]["path"]))
-            if (summary["success"] is True and summary["numPassedTestSuites"] > 0 and summary["numPassedTests"] > 0
-                    and summary["numFailedTestSuites"] == summary["numFailedTests"] == 0):
-                observed.update(suites=summary["numPassedTestSuites"], tests=summary["numPassedTests"])
-            else:
-                observed.update(state="UNVERIFIED", detail="Current UI unit test summary is incomplete")
-        observations[name] = observed
+        try:
+            observations[name] = evaluate("quality_observation", name=name, tree=tree, terminal=outcome)
+        except (ValueError, OSError, subprocess.SubprocessError) as failure:
+            observations[name] = {"state": "UNVERIFIED", "exit_code": outcome["exit_code"],
+                                  "detail": str(failure), "stdout_sha256": outcome["log"]["sha256"]}
     return observations
 
 
@@ -435,20 +392,15 @@ def capture_storage(output, target_dir, retained):
     return nullcontext(mkdtemp(prefix="qualification-", dir=parent))
 
 
-ARCHITECTURE_GATES = ("contracts", "architecture", "audit")
-
-
-def capture(*, architecture_only=False):
-    """Execute related commands on one shared Release. A scoped run never replaces full results."""
-    suite = "architecture" if architecture_only else "foundation"
-    gates = ARCHITECTURE_GATES if architecture_only else tuple(COMMANDS_BY_GATE)
-    output = target() / suite / "current-results.json" if architecture_only else summary_path()
+def capture(suite, gates):
+    """Collect process facts in a single temporary Release directory for the requested commands."""
+    output = summary_path() if suite == "foundation" else target() / suite / "current-results.json"
     output.parent.mkdir(parents=True, exist_ok=True)
     target_dir = target()
     old = {key: os.environ.get(key) for key in (
         "CARGO_TARGET_DIR", RECEIPT_ENV, WORKER_ROOT_ENV, NATIVE_TESTS_ENV, SEMANTIC_ENV,
         TEST_MACROS_ENV, TOKIO_PIN_ENV, TEST_LAYOUT_ENV, CONTRACT_RULES_ENV,
-        legal_cargo.ENVIRONMENT,
+        CARGO_PROFILES_ENV,
     )}
     os.environ["CARGO_TARGET_DIR"] = str(target_dir)
     try:
@@ -495,7 +447,7 @@ def capture(*, architecture_only=False):
             os.environ.pop(TOKIO_PIN_ENV, None)
             os.environ.pop(TEST_LAYOUT_ENV, None)
             os.environ.pop(CONTRACT_RULES_ENV, None)
-            os.environ.pop(legal_cargo.ENVIRONMENT, None)
+            os.environ.pop(CARGO_PROFILES_ENV, None)
             catalogue = None
             native = None
             if ROOT in scratch.parents:
@@ -517,8 +469,8 @@ def capture(*, architecture_only=False):
             cargo_profiles = {"state": "UNVERIFIED"}
             if ROOT in scratch.parents:
                 try:
-                    cargo_profiles = {"state": "PASSED", "profiles": legal_cargo.capture(directory, target_dir)}
-                    os.environ[legal_cargo.ENVIRONMENT] = str(directory)
+                    cargo_profiles = {"state": "PASSED", "profiles": capture_profiles(directory, target_dir)}
+                    os.environ[CARGO_PROFILES_ENV] = str(directory)
                 except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as failure:
                     cargo_profiles["detail"] = str(failure).replace(str(scratch) + "/", "")
             try:
@@ -543,7 +495,7 @@ def capture(*, architecture_only=False):
                       flush=True)
             after, _ = identity(scratch, "after")
             result.update(release={"exit_code": code, "source_sha256": build["source_sha256"],
-                                   "cargo_events_sha256": build["cargo_events_sha256"], "tests": test_totals(release),
+                                   "cargo_events_sha256": build["cargo_events_sha256"], "tests": evaluate("release_totals", directory=str(release)),
                                    "ui_tree": build.get("external_inputs", {}).get("ui_tree")},
                           commands=[reports[name] for name in gates],
                           native_tests=native, semantic_scopes=semantic, cargo_profiles=cargo_profiles,
@@ -559,137 +511,11 @@ def capture(*, architecture_only=False):
                 os.environ[key] = value
 
 
-def verify_structure(result, current, *, commands=PLAN_COMMANDS, suite="foundation"):
-    """Validate source and command identities in the retained summary without raw artifacts."""
-    require(not result.get("input_changes"),
-            "foundation inputs changed during the recorded run: " + ", ".join(result.get("input_changes", ())))
-    require(result["schema_version"] == 1 and result["suite"] == suite
-            and all(result.get(key) == value for key, value in current.items()),
-            "Current result summary is from different source or toolchain inputs")
-    release = result["release"]
-    rows = result["commands"]
-    exact_keys((row["command"] for row in rows), commands, "current command result set")
-    require("frozen_nonperformance" not in result, "Mixed source qualification is not supported")
-    require(release["source_sha256"] == current["source_sha256"], "Current shared Release uses different source inputs")
-    if release.get("state") == "UNVERIFIED":
-        require(release["cargo_events_sha256"] is None and release["detail"]
-                and all(row["state"] == "NOT_RUN" and row["coverage"] == "incomplete" for row in rows),
-                "Unverified workspace Release cannot support verified command results")
-        return
-    require(type(release["exit_code"]) is int and SHA256.fullmatch(release["cargo_events_sha256"]),
-            "Current result summary lacks a shared Release outcome")
-    for row in rows:
-        require(row["coverage"] in {"complete", "incomplete"}, f"Unknown coverage for {row['command']}")
-        if row["coverage"] == "complete":
-            require(row["state"] == "PASSED" and type(row["exit_code"]) is int and row["exit_code"] == 0
-                    and bool(SHA256.fullmatch(row.get("report_sha256") or "")),
-                    f"Complete coverage lacks a verified successful result: {row['command']}")
-            gate = row["command"].split()[3]
-            if gate != "architecture":
-                require(type(row.get("worker_exit")) is int and row["worker_exit"] == 0,
-                        f"Complete coverage lacks a successful {gate} worker")
-            claims = row.get("claims")
-            require(isinstance(claims, dict), f"Complete coverage lacks verified obligations: {row['command']}")
-            exact_keys(claims["sources"], source_claims(gate).keys(), f"{gate} verified source items")
-            exact_keys(claims["rules"], PLAN_RULES if row["command"] == COMMANDS_BY_GATE["audit"] else set(),
-                       f"{gate} verified rules")
-            exact_keys(claims["invariants"], PLAN_INVARIANTS if gate == "system" else set(),
-                       f"{gate} verified invariants")
-
-
-def qualify_architecture():
-    result = capture(architecture_only=True)
-    with TemporaryDirectory(dir=target()) as scratch:
-        current, _ = identity(Path(scratch), "recheck")
-    verify_structure(result, current, commands={COMMANDS_BY_GATE[key] for key in ARCHITECTURE_GATES},
-                     suite="architecture")
-    require_terminals(result)
-    require_quality(result)
-    print("Architecture qualified on current workspace sources. Performance and external suites are separate.")
-
-
-def require_terminals(result):
-    require(not result.get("input_changes"),
-            "foundation inputs changed during the recorded run: " + ", ".join(result.get("input_changes", ())))
-    release = result["release"]
-    require(release.get("state") != "UNVERIFIED" and release["exit_code"] == 0,
-            "The current shared Release failed: " + release.get("detail", f"exit {release['exit_code']}"))
-    semantic = result.get("semantic_scopes", {})
-    require(semantic.get("state") == "PASSED" and semantic.get("fixture_qualification_exit") == 0,
-            "Compiler evidence is incomplete: " + str(semantic.get("detail") or f"fixture exit {semantic.get('fixture_qualification_exit')}"))
-    remaining = [f"{row['command']} (exit {row['exit_code']})"
-                 for row in result["commands"] if row["coverage"] != "complete"]
-    require(not remaining, "Current commands are incomplete: " + ", ".join(remaining))
-
-
-def require_complete_commands(result):
-    require(result["suite"] == "foundation", "Scoped results cannot certify the complete foundation")
-    exact_keys((row["command"] for row in result["commands"]), PLAN_COMMANDS, "complete command inventory")
-    require_terminals(result)
-    from performance.observe_dirty import approved_baseline_limits
-    from performance.observe_zero_rules import REGISTRY
-
-    measurement_policy = read(REGISTRY)
-    limits = approved_baseline_limits(measurement_policy)
-    if limits:
-        performance = next(row for row in result["commands"] if row["command"] == COMMANDS_BY_GATE["performance"])
-        scales = performance.get("dirty", {}).get("scales")
-        require(isinstance(scales, list), "The performance result lacks actual fixed-change outcomes")
-        limited = [row for row in scales if row.get("baseline_status") == "limited"]
-        exact_keys(((row["points"], row["changed"]) for row in limited), limits.keys(), "limited fixed-change results")
-        for row in limited:
-            limit = limits[row["points"], row["changed"]]
-            pairs = limit["original_valid_pairs"]
-            require(row["scope"] == "fixed_dirty" and row["complete"] is True
-                    and row["successful_candidate_rounds"] >= measurement_policy["comparison"]["minimum_pairs"]
-                    and row["candidate_medians"] and row["original_valid_pairs"] == pairs
-                    and row["thermally_matched_pairs"] == pairs and row["original_failure"] == limit["original_failure"]
-                    and row["original_pair_subset"] == {"valid_pairs": pairs, **limit["original_pair_subset"]}
-                    and row["throughput_ratio"] is None and row["confirmed_throughput_ratio"] is None,
-                    "An approved fixed-change exception lacks its actual candidate or historical result")
-    require_quality(result)
-    ui = result.get("ui_checkout", {})
-    require(ui.get("clean") is True and ui.get("head") == ui.get("gitlink")
-            and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", ui.get("head") or ""),
-            "Current UI checkout must match the clean recorded Gitlink")
-
-
-def require_quality(result):
-    release = result["release"]
-    totals = release.get("tests", {})
-    require(totals.get("suites", 0) > 0 and totals.get("passed", 0) > 0 and totals.get("failed") == 0,
-            "Current Release lacks its successful workspace test results")
-    profiles = result.get("cargo_profiles", {})
-    require(profiles.get("state") == "PASSED" and set(profiles.get("profiles", {})) == set(legal_cargo.PROFILES)
-            and all(row.get("roots", 0) > 0 and row.get("units", 0) > 0
-                    and SHA256.fullmatch(row.get("events_sha256", "")) for row in profiles["profiles"].values()),
-            "Current Release lacks the four strict Clippy profile outcomes")
-    checks = result.get("quality_checks", {})
-    for name in ("fmt", "ui_artifact", "ui_lint", "ui_unit", "ui_typecheck", "ui_e2e_typecheck", "ui_declarations"):
-        row = checks.get(name, {})
-        require(row.get("state") == "PASSED" and type(row.get("exit_code")) is int and row["exit_code"] == 0
-                and SHA256.fullmatch(row.get("stdout_sha256", "")),
-                f"Missing current successful {name} outcome")
-    require(SHA256.fullmatch(checks["ui_declarations"].get("artifact_sha256", "")),
-            "Missing compiled UI declaration artifact")
-    require(checks["ui_unit"].get("suites", 0) > 0 and checks["ui_unit"].get("tests", 0) > 0,
-            "The current UI unit test command lacks real successful cases")
-    require(SHA256.fullmatch(release.get("ui_tree") or "") and release["ui_tree"] == checks["ui_artifact"].get("tree"),
-            "Current Release lacks its verified embedded UI tree")
-
-
-def verify(*, required=False):
-    """Read the actual current result summary and report any incomplete gates."""
-    output = summary_path()
-    if not output.is_file():
-        require(not required, "Current foundation results are missing. Run check.py --run from the main checkout")
-        return None
-    result = read(output)
-    with TemporaryDirectory(prefix="source-", dir=output.parent) as directory:
-        current, _ = identity(Path(directory), "current")
-    verify_structure(result, current)
-    if required:
-        require_complete_commands(result)
-        sources = {identity for row in result["commands"] for identity in row["claims"]["sources"]}
-        exact_keys(sources, PLAN_SOURCE_ITEMS, "verified source items")
-    return result
+if __name__ == "__main__":
+    scope, recheck, *selected = sys.argv[1:]
+    if selected:
+        capture(scope, selected)
+    probe = Path(recheck)
+    fresh, _ = identity(probe.parent, "recheck")
+    with probe.open("x") as stream:
+        json.dump(fresh, stream)

@@ -1,5 +1,5 @@
 # Named compiler obligations. Discover syntax locations from the current Cargo sources.
-# Ambiguous expressions require an enclosing function or a checked occurrence count.
+# Select every applicable branch of a repeated operation. Bind different business paths by owner and receiver.
 
 [scopes.function-callers]
 sources = ["ng-gateway-protocols/iec61850/src/asn1/mod.rs", "ng-gateway-native/src/plugin_identity/resident.rs", "ng-gateway-native/src/southward.rs", "ng-gateway-native/src/northward.rs", "ng-gateway-domain/src/domain/resource_quota/mod.rs"]
@@ -16,7 +16,7 @@ checks = [
 [[scopes.function-callers.targets]]
 file = "ng-gateway-northward-codec/src/payload/compiled.rs"
 checks = [
-  { kind = "resolve_call", expect_callee = { crate_root = "ng-gateway-northward-codec/src/lib.rs", definition = "codec::encode_uplink" }, symbol = "encode_uplink", owner = "encode", count = 3, indices = [1] },
+  { kind = "resolve_call", expect_callee = { crate_root = "ng-gateway-northward-codec/src/lib.rs", definition = "codec::encode_uplink" }, symbol = "encode_uplink", owner = "encode", each = true },
 ]
 [[scopes.function-callers.targets]]
 file = "ng-gateway-northward-codec/src/codec/mod.rs"
@@ -26,8 +26,8 @@ checks = [
 [[scopes.function-callers.targets]]
 file = "ng-gateway-protocols/cjt188/src/record.rs"
 checks = [
-  { kind = "resolve_call", expect_callee = { crate_root = "ng-gateway-protocols/cjt188/src/lib.rs", definition = "record::Field::quantity" }, symbol = "Field::quantity", count = 48, indices = [19] },
-  { kind = "resolve_call", expect_callee = { crate_root = "ng-gateway-protocols/cjt188/src/lib.rs", definition = "record::Field::money" }, symbol = "Field::money", count = 6, indices = [3] },
+  { kind = "resolve_call", expect_callee = { crate_root = "ng-gateway-protocols/cjt188/src/lib.rs", definition = "record::Field::quantity" }, symbol = "Field::quantity", each = true },
+  { kind = "resolve_call", expect_callee = { crate_root = "ng-gateway-protocols/cjt188/src/lib.rs", definition = "record::Field::money" }, symbol = "Field::money", each = true },
 ]
 [[scopes.function-callers.targets]]
 file = "ng-gateway-models/src/value/mod.rs"
@@ -37,7 +37,7 @@ checks = [
 [[scopes.function-callers.targets]]
 file = "ng-gateway-protocols/iec61850/src/presentation/codec.rs"
 checks = [
-  { kind = "resolve_call", expect_callee = { crate_root = "ng-gateway-protocols/iec61850/src/lib.rs", definition = "asn1::string_octets" }, symbol = "string_octets", owner = "user_data", count = 2, indices = [1] },
+  { kind = "resolve_call", expect_callee = { crate_root = "ng-gateway-protocols/iec61850/src/lib.rs", definition = "asn1::string_octets" }, symbol = "string_octets", owner = "user_data", each = true },
 ]
 [[scopes.function-callers.targets]]
 file = "ng-gateway-core/src/gateway/mod.rs"
@@ -130,7 +130,7 @@ sources = ["ng-gateway-xtask/semantic/src/function_body/mod.rs", "ng-gateway-xta
 [[scopes.function-bodies.targets]]
 file = "ng-gateway-models/src/control/binding.rs"
 checks = [
-  { kind = "inspect_function_body", symbol = "validate", owner = "validate", count = 2, indices = [0] },
+  { kind = "inspect_function_body", symbol = "validate", owner = "validate", implementation = "ControlFootprint" },
   { kind = "inspect_function_body", symbol = "overlaps" },
   { kind = "inspect_function_body", symbol = "supports_operator_cancellation" },
 ]
@@ -388,7 +388,7 @@ sources = []
 file = "ng-gateway-common/src/log/queue.rs"
 checks = [
   { kind = "resolve_method", symbol = "try_reserve_exact" },
-  { kind = "resolve_method", symbol = "reserve", owner = "grow", count = 2, indices = [0] },
+  { kind = "resolve_method", symbol = "reserve", owner = "grow", receiver = "original", each = true },
 ]
 
 [scopes.role-code-wiring]
@@ -576,7 +576,7 @@ file = "ng-gateway-repository/src/configuration_change/mod.rs"
 checks = [
   { kind = "resolve_type", symbol = "DatabaseTransaction" },
   { kind = "resolve_call", symbol = "ActionRepository::create_many" },
-  { kind = "resolve_method", symbol = "update", owner = "stage", count = 6, indices = [5] },
+  { kind = "resolve_method", symbol = "update", owner = "stage", receiver = "ActionActiveModel", each = true },
   { kind = "resolve_call", symbol = "ActionRepository::delete_ids" },
 ]
 
@@ -612,10 +612,10 @@ checks = [
 [[scopes.app-queue-installed-wiring.targets]]
 file = "ng-gateway-repository/src/app/queue_quota.rs"
 checks = [
-  { kind = "resolve_method", symbol = "begin", owner = "execute", count = 2, indices = [0] },
+  { kind = "resolve_method", symbol = "begin", owner = "execute", implementation = "ChangeQueue", each = true },
   { kind = "resolve_call", symbol = "AppConfigurationRepository::advance" },
   { kind = "resolve_call", symbol = "AppQueueQuotaRecord::register" },
-  { kind = "resolve_method", symbol = "conclude", owner = "execute", count = 2, indices = [0] },
+  { kind = "resolve_method", symbol = "conclude", owner = "execute", implementation = "ChangeQueue", each = true },
 ]
 [[scopes.app-queue-installed-wiring.targets]]
 file = "ng-gateway-repository/src/lib.rs"
@@ -692,12 +692,12 @@ checks = [
 file = "ng-gateway-repository/src/resource_alarm/mod.rs"
 checks = [
   { kind = "resolve_path", symbol = "QuotaAlarmWriter" },
-  { kind = "resolve_method", symbol = "begin", owner = "execute", count = 3, indices = [0] },
-  { kind = "resolve_method", symbol = "check", owner = "execute", count = 2, indices = [0] },
-  { kind = "resolve_method", symbol = "conclude", owner = "execute", count = 3, indices = [0] },
-  { kind = "resolve_method", symbol = "begin", owner = "execute", count = 3, indices = [1] },
-  { kind = "resolve_method", symbol = "check", owner = "execute", count = 2, indices = [1] },
-  { kind = "resolve_method", symbol = "conclude", owner = "execute", count = 3, indices = [1] },
+  { kind = "resolve_method", symbol = "begin", owner = "execute", implementation = "EditRule", each = true },
+  { kind = "resolve_method", symbol = "check", owner = "execute", implementation = "EditRule", each = true },
+  { kind = "resolve_method", symbol = "conclude", owner = "execute", implementation = "EditRule", each = true },
+  { kind = "resolve_method", symbol = "begin", owner = "execute", implementation = "Administer", each = true },
+  { kind = "resolve_method", symbol = "check", owner = "execute", implementation = "Administer", each = true },
+  { kind = "resolve_method", symbol = "conclude", owner = "execute", implementation = "Administer", each = true },
 ]
 [[scopes.quota-alarm-installed-wiring.targets]]
 file = "ng-gateway-repository/src/app/mod.rs"
@@ -707,7 +707,7 @@ checks = [
 [[scopes.quota-alarm-installed-wiring.targets]]
 file = "ng-gateway-core/src/gateway/mod.rs"
 checks = [
-  { kind = "resolve_call", symbol = "Arc::clone", owner = "start", count = 7, indices = [0] },
+  { kind = "resolve_call", symbol = "Arc::clone", owner = "start", receiver = "self.quota_alarms", each = true },
   { kind = "resolve_method", symbol = "initialize_topology" },
 ]
 [[scopes.quota-alarm-installed-wiring.targets]]
@@ -719,14 +719,14 @@ checks = [
 file = "ng-gateway-core/src/northward/topology.rs"
 checks = [
   { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "ports::app::AppConfigurationStore::next_startup_app" }, symbol = "next_startup_app" },
-  { kind = "resolve_method", symbol = "start", owner = "initialize_topology", count = 2, indices = [1] },
+  { kind = "resolve_method", symbol = "start", owner = "initialize_topology", receiver = "self.quota_alarms", each = true },
 ]
 [[scopes.quota-alarm-installed-wiring.targets]]
 file = "ng-gateway-core/src/northward/alarm_monitor.rs"
 checks = [
   { kind = "resolve_method", symbol = "verify" },
   { kind = "resolve_call", symbol = "sample" },
-  { kind = "resolve_method", symbol = "observe", owner = "sample", count = 2, indices = [1] },
+  { kind = "resolve_method", symbol = "observe", owner = "sample", receiver = "alarms", each = true },
   { kind = "resolve_call", symbol = "sample_app_catalog" },
   { kind = "resolve_method", symbol = "observe_app_page" },
   { kind = "resolve_method", symbol = "queue_quota_snapshot" },
@@ -746,7 +746,7 @@ checks = [
   { kind = "resolve_call", symbol = "current_grant", owner = "edit_rule" },
   { kind = "resolve_method", symbol = "edit_rule" },
   { kind = "resolve_method", symbol = "check", owner = "edit_rule" },
-  { kind = "resolve_method", symbol = "quota_alarm_reader", owner = "latest", count = 2 },
+  { kind = "resolve_method", symbol = "quota_alarm_reader", owner = "latest", each = true },
 ]
 [[scopes.quota-alarm-installed-wiring.targets]]
 file = "ng-gateway-web/src/api/boot/system/resource_quotas/changes.rs"
@@ -766,21 +766,21 @@ sources = ["ng-gateway-common/src/lib.rs", "ng-gateway-app/src/application/proce
 [[scopes.application-web-stop-wiring.targets]]
 file = "ng-gateway-app/src/application/process/mod.rs"
 checks = [
-  { kind = "resolve_method", symbol = "request_stop", owner = "supervise", count = 3, indices = [2] },
-  { kind = "resolve_method", symbol = "drain", owner = "supervise", count = 3, indices = [2] },
+  { kind = "resolve_method", symbol = "request_stop", owner = "supervise", receiver = "self", each = true },
+  { kind = "resolve_method", symbol = "drain", owner = "supervise", receiver = "context", each = true },
 ]
 [[scopes.application-web-stop-wiring.targets]]
 file = "ng-gateway-app/src/build.rs"
 checks = [
-  { kind = "resolve_method", symbol = "into_std", owner = "drain", count = 2, indices = [0] },
-  { kind = "resolve_method", symbol = "stop", owner = "drain", count = 2, indices = [0] },
+  { kind = "resolve_method", symbol = "into_std", owner = "drain", receiver = "deadline", each = true },
+  { kind = "resolve_method", symbol = "stop", owner = "drain", receiver = "web", each = true },
 ]
 [[scopes.application-web-stop-wiring.targets]]
 file = "ng-gateway-web/src/lib.rs"
 checks = [
-  { kind = "resolve_method", symbol = "lock", owner = "stop", count = 2, indices = [0] },
+  { kind = "resolve_method", symbol = "lock", owner = "stop", receiver = "self.server", each = true },
   { kind = "resolve_method", symbol = "retire" },
-  { kind = "resolve_method", symbol = "stop", owner = "drain", count = 4, indices = [3] },
+  { kind = "resolve_method", symbol = "stop", owner = "drain", implementation = "ServerOwner", receiver = "self.handle", each = true },
 ]
 [[scopes.application-web-stop-wiring.targets]]
 file = "ng-gateway-core/src/network/service/mod.rs"
@@ -804,13 +804,13 @@ checks = [
 [[scopes.web-quota-locator-wiring.targets]]
 file = "ng-gateway-web/src/api/boot/system/resource_quotas/changes.rs"
 checks = [
-  { kind = "resolve_method", symbol = "current", owner = "apply", count = 3, indices = [0] },
-  { kind = "resolve_call", symbol = "current_grant", owner = "apply", count = 3, indices = [0] },
+  { kind = "resolve_method", symbol = "current", owner = "apply", receiver = "settings", each = true },
+  { kind = "resolve_call", symbol = "current_grant", owner = "apply", each = true },
 ]
 [[scopes.web-quota-locator-wiring.targets]]
 file = "ng-gateway-web/src/api/boot/system/mod.rs"
 checks = [
-  { kind = "resolve_method", symbol = "is_ready", owner = "current", count = 2, indices = [0] },
+  { kind = "resolve_method", symbol = "is_ready", owner = "current", implementation = "SettingsRead", each = true },
 ]
 [[scopes.web-quota-locator-wiring.targets]]
 file = "ng-gateway-repository/src/lib.rs"
@@ -835,7 +835,7 @@ checks = [
 file = "ng-gateway-core/src/revocation/mod.rs"
 checks = [
   { kind = "resolve_method", symbol = "list" },
-  { kind = "resolve_method", symbol = "admit", owner = "admit", count = 2, indices = [1] },
+  { kind = "resolve_method", symbol = "admit", owner = "admit", implementation = "State", receiver = "self.store", each = true },
 ]
 [[scopes.installed-revocation-wiring.targets]]
 file = "ng-gateway-repository/src/revocation.rs"
@@ -928,7 +928,7 @@ checks = [
   { kind = "resolve_method", symbol = "clear" },
   { kind = "resolve_method", symbol = "count" },
   { kind = "resolve_method", symbol = "upsert" },
-  { kind = "resolve_method", symbol = "get_many", owner = "handle_msg", count = 2 },
+  { kind = "resolve_method", symbol = "get_many", owner = "handle_msg", each = true },
 ]
 [[scopes.installed-extension-store-wiring.targets]]
 file = "ng-gateway-app/src/bundles.rs"
@@ -949,7 +949,7 @@ file = "ng-gateway-core/src/configuration/mod.rs"
 checks = [
   { kind = "resolve_method", symbol = "prepare_startup" },
   { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "ports::channel_restoration::ChannelRestoration::prepare_reactivation" }, symbol = "prepare_reactivation" },
-  { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "ports::configuration_write::ConfigurationWriter::affected_channels" }, symbol = "affected_channels", owner = "commit_change", count = 2, indices = [0] },
+  { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "ports::configuration_write::ConfigurationWriter::affected_channels" }, symbol = "affected_channels", owner = "commit_change", each = true },
   { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "ports::configuration_write::ConfigurationWriter::commit" }, symbol = "commit" },
   { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "ports::configuration_write::ConfigurationWriter::material_inputs" }, symbol = "material_inputs" },
   { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "ports::channel_restoration::ChannelRestoration::material_input" }, symbol = "material_input" },
@@ -971,9 +971,9 @@ file = "ng-gateway-repository/src/channel_configuration/restoration.rs"
 checks = [
   { kind = "resolve_call", symbol = "ChannelConfigurationRepository::list" },
   { kind = "resolve_call", symbol = "ChannelConfigurationRepository::mark_pending" },
-  { kind = "resolve_method", symbol = "conclude", owner = "execute", count = 2, indices = [0] },
+  { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-repository/src/lib.rs", definition = "writer::WriteCommit::conclude" }, symbol = "conclude", owner = "execute", implementation = "Restore", each = true },
   { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "ports::channel_restoration::ReactivationRuntime::validate" }, symbol = "validate" },
-  { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-repository/src/lib.rs", definition = "writer::WriteCommit::conclude" }, symbol = "conclude", owner = "execute", count = 2, indices = [1] },
+  { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-repository/src/lib.rs", definition = "writer::WriteCommit::conclude" }, symbol = "conclude", owner = "execute", implementation = "Reactivate", each = true },
 ]
 [[scopes.installed-channel-activation-wiring.targets]]
 file = "ng-gateway-app/src/bundles.rs"
@@ -994,7 +994,7 @@ checks = [
 [[scopes.layout-downcast.targets]]
 file = "ng-gateway-sdk/src/engineering/mod.rs"
 checks = [
-  { kind = "expand_macro", symbol = "impl_downcast", count = 2 },
+  { kind = "expand_macro", symbol = "impl_downcast", each = true },
 ]
 [[scopes.layout-downcast.targets]]
 file = "ng-gateway-sdk/src/northward/extension.rs"
@@ -1004,7 +1004,7 @@ checks = [
 [[scopes.layout-downcast.targets]]
 file = "ng-gateway-sdk/src/northward/mod.rs"
 checks = [
-  { kind = "expand_macro", symbol = "impl_downcast", count = 3 },
+  { kind = "expand_macro", symbol = "impl_downcast", each = true },
 ]
 [[scopes.layout-downcast.targets]]
 file = "ng-gateway-sdk/src/northward/supervised/mod.rs"
@@ -1014,7 +1014,7 @@ checks = [
 [[scopes.layout-downcast.targets]]
 file = "ng-gateway-sdk/src/southward/mod.rs"
 checks = [
-  { kind = "expand_macro", symbol = "impl_downcast", count = 8 },
+  { kind = "expand_macro", symbol = "impl_downcast", each = true },
 ]
 [[scopes.layout-downcast.targets]]
 file = "ng-gateway-sdk/src/southward/preparation.rs"
@@ -1037,7 +1037,7 @@ checks = [
 [[scopes.layout-json-object.targets]]
 file = "ng-gateway-web/src/ingress/decode/types.rs"
 checks = [
-  { kind = "expand_macro", symbol = "decode_json_object", count = 72, indices = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 10, 11] },
+  { kind = "expand_macro", symbol = "decode_json_object", each = true },
 ]
 
 [scopes.layout-quota-payloads]
@@ -1045,7 +1045,7 @@ sources = ["ng-gateway-xtask/semantic/src/expansions.rs", "ng-gateway-xtask/sema
 [[scopes.layout-quota-payloads.targets]]
 file = "ng-gateway-web/src/ingress/decode/types.rs"
 checks = [
-  { kind = "expand_macro", symbol = "quota_payloads", count = 32 },
+  { kind = "expand_macro", symbol = "quota_payloads", each = true },
 ]
 
 [scopes.module-layout-factories]
@@ -1511,11 +1511,11 @@ file = "ng-gateway-web/src/api/boot/opcua_server/mod.rs"
 checks = [
   { kind = "resolve_method", symbol = "retain_response", owner = "public_certificate_info" },
   { kind = "resolve_method", symbol = "retain_response", owner = "download_public_certificate" },
-  { kind = "resolve_method", symbol = "retain_response", owner = "export_points", count = 4 },
+  { kind = "resolve_method", symbol = "retain_response", owner = "export_points", each = true },
 ]
 
 [scopes.installed-platform-network-management]
-sources = ["ng-gateway-web/src/lib.rs", "ng-gateway-web/src/api/boot/network/mod.rs", "ng-gateway-core/src/gateway/mod.rs", "ng-gateway-domain/src/ports/network.rs", "ng-gateway-core/src/network/service/mod.rs", "ng-gateway-common/src/lib.rs", "ng-gateway-xtask/src/verify/cases/contracts.rs", "ng-gateway-xtask/verification/contracts/contracts_check.py", "ng-gateway-xtask/verification/source_policy.py"]
+sources = ["ng-gateway-web/src/lib.rs", "ng-gateway-web/src/api/boot/network/mod.rs", "ng-gateway-core/src/gateway/mod.rs", "ng-gateway-domain/src/ports/network.rs", "ng-gateway-core/src/network/service/mod.rs", "ng-gateway-common/src/lib.rs", "ng-gateway-xtask/src/verify/cases/contracts.rs", "ng-gateway-xtask/verification/contracts/contracts_check.py", "ng-gateway-xtask/src/verify/bindings.rs"]
 [[scopes.installed-platform-network-management.targets]]
 file = "ng-gateway-web/src/api/boot/network/mod.rs"
 checks = [
@@ -1730,7 +1730,7 @@ sources = ["ng-gateway-xtask/semantic/src/expansions.rs"]
 [[scopes.layout-production-macros.targets]]
 file = "ng-gateway-contracts/src/management/app_queue/mod.rs"
 checks = [
-  { kind = "expand_macro", symbol = "named_object", count = 3 },
+  { kind = "expand_macro", symbol = "named_object", each = true },
 ]
 [[scopes.layout-production-macros.targets]]
 file = "ng-gateway-core/src/southward/internal.rs"
@@ -1755,12 +1755,12 @@ checks = [
 [[scopes.layout-production-macros.targets]]
 file = "ng-gateway-models/src/generation.rs"
 checks = [
-  { kind = "expand_macro", nested_derives = true, symbol = "define_generation", count = 6 },
+  { kind = "expand_macro", nested_derives = true, symbol = "define_generation", each = true },
 ]
 [[scopes.layout-production-macros.targets]]
 file = "ng-gateway-repository/src/persistence/integer_enum.rs"
 checks = [
-  { kind = "expand_macro", nested_derives = true, symbol = "stored_integer", count = 11 },
+  { kind = "expand_macro", nested_derives = true, symbol = "stored_integer", each = true },
 ]
 [[scopes.layout-production-macros.targets]]
 file = "ng-gateway-runtime/src/admission/output.rs"
@@ -1770,25 +1770,20 @@ checks = [
 [[scopes.layout-production-macros.targets]]
 file = "ng-gateway-sdk/src/ffi/point_sample/mod.rs"
 checks = [
-  { kind = "expand_macro", symbol = "sample_tags", count = 5 },
+  { kind = "expand_macro", symbol = "sample_tags", each = true },
 ]
 [[scopes.layout-production-macros.targets]]
 file = "ng-gateway-ui-manifest/src/lib.rs"
 checks = [
-  { kind = "expand_macro", nested_derives = true, symbol = "sha256_identity", count = 2 },
+  { kind = "expand_macro", nested_derives = true, symbol = "sha256_identity", each = true },
 ]
 [[scopes.layout-production-macros.targets]]
 file = "ng-gateway-web/src/capability/certificate.rs"
 checks = [
-  { kind = "expand_macro", symbol = "object", count = 2 },
-]
-[[scopes.layout-production-macros.targets]]
-file = "ng-gateway-web/src/ingress/decode/types.rs"
-checks = [
-  { kind = "expand_macro", symbol = "decode_json_object", count = 72, indices = [27] },
+  { kind = "expand_macro", symbol = "object", each = true },
 ]
 [[scopes.layout-production-macros.targets]]
 file = "ng-gateway-web/src/ingress/mod.rs"
 checks = [
-  { kind = "expand_macro", symbol = "pin_project", count = 2 },
+  { kind = "expand_macro", symbol = "pin_project", each = true },
 ]

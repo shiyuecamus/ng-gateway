@@ -10,9 +10,9 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from check import ROOT, SHA256, exact_keys, require
+from evidence import evaluate, ROOT, SHA256, exact_keys, require
 from performance.reference_history import archived_release_inputs
-from source_policy import OBLIGATIONS
+from catalogue import INVENTORY
 
 from release.identity import PACKAGES, VERSION
 
@@ -20,7 +20,6 @@ REPOSITORY = "shiyuecamus/ng-gateway"
 TAG = f"sdk-{VERSION}"
 LINUX = {"linux/amd64", "linux/arm64"}
 ROLES = ("southward", "northward", "budget")
-CONSUMER_CASES = {"build", "install", "business", "same_database_restart", "rollback"}
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 INDEX_TYPES = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json"
 MANIFEST_TYPES = "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
@@ -76,35 +75,8 @@ def consumer_inputs(role, commit, version, *, staged):
 
 def check_consumers(rows, index, children, *, commit, version, staged):
     """Match each recorded run to the immutable reference host and its real case outcomes."""
-    coordinates = [(row["platform"], row["role"]) for row in rows]
-    exact_keys(coordinates, {(platform, role) for platform in LINUX for role in ROLES}, "anonymous consumer runs")
-    hosts = {}
-    inputs = {role: consumer_inputs(role, commit, version, staged=staged)[1] for role in ROLES}
-    for row in rows:
-        platform, role = row["platform"], row["role"]
-        require(row["anonymous"] is True and row["empty_cache"] is True
-                and row["outside_workspace"] is True and row["index_digest"] == index
-                and row["manifest_digest"] == children[platform]
-                and row["consumer_inputs"] == inputs[role]
-                and SHA256.fullmatch(row["resolved_serde"]["checksum"])
-                and row["resolved_serde"]["source"] == "registry+https://github.com/rust-lang/crates.io-index"
-                and row["resolved_serde"]["version"]
-                and SHA256.fullmatch(row["consumer_lock_sha256"]),
-                f"Anonymous {platform} {role} build or test host identity is missing")
-        if role == "budget":
-            require("host_run_id" not in row and SHA256.fullmatch(row["budget_host_sha256"]),
-                    f"The {platform} storage exercise needs its own host, outside the installation")
-            expected = {"build", "cross_image_storage"}
-        else:
-            require(row["host_run_id"] and hosts.setdefault(platform, row["host_run_id"]) == row["host_run_id"],
-                    f"The two {platform} installed consumers did not use the same reference host")
-            expected = CONSUMER_CASES
-        outcomes = row["cases"]
-        exact_keys(outcomes.keys(), expected, f"{platform} {role} business cases")
-        for name, case in outcomes.items():
-            require(type(case["exit_code"]) is int and case["exit_code"] == 0
-                    and SHA256.fullmatch(case["result_sha256"]),
-                    f"The {platform} {role} {name} case lacks a successful current result")
+    sources = {role: consumer_inputs(role, commit, version, staged=staged)[1] for role in ROLES}
+    evaluate("sdk_consumers", rows=rows, index=index, children=children, inputs=sources)
 
 
 def frozen_commit(checkout=ROOT):
@@ -227,4 +199,4 @@ def verify_publication(result, source_sha256):
     check_public_crates(result.get("crates", []))
     actual, *_ = public_manifests(index, commit)
     require(actual == children, "Public Docker Hub platform digest differs from the tested reference host")
-    return {identity for identity, (_, _, _, gates) in OBLIGATIONS.items() if "release" in gates}
+    return set(INVENTORY["sources"]["release"])

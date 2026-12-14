@@ -983,7 +983,7 @@ def verify_aliases_and_use_sites(binary, workspace, env):
 def verify_sdk_use_sites(binary, output, compiler):
     """Compile the actual distribution consumers against the current staged SDK."""
     from build_receipt import BuildReceipt
-    from check import digest, require
+    from evidence import digest, require
     from release.sdk_staging import FIXTURES, check_archived_sources, lock_consumer, registry, stage_consumer
 
     output.mkdir()

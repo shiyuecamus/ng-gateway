@@ -3,7 +3,7 @@ from pathlib import Path
 import re
 import tomllib
 
-from check import ROOT, require
+from evidence import ROOT, require
 
 PACKAGES = ("ng-gateway-error", "ng-gateway-models", "ng-gateway-plugin-wire", "ng-gateway-sdk")
 

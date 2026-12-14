@@ -11,7 +11,7 @@ import tarfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from build_receipt import build_events, source_identity
-from check import ROOT, digest, require
+from evidence import ROOT, digest, require
 from performance import observe_dirty as dirty
 from performance import observe_zero_rules as zero
 from performance.paired_receipt import FROZEN_ABI_HEADER, FROZEN_OBSERVATION_FEATURE, inside, read_receipt, source_input

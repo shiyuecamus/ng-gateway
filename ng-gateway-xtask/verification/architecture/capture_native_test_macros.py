@@ -19,7 +19,7 @@ from build_receipt import (
     workspace_inputs,
     workspace_test_readback,
 )
-from check import ROOT, digest, require, source_bindings_identity, unique_object
+from evidence import ROOT, digest, require, evaluate, unique_object
 from execution import execute, save
 
 ME = Path(__file__).resolve()
@@ -217,7 +217,7 @@ def capture_for_release(*, tool, build, architecture, catalogue, output, behavio
     workspace_test_readback(build_path.parent, build, event_path)
     before = workspace_inputs(out / "source-before", input_paths())
     require(before == build["inputs_sha256"] and source_identity(before) == build["source_sha256"]
-            and source_bindings_identity() == build["source_bindings_sha256"]
+            and evaluate("bindings")["sha256"] == build["source_bindings_sha256"]
             and before[ME.relative_to(ROOT).as_posix()] == digest(ME)
             and toolchain() == build["toolchain"] and external_inputs() == build["external_inputs"],
             "This capture and its driver must share the actual current Cargo sources")
@@ -254,7 +254,7 @@ def capture_for_release(*, tool, build, architecture, catalogue, output, behavio
     require(semantic["state"] == "PASSED", "The actual selected test HIR capture failed")
     require(before == workspace_inputs(out / "source-after", input_paths())
             and toolchain() == build["toolchain"] and external_inputs() == build["external_inputs"]
-            and source_bindings_identity() == build["source_bindings_sha256"]
+            and evaluate("bindings")["sha256"] == build["source_bindings_sha256"]
             and all(digest(ROOT / v["path"]) == v["sha256"] for v in fixed.values()),
             "Test macro inputs changed while the actual compiler ran")
     manifest = out / "workspace-inputs.json"

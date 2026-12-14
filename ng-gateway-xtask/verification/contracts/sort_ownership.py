@@ -11,7 +11,7 @@ import subprocess
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from build_receipt import build_events, toolchain, workspace_inputs
-from check import ROOT, digest, exact_keys, require, unique_object
+from evidence import evaluate, ROOT, digest, exact_keys, require, unique_object
 from execution import run_recorded, save
 from fixture_inputs import materialize
 
@@ -45,23 +45,10 @@ def case_runs(expected, selected):
             yield name, case, f"sort_{Path(name).stem}_{index}", dict(zip(units, pair, strict=True))
 
 
-def case_result(source, case, libraries, status, raw):
-    """Validate the expected rustc status, primary diagnostic and source span."""
-    diagnostics = [json.loads(line, object_pairs_hook=unique_object) for line in raw.read_bytes().splitlines()]
-    errors = [item for item in diagnostics if item["level"] == "error"]
-    if case is None:
-        require(status == 0 and not errors, f"The pure Domain sorting API did not compile: {raw}")
-    else:
-        coded = [item for item in errors if item["code"]]
-        require(status == 1 and len(coded) == 1 and coded[0]["code"]["code"] == case["code"]
-                and all(item["code"] or item["message"].startswith("aborting due to 1 previous error") for item in errors)
-                and case["message"] in coded[0]["message"]
-                and any(span["is_primary"] and span["file_name"] == str(source) and span["line_start"] == case["line"]
-                        and any(case["source"] in line["text"] for line in span["text"])
-                        for span in coded[0]["spans"]), f"Unexpected sorting rejection: {raw}")
-    return {"file": source.name, "source_sha256": digest(source), "exit_code": status,
-            "libraries": {library: str(path) for library, path in libraries.items()},
-            "diagnostics": [item["code"]["code"] for item in errors if item["code"]], "stderr_sha256": digest(raw)}
+def case_result(source, libraries, status, raw):
+    """Attach the rustc diagnostic file and concrete library inputs to the compilation."""
+    return evaluate("compiler_case", kind="sort", source=str(source), status=status, diagnostics=str(raw),
+                    libraries={library: str(path) for library, path in libraries.items()})
 
 
 def qualify(output, events, artifact_root=ROOT):
@@ -82,7 +69,7 @@ def qualify(output, events, artifact_root=ROOT):
                 *(arg for library, path in libraries.items() for arg in ("--extern", f"{library}={path}")), str(source)]
         log = output / label
         status, _ = run_recorded(argv, log, timeout=60)
-        answers.append(case_result(source, case, libraries, status, log.with_suffix(".stderr")))
+        answers.append(case_result(source, libraries, status, log.with_suffix(".stderr")))
     require(all(digest(Path(path)) == sha for path, sha in initial.items()), "Sorting libraries changed during compilation")
     require(all(digest(FIXTURE / name) == digest(output / "consumer" / name) == sha for name, sha in files.items()),
             "Sorting inputs changed during compilation")
@@ -109,7 +96,7 @@ def verify_report(report, output, events, target):
             require(output(f"sort-ownership/lib{label}.rmeta").stat().st_size > 0,
                     f"Missing pure sorting compile artifact: {label}")
         raw = output(f"sort-ownership/{label}.stderr")
-        answers.append(case_result(source, case, units, 0 if case is None else 1, raw))
+        answers.append(case_result(source, units, 0 if case is None else 1, raw))
     require(report == {"cases": answers, "expectation_sha256": digest(descriptor), "libraries_sha256": libraries,
                        "cargo_events_sha256": digest(events), "toolchain": toolchain()},
             "Sorting compiler reports omit cases or use different compiler evidence")

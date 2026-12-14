@@ -5,9 +5,8 @@ import os
 from pathlib import Path
 
 from build_receipt import build_events, toolchain
-from check import digest as file_digest, require
+from evidence import evaluate, digest as file_digest, require
 from command_receipt import read_json
-from rust_cases import verify_case
 
 TEMPLATE = "tests/support/src/identity/native_plugin_identity.rs"
 IDENTITY = "tests/support/src/identity.rs"
@@ -70,6 +69,6 @@ def verify_identity_template(root, path):
             and not any(terminal[key] for key in ("environment_stop", "external_signal", "runner_error",
                                                    "unretired_group_members_after_leader_exit"))
             and terminal.get("fixture_runtime_retired") is True and owned.resolve(strict=True) == owned
-            and not any(owned.iterdir()) and verify_case(log, CASE),
+            and not any(owned.iterdir()) and evaluate("case", path=str(log), name=CASE),
             "Identity template compilers or fixture owners did not retire after the exact test")
     return current

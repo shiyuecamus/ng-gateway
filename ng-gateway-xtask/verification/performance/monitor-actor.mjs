@@ -4,6 +4,18 @@ import { setTimeout as sleep } from 'node:timers/promises';
 const POINT_KEY = 'slow-sink-register';
 const MAX_BATCHES = 192;
 
+// A frozen binary records only labels understood by its compiled observer.
+export function monitorRequestId(role, number) {
+  if (!Number.isSafeInteger(number) || number < 0 || number >= 128) {
+    throw new RangeError('Unexpected monitor reader ordinal');
+  }
+  switch (role) {
+    case 'baseline': return 'phase01-' + number;
+    case 'candidate': return 'foundation-' + number;
+    default: throw new Error('Unknown monitor observer role');
+  }
+}
+
 export async function subscribeMonitor(api, token, origin, channel, device, subscribers, role, offset = 0) {
   const [requestKey, channelKey, devicesKey] = role === 'baseline'
     ? ['requestId', 'channelId', 'deviceIds']
@@ -14,7 +26,7 @@ export async function subscribeMonitor(api, token, origin, channel, device, subs
     const client = new WebSocket(origin.replace('http:', 'ws:') + '/api/ws/monitor', {
       protocols: [ticket.protocol, role === 'baseline' ? ticket.ticketProtocol : ticket.ticket_protocol], headers: {Origin: origin},
     });
-    const id = 'foundation-' + number;
+    const id = monitorRequestId(role, number);
     const reader = {client, number, id, requestKey, sequence: 0n, subscribed: false, batches: []};
     readers.push(reader);
     const reply = once(client, 'message', {signal: AbortSignal.timeout(4000)});

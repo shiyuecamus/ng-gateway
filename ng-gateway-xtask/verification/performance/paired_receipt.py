@@ -1,16 +1,13 @@
 """Recompute the recorded fixed Modbus result from its source-bound raw observations."""
 
-from fractions import Fraction
 import json
 import os
 from pathlib import Path
-from statistics import median
 import subprocess
 
 from build_receipt import source_identity
-from check import ROOT, digest, require, unique_object
+from evidence import ROOT, evaluate, digest, require, unique_object
 from execution import MAXIMUM_LOG_BYTES
-from performance.ingress import ingress_samples
 
 RECEIPT_ENV = "NG_GATEWAY_MODBUS_PAIR_RECEIPT"
 REFERENCE = {
@@ -189,50 +186,11 @@ def one_round(trial, order, observer, topology, cohort, manifest):
                 "node", str(case / "collect.mjs"), "1",
                 str(observer["warmup_seconds"]), str(observer["measurement_seconds"]), order,
             ], "The recorded Modbus round does not prove a successful original invocation")
-    measured = ingress_samples(trace, observer)
+    measured = evaluate("gateway", kind="ingress", path=str(trace), window=observer)
     require(measured == trial["ingress"] and measured["failed"] == 0,
             "Reported ingress differs from its original raw measurement")
     binding = round_business(case, trace, terminal, trial, cohort, manifest, observer, topology)
     return measured, trial["sha256"]["ingress.tsv"], binding
-
-
-def check_zero_rule_limits(comparison):
-    """Preserve the approved throughput minimum and the recorded latency thresholds."""
-    limits = {"minimum_pairs": 5, "throughput_retained_percent_minimum": 95,
-              "historical_zero_rules_ingress_p99_ratio_percent_maximum": 105,
-              "zero_rules_ingress_p99_optimization_target_percent": 110}
-    require(all(type(comparison.get(key)) is int and comparison[key] == value for key, value in limits.items()),
-            "Zero-rule policy differs from the approved 5 pairs, 95% throughput, and 105%/110% latency limits")
-
-
-def zero_rule_summary(frames, comparison):
-    """Enforce throughput and calculate the independently tracked zero-rule latency target."""
-    check_zero_rule_limits(comparison)
-    rates = {name: median(Fraction(row["accepted"] * 10**9, row["duration_ns"]) for row in frames[name])
-             for name in ROUNDS}
-    p99 = {name: median(Fraction(row["p99_ns"]) for row in frames[name]) for name in ROUNDS}
-    require(all(value > 0 for value in (*rates.values(), *p99.values())),
-            "Zero-rule comparison has no measurable throughput or ingress p99")
-    throughput = rates["candidate"] / rates["baseline"]
-    latency = p99["candidate"] / p99["baseline"]
-    require(throughput * 100 >= comparison["throughput_retained_percent_minimum"],
-            "Zero-rule measured throughput is below its hard minimum")
-    target = comparison["zero_rules_ingress_p99_optimization_target_percent"]
-    meets_target = latency * 100 <= target
-    summary = {
-        "state": "pair_evidence_verified",
-        "throughput_ratio": float(throughput),
-        "ingress_p99": {
-            "baseline_ns": float(p99["baseline"]),
-            "candidate_ns": float(p99["candidate"]),
-            "absolute_delta_ns": float(abs(p99["candidate"] - p99["baseline"])),
-            "ratio": float(latency),
-            "optimization_target_percent": target,
-            "target_status": "target_met" if meets_target else "target_exceeded",
-            "tracking_status": "not_required" if meets_target else "deviation_recorded",
-        },
-    }
-    return summary, rates, p99
 
 
 def verify_legacy_summary(report, summary, rates, p99, comparison):
@@ -301,7 +259,7 @@ def verify_pairs(index, registry, sources):
         previous = order
     require(all(len({binding[key] for binding in round_bindings}) == 1 for key in ("peer", "workbook")),
             "Fixed Modbus rounds do not share one independent peer and workbook")
-    summary, rates, p99 = zero_rule_summary(frames, comparisons)
+    summary, rates, p99 = evaluate("zero_rules", frames=frames, policy=comparisons)
     historical = verify_legacy_summary(report, summary, rates, p99, comparisons)
     return {"scope": "dynamic_modbus_1000", "pairs": len(pairs), "candidate_source": source["main_source_sha256"],
             "throughput_ratio": summary["throughput_ratio"], "ingress_p99_ratio": summary["ingress_p99"]["ratio"],

@@ -7,7 +7,8 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from check import RUN_SCOPES, require
+from catalogue import RUN_SCOPES
+from evidence import evaluate, require
 from catalogue import REGISTRY, catalogue
 from execution import run_verifier
 from rust_cases import WORKER_TIMEOUT, run_cases, write_report
@@ -16,12 +17,10 @@ def worker(directory):
     """Execute each committed schema obligation through its actual Rust test target."""
     cases = catalogue("schema")
     report = run_cases(directory, "schema", cases, {REGISTRY, Path(__file__).resolve()})
-    complete = report["passed"] == len(cases) and not report["missing_source_scenarios"]
-    report.update(scope=RUN_SCOPES["schema"], coverage="complete" if complete else "incomplete")
+    report.update(scope=RUN_SCOPES["schema"], **evaluate("suite", suite="schema", report=report))
     write_report(directory, report)
     print(f"SQLite verification executed {report['passed']} of {len(cases)} registered cases")
-    require(report["passed"] == len(cases), "Required SQLite verification did not pass")
-    require(not report["missing_source_scenarios"], "Missing SQLite source item scenarios")
+    require(report["coverage"] == "complete", f"Incomplete SQLite cases: {report['remaining']}")
 
 
 def main():

@@ -14,8 +14,8 @@ import tomllib
 from tempfile import TemporaryDirectory
 
 from catalogue import REGISTRY, catalogue
-from check import (DIRECTORY, ROOT, RUST_INPUTS_COMMAND, digest, require, rust_input_names,
-                   source_bindings_identity, unique_object)
+from evidence import (DIRECTORY, ROOT, RUST_INPUTS_COMMAND, digest, require, rust_input_names,
+                   evaluate, unique_object)
 from execution import MAXIMUM_LOG_BYTES, RECEIPT_ENV, execute, hosted_temp, on_verifier_volume, run_recorded, save
 
 SCOPED_BUILD_TIMEOUT_SECONDS = 30 * 60
@@ -88,13 +88,11 @@ def external_inputs():
 
 
 def build_events(path):
-    """Read the actual successful final Cargo event and its artifact list."""
-    require(path.stat().st_size <= MAXIMUM_LOG_BYTES, "Cargo artifacts exceed their evidence size limit")
-    rows = [json.loads(line, object_pairs_hook=unique_object) for line in path.read_bytes().splitlines()]
-    require(rows and rows[-1] == {"reason": "build-finished", "success": True}
-            and sum(row["reason"] == "build-finished" for row in rows) == 1,
-            "Cargo artifacts have no unique successful terminal event")
-    return rows
+    """Deserialize the Cargo stream in Rust and bind it to this exact file."""
+    before = digest(path)
+    events = evaluate("cargo_events", path=str(path))
+    require(before == digest(path), "Cargo events changed during consumption")
+    return events
 
 
 def copy_build_prefix(stdout, events):
@@ -273,7 +271,7 @@ def prepare(directory, full_workspace, *, run_tests=False):
     require(on_verifier_volume(directory, target), "Hosted build receipt must be on the job volume")
     required = input_paths()
     snapshot = workspace_inputs(directory / "source-before", required)
-    compiler, external, bindings = toolchain(), external_inputs(), source_bindings_identity()
+    compiler, external, bindings = toolchain(), external_inputs(), evaluate("bindings")["sha256"]
     mode = "--no-fail-fast" if run_tests else "--no-run"
     jobs = os.environ.get("CARGO_BUILD_JOBS", "2")
     command = ["cargo", "test", "--locked", "--release", "--all-features", "-j", jobs, mode,
@@ -339,7 +337,7 @@ def prepare(directory, full_workspace, *, run_tests=False):
     native_images = {str(path): digest(path) for path in sorted(images)}
     require(snapshot == workspace_inputs(directory / "source-after", required)
             and compiler == toolchain() and external == external_inputs()
-            and bindings == source_bindings_identity(),
+            and bindings == evaluate("bindings")["sha256"],
             "foundation inputs changed during the Release build")
     manifest = {
         "schema_version": 1, "suite": "foundation", "root": str(ROOT), "target": str(target),
@@ -394,7 +392,7 @@ class BuildReceipt:
                 "Release products escaped their producing receipt")
         require(data["toolchain"] == toolchain() and data["external_inputs"] == external_inputs(),
                 "Release receipt toolchain or external inputs changed")
-        require(data["source_bindings_sha256"] == source_bindings_identity(),
+        require(data["source_bindings_sha256"] == evaluate("bindings")["sha256"],
                 "Release receipt source item bindings changed")
         current = workspace_inputs(output / "bundle-source", input_paths())
         require(data["inputs_sha256"] == current and data["source_sha256"] == source_identity(current)
@@ -416,7 +414,7 @@ class BuildReceipt:
         require(digest(self.path) == self.identity["receipt_sha256"]
                 and digest(self.events) == self.identity["cargo_events_sha256"]
                 and self.manifest["external_inputs"] == external_inputs()
-                and self.identity["source_bindings_sha256"] == source_bindings_identity(),
+                and self.identity["source_bindings_sha256"] == evaluate("bindings")["sha256"],
                 "Release build receipt, artifact events or external inputs changed")
 
 

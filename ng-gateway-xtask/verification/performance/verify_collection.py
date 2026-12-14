@@ -11,7 +11,7 @@ DIRECTORY = Path(__file__).resolve().parent
 sys.path.insert(0, str(DIRECTORY.parent))
 
 from build_receipt import toolchain, workspace_inputs
-from check import ROOT, digest, require
+from evidence import evaluate, ROOT, digest, require
 from command_receipt import command_inputs
 from execution import retain_summary, run_recorded, run_verifier
 from performance.observe_zero_rules import PEER_ENV, VALIDATOR_ENV
@@ -92,7 +92,6 @@ def git_head():
 def allocator_witness(directory, executable):
     """Exercise real callback allocation in the measurement image only."""
     from architecture.native_test_cases import MODBUS_COLLECTION_CASE
-    from rust_cases import verify_case
 
     trace = directory / "preparation-image.tsv"
     products, _ = build(directory / "measurement-images", ROOT, os.environ, features=())
@@ -101,7 +100,7 @@ def allocator_witness(directory, executable):
     status, output = run_recorded(
         [str(executable), MODBUS_COLLECTION_CASE, "--ignored", "--exact", "--show-output", "--test-threads=1"],
         directory / "image-allocator", cwd=ROOT / "ng-gateway-core", environment=env, timeout=180)
-    require(status == 0 and verify_case(output, MODBUS_COLLECTION_CASE)
+    require(status == 0 and evaluate("case", path=str(output), name=MODBUS_COLLECTION_CASE)
             and b"OBSERVED_NATIVE_IMAGE_ALLOCATIONS\t" in output.read_bytes()
             and trace.is_file() and trace.stat().st_size > 0 and digest(Path(image["path"])) == image["sha256"],
             "The instrumented Modbus image did not attest its callback allocations")
@@ -172,6 +171,11 @@ def worker(directory, components):
         })
     require(checkout == checkout_identity() and sources == workspace_inputs(directory / "source-tree-after", required),
             "Source changed during performance verification")
+    if not components and not remaining:
+        try:
+            report["workloads"] = evaluate("gateway_coverage", suite=report["domain"], results=report["host_measurements"])
+        except (ValueError, OSError, subprocess.SubprocessError) as failure:
+            remaining.append(f"Gateway comparison: {failure}")
     report.update(coverage="incomplete" if remaining else "complete", remaining=remaining)
     write_report(directory, report)
     current = retain_summary(SUMMARY_DIR / report["suite"], report)

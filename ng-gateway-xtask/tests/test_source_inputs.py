@@ -53,6 +53,17 @@ class DeliveryInputs(unittest.TestCase):
                 case = command[command.index("--case") + 1]
                 result = {"case": case, "manager": "systemd", "host_sha256": lifecycle.digest(host),
                           "unit_sha256": lifecycle.digest(lifecycle.SYSTEMD_UNIT), "validator_sha256": lifecycle.digest(validator)}
+                result["database_inode"] = 1
+                if case.endswith("-deadline"):
+                    result.update(seconds=90, deadline={"TimeoutStartUSec": "1min 30s", "TimeoutStopUSec": "1min 30s",
+                                                       "WatchdogUSec": "30s", "Result": "timeout", "ExecMainStatus": "9"})
+                else:
+                    result.update(first={"WatchdogTimestampMonotonic": "10"},
+                                  subsequent_pulse={"WatchdogTimestampMonotonic": "11"},
+                                  restarted={"ActiveState": "active", "NRestarts": "1"},
+                                  interruption="SIGSTOP" if case == "watchdog" else "SIGKILL",
+                                  watchdog_failure={"Result": "watchdog"} if case == "watchdog" else None,
+                                  exit_receipt={"outcome": "clean"})
                 if case == "shutdown-deadline":
                     result["host_sha256"] = "0" * 64
                 Path(command[command.index("--output") + 1]).write_text(json.dumps(result))
@@ -108,8 +119,18 @@ class DeliveryInputs(unittest.TestCase):
         request, scopes, callees = make_request(discover_scopes(registry))
         self.assertEqual(len(scopes), 57)
         self.assertNotIn("ng-gateway-sdk/src/measurement.rs", {row["file"] for row in request["files"]})
-        self.assertEqual(sum(len(file["queries"]) for file in request["files"]), 617)
-        self.assertEqual(len(callees), 34)
+        # Retain all historical obligations while allowing new branches in an existing owner.
+        self.assertGreaterEqual(sum(len(row["queries"]) for row in request["files"]), 617)
+        self.assertGreaterEqual(len(callees), 34)
+        source = "ng-gateway-protocols/cjt188/src/record.rs"
+        calls = next(row["queries"] for row in request["files"] if row["file"] == source)
+        for name in ("quantity", "money"):
+            expected = {i for i, query in enumerate(calls)
+                        if query["kind"] == "resolve_call" and
+                        (ROOT / source).read_bytes()[query["span"]["start"]:].startswith(f"Field::{name}(".encode())}
+            self.assertTrue(expected)
+            self.assertEqual(expected, {i for (file, i), (_, target) in callees.items()
+                                        if file == source and target == f"record::Field::{name}"})
         native = native_cases_by_owner()
         self.assertEqual(len({(row["package"], row["target"], row["case"])
                               for tests in native.values() for row in tests}), 112)
@@ -223,8 +244,9 @@ class BaselineObserver(unittest.TestCase):
                         "state": "PASSED", "window_ns": 10**9,
                         "resources": {end: {"thermal_state": "nominal"} for end in ("start", "end")}}
             shape = {"scope": "fixed_dirty", "points": points, "changed": changed}
-            pairs = [{"results": {"baseline": sample(base, 10000), "candidate": sample(candidate, host)}}
-                     for base, candidate in zip(baseline_acks, candidate_acks, strict=True)]
+            pairs = [{"pair": i, "order": observe_dirty.execution_order(i),
+                      "results": {"baseline": sample(base, 10000), "candidate": sample(candidate, host)}}
+                     for i, (base, candidate) in enumerate(zip(baseline_acks, candidate_acks, strict=True), 1)]
             return observe_dirty.paired_scope(shape, pairs, self.registry, require_confirmed_rate=current)
 
         sdk = self.root / "ng-gateway-sdk"

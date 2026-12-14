@@ -34,7 +34,7 @@ def source(root, name):
 def sdk_generated_outputs(root):
     """Observe the exact include file named by rustc's Release dep-info."""
     from build_receipt import BuildReceipt, build_events
-    from check import digest
+    from evidence import digest
     from execution import MAXIMUM_LOG_BYTES
 
     if not os.environ.get(RECEIPT_ENV):
@@ -96,7 +96,7 @@ def identity(root, proof=None):
 def contracted_rules(root):
     """Reuse the current normal Contracts output and its replayed rule obligations."""
     from build_receipt import BuildReceipt
-    from check import digest
+    from evidence import digest
     from command_receipt import read_json, verify_command, worker_outcome
 
     target = Path(os.environ["CARGO_TARGET_DIR"]).resolve(strict=True)
@@ -124,7 +124,7 @@ def contracted_rules(root):
 
 def verify_opcua_outputs(root, worker, build_path):
     """Verify the existing Contracts compiler results against the shared Release."""
-    from check import digest
+    from evidence import digest
     from contracts.contracts_check import OPCUA_COMPILE, opcua_compile_evidence, opcua_release_units
     from command_receipt import read_json
 

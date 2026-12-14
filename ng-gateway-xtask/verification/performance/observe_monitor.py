@@ -12,12 +12,10 @@ from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from build_receipt import PROTOCOL_TESTS, input_paths, source_identity, toolchain, workspace_inputs
-from check import ROOT, digest, require
+from evidence import ROOT, evaluate, digest, require
 from execution import execute, ordered_measurement_end, save
-from performance.delivery import METER, REGISTER, physical_stimuli
-from performance.ingress import ingress_samples
-from performance.monitor import monitor_window
-from performance.observe_mapped_json import compare, execution_order, recipe_for
+from performance.observe_delivery import METER, REGISTER
+from performance.observe_mapped_json import execution_order, recipe_for
 from performance.observe_zero_rules import (
     BENCHMARK_INPUTS,
     BENCHMARK, MODBUS_IMAGE, REGISTRY, artifact, baseline_build_environment, build, check_profiles, installed_role, release_profile,
@@ -37,9 +35,9 @@ def observer_inputs(registry):
     """Bind the normal HTTP/WS actor, its original peer and the approved source placement."""
     return input_paths() | {
         REGISTRY, Path(__file__).resolve(), *BENCHMARK_INPUTS,
-        *(BENCHMARK.with_name(name) for name in ("monitor.py", "delivery.py",
+        *(BENCHMARK.with_name(name) for name in ("observe_delivery.py",
                                                 "stage_observer.py", "observe_zero_rules.py",
-                                                "observe_mapped_json.py", "ingress.py")),
+                                                "observe_mapped_json.py")),
         PROTOCOL_TESTS / "fixtures/peers/modbus_tcp.c",
         Path(__file__).with_name("stage_observer.py"),
     }
@@ -99,13 +97,8 @@ def read_round(directory, role, inputs, products, subscribers, recipe):
     physical, = retirement["peers"]
     require(retirement["gateway"] == {"code": 0, "signal": None} and physical["drain"] is True
             and physical["signal"] == "SIGTERM", "Actual Gateway or Modbus peer did not retire normally")
-    readers = read_receipt(output / "monitor-clients.json")
-    require(len(readers) == subscribers, "The workload omitted an approved authorized monitor")
-    ingress_result = ingress_samples(ingress, recipe["observation"])
-    require(ingress_result["failed"] == 0 and ingress_result["accepted"] > 0
-            and ingress_result.get("committed_batch_ids"), "The monitor workload missed original successful publications")
-    stimuli = physical_stimuli(output / "channel-1-peer.jsonl")
-    facts = monitor_window(trace, readers, stimuli, ingress_result, recipe["observation"])
+    facts = evaluate("gateway", kind="monitor", directory=str(output), role=role,
+                     clients=subscribers, window=recipe["observation"])
     resources = read_receipt(output / "process-resources.json")
     start, end = (resources[key] for key in ("start", "end"))
     require(int(end["monotonic_ns"]) > int(start["monotonic_ns"]) and 0 <= start["cpu_time_ns"] <= end["cpu_time_ns"]
@@ -117,7 +110,7 @@ def read_round(directory, role, inputs, products, subscribers, recipe):
                 and int(snapshot["retained"]["retained"]["used"]) >= 0 for snapshot in residency.values()),
             "The measured monitor workload lost its real native driver or retained-state owner")
     return {"state": "PASSED", "exit_code": 0, "resources": resources, "residency": residency,
-            "ingress": ingress_result, **facts}
+            **facts}
 
 
 def check_build_profiles(baseline, candidate, registry):
@@ -190,7 +183,7 @@ def verify_monitor(path, registry, sources):
                             "source_sha256": index["source_sha256"][role], **installed_role(role)}
                 results[role] = read_round(directory, role, selected, products[role], subscribers, recipe)
             pairs.append({"pair": number, "order": order, "results": results})
-        rows.append({"subscribers": subscribers, **compare(pairs, comparison)})
+        rows.append({"subscribers": subscribers, **evaluate("comparison", metric="accepted", pairs=pairs, policy=comparison)})
     return summarize(index, rows, registry)
 
 
@@ -251,7 +244,7 @@ def paired_monitor(work, registry, peer, validator, *, selected=None, pairs=None
             pairs.append({"pair": number, "order": order, "results": results})
             if any(result["state"] != "PASSED" for result in results.values()):
                 break
-        rows.append({"subscribers": subscribers, **compare(pairs, comparison)})
+        rows.append({"subscribers": subscribers, **evaluate("comparison", metric="accepted", pairs=pairs, policy=comparison)})
         if len(pairs) != count or any(result["state"] != "PASSED" for result in pairs[-1]["results"].values()):
             break
     require(sources == workspace_inputs(work / "source-after", required),

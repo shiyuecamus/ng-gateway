@@ -9,21 +9,22 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from build_receipt import source_identity, toolchain, workspace_inputs
-from check import ROOT, digest, require
+from evidence import ROOT, evaluate, digest, require
 from execution import execute, ordered_measurement_end, save
-from performance.delivery import REGISTER, physical_stimuli
-from performance.ingress import ingress_samples
+from performance.observe_delivery import REGISTER
 from performance.observe_monitor import (
-    check_build_profiles, compare, execution_order, observer_inputs as monitor_inputs, recipe_for,
+    check_build_profiles, execution_order, observer_inputs as monitor_inputs, recipe_for,
 )
 from performance.observe_zero_rules import (
     BENCHMARK, MODBUS_IMAGE, artifact, baseline_build_environment, build, installed_role, release_profile, selection_contract,
     verify_build, write_workbook,
 )
 from performance.paired_receipt import FROZEN_OBSERVATION_FEATURE, inside, read_receipt, verified_executable, verified_reference
-from performance.snapshot import DEVICES, POINTS, verify_snapshots
+
 from performance.stage_observer import baseline_sources, stage_baseline
 
+POINTS = 100
+DEVICES = ("snapshot-first", "snapshot-second")
 SCOPE = "snapshot"
 WORK_DIRECTORY = "snapshot"
 RECEIPT = "snapshot-receipt.json"
@@ -33,7 +34,7 @@ OBSERVERS = ("ng-gateway-core/src/southward/snapshot_observation.rs", "ng-gatewa
 
 def observer_inputs(registry):
     return monitor_inputs(registry) | {
-        Path(__file__).resolve(), BENCHMARK.with_name("snapshot.py"),
+        Path(__file__).resolve(),
         Path(__file__).with_name("stage_observer.py"),
     }
 
@@ -106,13 +107,9 @@ def read_round(directory, plan):
     peer, = retirement["peers"]
     require(retirement["gateway"] == {"code": 0, "signal": None} and peer["signal"] == "SIGTERM"
             and peer["drain"] is True, "The original snapshot Gateway and physical peer did not retire")
-    observation = plan["snapshot"]
-    ingress = ingress_samples(output / "ingress.tsv", observation)
-    physical = physical_stimuli(output / "channel-1-peer.jsonl", registers=POINTS)
-    readers = read_receipt(output / "monitor-clients.json")
     trace_role = "candidate" if selection_contract(plan) else plan["role"]
-    result = verify_snapshots(output, readers, tuple(roster[name] for name in DEVICES), physical,
-                              observation, ingress, trace_role)
+    result = evaluate("gateway", kind="snapshot", directory=str(output), role=trace_role,
+                      devices=[roster[name] for name in DEVICES], window=plan["snapshot"])
     resources = read_receipt(output / "process-resources.json")
     start, end = (resources[key] for key in ("start", "end"))
     require(int(end["monotonic_ns"]) > int(start["monotonic_ns"]) and 0 <= start["cpu_time_ns"] <= end["cpu_time_ns"]
@@ -124,11 +121,11 @@ def read_round(directory, plan):
                 and int(value["retained"]["retained"]["used"]) >= 0 for value in resident.values()),
             "The measured snapshot lost its actual native image or retained-state owner")
     return {"state": "PASSED", "exit_code": 0, **result, "resources": resources,
-            "ingress": ingress, "resident": resident}
+            "resident": resident}
 
 
 def summary(index, pairs, registry):
-    counts = compare(pairs, registry["comparison"])
+    counts = evaluate("comparison", metric="accepted", pairs=pairs, policy=registry["comparison"])
     return {"suite": "foundation", "scope": SCOPE, "source_sha256": index["source_sha256"]["candidate"],
             "baseline_commit": index["baseline_commit"], "baseline_source_sha256": index["source_sha256"]["baseline"],
             "baseline_overlay_sha256": index["baseline_overlay_sha256"], "profile": registry["host_profile"],

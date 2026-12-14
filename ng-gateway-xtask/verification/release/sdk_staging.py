@@ -24,9 +24,8 @@ from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from check import ROOT, digest, require, unique_object
+from evidence import evaluate, ROOT, digest, require, unique_object
 from fixture_inputs import CASE_ROOT, materialize
-from rust_cases import verify_case
 from release.identity import ABI_HEADER, PACKAGES, VERSION
 
 PLAN_ADMISSION = "admission::one_plan_owns_one_exact_charge_until_the_last_reference"
@@ -199,7 +198,7 @@ def build_consumer(role, work, index, sums, compiler, *, target=None, intermedia
             subprocess.run(["cargo", "test", "--locked", "--offline", "--release", "--lib", PLAN_ADMISSION,
                             "--", "--exact", "--test-threads=1"], cwd=work, env=environment,
                            stdout=output, check=True, timeout=600)
-        require(verify_case(outcome, PLAN_ADMISSION) and digest(artifact) == built["image_sha256"],
+        require(evaluate("case", path=str(outcome), name=PLAN_ADMISSION) and digest(artifact) == built["image_sha256"],
                 "The staged Modbus consumer did not prove exact plan admission")
         built["admission_sha256"] = digest(outcome)
     return artifact, built

@@ -7,10 +7,9 @@ import subprocess
 import sys
 
 from build_receipt import PROTOCOL_TESTS, input_paths, source_identity, toolchain, workspace_inputs
-from check import ROOT, digest, require
+from evidence import ROOT, evaluate, digest, require
 from execution import save
-from performance.native_abi import actual_boundaries
-from performance.observe_mapped_json import compare, execution_order, physical_coverage, recipe_for
+from performance.observe_mapped_json import execution_order, physical_coverage, recipe_for
 from performance.observe_monitor import check_build_profiles
 from performance.observe_zero_rules import (
     BENCHMARK_INPUTS,
@@ -31,7 +30,7 @@ def observer_inputs(registry):
     """Bind each executable input and both original observer placements."""
     return input_paths() | {
         Path(__file__).resolve(), REGISTRY, *BENCHMARK_INPUTS,
-        *(BENCHMARK.with_name(name) for name in ("native_abi.py", "observe_zero_rules.py", "ingress.py",
+        *(BENCHMARK.with_name(name) for name in ("observe_zero_rules.py",
                                                 "observe_mapped_json.py", "observe_monitor.py", "stage_observer.py")),
         PROTOCOL_TESTS / "fixtures/peers/modbus_tcp.c",
         Path(__file__).with_name("stage_observer.py"),
@@ -64,8 +63,8 @@ def observed_round(work, role, plan, observation, collect_run):
         {"channel_id": channel["id"], "points": total, "devices": 1}],
         "The durable topology differs from the batch passed to the dynamic image")
     frame = measured["ingress"]
-    bounds = actual_boundaries(trace, role, total, observation, frame,
-                               installed=bool(selection_contract(plan)))
+    bounds = evaluate("gateway", kind="native", path=str(trace), role=role, points=total,
+                      window=observation, ingress=frame, installed=bool(selection_contract(plan)))
     peer = physical_coverage(output / "channel-1-peer.jsonl", total, len(bounds["batch_and_lease_ids"]))
     return {
         "state": "PASSED", "exit_code": 0, "resources": measured["process"], "ingress": frame,
@@ -114,7 +113,7 @@ def summarize(index, pairs, registry):
         "machine": index["machine"], "cargo_events_sha256": index["cargo_events_sha256"],
         "products": {role: {name: value["sha256"] for name, value in members.items()}
                      for role, members in index["products"].items()},
-        **compare(pairs, registry["comparison"]),
+        **evaluate("comparison", metric="accepted", pairs=pairs, policy=registry["comparison"]),
     }
 
 

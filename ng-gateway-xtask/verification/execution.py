@@ -1,10 +1,9 @@
 """Run one foundation verifier in an owned process group."""
 
 from contextlib import contextmanager, nullcontext
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 import fcntl
 import json
-from math import isfinite
 import os
 from pathlib import Path
 import re
@@ -15,7 +14,7 @@ import sys
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 import time
 
-from check import ROOT, digest, require, unique_object
+from evidence import ROOT, digest, evaluate, require, unique_object
 
 RECEIPT_ENV = "NG_GATEWAY_BUILD_RECEIPT"
 WORKER_ROOT_ENV = "NG_GATEWAY_CURRENT_WORKER_ROOT"
@@ -115,24 +114,9 @@ def observe_free_bytes(target):
 
 def ordered_measurement_end(terminal, previous_end):
     """Check adjacent measured runs in their recorded clock domain."""
-    elapsed = terminal["elapsed_seconds"]
-    require(type(elapsed) in (int, float) and isfinite(elapsed) and elapsed > 0,
-            "Invalid performance run duration")
-    if "monotonic_ns" in terminal:
-        interval = terminal["monotonic_ns"]
-        require(isinstance(interval, dict) and set(interval) == {"start", "end"},
-                "Invalid monotonic performance run interval")
-        start, end = interval["start"], interval["end"]
-        require(type(start) is int and type(end) is int and 0 <= start < end
-                and elapsed == (end - start) / 1_000_000_000,
-                "Invalid monotonic performance run bounds or duration")
-    else:
-        # Preserve the original replay rule for receipts written before monotonic bounds.
-        start = datetime.fromisoformat(terminal["at_utc"])
-        end = start + timedelta(seconds=elapsed)
-    require(previous_end is None or (type(previous_end) is type(start) and previous_end <= start),
-            "Performance runs overlap or use different recorded clocks")
-    return end
+    previous = previous_end.isoformat() if isinstance(previous_end, datetime) else previous_end
+    end = evaluate("measurement_end", terminal=terminal, previous=previous)
+    return datetime.fromisoformat(end) if isinstance(end, str) else end
 
 
 def execute(command, directory, target, timeout, *, separate_stderr=False, log_name="command.log",
@@ -142,7 +126,7 @@ def execute(command, directory, target, timeout, *, separate_stderr=False, log_n
     start = start_ns / 1_000_000_000
     started = datetime.now(UTC).isoformat()
     initial_free = minimum = observe_free_bytes(target)
-    exit_code = reason = external = error = None
+    exit_code = reason = external = error = cleanup = None
     leaked = []
     log = directory / log_name
     diagnostic = log.with_suffix(".stderr")
@@ -185,19 +169,15 @@ def execute(command, directory, target, timeout, *, separate_stderr=False, log_n
                 try:
                     exit_code = retire(worker)
                 except (OSError, subprocess.SubprocessError) as failure:
-                    error = str(failure)
-    state = "PASSED" if exit_code == 0 else "FAILED"
-    if reason:
-        state = "ENVIRONMENT_STOP"
-    if external is not None:
-        state = "INTERRUPTED"
-    if error:
-        state = "RUNNER_ERROR"
+                    cleanup = str(failure)
     end_ns = time.monotonic_ns()
+    state = evaluate("terminal", exit_code=exit_code, runner_error=error, cleanup_error=cleanup,
+                     environment_stop=reason, external_signal=external,
+                     unretired_group_members_after_leader_exit=leaked)
     result = {
         "state": state, "at_utc": started, "argv": command, "cwd": str(cwd), "target": str(target),
         "exit_code": exit_code, "environment_stop": reason, "external_signal": external,
-        "runner_error": error, "unretired_group_members_after_leader_exit": leaked,
+        "runner_error": error, "cleanup_error": cleanup, "unretired_group_members_after_leader_exit": leaked,
         "free_bytes_at_start": initial_free, "minimum_free_bytes": minimum,
         "monotonic_ns": {"start": start_ns, "end": end_ns},
         "elapsed_seconds": (end_ns - start_ns) / 1_000_000_000,

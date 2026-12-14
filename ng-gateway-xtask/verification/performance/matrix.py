@@ -8,7 +8,7 @@ from math import isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from check import ROOT, require, unique_object
+from evidence import ROOT, require, unique_object
 from command_receipt import compact_performance
 from performance.observe_zero_rules import BASELINE_INTERMEDIATES
 
@@ -147,10 +147,14 @@ def measured_round(outcome):
                 if value is None or type(value) in (bool, int, float) or isinstance(value, str) and len(value) <= 4096}
 
     def metrics(fields):
-        return {**scalars(fields), **{key: metrics(value) for key, value in fields.items() if isinstance(value, dict)}}
+        return {**scalars(fields), **{key: metrics(value) for key, value in fields.items() if isinstance(value, dict) and key != "replacement_examples"}}
 
     summary = scalars(outcome)
-    for field in ("ingress", "resources", "process", "resident", "phases", "throughput", "entry", "visitor",
+    if "superseded_ids" in outcome:
+        summary["replacement_count"] = len(outcome["superseded_ids"])
+    if "thermal_observations" in outcome:
+        summary["thermal_observations"] = outcome["thermal_observations"]
+    for field in ("ingress", "resources", "process", "process_resources", "resident", "phases", "failures", "throughput", "entry", "visitor",
                   "retained_reader", "activations", "compile_latency_ns", "encode_latency_ns", "physical_coverage",
                   "byte_costs", "observations_sha256", "delivery_coverage", "input_fences"):
         if isinstance(outcome.get(field), dict):

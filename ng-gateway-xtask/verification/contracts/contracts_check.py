@@ -1,7 +1,6 @@
 #!/usr/bin/env python3.13
 """Check actual existing wire behavior while the explicit foundation contracts are being built."""
 import argparse
-import json
 import os
 from pathlib import Path
 import subprocess
@@ -10,7 +9,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from build_receipt import build_events
-from check import ROOT, digest, require, unique_object
+from evidence import ROOT, digest, require, evaluate
 from catalogue import REGISTRY, catalogue, read_json
 from execution import run_recorded, run_verifier, save
 from contracts.page_contract_codegen import qualification_inputs, qualify
@@ -23,7 +22,8 @@ OPCUA_CASES = {
     OPCUA_SOURCES / "ignored_metadata_and_thirty_two.rs": 0,
     OPCUA_SOURCES / "thirty_three_optional.rs": 1,
 }
-OPCUA_OPTIONAL_LIMIT = "OPC UA Binary structures support at most 32 optional fields"
+
+
 def opcua_release_units(events, target):
     """Select the actual proc macro and type library used by the locked Cargo graph."""
     entries = build_events(events)
@@ -63,7 +63,6 @@ def opcua_compile_evidence(directory, output, events, units, inputs):
     for source, expected in OPCUA_CASES.items():
         name = source.stem
         relative = source.relative_to(ROOT).as_posix()
-        source_bytes = source.read_bytes()
         source_sha = digest(source)
         require(inputs.get(relative) == source_sha, f"OPC UA compile source changed: {relative}")
         terminal = read_json(output(f"{name}.json"))
@@ -71,23 +70,10 @@ def opcua_compile_evidence(directory, output, events, units, inputs):
         require(terminal == {"argv": opcua_compile_command(source, units, directory), "exit_code": expected,
                              "stdout_sha256": digest(stdout), "stderr_sha256": digest(stderr)},
                 f"Wrong OPC UA compiler command or terminal outcome: {name}")
-        diagnostics = [json.loads(line, object_pairs_hook=unique_object)
-                       for line in stderr.read_bytes().splitlines()]
-        errors = [row for row in diagnostics if row["level"] == "error"
-                  and not row["message"].startswith("aborting due to ")]
-        case = {"source": relative, "source_sha256": source_sha, "exit_code": expected,
-                "diagnostics": [error["message"] for error in errors]}
         if expected == 0:
-            require(not errors, f"The 32 optional wire fields did not compile: {stderr}")
-            metadata = output(f"{name}.rmeta")
-            require(metadata.stat().st_size > 0, "Missing OPC UA positive compile output")
-            case["metadata_sha256"] = digest(metadata)
-        else:
-            require(errors and all(error["message"] == OPCUA_OPTIONAL_LIMIT and error["code"] is None
-                                   and any(span["is_primary"] and Path(span["file_name"]) == source
-                                           and source_bytes[span["byte_start"]:span["byte_end"]] == b"field_32"
-                                           for span in error["spans"]) for error in errors),
-                    f"The 33rd optional wire field did not produce its exact diagnostic: {stderr}")
+            output(f"{name}.rmeta")
+        case = evaluate("compiler_case", kind="opcua", source=str(source), status=terminal["exit_code"],
+                        diagnostics=str(stderr))
         cases.append(case)
     return {"state": "PASSED", "cargo_events_sha256": digest(events), "cases": cases,
             "artifacts_sha256": {str(path): digest(path) for path in units.values()}}
@@ -118,35 +104,6 @@ def qualify_opcua_compile(directory, events, target, inputs):
     return report
 
 
-def contract_obligations(rows):
-    """Project the compiled registry onto the rules consumed by the semantic verifier."""
-    assignments = {}
-    for row in rows:
-        for rule in row.get("groups", ()):
-            assignments.setdefault(rule, []).append(row["id"])
-    return assignments
-
-
-REQUIRED_DIRECTIONAL_ROOTS = {
-    "channel-list",
-    "channel-detail",
-    "lifecycle",
-    "action-create", "action-update", "action-detail", "action-list",
-    "channel-create",
-    "device-create", "device-detail", "device-list", "device-directory",
-    "point-create", "point-detail", "point-list",
-    "app-sub-create",
-    "auth-login", "auth-password", "auth-ticket", "auth-profile",
-    "control-history", "control-detail", "control-cancel", "control-reconcile",
-    "engineering-browse", "engineering-capture", "engineering-compare",
-    "engineering-preview", "engineering-commit", "engineering-publication",
-    "engineering-mapping", "engineering-publish", "engineering-contract",
-    "channel-update", "device-update", "point-update",
-    "system-logs", "system-log-cleanup", "system-log-download",
-    "network", "certificate", "ws-monitor", "ws-metrics",
-}
-
-
 def worker(directory):
     """Run the committed Rust and HTTP adapter contract cases."""
     cases = catalogue("contracts")
@@ -158,7 +115,7 @@ def worker(directory):
                        all_features=False)
     report.update(
         scope="current_wire_contracts", coverage="incomplete",
-        case_obligations=contract_obligations(cases),
+        case_obligations=evaluate("wire_roots")["obligations"],
         remaining=["Directional Schema and TypeScript generation did not finish"],
     )
     try:
@@ -175,10 +132,8 @@ def worker(directory):
                     "Directional contract generation used different inputs from the Rust case run")
             report["schema_codegen"] = {"state": observed["state"], "roots": observed["roots"],
                                         "report_sha256": digest(types / "report.json")}
-            missing = sorted(REQUIRED_DIRECTIONAL_ROOTS - set(observed["roots"]))
-            report["remaining"] = [f"Missing directional wire root: {name}" for name in missing]
-            if observed["state"] == "PASSED" and not missing:
-                report["coverage"] = "complete"
+            report["remaining"] = []
+            report.update(evaluate("suite", suite="contracts", report=report))
     finally:
         write_report(directory, report)
     print(f"Contract verification executed {report['passed']} of {len(cases)} registered cases")

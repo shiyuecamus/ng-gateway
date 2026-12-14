@@ -6,7 +6,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 from build_receipt import build_events
-from check import ROOT, digest, require, unique_object
+from evidence import ROOT, digest, require, unique_object
 
 APIS = {
     "ng_gateway_app": (

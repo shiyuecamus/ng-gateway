@@ -12,7 +12,7 @@ DIRECTORY = Path(__file__).resolve().parent
 sys.path.insert(0, str(DIRECTORY.parent))
 
 from build_receipt import toolchain, workspace_inputs
-from check import ROOT, digest, require
+from evidence import evaluate, ROOT, digest, require
 from command_receipt import command_inputs
 from performance.verify import REGISTRY, live_zero_rules, live_mapping, live_delivery, live_monitor, measurement_timeout
 from execution import retain_summary, run_recorded, run_verifier
@@ -172,6 +172,11 @@ def worker(directory, components):
         })
     require(checkout == checkout_identity() and sources == workspace_inputs(directory / "source-tree-after", required),
             "Source changed during performance verification")
+    if not components and not remaining:
+        try:
+            report["workloads"] = evaluate("gateway_coverage", suite=report["domain"], results=report["host_measurements"])
+        except (ValueError, OSError, subprocess.SubprocessError) as failure:
+            remaining.append(f"Gateway comparison: {failure}")
     report.update(coverage="incomplete" if remaining else "complete", remaining=remaining)
     write_report(directory, report)
     current = retain_summary(SUMMARY_DIR / report["suite"], report)

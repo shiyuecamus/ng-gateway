@@ -41,6 +41,7 @@ use crate::{
     },
     protocol_boundary::{self, Overview},
     sdk_public_paths, test_layout,
+    verify::bindings,
 };
 use anyhow::{anyhow, ensure, Context, Result as AnyhowResult};
 use proc_macro2::{extra, Span, TokenTree};
@@ -730,20 +731,7 @@ fn inspect(
 /// Read all current first-party Cargo sources, including edited and untracked files.
 pub(crate) fn check(root: &Path, inspection: Inspection) -> AnyhowResult<()> {
     let root = root.canonicalize().context("Resolve architecture root")?;
-    let bindings = Command::new("python3.13")
-        .args([
-            "-B",
-            "ng-gateway-xtask/verification/check.py",
-            "--verify-bindings",
-        ])
-        .current_dir(&root)
-        .output()
-        .context("Verify foundation source deliveries")?;
-    ensure!(
-        bindings.status.success(),
-        "foundation source delivery verification failed: {}",
-        String::from_utf8_lossy(&bindings.stderr).trim()
-    );
+    bindings::verify(&root)?;
     let product = Workspace::load(&root)?;
     let semantic = Workspace::load(&root.join("ng-gateway-xtask/semantic"))?;
     let unused_lints = unused_lints(&root)?;

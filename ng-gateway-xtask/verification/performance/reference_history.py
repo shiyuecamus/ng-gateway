@@ -8,7 +8,7 @@ import re
 import subprocess
 import tarfile
 
-from check import ROOT, require
+from evidence import ROOT, require
 
 # Only the original product may authorize a historical replay. Changes to current
 # verification code do not qualify it as that product.

@@ -1,15 +1,17 @@
 //! Register behavior, select the Cargo test executable and require an exact libtest verdict.
-use super::abi::digest;
+use super::{
+    abi::digest,
+    cargo::{self, Target},
+    evidence::read_json,
+};
 use crate::workspace_root;
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use clap::ValueEnum;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
     fs::{self, File},
-    io::{BufRead, BufReader},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
@@ -35,16 +37,16 @@ pub(crate) enum Suite {
 }
 
 #[derive(Serialize)]
-struct Case {
-    package: &'static str,
-    target: &'static str,
-    source: &'static str,
-    id: String,
-    name: &'static str,
+pub(super) struct Case {
+    pub(super) package: &'static str,
+    pub(super) target: &'static str,
+    pub(super) source: &'static str,
+    pub(super) id: String,
+    pub(super) name: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    invariant: Option<&'static str>,
+    pub(super) invariant: Option<&'static str>,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
-    groups: &'static [&'static str],
+    pub(super) groups: &'static [&'static str],
 }
 
 impl Case {
@@ -71,16 +73,6 @@ impl Case {
             groups,
         }
     }
-}
-
-#[derive(Deserialize)]
-struct Target {
-    package: String,
-    target: String,
-    package_id: String,
-    manifest: PathBuf,
-    source: PathBuf,
-    programs: BTreeMap<String, PathBuf>,
 }
 
 #[derive(Serialize)]
@@ -247,7 +239,7 @@ fn obligations(suite: Suite, cases: &[Case]) -> AnyhowResult<()> {
     Ok(())
 }
 
-fn checked(suite: Suite) -> AnyhowResult<Vec<Case>> {
+pub(super) fn checked(suite: Suite) -> AnyhowResult<Vec<Case>> {
     let cases = match suite {
         Suite::Contracts => contracts::cases(),
         Suite::Schema => schema::cases(),
@@ -291,62 +283,6 @@ fn checked(suite: Suite) -> AnyhowResult<Vec<Case>> {
     }
     obligations(suite, &cases)?;
     Ok(cases)
-}
-
-fn artifacts(
-    directory: &Path,
-    targets: &[Target],
-) -> AnyhowResult<BTreeMap<(String, String), PathBuf>> {
-    let build =
-        PathBuf::from(env::var_os("CARGO_TARGET_DIR").context("Missing Cargo target directory")?)
-            .canonicalize()?;
-    let mut paths = BTreeMap::new();
-    let mut finished = false;
-    for line in BufReader::new(File::open(directory.join("cargo-artifacts.stdout"))?).lines() {
-        let row: Value = serde_json::from_str(&line?)?;
-        ensure!(!finished, "Output after Cargo completed");
-        if row["reason"] == "build-finished" {
-            ensure!(row["success"] == true, "Test build failed");
-            finished = true;
-        }
-        if row["reason"] != "compiler-artifact" || row["profile"]["test"] != true {
-            continue;
-        }
-        let Some(executable) = row["executable"].as_str() else {
-            continue;
-        };
-        for target in targets {
-            if row["package_id"] != target.package_id
-                || row["target"]["src_path"].as_str() != target.source.to_str()
-            {
-                continue;
-            }
-            ensure!(
-                row["manifest_path"].as_str() == target.manifest.to_str(),
-                "Unexpected test package manifest"
-            );
-            let path = PathBuf::from(executable);
-            ensure!(
-                path.is_file()
-                    && path.canonicalize()? == path
-                    && path.starts_with(&build)
-                    && path
-                        .parent()
-                        .is_some_and(|dir| dir.ends_with("release/deps")),
-                "Unbound test executable"
-            );
-            let key = (target.package.clone(), target.target.clone());
-            ensure!(
-                paths.insert(key, path.clone()).is_none_or(|p| p == path),
-                "Multiple test artifacts"
-            );
-        }
-    }
-    ensure!(
-        finished && paths.len() == targets.len(),
-        "Missing or unsuccessful Cargo test outputs"
-    );
-    Ok(paths)
 }
 
 fn invoke(
@@ -396,7 +332,7 @@ fn invoke(
     Ok((state, fs::read_to_string(stdout)?))
 }
 
-fn passed(log: &str, name: &str) -> bool {
+pub(crate) fn passed(log: &str, name: &str) -> bool {
     let mut started = false;
     let mut labelled = false;
     let mut ok = false;
@@ -404,8 +340,8 @@ fn passed(log: &str, name: &str) -> bool {
     let prefix = format!("test {name} ... ");
     let panic = format!("test {name} - should panic ... ");
     for line in log.lines() {
-        if line == "running 1 test" {
-            if started {
+        if line.starts_with("running ") && (line.ends_with(" test") || line.ends_with(" tests")) {
+            if line != "running 1 test" || started {
                 return false;
             }
             started = true;
@@ -418,6 +354,8 @@ fn passed(log: &str, name: &str) -> bool {
             }
             labelled = true;
             ok = tail == "ok";
+        } else if line.starts_with("test ") && line.contains(" ... ") {
+            return false;
         } else if line == "ok" && labelled && !finished {
             if ok {
                 return false;
@@ -445,9 +383,39 @@ pub(super) fn run(suite: Suite, run_dir: Option<PathBuf>) -> AnyhowResult<()> {
         return Ok(());
     };
     let directory = directory.canonicalize()?;
-    let targets: Vec<Target> =
-        serde_json::from_reader(File::open(directory.join("bindings.json"))?)?;
-    let paths = artifacts(&directory, &targets)?;
+    let build = PathBuf::from(env::var_os("CARGO_TARGET_DIR").context("Missing Cargo target")?)
+        .canonicalize()?;
+    let outputs: PathBuf = read_json(&directory.join("product-root.json"))?;
+    ensure!(
+        outputs == build
+            || (outputs.starts_with(&build)
+                && outputs.canonicalize()? == outputs
+                && outputs.ends_with("artifacts")),
+        "Unexpected product directory"
+    );
+    let keys = cases
+        .iter()
+        .map(|case| (case.package.to_owned(), case.target.to_owned()))
+        .collect();
+    let mut targets = cargo::targets(
+        &workspace_root()?,
+        &directory.join("cargo-metadata.stdout"),
+        keys,
+    )?;
+    let events = cargo::events(&directory.join("cargo-artifacts.stdout"))?;
+    let binaries = cargo::programs(&events, &outputs)?;
+    for unit in &mut targets {
+        if let Some(programs) =
+            binaries.get(unit.manifest.to_str().context("Invalid manifest path")?)
+        {
+            unit.programs.clone_from(programs);
+        }
+    }
+    let all = !matches!(
+        suite,
+        Suite::Contracts | Suite::Lifecycle | Suite::Collection | Suite::Delivery
+    ) || outputs != build;
+    let paths = cargo::artifacts(&events, &targets, &build, all)?;
     let mut inventory = BTreeMap::new();
     for t in &targets {
         let key = (t.package.clone(), t.target.clone());

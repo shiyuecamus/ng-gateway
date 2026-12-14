@@ -11,7 +11,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from check import ROOT, digest, require
+from evidence import ROOT, digest, require
 from fixture_inputs import materialize
 
 FIXTURE = ROOT / "ng-gateway-xtask/tests/fixtures/policy/CT007/directional_schema"

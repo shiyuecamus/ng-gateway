@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from build_receipt import input_paths, source_identity, workspace_inputs
-from check import ROOT, digest, require
+from evidence import ROOT, digest, require
 from catalogue import read_json
 from execution import execute, save
 from performance.collection_prepare import SCOPE, verify_preparation_pairs

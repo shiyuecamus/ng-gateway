@@ -15,12 +15,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from build_receipt import source_identity, workspace_inputs
 from performance.paired_receipt import REFERENCE
-from check import ROOT, digest, gate_source_items, require, source_bindings_identity
+from evidence import ROOT, digest, require, evaluate
 from catalogue import read_json
+from checkout import checkout_identity
 from command_receipt import command_inputs, compact_performance
-from execution import MAXIMUM_LOG_BYTES, WORKER_ROOT_ENV, run_recorded, run_verifier, save
+from execution import MAXIMUM_LOG_BYTES, WORKER_ROOT_ENV, retain_summary, run_recorded, run_verifier, save
 from performance import collection_prepare
-from performance.ingress import distribution
 from performance.observe_delivery import (
     RECEIPT as DELIVERY_RECEIPT, ROUND_TIMEOUT_SECONDS as DELIVERY_TIMEOUT_SECONDS, SCOPES as DELIVERY_SCOPES,
     WORK_DIRECTORY as DELIVERY_DIRECTORY, paired_delivery, shapes as delivery_shapes, verify_delivery,
@@ -84,7 +84,7 @@ def trials(records):
                 measurements[(*coordinate[:2], stage)].append(value)
     require(not expected, f"Missing {len(expected)} required mapping samples")
     return [{"point_count": points, "trial": trial, "stage": stage,
-             "observations": len(samples), **distribution(samples)}
+             "observations": len(samples), **evaluate("gateway", kind="distribution", samples=samples)}
             for (points, trial, stage), samples in sorted(measurements.items())]
 
 
@@ -405,6 +405,7 @@ def worker(directory, *, suite="foundation"):
     """Measure the registered dynamic-host workload matrix for the named product stage."""
     require(suite in ("foundation", "lifecycle"), "Unknown performance stage")
     registry = read_json(REGISTRY)
+    before = checkout_identity()
     required = command_inputs("performance")
     if suite == "lifecycle":
         required = set(required) | {
@@ -412,7 +413,7 @@ def worker(directory, *, suite="foundation"):
             LIFECYCLE_CANCELLATION_POLICY, RESUME_SCRIPT,
         }
     sources = workspace_inputs(directory / "source-tree-before", required)
-    bindings = source_bindings_identity()
+    bindings = evaluate("bindings")["sha256"]
     if origin := os.environ.get(RESUME_ENV):
         require(suite == "lifecycle", "Only lifecycle can resume a failed 1,000/100 cohort")
         require(not any(os.environ.get(name) for name in (
@@ -429,9 +430,9 @@ def worker(directory, *, suite="foundation"):
     summaries = trials(measurement)
     require(binary_sha == digest(executable)
             and sources == workspace_inputs(directory / "source-tree-after", required)
-            and bindings == source_bindings_identity(),
+            and bindings == evaluate("bindings")["sha256"],
             "SDK mapping performance inputs changed during measurement")
-    items, _ = gate_source_items("performance", {})
+    items, _ = evaluate("source_observations", gate="performance", observed={})
     index = os.environ.get(RECEIPT_ENV)
     paired = None
     live, zero_remaining = live_zero_rules(directory, registry, sources, suite=suite)
@@ -486,7 +487,7 @@ def worker(directory, *, suite="foundation"):
         else:
             remaining.append(f"Missing complete paired observations for {workload}")
     require(sources == workspace_inputs(directory / "source-tree-completed", required)
-            and bindings == source_bindings_identity(), "Current performance inputs changed during paired observations")
+            and bindings == evaluate("bindings")["sha256"], "Current performance inputs changed during paired observations")
     if suite == "lifecycle" and dirty is not None:
         for row in dirty["observations"]:
             if row["scope"] == "fixed_dirty" and row.get("baseline_status") != "limited":
@@ -497,7 +498,25 @@ def worker(directory, *, suite="foundation"):
                               f"{decision['pairs_at_minimum']}/{decision['matched_pairs']} pairs at floor"
                               if decision else "missing decision")
                     remaining.append(f"fixed_dirty {row['points']}/{row['changed']}: MQTT confirmation {detail}")
+    from performance.matrix import measured_round
+    results = {"zero_rules": live, "collection_prepare": preparation, "mapped_json": mapping,
+               "delivery": delivery, "websocket": monitor, "snapshot": snapshot, "native_abi": native_abi, "dirty": dirty}
+    results = {key: compact_performance(value, round_projection=measured_round) for key, value in results.items()}
+    workloads = []
+    if not remaining:
+        try:
+            workloads = evaluate("gateway_coverage", suite=suite, results=results)
+        except (OSError, ValueError, subprocess.SubprocessError) as failure:
+            remaining.append(f"Gateway comparison: {failure}")
     coverage = "incomplete" if remaining else "complete"
+    measured = checkout_identity()
+    require(measured == before, "Checkout changed during the gateway measurement")
+    retain_summary(ROOT / "target" / f"{suite}-performance/gateway", {
+        "domain": suite, "suite": "gateway", "coverage": coverage, "remaining": remaining,
+        "checkout": measured, "cargo_lock_sha256": sources["Cargo.lock"], "profile": "release",
+        "artifact_sha256": binary_sha, "cargo_events_sha256": digest(events), "workloads": workloads,
+        "source_sha256": source_identity(sources), "host_measurements": results,
+    })
     if coverage == "complete":
         receipts = {
             ZERO_SCOPE: ZERO_RECEIPT, collection_prepare.SCOPE: collection_prepare.LOCAL_RECEIPT,

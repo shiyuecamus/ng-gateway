@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 
 POLICY = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(POLICY))
-from check import ROOT, digest, require, unique_object
+from evidence import ROOT, digest, require, unique_object
 from build_receipt import source_identity
 from performance.paired_receipt import FROZEN_ABI_HEADER, approved_baseline, inside, source_input
 
