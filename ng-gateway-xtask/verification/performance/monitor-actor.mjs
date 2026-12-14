@@ -1,6 +1,8 @@
 import { once } from 'node:events';
 import { setTimeout as sleep } from 'node:timers/promises';
 
+import { referenceReader } from './archive/observer.mjs';
+
 const POINT_KEY = 'slow-sink-register';
 const MAX_BATCHES = 192;
 
@@ -10,7 +12,7 @@ export function monitorRequestId(role, number) {
     throw new RangeError('Unexpected monitor reader ordinal');
   }
   switch (role) {
-    case 'baseline': return 'phase01-' + number;
+    case 'baseline': return referenceReader(number);
     case 'candidate': return 'foundation-' + number;
     default: throw new Error('Unknown monitor observer role');
   }

@@ -8,6 +8,7 @@ use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs,
     path::Path,
 };
 
@@ -84,6 +85,7 @@ pub(super) fn browser(request: &Value) -> AnyhowResult<Value> {
         .context("Missing expected journeys")?;
     let mut pending = vec![&report];
     let mut actual = 0;
+    let mut executed = BTreeMap::new();
     while let Some(suite) = pending.pop() {
         if let Some(groups) = suite.get("suites") {
             pending.extend(groups.as_array().context("Invalid Playwright group")?);
@@ -104,6 +106,14 @@ pub(super) fn browser(request: &Value) -> AnyhowResult<Value> {
                         "Skipped, failed or retried journey: {}",
                         spec["title"]
                     );
+                    let id = spec["id"].as_str().context("No Playwright test ID")?;
+                    let proof = json!({"file":spec["file"],"line":spec["line"],"title":spec["title"],"status":outcomes[0]["status"],"retry":outcomes[0]["retry"]});
+                    ensure!(
+                        !id.is_empty()
+                            && outcomes[0]["retry"] == 0
+                            && executed.insert(id, proof).is_none(),
+                        "Repeated Playwright journey {id}"
+                    );
                     actual += 1;
                 }
             }
@@ -118,6 +128,49 @@ pub(super) fn browser(request: &Value) -> AnyhowResult<Value> {
             && report["errors"] == json!([]),
         "Incomplete browser journey inventory"
     );
+
+    if expected == 90 {
+        let declared = Path::new(
+            request["inventory"]
+                .as_str()
+                .context("Missing independent Playwright discovery")?,
+        );
+        let listing: Value = read_json(declared)?;
+        ensure!(
+            listing["errors"] == json!([]),
+            "Failed Playwright discovery"
+        );
+        let mut pending = vec![&listing];
+        let mut seen = BTreeSet::new();
+        while let Some(suite) = pending.pop() {
+            if let Some(groups) = suite.get("suites") {
+                pending.extend(groups.as_array().context("Invalid discovered group")?);
+            }
+            if let Some(specs) = suite.get("specs") {
+                for spec in specs.as_array().context("Invalid discovered tests")? {
+                    let id = spec["id"].as_str().context("Missing discovered ID")?;
+                    let row = executed
+                        .get(id)
+                        .with_context(|| format!("Missing Playwright journey {id}"))?;
+                    ensure!(
+                        seen.insert(id)
+                            && spec["tests"]
+                                .as_array()
+                                .is_some_and(|tests| tests.len() == 1)
+                            && ["file", "line", "title"].iter().all(|&k| row[k] == spec[k]),
+                        "Repeated or substituted journey: {id}"
+                    );
+                }
+            }
+        }
+        ensure!(
+            seen.len() == executed.len(),
+            "Extra journeys not in the current checkout"
+        );
+        return Ok(
+            json!({"executed":actual,"report_sha256":digest(path)?,"journeys":executed,"inventory_sha256":digest(declared)?}),
+        );
+    }
     Ok(json!({"executed":actual,"report_sha256":digest(path)?}))
 }
 
@@ -376,6 +429,120 @@ pub(super) fn external(suite: &str, raw: &Value) -> AnyhowResult<Value> {
         _ => anyhow::bail!("Unknown external suite {suite}"),
     }
     Ok(Value::Null)
+}
+
+pub(super) fn registered(name: &str, report: &Value) -> AnyhowResult<()> {
+    let suite = match name {
+        "collection" => Suite::Collection,
+        "delivery" => Suite::Delivery,
+        "lifecycle" => Suite::Lifecycle,
+        _ => anyhow::bail!("Unknown system scope {name}"),
+    };
+    let expected = cases::checked(suite)?;
+    let actual = report["component_cases"]
+        .as_object()
+        .context("Missing system coordinates")?;
+    ensure!(
+        actual.len() == expected.len()
+            && !actual.is_empty()
+            && report["passed"] == actual.len()
+            && report["component_passed"] == actual.len()
+            && report["failed_cases"] == json!({})
+            && report["missing_source_scenarios"] == json!([]),
+        "Incomplete {name} cases"
+    );
+    let mut images = BTreeMap::new();
+    for case in expected {
+        let row = actual
+            .get(&case.id)
+            .with_context(|| format!("Missing {name} case {}", case.id))?;
+        let image = &row["artifact_sha256"];
+        ensure!(
+            row["state"] == "PASSED"
+                && valid_hash(image)
+                && row["package"] == case.package
+                && row["target"] == case.target
+                && row["name"] == case.name
+                && row["source"] == case.source
+                && images
+                    .insert((case.package, case.target), image)
+                    .is_none_or(|previous| previous == image),
+            "Wrong or unsuccessful {name} coordinate or product: {}",
+            case.id
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn journeys_receipt(root: &Path, data: &Value) -> AnyhowResult<()> {
+    let path = root.join("ng-gateway-ui/apps/web-antd/tests/e2e");
+    let mut files = BTreeSet::new();
+    for item in fs::read_dir(path)? {
+        let item = item?;
+        let name = item
+            .file_name()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("Invalid spec name"))?;
+        if name.ends_with(".spec.ts") {
+            ensure!(item.file_type()?.is_file(), "Invalid browser input {name}");
+            files.insert(name);
+        }
+    }
+    let receipts = data["journeys"]
+        .as_object()
+        .context("Missing browser journey identities")?;
+    ensure!(
+        valid_hash(&data["inventory_sha256"])
+            && receipts.len() == 90
+            && data["executed"] == receipts.len()
+            && data["stats"]["expected"] == receipts.len()
+            && files.len() == 37
+            && data["files"] == json!(files)
+            && data["stats"]["flaky"] == 0
+            && data["stats"]["skipped"] == 0
+            && data["stats"]["unexpected"] == 0,
+        "Incomplete Playwright inventory"
+    );
+    let mut seen = BTreeSet::new();
+    for (id, row) in receipts {
+        let file = row["file"].as_str().context("No journey owner")?;
+        ensure!(
+            !id.is_empty()
+                && files.contains(file)
+                && row["status"] == "passed"
+                && row["retry"] == 0
+                && row["line"].as_u64().is_some_and(|n| n > 0)
+                && row["title"].as_str().is_some_and(|t| !t.is_empty()),
+            "Unbound, skipped or retried Playwright journey {id}"
+        );
+        seen.insert(file.to_owned());
+    }
+    ensure!(files == seen, "Missing browser spec");
+    let runtime = &data["protocol_runtime"];
+    let required = root.join("ng-gateway-xtask/verification/system/requirements.txt");
+    let pins = fs::read_to_string(&required)?;
+    ensure!(
+        valid_hash(&runtime["interpreter_sha256"])
+            && runtime["requirements_sha256"] == digest(&required)?
+            && runtime["proxy_sha256"]
+                == digest(
+                    &root.join(
+                        "ng-gateway-protocols/iec61850/tests/fixtures/run_named_type_proxy.py"
+                    )
+                )?,
+        "Unbound OPC UA or MMS interpreter"
+    );
+    for name in ["asyncua", "pyasn1"] {
+        let version = runtime["versions"][name]
+            .as_str()
+            .context("Missing peer dependency")?;
+        ensure!(
+            pins.lines()
+                .any(|line| line == format!("{name}=={version}")),
+            "Unpinned peer dependency: {name}"
+        );
+    }
+    Ok(())
 }
 
 pub(super) fn evaluate(name: &str, report: &Value) -> AnyhowResult<Value> {

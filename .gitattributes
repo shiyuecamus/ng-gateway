@@ -1,0 +1,8 @@
+# Preserve upstream IEC Code Components byte for byte in both clones and source archives.
+ng-gateway-protocols/iec61850/assets/**/*.xsd -text -merge whitespace=cr-at-eol
+ng-gateway-protocols/iec61850/assets/**/*.xml -text -merge whitespace=cr-at-eol
+ng-gateway-protocols/iec61850/assets/scl/*/history*.txt -text -merge whitespace=cr-at-eol
+
+# These upstream crate members have CRLF bytes and an existing LF Git blob.
+third-party/futures-intrusive/benches/utils/mod.rs text eol=crlf
+third-party/sea-orm/src/tests_cfg/basic_schema.svg text eol=crlf

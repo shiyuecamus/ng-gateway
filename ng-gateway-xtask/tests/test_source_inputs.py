@@ -18,8 +18,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "verification"))
 from system.identity_template_proof import digest
 from architecture.non_module_sources import (CONTRACT_REPLAY, CONTRACT_WORKER, IDENTITY, TEMPLATE,
                                 identity, opcua_fixtures)
+from performance.reference_history import reference_feature
 from performance import observe_dirty, observe_zero_rules
-from performance.paired_receipt import FROZEN_OBSERVATION_FEATURE
 from performance.frozen_observations import frozen_runner_paths, frozen_sampling_contract, verify_sampling_sources
 from performance.stage_observer import (
     PRODUCT_REVISION, TOOLS_REVISION, TOOL_WORKLOAD_BLOB, apply as stage_observer,
@@ -183,7 +183,7 @@ class BaselineObserver(unittest.TestCase):
         self.assertEqual(set(staged["before_sha256"]), set(OBSERVER_INPUTS))
         self.assertEqual(set(staged["after_sha256"]), {*OBSERVER_INPUTS, OBSERVER})
         bin_manifest = "ng-gateway-bin/Cargo.toml"
-        _, feature = FROZEN_OBSERVATION_FEATURE.split("/", 1)
+        _, feature = reference_feature().split("/", 1)
         self.assertEqual(tomllib.loads((self.root / bin_manifest).read_text())["features"][feature],
                          [f"ng-gateway-core/{feature}"])
         core_manifest = "ng-gateway-core/Cargo.toml"

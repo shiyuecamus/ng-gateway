@@ -13,6 +13,7 @@ alwaysApply: true
 - 历史只留结果摘要。需要活过 `cargo clean` 时，写到 `ng-gateway-xtask/verification/results/<suite>/current-results.json`；替换前最多把旧文件改名为 `previous-results.json`。
 - 工程文档不把 `target/` 或 `roadmap/` 路径写成通过条件。旧链接是历史记录，复现就重跑正式入口。
 - 磁盘不足时，确认没有 Cargo 正在写 `target/`，执行 `cargo clean` 后重试原命令。开发机 Cargo 并行度不超过 `-j 2`。
+- 遵守 [浏览器验收规范](../../ng-gateway-xtask/verification/README.md#浏览器验收)。交互排查优先用 Codex 内置浏览器。正式测试使用 Playwright 随附的 Chromium Headless Shell，禁止探测或回退到个人 Chrome。系统 Chrome 仅用于显式兼容性测试。隔离每次运行的临时资料，所有退出路径均回收本次进程和目录。
 
 ```bash
 # 隔离探针：结束即删

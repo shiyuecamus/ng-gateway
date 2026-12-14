@@ -10,11 +10,12 @@ import sys
 import tarfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from performance.reference_history import reference_feature
 from build_receipt import build_events, source_identity
 from evidence import ROOT, digest, require
 from performance import observe_dirty as dirty
 from performance import observe_zero_rules as zero
-from performance.paired_receipt import FROZEN_ABI_HEADER, FROZEN_OBSERVATION_FEATURE, inside, read_receipt, source_input
+from performance.paired_receipt import FROZEN_ABI_HEADER, inside, read_receipt, source_input
 from performance.stage_observer import (
     PRODUCT_REVISION, PRODUCT_WORKLOAD_BLOB, TOOLS_REVISION, TOOL_WORKLOAD_BLOB,
     baseline_sources, current_recipe, frozen_workloads, git,
@@ -159,9 +160,9 @@ def replay_fixed(directory, registry):
             and all(digest(checkout / name) == sha for name, sha in staged.items()),
             "The retained fixed-change run lost the original reference sources")
     old = zero.verify_build(work.parent / "original-build", checkout, work.parent / "cargo-target",
-                            (FROZEN_OBSERVATION_FEATURE,), dirty.IMAGES, index["products"]["baseline"])
+                            (reference_feature(),), dirty.IMAGES, index["products"]["baseline"])
     current = zero.verify_build(work / "candidate-build", ROOT, ROOT / "target",
-                                (FROZEN_OBSERVATION_FEATURE,), dirty.IMAGES, index["products"]["candidate"])
+                                (reference_feature(),), dirty.IMAGES, index["products"]["candidate"])
     dirty.compare_builds({"baseline": old, "candidate": current}, registry, archived=True)
     for name in ("peer", "validator"):
         zero.verified_reference(index["inputs"][name])

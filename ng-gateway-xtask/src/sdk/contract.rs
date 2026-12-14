@@ -105,7 +105,9 @@ impl Contract {
         let abi = fs::read_to_string(sdk.join(header))?;
         let rust = fs::read_to_string(sdk.join("src/ffi/abi.rs"))?;
         ensure!(
-            major > 0 && abi.contains(&format!("ng_gateway_plugin_v{major}(")),
+            major > 0
+                && *header == format!("abi/ng_gateway_plugin_v{major}.h")
+                && abi.contains(&format!("ng_gateway_plugin_v{major}(")),
             "Missing SDK entry"
         );
         let parts = version
@@ -126,12 +128,25 @@ impl Contract {
         ] {
             ensure!(
                 abi.lines()
-                    .any(|line| line == format!("#define {label} {value}"))
+                    .filter(|line| line.starts_with(&format!("#define {label} ")))
+                    .eq([format!("#define {label} {value}")])
                     && rust
                         .lines()
                         .any(|line| line.starts_with(&format!("pub const {label}:"))
                             && line.ends_with(&format!("= {value};"))),
                 "SDK contract mismatch: {label}"
+            );
+        }
+        for package in PACKAGES {
+            let manifest = fs::read_to_string(root.join(package).join("Cargo.toml"))?
+                .parse::<DocumentMut>()?;
+            let identity = manifest
+                .get("package")
+                .context("Missing SDK crate identity")?;
+            ensure!(
+                identity.get("name").and_then(|field| field.as_str()) == Some(package)
+                    && identity.get("version").and_then(|field| field.as_str()) == Some(&version),
+                "SDK package identity mismatch: {package}"
             );
         }
         Ok(Self {
@@ -217,6 +232,11 @@ impl Contract {
         }
         Ok(())
     }
+}
+
+pub(crate) fn identity(root: &Path) -> AnyhowResult<Value> {
+    let sdk = Contract::read(root)?;
+    Ok(json!({"version":sdk.version,"abi":sdk.major,"header":sdk.header,"packages":PACKAGES}))
 }
 
 pub(super) fn check(root: &Path) -> AnyhowResult<()> {

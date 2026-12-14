@@ -1,6 +1,7 @@
 """Bind later foundation verification decisions to the unchanged released product."""
 
-from hashlib import file_digest
+from hashlib import file_digest, sha256
+import json
 from io import BytesIO
 import os
 from pathlib import Path
@@ -8,7 +9,25 @@ import re
 import subprocess
 import tarfile
 
-from evidence import ROOT, require
+from evidence import ROOT, require, unique_object
+
+
+def ingress_manifest():
+    """Decode immutable field names at the archive boundary, never during module import."""
+    raw = (Path(__file__).resolve().parent / "archive/ingress.json").read_bytes()
+    require(sha256(raw).hexdigest() == "3aff0c30bd3fea1ceeeaa26cdb1954399a79e766095d1c24c9bd4b907474614d",
+            "Frozen ingress feature manifest changed")
+    data = json.loads(raw, object_pairs_hook=unique_object)
+    data["product_revision"] = data.pop("p01_product_revision")
+    data["baseline_commit"] = data.pop("p00_commit")
+    return data
+
+
+def reference_feature():
+    feature, = ingress_manifest()["cargo_features"]
+    require(feature.startswith("ng-gateway-bin/"), "Reference feature belongs to another binary")
+    return feature
+
 
 # Only the original product may authorize a historical replay. Changes to current
 # verification code do not qualify it as that product.

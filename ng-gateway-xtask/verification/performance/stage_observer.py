@@ -15,6 +15,7 @@ POLICY = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(POLICY))
 from evidence import ROOT, digest, require, unique_object
 from build_receipt import source_identity
+from performance.reference_history import ingress_manifest
 from performance.paired_receipt import FROZEN_ABI_HEADER, approved_baseline, inside, source_input
 
 PRODUCT_REVISION = "f96e681e65d67238898affaa2caae858a83c048b"
@@ -70,13 +71,10 @@ def current_recipe(workloads):
 def archived_ingress():
     """Read a fixed reference overlay and bind its authored preimage and measured postimage."""
     directory = Path(__file__).resolve().with_name("archive")
-    raw = (directory / "ingress.json").read_bytes()
-    require(sha256(raw).hexdigest() == "3aff0c30bd3fea1ceeeaa26cdb1954399a79e766095d1c24c9bd4b907474614d",
-            "Frozen ingress feature manifest changed")
-    archived = json.loads(raw, object_pairs_hook=unique_object)
+    archived = ingress_manifest()
     require(archived["schema_version"] == 1 and archived["verification_revision"] == TOOLS_REVISION
-            and archived["p01_product_revision"] == PRODUCT_REVISION
-            and archived["p00_commit"] == approved_baseline(current_recipe(frozen_workloads(TOOLS_REVISION, TOOL_WORKLOAD_BLOB))),
+            and archived["product_revision"] == PRODUCT_REVISION
+            and archived["baseline_commit"] == approved_baseline(current_recipe(frozen_workloads(TOOLS_REVISION, TOOL_WORKLOAD_BLOB))),
             "The original ingress overlay belongs to a different Git tree")
     before, after = archived["before_sha256"], archived["after_sha256"]
     require(set(before) == INGRESS_PREIMAGES

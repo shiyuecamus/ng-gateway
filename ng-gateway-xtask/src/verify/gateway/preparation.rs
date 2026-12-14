@@ -1,5 +1,5 @@
 //! Bind host coverage, C callback ordinals and first use to one preparation identity.
-use super::{distribution, number, total};
+use super::{distribution, number, total, ReferenceProtocol};
 use crate::verify::evidence::records;
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde_json::{json, Value};
@@ -92,9 +92,9 @@ fn read(
 ) -> AnyhowResult<BTreeMap<u64, Plan>> {
     let mut plans = BTreeMap::<u64, Plan>::new();
     let schema = if candidate {
-        "ng-gateway.foundation.collection-prepare.v2"
+        "ng-gateway.foundation.collection-prepare.v2".to_owned()
     } else {
-        "ng-gateway.p01.collection-prepare.v1"
+        ReferenceProtocol::read()?.preparation_schema
     };
     let fields = if candidate {
         format!("{FIELDS}\tcallback_ordinal")
@@ -104,7 +104,7 @@ fn read(
     records(path, |line, text| {
         if line < 3 {
             ensure!(
-                text == if line == 1 { schema } else { &fields },
+                text == if line == 1 { &schema } else { &fields },
                 "Unexpected preparation trace schema"
             );
             return Ok(());

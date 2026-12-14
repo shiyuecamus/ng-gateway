@@ -45,7 +45,7 @@ SHA256 = re.compile(r"[0-9a-f]{64}")
 RUST_INPUTS_COMMAND = (
     "git", "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--",
     "*.rs", "*Cargo.toml", "*Cargo.lock", ".cargo/config", ".cargo/config.toml",
-    "rust-toolchain.toml",
+    "rust-toolchain.toml", ".gitattributes", "ng-gateway-protocols/iec61850/assets",
 )
 
 

@@ -1,11 +1,55 @@
 //! Evaluate actual profile windows. A missing or repeated trial is never a sample.
+use super::{cargo, evidence::valid_hash};
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{self, Read},
+    env,
+    path::{Path, PathBuf},
 };
+
+pub(super) fn profilers(root: &Path, facts: &Value) -> AnyhowResult<Value> {
+    let inputs: &[(&str, &str)] = match facts["domain"].as_str() {
+        Some("collection") => &[("state", "ng-gateway-core")],
+        Some("delivery") => &[
+            ("northward", "ng-gateway-core"),
+            ("codec", "ng-gateway-northward-codec"),
+            ("ws", "ng-gateway-web"),
+        ],
+        _ => anyhow::bail!("Unknown component measurement domain"),
+    };
+    let target = env::var_os("CARGO_TARGET_DIR")
+        .map_or_else(|| root.join("target"), PathBuf::from)
+        .canonicalize()?;
+    let metadata = Path::new(
+        facts["metadata"]
+            .as_str()
+            .context("Missing profiler metadata")?,
+    );
+    let stream = Path::new(
+        facts["events"]
+            .as_str()
+            .context("Missing profiler events")?,
+    );
+    let units = cargo::targets(
+        root,
+        metadata,
+        inputs
+            .iter()
+            .map(|(_, package)| (package.to_string(), "lib".to_owned()))
+            .collect(),
+    )?;
+    let events = cargo::events(stream)?;
+    let mut programs = cargo::artifacts(&events, &units, &target.join("measurement/deps"), false)?;
+    let mut images = json!({});
+    for &(name, package) in inputs {
+        images[name] = json!(programs
+            .remove(&(package.to_owned(), "lib".to_owned()))
+            .context("Missing profiler product")?);
+    }
+    Ok(images)
+}
 
 const TRIALS: usize = 5;
 
@@ -17,7 +61,8 @@ enum Domain {
 }
 
 #[derive(Deserialize)]
-struct Input {
+#[serde(deny_unknown_fields)]
+pub(super) struct Input {
     domain: Domain,
     rows: Vec<Value>,
     processes: BTreeMap<String, Vec<Value>>,
@@ -159,7 +204,93 @@ fn delivery_trial(name: &str, r: &Value) -> AnyhowResult<()> {
     Ok(())
 }
 
-fn summarize(input: Input) -> AnyhowResult<Value> {
+const STATE: &str =
+    "p50_ns p95_ns p99_ns max_ns ops_per_sec retained_bytes_peak post_drop_leak_bytes";
+const DIRTY: &str = "iterations cow_copied_bytes_max words_scanned_per_drain";
+const MONITOR:&str="subscribers serializations_total serializations_per_tick tick_p50_ns tick_p95_ns tick_p99_ns ops_per_sec post_drop_leak_bytes";
+type Axes = [Option<u64>; 4];
+
+fn fields(suite: &str, name: &str, axes: Axes) -> AnyhowResult<&'static [&'static str]> {
+    Ok(match (suite,name,axes) {
+        ("state","fixed_1_dirty_scale_devices",[Some(100|1000|10000|50000|100000),Some(64),Some(1),None]) |
+        ("state","fixed_1_dirty_scale_points",[Some(1),Some(64|1024|16384|100000),Some(1),None]) => &[STATE,DIRTY,"retained_bytes_steady"],
+        ("state","sparse_update",[Some(1),Some(1000),Some(1),None]) |
+        ("state","full_page_update",[Some(1),Some(1000),Some(64),None]) |
+        ("state","full_channel_update",[Some(1),Some(1000),Some(1000),None]) => &[STATE,DIRTY],
+        ("state","long_payload_and_old_reader",[None,None,None,Some(32768)])=>&[STATE,"iterations"],
+        ("state","config_churn_concurrent_readers",[None,None,None,None])=>&[STATE,"reloads concurrent_reads torn_reads"],
+        ("northward","sink_fanout_1"|"sink_fanout_4"|"sink_fanout_16",_)=>&["sinks updates batches_built total_deliveries shared_arc_ptr_verified route_lookup_p50_ns route_lookup_p99_ns batch_build_p50_ns batch_build_p99_ns fanout_p50_ns fanout_p95_ns fanout_p99_ns ops_per_sec peak_retained_bytes post_drop_leak_bytes"],
+        ("northward","slow_sink_isolation_4"|"slow_sink_isolation_16",_)=>&["sinks healthy_sinks healthy_deliveries healthy_expected healthy_blocked_events healthy_p50_ns healthy_p99_ns ops_per_sec degraded_retry_timers_max degraded_retry_timers_bound"],
+        ("northward","group_fair_and_retry_index",_)=>&["small_devices_before_large_finishes retry_timers_active retry_due_probe_p50_ns retry_due_probe_p99_ns ops_per_sec"],
+        ("northward","route_churn_and_fencing",_)=>&["churn_ops concurrent_reads torn_reads obsolete_acks_rejected ops_per_sec post_drop_leak_bytes"],
+        ("northward","observation_multi_version_delta",_)=>&["unchanged_p50_ns unchanged_p99_ns delta_2pt_p50_ns delta_2pt_p99_ns delta_emitted_points snapshot_fallback_triggered post_drop_leak_bytes"],
+        ("codec","d2_borrowed_vs_owned_1000",_)=>&["samples wire_bytes owned_p50_ns owned_p99_ns borrowed_p50_ns borrowed_p99_ns speedup json_byte_identical iterations owned_allocations owned_allocated_bytes borrowed_allocations borrowed_allocated_bytes"],
+        ("codec","compiled_envelope_json_64"|"compiled_kv_64"|"compiled_timeseries_rows_64"|"compiled_mapped_json_64"|"compiled_mapped_json_256",_)=>&["samples compile_count template_p99_ns encode_p50_ns encode_p95_ns encode_p99_ns ops_per_sec output_bytes throughput_mb_per_sec peak_retained_bytes post_drop_leak_bytes"],
+        ("ws","ws_sparse_delta_0"|"ws_sparse_delta_1"|"ws_sparse_delta_32"|"ws_sparse_delta_128"|"ws_full_snapshot_0"|"ws_full_snapshot_1"|"ws_full_snapshot_32"|"ws_full_snapshot_128",_)=>&[MONITOR,"points ticks cache_hits_total body_bytes peak_retained_bytes"],
+        ("ws","ws_policy_churn_128",_)=>&[MONITOR,"distinct_projections policy_rotations"],
+        _=>anyhow::bail!("Unregistered performance coordinate: {suite}/{name} {axes:?}"),
+    })
+}
+
+fn sample_fields(suite: &str, name: &str, axes: Axes, row: &Value) -> AnyhowResult<()> {
+    for field in fields(suite, name, axes)?
+        .iter()
+        .flat_map(|names| names.split_ascii_whitespace())
+    {
+        let valid = match field {
+            "shared_arc_ptr_verified" | "json_byte_identical" | "snapshot_fallback_triggered" => {
+                row[field].is_boolean()
+            }
+            "ops_per_sec" | "throughput_mb_per_sec" | "speedup" | "serializations_per_tick" => {
+                number(&row[field]).is_ok()
+            }
+            _ => row[field].is_u64(),
+        };
+        ensure!(
+            valid,
+            "{suite}/{name} {axes:?} trial {}: invalid measurement {field}",
+            row["run"]
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn inspect(record: &Value, domain: &str) -> AnyhowResult<()> {
+    let observed = &record["trials"];
+    ensure!(
+        observed["domain"] == domain
+            && record["profile"] == "measurement"
+            && record["runs_per_coordinate"] == TRIALS,
+        "Wrong performance profile or trial domain"
+    );
+    let result = summarize(serde_json::from_value(observed.clone())?)?;
+    ensure!(
+        result["failures"] == json!([])
+            && record["measurements"] == result["summary"]
+            && record["process_cpu_and_rss"] == result["usage"],
+        "Recomputed {domain} samples differ from the current trial record"
+    );
+    if domain == "collection" {
+        let proof = &record["allocator_witness"];
+        ensure!(
+            valid_hash(&record["profiler_sha256"])
+                && ["image_sha256", "output_sha256", "trace_sha256"]
+                    .iter()
+                    .all(|&name| valid_hash(&proof[name])),
+            "Missing allocator witness"
+        );
+    } else {
+        for key in ["northward", "codec", "ws"] {
+            ensure!(
+                valid_hash(&record["profilers"][key]["sha256"]),
+                "Missing {key} profiling image"
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn summarize(input: Input) -> AnyhowResult<Value> {
     let collection = matches!(input.domain, Domain::Collection);
     let mut groups = BTreeMap::new();
     for row in &input.rows {
@@ -170,16 +301,20 @@ fn summarize(input: Input) -> AnyhowResult<Value> {
             row["_suite"].as_str().context("Missing suite")?
         };
         let axes = if collection {
-            [
-                "devices",
-                "points_per_device",
-                "dirty_points",
-                "payload_bytes",
-            ]
-            .map(|k| row[k].as_u64())
+            serde_json::from_value::<Axes>(json!([
+                row["devices"],
+                row["points_per_device"],
+                row["dirty_points"],
+                row["payload_bytes"]
+            ]))?
         } else {
             [None; 4]
         };
+        ensure!(
+            collection == (suite == "state"),
+            "Incorrect profiler domain"
+        );
+        sample_fields(suite, workload, axes, row)?;
         groups
             .entry((suite, workload, axes))
             .or_insert_with(Vec::new)
@@ -290,6 +425,19 @@ fn summarize(input: Input) -> AnyhowResult<Value> {
             failures.push("Unequal same-page CoW bytes".to_owned());
         }
     }
+    let required: &[&str] = if collection {
+        &["state"]
+    } else {
+        &["codec", "northward", "ws"]
+    };
+    ensure!(
+        input
+            .processes
+            .keys()
+            .map(String::as_str)
+            .eq(required.iter().copied()),
+        "Missing or additional component process measurements"
+    );
     let mut usage = BTreeMap::new();
     for (suite, runs) in input.processes {
         let samples: Vec<_> = runs.iter().collect();
@@ -308,12 +456,6 @@ fn summarize(input: Input) -> AnyhowResult<Value> {
         usage.insert(suite, data);
     }
     Ok(json!({"summary":summaries,"failures":failures,"usage":usage}))
-}
-
-pub(super) fn evaluate() -> AnyhowResult<()> {
-    let input = serde_json::from_reader(io::stdin().lock().take(16 * 1024 * 1024))?;
-    println!("{}", summarize(input)?);
-    Ok(())
 }
 
 #[cfg(test)]

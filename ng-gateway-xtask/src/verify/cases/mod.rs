@@ -415,7 +415,7 @@ pub(super) fn run(suite: Suite, run_dir: Option<PathBuf>) -> AnyhowResult<()> {
         suite,
         Suite::Contracts | Suite::Lifecycle | Suite::Collection | Suite::Delivery
     ) || outputs != build;
-    let paths = cargo::artifacts(&events, &targets, &build, all)?;
+    let paths = cargo::artifacts(&events, &targets, &build.join("release/deps"), all)?;
     let mut inventory = BTreeMap::new();
     for t in &targets {
         let key = (t.package.clone(), t.target.clone());

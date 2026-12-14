@@ -2,7 +2,7 @@
 use super::{
     abi::digest,
     cases::{self, Suite},
-    evidence::{decode, records},
+    evidence::{decode, read_json, records},
     terminal,
 };
 use crate::workspace_root;
@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 pub(super) fn rules() -> AnyhowResult<Value> {
@@ -118,6 +118,70 @@ fn checked(path: &Path) -> AnyhowResult<String> {
     digest(path)
 }
 
+fn stage(path: &Path, cwd: &Path, argv: &Value) -> AnyhowResult<()> {
+    let evidence = path.with_extension("json");
+    let record: Value = read_json(&evidence)?;
+    ensure!(
+        evidence.canonicalize()? == evidence
+            && record["state"] == "PASSED"
+            && record["exit_code"] == 0
+            && record["cwd"] == json!(cwd)
+            && record["argv"] == *argv,
+        "Wrong directional contract invocation or status: {}",
+        path.display()
+    );
+    for suffix in ["stdout", "stderr"] {
+        let log = path.with_extension(suffix);
+        let name = log
+            .file_name()
+            .and_then(|n| n.to_str())
+            .context("Invalid generator log name")?;
+        ensure!(
+            log.canonicalize()? == log && record["logs_sha256"][name] == digest(&log)?,
+            "Stale directional diagnostics at {}",
+            log.display()
+        );
+    }
+    Ok(())
+}
+
+fn generator(root: &Path, directory: &Path) -> AnyhowResult<(PathBuf, String)> {
+    let locked =
+        root.join("ng-gateway-xtask/tests/fixtures/policy/CT007/directional_schema/package.json");
+    let package: Value = read_json(&locked)?;
+    let pnpm = package["packageManager"]
+        .as_str()
+        .filter(|name| name.starts_with("pnpm@"))
+        .context("No pinned schema tool")?;
+    let install = directory.join("tool-install");
+    let terminal: Value = read_json(&install.with_extension("json"))?;
+    let tool = PathBuf::from(
+        terminal["cwd"]
+            .as_str()
+            .context("Missing generator install path")?,
+    );
+    ensure!(
+        tool.parent() == Some(directory)
+            && tool
+                .file_name()
+                .and_then(|v| v.to_str())
+                .is_some_and(|name| name.starts_with("tool-")),
+        "Directional generator escaped the worker directory"
+    );
+    stage(
+        &install,
+        &tool,
+        &json!([
+            "corepack",
+            pnpm,
+            "install",
+            "--frozen-lockfile",
+            "--ignore-scripts"
+        ]),
+    )?;
+    Ok((tool, pnpm.to_owned()))
+}
+
 pub(super) fn outputs(facts: &Value) -> AnyhowResult<Value> {
     let root = workspace_root()?;
     let directory = Path::new(
@@ -150,6 +214,8 @@ pub(super) fn outputs(facts: &Value) -> AnyhowResult<Value> {
             "Direction input changed: {name}"
         );
     }
+    let (tool, pnpm) = generator(&root, directory)?;
+    let ui = root.join("ng-gateway-ui");
     let mut outputs = BTreeMap::new();
     let mut artifacts = BTreeSet::new();
     for ((resource, rule), case) in roots.iter().zip(cases) {
@@ -173,6 +239,81 @@ pub(super) fn outputs(facts: &Value) -> AnyhowResult<Value> {
             );
         }
         let resource_dir = directory.join(resource);
+        let source = case["name"].as_str().context("Missing source test")?;
+        let variable = rule["schema_output_variable"]
+            .as_str()
+            .context("Missing schema variable")?;
+        let prefix = rule["prefix"]
+            .as_str()
+            .context("Missing wire case prefix")?;
+        let consumer = ui
+            .join("apps/web-antd/tests/types")
+            .join(format!("{prefix}.ts"));
+        let declarations = ui.join(
+            rule["directory"]
+                .as_str()
+                .context("No UI declaration directory")?,
+        );
+        let schema = resource_dir.join("schema");
+        stage(
+            &resource_dir.join("rust"),
+            &root.join("ng-gateway-contracts"),
+            &json!([
+                "env",
+                format!("{variable}={}", schema.display()),
+                file,
+                source,
+                "--exact",
+                "--test-threads=1"
+            ]),
+        )?;
+        stage(
+            &resource_dir.join("generator"),
+            &ui,
+            &json!([
+                "node",
+                tool.join("page_contract_codegen.mjs"),
+                resource,
+                schema,
+                resource_dir.join("typescript"),
+                declarations
+            ]),
+        )?;
+        stage(
+            &resource_dir.join("consumer"),
+            &tool,
+            &json!([
+                "corepack",
+                pnpm,
+                "exec",
+                "tsc",
+                "--strict",
+                "--noEmit",
+                "--target",
+                "es2022",
+                "--module",
+                "esnext",
+                "--moduleResolution",
+                "bundler",
+                consumer
+            ]),
+        )?;
+        let bound = facts["cases"]
+            .as_array()
+            .context("Missing bound contract cases")?;
+        let mut actual = bound.iter().filter(|row| row["id"] == case["id"]);
+        let selected = actual.next().context("Missing generating case")?;
+        ensure!(
+            actual.next().is_none()
+                && selected["package"] == "ng-gateway-contracts"
+                && selected["target"] == "lib"
+                && selected["state"] == "PASSED"
+                && selected["name"] == source
+                && selected["artifact"] == file
+                && selected["artifact_sha256"] == sha,
+            "Unbound directional generation: {resource}"
+        );
+
         for stage in ["rust", "generator", "consumer"] {
             let log = terminal::log(&resource_dir.join(format!("{stage}.stdout")))?;
             if stage == "rust" {

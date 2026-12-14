@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 
-from build_receipt import build_events, source_identity, toolchain, workspace_inputs
+from build_receipt import source_identity, toolchain, workspace_inputs
 from performance.paired_receipt import REFERENCE
 from evidence import ROOT, digest, require, evaluate
 from command_receipt import compact_performance
@@ -20,7 +20,6 @@ from performance.observe_zero_rules import (
     PEER_ENV, RECEIPT as ZERO_RECEIPT, SCOPE as ZERO_SCOPE, VALIDATOR_ENV, verify_zero_rules,
 )
 from performance.paired_receipt import inside, read_receipt, verified_reference
-from checkout import entry, git, identity, names
 from rust_cases import write_report
 
 COORDINATE = {"scope": "fixed_dirty", "points": 1000, "changed": 100}
@@ -40,41 +39,35 @@ def reference(path):
     return {"path": str(path), "sha256": digest(path)}
 
 
-def current_ui():
-    checkout = ROOT / "ng-gateway-ui"
-    return {
-        "head": git(checkout, "rev-parse", "HEAD").decode().strip(),
-        "lock_sha256": digest(checkout / "pnpm-lock.yaml"),
-        "source_sha256": identity({name.as_posix(): entry(checkout, name) for name in names(checkout, True)}),
-    }
-
-
 def verify_sources(previous, current, recorded):
     """Require the original runtime and observation inputs on the current checkout."""
     require(all(previous.get(name) == current.get(name) for name in
                 (previous.keys() | current.keys()) - ORCHESTRATION_FILES),
             "lifecycle continuation inputs changed outside the verifier entry and continuation files")
-    product = {name.as_posix(): entry(ROOT, name) for name in names(ROOT, False)}
+    product = evaluate("host_entries")
     for name in ORCHESTRATION_FILES:
         if previous.get(name) is None:
             product.pop(name, None)
         else:
             require(name in product and "sha256" in product[name], f"Missing verifier input: {name}")
             product[name]["sha256"] = previous[name]
-    require(identity(product) == recorded["product_tree_sha256"]
+    require(source_identity(product) == recorded["product_tree_sha256"]
             and source_identity(previous) == recorded["source_sha256"]
             and previous["Cargo.lock"] == current["Cargo.lock"] == recorded["cargo_lock_sha256"],
             "The product source or lockfile differs from the original lifecycle batch")
-    require(git(ROOT, "rev-parse", "HEAD").decode().strip() == recorded["head"]
-            and git(ROOT, "rev-parse", "HEAD:ng-gateway-ui").decode().strip() == recorded["gitlink"]
-            and recorded["gitlink"] == recorded["ui"]["head"] and current_ui() == recorded["ui"],
+    checkout = evaluate("checkout")
+    ui = {**checkout["ui"], "lock_sha256": digest(ROOT / "ng-gateway-ui/pnpm-lock.yaml")}
+    gitlink = subprocess.check_output(["git", "--no-replace-objects", "rev-parse", "HEAD:ng-gateway-ui"],
+                                      cwd=ROOT, timeout=60, text=True).strip()
+    require(checkout["host"]["head"] == recorded["head"] and gitlink == recorded["gitlink"]
+            and recorded["gitlink"] == ui["head"] and ui == recorded["ui"],
             "The main or UI checkout differs from the original lifecycle batch")
     cargo = subprocess.check_output(["cargo", "-V"], cwd=ROOT, text=True, timeout=15).strip()
     require(toolchain() == recorded["compiler"] and cargo == recorded["cargo"],
             "The toolchain differs from the original lifecycle batch")
 
 
-def original_batch(gate, sources, bindings, summarize_mapping):
+def original_batch(gate, sources, bindings):
     """Read a completed red outer command and its unchanged worker evidence."""
     gate = inside(gate)
     record_path = inside(gate / "terminal.json")
@@ -116,15 +109,12 @@ def original_batch(gate, sources, bindings, summarize_mapping):
     verify_sources(report["inputs_sha256"], sources, inputs["source"])
     measurements = inside(origin / "mapping-samples.stdout")
     cargo_events = inside(origin / "cargo-artifacts.stdout")
-    executable, = {row["executable"] for row in build_events(cargo_events)
-                    if row.get("reason") == "compiler-artifact" and row.get("executable")
-                    and row["manifest_path"] == str(ROOT / "ng-gateway-bench/Cargo.toml")
-                    and row["target"]["name"] == "sdk_mapping_profile" and row["target"]["kind"] == ["bin"]
-                    and row["features"] == ["modbus"] and not row["profile"]["test"]}
+    executable = evaluate("mapping_product", events=str(cargo_events),
+                          metadata=str(inside(origin / "cargo-metadata.stdout")), target=terminal["target"])
     require(report["raw_measurements_sha256"] == digest(measurements)
             and report["cargo_events_sha256"] == digest(cargo_events)
             and report["artifact_sha256"] == digest(inside(executable))
-            and summarize_mapping(measurements) == report["trials"],
+            and evaluate("gateway", kind="mapping_profile", path=str(measurements))["trials"] == report["trials"],
             "The original SDK mapping benchmark samples or build evidence changed")
     evidence = {name: reference(path) for name, path in (
         ("outer_result", record_path), ("outer_terminal", outer_path), ("worker_terminal", terminal_path),
@@ -247,9 +237,9 @@ def measure_new_cohort(directory, index, registry, previous_end):
     return measured
 
 
-def run_resume(directory, gate, registry, sources, required, bindings, summarize_mapping):
+def run_resume(directory, gate, registry, sources, required, bindings):
     """Record a fresh 1,000/100 cohort without changing any original physical result."""
-    origin, original, outer, evidence = original_batch(gate, sources, bindings, summarize_mapping)
+    origin, original, outer, evidence = original_batch(gate, sources, bindings)
     benchmark = verified_reference(evidence["mapping_binary"])
     pinned_benchmark = directory / "original-mapping-binary"
     os.link(benchmark, pinned_benchmark)

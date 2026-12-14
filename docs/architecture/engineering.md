@@ -25,3 +25,9 @@ Rust 模块头按实际来源合并导入，使用点保留短类型名。重名
 
 
 另见 [运行恢复](runtime.md)、[采集状态](collection.md)、[投递与监控](delivery.md)、[通信及运维](../design/operations.md) 与 [产品需求和待验边界](../design/product-requirements.md)。
+
+## IEC 源文件身份
+
+NSD 和 SCL 规范文件由上游归档提供，Rust 通过 `include_bytes!` 内嵌原文。仓库属性对这些文件禁用换行转换及自动合并。更新时应同时核对原始归档、所选版本和已有 `provenance.json` 的成员摘要。验证工具在使用前校验实际检出字节，并把规范原件和来源记录加入构建输入。不得用编辑器格式化这些原件。
+
+两份第三方归档成员使用独立的检出换行属性，保留上游 CRLF 与既有 Git blob。第三方来源审核仍按原有供应链约定进行。

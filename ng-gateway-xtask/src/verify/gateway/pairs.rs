@@ -226,8 +226,29 @@ pub(in crate::verify) fn zero(facts: &Value) -> AnyhowResult<Value> {
         "baseline_ns":p99[0].value(),"candidate_ns":p99[1].value(),"absolute_delta_ns":(p99[1].value()-p99[0].value()).abs(),"ratio":ratio(&p99)?,
         "optimization_target_percent":110,"target_status":if meets{"target_met"}else{"target_exceeded"},
         "tracking_status":if meets{"not_required"}else{"deviation_recorded"}}});
+
+    let baseline = rates[0].times(SECOND)?.value();
+    let candidate = rates[1].times(SECOND)?.value();
+    if let Some(observed) = facts.get("historical") {
+        let state = if p99[1].times(100)?.compare(p99[0].times(105)?) == Ordering::Greater {
+            "THRESHOLD_FAILED"
+        } else {
+            "PASSED"
+        };
+        ensure!(
+            observed["terminal"] == state
+                && observed["throughput_ratio"] == report["throughput_ratio"]
+                && observed["ingress_p99_ratio"] == report["ingress_p99"]["ratio"]
+                && observed["baseline_medians"]
+                    == json!({"points_per_second":baseline,"ingress_p99_ns":p99[0].value()})
+                && observed["candidate_medians"]
+                    == json!({"points_per_second":candidate,"ingress_p99_ns":p99[1].value()}),
+            "Historical Modbus terminal or summary differs from the original paired observations"
+        );
+        return Ok(json!({"terminal":state,"summary":report}));
+    }
     Ok(
-        json!([report,{"baseline":rates[0].times(SECOND)?.value(),"candidate":rates[1].times(SECOND)?.value()},{"baseline":p99[0].value(),"candidate":p99[1].value()}]),
+        json!([report,{"baseline":baseline,"candidate":candidate},{"baseline":p99[0].value(),"candidate":p99[1].value()}]),
     )
 }
 

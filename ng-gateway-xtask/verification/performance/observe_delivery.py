@@ -14,6 +14,7 @@ import sys
 from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from performance.reference_history import reference_feature
 from build_receipt import PROTOCOL_TESTS, input_paths, source_identity, toolchain, workspace_inputs
 from evidence import ROOT, evaluate, digest, require
 from execution import execute, ordered_measurement_end, save
@@ -24,7 +25,7 @@ from performance.observe_zero_rules import (
     BENCHMARK, MODBUS_IMAGE, REGISTRY, artifact, baseline_build_environment, build, installed_role, release_profile,
     selection_contract, verify_build, workbook,
 )
-from performance.paired_receipt import FROZEN_OBSERVATION_FEATURE, inside, read_receipt, verified_executable, verified_reference
+from performance.paired_receipt import inside, read_receipt, verified_executable, verified_reference
 from performance.stage_observer import baseline_sources, stage_baseline
 
 # Keep repository policy modules ahead of same-named test programs.
@@ -239,7 +240,7 @@ def read_round(directory, role, inputs, products, shape, recipe, broker_port):
 
 def compare_builds(configurations, registry, *, archived=False):
     baseline, candidate = (configurations[role] for role in ("baseline", "candidate"))
-    observed = [FROZEN_OBSERVATION_FEATURE.split("/", 1)[1]]
+    observed = [reference_feature().split("/", 1)[1]]
     require(baseline.keys() == candidate.keys() == {"host", "image", "thingsboard"}
             and baseline["host"]["features"] == observed
             and candidate["host"]["features"] == (observed if archived else [])
@@ -300,7 +301,7 @@ def verify_delivery(receipt, registry, sources):
     for role, artifacts in products.items():
         checkout, target = (ROOT, ROOT / "target") if role == "candidate" else (work / "baseline", work / "baseline-target")
         output = work / f"{role}-build"
-        features = () if role == "candidate" else (FROZEN_OBSERVATION_FEATURE,)
+        features = () if role == "candidate" else (reference_feature(),)
         configurations[role] = verify_build(output, checkout, target, features,
                                             {"image": MODBUS_IMAGE, "thingsboard": THINGSBOARD}, artifacts)
     compare_builds(configurations, registry)
@@ -355,7 +356,7 @@ def paired_delivery(work, registry, peer, validator, *, selected=None, pairs=Non
     additional = {"thingsboard": THINGSBOARD}
     roles = {
         "baseline": build(work / "baseline-build", checkout, baseline_build_environment(work, environment),
-                          features=(FROZEN_OBSERVATION_FEATURE,), additional_images=additional),
+                          features=(reference_feature(),), additional_images=additional),
         "candidate": build(work / "candidate-build", ROOT, environment, features=(), additional_images=additional),
     }
     compare_builds({role: entry[1] for role, entry in roles.items()}, registry)

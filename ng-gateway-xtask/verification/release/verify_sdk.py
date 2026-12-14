@@ -12,9 +12,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from build_receipt import PROTOCOL_TESTS, source_identity, workspace_inputs
 from evidence import ROOT, digest, require, unique_object
-from release.public_release import (DIGEST, PACKAGES, REPOSITORY, REVISION_LABEL, UI_GITLINK_LABEL, VERSION_LABEL, check_consumers,
+from release.public_release import (DIGEST, REPOSITORY, REVISION_LABEL, UI_GITLINK_LABEL, VERSION_LABEL, check_consumers,
                                     check_public_crates, frozen_commit, public_manifests)
-from release.identity import ABI_HEADER, ABI_MAJOR, VERSION
+from catalogue import ABI_HEADER, ABI_MAJOR, PACKAGES, VERSION
 
 sys.path.append(str(PROTOCOL_TESTS))
 from public_sdk_journey import exercise, package_checksums, qualified_consumers

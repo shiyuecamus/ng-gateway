@@ -1,11 +1,11 @@
 //! Strict, bounded exchange with the independent runtime drivers.
 use super::{
-    bindings, cargo, cases, config, contracts, discovery, gateway, profiles, qualification, system,
-    terminal,
+    benchmarks, bindings, cargo, cases, checkout, command, config, contracts, discovery, gateway,
+    native_build, performance, profiles, qualification, release, system, terminal,
 };
 use crate::{
     sdk::contract,
-    verify::gateway::{admission, coverage, delivery, dirty, mapping, pairs, preparation},
+    verify::gateway::{admission, coverage, delivery, dirty, mapping, pairs, preparation, windows},
     workspace_root,
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
@@ -175,6 +175,24 @@ pub(super) fn evaluate() -> AnyhowResult<()> {
             ))?,
             facts["name"].as_str().context("Missing name")?,
         ))),
+        "checkout" => checkout::current(&workspace_root()?.canonicalize()?),
+        "ui_sources" => checkout::materialized(
+            &workspace_root()?.canonicalize()?.join("ng-gateway-ui"),
+            true,
+        ),
+        "host_entries" => Ok(serde_json::to_value(checkout::inputs(
+            &workspace_root()?.canonicalize()?,
+            false,
+        )?)?),
+        "public_command" => command::inspect(&workspace_root()?.canonicalize()?, facts),
+        "public_cases" => command::cases(&workspace_root()?.canonicalize()?, facts),
+        "release_inputs" => release::inspect(&workspace_root()?.canonicalize()?, facts),
+        "native_build" => native_build::selection(&workspace_root()?.canonicalize()?, facts),
+        "profiler_units" => performance::profilers(&workspace_root()?, facts),
+        "component_trials" => {
+            performance::summarize(serde_json::from_value(request["payload"].take())?)
+        }
+        "mapping_product" => cargo::mapping_executable(&workspace_root()?, facts),
         "cargo_events" => Ok(Value::Array(cargo::events(Path::new(
             facts["path"].as_str().context("Missing Cargo stream")?,
         ))?)),
@@ -223,7 +241,12 @@ pub(super) fn evaluate() -> AnyhowResult<()> {
             ),
             true,
         ),
-        "gateway_coverage" => coverage::verify(&workspace_root()?, suite()?, &facts["results"]),
+        "gateway_coverage" => coverage::verify(
+            &workspace_root()?,
+            suite()?,
+            &facts["results"],
+            facts["qualification"] == true,
+        ),
         "sdk_consumers" => contract::consumers(
             &facts["rows"],
             &facts["index"],
@@ -243,7 +266,33 @@ pub(super) fn evaluate() -> AnyhowResult<()> {
                 .context("Missing Release work directory")?,
         )),
         "quality_observation" => terminal::ui(facts),
-        "inventory" => Ok(bindings::inventory()),
+        "window_proof" => windows::capture(facts),
+        "cargo_prefix" => Ok(serde_json::to_value(cargo::build_prefix(
+            Path::new(
+                facts["stdout"]
+                    .as_str()
+                    .context("Missing Cargo test stream")?,
+            ),
+            Path::new(
+                facts["events"]
+                    .as_str()
+                    .context("Missing Cargo events path")?,
+            ),
+        )?)?),
+        "benchmark_commands" => Ok(serde_json::to_value(benchmarks::commands())?),
+        "benchmark_profiles" => benchmarks::inspect(
+            &workspace_root()?,
+            Path::new(
+                facts["directory"]
+                    .as_str()
+                    .context("Missing benchmark directory")?,
+            ),
+        ),
+        "inventory" => {
+            let mut result = bindings::inventory();
+            result["sdk"] = contract::identity(&workspace_root()?)?;
+            Ok(result)
+        }
         "bindings" => bindings::verify(&workspace_root()?.canonicalize()?),
         "source_observations" => bindings::observations(&workspace_root()?.canonicalize()?, facts),
         "claims" => qualification::claims(

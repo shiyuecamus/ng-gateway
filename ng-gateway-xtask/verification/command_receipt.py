@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 
 from build_receipt import build_events, input_paths, source_identity, toolchain, workspace_inputs
 from performance.paired_receipt import REFERENCE
-from catalogue import COMMANDS_BY_GATE, PLAN_INVARIANTS, RUN_SCOPES, catalogue
+from catalogue import COMMANDS_BY_GATE, PLAN_INVARIANTS, RUN_SCOPES
 from evidence import DIRECTORY, ROOT, SHA256, digest, exact_keys, require, evaluate, unique_object
 from execution import MAXIMUM_LOG_BYTES, execute, save
 
@@ -119,43 +119,17 @@ def record(command, directory):
     return 0 if terminal["state"] == "PASSED" and "report_error" not in terminal else 1
 
 
-def verify_rust_cases(gate, report, output, events, target):
-    """Replay execution proof for every exact case in the current registry."""
-    from rust_cases import select_units
-
+def verify_rust_cases(gate, report, output, events, target, files):
+    """Provide independent compiler witnesses alongside exact libtest replay."""
+    evaluate("public_cases", gate=gate, report=report, directory=str(events.parent), target=str(target), files=files)
     if gate == "system":
         from system.verify_foundation import invariant_registrations, registered_cases, selected_path_witnesses, verify_abi_layout
-
-        registry = registered_cases()
-    else:
-        registry = catalogue("foundation" if gate == "system" else gate)
-    required = {row["id"]: row for row in registry}
-    require(required and len(required) == len(registry), f"Empty or repeated {gate} cases in registry")
-    exact_keys((row["id"] for row in report["cases"]), required.keys(), f"{gate} case results")
-    require(report["passed"] == len(required), f"Incomplete {gate} case execution")
-    directory = output("cargo-metadata.stdout").parent
-    selected = select_units(directory, registry, events, target=target, outputs=read_json(output("product-root.json")),
-                            all_features=report["build"]["feature_selection"] == "all-features")
-    executable_digests = {}
-    for case in report["cases"]:
-        case_id = case["id"]
-        require(case["state"] == "PASSED" and all(case[key] == value for key, value in required[case_id].items()),
-                f"Wrong or failed {gate} case: {case_id}")
-        path = Path(selected[(case["package"], case["target"])]["artifact"])
-        require(str(path) == case["artifact"],
-                f"{gate} case executable comes from a different Cargo target: {case_id}")
-        if path not in executable_digests:
-            executable_digests[path] = digest(path)
-        require(executable_digests[path] == case["artifact_sha256"]
-                and evaluate("case", path=str(output(f"case-{case_id}.stdout")), name=case["name"]),
-                f"{gate} case lacks current execution evidence: {case_id}")
-    if gate == "system":
         from architecture.retired_paths import compile_paths
 
         require(report["inv11_selected_path_witnesses"] == selected_path_witnesses(report["cases"]),
                 "System report differs from the same-run public path parser witnesses")
         require(not report["invariants_outside_registry"], "System report omits foundation invariants")
-        require(invariant_registrations(registry) == PLAN_INVARIANTS,
+        require(invariant_registrations(registered_cases()) == PLAN_INVARIANTS,
                 "System case registry does not cover every foundation invariant")
         require(report.get("retired_paths") == compile_paths(events, target),
                 "System report differs from the current Release external compiler outcomes")
@@ -182,8 +156,7 @@ def verify_rust_cases(gate, report, output, events, target):
 
 def verify_contract_codegen(report, output):
     """Replay directional roots, tool stages and generated UI declaration evidence."""
-    from contracts.page_contract_codegen import (CONTRACTS, LOCKED_TOOL, RESOURCES, UI_WORKSPACE,
-                                      consumer_command, generate_command, qualification_inputs, root_coordinates)
+    from contracts.page_contract_codegen import RESOURCES, qualification_inputs
 
     path = output("schema-typescript/report.json")
     generated = read_json(path)
@@ -198,45 +171,11 @@ def verify_contract_codegen(report, output):
     require(all(report["inputs_sha256"].get(path) == sha for path, sha in inputs.items()),
             "Directional Schema and TypeScript used different inputs")
 
-    def stage(base):
-        terminal = read_json(output(base + ".json"))
-        require(terminal["state"] == "PASSED" and type(terminal["exit_code"]) is int
-                and terminal["exit_code"] == 0, f"Directional contract stage failed: {base}")
-        for suffix in (".stdout", ".stderr"):
-            log = output(base + suffix)
-            require(digest(log) == terminal["logs_sha256"].get(log.name),
-                    f"Directional contract diagnostics changed: {base}")
-        return terminal
-
-    tool = stage("schema-typescript/tool-install")
-    pnpm = ["corepack", read_json(LOCKED_TOOL / "package.json")["packageManager"]]
-    tool_root = Path(tool["cwd"])
-    require(tool_root.parent == path.parent and tool_root.name.startswith("tool-")
-            and tool["argv"] == [*pnpm, "install", "--frozen-lockfile", "--ignore-scripts"],
-            "Directional contract did not install the pinned toolchain")
-    actual_cases = {case["id"]: case for case in report["cases"]}
-
-    for resource, observed in zip(RESOURCES, generated["cases"], strict=True):
-        case_id, name, variable, prefix = root_coordinates(resource)
-        case = actual_cases[case_id]
-        require(observed == {"resource": resource, "id": case_id, "name": name,
-                             "artifact": case["artifact"], "artifact_sha256": case["artifact_sha256"],
-                             "schema_output_variable": variable},
-                f"Directional contract used another Rust case: {resource}")
-        relative = f"schema-typescript/{resource}"
-        output_root = path.parent / resource
-        rust = stage(relative + "/rust")
-        require(rust["argv"] == ["env", f"{variable}={output_root / 'schema'}", case["artifact"],
-                                  name, "--exact", "--test-threads=1"]
-                and rust["cwd"] == str(CONTRACTS) and evaluate("case", path=str(output(relative + "/rust.stdout")), name=name),
-                f"Directional contract did not execute its exact Rust case: {resource}")
-        node = stage(relative + "/generator")
-        tsc = stage(relative + "/consumer")
-        require(node["argv"] == generate_command(tool_root, resource, output_root)
-                and node["cwd"] == str(UI_WORKSPACE)
-                and tsc["argv"] == consumer_command(pnpm, prefix) and tsc["cwd"] == str(tool_root),
-                f"Directional contract did not execute the expected generator and consumer: {resource}")
-    actual = evaluate("wire_outputs", directory=str(path.parent), report=generated)
+    for name in ("tool-install", *(f"{resource}/{stage}" for resource in RESOURCES
+                                    for stage in ("rust", "generator", "consumer"))):
+        for extension in ("json", "stdout", "stderr"):
+            output(f"schema-typescript/{name}.{extension}")
+    actual = evaluate("wire_outputs", directory=str(path.parent), report=generated, cases=report["cases"])
     require(actual == generated["outputs_sha256"], "Directional contract outputs changed")
     for name, expected in actual.items():
         require(digest(output(f"schema-typescript/{name}")) == expected, f"Worker output changed: {name}")
@@ -408,32 +347,15 @@ def verify_worker(gate, terminal, log, manifest):
     if gate == "config":
         verify_configuration(report, output, build_events(events), target)
     else:
-        verify_rust_cases(gate, report, output, events, target)
+        verify_rust_cases(gate, report, output, events, target, files)
 
 
 def verify_command(command, terminal, log, source):
     """Verify a command-specific proof independently of scoped work-item sign-off."""
     tokens = command.split()
-    ci = ["cargo", "run", "--locked", "-p", "ng-gateway-xtask", "--", *tokens[2:]]
-    require(terminal.get("argv") in (tokens, ci) and terminal.get("cwd") == str(ROOT),
-            f"Final command terminal is not the normal CLI: {command}")
-    require(type(terminal["exit_code"]) is int and terminal["exit_code"] == 0
-            and not any(terminal[key] for key in ("environment_stop", "external_signal", "runner_error",
-                                                  "unretired_group_members_after_leader_exit"))
-            and "report_error" not in terminal, f"Final command did not finish successfully: {command}")
-    require(source.parent == log.parent and terminal.get("workspace_source_report_sha256") == digest(source),
-            f"Final command lacks its same-run source snapshot: {command}")
-    require(terminal.get("state") == "PASSED", f"Final command did not retain current successful inputs: {command}")
-    diagnostics = Path(terminal["stderr"]["path"])
-    require(diagnostics == log.with_suffix(".stderr") and diagnostics.resolve() == diagnostics
-            and digest(diagnostics) == terminal["stderr"]["sha256"],
-            f"Final command diagnostics are missing or changed: {command}")
-    manifest = read_json(source)
-    inputs = manifest["inputs_sha256"]
-    require({path.relative_to(ROOT).as_posix() for path in command_inputs(tokens[3])} <= inputs.keys()
-            and manifest["source_sha256"] == source_identity(inputs) and manifest["toolchain"] == toolchain()
-            and manifest["source_bindings_sha256"] == evaluate("bindings")["sha256"],
-            f"Final command has expired source, policy or toolchain inputs: {command}")
+    required = sorted(path.relative_to(ROOT).as_posix() for path in command_inputs(tokens[3]))
+    manifest = evaluate("public_command", command=command, terminal=terminal, source=str(source), log=str(log),
+                        required=required)
     if tokens[3] == "architecture":
         evaluate("architecture", report=read_json(log), strict="--require-reviewed" in tokens)
     else:

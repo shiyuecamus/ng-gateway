@@ -10,10 +10,9 @@ import shutil
 import subprocess
 import sys
 import tarfile
-import tomllib
 from tempfile import TemporaryDirectory
 
-from catalogue import REGISTRY, catalogue
+from catalogue import ABI_HEADER, PACKAGES, REGISTRY, catalogue
 from evidence import (DIRECTORY, ROOT, RUST_INPUTS_COMMAND, digest, require, rust_input_names,
                    evaluate, unique_object)
 from execution import MAXIMUM_LOG_BYTES, RECEIPT_ENV, execute, hosted_temp, on_verifier_volume, run_recorded, save
@@ -47,10 +46,15 @@ def input_paths():
     fixtures = DIRECTORY / "fixture-cases.json"
     architecture_cases = json.loads(fixtures.read_bytes(), object_pairs_hook=unique_object)["architecture_rule_cases"]
     return {
-        ROOT / "Cargo.toml", ROOT / "Cargo.lock", ROOT / ".cargo/config.toml",
+        ROOT / "Cargo.toml", ROOT / "Cargo.lock", ROOT / ".cargo/config.toml", ROOT / ".gitattributes",
+        *(file for file in (ROOT / "ng-gateway-protocols/iec61850/assets").rglob("*") if file.is_file()),
         ROOT / "rust-toolchain.toml", ROOT / ".github/workflows/check-build.yml",
         DIRECTORY / "performance/workloads.json",
-        ROOT / "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h",
+        DIRECTORY / "system/requirements.txt",
+        ROOT / "ng-gateway-ui/apps/web-antd/tests/e2e/fixtures/broker-time-requirements.txt",
+        ROOT / "ng-gateway-protocols/iec61850/tests/fixtures/run_named_type_proxy.py",
+        ROOT / "ng-gateway-protocols/iec61850/tests/fixtures/generate_named_type_vectors.py",
+        ROOT / "ng-gateway-sdk" / ABI_HEADER,
         ROOT / "ng-gateway-sdk/boot-contract",
         fixtures, *(ROOT / name for case in architecture_cases for name in case["inputs"]),
         DIRECTORY / "architecture/semantic.toml", DIRECTORY / "architecture/native-cases.toml",
@@ -95,70 +99,6 @@ def build_events(path):
     return events
 
 
-def copy_build_prefix(stdout, events):
-    """Preserve Cargo's exact build JSON before arbitrary test output."""
-    partial = events.with_suffix(".partial")
-    with stdout.open("rb") as original, partial.open("xb") as output:
-        offset = 0
-        while offset < MAXIMUM_LOG_BYTES:
-            line = original.readline(MAXIMUM_LOG_BYTES - offset + 1)
-            offset += len(line)
-            require(line.endswith(b"\n") and offset <= MAXIMUM_LOG_BYTES,
-                    "Missing complete Cargo build-finished event before test output")
-            row = json.loads(line, object_pairs_hook=unique_object)
-            require(isinstance(row, dict), "Invalid message in Cargo build prefix")
-            reason = row.get("reason")
-            if reason == "build-finished":
-                require(set(row) == {"reason", "success"} and type(row["success"]) is bool,
-                        "Invalid Cargo build-finished event")
-                output.write(line)
-                break
-            require(reason in {"compiler-artifact", "compiler-message", "build-script-executed"},
-                    f"Unexpected Cargo build prefix message: {reason}")
-            output.write(line)
-        else:
-            raise ValueError("Cargo build prefix exceeds its evidence size limit")
-    require(not events.exists(), "Cargo build events already exist")
-    partial.rename(events)
-    return offset, row["success"]
-
-
-def workspace_test_readback(directory, manifest, events):
-    """Validate same-run Cargo evidence without treating a test failure as a build failure."""
-    record_path = directory / "workspace-tests.json"
-    terminal_path = directory / "cargo-terminal.json"
-    stdout = directory / "cargo-test.stdout"
-    stderr = directory / "cargo-test.stderr"
-    require(digest(record_path) == manifest.get("workspace_tests_sha256"),
-            "Workspace test run record changed")
-    record = json.loads(record_path.read_bytes(), object_pairs_hook=unique_object)
-    terminal = json.loads(terminal_path.read_bytes(), object_pairs_hook=unique_object)
-    require(record["schema_version"] == 1 and record["source_sha256"] == manifest["source_sha256"]
-            and record["build_finished_success"] is True
-            and record["cargo_terminal_sha256"] == digest(terminal_path)
-            and record["command_state"] == terminal["state"]
-            and record["command_exit_code"] == terminal["exit_code"]
-            and terminal["argv"] == manifest["command"]
-            and terminal["cwd"] == manifest["root"] and terminal["cargo_build_dir"] == manifest["target"]
-            and terminal["target"] == manifest["artifact_target"] == str(directory / RELEASE_ARTIFACTS)
-            and terminal["state"] in {"PASSED", "FAILED"}
-            and type(terminal["exit_code"]) is int and terminal["exit_code"] >= 0
-            and (terminal["exit_code"] == 0) == (terminal["state"] == "PASSED")
-            and terminal["external_signal"] is None and terminal["environment_stop"] is None
-            and terminal["runner_error"] is None and terminal["unretired_group_members_after_leader_exit"] == [],
-            "Invalid workspace test command terminal or source identity")
-    require(terminal["log"] == {"path": str(stdout), "sha256": digest(stdout)}
-            and terminal["stderr"] == {"path": str(stderr), "sha256": digest(stderr)},
-            "Workspace test raw streams changed")
-    offset = record["test_stdout_start_bytes"]
-    require(type(offset) is int and offset == events.stat().st_size <= MAXIMUM_LOG_BYTES,
-            "Invalid workspace test stdout boundary")
-    with stdout.open("rb") as original:
-        require(original.read(offset) == events.read_bytes(),
-                "Selected Cargo events do not match the raw test command")
-    build_events(events)
-
-
 def cargo_selection(full_workspace):
     """Select every registered A3 target and the configuration executable."""
     if full_workspace:
@@ -174,76 +114,28 @@ def cargo_selection(full_workspace):
     ]
 
 
-def project_native_packages(products):
-    """Select product cdylibs from the actual workspace Cargo target declarations."""
-    packages = {}
-    built = set()
-    for event in products:
-        if event["reason"] != "compiler-artifact" or "cdylib" not in event["target"]["crate_types"]:
-            continue
-        manifest = Path(event["manifest_path"])
-        if not manifest.is_relative_to(ROOT):
-            continue
-        relative = manifest.relative_to(ROOT)
-        if len(relative.parts) != 3 or relative.parts[0] not in {"ng-gateway-northward", "ng-gateway-southward"}:
-            continue
-        packages[manifest] = tomllib.loads(manifest.read_text())["package"]["name"]
-        if not event["profile"]["test"]:
-            built.add(manifest)
-    return packages, built
-
-
-def sdk_cohort(products):
-    """Read the SDK features and provenance Cargo actually compiled for the host cohort."""
-    manifest = str(ROOT / "ng-gateway-sdk/Cargo.toml")
-    units = [row for row in products if row["reason"] == "compiler-artifact"
-             and row["manifest_path"] == manifest and not row["profile"]["test"]
-             and row["target"]["name"] == "ng_gateway_sdk"]
-    selections = {(row["package_id"], tuple(sorted(row["features"]))) for row in units}
-    require(len(selections) == 1, "Cargo did not compile one shared production SDK feature selection")
-    (package, features), = selections
-    identities = {dict(row["env"]).get("NG_SDK_BUILD_ID") for row in products
-                  if row["reason"] == "build-script-executed" and row["package_id"] == package}
-    require(len(identities) == 1, "Cargo did not report one shared SDK build identity")
-    identity, = identities
-    require(isinstance(identity, str) and len(identity) == 64
-            and all(character in "0123456789abcdef" for character in identity),
-            "Cargo did not report a valid SDK build identity")
-    return features, identity
-
-
 def build_native_products(directory, target, events, jobs):
     """Keep immutable final cdylibs for the test cohort while sharing Cargo intermediates."""
-    packages, _ = project_native_packages(events)
-    require(packages, "The workspace Release selected no native product manifests")
+    host = evaluate("native_build", products=events, target=str(target))
     artifacts = directory / RELEASE_ARTIFACTS
     artifacts.mkdir(mode=0o700, exist_ok=True)
-    features, identity = sdk_cohort(events)
-    sdk_features = ",".join(f"ng-gateway-sdk/{feature}" for feature in features)
+    sdk_features = ",".join(f"ng-gateway-sdk/{feature}" for feature in host["features"])
     command = ["cargo", "build", "--locked", "--release", "--all-features", "-j", jobs,
                "--message-format=json-render-diagnostics",
                *(("--features", sdk_features) if sdk_features else ()),
-               *(part for manifest in sorted(packages) for part in ("-p", packages[manifest]))]
+               *(part for name in host["packages"].values() for part in ("-p", name))]
     terminal = execute(command, directory, artifacts, SCOPED_BUILD_TIMEOUT_SECONDS,
                        separate_stderr=True, log_name=NATIVE_CARGO_EVENTS,
                        environment={**os.environ, "CARGO_BUILD_BUILD_DIR": str(target)})
     require(terminal["state"] == "PASSED", f"Production native image build {terminal['state']}: {terminal['exit_code']}")
     logs = directory / NATIVE_CARGO_EVENTS
     products = build_events(logs)
-    _, actual = project_native_packages(products)
-    require(packages.keys() == actual, "Cargo did not build exactly the registered native products")
-    actual_features, actual_identity = sdk_cohort(products)
-    require((actual_features, actual_identity) == (features, identity),
-            f"Native products used SDK features {actual_features} and identity {actual_identity}. "
-            f"The shared Release uses {features} and {identity}")
-    selected = [row for row in products if row["reason"] == "compiler-artifact"
-                and Path(row["manifest_path"]) in packages and not row["profile"]["test"]]
+    selected = [products[i] for i in evaluate("native_build", products=products, host=host, target=str(target))]
     return selected, {"native_cargo_events_sha256": digest(logs)}
 
 
 def prepare_portable_budget(directory, target, sources):
     """Build the independently linked SDK storage witness from the current package bytes."""
-    from release.public_release import PACKAGES
     from release.sdk_staging import build_consumer, check_archived_sources, registry
 
     packages = target / "package"
@@ -292,7 +184,7 @@ def prepare(directory, full_workspace, *, run_tests=False):
         require(terminal["state"] in {"PASSED", "FAILED"}
                 and type(terminal["exit_code"]) is int and terminal["exit_code"] >= 0,
                 f"Workspace Cargo test {terminal['state']} (exit {terminal['exit_code']}). See {terminal_path}")
-        offset, success = copy_build_prefix(directory / log, events)
+        offset, success = evaluate("cargo_prefix", stdout=str(directory / log), events=str(events))
         save(test_record, {
             "schema_version": 1, "source_sha256": source,
             "cargo_terminal_sha256": digest(terminal_path), "build_finished_success": success,
@@ -335,10 +227,6 @@ def prepare(directory, full_workspace, *, run_tests=False):
                 f"Cargo image is outside the selected native Release: {image}")
     binaries = {str(path): digest(path) for path in sorted(paths)}
     native_images = {str(path): digest(path) for path in sorted(images)}
-    require(snapshot == workspace_inputs(directory / "source-after", required)
-            and compiler == toolchain() and external == external_inputs()
-            and bindings == evaluate("bindings")["sha256"],
-            "foundation inputs changed during the Release build")
     manifest = {
         "schema_version": 1, "suite": "foundation", "root": str(ROOT), "target": str(target),
         "artifact_target": str(artifacts), "source_scope": "workspace_rust_and_cargo", "inputs_sha256": snapshot,
@@ -351,7 +239,8 @@ def prepare(directory, full_workspace, *, run_tests=False):
     }
     if run_tests:
         manifest["workspace_tests_sha256"] = digest(test_record)
-        workspace_test_readback(directory, manifest, events)
+    evaluate("release_inputs", directory=str(directory), manifest=manifest, require_workspace=run_tests,
+             current=workspace_inputs(directory / "source-after", required), external=external_inputs())
     save(directory / "build-receipt.json", manifest)
     print(f"Produced {len(binaries)} Release executables from {manifest['source_sha256']}")
     return terminal["exit_code"]
@@ -384,24 +273,9 @@ class BuildReceipt:
                 "Hosted foundation build receipt escaped the job volume")
         require(path.stat().st_size <= MAXIMUM_LOG_BYTES, "Release receipt exceeds its evidence size limit")
         data = json.loads(path.read_bytes(), object_pairs_hook=unique_object)
-        require(data["schema_version"] == 1 and data["suite"] == "foundation" and data["root"] == str(ROOT)
-                and data["target"] == str(target)
-                and data["profile"] == "release" and data["feature_selection"] == "all-features",
-                "Release receipt belongs to another workspace, target or profile")
-        require(data["artifact_target"] == str(path.with_name(RELEASE_ARTIFACTS)),
-                "Release products escaped their producing receipt")
-        require(data["toolchain"] == toolchain() and data["external_inputs"] == external_inputs(),
-                "Release receipt toolchain or external inputs changed")
-        require(data["source_bindings_sha256"] == evaluate("bindings")["sha256"],
-                "Release receipt source item bindings changed")
-        current = workspace_inputs(output / "bundle-source", input_paths())
-        require(data["inputs_sha256"] == current and data["source_sha256"] == source_identity(current)
-                and data["cargo_lock_sha256"] == current["Cargo.lock"],
-                "Release receipt source files or Cargo.lock changed")
+        evaluate("release_inputs", directory=str(path.parent), manifest=data, external=external_inputs(),
+                 current=workspace_inputs(output / "bundle-source", input_paths()))
         events = path.with_name("cargo-artifacts.stdout")
-        require(digest(events) == data["cargo_events_sha256"], "Release Cargo artifact events changed")
-        if "workspace_tests_sha256" in data or "--no-fail-fast" in data.get("command", ()):
-            workspace_test_readback(path.parent, data, events)
         readback = cls(path, events, data)
         if copy_events:
             shutil.copyfile(events, output / "cargo-artifacts.stdout")

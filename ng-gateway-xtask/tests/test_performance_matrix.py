@@ -18,12 +18,57 @@ from performance.observe_zero_rules import (
 )
 from performance.stage_observer import CANCELLATION_REPAIR_FILES, baseline_sources
 from performance.observe_mapped_json import verify_last_scans
-from performance.matrix import DELIVERY_COORDINATES, STATE_COORDINATES, measure_host, measured_round, state_coordinate, validate_trials
-from performance.verify_delivery import PROFILERS, aggregate_and_verify
-from performance.verify_collection import aggregate_and_verify as aggregate_state
+from performance.matrix import measure_host, measured_round
+from performance.verify_delivery import PROFILERS
 
 
-FROZEN_SCHEMA = b"ng-gateway.p01.collection-prepare.v1\n"
+STATE = "p50_ns p95_ns p99_ns max_ns ops_per_sec retained_bytes_peak post_drop_leak_bytes"
+DIRTY = STATE + " iterations cow_copied_bytes_max words_scanned_per_drain"
+STATE_COORDINATES = {
+    **{("fixed_1_dirty_scale_devices", n, 64, 1, None): DIRTY + " retained_bytes_steady"
+       for n in (100, 1000, 10000, 50000, 100000)},
+    **{("fixed_1_dirty_scale_points", 1, n, 1, None): DIRTY + " retained_bytes_steady"
+       for n in (64, 1024, 16384, 100000)},
+    **{(name, 1, 1000, n, None): DIRTY for name, n in
+       (("sparse_update", 1), ("full_page_update", 64), ("full_channel_update", 1000))},
+    ("long_payload_and_old_reader", None, None, None, 32768): STATE + " iterations",
+    ("config_churn_concurrent_readers", None, None, None, None):
+        STATE + " reloads concurrent_reads torn_reads",
+}
+
+
+FANOUT = ("sinks updates batches_built total_deliveries shared_arc_ptr_verified route_lookup_p50_ns "
+          "route_lookup_p99_ns batch_build_p50_ns batch_build_p99_ns fanout_p50_ns fanout_p95_ns "
+          "fanout_p99_ns ops_per_sec peak_retained_bytes post_drop_leak_bytes")
+SLOW = ("sinks healthy_sinks healthy_deliveries healthy_expected healthy_blocked_events healthy_p50_ns "
+        "healthy_p99_ns ops_per_sec degraded_retry_timers_max degraded_retry_timers_bound")
+ENCODE = ("samples compile_count template_p99_ns encode_p50_ns encode_p95_ns encode_p99_ns ops_per_sec "
+          "output_bytes throughput_mb_per_sec peak_retained_bytes post_drop_leak_bytes")
+WS = ("subscribers serializations_total serializations_per_tick tick_p50_ns tick_p95_ns tick_p99_ns "
+      "ops_per_sec post_drop_leak_bytes")
+DELIVERY_COORDINATES = {
+    **{("northward", f"sink_fanout_{n}"): FANOUT for n in (1, 4, 16)},
+    **{("northward", f"slow_sink_isolation_{n}"): SLOW for n in (4, 16)},
+    ("northward", "group_fair_and_retry_index"):
+        "small_devices_before_large_finishes retry_timers_active retry_due_probe_p50_ns retry_due_probe_p99_ns ops_per_sec",
+    ("northward", "route_churn_and_fencing"):
+        "churn_ops concurrent_reads torn_reads obsolete_acks_rejected ops_per_sec post_drop_leak_bytes",
+    ("northward", "observation_multi_version_delta"):
+        "unchanged_p50_ns unchanged_p99_ns delta_2pt_p50_ns delta_2pt_p99_ns delta_emitted_points "
+        "snapshot_fallback_triggered post_drop_leak_bytes",
+    ("codec", "d2_borrowed_vs_owned_1000"):
+        "samples wire_bytes owned_p50_ns owned_p99_ns borrowed_p50_ns borrowed_p99_ns speedup json_byte_identical "
+        "iterations owned_allocations owned_allocated_bytes borrowed_allocations borrowed_allocated_bytes",
+    **{("codec", f"compiled_{name}"): ENCODE for name in
+       ("envelope_json_64", "kv_64", "timeseries_rows_64", "mapped_json_64", "mapped_json_256")},
+    **{("ws", f"ws_{shape}_{n}"): WS + " points ticks cache_hits_total body_bytes peak_retained_bytes"
+       for shape in ("sparse_delta", "full_snapshot") for n in (0, 1, 32, 128)},
+    ("ws", "ws_policy_churn_128"): WS + " distinct_projections policy_rotations",
+}
+
+
+FROZEN_SCHEMA = (json.loads((Path(__file__).resolve().parents[1] /
+                            "verification/performance/archive/observer-protocol.json").read_bytes())["preparation_schema"] + "\n").encode()
 NATIVE_SCHEMA = b"ng-gateway.foundation.collection-prepare.v2\n"
 FROZEN_COLUMNS = (
     b"event\tphase\tpreparation_id\tconfig_epoch\tsession_epoch\tattempt\tstarted_ns\tfinished_ns\toutcome"
@@ -33,7 +78,26 @@ NATIVE_COLUMNS = FROZEN_COLUMNS.removesuffix(b"\n") + b"\tcallback_ordinal\n"
 
 
 class PerformanceMatrix(unittest.TestCase):
-    def test_rust_aggregation_preserves_every_registered_state_window(self):
+    def test_sdk_mapping_needs_one_measurement_per_stage_and_iteration(self):
+        header = "points,trial,iteration,compile_ns,materialize_input_ns,apply_ns"
+        lines = [f"{points},{trial},{iteration},1,2,3" for points in (1, 100, 1000)
+                 for trial in range(1, 6) for iteration in range(1, 65)]
+        with TemporaryDirectory() as temp:
+            file = Path(temp) / "measurements"
+            def read_rows(rows):
+                file.write_text("\n".join([header, *rows]) + "\n")
+                return evaluate("gateway", kind="mapping_profile", path=str(file))
+
+            actual = read_rows(lines)
+            self.assertEqual(actual["iterations"], 960)
+            self.assertEqual(len(actual["trials"]), 45)
+            self.assertTrue(all(row["observations"] == 64 and row["p99_ns"] in (1, 2, 3)
+                                for row in actual["trials"]))
+            for final in ("", lines[0], "1000,5,64,0,2,3", "1000,5,64,1,2,3,4", "1000,5,65,1,2,3"):
+                with self.subTest(final=final), self.assertRaises(ValueError):
+                    read_rows([*lines[:-1], final] if final else lines[:-1])
+
+    def state_samples(self):
         rows = []
         for (workload, devices, points, dirty, payload), metrics in STATE_COORDINATES.items():
             for trial in range(1, 6):
@@ -44,12 +108,20 @@ class PerformanceMatrix(unittest.TestCase):
                 if "torn_reads" in row:
                     row["torn_reads"] = 0
                 rows.append(row)
-        summary, failures = aggregate_state(rows)
+        return {"domain": "collection", "rows": rows, "processes": {"state": [
+            {"run": trial, "real_s": 4, "user_cpu_s": 1, "sys_cpu_s": 2, "peak_rss_bytes": 100}
+            for trial in range(1, 6)]}}
+
+    def test_rust_aggregation_preserves_every_registered_state_window(self):
+        trials = self.state_samples()
+        rows = trials["rows"]
+        measured = evaluate("component_trials", **trials)
+        summary, failures = measured["summary"], measured["failures"]
         self.assertFalse(failures)
         self.assertEqual(len(summary), 14)
         self.assertTrue(all(row["median_p99_ns"] == 5 and row["runs"] == 5 for row in summary))
         rows[-1]["post_drop_leak_bytes"] = 1
-        _, failures = aggregate_state(rows)
+        failures = evaluate("component_trials", **trials)["failures"]
         self.assertTrue(any("retained memory" in error for error in failures))
 
     def test_original_shutdown_remeasurement_replays_both_cohorts(self):
@@ -135,7 +207,11 @@ class PerformanceMatrix(unittest.TestCase):
     def test_dirty_collector_failure_replaces_both_roles_and_keeps_original_evidence(self):
         registry = json.loads(REGISTRY.read_bytes())
         shape = {"scope": "fixed_dirty", "points": 1000, "changed": 100}
-        rejected = {"state": "FAILED", "exit_code": 0, "raw_sha256": {"baseline-terminal.json": "physical-fault"}}
+        rejected = {"state": "FAILED", "exit_code": 0, "collectors": {
+            "success": 8, "failed": 1, "timeout": 0, "scrapes_sha256": {"start": "1" * 64, "end": "2" * 64}},
+            "real_modbus_reads": [{"reads": 8, "trace_sha256": "4" * 64}],
+            "raw_sha256": {key: f"{idx:064x}" for idx, key in enumerate((
+                "relay-terminal.json", "relay-ready.json", "baseline-terminal.json", "baseline.json", "ingress.tsv"))}}
         index = {"suite": "foundation", "pairs": 5, "shapes": [shape]}
         results = {}
         def successful(path):
@@ -310,26 +386,28 @@ class PerformanceMatrix(unittest.TestCase):
                 for suite in PROFILERS for i in range(suite["expected_records"]) for trial in range(1, 6)]
         self.assertEqual(len(rows), 115)
         with self.assertRaisesRegex(ValueError, "Unregistered"):
-            aggregate_and_verify(rows, {})
+            evaluate("component_trials", domain="delivery", rows=rows, processes={})
 
     def test_one_coordinate_cannot_satisfy_another_trial_or_scale(self):
-        inventory = {key: "retained_bytes_peak" for key in STATE_COORDINATES}
-        rows = [dict(zip(("workload", "devices", "points_per_device", "dirty_points", "payload_bytes"), key),
-                     run=trial, retained_bytes_peak=1) for key in inventory for trial in range(1, 6)]
-        validate_trials(rows, inventory, state_coordinate, 5)
+        trials = self.state_samples()
+        rows = trials["rows"]
+        evaluate("component_trials", **trials)
         for broken in (rows[:-1], rows[:-1] + [rows[-2]], [{**rows[0], "run": True}, *rows[1:]],
                        [{**rows[0], "retained_bytes_peak": None}, *rows[1:]],
                        [{**rows[0], "retained_bytes_peak": 1.25}, *rows[1:]],
                        [{**rows[0], "dirty_points": True}, *rows[1:]]):
             with self.assertRaises(ValueError):
-                validate_trials(broken, inventory, state_coordinate, 5)
+                evaluate("component_trials", **{**trials, "rows": broken})
 
     def test_worker_must_supply_actual_allocation_and_serialization_metrics(self):
         for key, field in [(("codec", "d2_borrowed_vs_owned_1000"), "borrowed_allocations"),
                            (("ws", "ws_sparse_delta_128"), "serializations_total")]:
             self.assertIn(field, DELIVERY_COORDINATES[key].split())
             with self.assertRaisesRegex(ValueError, "invalid measurement"):
-                validate_trials([{"run": 1}], {key: field}, lambda _: key, 1)
+                row = dict.fromkeys(DELIVERY_COORDINATES[key].split(), 1)
+                row.update(_suite=key[0], workload=key[1], run=1, json_byte_identical=True)
+                del row[field]
+                evaluate("component_trials", domain="delivery", rows=[row], processes={})
 
 
 def register_span(index, count, revision, epoch, predecessor=0):

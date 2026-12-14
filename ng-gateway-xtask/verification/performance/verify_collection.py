@@ -17,9 +17,8 @@ from execution import retain_summary, run_recorded, run_verifier
 from performance.observe_zero_rules import PEER_ENV, VALIDATOR_ENV
 from performance.verify import REGISTRY, live_zero_rules, live_native_abi, live_dirty, live_snapshot, measurement_timeout
 from performance.observe_preparation import paired_preparation
-from performance.observe_zero_rules import build, measured_environment
-from checkout import checkout_identity
-from performance.matrix import STATE_COORDINATES, measure_host, profile_trial, state_coordinate, summarize, validate_trials
+from performance.observe_zero_rules import build
+from performance.matrix import build_profilers, measure_host, profile_trial
 from rust_cases import WORKER_TIMEOUT, write_report
 
 PROFILE_SOURCE = ROOT / "ng-gateway-core/tests/unit/southward/state_and_dirty_profile.rs"
@@ -29,60 +28,14 @@ RECORD_PREFIX = "COLLECTION_PERF_JSON:"
 SUMMARY_DIR = ROOT / "target/collection-performance"
 
 
-def build_release_profiler(directory):
-    """Build the Release ng-gateway-core test binary reusing the single workspace target."""
-    status, events = run_recorded(
-        [
-            "cargo",
-            "test",
-            "--locked",
-            "--offline",
-            "--profile", "measurement",
-            "-j",
-            "2",
-            "-p",
-            "ng-gateway-core",
-            "--lib",
-            "--no-run",
-            "--message-format=json-render-diagnostics",
-        ],
-        directory / "cargo-build-collection-profiler",
-        environment=measured_environment(os.environ), timeout=1800,
-    )
-    require(status == 0, f"Release ng-gateway-core profiler build failed (exit {status})")
-    matches = []
-    for line in events.read_bytes().splitlines():
-        if not line.startswith(b"{"):
-            continue
-        row = json.loads(line)
-        if (
-            row.get("reason") == "compiler-artifact"
-            and row.get("target", {}).get("name") in ("ng-gateway-core", "ng_gateway_core")
-            and "lib" in row.get("target", {}).get("kind", [])
-            and row.get("profile", {}).get("test") is True
-            and row.get("executable")
-        ):
-            matches.append(Path(row["executable"]).resolve(strict=True))
-    require(len(matches) == 1, f"Expected 1 ng-gateway-core test executable, got {len(matches)}")
-    return matches[0], events
-
-
 def run_profile_trials(directory, executable):
     """Measure all registered state workloads and their actual CPU and peak resident memory."""
     rows, process_metrics = [], []
     for trial in range(1, RUNS + 1):
         captured, usage = profile_trial(directory, executable, PROFILE_CASE, "collection", "state", trial, RECORD_PREFIX)
-        require(len(captured) == len(STATE_COORDINATES), f"collection/state trial {trial}: wrong workload count")
         rows.extend(captured)
         process_metrics.append(usage)
     return rows, process_metrics
-
-
-def aggregate_and_verify(rows):
-    """Compute 5-run medians and evaluate hard collection scaling, CoW, and billing bounds."""
-    validate_trials(rows, STATE_COORDINATES, state_coordinate, RUNS)
-    result = summarize("collection", rows, {})
-    return result["summary"], result["failures"]
 
 
 def git_head():
@@ -110,7 +63,7 @@ def allocator_witness(directory, executable):
 
 def worker(directory, components):
     required = command_inputs("performance") | {PROFILE_SOURCE, Path(__file__).resolve()}
-    checkout = checkout_identity()
+    checkout = evaluate("checkout")
     sources = workspace_inputs(directory / "source-tree", required)
     report = {
         "checkout": checkout,
@@ -119,16 +72,18 @@ def worker(directory, components):
         "git_head": git_head(),
         "cargo_lock_sha256": digest(ROOT / "Cargo.lock"),
         "toolchain": toolchain(),
-        "profile": "release",
+        "profile": "measurement" if components else "release",
     }
     if components:
-        executable, events = build_release_profiler(directory)
+        selected, events = build_profilers(directory, "collection", ["ng-gateway-core"])
+        executable = selected["state"]
         executable_sha = digest(executable)
         report["allocator_witness"] = allocator_witness(directory, executable)
         raw_rows, process_metrics = run_profile_trials(directory, executable)
-        summary, failures = aggregate_and_verify(raw_rows)
-
-        require(checkout == checkout_identity() and executable_sha == digest(executable),
+        trials = {"domain": report["domain"], "rows": raw_rows, "processes": {"state": process_metrics}}
+        observed = evaluate("component_trials", **trials)
+        failures = observed["failures"]
+        require(checkout == evaluate("checkout") and executable_sha == digest(executable),
                 "collection source or executable changed during verification")
         report.update({
             "profiler_executable": str(executable),
@@ -137,8 +92,7 @@ def worker(directory, components):
             "runs_per_coordinate": RUNS,
             "local_collection_workloads_passed": not failures,
             "local_collection_failures": failures,
-            "measurements": summary,
-            "process_usage": {"state": process_metrics},
+            "measurements": observed["summary"], "process_cpu_and_rss": observed["usage"], "trials": trials,
         })
         remaining = failures
     else:
@@ -169,11 +123,11 @@ def worker(directory, components):
         report.update({
             "host_measurements": {"zero_rules": paired_zero, "native_abi": native, "dirty": dirty, "snapshot": snapshot, "collection_prepare": preparation},
         })
-    require(checkout == checkout_identity() and sources == workspace_inputs(directory / "source-tree-after", required),
+    require(checkout == evaluate("checkout") and sources == workspace_inputs(directory / "source-tree-after", required),
             "Source changed during performance verification")
     if not components and not remaining:
         try:
-            report["workloads"] = evaluate("gateway_coverage", suite=report["domain"], results=report["host_measurements"])
+            report["workloads"] = evaluate("gateway_coverage", qualification=True, suite=report["domain"], results=report["host_measurements"])
         except (ValueError, OSError, subprocess.SubprocessError) as failure:
             remaining.append(f"Gateway comparison: {failure}")
     report.update(coverage="incomplete" if remaining else "complete", remaining=remaining)

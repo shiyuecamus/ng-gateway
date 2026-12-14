@@ -11,6 +11,7 @@ import sys
 from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from performance.reference_history import reference_feature
 from build_receipt import PROTOCOL_TESTS, input_paths, source_identity, toolchain, workspace_inputs
 from evidence import ROOT, evaluate, digest, require
 from execution import execute, ordered_measurement_end, save
@@ -21,7 +22,7 @@ from performance.observe_zero_rules import (
     BENCHMARK, MODBUS_IMAGE, REGISTRY, artifact, baseline_build_environment, build, check_profiles, installed_role, release_profile,
     selection_contract, verify_build, workbook,
 )
-from performance.paired_receipt import FROZEN_OBSERVATION_FEATURE, inside, read_receipt, verified_executable, verified_reference
+from performance.paired_receipt import inside, read_receipt, verified_executable, verified_reference
 from performance.stage_observer import baseline_sources, stage_baseline
 
 SCOPE = "websocket"
@@ -109,8 +110,11 @@ def read_round(directory, role, inputs, products, subscribers, recipe):
     require(all(int(snapshot["native"]["images"]["used"]) == 1 and int(snapshot["native"]["bytes"]["used"]) > 0
                 and int(snapshot["retained"]["retained"]["used"]) >= 0 for snapshot in residency.values()),
             "The measured monitor workload lost its real native driver or retained-state owner")
-    return {"state": "PASSED", "exit_code": 0, "resources": resources, "residency": residency,
+    sample = {"state": "PASSED", "exit_code": 0, "resources": resources, "residency": residency,
             **facts}
+    proof = evaluate("window_proof", directory=str(directory), role=role, workload=SCOPE,
+                     coordinate=subscribers, sample=sample)
+    return {**sample, **proof}
 
 
 def check_build_profiles(baseline, candidate, registry):
@@ -162,7 +166,7 @@ def verify_monitor(path, registry, sources):
     configurations = {}
     for role, references in products.items():
         checkout, target = (ROOT, ROOT / "target") if role == "candidate" else (work / "baseline", work / "baseline-target")
-        features = () if role == "candidate" else (FROZEN_OBSERVATION_FEATURE,)
+        features = () if role == "candidate" else (reference_feature(),)
         configurations[role] = verify_build(work / f"{role}-build", checkout, target, features,
                                             {"image": MODBUS_IMAGE}, references)
     check_build_profiles(configurations["baseline"], configurations["candidate"], registry)
@@ -215,7 +219,7 @@ def paired_monitor(work, registry, peer, validator, *, selected=None, pairs=None
     environment.setdefault("CARGO_BUILD_JOBS", "2")
     roles = {
         "baseline": build(work / "baseline-build", checkout, baseline_build_environment(work, environment),
-                          features=(FROZEN_OBSERVATION_FEATURE,)),
+                          features=(reference_feature(),)),
         "candidate": build(work / "candidate-build", ROOT, environment, features=()),
     }
     check_build_profiles(roles["baseline"][1], roles["candidate"][1], registry)

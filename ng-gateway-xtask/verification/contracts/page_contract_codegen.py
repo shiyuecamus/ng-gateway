@@ -203,7 +203,7 @@ def qualify(directory, cases):
         require(all(digest(ROOT / name) == sha for name, sha in inputs.items())
                 and all(digest(path) == sha for path, sha in binaries.items()),
                 "Directional contract inputs changed during generation")
-        report["outputs_sha256"] = evaluate("wire_outputs", report=report, directory=str(directory))
+        report["outputs_sha256"] = evaluate("wire_outputs", report=report, directory=str(directory), cases=cases)
         report["state"] = "PASSED"
     except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError) as error:
         report["error"] = str(error)

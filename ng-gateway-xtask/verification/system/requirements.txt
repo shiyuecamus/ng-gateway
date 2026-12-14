@@ -1,0 +1,4 @@
+# Independent OPC UA, named-type MMS, Kafka and Pulsar clients.
+asyncua==1.1.5
+pyasn1==0.6.4
+-r ../../../ng-gateway-ui/apps/web-antd/tests/e2e/fixtures/broker-time-requirements.txt

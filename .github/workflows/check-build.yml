@@ -123,6 +123,9 @@ jobs:
     needs: [quick, compiler-contexts, wire-contract-fixture]
     runs-on: ubuntu-latest
     timeout-minutes: 300
+    outputs:
+      ui-tree: ${{ steps.ui.outputs.tree }}
+      ui-archive: ${{ steps.ui.outputs.archive }}
     defaults:
       run:
         shell: bash
@@ -208,23 +211,6 @@ jobs:
             printf 'NG_GATEWAY_RUSTC_AUDIT_LINTS=%s\n' "$NG_GATEWAY_RUSTC_AUDIT_LINTS"
           } >> "$GITHUB_ENV"
 
-      - name: Reject invalid benchmark feature configurations
-        run: |
-          for driver in none modbus,opcua; do
-            args=(--no-default-features)
-            if [[ "$driver" != none ]]; then
-              args+=(--features "$driver")
-            fi
-            if cargo check --locked -p ng-gateway-bench --all-targets "${args[@]}" > "$RUNNER_TEMP/benchmark-feature-rejection.log" 2>&1; then
-              cat "$RUNNER_TEMP/benchmark-feature-rejection.log"
-              exit 1
-            fi
-            if ! grep -F 'select exactly one driver feature: modbus or opcua' "$RUNNER_TEMP/benchmark-feature-rejection.log"; then
-              cat "$RUNNER_TEMP/benchmark-feature-rejection.log"
-              exit 1
-            fi
-          done
-
       - name: Prepare the pinned engineering XSD validator
         run: |
           target="$(rustc -vV | sed -n 's/^host: //p')"
@@ -262,12 +248,6 @@ jobs:
         with:
           version: '10.28.2'
           run_install: false
-      - name: Run both benchmark driver configurations
-        run: |
-          for driver in modbus opcua; do
-            cargo test --locked -p ng-gateway-bench --all-targets --no-default-features --features "$driver" --release -j 2
-          done
-
       - name: Build the current product UI
         run: |
           pnpm --dir ng-gateway-ui install --frozen-lockfile --ignore-scripts
@@ -278,6 +258,24 @@ jobs:
           cargo xtask verify-ui --dir "$store"
           printf 'NG_UI_ARTIFACT_STORE=%s\n' "$store" >> "$GITHUB_ENV"
           printf 'NG_UI_ARTIFACT_TREE=%s\n' "$(cat "$store/CURRENT")" >> "$GITHUB_ENV"
+
+      - name: Bind the embedded UI archive for downstream jobs
+        id: ui
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          tree="$(cat "$NG_UI_ARTIFACT_STORE/CURRENT")"
+          [[ "$tree" =~ ^[0-9a-f]{64}$ ]]
+          tar -C "$NG_UI_ARTIFACT_STORE" -cf "$RUNNER_TEMP/gateway-ui.tar" \
+            OWNER CURRENT .publish.lock "manifests/$tree.jsonl" "objects/$tree"
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+          echo "archive=$(sha256sum "$RUNNER_TEMP/gateway-ui.tar" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: gateway-ui-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/gateway-ui.tar
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Verify SDK source and package pinning
         run: cargo xtask sdk check
@@ -342,19 +340,33 @@ jobs:
       - uses: pnpm/action-setup@v4
         with:
           version: '10.28.2'
+      - uses: actions/download-artifact@v4
+        with:
+          name: gateway-ui-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/gateway-ui
+      - name: Verify the UI built by the engineering job
+        env:
+          EXPECTED_TREE: ${{ needs.engineering.outputs.ui-tree }}
+          EXPECTED_ARCHIVE: ${{ needs.engineering.outputs.ui-archive }}
+        run: |
+          archive="$RUNNER_TEMP/gateway-ui/gateway-ui.tar"
+          [[ "$EXPECTED_ARCHIVE" =~ ^[0-9a-f]{64}$ && "$EXPECTED_TREE" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  %s\n' "$EXPECTED_ARCHIVE" "$archive" | sha256sum --check
+          mkdir -p target
+          mkdir target/e2e-ui
+          tar -xf "$archive" -C target/e2e-ui
+          test "$(cat target/e2e-ui/CURRENT)" = "$EXPECTED_TREE"
+          cargo xtask verify-ui --dir target/e2e-ui
       - name: Prepare live protocol peers and browser
         run: |
           sudo apt-get update
           sudo apt-get install -y libarchive-tools libsasl2-dev protobuf-compiler cmake
           pnpm --dir ng-gateway-ui install --frozen-lockfile --ignore-scripts
           pnpm --dir ng-gateway-ui run postinstall
-          pnpm --dir ng-gateway-ui/apps/web-antd exec playwright install --with-deps chromium
-          pnpm --dir ng-gateway-ui run build:antd
-          cargo xtask stage-ui --dist-dir ng-gateway-ui/apps/web-antd/dist --out-dir target/e2e-ui
-          cargo xtask verify-ui --dir target/e2e-ui
+          pnpm --dir ng-gateway-ui/apps/web-antd exec playwright install --with-deps --only-shell chromium
           python3.13 -B ng-gateway-xtask/tests/build_reference_peers.py --output target/reference-peers
           python3.13 -m venv target/reference-peers/python
-          target/reference-peers/python/bin/pip install asyncua==1.1.5 -r ng-gateway-ui/apps/web-antd/tests/e2e/fixtures/broker-time-requirements.txt
+          target/reference-peers/python/bin/python -m pip install -r ng-gateway-xtask/verification/system/requirements.txt
           host="$(rustc -vV | sed -n 's/^host: //p')"
           python3.13 scripts/build-xsd-validator.py --target "$host" --output "target/xsd-validator/$host"
           {
@@ -417,15 +429,29 @@ jobs:
       - uses: pnpm/action-setup@v4
         with:
           version: '10.28.2'
+      - uses: actions/download-artifact@v4
+        with:
+          name: gateway-ui-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/gateway-ui
+      - name: Verify the UI built by the engineering job
+        env:
+          EXPECTED_TREE: ${{ needs.engineering.outputs.ui-tree }}
+          EXPECTED_ARCHIVE: ${{ needs.engineering.outputs.ui-archive }}
+        run: |
+          archive="$RUNNER_TEMP/gateway-ui/gateway-ui.tar"
+          [[ "$EXPECTED_ARCHIVE" =~ ^[0-9a-f]{64}$ && "$EXPECTED_TREE" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  %s\n' "$EXPECTED_ARCHIVE" "$archive" | sha256sum --check
+          mkdir -p target
+          mkdir target/e2e-ui
+          tar -xf "$archive" -C target/e2e-ui
+          test "$(cat target/e2e-ui/CURRENT)" = "$EXPECTED_TREE"
+          cargo xtask verify-ui --dir target/e2e-ui
       - name: Prepare the current Gateway and independent peers
         run: |
           sudo apt-get update
           sudo apt-get install -y libsasl2-dev protobuf-compiler cmake
           pnpm --dir ng-gateway-ui install --frozen-lockfile --ignore-scripts
           pnpm --dir ng-gateway-ui run postinstall
-          pnpm --dir ng-gateway-ui run build:antd
-          cargo xtask stage-ui --dist-dir ng-gateway-ui/apps/web-antd/dist --out-dir target/e2e-ui
-          cargo xtask verify-ui --dir target/e2e-ui
           host="$(rustc -vV | sed -n 's/^host: //p')"
           python3.13 scripts/build-xsd-validator.py --target "$host" --output "target/xsd-validator/$host"
           python3.13 -B ng-gateway-xtask/tests/build_reference_peers.py --peer modbus --output target/reference-peers
@@ -484,15 +510,29 @@ jobs:
           version: '10.28.2'
       - name: Require real Linux thermal counters before building
         run: node ng-gateway-xtask/verification/performance/admit-workbooks.mjs --check-thermal
+      - uses: actions/download-artifact@v4
+        with:
+          name: gateway-ui-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/gateway-ui
+      - name: Verify the UI built by the engineering job
+        env:
+          EXPECTED_TREE: ${{ needs.engineering.outputs.ui-tree }}
+          EXPECTED_ARCHIVE: ${{ needs.engineering.outputs.ui-archive }}
+        run: |
+          archive="$RUNNER_TEMP/gateway-ui/gateway-ui.tar"
+          [[ "$EXPECTED_ARCHIVE" =~ ^[0-9a-f]{64}$ && "$EXPECTED_TREE" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  %s\n' "$EXPECTED_ARCHIVE" "$archive" | sha256sum --check
+          mkdir -p target
+          mkdir target/e2e-ui
+          tar -xf "$archive" -C target/e2e-ui
+          test "$(cat target/e2e-ui/CURRENT)" = "$EXPECTED_TREE"
+          cargo xtask verify-ui --dir target/e2e-ui
       - name: Prepare the current Gateway and independent peers
         run: |
           sudo apt-get update
           sudo apt-get install -y libsasl2-dev protobuf-compiler cmake
           pnpm --dir ng-gateway-ui install --frozen-lockfile --ignore-scripts
           pnpm --dir ng-gateway-ui run postinstall
-          pnpm --dir ng-gateway-ui run build:antd
-          cargo xtask stage-ui --dist-dir ng-gateway-ui/apps/web-antd/dist --out-dir target/e2e-ui
-          cargo xtask verify-ui --dir target/e2e-ui
           host="$(rustc -vV | sed -n 's/^host: //p')"
           python3.13 scripts/build-xsd-validator.py --target "$host" --output "target/xsd-validator/$host"
           python3.13 -B ng-gateway-xtask/tests/build_reference_peers.py --peer modbus --output target/reference-peers
@@ -547,7 +587,7 @@ jobs:
           mkdir -p "$out/source/ng-gateway-ui"
           git archive "$commit" | tar -xf - -C "$out/source"
           git -C ng-gateway-ui archive "$ui" | tar -xf - -C "$out/source/ng-gateway-ui"
-          docker buildx build --platform linux/amd64,linux/arm64 --target sdk-reference --build-arg SDK_VERSION="$version" \
+          docker buildx build --platform linux/amd64,linux/arm64 --target sdk-reference --build-arg CARGO_BUILD_JOBS=1 --build-arg SDK_VERSION="$version" \
             -f "$out/source/deploy/docker/gateway.Dockerfile" --tag "sdk-reference:$commit" \
             --label "org.opencontainers.image.revision=$commit" --label "com.ng-gateway.ui.gitlink=$ui" \
             --metadata-file "$out/meta.json" --output "type=oci,dest=$out/sdk.tar" "$out/source"

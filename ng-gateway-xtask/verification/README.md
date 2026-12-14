@@ -36,14 +36,33 @@ cargo xtask sdk check
 
 `contracts` 校验 Rust、HTTP、WebSocket 和方向性 Schema 生成的 TypeScript。`schema` 检查安装、完整性、同库恢复和查询计划。`config` 使用实际启动解析器及部署工具。它们都要求实际执行登记的测试。
 
+## 浏览器验收
+
+交互排查本地页面、查看布局和复现操作时优先用 Codex 内置浏览器。正式验收由 Playwright 执行并核对测试报告。Gateway 的采集、投递、完整浏览器套件和 `web-antd` 的 `test:e2e` 默认使用锁文件对应的 Chromium Headless Shell。运行时保持 `headless: true` 并省略 `channel`，指定 `chromium` 会切换到完整浏览器。
+
+在 UI 依赖安装完成后，从主仓根目录安装一次。Linux CI 另加 `--with-deps`。缺少对应版本时安装该版本，禁止探测系统 Chrome 或自动回退。
+
+```bash
+pnpm --dir ng-gateway-ui/apps/web-antd exec playwright install --only-shell chromium
+```
+
+浏览器程序可复用 Playwright 的版本缓存。每次正式运行单独创建临时目录，隔离用户资料、下载和测试输出。每条用例使用新的非持久化 BrowserContext，不连接已有调试端口，不导入个人登录状态。通过、失败、超时或取消时只回收本次进程和临时目录。保留正式摘要，禁止按名称关闭浏览器或批量删除其他会话的文件。
+
+仅在明确需要系统 Chrome 兼容性验证时，使用单次命令设置 `NG_PLAYWRIGHT_CHANNEL=chrome`。下例需要已构建的 Release 制品和上文的 UI、XSD 环境。兼容性结果单独报告，不替代正式验收。不要把该变量写入 shell 配置或 CI。
+
+```bash
+NG_TEST_NATIVE_ARTIFACT_DIR="$(cargo xtask cohort-dir --profile release)" \
+NG_PLAYWRIGHT_CHANNEL=chrome \
+  pnpm --dir ng-gateway-ui/apps/web-antd exec playwright test tests/e2e/user-page.spec.ts
+```
+
 ## 系统与性能
 
 ```bash
 python3.13 -B ng-gateway-xtask/tests/build_reference_peers.py --output target/reference-peers
 export NG_GATEWAY_MODBUS_REFERENCE_PEER="$PWD/target/reference-peers/libmodbus-3.2.0-peer"
 python3.13 -m venv target/reference-peers/python
-target/reference-peers/python/bin/pip install asyncua==1.1.5 -r ng-gateway-ui/apps/web-antd/tests/e2e/fixtures/broker-time-requirements.txt
-pnpm --dir ng-gateway-ui/apps/web-antd exec playwright install chromium
+target/reference-peers/python/bin/python -m pip install -r ng-gateway-xtask/verification/system/requirements.txt
 cargo xtask verify system --suite all
 cargo xtask verify browser
 cargo xtask verify performance --suite all
@@ -76,7 +95,7 @@ cargo xtask verify foundation --recheck
 
 ## 分工与签收
 
-运行 `cargo xtask verify browser` 前先完成当前检出的 `system --suite collection`，保留同一份 Native 制品。浏览器程序从 Cargo 事件选取 OPC UA 写入客户端，独立构建 Logix、MMS 和 TLS 对端，核对 IEC 命名空间来源。默认要求完整的 37 个文件、90 个旅程，跳过、意外通过或重试均失败。
+运行 `cargo xtask verify browser` 前先完成当前检出的 `system --suite collection`，保留同一份 Native 制品。浏览器程序从 Cargo 事件选取 OPC UA 写入客户端，独立构建 Logix、MMS 和 TLS 对端，核对 IEC 命名空间来源。启动前用实际解释器核对 `system/requirements.txt` 和命名类型代理。该代理使用 pyasn1 0.6.4，独立生成关联参考向量的 0.6.1 环境单独维护。Playwright 先发现完整的 37 个文件、90 个旅程，再逐项核对 ID、源码、标题与唯一执行结果。缺项、重复、跳过、意外通过或重试均失败。
 
 在干净检出上使用 `cargo xtask verify job <名称>` 记录本次命令、退出码、耗时、源码树、UI gitlink、锁文件、工具链、验证器和分项结果。Actions 自动提供运行标识与尝试次数。本地按批运行时，通过 `NG_GATEWAY_QUALIFICATION_RUN` 为整次执行设置唯一标识。各任务的制品清单和摘要必须来自同一次执行。
 
@@ -90,5 +109,7 @@ cargo xtask verify foundation --recheck
 | `sdk` | 在 `--` 后提供 SDK 本地验装参数，必须包含 `--local-archive`，禁止用此入口发布 |
 
 零规则延迟按候选与基线的 p99 中位数比较，1.10 为优化目标。常规吞吐和适用的独立 Broker 确认各自保留至少 95%。基础与生命周期的三处历史限制保留 3、1、0 个原始有效对，当前仅报告候选实测。采集对照使用独立的修正基线，不继承这些限制。
+
+同一执行批次只运行一次工程验证。它包含 Release、四种 Clippy 组合、两个合法 bench 测试和两个非法 feature 组合的指定拒绝。CI 将该任务验证过的 UI 树以同次工作流制品传给系统与测量任务，接收端重算归档 SHA-256 和树身份。主仓、子模块、三个锁文件、真实工作区字节、执行位及本次工具链共同参与签收。
 
 常规推送执行工具、跨目标、契约夹具和工程验证。完整资格由主分支的手动工作流触发。整机任务使用 `ng-gateway-thermal` 组的独占 Linux x64 runner，要求所有在线 CPU 提供内核热节流计数器。工作流会在构建前读取计数器，测量时再次核对。对照不可与同机其他构建竞争资源。远端汇总要求上游全部成功，再执行 `cargo xtask verify signoff target/qualification` 复核 11 项证据。缺项、重名、取消、错版本和跨次拼接均不签收。

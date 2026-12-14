@@ -6,6 +6,7 @@ import platform
 import subprocess
 import sys
 
+from performance.reference_history import reference_feature
 from build_receipt import PROTOCOL_TESTS, input_paths, source_identity, toolchain, workspace_inputs
 from evidence import ROOT, evaluate, digest, require
 from execution import save
@@ -16,7 +17,7 @@ from performance.observe_zero_rules import (
     BENCHMARK, MODBUS_IMAGE, REGISTRY, artifact, baseline_build_environment, build, collect, installed_role, read_run, release_profile,
     selection_contract, verify_build, workbook,
 )
-from performance.paired_receipt import FROZEN_OBSERVATION_FEATURE, inside, read_receipt, verified_executable, verified_reference
+from performance.paired_receipt import inside, read_receipt, verified_executable, verified_reference
 from performance.stage_observer import baseline_sources, stage_baseline
 
 SCOPE = "native_abi"
@@ -146,7 +147,7 @@ def verify_native_abi(receipt, registry, sources):
     builds = {}
     for role, refs in products.items():
         checkout, target = (work / "baseline", work / "baseline-target") if role == "baseline" else (ROOT, ROOT / "target")
-        features = () if role == "candidate" else (FROZEN_OBSERVATION_FEATURE,)
+        features = () if role == "candidate" else (reference_feature(),)
         builds[role] = verify_build(work / f"{role}-build", checkout, target, features,
                                     {"image": MODBUS_IMAGE}, refs)
     check_build_profiles(builds["baseline"], builds["candidate"], registry)
@@ -175,7 +176,7 @@ def paired_native_abi(work, registry, peer, validator):
     environment.pop("CARGO_BUILD_BUILD_DIR", None)
     environment.setdefault("CARGO_BUILD_JOBS", "2")
     old, old_profile = build(work / "baseline-build", original, baseline_build_environment(work, environment),
-                             features=(FROZEN_OBSERVATION_FEATURE,))
+                             features=(reference_feature(),))
     current, current_profile = build(work / "candidate-build", ROOT, environment, features=())
     check_build_profiles(old_profile, current_profile, registry)
     points = registry["workloads"]["zero_rules"]["baseline_topology"]["points"]

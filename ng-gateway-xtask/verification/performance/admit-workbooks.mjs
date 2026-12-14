@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
+import { configureReference } from './archive/observer.mjs';
 import { installDestinations, observeDelivery } from './fanout-actor.mjs';
 import { drainMapping, installMapping, observeMapping } from './mapping-actor.mjs';
 import { monitorResults, observeMonitor, subscribeMonitor } from './monitor-actor.mjs';
@@ -610,16 +611,7 @@ if (mapping) {
   env.NG_MEASURE_MAPPING_OBSERVATION = codecTrace;
   env.NG_MEASURE_MAPPING_ALLOCATION_TRACE = allocatorTrace;
 }
-if (contractRole === 'baseline') {
-  // These names are part of the immutable historical observer protocol.
-  for (const [key, value] of Object.entries(env)) {
-    if (!key.startsWith('NG_MEASURE_')) continue;
-    const signal = key.slice('NG_MEASURE_'.length);
-    const prefix = /^(INGRESS_SAMPLES|COLLECTION_)/.test(signal) ? 'NG_GATEWAY_P01_' : 'NG_PHASE01_';
-    env[prefix + signal] = value;
-    delete env[key];
-  }
-}
+if (contractRole === 'baseline') configureReference(env);
 const child = spawn(plan.host.path, ['--config', cfg], { cwd: runtime, env, stdio: ['ignore', log.fd, log.fd] });
 const gateway = { child, done: outcome(child) };
 const admitted = [];

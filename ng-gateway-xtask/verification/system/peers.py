@@ -2,19 +2,22 @@
 from contextlib import contextmanager, nullcontext
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import socket
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import time
 import tomllib
 from uuid import uuid4
 
 from build_receipt import PROTOCOL_TESTS
 from evidence import evaluate, ROOT, digest, require
+from execution import execute
 from performance.kafka_peer import kafka_peer
-from release.identity import VERSION
+from catalogue import VERSION
 from release.sdk_staging import exercise
 from system.mapped_coalescence import qualify as qualify_mapped_coalescence
 
@@ -139,45 +142,90 @@ def pulsar_peer():
         subprocess.run(["docker", "rm", "--force", "--volumes", container], check=True, stdout=subprocess.DEVNULL, timeout=30)
 
 
-def browser(work, host, env, file, expected, *, pattern=None):
-    outcome = work / (file.split(".")[0] + ".json")
-    argv = ["pnpm", "exec", "playwright", "test", f"tests/e2e/{file}", "--reporter=json"]
-    if pattern:
-        argv.extend(["--grep", pattern])
-    local = {**env, "NG_TEST_NATIVE_ARTIFACT_DIR": str(host), "PLAYWRIGHT_JSON_OUTPUT_FILE": str(outcome)}
-    if "NG_PLAYWRIGHT_CHANNEL" not in os.environ and Path("/Applications/Google Chrome.app").is_dir():
-        local["NG_PLAYWRIGHT_CHANNEL"] = "chrome"
-    try:
-        command(argv, work / (file + ".stdout"), cwd=APP, env=local, timeout=1200)
-    except ValueError as failure:
-        if outcome.is_file():
-            def errors(suite):
-                for spec in suite.get("specs", []):
-                    for test in spec["tests"]:
-                        for result in test["results"]:
-                            for error in result.get("errors", []):
-                                yield error.get("message", "unspecified browser error")[:1500]
-                for child in suite.get("suites", []):
-                    yield from errors(child)
-            report = json.loads(outcome.read_bytes())
-            reasons = [reason for suite in report["suites"] for reason in errors(suite)]
-            raise ValueError(f"{file} browser failure: {reasons}") from failure
-        raise
-    return {**evaluate("browser", path=str(outcome), expected=expected),
-            "fixture_sha256": digest(APP / "tests/e2e" / file)}
+class BrowserFailure(ValueError):
+    """Retain only bounded failure facts that are safe to copy out of the browser workspace."""
+
+    def __init__(self, terminal, path, details):
+        self.summary = {key: terminal[key] for key in ("state", "exit_code", "environment_stop", "external_signal",
+                                                        "runner_error", "cleanup_error", "elapsed_seconds")}
+        self.summary.update(command=terminal["argv"], stdout_sha256=terminal["log"]["sha256"])
+        if path.is_file() and path.stat().st_size <= 64 * 1024 * 1024:
+            try:
+                report = json.loads(path.read_bytes())
+                self.summary.update(stats=report["stats"], report_sha256=digest(path))
+                pending = list(report["suites"])
+                failed = []
+                while pending:
+                    suite = pending.pop()
+                    pending.extend(suite.get("suites", []))
+                    for spec in suite.get("specs", []):
+                        if not spec["ok"]:
+                            failed.append({"file": spec["file"], "line": spec["line"]})
+                self.summary["failed_specs"] = failed
+            except (OSError, ValueError, TypeError, KeyError) as failure:
+                self.summary["readback_error"] = type(failure).__name__
+        missing = re.search(r"ModuleNotFoundError: No module named '[\w.]+'", details)
+        self.summary["diagnostic"] = (missing.group() if missing else terminal["runner_error"] or
+                                      terminal["environment_stop"] or "Browser process failed")
+        super().__init__(f"{terminal['state']} (exit {terminal['exit_code']}): {details}")
 
 
-def monitored_browser(work, host, env):
+def run_playwright(env, *, expected, timeout, file=None, pattern=None):
+    """Run the pinned headless shell in a private process group and disposable filesystem."""
+    with TemporaryDirectory(prefix="ng-pw-") as scratch:
+        directory = Path(scratch).resolve()
+        outcome = directory / "report.json"
+        argv = ["pnpm", "exec", "playwright", "test", "--reporter=list,json",
+                "--output", str(directory / "results")]
+        if file:
+            argv.append(f"tests/e2e/{file}")
+        if pattern:
+            argv.extend(["--grep", pattern])
+        local = {**os.environ, **env, "PLAYWRIGHT_JSON_OUTPUT_FILE": str(outcome),
+                 "TMPDIR": str(directory), "TEMP": str(directory), "TMP": str(directory)}
+        # Compatibility runs are separate from release qualification. Keep the binary cache.
+        for key in ("NG_PLAYWRIGHT_CHANNEL", "PWDEBUG", "PW_TEST_CONNECT_WS_ENDPOINT", "PW_TEST_REUSE_CONTEXT"):
+            local.pop(key, None)
+        inventory = directory / "discovery"
+        if expected == 90:
+            inventory.mkdir()
+            listing = execute([*argv, "--list"], inventory, TARGET, 90, cwd=APP,
+                              environment={**local, "PLAYWRIGHT_JSON_OUTPUT_FILE": str(inventory / "journeys.json")})
+            if listing["state"] == "INTERRUPTED":
+                raise SystemExit(128 + listing["external_signal"])
+            if listing["state"] != "PASSED":
+                raise BrowserFailure(listing, inventory / "journeys.json", "Playwright discovery failed")
+        terminal = execute(argv, directory, TARGET, timeout, cwd=APP, environment=local,
+                           progress=sys.stdout.buffer if file is None else None)
+        if terminal["state"] == "INTERRUPTED":
+            raise SystemExit(128 + terminal["external_signal"])
+        if terminal["state"] != "PASSED":
+            with (directory / "command.log").open("rb") as stream:
+                stream.seek(max(0, stream.seek(0, 2) - 4096))
+                detail = stream.read().decode(errors="replace").strip()
+            raise BrowserFailure(terminal, outcome, detail)
+        proof = evaluate("browser", path=str(outcome), expected=expected, inventory=str(inventory / "journeys.json"))
+        report = json.loads(outcome.read_bytes())
+        return terminal, proof, report
+
+
+def browser(host, env, file, expected, *, pattern=None):
+    _, proof, _ = run_playwright({**env, "NG_TEST_NATIVE_ARTIFACT_DIR": str(host)},
+                                 expected=expected, timeout=1200, file=file, pattern=pattern)
+    return {**proof, "fixture_sha256": digest(APP / "tests/e2e" / file)}
+
+
+def monitored_browser(host, env):
     peer = executable("NG_IEC104_REFERENCE_PEER_BIN", TARGET / "reference-peers/iec104-reference_peer")
-    return browser(work, host, {**env, "NG_IEC104_REFERENCE_PEER_BIN": peer}, "monitor-delta-recovery.spec.ts", 3)
+    return browser(host, {**env, "NG_IEC104_REFERENCE_PEER_BIN": peer}, "monitor-delta-recovery.spec.ts", 3)
 
 
-def broker_browser(work, host, env):
+def broker_browser(host, env):
     refs = TARGET / "reference-peers"
     python = executable("NG_TIME_BROKER_PYTHON", refs / "python/bin/python")
     modbus = executable("NG_MODBUS_REFERENCE_PEER", refs / "modbus-driver-peer")
     with kafka_peer(restartable=True) as (kafka, bootstrap, image), pulsar_peer() as (pulsar, url):
-        result = browser(work, host, {**env, "NG_TIME_BROKER_PYTHON": python, "NG_TIME_OPCUA_PYTHON": python,
+        result = browser(host, {**env, "NG_TIME_BROKER_PYTHON": python, "NG_TIME_OPCUA_PYTHON": python,
                          "NG_MODBUS_REFERENCE_PEER": modbus, "NG_TIME_KAFKA_CONTAINER": kafka,
                          "NG_TIME_KAFKA_BOOTSTRAP": bootstrap, "NG_TIME_PULSAR_CONTAINER": pulsar,
                          "NG_TIME_PULSAR_URL": url}, "time-semantics.spec.ts", 1, pattern="native modbus")
@@ -297,14 +345,14 @@ def qualify(work, suite, components):
     env = tools_environment()
     host, artifacts = cohort(work)
     checks = {
-        "native_host_installation": lambda: browser(work, host, env, "native-cohort-installation.spec.ts", 1),
+        "native_host_installation": lambda: browser(host, env, "native-cohort-installation.spec.ts", 1),
         "acquisition_protocol_peers": lambda: acquisition(work, env, components),
-        "opcua_read_window": lambda: browser(work, host, {**env, "NG_A4_OPCUA_PYTHON": executable(
+        "opcua_read_window": lambda: browser(host, {**env, "NG_A4_OPCUA_PYTHON": executable(
             "NG_A4_OPCUA_PYTHON", TARGET / "reference-peers/python/bin/python")}, "opcua-read-window.spec.ts", 2),
         "external_driver_attribute_scopes": lambda: scopes(work, host, env),
     } if suite == "collection" else {
-        "monitor_browser_server_cursor": lambda: monitored_browser(work, host, env),
-        "kafka_pulsar_opcua_peer_readbacks": lambda: broker_browser(work, host, env),
+        "monitor_browser_server_cursor": lambda: monitored_browser(host, env),
+        "kafka_pulsar_opcua_peer_readbacks": lambda: broker_browser(host, env),
         "thingsboard_mosquitto": lambda: thingsboard(work, components),
         "mapped_latest_recovery": lambda: qualify_mapped_coalescence(work / "mapped-latest-recovery", host,
                 env["NG_GATEWAY_MODBUS_REFERENCE_PEER"], env["NG__GENERAL__ENGINEERING__VALIDATOR_PATH"]),

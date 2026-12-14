@@ -29,6 +29,7 @@ IDENTIFIED_INGRESS_HEADER = b"batch_id\t" + SCANNED_INGRESS_HEADER
 POLICY = Path(__file__).resolve().parents[1] / "verification"
 sys.path.insert(0, str(POLICY))
 
+from performance.reference_history import reference_feature
 from evidence import ROOT, digest
 from catalogue import COMMANDS_BY_GATE, INVENTORY, PLAN_INVARIANTS
 from build_receipt import NATIVE_CARGO_EVENTS, build_native_products
@@ -47,12 +48,12 @@ PLAN_RULES = set(INVENTORY["rules"])
 from performance.observe_dirty import BASELINE_INPUT_LOSS_RESAMPLES, make_observations
 from performance.observe_mapped_json import physical_coverage
 from performance.observe_zero_rules import MODBUS_IMAGE, build, observed_build_command
-from performance.paired_receipt import FROZEN_OBSERVATION_FEATURE, verify_legacy_summary
-from release.public_release import PACKAGES, REVISION_LABEL, TAG, UI_GITLINK_LABEL, VERSION, VERSION_LABEL, public_manifests, verify_publication
+from release.public_release import REVISION_LABEL, TAG, UI_GITLINK_LABEL, VERSION_LABEL, public_manifests, verify_publication
 from public_sdk_journey import package_checksums, qualified_consumers
-from release.sdk_staging import VERSION as STAGED_SDK_VERSION, verify_workspace_graph
+from release.sdk_staging import verify_workspace_graph
 from rust_cases import cargo_test_environment
-from release.identity import ABI_HEADER, ABI_MAJOR, contract
+from catalogue import ABI_HEADER, ABI_MAJOR, PACKAGES, VERSION
+from system.peers import run_playwright
 
 PERFORMANCE_CONTRACT = read_json(POLICY / "performance/workloads.json")
 CANDIDATE_SOURCE = "a" * 64
@@ -113,7 +114,12 @@ class CommandReceipt(unittest.TestCase):
 
     def test_registered_input_loss_replaces_whole_pair_and_replays_every_attempt(self):
         shape = {"scope": "fixed_dirty", "points": 10_000, "changed": 100}
-        lost = {"state": "FAILED", "exit_code": 1, "raw_sha256": {"baseline-terminal.json": "raw-red"}}
+        lost = {"state": "FAILED", "exit_code": 1,
+                "detail": "Error: Timed out waiting for an actual held-register response from the original peer",
+                "successful_collector_cycles_at_start": 2, "successful_collector_cycles_at_end": 2,
+                "raw_sha256": {key: f"{idx:064x}" for idx, key in enumerate((
+                    "baseline-terminal.json", "baseline.stderr", "relay-terminal.json", "start.prom", "end.prom",
+                    "channel-1-peer.jsonl"))}}
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)
             index = {"suite": "lifecycle", "shapes": [shape], "pairs": 5}
@@ -140,6 +146,11 @@ class CommandReceipt(unittest.TestCase):
                   patch("performance.observe_dirty.observe_round", side_effect=collect),
                   patch("performance.observe_dirty.baseline_input_loss", return_value=lost)):
                 measured, = make_observations(work, index, PERFORMANCE_CONTRACT, replay=False)
+            for changed in ({"raw_sha256": {"baseline-terminal.json": "d" * 64}},
+                            {"successful_collector_cycles_at_end": 3}, {"detail": "unrelated failure"}):
+                self.assertFalse(evaluate("retry", shape=shape, suite="lifecycle", used=0, limit=5,
+                                          recorded=False, replay=False, results={
+                                              "candidate": {"state": "PASSED"}, "baseline": {**lost, **changed}}))
             self.assertEqual(index[BASELINE_INPUT_LOSS_RESAMPLES], {"1": 1})
             self.assertEqual([role for _, role in physical_order[:6]],
                              ["baseline", "candidate", "baseline", "candidate", "candidate", "baseline"])
@@ -162,7 +173,12 @@ class CommandReceipt(unittest.TestCase):
 
     def test_a_candidate_failure_or_unrelated_baseline_failure_is_not_resampled(self):
         shape = {"scope": "fixed_dirty", "points": 10_000, "changed": 100}
-        lost = {"state": "FAILED", "exit_code": 1, "raw_sha256": {"baseline-terminal.json": "raw-red"}}
+        lost = {"state": "FAILED", "exit_code": 1,
+                "detail": "Error: Timed out waiting for an actual held-register response from the original peer",
+                "successful_collector_cycles_at_start": 2, "successful_collector_cycles_at_end": 2,
+                "raw_sha256": {key: f"{idx:064x}" for idx, key in enumerate((
+                    "baseline-terminal.json", "baseline.stderr", "relay-terminal.json", "start.prom", "end.prom",
+                    "channel-1-peer.jsonl"))}}
         actual = {"state": "PASSED", "accepted_points": 200, "confirmed_dirty_points": 20, "window_ns": 1,
                   "resources": {edge: {"thermal_state": "matched"} for edge in ("start", "end")},
                   "ingress_sha256": "candidate-ingress", "dirty_sha256": "candidate-dirty", "broker_sha256": "candidate-broker"}
@@ -187,13 +203,13 @@ class CommandReceipt(unittest.TestCase):
             output = Path(directory) / "release"
             for checkout in (ROOT, ROOT / "ng-gateway-core" / ".."):
                 with self.assertRaisesRegex(ValueError, "Current workload builds require ordinary Release"):
-                    build(output, checkout, {}, features=(FROZEN_OBSERVATION_FEATURE,))
+                    build(output, checkout, {}, features=(reference_feature(),))
                 self.assertFalse(output.exists())
         images = {"image": MODBUS_IMAGE}
         current = observed_build_command(images, ())
         self.assertNotIn("--features", current)
-        baseline = observed_build_command(images, (FROZEN_OBSERVATION_FEATURE,))
-        self.assertEqual(baseline[baseline.index("--features") + 1], FROZEN_OBSERVATION_FEATURE)
+        baseline = observed_build_command(images, (reference_feature(),))
+        self.assertEqual(baseline[baseline.index("--features") + 1], reference_feature())
 
     def test_scope_amendment_preserves_exact_git_approval(self):
         approval = "51944fdf1240f6549b9e3b91f0a505e138d261b4"
@@ -391,6 +407,19 @@ class CommandReceipt(unittest.TestCase):
         tests = [compiled, script, missing, existing]
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
+            deps = root / "release/deps"
+            deps.mkdir(parents=True)
+            for path in ("test", "product"):
+                (deps / f"libng_gateway_sdk-{path}.rlib").write_bytes(path.encode())
+            compiled["filenames"] = [str(deps / "libng_gateway_sdk-product.rlib")]
+            test_link = {**compiled, "filenames": [str(deps / "libng_gateway_sdk-test.rlib")]}
+            tests.append(test_link)
+            with self.assertRaisesRegex(ValueError, "Duplicate or redirected SDK"):
+                evaluate("native_build", products=[*tests, compiled], target=str(root))
+            with self.assertRaisesRegex(ValueError, "Different production SDK"):
+                evaluate("native_build", products=[*tests[:-1], {**test_link, "features": ["different"]}], target=str(root))
+            with self.assertRaisesRegex(ValueError, "one SDK build script"):
+                evaluate("native_build", products=[*tests, script], target=str(root))
             logs = root / NATIVE_CARGO_EVENTS
 
             def record(sdk_script):
@@ -759,12 +788,12 @@ class CommandReceipt(unittest.TestCase):
         old = {"baseline_medians": {"points_per_second": 100.0, "ingress_p99_ns": 100.0},
                "candidate_medians": {"points_per_second": 95.0, "ingress_p99_ns": 106.0},
                "throughput_ratio": 0.95, "ingress_p99_ratio": 1.06, "terminal": "THRESHOLD_FAILED"}
-        self.assertEqual(verify_legacy_summary(old, summary, rates, p99, policy), "THRESHOLD_FAILED")
+        self.assertEqual(evaluate("zero_rules", frames=frames, policy=policy, historical=old)["terminal"], "THRESHOLD_FAILED")
         for terminal in ("PASSED", "FAILED", "INTERRUPTED"):
             with self.subTest(terminal=terminal), self.assertRaisesRegex(ValueError, "Historical Modbus terminal"):
-                verify_legacy_summary({**old, "terminal": terminal}, summary, rates, p99, policy)
+                evaluate("zero_rules", frames=frames, policy=policy, historical={**old, "terminal": terminal})
         with self.assertRaisesRegex(ValueError, "Historical Modbus terminal"):
-            verify_legacy_summary({**old, "ingress_p99_ratio": 1.05}, summary, rates, p99, policy)
+            evaluate("zero_rules", frames=frames, policy=policy, historical={**old, "ingress_p99_ratio": 1.05})
 
     def test_performance_requires_distinct_raw_observations_and_frozen_baseline(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -997,7 +1026,7 @@ class CommandReceipt(unittest.TestCase):
                 self.assertEqual(uploaded, [])
 
     def test_current_staging_refuses_duplicate_public_packages_and_old_renamed_dev_edges(self):
-        entries = [{"name": name, "id": f"workspace-{name}", "version": STAGED_SDK_VERSION,
+        entries = [{"name": name, "id": f"workspace-{name}", "version": VERSION,
                     "source": None, "manifest_path": str(ROOT / name / "Cargo.toml"), "dependencies": []}
                    for name in PACKAGES]
         metadata = {"packages": entries, "workspace_members": [p["id"] for p in entries],
@@ -1115,7 +1144,8 @@ class CommandReceipt(unittest.TestCase):
                 verify(changed, runs)
 
     def test_release_rejects_stale_staging_contract_before_remote_writes(self):
-        self.assertEqual(contract(ROOT), (VERSION, ABI_MAJOR, ABI_HEADER))
+        self.assertEqual(evaluate("inventory")["sdk"], {"version": VERSION, "abi": ABI_MAJOR,
+                                                        "header": ABI_HEADER, "packages": list(PACKAGES)})
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "staged.json"
             args = SimpleNamespace(staged_receipt=path, checkout=ROOT)
@@ -1240,6 +1270,56 @@ class ExecutionPolicy(unittest.TestCase):
         self.root = Path(temporary.name).resolve()
         self.target = self.root / "verification-target"
         self.target.mkdir()
+
+    def test_browser_rejects_duplicate_or_retried_journey_even_if_statistics_pass(self):
+        with tempfile.TemporaryDirectory() as temp:
+            file = Path(temp) / "report.json"
+            case = {"ok": True, "id": "journey-one", "file": "one.spec.ts", "line": 5, "title": "first",
+                    "tests": [{"status": "expected", "expectedStatus": "passed",
+                               "results": [{"status": "passed", "errors": [], "retry": 0}]}]}
+            report = {"errors": [], "stats": {"expected": 2, "skipped": 0, "flaky": 0, "unexpected": 0},
+                      "suites": [{"specs": [case, {**case, "id": "journey-two"}]}]}
+            file.write_text(json.dumps(report))
+            self.assertEqual(evaluate("browser", path=str(file), expected=2)["executed"], 2)
+            for malformed in ("id", "retry"):
+                changed = copy.deepcopy(report)
+                observed = changed["suites"][0]["specs"][1]
+                if malformed == "id":
+                    observed["id"] = case["id"]
+                else:
+                    observed["tests"][0]["results"][0]["retry"] = 1
+                file.write_text(json.dumps(changed))
+                with self.subTest(malformed=malformed), self.assertRaises(ValueError):
+                    evaluate("browser", path=str(file), expected=2)
+
+    def test_browser_runs_ignore_personal_channels_and_reclaim_failed_output(self):
+        # Observe the exact child environment without requiring a browser in the quick CI job.
+        runner = self.root / "pnpm"
+        observed = self.root / "observed"
+        runner.write_text(
+            "#!/bin/sh\n"
+            "set -eu\n"
+            "test \"$1 $2 $3\" = 'exec playwright test'\n"
+            "test \"$5\" = --output && test \"$6\" = \"$TMPDIR/results\"\n"
+            "test \"$TMPDIR\" = \"$TMP\" && test \"$TMP\" = \"$TEMP\"\n"
+            "test \"$PLAYWRIGHT_JSON_OUTPUT_FILE\" = \"$TMPDIR/report.json\"\n"
+            "test -z \"${NG_PLAYWRIGHT_CHANNEL-}${PW_TEST_REUSE_CONTEXT-}${PW_TEST_CONNECT_WS_ENDPOINT-}${PWDEBUG-}\"\n"
+            "mkdir \"$6\" && touch \"$6/browser-data\"\n"
+            "echo \"$TMPDIR\" >> \"$OBSERVED\"\n"
+            "exit 7\n"
+        )
+        runner.chmod(0o700)
+        env = {"PATH": f"{self.root}{os.pathsep}{os.environ['PATH']}", "OBSERVED": str(observed)}
+        overrides = {"NG_PLAYWRIGHT_CHANNEL": "chrome", "PWDEBUG": "1",
+                     "PW_TEST_CONNECT_WS_ENDPOINT": "ws://localhost:1", "PW_TEST_REUSE_CONTEXT": "1"}
+        with patch.dict(os.environ, overrides):
+            for file in (None, "opcua-read-window.spec.ts"):
+                with self.assertRaisesRegex(ValueError, "exit 7"):
+                    run_playwright(env, expected=1, timeout=10, file=file)
+            self.assertEqual(os.environ["NG_PLAYWRIGHT_CHANNEL"], "chrome")
+        directories = observed.read_text().splitlines()
+        self.assertEqual(len(set(directories)), 2)
+        self.assertFalse(any(Path(directory).exists() for directory in directories))
 
     def test_active_pair_uses_actual_retirement_with_a_backward_wall_clock(self):
         command = [sys.executable, "-B", "-c", "print('physical fixture finished')"]

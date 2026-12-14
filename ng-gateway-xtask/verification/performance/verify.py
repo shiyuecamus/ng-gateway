@@ -1,10 +1,7 @@
 #!/usr/bin/env python3.13
 """Run the registered foundation performance observations."""
 import argparse
-from collections import defaultdict
-import csv
 import json
-from itertools import product
 from pathlib import Path
 import os
 from shutil import copyfile
@@ -13,11 +10,10 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from build_receipt import source_identity, workspace_inputs
+from build_receipt import source_identity, toolchain, workspace_inputs
 from performance.paired_receipt import REFERENCE
 from evidence import ROOT, digest, require, evaluate
 from catalogue import read_json
-from checkout import checkout_identity
 from command_receipt import command_inputs, compact_performance
 from execution import MAXIMUM_LOG_BYTES, WORKER_ROOT_ENV, retain_summary, run_recorded, run_verifier, save
 from performance import collection_prepare
@@ -57,36 +53,9 @@ from rust_cases import WORKER_TIMEOUT, write_report
 
 PACKAGE = "ng-gateway-bench"
 BINARY = "sdk_mapping_profile"
-POINTS = (1, 100, 1000)
-TRIALS = 5
-ITERATIONS = 64
-STAGES = ("compile_ns", "materialize_input_ns", "apply_ns")
 REGISTRY = Path(__file__).resolve().with_name("workloads.json")
 RESUME_ENV = "NG_GATEWAY_COMPARISON_RESUME_FROM"
 RESUME_SCRIPT = ROOT / "ng-gateway-xtask/tests/resume_comparison.py"
-
-def trials(records):
-    """Reject missing, repeated, and unusable measurement coordinates."""
-    measurements = defaultdict(list)
-    expected = set(product(POINTS, range(1, TRIALS + 1), range(1, ITERATIONS + 1)))
-    with records.open(newline="") as stream:
-        reader = csv.DictReader(stream)
-        require(reader.fieldnames == ["points", "trial", "iteration", *STAGES],
-                "Unexpected SDK mapping measurement columns")
-        for row in reader:
-            require(None not in row, "Mapping measurement has undeclared fields")
-            coordinate = tuple(int(row[column]) for column in ("points", "trial", "iteration"))
-            require(coordinate in expected, f"Unregistered or repeated mapping sample {coordinate}")
-            expected.remove(coordinate)
-            for stage in STAGES:
-                value = int(row[stage])
-                require(value > 0, f"Mapping timer returned an unusable sample {coordinate}")
-                measurements[(*coordinate[:2], stage)].append(value)
-    require(not expected, f"Missing {len(expected)} required mapping samples")
-    return [{"point_count": points, "trial": trial, "stage": stage,
-             "observations": len(samples), **evaluate("gateway", kind="distribution", samples=samples)}
-            for (points, trial, stage), samples in sorted(measurements.items())]
-
 
 def binary_artifact(directory):
     """Resolve the Release benchmark executable from its Cargo compiler event."""
@@ -95,32 +64,14 @@ def binary_artifact(directory):
         directory / "cargo-metadata",
     )
     require(status == 0, "Could not resolve the current benchmark package")
-    metadata = read_json(meta_path)
-    require(Path(metadata["workspace_root"]).resolve() == ROOT and metadata["version"] == 1,
-            "Benchmark metadata names a different Cargo workspace")
-    packages = [package for package in metadata["packages"]
-                if package["name"] == PACKAGE and package["id"] in metadata["workspace_members"]]
-    require(len(packages) == 1, "Cargo did not declare the current benchmark package")
-    package, = packages
     status, events = run_recorded(
         ["cargo", "build", "--locked", "--release", "-p", PACKAGE, "--no-default-features",
          "--features", "modbus", "--bin", BINARY, "--message-format=json-render-diagnostics", "-j", "2"],
         directory / "cargo-artifacts", timeout=1600,
     )
     require(status == 0, "The current SDK mapping benchmark did not build")
-    outputs = [json.loads(line) for line in events.read_bytes().splitlines()]
-    require(bool(outputs) and outputs[-1] == {"reason": "build-finished", "success": True},
-            "Cargo did not report a successful benchmark build")
-    matches = {Path(row["executable"]) for row in outputs
-               if row.get("reason") == "compiler-artifact" and row["package_id"] == package["id"]
-               and row.get("executable") and row["target"]["name"] == BINARY
-               and row["target"]["kind"] == ["bin"] and row["features"] == ["modbus"]
-               and not row["profile"]["test"]}
-    require(len(matches) == 1, "Cargo omitted or repeated the selected SDK mapping benchmark")
-    executable, = (path.resolve(strict=True) for path in matches)
-    target = Path(os.environ["CARGO_TARGET_DIR"]).resolve(strict=True)
-    require(target in executable.parents and executable.parent.name == "release",
-            "Mapping benchmark escaped the Release target directory")
+    executable = Path(evaluate("mapping_product", events=str(events), metadata=str(meta_path),
+                               target=str(Path(os.environ["CARGO_TARGET_DIR"]).resolve(strict=True))))
     return executable, events
 
 
@@ -405,7 +356,7 @@ def worker(directory, *, suite="foundation"):
     """Measure the registered dynamic-host workload matrix for the named product stage."""
     require(suite in ("foundation", "lifecycle"), "Unknown performance stage")
     registry = read_json(REGISTRY)
-    before = checkout_identity()
+    before = evaluate("checkout")
     required = command_inputs("performance")
     if suite == "lifecycle":
         required = set(required) | {
@@ -422,12 +373,12 @@ def worker(directory, *, suite="foundation"):
         sys.path.insert(0, str(RESUME_SCRIPT.parent))
         from resume_comparison import run_resume
 
-        return run_resume(directory, origin, registry, sources, required, bindings, trials)
+        return run_resume(directory, origin, registry, sources, required, bindings)
     executable, events = binary_artifact(directory)
     binary_sha = digest(executable)
     status, measurement = run_recorded([str(executable)], directory / "mapping-samples")
     require(status == 0, "The SDK mapping benchmark failed its actual output checks")
-    summaries = trials(measurement)
+    measured_trials = evaluate("gateway", kind="mapping_profile", path=str(measurement))
     require(binary_sha == digest(executable)
             and sources == workspace_inputs(directory / "source-tree-after", required)
             and bindings == evaluate("bindings")["sha256"],
@@ -505,16 +456,17 @@ def worker(directory, *, suite="foundation"):
     workloads = []
     if not remaining:
         try:
-            workloads = evaluate("gateway_coverage", suite=suite, results=results)
+            workloads = evaluate("gateway_coverage", qualification=True, suite=suite, results=results)
         except (OSError, ValueError, subprocess.SubprocessError) as failure:
             remaining.append(f"Gateway comparison: {failure}")
     coverage = "incomplete" if remaining else "complete"
-    measured = checkout_identity()
+    measured = evaluate("checkout")
     require(measured == before, "Checkout changed during the gateway measurement")
     retain_summary(ROOT / "target" / f"{suite}-performance/gateway", {
         "domain": suite, "suite": "gateway", "coverage": coverage, "remaining": remaining,
-        "checkout": measured, "cargo_lock_sha256": sources["Cargo.lock"], "profile": "release",
+        "checkout": measured, "toolchain": toolchain(), "cargo_lock_sha256": sources["Cargo.lock"], "profile": "release",
         "artifact_sha256": binary_sha, "cargo_events_sha256": digest(events), "workloads": workloads,
+        "sdk_mapping": {**measured_trials, "sha256": digest(measurement)},
         "source_sha256": source_identity(sources), "host_measurements": results,
     })
     if coverage == "complete":
@@ -535,8 +487,8 @@ def worker(directory, *, suite="foundation"):
         "suite": suite, "scope": "paired_dynamic_host", "coverage": coverage,
         "features": ["modbus"], "profile": "release", "artifact_sha256": binary_sha,
         "cargo_events_sha256": digest(events), "raw_measurements_sha256": digest(measurement),
-        "inputs_sha256": sources, "measured_iterations": len(POINTS) * TRIALS * ITERATIONS,
-        "trials": summaries,
+        "inputs_sha256": sources, "measured_iterations": measured_trials["iterations"],
+        "trials": measured_trials["trials"],
         "source_bindings_sha256": bindings, "source_items": items,
         "paired_modbus": paired, "zero_rules": None if paired is None else paired["zero_rules"],
         "live_zero_rules": compact_performance(live),
@@ -545,7 +497,7 @@ def worker(directory, *, suite="foundation"):
         SNAPSHOT_SCOPE: compact_performance(snapshot), NATIVE_ABI_SCOPE: compact_performance(native_abi),
         "dirty": compact_performance(dirty), "remaining": remaining,
     })
-    print(f"SDK mapping produced {len(POINTS) * TRIALS * ITERATIONS} measured iterations")
+    print(f"SDK mapping produced {measured_trials['iterations']} measured iterations")
     if paired is not None:
         print("Zero-rule ingress p99: " + json.dumps(paired["zero_rules"]["ingress_p99"], sort_keys=True))
     return int(bool(remaining))

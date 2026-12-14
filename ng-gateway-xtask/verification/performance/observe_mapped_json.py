@@ -227,9 +227,12 @@ def read_round(directory, role, products, inputs, mapping, broker):
     observers.update((path.name, digest(path)) for path in observed.values())
     if lineage is not None:
         observers["mapping-delivery.tsv"] = report["delivery_sha256"]
-    return {"state": "PASSED", "exit_code": 0, "source_sha256": inputs["source_sha256"],
+    sample = {"state": "PASSED", "exit_code": 0, "source_sha256": inputs["source_sha256"],
             "broker_image": image, "resources": resources, "revisions": revision["revisions"],
              "observations_sha256": observers, "physical_coverage": physical, "input_fences": cuts, **samples}
+    proof = evaluate("window_proof", directory=str(directory), role=role, workload=SCOPE,
+                     coordinate=mapping["points"], sample=sample)
+    return {**sample, **proof}
 
 
 def observer_inputs(registry):

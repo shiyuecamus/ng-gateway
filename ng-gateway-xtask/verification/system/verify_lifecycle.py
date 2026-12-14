@@ -14,11 +14,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from build_receipt import workspace_inputs
 from catalogue import REGISTRY, catalogue
 from evidence import evaluate, ROOT, digest, require, unique_object
-from checkout import checkout_identity
 from execution import run_recorded, run_verifier
 from performance.observe_delivery import THINGSBOARD
 from performance.observe_zero_rules import BUILD_TIMEOUT_SECONDS, MODBUS_IMAGE, build, verify_build
-from release.identity import VERSION
+from catalogue import VERSION
 from release.public_release import frozen_commit
 from rust_cases import WORKER_TIMEOUT, run_cases, write_report
 
@@ -182,7 +181,7 @@ def process_results(report):
 
 
 def system(directory, machine):
-    checkout = checkout_identity()
+    checkout = evaluate("checkout")
     cases = catalogue("lifecycle")
     report = run_cases(directory, "system", cases,
                        {REGISTRY, NATIVE_JOURNEY, ABORT_JOURNEY, SYSTEMD_JOURNEY, SYSTEMD_UNIT, Path(__file__).resolve()},
@@ -205,7 +204,7 @@ def system(directory, machine):
         inputs = report["inputs_sha256"]
         required = {ROOT / name for name, sha in inputs.items() if sha is not None}
         require(workspace_inputs(directory / "after-recovery", required) == inputs, "Recovery inputs changed")
-    require(checkout == checkout_identity(), "Source inputs changed during lifecycle qualification")
+    require(checkout == evaluate("checkout"), "Source inputs changed during lifecycle qualification")
     report.update(checkout=checkout, component_passed=report["passed"], external=process_results(report),
                   remaining=remaining)
     report.update(evaluate("suite", suite="lifecycle", report=report))

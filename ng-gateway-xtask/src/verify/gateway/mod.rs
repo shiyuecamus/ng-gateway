@@ -3,7 +3,11 @@ use super::evidence::{read_json, records};
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{ops::Range, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+    path::{Path, PathBuf},
+};
 
 pub(super) mod admission;
 pub(super) mod coverage;
@@ -16,6 +20,21 @@ mod native;
 pub(super) mod pairs;
 pub(super) mod preparation;
 mod snapshot;
+
+#[derive(Deserialize)]
+struct ReferenceProtocol {
+    monitor_prefix: String,
+    preparation_schema: String,
+}
+impl ReferenceProtocol {
+    fn read() -> AnyhowResult<Self> {
+        read_json(
+            &PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("verification/performance/archive/observer-protocol.json"),
+        )
+    }
+}
+pub(super) mod windows;
 
 const SECOND: u64 = 1_000_000_000;
 
@@ -56,8 +75,8 @@ pub(super) enum Observation {
         path: PathBuf,
         window: Window,
     },
-    Distribution {
-        samples: Vec<u64>,
+    MappingProfile {
+        path: PathBuf,
     },
     Monitor {
         directory: PathBuf,
@@ -98,6 +117,59 @@ fn distribution(mut values: Vec<u64>) -> AnyhowResult<Value> {
     )
 }
 
+fn mapping_profile(path: &Path) -> AnyhowResult<Value> {
+    const STAGES: [&str; 3] = ["compile_ns", "materialize_input_ns", "apply_ns"];
+    let mut samples = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    records(path, |line, text| {
+        if line == 1 {
+            ensure!(
+                text == "points,trial,iteration,compile_ns,materialize_input_ns,apply_ns",
+                "Unexpected SDK mapping measurement columns"
+            );
+            return Ok(());
+        }
+        let mut columns = text.split(',');
+        let mut next = || number(columns.next().context("Missing SDK mapping column")?);
+        let coordinate = (next()?, next()?, next()?);
+        let (points, trial, iteration) = coordinate;
+        ensure!(
+            matches!(points, 1 | 100 | 1000)
+                && (1..=5).contains(&trial)
+                && (1..=64).contains(&iteration)
+                && seen.insert(coordinate),
+            "Unregistered or repeated mapping sample {coordinate:?}"
+        );
+        for stage in STAGES {
+            let value = next()?;
+            ensure!(
+                value > 0,
+                "Mapping timer returned an unusable sample {coordinate:?}"
+            );
+            samples
+                .entry((points, trial, stage))
+                .or_insert_with(Vec::new)
+                .push(value);
+        }
+        ensure!(
+            columns.next().is_none(),
+            "Mapping measurement has undeclared fields"
+        );
+        Ok(())
+    })?;
+    ensure!(seen.len() == 3 * 5 * 64, "Missing required mapping samples");
+    let mut summaries = Vec::new();
+    for ((points, trial, stage), values) in samples {
+        let mut row = distribution(values)?;
+        row["point_count"] = json!(points);
+        row["trial"] = json!(trial);
+        row["stage"] = json!(stage);
+        row["observations"] = json!(64);
+        summaries.push(row);
+    }
+    Ok(json!({"iterations":seen.len(),"trials":summaries}))
+}
+
 fn total(sum: &mut u64, delta: u64) -> AnyhowResult<()> {
     *sum = sum.checked_add(delta).context("Counter overflow")?;
     Ok(())
@@ -106,7 +178,7 @@ fn total(sum: &mut u64, delta: u64) -> AnyhowResult<()> {
 pub(super) fn observe(observation: Observation) -> AnyhowResult<Value> {
     match observation {
         Observation::Ingress { path, window } => ingress::measure(&path, window),
-        Observation::Distribution { samples } => distribution(samples),
+        Observation::MappingProfile { path } => mapping_profile(&path),
         Observation::Monitor {
             directory,
             role,

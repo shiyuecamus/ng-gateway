@@ -6,6 +6,10 @@ import subprocess
 from evidence import ROOT, evaluate, require, unique_object
 
 INVENTORY = evaluate("inventory")
+VERSION = INVENTORY["sdk"]["version"]
+ABI_MAJOR = INVENTORY["sdk"]["abi"]
+ABI_HEADER = INVENTORY["sdk"]["header"]
+PACKAGES = tuple(INVENTORY["sdk"]["packages"])
 COMMANDS_BY_GATE = dict(INVENTORY["commands"])
 PLAN_INVARIANTS = set(INVENTORY["invariants"])
 RUN_SCOPES = INVENTORY["scopes"]

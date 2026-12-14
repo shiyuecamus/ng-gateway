@@ -8,6 +8,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from performance.reference_history import reference_feature
 from build_receipt import source_identity, toolchain, workspace_inputs
 from evidence import ROOT, evaluate, digest, require
 from execution import execute, ordered_measurement_end, save
@@ -19,7 +20,7 @@ from performance.observe_zero_rules import (
     BENCHMARK, MODBUS_IMAGE, artifact, baseline_build_environment, build, installed_role, release_profile, selection_contract,
     verify_build, write_workbook,
 )
-from performance.paired_receipt import FROZEN_OBSERVATION_FEATURE, inside, read_receipt, verified_executable, verified_reference
+from performance.paired_receipt import inside, read_receipt, verified_executable, verified_reference
 
 from performance.stage_observer import baseline_sources, stage_baseline
 
@@ -167,7 +168,7 @@ def verify_snapshot(receipt, registry, sources):
     for role, selected in products.items():
         checkout, target = (ROOT, ROOT / "target") if role == "candidate" else (work / "baseline", work / "baseline-target")
         directory = work / f"{role}-build"
-        features = () if role == "candidate" else (FROZEN_OBSERVATION_FEATURE,)
+        features = () if role == "candidate" else (reference_feature(),)
         configurations[role] = verify_build(directory, checkout, target, features,
                                             {"image": MODBUS_IMAGE}, selected)
     check_build_profiles(configurations["baseline"], configurations["candidate"], registry)
@@ -211,7 +212,7 @@ def paired_snapshot(work, registry, peer, validator, *, pairs=None):
     environment.pop("CARGO_BUILD_BUILD_DIR", None)
     environment.setdefault("CARGO_BUILD_JOBS", "2")
     baseline, base_profile = build(work / "baseline-build", original, baseline_build_environment(work, environment),
-                                  features=(FROZEN_OBSERVATION_FEATURE,))
+                                  features=(reference_feature(),))
     current, current_profile = build(work / "candidate-build", ROOT, environment, features=())
     check_build_profiles(base_profile, current_profile, registry)
     products = {"baseline": baseline, "candidate": current}

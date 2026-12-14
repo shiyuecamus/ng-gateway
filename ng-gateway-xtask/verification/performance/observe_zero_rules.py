@@ -16,12 +16,13 @@ from xml.sax.saxutils import escape
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from performance.reference_history import reference_feature
 from build_receipt import PROTOCOL_TESTS, build_events, input_paths, source_identity, toolchain, workspace_inputs
 from evidence import ROOT, evaluate, digest, require
 from execution import MAXIMUM_LOG_BYTES, execute, ordered_measurement_end, save
 from performance.reference_history import verify_frozen_product
 from performance.paired_receipt import (
-    FROZEN_OBSERVATION_FEATURE, inside, read_receipt, verified_executable, verified_reference,
+    inside, read_receipt, verified_executable, verified_reference,
 )
 from performance.stage_observer import baseline_sources, stage_baseline, cancellation_repair_patch
 
@@ -30,7 +31,8 @@ DOCUMENT = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 RELATIONS = "http://schemas.openxmlformats.org/package/2006/relationships"
 CONTENT = "http://schemas.openxmlformats.org/package/2006/content-types"
 BENCHMARK = Path(__file__).resolve().with_name("admit-workbooks.mjs")
-BENCHMARK_INPUTS = {BENCHMARK, *(BENCHMARK.with_name(name) for name in (
+BENCHMARK_INPUTS = {BENCHMARK, BENCHMARK.parent / "archive/observer.mjs",
+                    BENCHMARK.parent / "archive/observer-protocol.json", BENCHMARK.parent / "archive/ingress.json", *(BENCHMARK.with_name(name) for name in (
     "fanout-actor.mjs", "mapping-actor.mjs", "modbus-peer-relay.mjs", "modbus-scan-fence.mjs", "monitor-actor.mjs",
 ))}
 REGISTRY = BENCHMARK.with_name("workloads.json")
@@ -654,7 +656,7 @@ def summary(index, policy, scales):
         "baseline_source_sha256": index["baseline_git_source_sha256"],
         "candidate_source_sha256": index["source_sha256"]["candidate"],
         "compiler": index["compiler"], "machine": index["machine"], "profile": policy["host_profile"],
-        "features": [] if index["schema_version"] >= 3 else [FROZEN_OBSERVATION_FEATURE], "scales": scales,
+        "features": [] if index["schema_version"] >= 3 else [reference_feature()], "scales": scales,
         "peer_sha256": index["peer"]["sha256"], "validator_sha256": index["validator"]["sha256"],
         "cargo_events_sha256": index["cargo_events_sha256"],
         "roles": {name: {"source_sha256": index["source_sha256"][name],
@@ -760,7 +762,7 @@ def compare_scales(work, policy, index, *, replay, benchmark=BENCHMARK, suite="f
 
 
 def check_profiles(baseline, candidate, policy, *, ordinary_release):
-    legacy_features = [FROZEN_OBSERVATION_FEATURE.split("/", 1)[1]]
+    legacy_features = [reference_feature().split("/", 1)[1]]
     require(baseline.keys() == candidate.keys() == {"host", "image"}
             and baseline["host"]["features"] == legacy_features
             and candidate["host"]["features"] == ([] if ordinary_release else legacy_features)
@@ -811,7 +813,7 @@ def replay_zero_index(work, index, policy, *, benchmark=BENCHMARK, suite="founda
                     "The approved zero-rule Git baseline or its registered overlay differs")
         else:
             source, target = ROOT, ROOT / "target"
-        features = () if role == "candidate" and ordinary_release else (FROZEN_OBSERVATION_FEATURE,)
+        features = () if role == "candidate" and ordinary_release else (reference_feature(),)
         configs[role] = verify_build(work / f"{role}-build", source, target, features,
                                      {"image": MODBUS_IMAGE}, products)
     for role in baselines:
@@ -885,7 +887,7 @@ def paired_observations(work, policy, modbus_peer, validator, points, pair_count
         require(release_profile(checkout) == profile and frozen["rust-toolchain.toml"] == sources["rust-toolchain.toml"],
                 "The baseline and current builds must share the registered Release profile and compiler")
         products[role], baseline_configs[role] = build(
-            work / f"{role}-build", checkout, baseline_environment, features=(FROZEN_OBSERVATION_FEATURE,),
+            work / f"{role}-build", checkout, baseline_environment, features=(reference_feature(),),
         )
         source_digests[role] = source_identity(staged)
     candidate, current = build(work / "candidate-build", ROOT, environment, features=())

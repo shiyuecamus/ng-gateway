@@ -10,18 +10,24 @@ use clap::{Subcommand, ValueEnum};
 use std::{path::PathBuf, slice};
 
 mod abi;
+mod benchmarks;
 pub(crate) mod bindings;
 mod cargo;
 pub(crate) mod cases;
+mod checkout;
 mod ci;
+mod command;
 mod config;
 mod contracts;
 mod discovery;
 pub(crate) mod evidence;
 mod gateway;
+mod iec_assets;
+mod native_build;
 mod performance;
 pub(crate) mod profiles;
 mod qualification;
+mod release;
 mod system;
 mod terminal;
 
@@ -83,10 +89,6 @@ pub(super) enum Check {
     /// Inspect the actual rendered Compose or Helm document on standard input.
     #[command(hide = true)]
     RenderedConfig,
-
-    /// Evaluate a complete measured component inventory from standard input.
-    #[command(hide = true)]
-    Measurements,
 
     /// Inspect or execute the selected current-source catalogue.
     #[command(hide = true)]
@@ -182,7 +184,6 @@ impl Check {
             }
             Self::Discover { files } => discovery::inspect(&files),
             Self::Cases { suite, run_dir } => cases::run(suite, run_dir),
-            Self::Measurements => performance::evaluate(),
             Self::Evaluate => evidence::evaluate(),
             Self::RenderedConfig => config::check(),
             Self::Contracts => run_verifier("contracts/contracts_check.py", &[]),

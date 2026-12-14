@@ -1,7 +1,6 @@
 """Run sparse and fixed change workloads through both original dynamic Gateways."""
 
 from hashlib import sha256
-import json
 from math import isfinite
 import os
 from pathlib import Path
@@ -9,6 +8,7 @@ import platform
 import subprocess
 import sys
 
+from performance.reference_history import reference_feature
 from build_receipt import source_identity, toolchain, workspace_inputs
 from performance.paired_receipt import FROZEN_PRODUCT
 from evidence import evaluate, ROOT, digest, require
@@ -26,7 +26,7 @@ from performance.observe_zero_rules import (
     read_run,
     installed_role, release_profile, selection_contract, verify_build, workbook,
 )
-from performance.paired_receipt import FROZEN_OBSERVATION_FEATURE, inside, read_receipt, verified_executable, verified_reference
+from performance.paired_receipt import inside, read_receipt, verified_executable, verified_reference
 from performance.stage_observer import baseline_sources, cancellation_repair_patch, stage_baseline
 
 SCOPES = ("sparse_dirty", "fixed_dirty")
@@ -477,7 +477,7 @@ def verify_dirty_pairs(receipt, registry, sources, *, suite="foundation"):
     configurations = {}
     for role, refs in products.items():
         checkout, target = (ROOT, ROOT / "target") if role == "candidate" else (work / role, work / "baseline-target")
-        features = () if role == "candidate" else (FROZEN_OBSERVATION_FEATURE,)
+        features = () if role == "candidate" else (reference_feature(),)
         configurations[role] = verify_build(work / f"{role}-build", checkout, target, features, IMAGES, refs)
     for variant in variants:
         compare_builds({"baseline": configurations[variant], "candidate": configurations["candidate"]}, registry)
@@ -536,7 +536,7 @@ def paired_dirty(work, registry, peer, validator, *, selected=None, suite="found
         origins[variant] = overlays[variant] if repaired else source_identity(frozen)
         builds[variant], configurations[variant] = build(
             work / f"{variant}-build", checkout, baseline_build_environment(work, environment),
-            features=(FROZEN_OBSERVATION_FEATURE,), additional_images=additional)
+            features=(reference_feature(),), additional_images=additional)
     builds["candidate"], configurations["candidate"] = build(work / "candidate-build", ROOT, environment,
                                                             features=(), additional_images=additional)
     origins["candidate"] = source_identity(sources)

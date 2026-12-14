@@ -21,7 +21,7 @@ from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "verification"))
 from evidence import digest, require, unique_object
-from release.identity import VERSION
+from catalogue import VERSION
 from release.public_release import DIGEST, consumer_inputs
 
 BROKER_IMAGE = re.compile(r"[^\s]+@sha256:[0-9a-f]{64}")

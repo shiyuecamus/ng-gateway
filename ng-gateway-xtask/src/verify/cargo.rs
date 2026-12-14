@@ -8,8 +8,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs::File,
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
 };
+use tempfile::NamedTempFile;
 
 pub(super) fn events(path: &Path) -> AnyhowResult<Vec<Value>> {
     let mut rows = Vec::new();
@@ -258,7 +261,7 @@ pub(super) fn libraries(
 pub(super) fn artifacts(
     rows: &[Value],
     targets: &[Target],
-    build: &Path,
+    deps: &Path,
     all_features: bool,
 ) -> AnyhowResult<BTreeMap<(String, String), PathBuf>> {
     let mut paths = BTreeMap::new();
@@ -295,7 +298,7 @@ pub(super) fn artifacts(
             ensure!(
                 path.is_file()
                     && path.canonicalize()? == path
-                    && path.parent() == Some(build.join("release/deps").as_path())
+                    && path.parent() == Some(deps)
                     && row["filenames"]
                         .as_array()
                         .is_some_and(|names| names.iter().any(|name| name == executable)),
@@ -312,6 +315,41 @@ pub(super) fn artifacts(
         "Missing Cargo libtest artifacts"
     );
     Ok(paths)
+}
+
+pub(super) fn mapping_executable(root: &Path, facts: &Value) -> AnyhowResult<Value> {
+    let events = Path::new(facts["events"].as_str().context("Missing mapping events")?);
+    let metadata = Path::new(
+        facts["metadata"]
+            .as_str()
+            .context("Missing mapping metadata")?,
+    );
+    let name = "sdk_mapping_profile";
+    let declarations = targets(
+        root,
+        metadata,
+        BTreeSet::from([("ng-gateway-bench".to_owned(), name.to_owned())]),
+    )?;
+    let owner = declarations.first().context("No mapping target")?;
+    let emitted = self::events(events)?;
+    let target = Path::new(facts["target"].as_str().context("Missing mapping output")?);
+    let programs = programs(&emitted, target)?;
+    let file = programs
+        .get(owner.manifest.to_str().context("Invalid package path")?)
+        .and_then(|outputs| outputs.get(name))
+        .context("Missing mapping benchmark executable")?;
+    ensure!(
+        emitted
+            .iter()
+            .any(|row| row["package_id"] == owner.package_id
+                && row["executable"] == json!(file)
+                && row["features"] == json!(["modbus"])
+                && row["target"]["src_path"] == json!(owner.source)
+                && row["profile"]["opt_level"] == "s"
+                && row["profile"]["debug_assertions"] == false),
+        "Incorrect SDK mapping unit or profile"
+    );
+    Ok(json!(file))
 }
 
 pub(super) fn selected(root: &Path, input: &Value) -> AnyhowResult<Value> {
@@ -334,7 +372,7 @@ pub(super) fn selected(root: &Path, input: &Value) -> AnyhowResult<Value> {
         let mut paths = artifacts(
             &rows,
             &units,
-            target,
+            &target.join("release/deps"),
             input["all_features"]
                 .as_bool()
                 .context("Missing feature selection")?,
@@ -354,5 +392,42 @@ pub(super) fn selected(root: &Path, input: &Value) -> AnyhowResult<Value> {
         Ok(Value::Array(results))
     } else {
         Ok(serde_json::to_value(units)?)
+    }
+}
+
+/// libtest shares stdout with Cargo. Stop at the first complete build terminal,
+/// preserving the exact byte range before any test or native logging starts.
+pub(super) fn build_prefix(output: &Path, events: &Path) -> AnyhowResult<(u64, bool)> {
+    let mut source = BufReader::new(File::open(output)?);
+    let mut prefix = NamedTempFile::new_in(events.parent().context("No output directory")?)?;
+    let mut offset = 0;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let n = (&mut source)
+            .take(1024 * 1024 + 1)
+            .read_until(b'\n', &mut line)?;
+        offset += n as u64;
+        ensure!(
+            n <= 1024 * 1024 && offset <= 64 * 1024 * 1024 && line.ends_with(b"\n"),
+            "Missing complete Cargo build-finished event before test output"
+        );
+        let item: Value = decode(line.as_slice())?;
+        prefix.write_all(&line)?;
+        match item["reason"].as_str() {
+            Some("build-finished") => {
+                let success = item["success"]
+                    .as_bool()
+                    .context("Invalid Cargo terminal")?;
+                ensure!(
+                    item == json!({"reason":"build-finished","success":success}),
+                    "Invalid Cargo terminal fields"
+                );
+                prefix.persist_noclobber(events)?;
+                return Ok((offset, success));
+            }
+            Some("compiler-message" | "compiler-artifact" | "build-script-executed") => {}
+            _ => anyhow::bail!("Unexpected Cargo build prefix message"),
+        }
     }
 }

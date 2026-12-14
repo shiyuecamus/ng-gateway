@@ -5,7 +5,9 @@ import os
 from pathlib import Path
 import subprocess
 
+from performance.reference_history import reference_feature
 from build_receipt import source_identity
+from catalogue import ABI_HEADER
 from evidence import ROOT, evaluate, digest, require, unique_object
 from execution import MAXIMUM_LOG_BYTES
 
@@ -19,8 +21,7 @@ FROZEN_PRODUCT = "f96e681e65d67238898affaa2caae858a83c048b"
 ROUNDS = {"baseline", "candidate"}
 COLLECTION = "ng-gateway-core/src/southward/ingress/collection.rs"
 OBSERVER = "ng-gateway-core/src/performance_observer.rs"
-FROZEN_OBSERVATION_FEATURE = "ng-gateway-bin/phase01-observation"
-ACTIVE_ABI_HEADER = "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h"
+ACTIVE_ABI_HEADER = f"ng-gateway-sdk/{ABI_HEADER}"
 FROZEN_ABI_HEADER = "ng-gateway-sdk/abi/ng_gateway_plugin_v1.h"
 RAW_FILES = {"ingress.tsv", "peer.jsonl", "start.prom", "end.prom", "process-resources.json", "terminal.json"}
 
@@ -35,6 +36,8 @@ def approved_baseline(registry):
 
 
 def source_input(name, header=ACTIVE_ABI_HEADER):
+    if header == ACTIVE_ABI_HEADER and (name == ".gitattributes" or name.startswith("ng-gateway-protocols/iec61850/assets/")):
+        return True
     return name.endswith((".rs", "Cargo.toml", "Cargo.lock")) or name in {
         header, "ng-gateway-sdk/boot-contract",
         ".cargo/config", ".cargo/config.toml", "rust-toolchain.toml",
@@ -87,7 +90,7 @@ def candidate_source(binding, candidate, sources):
     require(binding["workspace"] == str(ROOT)
             and binding["cargo_lock_sha256"] == sources["Cargo.lock"] == candidate["cargo_lock_sha256"]
             and source_identity(authored) == binding["main_source_sha256"] == candidate["frozen_source_sha256"]
-            and candidate["features"] == [FROZEN_OBSERVATION_FEATURE],
+            and candidate["features"] == [reference_feature()],
             "The measured candidate belongs to different source or lock inputs")
     require(authored[OBSERVER] == sources[OBSERVER] == candidate["observer_sha256"],
             "The candidate used another observer")
@@ -193,22 +196,6 @@ def one_round(trial, order, observer, topology, cohort, manifest):
     return measured, trial["sha256"]["ingress.tsv"], binding
 
 
-def verify_legacy_summary(report, summary, rates, p99, comparison):
-    """Keep the original verdict truthful while making the current classification."""
-    ratio = p99["candidate"] / p99["baseline"]
-    legacy_terminal = ("PASSED" if ratio * 100 <= comparison["historical_zero_rules_ingress_p99_ratio_percent_maximum"]
-                       else "THRESHOLD_FAILED")
-    require(report["terminal"] == legacy_terminal
-            and type(report["throughput_ratio"]) in (int, float)
-            and type(report["ingress_p99_ratio"]) in (int, float)
-            and report["throughput_ratio"] == summary["throughput_ratio"]
-            and report["ingress_p99_ratio"] == summary["ingress_p99"]["ratio"]
-            and all(report[f"{name}_medians"] == {"points_per_second": float(rates[name]),
-                                                  "ingress_p99_ns": float(p99[name])} for name in ROUNDS),
-            "Historical Modbus terminal or summary differs from the original paired observations")
-    return legacy_terminal
-
-
 def verify_pairs(index, registry, sources):
     """Verify raw throughput and ingress p99 for the fixed zero-rule workload."""
     names = {"baseline", "candidate", "source", "measurements", "workload"}
@@ -220,7 +207,7 @@ def verify_pairs(index, registry, sources):
         read_receipt(paths[name]) for name in ("baseline", "candidate", "source", "measurements", "workload")
     )
     require(report["scope"] == "dynamic_modbus_1000" and candidate["profile"] == baseline["profile"] == "release"
-            and candidate["features"] == baseline["features"] == [FROZEN_OBSERVATION_FEATURE]
+            and candidate["features"] == baseline["features"] == [reference_feature()]
             and report["build_sha256"] == {name: digest(paths[name]) for name in ROUNDS}
             and report["observer_sha256"] == baseline["observer_sha256"] == candidate["observer_sha256"]
             and report["ui_tree"] == workload["baseline_ui_tree"] == candidate["ui_tree"],
@@ -259,8 +246,8 @@ def verify_pairs(index, registry, sources):
         previous = order
     require(all(len({binding[key] for binding in round_bindings}) == 1 for key in ("peer", "workbook")),
             "Fixed Modbus rounds do not share one independent peer and workbook")
-    summary, rates, p99 = evaluate("zero_rules", frames=frames, policy=comparisons)
-    historical = verify_legacy_summary(report, summary, rates, p99, comparisons)
+    replayed = evaluate("zero_rules", frames=frames, policy=comparisons, historical=report)
+    summary, historical = replayed["summary"], replayed["terminal"]
     return {"scope": "dynamic_modbus_1000", "pairs": len(pairs), "candidate_source": source["main_source_sha256"],
             "throughput_ratio": summary["throughput_ratio"], "ingress_p99_ratio": summary["ingress_p99"]["ratio"],
             "zero_rules": summary, "historical_report_terminal": historical, "round_bindings": round_bindings,

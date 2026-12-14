@@ -26,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from evidence import evaluate, ROOT, digest, require, unique_object
 from fixture_inputs import CASE_ROOT, materialize
-from release.identity import ABI_HEADER, PACKAGES, VERSION
+from catalogue import ABI_HEADER, PACKAGES, VERSION
 
 PLAN_ADMISSION = "admission::one_plan_owns_one_exact_charge_until_the_last_reference"
 FIXTURES = ROOT / CASE_ROOT / "AR005" / "sdk_installation"

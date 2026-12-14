@@ -1,5 +1,7 @@
 //! Observe the original per-reader generation, body, acknowledgement and retirement.
-use super::{distribution, ingress, number, read_json, records, total, Role, Window};
+use super::{
+    distribution, ingress, number, read_json, records, total, ReferenceProtocol, Role, Window,
+};
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -39,6 +41,12 @@ struct Transport {
 pub(super) struct Reader {
     pub(super) generation: u64,
     pub(super) bodies: Vec<Body>,
+    received: usize,
+    acknowledged: usize,
+    close: u16,
+    unsubscribed: bool,
+    subscribed: bool,
+    closed: bool,
 }
 
 pub(super) struct Body {
@@ -47,14 +55,6 @@ pub(super) struct Body {
     capacity: u64,
     ack: Option<u64>,
     pub(super) value: Option<u64>,
-}
-
-fn label(role: Role, ordinal: usize) -> String {
-    // These prefixes are part of the independently compiled reader protocols.
-    match role {
-        Role::Baseline => format!("phase01-{ordinal}"),
-        Role::Candidate => format!("foundation-{ordinal}"),
-    }
 }
 
 pub(super) fn clients(directory: &Path, role: Role, count: usize) -> AnyhowResult<Vec<Reader>> {
@@ -133,11 +133,15 @@ pub(super) fn clients(directory: &Path, role: Role, count: usize) -> AnyhowResul
     let readers: Vec<Readback> = read_json(&directory.join("monitor-clients.json"))?;
     ensure!(readers.len() == count, "Missing registered monitor clients");
     let mut result = Vec::with_capacity(count);
+    let prefix = match role {
+        Role::Baseline => ReferenceProtocol::read()?.monitor_prefix,
+        Role::Candidate => "foundation-".to_owned(),
+    };
     for (ordinal, (mut session, reader)) in sessions.into_iter().zip(readers).enumerate() {
         ensure!(session.closed && !session.bodies.is_empty(),"The real monitor trace omitted a publication, authorized client, or transport retirement");
         ensure!(
             reader.number == ordinal
-                && reader.id == label(role, ordinal)
+                && reader.id == format!("{prefix}{ordinal}")
                 && reader.subscribed
                 && reader.unsubscribed
                 && reader.error.is_null()
@@ -147,6 +151,7 @@ pub(super) fn clients(directory: &Path, role: Role, count: usize) -> AnyhowResul
             "Invalid identity or incomplete retirement for monitor reader {ordinal}"
         );
         let mut previous = 0;
+        let received = reader.batches.len();
         for (n, (batch, body)) in reader
             .batches
             .into_iter()
@@ -166,6 +171,16 @@ pub(super) fn clients(directory: &Path, role: Role, count: usize) -> AnyhowResul
         }
         result.push(Reader {
             generation: session.generation.context("Missing subscription")?.0,
+            received,
+            acknowledged: session
+                .bodies
+                .iter()
+                .filter(|body| body.ack.is_some())
+                .count(),
+            close: reader.close,
+            subscribed: reader.subscribed,
+            unsubscribed: reader.unsubscribed,
+            closed: session.closed,
             bodies: session.bodies,
         });
     }
@@ -255,6 +270,8 @@ pub(super) fn measure(
         let mut delays = Vec::new();
         let mut values = BTreeSet::new();
         let (mut bytes, mut capacity) = (0, 0);
+        let sequences = reader.bodies.len();
+        let mut measured_received = 0;
         for body in reader.bodies {
             ensure!(
                 body.value.is_none_or(|v| samples.contains_key(&v)),
@@ -265,6 +282,7 @@ pub(super) fn measure(
                     body.value
                         .context("A measured body lost the point sample")?,
                 );
+                measured_received += 1;
                 total(&mut bytes, body.size)?;
                 total(&mut capacity, body.capacity)?;
                 delays.push(body.ack.context("Missing original ACK")? - body.at);
@@ -274,14 +292,108 @@ pub(super) fn measure(
         received += accepted;
         observations.push(json!({"client":id,"generation":reader.generation,"accepted":accepted,
             "distinct_values":values.len(),"encoded_body_bytes":bytes,"encoded_body_capacity":capacity,
-            "ack_ns":distribution(delays)?,"disconnects":0}));
+            "ack_ns":distribution(delays)?,"disconnects":0,
+            "measured_received":measured_received,"measured_acks":accepted,
+            "final_sequence":sequences,"received_batches":reader.received,"acked_batches":reader.acknowledged,
+            "subscribed":reader.subscribed,"unsubscribed":reader.unsubscribed,
+            "close_code":reader.close,"transport_retired":reader.closed}));
     }
     let accepted = if count == 0 {
         ingress["accepted"].clone()
     } else {
         json!(received)
     };
-    Ok(
-        json!({"ingress":ingress,"accepted_points":accepted,"window_ns":bounds.end-bounds.start,"published_points":ingress["accepted"],"clients":observations}),
-    )
+    let proof = json!({"ingress":ingress,"accepted_points":accepted,"window_ns":bounds.end-bounds.start,"published_points":ingress["accepted"],"clients":observations});
+    verify_summary(&proof, count, true)?;
+    Ok(proof)
+}
+
+/// The actor opens one authorized connection at a time and the observer starts
+/// its instance sequence at one. A disconnected reader is never substituted.
+pub(super) fn verify_summary(observed: &Value, count: usize, strict: bool) -> AnyhowResult<()> {
+    ensure!(
+        matches!(count, 0 | 1 | 32 | 128),
+        "Unknown monitor topology"
+    );
+    let clients = observed["clients"]
+        .as_array()
+        .context("Missing client inventory")?;
+    ensure!(
+        clients.len() == count,
+        "Expected {count} clients, found {}",
+        clients.len()
+    );
+    let ingress = &observed["ingress"];
+    let published = observed["published_points"]
+        .as_u64()
+        .context("Missing publication count")?;
+    ensure!(
+        published > 0
+            && ingress["accepted"] == published
+            && ingress["failed"] == 0
+            && ingress["duration_ns"] == observed["window_ns"]
+            && observed["window_ns"] == 20_000_000_000u64,
+        "Monitor and committed ingress disagree"
+    );
+    let mut accepted = if count == 0 { published } else { 0 };
+    for (index, client) in clients.iter().enumerate() {
+        ensure!(
+            client["client"] == index && client["generation"] == index + 1,
+            "Missing, duplicate or wrong-generation client {index}"
+        );
+        let bodies = client["accepted"]
+            .as_u64()
+            .with_context(|| format!("Client {index} has no acknowledged samples"))?;
+        let bytes = client["encoded_body_bytes"]
+            .as_u64()
+            .context("Missing encoded bytes")?;
+        ensure!(
+            (1..=192).contains(&bodies)
+                && bodies <= published
+                && client["distinct_values"]
+                    .as_u64()
+                    .is_some_and(|n| (1..=bodies).contains(&n))
+                && bytes >= bodies
+                && client["encoded_body_capacity"]
+                    .as_u64()
+                    .is_some_and(|n| n >= bytes)
+                && client["disconnects"] == 0,
+            "Invalid accepted count, size or disconnect for client {index}"
+        );
+        let mut previous = 0;
+        for key in ["p50_ns", "p95_ns", "p99_ns", "p100_ns"] {
+            let delay = client["ack_ns"][key]
+                .as_u64()
+                .with_context(|| format!("Client {index} missing ACK latency {key}"))?;
+            ensure!(
+                delay > 0 && delay >= previous,
+                "Invalid ACK latency for client {index}"
+            );
+            previous = delay;
+        }
+        if strict {
+            let last = client["final_sequence"]
+                .as_u64()
+                .context("Missing terminal sequence")?;
+            ensure!(
+                last > bodies
+                    && last <= 192
+                    && client["received_batches"] == last
+                    && client["acked_batches"] == last
+                    && client["measured_received"] == bodies
+                    && client["measured_acks"] == bodies
+                    && client["subscribed"] == true
+                    && client["unsubscribed"] == true
+                    && client["close_code"] == 1000
+                    && client["transport_retired"] == true,
+                "Client {index} lacks matching receive, ACK or transport retirement"
+            );
+        }
+        total(&mut accepted, bodies)?;
+    }
+    ensure!(
+        observed["accepted_points"] == accepted,
+        "WebSocket client contributions do not match the accepted total"
+    );
+    Ok(())
 }

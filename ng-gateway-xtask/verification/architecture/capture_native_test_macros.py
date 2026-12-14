@@ -14,10 +14,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from build_receipt import (
     external_inputs,
     input_paths,
-    source_identity,
     toolchain,
     workspace_inputs,
-    workspace_test_readback,
 )
 from evidence import ROOT, digest, require, evaluate, unique_object
 from execution import execute, save
@@ -211,16 +209,10 @@ def capture_for_release(*, tool, build, architecture, catalogue, output, behavio
     out.mkdir()
     build = read(build_path)
     event_path = build_path.with_name("cargo-artifacts.stdout")
-    require(build["root"] == str(ROOT) and build["feature_selection"] == "all-features"
-            and build["profile"] == "release" and "--no-fail-fast" in build["command"]
-            and build["cargo_events_sha256"] == digest(event_path), "Expected the shared workspace Release")
-    workspace_test_readback(build_path.parent, build, event_path)
     before = workspace_inputs(out / "source-before", input_paths())
-    require(before == build["inputs_sha256"] and source_identity(before) == build["source_sha256"]
-            and evaluate("bindings")["sha256"] == build["source_bindings_sha256"]
-            and before[ME.relative_to(ROOT).as_posix()] == digest(ME)
-            and toolchain() == build["toolchain"] and external_inputs() == build["external_inputs"],
-            "This capture and its driver must share the actual current Cargo sources")
+    evaluate("release_inputs", directory=str(build_path.parent), manifest=build, require_workspace=True,
+             current=before, external=external_inputs())
+    require(before[ME.relative_to(ROOT).as_posix()] == digest(ME), "The capture driver changed")
     fixed = {
         "build": reference(build_path),
         "cargo_events": reference(event_path),

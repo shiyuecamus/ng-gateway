@@ -16,9 +16,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from evidence import ROOT, digest, require, unique_object
 from execution import execute, save
-from release.public_release import (INDEX_TYPES, PACKAGES, REPOSITORY, check_consumers, frozen_commit,
+from release.public_release import (INDEX_TYPES, REPOSITORY, check_consumers, frozen_commit,
                                     indexed_version, public_manifests, public_registry, request)
-from release.identity import ABI_MAJOR, VERSION
+from catalogue import ABI_MAJOR, PACKAGES, VERSION
 from release.verify_sdk import staged_manifests, verify_staged_journey
 
 

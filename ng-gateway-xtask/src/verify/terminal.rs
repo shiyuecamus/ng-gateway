@@ -106,7 +106,11 @@ pub(super) fn totals(directory: &Path) -> AnyhowResult<Value> {
     let offset = terminal["test_stdout_start_bytes"]
         .as_u64()
         .context("Missing test output position")?;
-    let mut file = File::open(directory.join("cargo-test.stdout"))?;
+    read_tests(&directory.join("cargo-test.stdout"), offset)
+}
+
+pub(super) fn read_tests(path: &Path, offset: u64) -> AnyhowResult<Value> {
+    let mut file = File::open(path)?;
     let size = file.metadata()?.len();
     ensure!(
         size > offset && size - offset <= 64 * 1024 * 1024,

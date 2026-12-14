@@ -22,7 +22,6 @@ from catalogue import COMMANDS_BY_GATE
 from command_receipt import COMMAND_TIMEOUT_SECONDS, command_inputs, read_json, record, verify_command, worker_outcome
 from execution import CONTRACT_RULES_ENV, MAXIMUM_LOG_BYTES, RECEIPT_ENV, WORKER_ROOT_ENV, execute
 from architecture.native_test_cases import CATALOGUE_ENV as NATIVE_TESTS_ENV, capture as capture_native_cases
-from checkout import checkout_digest
 
 CARGO_PROFILES_ENV = "NG_GATEWAY_CARGO_PROFILE_EVIDENCE"
 SEMANTIC_ENV = "NG_GATEWAY_SEMANTIC_EVIDENCE"
@@ -55,7 +54,7 @@ def ui_checkout():
         status = subprocess.check_output(["git", "status", "--porcelain=v1", "--untracked-files=all"],
                                          cwd=directory, timeout=30)
         return {"gitlink": expected, "head": actual, "clean": not status,
-                "source_sha256": checkout_digest(directory, ui=True)}
+                "source_sha256": evaluate("ui_sources")["source_sha256"]}
     except (OSError, ValueError, subprocess.SubprocessError):
         return {"gitlink": expected, "head": None, "clean": False}
 
@@ -322,6 +321,20 @@ def capture_test_layout(scratch, target_dir):
             "inference_sha256": digest(output / "inference.json")}
 
 
+def capture_benchmarks(directory, target_dir):
+    """Run the approved compiler commands, leaving libtest and rejection diagnostics intact."""
+    from execution import save
+
+    directory.mkdir()
+    for name, argv in evaluate("benchmark_commands").items():
+        output = directory / name
+        output.mkdir()
+        outcome = execute(argv, output, target_dir, SCOPED_BUILD_TIMEOUT_SECONDS,
+                          separate_stderr=True, log_name="cargo-test.stdout")
+        save(output / "terminal.json", outcome)
+    return evaluate("benchmark_profiles", directory=str(directory))
+
+
 def capture_profiles(directory, target_dir):
     """Run each compiler invocation once and retain its original terminal and compiler inputs."""
     from execution import save
@@ -412,6 +425,11 @@ def capture(suite, gates):
             release.mkdir()
             path = release / "build-receipt.json"
             result = {"schema_version": 1, "suite": suite, "at_utc": datetime.now(UTC).isoformat(), **current}
+            if suite != "architecture" and ROOT in scratch.parents:
+                try:
+                    result["benchmark_profiles"] = capture_benchmarks(scratch / "benchmarks", target_dir)
+                except (OSError, KeyError, ValueError, subprocess.SubprocessError) as failure:
+                    result["benchmark_failure"] = str(failure).replace(str(scratch) + "/", "")
             try:
                 prior = None
                 if old[RECEIPT_ENV]:

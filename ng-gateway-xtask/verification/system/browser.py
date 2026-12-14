@@ -15,10 +15,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from build_receipt import PROTOCOL_TESTS, toolchain
 from catalogue import read_json
-from checkout import checkout_identity
 from evidence import ROOT, digest, evaluate, require
 from execution import retain_summary, run_recorded
-from system.peers import APP, TARGET, kafka_peer, pulsar_peer, tools_environment
+from system.peers import BrowserFailure, TARGET, kafka_peer, pulsar_peer, run_playwright, tools_environment
 
 sys.path.insert(0, str(PROTOCOL_TESTS))
 from build_reference_peers import build_mms, checkout
@@ -121,8 +120,27 @@ def write_probe(work):
     return selected["artifact"]
 
 
+def protocol_runtime(python):
+    """Check the interpreter used by the UI before building or starting any live peer."""
+    requirements = Path(__file__).with_name("requirements.txt")
+    script = ROOT / "ng-gateway-protocols/iec61850/tests/fixtures/run_named_type_proxy.py"
+    versions = subprocess.check_output(
+        [python, "-I", "-B", "-c",
+         "from importlib.metadata import version; import asyncua, pyasn1; "
+         "from pyasn1.codec.ber import decoder, encoder; print(version('asyncua'), version('pyasn1'))"],
+        text=True, stderr=subprocess.STDOUT, timeout=60,
+    ).strip().splitlines()[-1].split()
+    observed = dict(zip(("asyncua", "pyasn1"), versions, strict=True))
+    pins = requirements.read_text().splitlines()
+    require(all(f"{key}=={value}" in pins for key, value in observed.items()),
+            "The installed OPC UA or MMS client differs from the pinned peer environment")
+    subprocess.run([python, "-B", script, "--help"], stdout=subprocess.DEVNULL, check=True, timeout=30)
+    return {"versions": observed, "interpreter_sha256": digest(Path(python).resolve(strict=True)),
+            "requirements_sha256": digest(requirements), "proxy_sha256": digest(script)}
+
+
 def exercise(work):
-    checkout = checkout_identity()
+    checkout = evaluate("checkout")
     host = Path(subprocess.check_output([os.environ["NG_GATEWAY_VERIFIER"], "cohort-dir", "--profile", "release"],
                                         text=True, timeout=60).strip()).resolve(strict=True)
     cohort = {p.name: digest(p) for p in host.iterdir() if p.is_file()}
@@ -132,6 +150,11 @@ def exercise(work):
             and collection["external"]["cohort"] == cohort, "Browser needs this checkout's installed system cohort")
     refs = TARGET / "reference-peers"
     python = str(refs / "python/bin/python")
+    try:
+        runtime = protocol_runtime(python)
+    except (OSError, ValueError, subprocess.SubprocessError) as failure:
+        raise RuntimeError("Install the independent browser clients with target/reference-peers/python/bin/python "
+                           "-m pip install -r ng-gateway-xtask/verification/system/requirements.txt") from failure
     drivers = ROOT / "ng-gateway-southward"
     paths = {"NG_MODBUS_REFERENCE_PEER": refs / "modbus-driver-peer",
              "NG_MC_REFERENCE_PEER": drivers / "mc/tests/fixtures/vendor_peer.py",
@@ -142,35 +165,42 @@ def exercise(work):
              "NG_IEC104_INTERROGATION_PEER_BIN": refs / "iec104-interrogation_peer",
              "NG_DNP3_REFERENCE_PEER": refs / "opendnp3-peer", "NG_S7_REFERENCE_PEER": refs / "snap7-peer"}
     nsd = namespaces(work)
-    out = work / "playwright.json"
     env = {**os.environ, **tools_environment(), **{key: str(value) for key, value in paths.items()},
            **logix(work / "logix"), **mms(work / "tls", True), **mms(work / "plain", False),
            "NG_OPCUA_WRITE_PROBE_BIN": write_probe(work), "NG_TEST_NATIVE_ARTIFACT_DIR": str(host),
            "NG_A4_OPCUA_PYTHON": python, "NG_IEC61850_NAMED_TYPE_PYTHON": python,
            "NG_TIME_OPCUA_PYTHON": python, "NG_TIME_BROKER_PYTHON": python,
-           "NG_IEC61850_NSD_COMPONENT_DIR": str(work), "PLAYWRIGHT_JSON_OUTPUT_FILE": str(out)}
+           "NG_IEC61850_NSD_COMPONENT_DIR": str(work)}
     peers = {name: digest(Path(path)) for name, path in env.items() if name.startswith("NG_")
              and ("PEER" in name or "PROBE" in name or name.endswith("REFERENCE_MANIFEST")) and Path(path).is_file()}
     started = datetime.now(UTC).isoformat()
     with kafka_peer(restartable=True) as (kafka, bootstrap, _), pulsar_peer() as (pulsar, url):
         env.update(NG_TIME_KAFKA_CONTAINER=kafka, NG_TIME_KAFKA_BOOTSTRAP=bootstrap,
                    NG_TIME_PULSAR_CONTAINER=pulsar, NG_TIME_PULSAR_URL=url)
-        command = ["pnpm", "exec", "playwright", "test", "--reporter=list,json", "--output", str(work / "browser")]
-        result = subprocess.run(command, cwd=APP, env=env, timeout=3000, check=False)
-    require(checkout_identity() == checkout and cohort == {p.name: digest(p) for p in host.iterdir() if p.is_file()}
+        terminal, proof, report = run_playwright(env, expected=90, timeout=3000)
+    require(evaluate("checkout") == checkout and cohort == {p.name: digest(p) for p in host.iterdir() if p.is_file()}
             and all(digest(Path(env[key])) == value for key, value in peers.items()), "Browser inputs changed")
-    report = read_json(out)
-    proof = evaluate("browser", path=str(out), expected=90)
     files = sorted({row["file"] for row in report["suites"]})
-    require(len(files) == 37 and result.returncode == 0, "Incomplete browser execution")
+    require(len(files) == 37, "Incomplete browser execution")
     retain_summary(ROOT / "ng-gateway-xtask/verification/results/browser", {
-        "scope": "gateway_browser", "command": command, "exit_code": result.returncode, "started": started,
+        "scope": "gateway_browser", "command": terminal["argv"], "exit_code": terminal["exit_code"], "started": started,
         "checkout": checkout, "cohort": cohort, "cargo_lock_sha256": digest(ROOT / "Cargo.lock"),
         "ui_tree": env["NG_UI_ARTIFACT_TREE"], "peers": peers, "namespaces": nsd, "toolchain": toolchain(),
-        "files": files, "stats": report["stats"], **proof,
+        "files": files, "stats": report["stats"], "protocol_runtime": runtime, **proof,
     }, stem="results")
 
 
 if __name__ == "__main__":
-    with TemporaryDirectory(prefix="gateway-browser-") as scratch:
-        exercise(Path(scratch).resolve())
+    try:
+        with TemporaryDirectory(prefix="gateway-browser-") as scratch:
+            exercise(Path(scratch).resolve())
+    except (OSError, KeyError, RuntimeError, ValueError, subprocess.SubprocessError) as failure:
+        facts = (failure.summary if isinstance(failure, BrowserFailure) else
+                 {"state": "FAILED", "exit_code": 1, "diagnostic": type(failure).__name__})
+        if isinstance(failure, RuntimeError) and str(failure).startswith("Install the independent browser clients"):
+            facts["diagnostic"] = str(failure)
+        retain_summary(ROOT / "ng-gateway-xtask/verification/results/browser", {
+            "scope": "gateway_browser", "coverage": "incomplete", "checkout": evaluate("checkout"),
+            "cargo_lock_sha256": digest(ROOT / "Cargo.lock"), "toolchain": toolchain(), **facts,
+        }, stem="results")
+        raise

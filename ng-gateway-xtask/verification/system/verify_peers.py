@@ -12,12 +12,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from catalogue import REGISTRY, catalogue
 from evidence import ROOT, evaluate, require
 from execution import run_verifier
-from checkout import checkout_identity
 from system.peers import qualify
 from rust_cases import WORKER_TIMEOUT, run_cases, write_report
 
 def system(directory, suite):
-    checkout = checkout_identity()
+    checkout = evaluate("checkout")
     cases = catalogue(suite)
     report = run_cases(
         directory,
@@ -34,7 +33,7 @@ def system(directory, suite):
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         targets = {}
         remaining.append(f"host and independent peer qualification: {error}")
-    require(checkout == checkout_identity(), f"Source inputs changed during {suite} qualification")
+    require(checkout == evaluate("checkout"), f"Source inputs changed during {suite} qualification")
     report.update(checkout=checkout, component_passed=report["passed"], external=targets)
     report.update(evaluate("suite", suite=suite, report={**report, "remaining": remaining}))
     remaining = report["remaining"]

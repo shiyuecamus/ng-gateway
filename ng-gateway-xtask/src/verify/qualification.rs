@@ -1,5 +1,6 @@
 //! One command inventory and terminal verdict for every degree of qualification.
 use super::{
+    benchmarks,
     bindings::{self, COMMANDS},
     evidence::{read_json, valid_hash},
     profiles::SELECTIONS,
@@ -496,6 +497,9 @@ pub(super) fn finish(root: &Path, result: &Value, suite: &str) -> AnyhowResult<(
     );
     if suite == "foundation" {
         limits(root, result)?;
+    }
+    if suite != "architecture" {
+        benchmarks::verify(&result["benchmark_profiles"])?;
     }
     quality(result)?;
     let native = &result["native_tests"];

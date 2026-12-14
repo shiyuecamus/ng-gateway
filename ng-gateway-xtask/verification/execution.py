@@ -120,7 +120,7 @@ def ordered_measurement_end(terminal, previous_end):
 
 
 def execute(command, directory, target, timeout, *, separate_stderr=False, log_name="command.log",
-            environment=None, cwd=ROOT):
+            environment=None, cwd=ROOT, progress=None):
     """Retain the actual terminal state and raw output under one run directory."""
     start_ns = time.monotonic_ns()
     start = start_ns / 1_000_000_000
@@ -131,7 +131,8 @@ def execute(command, directory, target, timeout, *, separate_stderr=False, log_n
     log = directory / log_name
     diagnostic = log.with_suffix(".stderr")
     stderr = diagnostic.open("xb") if separate_stderr else nullcontext(subprocess.STDOUT)
-    with stderr as errors, interruption_request() as interrupted, log.open("xb") as output:
+    with (stderr as errors, interruption_request() as interrupted, log.open("xb") as output,
+          (log.open("rb") if progress is not None else nullcontext()) as reader):
         worker = None
         try:
             if interrupted() is None:
@@ -146,6 +147,12 @@ def execute(command, directory, target, timeout, *, separate_stderr=False, log_n
                         break
                     now = time.monotonic()
                     finished = leader_exited(worker)
+                    # Mirror live progress without redirecting child output through a pipe.
+                    if reader is not None:
+                        chunk = reader.read(64 * 1024)
+                        if chunk:
+                            progress.write(chunk)
+                            progress.flush()
                     if finished or now >= sample_at:
                         free = observe_free_bytes(target)
                         if free is not None:
@@ -223,15 +230,17 @@ def run_verifier(script, name, *, timeout, worker_args=()):
             save(directory / "terminal.json", result)
             print(json.dumps(result, ensure_ascii=False))
         else:
-            print_verifier_outcome(directory, result)
+            print_verifier_outcome(directory, result, name)
     if result["state"] == "INTERRUPTED":
         return 128 + result["external_signal"], directory if capture else None
     return (0 if result["state"] == "PASSED" else 1), directory if capture else None
 
 
-def print_verifier_outcome(directory, result):
+def print_verifier_outcome(directory, result, name):
     """Print the actionable gate outcome before deleting its scratch files."""
-    summary = {key: result[key] for key in ("state", "exit_code", "environment_stop", "runner_error")}
+    summary = {key: result[key] for key in ("state", "exit_code", "environment_stop", "external_signal",
+                                             "runner_error", "cleanup_error", "unretired_group_members_after_leader_exit")}
+    report = {}
     path = directory / "report.json"
     if path.is_file() and path.stat().st_size <= MAXIMUM_LOG_BYTES:
         report = json.loads(path.read_bytes(), object_pairs_hook=unique_object)
@@ -251,11 +260,16 @@ def print_verifier_outcome(directory, result):
             lines = stream.read().decode(errors="replace").strip().splitlines()
         if lines:
             summary["diagnostic"] = lines[-1].replace(str(directory) + "/", "")
-    if "external" in summary and summary["suite"] in {"collection", "delivery", "lifecycle"}:
-        suite = summary["suite"]
+    if name in {"collection-system", "delivery-system", "lifecycle-system"}:
+        suite = name.removesuffix("-system")
+        if "external" not in summary:
+            summary.update(suite=suite, checkout=evaluate("checkout"), coverage="incomplete",
+                           cargo_lock_sha256=digest(ROOT / "Cargo.lock"), terminal_log_sha256=result["log"]["sha256"],
+                           remaining=[summary.get("diagnostic") or result["runner_error"] or result["state"]])
+        require(summary["suite"] == suite, "Worker produced another suite's summary")
         destination = ROOT / "ng-gateway-xtask/verification/results" / (suite.lower() + "-system")
-        tests = {case["id"]: {"state": case["state"], "artifact_sha256": case["artifact_sha256"]}
-                 for case in report["cases"]}
+        tests = {case["id"]: {key: case[key] for key in ("name", "source", "package", "target", "state", "artifact_sha256")}
+                 for case in report.get("cases", [])}
         command = ["cargo", "xtask", "verify", "system", "--suite", suite]
         if suite == "lifecycle" and "--systemd-machine" in result["argv"]:
             index = result["argv"].index("--systemd-machine")

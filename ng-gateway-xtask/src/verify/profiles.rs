@@ -3,7 +3,7 @@ use super::{
     abi::digest,
     cargo,
     evidence::{decode, read_json},
-    terminal,
+    iec_assets, terminal,
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde_json::{json, Value};
@@ -356,6 +356,43 @@ pub(crate) fn inspect(root: &Path, directory: &Path, record: bool) -> AnyhowResu
         }
     }
     ensure!(members.is_empty(), "Missing Cargo members");
+    let release_events = release.with_file_name("cargo-artifacts.stdout");
+    let mut observed = BTreeMap::new();
+    for event in cargo::events(&release_events)? {
+        if event["reason"] != "compiler-artifact"
+            || event["target"]["name"] != "ng_proto_iec61850"
+            || event["profile"]["test"] != true
+        {
+            continue;
+        }
+        let file = depfile(&event, build)?;
+        let raw = terminal::log(&file)?;
+        let (owner, line) = raw
+            .lines()
+            .next()
+            .and_then(|s| s.split_once(": "))
+            .context("Missing IEC dependency record")?;
+        ensure!(
+            words(owner)? == [file.to_str().context("Invalid depfile path")?],
+            "Wrong IEC depfile"
+        );
+        let assets = words(line)?
+            .into_iter()
+            .filter(|p| p.ends_with(".xsd"))
+            .map(|p| root.join(p).canonicalize())
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        let count = iec_assets::compiled(root, &manifest["inputs_sha256"], &assets)?;
+        ensure!(
+            observed
+                .insert(
+                    file.strip_prefix(build)?.to_owned(),
+                    json!({"count":count,"depfile_sha256":digest(&file)?})
+                )
+                .is_none(),
+            "Repeated IEC Release unit"
+        );
+    }
+    ensure!(!observed.is_empty(), "Missing IEC Release input evidence");
     let mut profiles = BTreeMap::new();
     for (name, _) in SELECTIONS {
         profiles.insert(
@@ -363,7 +400,8 @@ pub(crate) fn inspect(root: &Path, directory: &Path, record: bool) -> AnyhowResu
             profile(root, directory, build, name, &packages, &authored)?,
         );
     }
-    let full = json!({"release_sha256":digest(&release)?,"profiles":profiles});
+    let full =
+        json!({"release_sha256":digest(&release)?,"profiles":profiles,"iec_assets":observed});
     let path = directory.join("profiles.json");
     if record {
         serde_json::to_writer(File::create_new(&path)?, &full)?;

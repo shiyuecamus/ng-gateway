@@ -2,6 +2,7 @@
 use super::{
     abi::digest,
     evidence::{read_json, valid_hash},
+    iec_assets,
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::Serialize;
@@ -642,6 +643,7 @@ fn members(root: &Path) -> AnyhowResult<BTreeMap<&'static str, Value>> {
 
 pub(crate) fn verify(root: &Path) -> AnyhowResult<Value> {
     let items = members(root)?;
+    let assets = iec_assets::verify(root)?.len();
     let rules: Value = read_json(
         &root.join("ng-gateway-xtask/verification/architecture/resource-contracts.json"),
     )?;
@@ -666,7 +668,7 @@ pub(crate) fn verify(root: &Path) -> AnyhowResult<Value> {
         }
     }
     let hash = hex::encode(Sha256::digest(serde_json::to_vec(&items)?));
-    Ok(json!({"items":items,"sha256":hash}))
+    Ok(json!({"items":items,"sha256":hash,"iec_assets":assets}))
 }
 
 pub(super) fn observations(root: &Path, request: &Value) -> AnyhowResult<Value> {

@@ -18,8 +18,8 @@ from urllib.request import Request, urlopen
 
 from evidence import evaluate, ROOT, digest, exact_keys, require
 from native_protocol_fixtures import MOSQUITTO
-from release.identity import ABI_HEADER
-from release.public_release import DIGEST, INDEX_TYPES, PACKAGES, ROLES, VERSION, consumer_inputs, request
+from catalogue import ABI_HEADER, PACKAGES, VERSION
+from release.public_release import DIGEST, INDEX_TYPES, ROLES, consumer_inputs, request
 from sdk_reference_oci import anonymous_docker, blob_path, pin_images, replay_images
 from release.sdk_staging import PLAN_ADMISSION, budget_proof, budget_sources, check_archived_sources, registry, validate
 

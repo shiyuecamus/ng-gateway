@@ -14,7 +14,7 @@ from evidence import evaluate, ROOT, SHA256, exact_keys, require
 from performance.reference_history import archived_release_inputs
 from catalogue import INVENTORY
 
-from release.identity import PACKAGES, VERSION
+from catalogue import PACKAGES, VERSION
 
 REPOSITORY = "shiyuecamus/ng-gateway"
 TAG = f"sdk-{VERSION}"

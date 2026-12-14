@@ -1,5 +1,5 @@
 //! Check the required topology and recompute matched windows before retiring the worker.
-use super::pairs;
+use super::{admission, pairs, windows::Windows};
 use crate::verify::evidence::read_json;
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde_json::{json, Value};
@@ -82,7 +82,12 @@ fn matched(root: &Path, row: &Value, metric: &str, policy: &Value) -> AnyhowResu
     Ok(())
 }
 
-pub(in crate::verify) fn verify(root: &Path, suite: &str, results: &Value) -> AnyhowResult<Value> {
+pub(in crate::verify) fn verify(
+    root: &Path,
+    suite: &str,
+    results: &Value,
+    strict: bool,
+) -> AnyhowResult<Value> {
     let all = matches!(suite, "foundation" | "lifecycle");
     ensure!(
         all || matches!(suite, "collection" | "delivery"),
@@ -92,6 +97,7 @@ pub(in crate::verify) fn verify(root: &Path, suite: &str, results: &Value) -> An
         read_json(&root.join("ng-gateway-xtask/verification/performance/workloads.json"))?;
     let comparison = &policy["comparison"];
     let mut checked = Vec::new();
+    let mut windows = Windows::default();
     for (key, field, values) in [
         ("zero_rules", "points", &[1000, 10000, 100000][..]),
         ("mapped_json", "points", &[1, 100, 1000][..]),
@@ -102,6 +108,9 @@ pub(in crate::verify) fn verify(root: &Path, suite: &str, results: &Value) -> An
         }
         let data = &results[key];
         let rows = series(data, "scales")?;
+        if matches!(key, "mapped_json" | "websocket") {
+            windows.workload(key, data, strict)?;
+        }
         ensure!(
             data["complete"] == true && rows.len() == values.len(),
             "Incomplete {key} scales"
@@ -172,6 +181,9 @@ pub(in crate::verify) fn verify(root: &Path, suite: &str, results: &Value) -> An
         }
         let dirty = &results["dirty"];
         let rows = series(dirty, "observations")?;
+        if strict {
+            admission::discarded(rows, suite)?;
+        }
         let coordinates = [
             (1000, 1),
             (1000, 1),
