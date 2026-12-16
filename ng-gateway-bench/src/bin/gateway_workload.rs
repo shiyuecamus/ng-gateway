@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     fs::{File, OpenOptions, Permissions},
-    io::{self, BufWriter, ErrorKind as StdErrorKind, Read, Result as StdResult, Seek, Write},
+    io::{BufWriter, ErrorKind as StdErrorKind, Read, Result as StdResult, Seek, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{self, Component, Path, PathBuf},
 };
