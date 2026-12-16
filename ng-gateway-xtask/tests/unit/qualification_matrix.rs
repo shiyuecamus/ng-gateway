@@ -151,6 +151,38 @@ fn incomplete_commands_and_partial_results_cannot_supply_the_full_suite() -> Any
     Ok(())
 }
 
+/// Losing compiler evidence must not replace the actual termination reason with a decoder error.
+#[test]
+fn an_unverified_compiler_retains_its_diagnostic_without_becoming_a_success() -> AnyhowResult<()> {
+    let root = workspace_root()?;
+    let mut report = result(true);
+    let timeout = "ENVIRONMENT_DECLARED_OPERATION_TIMEOUT";
+    let interrupted = "Interrupted by signal 15";
+    for (state, message) in [("UNVERIFIED", timeout), ("INTERRUPTED", interrupted)] {
+        report["semantic_scopes"] = json!({"state":state,"detail":message});
+        let cause =
+            verify(&root, &report, &identity(), Scope::Foundation).expect_err("Unavailable HIR");
+        assert!(cause.to_string().contains(message), "{cause:#}");
+    }
+    for bad in [
+        json!({"state":"PASSED"}),
+        json!({"state":"PASSED","fixture_qualification_exit":null}),
+        json!({"state":"PASSED","fixture_qualification_exit":0,"detail":timeout}),
+        json!({"state":"UNVERIFIED","fixture_qualification_exit":0}),
+    ] {
+        report["semantic_scopes"] = bad;
+        let cause = verify(&root, &report, &identity(), Scope::Foundation)
+            .expect_err("Contradictory HIR result");
+        assert!(
+            cause
+                .to_string()
+                .contains("Compiler evidence is incomplete"),
+            "{cause:#}"
+        );
+    }
+    Ok(())
+}
+
 /// R020. Every strict profile and the declaration and unit test artifacts must be current.
 #[test]
 fn compiler_profiles_and_embedded_ui_are_independent_obligations() -> AnyhowResult<()> {

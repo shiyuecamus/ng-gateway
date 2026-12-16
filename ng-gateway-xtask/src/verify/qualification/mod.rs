@@ -662,8 +662,10 @@ pub(super) fn verify(
 
 #[derive(Deserialize)]
 struct CompilationStatus<'a> {
-    state: TerminalState,
-    fixture_qualification_exit: i32,
+    state: Disposition,
+    // A failed inference can precede fixture execution. Only an observed zero
+    // exit can establish that the fixture phase ran successfully.
+    fixture_qualification_exit: Option<i32>,
     error: Option<serde::de::IgnoredAny>,
     detail: Option<&'a str>,
 }
@@ -680,9 +682,10 @@ fn finish(root: &Path, result: &Value, scope: Scope, inventory: Inventory<'_>) -
     let observed =
         CompilationStatus::deserialize(semantic).context("Compiler evidence is incomplete")?;
     ensure!(
-        observed.state == TerminalState::Passed
-            && observed.fixture_qualification_exit == 0
-            && observed.error.is_none(),
+        observed.state == Disposition::Observed(TerminalState::Passed)
+            && observed.fixture_qualification_exit == Some(0)
+            && observed.error.is_none()
+            && observed.detail.is_none(),
         "Compiler evidence is incomplete: {}",
         observed
             .detail

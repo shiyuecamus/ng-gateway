@@ -1,8 +1,9 @@
 //! Recompute the outer digest after independent changes to the portable engineering record.
-use super::{fingerprint, inspect, tests::bind_process, Job};
 use super::{
+    fingerprint, inspect,
+    tests::bind_process,
     upstream::{Original, Producer},
-    RunIdentity,
+    Job, RunIdentity,
 };
 use crate::{
     architecture::{

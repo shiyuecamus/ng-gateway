@@ -10,7 +10,7 @@ use crate::verify::{
     abi::digest,
     cargo, discovery,
     evidence::read_json,
-    execution::{CommandSpec, RunContext},
+    execution::{build_jobs, CommandSpec, RunContext},
     receipts,
     release::capture::ReleaseSet,
     terminal::{ExitPolicy, TerminalState},
@@ -24,6 +24,62 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+
+const ANALYZER: &str = "ng-gateway-semantic";
+
+/// Cargo's target and profile are independent of the path chosen by the caller.
+/// Unrelated toolchain-specific event fields are allowed.
+#[derive(Deserialize)]
+struct AnalyzerProduct {
+    manifest_path: PathBuf,
+    target: AnalyzerTarget,
+    profile: AnalyzerProfile,
+    executable: PathBuf,
+    filenames: [PathBuf; 1],
+}
+
+#[derive(Deserialize)]
+struct AnalyzerTarget {
+    name: String,
+    kind: [String; 1],
+    crate_types: [String; 1],
+    src_path: PathBuf,
+}
+
+#[derive(Deserialize)]
+struct AnalyzerProfile {
+    test: bool,
+    debug_assertions: bool,
+    opt_level: String,
+}
+
+impl AnalyzerProduct {
+    fn select(workspace: &Path, target: &Path, events: &[Value]) -> AnyhowResult<PathBuf> {
+        let mut candidates = events.iter().filter(|row| {
+            row["reason"] == "compiler-artifact" && row["target"]["name"] == ANALYZER
+        });
+        let row = Self::deserialize(candidates.next().context("No semantic analyzer target")?)
+            .context("Invalid semantic analyzer artifact")?;
+        let executable = target.join("release").join(ANALYZER);
+        ensure!(
+            candidates.next().is_none()
+                && row.target.name == ANALYZER
+                && row.target.kind == ["bin"]
+                && row.target.crate_types == ["bin"]
+                && !row.profile.test
+                && !row.profile.debug_assertions
+                && row.profile.opt_level == "3"
+                && row.manifest_path == workspace.join("Cargo.toml")
+                && row.target.src_path == workspace.join("src/main.rs")
+                && row.executable == executable
+                && row.filenames[0] == executable
+                && executable.canonicalize()? == executable
+                && executable.is_file(),
+            "Wrong semantic executable, compilation profile or Cargo owner"
+        );
+        Ok(executable)
+    }
+}
 
 /// Cargo's selected analyzer is tied to its actual event stream and independent lock.
 pub(super) struct Analyzer {
@@ -55,7 +111,7 @@ impl Analyzer {
         dir: &Path,
         run: &RunContext,
     ) -> AnyhowResult<Self> {
-        let workspace = root.join("ng-gateway-xtask/semantic");
+        let workspace = root.join(TOOL);
         let manifest = workspace.join("Cargo.toml");
         let lock = workspace.join("Cargo.lock");
         let before = digest(&lock)?;
@@ -63,33 +119,23 @@ impl Analyzer {
         build
             .command()
             .env_remove("CARGO_BUILD_BUILD_DIR")
-            .args(["build", "--locked", "--manifest-path"])
+            .args(["build", "--release", "--locked", "--manifest-path"])
             .arg(&manifest)
             .arg("--target-dir")
             .arg(target)
-            .args(["--message-format=json-render-diagnostics", "-j", "1"]);
+            .args([
+                "--message-format=json-render-diagnostics",
+                "-j",
+                build_jobs(),
+            ]);
         let compiled = build.run(run, &dir.join("semantic-build"), &[])?;
         compiled.require_success()?;
         let events = compiled.log.context("Missing HIR compiler output")?;
         let rows = cargo::events(&events.path)?;
-        let name = "ng-gateway-semantic";
-        let executable = target.join("debug").join(name);
-        let mut selected = rows
-            .iter()
-            .filter(|row| row["reason"] == "compiler-artifact" && row["target"]["name"] == name);
-        let row = selected.next().context("No semantic analyzer target")?;
+        let executable = AnalyzerProduct::select(&workspace, target, &rows)?;
         ensure!(
-            selected.next().is_none()
-                && row["target"]["kind"] == json!(["bin"])
-                && row["profile"]["test"] == false
-                && row["manifest_path"] == json!(manifest)
-                && row["target"]["src_path"] == json!(workspace.join("src/main.rs"))
-                && row["executable"] == json!(executable)
-                && row["filenames"] == json!([executable])
-                && executable.canonicalize()? == executable
-                && executable.is_file()
-                && before == digest(&lock)?,
-            "Wrong semantic executable, context or lock"
+            before == digest(&lock)?,
+            "Semantic lock changed during compilation"
         );
         Ok(Self {
             sha256: digest(&executable)?,
@@ -367,8 +413,10 @@ impl Analyzer {
             "CXX",
             "SDKROOT",
         ]);
+        // ProjectWorkspace runs a locked Cargo check inside the analysis deadline.
+        // It owns the same slots as its caller, including single-slot lab runs.
         spec.command()
-            .env("CARGO_BUILD_JOBS", "1")
+            .env("CARGO_BUILD_JOBS", build_jobs())
             .env("CARGO_NET_OFFLINE", "true")
             .env("RUSTUP_TOOLCHAIN", env!("CARGO_PKG_RUST_VERSION"))
             .env("CARGO_TARGET_DIR", target);

@@ -1,13 +1,15 @@
 //! Exercise real native module publication, admission and interruption in private installations.
 use super::retention;
-use crate::build_artifacts::is_sha256;
-use crate::verify::{
-    abi::digest,
-    evidence::read_json,
-    execution::{CommandSpec, ProcessOutcome, RunContext, ServiceExit},
-    peer::Peer,
-    system,
-    terminal::ExitPolicy,
+use crate::{
+    build_artifacts::is_sha256,
+    verify::{
+        abi::digest,
+        evidence::read_json,
+        execution::{CommandSpec, ProcessOutcome, RunContext, ServiceExit},
+        peer::Peer,
+        system,
+        terminal::ExitPolicy,
+    },
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};

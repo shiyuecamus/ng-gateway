@@ -130,6 +130,8 @@ cargo xtask verify architecture --qualify
 
 这条命令会重新构建并测试工作区，采集 Native 行为和 HIR 证据，检查 Clippy、UI 与契约，并执行架构和函数职责检查。它需要上述真实 UI、编译器源码、独立协议对端和容器环境。运行期间保持主仓和 UI 内容不变。结果写入 `target/architecture/current-results.json`，不能用于签收整机性能、外部系统或正式发行。
 
+工程检查用 `cargo build --release --locked --manifest-path ng-gateway-xtask/semantic/Cargo.toml` 构建独立分析器，从 Cargo 事件核对唯一的非测试二进制、优化级别和实际程序路径。分析器在原有 750 秒内完成依赖准备和源码分析，继承调用者的单作业限制，最多使用两个 Cargo 作业。分析器的编译配置与被检查的默认、测试和宏展开上下文分别核验。缺失上下文或超时都保留失败原因。
+
 ## 完整基础验收
 
 ```bash
