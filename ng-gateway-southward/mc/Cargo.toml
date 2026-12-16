@@ -1,6 +1,6 @@
 [package]
 name = "ng-driver-mc"
-version = "0.0.0-boot"
+version.workspace = true
 edition = "2021"
 publish = false
 rust-version = { workspace = true }
@@ -22,6 +22,9 @@ futures = { version = "0.3.34" }
 tokio-util = { version = "0.7.20", features = ["rt", "io"] }
 tracing = { version = "0.1.44" }
 bytes = { version = "=1.12.1", features = ["serde"] }
+
+[dev-dependencies.ng-gateway-test-support]
+path = "../../tests/support"
 
 [lints]
 workspace = true

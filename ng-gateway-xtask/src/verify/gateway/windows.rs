@@ -2,10 +2,11 @@
 use crate::verify::{
     abi::digest,
     evidence::{read_json, valid_hash},
-    gateway::monitor,
-    terminal,
+    gateway::{acquisition::Workload as Host, mapping, matrix::Coordinate, monitor, Role},
+    terminal::{self, TerminalState},
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -37,22 +38,30 @@ const COMMON: &[&str] = &[
     "resident-owners.json",
 ];
 
-pub(in crate::verify) fn files(metric: &str, role: &str) -> AnyhowResult<Vec<&'static str>> {
+fn size(key: Coordinate) -> AnyhowResult<u64> {
+    Ok(match key {
+        Coordinate::Mapping(points) => u64::from(points),
+        Coordinate::Host(Host::Monitor(clients)) => u64::try_from(clients)?,
+        _ => anyhow::bail!("Not a mapping or WebSocket window"),
+    })
+}
+
+pub(super) fn files(key: Coordinate, role: Role) -> AnyhowResult<Vec<&'static str>> {
     let mut paths = COMMON.to_vec();
-    match metric {
-        "mapped_json" => {
+    match key {
+        Coordinate::Mapping(_) => {
             paths.extend_from_slice(MAPPING);
-            if role == "candidate" {
+            if role == Role::Candidate {
                 paths.push("mapping-delivery.tsv");
             }
         }
-        "websocket" => paths.extend_from_slice(MONITOR),
-        _ => anyhow::bail!("Unknown observed workload {metric}"),
+        Coordinate::Host(Host::Monitor(_)) => paths.extend_from_slice(MONITOR),
+        _ => anyhow::bail!("No raw window for {}", key.label()),
     }
     Ok(paths)
 }
 
-fn sha(value: &Value) -> AnyhowResult<String> {
+fn sha(value: &(impl Serialize + ?Sized)) -> AnyhowResult<String> {
     Ok(hex::encode(Sha256::digest(serde_json::to_vec(value)?)))
 }
 
@@ -89,21 +98,44 @@ pub(in crate::verify) fn binding(window: &Value, sample: &Value) -> AnyhowResult
         "allocated_bytes",
         "copied_payload_bytes",
         "physical_coverage",
+        "physical_records",
+        "newer_retained_observations",
         "compilation_source",
+        "broker",
+        "offsets",
+        "pause",
+        "delivery_coverage",
+        "revisions",
+        "input_fences",
     ] {
         if let Some(value) = sample.get(key) {
             values.insert(key, value);
         }
     }
-    sha(&json!([window, values]))
+    let revisions = sample
+        .get("observed_revisions")
+        .map(sha)
+        .transpose()?
+        .map(Value::String);
+    ensure!(
+        revisions.is_none() || sample.get("observed_revisions_sha256").is_none(),
+        "Duplicate revision representation"
+    );
+    if let Some(identity) = revisions
+        .as_ref()
+        .or_else(|| sample.get("observed_revisions_sha256"))
+    {
+        values.insert("observed_revisions_sha256", identity);
+    }
+    sha(&(window, values))
 }
 
-pub(in crate::verify) fn capture(facts: &Value) -> AnyhowResult<Value> {
-    let path = Path::new(
-        facts["directory"]
-            .as_str()
-            .context("No measurement folder")?,
-    );
+pub(super) fn capture_sample(
+    path: &Path,
+    key: Coordinate,
+    expected_role: Role,
+    sample: &Value,
+) -> AnyhowResult<Value> {
     ensure!(
         path.is_dir() && path.canonicalize()? == path,
         "Redirected measurement folder"
@@ -114,39 +146,39 @@ pub(in crate::verify) fn capture(facts: &Value) -> AnyhowResult<Value> {
     let schedule: Value = read_json(&input)?;
     let outcome: Value = read_json(&terminal_file)?;
     let report: Value = read_json(&output.join("report.json"))?;
-    let metric = facts["workload"].as_str().context("Missing workload")?;
-    let role = schedule["role"].as_str().context("Missing measured role")?;
+    let role = Role::deserialize(&schedule["role"])?;
+    let metric = key.workload();
+    let expected_coordinate = size(key)?;
+    let monitor = matches!(key, Coordinate::Host(Host::Monitor(_)));
     ensure!(
-        matches!(role, "baseline" | "candidate")
-            && report["role"] == role
-            && facts["role"] == role
-            && outcome["state"] == "PASSED"
-            && terminal::outcome(&outcome)? == "PASSED"
+        report["role"] == role.name()
+            && expected_role == role
+            && TerminalState::read_command(&outcome)? == TerminalState::Passed
             && report["state"] == "PASSED"
             && schedule["source_sha256"] == report["source_sha256"]
             && valid_hash(&schedule["source_sha256"])
             && report["points"] == schedule["points"]
             && outcome["argv"][2] == json!(input)
             && outcome["argv"][3] == json!(output),
-        "Source, schedule or process identity mismatch for {metric}/{role}"
+        "Source, schedule or process identity mismatch for {metric}/{role:?}"
     );
     terminal::measurement_end(&json!({"terminal":outcome}))?;
-    let coordinate = if metric == "websocket" {
+    let coordinate = if monitor {
         &schedule["monitor"]["subscribers"]
     } else {
         &schedule["points"]
     };
     ensure!(
-        coordinate == &facts["coordinate"] && coordinate.is_u64(),
+        coordinate.as_u64() == Some(expected_coordinate),
         "Wrong {metric} workload size"
     );
     let mut products =
         json!({"host":schedule["host"]["sha256"],"image":schedule["image"]["sha256"]});
-    if metric == "mapped_json" {
+    if !monitor {
         products["kafka"] = schedule["mapping"]["image"]["sha256"].clone();
     }
     let mut traces = BTreeMap::new();
-    for name in files(metric, role)? {
+    for name in files(key, role)? {
         let file = output.join(name);
         ensure!(
             file.is_file() && file.canonicalize()? == file,
@@ -154,19 +186,14 @@ pub(in crate::verify) fn capture(facts: &Value) -> AnyhowResult<Value> {
         );
         traces.insert(name, digest(&file)?);
     }
-    let sample = &facts["sample"];
     ensure!(
         sample["state"] == "PASSED"
             && sample["exit_code"] == outcome["exit_code"]
             && sample["resources"] == read_json::<Value>(&output.join("process-resources.json"))?,
         "Mismatched process sample"
     );
-    if metric == "websocket" {
-        monitor::verify_summary(
-            sample,
-            coordinate.as_u64().context("No subscriber count")? as usize,
-            true,
-        )?;
+    if monitor {
+        monitor::verify_summary(sample, usize::try_from(expected_coordinate)?)?;
         ensure!(
             report["monitor_sha256"] == traces["monitor-transport.tsv"]
                 && report["ingress_sha256"] == traces["ingress.tsv"],
@@ -183,12 +210,89 @@ pub(in crate::verify) fn capture(facts: &Value) -> AnyhowResult<Value> {
         "products":products,"terminal_sha256":digest(&terminal_file)?,"schedule_sha256":digest(&input)?,
         "start_ns":outcome["monotonic_ns"]["start"],"end_ns":outcome["monotonic_ns"]["end"],
         "elapsed_seconds":outcome["elapsed_seconds"],"exit_code":outcome["exit_code"]});
-    let mut bound = sample.clone();
-    bound["source_sha256"] = schedule["source_sha256"].clone();
-    bound["observations_sha256"] = json!(traces);
+    let hash = if !monitor {
+        binding(&proof, sample)?
+    } else {
+        let mut bound = sample.clone();
+        bound["source_sha256"] = schedule["source_sha256"].clone();
+        bound["observations_sha256"] = json!(traces);
+        binding(&proof, &bound)?
+    };
     Ok(
-        json!({"window_proof":proof,"window_sha256":binding(&proof,&bound)?,"observations_sha256":traces,"source_sha256":schedule["source_sha256"]}),
+        json!({"window_proof":proof,"window_sha256":hash,"observations_sha256":traces,"source_sha256":schedule["source_sha256"]}),
     )
+}
+
+/// Raw files have already been checked and hashed. Do not persist unbounded per-batch vectors.
+pub(super) fn reduce(sample: &mut Value) -> AnyhowResult<()> {
+    let row = sample
+        .as_object_mut()
+        .context("No observed measurement window")?;
+    for (key, limit) in [("clients", 128), ("readers", 128), ("destinations", 16)] {
+        if let Some(entries) = row.get(key) {
+            ensure!(
+                entries.as_array().is_some_and(|items| items.len() <= limit),
+                "Unexpected performance reader or destination count"
+            );
+        }
+    }
+    if let Some(ingress) = row.get_mut("ingress") {
+        ingress
+            .as_object_mut()
+            .context("Invalid measured ingress")?
+            .remove("committed_batch_ids");
+    }
+    if let Some(ids) = row.remove("superseded_ids") {
+        let count = ids
+            .as_array()
+            .context("No original replacement identities")?
+            .len();
+        ensure!(
+            row.insert("replacement_count".into(), json!(count))
+                .is_none(),
+            "Duplicate replacement projection"
+        );
+    }
+    for key in [
+        "batch_and_lease_ids",
+        "observed_revisions",
+        "offered_batch_ids",
+        "committed_batch_ids",
+        "delivered_ids",
+        "undelivered_input_values",
+    ] {
+        if let Some(values) = row.remove(key) {
+            let label = format!("{key}_sha256");
+            ensure!(
+                row.insert(label, json!(sha(&values)?)).is_none(),
+                "Repeated original identity digest"
+            );
+        }
+    }
+    if let Some(lanes) = row.get_mut("destinations").and_then(Value::as_array_mut) {
+        for lane in lanes {
+            let entry = lane.as_object_mut().context("Invalid destination")?;
+            for key in ["omitted_input_values", "witnessed_replacements"] {
+                if let Some(value) = entry.remove(key) {
+                    let count = value
+                        .as_array()
+                        .context("Missing original replacement trace")?
+                        .len();
+                    let digest = sha(&value)?;
+                    ensure!(
+                        entry
+                            .insert(
+                                format!("{key}_proof"),
+                                json!({"count":count,"sha256":digest})
+                            )
+                            .is_none(),
+                        "Repeated delivery projection"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -197,191 +301,167 @@ pub(super) struct Windows {
     times: BTreeSet<(u64, u64)>,
     terminals: BTreeSet<String>,
     primary: BTreeSet<String>,
+    topics: BTreeSet<String>,
 }
 
 impl Windows {
     pub(super) fn workload(
         &mut self,
-        metric: &str,
         data: &Value,
-        strict: bool,
+        rows: &[(Coordinate, &Value)],
     ) -> AnyhowResult<()> {
         let mut previous = 0;
         let mut prior_terminal = 0;
-        let field = if metric == "websocket" {
-            "subscribers"
-        } else {
-            "points"
-        };
-        let required = strict || data.get("suite").is_some();
-        for row in data["scales"].as_array().context("Missing scales")? {
-            let size = row[field].as_u64().context("Invalid measurement size")?;
+        for &(key, row) in rows {
+            let coordinate = match key {
+                Coordinate::Mapping(n) => format!("mapped_json points={n}"),
+                Coordinate::Host(Host::Monitor(n)) => format!("websocket subscribers={n}"),
+                _ => anyhow::bail!("Unexpected measured window"),
+            };
             let pairs = row["pairs"].as_array().context("No pairs")?;
             for (i, pair) in pairs.iter().enumerate() {
-                let order = if i % 2 == 0 {
-                    ["baseline", "candidate"]
-                } else {
-                    ["candidate", "baseline"]
-                };
+                let order = Role::order(i + 1);
                 ensure!(
                     pair["pair"] == i + 1 && pair["order"] == json!(order),
-                    "{metric} {field}={size} pair {}: reordered windows",
+                    "{} pair {} reordered windows",
+                    coordinate,
                     i + 1
                 );
                 for role in order {
-                    let sample = &pair["results"][role];
-                    let full = required || sample.get("window_proof").is_some();
-                    let context = || format!("{metric} {field}={size} pair {} {role}", i + 1);
-                    self.sample(metric, size, role, sample, full)
-                        .and_then(|(start, end)| {
-                            ensure!(
-                                start >= previous,
-                                "Reordered or overlapping process observations"
-                            );
-                            previous = end;
-                            if full {
-                                let proof = &sample["window_proof"];
-                                let source = &data[if role == "candidate" {
-                                    "source_sha256"
-                                } else {
-                                    "baseline_source_sha256"
-                                }];
-                                ensure!(
-                                    proof["source_sha256"] == *source
-                                        && proof["products"] == data["products"][role],
-                                    "Window belongs to different sources or products"
-                                );
-                                let begin =
-                                    proof["start_ns"].as_u64().context("Missing worker start")?;
-                                let finish =
-                                    proof["end_ns"].as_u64().context("Missing worker end")?;
-                                ensure!(
-                                    begin >= prior_terminal
-                                        && finish > begin
-                                        && proof["elapsed_seconds"].as_f64()
-                                            == Some((finish - begin) as f64 / 1e9),
-                                    "Overlapping, invalid or reordered process terminals"
-                                );
-                                prior_terminal = finish;
-                            } else if metric == "mapped_json" {
-                                ensure!(
-                                    sample["source_sha256"]
-                                        == data[if role == "candidate" {
-                                            "source_sha256"
-                                        } else {
-                                            "baseline_source_sha256"
-                                        }],
-                                    "Wrong mapping role"
-                                );
-                            }
-                            Ok(())
-                        })
-                        .with_context(context)?;
+                    let sample = &pair["results"][role.name()];
+                    ensure!(
+                        sample.get("pause").is_none(),
+                        "{coordinate} pair {} injected a recovery pause",
+                        i + 1
+                    );
+                    let (start, end) = self
+                        .sample(key, role, sample)
+                        .with_context(|| format!("{coordinate} pair {} {}", i + 1, role.name()))?;
+                    ensure!(
+                        start >= previous,
+                        "Reordered or overlapping process observations"
+                    );
+                    previous = end;
+                    let proof = &sample["window_proof"];
+                    let source = match role {
+                        Role::Candidate => &data["source_sha256"],
+                        Role::Baseline => &data["baseline_source_sha256"],
+                    };
+                    ensure!(
+                        proof["source_sha256"] == *source
+                            && proof["products"] == data["products"][role.name()],
+                        "Window belongs to different sources or products"
+                    );
+                    let begin = proof["start_ns"].as_u64().context("Missing worker start")?;
+                    let finish = proof["end_ns"].as_u64().context("Missing worker end")?;
+                    ensure!(begin >= prior_terminal, "Reordered process terminal");
+                    prior_terminal = finish;
                 }
             }
         }
         Ok(())
     }
 
-    fn sample(
+    pub(super) fn sample(
         &mut self,
-        metric: &str,
-        size: u64,
-        role: &str,
+        key: Coordinate,
+        role: Role,
         sample: &Value,
-        full: bool,
     ) -> AnyhowResult<(u64, u64)> {
+        let size = size(key)?;
+        let metric = key.workload();
         ensure!(
             sample["state"] == "PASSED"
                 && sample["exit_code"] == 0
-                && sample["window_ns"] == 20_000_000_000u64,
+                && sample["window_ns"] == super::MEASUREMENT_NS,
             "Missing successful 20-second measurement"
         );
-        if metric == "websocket" {
-            monitor::verify_summary(sample, size.try_into()?, full)?;
-        } else {
-            ensure!(
-                sample["compilation_source"]
-                    == if role == "candidate" {
-                        "activation"
+        let (primary, products) = match key {
+            Coordinate::Host(Host::Monitor(clients)) => {
+                monitor::verify_summary(sample, clients)?;
+                (
+                    if clients == 0 {
+                        "ingress.tsv"
                     } else {
-                        "encoder"
+                        "monitor-transport.tsv"
                     },
-                "Wrong mapping compilation owner"
-            );
-            if role == "candidate" {
-                for route in ["a", "b"] {
-                    ensure!(
-                        sample["delivery_coverage"]["routes"][route]["final_points"] == size,
-                        "Mapped {route} readback has another point count"
-                    );
-                }
+                    2,
+                )
             }
-        }
-        if full || metric == "mapped_json" {
-            let traces = &sample["observations_sha256"];
-            let required = files(metric, role)?;
-            ensure!(
-                traces
+            Coordinate::Mapping(points) => {
+                mapping::round::verify_window(sample, points, role)?;
+                let topic = sample["broker"]["topic"]
+                    .as_str()
+                    .context("Missing mapping topic")?;
+                ensure!(
+                    self.topics.insert(topic.to_owned()),
+                    "Reused physical Kafka topic"
+                );
+                ("mapping-codec.tsv", 3)
+            }
+            _ => anyhow::bail!("Wrong trace family"),
+        };
+        let traces = &sample["observations_sha256"];
+        let required = files(key, role)?;
+        ensure!(
+            traces
+                .as_object()
+                .is_some_and(|entries| entries.len() == required.len())
+                && required.iter().all(|&name| valid_hash(&traces[name])),
+            "Missing or substituted observation hashes"
+        );
+        ensure!(
+            self.traces.insert(sha(traces)?),
+            "Repeated raw observation set"
+        );
+        ensure!(
+            self.primary.insert(
+                traces[primary]
+                    .as_str()
+                    .context("Missing primary trace")?
+                    .to_owned()
+            ),
+            "Repeated primary trace {primary}"
+        );
+        let proof = &sample["window_proof"];
+        ensure!(
+            proof["start_ns"]
+                .as_u64()
+                .zip(proof["end_ns"].as_u64())
+                .is_some_and(|(a, b)| a > 0
+                    && b.checked_sub(a).is_some_and(|n| n >= super::MEASUREMENT_NS
+                        && proof["elapsed_seconds"].as_f64()
+                            == Some(n as f64 / super::SECOND as f64))),
+            "Invalid worker observation interval"
+        );
+        ensure!(
+            proof["workload"] == metric
+                && proof["coordinate"] == size
+                && proof["role"] == role.name()
+                && proof["exit_code"] == 0
+                && valid_hash(&proof["source_sha256"])
+                && proof["source_sha256"] == sample["source_sha256"]
+                && valid_hash(&proof["schedule_sha256"])
+                && valid_hash(&proof["terminal_sha256"])
+                && proof["products"]
                     .as_object()
-                    .is_some_and(|o| o.len() == required.len())
-                    && required.iter().all(|&name| valid_hash(&traces[name])),
-                "Missing or substituted observation hashes"
-            );
-            ensure!(
-                self.traces.insert(sha(traces)?),
-                "Repeated raw observation set"
-            );
-            let primary = match metric {
-                "mapped_json" => "mapping-codec.tsv",
-                _ if size == 0 => "ingress.tsv",
-                _ => "monitor-transport.tsv",
-            };
-            ensure!(
-                self.primary.insert(
-                    traces[primary]
-                        .as_str()
-                        .context("Missing raw trace")?
-                        .to_owned()
-                ),
-                "Repeated primary trace {primary}"
-            );
-        }
-        if full {
-            let proof = &sample["window_proof"];
-            ensure!(
-                proof["workload"] == metric
-                    && proof["coordinate"] == size
-                    && proof["role"] == role
-                    && proof["exit_code"] == 0
-                    && valid_hash(&proof["source_sha256"])
-                    && proof["source_sha256"] == sample["source_sha256"]
-                    && valid_hash(&proof["schedule_sha256"])
-                    && valid_hash(&proof["terminal_sha256"])
-                    && proof["products"]
-                        .as_object()
-                        .is_some_and(|p| p.len() == if metric == "websocket" { 2 } else { 3 }
-                            && p.values().all(valid_hash)),
-                "Misbound observation or missing terminal identity"
-            );
-            ensure!(
-                self.terminals.insert(
-                    proof["terminal_sha256"]
-                        .as_str()
-                        .context("Invalid terminal")?
-                        .to_owned()
-                ),
-                "Reused worker terminal"
-            );
-            ensure!(
-                sample["window_sha256"] == binding(proof, sample)?,
-                "Compact window facts differ from their raw readback"
-            );
-        }
+                    .is_some_and(|p| p.len() == products && p.values().all(valid_hash)),
+            "Misbound observation or missing terminal identity"
+        );
+        ensure!(
+            self.terminals
+                .insert(String::deserialize(&proof["terminal_sha256"])?),
+            "Reused worker terminal"
+        );
+        ensure!(
+            sample["window_sha256"] == binding(proof, sample)?,
+            "Compact window facts differ from their raw readback"
+        );
         let start = edge(sample, "start")?;
         let end = edge(sample, "end")?;
         ensure!(
-            end.checked_sub(start).is_some_and(|n| n >= 20_000_000_000)
+            end.checked_sub(start)
+                .is_some_and(|n| n >= super::MEASUREMENT_NS)
                 && self.times.insert((start, end)),
             "Repeated or incomplete process interval"
         );

@@ -1,0 +1,16 @@
+[package]
+name = "ng-gateway-xtask"
+version = "0.0.0"
+edition = "2021"
+
+[features]
+direct = ["dep:network"]
+build = ["dep:producer"]
+transitive = ["dep:adapter", "adapter/measurement"]
+
+[dependencies]
+network = { package = "ng-gateway-verification-peer", path = "../peer", optional = true }
+adapter = { package = "fixture-helper", path = "../helper", optional = true }
+
+[build-dependencies]
+producer = { package = "ng-gateway-bench", path = "../bench", optional = true }

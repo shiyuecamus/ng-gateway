@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "role": "melsec",
+  "python": "3.13.13",
+  "abi": "cp313",
+  "version": "0.1.0",
+  "commit": "0b0e021b95453586954c3b29f3a332366a256916",
+  "archive": {
+    "name": "VirtualMelsecR-0b0e021b95453586954c3b29f3a332366a256916.tar.gz",
+    "bytes": 50887,
+    "sha256": "b4922e864d78e2101b4a98d25d470d949b0ea8c82aeffe3bc250cff4bee6f851",
+    "url": "https://codeload.github.com/mokouliszt/VirtualMelsecR/tar.gz/0b0e021b95453586954c3b29f3a332366a256916"
+  },
+  "cython": {
+    "name": "cython-3.3.2-py3-none-any.whl",
+    "bytes": 1350368,
+    "sha256": "93ebae3f7d1cd0ce5e49cdc8df2e83c54596fe2f1971767738efb78f43e4032b",
+    "url": "https://files.pythonhosted.org/packages/27/c1/b51acd1bb1f807c6a8b7ac3b2f1cd9b65bdea8a54daa4423e4bd4060c66d/cython-3.3.2-py3-none-any.whl"
+  },
+  "members": {
+    "LICENSE": "89a33e8bfa4818927ce675e5cb74741706114652471f604185289a03eb51025b",
+    "pyproject.toml": "55553d8c9235b07572f41d5b22f206cbad5f7b8f3f6712e0c6b4dea57168aa2d",
+    "setup.py": "3a4e138c287556de2c240055fc72c314c111e27e7104b3f03baadd02560264e9",
+    "virtualmelsecr/__init__.py": "97a27a8791a536112aa4536ff5228ad385948a48bf50c9320cb9f7614eca04e3",
+    "virtualmelsecr/_memory_py.py": "fc4c26963a0beda9a3f30f25822ecd41d3377180637b78c81a572c8f3b90d466",
+    "virtualmelsecr/engine.py": "ce2cecf1fccbe39addb6b9daf2939cdcd506fa8d17b1146503e55b046693e3fd",
+    "virtualmelsecr/protocol.py": "a478eced5062789ff68c84dbb686ae9498de8c1a31155e46c9c69daf75c66b09",
+    "virtualmelsecr/server.py": "fdb5f34f91a57d272020fbe61e5a09159b19f87e71e1082e519e46e3db88886c",
+    "virtualmelsecr/special.py": "0fc900c2c52fe1cdacff7ce4fd05f244de20def4a45042d68b1adeae05398094",
+    "virtualmelsecr/memory.pyx": "4bd29445500f6cd15d2a296fa6988b8472a7647efe24128cff38ece256337e5b",
+    "virtualmelsecr/_protocol_fast.pyx": "b33212c4158579aa1d8f52f1e7a9acdd276c49b6697c02e1a2c5e29f439473f0"
+  }
+}

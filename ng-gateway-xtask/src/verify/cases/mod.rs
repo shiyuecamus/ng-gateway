@@ -1,32 +1,45 @@
 //! Register behavior, select the Cargo test executable and require an exact libtest verdict.
 use super::{
     abi::digest,
+    bindings::{self, Gate},
     cargo::{self, Target},
-    evidence::read_json,
+    config,
+    contracts::Directional,
+    coordinates,
+    execution::{storage::Scratch, CommandSpec, RunContext},
+    foundation as foundation_gate,
+    peer::Peer,
+    receipts,
+    release::{
+        capture::{ReleaseSet, Selection},
+        inputs::Inputs,
+    },
+    system, terminal,
 };
 use crate::workspace_root;
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use clap::ValueEnum;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env,
-    fs::{self, File},
+    env, fs,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    thread,
-    time::{Duration, Instant},
 };
 use syn::Item;
 
 mod collection;
 mod contracts;
 mod delivery;
+#[cfg(test)]
+#[path = "../../../tests/unit/exact_case.rs"]
+mod exact_case;
 mod foundation;
 mod lifecycle;
 mod schema;
 
-#[derive(Clone, Copy, ValueEnum, Debug)]
+#[derive(Clone, Copy, ValueEnum, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum Suite {
     Contracts,
     Schema,
@@ -37,11 +50,13 @@ pub(crate) enum Suite {
 }
 
 #[derive(Serialize)]
-pub(super) struct Case {
+pub(crate) struct Case {
     pub(super) package: &'static str,
     pub(super) target: &'static str,
     pub(super) source: &'static str,
     pub(super) id: String,
+    #[serde(skip)]
+    pub(super) directional: Option<Directional>,
     pub(super) name: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) invariant: Option<&'static str>,
@@ -68,6 +83,7 @@ impl Case {
             target,
             source,
             id,
+            directional: None,
             name,
             invariant,
             groups,
@@ -239,15 +255,19 @@ fn obligations(suite: Suite, cases: &[Case]) -> AnyhowResult<()> {
     Ok(())
 }
 
-pub(super) fn checked(suite: Suite) -> AnyhowResult<Vec<Case>> {
-    let cases = match suite {
+pub(super) fn registered(suite: Suite) -> Vec<Case> {
+    match suite {
         Suite::Contracts => contracts::cases(),
         Suite::Schema => schema::cases(),
         Suite::Foundation => foundation::cases(),
         Suite::Lifecycle => lifecycle::cases(),
         Suite::Collection => collection::cases(),
         Suite::Delivery => delivery::cases(),
-    };
+    }
+}
+
+pub(crate) fn checked(suite: Suite) -> AnyhowResult<Vec<Case>> {
+    let cases = registered(suite);
     let mut ids = BTreeSet::new();
     let mut coordinates = BTreeSet::new();
     let root = workspace_root()?;
@@ -286,23 +306,20 @@ pub(super) fn checked(suite: Suite) -> AnyhowResult<Vec<Case>> {
 }
 
 fn invoke(
+    run: &RunContext,
     target: &Target,
+    peer: Option<&Peer>,
     executable: &Path,
     args: &[&str],
     out: &Path,
 ) -> AnyhowResult<(&'static str, String)> {
-    let stdout = out.with_extension("stdout");
-    let stderr = out.with_extension("stderr");
-    let mut command = Command::new(executable);
-    command
-        .args(args)
-        .current_dir(target.manifest.parent().context("No package directory")?)
-        .stdout(Stdio::from(File::create_new(&stdout)?))
-        .stderr(Stdio::from(File::create_new(&stderr)?));
-    for (name, _) in env::vars_os() {
-        if name.to_string_lossy().starts_with("CARGO_BIN_EXE_") {
-            command.env_remove(name);
-        }
+    let mut spec = CommandSpec::libtest(
+        executable,
+        target.manifest.parent().context("No package directory")?,
+    )?;
+    let command = spec.command().args(args);
+    if let Some(selected) = peer {
+        selected.bind(command)?;
     }
     for (name, path) in &target.programs {
         ensure!(
@@ -311,25 +328,43 @@ fn invoke(
         );
         command.env(format!("CARGO_BIN_EXE_{name}"), path);
     }
-    let start = Instant::now();
-    let mut child = command.spawn()?;
-    let state = loop {
-        if let Some(status) = child.try_wait()? {
-            break if status.success() { "PASSED" } else { "FAILED" };
-        }
-        if start.elapsed() >= Duration::from_secs(120) {
-            child.kill()?;
-            child.wait()?;
-            break "TIMEOUT";
-        }
-        thread::sleep(Duration::from_millis(10));
+    let result = spec.run(run, out, &[])?;
+    let state = match <&str>::from(result.state) {
+        "ENVIRONMENT_STOP" => "TIMEOUT",
+        other => other,
     };
-    ensure!(
-        fs::metadata(&stdout)?.len() <= 64 * 1024 * 1024
-            && fs::metadata(&stderr)?.len() <= 64 * 1024 * 1024,
-        "Oversized test evidence"
-    );
-    Ok((state, fs::read_to_string(stdout)?))
+    let log = result.log.as_ref().context("Missing libtest stdout")?;
+    receipts::terminal(&out.with_extension("json"), &serde_json::to_value(&result)?)?;
+    run.check_active()?;
+    Ok((state, terminal::log(&log.path)?))
+}
+
+fn single_pass(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("test result: ok. 1 passed; 0 failed; 0 ignored; ") else {
+        return false;
+    };
+    let rest = rest.strip_prefix("0 measured; ").unwrap_or(rest);
+    let Some((filtered, tail)) = rest.split_once(" filtered out") else {
+        return false;
+    };
+    if filtered.is_empty()
+        || !filtered.bytes().all(|v| v.is_ascii_digit())
+        || filtered.parse::<usize>().is_err()
+    {
+        return false;
+    }
+    match tail {
+        "" | ";" => true,
+        time => time
+            .strip_prefix("; finished in ")
+            .and_then(|s| s.strip_suffix('s'))
+            .is_some_and(|seconds| {
+                seconds.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                    && seconds
+                        .parse::<f64>()
+                        .is_ok_and(|v| v.is_finite() && v >= 0.0)
+            }),
+    }
 }
 
 pub(crate) fn passed(log: &str, name: &str) -> bool {
@@ -356,16 +391,13 @@ pub(crate) fn passed(log: &str, name: &str) -> bool {
             ok = tail == "ok";
         } else if line.starts_with("test ") && line.contains(" ... ") {
             return false;
-        } else if line == "ok" && labelled && !finished {
-            if ok {
+        } else if line == "ok" {
+            if !labelled || finished || ok {
                 return false;
             }
             ok = true;
         } else if line.starts_with("test result: ") {
-            if !ok
-                || finished
-                || !line.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored; ")
-            {
+            if !ok || finished || !single_pass(line) {
                 return false;
             }
             finished = true;
@@ -376,112 +408,340 @@ pub(crate) fn passed(log: &str, name: &str) -> bool {
     finished
 }
 
-pub(super) fn run(suite: Suite, run_dir: Option<PathBuf>) -> AnyhowResult<()> {
-    let cases = checked(suite)?;
-    let Some(directory) = run_dir else {
-        println!("{}", serde_json::to_string(&cases)?);
-        return Ok(());
-    };
-    let directory = directory.canonicalize()?;
-    let build = PathBuf::from(env::var_os("CARGO_TARGET_DIR").context("Missing Cargo target")?)
-        .canonicalize()?;
-    let outputs: PathBuf = read_json(&directory.join("product-root.json"))?;
-    ensure!(
-        outputs == build
-            || (outputs.starts_with(&build)
-                && outputs.canonicalize()? == outputs
-                && outputs.ends_with("artifacts")),
-        "Unexpected product directory"
-    );
-    let keys = cases
-        .iter()
-        .map(|case| (case.package.to_owned(), case.target.to_owned()))
-        .collect();
-    let mut targets = cargo::targets(
-        &workspace_root()?,
-        &directory.join("cargo-metadata.stdout"),
-        keys,
-    )?;
-    let events = cargo::events(&directory.join("cargo-artifacts.stdout"))?;
-    let binaries = cargo::programs(&events, &outputs)?;
-    for unit in &mut targets {
-        if let Some(programs) =
-            binaries.get(unit.manifest.to_str().context("Invalid manifest path")?)
-        {
-            unit.programs.clone_from(programs);
-        }
-    }
-    let all = !matches!(
-        suite,
-        Suite::Contracts | Suite::Lifecycle | Suite::Collection | Suite::Delivery
-    ) || outputs != build;
-    let paths = cargo::artifacts(&events, &targets, &build.join("release/deps"), all)?;
-    let mut inventory = BTreeMap::new();
-    for t in &targets {
-        let key = (t.package.clone(), t.target.clone());
-        ensure!(
-            cases
-                .iter()
-                .any(|c| c.package == t.package && c.target == t.target),
-            "Unexpected test target"
-        );
-        let path = paths.get(&key).context("Missing bound artifact")?;
-        let sha = digest(path)?;
-        let (state, listing) = invoke(
-            t,
-            path,
-            &["--list", "--format", "terse"],
-            &directory.join(format!("list-{}-{}", t.package, t.target)),
-        )?;
-        let mut names = BTreeSet::new();
-        for name in listing.lines().filter_map(|s| s.strip_suffix(": test")) {
-            ensure!(names.insert(name.to_string()), "Repeated libtest name");
-        }
-        ensure!(
-            state == "PASSED" && !names.is_empty(),
-            "Missing test inventory"
-        );
-        inventory.insert(key, (t, sha, names));
-    }
-    let mut outcomes = Vec::with_capacity(cases.len());
-    for case in cases {
-        let key = (case.package.to_owned(), case.target.to_owned());
-        let (target, sha, names) = inventory.get(&key).context("No matching test artifact")?;
-        let path = &paths[&key];
-        let state = if names.contains(case.name) {
-            let (result, log) = invoke(
-                target,
-                path,
-                &[case.name, "--exact", "--test-threads=1"],
-                &directory.join(format!("case-{}", case.id)),
-            )?;
-            if result == "PASSED" && !passed(&log, case.name) {
-                "NO_PASS"
-            } else {
-                result
+impl ReleaseSet {
+    /// Every case is executed from the owner's original, rechecked Cargo products.
+    fn execute_cases(
+        &self,
+        cases: Vec<Case>,
+        directory: &Path,
+        run: &RunContext,
+    ) -> AnyhowResult<Vec<Outcome>> {
+        let keys = cases
+            .iter()
+            .map(|case| (case.package.to_owned(), case.target.to_owned()))
+            .collect();
+        let metadata = self.directory.join("cargo-metadata.stdout");
+        let mut targets = cargo::targets(&workspace_root()?, &metadata, keys)?;
+        let binaries = cargo::programs(&self.events, &self.roots.products)?;
+        for unit in &mut targets {
+            if let Some(programs) =
+                binaries.get(unit.manifest.to_str().context("Invalid manifest path")?)
+            {
+                unit.programs.clone_from(programs);
             }
+        }
+        let paths = cargo::artifacts(
+            &self.events,
+            &targets,
+            &self.roots.intermediates.join("release/deps"),
+            self.manifest["feature_selection"] == "all-features",
+        )?;
+        let mut inventory = BTreeMap::new();
+        let mut all_programs = BTreeMap::new();
+        for path in paths
+            .values()
+            .chain(targets.iter().flat_map(|t| t.programs.values()))
+        {
+            if !all_programs.contains_key(path) {
+                all_programs.insert(path.clone(), digest(path)?);
+            }
+        }
+        self.verify(&all_programs)?;
+        for t in &targets {
+            let key = (t.package.clone(), t.target.clone());
+            ensure!(
+                cases
+                    .iter()
+                    .any(|c| c.package == t.package && c.target == t.target),
+                "Unexpected test target"
+            );
+            let path = paths.get(&key).context("Missing bound artifact")?;
+            let sha = all_programs[path].clone();
+            let (state, listing) = invoke(
+                run,
+                t,
+                None,
+                path,
+                &["--list", "--format", "terse"],
+                &directory.join(format!("list-{}-{}", t.package, t.target)),
+            )?;
+            let mut names = BTreeSet::new();
+            for name in listing.lines().filter_map(|s| s.strip_suffix(": test")) {
+                ensure!(names.insert(name.to_string()), "Repeated libtest name");
+            }
+            ensure!(
+                state == "PASSED" && !names.is_empty(),
+                "Missing test inventory"
+            );
+            inventory.insert(key, (t, sha, names));
+        }
+        let mut outcomes = Vec::with_capacity(cases.len());
+        for case in cases {
+            let key = (case.package.to_owned(), case.target.to_owned());
+            let (target, sha, names) = inventory.get(&key).context("No matching test artifact")?;
+            let path = &paths[&key];
+            let state = if names.contains(case.name) {
+                let (result, log) = invoke(
+                    run,
+                    target,
+                    self.peer.as_ref().filter(|_| {
+                        target.package == "ng-gateway-bin"
+                            && target.target == "authentication_streams"
+                    }),
+                    path,
+                    &[case.name, "--exact", "--test-threads=1"],
+                    &directory.join(format!("case-{}", case.id)),
+                )?;
+                if result == "PASSED" && !passed(&log, case.name) {
+                    "NO_PASS"
+                } else {
+                    result
+                }
+            } else {
+                "MISSING"
+            };
+            outcomes.push(Outcome {
+                case,
+                artifact: path.clone(),
+                artifact_sha256: sha.clone(),
+                state,
+            });
+        }
+        for (key, (_, sha, _)) in inventory {
+            ensure!(digest(&paths[&key])? == sha, "Test executable changed");
+        }
+        self.verify(&all_programs)?;
+        Ok(outcomes)
+    }
+}
+
+/// Measure a registered suite from the owner of its original build.
+pub(super) fn measure(
+    suite: Suite,
+    dir: &Path,
+    release: &ReleaseSet,
+    run: &RunContext,
+) -> AnyhowResult<Value> {
+    let root = workspace_root()?;
+    let cases = checked(suite)?;
+    let gate = match suite {
+        Suite::Schema => "schema",
+        Suite::Contracts => "contracts",
+        _ => "system",
+    };
+    let suite_name = match suite {
+        Suite::Schema | Suite::Contracts | Suite::Foundation => "foundation",
+        Suite::Collection => "collection",
+        Suite::Lifecycle => "lifecycle",
+        Suite::Delivery => "delivery",
+    };
+    let rows = release.execute_cases(cases, dir, run)?;
+    let passed = rows.iter().filter(|r| r.state == "PASSED").count();
+    let observed = rows
+        .iter()
+        .map(|r| {
+            (
+                &r.case.id,
+                json!({"state":r.state,"package":r.case.package,"target":r.case.target,
+        "name":r.case.name,"artifact":r.artifact,"artifact_sha256":r.artifact_sha256}),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let claims = if matches!(suite, Suite::Contracts | Suite::Schema | Suite::Foundation) {
+        bindings::observations(&root, &json!({"gate":gate,"observed":observed}))?
+    } else {
+        json!([[], []])
+    };
+    Ok(
+        json!({"suite":suite_name,"selected_profile":"release","scope":bindings::inventory()["scopes"][gate],
+        "feature_selection":release.identity["feature_selection"],"build":release.identity,
+        "cargo_events_sha256":release.identity["cargo_events_sha256"],"source_scope":"workspace_rust_and_cargo",
+        "inputs_sha256":release.manifest["inputs_sha256"],"cases":rows,"passed":passed,
+        "source_items":claims[0],"missing_source_scenarios":claims[1]}),
+    )
+}
+
+/// A public gate and the full workspace qualification execute the same case owner.
+pub(super) fn gate(
+    gate: Gate,
+    root: &Path,
+    dir: &Path,
+    release: &ReleaseSet,
+    run: &RunContext,
+) -> AnyhowResult<Value> {
+    let (suite, mut report) = match gate {
+        Gate::Config => return config::measure(root, dir, release, run),
+        Gate::Contracts => (
+            Suite::Contracts,
+            super::contracts::measure(root, dir, release, run)?,
+        ),
+        Gate::Schema => (Suite::Schema, measure(Suite::Schema, dir, release, run)?),
+        Gate::System => (
+            Suite::Foundation,
+            foundation_gate::measure(root, dir, release, run)?,
+        ),
+        _ => anyhow::bail!("Unknown registered case owner"),
+    };
+    let mut observation = system::evaluate(suite, &report, None)?;
+    report["coverage"] = observation["coverage"].take();
+    report["remaining"] = observation["remaining"].take();
+    Ok(report)
+}
+
+/// Select only the required programs for a standalone gate.
+pub(super) fn standalone(selected: Gate) -> AnyhowResult<()> {
+    let root = workspace_root()?;
+    let target = env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from);
+    let run = RunContext::install()?;
+    let scratch = Scratch::new(&target)?;
+    let result = (|| -> AnyhowResult<()> {
+        let inventory;
+        let selection = if selected == Gate::Config {
+            Selection::Configuration
         } else {
-            "MISSING"
+            let suite = coordinates::suite(selected).context("Unregistered suite")?;
+            inventory = checked(suite)?;
+            Selection::Cases(suite, &inventory, None)
         };
-        outcomes.push(Outcome {
-            case,
-            artifact: path.clone(),
-            artifact_sha256: sha.clone(),
-            state,
-        });
+        let inputs = Inputs::capture(&root, &run)?;
+        let release = ReleaseSet::capture(
+            &root,
+            &scratch.capture("release")?,
+            &target,
+            &run,
+            &inputs,
+            selection,
+        )?;
+        let dir = scratch.capture("registered")?;
+        let report = gate(selected, &root, &dir, &release, &run)?;
+        receipts::terminal(&dir.join("report.json"), &report)?;
+        ensure!(
+            Inputs::capture(&root, &run)? == inputs,
+            "Registered case inputs changed"
+        );
+        ensure!(
+            report["coverage"] == "complete" && report["remaining"] == json!([]),
+            "Incomplete {} execution: {}",
+            selected.name(),
+            report["remaining"]
+        );
+        if selected == Gate::Config {
+            println!(
+                "Verified {} configuration tests and {} Compose / {} Helm deployments",
+                report["tests"]
+                    .as_array()
+                    .context("Missing parser cases")?
+                    .len(),
+                report["compose"]
+                    .as_array()
+                    .context("No Compose results")?
+                    .len(),
+                report["helm"].as_array().context("No Helm results")?.len()
+            );
+        } else {
+            let proof = coordinates::summarize(selected, &dir, &report)?;
+            println!(
+                "Verified {} of {} registered {} cases",
+                proof["passed"],
+                proof["registered"],
+                selected.name()
+            );
+        }
+        run.check_active()
+    })();
+    match (result, scratch.close()) {
+        (result, Ok(())) => result,
+        (Err(error), Err(cleanup)) => {
+            Err(error).context(format!("Case cleanup failed: {cleanup:#}"))
+        }
+        (Ok(_), Err(error)) => Err(error),
     }
-    for (key, (_, sha, _)) in inventory {
-        ensure!(digest(&paths[&key])? == sha, "Test executable changed");
-    }
-    println!("{}", serde_json::to_string(&outcomes)?);
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{checked, passed, test_declarations, Suite};
-    use anyhow::Result as AnyhowResult;
-    use std::collections::BTreeSet;
+    use super::{checked, invoke, passed, test_declarations, RunContext, Suite, Target};
+    use anyhow::{ensure, Result as AnyhowResult};
+    use serde_json::json;
+    use std::{
+        collections::BTreeSet,
+        env,
+        fs::{self, File},
+        path::Path,
+        process::{self, Command},
+        thread,
+        time::{Duration, Instant},
+    };
+
+    /// A successful leader must not leave a compiler holding the log and a file lock.
+    #[test]
+    fn exiting_case_with_a_live_compiler_never_passes() -> AnyhowResult<()> {
+        const ENTRY: &str = "verify::cases::tests::exiting_case_with_a_live_compiler_never_passes";
+        const ARGS: [&str; 3] = ["--exact", ENTRY, "--nocapture"];
+        const ROLE: &str = "CARGO_BIN_EXE_owned-compiler";
+        if let Some(executable) = env::var_os(ROLE) {
+            ensure!(
+                Path::new(&executable) == env::current_exe()?.canonicalize()?,
+                "Wrong fixture executable"
+            );
+            let start = Instant::now();
+            if env::var_os("NG_TEST_COMPILER_CHILD").is_some() {
+                let lock = File::create_new("compiler.lock")?;
+                lock.try_lock()?;
+                eprintln!("compiler still running");
+                File::create_new("ready")?;
+                while !Path::new("release").exists() && start.elapsed() < Duration::from_secs(5) {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                return Ok(());
+            }
+            let mut compiler = Command::new(executable)
+                .args(ARGS)
+                .env("NG_TEST_COMPILER_CHILD", "1")
+                .spawn()?;
+            while !Path::new("ready").exists() {
+                ensure!(
+                    compiler.try_wait()?.is_none(),
+                    "Compiler exited during setup"
+                );
+                ensure!(
+                    start.elapsed() < Duration::from_secs(3),
+                    "Compiler was not ready"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            // Simulate a caller disappearing without closing its child's descriptors.
+            process::exit(0);
+        }
+        let storage = tempfile::tempdir()?;
+        let root = storage.path().canonicalize()?;
+        let exe = env::current_exe()?.canonicalize()?;
+        let target: Target = serde_json::from_value(json!({
+            "package":"owned","target":"compiler","package_id":"owned",
+            "manifest":root.join("Cargo.toml"),"source":exe,
+            "programs":{"owned-compiler":exe},"declaration":{},"features":[]
+        }))?;
+        let outcome = invoke(
+            &RunContext::install()?,
+            &target,
+            None,
+            &exe,
+            &ARGS,
+            &root.join("case"),
+        );
+        let lock = File::open(root.join("compiler.lock"))?;
+        let retired = lock.try_lock().is_ok();
+        File::create_new(root.join("release"))?;
+        if !retired {
+            lock.lock()?;
+        }
+        let (state, _) = outcome?;
+        assert_eq!(state, "RUNNER_ERROR");
+        assert!(retired, "Compiler outlived its invocation");
+        assert!(fs::read_to_string(root.join("case.stderr"))?.contains("compiler still running"));
+        storage.close()?;
+        Ok(())
+    }
 
     #[test]
     fn test_owner_requires_a_declaration_and_rejects_ambiguous_names() -> AnyhowResult<()> {

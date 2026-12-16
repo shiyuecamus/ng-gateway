@@ -28,7 +28,7 @@ services:
   # NG Gateway – The system under test
   # ---------------------------------------------------------------------------
   gateway:
-    image: ${GATEWAY_IMAGE:-shiyuecamus/ng-gateway}:${GATEWAY_TAG:-latest}
+    image: ${GATEWAY_IMAGE:-shiyuecamus/ng-gateway}:${GATEWAY_TAG:?Set the exact Gateway version without v}
     stop_grace_period: 5m1s
     container_name: ng-gateway
     restart: unless-stopped

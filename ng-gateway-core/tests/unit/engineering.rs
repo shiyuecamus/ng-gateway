@@ -27,6 +27,8 @@ use ng_gateway_sdk::{
     engineering::{AssetDigest, Compiled, Originals, Provenance, ReadContext},
     error::DriverError,
 };
+#[cfg(unix)]
+use ng_gateway_test_support::peer::ValidatorFault;
 use ng_proto_iec61850::{
     engineering::{
         observation::{self, Fcd, Input as ObservedInput, Limits as ObservedLimits},
@@ -48,8 +50,7 @@ use std::{
     thread,
     time::{Duration, Instant as TimeInstant},
 };
-#[cfg(unix)]
-use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+
 use tokio::{runtime::Handle, time::Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -858,14 +859,12 @@ async fn validator_quota_observes_real_probe_refusals_and_preserves_recovery(
 async fn backend_rejecting_valid_unsigned_whitespace_cannot_admit_engineering_models(
 ) -> Result<(), Box<dyn StdError>> {
     let directory = tempfile::tempdir()?;
-    let script = directory.path().join("nonconforming-validator.py");
-    fs::write(&script,"#!/usr/bin/python3\nimport sys\nvalue=sys.stdin.buffer.read()\n# Deliberate capability defect: classic probes pass, valid unsigned whitespace does not.\nvalid=b\"id='validator-boot-probe'\" in value\nsys.exit(0 if valid else 3)\n")?;
-    fs::set_permissions(&script, Permissions::from_mode(0o700))?;
+    let backend = ValidatorFault::RejectWhitespace.install(directory.path())?;
     let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let settings = EngineeringSettings {
         asset_dir: directory.path().join("assets"),
-        validator_path: script,
+        validator_path: backend,
         ..EngineeringSettings::default()
     };
     let service = EngineeringService::new(
@@ -905,17 +904,8 @@ async fn backend_rejecting_valid_unsigned_whitespace_cannot_admit_engineering_mo
 async fn output_flood_and_live_timeout_do_not_detach_validator_owners(
 ) -> Result<(), Box<dyn StdError>> {
     let directory = tempfile::tempdir()?;
-    let script = directory.path().join("validator.py");
-    fs::write(
-        &script,
-        // Consume stdin and remain alive after stdout closes. Otherwise this
-        // live-group cleanup gate races an already-exited zombie: Darwin may
-        // return EPERM for a group with no live signal recipients.
-        "#!/usr/bin/python3\nimport os, sys, time\nsys.stdin.buffer.read()\ntry:\n    os.write(1, b'x' * 1048576)\nexcept BrokenPipeError:\n    sys.stdout = open(os.devnull, 'w')\nwhile True: time.sleep(1)\n",
-    )?;
-    fs::set_permissions(&script, Permissions::from_mode(0o700))?;
     let settings = EngineeringSettings {
-        validator_path: script.clone(),
+        validator_path: ValidatorFault::DiagnosticFlood.install(directory.path())?,
         max_diagnostic_bytes: 128,
         validator_timeout_ms: 2000,
         ..EngineeringSettings::default()
@@ -937,12 +927,8 @@ async fn output_flood_and_live_timeout_do_not_detach_validator_owners(
         matches!(flood, Err(EngineeringError::DiagnosticLimit)),
         "unexpected flood outcome: {flood:?}"
     );
-    fs::write(
-        &script,
-        "#!/usr/bin/python3\nimport time\nwhile True: time.sleep(1)\n",
-    )?;
     let settings = EngineeringSettings {
-        validator_path: script,
+        validator_path: ValidatorFault::Deadline.install(directory.path())?,
         validator_timeout_ms: 100,
         ..EngineeringSettings::default()
     };

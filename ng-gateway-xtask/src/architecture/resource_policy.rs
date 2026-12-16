@@ -6,11 +6,10 @@ use super::{
 };
 use crate::{
     architecture::dependency_graph::Report as DependencyGraphReport,
-    verify::cases::foundation_sources,
+    verify::{abi::digest, cases::foundation_sources, evidence::read_json},
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -51,7 +50,48 @@ enum Query {
 struct Registry {
     suite: String,
     schema_version: u8,
+    cargo_lock_sha256: String,
     sites: Vec<Descriptor>,
+}
+
+impl Registry {
+    fn open(root: &Path) -> AnyhowResult<Self> {
+        let registry: Self = read_json(&root.join(REGISTRY))?;
+        ensure!(
+            registry.suite == "foundation"
+                && registry.schema_version == 3
+                && !registry.sites.is_empty(),
+            "Invalid resource contract registry"
+        );
+        let lock = root.join("Cargo.lock");
+        ensure!(
+            lock.canonicalize()? == lock && registry.cargo_lock_sha256 == digest(&lock)?,
+            "AR008 resource ownership inputs changed: Cargo.lock"
+        );
+        for site in &registry.sites {
+            ensure!(
+                !site.source_sha256.is_empty()
+                    && !site.source_sha256.contains_key(Path::new("Cargo.lock")),
+                "Conflicting or empty resource inputs for {}",
+                site.file.display()
+            );
+        }
+        Ok(registry)
+    }
+}
+
+/// Both the standalone binding gate and compiled sites rely on the same full
+/// workspace lock. The compiled audit additionally checks actual call sites.
+pub(crate) fn verify_inputs(root: &Path) -> AnyhowResult<()> {
+    for site in Registry::open(root)?.sites {
+        if let Some(file) = site.changed_source(root)? {
+            anyhow::bail!(
+                "AR008 resource ownership inputs changed: {}",
+                file.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 struct ObservationQueueSite<'a> {
@@ -149,11 +189,11 @@ impl Report {
         let Some(semantic) = Receipt::<Query>::read(root, REPORT_FILE, assembly)? else {
             return Ok(None);
         };
-        let raw = fs::read(root.join(REGISTRY))?;
-        let registry: Registry = serde_json::from_slice(&raw)?;
+        let registry_sha256 = digest(&root.join(REGISTRY))?;
+        let registry = Registry::open(root)?;
         ensure!(
-            registry.suite == "foundation" && registry.schema_version == 2,
-            "Invalid resource contract registry"
+            registry_sha256 == digest(&root.join(REGISTRY))?,
+            "AR008 registry changed during inspection"
         );
         let cases = foundation_sources()?;
         let queue_site = ObservationQueueSite::from_workspace(workspace)?;
@@ -161,9 +201,6 @@ impl Report {
         for descriptor in registry.sites {
             ensure!(
                 descriptor.source_sha256.contains_key(&descriptor.file)
-                    && descriptor
-                        .source_sha256
-                        .contains_key(Path::new("Cargo.lock"))
                     && descriptor.binds_cases(&cases)
                     && descriptor.details_present(),
                 "Incomplete resource contract for {}",
@@ -178,7 +215,7 @@ impl Report {
         let mut result = Self {
             scope: "selected_default_resource_sites",
             receipt_sha256: semantic.sha256.clone(),
-            registry_sha256: hex::encode(Sha256::digest(raw)),
+            registry_sha256,
             resource_sites_checked: 0,
             behavior_pending: Vec::new(),
             findings: Vec::new(),
@@ -257,7 +294,7 @@ impl Report {
                         if recognized
                             && descriptor.callee == definition
                             && (!is_observation_queue || descriptor.binds_backing())
-                            && descriptor.is_current(root)? =>
+                            && descriptor.changed_source(root)?.is_none() =>
                     {
                         result.behavior_pending.push(DeclaredSite {
                             file: file.file.clone(),
@@ -351,8 +388,8 @@ impl Descriptor {
         .all(|value| !value.trim().is_empty())
     }
 
-    fn is_current(&self, root: &Path) -> AnyhowResult<bool> {
-        for (relative, digest) in &self.source_sha256 {
+    fn changed_source(&self, root: &Path) -> AnyhowResult<Option<&Path>> {
+        for (relative, expected) in &self.source_sha256 {
             ensure!(
                 !relative.is_absolute(),
                 "Resource source must be workspace-relative"
@@ -362,18 +399,47 @@ impl Descriptor {
                 file.starts_with(root) && file.canonicalize()? == file,
                 "Resource source escaped the project"
             );
-            if hex::encode(Sha256::digest(fs::read(file)?)) != *digest {
-                return Ok(false);
+            if digest(&file)? != *expected {
+                return Ok(Some(relative));
             }
         }
-        Ok(true)
+        Ok(None)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ObservationQueueSite, OBSERVATION_QUEUE};
-    use std::path::Path;
+    use super::{ObservationQueueSite, Registry, OBSERVATION_QUEUE, REGISTRY};
+    use anyhow::{Context, Result as AnyhowResult};
+    use serde_json::Value;
+    use std::{fs, path::Path};
+
+    #[test]
+    fn changing_the_release_lock_invalidates_every_registered_site() -> AnyhowResult<()> {
+        let source = crate::workspace_root()?;
+        let originals = fs::read(source.join(REGISTRY))?;
+        let work = tempfile::tempdir()?;
+        let root = work.path().canonicalize()?;
+        let file = root.join(REGISTRY);
+        fs::create_dir_all(file.parent().context("Registry directory")?)?;
+        fs::write(&file, &originals)?;
+        let mut bytes = fs::read(source.join("Cargo.lock"))?;
+        fs::write(root.join("Cargo.lock"), &bytes)?;
+        let selected = Registry::open(&root)?;
+        let mut stale: Value = serde_json::from_slice(&originals)?;
+        stale["sites"][0]["source_sha256"]["Cargo.lock"] =
+            Value::String(selected.cargo_lock_sha256);
+        fs::write(&file, serde_json::to_vec(&stale)?)?;
+        assert!(
+            Registry::open(&root).is_err(),
+            "Unexpected per-site version override"
+        );
+        fs::write(&file, &originals)?;
+        bytes.push(b'\n');
+        fs::write(root.join("Cargo.lock"), bytes)?;
+        assert!(Registry::open(&root).is_err_and(|e| e.to_string().contains("Cargo.lock")));
+        Ok(())
+    }
 
     #[test]
     fn queue_identity_is_exact() {

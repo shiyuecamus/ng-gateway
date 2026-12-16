@@ -78,6 +78,7 @@ tests/output/
 # Local private runtime inputs are never container build inputs.
 /gateway.toml
 /.env
+/.hermes/
 /deploy/env/.env
 /certs/
 /pki/

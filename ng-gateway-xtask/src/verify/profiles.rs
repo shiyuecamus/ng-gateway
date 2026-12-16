@@ -1,69 +1,116 @@
 //! Reconcile Clippy's real compile units, dep-info and the shared Release input set.
 use super::{
     abi::digest,
+    benchmarks::BENCH,
     cargo,
-    evidence::{decode, read_json},
-    iec_assets, terminal,
+    evidence::read_json,
+    execution::RunContext,
+    iec_assets,
+    release::capture::{registered, ReleaseSet},
+    terminal::{self, TerminalState},
 };
+use crate::architecture::compiler_audit::receipts::Audit;
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env,
     fs::{self, File},
     mem,
     path::{Path, PathBuf},
-    process::Command,
 };
 
-pub(crate) const SELECTIONS: [(&str, &[&str]); 4] = [
-    ("workspace_default", &["--workspace"]),
-    (
-        "workspace_all_features",
-        &[
-            "--workspace",
-            "--exclude",
-            "ng-gateway-bench",
-            "--all-features",
-        ],
-    ),
-    (
-        "bench_modbus",
-        &[
-            "-p",
-            "ng-gateway-bench",
-            "--no-default-features",
-            "--features",
-            "modbus",
-        ],
-    ),
-    (
-        "bench_opcua",
-        &[
-            "-p",
-            "ng-gateway-bench",
-            "--no-default-features",
-            "--features",
-            "opcua",
-        ],
-    ),
+/// A Cargo feature choice governs both the command and its first-party roots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Selection {
+    Workspace,
+    AllFeatures,
+    BenchModbus,
+    BenchOpcua,
+}
+
+pub(super) const SELECTIONS: [Selection; 4] = [
+    Selection::Workspace,
+    Selection::AllFeatures,
+    Selection::BenchModbus,
+    Selection::BenchOpcua,
 ];
 
-pub(super) fn commands() -> BTreeMap<&'static str, Vec<&'static str>> {
-    SELECTIONS
-        .iter()
-        .map(|&(name, options)| {
-            let mut argv = vec!["cargo", "clippy", "--locked", "--all-targets"];
-            argv.extend(options);
-            argv.extend([
-                "--message-format=json-render-diagnostics",
-                "--",
-                "-D",
-                "warnings",
-            ]);
-            (name, argv)
-        })
-        .collect()
+impl Selection {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Workspace => "workspace_default",
+            Self::AllFeatures => "workspace_all_features",
+            Self::BenchModbus => "bench_modbus",
+            Self::BenchOpcua => "bench_opcua",
+        }
+    }
+
+    pub(super) fn selects(self, package: &str) -> bool {
+        match self {
+            Self::Workspace => true,
+            Self::AllFeatures => package != BENCH,
+            Self::BenchModbus | Self::BenchOpcua => package == BENCH,
+        }
+    }
+
+    pub(super) fn driver(self) -> Option<&'static str> {
+        match self {
+            Self::Workspace | Self::AllFeatures => None,
+            Self::BenchModbus => Some("modbus"),
+            Self::BenchOpcua => Some("opcua"),
+        }
+    }
+
+    pub(super) fn command(self) -> Vec<&'static str> {
+        let mut args = vec!["cargo", "clippy", "--locked", "--all-targets"];
+        if let Some(driver) = self.driver() {
+            args.extend(["-p", BENCH, "--no-default-features", "--features", driver]);
+        } else {
+            args.push("--workspace");
+            if self == Self::AllFeatures {
+                args.extend(["--exclude", BENCH, "--all-features"]);
+            }
+        }
+        args.extend([
+            "--message-format=json-render-diagnostics",
+            "--",
+            "-D",
+            "warnings",
+        ]);
+        args
+    }
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Ord, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Domain {
+    Host,
+    Target,
+}
+
+impl Domain {
+    /// Clippy emits metadata for the selected roots. The same root can also be
+    /// linked into a build dependency or built as a host-side procedural macro.
+    fn of(event: &Value) -> AnyhowResult<Self> {
+        let outputs = event["filenames"]
+            .as_array()
+            .context("Missing Clippy products")?;
+        let mut host = false;
+        ensure!(!outputs.is_empty(), "Empty Clippy product set");
+        for entry in outputs {
+            let path = Path::new(entry.as_str().context("Invalid compiler path")?);
+            match path.extension().and_then(|v| v.to_str()) {
+                Some("rmeta") => {}
+                Some("rlib" | "dylib" | "so") => host = true,
+                None if path.file_name().is_some_and(|n| n == "build-script-build") => host = true,
+                _ => anyhow::bail!("Unknown Clippy product {}", path.display()),
+            }
+        }
+        Ok(if host { Self::Host } else { Self::Target })
+    }
 }
 
 /// A Make depfile escapes whitespace, '#' and path separators. Never split such a path.
@@ -133,33 +180,68 @@ fn depfile(unit: &Value, build: &Path) -> AnyhowResult<PathBuf> {
     files.pop_first().context("Missing dep-info")
 }
 
+/// Read the primary dependency rule. A later phony target does not prove an input.
+pub(crate) fn rust_inputs(
+    root: &Path,
+    build: &Path,
+    event: &Value,
+) -> AnyhowResult<(PathBuf, BTreeSet<PathBuf>)> {
+    let source = Path::new(
+        event["target"]["src_path"]
+            .as_str()
+            .context("Missing compiler input")?,
+    );
+    let path = depfile(event, build)?;
+    ensure!(path.canonicalize()? == path, "Redirected depfile");
+    let contents = terminal::log(&path)?;
+    let (owner, line) = contents
+        .lines()
+        .next()
+        .and_then(|s| s.split_once(": "))
+        .context("No compiler dependency record")?;
+    ensure!(
+        words(owner)? == [path.to_str().context("Non-UTF8 depfile")?],
+        "Compiler depfile binds another unit {}",
+        path.display()
+    );
+    let sources = words(line)?
+        .into_iter()
+        .filter(|s| s.ends_with(".rs"))
+        .map(|s| root.join(s).canonicalize())
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    ensure!(
+        sources.contains(source),
+        "Missing root {} in {}",
+        source.display(),
+        path.display()
+    );
+
+    Ok((path, sources))
+}
+
 fn profile(
     root: &Path,
     directory: &Path,
     build: &Path,
-    name: &str,
+    selection: Selection,
     packages: &BTreeMap<String, Value>,
     authored: &BTreeSet<PathBuf>,
 ) -> AnyhowResult<Value> {
+    let name = selection.name();
     let directory = directory.join(name);
-    let log = directory.join("cargo.jsonl");
+    let log = directory.join("cargo.stdout");
     let status: Value = read_json(&directory.join("terminal.json"))?;
     let hash = digest(&log)?;
     ensure!(
-        status["argv"] == json!(commands().get(name))
+        status["argv"] == json!(selection.command())
             && status["cwd"].as_str() == root.to_str()
             && status["target"].as_str() == build.to_str()
-            && status["state"] == "PASSED"
-            && terminal::outcome(&status)? == "PASSED"
-            && status["log"] == json!({"path":log,"sha256":hash}),
+            && TerminalState::read_command(&status)? == TerminalState::Passed
+            && status["log"] == json!({"path":log,"sha256":hash,"bytes":log.metadata()?.len()}),
         "Missing, failed or stale strict Cargo command {name}"
     );
-    let driver = name.strip_prefix("bench_");
-    let selected = |pkg: &Value| match name {
-        "workspace_default" => true,
-        "workspace_all_features" => pkg["name"] != "ng-gateway-bench",
-        _ => pkg["name"] == "ng-gateway-bench",
-    };
+    let driver = selection.driver();
+    let selected = |pkg: &Value| pkg["name"].as_str().is_some_and(|p| selection.selects(p));
     let mut expected = BTreeSet::new();
     for (id, package) in packages {
         if selected(package) {
@@ -175,7 +257,7 @@ fn profile(
         }
     }
     let mut observed = BTreeSet::new();
-    let mut dependencies = BTreeMap::new();
+    let mut contexts = BTreeMap::new();
     let mut inputs = BTreeSet::new();
     let mut generated = BTreeSet::new();
     let mut owners = BTreeSet::new();
@@ -230,30 +312,7 @@ fn profile(
                 );
             }
         }
-        let path = depfile(&event, build)?;
-        ensure!(path.canonicalize()? == path, "Redirected depfile");
-        let contents = terminal::log(&path)?;
-        let (owner, line) = contents
-            .lines()
-            .next()
-            .and_then(|s| s.split_once(": "))
-            .context("No compiler dependency record")?;
-        ensure!(
-            words(owner)? == [path.to_str().context("Non-UTF8 depfile")?],
-            "Compiler depfile binds another unit {}",
-            path.display()
-        );
-        let sources = words(line)?
-            .into_iter()
-            .filter(|s| s.ends_with(".rs"))
-            .map(|s| root.join(s).canonicalize())
-            .collect::<Result<BTreeSet<_>, _>>()?;
-        ensure!(
-            sources.contains(source),
-            "Missing root {} in {}",
-            source.display(),
-            path.display()
-        );
+        let (path, sources) = rust_inputs(root, build, &event)?;
         if sources.contains(&root.join("ng-gateway-sdk/src/measurement.rs")) {
             let owner = source
                 .strip_prefix(root)?
@@ -266,13 +325,18 @@ fn profile(
             );
             owners.insert(owner.to_owned());
         }
+        let file = path.strip_prefix(build)?;
+        let hash = digest(&path)?;
+        let manifest = Path::new(
+            package["manifest_path"]
+                .as_str()
+                .context("Missing Clippy manifest")?,
+        )
+        .strip_prefix(root)?;
+        ensure!(contexts.insert(file.to_owned(),json!({"source":source.strip_prefix(root)?,
+            "name":target["name"],"package":package["name"],"kind":target["kind"],"test":event["profile"]["test"],
+            "features":event["features"],"manifest":manifest,"domain":Domain::of(&event)?,"fresh":event["fresh"].as_bool().context("Missing compile freshness")?, "dep_info_sha256":hash})).is_none(),"Repeated Clippy compilation context");
         inputs.extend(sources);
-        ensure!(
-            dependencies
-                .insert(path.strip_prefix(build)?.to_owned(), digest(&path)?)
-                .is_none(),
-            "Repeated compilation unit in {name}"
-        );
     }
     ensure!(
         !expected.is_empty() && observed == expected,
@@ -291,9 +355,78 @@ fn profile(
         );
     }
     Ok(
-        json!({"roots":observed.len(),"units":dependencies.len(),"authored_sources":inputs.intersection(authored).count(),
-        "generated_sdk_sources":inputs.intersection(&generated).count(),"events_sha256":hash,"dependency_files":dependencies}),
+        json!({"roots":observed.len(),"units":contexts.len(),"authored_sources":inputs.intersection(authored).count(),
+        "generated_sdk_sources":inputs.intersection(&generated).count(),"events_sha256":hash,
+        "command_sha256":hex::encode(Sha256::digest(serde_json::to_vec(&status["argv"])?)),
+        "contexts":contexts}),
     )
+}
+
+/// Retain all four profiles, including the two mutually exclusive driver selections.
+pub(super) fn capture(
+    root: &Path,
+    directory: &Path,
+    release: &ReleaseSet,
+    run: &RunContext,
+) -> AnyhowResult<Value> {
+    ensure!(
+        release.directory
+            == directory
+                .parent()
+                .context("Missing profile owner")?
+                .join("release"),
+        "Clippy inputs must belong to the same Release"
+    );
+    fs::create_dir(directory)?;
+    let build = &release.roots.intermediates;
+    let mut recorded = None;
+    for selection in SELECTIONS {
+        let label = selection.name();
+        let command = selection.command();
+        let path = directory.join(label);
+        let driver = if selection == Selection::AllFeatures {
+            Some(release.audit.as_ref().context("Missing compiler witness")?)
+        } else {
+            None
+        };
+        let row = registered(root, build, &path, "cargo", &command, driver, run)?;
+        ensure!(
+            row["state"] == "PASSED",
+            "Strict Cargo profile {label} failed: {}",
+            row["error"]
+        );
+        if let Some(driver) = driver {
+            recorded = Some(driver.reconcile(
+                Audit {
+                    workspace: root,
+                    products: build,
+                    intermediates: build,
+                    compiler: "clippy-driver",
+                },
+                &path.join("cargo.stdout"),
+                &path.join("compiler"),
+            )?);
+        }
+    }
+    let compiler = recorded.context("No strict Clippy audit")?;
+    let profiles = inspect(root, directory, true)?;
+    let path = directory.join("profiles.json");
+    let original = digest(&path)?;
+    let mut captured: Value = read_json(&path)?;
+    ensure!(
+        captured["release_sha256"] == release.identity["receipt_sha256"]
+            && captured["profiles"] == profiles
+            && digest(&path)? == original,
+        "Clippy profile record changed before the architecture check"
+    );
+    captured
+        .as_object_mut()
+        .context("No Clippy profiles")?
+        .remove("release_sha256");
+    captured["state"] = json!("PASSED");
+    captured["compiler_audit"] = compiler;
+    captured["original_sha256"] = json!(original);
+    Ok(captured)
 }
 
 pub(crate) fn inspect(root: &Path, directory: &Path, record: bool) -> AnyhowResult<Value> {
@@ -301,8 +434,10 @@ pub(crate) fn inspect(root: &Path, directory: &Path, record: bool) -> AnyhowResu
         directory.canonicalize()? == directory && directory.starts_with(root),
         "Profile evidence leaves the current workspace"
     );
-    let release =
-        PathBuf::from(env::var_os("NG_GATEWAY_BUILD_RECEIPT").context("No shared Release")?);
+    let release = directory
+        .parent()
+        .context("Missing shared Release owner")?
+        .join("release/build-receipt.json");
     let manifest: Value = read_json(&release)?;
     let build = Path::new(
         manifest["target"]
@@ -325,15 +460,7 @@ pub(crate) fn inspect(root: &Path, directory: &Path, record: bool) -> AnyhowResu
         .filter(|(name, hash)| name.ends_with(".rs") && !hash.is_null())
         .map(|(name, _)| root.join(name))
         .collect();
-    let metadata = Command::new("cargo")
-        .current_dir(root)
-        .args(["metadata", "--locked", "--no-deps", "--format-version", "1"])
-        .output()?;
-    ensure!(
-        metadata.status.success(),
-        "Cannot inspect locked Cargo metadata"
-    );
-    let graph: Value = decode(metadata.stdout.as_slice())?;
+    let graph: Value = read_json(&release.with_file_name("cargo-metadata.stdout"))?;
     ensure!(
         graph["workspace_root"].as_str() == root.to_str() && graph["version"] == 1,
         "Unexpected Cargo workspace"
@@ -394,10 +521,10 @@ pub(crate) fn inspect(root: &Path, directory: &Path, record: bool) -> AnyhowResu
     }
     ensure!(!observed.is_empty(), "Missing IEC Release input evidence");
     let mut profiles = BTreeMap::new();
-    for (name, _) in SELECTIONS {
+    for selection in SELECTIONS {
         profiles.insert(
-            name,
-            profile(root, directory, build, name, &packages, &authored)?,
+            selection.name(),
+            profile(root, directory, build, selection, &packages, &authored)?,
         );
     }
     let full =
@@ -412,9 +539,11 @@ pub(crate) fn inspect(root: &Path, directory: &Path, record: bool) -> AnyhowResu
         );
     }
     for row in profiles.values_mut() {
-        row.as_object_mut()
-            .context("Invalid profile")?
-            .remove("dependency_files");
+        let fields = row.as_object_mut().context("Invalid profile")?;
+        if !record {
+            fields.remove("contexts");
+            fields.remove("command_sha256");
+        }
     }
     Ok(serde_json::to_value(profiles)?)
 }

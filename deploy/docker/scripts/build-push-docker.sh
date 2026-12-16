@@ -11,10 +11,29 @@ export DOCKER_BUILDKIT="${DOCKER_BUILDKIT:-1}"
 REGISTRY="${REGISTRY:-}"
 NAMESPACE="${NAMESPACE:-}" # e.g. your dockerhub username
 IMAGE_PREFIX="${IMAGE_PREFIX:-ng}"
-VERSION="${VERSION:-latest}"
-PLATFORM="${PLATFORM:-linux/amd64,linux/arm64}"
-TAG_LATEST="${TAG_LATEST:-false}"
-PUSH="${PUSH:-true}"
+PUSH="${PUSH:-false}"
+case "$PUSH" in true|false) ;; *) echo "PUSH must be true or false" >&2; exit 2 ;; esac
+release_args=()
+if [[ "$PUSH" == true ]]; then
+  tag="$(git -C "$REPO_ROOT" describe --tags --exact-match --match 'v[0-9]*' HEAD)"
+  release_args=(--release-tag "$tag")
+fi
+release="$(cd "$REPO_ROOT" && cargo run --quiet --locked -p ng-gateway-xtask -- package version ${release_args[@]+"${release_args[@]}"})"
+product="$(jq -er '.version' <<< "$release")"
+if [[ "${VERSION:-$product}" != "$product" ]]; then
+  echo "Expected the selected Gateway version $product" >&2
+  exit 1
+fi
+VERSION="$product"
+if [[ "$PUSH" == true ]]; then
+  PLATFORM="${PLATFORM:-linux/amd64,linux/arm64}"
+else
+  PLATFORM="${PLATFORM:-}"
+fi
+if [[ -n "${TAG_LATEST:-}" ]]; then
+  echo "Floating Gateway tags are not supported" >&2
+  exit 2
+fi
 BUILDER_NAME="${BUILDER_NAME:-ng-builder}"
 
 # Construct Image Name
@@ -38,7 +57,17 @@ fi
 
 gateway_image="${IMAGE_BASE}:${VERSION}"
 
-# ... (build_opts logic remains same)
+if [[ "$PUSH" == true ]]; then
+  check="$(mktemp)"
+  rc=0
+  docker buildx imagetools inspect "$gateway_image" > /dev/null 2>"$check" || rc=$?
+  if [[ "$rc" == 0 ]] || ! grep -Fq "$gateway_image" "$check" || ! grep -Eq 'manifest unknown|: not found$' "$check"; then
+    rm -- "$check"
+    echo "Publication requires confirmed absence of $gateway_image" >&2
+    exit 1
+  fi
+  rm -- "$check"
+fi
 build_opts=()
 if [[ -n "$PLATFORM" ]]; then
   build_opts+=(--platform "$PLATFORM")
@@ -78,23 +107,16 @@ if ! docker buildx inspect "$BUILDER_NAME" >/dev/null 2>&1; then
     driver_opt+=(--driver-opt "env.NO_PROXY=${NO_PROXY}")
   fi
 
-  docker buildx create --use --name "$BUILDER_NAME" --driver docker-container --bootstrap "${driver_opt[@]}"
+  docker buildx create --name "$BUILDER_NAME" --driver docker-container ${driver_opt[@]+"${driver_opt[@]}"}
+  trap 'docker buildx rm "$BUILDER_NAME"' EXIT
+  docker buildx inspect "$BUILDER_NAME" --bootstrap
 else
   echo "  Using existing builder: $BUILDER_NAME"
-  docker buildx use "$BUILDER_NAME"
 fi
 
 echo "[build] Building and Pushing gateway image..."
 echo "  Target: $gateway_image"
 echo "  Platform: $PLATFORM"
-
-# Prepare tags
-tags_args=(-t "$gateway_image")
-if [[ "$TAG_LATEST" == "true" ]]; then
-  latest_image="${IMAGE_BASE}:latest"
-  tags_args+=(-t "$latest_image")
-  echo "  Tagging additional: $latest_image"
-fi
 
 action="--load"
 if [[ "$PUSH" == "true" ]]; then
@@ -110,10 +132,12 @@ fi
 
 # Build command
 docker buildx build \
+  --builder "$BUILDER_NAME" \
+  --build-arg "GATEWAY_VERSION=$VERSION" \
   "$action" \
   ${build_opts[@]+"${build_opts[@]}"} \
   ${proxy_args[@]+"${proxy_args[@]}"} \
-  "${tags_args[@]}" \
+  --tag "$gateway_image" \
   -f "$REPO_ROOT/deploy/docker/gateway.Dockerfile" \
   "$REPO_ROOT"
 

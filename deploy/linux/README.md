@@ -69,8 +69,12 @@ deploy/linux/
 ### 打包
 
 ```bash
-bash deploy/linux/scripts/packaging/package.sh --format deb
-bash deploy/linux/scripts/packaging/package.sh --format rpm
+# 同架构的两个包从一次构建产生
+TARGET_TRIPLE=aarch64-unknown-linux-gnu bash deploy/linux/scripts/packaging/package.sh --format both
+
+# 单独打包时显式核对格式的架构名
+TARGET_TRIPLE=x86_64-unknown-linux-gnu PKG_ARCH=amd64 bash deploy/linux/scripts/packaging/package.sh --format deb
+TARGET_TRIPLE=x86_64-unknown-linux-gnu PKG_ARCH=x86_64 bash deploy/linux/scripts/packaging/package.sh --format rpm
 ```
 
 ### 工厂工具
@@ -158,7 +162,7 @@ apt install ./ng-gateway_*.deb
       └─ enable/start ng-gateway.service
 ```
 
-源码包使用 `0.0.0-boot`；`.deb/.rpm` 元数据使用包管理器可接受的 `0.0.0~boot`。两者均表示同一个 `boot` 契约，实际构建以制品 SHA-256 和数据库内的构建身份区分。
+在主仓运行 `cargo xtask package version --target aarch64-unknown-linux-gnu`，读取产品和发行包的版本。打包器需要 jq。`PKG_VERSION` 只可断言产品版本。以 `0.4.0-rc.1` 为例，DEB 与 RPM 的 Version 为 `0.4.0~rc.1`，RPM Release 为 `1`。用 `dpkg-deb -f` 和 `rpm -qp` 验证实际包头与架构，并在隔离目标上确认 `ng-gateway-bin --version`。协议标识 `boot` 独立维护。详见[升级与恢复](../sdk-release-and-platform-validation.md#产品版本如何升级)。
 
 配置软件包时会先校验宿主、14 个内置模块及包内 XSD 校验器的 SHA-256。XSD 校验范围包括可执行文件、版权和构建清单。运行目录的
 `drivers/builtin` 和 `plugins/builtin` 指向 `/opt/ng-gateway` 中的软件包目录。
@@ -204,7 +208,8 @@ Oracle Linux 9.8 的 `rpm` 可在记录 `%posttrans` 失败警告后仍以 0 退
 
 1. 在 QA 工位完成单台设备的首次开机，确认热点能获得地址并打开网关 Web。设备生成独立的热点口令和一次性管理员凭据。
 2. 从该设备的受控维护终端，在权限为 `0700` 的目录中执行
-   `sudo python3 create-device-label.py --serial <设备编号> --output <私有目录>/label.json`。
+   `sudo ng-gateway-device-label --serial <设备编号> --output <私有目录>/label.json`。
+   该程序由 QA 工位单独构建并校验，只在授权的 Linux 维护环境使用。设备上需已完成首次启动和 AP 初始化。默认管理端口为 8978，可使用 `--url-port` 指定安装时使用的 HTTP 端口。输出文件系统需支持匿名临时文件和独占发布，已有文件不会被覆盖。
    使用 `wifi_qr` 生成接入二维码，单独封装 `bootstrap_admin` 中的临时凭据。工位台账可以保存命令输出的设备编号、安装身份和 SSID。
 3. 手机加入热点，打开标签的 `management_url` 并完成首次登录和强制改密。在现有网络管理页面选择 Wi-Fi，或按现场方案配置有线网络。
 4. 如果配网使独占无线网卡从 AP 切回 STA，手机改连现场网络，再使用设备的新地址验证。电脑始终可以从已配置的现场网络按网关现有 HTTP 和 HTTPS 地址管理。
@@ -273,7 +278,7 @@ sudo bash deploy/linux/scripts/factory/flash-image.sh \
 
 ## 当前终态原则
 
-IEC 61850 离线工程校验使用包内 `/opt/ng-gateway/libexec/xmllint` 和 `util-linux` 提供的 `/usr/bin/prlimit`。`scripts/build-xsd-validator.py` 校验官方源码 SHA-256，固定构建 libxml2 2.15.4，自包含制品同时保留版权与 build manifest；实际 ELF／Mach-O 架构必须匹配目标。打包需要 Python 3、CMake 和目标 C 工具链；跨编译必须通过 `XSD_VALIDATOR_CMAKE_TOOLCHAIN` 提供明确 CMake toolchain，离线原包可通过 `XSD_VALIDATOR_SOURCE_ARCHIVE` 指定，摘要仍必须匹配固定值。不能用宿主二进制替代目标验证器。
+IEC 61850 离线工程校验使用包内 `/opt/ng-gateway/libexec/xmllint` 和 `util-linux` 提供的 `/usr/bin/prlimit`。独立准备时运行 `cargo xtask package xsd`。Linux 打包由 `cargo xtask package stage --kind full` 同时装配宿主、模块和校验器。两处都核验 libxml2 2.15.4 官方源码的 SHA-256，保留许可与构建清单，并检查 ELF 或 Mach-O 的实际架构。准备固定的 Rust 工具链、CMake 和目标 C 编译器。离线打包用 `XSD_VALIDATOR_SOURCE_ARCHIVE` 指定源包，跨编译用 `XSD_VALIDATOR_CMAKE_TOOLCHAIN` 指定工具链。直接调用 xtask 时分别使用 `--source-archive` 和 `--cmake-toolchain`。交叉产物还须在对应平台运行版本和正反 schema 探针。
 
 `gateway.toml` 的 `[general.engineering]` 定义原始／UTF-8 文档、任务、缓存、诊断输出、进程地址空间／CPU 和持久资产额度；文件存放于运行目录下的 `data/engineering`，源文件按原始字节 SHA-256 命名，数据库只在文件和目录完成同步后引用它。启动必须通过真实 schema 的正／反用例、数值 whitespace 和独立文档角色探针。旧系统 libxml2 2.9.x 的误拒绝不能解释为原件非法；不合格后端会显示校验不可用，不会改写上传文件或降级校验。既有配置需明确将 `validator_path` 改为上述包内路径，也可通过既有 `NG__GENERAL__ENGINEERING__VALIDATOR_PATH` 配置绝对路径；升级不会自动修改用户配置。
 

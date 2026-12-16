@@ -22,7 +22,12 @@
 
 Compose 使用同一份服务配置和同一个命名数据卷。以下命令适用于空的 single 部署，其他 Compose 栈替换为实际使用的 Compose 文件。
 
+
+本地构建需要锁定的 Rust 工具链、jq、Docker 和 Buildx。从源码构建使用 `cargo xtask package version` 选择产品。Compose 需要设置不带 v 的 `GATEWAY_TAG`。以下示例使用本地构建的镜像。使用公共仓库时，先确认目标版本确已发布，并核对远端摘要。
 ```bash
+export GATEWAY_TAG="$(cargo xtask package version | jq -er '.version')"
+export GATEWAY_IMAGE=ng-gateway
+docker compose -f deploy/compose/docker-compose.single.yaml build gateway
 docker compose -f deploy/compose/docker-compose.single.yaml run --rm --no-deps gateway ./ng-gateway-bin --init-empty --config /app/gateway.toml
 docker compose -f deploy/compose/docker-compose.single.yaml up -d
 ```
@@ -119,16 +124,17 @@ Prometheus 预置了两条抓取路径：
 
 支持的环境变量（不传则使用默认值）：
 
-- `VERSION`：镜像 tag（默认 `latest`）
+- `VERSION` 仅用于断言 Cargo 选择的产品版本，不允许覆盖。构建参数 `GATEWAY_VERSION`、运行程序 `--version` 与 OCI 版本标签必须一致。
 - `IMAGE_PREFIX`：镜像名前缀（默认 `ng`，最终镜像名为 `${IMAGE_PREFIX}-gateway`）
 - `REGISTRY`：可选镜像仓库前缀（如 `ghcr.io/xxx`）
 - `PLATFORM`：可选平台（如 `linux/amd64`），会透传到 `docker build --platform`
-- `TAG_LATEST`：是否额外打 `:latest`（`true/false`，默认 `false`）
+- `build-push-docker.sh` 默认本地构建。发布时须显式设置 `PUSH=true`、指定目标仓库，并在受信的完整标签检出中检查远端。已有标签或结果不确定时先核对原件，禁止覆盖。
 
 示例：
 
 ```bash
-VERSION=v1.2.3 IMAGE_PREFIX=ng ./deploy/docker/scripts/build-single.sh
+export GATEWAY_TAG="$(cargo xtask package version | jq -er '.version')"
+IMAGE_PREFIX=ng ./deploy/docker/scripts/build-single.sh
 ```
 
 ### 验证镜像是否可用（推荐流程）
@@ -146,7 +152,7 @@ docker run -d \
   -v gateway-data:/app/data \
   -v gateway-drivers:/app/drivers/custom \
   -v gateway-plugins:/app/plugins/custom \
-  ng-gateway:latest
+  "ng-gateway:${GATEWAY_TAG:?Select the local Gateway version}"
 ```
 
 2. 检查容器状态与日志：
@@ -192,7 +198,7 @@ docker run -d \
   -v gateway-data:/app/data \
   -v gateway-drivers:/app/drivers/custom \
   -v gateway-plugins:/app/plugins/custom \
-  ng-gateway:latest
+  "ng-gateway:${GATEWAY_TAG:?Select the local Gateway version}"
 ```
 
 ### 访问
@@ -221,7 +227,7 @@ Docker 和 Compose 的网关停机等待上限为 301 秒，覆盖应用允许�
 
 常用参数：
 
-- `VERSION`：版本号（默认时间戳）
+- `VERSION` 为可选的严格版本断言，实际版本从 `ng-gateway-bin` 的锁定元数据读取。已有同名 ZIP 时停止。
 - `PLATFORM`：平台（默认 `linux/arm64`）
 - `IMAGE_PREFIX`：镜像仓库前缀（默认 `ng`）
 - `REGISTRY`：可选镜像仓库前缀
@@ -229,10 +235,10 @@ Docker 和 Compose 的网关停机等待上限为 301 秒，覆盖应用允许�
 示例：
 
 ```bash
-VERSION=v1.2.3 PLATFORM=linux/amd64 ./deploy/docker/scripts/package-offline.sh
+PLATFORM=linux/amd64 ./deploy/docker/scripts/package-offline.sh
 ```
 
-离线包默认使用 `deploy/env/.env.template`，南、北向组件启动等待各为 2000ms，其余 Gateway 设置取镜像内 `/app/gateway.toml`。要打包现场覆盖，在仓库根目录提供符合 Docker `--env-file` 格式的 `.env`。打包器以本次构建镜像执行 `--check-config` 校验实际覆盖。升级时删除独立缓存 provider 的 `[cache]` 或 `NG__CACHE__*` 设置。
+离线包只带 `deploy/env/.env.template` 中的公共默认值。现场覆盖保留在目标机，避免将仓库根 `.env` 或凭据带入分发包。南、北向组件启动等待各为 2000ms，其余设置取镜像内 `/app/gateway.toml`。打包器校验实际程序版本和 `--check-config`。升级时删除独立缓存 provider 的 `[cache]` 或 `NG__CACHE__*` 设置。
 
 ### 目标机部署
 
@@ -259,7 +265,7 @@ cd ng-gateway-offline-*
 
 常用参数：
 
-- `VERSION`：版本号（默认时间戳）
+- `VERSION` 为可选的严格版本断言，实际版本从 `ng-gateway-bin` 的锁定元数据读取。已有同名 ZIP 时停止。
 - `PLATFORM`：平台（默认 `linux/arm64`）
 - `IMAGE_PREFIX`：镜像仓库前缀（默认 `ng`）
 - `REGISTRY`：可选镜像仓库前缀

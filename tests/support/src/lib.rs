@@ -6,6 +6,8 @@ pub mod identity;
 pub mod measurement;
 pub mod native_budget;
 pub mod native_logging;
+#[cfg(unix)]
+pub mod peer;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 #[cfg(feature = "sqlite")]

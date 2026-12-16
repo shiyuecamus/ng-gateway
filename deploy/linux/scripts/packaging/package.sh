@@ -1,113 +1,89 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# package.sh
-#
-# Build and package NG Gateway into a `.deb` or `.rpm` using nfpm.
-# Unified script replacing the former package-deb.sh and package-rpm.sh.
-#
-# Usage:
-#   TARGET_TRIPLE=aarch64-unknown-linux-gnu PKG_ARCH=arm64 \
-#     bash package.sh --format deb
-#
-# Inputs (env):
-#   PKG_VERSION    - if supplied, must equal Cargo's 0.0.0-boot
-#   TARGET_TRIPLE  - x86_64-unknown-linux-gnu / aarch64-unknown-linux-gnu (required)
-#   PKG_ARCH       - deb: amd64/arm64  |  rpm: x86_64/aarch64 (required)
-#   OUT_DIR        - output directory (default: deploy/linux/dist)
+# Produce both distributions from one private, verified release snapshot.
+# A single-format invocation also requires its matching PKG_ARCH.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd -P)"
+if [[ $# != 2 || "$1" != --format ]]; then
+  echo "usage: package.sh --format deb|rpm|both" >&2
+  exit 2
+fi
+release="$(cd "$REPO_ROOT" && cargo run --quiet --locked -p ng-gateway-xtask -- package version --target "${TARGET_TRIPLE:?Missing package target}")"
+product="$(jq -er '.version' <<< "$release")"
+if [[ "${PKG_VERSION:-$product}" != "$product" ]]; then
+  echo "Expected the selected Gateway version $product" >&2
+  exit 1
+fi
+deb_arch="$(jq -er '.target.architecture' <<< "$release")"
+rpm_arch="$(jq -er '.target.machine' <<< "$release")"
+deb="$(jq -er '.target.deb' <<< "$release")"
+rpm="$(jq -er '.target.rpm' <<< "$release")"
+case "$2:${PKG_ARCH:-}" in
+  "both:") formats=(deb rpm) ;;
+  "deb:$deb_arch") formats=(deb) ;;
+  "rpm:$rpm_arch") formats=(rpm) ;;
+  *) echo "error: invalid format or architecture for $TARGET_TRIPLE" >&2; exit 1 ;;
+esac
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
-
-# ─── Argument Parsing ───
-
-FORMAT=""
-
-while [[ $# -gt 0 ]]; do
+version="$(jq -er '.linux_version' <<< "$release")"
+out_dir="${OUT_DIR:-${REPO_ROOT}/deploy/linux/dist}"
+mkdir -p -- "$out_dir"
+out_dir="$(cd "$out_dir" && pwd -P)"
+work="$(mktemp -d "$out_dir/.ng-linux-package.XXXXXXXX")"
+trap 'rm -r -- "$work"' EXIT
+package_name() {
   case "$1" in
-    --format|-f) FORMAT="$2"; shift 2 ;;
-    *)           echo "error: unknown option: $1"; exit 1 ;;
+    deb) printf '%s' "$deb" ;;
+    rpm) printf '%s' "$rpm" ;;
+    *) return 1 ;;
   esac
+}
+for format in "${formats[@]}"; do
+  out="$out_dir/$(package_name "$format")"
+  if [[ -e "$out" || -L "$out" ]]; then
+    echo "error: package already exists: $out" >&2
+    exit 1
+  fi
 done
 
-if [[ "${PKG_VERSION:-0.0.0-boot}" != "0.0.0-boot" ]]; then
-  echo "error: only the boot package contract is supported"
+# Only the fresh root created here is eligible. Never import an arbitrary staging path.
+mkdir "$work/source"
+ROOTFS_DIR="$work/source" PROFILE=release bash "$SCRIPT_DIR/stage-rootfs.sh"
+if [[ -n "$(find "$work/source" ! -type f ! -type d -print -quit)" ]]; then
+  echo "error: redirected Linux package input" >&2
   exit 1
 fi
-# Debian and RPM use tilde for a prerelease; RPM forbids a hyphen in Version.
-PKG_VERSION="0.0.0~boot"
-TARGET_TRIPLE="${TARGET_TRIPLE:-}"
-PKG_ARCH="${PKG_ARCH:-}"
-OUT_DIR="${OUT_DIR:-${REPO_ROOT}/deploy/linux/dist}"
-
-if [[ -z "${FORMAT}" ]]; then
-  echo "error: missing --format (deb or rpm)"
-  exit 1
-fi
-if [[ -z "${TARGET_TRIPLE}" || -z "${PKG_ARCH}" ]]; then
-  echo "error: missing TARGET_TRIPLE/PKG_ARCH"
-  exit 1
-fi
-
-# ─── Format-specific configuration ───
-
-case "${FORMAT}" in
-  deb)
-    nfpm_tmpl="${REPO_ROOT}/deploy/linux/nfpm/nfpm.deb.yaml.tmpl"
-    nfpm_cfg_name="nfpm.deb.yaml"
-    pkg_name="ng-gateway_${PKG_VERSION}_${PKG_ARCH}.deb"
-    ARCH_VAR="DEB_ARCH"
-    ;;
-  rpm)
-    nfpm_tmpl="${REPO_ROOT}/deploy/linux/nfpm/nfpm.rpm.yaml.tmpl"
-    nfpm_cfg_name="nfpm.rpm.yaml"
-    pkg_name="ng-gateway-${PKG_VERSION}-1.${PKG_ARCH}.rpm"
-    ARCH_VAR="RPM_ARCH"
-    ;;
-  *)
-    echo "error: unsupported format '${FORMAT}' (must be deb or rpm)"
-    exit 1
-    ;;
-esac
-
-case "${TARGET_TRIPLE}:${FORMAT}:${PKG_ARCH}" in
-  x86_64-unknown-linux-gnu:deb:amd64|aarch64-unknown-linux-gnu:deb:arm64|\
-  x86_64-unknown-linux-gnu:rpm:x86_64|aarch64-unknown-linux-gnu:rpm:aarch64) ;;
-  *) echo "error: ${FORMAT} architecture ${PKG_ARCH} does not match ${TARGET_TRIPLE}" >&2; exit 1 ;;
-esac
-
-# ─── Build ───
-
-workdir="$(mktemp -d)"
-trap 'rm -rf "$workdir"' EXIT
-
-rootfs="${workdir}/rootfs"
-mkdir -p "${rootfs}"
-
-ROOTFS_DIR="${rootfs}" TARGET_TRIPLE="${TARGET_TRIPLE}" PROFILE="release" \
-  bash "${SCRIPT_DIR}/stage-rootfs.sh"
-
-# Resolve relative output paths at the caller before entering the staging directory.
-[[ "${OUT_DIR}" == /* ]] || OUT_DIR="${PWD}/${OUT_DIR}"
-mkdir -p "${OUT_DIR}"
-out_path="${OUT_DIR}/${pkg_name}"
-
-# Keep caller paths out of YAML values and nFPM file glob patterns.
-(
-  cd -- "${workdir}"
-  hook_dir="${REPO_ROOT}/deploy/linux/scripts/hooks"
-  mkdir hooks
-  install -m 0755 "${hook_dir}/postinstall.sh" "${hook_dir}/preremove.sh" "${hook_dir}/postremove.sh" hooks/
-
-  export "${ARCH_VAR}=${PKG_ARCH}"
-  TMPL="${nfpm_tmpl}" OUT="${nfpm_cfg_name}" \
-  PKG_VERSION="${PKG_VERSION}" ROOTFS_DIR=rootfs \
-  SYSTEMD_UNIT=rootfs/opt/ng-gateway/systemd/ng-gateway.service \
-  POSTINSTALL=hooks/postinstall.sh PREREMOVE=hooks/preremove.sh POSTREMOVE=hooks/postremove.sh \
-    bash "${SCRIPT_DIR}/render-nfpm-config.sh"
-
-  echo "[nfpm] building ${FORMAT} -> ${out_path}"
-  nfpm package -f "${nfpm_cfg_name}" -p "${FORMAT}" -t "${out_path}"
-)
-
-echo "[ok] built: ${out_path}"
+snapshot="$work/payload.tar"
+tar -C "$work/source" -cf "$snapshot" opt
+chmod 0400 "$snapshot"
+hash="$(sha256sum -- "$snapshot")"
+for format in "${formats[@]}"; do
+  dir="$work/$format"
+  mkdir -p "$dir/rootfs" "$dir/hooks"
+  [[ "$(sha256sum -- "$snapshot")" == "$hash" ]]
+  tar -C "$dir/rootfs" -xf "$snapshot"
+  payload="$dir/rootfs/opt/ng-gateway"
+  bash "$payload/scripts/verify-builtin.sh" --package-only "$payload"
+  diff -qr "$work/source" "$dir/rootfs"
+  pkg="$(package_name "$format")"
+  (
+    cd "$dir"
+    for script in postinstall preremove postremove; do
+      install -m 0755 "$REPO_ROOT/deploy/linux/scripts/hooks/$script.sh" "hooks/$script.sh"
+    done
+    TMPL="$REPO_ROOT/deploy/linux/nfpm/nfpm.$format.yaml.tmpl" OUT=nfpm.yaml \
+      DEB_ARCH="$deb_arch" RPM_ARCH="$rpm_arch" PKG_VERSION="$version" ROOTFS_DIR=rootfs \
+      SYSTEMD_UNIT=rootfs/opt/ng-gateway/systemd/ng-gateway.service \
+      POSTINSTALL=hooks/postinstall.sh PREREMOVE=hooks/preremove.sh POSTREMOVE=hooks/postremove.sh \
+      bash "$SCRIPT_DIR/render-nfpm-config.sh"
+    nfpm package -f nfpm.yaml -p "$format" -t "$work/$pkg"
+  )
+  diff -qr "$work/source" "$dir/rootfs"
+  [[ "$(sha256sum -- "$snapshot")" == "$hash" ]]
+done
+for format in "${formats[@]}"; do
+  pkg="$(package_name "$format")"
+  ln -T -- "$work/$pkg" "$out_dir/$pkg"
+  echo "[ok] built: $out_dir/$pkg"
+done

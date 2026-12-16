@@ -123,7 +123,15 @@ D:\ng-gateway-factory\scripts\flash-preflight.ps1 `
 - [ ] 浏览器访问 `http://10.47.0.1` 可看到 Web UI
 - [ ] HTTP 健康检查: `http://10.47.0.1:8978/health/ready` 返回 200
 
-### 4.2 Full QA (抽检或首批必做)
+### 4.2 单台设备标签
+
+在源码根目录用 `cargo build --locked --release -p ng-gateway-device-label -j 2` 构建工位工具，核对构建身份后仅交付给授权的 Linux QA 工位。基础镜像、普通安装包和 SDK 均不得包含它。
+
+在目标设备首启和 AP 激活完成后，从授权维护终端执行 `sudo ng-gateway-device-label --serial <设备编号> --output <私有目录>/label.json`。使用 root 拥有的 0700 私有目录，文件系统须支持匿名临时文件和独占发布。输出文件权限为 0600。HTTP 端口与默认 8978 不同时显式传入 `--url-port`。
+
+只登记标准输出中的设备编号、安装 ID 和 SSID。私有标签内含接入二维码和首次登录凭据，按单台封装，禁止打印到终端、归档到 CI 或写入镜像。遇到发布确认失败，先核实已有文件及设备身份，禁止覆盖或盲目重试。
+
+### 4.3 Full QA (抽检或首批必做)
 
 通过 SSH 或串口登录后执行:
 

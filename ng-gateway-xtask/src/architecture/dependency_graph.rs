@@ -16,6 +16,10 @@ const PURE_LAYERS: [&str; 4] = [
     "ng-gateway-plugin-wire",
 ];
 const HOST_DOMAIN: &str = "ng-gateway-domain";
+const TOOL: &str = "ng-gateway-xtask";
+const PEER: &str = "ng-gateway-verification-peer";
+const BENCH: &str = "ng-gateway-bench";
+const DEVICE_LABEL: &str = "ng-gateway-device-label";
 const PUBLIC_LAYERS: [&str; 4] = [
     "ng-gateway-error",
     "ng-gateway-models",
@@ -454,13 +458,53 @@ impl Graph {
                 Closure::TargetRuntime,
                 |package| WEB_INTERNAL_DEPENDENCIES.contains(&package.name.as_str()),
             )?,
-            static_tooling: self.findings(
-                "AR001",
-                &["ng-gateway-xtask"],
-                Closure::PublicationBuild,
-                |package| RUNTIME_DEPENDENCIES.contains(&package.name.as_str()),
-            )?,
+            static_tooling: self.tooling()?,
         })
+    }
+
+    /// Resolve static validation and measured execution as separate owners.
+    fn tooling(&self) -> AnyhowResult<Vec<Finding>> {
+        let mut findings =
+            self.findings("AR001", &[TOOL], Closure::PublicationBuild, |package| {
+                RUNTIME_DEPENDENCIES.contains(&package.name.as_str())
+                    || matches!(package.name.as_str(), BENCH | PEER | DEVICE_LABEL)
+            })?;
+        let authored = |p: &Package| {
+            p.manifest_path
+                .strip_prefix(&self.root)
+                .is_ok_and(|relative| !relative.starts_with("third-party"))
+        };
+        let members = self
+            .members
+            .iter()
+            .map(|id| &self.packages[id])
+            .filter(|p| authored(p));
+        let mut independent = vec![PEER];
+        let mut product = Vec::new();
+        for package in members {
+            match package.name.as_str() {
+                TOOL | PEER => {}
+                DEVICE_LABEL => independent.push(DEVICE_LABEL),
+                name if name.starts_with("ng-") => product.push(name),
+                _ => {}
+            }
+        }
+        // A network peer may use an independent runtime, but never the implementation being tested.
+        findings.extend(
+            self.findings("AR001", &independent, Closure::PublicationBuild, |p| {
+                authored(p)
+                    || p.name.starts_with("ng-gateway-")
+                    || p.name.starts_with("ng-driver-")
+                    || p.name.starts_with("ng-plugin-")
+                    || p.name.starts_with("ng-proto-")
+            })?,
+        );
+        findings.extend(
+            self.findings("AR001", &product, Closure::PublicationBuild, |p| {
+                matches!(p.name.as_str(), PEER | TOOL | DEVICE_LABEL | BENCH)
+            })?,
+        );
+        Ok(findings)
     }
 
     fn non_benchmark_features(&self) -> Vec<String> {
@@ -468,7 +512,7 @@ impl Graph {
             .members
             .iter()
             .map(|identity| &self.packages[identity])
-            .filter(|package| package.name != "ng-gateway-bench")
+            .filter(|package| package.name != BENCH)
             .flat_map(|package| {
                 package
                     .features
@@ -732,10 +776,30 @@ impl Report {
 
 #[cfg(test)]
 mod tests {
-    use super::{host_platform, Closure, Graph, WEB_INTERNAL_DEPENDENCIES};
+    use super::{host_platform, inspect, Closure, Graph, PLATFORMS, WEB_INTERNAL_DEPENDENCIES};
     use anyhow::{ensure, Context, Result as AnyhowResult};
     use serde_json::{json, Value};
     use std::{fs, path::Path, process::Command};
+
+    /// Check real build and normal dependency paths on all four delivery targets.
+    #[test]
+    fn static_tools_and_verification_peers_remain_separate_on_each_target() -> AnyhowResult<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .context("Missing workspace")?;
+        let report = inspect(root)?;
+        assert_eq!(report.platforms.len(), 2 * PLATFORMS.len());
+        for platform in report.platforms {
+            ensure!(
+                platform.static_tooling.is_empty(),
+                "{} {}: {}",
+                platform.platform,
+                platform.feature_selection,
+                serde_json::to_string(&platform.static_tooling)?
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn web_storage_edge() -> AnyhowResult<()> {
@@ -830,6 +894,16 @@ mod tests {
             "macro/src/lib.rs",
             "host/Cargo.toml",
             "host/src/lib.rs",
+            "tool/Cargo.toml",
+            "tool/build.rs",
+            "tool/src/main.rs",
+            "peer/Cargo.toml",
+            "peer/src/lib.rs",
+            "peer/src/main.rs",
+            "bench/Cargo.toml",
+            "bench/src/lib.rs",
+            "product/Cargo.toml",
+            "product/src/lib.rs",
         ] {
             let destination = root.join(path);
             fs::create_dir_all(destination.parent().context("fixture parent is missing")?)?;
@@ -924,6 +998,76 @@ mod tests {
             })
             .collect();
         assert_eq!(json!(actual), expected["publication_default"]);
+        assert!(graph.tooling()?.is_empty());
+        let target = root.join("target");
+        let compiled = Command::new("cargo")
+            .args([
+                "build",
+                "--locked",
+                "--offline",
+                "-j",
+                "2",
+                "-p",
+                "ng-gateway-xtask",
+                "-p",
+                "ng-gateway-verification-peer",
+            ])
+            .current_dir(&root)
+            .env("CARGO_TARGET_DIR", &target)
+            .output()?;
+        ensure!(
+            compiled.status.success(),
+            "Compile independent invocation: {}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let response = Command::new(target.join("debug/ng-gateway-xtask"))
+            .arg(target.join("debug/ng-gateway-verification-peer"))
+            .current_dir(&root)
+            .status()?;
+        ensure!(response.success(), "Independent program invocation failed");
+        for case in expected["tooling"]
+            .as_array()
+            .context("Missing tooling cases")?
+        {
+            let selection = case[0].as_str().context("Missing feature")?;
+            let output = Command::new("cargo")
+                .args([
+                    "check",
+                    "--locked",
+                    "--offline",
+                    "-j",
+                    "2",
+                    "--workspace",
+                    "--all-targets",
+                    "--features",
+                    selection,
+                ])
+                .current_dir(&root)
+                .env("CARGO_TARGET_DIR", &target)
+                .output()?;
+            ensure!(
+                output.status.success(),
+                "Compile {selection}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let selected = Graph::load(&root, &host, &[selection])?;
+            let denied = selected.tooling()?;
+            let [finding] = denied.as_slice() else {
+                anyhow::bail!(
+                    "Expected one AR001 violation for {selection}, found {}",
+                    denied.len()
+                )
+            };
+            assert_eq!((finding.rule_id, finding.severity), ("AR001", "hard"));
+            assert_eq!(finding.package, case[1]);
+            assert_eq!(finding.forbidden_dependency, case[2]);
+            let route: Vec<_> = finding
+                .dependency_path
+                .iter()
+                .map(|step| json!([step.extern_name, step.dependency_kinds[0].kind]))
+                .collect();
+            assert_eq!(json!(route), case[3], "{selection}");
+        }
         Ok(())
     }
 }

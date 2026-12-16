@@ -88,10 +88,10 @@ docker run -d --name ng-gateway \
 
 在仓库根目录：
 
-IEC 61850 原件导入及对应测试需要通过完整 schema 能力探针的 XSD 后端。先用 Python 3、CMake 与本机 C 工具链构建固定校验器（下例为 Apple Silicon；Linux 使用相应 `aarch64-unknown-linux-gnu` 或 `x86_64-unknown-linux-gnu`）：
+IEC 61850 原件导入及对应测试需要通过完整 schema 能力探针的 XSD 后端。使用固定的 Rust 工具链、CMake 与目标 C 编译器构建校验器。下例适用于 Apple Silicon。Linux 请选择对应的 `aarch64-unknown-linux-gnu` 或 `x86_64-unknown-linux-gnu`。
 
 ```bash
-python3 scripts/build-xsd-validator.py --target aarch64-apple-darwin --output target/xsd-validator/aarch64-apple-darwin
+cargo xtask package xsd --target aarch64-apple-darwin --output target/xsd-validator/aarch64-apple-darwin
 export NG__GENERAL__ENGINEERING__VALIDATOR_PATH="$PWD/target/xsd-validator/aarch64-apple-darwin/xmllint"
 ```
 

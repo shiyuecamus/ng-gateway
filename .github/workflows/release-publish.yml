@@ -12,23 +12,76 @@ env:
   REPO: ${{ github.repository }}
   NFPM_VERSION: v2.44.1
 
+concurrency:
+  group: gateway-product-publication
+  cancel-in-progress: false
+
 jobs:
-  validate_boot_release:
-    name: Require the boot release contract
+  validate_release:
+    name: Verify the selected Gateway release and channel versions
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      product: ${{ steps.release.outputs.product }}
+      linux: ${{ steps.release.outputs.linux }}
+      chart: ${{ steps.release.outputs.chart }}
     steps:
-      - name: Reject other release tags
-        run: test "${RELEASE_TAG}" = "0.0.0-boot"
-      - name: Reject an already populated release
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
+      - name: Bind the release to Cargo, the tag target and the independent chart
+        id: release
+        env:
+          PRERELEASE: ${{ github.event.release.prerelease }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = "refs/tags/$RELEASE_TAG"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          selected="$(cargo run --quiet --locked -p ng-gateway-xtask -- package version --release-tag "$RELEASE_TAG")"
+          product="$(jq -er '.version' <<< "$selected")"
+          test "$(jq -er '.git_tag' <<< "$selected")" = "$RELEASE_TAG"
+          if [[ "$product" == *-* ]]; then
+            test "$PRERELEASE" = true
+          else
+            test "$PRERELEASE" = false
+          fi
+          chart_file=deploy/helm/ng-gateway/Chart.yaml
+          test "$(yq -er '.appVersion' "$chart_file")" = "$product"
+          test "$(yq -er '.name' "$chart_file")" = ng-gateway-chart
+          chart="$(yq -er '.version' "$chart_file")"
+          [[ "$chart" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9]+(\.[a-zA-Z0-9]+)*)?$ ]]
+          linux="$(jq -er '.linux_version' <<< "$selected")"
+          {
+            echo "product=$product"
+            echo "linux=$linux"
+            echo "chart=$chart"
+          } >> "$GITHUB_OUTPUT"
+      - name: Reject occupied destinations and ambiguous registry responses
         env:
           GH_TOKEN: ${{ github.token }}
+          PRODUCT: ${{ steps.release.outputs.product }}
+          CHART: ${{ steps.release.outputs.chart }}
         run: |
-          count="$(gh release view "${RELEASE_TAG}" --repo "${REPO}" --json assets --jq '.assets | length')"
-          test "${count}" -eq 0
+          set -euo pipefail
+          count="$(gh release view "$RELEASE_TAG" --repo "$REPO" --json assets --jq '.assets | length')"
+          test "$count" -eq 0
+          for destination in "ng-gateway/tags/$PRODUCT" "ng-gateway-chart/tags/$CHART"; do
+            url="https://hub.docker.com/v2/repositories/shiyuecamus/$destination"
+            status="$(curl -q -sS --proto '=https' --max-time 30 --output /dev/null --write-out '%{http_code}' "$url")"
+            if [[ "$status" != 404 ]]; then
+              echo "Review $destination before publication (HTTP $status)" >&2
+              exit 1
+            fi
+          done
 
   build_ui_tree:
     name: Build immutable UI tree
-    needs: [validate_boot_release]
+    needs: [validate_release]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -77,7 +130,9 @@ jobs:
 
   build_macos_homebrew:
     name: Build macOS Homebrew tarball (${{ matrix.arch }})
-    needs: [build_ui_tree]
+    needs: [validate_release, build_ui_tree]
+    env:
+      PRODUCT_VERSION: ${{ needs.validate_release.outputs.product }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -118,12 +173,12 @@ jobs:
       - name: Verify complete UI tree
         run: cargo xtask verify-ui --dir ng-gateway-web/ui-dist
 
-      - name: Install Protoc
-        run: brew install protobuf cyrus-sasl pkg-config
+      - name: Install native build and XSD dependencies
+        run: brew install protobuf cyrus-sasl pkg-config cmake
 
       - name: Package tarball
         env:
-          VERSION: ${{ env.RELEASE_TAG }}
+          VERSION: ${{ env.PRODUCT_VERSION }}
           WITHOUT_UI: '1'
           # Cross-arch packaging support (also works for native arch).
           ARCH: ${{ matrix.arch }}
@@ -135,7 +190,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          tarball="deploy/homebrew/dist/ng-gateway-${RELEASE_TAG}-darwin-${{ matrix.arch }}.tar.gz"
+          tarball="deploy/homebrew/dist/ng-gateway-${PRODUCT_VERSION}-darwin-${{ matrix.arch }}.tar.gz"
           sha="${tarball}.sha256"
           test -f "${tarball}"
           test -f "${sha}"
@@ -143,7 +198,9 @@ jobs:
 
   generate_homebrew_formula:
     name: Generate Homebrew formula
-    needs: [build_macos_homebrew]
+    needs: [validate_release, build_macos_homebrew]
+    env:
+      PRODUCT_VERSION: ${{ needs.validate_release.outputs.product }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -158,16 +215,16 @@ jobs:
           gh release download "${RELEASE_TAG}" \
             --repo "${REPO}" \
             --dir /tmp/ng-gateway-release-assets \
-            --pattern "ng-gateway-${RELEASE_TAG}-darwin-arm64.tar.gz.sha256" \
-            --pattern "ng-gateway-${RELEASE_TAG}-darwin-amd64.tar.gz.sha256"
+            --pattern "ng-gateway-${PRODUCT_VERSION}-darwin-arm64.tar.gz.sha256" \
+            --pattern "ng-gateway-${PRODUCT_VERSION}-darwin-amd64.tar.gz.sha256"
 
       - name: Generate ng-gateway.rb
         run: |
           set -euo pipefail
-          sha_arm64="$(cat "/tmp/ng-gateway-release-assets/ng-gateway-${RELEASE_TAG}-darwin-arm64.tar.gz.sha256")"
-          sha_amd64="$(cat "/tmp/ng-gateway-release-assets/ng-gateway-${RELEASE_TAG}-darwin-amd64.tar.gz.sha256")"
-          url_arm64="https://github.com/${REPO}/releases/download/${RELEASE_TAG}/ng-gateway-${RELEASE_TAG}-darwin-arm64.tar.gz"
-          url_amd64="https://github.com/${REPO}/releases/download/${RELEASE_TAG}/ng-gateway-${RELEASE_TAG}-darwin-amd64.tar.gz"
+          sha_arm64="$(cat "/tmp/ng-gateway-release-assets/ng-gateway-${PRODUCT_VERSION}-darwin-arm64.tar.gz.sha256")"
+          sha_amd64="$(cat "/tmp/ng-gateway-release-assets/ng-gateway-${PRODUCT_VERSION}-darwin-amd64.tar.gz.sha256")"
+          url_arm64="https://github.com/${REPO}/releases/download/${RELEASE_TAG}/ng-gateway-${PRODUCT_VERSION}-darwin-arm64.tar.gz"
+          url_amd64="https://github.com/${REPO}/releases/download/${RELEASE_TAG}/ng-gateway-${PRODUCT_VERSION}-darwin-amd64.tar.gz"
 
           URL_ARM64="${url_arm64}" SHA256_ARM64="${sha_arm64}" \
           URL_AMD64="${url_amd64}" SHA256_AMD64="${sha_amd64}" \
@@ -184,7 +241,8 @@ jobs:
 
   update_homebrew_tap_repo:
     name: Update Homebrew tap repository
-    needs: [generate_homebrew_formula]
+    if: github.event.release.prerelease == false
+    needs: [generate_homebrew_formula, build_linux_packages, helm_chart_push]
     runs-on: ubuntu-latest
     steps:
       - name: Download formula
@@ -232,9 +290,11 @@ jobs:
             commit -m "chore(homebrew): bump ng-gateway to ${RELEASE_TAG}"
           git push origin HEAD:main
 
-  build_linux_deb:
-    name: Build Linux .deb (${{ matrix.deb_arch }})
-    needs: [build_ui_tree]
+  build_linux_packages:
+    name: Build Linux DEB and RPM (${{ matrix.target }})
+    needs: [validate_release, build_ui_tree]
+    env:
+      PRODUCT_VERSION: ${{ needs.validate_release.outputs.product }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -242,8 +302,10 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             deb_arch: amd64
+            rpm_arch: x86_64
           - target: aarch64-unknown-linux-gnu
             deb_arch: arm64
+            rpm_arch: aarch64
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -271,13 +333,12 @@ jobs:
       - name: Verify complete UI tree
         run: cargo xtask verify-ui --dir ng-gateway-web/ui-dist
 
-      - &linux_packaging_dependencies
-        name: Install Linux packaging dependencies
+      - name: Install Linux packaging dependencies
         env:
           TARGET_TRIPLE: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          packages=(cmake protobuf-compiler)
+          packages=(cmake curl protobuf-compiler)
           if [[ "$TARGET_TRIPLE" == "aarch64-unknown-linux-gnu" ]]; then
             packages+=(gcc-aarch64-linux-gnu libc6-dev-arm64-cross)
             toolchain="${RUNNER_TEMP}/xsd-aarch64-linux-gnu.cmake"
@@ -311,109 +372,33 @@ jobs:
       - name: Install nfpm
         run: |
           set -euo pipefail
-          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@${NFPM_VERSION}
+          go install "github.com/goreleaser/nfpm/v2/cmd/nfpm@${NFPM_VERSION}"
           echo "${HOME}/go/bin" >> "${GITHUB_PATH}"
           nfpm --version
 
-      - name: Build .deb
+      - name: Stage the target once and package both distributions
         env:
           TARGET_TRIPLE: ${{ matrix.target }}
-          PKG_ARCH: ${{ matrix.deb_arch }}
+          PKG_VERSION: ${{ env.PRODUCT_VERSION }}
           XTASK_CARGO: cross
           PKG_CONFIG_ALLOW_CROSS: ${{ matrix.target == 'aarch64-unknown-linux-gnu' && '1' || '' }}
-        run: |
-          set -euo pipefail
-          bash deploy/linux/scripts/packaging/package.sh --format deb
+        run: bash deploy/linux/scripts/packaging/package.sh --format both
 
-      - name: Upload .deb
+      - name: Upload Linux packages
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          pkg="deploy/linux/dist/ng-gateway_0.0.0~boot_${{ matrix.deb_arch }}.deb"
-          test -f "${pkg}"
-          gh release upload "${RELEASE_TAG}" "${pkg}" --repo "${REPO}"
-
-  build_linux_rpm:
-    name: Build Linux .rpm (${{ matrix.rpm_arch }})
-    needs: [build_ui_tree]
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-gnu
-            rpm_arch: x86_64
-          - target: aarch64-unknown-linux-gnu
-            rpm_arch: aarch64
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Download UI artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: ui-dist-tree
-          path: ng-gateway-web/ui-dist
-
-      # Read the channel from `rust-toolchain.toml` (single source of truth).
-      # Disable built-in cache; Swatinem/rust-cache handles caching below.
-      - name: Setup Rust toolchain (from rust-toolchain.toml)
-        uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          cache: false
-
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            .
-          cache-on-failure: true
-
-      - name: Verify complete UI tree
-        run: cargo xtask verify-ui --dir ng-gateway-web/ui-dist
-
-      - *linux_packaging_dependencies
-
-      - name: Install cross
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cross
-
-      - name: Setup Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: stable
-
-      - name: Install nfpm
-        run: |
-          set -euo pipefail
-          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@${NFPM_VERSION}
-          echo "${HOME}/go/bin" >> "${GITHUB_PATH}"
-          nfpm --version
-
-      - name: Build .rpm
-        env:
-          TARGET_TRIPLE: ${{ matrix.target }}
-          PKG_ARCH: ${{ matrix.rpm_arch }}
-          XTASK_CARGO: cross
-          PKG_CONFIG_ALLOW_CROSS: ${{ matrix.target == 'aarch64-unknown-linux-gnu' && '1' || '' }}
-        run: |
-          set -euo pipefail
-          bash deploy/linux/scripts/packaging/package.sh --format rpm
-
-      - name: Upload .rpm
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          pkg="deploy/linux/dist/ng-gateway-0.0.0~boot-1.${{ matrix.rpm_arch }}.rpm"
-          test -f "${pkg}"
-          gh release upload "${RELEASE_TAG}" "${pkg}" --repo "${REPO}"
+          package_version="${{ needs.validate_release.outputs.linux }}"
+          deb="deploy/linux/dist/ng-gateway_${package_version}_${{ matrix.deb_arch }}.deb"
+          rpm="deploy/linux/dist/ng-gateway-${package_version}-1.${{ matrix.rpm_arch }}.rpm"
+          test -f "$deb"
+          test -f "$rpm"
+          gh release upload "${RELEASE_TAG}" "$deb" "$rpm" --repo "${REPO}"
 
   docker_image_push_arch:
     name: Build & Push Docker image (${{ matrix.platform }})
-    needs: [validate_boot_release]
+    needs: [validate_release]
     runs-on: ${{ matrix.runs_on }}
     timeout-minutes: 180
     permissions:
@@ -436,13 +421,6 @@ jobs:
         with:
           # Dockerfile builds UI from ng-gateway-ui (git submodule).
           submodules: recursive
-
-      - name: Compute release version
-        id: version
-        run: |
-          set -euo pipefail
-          ver="${RELEASE_TAG}"
-          echo "release_version=${ver}" >> "${GITHUB_OUTPUT}"
 
       - name: Detect proxy from runner / docker daemon
         run: |
@@ -512,13 +490,14 @@ jobs:
           [[ -n "${NO_PROXY:-}" ]] && build_arg_args+=(--build-arg "NO_PROXY=${NO_PROXY}")
 
           docker buildx build \
+            --build-arg "GATEWAY_VERSION=${{ needs.validate_release.outputs.product }}" \
             --builder ng-gateway-builder \
             --platform "${{ matrix.platform }}" \
             --file deploy/docker/gateway.Dockerfile \
             --push \
             --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
             --label "org.opencontainers.image.revision=${{ github.sha }}" \
-            --label "org.opencontainers.image.version=${{ steps.version.outputs.release_version }}" \
+            --label "org.opencontainers.image.version=${{ needs.validate_release.outputs.product }}" \
             --metadata-file "${metadata_file}" \
             --output "type=image,name=shiyuecamus/ng-gateway,push-by-digest=true,name-canonical=true,push=true" \
             "${build_arg_args[@]}" \
@@ -526,8 +505,7 @@ jobs:
             --cache-to type=gha,mode=max \
             .
 
-          # Extract `containerimage.digest` from buildx metadata without depending on python/jq.
-          digest="$(grep -oE '"containerimage\.digest"\s*:\s*"[^"]+"' "${metadata_file}" | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          digest="$(jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' "$metadata_file")"
           : "${digest:?missing containerimage.digest in ${metadata_file}}"
 
           echo "[ok] built digest=${digest}"
@@ -536,25 +514,18 @@ jobs:
       - name: Upload digest artifact
         uses: actions/upload-artifact@v4
         with:
-          name: docker-digest-${{ matrix.arch_tag }}
+          name: docker-digest-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.arch_tag }}
           path: digest-${{ matrix.arch_tag }}.txt
           if-no-files-found: error
 
   docker_image_manifest:
     name: Publish multi-arch Docker tags
-    needs: [docker_image_push_arch]
+    needs: [validate_release, docker_image_push_arch]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read
     steps:
-      - name: Compute release version
-        id: version
-        run: |
-          set -euo pipefail
-          ver="${RELEASE_TAG}"
-          echo "release_version=${ver}" >> "${GITHUB_OUTPUT}"
-
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -567,15 +538,19 @@ jobs:
       - name: Download digest artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: docker-digest-*
+          pattern: docker-digest-${{ github.run_id }}-${{ github.run_attempt }}-*
           merge-multiple: true
 
       - name: Create and push multi-arch tag (version)
         run: |
           set -euo pipefail
-          ver="${{ steps.version.outputs.release_version }}"
+          ver="${{ needs.validate_release.outputs.product }}"
           digest_amd64="$(cat digest-amd64.txt)"
           digest_arm64="$(cat digest-arm64.txt)"
+          [[ "$digest_amd64" =~ ^sha256:[0-9a-f]{64}$ && "$digest_arm64" =~ ^sha256:[0-9a-f]{64}$ ]]
+          test "$digest_amd64" != "$digest_arm64"
+          status="$(curl -q -sS --proto '=https' --max-time 30 --output /dev/null --write-out '%{http_code}' "https://hub.docker.com/v2/repositories/shiyuecamus/ng-gateway/tags/$ver")"
+          test "$status" = 404
           docker buildx imagetools create \
             -t "shiyuecamus/ng-gateway:${ver}" \
             "shiyuecamus/ng-gateway@${digest_amd64}" \
@@ -583,7 +558,7 @@ jobs:
           docker buildx imagetools inspect "shiyuecamus/ng-gateway:${ver}"
 
   helm_chart_push:
-    needs: [validate_boot_release]
+    needs: [validate_release, docker_image_manifest]
     name: Package & Push Helm chart
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -611,7 +586,7 @@ jobs:
           set -euo pipefail
           : "${DOCKERHUB_USERNAME:?missing DOCKERHUB_USERNAME}"
           : "${DOCKERHUB_TOKEN:?missing DOCKERHUB_TOKEN}"
-          helm registry login registry-1.docker.io -u "${DOCKERHUB_USERNAME}" -p "${DOCKERHUB_TOKEN}"
+          printf '%s' "$DOCKERHUB_TOKEN" | helm registry login registry-1.docker.io -u "$DOCKERHUB_USERNAME" --password-stdin
 
       - name: Package chart
         run: |
@@ -624,6 +599,10 @@ jobs:
       - name: Push chart to Docker Hub (OCI)
         run: |
           set -euo pipefail
-          chart="/tmp/ng-gateway-charts/ng-gateway-chart-0.0.0-boot.tgz"
+          chart="/tmp/ng-gateway-charts/ng-gateway-chart-${{ needs.validate_release.outputs.chart }}.tgz"
           test -f "${chart}"
+          test "$(helm show chart "$chart" | yq -er '.appVersion')" = "${{ needs.validate_release.outputs.product }}"
+          test "$(helm show chart "$chart" | yq -er '.version')" = "${{ needs.validate_release.outputs.chart }}"
+          status="$(curl -q -sS --proto '=https' --max-time 30 --output /dev/null --write-out '%{http_code}' "https://hub.docker.com/v2/repositories/shiyuecamus/ng-gateway-chart/tags/${{ needs.validate_release.outputs.chart }}")"
+          test "$status" = 404
           helm push "${chart}" oci://registry-1.docker.io/shiyuecamus

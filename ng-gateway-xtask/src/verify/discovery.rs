@@ -1,5 +1,4 @@
 //! Locate queries on syntax nodes instead of storing source fragments or byte offsets.
-use crate::workspace_root;
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use proc_macro2::Span;
 use serde::{Deserialize, Serialize};
@@ -189,14 +188,6 @@ fn scan(root: &Path, file: &Path) -> AnyhowResult<Vec<Site>> {
     Ok(scanner.sites)
 }
 
-pub(super) fn inspect(files: &[PathBuf]) -> AnyhowResult<()> {
-    let root = workspace_root()?;
-    for path in files {
-        println!("{}", serde_json::to_string(&(path, scan(&root, path)?))?);
-    }
-    Ok(())
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Scope {
@@ -311,9 +302,52 @@ impl Selection {
     }
 }
 
-pub(super) fn discover(input: Value) -> AnyhowResult<Value> {
-    let root = workspace_root()?;
-    let inventory: BTreeMap<String, Scope> = serde_json::from_value(input)?;
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Registry {
+    scopes: BTreeMap<String, Scope>,
+}
+
+/// Resolve the checked-in selectors directly against the active Rust syntax tree.
+pub(crate) fn registered(root: &Path, path: &Path) -> AnyhowResult<Value> {
+    ensure!(
+        path.canonicalize()? == path
+            && path.is_file()
+            && path.starts_with(root)
+            && path.metadata()?.len() <= 64 * 1024 * 1024,
+        "Invalid semantic query registry"
+    );
+    let registry: Registry = toml_edit::de::from_str(&fs::read_to_string(path)?)?;
+    ensure!(
+        !registry.scopes.is_empty(),
+        "No semantic scopes were registered"
+    );
+    select(root, registry.scopes)
+}
+
+/// Only actual macro path nodes create test obligations. Strings and comments cannot add one.
+pub(crate) fn test_macros(root: &Path, file: &Path) -> AnyhowResult<Vec<(usize, usize)>> {
+    let source = fs::read_to_string(root.join(file))?;
+    if !["thread_local", "task_local", "decode_json_object"]
+        .iter()
+        .any(|name| source.contains(name))
+    {
+        return Ok(Vec::new());
+    }
+    Ok(scan(root, file)?
+        .into_iter()
+        .filter(|site| {
+            site.kind == "macro"
+                && matches!(
+                    site.name.as_str(),
+                    "thread_local" | "tokio::task_local" | "decode_json_object"
+                )
+        })
+        .map(|site| (site.start, site.end))
+        .collect())
+}
+
+fn select(root: &Path, inventory: BTreeMap<String, Scope>) -> AnyhowResult<Value> {
     let mut cache = BTreeMap::new();
     let mut scopes = BTreeMap::new();
     for (name, scope) in inventory {
@@ -321,7 +355,7 @@ pub(super) fn discover(input: Value) -> AnyhowResult<Value> {
         for target in scope.targets {
             let sites = if target.checks.iter().any(|q| q.get("symbol").is_some()) {
                 if !cache.contains_key(&target.file) {
-                    cache.insert(target.file.clone(), scan(&root, &target.file)?);
+                    cache.insert(target.file.clone(), scan(root, &target.file)?);
                 }
                 cache[&target.file].as_slice()
             } else {

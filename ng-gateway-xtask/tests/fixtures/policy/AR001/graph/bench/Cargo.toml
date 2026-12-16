@@ -1,0 +1,4 @@
+[package]
+name = "ng-gateway-bench"
+version = "0.0.0"
+edition = "2021"

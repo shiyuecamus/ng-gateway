@@ -1,9 +1,6 @@
 //! Compile the stable source responsibilities next to the commands that exercise them.
-use super::{
-    abi::digest,
-    evidence::{read_json, valid_hash},
-    iec_assets,
-};
+use super::{evidence::valid_hash, iec_assets};
+use crate::architecture::resource_policy;
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -224,11 +221,11 @@ const OBLIGATIONS: [Obligation; 20] = [
         owner: "architecture",
         definition: Site {
             path: "ng-gateway-xtask/src/architecture/authored/mod.rs",
-            fragment: "pub(crate) fn check(root: &Path, inspection: Inspection)",
+            fragment: "pub(crate) fn check(",
         },
         caller: Site {
             path: "ng-gateway-xtask/src/verify/mod.rs",
-            fragment: "Inspection::Architecture {",
+            fragment: "authored::check(",
         },
         migrated: false,
         retired: &[],
@@ -409,8 +406,8 @@ const OBLIGATIONS: [Obligation; 20] = [
             fragment: "pub struct ControlDetailView",
         },
         caller: Site {
-            path: "ng-gateway-xtask/verification/contracts/page_contract_codegen.py",
-            fragment: "def qualify(directory, cases):",
+            path: "ng-gateway-xtask/src/verify/contract_codegen/mod.rs",
+            fragment: "pub(super) fn qualify(",
         },
         migrated: false,
         retired: &[],
@@ -426,12 +423,12 @@ const OBLIGATIONS: [Obligation; 20] = [
         id: "T57",
         owner: "verification",
         definition: Site {
-            path: "ng-gateway-xtask/src/main.rs",
-            fragment: "fn run_verifier(",
+            path: "ng-gateway-xtask/src/verify/qualification/mod.rs",
+            fragment: "pub(super) fn run(scope: Scope, recheck: bool)",
         },
         caller: Site {
             path: "ng-gateway-xtask/src/verify/mod.rs",
-            fragment: "Self::Foundation { recheck } =>",
+            fragment: "qualification::run(qualification::Scope::Foundation, recheck)",
         },
         migrated: false,
         retired: &[],
@@ -455,8 +452,8 @@ const OBLIGATIONS: [Obligation; 20] = [
             fragment: "enum Query {",
         },
         caller: Site {
-            path: "ng-gateway-xtask/verification/architecture/capture_semantic.py",
-            fragment: "def capture(tool, registry, output, *,",
+            path: "ng-gateway-xtask/src/architecture/semantic_capture/mod.rs",
+            fragment: "fn capture(",
         },
         migrated: false,
         retired: &[],
@@ -471,7 +468,7 @@ const OBLIGATIONS: [Obligation; 20] = [
         },
         caller: Site {
             path: ".github/workflows/check-build.yml",
-            fragment: "cargo xtask verify job engineering",
+            fragment: "target/qualification-tool/ng-gateway-xtask verify job engineering",
         },
         migrated: false,
         retired: &[],
@@ -489,12 +486,12 @@ const OBLIGATIONS: [Obligation; 20] = [
         id: "T60",
         owner: "release",
         definition: Site {
-            path: "ng-gateway-xtask/verification/system/verify_foundation.py",
-            fragment: "def worker(directory):",
+            path: "ng-gateway-xtask/src/verify/foundation.rs",
+            fragment: "pub(super) fn measure(",
         },
         caller: Site {
-            path: "ng-gateway-xtask/src/verify/mod.rs",
-            fragment: "\"system/verify_foundation.py\"",
+            path: "ng-gateway-xtask/src/verify/cases/mod.rs",
+            fragment: "foundation_gate::measure(",
         },
         migrated: false,
         retired: &[],
@@ -541,24 +538,88 @@ const OBLIGATIONS: [Obligation; 20] = [
     },
 ];
 
-pub(super) const COMMANDS: [(&str, &str); 7] = [
-    (
-        "architecture",
-        "cargo xtask verify architecture --format json",
-    ),
-    (
-        "audit",
-        "cargo xtask verify architecture --format json --require-reviewed",
-    ),
-    ("contracts", "cargo xtask verify contracts"),
-    ("config", "cargo xtask verify config"),
-    ("schema", "cargo xtask verify schema"),
-    ("system", "cargo xtask verify system --suite foundation"),
-    (
-        "performance",
-        "cargo xtask verify performance --suite gateway --comparison foundation",
-    ),
-];
+/// The display order is independent of the obligations assigned to each scope.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Gate {
+    Architecture,
+    Audit,
+    Contracts,
+    Config,
+    Schema,
+    System,
+    Performance,
+}
+
+impl Gate {
+    pub(super) const ALL: [Self; 7] = [
+        Self::Architecture,
+        Self::Audit,
+        Self::Contracts,
+        Self::Config,
+        Self::Schema,
+        Self::System,
+        Self::Performance,
+    ];
+
+    pub(super) const fn name(self) -> &'static str {
+        match self {
+            Self::Architecture => "architecture",
+            Self::Audit => "audit",
+            Self::Contracts => "contracts",
+            Self::Config => "config",
+            Self::Schema => "schema",
+            Self::System => "system",
+            Self::Performance => "performance",
+        }
+    }
+
+    pub(super) const fn command(self) -> &'static str {
+        match self {
+            Self::Architecture => "cargo xtask verify architecture --format json",
+            Self::Audit => "cargo xtask verify architecture --format json --require-reviewed",
+            Self::Contracts => "cargo xtask verify contracts",
+            Self::Config => "cargo xtask verify config",
+            Self::Schema => "cargo xtask verify schema",
+            Self::System => "cargo xtask verify system --suite foundation",
+            Self::Performance => {
+                "cargo xtask verify performance --suite gateway --comparison foundation"
+            }
+        }
+    }
+
+    pub(super) const fn scope(self) -> &'static str {
+        match self {
+            Self::Architecture => "first_party_architecture",
+            Self::Audit => "function_review_audit",
+            Self::Contracts => "current_wire_contracts",
+            Self::Config => "deployed_configuration",
+            Self::Schema => "current_boot_schema",
+            Self::System => "current_registered_baseline_cases",
+            Self::Performance => "paired_dynamic_host",
+        }
+    }
+
+    pub(super) fn owner(self) -> &'static str {
+        if self == Self::Audit {
+            Self::Architecture.name()
+        } else {
+            self.name()
+        }
+    }
+}
+
+impl TryFrom<&str> for Gate {
+    type Error = anyhow::Error;
+    fn try_from(command: &str) -> AnyhowResult<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|g| g.command() == command)
+            .context("Unknown public gate command")
+    }
+}
 
 pub(super) fn rules() -> BTreeSet<String> {
     [("AR", 1..=9), ("CT", 1..=8), ("FD", 2..=7), ("RS", 1..=8)]
@@ -588,14 +649,18 @@ pub(super) fn claims(name: &str) -> BTreeMap<&'static str, &'static [&'static st
 }
 
 pub(super) fn inventory() -> Value {
-    let groups = COMMANDS
-        .iter()
-        .map(|(k, _)| *k)
+    let commands = Gate::ALL.map(|gate| (gate.name(), gate.command()));
+    let groups = Gate::ALL
+        .into_iter()
+        .map(Gate::name)
         .chain(["release"])
         .map(|k| (k, claims(k)))
         .collect::<BTreeMap<_, _>>();
-    json!({"commands":COMMANDS,"rules":rules(),"invariants":invariants(),"sources":groups,"source_ids":source_ids(),
-        "scopes":{"config":"deployed_configuration","schema":"current_boot_schema","contracts":"current_wire_contracts","system":"current_registered_baseline_cases"}})
+    let scopes = [Gate::Config, Gate::Schema, Gate::Contracts, Gate::System]
+        .into_iter()
+        .map(|gate| (gate.name(), gate.scope()))
+        .collect::<BTreeMap<_, _>>();
+    json!({"commands":commands,"rules":rules(),"invariants":invariants(),"sources":groups,"source_ids":source_ids(),"scopes":scopes})
 }
 
 impl Site {
@@ -644,29 +709,7 @@ fn members(root: &Path) -> AnyhowResult<BTreeMap<&'static str, Value>> {
 pub(crate) fn verify(root: &Path) -> AnyhowResult<Value> {
     let items = members(root)?;
     let assets = iec_assets::verify(root)?.len();
-    let rules: Value = read_json(
-        &root.join("ng-gateway-xtask/verification/architecture/resource-contracts.json"),
-    )?;
-    let sites = rules["sites"]
-        .as_array()
-        .context("Missing AR008 resources")?;
-    ensure!(!sites.is_empty(), "No AR008 contracts");
-    for site in sites {
-        let sources = site["source_sha256"]
-            .as_object()
-            .context("Missing AR008 input identities")?;
-        ensure!(!sources.is_empty(), "Empty AR008 contract");
-        for (name, expected) in sources {
-            let path = root.join(name);
-            ensure!(
-                path.is_file()
-                    && path.starts_with(root)
-                    && path.canonicalize()? == path
-                    && expected.as_str() == Some(digest(&path)?.as_str()),
-                "AR008 resource ownership inputs changed: {name}"
-            );
-        }
-    }
+    resource_policy::verify_inputs(root)?;
     let hash = hex::encode(Sha256::digest(serde_json::to_vec(&items)?));
     Ok(json!({"items":items,"sha256":hash,"iec_assets":assets}))
 }

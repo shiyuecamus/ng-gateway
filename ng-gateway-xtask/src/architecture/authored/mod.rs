@@ -4,9 +4,9 @@ mod body_test_cfg;
 pub(crate) mod coverage;
 mod native_macro_inputs;
 mod native_macro_policy;
-mod native_macro_test;
+pub(crate) mod native_macro_test;
 #[path = "native_review.rs"]
-mod native_review;
+pub(crate) mod native_review;
 
 use super::{
     ambient_policy, dependency_graph, error_policy, fallible_policy,
@@ -34,6 +34,7 @@ use crate::{
         module_layout::Report as ModuleLayoutReport,
         public_surface_policy::Report as PublicSurfacePolicyReport,
         resource_policy::Report as ResourcePolicyReport,
+        semantic_capture::Capture,
         semantic_receipt::{Assembly, Identity},
         serde_flow_policy::Report as SerdeFlowPolicyReport,
         use_site_policy::Report as UseSitePolicyReport,
@@ -50,7 +51,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{btree_map::Entry, BTreeMap, BTreeSet},
     fs,
-    io::{self, ErrorKind as StdErrorKind, Write},
+    io::{ErrorKind as StdErrorKind, Write},
     mem,
     path::{Path, PathBuf},
     process::Command,
@@ -728,8 +729,24 @@ fn inspect(
     result
 }
 
+/// Only evidence owned by this qualification may resolve pending compiler obligations.
+#[derive(Default)]
+pub(crate) struct Evidence<'a> {
+    pub(crate) semantic: Option<&'a Capture>,
+    pub(crate) macros: Option<&'a Path>,
+    pub(crate) catalogue: Option<&'a Path>,
+    pub(crate) contracts: Option<&'a Path>,
+    pub(crate) profiles: Option<&'a Path>,
+    pub(crate) release: Option<&'a crate::verify::release::capture::ReleaseSet>,
+}
+
 /// Read all current first-party Cargo sources, including edited and untracked files.
-pub(crate) fn check(root: &Path, inspection: Inspection) -> AnyhowResult<()> {
+pub(crate) fn check(
+    root: &Path,
+    inspection: Inspection,
+    evidence: &Evidence<'_>,
+    output: impl Write,
+) -> AnyhowResult<()> {
     let root = root.canonicalize().context("Resolve architecture root")?;
     bindings::verify(&root)?;
     let product = Workspace::load(&root)?;
@@ -762,7 +779,10 @@ pub(crate) fn check(root: &Path, inspection: Inspection) -> AnyhowResult<()> {
     let dependency_graph = dependency_graph::inspect(&root)?;
     let vendor_provenance =
         vendor_provenance::inspect(&root, &paths, &dependency_graph.vendor_packages)?;
-    let mut assembly = Assembly::discover(&root)?;
+    let mut assembly = Assembly::discover(
+        &root,
+        evidence.semantic.map(|capture| capture.directory.as_path()),
+    )?;
     let compiled_public_surface =
         PublicSurfacePolicyReport::read(&root, &product, &dependency_graph, &mut assembly)?;
     let compiled_ambient_calls = AmbientPolicyReport::read(&root, &product, &mut assembly)?;
@@ -776,11 +796,11 @@ pub(crate) fn check(root: &Path, inspection: Inspection) -> AnyhowResult<()> {
         UseSitePolicyReport::read(&root, &product, &semantic, &mut assembly, None)?;
     let compiled_fallible_methods = FalliblePolicyReport::read(&root, &product, &mut assembly)?;
     let compiled_error_conversions = ErrorPolicyReport::read(&root, &product, &mut assembly)?;
-    let verified_contract_rules = ContractPolicyReport::read(&root)?;
+    let verified_contract_rules = ContractPolicyReport::read(&root, evidence)?;
     let compiled_serde_flows =
         SerdeFlowPolicyReport::read(&root, &product, &dependency_graph, &mut assembly)?;
     let mut layout = module_layout::inspect(&root, &layout_roots);
-    layout.bind_compiled(&root, &product, &semantic, &mut assembly)?;
+    layout.bind_compiled(&root, &product, &semantic, &mut assembly, evidence)?;
     let mut report = Report {
         schema_version: 1,
         suite: "foundation",
@@ -949,10 +969,12 @@ pub(crate) fn check(root: &Path, inspection: Inspection) -> AnyhowResult<()> {
             }),
         }
     }
-    report.module_layout.classify_non_module_sources(&root)?;
+    report
+        .module_layout
+        .classify_non_module_sources(&root, evidence)?;
     report.module_layout.finish();
     report.authored_source_sha256 = hex::encode(source_digest.finalize());
-    let mut test_macros = Scope::discover(&root, &product)?;
+    let mut test_macros = Scope::discover(&root, &product, evidence.macros)?;
     let native_macros = NativeMacroPolicyReport::bind(
         &root,
         &mut assembly,
@@ -960,8 +982,12 @@ pub(crate) fn check(root: &Path, inspection: Inspection) -> AnyhowResult<()> {
         &report.native_macro_candidates,
         &mut report.findings,
     )?;
-    report.native_reviews =
-        native_review::apply(&root, &mut report.findings, &native_macros.pending_items())?;
+    report.native_reviews = native_review::apply(
+        &root,
+        &mut report.findings,
+        &native_macros.pending_items(),
+        evidence.catalogue,
+    )?;
     report.compiled_native_macros = Some(native_macros);
     report.semantic_identity = assembly.identity();
     report.verified_observations = coverage::split_verified(&mut report.findings)?;
@@ -973,7 +999,7 @@ pub(crate) fn check(root: &Path, inspection: Inspection) -> AnyhowResult<()> {
     if let Some(contracts) = &report.verified_contract_rules {
         qualified_rules.extend(contracts.rules().map(str::to_owned));
     }
-    let selected = SelectedReadback::new(&root, &report, qualified_rules)?;
+    let selected = SelectedReadback::new(&root, &report, qualified_rules, evidence.catalogue)?;
     report.required_coverage = selected.missing_full_coverage_proofs.clone();
     if report.compiled_use_sites.is_none() {
         report.required_coverage.push("rust-use-sites-default");
@@ -993,13 +1019,13 @@ pub(crate) fn check(root: &Path, inspection: Inspection) -> AnyhowResult<()> {
     );
     match inspection {
         Inspection::Architecture { json } => {
-            report.write(io::stdout().lock(), json, &selected)?;
+            report.write(output, json, &selected)?;
         }
         Inspection::FunctionAudit {
             json,
             require_reviewed,
         } => {
-            report.write_review(io::stdout().lock(), json, require_reviewed, &selected)?;
+            report.write_review(output, json, require_reviewed, &selected)?;
         }
     }
     ensure!(

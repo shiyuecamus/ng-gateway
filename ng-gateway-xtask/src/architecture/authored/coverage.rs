@@ -198,10 +198,29 @@ struct RuleCase {
     case: CargoCase,
 }
 
+/// Keep independently registered policy cases separate from the native boundary inventory.
+pub(crate) fn declarations(root: &Path) -> AnyhowResult<BTreeSet<CargoCase>> {
+    let registry: FixtureRegistry =
+        serde_json::from_slice(&fs::read(checked_path(root, Path::new(FIXTURES))?)?)?;
+    let mut cases = BTreeSet::new();
+    ensure!(
+        registry.schema_version == 1 && !registry.architecture_rule_cases.is_empty(),
+        "Empty architecture rule registry"
+    );
+    for row in registry.architecture_rule_cases {
+        ensure!(
+            !row.rules.is_empty() && !row.inputs.is_empty() && cases.insert(row.case),
+            "Incomplete or repeated independent case"
+        );
+    }
+    Ok(cases)
+}
+
 fn qualify_rules(
     root: &Path,
     rules: &BTreeMap<String, RuleObservation>,
     mut qualified: BTreeSet<String>,
+    catalogue: Option<&Path>,
 ) -> AnyhowResult<(BTreeSet<String>, BTreeMap<String, String>)> {
     let registry_path = Path::new(FIXTURES);
     let raw = fs::read(checked_path(root, registry_path)?)?;
@@ -211,7 +230,7 @@ fn qualify_rules(
         "Missing architecture qualification case declarations"
     );
     let registry_sha256 = hex::encode(Sha256::digest(raw));
-    let witnesses = current_tests(root)?;
+    let witnesses = current_tests(root, catalogue)?;
     let compiler = current_compiler(root)?;
     let mut unfinished = BTreeSet::new();
     let mut failures = BTreeMap::new();
@@ -343,6 +362,7 @@ impl SelectedReadback {
         root: &Path,
         report: &Report<'_>,
         compiler_rules: BTreeSet<String>,
+        catalogue: Option<&Path>,
     ) -> AnyhowResult<Self> {
         let mut rules: BTreeMap<_, _> = FAMILIES
             .into_iter()
@@ -396,7 +416,7 @@ impl SelectedReadback {
         }
 
         let (qualified_rule_ids, rule_qualification_failures) =
-            qualify_rules(root, &rules, compiler_rules)?;
+            qualify_rules(root, &rules, compiler_rules, catalogue)?;
         let unqualified_rule_ids: Vec<_> = rules
             .iter()
             .filter(|(id, rule)| !rule.selected_inspection || !qualified_rule_ids.contains(*id))

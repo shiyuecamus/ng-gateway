@@ -1,5 +1,26 @@
 //! Contracts obligations, grouped by owner and exact libtest coordinate.
 use super::Case;
+use crate::verify::contracts::{Directional, Format};
+
+impl Case {
+    /// Match the actual schema export site. Neither the test ID nor the HTTP
+    /// operation name determines a consumer or an environment variable.
+    fn wire(
+        mut self,
+        resource: &'static str,
+        module: &'static str,
+        variable: &'static str,
+        format: Format,
+    ) -> Self {
+        self.directional = Some(Directional {
+            resource,
+            module,
+            variable,
+            format,
+        });
+        self
+    }
+}
 
 pub(super) fn cases() -> Vec<Case> {
     let mut cases = Vec::new();
@@ -14,7 +35,7 @@ pub(super) fn cases() -> Vec<Case> {
         "lib",
         "ng-gateway-contracts/src/management/lifecycle.rs",
     );
-    cases.push(Case::new(target, "lifecycle-directional-roots", "management::lifecycle::tests::prior_run_identity_and_forwarding_evidence_keep_full_precision", None, &["CT007", "CT008"]));
+    cases.push(Case::new(target, "lifecycle-directional-roots", "management::lifecycle::tests::prior_run_identity_and_forwarding_evidence_keep_full_precision", None, &["CT007", "CT008"]).wire("lifecycle","lifecycle","NG_GATEWAY_LIFECYCLE_STATUS_SCHEMA_OUTPUT",Format::Application));
     let target = (
         "ng-gateway-core",
         "lib",
@@ -33,58 +54,106 @@ pub(super) fn cases() -> Vec<Case> {
         "lib",
         "ng-gateway-contracts/src/management/channel.rs",
     );
-    cases.push(Case::new(
-        target,
-        "channel-detail-directional-roots",
-        "management::channel::tests::channel_detail_schema_and_wire_match",
-        None,
-        &["CT007"],
-    ));
-    cases.push(Case::new(
-        target,
-        "channel-list-directional-roots",
-        "management::channel::tests::channel_list_schema_and_wire_match",
-        None,
-        &["CT007"],
-    ));
-    cases.push(Case::new(
-        target,
-        "channel-create-directional-roots",
-        "management::channel::tests::channel_create_schema_and_wire_match",
-        None,
-        &["CT007"],
-    ));
-    cases.push(Case::new(
-        target,
-        "channel-update-directional-roots",
-        "management::channel::tests::channel_update_schema_and_wire_match",
-        None,
-        &["CT007", "CT008"],
-    ));
+    cases.push(
+        Case::new(
+            target,
+            "channel-detail-directional-roots",
+            "management::channel::tests::channel_detail_schema_and_wire_match",
+            None,
+            &["CT007"],
+        )
+        .wire(
+            "channel-detail",
+            "channel",
+            "NG_GATEWAY_CHANNEL_DETAIL_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "channel-list-directional-roots",
+            "management::channel::tests::channel_list_schema_and_wire_match",
+            None,
+            &["CT007"],
+        )
+        .wire(
+            "channel-list",
+            "channel",
+            "NG_GATEWAY_CHANNEL_LIST_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "channel-create-directional-roots",
+            "management::channel::tests::channel_create_schema_and_wire_match",
+            None,
+            &["CT007"],
+        )
+        .wire(
+            "channel-create",
+            "channel",
+            "NG_GATEWAY_CHANNEL_CREATE_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "channel-update-directional-roots",
+            "management::channel::tests::channel_update_schema_and_wire_match",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "channel-update",
+            "channel",
+            "NG_GATEWAY_CHANNEL_UPDATE_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
     let target = (
         "ng-gateway-contracts",
         "lib",
         "ng-gateway-contracts/src/management/device.rs",
     );
-    cases.push(Case::new(
-        target,
-        "device-update-directional-roots",
-        "management::device::tests::device_update_schema_and_wire_match",
-        None,
-        &["CT007"],
-    ));
+    cases.push(
+        Case::new(
+            target,
+            "device-update-directional-roots",
+            "management::device::tests::device_update_schema_and_wire_match",
+            None,
+            &["CT007"],
+        )
+        .wire(
+            "device-update",
+            "device",
+            "NG_GATEWAY_DEVICE_UPDATE_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
     let target = (
         "ng-gateway-contracts",
         "lib",
         "ng-gateway-contracts/src/management/point.rs",
     );
-    cases.push(Case::new(
-        target,
-        "point-update-directional-roots",
-        "management::point::tests::point_update_schema_and_wire_match",
-        None,
-        &["CT007"],
-    ));
+    cases.push(
+        Case::new(
+            target,
+            "point-update-directional-roots",
+            "management::point::tests::point_update_schema_and_wire_match",
+            None,
+            &["CT007"],
+        )
+        .wire(
+            "point-update",
+            "point",
+            "NG_GATEWAY_POINT_UPDATE_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
     let target = (
         "ng-gateway-web",
         "lib",
@@ -187,170 +256,306 @@ pub(super) fn cases() -> Vec<Case> {
         "lib",
         "ng-gateway-contracts/src/management/control_history.rs",
     );
-    cases.push(Case::new(
-        target,
-        "control-history-directional-roots",
-        "management::control_history::tests::control_history_page_schema_and_wire_match",
-        None,
-        &["CT002", "CT007", "CT008"],
-    ));
+    cases.push(
+        Case::new(
+            target,
+            "control-history-directional-roots",
+            "management::control_history::tests::control_history_page_schema_and_wire_match",
+            None,
+            &["CT002", "CT007", "CT008"],
+        )
+        .wire(
+            "control-history",
+            "control_history",
+            "NG_GATEWAY_CONTROL_HISTORY_PAGE_SCHEMA_OUTPUT",
+            Format::Page,
+        ),
+    );
     let target = (
         "ng-gateway-contracts",
         "lib",
         "ng-gateway-contracts/src/management/control/wire.rs",
     );
-    cases.push(Case::new(
-        target,
-        "control-detail-directional-roots",
-        "management::control::wire::control_detail_schema_and_wire_match",
-        None,
-        &["CT007", "CT008"],
-    ));
-    cases.push(Case::new(
-        target,
-        "control-cancel-directional-roots",
-        "management::control::wire::control_cancel_schema_and_wire_match",
-        None,
-        &["CT007", "CT008"],
-    ));
-    cases.push(Case::new(
-        target,
-        "control-reconcile-directional-roots",
-        "management::control::wire::control_reconcile_schema_and_wire_match",
-        None,
-        &["CT007", "CT008"],
-    ));
+    cases.push(
+        Case::new(
+            target,
+            "control-detail-directional-roots",
+            "management::control::wire::control_detail_schema_and_wire_match",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "control-detail",
+            "control",
+            "NG_GATEWAY_CONTROL_DETAIL_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "control-cancel-directional-roots",
+            "management::control::wire::control_cancel_schema_and_wire_match",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "control-cancel",
+            "control",
+            "NG_GATEWAY_CONTROL_CANCEL_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "control-reconcile-directional-roots",
+            "management::control::wire::control_reconcile_schema_and_wire_match",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "control-reconcile",
+            "control",
+            "NG_GATEWAY_CONTROL_RECONCILE_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
     let target = (
         "ng-gateway-contracts",
         "lib",
         "ng-gateway-contracts/src/management/monitor.rs",
     );
-    cases.push(Case::new(
-        target,
-        "ws-monitor-directional-roots",
-        "management::monitor::tests::monitor_matches_wire",
-        None,
-        &["CT007", "CT008"],
-    ));
+    cases.push(
+        Case::new(
+            target,
+            "ws-monitor-directional-roots",
+            "management::monitor::tests::monitor_matches_wire",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "ws-monitor",
+            "monitor",
+            "NG_GATEWAY_MONITOR_STREAM_SCHEMA_OUTPUT",
+            Format::Shared,
+        ),
+    );
     let target = (
         "ng-gateway-contracts",
         "lib",
         "ng-gateway-contracts/src/management/metrics/mod.rs",
     );
-    cases.push(Case::new(
-        target,
-        "ws-metrics-directional-roots",
-        "management::metrics::tests::metrics_matches_wire",
-        None,
-        &["CT007", "CT008"],
-    ));
+    cases.push(
+        Case::new(
+            target,
+            "ws-metrics-directional-roots",
+            "management::metrics::tests::metrics_matches_wire",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "ws-metrics",
+            "metrics",
+            "NG_GATEWAY_METRICS_STREAM_SCHEMA_OUTPUT",
+            Format::Shared,
+        ),
+    );
     let target = (
         "ng-gateway-contracts",
         "lib",
         "ng-gateway-contracts/src/management/network/wire.rs",
     );
-    cases.push(Case::new(
-        target,
-        "network-directional-roots",
-        "management::network::wire::network_matches_wire",
-        None,
-        &["CT007", "CT008"],
-    ));
+    cases.push(
+        Case::new(
+            target,
+            "network-directional-roots",
+            "management::network::wire::network_matches_wire",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "network",
+            "network",
+            "NG_GATEWAY_NETWORK_CONFIGURATION_SCHEMA_OUTPUT",
+            Format::Shared,
+        ),
+    );
     let target = (
         "ng-gateway-contracts",
         "lib",
         "ng-gateway-contracts/src/management/engineering/publication/tests/mod.rs",
     );
-    cases.push(Case::new(
-        target,
-        "engineering-mapping-directional-roots",
-        "management::engineering::publication::tests::mapping_matches_wire",
-        None,
-        &["CT007", "CT008"],
-    ));
-    cases.push(Case::new(
-        target,
-        "engineering-publication-directional-roots",
-        "management::engineering::publication::tests::publication_matches_wire",
-        None,
-        &["CT007", "CT008"],
-    ));
-    cases.push(Case::new(
-        target,
-        "engineering-publish-directional-roots",
-        "management::engineering::publication::tests::publish_matches_wire",
-        None,
-        &["CT007", "CT008"],
-    ));
-    cases.push(Case::new(
-        target,
-        "engineering-contract-directional-roots",
-        "management::engineering::publication::tests::current_contract_matches_wire",
-        None,
-        &["CT007", "CT008"],
-    ));
+    cases.push(
+        Case::new(
+            target,
+            "engineering-mapping-directional-roots",
+            "management::engineering::publication::tests::mapping_matches_wire",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "engineering-mapping",
+            "engineering::publication",
+            "NG_GATEWAY_ENGINEERING_MAPPING_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "engineering-publication-directional-roots",
+            "management::engineering::publication::tests::publication_matches_wire",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "engineering-publication",
+            "engineering::publication",
+            "NG_GATEWAY_ENGINEERING_PUBLICATION_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "engineering-publish-directional-roots",
+            "management::engineering::publication::tests::publish_matches_wire",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "engineering-publish",
+            "engineering::publication",
+            "NG_GATEWAY_ENGINEERING_PUBLISH_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "engineering-contract-directional-roots",
+            "management::engineering::publication::tests::current_contract_matches_wire",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "engineering-contract",
+            "engineering::publication",
+            "NG_GATEWAY_ENGINEERING_CONTRACT_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
     let target = (
         "ng-gateway-contracts",
         "lib",
         "ng-gateway-contracts/src/management/engineering/comparison/wire.rs",
     );
-    cases.push(Case::new(
-        target,
-        "engineering-compare-directional-roots",
-        "management::engineering::comparison::wire::compare_matches_wire",
-        None,
-        &["CT007", "CT008"],
-    ));
+    cases.push(
+        Case::new(
+            target,
+            "engineering-compare-directional-roots",
+            "management::engineering::comparison::wire::compare_matches_wire",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "engineering-compare",
+            "engineering::comparison",
+            "NG_GATEWAY_ENGINEERING_COMPARE_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
     let target = (
         "ng-gateway-contracts",
         "lib",
         "ng-gateway-contracts/src/management/engineering/browse/wire.rs",
     );
-    cases.push(Case::new(
-        target,
-        "engineering-browse-directional-roots",
-        "management::engineering::browse::wire::browse_matches_wire",
-        None,
-        &["CT007", "CT008"],
-    ));
+    cases.push(
+        Case::new(
+            target,
+            "engineering-browse-directional-roots",
+            "management::engineering::browse::wire::browse_matches_wire",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "engineering-browse",
+            "engineering::browse",
+            "NG_GATEWAY_ENGINEERING_BROWSE_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
     let target = (
         "ng-gateway-contracts",
         "lib",
         "ng-gateway-contracts/src/management/engineering/source_wire.rs",
     );
-    cases.push(Case::new(
-        target,
-        "engineering-capture-directional-roots",
-        "management::engineering::source_wire::capture_matches_wire",
-        None,
-        &["CT007", "CT008"],
-    ));
-    cases.push(Case::new(
-        target,
-        "engineering-commit-directional-roots",
-        "management::engineering::source_wire::commit_matches_wire",
-        None,
-        &["CT007", "CT008"],
-    ));
-    cases.push(Case::new(
-        target,
-        "engineering-preview-directional-roots",
-        "management::engineering::source_wire::preview_matches_wire",
-        None,
-        &["CT007", "CT008"],
-    ));
+    cases.push(
+        Case::new(
+            target,
+            "engineering-capture-directional-roots",
+            "management::engineering::source_wire::capture_matches_wire",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "engineering-capture",
+            "engineering",
+            "NG_GATEWAY_ENGINEERING_CAPTURE_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "engineering-commit-directional-roots",
+            "management::engineering::source_wire::commit_matches_wire",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "engineering-commit",
+            "engineering",
+            "NG_GATEWAY_ENGINEERING_COMMIT_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "engineering-preview-directional-roots",
+            "management::engineering::source_wire::preview_matches_wire",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "engineering-preview",
+            "engineering",
+            "NG_GATEWAY_ENGINEERING_PREVIEW_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
     let target = (
         "ng-gateway-contracts",
         "lib",
         "ng-gateway-contracts/src/management/certificate.rs",
     );
-    cases.push(Case::new(
-        target,
-        "certificate-directional-roots",
-        "management::certificate::tests::preview_matches_wire",
-        None,
-        &["CT007"],
-    ));
+    cases.push(
+        Case::new(
+            target,
+            "certificate-directional-roots",
+            "management::certificate::tests::preview_matches_wire",
+            None,
+            &["CT007"],
+        )
+        .wire(
+            "certificate",
+            "certificate",
+            "NG_GATEWAY_CERTIFICATE_PREVIEW_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
     let target = (
         "ng-gateway-web",
         "lib",
@@ -362,27 +567,51 @@ pub(super) fn cases() -> Vec<Case> {
         "lib",
         "ng-gateway-contracts/src/management/system_logs.rs",
     );
-    cases.push(Case::new(
-        target,
-        "system-logs-directional-roots",
-        "management::system_logs::tests::file_list_matches_wire",
-        None,
-        &["CT007", "CT008"],
-    ));
-    cases.push(Case::new(
-        target,
-        "system-log-cleanup-directional-roots",
-        "management::system_logs::tests::cleanup_matches_wire",
-        None,
-        &["CT007", "CT008"],
-    ));
-    cases.push(Case::new(
-        target,
-        "system-log-download-directional-roots",
-        "management::system_logs::tests::download_matches_wire",
-        None,
-        &["CT007"],
-    ));
+    cases.push(
+        Case::new(
+            target,
+            "system-logs-directional-roots",
+            "management::system_logs::tests::file_list_matches_wire",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "system-logs",
+            "system_logs",
+            "NG_GATEWAY_SYSTEM_LOGS_LIST_SCHEMA_OUTPUT",
+            Format::Logging,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "system-log-cleanup-directional-roots",
+            "management::system_logs::tests::cleanup_matches_wire",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "system-log-cleanup",
+            "system_logs",
+            "NG_GATEWAY_SYSTEM_LOGS_CLEANUP_SCHEMA_OUTPUT",
+            Format::Logging,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "system-log-download-directional-roots",
+            "management::system_logs::tests::download_matches_wire",
+            None,
+            &["CT007"],
+        )
+        .wire(
+            "system-log-download",
+            "system_logs",
+            "NG_GATEWAY_SYSTEM_LOGS_DOWNLOAD_SCHEMA_OUTPUT",
+            Format::Binary,
+        ),
+    );
     let target = (
         "ng-gateway-web",
         "lib",
@@ -443,13 +672,21 @@ pub(super) fn cases() -> Vec<Case> {
         "lib",
         "ng-gateway-contracts/src/management/role.rs",
     );
-    cases.push(Case::new(
-        target,
-        "role-page-directional-roots",
-        "management::role::tests::role_page_schema_and_wire_match",
-        None,
-        &["CT007"],
-    ));
+    cases.push(
+        Case::new(
+            target,
+            "role-page-directional-roots",
+            "management::role::tests::role_page_schema_and_wire_match",
+            None,
+            &["CT007"],
+        )
+        .wire(
+            "role",
+            "role",
+            "NG_GATEWAY_ROLE_PAGE_SCHEMA_OUTPUT",
+            Format::Page,
+        ),
+    );
     let target = (
         "ng-gateway-bin",
         "authentication_streams",
@@ -467,13 +704,21 @@ pub(super) fn cases() -> Vec<Case> {
         "lib",
         "ng-gateway-contracts/src/management/user.rs",
     );
-    cases.push(Case::new(
-        target,
-        "user-page-directional-roots",
-        "management::user::tests::user_page_schema_and_wire_match",
-        None,
-        &["CT007"],
-    ));
+    cases.push(
+        Case::new(
+            target,
+            "user-page-directional-roots",
+            "management::user::tests::user_page_schema_and_wire_match",
+            None,
+            &["CT007"],
+        )
+        .wire(
+            "user",
+            "user",
+            "NG_GATEWAY_USER_PAGE_SCHEMA_OUTPUT",
+            Format::Page,
+        ),
+    );
     let target = (
         "ng-gateway-bin",
         "authentication_streams",
@@ -491,13 +736,21 @@ pub(super) fn cases() -> Vec<Case> {
         "lib",
         "ng-gateway-contracts/src/management/app_sub.rs",
     );
-    cases.push(Case::new(
-        target,
-        "app-sub-page-directional-roots",
-        "management::app_sub::tests::app_sub_page_schema_and_wire_match",
-        None,
-        &["CT007"],
-    ));
+    cases.push(
+        Case::new(
+            target,
+            "app-sub-page-directional-roots",
+            "management::app_sub::tests::app_sub_page_schema_and_wire_match",
+            None,
+            &["CT007"],
+        )
+        .wire(
+            "app-sub",
+            "app_sub",
+            "NG_GATEWAY_APP_SUB_PAGE_SCHEMA_OUTPUT",
+            Format::Page,
+        ),
+    );
     let target = (
         "ng-gateway-web",
         "lib",
@@ -528,20 +781,36 @@ pub(super) fn cases() -> Vec<Case> {
         "lib",
         "ng-gateway-contracts/src/management/app_sub.rs",
     );
-    cases.push(Case::new(
-        target,
-        "app-sub-create-directional-roots",
-        "management::app_sub::tests::app_sub_create_schema_and_wire_match",
-        None,
-        &["CT007"],
-    ));
-    cases.push(Case::new(
-        target,
-        "app-sub-patch-directional-roots",
-        "management::app_sub::tests::app_sub_update_schema_and_wire_match",
-        None,
-        &["CT003", "CT007"],
-    ));
+    cases.push(
+        Case::new(
+            target,
+            "app-sub-create-directional-roots",
+            "management::app_sub::tests::app_sub_create_schema_and_wire_match",
+            None,
+            &["CT007"],
+        )
+        .wire(
+            "app-sub-create",
+            "app_sub",
+            "NG_GATEWAY_APP_SUB_CREATE_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "app-sub-patch-directional-roots",
+            "management::app_sub::tests::app_sub_update_schema_and_wire_match",
+            None,
+            &["CT003", "CT007"],
+        )
+        .wire(
+            "app-sub-update",
+            "app_sub",
+            "NG_GATEWAY_APP_SUB_UPDATE_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
     let target = (
         "ng-gateway-web",
         "lib",
@@ -565,34 +834,66 @@ pub(super) fn cases() -> Vec<Case> {
         "lib",
         "ng-gateway-contracts/src/management/point.rs",
     );
-    cases.push(Case::new(
-        target,
-        "point-create-directional-roots",
-        "management::point::tests::point_create_schema_and_wire_match",
-        None,
-        &["CT007"],
-    ));
-    cases.push(Case::new(
-        target,
-        "point-detail-directional-roots",
-        "management::point::tests::point_detail_schema_and_wire_match",
-        None,
-        &["CT007"],
-    ));
-    cases.push(Case::new(
-        target,
-        "point-list-directional-roots",
-        "management::point::tests::point_list_schema_and_wire_match",
-        None,
-        &["CT007"],
-    ));
-    cases.push(Case::new(
-        target,
-        "point-page-directional-roots",
-        "management::point::tests::point_page_schema_and_wire_match",
-        None,
-        &["CT007"],
-    ));
+    cases.push(
+        Case::new(
+            target,
+            "point-create-directional-roots",
+            "management::point::tests::point_create_schema_and_wire_match",
+            None,
+            &["CT007"],
+        )
+        .wire(
+            "point-create",
+            "point",
+            "NG_GATEWAY_POINT_CREATE_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "point-detail-directional-roots",
+            "management::point::tests::point_detail_schema_and_wire_match",
+            None,
+            &["CT007"],
+        )
+        .wire(
+            "point-detail",
+            "point",
+            "NG_GATEWAY_POINT_DETAIL_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "point-list-directional-roots",
+            "management::point::tests::point_list_schema_and_wire_match",
+            None,
+            &["CT007"],
+        )
+        .wire(
+            "point-list",
+            "point",
+            "NG_GATEWAY_POINT_LIST_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "point-page-directional-roots",
+            "management::point::tests::point_page_schema_and_wire_match",
+            None,
+            &["CT007"],
+        )
+        .wire(
+            "point",
+            "point",
+            "NG_GATEWAY_POINT_PAGE_SCHEMA_OUTPUT",
+            Format::Page,
+        ),
+    );
     let target = (
         "ng-gateway-web",
         "lib",
@@ -628,20 +929,36 @@ pub(super) fn cases() -> Vec<Case> {
         "lib",
         "ng-gateway-contracts/src/management/device.rs",
     );
-    cases.push(Case::new(
-        target,
-        "device-create-directional-roots",
-        "management::device::tests::device_create_schema_and_wire_match",
-        None,
-        &["CT007"],
-    ));
-    cases.push(Case::new(
-        target,
-        "device-detail-directional-roots",
-        "management::device::tests::device_detail_schema_and_wire_match",
-        None,
-        &["CT007"],
-    ));
+    cases.push(
+        Case::new(
+            target,
+            "device-create-directional-roots",
+            "management::device::tests::device_create_schema_and_wire_match",
+            None,
+            &["CT007"],
+        )
+        .wire(
+            "device-create",
+            "device",
+            "NG_GATEWAY_DEVICE_CREATE_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "device-detail-directional-roots",
+            "management::device::tests::device_detail_schema_and_wire_match",
+            None,
+            &["CT007"],
+        )
+        .wire(
+            "device-detail",
+            "device",
+            "NG_GATEWAY_DEVICE_DETAIL_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
     let target = (
         "ng-gateway-web",
         "lib",
@@ -653,32 +970,56 @@ pub(super) fn cases() -> Vec<Case> {
         "lib",
         "ng-gateway-contracts/src/management/device_directory.rs",
     );
-    cases.push(Case::new(
-        target,
-        "device-directory-directional-roots",
-        "management::device_directory::tests::device_directory_schema_and_wire_match",
-        None,
-        &["CT007"],
-    ));
+    cases.push(
+        Case::new(
+            target,
+            "device-directory-directional-roots",
+            "management::device_directory::tests::device_directory_schema_and_wire_match",
+            None,
+            &["CT007"],
+        )
+        .wire(
+            "device-directory",
+            "device_directory",
+            "NG_GATEWAY_DEVICE_DIRECTORY_BROWSE_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
     let target = (
         "ng-gateway-contracts",
         "lib",
         "ng-gateway-contracts/src/management/device.rs",
     );
-    cases.push(Case::new(
-        target,
-        "device-list-directional-roots",
-        "management::device::tests::device_list_schema_and_wire_match",
-        None,
-        &["CT007"],
-    ));
-    cases.push(Case::new(
-        target,
-        "device-page-directional-roots",
-        "management::device::tests::device_page_schema_and_wire_match",
-        None,
-        &["CT007"],
-    ));
+    cases.push(
+        Case::new(
+            target,
+            "device-list-directional-roots",
+            "management::device::tests::device_list_schema_and_wire_match",
+            None,
+            &["CT007"],
+        )
+        .wire(
+            "device-list",
+            "device",
+            "NG_GATEWAY_DEVICE_LIST_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "device-page-directional-roots",
+            "management::device::tests::device_page_schema_and_wire_match",
+            None,
+            &["CT007"],
+        )
+        .wire(
+            "device",
+            "device",
+            "NG_GATEWAY_DEVICE_PAGE_SCHEMA_OUTPUT",
+            Format::Page,
+        ),
+    );
     let target = (
         "ng-gateway-web",
         "lib",
@@ -702,25 +1043,41 @@ pub(super) fn cases() -> Vec<Case> {
         "lib",
         "ng-gateway-contracts/src/management/driver.rs",
     );
-    cases.push(Case::new(
-        target,
-        "driver-page-directional-roots",
-        "management::driver::tests::driver_page_schema_and_wire_match",
-        None,
-        &["CT007"],
-    ));
+    cases.push(
+        Case::new(
+            target,
+            "driver-page-directional-roots",
+            "management::driver::tests::driver_page_schema_and_wire_match",
+            None,
+            &["CT007"],
+        )
+        .wire(
+            "driver",
+            "driver",
+            "NG_GATEWAY_DRIVER_PAGE_SCHEMA_OUTPUT",
+            Format::Page,
+        ),
+    );
     let target = (
         "ng-gateway-contracts",
         "lib",
         "ng-gateway-contracts/src/management/plugin.rs",
     );
-    cases.push(Case::new(
-        target,
-        "plugin-page-directional-roots",
-        "management::plugin::tests::plugin_page_schema_and_wire_match",
-        None,
-        &["CT007"],
-    ));
+    cases.push(
+        Case::new(
+            target,
+            "plugin-page-directional-roots",
+            "management::plugin::tests::plugin_page_schema_and_wire_match",
+            None,
+            &["CT007"],
+        )
+        .wire(
+            "plugin",
+            "plugin",
+            "NG_GATEWAY_PLUGIN_PAGE_SCHEMA_OUTPUT",
+            Format::Page,
+        ),
+    );
     let target = (
         "ng-gateway-web",
         "lib",
@@ -750,41 +1107,81 @@ pub(super) fn cases() -> Vec<Case> {
         "lib",
         "ng-gateway-contracts/src/management/action.rs",
     );
-    cases.push(Case::new(
-        target,
-        "action-create-directional-roots",
-        "management::action::tests::action_create_schema_and_wire_match",
-        None,
-        &["CT007"],
-    ));
-    cases.push(Case::new(
-        target,
-        "action-update-directional-roots",
-        "management::action::tests::action_update_schema_and_wire_match",
-        None,
-        &["CT007"],
-    ));
-    cases.push(Case::new(
-        target,
-        "action-detail-directional-roots",
-        "management::action::tests::action_detail_schema_and_wire_match",
-        None,
-        &["CT007"],
-    ));
-    cases.push(Case::new(
-        target,
-        "action-list-directional-roots",
-        "management::action::tests::action_list_schema_and_wire_match",
-        None,
-        &["CT007"],
-    ));
-    cases.push(Case::new(
-        target,
-        "action-page-directional-roots",
-        "management::action::tests::action_page_schema_and_wire_match",
-        None,
-        &["CT007"],
-    ));
+    cases.push(
+        Case::new(
+            target,
+            "action-create-directional-roots",
+            "management::action::tests::action_create_schema_and_wire_match",
+            None,
+            &["CT007"],
+        )
+        .wire(
+            "action-create",
+            "action",
+            "NG_GATEWAY_ACTION_CREATE_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "action-update-directional-roots",
+            "management::action::tests::action_update_schema_and_wire_match",
+            None,
+            &["CT007"],
+        )
+        .wire(
+            "action-update",
+            "action",
+            "NG_GATEWAY_ACTION_UPDATE_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "action-detail-directional-roots",
+            "management::action::tests::action_detail_schema_and_wire_match",
+            None,
+            &["CT007"],
+        )
+        .wire(
+            "action-detail",
+            "action",
+            "NG_GATEWAY_ACTION_DETAIL_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "action-list-directional-roots",
+            "management::action::tests::action_list_schema_and_wire_match",
+            None,
+            &["CT007"],
+        )
+        .wire(
+            "action-list",
+            "action",
+            "NG_GATEWAY_ACTION_LIST_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "action-page-directional-roots",
+            "management::action::tests::action_page_schema_and_wire_match",
+            None,
+            &["CT007"],
+        )
+        .wire(
+            "action",
+            "action",
+            "NG_GATEWAY_ACTION_PAGE_SCHEMA_OUTPUT",
+            Format::Page,
+        ),
+    );
     let target = (
         "ng-gateway-bin",
         "authentication_streams",
@@ -802,44 +1199,76 @@ pub(super) fn cases() -> Vec<Case> {
         "lib",
         "ng-gateway-contracts/src/management/channel.rs",
     );
-    cases.push(Case::new(
-        target,
-        "channel-page-directional-roots",
-        "management::channel::tests::channel_page_schema_and_wire_match",
-        None,
-        &["CT007"],
-    ));
+    cases.push(
+        Case::new(
+            target,
+            "channel-page-directional-roots",
+            "management::channel::tests::channel_page_schema_and_wire_match",
+            None,
+            &["CT007"],
+        )
+        .wire(
+            "channel",
+            "channel",
+            "NG_GATEWAY_CHANNEL_PAGE_SCHEMA_OUTPUT",
+            Format::Page,
+        ),
+    );
     let target = (
         "ng-gateway-contracts",
         "lib",
         "ng-gateway-contracts/src/management/app.rs",
     );
-    cases.push(Case::new(
-        target,
-        "app-page-directional-roots",
-        "management::app::tests::app_page_schema_and_wire_match",
-        None,
-        &["CT007"],
-    ));
-    cases.push(Case::new(
-        target,
-        "app-delete-directional-roots",
-        "management::app::tests::app_delete_schema_and_wire_match",
-        None,
-        &["CT007"],
-    ));
+    cases.push(
+        Case::new(
+            target,
+            "app-page-directional-roots",
+            "management::app::tests::app_page_schema_and_wire_match",
+            None,
+            &["CT007"],
+        )
+        .wire(
+            "app",
+            "app",
+            "NG_GATEWAY_APP_PAGE_SCHEMA_OUTPUT",
+            Format::Page,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "app-delete-directional-roots",
+            "management::app::tests::app_delete_schema_and_wire_match",
+            None,
+            &["CT007"],
+        )
+        .wire(
+            "app-delete",
+            "app",
+            "NG_GATEWAY_APP_DELETE_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
     let target = (
         "ng-gateway-contracts",
         "lib",
         "ng-gateway-contracts/tests/unit/management/app_queue_change.rs",
     );
-    cases.push(Case::new(
-        target,
-        "app-queue-change-directional-roots",
-        "management::app_queue::tests::schema_matches_wire",
-        None,
-        &["CT007"],
-    ));
+    cases.push(
+        Case::new(
+            target,
+            "app-queue-change-directional-roots",
+            "management::app_queue::tests::schema_matches_wire",
+            None,
+            &["CT007"],
+        )
+        .wire(
+            "app-queue-change",
+            "app_queue",
+            "NG_GATEWAY_APP_QUEUE_CHANGE_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
     let target = (
         "ng-gateway-bin",
         "authentication_streams",
@@ -935,34 +1364,66 @@ pub(super) fn cases() -> Vec<Case> {
         "lib",
         "ng-gateway-contracts/src/management/identity.rs",
     );
-    cases.push(Case::new(
-        target,
-        "auth-login-directional-roots",
-        "management::identity::tests::login_schema_and_wire_match",
-        None,
-        &["CT007", "CT008"],
-    ));
-    cases.push(Case::new(
-        target,
-        "auth-password-directional-roots",
-        "management::identity::tests::password_schema_and_wire_match",
-        None,
-        &["CT007", "CT008"],
-    ));
-    cases.push(Case::new(
-        target,
-        "auth-ticket-directional-roots",
-        "management::identity::tests::ticket_schema_and_wire_match",
-        None,
-        &["CT007", "CT008"],
-    ));
-    cases.push(Case::new(
-        target,
-        "auth-profile-directional-roots",
-        "management::identity::tests::profile_schema_and_wire_match",
-        None,
-        &["CT007", "CT008"],
-    ));
+    cases.push(
+        Case::new(
+            target,
+            "auth-login-directional-roots",
+            "management::identity::tests::login_schema_and_wire_match",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "auth-login",
+            "identity",
+            "NG_GATEWAY_IDENTITY_LOGIN_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "auth-password-directional-roots",
+            "management::identity::tests::password_schema_and_wire_match",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "auth-password",
+            "identity",
+            "NG_GATEWAY_IDENTITY_PASSWORD_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "auth-ticket-directional-roots",
+            "management::identity::tests::ticket_schema_and_wire_match",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "auth-ticket",
+            "identity",
+            "NG_GATEWAY_IDENTITY_TICKET_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "auth-profile-directional-roots",
+            "management::identity::tests::profile_schema_and_wire_match",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "auth-profile",
+            "identity",
+            "NG_GATEWAY_IDENTITY_PROFILE_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
     let target = (
         "ng-gateway-bin",
         "authentication_streams",

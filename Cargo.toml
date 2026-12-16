@@ -49,6 +49,8 @@ members = [
   "ng-gateway-northward/pulsar",
   "ng-gateway-northward/kafka",
   "ng-gateway-xtask",
+  "ng-gateway-xtask/peers",
+  "deploy/linux/scripts/factory/device-label",
   "third-party/async-opcua-codegen",
   "third-party/async-opcua-xml",
   "third-party/async-opcua-types",
@@ -102,7 +104,7 @@ edition = "2021"
 license = "Apache-2.0"
 publish = false
 repository = "https://github.com/shiyuecamus/ng-gateway"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 # Minimum Supported Rust Version (MSRV).
 # Keep in sync with `rust-toolchain.toml` and the Dockerfile `ARG RUST_VERSION`.
 # Declaring this enables Cargo's MSRV-aware dependency resolver (Rust >= 1.84),
@@ -213,7 +215,6 @@ path = "./ng-gateway-northward-codec"
 path = "./ng-gateway-southward-transport"
 [workspace.dependencies.ng-gateway-runtime]
 path = "./ng-gateway-runtime"
-version = "0.0.0-boot"
 [workspace.dependencies.ng-gateway-pki]
 path = "./ng-gateway-pki"
 
@@ -303,6 +304,15 @@ version = "0.39.6"
 
 [workspace.dependencies.libc]
 version = "0.2.191"
+
+# Verification tools select only the Unix interfaces they actually use.
+[workspace.dependencies.rustix]
+version = "=1.1.6"
+default-features = false
+features = ["std"]
+[workspace.dependencies.signal-hook]
+version = "=0.3.18"
+default-features = false
 
 # Console / Terminal
 [workspace.dependencies.colored]

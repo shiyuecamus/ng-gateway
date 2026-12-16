@@ -96,6 +96,17 @@ int main(void) {
                          .usage = usage};
     if (ng_observe_sdk_storage(host, observe, &owner) != NG_STATUS_OK ||
         !drained(&owner) || owner.observations != 1 || !owner.retained) return 1;
+    /* Derive the boundary from the first live allocation in this image. */
+    Owner exact = {.limit = atomic_load(&owner.observed)};
+    host.context = &exact;
+    if (ng_observe_sdk_storage(host, observe, &exact) != NG_STATUS_OK ||
+        exact.observed != exact.limit || exact.observations != 1 ||
+        !exact.retained || !drained(&exact)) return 4;
+    Owner short_by_one = {.limit = exact.limit - 1};
+    host.context = &short_by_one;
+    uint32_t shortage = ng_observe_sdk_storage(host, observe, &short_by_one);
+    if (shortage != NG_STATUS_RESOURCE_LIMIT || short_by_one.observations ||
+        !short_by_one.retained || !drained(&short_by_one)) return 5;
     Owner small = {.limit = 64};
     host.context = &small;
     uint32_t limited = ng_observe_sdk_storage(host, observe, &small);
@@ -105,9 +116,16 @@ int main(void) {
     uint32_t retired = ng_observe_sdk_storage(host, observe, &owner);
     if (retired != NG_STATUS_RESOURCE_RETIRED || !drained(&owner) || owner.observations != 1) return 3;
     printf("{\"observed\":%" PRIu64 ",\"charged\":%" PRIu64 ",\"released\":%" PRIu64
+           ",\"exact_limit\":%" PRIu64 ",\"exact_observed\":%" PRIu64
+           ",\"exact_charged\":%" PRIu64 ",\"exact_released\":%" PRIu64
+           ",\"short_limit\":%" PRIu64 ",\"short_status\":%" PRIu32
+           ",\"short_charged\":%" PRIu64 ",\"short_released\":%" PRIu64
            ",\"retained\":%" PRIu64 ",\"dropped\":%" PRIu64 ",\"limited\":%" PRIu32
            ",\"retired\":%" PRIu32 "}\n", atomic_load(&owner.observed), atomic_load(&owner.charged),
-           atomic_load(&owner.released), atomic_load(&owner.retained), atomic_load(&owner.dropped),
+           atomic_load(&owner.released), exact.limit, atomic_load(&exact.observed),
+           atomic_load(&exact.charged), atomic_load(&exact.released), short_by_one.limit, shortage,
+           atomic_load(&short_by_one.charged), atomic_load(&short_by_one.released),
+           atomic_load(&owner.retained), atomic_load(&owner.dropped),
            limited, retired);
     return 0;
 }

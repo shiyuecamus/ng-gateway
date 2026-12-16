@@ -18,6 +18,8 @@ sqlite = [
 [dependencies]
 ng-gateway-models.workspace = true
 async-trait.workspace = true
+hex.workspace = true
+sha2.workspace = true
 ng-gateway-runtime.workspace = true
 ng-gateway-sdk.workspace = true
 serde_json.workspace = true

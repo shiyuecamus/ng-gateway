@@ -475,6 +475,7 @@ mod tests {
         assert!(reviewed_mms_archive_dependency(adapter, &engine, &declared));
         let other_manifest = serde_json::json!({
             "id": "alternate-engineering-adapter",
+            "version":adapter.version,"features":adapter.features,
             "name": "ng-engineering-iec61850",
             "manifest_path": engine.join("unreviewed/Cargo.toml"),
             "dependencies": [],
@@ -696,6 +697,7 @@ mod tests {
         let fixture = serde_json::json!({
             "id": "path+file:///workspace/ng-gateway-engineering/opcua-codegen#test",
             "name": "ng-gateway-opcua-codegen",
+            "version":"1.0.0","features":{},
             "manifest_path": root.join("opcua-codegen/Cargo.toml"),
             "dependencies": [
                 {"name": "async-opcua-codegen", "req": "*", "kind": null,
@@ -704,8 +706,8 @@ mod tests {
                  "features": [], "uses_default_features": true, "optional": false}
             ],
             "targets": [
-                {"kind": ["lib"], "crate_types": ["lib"], "src_path": "src/lib.rs"},
-                {"kind": ["bin"], "crate_types": ["bin"], "src_path": "src/main.rs"}
+                {"name":"ng_gateway_opcua_codegen","edition":"2021","test":true,"doctest":true,"kind": ["lib"], "crate_types": ["lib"], "src_path": "src/lib.rs"},
+                {"name":"ng-gateway-opcua-codegen","edition":"2021","test":true,"doctest":false,"kind": ["bin"], "crate_types": ["bin"], "src_path": "src/main.rs"}
             ]
         });
         let accepted: Member = serde_json::from_value(fixture.clone())?;
@@ -735,12 +737,12 @@ mod tests {
             ),
             (
                 "targets",
-                serde_json::json!([{"kind": ["cdylib"], "crate_types": ["cdylib"], "src_path": "src/lib.rs"}]),
+                serde_json::json!([{"name":"ng_gateway_opcua_codegen","edition":"2021","test":false,"doctest":false,"kind": ["cdylib"], "crate_types": ["cdylib"], "src_path": "src/lib.rs"}]),
                 "library/CLI boundary",
             ),
             (
                 "targets",
-                serde_json::json!([{"kind": ["custom-build"], "crate_types": ["bin"], "src_path": "build.rs"}]),
+                serde_json::json!([{"name":"build-script-build","edition":"2021","test":false,"doctest":false,"kind": ["custom-build"], "crate_types": ["bin"], "src_path": "build.rs"}]),
                 "library/CLI boundary",
             ),
         ] {

@@ -1,7 +1,7 @@
 //! Bind mapping compilation, allocation and encoding to the independent Kafka readback.
 use self::lineage::History;
 use super::{distribution, number, total};
-use crate::verify::evidence::records;
+use crate::verify::{evidence::records, kafka::partitions::ROUTES};
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use chrono::DateTime;
 use serde_json::{json, Value};
@@ -12,8 +12,8 @@ use std::{
 
 mod broker;
 mod lineage;
-
-const ROUTES: [&str; 2] = ["a", "b"];
+pub(in crate::verify) mod round;
+pub(in crate::verify) mod scans;
 
 fn field(value: &Value, key: &str) -> AnyhowResult<u64> {
     value[key]
@@ -356,7 +356,7 @@ pub(in crate::verify) fn inspect(facts: &Value) -> AnyhowResult<Value> {
         .checked_add(5_000_000_000)
         .context("Warmup overflow")?;
     let end = start
-        .checked_add(20_000_000_000)
+        .checked_add(super::MEASUREMENT_NS)
         .context("Window overflow")?;
     let mut batches = BTreeMap::<u64, u64>::new();
     for row in base.iter().filter(|r| r["physical_observation"] == true) {
@@ -393,7 +393,7 @@ pub(in crate::verify) fn inspect(facts: &Value) -> AnyhowResult<Value> {
         last >= end && totals[0] > 0,
         "Missing complete steady window"
     );
-    let mut result = json!({"accepted_points":totals[0],"window_ns":20_000_000_000u64,"compile_latency_ns":distribution(compile)?,
+    let mut result = json!({"accepted_points":totals[0],"window_ns":super::MEASUREMENT_NS,"compile_latency_ns":distribution(compile)?,
         "compilation_source":if compiled{"activation"}else{"encoder"},"encode_latency_ns":distribution(elapsed)?,
         "allocation_count":totals[1],"allocated_bytes":totals[2],"copied_payload_bytes":totals[3],
         "observed_revisions":observed,"physical_records":physical,"newer_retained_observations":retained});
@@ -405,3 +405,11 @@ pub(in crate::verify) fn inspect(facts: &Value) -> AnyhowResult<Value> {
     }
     Ok(result)
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/mapped_delivery.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/mapping_history.rs"]
+mod history_tests;

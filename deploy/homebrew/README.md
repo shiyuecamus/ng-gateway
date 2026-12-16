@@ -30,7 +30,8 @@ deploy/homebrew/
 在仓库根目录执行：
 
 ```bash
-VERSION=0.0.0-boot ./deploy/homebrew/scripts/package-tarball.sh
+VERSION="$(cargo xtask package version | jq -er '.version')"
+./deploy/homebrew/scripts/package-tarball.sh
 ```
 
 产物：
@@ -51,13 +52,14 @@ VERSION=0.0.0-boot ./deploy/homebrew/scripts/package-tarball.sh
 
 ### 3) 生成 Homebrew Formula（Tap 仓库使用）
 
-生成脚本需要 Ruby。URL 可以包含查询串，SHA256 使用制品校验文件中的
-64 位十六进制值。
+生成 Formula 需要 Ruby、jq 和仓库固定的 Rust 工具链。脚本通过 `cargo xtask package version` 核对版本。两个 URL 的文件名分别包含不带 v 的产品版本和对应架构，URL 可带查询串。用每份实际归档的校验和，两个输入不可相互替代。
 
 ```bash
-URL_ARM64="https://github.com/<org>/<repo>/releases/download/0.0.0-boot/ng-gateway-0.0.0-boot-darwin-arm64.tar.gz" \
+VERSION="$(cargo xtask package version | jq -er '.version')"
+base="https://github.com/shiyuecamus/ng-gateway/releases/download/v$VERSION"
+URL_ARM64="$base/ng-gateway-$VERSION-darwin-arm64.tar.gz" \
 SHA256_ARM64="<sha256_arm64>" \
-URL_AMD64="https://github.com/<org>/<repo>/releases/download/0.0.0-boot/ng-gateway-0.0.0-boot-darwin-amd64.tar.gz" \
+URL_AMD64="$base/ng-gateway-$VERSION-darwin-amd64.tar.gz" \
 SHA256_AMD64="<sha256_amd64>" \
 ./deploy/homebrew/scripts/generate-formula.sh
 ```
@@ -182,7 +184,7 @@ tail -n 200 "$(brew --prefix)/var/log/ng-gateway.error.log"
 
 ## IEC 61850 原件校验器
 
-tarball 携带固定 libxml2 2.15.4 的自包含 `libexec/xmllint`、版权与 build manifest。打包需要 Python 3、CMake 和目标 C 工具链；官方原包必须通过固定 SHA-256。跨架构构建须提供 `XSD_VALIDATOR_CMAKE_TOOLCHAIN`，离线原包可通过 `XSD_VALIDATOR_SOURCE_ARCHIVE` 指定；实际 Mach-O 架构必须匹配目标，不会代用宿主制品。
+打包需要固定的 Rust 工具链、CMake 和目标 C 编译器。`cargo xtask package stage` 核对本次构建目录，随宿主和 14 个模块装入 libxml2 2.15.4 的 `libexec/xmllint`、版权及构建清单。官方原包须通过固定 SHA-256。跨架构构建指定 `XSD_VALIDATOR_CMAKE_TOOLCHAIN`，离线原包使用 `XSD_VALIDATOR_SOURCE_ARCHIVE`。脚本支持用 `OUT_DIR` 选择私有输出目录，拒绝覆盖已存在的归档或校验文件。
 
 Formula 在初次安装的配置中写入该包的绝对校验器路径。既有用户配置保持原值，升级后需将 `[general.engineering].validator_path` 明确设置为 Formula 的 `libexec/libexec/xmllint`，或用既有 `NG__GENERAL__ENGINEERING__VALIDATOR_PATH` 覆盖。原系统 `/usr/bin/xmllint` 的 2.9.x 不能通过原版 schema 的 whitespace／角色能力探针，会显示工程校验不可用；原件不会被改写或宽松解析。
 

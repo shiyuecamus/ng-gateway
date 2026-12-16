@@ -1,31 +1,56 @@
 //! Strict, bounded exchange with the independent runtime drivers.
-use super::{
-    benchmarks, bindings, cargo, cases, checkout, command, config, contracts, discovery, gateway,
-    native_build, performance, profiles, qualification, release, system, terminal,
-};
-use crate::{
-    sdk::contract,
-    verify::gateway::{admission, coverage, delivery, dirty, mapping, pairs, preparation, windows},
-    workspace_root,
-};
+use super::receipts::SUMMARY_LIMIT;
 use anyhow::{ensure, Context, Result as AnyhowResult};
+use ng_gateway_ui_manifest::{UiManifestDecoder, UiManifestLimits, UiTreeId, UiTreeSummary};
 use serde::{
-    de::{DeserializeOwned, Error as SerdeError, MapAccess, SeqAccess, Visitor},
-    Deserialize, Deserializer,
+    de::{
+        value::MapDeserializer, DeserializeOwned, Error as SerdeError, IgnoredAny, MapAccess,
+        SeqAccess, Visitor,
+    },
+    Deserialize, Deserializer, Serialize,
 };
-use serde_json::{Map, Value};
+use serde_json::{Map, Number, Value};
+use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     fmt::{Formatter, Result as FmtResult},
-    fs::File,
-    io::{self, BufRead, BufReader, Read},
+    fs::{File, Metadata, OpenOptions},
+    io::{self, BufRead, BufReader, Read, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
     str::from_utf8,
 };
+
+/// Stream original Cargo prefixes and complete sealed JSON into the same digest algorithm.
+#[derive(Default)]
+pub(crate) struct Transcript(Sha256);
+
+impl Write for Transcript {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Transcript {
+    pub(crate) fn finish(self) -> String {
+        hex::encode(self.0.finalize())
+    }
+}
 
 /// Preserve field uniqueness even for diagnostic and dynamically keyed reports.
 struct Unique(Value);
 
 struct UniqueVisitor;
+
+/// Reader-backed JSON never borrows input strings. With arbitrary_precision,
+/// serde_json can still supply its own static key for a numeric token.
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct Member<'a>(#[serde(borrow)] Cow<'a, str>);
 
 impl<'de> Deserialize<'de> for Unique {
     fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
@@ -64,23 +89,72 @@ impl<'de> Visitor<'de> for UniqueVisitor {
     }
     fn visit_map<A: MapAccess<'de>>(self, mut values: A) -> Result<Unique, A::Error> {
         let mut map = Map::new();
-        while let Some((key, Unique(item))) = values.next_entry::<String, Unique>()? {
+        while let Some(Member(field)) = values.next_key()? {
+            let key = match field {
+                Cow::Borrowed(tag) => {
+                    let token = values.next_value::<String>()?;
+                    if !map.is_empty() || values.next_key::<IgnoredAny>()?.is_some() {
+                        return Err(A::Error::custom("Ambiguous JSON number"));
+                    }
+                    // Let Number authenticate the codec's key and literal. No
+                    // input-supplied member can enter this branch.
+                    let entry = std::iter::once((tag, token));
+                    let number = Number::deserialize(MapDeserializer::<_, A::Error>::new(entry))?;
+                    if !number.as_f64().is_some_and(f64::is_finite) {
+                        return Err(A::Error::custom("Non-finite JSON number"));
+                    }
+                    return Ok(Unique(Value::Number(number)));
+                }
+                Cow::Owned(key) => key,
+            };
+            // A later typed decoding step must not reinterpret an actual object
+            // as one of serde_json's in-band number or raw-value representations.
+            if matches!(
+                key.as_str(),
+                "$serde_json::private::Number" | "$serde_json::private::RawValue"
+            ) {
+                return Err(A::Error::custom("Reserved JSON member in evidence"));
+            }
             if map.contains_key(&key) {
                 return Err(A::Error::custom(format!("Duplicate input field: {key}")));
             }
-            map.insert(key, item);
+            map.insert(key, values.next_value::<Unique>()?.0);
         }
         Ok(Unique(Value::Object(map)))
     }
 }
 
+/// Borrow a canonical digest without retaining the entire report.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct Fingerprint<'a>(&'a str);
+
+impl<'a, 'de: 'a> Deserialize<'de> for Fingerprint<'a> {
+    fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        let text = <&'de str>::deserialize(input)?;
+        if !crate::build_artifacts::is_sha256(text) {
+            return Err(D::Error::custom("Missing canonical SHA-256"));
+        }
+        Ok(Self(text))
+    }
+}
+
+impl<'a> From<Fingerprint<'a>> for &'a str {
+    fn from(value: Fingerprint<'a>) -> Self {
+        value.0
+    }
+}
+
+impl<'a> TryFrom<&'a Value> for Fingerprint<'a> {
+    type Error = anyhow::Error;
+    fn try_from(value: &'a Value) -> AnyhowResult<Self> {
+        Self::deserialize(value).context("Missing canonical SHA-256")
+    }
+}
+
 pub(crate) fn valid_hash(value: &Value) -> bool {
-    value.as_str().is_some_and(|text| {
-        text.len() == 64
-            && text
-                .bytes()
-                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-    })
+    value
+        .as_str()
+        .is_some_and(crate::build_artifacts::is_sha256)
 }
 
 pub(crate) fn decode<T: DeserializeOwned>(stream: impl Read) -> AnyhowResult<T> {
@@ -91,19 +165,122 @@ pub(crate) fn decode<T: DeserializeOwned>(stream: impl Read) -> AnyhowResult<T> 
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ROW: u64 = 1024 * 1024;
 
-pub(super) fn read_json<T: DeserializeOwned>(path: &Path) -> AnyhowResult<T> {
-    let stream = File::open(path)?;
+/// Pin a bounded regular file. Never block on a substituted FIFO or follow a link.
+fn open_input(path: &Path, limit: u64) -> AnyhowResult<(File, Metadata)> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| format!("Open evidence {}", path.display()))?;
+    let metadata = file.metadata()?;
     ensure!(
-        stream.metadata()?.len() <= MAX_BYTES,
-        "Oversized JSON input: {}",
+        metadata.is_file() && metadata.len() <= limit,
+        "Oversized or non-regular evidence: {}",
         path.display()
     );
-    decode(BufReader::new(stream.take(MAX_BYTES + 1)))
-        .with_context(|| format!("Decode {}", path.display()))
+    Ok((file, metadata))
+}
+
+/// Reject a same-length replacement as well as an in-place write during streaming.
+fn unchanged(path: &Path, before: &Metadata) -> AnyhowResult<()> {
+    let after = path.symlink_metadata()?;
+    let identity = |m: &Metadata| {
+        (
+            m.dev(),
+            m.ino(),
+            m.len(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
+        )
+    };
+    ensure!(
+        after.is_file() && identity(before) == identity(&after),
+        "Evidence changed during read: {}",
+        path.display()
+    );
+    Ok(())
+}
+
+/// Original manifest lines bind the portable file inventory to the externally selected UI.
+#[derive(Serialize, Deserialize)]
+#[serde(transparent)]
+pub(super) struct UiManifest(String);
+
+impl UiManifest {
+    pub(super) fn read(store: &Path, tree: UiTreeId) -> AnyhowResult<Self> {
+        let path = store.join(format!("manifests/{tree}.jsonl"));
+        ensure!(
+            path.canonicalize()? == path,
+            "Redirected selected UI manifest"
+        );
+        let limit = UiManifestLimits::default().max_manifest_bytes as u64;
+        let (file, metadata) = open_input(&path, limit)?;
+        let mut lines = String::new();
+        file.take(metadata.len() + 1).read_to_string(&mut lines)?;
+        ensure!(
+            lines.len() as u64 == metadata.len(),
+            "Incomplete selected UI manifest"
+        );
+        unchanged(&path, &metadata)?;
+        Ok(Self(lines))
+    }
+
+    /// Reconstruct the independent verify-ui transcript from the selected object.
+    pub(super) fn transcript(summary: UiTreeSummary) -> String {
+        format!(
+            "UI {} verified: {} files, {} content bytes\n",
+            summary.id, summary.files, summary.bytes
+        )
+    }
+
+    pub(super) fn verify(&self, expected: UiTreeId) -> AnyhowResult<UiTreeSummary> {
+        let mut lines = self.0.split_inclusive('\n');
+        let mut decoder = UiManifestDecoder::new(
+            lines.next().context("Missing UI manifest")?.as_bytes(),
+            expected,
+            UiManifestLimits::default(),
+        )?;
+        for line in lines {
+            decoder.entry(line.as_bytes())?;
+        }
+        let summary = decoder.finish()?;
+        ensure!(summary.id == expected, "Substituted UI tree");
+        Ok(summary)
+    }
+}
+
+/// Authenticate the exact bytes to be decoded. The seal comes from a different job.
+pub(super) fn read_sealed_summary(path: &Path, expected: &str) -> AnyhowResult<Value> {
+    ensure!(
+        crate::build_artifacts::is_sha256(expected) && path.canonicalize()? == path,
+        "Invalid qualification identity or path"
+    );
+    let (mut file, metadata) = open_input(path, SUMMARY_LIMIT)?;
+    let mut original = vec![0; usize::try_from(metadata.len())?];
+    file.read_exact(&mut original)?;
+    ensure!(
+        hex::encode(Sha256::digest(&original)) == expected,
+        "{} differs from its workflow output",
+        path.display()
+    );
+    let record = decode(original.as_slice())
+        .with_context(|| format!("Decode authenticated artifact {}", path.display()))?;
+    unchanged(path, &metadata)?;
+    Ok(record)
+}
+
+pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> AnyhowResult<T> {
+    let (stream, metadata) = open_input(path, MAX_BYTES)?;
+    let result = decode(BufReader::new(stream.take(metadata.len() + 1)))
+        .with_context(|| format!("Decode {}", path.display()))?;
+    unchanged(path, &metadata)?;
+    Ok(result)
 }
 
 /// Never allocate a whole trace. Enforce a bound on a growing file and each individual record.
-pub(super) fn records(
+pub(crate) fn records(
     path: &Path,
     visit: impl FnMut(usize, &str) -> AnyhowResult<()>,
 ) -> AnyhowResult<()> {
@@ -116,13 +293,7 @@ pub(super) fn bounded_records(
     row_limit: u64,
     mut visit: impl FnMut(usize, &str) -> AnyhowResult<()>,
 ) -> AnyhowResult<()> {
-    let file = File::open(path).with_context(|| format!("Read {}", path.display()))?;
-    let metadata = file.metadata()?;
-    ensure!(
-        metadata.is_file() && metadata.len() <= byte_limit,
-        "Oversized trace: {}",
-        path.display()
-    );
+    let (file, metadata) = open_input(path, byte_limit)?;
     let mut stream = BufReader::new(file);
     let mut row = Vec::new();
     let (mut line, mut bytes) = (0, 0u64);
@@ -148,172 +319,67 @@ pub(super) fn bounded_records(
         "Trace changed while being consumed: {}",
         path.display()
     );
-    Ok(())
+    unchanged(path, &metadata)
 }
 
-pub(super) fn evaluate() -> AnyhowResult<()> {
-    let mut payload = Vec::new();
-    io::stdin()
-        .lock()
-        .take(MAX_BYTES + 1)
-        .read_to_end(&mut payload)?;
-    ensure!(
-        payload.len() as u64 <= MAX_BYTES,
-        "Oversized evidence request"
-    );
-    let mut request: Value = decode(&payload[..])?;
-    let facts = &request["payload"];
-    let suite = || facts["suite"].as_str().context("Missing suite");
-    let result = match request["operation"]
-        .as_str()
-        .context("Missing verifier operation")?
-    {
-        "terminal" => terminal::outcome(facts),
-        "case" => Ok(Value::Bool(cases::passed(
-            &terminal::log(Path::new(
-                facts["path"].as_str().context("Missing case log")?,
-            ))?,
-            facts["name"].as_str().context("Missing name")?,
-        ))),
-        "checkout" => checkout::current(&workspace_root()?.canonicalize()?),
-        "ui_sources" => checkout::materialized(
-            &workspace_root()?.canonicalize()?.join("ng-gateway-ui"),
-            true,
-        ),
-        "host_entries" => Ok(serde_json::to_value(checkout::inputs(
-            &workspace_root()?.canonicalize()?,
-            false,
-        )?)?),
-        "public_command" => command::inspect(&workspace_root()?.canonicalize()?, facts),
-        "public_cases" => command::cases(&workspace_root()?.canonicalize()?, facts),
-        "release_inputs" => release::inspect(&workspace_root()?.canonicalize()?, facts),
-        "native_build" => native_build::selection(&workspace_root()?.canonicalize()?, facts),
-        "profiler_units" => performance::profilers(&workspace_root()?, facts),
-        "component_trials" => {
-            performance::summarize(serde_json::from_value(request["payload"].take())?)
+#[cfg(test)]
+mod tests {
+    use super::{bounded_records, decode, read_json};
+    use anyhow::Result as AnyhowResult;
+    use serde_json::Value;
+    use std::{fs, os::unix::fs::symlink};
+
+    /// Feature unification must not turn durations into maps or allow a record
+    /// to impersonate a scalar through a serializer's internal representation.
+    #[test]
+    fn decimal_durations_and_literal_object_keys_stay_distinct() -> AnyhowResult<()> {
+        let raw = br#"{"elapsed_seconds":0.010328541,"count":18446744073709551615,"series":[1.25,3e-4,-2.875]}"#;
+        let sample: Value = decode(raw.as_slice())?;
+        assert_eq!(sample["elapsed_seconds"].as_f64(), Some(0.010328541));
+        assert_eq!(sample["count"].as_u64(), Some(u64::MAX));
+        assert_eq!(sample["series"][0].as_f64(), Some(1.25));
+        assert_eq!(sample["series"][1].as_f64(), Some(0.0003));
+        assert_eq!(sample["series"][2].as_f64(), Some(-2.875));
+        assert_eq!(decode::<f64>(b"1.25".as_slice())?, 1.25);
+        assert!(decode::<u64>(b"18446744073709551616".as_slice()).is_err());
+        assert!(decode::<f64>(b"1e999".as_slice()).is_err());
+        for invalid in [
+            r#"{"nested":{"sample":1.25,"samp\u006ce":3.0}}"#,
+            r#"{"$serde_json::private::Number":"1.25"}"#,
+            r#"{"duration":{"\u0024serde_json::private::Number":"0.1"}}"#,
+            r#"{"$serde_json::private::RawValue":"true"}"#,
+            r#"{"samples":[1.0,{"value":1,"value":2}]}"#,
+        ] {
+            assert!(
+                decode::<Value>(invalid.as_bytes()).is_err(),
+                "Accepted {invalid}"
+            );
         }
-        "mapping_product" => cargo::mapping_executable(&workspace_root()?, facts),
-        "cargo_events" => Ok(Value::Array(cargo::events(Path::new(
-            facts["path"].as_str().context("Missing Cargo stream")?,
-        ))?)),
-        "cargo_targets" => cargo::selected(&workspace_root()?, facts),
-        "cargo_binaries" => Ok(serde_json::to_value(cargo::programs(
-            facts["events"].as_array().context("Missing events")?,
-            Path::new(facts["outputs"].as_str().context("Missing binary path")?),
-        )?)?),
-        "cargo_libraries" => cargo::libraries(
-            &workspace_root()?,
-            facts["events"].as_array().context("Missing events")?,
-            Path::new(facts["outputs"].as_str().context("Missing cdylib path")?),
-            &facts["recorded"],
-        ),
-        "selectors" => discovery::discover(request["payload"]["scopes"].take()),
-        "config_templates" => Ok(config::templates()),
-        "config_verify" => config::verify(facts),
-        "config_artifacts" => config::executables(facts),
-        "config_parser" => config::parser(facts),
-        "config_cases" => config::cases(Path::new(
-            facts["log"].as_str().context("Missing config test log")?,
-        )),
-        "wire_roots" => contracts::rules(),
-        "wire_obligations" => contracts::obligations(&facts["observed"]),
-        "wire_outputs" => contracts::outputs(facts),
-        "compiler_case" => contracts::compiler(facts),
-        "candidate_only" => pairs::limited(facts),
-        "preparation_pairs" => pairs::preparation(request["payload"].take()),
-        "lifecycle_rate" => pairs::lifecycle(facts),
-        "comparison" => pairs::compare(&workspace_root()?, request["payload"].take()),
-        "zero_rules" => pairs::zero(facts),
-        "zero_policy" => pairs::validate_policy(&facts["policy"], true).map(|()| Value::Null),
-        "external" => system::external(suite()?, &facts["external"]),
-        "cohort" => system::cohort(&facts["files"]),
-        "browser" => system::browser(facts),
-        "installation" => system::installation(&facts["recorded"]),
-        "service" => system::service(&facts["recorded"]),
-        "suite" => system::evaluate(suite()?, &facts["report"]),
-        "clippy_commands" => Ok(serde_json::to_value(profiles::commands())?),
-        "clippy_profiles" => profiles::inspect(
-            &workspace_root()?,
-            Path::new(
-                facts["directory"]
-                    .as_str()
-                    .context("Missing profile directory")?,
-            ),
-            true,
-        ),
-        "gateway_coverage" => coverage::verify(
-            &workspace_root()?,
-            suite()?,
-            &facts["results"],
-            facts["qualification"] == true,
-        ),
-        "sdk_consumers" => contract::consumers(
-            &facts["rows"],
-            &facts["index"],
-            &facts["children"],
-            Some(&facts["inputs"]),
-        ),
-        "dirty" => dirty::measure(facts),
-        "delivery" => delivery::measure(facts),
-        "preparation" => preparation::measure(facts),
-        "mapping" => mapping::inspect(facts),
-        "measurement_end" => terminal::measurement_end(facts),
-        "collector" => admission::observe(facts),
-        "retry" => admission::retry(facts),
-        "release_totals" => terminal::totals(Path::new(
-            facts["directory"]
-                .as_str()
-                .context("Missing Release work directory")?,
-        )),
-        "quality_observation" => terminal::ui(facts),
-        "window_proof" => windows::capture(facts),
-        "cargo_prefix" => Ok(serde_json::to_value(cargo::build_prefix(
-            Path::new(
-                facts["stdout"]
-                    .as_str()
-                    .context("Missing Cargo test stream")?,
-            ),
-            Path::new(
-                facts["events"]
-                    .as_str()
-                    .context("Missing Cargo events path")?,
-            ),
-        )?)?),
-        "benchmark_commands" => Ok(serde_json::to_value(benchmarks::commands())?),
-        "benchmark_profiles" => benchmarks::inspect(
-            &workspace_root()?,
-            Path::new(
-                facts["directory"]
-                    .as_str()
-                    .context("Missing benchmark directory")?,
-            ),
-        ),
-        "inventory" => {
-            let mut result = bindings::inventory();
-            result["sdk"] = contract::identity(&workspace_root()?)?;
-            Ok(result)
+        Ok(())
+    }
+
+    /// A path alias cannot attest the bytes of a different job.
+    #[test]
+    fn redirected_result_and_incomplete_rows_are_rejected() -> AnyhowResult<()> {
+        let root = tempfile::tempdir()?;
+        let file = root.path().join("source.json");
+        let redirected = root.path().join("terminal.json");
+        fs::write(&file, b"{\"passed\":true}\n")?;
+        symlink(&file, &redirected)?;
+        assert!(read_json::<Value>(&file)?["passed"] == true);
+        assert!(read_json::<Value>(&redirected).is_err());
+        assert!(bounded_records(&redirected, 128, 32, |_, _| Ok(())).is_err());
+        for original in [b"123456789\n".as_slice(), b"12345678", b"\xff\n"] {
+            fs::write(&file, original)?;
+            assert!(bounded_records(&file, 128, 8, |_, _| Ok(())).is_err());
         }
-        "bindings" => bindings::verify(&workspace_root()?.canonicalize()?),
-        "source_observations" => bindings::observations(&workspace_root()?.canonicalize()?, facts),
-        "claims" => qualification::claims(
-            facts["command"].as_str().context("Missing command")?,
-            &facts["report"],
-        ),
-        "structure" => qualification::structure(&facts["result"], &facts["current"], suite()?)
-            .map(|()| Value::Null),
-        "quality" => qualification::quality(&facts["result"]).map(|()| Value::Null),
-        "completion" => qualification::finish(&workspace_root()?, &facts["result"], suite()?)
-            .map(|()| Value::Null),
-        "architecture" => qualification::architecture(
-            &facts["report"],
-            facts["strict"]
-                .as_bool()
-                .context("Unknown architecture mode")?,
-        )
-        .map(|()| Value::Null),
-        "gateway" => gateway::observe(serde_json::from_value(request["payload"].take())?),
-        other => anyhow::bail!("Unknown verifier operation {other}"),
-    }?;
-    serde_json::to_writer(io::stdout().lock(), &result)?;
-    Ok(())
+        fs::write(&file, b"{\"a\":1,\"a\":2}")?;
+        assert!(read_json::<Value>(&file).is_err());
+        fs::write(&file, b"1234567\n")?;
+        bounded_records(&file, 8, 8, |n, row| {
+            assert_eq!((n, row), (1, "1234567"));
+            Ok(())
+        })?;
+        Ok(())
+    }
 }

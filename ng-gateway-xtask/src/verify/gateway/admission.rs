@@ -1,11 +1,18 @@
 //! Require raw physical evidence before discarding either side of a comparison.
-use super::{number, total};
+use super::{
+    attempts::{Admission, PAIRS},
+    number,
+    reference::Shape,
+    total,
+};
 use crate::verify::{
     abi::digest,
     evidence::{decode, read_json, records, valid_hash},
-    terminal,
+    terminal::{self, TerminalState},
+    Comparison,
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -61,19 +68,25 @@ fn cycles(file: &Path, channels: &BTreeSet<u64>) -> AnyhowResult<BTreeMap<(u64, 
     Ok(found)
 }
 
-pub(in crate::verify) fn observe(facts: &Value) -> AnyhowResult<Value> {
-    let dir = Path::new(
-        facts["directory"]
-            .as_str()
-            .context("Missing collector samples")?,
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Counters {
+    Normal,
+    CollectorFailure,
+    Silence,
+}
+
+pub(super) fn collect(dir: &Path, channels: &BTreeSet<u64>, mode: Counters) -> AnyhowResult<Value> {
+    ensure!(
+        !channels.contains(&0) && !channels.is_empty(),
+        "Invalid collector channel"
     );
-    let channels = serde_json::from_value(facts["channels"].clone())?;
     let first = dir.join("start.prom");
     let last = dir.join("end.prom");
-    let start = cycles(&first, &channels)?;
-    let end = cycles(&last, &channels)?;
+    let start = cycles(&first, channels)?;
+    let end = cycles(&last, channels)?;
     let sha = json!({"start":digest(&first)?,"end":digest(&last)?});
-    if facts["mode"] == "silence" {
+    if mode == Counters::Silence {
         ensure!(
             start == end && channels.len() == 1,
             "Baseline made progress in the measuring window"
@@ -95,12 +108,11 @@ pub(in crate::verify) fn observe(facts: &Value) -> AnyhowResult<Value> {
         })?;
         ensure!(reads > 0, "No physical baseline reads");
         let work = dir.parent().context("No worker directory")?;
-        let state: Value = read_json(&work.join("baseline-terminal.json"))?;
+        let state: Value = read_json(&work.join("terminal.json"))?;
         let reason = SILENCE;
-        let log = work.join("baseline.stderr");
+        let log = work.join("actor.stderr");
         ensure!(
-            terminal::outcome(&state)? == "FAILED"
-                && state["state"] == "FAILED"
+            TerminalState::read_command(&state)? == TerminalState::Failed
                 && state["exit_code"] == 1
                 && state["stderr"]["sha256"] == digest(&log)?
                 && terminal::log(&log)?.lines().any(|s| s == reason),
@@ -108,9 +120,12 @@ pub(in crate::verify) fn observe(facts: &Value) -> AnyhowResult<Value> {
         );
         let mut hashes = BTreeMap::new();
         for path in [
-            work.join("baseline-terminal.json"),
+            work.join("terminal.json"),
             log,
             work.join("relay-terminal.json"),
+            work.join("relay-ready.json"),
+            work.join("schedule.json"),
+            dir.join("channel-1-applied.json"),
             first,
             last,
             trace,
@@ -124,14 +139,10 @@ pub(in crate::verify) fn observe(facts: &Value) -> AnyhowResult<Value> {
             );
         }
         return Ok(
-            json!({"state":"FAILED","exit_code":1,"detail":reason,"successful_collector_cycles_at_start":successes,"successful_collector_cycles_at_end":successes,"raw_sha256":hashes}),
+            json!({"state":"FAILED","exit_code":1,"detail":reason,"real_modbus_reads":reads,"successful_collector_cycles_at_start":successes,"successful_collector_cycles_at_end":successes,"raw_sha256":hashes}),
         );
     }
-    let failure = facts["mode"] == "collector_failure";
-    ensure!(
-        failure || facts["mode"] == "normal",
-        "Invalid collector contract"
-    );
+    let failure = mode == Counters::CollectorFailure;
     let mut deltas = [0; 3];
     for (key, value) in start {
         let change = end[&key]
@@ -154,92 +165,93 @@ pub(in crate::verify) fn observe(facts: &Value) -> AnyhowResult<Value> {
     Ok(json!({"success":deltas[0],"failed":deltas[1],"timeout":deltas[2],"scrapes_sha256":sha}))
 }
 
-const SILENCE: &str =
+pub(super) const SILENCE: &str =
     "Error: Timed out waiting for an actual held-register response from the original peer";
 
-fn admitted(kind: &str, baseline: &Value) -> bool {
-    let raw = &baseline["raw_sha256"];
-    let required: &[&str] = if kind == "input_loss" {
-        &[
-            "baseline-terminal.json",
-            "baseline.stderr",
-            "relay-terminal.json",
-            "start.prom",
-            "end.prom",
-            "channel-1-peer.jsonl",
-        ]
-    } else {
-        &[
-            "relay-terminal.json",
-            "relay-ready.json",
-            "baseline-terminal.json",
-            "baseline.json",
-            "ingress.tsv",
-        ]
-    };
-    if baseline["state"] != "FAILED"
-        || !raw
-            .as_object()
-            .is_some_and(|rows| rows.len() == required.len())
-        || !required.iter().all(|&key| valid_hash(&raw[key]))
-    {
-        return false;
+impl Admission {
+    pub(super) fn required(self) -> &'static [&'static str] {
+        match self {
+            Self::Silence => &[
+                "terminal.json",
+                "actor.stderr",
+                "schedule.json",
+                "relay-terminal.json",
+                "relay-ready.json",
+                "start.prom",
+                "end.prom",
+                "channel-1-applied.json",
+                "channel-1-peer.jsonl",
+            ],
+            Self::Collector => &[
+                "relay-terminal.json",
+                "relay-ready.json",
+                "terminal.json",
+                "schedule.json",
+                "ingress.tsv",
+            ],
+        }
     }
-    if kind == "input_loss" {
-        return baseline["exit_code"] == 1
-            && baseline["detail"] == SILENCE
-            && baseline["successful_collector_cycles_at_start"]
-                .as_u64()
-                .is_some_and(|count| {
-                    count > 0 && baseline["successful_collector_cycles_at_end"] == count
-                });
+
+    pub(super) fn admitted(self, baseline: &Value) -> bool {
+        let raw = &baseline["raw_sha256"];
+        let required = self.required();
+        if baseline["state"] != "FAILED"
+            || !raw
+                .as_object()
+                .is_some_and(|rows| rows.len() == required.len())
+            || !required.iter().all(|&key| valid_hash(&raw[key]))
+        {
+            return false;
+        }
+        if self == Self::Silence {
+            return baseline["exit_code"] == 1
+                && baseline["real_modbus_reads"]
+                    .as_u64()
+                    .is_some_and(|v| v > 0)
+                && baseline["detail"] == SILENCE
+                && baseline["successful_collector_cycles_at_start"]
+                    .as_u64()
+                    .is_some_and(|count| {
+                        count > 0 && baseline["successful_collector_cycles_at_end"] == count
+                    });
+        }
+        let collectors = &baseline["collectors"];
+        let scrapes = &collectors["scrapes_sha256"];
+        baseline["exit_code"] == 0
+            && collectors["success"].as_u64().is_some_and(|n| n > 0)
+            && collectors["failed"].is_u64()
+            && collectors["timeout"].is_u64()
+            && (collectors["failed"] != 0 || collectors["timeout"] != 0)
+            && valid_hash(&scrapes["start"])
+            && valid_hash(&scrapes["end"])
+            && baseline["real_modbus_reads"]
+                .as_array()
+                .is_some_and(|reads| {
+                    !reads.is_empty()
+                        && reads.iter().all(|row| {
+                            row["reads"].as_u64().is_some_and(|n| n > 0)
+                                && valid_hash(&row["trace_sha256"])
+                        })
+                })
     }
-    let collectors = &baseline["collectors"];
-    let scrapes = &collectors["scrapes_sha256"];
-    baseline["exit_code"] == 0
-        && collectors["success"].as_u64().is_some_and(|n| n > 0)
-        && collectors["failed"].is_u64()
-        && collectors["timeout"].is_u64()
-        && (collectors["failed"] != 0 || collectors["timeout"] != 0)
-        && valid_hash(&scrapes["start"])
-        && valid_hash(&scrapes["end"])
-        && baseline["real_modbus_reads"]
-            .as_array()
-            .is_some_and(|reads| {
-                !reads.is_empty()
-                    && reads.iter().all(|row| {
-                        row["reads"].as_u64().is_some_and(|n| n > 0)
-                            && valid_hash(&row["trace_sha256"])
-                    })
-            })
 }
 
-fn cause(shape: &Value, suite: &str) -> Option<&'static str> {
-    let eligible = shape["scope"] == "fixed_dirty" && shape["changed"] == 100;
-    if eligible && shape["points"] == 10_000 {
-        Some("input_loss")
-    } else if eligible && shape["points"] == 1000 && suite != "lifecycle" {
-        Some("collector_failure")
-    } else {
-        None
-    }
-}
-
-pub(super) fn discarded(rows: &[Value], suite: &str) -> AnyhowResult<()> {
+pub(super) fn discarded(rows: &[Value], suite: Comparison) -> AnyhowResult<()> {
     let mut seen = BTreeSet::new();
     let mut traces = BTreeSet::new();
     for row in rows {
-        for (field, code) in [
-            ("discarded_baseline_input_loss", "input_loss"),
-            ("discarded_original_collector_failure", "collector_failure"),
-        ] {
+        let allowed = Admission::for_shape(suite, Shape::deserialize(row)?);
+        let mut replaced = [0u64; PAIRS];
+        for code in [Admission::Silence, Admission::Collector] {
+            let field = code.field();
             let Some(discarded) = row.get(field) else {
                 continue;
             };
             let attempts = discarded.as_array().context("Missing discarded trials")?;
             ensure!(
-                !attempts.is_empty() && cause(row, suite) == Some(code),
-                "Misapplied replacement for {suite}/{}: {field}",
+                !attempts.is_empty() && allowed == Some(code),
+                "Misapplied replacement for {}/{}: {field}",
+                suite.name(),
                 row["points"]
             );
             let mut previous = 0;
@@ -247,7 +259,7 @@ pub(super) fn discarded(rows: &[Value], suite: &str) -> AnyhowResult<()> {
             for item in attempts {
                 let pair = item["pair"]
                     .as_u64()
-                    .filter(|n| (1..=5).contains(n))
+                    .filter(|n| (1..=PAIRS as u64).contains(n))
                     .context("Invalid replacement pair")?;
                 let attempt = item["attempt"]
                     .as_u64()
@@ -255,17 +267,17 @@ pub(super) fn discarded(rows: &[Value], suite: &str) -> AnyhowResult<()> {
                 let failed = &item["baseline"];
                 let candidate = &item["candidate"];
                 ensure!(
-                    admitted(code, failed)
+                    code.admitted(failed)
                         && pair >= previous
                         && attempt == if pair == previous { last + 1 } else { 1 }
                         && item["order"] == row["pairs"][pair as usize - 1]["order"]
                         && candidate["state"] == "PASSED"
                         && seen.insert(
-                            failed["raw_sha256"]["baseline-terminal.json"]
+                            failed["raw_sha256"]["terminal.json"]
                                 .as_str()
                                 .context("No terminal")?
                         )
-                        && seen.len() <= 5,
+                        && seen.len() <= PAIRS,
                     "Invalid or repeated discarded baseline: {} pair {pair} attempt {attempt}",
                     row["points"]
                 );
@@ -278,8 +290,22 @@ pub(super) fn discarded(rows: &[Value], suite: &str) -> AnyhowResult<()> {
                         "Repeated discarded candidate: {pair}/{attempt}/{key}"
                     );
                 }
+                replaced[pair as usize - 1] = attempt;
                 previous = pair;
                 last = attempt;
+            }
+        }
+        if let Some(pairs) = row.get("pairs") {
+            for (i, pair) in pairs
+                .as_array()
+                .context("Missing scored attempts")?
+                .iter()
+                .enumerate()
+            {
+                ensure!(
+                    replaced.get(i).is_some_and(|n| pair["attempt"] == *n + 1),
+                    "Dirty replay omitted a registered replacement"
+                );
             }
         }
     }
@@ -307,31 +333,4 @@ pub(super) fn discarded(rows: &[Value], suite: &str) -> AnyhowResult<()> {
         }
     }
     Ok(())
-}
-
-pub(in crate::verify) fn retry(facts: &Value) -> AnyhowResult<Value> {
-    let shape = &facts["shape"];
-    let suite = facts["suite"].as_str().context("Missing retry contract")?;
-    ensure!(
-        matches!(suite, "collection" | "lifecycle" | "foundation"),
-        "Invalid retry comparison"
-    );
-    let allowed = cause(shape, suite);
-    let Some(results) = facts.get("results") else {
-        return Ok(json!(allowed));
-    };
-    let baseline = &results["baseline"];
-    let verified = allowed.is_some_and(|kind| admitted(kind, baseline))
-        && results["candidate"]["state"] == "PASSED";
-    let replay = facts["replay"].as_bool().context("Missing mode")?;
-    let prior = facts["recorded"]
-        .as_bool()
-        .context("Missing recorded rejection")?;
-    let used = facts["used"].as_u64().context("No retry counter")?;
-    let limit = facts["limit"].as_u64().context("Missing retry cap")?;
-    ensure!(
-        limit == 5 && used <= limit && (!prior || replay && verified),
-        "Recorded baseline input loss no longer matches the executed pair"
-    );
-    Ok(json!(prior || (!replay && verified && used < limit)))
 }

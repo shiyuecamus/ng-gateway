@@ -1,25 +1,43 @@
 //! Evaluate the samples produced by real hosts, independent peers and broker clients.
-use super::evidence::{read_json, records};
+use super::evidence::{decode, records};
 use anyhow::{ensure, Context, Result as AnyhowResult};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    ops::Range,
-    path::{Path, PathBuf},
-};
+use std::ops::Range;
 
+mod acquisition;
 pub(super) mod admission;
+mod assembly;
+mod attempts;
+mod cohort;
 pub(super) mod coverage;
 pub(super) mod delivery;
 pub(super) mod dirty;
+pub(super) mod driver;
+pub(super) mod history;
 mod ingress;
 pub(super) mod mapping;
+mod matrix;
+mod method;
 mod monitor;
+mod mqtt;
 mod native;
+mod observation;
 pub(super) mod pairs;
 pub(super) mod preparation;
+mod queues;
+mod reference;
+pub(super) mod resume;
+mod retained;
+mod review;
+mod rounds;
+mod samples;
+pub(super) mod sdk_mapping;
+mod shutdown;
 mod snapshot;
+mod staging;
+mod thermal;
+mod trials;
 
 #[derive(Deserialize)]
 struct ReferenceProtocol {
@@ -28,24 +46,37 @@ struct ReferenceProtocol {
 }
 impl ReferenceProtocol {
     fn read() -> AnyhowResult<Self> {
-        read_json(
-            &PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("verification/performance/archive/observer-protocol.json"),
+        decode(
+            include_bytes!("../../../verification/performance/archive/observer-protocol.json")
+                .as_slice(),
         )
     }
 }
 pub(super) mod windows;
+pub(super) mod workbook;
 
 const SECOND: u64 = 1_000_000_000;
+const MEASUREMENT_NS: u64 = 20 * SECOND;
+/// Function code 03 can return at most 125 holding registers in one response.
+const HOLDING_REGISTERS_PER_READ: u32 = 125;
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Ord, PartialOrd)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Role {
     Baseline,
     Candidate,
 }
 
-#[derive(Clone, Copy, Deserialize)]
+impl Role {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Baseline => "baseline",
+            Self::Candidate => "candidate",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
 pub(super) struct Window {
     warmup_seconds: u64,
     measurement_seconds: u64,
@@ -68,38 +99,6 @@ impl Window {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub(super) enum Observation {
-    Ingress {
-        path: PathBuf,
-        window: Window,
-    },
-    MappingProfile {
-        path: PathBuf,
-    },
-    Monitor {
-        directory: PathBuf,
-        role: Role,
-        clients: usize,
-        window: Window,
-    },
-    Snapshot {
-        directory: PathBuf,
-        devices: [u64; 2],
-        role: Role,
-        window: Window,
-    },
-    Native {
-        path: PathBuf,
-        role: Role,
-        points: u64,
-        window: Window,
-        ingress: Value,
-        installed: bool,
-    },
-}
-
 fn number(field: &str) -> AnyhowResult<u64> {
     ensure!(
         !field.is_empty() && field.len() <= 20 && field.bytes().all(|c| c.is_ascii_digit()),
@@ -117,87 +116,15 @@ fn distribution(mut values: Vec<u64>) -> AnyhowResult<Value> {
     )
 }
 
-fn mapping_profile(path: &Path) -> AnyhowResult<Value> {
-    const STAGES: [&str; 3] = ["compile_ns", "materialize_input_ns", "apply_ns"];
-    let mut samples = BTreeMap::new();
-    let mut seen = BTreeSet::new();
-    records(path, |line, text| {
-        if line == 1 {
-            ensure!(
-                text == "points,trial,iteration,compile_ns,materialize_input_ns,apply_ns",
-                "Unexpected SDK mapping measurement columns"
-            );
-            return Ok(());
-        }
-        let mut columns = text.split(',');
-        let mut next = || number(columns.next().context("Missing SDK mapping column")?);
-        let coordinate = (next()?, next()?, next()?);
-        let (points, trial, iteration) = coordinate;
-        ensure!(
-            matches!(points, 1 | 100 | 1000)
-                && (1..=5).contains(&trial)
-                && (1..=64).contains(&iteration)
-                && seen.insert(coordinate),
-            "Unregistered or repeated mapping sample {coordinate:?}"
-        );
-        for stage in STAGES {
-            let value = next()?;
-            ensure!(
-                value > 0,
-                "Mapping timer returned an unusable sample {coordinate:?}"
-            );
-            samples
-                .entry((points, trial, stage))
-                .or_insert_with(Vec::new)
-                .push(value);
-        }
-        ensure!(
-            columns.next().is_none(),
-            "Mapping measurement has undeclared fields"
-        );
-        Ok(())
-    })?;
-    ensure!(seen.len() == 3 * 5 * 64, "Missing required mapping samples");
-    let mut summaries = Vec::new();
-    for ((points, trial, stage), values) in samples {
-        let mut row = distribution(values)?;
-        row["point_count"] = json!(points);
-        row["trial"] = json!(trial);
-        row["stage"] = json!(stage);
-        row["observations"] = json!(64);
-        summaries.push(row);
-    }
-    Ok(json!({"iterations":seen.len(),"trials":summaries}))
-}
-
 fn total(sum: &mut u64, delta: u64) -> AnyhowResult<()> {
     *sum = sum.checked_add(delta).context("Counter overflow")?;
     Ok(())
 }
 
-pub(super) fn observe(observation: Observation) -> AnyhowResult<Value> {
-    match observation {
-        Observation::Ingress { path, window } => ingress::measure(&path, window),
-        Observation::MappingProfile { path } => mapping_profile(&path),
-        Observation::Monitor {
-            directory,
-            role,
-            clients,
-            window,
-        } => monitor::measure(&directory, role, clients, window),
-        Observation::Snapshot {
-            directory,
-            devices,
-            role,
-            window,
-        } => snapshot::measure(&directory, devices, role, window),
-        Observation::Native {
-            path,
-            role,
-            points,
-            window,
-            ingress,
-            installed,
-        } => native::measure(&path, role, points, window, &ingress, installed),
-    }
-}
+#[cfg(test)]
+#[path = "../../../tests/unit/ingress_decisions.rs"]
+mod ingress_decisions;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/workload_samples.rs"]
+mod workload_samples;

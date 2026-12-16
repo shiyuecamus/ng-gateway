@@ -8,6 +8,7 @@ import argparse
 import json
 import signal
 import socketserver
+import sys
 import threading
 
 parser = argparse.ArgumentParser()
@@ -15,6 +16,14 @@ parser.add_argument('--port', type=int, default=0)
 parser.add_argument('--version', type=int, choices=[1997, 2007], required=True)
 parser.add_argument('--control-fault', choices=['normal', 'rejected', 'wrong-function', 'wrong-address', 'nonempty', 'silent'], default='normal')
 args = parser.parse_args()
+if not sys.flags.isolated or not sys.dont_write_bytecode or sys.prefix == sys.base_prefix:
+    raise RuntimeError("The independent peer requires an isolated -I -B virtual environment")
+print("NG_REFERENCE", json.dumps({
+    "entry": sys.executable, "prefix": sys.prefix, "version": sys.version.split()[0],
+    "cacheTag": sys.implementation.cache_tag, "isolated": bool(sys.flags.isolated),
+    "noBytecode": sys.dont_write_bytecode, "library": None,
+    "modules": [],
+}), file=sys.stderr, flush=True)
 lock = threading.Lock()
 slots = threading.BoundedSemaphore(4)
 values = {}

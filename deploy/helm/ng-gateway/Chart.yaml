@@ -2,8 +2,9 @@ apiVersion: v2
 name: ng-gateway-chart
 description: A Helm chart for NG Gateway - Industrial IoT Gateway Platform
 type: application
-version: 0.0.0-boot
-appVersion: "0.0.0-boot"
+# Chart releases have their own revision. The application projection is verified against Cargo.
+version: 0.4.0-rc.1
+appVersion: "0.4.0-rc.1"
 keywords:
   - iot
   - gateway

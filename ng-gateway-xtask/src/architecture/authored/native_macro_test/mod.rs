@@ -1,11 +1,15 @@
 //! Reconcile selected native macro inputs in a separately verified Cargo test context.
 
-use crate::architecture::{
-    authored::native_macro_test::upstream_pin::{Confirmation, Proof},
-    semantic_receipt,
-    workspace::Member,
+use crate::{
+    architecture::{
+        authored::native_macro_test::upstream_pin::{Confirmation, Proof},
+        semantic_receipt,
+        workspace::Member,
+    },
+    verify::terminal::{ExitPolicy, TerminalState},
 };
 use syn::ItemFn;
+pub(crate) mod capture;
 mod cargo;
 mod upstream_pin;
 
@@ -25,15 +29,13 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env,
     fs::{self, File},
     io::Read,
     mem,
     path::{Path, PathBuf},
 };
 
-const EVIDENCE: &str = "NG_GATEWAY_NATIVE_TEST_MACRO_EVIDENCE";
-const CAPTURE: &str = "ng-gateway-xtask/verification/architecture/capture_native_test_macros.py";
+const CAPTURE: &str = "ng-gateway-xtask/src/architecture/authored/native_macro_test/capture/mod.rs";
 const MAXIMUM: u64 = 64 * 1024 * 1024;
 
 #[derive(Deserialize)]
@@ -183,15 +185,19 @@ pub(super) struct Scope {
 }
 
 impl Scope {
-    pub(super) fn discover(root: &Path, workspace: &Workspace) -> AnyhowResult<Option<Self>> {
-        let Some(relative) = env::var_os(EVIDENCE) else {
+    pub(super) fn discover(
+        root: &Path,
+        workspace: &Workspace,
+        current: Option<&Path>,
+    ) -> AnyhowResult<Option<Self>> {
+        let Some(relative) = current else {
             return Ok(None);
         };
-        let path = checked_path(root, Path::new(&relative))?;
+        let path = checked_path(root, relative.strip_prefix(root)?)?;
         let bytes = bounded(&path)?;
         let input: Envelope = serde_json::from_slice(&bytes)?;
         ensure!(
-            input.schema_version == 1,
+            input.schema_version == 2,
             "Unknown native test macro evidence schema"
         );
         let manifest: SourceManifest = decode(root, &input.source_manifest)?;
@@ -209,11 +215,16 @@ impl Scope {
             "Native test macro build uses another source, toolchain or profile"
         );
         let units = units(root, &input, &build)?;
-        let upstream_pin = Proof::discover(root, &build, &units.upstream_pin)?;
+        let upstream_pin = Proof::discover(
+            root,
+            &build,
+            &units.upstream_pin,
+            path.parent().context("No capture folder")?,
+        )?;
         let tool = input.semantic_tool.verified_path(root)?;
         let request_path = input.request.verified_path(root)?;
         let raw_path = input.raw.verified_path(root)?;
-        let runner = checked_path(root, Path::new(CAPTURE))?;
+        checked_path(root, Path::new(CAPTURE))?;
         ensure!(
             manifest
                 .inputs_sha256
@@ -237,29 +248,14 @@ impl Scope {
             );
         }
         let terminal: Terminal = decode(root, &input.semantic_terminal)?;
-        let tail: Vec<_> = terminal.argv.iter().skip(1).map(String::as_str).collect();
         ensure!(
             terminal.cwd == root
-                && terminal.argv.first().is_some_and(|exe| Path::new(exe)
-                    .file_name()
-                    .is_some_and(|name| name == "python3.13"))
+                && terminal.argv == [tool.to_str().context("Invalid analysis executable")?]
                 && terminal.state == "PASSED"
-                && terminal.exit_code == 0
-                && terminal
-                    .unretired_group_members_after_leader_exit
-                    .is_empty()
+                && terminal.facts.verdict(ExitPolicy::Command)? == TerminalState::Passed
+                && terminal.request_sha256.as_ref() == Some(&input.request.sha256)
                 && terminal.log.path == raw_path
-                && terminal.log.sha256 == input.raw.sha256
-                && tail
-                    == [
-                        "-B",
-                        runner.to_str().context("Capture path is not UTF-8")?,
-                        "--worker",
-                        tool.to_str().context("Semantic tool path is not UTF-8")?,
-                        request_path
-                            .to_str()
-                            .context("Macro request path is not UTF-8")?,
-                    ],
+                && terminal.log.sha256 == input.raw.sha256,
             "Raw test macro data lacks its actual capture terminal"
         );
         let request: Request = serde_json::from_slice(&bounded(&request_path)?)?;

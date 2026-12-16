@@ -1,6 +1,8 @@
 //! Authenticate one complete Cargo build after its process and event stream terminate.
 
-use crate::build_inputs::BuildInputs;
+use crate::{
+    build_inputs::BuildInputs, package::version::GatewayVersion, sdk::contract::SdkVersion,
+};
 use anyhow::{bail, Context, Error as AnyhowError, Result as AnyhowResult};
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 #[cfg(unix)]
@@ -23,6 +25,7 @@ use std::{
 
 /// Exact payload selected from the successful invocation, without directory discovery.
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct ArtifactReceipt {
     /// Single filename relative to the gateway output directory.
     pub(super) filename: String,
@@ -38,14 +41,19 @@ impl ArtifactReceipt {
             .context("Invalid artifact filename")?
             .to_owned();
         let mut file = open_regular(dir, name, &read_options())?;
-        let sha256 = checksum(&mut file, None)?;
+        let sha256 = checksum(&mut file, None, None)?;
         Ok((Self { filename, sha256 }, file))
     }
 
     /// Copy the same opened image, checking for a write after capture.
-    pub(super) fn copy(&self, mut file: File, destination: &mut FsFile) -> AnyhowResult<()> {
+    pub(super) fn copy(
+        &self,
+        mut file: File,
+        destination: &mut FsFile,
+        build_id: Option<&str>,
+    ) -> AnyhowResult<()> {
         file.rewind()?;
-        if checksum(&mut file, Some(destination))? != self.sha256 {
+        if checksum(&mut file, Some(destination), build_id)? != self.sha256 {
             bail!(
                 "Captured build artifact changed before publication: {}",
                 self.filename
@@ -53,6 +61,14 @@ impl ArtifactReceipt {
         }
         Ok(())
     }
+}
+
+/// The release checkout and SDK contract name complete Git SHA-1 object IDs.
+pub(super) fn is_git_commit(value: &str) -> bool {
+    value.len() == 40
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// Match Cargo's lowercase SHA-256 text representation.
@@ -89,9 +105,15 @@ pub(super) fn open_regular(
 }
 
 /// Stream an image through the digest and the optional private publication file.
-fn checksum(file: &mut File, mut destination: Option<&mut FsFile>) -> AnyhowResult<String> {
+pub(crate) fn checksum(
+    file: &mut impl Read,
+    mut destination: Option<&mut FsFile>,
+    build_id: Option<&str>,
+) -> AnyhowResult<String> {
     let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
+    let mut buffer = vec![0u8; 1024 * 1024];
+    let mut embedded = build_id.is_none();
+    let binding = build_id.unwrap_or_default().as_bytes();
     // Preserve enough tail bytes to recognize a marker split between two physical reads.
     const MARKERS: [&[u8]; 4] = [
         b"NG_MEASURE_",
@@ -104,6 +126,7 @@ fn checksum(file: &mut File, mut destination: Option<&mut FsFile>) -> AnyhowResu
         .map(|needle| needle.len())
         .max()
         .context("Missing private build markers")?
+        .max(binding.len())
         - 1;
     let mut tail = 0;
     loop {
@@ -114,6 +137,9 @@ fn checksum(file: &mut File, mut destination: Option<&mut FsFile>) -> AnyhowResu
         let end = tail + count;
         let window = &buffer[..end];
         for (start, byte) in window.iter().enumerate() {
+            if !embedded && window[start..].starts_with(binding) {
+                embedded = true;
+            }
             if *byte == b'N'
                 && MARKERS
                     .iter()
@@ -129,16 +155,36 @@ fn checksum(file: &mut File, mut destination: Option<&mut FsFile>) -> AnyhowResu
         tail = end.min(overlap);
         buffer.copy_within(end - tail..end, 0);
     }
+    if !embedded {
+        bail!("Selected image does not contain this SDK build identity");
+    }
     Ok(hex::encode(hasher.finalize()))
+}
+
+/// Build inputs needed only when a release explicitly hands its object to a packager.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PackageInputs {
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub(super) target: Option<String>,
+    pub(super) packages: Vec<String>,
+    pub(super) ui_tree: String,
+    pub(super) ui_embedded: bool,
+    pub(super) cargo_lock_sha256: String,
+    pub(super) gateway_version: GatewayVersion,
+    pub(super) sdk_version: SdkVersion,
 }
 
 /// Existing shared SDK manifest format for host and module payloads.
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct BuildManifest {
     /// One SDK identity emitted by this exact Cargo invocation.
     pub(super) build_id: String,
     /// Completed and verified host/module images.
     pub(super) artifacts: Vec<ArtifactReceipt>,
+    /// General development builds cannot supply a package without an explicit handoff.
+    pub(super) package: Option<PackageInputs>,
 }
 
 impl BuildManifest {
@@ -185,7 +231,12 @@ impl BuildManifest {
     pub(super) fn verify_payloads(&self, directory: &Dir) -> AnyhowResult<()> {
         for artifact in &self.artifacts {
             let mut file = open_regular(directory, &artifact.filename, &read_options())?;
-            if checksum(&mut file, None)? != artifact.sha256 {
+            if checksum(
+                &mut file,
+                None,
+                self.package.as_ref().map(|_| self.build_id.as_str()),
+            )? != artifact.sha256
+            {
                 bail!("Artifact {} differs from the shared build manifest; rebuild the complete cohort", artifact.filename);
             }
         }
@@ -201,6 +252,8 @@ pub(super) struct BuildOutput {
     pub(super) directory: PathBuf,
     /// Open Cargo image descriptors in the same order as the manifest.
     pub(super) images: Vec<File>,
+    /// Actual host feature selected by the compiler, independent of CLI intent.
+    pub(super) embedded_ui: bool,
 }
 
 impl BuildOutput {
@@ -281,6 +334,7 @@ struct BuildEvents {
     build_ids: BTreeSet<String>,
     paths: BTreeMap<String, PathBuf>,
     finished: Option<bool>,
+    embedded_ui: bool,
 }
 
 impl BuildEvents {
@@ -312,6 +366,9 @@ impl BuildEvents {
                     if message["target"]["name"].as_str() != Some("ng-gateway-bin") {
                         return Ok(());
                     }
+                    self.embedded_ui = message["features"]
+                        .as_array()
+                        .is_some_and(|values| values.iter().any(|value| value == "ui-embedded"));
                     PathBuf::from(
                         message["executable"]
                             .as_str()
@@ -420,6 +477,7 @@ impl BuildEvents {
         }
         let (artifacts, images) = artifacts.into_values().unzip();
         let manifest = BuildManifest {
+            package: None,
             build_id: self
                 .build_ids
                 .into_iter()
@@ -429,6 +487,7 @@ impl BuildEvents {
         };
         manifest.validate()?;
         Ok(BuildOutput {
+            embedded_ui: self.embedded_ui,
             manifest,
             directory,
             images,
@@ -483,15 +542,38 @@ mod tests {
         let root = tempfile::tempdir()?;
         let directory = Dir::open_ambient_dir(root.path(), ambient_authority())?;
         let name = OsStr::new("ng-gateway-bin");
-        let mut bytes = vec![0; 64 * 1024 - 3];
+        let mut bytes = vec![0; 1024 * 1024 - 3];
         bytes.extend_from_slice(b"NG_GATEWAY_OBSERVATION_STATUS");
         fs::write(root.path().join(name), &bytes)?;
         assert!(ArtifactReceipt::capture(&directory, name).is_err());
-        bytes.truncate(64 * 1024 - 3);
+        bytes.truncate(1024 * 1024 - 3);
         bytes.extend_from_slice(b"NG_GATEWAY_REGULAR_OBSERVATION");
         fs::write(root.path().join(name), &bytes)?;
         let (receipt, _) = ArtifactReceipt::capture(&directory, name)?;
         assert_eq!(receipt.sha256, hex::encode(Sha256::digest(&bytes)));
+        Ok(())
+    }
+
+    /// An artifact can have a valid SHA but belong to another SDK build.
+    #[test]
+    fn packaging_checks_the_embedded_id_across_read_boundaries() -> AnyhowResult<()> {
+        let root = tempfile::tempdir()?;
+        let directory = Dir::open_ambient_dir(root.path(), ambient_authority())?;
+        let name = OsStr::new("ng-gateway-bin");
+        let id = "7".repeat(64);
+        let mut bytes = vec![0; 1024 * 1024 - 21];
+        bytes.extend_from_slice(id.as_bytes());
+        fs::write(root.path().join(name), &bytes)?;
+        for (identity, expected) in [(id, true), ("8".repeat(64), false)] {
+            let (receipt, image) = ArtifactReceipt::capture(&directory, name)?;
+            let mut copy = tempfile::tempfile()?;
+            let result = receipt.copy(image, &mut copy, Some(&identity));
+            if expected {
+                result?;
+            } else {
+                assert!(result.unwrap_err().to_string().contains("build identity"));
+            }
+        }
         Ok(())
     }
 

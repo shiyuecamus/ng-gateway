@@ -1,10 +1,17 @@
 //! Bind the current Contracts command's exact rule cases to the architecture audit.
 
+use super::authored::Evidence;
+use crate::verify::{
+    abi::digest,
+    compiler::{self, Stage},
+    contracts,
+    evidence::read_json,
+};
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, env, path::Path, process::Command};
+use serde_json::{json, Value};
+use std::{collections::BTreeSet, path::Path};
 
-const EVIDENCE_ENV: &str = "NG_GATEWAY_CONTRACT_RULE_EVIDENCE";
 const RULES: [&str; 7] = [
     "CT001", "CT002", "CT003", "CT005", "CT006", "CT007", "CT008",
 ];
@@ -17,25 +24,81 @@ pub(super) struct Report {
 }
 
 impl Report {
-    pub(super) fn read(root: &Path) -> AnyhowResult<Option<Self>> {
-        if env::var_os(EVIDENCE_ENV).is_none() {
+    pub(super) fn read(root: &Path, evidence: &Evidence<'_>) -> AnyhowResult<Option<Self>> {
+        let Some(directory) = evidence.contracts else {
             return Ok(None);
-        }
-        let output = Command::new("python3.13")
-            .args([
-                "-B",
-                "ng-gateway-xtask/verification/architecture/non_module_sources.py",
-                "--contract-rules",
-            ])
-            .current_dir(root)
-            .output()
-            .context("Replay the current Contracts rule proof")?;
+        };
+        let release = evidence
+            .release
+            .context("No current Release for contract evidence")?;
         ensure!(
-            output.status.success(),
-            "Invalid Contracts rule evidence: {}",
-            String::from_utf8_lossy(&output.stderr)
+            directory.canonicalize()? == directory
+                && directory.starts_with(&release.roots.intermediates)
+                && directory.parent() == release.directory.parent(),
+            "Contract evidence escaped the current target"
         );
-        let report: Self = serde_json::from_slice(&output.stdout)?;
+        let path = directory.join("report.json");
+        let report_sha256 = digest(&path)?;
+        let result: Value = read_json(&path)?;
+        ensure!(
+            result["build"] == release.identity
+                && result["inputs_sha256"] == release.manifest["inputs_sha256"]
+                && result["cargo_events_sha256"] == release.identity["cargo_events_sha256"]
+                && result["scope"] == "current_wire_contracts"
+                && result["coverage"] == "complete"
+                && result["remaining"] == json!([]),
+            "Different or incomplete normal Contracts report"
+        );
+        contracts::obligations(&result["case_obligations"])?;
+        let codegen = directory.join("schema-typescript");
+        let generated = codegen.join("report.json");
+        let raw: Value = read_json(&generated)?;
+        ensure!(
+            result["schema_codegen"]["state"] == "PASSED"
+                && raw["state"] == "PASSED"
+                && result["schema_codegen"]["roots"] == raw["roots"]
+                && result["schema_codegen"]["report_sha256"] == digest(&generated)?
+                && raw["inputs_sha256"]
+                    .as_object()
+                    .is_some_and(|files| !files.is_empty()
+                        && files
+                            .iter()
+                            .all(|(k, v)| result["inputs_sha256"].get(k) == Some(v))),
+            "Changed contract code generation"
+        );
+        ensure!(
+            contracts::outputs(&json!({"directory":codegen,"report":raw,"cases":result["cases"]}))?
+                == raw["outputs_sha256"],
+            "Contract generator outputs changed after production"
+        );
+        ensure!(
+            result["sort_ownership"]
+                == compiler::sort(
+                    root,
+                    release,
+                    &directory.join("sort-ownership"),
+                    Stage::Replay
+                )?
+                && result["opcua_macro_compile"]
+                    == compiler::opcua(
+                        root,
+                        release,
+                        &directory.join("opcua-macro-compile"),
+                        Stage::Replay
+                    )?
+                && report_sha256 == digest(&path)?,
+            "Changed contract compiler observations"
+        );
+        let rules = result["case_obligations"]
+            .as_object()
+            .context("No verified contract obligations")?
+            .keys()
+            .cloned()
+            .collect();
+        let report = Self {
+            rules,
+            report_sha256,
+        };
         let actual: BTreeSet<_> = report.rules.iter().map(String::as_str).collect();
         ensure!(
             actual.len() == report.rules.len()

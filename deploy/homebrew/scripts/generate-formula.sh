@@ -4,24 +4,25 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HB_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-readonly VERSION="0.0.0-boot"
-URL_ARM64="${URL_ARM64:-${URL:-}}"
-SHA256_ARM64="${SHA256_ARM64:-${SHA256:-}}"
-URL_AMD64="${URL_AMD64:-${URL:-}}"
-SHA256_AMD64="${SHA256_AMD64:-${SHA256:-}}"
-
-if [[ -z "$URL_ARM64" || -z "$URL_AMD64" ]]; then
-  echo "错误: 缺少 URL（tarball 的可下载地址）。可用以下任一方式："
-  echo "  - 同时提供 URL_ARM64 / URL_AMD64"
-  echo "  - 或提供 URL（将同时用于 arm64/amd64，不推荐）"
+REPO_ROOT="$(cd "$HB_DIR/../.." && pwd -P)"
+release="$(cd "$REPO_ROOT" && cargo run --quiet --locked -p ng-gateway-xtask -- package version)"
+selected="$(jq -er '.version' <<< "$release")"
+if [[ "${VERSION:-$selected}" != "$selected" ]]; then
+  echo "Expected the selected Gateway version $selected" >&2
   exit 1
 fi
-if [[ -z "$SHA256_ARM64" || -z "$SHA256_AMD64" ]]; then
-  echo "错误: 缺少 SHA256（tarball 的 sha256）。可用以下任一方式："
-  echo "  - 同时提供 SHA256_ARM64 / SHA256_AMD64"
-  echo "  - 或提供 SHA256（将同时用于 arm64/amd64，不推荐）"
-  exit 1
-fi
+readonly VERSION="$selected"
+: "${URL_ARM64:?Missing arm64 archive URL}" "${SHA256_ARM64:?Missing arm64 archive digest}"
+: "${URL_AMD64:?Missing amd64 archive URL}" "${SHA256_AMD64:?Missing amd64 archive digest}"
+for arch in arm64 amd64; do
+  url="$URL_ARM64"
+  [[ "$arch" == arm64 ]] || url="$URL_AMD64"
+  path="${url%%\?*}"
+  if [[ "${path##*/}" != "ng-gateway-$VERSION-darwin-$arch.tar.gz" ]]; then
+    echo "Wrong Gateway version or architecture in $arch archive URL" >&2
+    exit 1
+  fi
+done
 
 tmpl="${HB_DIR}/Formula/ng-gateway.rb.tmpl"
 out="${HB_DIR}/Formula/ng-gateway.rb"

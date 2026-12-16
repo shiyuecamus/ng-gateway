@@ -37,7 +37,10 @@ impl Peer {
             Err(VarError::NotPresent) => IpAddr::V4(Ipv4Addr::LOCALHOST),
             Err(error) => return Err(error.into()),
         };
-        let listener = TcpListener::bind("127.0.0.1:0")?;
+        if host != IpAddr::V4(Ipv4Addr::LOCALHOST) {
+            return Err("The owned Snap7 peer only listens on IPv4 loopback".into());
+        }
+        let listener = TcpListener::bind((host, 0))?;
         let port = listener.local_addr()?.port();
         drop(listener);
         let mut child = Command::new(executable)

@@ -63,6 +63,7 @@ Typical scenarios:
 > Full guide: [Install / Quick Start](https://ng-gateway.com/install/)
 
 ```bash
+: "${GATEWAY_IMAGE_REF:?Select a published shiyuecamus/ng-gateway image by its verified sha256 digest}"
 docker run -d --name ng-gateway \
   --privileged=true \
   --restart unless-stopped \
@@ -72,7 +73,7 @@ docker run -d --name ng-gateway \
   -v gateway-data:/app/data \
   -v gateway-drivers:/app/drivers/custom \
   -v gateway-plugins:/app/plugins/custom \
-  shiyuecamus/ng-gateway:latest
+  "$GATEWAY_IMAGE_REF"
 ```
 
 - **Web UI**: `http://localhost:8978/`
@@ -87,10 +88,10 @@ docker run -d --name ng-gateway \
 
 From repo root:
 
-IEC 61850 source ingestion and its tests require an XSD backend that passes the original-schema capability probes. Build the pinned backend with Python 3, CMake and the target C compiler (Apple Silicon example; use the matching Linux GNU target on Linux):
+IEC 61850 source ingestion and its tests require an XSD backend that passes the original-schema capability probes. Use the pinned Rust toolchain, CMake and a target C compiler. This example builds for Apple Silicon. On Linux, select the matching GNU target.
 
 ```bash
-python3 scripts/build-xsd-validator.py --target aarch64-apple-darwin --output target/xsd-validator/aarch64-apple-darwin
+cargo xtask package xsd --target aarch64-apple-darwin --output target/xsd-validator/aarch64-apple-darwin
 export NG__GENERAL__ENGINEERING__VALIDATOR_PATH="$PWD/target/xsd-validator/aarch64-apple-darwin/xmllint"
 ```
 

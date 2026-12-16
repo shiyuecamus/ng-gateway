@@ -39,10 +39,9 @@ use ng_gateway_sdk::{
     transform::Transform,
 };
 
-use ng_gateway_test_support::control_context;
+use ng_gateway_test_support::{control_context, peer::Modbus};
 use serde_json::Value;
 use std::{
-    env,
     error::Error,
     process::Stdio,
     sync::{
@@ -149,7 +148,6 @@ fn context(items: &[CollectItem], attempt: u64) -> DriverResult<CollectionContex
 async fn native_tcp_rtu_all_read_write_services_orders_aliases_complete_fields_and_stop(
 ) -> Result<(), Box<dyn Error>> {
     init_tracing();
-    let path = env::var("NG_MODBUS_REFERENCE_PEER")?;
     for (byte_order, word_order, serial, host) in [
         (
             Endianness::BigEndian,
@@ -190,19 +188,9 @@ async fn native_tcp_rtu_all_read_write_services_orders_aliases_complete_fields_a
             "localhost",
         ),
     ] {
-        let mut command = if serial {
-            let mut command = Command::new("python3");
-            command
-                .arg(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/tests/fixtures/rtu_bridge.py"
-                ))
-                .arg(&path);
-            command
-        } else {
-            Command::new(&path)
-        };
-        let mut peer = command
+        let selected = if serial { Modbus::Rtu } else { Modbus::Tcp };
+        let mut peer = Command::from(selected.command()?)
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .kill_on_drop(true)
@@ -213,7 +201,18 @@ async fn native_tcp_rtu_all_read_write_services_orders_aliases_complete_fields_a
             .ok_or("peer did not start")?;
         let ready: Value = serde_json::from_str(&ready)?;
         assert_eq!(ready["library"], "3.2.0");
-        let port = u16::try_from(ready["port"].as_u64().unwrap_or(1))?;
+        assert_eq!(ready["fixture"], "modbus-driver-reference");
+        assert_eq!(ready["mode"], if serial { "rtu" } else { "tcp" });
+        let port = if serial {
+            assert_eq!(ready["ready"], true);
+            // The topology helper creates a TCP placeholder that is replaced before any I/O.
+            1
+        } else {
+            let number =
+                u16::try_from(ready["port"].as_u64().ok_or("Missing reference listener")?)?;
+            assert_ne!(number, 0);
+            number
+        };
         let (mut channel, device, _) = build_modbus_tcp_topology(host, port, 1, Vec::new());
         eprintln!("native libmodbus endpoint={host} serial={serial}");
         channel.config.connection = if serial {
@@ -571,11 +570,15 @@ async fn native_tcp_rtu_all_read_write_services_orders_aliases_complete_fields_a
             2
         );
         if serial {
+            assert_eq!(report["peer_exit_code"], 0);
+            assert_eq!(report["pty_closed"], true);
             for pair in requests.windows(2) {
                 let previous = pair[0]["atNs"].as_u64().ok_or("missing native time")?;
                 let current = pair[1]["atNs"].as_u64().ok_or("missing native time")?;
                 assert!(
-                    current - previous >= 4_000_000,
+                    current
+                        .checked_sub(previous)
+                        .is_some_and(|gap| gap >= 4_000_000),
                     "RTU requests bypassed configured t3.5"
                 );
             }
@@ -584,10 +587,16 @@ async fn native_tcp_rtu_all_read_write_services_orders_aliases_complete_fields_a
             "native libmodbus serial={serial} {byte_order:?}/{word_order:?} original requests/readbacks/stop: {}",
             serde_json::json!({"report":report,"requests":requests})
         );
-        if !serial {
-            peer.kill().await?;
+        if serial {
+            assert!(time::timeout(Duration::from_secs(5), peer.wait())
+                .await??
+                .success());
+        } else {
+            // The TCP listener accepts further sessions until its owner stops it.
+            assert!(peer.try_wait()?.is_none());
+            time::timeout(Duration::from_secs(5), peer.kill()).await??;
+            assert!(!peer.wait().await?.success());
         }
-        time::timeout(Duration::from_secs(5), peer.wait()).await??;
     }
     Ok(())
 }

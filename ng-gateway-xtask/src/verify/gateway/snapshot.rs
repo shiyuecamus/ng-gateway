@@ -1,13 +1,99 @@
 //! Require a physically correlated pair of devices, a retained owner and two real subscribers.
 use super::{ingress, monitor, number, records, total, Role, Window};
 use anyhow::{ensure, Context, Result as AnyhowResult};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
 
-const POINTS: u64 = 100;
+const DEVICE_POINTS: u64 = 50;
+const POINTS: u64 = 2 * DEVICE_POINTS;
+const MAX_BODIES: u64 = 192;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SharedReader {
+    reader: usize,
+    device: u64,
+    bodies: u64,
+    unique_revisions: u64,
+    acquisition_allocations: u64,
+    acquisition_allocated_bytes: u64,
+    peak_version_header_lease_bytes: u64,
+    probe_visits: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FrozenReader {
+    reader: usize,
+    device: u64,
+    bodies: u64,
+    unique_revisions: u64,
+    point_clones: u64,
+    inline_cloned_bytes: u64,
+    peak_retained_bytes: u64,
+}
+
+/// Preserve the association between each original client and the device it
+/// retained. Independent readers can have identical counts.
+pub(super) fn review_readers(role: Role, readers: &Value) -> AnyhowResult<()> {
+    let rows = readers
+        .as_array()
+        .filter(|r| r.len() == 2)
+        .context("Missing snapshot reader")?;
+    let mut devices = BTreeSet::new();
+    for (position, row) in rows.iter().enumerate() {
+        let (reader, device, bodies, revisions) = match role {
+            Role::Candidate => {
+                let sample = SharedReader::deserialize(row)?;
+                ensure!(
+                    sample.acquisition_allocations == sample.bodies
+                        && sample.acquisition_allocated_bytes >= sample.acquisition_allocations
+                        && sample.peak_version_header_lease_bytes > 0
+                        && sample.probe_visits >= sample.bodies
+                        && sample
+                            .bodies
+                            .checked_mul(DEVICE_POINTS)
+                            .is_some_and(|max| sample.probe_visits <= max),
+                    "Unverified shared snapshot reader {position}"
+                );
+                (
+                    sample.reader,
+                    sample.device,
+                    sample.bodies,
+                    sample.unique_revisions,
+                )
+            }
+            Role::Baseline => {
+                let sample = FrozenReader::deserialize(row)?;
+                ensure!(
+                    sample.point_clones == 0
+                        && sample.inline_cloned_bytes == 0
+                        && sample.peak_retained_bytes == 0,
+                    "Changed frozen snapshot reader {position}"
+                );
+                (
+                    sample.reader,
+                    sample.device,
+                    sample.bodies,
+                    sample.unique_revisions,
+                )
+            }
+        };
+        ensure!(
+            reader == position
+                && device > 0
+                && devices.insert(device)
+                && (2..=MAX_BODIES).contains(&bodies)
+                && (1..=bodies).contains(&revisions),
+            "Invalid or repeated snapshot reader or device"
+        );
+    }
+    Ok(())
+}
 
 #[derive(Default)]
 struct Publications {
@@ -57,7 +143,8 @@ impl Publications {
                 ([p2, p1], [b, a])
             };
             ensure!(
-                physical.contains_key(&values[0]) && values[0].checked_sub(50) == Some(values[1]),
+                physical.contains_key(&values[0])
+                    && values[0].checked_sub(DEVICE_POINTS) == Some(values[1]),
                 "Snapshot devices did not use the same complete original Modbus reply"
             );
             if history.first.is_none() {
@@ -90,7 +177,7 @@ impl Read {
     fn cost(fields: &[u64], shared: bool, reading: bool) -> AnyhowResult<[u64; 6]> {
         match (shared, fields) {
             (true, &[requests, bytes, view, root, layout, visits]) => {
-                ensure!(requests>0&&bytes>=view&&view>0&&root>0&&layout>view&&(1..=50).contains(&visits),"Invalid measured reader allocation, immutable version charge or sampled slot count");
+                ensure!(requests>0&&bytes>=view&&view>0&&root>0&&layout>view&&(1..=DEVICE_POINTS).contains(&visits),"Invalid measured reader allocation, immutable version charge or sampled slot count");
                 Ok([requests, bytes, view, root, layout, visits])
             }
             (false, &[clones, bytes, retained]) => {
@@ -98,7 +185,7 @@ impl Read {
                     (clones == 0) == (bytes == 0)
                         && bytes >= clones
                         && retained == 0
-                        && clones == if reading { 0 } else { 50 },
+                        && clones == if reading { 0 } else { DEVICE_POINTS },
                     "Frozen reader clone trace differs from actual read"
                 );
                 Ok([clones, bytes, retained, 0, 0, 0])
@@ -161,7 +248,7 @@ impl Readers {
             };
             if stage == "read" {
                 ensure!(
-                    result.reads[index].len() < 192,
+                    result.reads[index].len() < MAX_BODIES as usize,
                     "Snapshot read window exceeded the independent client bound"
                 );
                 result.reads[index].push(observation);
@@ -325,17 +412,61 @@ pub(super) fn measure(
             && ingress["committed_batch_ids"].is_array(),
         "Invalid measured snapshot window"
     );
+    let readers = Value::Array(results);
+    review_readers(role, &readers)?;
     Ok(
-        json!({"ingress":ingress,"accepted_points":accepted,"window_ns":duration,"published_groups":groups,"readers":results,"retained_reader":held}),
+        json!({"ingress":ingress,"accepted_points":accepted,"window_ns":duration,"published_groups":groups,"readers":readers,"retained_reader":held}),
     )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Publications, Readers, Role};
+    use super::{review_readers, Publications, Readers, Role};
     use anyhow::Result as AnyhowResult;
+    use serde_json::json;
     use std::fs;
     use tempfile::tempdir;
+
+    #[test]
+    fn equal_reader_metrics_require_distinct_devices_and_the_registered_role() -> AnyhowResult<()> {
+        let shared = |id, device| {
+            json!({"reader":id,"device":device,"bodies":100,
+            "unique_revisions":100,"acquisition_allocations":100,
+            "acquisition_allocated_bytes":10400,"peak_version_header_lease_bytes":192,"probe_visits":100})
+        };
+        let frozen = |id, device| {
+            json!({"reader":id,"device":device,"bodies":100,
+            "unique_revisions":100,"point_clones":0,"inline_cloned_bytes":0,"peak_retained_bytes":0})
+        };
+        for (role, other, mut readings) in [
+            (
+                Role::Candidate,
+                Role::Baseline,
+                json!([shared(0, 11), shared(1, 14)]),
+            ),
+            (
+                Role::Baseline,
+                Role::Candidate,
+                json!([frozen(0, 11), frozen(1, 14)]),
+            ),
+        ] {
+            review_readers(role, &readings)?;
+            assert!(review_readers(other, &readings).is_err());
+            for (key, value) in [
+                ("device", 11),
+                ("reader", 0),
+                ("bodies", 193),
+                ("unique_revisions", 101),
+            ] {
+                let mut changed = readings.clone();
+                changed[1][key] = json!(value);
+                assert!(review_readers(role, &changed).is_err(), "{role:?} {key}");
+            }
+            readings[1] = readings[0].clone();
+            assert!(review_readers(role, &readings).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn unmetered_snapshot_cannot_claim_live_reader_storage() -> AnyhowResult<()> {

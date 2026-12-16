@@ -1,20 +1,20 @@
 //! Validate SDK identity and the package graph independently of registry operations.
-use super::qualification::{Qualification, Trace};
-use crate::verify::evidence::{decode, valid_hash};
+use crate::verify::{
+    evidence::read_json,
+    execution::{CommandSpec, RunContext},
+};
 use anyhow::{ensure, Context, Result as AnyhowResult};
-use serde::Deserialize;
-use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
-    io::{self, Read},
+    fmt, fs,
     path::{Path, PathBuf},
-    process::Command,
+    str::FromStr,
+    time::Duration,
 };
 use toml_edit::DocumentMut;
 
-const PACKAGES: [&str; 4] = [
+pub(super) const PACKAGES: [&str; 4] = [
     "ng-gateway-error",
     "ng-gateway-models",
     "ng-gateway-plugin-wire",
@@ -22,8 +22,8 @@ const PACKAGES: [&str; 4] = [
 ];
 
 #[derive(Deserialize)]
-struct Graph {
-    packages: Vec<Package>,
+pub(super) struct Graph {
+    pub(super) packages: Vec<Package>,
     workspace_members: BTreeSet<String>,
     resolve: Resolution,
 }
@@ -34,50 +34,95 @@ struct Resolution {
 #[derive(Deserialize)]
 struct Node {
     id: String,
+    deps: Vec<ResolvedEdge>,
 }
 #[derive(Deserialize)]
-struct Package {
+struct ResolvedEdge {
     name: String,
+    pkg: String,
+}
+#[derive(Deserialize)]
+pub(super) struct Package {
+    pub(super) name: String,
     id: String,
     version: String,
     source: Option<String>,
     manifest_path: PathBuf,
-    dependencies: Vec<Dependency>,
+    pub(super) dependencies: Vec<Dependency>,
 }
 #[derive(Deserialize)]
-struct Dependency {
-    name: String,
-    req: String,
+pub(super) struct Dependency {
+    pub(super) name: String,
+    pub(super) req: String,
+    pub(super) rename: Option<String>,
+    pub(super) kind: Option<String>,
+    pub(super) target: Option<String>,
+    pub(super) path: Option<PathBuf>,
+    source: Option<String>,
+    pub(super) features: Option<Vec<String>>,
+    pub(super) uses_default_features: Option<bool>,
+    pub(super) optional: Option<bool>,
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum Input {
-    Budget {
-        trace: Trace,
-    },
-    Journey {
-        report: Box<Qualification>,
-    },
-    Graph {
-        metadata: Graph,
-    },
-    Archives {
-        version: String,
-        header: String,
-        sources: BTreeMap<String, Option<String>>,
-        members: BTreeMap<String, BTreeMap<String, String>>,
-    },
+/// The plugin handshake carries exactly three unsigned 16-bit components.
+/// Distribution suffixes cannot survive that wire format.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(transparent)]
+pub(crate) struct SdkVersion {
+    canonical: String,
+    #[serde(skip)]
+    parts: [u16; 3],
 }
 
-struct Contract {
-    version: String,
-    header: String,
-    major: u16,
+impl FromStr for SdkVersion {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> AnyhowResult<Self> {
+        let version = semver::Version::parse(value).context("Invalid SDK SemVer")?;
+        ensure!(
+            version.pre.is_empty() && version.build.is_empty(),
+            "SDK {value} cannot be encoded by the public three-component contract"
+        );
+        let parts = [
+            u16::try_from(version.major).context("SDK major exceeds u16")?,
+            u16::try_from(version.minor).context("SDK minor exceeds u16")?,
+            u16::try_from(version.patch).context("SDK patch exceeds u16")?,
+        ];
+        Ok(Self {
+            canonical: value.into(),
+            parts,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for SdkVersion {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        String::deserialize(input)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+impl fmt::Display for SdkVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.canonical)
+    }
+}
+
+impl SdkVersion {
+    pub(crate) fn as_str(&self) -> &str {
+        &self.canonical
+    }
+}
+
+pub(crate) struct Contract {
+    pub(crate) version: SdkVersion,
+    pub(super) header: String,
+    pub(crate) major: u16,
 }
 
 impl Contract {
-    fn read(root: &Path) -> AnyhowResult<Self> {
+    pub(crate) fn read(root: &Path) -> AnyhowResult<Self> {
         let sdk = root.join("ng-gateway-sdk");
         let metadata = fs::read_to_string(sdk.join("Cargo.toml"))?.parse::<DocumentMut>()?;
         let fields = metadata.get("package").context("No SDK package")?;
@@ -85,7 +130,7 @@ impl Contract {
             .get("version")
             .and_then(|v| v.as_str())
             .context("No SDK version")?
-            .to_owned();
+            .parse::<SdkVersion>()?;
         let headers = fields
             .get("include")
             .and_then(|v| v.as_array())
@@ -110,20 +155,11 @@ impl Contract {
                 && abi.contains(&format!("ng_gateway_plugin_v{major}(")),
             "Missing SDK entry"
         );
-        let parts = version
-            .split('-')
-            .next()
-            .context("Missing SDK core version")?
-            .split('.')
-            .map(str::parse::<u16>)
-            .collect::<Result<Vec<_>, _>>()?;
-        let [y, m, p] = parts.as_slice() else {
-            anyhow::bail!("Invalid SDK version")
-        };
+        let [y, m, p] = version.parts;
         for (label, value) in [
-            ("NG_SDK_CONTRACT_MAJOR", *y),
-            ("NG_SDK_CONTRACT_MINOR", *m),
-            ("NG_SDK_CONTRACT_PATCH", *p),
+            ("NG_SDK_CONTRACT_MAJOR", y),
+            ("NG_SDK_CONTRACT_MINOR", m),
+            ("NG_SDK_CONTRACT_PATCH", p),
             ("NG_ABI_MAJOR", major),
         ] {
             ensure!(
@@ -132,8 +168,8 @@ impl Contract {
                     .eq([format!("#define {label} {value}")])
                     && rust
                         .lines()
-                        .any(|line| line.starts_with(&format!("pub const {label}:"))
-                            && line.ends_with(&format!("= {value};"))),
+                        .filter(|line| line.starts_with(&format!("pub const {label}:")))
+                        .eq([format!("pub const {label}: u16 = {value};")]),
                 "SDK contract mismatch: {label}"
             );
         }
@@ -145,7 +181,8 @@ impl Contract {
                 .context("Missing SDK crate identity")?;
             ensure!(
                 identity.get("name").and_then(|field| field.as_str()) == Some(package)
-                    && identity.get("version").and_then(|field| field.as_str()) == Some(&version),
+                    && identity.get("version").and_then(|field| field.as_str())
+                        == Some(version.as_str()),
                 "SDK package identity mismatch: {package}"
             );
         }
@@ -161,8 +198,13 @@ impl Contract {
             .resolve
             .nodes
             .iter()
-            .map(|node| &node.id)
-            .collect::<BTreeSet<_>>();
+            .map(|node| (&node.id, node))
+            .collect::<BTreeMap<_, _>>();
+        ensure!(
+            resolved.len() == graph.resolve.nodes.len(),
+            "Duplicate Cargo resolution node"
+        );
+        let mut selected = BTreeMap::new();
         for name in PACKAGES {
             let mut packages = graph.packages.iter().filter(|p| p.name == name);
             let package = packages.next().with_context(|| format!("Missing {name}"))?;
@@ -171,13 +213,14 @@ impl Contract {
                 "SDK dependency graph must contain exactly one {name}"
             );
             ensure!(
-                package.version == self.version
+                package.version == self.version.as_str()
                     && package.source.is_none()
                     && graph.workspace_members.contains(&package.id)
-                    && resolved.contains(&package.id)
+                    && resolved.contains_key(&package.id)
                     && package.manifest_path == root.join(name).join("Cargo.toml"),
                 "Unqualified source or version for {name}"
             );
+            selected.insert(name, &package.id);
         }
         for package in &graph.packages {
             if graph.workspace_members.contains(&package.id) {
@@ -186,6 +229,34 @@ impl Contract {
                         ensure!(
                             dep.req == format!("={}", self.version),
                             "{} must select the exact released dependency {}",
+                            package.name,
+                            dep.name
+                        );
+                        // A crates.io declaration patched to this checkout has no
+                        // path in Cargo's declaration. Check the resolved ID as well.
+                        let declared = match (&dep.path, dep.source.as_deref()) {
+                            (Some(path), None) => path == &root.join(&dep.name),
+                            (
+                                None,
+                                Some("registry+https://github.com/rust-lang/crates.io-index"),
+                            ) => true,
+                            _ => false,
+                        };
+                        let alias = dep.rename.as_deref().unwrap_or(&dep.name).replace('-', "_");
+                        let mut edges = resolved
+                            .get(&package.id)
+                            .context("Unresolved SDK consumer")?
+                            .deps
+                            .iter()
+                            .filter(|edge| edge.name == alias);
+                        ensure!(
+                            declared
+                                && edges
+                                    .next()
+                                    .is_some_and(|edge| selected.get(dep.name.as_str()).copied()
+                                        == Some(&edge.pkg))
+                                && edges.next().is_none(),
+                            "{} resolves {} outside the selected SDK source",
                             package.name,
                             dep.name
                         );
@@ -234,230 +305,130 @@ impl Contract {
     }
 }
 
-pub(crate) fn identity(root: &Path) -> AnyhowResult<Value> {
-    let sdk = Contract::read(root)?;
-    Ok(json!({"version":sdk.version,"abi":sdk.major,"header":sdk.header,"packages":PACKAGES}))
-}
-
-pub(super) fn check(root: &Path) -> AnyhowResult<()> {
+pub(super) fn check(root: &Path, run: &RunContext) -> AnyhowResult<(Contract, Graph)> {
     let contract = Contract::read(root)?;
-    let result = Command::new("cargo")
-        .current_dir(root)
-        .args([
-            "metadata",
-            "--locked",
-            "--all-features",
-            "--format-version",
-            "1",
-        ])
-        .output()?;
-    ensure!(
-        result.status.success(),
-        "Cannot resolve the locked SDK graph: {}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    contract.graph(root, &serde_json::from_slice(&result.stdout)?)?;
+    let scratch = tempfile::tempdir()?;
+    let mut spec = CommandSpec::cargo(root, Duration::from_secs(90))?;
+    spec.command().args([
+        "metadata",
+        "--locked",
+        "--all-features",
+        "--format-version",
+        "1",
+    ]);
+    let outcome = spec.run(run, &scratch.path().join("metadata"), &[])?;
+    outcome
+        .require_success()
+        .context("Cannot resolve the locked SDK graph")?;
+    let graph = read_json(&outcome.log.context("No SDK metadata")?.path)?;
+    scratch.close()?;
+    contract.graph(root, &graph)?;
     contract.documentation(root)?;
     eprintln!(
         "SDK {} / ABI v{}: four packages, three consumers and release documentation verified",
         contract.version, contract.major
     );
-    Ok(())
+    Ok((contract, graph))
 }
 
-pub(super) fn validate_input(root: &Path) -> AnyhowResult<()> {
-    let contract = Contract::read(root)?;
-    let input: Input = decode(io::stdin().lock().take(64 * 1024 * 1024))?;
-    match input {
-        Input::Graph { metadata } => contract.graph(root, &metadata),
-        Input::Budget { trace } => trace.verify(&fs::read_to_string(
-            root.join("ng-gateway-sdk").join(&contract.header),
-        )?),
-        Input::Journey { report } => {
-            let header = fs::read_to_string(root.join("ng-gateway-sdk").join(&contract.header))?;
-            let witness =
-                fs::read(root.join("ng-gateway-xtask/tests/fixtures/peers/budget_host.c"))?;
-            report.verify(
-                &header,
-                &hex::encode(Sha256::digest(header.as_bytes())),
-                &hex::encode(Sha256::digest(witness)),
-            )
+#[cfg(test)]
+mod tests {
+    use super::{Contract, Graph, SdkVersion, PACKAGES};
+    use anyhow::Result as AnyhowResult;
+    use serde_json::{json, Value};
+    use std::{fs, path::Path};
+
+    #[test]
+    fn published_sdk_is_a_lossless_u16_triplet() -> AnyhowResult<()> {
+        assert_eq!("0.5.65535".parse::<SdkVersion>()?.parts, [0, 5, 65535]);
+        for invalid in [
+            "65536.0.0",
+            "1.65536.0",
+            "1.2.65536",
+            "01.0.0",
+            "1.2",
+            "1.2.3-rc.1",
+            "v1.2.3",
+            "1.2.3+other",
+            "0.0.0-boot",
+        ] {
+            assert!(invalid.parse::<SdkVersion>().is_err(), "{invalid}");
         }
-        Input::Archives {
-            version,
-            header,
-            sources,
-            members,
-        } => {
-            ensure!(
-                version == contract.version
-                    && header == contract.header
-                    && members.len() == PACKAGES.len(),
-                "Unexpected SDK staging graph"
-            );
+        Ok(())
+    }
+
+    #[test]
+    fn sdk_core_numbers_cannot_erase_a_distribution_suffix() -> AnyhowResult<()> {
+        let root = crate::workspace_root()?;
+        let selected = Contract::read(&root)?;
+        let dir = tempfile::tempdir()?;
+        let sdk = dir.path().join("ng-gateway-sdk");
+        for relative in [&*selected.header, "src/ffi/abi.rs"] {
+            fs::create_dir_all(sdk.join(relative).parent().expect("SDK source parent"))?;
+            fs::copy(
+                root.join("ng-gateway-sdk").join(relative),
+                sdk.join(relative),
+            )?;
+        }
+        for suffix in ["", "-rc.1", "+rebuilt", "-rc.2+vendor"] {
             for name in PACKAGES {
-                let entries = members.get(name).context("Missing SDK archive")?;
-                ensure!(
-                    entries.contains_key("src/lib.rs")
-                        && entries.contains_key("Cargo.toml.orig")
-                        && (name != "ng-gateway-sdk"
-                            || (entries.contains_key(&header)
-                                && entries.contains_key("boot-contract"))),
-                    "Missing original sources in {name}"
-                );
-                for (file, sha) in entries {
-                    let authored = if file == "Cargo.toml.orig" {
-                        "Cargo.toml"
-                    } else {
-                        file
-                    };
-                    let path = format!("{name}/{authored}");
-                    if name == "ng-gateway-sdk" && file.ends_with(".h") {
-                        ensure!(file == &header, "Unexpected SDK ABI header");
-                    }
-                    if file.ends_with(".rs")
-                        || file == "Cargo.toml.orig"
-                        || file != "Cargo.toml" && sources.contains_key(&path)
-                    {
-                        ensure!(
-                            sources.get(&path).and_then(Option::as_ref) == Some(sha),
-                            "Staged SDK source differs from current {path}"
-                        );
-                    }
-                }
-                // A removed tracked file is explicitly recorded with no digest.
-                // Such a path must never be present in an archive of the current candidate.
-                let prefix = format!("{name}/src/");
-                for path in sources
-                    .iter()
-                    .filter(|(_, digest)| digest.is_some())
-                    .filter_map(|(path, _)| path.strip_prefix(&prefix))
-                    .filter(|p| p.ends_with(".rs"))
-                {
-                    ensure!(
-                        entries.contains_key(&format!("src/{path}")),
-                        "Missing packaged source in {name}: {path}"
-                    );
-                }
+                let input = fs::read_to_string(root.join(name).join("Cargo.toml"))?;
+                let mut document = input.parse::<toml_edit::DocumentMut>()?;
+                document["package"]["version"] =
+                    toml_edit::value(format!("{}{suffix}", selected.version));
+                fs::create_dir_all(dir.path().join(name))?;
+                fs::write(
+                    dir.path().join(name).join("Cargo.toml"),
+                    document.to_string(),
+                )?;
             }
-            Ok(())
+            let answer = Contract::read(dir.path());
+            if suffix.is_empty() {
+                answer?;
+            } else {
+                assert!(answer.is_err(), "Unrepresentable SDK suffix {suffix}");
+            }
         }
+        Ok(())
     }
-}
 
-fn oci(value: &Value) -> bool {
-    value
-        .as_str()
-        .and_then(|s| s.strip_prefix("sha256:"))
-        .is_some_and(|sha| valid_hash(&json!(sha)))
-}
-
-pub(crate) fn consumers(
-    rows: &Value,
-    index: &Value,
-    children: &Value,
-    inputs: Option<&Value>,
-) -> AnyhowResult<Value> {
-    let mut required = BTreeSet::new();
-    for platform in ["linux/amd64", "linux/arm64"] {
-        for role in ["northward", "southward", "budget"] {
-            required.insert((platform, role));
-        }
-        ensure!(oci(&children[platform]), "Missing {platform} OCI manifest");
-    }
-    ensure!(
-        oci(index)
-            && children["linux/amd64"] != children["linux/arm64"]
-            && children.as_object().is_some_and(|c| c.len() == 2),
-        "Invalid SDK index"
-    );
-    let mut hosts = BTreeMap::new();
-    for row in rows.as_array().context("Missing SDK consumers")? {
-        let platform = row["platform"].as_str().context("Missing platform")?;
-        let role = row["role"].as_str().context("Missing role")?;
-        ensure!(
-            required.remove(&(platform, role)),
-            "Repeated or unknown SDK consumer {platform}/{role}"
-        );
-        let serde = &row["resolved_serde"];
-        ensure!(
-            row["anonymous"] == true
-                && row["empty_cache"] == true
-                && row["outside_workspace"] == true
-                && row["index_digest"] == *index
-                && row["manifest_digest"] == children[platform]
-                && inputs.is_none_or(|i| i[role] == row["consumer_inputs"])
-                && valid_hash(&serde["checksum"])
-                && serde["source"] == "registry+https://github.com/rust-lang/crates.io-index"
-                && serde["version"].as_str().is_some_and(|s| !s.is_empty())
-                && valid_hash(&row["consumer_lock_sha256"]),
-            "Invalid SDK build {platform}/{role}"
-        );
-        let cases: &[&str] = if role == "budget" {
-            ensure!(
-                row.get("host_run_id").is_none() && valid_hash(&row["budget_host_sha256"]),
-                "Missing independent budget host"
-            );
-            &["build", "cross_image_storage"]
-        } else {
-            let host = &row["host_run_id"];
-            ensure!(
-                valid_hash(host)
-                    && hosts
-                        .insert(platform, host)
-                        .is_none_or(|previous| previous == host),
-                "Mismatched reference host {platform}"
-            );
-            &[
-                "build",
-                "install",
-                "business",
-                "same_database_restart",
-                "rollback",
-            ]
+    /// R040. A renamed dev edge still refers to the real public package.
+    #[test]
+    fn a_second_public_package_or_stale_dev_edge_blocks_staging() -> AnyhowResult<()> {
+        let root = Path::new("/checkout");
+        let contract = Contract {
+            version: "0.5.0".parse()?,
+            major: 3,
+            header: "abi/ng_gateway_plugin_v3.h".into(),
         };
-        let actual = row["cases"]
-            .as_object()
-            .context("Missing consumer outcomes")?;
-        ensure!(
-            actual.len() == cases.len()
-                && cases.iter().all(|&case| actual
-                    .get(case)
-                    .is_some_and(|r| r["exit_code"] == 0 && valid_hash(&r["result_sha256"]))),
-            "Incomplete SDK journey {platform}/{role}"
-        );
+        let items = PACKAGES.map(|name| {
+            json!({"id":name,"name":name,"version":"0.5.0","source":null,
+            "manifest_path":root.join(name).join("Cargo.toml"),"dependencies":[]})
+        });
+        let run = |items: Vec<Value>| -> AnyhowResult<()> {
+            let graph: Graph =
+                serde_json::from_value(json!({"packages":items,"workspace_members":PACKAGES,
+                "resolve":{"nodes":PACKAGES.map(|name|json!({"id":name,"deps":[]}))}}))?;
+            contract.graph(root, &graph)
+        };
+        run(items.to_vec())?;
+        let mut duplicate = items.to_vec();
+        let mut old = items[0].clone();
+        old["id"] = json!("registry-old");
+        old["source"] = json!("registry");
+        old["version"] = json!("0.2.0");
+        duplicate.push(old);
+        assert!(run(duplicate)
+            .unwrap_err()
+            .to_string()
+            .contains("exactly one"));
+        let mut changed = items.to_vec();
+        changed[0]["dependencies"] =
+            json!([{"name":"ng-gateway-sdk","rename":"local_sdk","kind":"dev","req":"=0.2.0"}]);
+        assert!(run(changed)
+            .unwrap_err()
+            .to_string()
+            .contains("exact released dependency"));
+        Ok(())
     }
-    ensure!(required.is_empty(), "Missing SDK consumers: {required:?}");
-    Ok(Value::Null)
-}
-
-pub(crate) fn staged(root: &Path, data: &Value) -> AnyhowResult<()> {
-    let contract = Contract::read(root)?;
-    ensure!(
-        data["scope"] == "local_staging"
-            && data["sdk"] == contract.version
-            && data["abi"] == contract.major
-            && valid_hash(&data["local_archive_sha256"])
-            && valid_hash(&data["journey_evidence"]["sha256"])
-            && valid_hash(&data["source_sha256"])
-            && valid_hash(&data["modbus_peer_sha256"]),
-        "Unqualified staged SDK identity"
-    );
-    let mut required = BTreeSet::from(PACKAGES);
-    for package in data["crates"].as_array().context("No crates")? {
-        ensure!(
-            required.remove(package["name"].as_str().context("No package name")?)
-                && package["version"] == contract.version
-                && valid_hash(&package["sha256"]),
-            "Incorrect staged archive set"
-        );
-    }
-    ensure!(required.is_empty(), "Missing crates");
-    consumers(
-        &data["consumers"],
-        &data["image"]["index_digest"],
-        &data["image"]["manifests"],
-        None,
-    )?;
-    Ok(())
 }

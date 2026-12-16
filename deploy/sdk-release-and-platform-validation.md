@@ -1,6 +1,6 @@
 # Gateway 产品版本、SDK 公开发行与四平台验证
 
-本手册供发布维护者使用。当前源码准备四个 Rust 包 `0.5.0` 和双 Linux 参考宿主。候选资格与公开发布分别记录。四平台完整构建和运行矩阵由维护者在后续独立执行。下一次整机版本及发布时间沿产品发布计划确定。
+本手册供发布维护者使用。产品、SDK 及其参考宿主、原生 ABI 和运行协议各自维护。公开发行前核对各自的候选和放行条件。四平台完整构建和运行矩阵由维护者在独立环境执行。
 
 | 工作 | 何时签收 | 签收依据 |
 | --- | --- | --- |
@@ -12,19 +12,34 @@
 
 ## 产品版本如何升级
 
-截至 2026-11-28，远端有 `v0.1.0`、`v0.2.1` 至 `v0.2.9`、`v0.3.0` 等历史标签。核对 `v0.2.9` 和 `v0.3.0` 两个标签的 manifest，`ng-gateway-bin` 当时都继承了 Cargo 产品版本 `0.1.0`。新契约从下一次产品发行向前生效，两个旧标签可用 `git show v0.3.0:Cargo.toml` 等命令复查。
+历史产品标签最高为 `v0.3.0`。`v0.2.9` 和 `v0.3.0` 的 `ng-gateway-bin` 都曾继承 `0.1.0`。后来的 `0.0.0-boot` 仅用于引导开发，排序低于已发行产品。保留旧标签和制品，以其实际提交、配置和摘要查证历史。
 
-当前 `ng-gateway-bin` 的 Cargo 版本为 `0.0.0-boot`。发布工作流只接受同名裸标签，Linux 包装器重写为 `0.0.0~boot`，Homebrew 两个脚本和 Helm 打包路径也固定了版本。现有 `release.published` 作业在构建前还要求 GitHub Release 的附件数为零，部分附件已上传时重试会被拒绝。[产品版本源](../Cargo.toml) · [发布工作流](../.github/workflows/release-publish.yml) · [Linux 打包](linux/scripts/packaging/package.sh) · [Homebrew 打包](homebrew/scripts/package-tarball.sh) · [Formula 生成](homebrew/scripts/generate-formula.sh) · [Helm 发布](helm/scripts/package-push-helm.sh)
+工作区当前选择 `0.4.0-rc.1` 做安装和升级验证。相对于 `v0.3.0`，组件装载、安装身份和配置接口均有变化，因此选择新的 0.x 次版本预发布序列。通过验装后仍须独立作出稳定发行决定。`boot` 是服务与客户端的协议标识，与预发布序列、SDK 和数据库格式分开维护。
 
 ### 标签、版本和制品的对应关系
 
 1. **产品线沿用 `v<产品版本>`。** 从标签解引用得到提交，在该提交对 `cargo metadata --locked --no-deps --format-version 1` 的结果精确选取 `ng-gateway-bin`。用 SemVer 解析标签去掉一个前导 `v` 后的字符串，并和包版本逐字核对。产品打包脚本、本地入口和 CI 消费同一解析结果。单独传入版本仅可用于核对。宿主 `--version` 可独立回读该值。[宿主版本入口](../ng-gateway-bin/src/main.rs) · [Cargo metadata](https://doc.rust-lang.org/cargo/commands/cargo-metadata.html)
 2. **SDK 有独立发布入口。** 从冻结提交读取四个 manifest，核对 SDK 版本 `0.5.0`。参考宿主发布到 `docker.io/shiyuecamus/ng-gateway:sdk-0.5.0`，交付使用 `@sha256:…`。`boot` 标识运行协议，`ng_gateway_plugin_v3` 标识原生 ABI。[协议标识](../ng-gateway-sdk/boot-contract) · [0.5.0 ABI 头文件](../ng-gateway-sdk/abi/ng_gateway_plugin_v3.h)
-3. **正式分发的版本使用可跨渠道表示的 SemVer 稳定号或预发布号。** 常用预发布序列为 `alpha.N`、`beta.N`、`rc.N`。Git SHA、UI gitlink、锁文件摘要和 OCI revision 记录构建来源。若提交以 `+build` 区分候选，仅元数据不同的两个构建在 SemVer 中优先级相同，发布入口要在远端写入前提示选择独立分发版本。对无法无损映射或会造成渠道版本排序冲突的标识，明确指出受影响渠道。[SemVer 2.0](https://semver.org/spec/v2.0.0.html) · [RPM 版本比较](https://rpm.org/docs/6.0.x/man/rpm-version.7) · [Debian 版本规则](https://www.debian.org/doc/debian-policy/ch-controlfields.html#version)
+3. **正式分发的版本使用可跨渠道表示的 SemVer 稳定号或预发布号。** 预发布只接受 `alpha.N`、`beta.N`、`rc.N`，其中 N 是单独的十进制整数分量。`rc10` 与 `rc2` 在 SemVer 和 Linux 包管理器中的排序相反，因此必须写成 `rc.10`、`rc.2`。Git SHA、UI gitlink、锁文件摘要和 OCI revision 记录构建来源。若提交以 `+build` 区分候选，仅元数据不同的两个构建在 SemVer 中优先级相同，发布入口要在远端写入前提示选择独立分发版本。对无法无损映射或会造成渠道版本排序冲突的标识，明确指出受影响渠道。[SemVer 2.0](https://semver.org/spec/v2.0.0.html) · [RPM 版本比较](https://rpm.org/docs/6.0.x/man/rpm-version.7) · [Debian 版本规则](https://www.debian.org/doc/debian-policy/ch-controlfields.html#version)
 
-版本升级在候选提交中完成。更新 `[workspace.package].version` 时，同步核对继承该值的 `ng-gateway-runtime` 及根 manifest 对它的依赖版本，正常更新 `Cargo.lock` 后以 `cargo metadata --locked` 验证完整依赖图。内置驱动和插件清单里也有各自的组件版本，逐项按真实兼容性和发布归属决定是否升级。正式离线包和镜像构建均显式使用已解析的版本，使本地工具的 `latest` 或时间戳缺省值只用于开发用途。[根 manifest](../Cargo.toml) · [运行时包](../ng-gateway-runtime/Cargo.toml) · [Docker 本地构建](docker/scripts/build-single.sh) · [离线打包](docker/scripts/package-offline.sh)
+在[根清单](../Cargo.toml)更新 `[workspace.package].version`，由 `ng-gateway-bin`、内置驱动、插件、bench 及内部运行时继承。内部运行时只用 path 依赖。四个公开 crate 独立采用精确同版依赖。SDK 使用三段无符号 16 位版本，拒绝预发布和构建后缀。仅升级 SDK 的版本常量时，仍要重建宿主和插件，并用[经审查的 ABI v3 基准](../ng-gateway-xtask/verification/architecture/native-abi-v3-lp64.json)检查接口。具体方法见[原生 ABI](../docs/architecture/native-abi.md)。
 
-下表的 `0.4.0` 用来演示升级，实际版本在发布提交中决定。
+产品修复通常提升补丁号，新的功能或 0.x 兼容性边界变化提升次版本。已经向外部分发的候选如果更改字节，必须选择下一个预发布序号或后继版本。单次开发构建用 Git 提交和制品摘要区分。禁止用时间戳、`latest`、`+build` 或额外的连字符编码渠道版本。更新 Cargo 锁后，检查所有依赖和特性差异，并逐一复核 [AR008 的锁与来源](../ng-gateway-xtask/verification/architecture/resource-contracts.json)。只有完成差异审查才可更新批准输入。
+
+从仓库根运行下列命令。普通版本读取不写清单，带标签的校验要求完整 Git 历史、同提交和干净检出，不能回退到旧版本。
+
+```bash
+cargo metadata --locked --offline --format-version 1 > /dev/null
+cargo xtask package version --target aarch64-unknown-linux-gnu
+cargo xtask package version --target x86_64-apple-darwin
+cargo xtask verify bindings
+cargo xtask sdk check
+cargo xtask verify abi
+```
+
+创建正式 Git 标签后运行 `cargo xtask package version --release-tag "$RELEASE_TAG"`。校验通过不执行上传。将已构建的宿主 `--version`、实际安装包头、容器内运行程序及 OCI 版本标签与输出逐一比较。
+
+下表用同一条候选序列演示预发布与稳定版的渠道表达。示例不表示已发布。
 
 | 发布表面 | 预发布示例 | 稳定版示例 |
 | --- | --- | --- |
@@ -34,13 +49,13 @@
 | RPM 的 `Version` 和 `Release` | `0.4.0~rc.1` 和 `1` | `0.4.0` 和 `1` |
 | 随产品发行的 Helm chart `version` 和 `appVersion` | `0.4.0-rc.1` | `0.4.0` |
 
-Homebrew 下载路径使用原始 Git 标签，Formula 的版本、文件名和两种架构的 SHA-256 从实际 tarball 得到。Helm `version` 标识 chart，`appVersion` 标识默认应用镜像，本仓随产品发版时两者取同一产品版本。线上和离线打包共用该规则，独立 chart 修订应单独提升 chart 版本。用 `helm show chart` 及 `helm template` 核对元数据和最终渲染的镜像。用 `dpkg-deb -f "$deb_file" Version` 与 `rpm -qp --qf '%{VERSION}-%{RELEASE}\n' "$rpm_file"` 读取实际包头，再用包管理器验证 `rc.2 < rc.10 < 稳定版 < 下一补丁版`。[Helm Chart](https://helm.sh/docs/topics/charts/) · [仓库 Chart](helm/ng-gateway/Chart.yaml) · [镜像渲染](helm/ng-gateway/templates/_helpers.tpl) · [nFPM 版本字段](https://nfpm.goreleaser.com/docs/configuration/)
+Homebrew 下载路径使用原始 Git 标签，Formula 的版本、文件名和两种架构的 SHA-256 从实际 tarball 得到。Helm `version` 标识 chart，`appVersion` 标识默认应用镜像，两者可独立演进。更新产品时同步核对 `appVersion`，chart 的内容或安装行为变化时另行提升 `version`。离线打包只改临时副本中的镜像配置。用 `helm show chart` 及 `helm template` 核对元数据和最终渲染的镜像。用 `dpkg-deb -f "$deb_file" Version` 与 `rpm -qp --qf '%{VERSION}-%{RELEASE}\n' "$rpm_file"` 读取实际包头，再用包管理器验证 `rc.2 < rc.10 < 稳定版 < 下一补丁版`。[Helm Chart](https://helm.sh/docs/topics/charts/) · [仓库 Chart](helm/ng-gateway/Chart.yaml) · [镜像渲染](helm/ng-gateway/templates/_helpers.tpl) · [nFPM 版本字段](https://nfpm.goreleaser.com/docs/configuration/)
 
 ### 断点续发与升级验收
 
-- **先构建，再公开。** 产品作业从 `v…` 标签或显式选定的同一标签开始，固定解引用后的 Git SHA、UI gitlink 和锁文件。在草稿中准备制品及 SHA-256 清单，核对完整后发布 GitHub Release。预发布标记与 SemVer 对齐。稳定 Homebrew tap 及启用的 `latest` 指针只由成功的稳定版推进。每条稳定渠道的更新在各版本间串行，取得更新权后重读当前版本与摘要，防止较早的作业晚结束时回拨指针。[GitHub 不可变发行](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases)
+- **产品作业。** [发布工作流](../.github/workflows/release-publish.yml)只响应 GitHub Release 的 `published` 事件。先在隔离环境核对候选，不在普通推送或 PR 上传。事件标签、提交、预发布标记和 Cargo 版本必须一致。已有附件、被占用的 OCI 或 chart 目的地、无法判明的远端响应都会中止本次自动写入。稳定 Homebrew tap 只接受稳定版。产品作业不写 `latest`。若某项已公开，先保留原件并按下条逐一确认，禁止原样重跑发布作业。
 - **逐件恢复。** 按产品或 SDK 的版本串行写入。同名 Git 标签先核对提交，同名资产、crate 或镜像先核对摘要。相同则复用，缺失则从同一批已保存的制品补传，冲突则停止并报告两个摘要。网络超时后先查远端。已经公开的不可变制品需要修正时，使用新版本。跨仓库发布有多个可见时点，逐项保存已完成结果。
-- **验收设计。** 在隔离环境覆盖稳定版、预发布、标签和 Cargo 不符、非法版本、部分上传续跑、同名不同摘要、较旧维护分支晚于新稳定版结束，以及 SDK 作业和产品作业的分流。对承诺支持的升级链，用旧包建立带配置与数据的测试实例，再装新包，核对内置组件、配置、SQLite、重启和卸载钩子。[Linux 升级钩子](linux/scripts/hooks/preremove.sh)
+- **升级验证。** 在隔离环境覆盖稳定版、预发布、标签和 Cargo 不符、非法版本、部分上传续跑、同名不同摘要、较旧维护分支晚于新稳定版结束，以及 SDK 作业和产品作业的分流。对承诺支持的升级链，用旧包建立带配置与数据的测试实例，再装新包，核对内置组件、配置、SQLite、重启和卸载钩子。[Linux 升级钩子](linux/scripts/hooks/preremove.sh)
 
 当前支持指定安装、数据格式和目录摘要匹配时换用同格式构建。`build_id` 记录建库时的构建身份。跨格式升级须另行登记源格式、目标格式和迁移事务，并验收中断重试及一致备份恢复。[数据库身份检查](../ng-gateway-repository/src/persistence/installation/mod.rs) · [SQLite 一致备份](https://www.sqlite.org/backup.html)
 
@@ -115,7 +130,7 @@ printf '%s\n' "$index_digest" "$amd64_digest" "$arm64_digest" > "$out/oci-digest
 
 ### 3. 正式发布与匿名验装
 
-维护者可用经本机仓外验装的收据执行下列第 1 至 3 步。脚本在每个包上传前比对重新打包的字节，使用 ORAS 原摘要复制 OCI，并逐件回读。中断后使用同一收据重跑，已公开且摘要相符的制品可直接复用。每次调用的原始输出保存在独立目录中。[发行入口](../ng-gateway-xtask/verification/release/publish_sdk.py)
+维护者获得独立发布授权后，可用本机仓外验装的收据执行下面的第 1 至 3 步。[Rust 发行入口](../ng-gateway-xtask/src/sdk/publication/mod.rs) 在同一仓库的工作树之间互斥执行。它先核实主仓和 UI 的远端版本，再逐包对比重新打包的字节，最后用 ORAS 保持原摘要复制双平台 OCI。已公开且内容相同的制品可以复用。遇到退出 101、连接中断或超时，先匿名读取索引与原件。结果仍不明确时停止，不自动重发。每次调用在输出根下单独保存输入、命令终态和复核结果。凭据交给相应的发布工具处理，受保护命令的输出不落盘。
 
 ```bash
 cargo xtask sdk publish \
@@ -168,7 +183,7 @@ cc -std=c11 -Wall -Wextra -Werror -O2 -I "$out/libmodbus-3.2.0/src" \
   "$out/libmodbus-3.2.0/src/.libs/libmodbus.a" -o "$modbus_peer"
 ```
 
-两种 Linux 架构分别验证三个仓外消费者，共六次空缓存构建。网关实测安装、现场收发、同库操作 ID 重放恰好一次及匹配快照回退。独立预算宿主核对跨库持有、全额释放、容量不足和退役拒绝。退出时回收临时 registry、编译目录与消费者源码，保留两份关联的结果摘要。[公开 SDK 验证器](../ng-gateway-xtask/verification/release/verify_sdk.py)
+[Rust 验装入口](../ng-gateway-xtask/src/sdk/exercise.rs) 在两种 Linux 架构上分别构建三个仓外消费者。每次使用空的 Cargo 缓存、锁和构建目录，解析与下载完成后断网编译，记录执行架构与原生或仿真模式。真实宿主需要一个空的可写目录，镜像内公开配置与许可证固定为 0644。独立 Modbus 从站记录一次物理写入，独立 MQTT 订阅者核对写入前后和重启后的消息，网关端同时核对确认数。重放必须返回相同的操作 ID，回滚必须恢复安装前的数据库和身份。独立预算宿主验证跨库持有、全额释放、容量恰好、少一字节和关闭后拒绝。退出时回收本轮的进程、容器、临时镜像、registry 与构建目录，只保留两份关联摘要。
 
 ```bash
 crate_args=()
@@ -185,9 +200,9 @@ cargo xtask sdk verify \
 
 记录本次部分完成、失败或撤回的具体包和镜像 digest。发生回退时选用已验证且数据库匹配的宿主、插件和 UI 组合。公共 crate 有缺陷时由 owner 评估 yank，并以新版本修复。对外说明用户应使用的精确 SDK 版本和宿主 digest。
 
-## 四平台完整验收（后续手动）
+## 四平台完整验收
 
-每个目标需要能执行对应制品的环境，可复用本机、已有自托管 runner 或 GitHub 托管 runner。首次运行记录原生或翻译执行方式，保留实际 `uname -sm` 和 `rustc -vV`。编译器目标、布局检查、成功启动与真实业务旅程分别记录。[仓库目标格式检查](../scripts/native_target.py) · [GitHub 托管 runner](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)
+每个目标需要能执行对应制品的环境，可复用本机、已有自托管 runner 或 GitHub 托管 runner。首次运行记录原生或翻译执行方式，保留实际 `uname -sm` 和 `rustc -vV`。编译器目标、布局检查、成功启动与真实业务旅程分别记录。[仓库目标格式检查](../ng-gateway-xtask/src/package/native/mod.rs) · [GitHub 托管 runner](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)
 
 | 操作系统与 CPU | `RELEASE_TARGET` | 托管 runner 示例 |
 | --- | --- | --- |
@@ -196,12 +211,13 @@ cargo xtask sdk verify \
 | macOS ARM64 | `aarch64-apple-darwin` | `macos-15` |
 | macOS Intel | `x86_64-apple-darwin` | `macos-15-intel` |
 
-在每个平台独立检出同一 Gateway 提交和 UI gitlink，准备仓库固定的 Rust 工具链、Node/pnpm、Python、CMake、protoc 及平台构建依赖。`RELEASE_TARGET` 从表中按本次预期目标设置。`run_dir` 是每台验证机独立的全新目录。
+在每个平台独立检出同一 Gateway 提交和 UI gitlink，准备仓库固定的 Rust 工具链、Node/pnpm、CMake、protoc 及平台构建依赖。`RELEASE_TARGET` 从表中按本次预期目标设置。`run_dir` 是每台验证机独立的全新目录。
 
 ```bash
 set -euo pipefail
 : "${RELEASE_TARGET:?请从平台表设置本机目标}"
 run_dir=$(mktemp -d "${TMPDIR:-/tmp}/ng-platform.XXXXXXXX")
+run_dir=$(cd "$run_dir" && pwd -P)
 uname -sm | tee "$run_dir/system.txt"
 rustc -vV | tee "$run_dir/rustc.txt"
 test "$(sed -n 's/^host: //p' "$run_dir/rustc.txt")" = "$RELEASE_TARGET"
@@ -212,13 +228,13 @@ test "$(git rev-parse HEAD:ng-gateway-ui)" = "$(git -C ng-gateway-ui rev-parse H
 git -C ng-gateway-ui rev-parse HEAD > "$run_dir/ui.commit"
 cargo xtask build --profile release --no-deploy \
   --cohort-path-file "$run_dir/full-cohort.path" -- --locked
-python3 scripts/stage-build-cohort.py --source "$(cat "$run_dir/full-cohort.path")" \
+cargo xtask package stage --kind full --cohort "$(cat "$run_dir/full-cohort.path")" \
   --output "$run_dir/payload" --target "$RELEASE_TARGET"
-python3 scripts/build-xsd-validator.py --target "$RELEASE_TARGET" --output "$run_dir/payload/libexec"
+bash deploy/linux/scripts/runtime/verify-builtin.sh --package-only "$run_dir/payload"
 export NG__GENERAL__ENGINEERING__VALIDATOR_PATH="$run_dir/payload/libexec/xmllint"
 ```
 
-逐平台使用独立配置、仅供测试的 SQLite、可用端口及测试对端。把 `[general].runtime_dir` 指向该平台的 `payload`，绑定回环或隔离测试网络，用 `payload/bin/ng-gateway-bin --config <该平台配置文件>` 启动。首次管理员凭据的位置由启动日志给出。完整构建包含宿主、十个南向驱动和四个北向插件，`libexec/ng-plugin-build-manifest.json` 和 `libexec/ng-plugin-build-payload.sha256` 是本次实物清单。[构建与启动](../README.zh-CN.md) · [制品打包器](../scripts/stage-build-cohort.py)
+逐平台使用独立配置、仅供测试的 SQLite、可用端口及测试对端。把 `[general].runtime_dir` 指向该平台的 `payload`，绑定回环或隔离测试网络，用 `payload/bin/ng-gateway-bin --config <该平台配置文件>` 启动。首次管理员凭据的位置由启动日志给出。完整构建包含宿主、十个南向驱动和四个北向插件，`libexec/ng-plugin-build-manifest.json` 和 `libexec/ng-plugin-build-payload.sha256` 是本次实物清单。[构建与启动](../README.zh-CN.md) · [制品打包器](../ng-gateway-xtask/src/package/stage.rs)
 
 每个平台交付一行结果，并附原始输出。
 

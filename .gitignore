@@ -21,6 +21,7 @@ logs/
 !.cursor/rules/
 .cursor/rules/*
 !.cursor/rules/build-artifacts.mdc
+!.cursor/rules/versions-and-digests.mdc
 .vscode/
 */.idea/
 */Cargo.lock

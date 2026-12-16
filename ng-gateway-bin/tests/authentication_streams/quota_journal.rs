@@ -1,10 +1,15 @@
 //! The live ExtensionStore limit and file-backed journal share one authorized edit.
 
 use super::{field, GatewayProcess, TestResult};
+use ng_gateway_test_support::peer;
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
-use std::time::Duration;
-use tokio::{process::Command, time};
+use std::{os::unix::fs::MetadataExt, process::Stdio, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::Command,
+    time,
+};
 use uuid::Uuid;
 
 const QUOTAS: &str = "/system/resource-quotas";
@@ -15,47 +20,71 @@ const VIEWER: &str = "quota_journal_observer";
 const INITIAL: &str = "Initial quota observer credential 123";
 const CURRENT: &str = "Current quota observer credential 456";
 
-const READ_QUOTA_FILES: &str = r#"
-from contextlib import closing
-from hashlib import sha256
-import json
-from pathlib import Path
-import sqlite3
-import sys
-
-database, source = (Path(path).resolve(strict=True) for path in sys.argv[1:])
-with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=2)) as connection:
-    connection.row_factory = sqlite3.Row
-    rows = connection.execute("""
-        SELECT operation_id, actor_id, request_id, phase, intent, applied_owner,
-               applied_revision, created_at_ms, updated_at_ms
-        FROM resource_quota_change
-        ORDER BY operation_id
-    """).fetchall()
-print(json.dumps({
-    "sourceHash": sha256(source.read_bytes()).hexdigest(),
-    "rows": [dict(row) for row in rows],
-}))
-"#;
-
 impl GatewayProcess {
     async fn quota_files(&self) -> TestResult<Value> {
-        let database = self.directory.path().join("data/ng-gateway.db");
-        let mut command = Command::new("python3");
-        command
+        let root = self.directory.path();
+        let database = root.join("data/ng-gateway.db").symlink_metadata()?;
+        assert_eq!(self.config, root.join("gateway.toml"));
+        let source = self.config.symlink_metadata()?;
+        let request = serde_json::to_vec(&json!({
+            "database":{"device":database.dev(),"inode":database.ino()},
+            "source":{"device":source.dev(),"inode":source.ino()},
+        }))?;
+        let mut child = Command::new(peer::executable()?)
+            .arg("quota-journal")
+            .current_dir(root)
+            .env_clear()
             .kill_on_drop(true)
-            .args(["-I", "-B", "-c", READ_QUOTA_FILES])
-            .arg(database)
-            .arg(&self.config);
-        let output = time::timeout(Duration::from_secs(5), command.output()).await??;
-        if !output.status.success() {
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut response = Vec::new();
+        let mut diagnostic = Vec::new();
+        let observation = time::timeout(Duration::from_secs(5), async {
+            let mut input = child.stdin.take().ok_or("Missing quota request pipe")?;
+            input.write_all(&request).await?;
+            drop(input);
+            let mut out = child
+                .stdout
+                .take()
+                .ok_or("Missing quota response pipe")?
+                .take(65_537);
+            let mut err = child
+                .stderr
+                .take()
+                .ok_or("Missing quota diagnostic pipe")?
+                .take(4097);
+            let (status, _, _) = tokio::try_join!(
+                child.wait(),
+                out.read_to_end(&mut response),
+                err.read_to_end(&mut diagnostic)
+            )?;
+            TestResult::Ok(status)
+        })
+        .await;
+        let status = match observation
+            .map_err(|e| -> Box<dyn std::error::Error> {
+                format!("Quota journal deadline: {e}").into()
+            })
+            .and_then(|result| result)
+        {
+            Ok(status) => status,
+            Err(error) => {
+                if child.try_wait()?.is_none() {
+                    child.kill().await?;
+                }
+                return Err(error);
+            }
+        };
+        if !status.success() || !diagnostic.is_empty() || response.len() > 65_536 {
             return Err(format!(
-                "Reading the owned SQLite journal failed: {}",
-                String::from_utf8_lossy(&output.stderr)
+                "Reading the owned SQLite journal failed ({status}): {}",
+                String::from_utf8_lossy(&diagnostic)
             )
             .into());
         }
-        Ok(serde_json::from_slice(&output.stdout)?)
+        Ok(serde_json::from_slice(&response)?)
     }
 
     async fn quota_viewer(&self, admin: &str) -> TestResult<String> {

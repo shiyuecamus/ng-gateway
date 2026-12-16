@@ -1,7 +1,10 @@
 //! Read actual Cargo events and the terminal of the scoped native test build.
 
 use super::{bounded, decode, Artifact, Envelope};
-use crate::architecture::authored::native_macro_test::upstream_pin::Units;
+use crate::{
+    architecture::authored::native_macro_test::upstream_pin::Units,
+    verify::terminal::{ExitPolicy, ProcessFacts},
+};
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::Deserialize;
 use serde_json::Value;
@@ -43,13 +46,14 @@ pub(super) struct WorkspaceTests {
 #[derive(Deserialize)]
 pub(super) struct Terminal {
     pub(super) state: String,
-    pub(super) exit_code: i32,
+    #[serde(flatten)]
+    pub(super) facts: ProcessFacts,
     pub(super) cwd: PathBuf,
-    pub(super) target: PathBuf,
+    pub(super) target: Option<PathBuf>,
     pub(super) cargo_build_dir: Option<PathBuf>,
     pub(super) argv: Vec<String>,
     pub(super) log: Artifact,
-    pub(super) unretired_group_members_after_leader_exit: Vec<Value>,
+    pub(super) request_sha256: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -120,7 +124,7 @@ pub(super) fn units(root: &Path, envelope: &Envelope, build: &Build) -> AnyhowRe
     let events = envelope.cargo_events.verified_path(root)?;
     ensure!(
         terminal.cwd == root
-            && terminal.target == build.artifact_target
+            && terminal.target.as_ref() == Some(&build.artifact_target)
             && terminal.cargo_build_dir.as_deref() == Some(build.target.as_path())
             && build.artifact_target
                 == envelope
@@ -128,18 +132,15 @@ pub(super) fn units(root: &Path, envelope: &Envelope, build: &Build) -> AnyhowRe
                     .verified_path(root)?
                     .with_file_name("artifacts")
             && terminal.argv == build.command
-            && terminal
-                .unretired_group_members_after_leader_exit
-                .is_empty()
+            && terminal.state == <&str>::from(terminal.facts.verdict(ExitPolicy::Command)?)
             && matches!(terminal.state.as_str(), "PASSED" | "FAILED")
-            && terminal.exit_code >= 0
-            && (terminal.exit_code == 0) == (terminal.state == "PASSED")
+            && terminal.facts.exit_code.is_some_and(|n| n >= 0)
             && workspace.schema_version == 1
             && workspace.source_sha256 == build.source_sha256
             && workspace.build_finished_success
             && workspace.cargo_terminal_sha256 == envelope.cargo_terminal.sha256
             && workspace.command_state == terminal.state
-            && workspace.command_exit_code == terminal.exit_code
+            && Some(workspace.command_exit_code) == terminal.facts.exit_code
             && build.workspace_tests_sha256 == envelope.workspace_tests.sha256
             && build.cargo_events_sha256 == envelope.cargo_events.sha256,
         "Workspace test producer terminal or source metadata differs"

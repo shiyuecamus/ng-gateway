@@ -27,9 +27,11 @@ use ng_gateway_sdk::{
     },
 };
 #[cfg(unix)]
+use ng_gateway_test_support::peer::Modbus;
+#[cfg(unix)]
 use serde_json::Value;
 #[cfg(unix)]
-use std::{env, process::Stdio};
+use std::process::Stdio;
 use std::{
     error::Error,
     io::{Error as IoError, Result as StdResult},
@@ -208,13 +210,7 @@ async fn read_rtu_word(handle: &ModbusHandle, attempt: u64) -> Result<u16, Box<d
 #[ignore = "requires the digest-qualified libmodbus peer and an owned PTY pair"]
 async fn independent_pty_rtu_read_write_readback_gap_and_owner_close() -> Result<(), Box<dyn Error>>
 {
-    let executable = env::var("NG_MODBUS_REFERENCE_PEER")?;
-    let mut peer = Command::new("python3")
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/rtu_bridge.py"
-        ))
-        .arg(executable)
+    let mut peer = Command::from(Modbus::Rtu.command()?)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -302,6 +298,8 @@ async fn independent_pty_rtu_read_write_readback_gap_and_owner_close() -> Result
     assert_eq!(write["quantityOrValue"], 123);
     assert_eq!(retired["reads"], 2);
     assert_eq!(retired["writes"], 1);
+    assert_eq!(retired["peer_exit_code"], 0);
+    assert_eq!(retired["pty_closed"], true);
     for pair in requests.windows(2) {
         let first = pair[0]["atNs"]
             .as_u64()

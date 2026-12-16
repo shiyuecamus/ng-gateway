@@ -11,9 +11,18 @@ export DOCKER_BUILDKIT="${DOCKER_BUILDKIT:-1}"
 # Config via env with sane defaults
 REGISTRY="${REGISTRY:-}"
 IMAGE_PREFIX="${IMAGE_PREFIX:-ng}"
-VERSION="${VERSION:-latest}"
+release="$(cd "$REPO_ROOT" && cargo run --quiet --locked -p ng-gateway-xtask -- package version)"
+product="$(jq -er '.version' <<< "$release")"
+if [[ "${VERSION:-$product}" != "$product" ]]; then
+  echo "Expected the selected Gateway version $product" >&2
+  exit 1
+fi
+VERSION="$product"
 PLATFORM="${PLATFORM:-}"
-TAG_LATEST="${TAG_LATEST:-false}"
+if [[ -n "${TAG_LATEST:-}" ]]; then
+  echo "Floating Gateway tags are not supported" >&2
+  exit 2
+fi
 
 gateway_image="${REGISTRY:+$REGISTRY/}${IMAGE_PREFIX}-gateway:${VERSION}"
 
@@ -40,16 +49,13 @@ echo "[build] gateway (all-in-one, includes UI) -> $gateway_image"
 # triggers "unbound variable". Use the `${arr[@]+"${arr[@]}"}`
 # idiom to expand only when the array has elements.
 docker build \
+  --build-arg "GATEWAY_VERSION=$VERSION" \
   ${build_opts[@]+"${build_opts[@]}"} \
   ${proxy_args[@]+"${proxy_args[@]}"} \
   -t "$gateway_image" \
   -f "$REPO_ROOT/deploy/docker/gateway.Dockerfile" \
   "$REPO_ROOT"
 
-if [[ "$TAG_LATEST" == "true" ]]; then
-  echo "[tag] latest"
-  docker tag "$gateway_image" "${REGISTRY:+$REGISTRY/}${IMAGE_PREFIX}-gateway:latest"
-fi
 
 echo "[done] Image built:"
 echo "  $gateway_image"

@@ -1,7 +1,7 @@
 //! Verification entry points. Each suite must close all of its own obligations.
 use crate::{
     architecture::authored::{self, coverage::locked_fixtures, Inspection},
-    run_verifier,
+    package::native::Target,
     verify::cases::Suite,
     workspace_root,
 };
@@ -9,32 +9,69 @@ use anyhow::{ensure, Result as AnyhowResult};
 use clap::{Subcommand, ValueEnum};
 use std::{path::PathBuf, slice};
 
-mod abi;
+pub(crate) mod abi;
 mod benchmarks;
 pub(crate) mod bindings;
-mod cargo;
+pub(crate) mod broker;
+mod browser;
+pub(crate) mod cargo;
 pub(crate) mod cases;
-mod checkout;
+pub(crate) mod checkout;
 mod ci;
 mod command;
+mod compiled;
+pub(crate) mod compiler;
 mod config;
-mod contracts;
-mod discovery;
+mod contract_codegen;
+pub(crate) mod contracts;
+mod coordinates;
+mod device;
+pub(crate) mod discovery;
+pub(crate) mod docker;
+mod engineering;
+mod ethernet_ip;
 pub(crate) mod evidence;
+pub(crate) mod execution;
+mod foundation;
 mod gateway;
+mod iec61850;
 mod iec_assets;
+mod isolation;
+mod kafka;
+mod libtest;
+mod lifecycle;
 mod native_build;
+pub(crate) mod native_cases;
+mod packaging;
+pub(crate) mod peer;
+pub(crate) mod peers;
 mod performance;
+mod profilers;
 pub(crate) mod profiles;
 mod qualification;
-mod release;
-mod system;
-mod terminal;
+mod quality_checks;
+pub(crate) mod receipts;
+pub(crate) mod release;
+mod retired;
+pub(crate) mod system;
+pub(crate) mod terminal;
+mod ui_assertions;
+mod wire_fixtures;
 
 #[derive(Clone, Copy, ValueEnum)]
 pub(super) enum Output {
     Text,
     Json,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub(super) enum FixtureSuite {
+    CompilerAudit,
+    Compiler,
+    Wire,
+    Ap,
+    #[value(name = "iec61850")]
+    Iec61850,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -53,7 +90,7 @@ pub(super) enum Performance {
     All,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub(super) enum Comparison {
     Foundation,
     Lifecycle,
@@ -63,9 +100,44 @@ pub(super) enum Comparison {
 
 #[derive(Subcommand)]
 pub(super) enum Check {
+    /// Fetch only approved binary distributions. No installer is run in this step.
+    PrepareWheels {
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long, value_enum)]
+        audience: peers::Audience,
+    },
+    /// Build the selected upstream applications and publish their checked receipts.
+    PreparePeers {
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long, value_enum)]
+        peer: Vec<peers::prepare::Protocol>,
+    },
+    /// Exercise the registered independent compiler or protocol fixture.
+    Fixtures {
+        #[arg(long, value_enum)]
+        suite: FixtureSuite,
+        #[arg(long, required_if_eq("suite", "compiler"))]
+        cross_target: Option<String>,
+        #[arg(
+            long,
+            required_if_eq("suite", "iec61850"),
+            conflicts_with = "cross_target"
+        )]
+        source: Option<PathBuf>,
+    },
+    /// Verify a native package using a private installation on its actual platform.
+    PackageTarget {
+        #[arg(long, value_enum)]
+        target: Target,
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Run one required qualification on a frozen checkout and record its terminal.
     Job {
-        job: String,
+        #[arg(value_enum)]
+        job: ci::Job,
         #[arg(last = true)]
         inputs: Vec<String>,
     },
@@ -75,6 +147,8 @@ pub(super) enum Check {
     Browser,
     /// Check the actual definitions, callers, retired paths and resource contracts.
     Bindings,
+    /// Inspect both execution trees and the registered independent roles.
+    Isolation(isolation::Options),
     /// Run the six shared Release gates without starting a paired comparison.
     Engineering,
     /// Run all foundational gates on one Release, including the paired gateway comparison.
@@ -82,27 +156,6 @@ pub(super) enum Check {
         /// Revalidate the saved terminal summary against this checkout.
         #[arg(long)]
         recheck: bool,
-    },
-    /// Evaluate raw worker observations against the compiled release policy.
-    #[command(hide = true)]
-    Evaluate,
-    /// Inspect the actual rendered Compose or Helm document on standard input.
-    #[command(hide = true)]
-    RenderedConfig,
-
-    /// Inspect or execute the selected current-source catalogue.
-    #[command(hide = true)]
-    Cases {
-        #[arg(long, value_enum)]
-        suite: Suite,
-        #[arg(long)]
-        run_dir: Option<PathBuf>,
-    },
-    /// Locate semantic queries in the current Rust syntax trees.
-    #[command(hide = true)]
-    Discover {
-        #[arg(required = true)]
-        files: Vec<PathBuf>,
     },
     /// Inspect dependency, module, native and API boundaries.
     Architecture {
@@ -122,17 +175,20 @@ pub(super) enum Check {
     /// Check SQLite installation, catalogue integrity, durability and queries.
     Schema,
     /// Compile and compare C and Rust ABI layouts.
-    Abi {
-        #[arg(long)]
-        events: Option<PathBuf>,
-    },
+    Abi,
     /// Execute exact compiled cases and mandatory independent peers.
     System {
         #[arg(long, value_enum)]
         suite: System,
         /// Run mandatory service tests on a named Linux OrbStack guest from a macOS checkout.
-        #[arg(long)]
+        #[arg(long,value_parser=machine)]
         systemd_machine: Option<String>,
+    },
+    /// Recompute one pinned historical scope without running a stored executable.
+    ReplayPerformance {
+        #[arg(value_enum)]
+        scope: gateway::history::frozen::Historical,
+        evidence: PathBuf,
     },
     /// Run release profilers, paired host trials, or both.
     Performance {
@@ -144,12 +200,62 @@ pub(super) enum Check {
     },
 }
 
+/// Match the local OrbStack machine grammar before constructing a worker command.
+fn machine(name: &str) -> Result<String, String> {
+    if name.len() <= 63
+        && name
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+    {
+        return Ok(name.to_owned());
+    }
+    Err("Invalid systemd machine".into())
+}
+
 impl Check {
     pub(super) fn run(self) -> AnyhowResult<()> {
         match self {
-            Self::Job { job, inputs } => ci::run(&job, &inputs),
+            Self::PrepareWheels { output, audience } => peers::runtime::acquire(audience, output),
+            Self::PreparePeers { output, peer } => peers::prepare::run(output, peer),
+            Self::Fixtures {
+                suite: FixtureSuite::CompilerAudit,
+                source: None,
+                cross_target: None,
+            } => crate::architecture::compiler_audit::qualification::run(),
+            Self::Fixtures {
+                suite: FixtureSuite::Compiler,
+                source: None,
+                cross_target: Some(target),
+            } => crate::architecture::semantic_fixtures::compiler(&target),
+            Self::Fixtures {
+                suite: FixtureSuite::Wire,
+                source: None,
+                cross_target: None,
+            } => wire_fixtures::run(),
+            Self::Fixtures {
+                suite: FixtureSuite::Ap,
+                source: None,
+                cross_target: None,
+            } => device::run(),
+            Self::Fixtures {
+                suite: FixtureSuite::Iec61850,
+                source: Some(source),
+                cross_target: None,
+            } => iec61850::run(source),
+            Self::Fixtures { .. } => {
+                anyhow::bail!(
+                    "Only compiler accepts --cross-target and only iec61850 accepts --source"
+                )
+            }
+            Self::PackageTarget { target, output } => packaging::run(target, output),
+            Self::Job { job, inputs } => ci::run(job, &inputs),
             Self::Signoff { directory } => ci::signoff(directory),
-            Self::Browser => run_verifier("system/browser.py", &[]),
+            Self::Browser => browser::run(),
+            Self::Isolation(options) => options.run(),
             Self::Bindings => {
                 bindings::verify(&workspace_root()?.canonicalize()?)?;
                 println!(
@@ -160,8 +266,10 @@ impl Check {
                 );
                 Ok(())
             }
-            Self::Foundation { recheck } => qualification::run("foundation", recheck),
-            Self::Engineering => qualification::run("engineering", false),
+            Self::Foundation { recheck } => {
+                qualification::run(qualification::Scope::Foundation, recheck)
+            }
+            Self::Engineering => qualification::run(qualification::Scope::Engineering, false),
             Self::Architecture {
                 format,
                 qualify,
@@ -169,7 +277,7 @@ impl Check {
             } => {
                 if qualify {
                     locked_fixtures(&workspace_root()?)?;
-                    return qualification::run("architecture", false);
+                    return qualification::run(qualification::Scope::Architecture, false);
                 }
                 let json = matches!(format, Output::Json);
                 let inspection = if require_reviewed {
@@ -180,16 +288,17 @@ impl Check {
                 } else {
                     Inspection::Architecture { json }
                 };
-                authored::check(&workspace_root()?, inspection)
+                authored::check(
+                    &workspace_root()?,
+                    inspection,
+                    &authored::Evidence::default(),
+                    std::io::stdout().lock(),
+                )
             }
-            Self::Discover { files } => discovery::inspect(&files),
-            Self::Cases { suite, run_dir } => cases::run(suite, run_dir),
-            Self::Evaluate => evidence::evaluate(),
-            Self::RenderedConfig => config::check(),
-            Self::Contracts => run_verifier("contracts/contracts_check.py", &[]),
-            Self::Config => run_verifier("contracts/config_check.py", &[]),
-            Self::Schema => run_verifier("contracts/schema_verify.py", &[]),
-            Self::Abi { events } => abi::run(events),
+            Self::Contracts => cases::standalone(bindings::Gate::Contracts),
+            Self::Config => cases::standalone(bindings::Gate::Config),
+            Self::Schema => cases::standalone(bindings::Gate::Schema),
+            Self::Abi => abi::run(),
             Self::System {
                 suite,
                 systemd_machine,
@@ -200,6 +309,7 @@ impl Check {
                 );
                 suite.run(systemd_machine.as_deref())
             }
+            Self::ReplayPerformance { scope, evidence } => scope.read(&evidence),
             Self::Performance { suite, comparison } => suite.run(comparison),
         }
     }
@@ -208,14 +318,13 @@ impl Check {
 impl System {
     fn run(self, systemd_machine: Option<&str>) -> AnyhowResult<()> {
         match self {
-            Self::Foundation => run_verifier("system/verify_foundation.py", &[]),
+            Self::Foundation => cases::standalone(bindings::Gate::System),
             Self::Lifecycle => {
-                let machine = systemd_machine.map(|name| ["--systemd-machine", name]);
-                let args = machine.as_ref().map_or(&[][..], |values| values.as_slice());
-                run_verifier("system/verify_lifecycle.py", args)
+                let owner = lifecycle::manager::Manager::select(Target::host()?, systemd_machine)?;
+                system::live::run(Suite::Lifecycle, Some(owner))
             }
-            Self::Collection => run_verifier("system/verify_peers.py", &["--suite", "collection"]),
-            Self::Delivery => run_verifier("system/verify_peers.py", &["--suite", "delivery"]),
+            Self::Collection => system::live::run(Suite::Collection, None),
+            Self::Delivery => system::live::run(Suite::Delivery, None),
             Self::All => {
                 let mut errors = Vec::new();
                 for suite in [
@@ -245,13 +354,12 @@ impl Performance {
             comparison.is_none() || matches!(self, Self::Gateway),
             "A comparison can only restrict the gateway suite"
         );
+        let request = gateway::resume::request(self, comparison)?;
+        if request != gateway::resume::Request::Current {
+            return request.replay();
+        }
         if matches!(self, Self::Components | Self::All) {
-            for script in [
-                "performance/verify_collection.py",
-                "performance/verify_delivery.py",
-            ] {
-                run_verifier(script, &["--components"])?;
-            }
+            profilers::run()?;
         }
         if matches!(self, Self::Gateway | Self::All) {
             let contracts = [
@@ -264,18 +372,7 @@ impl Performance {
                 .as_ref()
                 .map_or(contracts.as_slice(), slice::from_ref)
             {
-                match contract {
-                    Comparison::Foundation => run_verifier("performance/verify.py", &[])?,
-                    Comparison::Lifecycle => {
-                        run_verifier("performance/verify.py", &["--contract", "lifecycle"])?
-                    }
-                    Comparison::Collection => {
-                        run_verifier("performance/verify_collection.py", &["--gateway"])?
-                    }
-                    Comparison::Delivery => {
-                        run_verifier("performance/verify_delivery.py", &["--gateway"])?
-                    }
-                }
+                gateway::driver::run(*contract)?;
             }
         }
         Ok(())

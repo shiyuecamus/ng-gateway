@@ -12,23 +12,33 @@ HELM_DIR="${DEPLOY_DIR}/helm"
 # 配置参数
 REGISTRY="${REGISTRY:-}"
 IMAGE_PREFIX="${IMAGE_PREFIX:-ng}"
-VERSION="${VERSION:-$(date +%Y%m%d-%H%M%S)}"
+release="$(cd "$REPO_ROOT" && cargo run --quiet --locked -p ng-gateway-xtask -- package version)"
+product="$(jq -er '.version' <<< "$release")"
+if [[ "${VERSION:-$product}" != "$product" ]]; then
+  echo "Expected the selected Gateway version $product" >&2
+  exit 1
+fi
+VERSION="$product"
 PLATFORM="${PLATFORM:-linux/arm64}"
 # Harbor 配置（可选，用于推送镜像）
 HARBOR_URL="${HARBOR_URL:-}"
 HARBOR_USER="${HARBOR_USER:-}"
 HARBOR_PASSWORD="${HARBOR_PASSWORD:-}"
 
-# 计算仓库前缀（如设置REGISTRY则使用REGISTRY/前缀）
-REGISTRY_PREFIX="${REGISTRY:+$REGISTRY/}"
-
 # 镜像名称（单镜像）
 gateway_repository="${IMAGE_PREFIX}-gateway"
 gateway_image="${REGISTRY:+$REGISTRY/}${gateway_repository}:${VERSION}"
 
 # 临时打包目录
-PACKAGE_DIR="${REPO_ROOT}/helm-package-${VERSION}"
 PACKAGE_NAME="ng-gateway-helm-offline-${VERSION}.zip"
+if [[ -e "$REPO_ROOT/$PACKAGE_NAME" || -L "$REPO_ROOT/$PACKAGE_NAME" ]]; then
+  echo "Archive already exists, leaving it unchanged: $PACKAGE_NAME" >&2
+  exit 1
+fi
+mkdir -p "$REPO_ROOT/target"
+scratch="$(mktemp -d "$REPO_ROOT/target/offline.XXXXXXXX")"
+trap 'cd "$REPO_ROOT"; rm -r -- "$scratch"' EXIT
+PACKAGE_DIR="$scratch/helm-package-$VERSION"
 CHART_NAME="ng-gateway"
 
 echo "=========================================="
@@ -60,17 +70,7 @@ if ! docker buildx version &>/dev/null; then
   exit 1
 fi
 
-# 使用本地 docker 驱动的 builder
-docker buildx use default 2>/dev/null || true
-if ! docker buildx ls | grep -q '^default\*\s\+docker'; then
-  docker buildx create --name local-docker --driver docker --use 2>/dev/null || true
-fi
 
-# 清理旧的打包目录
-if [ -d "$PACKAGE_DIR" ]; then
-  echo "[清理] 删除旧的打包目录..."
-  rm -rf "$PACKAGE_DIR"
-fi
 
 # 创建打包目录结构
 echo "[准备] 创建打包目录..."
@@ -95,6 +95,7 @@ if [ -n "${NO_PROXY:-}" ]; then
 fi
 
 docker buildx build \
+  --build-arg "GATEWAY_VERSION=$VERSION" \
   --platform "${PLATFORM}" \
   ${gateway_proxy_args[@]+"${gateway_proxy_args[@]}"} \
   --tag "${gateway_image}" \
@@ -104,20 +105,18 @@ docker buildx build \
   echo "错误: Gateway 镜像构建失败"
   exit 1
 }
+test "$(docker run --rm --network none --platform "$PLATFORM" "$gateway_image" ./ng-gateway-bin --version)" = "ng-gateway $VERSION"
+test "$(docker image inspect "$gateway_image" --format '{{index .Config.Labels "org.opencontainers.image.version"}}')" = "$VERSION"
 docker save "${gateway_image}" -o "${gateway_tar}"
 echo "已构建并导出: ${gateway_tar} ($(du -h "${gateway_tar}" | cut -f1))"
 
-# 步骤 1: 复制 Chart 并修改版本号
-echo ""
-echo "[步骤 1] 复制 Chart 并更新版本号..."
+# The chart owns its own revision. Never stamp a product value over it.
 CHART_TEMP_DIR="${PACKAGE_DIR}/${CHART_NAME}"
 cp -r "${HELM_DIR}/${CHART_NAME}" "${CHART_TEMP_DIR}"
+chart_version="$(yq -er '.version' "$CHART_TEMP_DIR/Chart.yaml")"
+test "$(yq -er '.appVersion' "$CHART_TEMP_DIR/Chart.yaml")" = "$VERSION"
 
-# 更新 Chart.yaml 中的版本号
-echo "[更新] Chart.yaml 版本号..."
-VERSION="$VERSION" yq -i '.version = strenv(VERSION) | .appVersion = strenv(VERSION)' "${CHART_TEMP_DIR}/Chart.yaml"
-
-# 更新 values.yaml 中的镜像配置
+# Render only the private copy of the image settings.
 echo "[更新] values.yaml 中的镜像配置..."
 # 确保变量有值（即使是空字符串）
 REGISTRY_VALUE="${REGISTRY:-}"
@@ -138,7 +137,9 @@ helm package "${CHART_NAME}" --destination "${PACKAGE_DIR}/charts" || {
   echo "错误: Helm Chart 打包失败"
   exit 1
 }
-CHART_FILE=$(ls -t "${PACKAGE_DIR}/charts"/*.tgz | head -1)
+CHART_FILE="${PACKAGE_DIR}/charts/ng-gateway-chart-${chart_version}.tgz"
+test -f "$CHART_FILE"
+test "$(helm show chart "$CHART_FILE" | yq -er '.appVersion')" = "$VERSION"
 echo "已打包 Chart: $(basename "$CHART_FILE")"
 
 # 清理临时目录
@@ -335,7 +336,7 @@ done
 
 ### 2. 推送镜像到 Harbor（可选）
 \`\`\`bash
-docker login harbor.example.com -u admin -p password
+docker login harbor.example.com --username admin
 
 # 为镜像打标签
 docker tag ng-gateway:${VERSION} harbor.example.com/ng-gateway:${VERSION}
@@ -463,8 +464,9 @@ EOF
 # 步骤 5: 打包为 zip
 echo ""
 echo "[步骤 5] 打包 ZIP 压缩包..."
+(cd "$scratch" && zip -r "$PACKAGE_NAME" "$(basename "$PACKAGE_DIR")" > /dev/null)
+ln "$scratch/$PACKAGE_NAME" "$REPO_ROOT/$PACKAGE_NAME"
 cd "$REPO_ROOT"
-zip -r "$PACKAGE_NAME" "$(basename "$PACKAGE_DIR")" > /dev/null
 
 # 显示打包结果
 echo ""
@@ -481,10 +483,6 @@ echo "  - images/ (Docker 镜像文件)"
 echo "  - README.md (部署说明)"
 echo ""
 
-# 清理临时打包目录
-echo "[清理] 删除临时打包目录..."
-rm -rf "$PACKAGE_DIR"
-echo "已清理临时目录: ${PACKAGE_DIR}"
 
 echo ""
 echo "下一步:"

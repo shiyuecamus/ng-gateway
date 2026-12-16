@@ -34,10 +34,9 @@ use ng_gateway_sdk::{
     transform::Transform,
 };
 
-use ng_gateway_test_support::control_context;
+use ng_gateway_test_support::{control_context, peer::ScriptPeer};
 use serde_json::Value;
 use std::{
-    env,
     error::Error,
     process::Stdio,
     sync::{
@@ -58,7 +57,7 @@ use tokio_util::sync::CancellationToken;
 async fn all_control_families_preserve_edition_reply_and_uncertainty_on_real_tcp(
 ) -> Result<(), Box<dyn Error>> {
     init_tracing();
-    let path = env::var("NG_DLT645_REFERENCE_PEER")?;
+
     for (edition, version, fault) in [
         (1997, Dl645Version::V1997, "normal"),
         (2007, Dl645Version::V2007, "normal"),
@@ -68,14 +67,8 @@ async fn all_control_families_preserve_edition_reply_and_uncertainty_on_real_tcp
         (2007, Dl645Version::V2007, "nonempty"),
         (2007, Dl645Version::V2007, "silent"),
     ] {
-        let mut peer = Command::new("python3")
-            .args([
-                path.as_str(),
-                "--version",
-                &edition.to_string(),
-                "--control-fault",
-                fault,
-            ])
+        let mut peer = Command::from(ScriptPeer::Dlt645.command(env!("CARGO_MANIFEST_DIR"))?)
+            .args(["--version", &edition.to_string(), "--control-fault", fault])
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .kill_on_drop(true)
@@ -304,13 +297,13 @@ impl SampleIngress for FixtureGeneration {
 async fn both_native_editions_keep_alias_collection_writes_actions_and_stop_on_real_tcp(
 ) -> Result<(), Box<dyn Error>> {
     init_tracing();
-    let peer = env::var("NG_DLT645_REFERENCE_PEER")?;
+
     for (version, number, di) in [
         (Dl645Version::V1997, 1997, "9010"),
         (Dl645Version::V2007, 2007, "00000100"),
     ] {
-        let mut child = Command::new("python3")
-            .args([peer.as_str(), "--version", &number.to_string()])
+        let mut child = Command::from(ScriptPeer::Dlt645.command(env!("CARGO_MANIFEST_DIR"))?)
+            .args(["--version", &number.to_string()])
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .kill_on_drop(true)

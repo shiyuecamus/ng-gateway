@@ -1,5 +1,5 @@
-//! An independent certificate-free OPC UA client for the real gateway fixture.
-//! The ignored test is run by the IEC/OPC UA browser journey with a live endpoint.
+//! Same-stack regression for certificate-free OPC UA operation against a controlled live endpoint.
+//! The browser's independent control writer uses FreeOpcUa and never runs this write in parallel.
 
 use ng_gateway_runtime::admission::ByteBudget;
 use opcua_client::{ClientBuilder, IdentityToken};
@@ -33,9 +33,9 @@ async fn anonymous_none_client_writes_control_only_iec_point() -> Result<(), Box
         )
         .expect("test budget admission")
     })
-    .application_name("Independent anonymous control probe")
-    .application_uri("urn:ng:independent:anonymous-control-probe")
-    .product_uri("urn:ng:independent:probe")
+    .application_name("Same-stack anonymous control probe")
+    .application_uri("urn:ng:regression:anonymous-control-probe")
+    .product_uri("urn:ng:regression:probe")
     .create_sample_keypair(false)
     .trust_server_certs(false)
     .verify_server_certs(true)

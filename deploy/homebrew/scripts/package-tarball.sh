@@ -5,12 +5,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 HB_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-if [[ "${VERSION:-0.0.0-boot}" != "0.0.0-boot" ]]; then
-  echo "错误: 仅支持 boot 制品标签 0.0.0-boot"
-  exit 1
-fi
-VERSION="0.0.0-boot"
-
 uname_s="$(uname -s | tr '[:upper:]' '[:lower:]')"
 uname_m="$(uname -m)"
 if [[ "$uname_s" != "darwin" ]]; then
@@ -40,12 +34,25 @@ if [[ "${TARGET_TRIPLE:-$target_triple}" != "$target_triple" ]]; then
   exit 1
 fi
 
-dist_dir="${HB_DIR}/dist"
+release="$(cd "$REPO_ROOT" && cargo run --quiet --locked -p ng-gateway-xtask -- package version --target "$target_triple")"
+product="$(jq -er '.version' <<< "$release")"
+if [[ "${VERSION:-$product}" != "$product" ]]; then
+  echo "Expected the selected Gateway version $product" >&2
+  exit 1
+fi
+VERSION="$product"
+dist_dir="${OUT_DIR:-${HB_DIR}/dist}"
 mkdir -p "$dist_dir"
+dist_dir="$(cd "$dist_dir" && pwd -P)"
 
-pkg_name="ng-gateway-${VERSION}-darwin-${arch}"
-tarball="${dist_dir}/${pkg_name}.tar.gz"
+filename="$(jq -er '.target.homebrew' <<< "$release")"
+pkg_name="${filename%.tar.gz}"
+tarball="${dist_dir}/${filename}"
 sha_file="${tarball}.sha256"
+if [[ -e "$tarball" || -L "$tarball" || -e "$sha_file" || -L "$sha_file" ]]; then
+  echo "error: tarball or checksum already exists in $dist_dir" >&2
+  exit 1
+fi
 
 echo "=========================================="
 echo "Homebrew tarball packaging (macOS)"
@@ -69,7 +76,8 @@ else
 fi
 cd "$REPO_ROOT"
 workdir="$(mktemp -d)"
-trap 'rm -rf "$workdir"' EXIT
+trap 'rm -r -- "$workdir"' EXIT
+workdir="$(cd "$workdir" && pwd -P)"
 cargo xtask "${xtask_args[@]}" --cohort-path-file "$workdir/cohort" -- \
   --locked \
   --target "${target_triple}" \
@@ -79,22 +87,24 @@ IFS= read -r cohort < "$workdir/cohort"
 target_dir="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
 
 root="${workdir}/${pkg_name}"
-python3 -B "${REPO_ROOT}/scripts/stage-build-cohort.py" \
-  --source "$cohort" --output "$root" --target "$target_triple"
+# Stage native images and the pinned validator into one exclusively published payload.
+stage=(package stage --cohort "$cohort" --kind full --target "${target_triple}" --output "${root}"
+  --cache-dir "${target_dir}/xsd-validator/${target_triple}/build")
+if [[ -n "${XSD_VALIDATOR_SOURCE_ARCHIVE:-}" ]]; then
+  stage+=(--source-archive "${XSD_VALIDATOR_SOURCE_ARCHIVE}")
+fi
+if [[ -n "${XSD_VALIDATOR_CMAKE_TOOLCHAIN:-}" ]]; then
+  stage+=(--cmake-toolchain "${XSD_VALIDATOR_CMAKE_TOOLCHAIN}")
+fi
+cargo xtask "${stage[@]}"
+bash "${REPO_ROOT}/deploy/linux/scripts/runtime/verify-builtin.sh" --package-only "${root}"
+if [[ "$arch" == "$uname_m" || ("$arch" == amd64 && "$uname_m" == x86_64) ]]; then
+  test "$("$root/bin/ng-gateway-bin" --version)" = "ng-gateway $product"
+fi
 install -m 0755 "${REPO_ROOT}/deploy/linux/scripts/runtime/verify-builtin.sh" "${root}/libexec/verify-builtin.sh"
 mkdir -p "${root}/data"
 mkdir -p "${root}/certs"
 mkdir -p "${root}/pki/own" "${root}/pki/private"
-
-xsd_cache="${target_dir}/xsd-validator/${target_triple}/build"
-xsd_arguments=(--target "${target_triple}" --output "${root}/libexec" --cache-dir "${xsd_cache}")
-if [[ -n "${XSD_VALIDATOR_SOURCE_ARCHIVE:-}" ]]; then
-  xsd_arguments+=(--source-archive "${XSD_VALIDATOR_SOURCE_ARCHIVE}")
-fi
-if [[ -n "${XSD_VALIDATOR_CMAKE_TOOLCHAIN:-}" ]]; then
-  xsd_arguments+=(--cmake-toolchain "${XSD_VALIDATOR_CMAKE_TOOLCHAIN}")
-fi
-python3 -B "${REPO_ROOT}/scripts/build-xsd-validator.py" "${xsd_arguments[@]}"
 
 # Default config for Homebrew (embedded UI mode)
 cp -f "${HB_DIR}/resources/gateway.toml" "${root}/gateway.toml"

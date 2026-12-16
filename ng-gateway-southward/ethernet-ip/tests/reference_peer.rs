@@ -1,6 +1,7 @@
 //! Independent native libplctag fixtures. Family flags select data layouts, not hardware qualification.
 //! Qualified wire-count and direct-entry changes are pinned separately from the original server.
 use futures::future::BoxFuture;
+use ng_gateway_test_support::peer::file_sha256;
 use rust_ethernet_ip::{
     client::{
         controller::{ControllerPolicy, SymbolicModel},
@@ -23,15 +24,19 @@ use serde_json::Value;
 use std::{
     env,
     error::Error,
-    future,
+    fs, future,
     io::{Error as IoError, Result as StdResult},
     net::{SocketAddr, TcpListener},
+    path::Path,
+    pin::Pin,
     process::Stdio,
     str as std_str,
-    sync::Arc,
+    sync::{Arc, Mutex},
+    task::{ready, Context, Poll},
     time::{Duration, Instant},
 };
 use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpStream,
     process::{Child, Command},
     time,
@@ -99,6 +104,179 @@ async fn observe(
         .collect();
     let observations = client.read_typed_batch(&targets).await?;
     Ok((client, observations))
+}
+
+/// Verify all three siblings against an independent builder receipt before starting any of them.
+fn binary_for(role: &str, variable: &str) -> TestResult<String> {
+    let binary = env::var(variable)?;
+    let path = Path::new(&binary);
+    let folder = path.parent().ok_or("Missing CIP reference directory")?;
+    let receipt = folder.join("cip-reference.json");
+    let digest = env::var("NG_EIP_SCALAR_MANIFEST_SHA256")?;
+    if file_sha256(&receipt)? != digest || path != folder.join(format!("cip-{role}-peer")) {
+        return Err("Incorrect CIP reference binding".into());
+    }
+    let observed: Value = serde_json::from_slice(&fs::read(&receipt)?)?;
+    let variants = observed["variants"].as_object().ok_or("No CIP variants")?;
+    if variants.len() != 3
+        || observed["commit"] != "7712ed7f1ee05ba0ebfca641b3f5c43da52a66ed"
+        || observed["identity"]
+            != serde_json::json!({"vendorId":1,"deviceType":14,"productCode":4660,
+            "revisionMajor":32,"revisionMinor":2,"serialNumber":1985229328})
+    {
+        return Err("Unregistered CIP reference set".into());
+    }
+    let mut distinct = std::collections::BTreeSet::new();
+    for format in ["counted", "direct", "packed"] {
+        let member = variants.get(format).ok_or("Missing CIP variant")?;
+        let name = format!("cip-{format}-peer");
+        let hash = file_sha256(&folder.join(&name))?;
+        if member["binary"] != name || member["sha256"] != hash || !distinct.insert(hash) {
+            return Err("Changed CIP variant".into());
+        }
+    }
+    if file_sha256(&receipt)? != digest {
+        return Err("CIP manifest changed during selection".into());
+    }
+    Ok(binary)
+}
+
+/// Accumulate only bytes the kernel accepted from the attempted direct connection.
+struct DirectTrace {
+    stream: TcpStream,
+    bytes: Arc<Mutex<Vec<u8>>>,
+}
+
+impl AsyncRead for DirectTrace {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<StdResult<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for DirectTrace {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<StdResult<usize>> {
+        let n = ready!(Pin::new(&mut self.stream).poll_write(cx, buf))?;
+        let mut bytes = self
+            .bytes
+            .lock()
+            .map_err(|_| IoError::other("Lost request trace"))?;
+        if bytes.len().saturating_add(n) > 4096 {
+            return Poll::Ready(Err(IoError::other("Unexpected direct request volume")));
+        }
+        bytes.extend_from_slice(&buf[..n]);
+        Poll::Ready(Ok(n))
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<StdResult<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<StdResult<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+/// The driver negotiates the Message Router packet size before its only direct Identity query.
+#[derive(PartialEq)]
+enum Request {
+    Register,
+    PacketSize,
+    Identity,
+    Unregister,
+}
+
+fn only_direct_request(mut bytes: &[u8]) -> TestResult {
+    let mut commands = Vec::new();
+    while !bytes.is_empty() {
+        let header = bytes.get(..24).ok_or("Truncated encapsulation header")?;
+        let command = u16::from_le_bytes([header[0], header[1]]);
+        let size = usize::from(u16::from_le_bytes([header[2], header[3]]));
+        let payload = bytes
+            .get(24..24 + size)
+            .ok_or("Truncated encapsulation payload")?;
+        let request = match command {
+            0x65 if payload == [1, 0, 0, 0] => Request::Register,
+            0x6f if payload.len() == 26
+                && payload[..4] == [0; 4]
+                && payload[6..]
+                    == [
+                        2, 0, 0, 0, 0, 0, 0xb2, 0, 10, 0, 3, 2, 0x20, 2, 0x24, 1, 1, 0, 4, 0,
+                    ] =>
+            {
+                Request::PacketSize
+            }
+            0x6f if payload.len() == 22
+                && payload[..4] == [0; 4]
+                && payload[6..] == [2, 0, 0, 0, 0, 0, 0xb2, 0, 6, 0, 1, 2, 0x20, 1, 0x24, 1] =>
+            {
+                Request::Identity
+            }
+            0x66 if payload.is_empty() => Request::Unregister,
+            _ => {
+                return Err(format!(
+                    "Unexpected request {command:#x}, {} bytes. Header {:02x?}",
+                    payload.len(),
+                    &payload[..payload.len().min(32)]
+                )
+                .into())
+            }
+        };
+        commands.push(request);
+        bytes = &bytes[24 + size..];
+    }
+    if !matches!(
+        commands.as_slice(),
+        [Request::Register, Request::PacketSize, Request::Identity]
+            | [
+                Request::Register,
+                Request::PacketSize,
+                Request::Identity,
+                Request::Unregister
+            ]
+    ) {
+        return Err("A refusal must not retry, change routes or re-register".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn replay_or_fallback_after_identity_rejection_is_not_a_single_direct_request() -> TestResult {
+    fn packet(code: u16, payload: &[u8]) -> Vec<u8> {
+        let mut header = vec![0; 24];
+        header[..2].copy_from_slice(&code.to_le_bytes());
+        header[2..4].copy_from_slice(&(payload.len() as u16).to_le_bytes());
+        header.extend_from_slice(payload);
+        header
+    }
+    let hello = packet(0x65, &[1, 0, 0, 0]);
+    let probe = packet(
+        0x6f,
+        &[
+            0, 0, 0, 0, 5, 0, 2, 0, 0, 0, 0, 0, 0xb2, 0, 10, 0, 3, 2, 0x20, 2, 0x24, 1, 1, 0, 4, 0,
+        ],
+    );
+    let read = packet(
+        0x6f,
+        &[
+            0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0xb2, 0, 6, 0, 1, 2, 0x20, 1, 0x24, 1,
+        ],
+    );
+    let original = [hello.as_slice(), &probe, &read].concat();
+    assert!(only_direct_request(&[hello.as_slice(), &read].concat()).is_err());
+    only_direct_request(&original)?;
+    let retry = [original.as_slice(), &read].concat();
+    let error = only_direct_request(&retry).expect_err("A replay advanced the test");
+    assert!(error.to_string().contains("must not retry"));
+    let mut routed = original;
+    routed[hello.len() + probe.len() + 24 + 16] = 0x52;
+    assert!(only_direct_request(&routed).is_err());
+    Ok(())
 }
 
 /// Test owner retains the actual native process until connection teardown is observed.
@@ -184,6 +362,15 @@ impl NativePeer {
             Some(stream) => stream,
             None => TcpStream::connect(self.endpoint).await?,
         };
+        Self::admit(stream, route, mode, profile).await
+    }
+
+    async fn admit(
+        stream: impl rust_ethernet_ip::EtherNetIpStream + 'static,
+        route: Option<u8>,
+        mode: MessagingMode,
+        profile: ValueCodec,
+    ) -> TestResult<EipClient> {
         let mut client = EipClient::connect_with_stream_policy(
             stream,
             ConnectionPolicy {
@@ -264,7 +451,7 @@ async fn roundtrip(client: EipClient, tag: &str, value: PlcValue) -> TestResult<
 #[tokio::test]
 #[ignore = "requires pinned counted-string native fixture selected by NG_EIP_REFERENCE_PEER"]
 async fn independent_native_scalar_formats_and_direct_refusal_without_replay() -> TestResult {
-    let binary = env::var("NG_EIP_REFERENCE_PEER")?;
+    let binary = binary_for("counted", "NG_EIP_REFERENCE_PEER")?;
     let mode = MessagingMode::UnconnectedSend;
     let profile = default_codec()?;
     for (family, route) in [
@@ -275,8 +462,12 @@ async fn independent_native_scalar_formats_and_direct_refusal_without_replay() -
         let mut peer = NativePeer::new(&binary, family, route, false, false).await?;
         let mut client = peer.client(route, mode, profile).await?;
         if route.is_none() {
-            let refusal = peer
-                .client(None, MessagingMode::DirectCip, profile)
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let stream = DirectTrace {
+                stream: TcpStream::connect(peer.endpoint).await?,
+                bytes: Arc::clone(&captured),
+            };
+            let refusal = NativePeer::admit(stream, None, MessagingMode::DirectCip, profile)
                 .await
                 .err()
                 .ok_or("original direct entry unexpectedly qualified")?;
@@ -287,6 +478,11 @@ async fn independent_native_scalar_formats_and_direct_refusal_without_replay() -
                 native,
                 EtherNetIpError::RemoteReply(reply) if reply.service == 0x81 && reply.status == 8
             ));
+            let requests = Arc::try_unwrap(captured)
+                .map_err(|_| "Refused connection still owned")?
+                .into_inner()
+                .map_err(|_| "Lost request trace")?;
+            only_direct_request(&requests)?;
             let unchanged = observe(client, &["Byte"], &[0xC2], operation()?).await?;
             assert_eq!(unchanged.1.len(), 1);
             assert_eq!(
@@ -358,7 +554,7 @@ async fn independent_native_scalar_formats_and_direct_refusal_without_replay() -
 #[tokio::test]
 #[ignore = "requires native direct-entry and unsigned CLI adapter selected by NG_EIP_DIRECT_REFERENCE_PEER"]
 async fn independent_direct_tag_unsigned_extremes_and_explicit_utf8() -> TestResult {
-    let binary = env::var("NG_EIP_DIRECT_REFERENCE_PEER")?;
+    let binary = binary_for("direct", "NG_EIP_DIRECT_REFERENCE_PEER")?;
     let mode = MessagingMode::DirectCip;
     let profile = ValueCodec::new(TextEncoding::Utf8, 255)?;
     let mut peer = NativePeer::new(&binary, "ControlLogix", Some(0), true, false).await?;
@@ -391,7 +587,7 @@ async fn independent_direct_tag_unsigned_extremes_and_explicit_utf8() -> TestRes
 #[tokio::test]
 #[ignore = "requires native DWORD CLI fixture selected by NG_EIP_PACKED_REFERENCE_PEER"]
 async fn independent_packed_bool_read_indices_and_wrong_storage_rejection() -> TestResult {
-    let binary = env::var("NG_EIP_PACKED_REFERENCE_PEER")?;
+    let binary = binary_for("packed", "NG_EIP_PACKED_REFERENCE_PEER")?;
     let mode = MessagingMode::DirectCip;
     let profile = default_codec()?;
     let mut peer = NativePeer::new(&binary, "ControlLogix", Some(0), true, true).await?;

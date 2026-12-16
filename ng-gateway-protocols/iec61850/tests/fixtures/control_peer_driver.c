@@ -21,6 +21,7 @@ static bool operate_many_mode;
 static bool cancel_rejection_mode;
 static bool operator_cancellation_mode;
 static bool selection_rejection_mode;
+static bool observe_control_effects;
 static uint64_t normal_operation_started;
 static DataAttribute* enhanced_sbo_class;
 static DataAttribute* enhanced_sbo_timeout;
@@ -88,6 +89,10 @@ static ControlHandlerResult apply_control(ControlAction action, void* parameter,
     if (output == IEDMODEL_GenericIO_GGIO1_SPCSO4_stVal && !enabled) {
         ControlAction_setError(action, CONTROL_ERROR_OPERATOR_TEST);
         ControlAction_setAddCause(action, ADD_CAUSE_BLOCKED_BY_INTERLOCKING);
+        if (observe_control_effects) {
+            printf("SPCSO4 rejected 0 %d\n", IedServer_getBooleanAttributeValue(control_server, output));
+            fflush(stdout);
+        }
         return CONTROL_RESULT_FAILED;
     }
     if (operate_many_mode && output == IEDMODEL_GenericIO_GGIO1_SPCSO2_stVal && !enabled) {
@@ -96,6 +101,10 @@ static ControlHandlerResult apply_control(ControlAction action, void* parameter,
         return CONTROL_RESULT_FAILED;
     }
     IedServer_updateBooleanAttributeValue(control_server, output, enabled);
+    if (observe_control_effects && output == IEDMODEL_GenericIO_GGIO1_SPCSO4_stVal) {
+        printf("SPCSO4 applied %d %d\n", enabled, IedServer_getBooleanAttributeValue(control_server, output));
+        fflush(stdout);
+    }
     return CONTROL_RESULT_OK;
 }
 
@@ -270,6 +279,10 @@ static int capture(int port) {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 4 && !strcmp(argv[1], "server-effects")) {
+        observe_control_effects = true;
+        return serve(argv[2], atoi(argv[3]), 0, false, false);
+    }
     if (argc == 4 && !strcmp(argv[1], "server-select-rejected")) {
         selection_rejection_mode = true;
         return serve(argv[2], atoi(argv[3]), 0, false, false);

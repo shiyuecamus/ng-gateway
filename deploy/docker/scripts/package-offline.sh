@@ -11,7 +11,13 @@ DEPLOY_DIR="${REPO_ROOT}/deploy"
 # 配置参数
 REGISTRY="${REGISTRY:-}"
 IMAGE_PREFIX="${IMAGE_PREFIX:-ng}"
-VERSION="${VERSION:-$(date +%Y%m%d-%H%M%S)}"
+release="$(cd "$REPO_ROOT" && cargo run --quiet --locked -p ng-gateway-xtask -- package version)"
+product="$(jq -er '.version' <<< "$release")"
+if [[ "${VERSION:-$product}" != "$product" ]]; then
+  echo "Expected the selected Gateway version $product" >&2
+  exit 1
+fi
+VERSION="$product"
 PLATFORM="${PLATFORM:-linux/arm64}"
 
 # 计算仓库前缀（如设置REGISTRY则使用REGISTRY/前缀）
@@ -21,8 +27,15 @@ REGISTRY_PREFIX="${REGISTRY:+$REGISTRY/}"
 gateway_image="${REGISTRY_PREFIX}${IMAGE_PREFIX}-gateway:${VERSION}"
 
 # 临时打包目录
-PACKAGE_DIR="${REPO_ROOT}/deploy-package-${VERSION}"
 PACKAGE_NAME="ng-gateway-offline-${VERSION}.zip"
+if [[ -e "$REPO_ROOT/$PACKAGE_NAME" || -L "$REPO_ROOT/$PACKAGE_NAME" ]]; then
+  echo "Archive already exists, leaving it unchanged: $PACKAGE_NAME" >&2
+  exit 1
+fi
+mkdir -p "$REPO_ROOT/target"
+scratch="$(mktemp -d "$REPO_ROOT/target/offline.XXXXXXXX")"
+trap 'cd "$REPO_ROOT"; rm -r -- "$scratch"' EXIT
+PACKAGE_DIR="$scratch/deploy-package-$VERSION"
 
 echo "=========================================="
 echo "NG Gateway 离线部署打包工具"
@@ -33,11 +46,6 @@ echo "Gateway 镜像: ${gateway_image}"
 echo "=========================================="
 echo ""
 
-# 清理旧的打包目录
-if [ -d "$PACKAGE_DIR" ]; then
-  echo "[清理] 删除旧的打包目录..."
-  rm -rf "$PACKAGE_DIR"
-fi
 
 # 创建打包目录结构
 echo "[准备] 创建打包目录..."
@@ -52,11 +60,6 @@ if ! docker buildx version &>/dev/null; then
   exit 1
 fi
 
-# 使用本地 docker 驱动的 builder（方案A）
-docker buildx use default 2>/dev/null || true
-if ! docker buildx ls | grep -q '^default\*\s\+docker'; then
-  docker buildx create --name local-docker --driver docker --use 2>/dev/null || true
-fi
 
 # 构建并导出 Gateway 镜像
 echo ""
@@ -76,6 +79,7 @@ if [ -n "${NO_PROXY:-}" ]; then
 fi
 
 docker buildx build \
+  --build-arg "GATEWAY_VERSION=$VERSION" \
   --platform "${PLATFORM}" \
   ${gateway_proxy_args[@]+"${gateway_proxy_args[@]}"} \
   --tag "${gateway_image}" \
@@ -85,6 +89,8 @@ docker buildx build \
   echo "错误: Gateway 镜像构建失败"
   exit 1
 }
+test "$(docker run --rm --network none --platform "$PLATFORM" "$gateway_image" ./ng-gateway-bin --version)" = "ng-gateway $VERSION"
+test "$(docker image inspect "$gateway_image" --format '{{index .Config.Labels "org.opencontainers.image.version"}}')" = "$VERSION"
 docker save "${gateway_image}" -o "${gateway_tar}"
 echo "已构建并导出: ${gateway_tar} ($(du -h "${gateway_tar}" | cut -f1))"
 
@@ -93,10 +99,7 @@ echo ""
 echo "[处理] 环境变量配置..."
 # 离线包通过 `--env-file ${SCRIPT_DIR}/.env` 传入配置（不依赖 compose 内的 env_file）
 env_input="$DEPLOY_DIR/env/.env.template"
-if [ -f "$REPO_ROOT/.env" ]; then
-  env_input="$REPO_ROOT/.env"
-fi
-# Keep site overrides while binding this package to its built image.
+# A distribution may contain only the repository's public configuration template.
 awk '!/^(GATEWAY_IMAGE|GATEWAY_TAG)=/' "$env_input" > "$PACKAGE_DIR/.env"
 printf '\nGATEWAY_IMAGE=%s\nGATEWAY_TAG=%s\n' "${gateway_image%:*}" "${gateway_image##*:}" >> "$PACKAGE_DIR/.env"
 cp "$PACKAGE_DIR/.env" "$PACKAGE_DIR/env/.env"
@@ -159,6 +162,11 @@ fi
 CONTAINER_NAME="${CONTAINER_NAME:-ng-gateway}"
 GATEWAY_IMAGE="${GATEWAY_IMAGE:-${packaged_image%:*}}"
 GATEWAY_TAG="${GATEWAY_TAG:-${packaged_image##*:}}"
+if [[ "$GATEWAY_IMAGE:$GATEWAY_TAG" != "$packaged_image" ]]; then
+  echo "The selected image differs from this offline package" >&2
+  exit 1
+fi
+test "$(docker run --rm --network none "$packaged_image" ./ng-gateway-bin --version)" = "ng-gateway $GATEWAY_TAG"
 GATEWAY_HTTP_PORT="${GATEWAY_HTTP_PORT:-8978}"
 GATEWAY_WS_PORT="${GATEWAY_WS_PORT:-8979}"
 # Leave one second beyond the largest supported Gateway shutdown budget.
@@ -316,8 +324,9 @@ EOF
 # 打包为 zip
 echo ""
 echo "[打包] 创建 ZIP 压缩包..."
+(cd "$scratch" && zip -r "$PACKAGE_NAME" "$(basename "$PACKAGE_DIR")" > /dev/null)
+ln "$scratch/$PACKAGE_NAME" "$REPO_ROOT/$PACKAGE_NAME"
 cd "$REPO_ROOT"
-zip -r "$PACKAGE_NAME" "$(basename "$PACKAGE_DIR")" > /dev/null
 
 # 显示打包结果
 echo ""
@@ -334,10 +343,6 @@ echo "  - images/ (Docker 镜像文件)"
 echo "  - README.md (部署说明)"
 echo ""
 
-# 清理临时打包目录
-echo "[清理] 删除临时打包目录..."
-rm -rf "$PACKAGE_DIR"
-echo "已清理临时目录: ${PACKAGE_DIR}"
 
 echo ""
 echo "下一步:"

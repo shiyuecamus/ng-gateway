@@ -1,42 +1,150 @@
 //! A worker's exit code cannot overrule interruption, leaked children or cleanup failures.
-use super::{abi::digest, evidence::read_json};
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use chrono::{DateTime, TimeDelta};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use signal_hook::consts::{SIGINT, SIGTERM};
 use std::{
     collections::BTreeSet,
+    fmt,
     fs::{self, File},
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::Path,
 };
 
-pub(super) fn outcome(facts: &Value) -> AnyhowResult<Value> {
-    let exit = &facts["exit_code"];
-    ensure!(exit.is_null() || exit.is_i64(), "Invalid exit code");
-    let leaked = facts["unretired_group_members_after_leader_exit"]
-        .as_array()
-        .context("Missing process group readback")?;
-    let state = if !facts["external_signal"].is_null() {
-        "INTERRUPTED"
-    } else if !facts["environment_stop"].is_null() {
-        "ENVIRONMENT_STOP"
-    } else if !facts["runner_error"].is_null()
-        || !leaked.is_empty()
-        || !facts["cleanup_error"].is_null()
-    {
-        "RUNNER_ERROR"
-    } else if exit == 0 {
-        "PASSED"
-    } else {
-        "FAILED"
-    };
-    Ok(json!(state))
+/// Only these states may be emitted by a process observer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub(crate) enum TerminalState {
+    Passed,
+    Failed,
+    RunnerError,
+    Interrupted,
+    EnvironmentStop,
+}
+
+impl From<TerminalState> for &'static str {
+    fn from(state: TerminalState) -> Self {
+        match state {
+            TerminalState::Passed => "PASSED",
+            TerminalState::Failed => "FAILED",
+            TerminalState::RunnerError => "RUNNER_ERROR",
+            TerminalState::Interrupted => "INTERRUPTED",
+            TerminalState::EnvironmentStop => "ENVIRONMENT_STOP",
+        }
+    }
+}
+
+impl fmt::Display for TerminalState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(<&str>::from(*self))
+    }
+}
+
+/// The observer selects the permitted termination behavior. Never trust a role read from the report.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ExitPolicy {
+    Command,
+    Service,
+    Reference,
+    /// Only the durable installation interruption may issue a deliberate KILL.
+    InterruptedSubmission,
+}
+
+/// Absence is a malformed record. An explicitly recorded null means the observer saw no event.
+fn recorded<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    input: D,
+) -> Result<Option<T>, D::Error> {
+    Option::<T>::deserialize(input)
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) struct ProcessFacts {
+    #[serde(deserialize_with = "recorded")]
+    pub(crate) exit_code: Option<i32>,
+    #[serde(deserialize_with = "recorded")]
+    pub(crate) termination_signal: Option<i32>,
+    #[serde(deserialize_with = "recorded")]
+    pub(crate) external_signal: Option<i32>,
+    #[serde(deserialize_with = "recorded")]
+    pub(crate) environment_stop: Option<String>,
+    #[serde(deserialize_with = "recorded")]
+    pub(crate) runner_error: Option<String>,
+    #[serde(deserialize_with = "recorded")]
+    pub(crate) cleanup_error: Option<String>,
+    pub(crate) unretired_group_members_after_leader_exit: Vec<i32>,
+    pub(crate) term_sent: bool,
+    pub(crate) kill_sent: bool,
+}
+
+impl ProcessFacts {
+    /// Live executions and all replays share failure precedence and Unix wait semantics.
+    pub(crate) fn verdict(&self, policy: ExitPolicy) -> AnyhowResult<TerminalState> {
+        let leaked = &self.unretired_group_members_after_leader_exit;
+        ensure!(
+            self.external_signal
+                .is_none_or(|n| matches!(n, SIGINT | SIGTERM))
+                && self
+                    .termination_signal
+                    .is_none_or(|n| (1..=127).contains(&n))
+                && self.exit_code.is_none_or(|n| (-127..=255).contains(&n))
+                && self.exit_code.filter(|n| *n < 0) == self.termination_signal.map(|n| -n)
+                && leaked.iter().all(|pid| *pid > 0)
+                && leaked.iter().collect::<BTreeSet<_>>().len() == leaked.len()
+                && [
+                    &self.environment_stop,
+                    &self.runner_error,
+                    &self.cleanup_error
+                ]
+                .into_iter()
+                .all(|item| item.as_ref().is_none_or(|text| !text.trim().is_empty())),
+            "Invalid process termination facts"
+        );
+        if self.external_signal.is_some() {
+            return Ok(TerminalState::Interrupted);
+        }
+        if self.environment_stop.is_some() {
+            return Ok(TerminalState::EnvironmentStop);
+        }
+        if self.runner_error.is_some()
+            || self.cleanup_error.is_some()
+            || !leaked.is_empty()
+            || self.kill_sent != (policy == ExitPolicy::InterruptedSubmission)
+            || self.exit_code.is_none()
+            || self.term_sent != matches!(policy, ExitPolicy::Service | ExitPolicy::Reference)
+        {
+            return Ok(TerminalState::RunnerError);
+        }
+        Ok(match (policy, self.exit_code, self.termination_signal) {
+            (ExitPolicy::Command | ExitPolicy::Service, Some(0), None) => TerminalState::Passed,
+            (ExitPolicy::InterruptedSubmission, _, Some(libc::SIGKILL)) => TerminalState::Failed,
+            (ExitPolicy::InterruptedSubmission, _, _) => TerminalState::RunnerError,
+            (ExitPolicy::Reference, _, Some(SIGTERM)) => TerminalState::Failed,
+            (ExitPolicy::Reference, _, _) => TerminalState::RunnerError,
+            _ => TerminalState::Failed,
+        })
+    }
+}
+
+impl TerminalState {
+    /// A complete command receipt must carry the verdict of its own wait facts.
+    /// Fact-only projections have no state field and are checked by their caller.
+    pub(crate) fn read_command(record: &Value) -> AnyhowResult<Self> {
+        let declared = Self::deserialize(&record["state"])?;
+        let actual = ProcessFacts::deserialize(record)?.verdict(ExitPolicy::Command)?;
+        ensure!(
+            actual == declared,
+            "Command reports {declared} but the observer recorded {actual}"
+        );
+        Ok(actual)
+    }
 }
 
 pub(super) fn log(path: &Path) -> AnyhowResult<String> {
     let meta = path.symlink_metadata()?;
     ensure!(
-        meta.is_file() && meta.len() <= 64 * 1024 * 1024,
+        meta.is_file() && meta.len() <= super::execution::LOG_BYTES,
         "Oversized or redirected case log"
     );
     let text = fs::read_to_string(path)?;
@@ -101,19 +209,11 @@ pub(super) fn measurement_end(facts: &Value) -> AnyhowResult<Value> {
         .to_rfc3339()))
 }
 
-pub(super) fn totals(directory: &Path) -> AnyhowResult<Value> {
-    let terminal: Value = read_json(&directory.join("workspace-tests.json"))?;
-    let offset = terminal["test_stdout_start_bytes"]
-        .as_u64()
-        .context("Missing test output position")?;
-    read_tests(&directory.join("cargo-test.stdout"), offset)
-}
-
-pub(super) fn read_tests(path: &Path, offset: u64) -> AnyhowResult<Value> {
+pub(super) fn read_tests(path: &Path, offset: u64) -> AnyhowResult<(Value, Vec<Value>)> {
     let mut file = File::open(path)?;
     let size = file.metadata()?.len();
     ensure!(
-        size > offset && size - offset <= 64 * 1024 * 1024,
+        size > offset && size <= super::execution::LOG_BYTES,
         "Missing or oversized Release test output"
     );
     file.seek(SeekFrom::Start(offset))?;
@@ -122,6 +222,9 @@ pub(super) fn read_tests(path: &Path, offset: u64) -> AnyhowResult<Value> {
     let mut counts = [0u64; 4];
     let mut line = Vec::new();
     let mut position = offset;
+    let mut suites = Vec::new();
+    let mut invocation = None;
+    let mut hasher = Sha256::new();
     loop {
         line.clear();
         let length = (&mut stream)
@@ -136,7 +239,22 @@ pub(super) fn read_tests(path: &Path, offset: u64) -> AnyhowResult<Value> {
             "Release test output changed or exceeded bounds"
         );
         let text = String::from_utf8_lossy(&line);
+        let raw = &line;
         let line = text.trim_end();
+        if let Some(number) = line
+            .strip_prefix("running ")
+            .and_then(|tail| {
+                tail.strip_suffix(" tests")
+                    .or_else(|| tail.strip_suffix(" test"))
+            })
+            .and_then(|n| n.parse::<u64>().ok())
+        {
+            ensure!(invocation.is_none(), "Overlapping libtest suite boundaries");
+            invocation = Some((number, position - length as u64));
+        }
+        if invocation.is_some() {
+            hasher.update(raw);
+        }
         if let Some(name) = line
             .strip_prefix("test ")
             .and_then(|v| v.strip_suffix(" ... FAILED"))
@@ -164,122 +282,246 @@ pub(super) fn read_tests(path: &Path, offset: u64) -> AnyhowResult<Value> {
             (status == "ok") == (batch[1] == 0),
             "Libtest status and failures disagree"
         );
+        let range = invocation.take();
+        suites.push(json!({"tests":range.map(|item|item.0),"start":range.map(|item|item.1),"end":position,
+            "passed":batch[0],"failed":batch[1],"ignored":batch[2],"stdout_sha256":hex::encode(hasher.finalize_reset())}));
         counts[0] += 1;
         for (sum, n) in counts[1..].iter_mut().zip(batch) {
             *sum = sum.checked_add(n).context("Libtest count overflow")?;
         }
     }
-    ensure!(position == size, "Truncated test evidence");
+    ensure!(
+        position == size && invocation.is_none(),
+        "Truncated test evidence"
+    );
     let mut result =
         json!({"suites":counts[0],"passed":counts[1],"failed":counts[2],"ignored":counts[3]});
     if !cases.is_empty() {
         result["failed_cases"] = json!(cases);
     }
-    Ok(result)
+    Ok((result, suites))
 }
 
-pub(super) fn ui(facts: &Value) -> AnyhowResult<Value> {
-    let terminal = &facts["terminal"];
-    ensure!(
-        terminal["state"] == outcome(terminal)?,
-        "UI terminal inconsistent with process facts"
-    );
-    let mut observed = json!({"state":terminal["state"],"exit_code":terminal["exit_code"],"stdout_sha256":terminal["log"]["sha256"],"stderr_sha256":terminal["stderr"]["sha256"]});
-    if terminal["state"] != "PASSED" {
-        return Ok(observed);
-    }
-    let path = |key: &str| -> AnyhowResult<&Path> {
-        let file = Path::new(
-            terminal[key]["path"]
-                .as_str()
-                .context("Missing quality log")?,
-        );
+/// Vitest counts nested suites separately from files. Parameterized cases can legitimately
+/// share a title, so retain every assertion in its original file and invocation order.
+pub(super) fn checked_unit_tests(unit: &Value) -> AnyhowResult<(u64, u64)> {
+    let files = unit["testResults"]
+        .as_array()
+        .context("Missing Vitest per-file results")?;
+    let mut seen = BTreeSet::new();
+    let mut count = 0u64;
+    for file in files {
+        let path = file["name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .context("Missing UI test file")?;
+        let assertions = file["assertionResults"]
+            .as_array()
+            .context("Missing UI assertions")?;
         ensure!(
-            terminal[key]["sha256"] == digest(file)?,
-            "UI diagnostic log changed"
+            seen.insert(path) && file["status"] == "passed" && !assertions.is_empty(),
+            "Repeated, empty or failed UI file: {path}"
         );
-        Ok(file)
-    };
-    let out = path("log")?;
-    let err = path("stderr")?;
-    match facts["name"].as_str() {
-        Some("ui_artifact") => {
-            let body = log(out)?;
-            let words = body.split_whitespace().collect::<Vec<_>>();
-            let ["UI", tree, "verified:", files, "files,", bytes, "content", "bytes"] =
-                words.as_slice()
-            else {
-                anyhow::bail!("Invalid UI artifact report")
-            };
-            let size = bytes.parse::<u64>()?;
-            let files = files.parse::<u64>()?;
+        for assertion in assertions {
             ensure!(
-                size > 0 && files > 0 && facts["tree"] == *tree,
-                "Release UI tree changed"
+                assertion["status"] == "passed"
+                    && assertion["fullName"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty())
+                    && assertion["failureMessages"] == json!([]),
+                "Incomplete UI assertion in {path}"
             );
-            observed["tree"] = json!(tree);
-            observed["files"] = json!(files);
-            observed["content_bytes"] = json!(size);
+            count = count.checked_add(1).context("UI test count overflow")?;
         }
-        Some("ui_unit") => {
-            let unit: Value = read_json(out)?;
-            ensure!(
-                unit["success"] == true
-                    && unit["numPassedTestSuites"].as_u64().is_some_and(|n| n > 0)
-                    && unit["numPassedTests"].as_u64().is_some_and(|n| n > 0)
-                    && unit["numFailedTestSuites"] == 0
-                    && unit["numFailedTests"] == 0
-                    && unit["numTotalTests"] == unit["numPassedTests"],
-                "Incomplete UI unit tests"
-            );
-            observed["suites"] = unit["numPassedTestSuites"].clone();
-            observed["tests"] = unit["numPassedTests"].clone();
-        }
-        Some(name @ ("ui_declarations" | "ui_typecheck" | "ui_e2e_typecheck" | "ui_lint")) => {
-            for file in [out, err] {
-                for line in log(file)?.lines() {
-                    ensure!(
-                        !line.contains("error TS")
-                            && !line.starts_with("Error:")
-                            && !line.contains("error vue-tsc"),
-                        "Unresolved {name} diagnostic: {line}"
-                    );
-                }
-            }
-            if name == "ui_declarations" {
-                let file = out
-                    .parent()
-                    .context("Missing declaration output")?
-                    .join("out/use-tabs-view-scroll.d.ts");
-                ensure!(
-                    log(&file)?.contains("export declare function useTabsViewScroll"),
-                    "Missing emitted scroll viewport declaration"
-                );
-                observed["artifact_sha256"] = json!(digest(&file)?);
-            }
-        }
-        Some("fmt") => {}
-        _ => anyhow::bail!("Unregistered quality check"),
     }
-    Ok(observed)
+    let suites = unit["numPassedTestSuites"]
+        .as_u64()
+        .context("Missing UI suite result")?;
+    ensure!(
+        unit["success"] == true
+            && count > 0
+            && suites >= files.len() as u64
+            && unit["numTotalTestSuites"] == suites
+            && unit["numTotalTests"] == count
+            && unit["numPassedTests"] == count
+            && [
+                "numFailedTestSuites",
+                "numFailedTests",
+                "numPendingTestSuites",
+                "numPendingTests",
+                "numTodoTests"
+            ]
+            .iter()
+            .all(|key| unit[*key] == 0),
+        "Incomplete UI unit tests"
+    );
+    Ok((suites, count))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::outcome;
+    use super::{measurement_end, ExitPolicy, ProcessFacts, TerminalState};
     use anyhow::Result as AnyhowResult;
-    use serde_json::json;
+    use serde::Deserialize;
+    use serde_json::{json, Value};
+    #[test]
+    fn vitest_assertions_are_verified_independently_of_the_summary() -> AnyhowResult<()> {
+        let case = json!({"fullName":"parameterized","status":"passed","failureMessages":[]});
+        let valid = json!({"success":true,"numTotalTestSuites":2,"numPassedTestSuites":2,"numFailedTestSuites":0,
+            "numTotalTests":2,"numPassedTests":2,"numFailedTests":0,"numPendingTestSuites":0,"numPendingTests":0,"numTodoTests":0,
+            "testResults":[{"name":"monitor.test.ts","status":"passed","assertionResults":[case,case]}]});
+        assert_eq!(super::checked_unit_tests(&valid)?, (2, 2));
+        for field in [
+            "numTotalTestSuites",
+            "numTotalTests",
+            "numPendingTestSuites",
+            "numPendingTests",
+            "numTodoTests",
+        ] {
+            let mut changed = valid.clone();
+            changed[field] = json!(3);
+            assert!(super::checked_unit_tests(&changed).is_err(), "{field}");
+        }
+        let mut skipped = valid;
+        skipped["testResults"][0]["assertionResults"][0]["status"] = json!("pending");
+        assert!(super::checked_unit_tests(&skipped).is_err());
+        Ok(())
+    }
+    #[test]
+    fn command_readback_requires_the_observers_state_and_the_original_wait_facts(
+    ) -> AnyhowResult<()> {
+        let mut command = json!({"exit_code":0,"termination_signal":null,"external_signal":null,
+            "environment_stop":null,"cleanup_error":null,"runner_error":null,
+            "unretired_group_members_after_leader_exit":[],"term_sent":false,"kill_sent":false});
+        assert!(
+            TerminalState::read_command(&command).is_err(),
+            "A command must record its state"
+        );
+        for state in [json!(null), json!("UNKNOWN"), json!("FAILED"), json!(0)] {
+            command["state"] = state;
+            assert!(TerminalState::read_command(&command).is_err(), "{command}");
+        }
+        command["state"] = json!("PASSED");
+        assert_eq!(
+            TerminalState::read_command(&command)?,
+            TerminalState::Passed
+        );
+        command["exit_code"] = json!(1);
+        assert!(TerminalState::read_command(&command).is_err());
+        command["state"] = json!("FAILED");
+        assert_eq!(
+            TerminalState::read_command(&command)?,
+            TerminalState::Failed
+        );
+        command["external_signal"] = json!(15);
+        assert!(TerminalState::read_command(&command).is_err());
+        command["state"] = json!("INTERRUPTED");
+        assert_eq!(
+            TerminalState::read_command(&command)?,
+            TerminalState::Interrupted
+        );
+        Ok(())
+    }
     #[test]
     fn zero_exit_does_not_erase_abnormal_termination() -> AnyhowResult<()> {
-        let mut row = json!({"exit_code":0,"unretired_group_members_after_leader_exit":[]});
-        assert_eq!(outcome(&row)?, "PASSED");
+        let outcome = |row: &Value| ProcessFacts::deserialize(row)?.verdict(ExitPolicy::Command);
+        let mut row = json!({"exit_code":0,"termination_signal":null,"external_signal":null,"environment_stop":null,
+            "cleanup_error":null,"runner_error":null,"unretired_group_members_after_leader_exit":[],"term_sent":false,"kill_sent":false});
+        assert!(
+            outcome(&json!({"exit_code":0,"unretired_group_members_after_leader_exit":[]}))
+                .is_err()
+        );
+        for key in row.as_object().expect("fact map").keys() {
+            let mut missing = row.clone();
+            missing.as_object_mut().expect("fact map").remove(key);
+            assert!(outcome(&missing).is_err(), "Missing {key} was accepted");
+        }
+        for (key, bad) in [
+            ("termination_signal", json!(15)),
+            ("term_sent", json!(true)),
+            ("kill_sent", json!(true)),
+            ("external_signal", json!(0)),
+            ("exit_code", json!(null)),
+            ("unretired_group_members_after_leader_exit", json!([24])),
+            ("runner_error", json!("")),
+            ("cleanup_error", json!(false)),
+            ("environment_stop", json!([])),
+        ] {
+            let mut changed = row.clone();
+            changed[key] = bad;
+            assert!(
+                !outcome(&changed).is_ok_and(|v| v == TerminalState::Passed),
+                "{key} erased an abnormal termination"
+            );
+        }
+        let mut signal = row.clone();
+        signal["termination_signal"] = json!(15);
+        signal["exit_code"] = json!(-15);
+        assert_eq!(outcome(&signal)?, TerminalState::Failed);
+        signal["termination_signal"] = json!(9);
+        assert!(outcome(&signal).is_err());
+        assert_eq!(outcome(&row)?, TerminalState::Passed);
         row["cleanup_error"] = json!("unretired");
-        assert_eq!(outcome(&row)?, "RUNNER_ERROR");
+        assert_eq!(outcome(&row)?, TerminalState::RunnerError);
         row["environment_stop"] = json!("TIMEOUT");
-        assert_eq!(outcome(&row)?, "ENVIRONMENT_STOP");
+        assert_eq!(outcome(&row)?, TerminalState::EnvironmentStop);
         row["external_signal"] = json!(15);
-        assert_eq!(outcome(&row)?, "INTERRUPTED");
+        assert_eq!(outcome(&row)?, TerminalState::Interrupted);
         assert!(outcome(&json!({"exit_code":0})).is_err());
+        Ok(())
+    }
+
+    /// R049. A change of clock domain, physical overlap, missing end or wrong duration fails independently.
+    #[test]
+    fn replay_rejects_overlapping_or_inconsistent_measurements() -> AnyhowResult<()> {
+        let initial = json!({"monotonic_ns":{"start":0,"end":10},"elapsed_seconds":1e-8});
+        let previous = measurement_end(&json!({"terminal":initial,"previous":null}))?;
+        for (terminal, reason) in [
+            (
+                json!({"monotonic_ns":{"start":9,"end":19},"elapsed_seconds":1e-8}),
+                "runs overlap",
+            ),
+            (
+                json!({"monotonic_ns":{"start":10},"elapsed_seconds":1e-8}),
+                "run interval",
+            ),
+            (
+                json!({"monotonic_ns":{"start":10,"end":20},"elapsed_seconds":2}),
+                "bounds or duration",
+            ),
+            (
+                json!({"at_utc":"2026-12-04T00:00:00+00:00","elapsed_seconds":1}),
+                "different recorded clocks",
+            ),
+            (
+                json!({"monotonic_ns":{"start":10,"end":9},"elapsed_seconds":1e-8}),
+                "bounds or duration",
+            ),
+        ] {
+            let error =
+                measurement_end(&json!({"terminal":terminal,"previous":previous})).unwrap_err();
+            assert!(error.to_string().contains(reason), "{error}");
+        }
+        Ok(())
+    }
+
+    /// R050. Historical wall timestamps remain strict about ordering and elapsed time.
+    #[test]
+    fn original_wall_clock_evidence_cannot_overlap() -> AnyhowResult<()> {
+        let first = json!({"at_utc":"2026-12-04T00:00:00+00:00","elapsed_seconds":2});
+        let previous = measurement_end(&json!({"terminal":first,"previous":null}))?;
+        let second = json!({"at_utc":"2026-12-04T00:00:02+00:00","elapsed_seconds":1});
+        assert_eq!(
+            measurement_end(&json!({"terminal":second,"previous":previous}))?,
+            "2026-12-04T00:00:03+00:00"
+        );
+        let overlap = json!({"at_utc":"2026-12-04T00:00:01+00:00","elapsed_seconds":1});
+        assert!(
+            measurement_end(&json!({"terminal":overlap,"previous":previous}))
+                .unwrap_err()
+                .to_string()
+                .contains("runs overlap")
+        );
         Ok(())
     }
 }

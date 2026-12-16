@@ -1,0 +1,1454 @@
+{
+  "format": 1,
+  "abi_major": 3,
+  "model": "LP64",
+  "targets": [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-gnu"
+  ],
+  "origin": {
+    "crate": "ng-gateway-sdk",
+    "version": "0.4.0",
+    "registry": "https://index.crates.io/ng/-g/ng-gateway-sdk",
+    "archive_sha256": "02f102a703c3ba0b1d4056ce73159d029bfa01ae751b50a7b92582e43a8607fd",
+    "commit": "4f4fe189864a3f300c7c95cf885387340d4a6014",
+    "header_sha256": "e86c0d51861f00c3b14d04cf7d20531e0ef6e6bb0f9cad301ffe352777ca10f2",
+    "rust_sha256": "fdb31f8e63c9bb6a6638c3f8c5587c740400adfe147a3c9cb7a57b79258d1dfa",
+    "extraction": "Apple Clang 17.0.0, C11 freestanding. Read typedef and field types from the public header AST. Evaluate sizeof, _Alignof, offsetof and NG_STATUS_* in target LLVM IR. All four ordered tables matched."
+  },
+  "entry": {
+    "name": "ng_gateway_plugin_v3",
+    "calling_convention": "C",
+    "alias": "NgPluginEntryV3",
+    "pointer": "const NgPluginApiV3 *(*)(uint16_t, uint32_t)",
+    "prototype": "const NgPluginApiV3 *(uint16_t, uint32_t)"
+  },
+  "aliases": {
+    "NgFactoryHandle": "void *",
+    "NgOperationHandle": "void *",
+    "NgEthernetLeaseHandle": "void *",
+    "NgSampleWorkHandle": "void *",
+    "NgCapabilityResponseLease": "void *"
+  },
+  "structures": [
+    {
+      "name": "NgBudgetUsage",
+      "size": 16,
+      "alignment": 8,
+      "fields": [
+        { "name": "limit", "offset": 0, "type": "uint64_t" },
+        { "name": "used", "offset": 8, "type": "uint64_t" }
+      ]
+    },
+    {
+      "name": "NgByteSlice",
+      "size": 16,
+      "alignment": 8,
+      "fields": [
+        { "name": "data", "offset": 0, "type": "const uint8_t *" },
+        { "name": "len", "offset": 8, "type": "uint64_t" }
+      ]
+    },
+    {
+      "name": "NgCapabilityDefinition",
+      "size": 128,
+      "alignment": 8,
+      "fields": [
+        { "name": "id", "offset": 0, "type": "NgByteSlice" },
+        { "name": "permission_scope", "offset": 16, "type": "NgByteSlice" },
+        { "name": "resource", "offset": 32, "type": "NgByteSlice" },
+        { "name": "resource_operation", "offset": 48, "type": "NgByteSlice" },
+        { "name": "request_schema", "offset": 64, "type": "NgByteSlice" },
+        { "name": "response_schema", "offset": 80, "type": "NgByteSlice" },
+        { "name": "max_request_bytes", "offset": 96, "type": "uint64_t" },
+        { "name": "max_response_bytes", "offset": 104, "type": "uint64_t" },
+        { "name": "timeout_ms", "offset": 112, "type": "uint64_t" },
+        { "name": "platforms", "offset": 120, "type": "uint8_t[3]" },
+        { "name": "platform_count", "offset": 123, "type": "uint8_t" },
+        { "name": "flags", "offset": 124, "type": "uint32_t" }
+      ]
+    },
+    {
+      "name": "NgCapabilityInvokeRequest",
+      "size": 264,
+      "alignment": 8,
+      "fields": [
+        { "name": "operation", "offset": 0, "type": "NgOperationRequest" },
+        { "name": "id", "offset": 128, "type": "NgByteSlice" },
+        { "name": "deadline", "offset": 144, "type": "NgDeadline" },
+        { "name": "allocation", "offset": 160, "type": "NgHostBudget" },
+        { "name": "response", "offset": 216, "type": "NgHostCapabilityResponse" }
+      ]
+    },
+    {
+      "name": "NgCapabilityVisitor",
+      "size": 16,
+      "alignment": 8,
+      "fields": [
+        { "name": "context", "offset": 0, "type": "void *" },
+        { "name": "visit", "offset": 8, "type": "uint32_t (*)(void *, const NgCapabilityDefinition *)" }
+      ]
+    },
+    {
+      "name": "NgCollectionCoverage",
+      "size": 8,
+      "alignment": 4,
+      "fields": [
+        { "name": "point_id", "offset": 0, "type": "int32_t" },
+        { "name": "status", "offset": 4, "type": "uint32_t" }
+      ]
+    },
+    {
+      "name": "NgCollectionIdentity",
+      "size": 24,
+      "alignment": 8,
+      "fields": [
+        { "name": "generation", "offset": 0, "type": "NgSampleGeneration" },
+        { "name": "attempt", "offset": 16, "type": "uint64_t" }
+      ]
+    },
+    {
+      "name": "NgCollectionPlanCacheKey",
+      "size": 56,
+      "alignment": 8,
+      "fields": [
+        { "name": "activation_generation", "offset": 0, "type": "uint64_t" },
+        { "name": "session_generation", "offset": 8, "type": "uint64_t" },
+        { "name": "capabilities", "offset": 16, "type": "NgSessionCapabilities" },
+        { "name": "concurrency_profile", "offset": 48, "type": "uint16_t" },
+        { "name": "reserved", "offset": 50, "type": "uint8_t[6]" }
+      ]
+    },
+    {
+      "name": "NgCollectionPointSpec",
+      "size": 40,
+      "alignment": 8,
+      "fields": [
+        { "name": "device_id", "offset": 0, "type": "int32_t" },
+        { "name": "point_id", "offset": 4, "type": "int32_t" },
+        { "name": "point_key_id", "offset": 8, "type": "NgPointKey" },
+        { "name": "kind", "offset": 16, "type": "uint32_t" },
+        { "name": "scope", "offset": 20, "type": "uint8_t" },
+        { "name": "reserved", "offset": 21, "type": "uint8_t[3]" },
+        { "name": "key", "offset": 24, "type": "NgByteSlice" }
+      ]
+    },
+    {
+      "name": "NgCollectionReceiver",
+      "size": 16,
+      "alignment": 8,
+      "fields": [
+        { "name": "context", "offset": 0, "type": "void *" },
+        { "name": "receive", "offset": 8, "type": "uint32_t (*)(void *, NgCollectionResult)" }
+      ]
+    },
+    {
+      "name": "NgCollectionResult",
+      "size": 80,
+      "alignment": 8,
+      "fields": [
+        { "name": "identity", "offset": 0, "type": "NgCollectionIdentity" },
+        { "name": "context", "offset": 24, "type": "const void *" },
+        { "name": "coverage_count", "offset": 32, "type": "uint64_t" },
+        { "name": "coverage", "offset": 40, "type": "uint32_t (*)(const void *, NgCollectionCoverage *, uint64_t)" },
+        { "name": "samples", "offset": 48, "type": "NgSampleBatchSource" }
+      ]
+    },
+    {
+      "name": "NgControlArgument",
+      "size": 56,
+      "alignment": 8,
+      "fields": [
+        { "name": "key", "offset": 0, "type": "NgByteSlice" },
+        { "name": "value", "offset": 16, "type": "NgScalarValue" }
+      ]
+    },
+    {
+      "name": "NgControlBindingReceiver",
+      "size": 24,
+      "alignment": 8,
+      "fields": [
+        { "name": "context", "offset": 0, "type": "void *" },
+        { "name": "receive", "offset": 8, "type": "uint32_t (*)(void *, NgControlBindingView)" },
+        { "name": "diagnostic", "offset": 16, "type": "uint32_t (*)(void *, NgByteSlice)" }
+      ]
+    },
+    {
+      "name": "NgControlBindingRequest",
+      "size": 144,
+      "alignment": 8,
+      "fields": [
+        { "name": "generation", "offset": 0, "type": "uint64_t" },
+        { "name": "authority_id", "offset": 8, "type": "uint8_t[16]" },
+        { "name": "target", "offset": 24, "type": "NgSouthwardControlTarget" },
+        { "name": "max_footprints", "offset": 72, "type": "uint64_t" },
+        { "name": "max_binding_bytes", "offset": 80, "type": "uint64_t" },
+        { "name": "receiving", "offset": 88, "type": "NgHostBudget" }
+      ]
+    },
+    {
+      "name": "NgControlBindingView",
+      "size": 48,
+      "alignment": 8,
+      "fields": [
+        { "name": "authority_id", "offset": 0, "type": "uint8_t[16]" },
+        { "name": "flags", "offset": 16, "type": "uint32_t" },
+        { "name": "reserved", "offset": 20, "type": "uint32_t" },
+        { "name": "context", "offset": 24, "type": "const void *" },
+        { "name": "footprint_count", "offset": 32, "type": "uint64_t" },
+        { "name": "footprint", "offset": 40, "type": "uint32_t (*)(const void *, uint64_t, NgPhysicalControlClaim *)" }
+      ]
+    },
+    {
+      "name": "NgControlOrigin",
+      "size": 104,
+      "alignment": 8,
+      "fields": [
+        { "name": "operation_id", "offset": 0, "type": "uint8_t[16]" },
+        { "name": "principal", "offset": 16, "type": "NgByteSlice" },
+        { "name": "scope", "offset": 32, "type": "NgByteSlice" },
+        { "name": "idempotency_key", "offset": 48, "type": "NgByteSlice" },
+        { "name": "generation", "offset": 64, "type": "NgSampleGeneration" },
+        { "name": "channel_id", "offset": 80, "type": "int32_t" },
+        { "name": "device_id", "offset": 84, "type": "int32_t" },
+        { "name": "configuration_revision", "offset": 88, "type": "uint64_t" },
+        { "name": "authority_binding_revision", "offset": 96, "type": "uint64_t" }
+      ]
+    },
+    {
+      "name": "NgCrlBatch",
+      "size": 16,
+      "alignment": 8,
+      "fields": [
+        { "name": "generations", "offset": 0, "type": "const NgCrlGeneration *" },
+        { "name": "count", "offset": 8, "type": "uint64_t" }
+      ]
+    },
+    {
+      "name": "NgCrlGeneration",
+      "size": 104,
+      "alignment": 8,
+      "fields": [
+        { "name": "scope", "offset": 0, "type": "uint8_t[32]" },
+        { "name": "number", "offset": 32, "type": "uint8_t[20]" },
+        { "name": "reserved", "offset": 52, "type": "uint32_t" },
+        { "name": "fingerprint", "offset": 56, "type": "uint8_t[32]" },
+        { "name": "this_update", "offset": 88, "type": "int64_t" },
+        { "name": "next_update", "offset": 96, "type": "int64_t" }
+      ]
+    },
+    {
+      "name": "NgDeadline",
+      "size": 16,
+      "alignment": 8,
+      "fields": [
+        { "name": "context", "offset": 0, "type": "const void *" },
+        { "name": "remaining_ns", "offset": 8, "type": "uint32_t (*)(const void *, uint64_t *)" }
+      ]
+    },
+    {
+      "name": "NgDeliveryFencing",
+      "size": 32,
+      "alignment": 8,
+      "fields": [
+        { "name": "app_instance_id", "offset": 0, "type": "uint64_t" },
+        { "name": "sink_session_generation", "offset": 8, "type": "uint64_t" },
+        { "name": "route_generation", "offset": 16, "type": "uint64_t" },
+        { "name": "repair_generation", "offset": 24, "type": "uint64_t" }
+      ]
+    },
+    {
+      "name": "NgDeliveryReceipt",
+      "size": 17,
+      "alignment": 1,
+      "fields": [
+        { "name": "delivery_id", "offset": 0, "type": "uint8_t[16]" },
+        { "name": "confirmation", "offset": 16, "type": "uint8_t" }
+      ]
+    },
+    {
+      "name": "NgDriverConversionReceiver",
+      "size": 16,
+      "alignment": 8,
+      "fields": [
+        { "name": "context", "offset": 0, "type": "void *" },
+        { "name": "accept", "offset": 8, "type": "uint32_t (*)(void *, const NgDriverConversionResult *)" }
+      ]
+    },
+    {
+      "name": "NgDriverConversionRequest",
+      "size": 40,
+      "alignment": 8,
+      "fields": [
+        { "name": "opcode", "offset": 0, "type": "uint32_t" },
+        { "name": "reserved", "offset": 4, "type": "uint32_t" },
+        { "name": "input", "offset": 8, "type": "NgByteSlice" },
+        { "name": "decoding_bytes", "offset": 24, "type": "uint64_t" },
+        { "name": "retained_bytes", "offset": 32, "type": "uint64_t" }
+      ]
+    },
+    {
+      "name": "NgDriverConversionResult",
+      "size": 48,
+      "alignment": 8,
+      "fields": [
+        { "name": "status", "offset": 0, "type": "uint32_t" },
+        { "name": "reserved", "offset": 4, "type": "uint32_t" },
+        { "name": "identity", "offset": 8, "type": "NgDriverModelIdentity" },
+        { "name": "object", "offset": 16, "type": "NgNativeObject" },
+        { "name": "diagnostic", "offset": 32, "type": "NgByteSlice" }
+      ]
+    },
+    {
+      "name": "NgDriverModelIdentity",
+      "size": 8,
+      "alignment": 4,
+      "fields": [
+        { "name": "id", "offset": 0, "type": "int32_t" },
+        { "name": "parent_id", "offset": 4, "type": "int32_t" }
+      ]
+    },
+    {
+      "name": "NgDriverPropertiesReceiver",
+      "size": 16,
+      "alignment": 8,
+      "fields": [
+        { "name": "context", "offset": 0, "type": "void *" },
+        { "name": "visit", "offset": 8, "type": "uint32_t (*)(void *, const NgDriverPropertiesView *)" }
+      ]
+    },
+    {
+      "name": "NgDriverPropertiesView",
+      "size": 40,
+      "alignment": 8,
+      "fields": [
+        { "name": "identity", "offset": 0, "type": "NgDriverModelIdentity" },
+        { "name": "properties", "offset": 8, "type": "NgByteSlice" },
+        { "name": "kind", "offset": 24, "type": "uint32_t" },
+        { "name": "reserved", "offset": 28, "type": "uint32_t" },
+        { "name": "parameter_count", "offset": 32, "type": "uint64_t" }
+      ]
+    },
+    {
+      "name": "NgEngineeringCompilationReceipt",
+      "size": 24,
+      "alignment": 8,
+      "fields": [
+        { "name": "artifact", "offset": 0, "type": "NgNativeObject" },
+        { "name": "reserved_bytes", "offset": 16, "type": "uint64_t" }
+      ]
+    },
+    {
+      "name": "NgEngineeringCompilationValue",
+      "size": 24,
+      "alignment": 8,
+      "fields": [
+        { "name": "artifact", "offset": 0, "type": "NgNativeObject" },
+        { "name": "retained_bytes", "offset": 16, "type": "uint64_t" }
+      ]
+    },
+    {
+      "name": "NgEngineeringCompileContext",
+      "size": 48,
+      "alignment": 8,
+      "fields": [
+        { "name": "deadline", "offset": 0, "type": "NgDeadline" },
+        { "name": "cancellation_context", "offset": 16, "type": "const void *" },
+        { "name": "cancelled", "offset": 24, "type": "uint32_t (*)(const void *)" },
+        { "name": "max_bytes", "offset": 32, "type": "uint64_t" },
+        { "name": "max_work", "offset": 40, "type": "uint64_t" }
+      ]
+    },
+    {
+      "name": "NgEngineeringCompileJob",
+      "size": 56,
+      "alignment": 8,
+      "fields": [
+        { "name": "owner", "offset": 0, "type": "NgRetainedContext" },
+        { "name": "max_bytes", "offset": 24, "type": "uint64_t" },
+        { "name": "max_work", "offset": 32, "type": "uint64_t" },
+        { "name": "execute", "offset": 40, "type": "uint32_t (*)(void *, NgEngineeringCompileContext, NgEngineeringCompilationValue *)" },
+        { "name": "release_artifact", "offset": 48, "type": "uint32_t (*)(NgNativeObject)" }
+      ]
+    },
+    {
+      "name": "NgEngineeringCompileRequest",
+      "size": 200,
+      "alignment": 8,
+      "fields": [
+        { "name": "operation", "offset": 0, "type": "NgOperationRequest" },
+        { "name": "deadline", "offset": 128, "type": "NgDeadline" },
+        { "name": "job", "offset": 144, "type": "NgEngineeringCompileJob" }
+      ]
+    },
+    {
+      "name": "NgEngineeringModelInputRequest",
+      "size": 192,
+      "alignment": 8,
+      "fields": [
+        { "name": "operation", "offset": 0, "type": "NgOperationRequest" },
+        { "name": "digest", "offset": 128, "type": "uint8_t[32]" },
+        { "name": "deadline", "offset": 160, "type": "NgDeadline" },
+        { "name": "max_bytes", "offset": 176, "type": "uint64_t" },
+        { "name": "max_model_bytes", "offset": 184, "type": "uint64_t" }
+      ]
+    },
+    {
+      "name": "NgEngineeringModelInputView",
+      "size": 440,
+      "alignment": 8,
+      "fields": [
+        { "name": "source", "offset": 0, "type": "NgEngineeringOriginalView" },
+        { "name": "normalization_limit", "offset": 264, "type": "uint64_t" },
+        { "name": "scl_limits", "offset": 272, "type": "NgSclParseLimits" },
+        { "name": "nsd_limits", "offset": 376, "type": "NgNsdParseLimits" },
+        { "name": "mms_max_model_bytes", "offset": 416, "type": "uint64_t" },
+        { "name": "captured_contract", "offset": 424, "type": "NgByteSlice" }
+      ]
+    },
+    {
+      "name": "NgEngineeringOriginalRequest",
+      "size": 184,
+      "alignment": 8,
+      "fields": [
+        { "name": "operation", "offset": 0, "type": "NgOperationRequest" },
+        { "name": "digest", "offset": 128, "type": "uint8_t[32]" },
+        { "name": "deadline", "offset": 160, "type": "NgDeadline" },
+        { "name": "max_bytes", "offset": 176, "type": "uint64_t" }
+      ]
+    },
+    {
+      "name": "NgEngineeringOriginalView",
+      "size": 264,
+      "alignment": 8,
+      "fields": [
+        { "name": "digest", "offset": 0, "type": "uint8_t[32]" },
+        { "name": "bytes", "offset": 32, "type": "NgByteSlice" },
+        { "name": "profile_or_schema", "offset": 48, "type": "NgByteSlice" },
+        { "name": "nsd_identity", "offset": 64, "type": "NgNsdOriginalIdentity" },
+        { "name": "capture_id", "offset": 144, "type": "uint8_t[16]" },
+        { "name": "declaration_digest", "offset": 160, "type": "uint8_t[32]" },
+        { "name": "configuration_revision", "offset": 192, "type": "uint64_t" },
+        { "name": "configuration_epoch", "offset": 200, "type": "uint64_t" },
+        { "name": "association_epoch", "offset": 208, "type": "uint64_t" },
+        { "name": "started_at", "offset": 216, "type": "NgSampleUtc" },
+        { "name": "completed_at", "offset": 232, "type": "NgSampleUtc" },
+        { "name": "channel_id", "offset": 248, "type": "int32_t" },
+        { "name": "role", "offset": 252, "type": "uint32_t" },
+        { "name": "flags", "offset": 256, "type": "uint32_t" },
+        { "name": "reserved", "offset": 260, "type": "uint32_t" }
+      ]
+    },
+    {
+      "name": "NgEthernetCaptureObservation",
+      "size": 112,
+      "alignment": 8,
+      "fields": [
+        { "name": "owner_id", "offset": 0, "type": "uint8_t[16]" },
+        { "name": "max_interfaces", "offset": 16, "type": "uint64_t" },
+        { "name": "used_interfaces", "offset": 24, "type": "uint64_t" },
+        { "name": "peak_interfaces", "offset": 32, "type": "uint64_t" },
+        { "name": "max_bytes", "offset": 40, "type": "uint64_t" },
+        { "name": "total_bytes", "offset": 48, "type": "uint64_t" },
+        { "name": "capture_bytes", "offset": 56, "type": "uint64_t" },
+        { "name": "runtime_bytes", "offset": 64, "type": "uint64_t" },
+        { "name": "peak_bytes", "offset": 72, "type": "uint64_t" },
+        { "name": "refused_occupied_interface", "offset": 80, "type": "uint64_t" },
+        { "name": "refused_interface_count", "offset": 88, "type": "uint64_t" },
+        { "name": "refused_capture_bytes", "offset": 96, "type": "uint64_t" },
+        { "name": "refused_runtime_bytes", "offset": 104, "type": "uint64_t" }
+      ]
+    },
+    {
+      "name": "NgEthernetLeaseRequest",
+      "size": 16,
+      "alignment": 8,
+      "fields": [
+        { "name": "interface_index", "offset": 0, "type": "uint32_t" },
+        { "name": "kind", "offset": 4, "type": "uint32_t" },
+        { "name": "bytes", "offset": 8, "type": "uint64_t" }
+      ]
+    },
+    {
+      "name": "NgFactoryBootstrap",
+      "size": 88,
+      "alignment": 8,
+      "fields": [
+        { "name": "budget", "offset": 0, "type": "NgHostBudget" },
+        { "name": "worker_threads", "offset": 56, "type": "uint32_t" },
+        { "name": "max_blocking_threads", "offset": 60, "type": "uint32_t" },
+        { "name": "flags", "offset": 64, "type": "uint32_t" },
+        { "name": "reserved", "offset": 68, "type": "uint32_t" },
+        { "name": "installation_root", "offset": 72, "type": "NgByteSlice" }
+      ]
+    },
+    {
+      "name": "NgFactoryResult",
+      "size": 16,
+      "alignment": 8,
+      "fields": [
+        { "name": "handle", "offset": 0, "type": "NgFactoryHandle" },
+        { "name": "os_error", "offset": 8, "type": "int32_t" },
+        { "name": "reserved", "offset": 12, "type": "uint32_t" }
+      ]
+    },
+    {
+      "name": "NgHostBudget",
+      "size": 56,
+      "alignment": 8,
+      "fields": [
+        { "name": "context", "offset": 0, "type": "void *" },
+        { "name": "generation", "offset": 8, "type": "uint64_t" },
+        { "name": "retain_context", "offset": 16, "type": "uint32_t (*)(void *)" },
+        { "name": "release_context", "offset": 24, "type": "uint32_t (*)(void *)" },
+        { "name": "reserve", "offset": 32, "type": "uint32_t (*)(void *, uint64_t)" },
+        { "name": "relinquish", "offset": 40, "type": "uint32_t (*)(void *, uint64_t)" },
+        { "name": "usage", "offset": 48, "type": "NgBudgetUsage (*)(void *)" }
+      ]
+    },
+    {
+      "name": "NgHostCapabilityResponse",
+      "size": 48,
+      "alignment": 8,
+      "fields": [
+        { "name": "owner", "offset": 0, "type": "NgRetainedContext" },
+        { "name": "max_response_bytes", "offset": 24, "type": "uint64_t" },
+        { "name": "reserve", "offset": 32, "type": "uint32_t (*)(void *, uint64_t, NgCapabilityResponseLease *)" },
+        { "name": "release", "offset": 40, "type": "uint32_t (*)(NgCapabilityResponseLease)" }
+      ]
+    },
+    {
+      "name": "NgHostControlProgress",
+      "size": 64,
+      "alignment": 8,
+      "fields": [
+        { "name": "owner", "offset": 0, "type": "NgRetainedContext" },
+        { "name": "generation", "offset": 24, "type": "uint64_t" },
+        { "name": "max_evidence_bytes", "offset": 32, "type": "uint64_t" },
+        { "name": "start", "offset": 40, "type": "uint32_t (*)(void *, NgOperationRequest, NgOperationHandle *)" },
+        { "name": "cancel", "offset": 48, "type": "uint32_t (*)(NgOperationHandle, NgOperationKey)" },
+        { "name": "release", "offset": 56, "type": "uint32_t (*)(NgOperationHandle)" }
+      ]
+    },
+    {
+      "name": "NgHostEngineeringCompiler",
+      "size": 72,
+      "alignment": 8,
+      "fields": [
+        { "name": "owner", "offset": 0, "type": "NgRetainedContext" },
+        { "name": "generation", "offset": 24, "type": "uint64_t" },
+        { "name": "start", "offset": 32, "type": "uint32_t (*)(void *, NgEngineeringCompileRequest, NgOperationHandle *)" },
+        { "name": "cancel", "offset": 40, "type": "uint32_t (*)(NgOperationHandle, NgOperationKey)" },
+        { "name": "release", "offset": 48, "type": "uint32_t (*)(NgOperationHandle)" },
+        { "name": "claim", "offset": 56, "type": "uint32_t (*)(NgNativeObject, NgEngineeringCompilationReceipt *)" },
+        { "name": "release_result", "offset": 64, "type": "uint32_t (*)(NgNativeObject)" }
+      ]
+    },
+    {
+      "name": "NgHostEngineeringModelInputs",
+      "size": 72,
+      "alignment": 8,
+      "fields": [
+        { "name": "owner", "offset": 0, "type": "NgRetainedContext" },
+        { "name": "generation", "offset": 24, "type": "uint64_t" },
+        { "name": "read", "offset": 32, "type": "uint32_t (*)(void *, NgEngineeringModelInputRequest, NgOperationHandle *)" },
+        { "name": "cancel", "offset": 40, "type": "uint32_t (*)(NgOperationHandle, NgOperationKey)" },
+        { "name": "release", "offset": 48, "type": "uint32_t (*)(NgOperationHandle)" },
+        { "name": "view", "offset": 56, "type": "uint32_t (*)(NgNativeObject, NgEngineeringModelInputView *)" },
+        { "name": "release_input", "offset": 64, "type": "uint32_t (*)(NgNativeObject)" }
+      ]
+    },
+    {
+      "name": "NgHostEngineeringOriginals",
+      "size": 72,
+      "alignment": 8,
+      "fields": [
+        { "name": "owner", "offset": 0, "type": "NgRetainedContext" },
+        { "name": "generation", "offset": 24, "type": "uint64_t" },
+        { "name": "read", "offset": 32, "type": "uint32_t (*)(void *, NgEngineeringOriginalRequest, NgOperationHandle *)" },
+        { "name": "cancel", "offset": 40, "type": "uint32_t (*)(NgOperationHandle, NgOperationKey)" },
+        { "name": "release", "offset": 48, "type": "uint32_t (*)(NgOperationHandle)" },
+        { "name": "view", "offset": 56, "type": "uint32_t (*)(NgNativeObject, NgEngineeringOriginalView *)" },
+        { "name": "release_original", "offset": 64, "type": "uint32_t (*)(NgNativeObject)" }
+      ]
+    },
+    {
+      "name": "NgHostEngineeringSources",
+      "size": 216,
+      "alignment": 8,
+      "fields": [
+        { "name": "originals", "offset": 0, "type": "NgHostEngineeringOriginals" },
+        { "name": "models", "offset": 72, "type": "NgHostEngineeringModelInputs" },
+        { "name": "compiler", "offset": 144, "type": "NgHostEngineeringCompiler" }
+      ]
+    },
+    {
+      "name": "NgHostEthernetCapture",
+      "size": 48,
+      "alignment": 8,
+      "fields": [
+        { "name": "owner", "offset": 0, "type": "NgRetainedContext" },
+        { "name": "acquire", "offset": 24, "type": "uint32_t (*)(void *, NgEthernetLeaseRequest, NgEthernetLeaseHandle *)" },
+        { "name": "observe", "offset": 32, "type": "uint32_t (*)(void *, NgEthernetCaptureObservation *)" },
+        { "name": "release", "offset": 40, "type": "uint32_t (*)(NgEthernetLeaseHandle)" }
+      ]
+    },
+    {
+      "name": "NgHostExtensionStore",
+      "size": 64,
+      "alignment": 8,
+      "fields": [
+        { "name": "owner", "offset": 0, "type": "NgRetainedContext" },
+        { "name": "generation", "offset": 24, "type": "uint64_t" },
+        { "name": "start", "offset": 32, "type": "uint32_t (*)(void *, NgOperationRequest, NgOperationHandle *)" },
+        { "name": "cancel", "offset": 40, "type": "uint32_t (*)(NgOperationHandle, NgOperationKey)" },
+        { "name": "acknowledge", "offset": 48, "type": "uint32_t (*)(NgOperationHandle, NgOperationKey)" },
+        { "name": "release", "offset": 56, "type": "uint32_t (*)(NgOperationHandle)" }
+      ]
+    },
+    {
+      "name": "NgHostNorthwardIngress",
+      "size": 88,
+      "alignment": 8,
+      "fields": [
+        { "name": "owner", "offset": 0, "type": "NgRetainedContext" },
+        { "name": "generation", "offset": 24, "type": "uint64_t" },
+        { "name": "now_ns", "offset": 32, "type": "uint32_t (*)(void *, uint64_t *)" },
+        { "name": "submit", "offset": 40, "type": "uint32_t (*)(void *, NgNorthwardSubmission, NgOperationHandle *)" },
+        { "name": "reserve", "offset": 48, "type": "uint32_t (*)(void *, NgOperationRequest, NgOperationHandle *)" },
+        { "name": "publish_reserved", "offset": 56, "type": "uint32_t (*)(void *, NgReservedNorthwardSubmission)" },
+        { "name": "release_reservation", "offset": 64, "type": "uint32_t (*)(NgNativeObject)" },
+        { "name": "cancel", "offset": 72, "type": "uint32_t (*)(NgOperationHandle, NgOperationKey)" },
+        { "name": "release", "offset": 80, "type": "uint32_t (*)(NgOperationHandle)" }
+      ]
+    },
+    {
+      "name": "NgHostObserver",
+      "size": 32,
+      "alignment": 8,
+      "fields": [
+        { "name": "owner", "offset": 0, "type": "NgRetainedContext" },
+        { "name": "report", "offset": 24, "type": "uint32_t (*)(void *, uint32_t, NgByteSlice)" }
+      ]
+    },
+    {
+      "name": "NgHostPointMetadata",
+      "size": 32,
+      "alignment": 8,
+      "fields": [
+        { "name": "owner", "offset": 0, "type": "NgRetainedContext" },
+        { "name": "lookup", "offset": 24, "type": "uint32_t (*)(void *, NgPointLookup, NgPointReceiver)" }
+      ]
+    },
+    {
+      "name": "NgHostRevocationAuthority",
+      "size": 64,
+      "alignment": 8,
+      "fields": [
+        { "name": "owner", "offset": 0, "type": "NgRetainedContext" },
+        { "name": "generation", "offset": 24, "type": "uint64_t" },
+        { "name": "check", "offset": 32, "type": "uint32_t (*)(void *, NgCrlBatch)" },
+        { "name": "admit", "offset": 40, "type": "uint32_t (*)(void *, NgRevocationAdmission, NgOperationHandle *)" },
+        { "name": "cancel", "offset": 48, "type": "uint32_t (*)(NgOperationHandle, NgOperationKey)" },
+        { "name": "release", "offset": 56, "type": "uint32_t (*)(NgOperationHandle)" }
+      ]
+    },
+    {
+      "name": "NgHostRevocationRead",
+      "size": 32,
+      "alignment": 8,
+      "fields": [
+        { "name": "owner", "offset": 0, "type": "NgRetainedContext" },
+        { "name": "check", "offset": 24, "type": "uint32_t (*)(void *, NgCrlBatch)" }
+      ]
+    },
+    {
+      "name": "NgHostRuntimeChanges",
+      "size": 56,
+      "alignment": 8,
+      "fields": [
+        { "name": "owner", "offset": 0, "type": "NgRetainedContext" },
+        { "name": "generation", "offset": 24, "type": "uint64_t" },
+        { "name": "subscribe", "offset": 32, "type": "uint32_t (*)(void *, NgRuntimeSubscribe, NgOperationHandle *)" },
+        { "name": "cancel", "offset": 40, "type": "uint32_t (*)(NgOperationHandle, NgOperationKey)" },
+        { "name": "release", "offset": 48, "type": "uint32_t (*)(NgOperationHandle)" }
+      ]
+    },
+    {
+      "name": "NgHostSampleBatch",
+      "size": 56,
+      "alignment": 8,
+      "fields": [
+        { "name": "owner", "offset": 0, "type": "NgRetainedContext" },
+        { "name": "accept", "offset": 24, "type": "uint32_t (*)(void *, NgSampleGeneration, NgSampleBatchSource, NgSampleBatchResult *)" },
+        { "name": "accept_patches", "offset": 32, "type": "uint32_t (*)(void *, NgSampleGeneration, NgPointPatchSource, NgSampleBatchResult *)" },
+        { "name": "accept_before", "offset": 40, "type": "uint32_t (*)(void *, NgSampleGeneration, NgSampleBatchSource, NgDeadline, NgSampleBatchResult *)" },
+        { "name": "accept_with_work", "offset": 48, "type": "uint32_t (*)(void *, NgSampleGeneration, NgSampleBatchSource, NgDeadline, NgSampleWorkHandle, NgSampleBatchResult *)" }
+      ]
+    },
+    {
+      "name": "NgHostSampleGeneration",
+      "size": 40,
+      "alignment": 8,
+      "fields": [
+        { "name": "owner", "offset": 0, "type": "NgRetainedContext" },
+        { "name": "current", "offset": 24, "type": "uint32_t (*)(void *, NgSampleGeneration *)" },
+        { "name": "retire", "offset": 32, "type": "uint32_t (*)(void *, NgSampleGeneration)" }
+      ]
+    },
+    {
+      "name": "NgHostSampleWork",
+      "size": 48,
+      "alignment": 8,
+      "fields": [
+        { "name": "owner", "offset": 0, "type": "NgRetainedContext" },
+        { "name": "open", "offset": 24, "type": "uint32_t (*)(void *, NgSampleGeneration, NgSampleWorkHandle *)" },
+        { "name": "resize", "offset": 32, "type": "uint32_t (*)(NgSampleWorkHandle, NgSampleGeneration, uint32_t, uint64_t, uint64_t *)" },
+        { "name": "release", "offset": 40, "type": "uint32_t (*)(NgSampleWorkHandle)" }
+      ]
+    },
+    {
+      "name": "NgHostTransportMeter",
+      "size": 32,
+      "alignment": 8,
+      "fields": [
+        { "name": "owner", "offset": 0, "type": "NgRetainedContext" },
+        { "name": "add", "offset": 24, "type": "uint32_t (*)(void *, uint32_t, uint64_t)" }
+      ]
+    },
+    {
+      "name": "NgIdentityReceiver",
+      "size": 16,
+      "alignment": 8,
+      "fields": [
+        { "name": "context", "offset": 0, "type": "void *" },
+        { "name": "receive", "offset": 8, "type": "uint32_t (*)(void *, const NgPluginIdentityV3 *)" }
+      ]
+    },
+    {
+      "name": "NgLogSink",
+      "size": 24,
+      "alignment": 8,
+      "fields": [
+        { "name": "user_data", "offset": 0, "type": "void *" },
+        { "name": "emit_json", "offset": 8, "type": "void (*)(void *, const uint8_t *, uint64_t)" },
+        { "name": "emit_batch_json", "offset": 16, "type": "void (*)(void *, const uint8_t *, uint64_t)" }
+      ]
+    },
+    {
+      "name": "NgMetadataReceiver",
+      "size": 16,
+      "alignment": 8,
+      "fields": [
+        { "name": "context", "offset": 0, "type": "void *" },
+        { "name": "receive", "offset": 8, "type": "uint32_t (*)(void *, const NgPluginMetadataV3 *)" }
+      ]
+    },
+    {
+      "name": "NgNativeObject",
+      "size": 16,
+      "alignment": 8,
+      "fields": [
+        { "name": "handle", "offset": 0, "type": "void *" },
+        { "name": "kind", "offset": 8, "type": "uint32_t" },
+        { "name": "reserved", "offset": 12, "type": "uint32_t" }
+      ]
+    },
+    {
+      "name": "NgNorthwardInstanceRequest",
+      "size": 408,
+      "alignment": 8,
+      "fields": [
+        { "name": "request", "offset": 0, "type": "NgOperationRequest" },
+        { "name": "app_id", "offset": 128, "type": "int32_t" },
+        { "name": "reserved", "offset": 132, "type": "uint32_t" },
+        { "name": "extension", "offset": 136, "type": "NgHostExtensionStore" },
+        { "name": "metadata", "offset": 200, "type": "NgHostPointMetadata" },
+        { "name": "changes", "offset": 232, "type": "NgHostRuntimeChanges" },
+        { "name": "observer", "offset": 288, "type": "NgHostObserver" },
+        { "name": "ingress", "offset": 320, "type": "NgHostNorthwardIngress" }
+      ]
+    },
+    {
+      "name": "NgNorthwardOperationRequest",
+      "size": 216,
+      "alignment": 8,
+      "fields": [
+        { "name": "request", "offset": 0, "type": "NgOperationRequest" },
+        { "name": "delivery_id", "offset": 128, "type": "uint8_t[16]" },
+        { "name": "fencing", "offset": 144, "type": "NgDeliveryFencing" },
+        { "name": "max_payload_bytes", "offset": 176, "type": "uint64_t" },
+        { "name": "receiving_bytes", "offset": 184, "type": "uint64_t" },
+        { "name": "retained_bytes", "offset": 192, "type": "uint64_t" },
+        { "name": "payload_encoding", "offset": 200, "type": "uint32_t" },
+        { "name": "reserved", "offset": 204, "type": "uint32_t" },
+        { "name": "remaining_ns", "offset": 208, "type": "uint32_t (*)(void *, uint64_t *)" }
+      ]
+    },
+    {
+      "name": "NgNorthwardSubmission",
+      "size": 144,
+      "alignment": 8,
+      "fields": [
+        { "name": "request", "offset": 0, "type": "NgOperationRequest" },
+        { "name": "received_ns", "offset": 128, "type": "uint64_t" },
+        { "name": "flags", "offset": 136, "type": "uint32_t" },
+        { "name": "reserved", "offset": 140, "type": "uint32_t" }
+      ]
+    },
+    {
+      "name": "NgNsdOriginalIdentity",
+      "size": 80,
+      "alignment": 8,
+      "fields": [
+        { "name": "namespace_", "offset": 0, "type": "NgByteSlice" },
+        { "name": "namespace_type", "offset": 16, "type": "NgByteSlice" },
+        { "name": "publication_stage", "offset": 32, "type": "NgByteSlice" },
+        { "name": "date", "offset": 48, "type": "NgByteSlice" },
+        { "name": "version", "offset": 64, "type": "uint32_t" },
+        { "name": "revision_unicode", "offset": 68, "type": "uint32_t" },
+        { "name": "release", "offset": 72, "type": "uint32_t" },
+        { "name": "role", "offset": 76, "type": "uint32_t" }
+      ]
+    },
+    {
+      "name": "NgNsdParseLimits",
+      "size": 40,
+      "alignment": 8,
+      "fields": [
+        { "name": "max_input_bytes", "offset": 0, "type": "uint64_t" },
+        { "name": "max_work", "offset": 8, "type": "uint64_t" },
+        { "name": "max_nodes", "offset": 16, "type": "uint64_t" },
+        { "name": "max_depth", "offset": 24, "type": "uint64_t" },
+        { "name": "max_bytes", "offset": 32, "type": "uint64_t" }
+      ]
+    },
+    {
+      "name": "NgOperationInput",
+      "size": 72,
+      "alignment": 8,
+      "fields": [
+        { "name": "owner", "offset": 0, "type": "NgRetainedContext" },
+        { "name": "bytes", "offset": 24, "type": "NgByteSlice" },
+        { "name": "objects", "offset": 40, "type": "NgNativeObject[2]" }
+      ]
+    },
+    {
+      "name": "NgOperationKey",
+      "size": 16,
+      "alignment": 8,
+      "fields": [
+        { "name": "id", "offset": 0, "type": "uint64_t" },
+        { "name": "generation", "offset": 8, "type": "uint64_t" }
+      ]
+    },
+    {
+      "name": "NgOperationOutcome",
+      "size": 40,
+      "alignment": 8,
+      "fields": [
+        { "name": "status", "offset": 0, "type": "uint32_t" },
+        { "name": "reserved", "offset": 4, "type": "uint32_t" },
+        { "name": "bytes", "offset": 8, "type": "NgByteSlice" },
+        { "name": "object", "offset": 24, "type": "NgNativeObject" }
+      ]
+    },
+    {
+      "name": "NgOperationReceiver",
+      "size": 32,
+      "alignment": 8,
+      "fields": [
+        { "name": "owner", "offset": 0, "type": "NgRetainedContext" },
+        { "name": "finish", "offset": 24, "type": "uint32_t (*)(void *, NgOperationKey, NgOperationOutcome)" }
+      ]
+    },
+    {
+      "name": "NgOperationRequest",
+      "size": 128,
+      "alignment": 8,
+      "fields": [
+        { "name": "key", "offset": 0, "type": "NgOperationKey" },
+        { "name": "input", "offset": 16, "type": "NgOperationInput" },
+        { "name": "receiver", "offset": 88, "type": "NgOperationReceiver" },
+        { "name": "operation", "offset": 120, "type": "uint32_t" },
+        { "name": "reserved", "offset": 124, "type": "uint32_t" }
+      ]
+    },
+    {
+      "name": "NgPhysicalControlClaim",
+      "size": 56,
+      "alignment": 8,
+      "fields": [
+        { "name": "kind", "offset": 0, "type": "uint32_t" },
+        { "name": "reserved", "offset": 4, "type": "uint32_t" },
+        { "name": "space", "offset": 8, "type": "NgByteSlice" },
+        { "name": "key", "offset": 24, "type": "NgByteSlice" },
+        { "name": "start", "offset": 40, "type": "uint64_t" },
+        { "name": "end_exclusive", "offset": 48, "type": "uint64_t" }
+      ]
+    },
+    {
+      "name": "NgPluginApiV3",
+      "size": 312,
+      "alignment": 8,
+      "fields": [
+        { "name": "descriptor", "offset": 0, "type": "NgPluginDescriptor" },
+        { "name": "table_size", "offset": 64, "type": "uint32_t" },
+        { "name": "reserved", "offset": 68, "type": "uint32_t" },
+        { "name": "identity", "offset": 72, "type": "uint32_t (*)(NgIdentityReceiver)" },
+        { "name": "metadata", "offset": 80, "type": "uint32_t (*)(NgMetadataReceiver)" },
+        { "name": "set_log_sink", "offset": 88, "type": "uint32_t (*)(NgLogSink)" },
+        { "name": "set_max_log_level", "offset": 96, "type": "uint32_t (*)(uint8_t)" },
+        { "name": "create_factory", "offset": 104, "type": "uint32_t (*)(NgFactoryBootstrap, NgFactoryResult *)" },
+        { "name": "release_factory", "offset": 112, "type": "uint32_t (*)(NgFactoryHandle)" },
+        { "name": "start_factory_operation", "offset": 120, "type": "uint32_t (*)(NgFactoryHandle, NgOperationRequest, NgOperationHandle *)" },
+        { "name": "cancel_operation", "offset": 128, "type": "uint32_t (*)(NgOperationHandle, NgOperationKey)" },
+        { "name": "release_operation", "offset": 136, "type": "uint32_t (*)(NgOperationHandle)" },
+        { "name": "release_object", "offset": 144, "type": "uint32_t (*)(NgNativeObject)" },
+        { "name": "create_northward_instance", "offset": 152, "type": "uint32_t (*)(NgFactoryHandle, NgNorthwardInstanceRequest, NgOperationHandle *)" },
+        { "name": "start_northward_operation", "offset": 160, "type": "uint32_t (*)(NgNativeObject, NgNorthwardOperationRequest, NgOperationHandle *)" },
+        { "name": "visit_factory_capabilities", "offset": 168, "type": "uint32_t (*)(NgFactoryHandle, NgCapabilityVisitor)" },
+        { "name": "create_southward_instance", "offset": 176, "type": "uint32_t (*)(NgFactoryHandle, NgSouthwardInstanceRequest, NgOperationHandle *)" },
+        { "name": "start_southward_operation", "offset": 184, "type": "uint32_t (*)(NgNativeObject, NgOperationRequest, NgOperationHandle *)" },
+        { "name": "southward_schedule", "offset": 192, "type": "uint32_t (*)(NgNativeObject, uint64_t, NgNativeObject, NgSouthwardSchedule *)" },
+        { "name": "southward_session_capabilities", "offset": 200, "type": "uint32_t (*)(NgNativeObject, uint64_t, NgSampleGeneration, NgSessionCapabilities *)" },
+        { "name": "prepare_southward_collection", "offset": 208, "type": "uint32_t (*)(NgNativeObject, NgSouthwardCollectionPlan, NgNativeObject *)" },
+        { "name": "start_southward_collection", "offset": 216, "type": "uint32_t (*)(NgNativeObject, NgSouthwardCollectionRequest, NgOperationHandle *)" },
+        { "name": "visit_collection", "offset": 224, "type": "uint32_t (*)(NgNativeObject, NgCollectionReceiver)" },
+        { "name": "resolve_southward_control", "offset": 232, "type": "uint32_t (*)(NgNativeObject, NgControlBindingRequest, NgControlBindingReceiver)" },
+        { "name": "start_southward_control", "offset": 240, "type": "uint32_t (*)(NgNativeObject, NgSouthwardControlRequest, NgOperationHandle *)" },
+        { "name": "invoke_capability", "offset": 248, "type": "uint32_t (*)(NgNativeObject, NgCapabilityInvokeRequest, NgOperationHandle *)" },
+        { "name": "borrow_capability_reply", "offset": 256, "type": "uint32_t (*)(NgNativeObject, NgByteSlice *)" },
+        { "name": "southward_preparation_bytes", "offset": 264, "type": "uint32_t (*)(NgFactoryHandle, NgNativeObject, NgNativeObject, uint64_t *)" },
+        { "name": "start_southward_material", "offset": 272, "type": "uint32_t (*)(NgFactoryHandle, NgSouthwardMaterialRequest, NgOperationHandle *)" },
+        { "name": "retained_material_bytes", "offset": 280, "type": "uint32_t (*)(NgNativeObject, uint64_t *)" },
+        { "name": "project_driver_properties", "offset": 288, "type": "uint32_t (*)(NgFactoryHandle, NgNativeObject, uint64_t, NgDriverPropertiesReceiver)" },
+        { "name": "convert_driver_model", "offset": 296, "type": "uint32_t (*)(NgFactoryHandle, NgDriverConversionRequest, NgDriverConversionReceiver)" },
+        { "name": "poll_log_retirement", "offset": 304, "type": "uint32_t (*)(void)" }
+      ]
+    },
+    {
+      "name": "NgPluginDescriptor",
+      "size": 64,
+      "alignment": 8,
+      "fields": [
+        { "name": "struct_size", "offset": 0, "type": "uint32_t" },
+        { "name": "abi_major", "offset": 4, "type": "uint16_t" },
+        { "name": "abi_minor", "offset": 6, "type": "uint16_t" },
+        { "name": "sdk", "offset": 8, "type": "NgSdkContract" },
+        { "name": "platform", "offset": 16, "type": "uint32_t" },
+        { "name": "kind", "offset": 20, "type": "uint32_t" },
+        { "name": "capabilities", "offset": 24, "type": "uint64_t" },
+        { "name": "abi_fingerprint", "offset": 32, "type": "uint8_t[32]" }
+      ]
+    },
+    {
+      "name": "NgPluginIdentityV3",
+      "size": 48,
+      "alignment": 8,
+      "fields": [
+        { "name": "boot_contract", "offset": 0, "type": "NgByteSlice" },
+        { "name": "sdk_version", "offset": 16, "type": "NgByteSlice" },
+        { "name": "build_id", "offset": 32, "type": "NgByteSlice" }
+      ]
+    },
+    {
+      "name": "NgPluginMetadataV3",
+      "size": 80,
+      "alignment": 8,
+      "fields": [
+        { "name": "version", "offset": 0, "type": "NgByteSlice" },
+        { "name": "component_type", "offset": 16, "type": "NgByteSlice" },
+        { "name": "name", "offset": 32, "type": "NgByteSlice" },
+        { "name": "description", "offset": 48, "type": "NgByteSlice" },
+        { "name": "schemas_json", "offset": 64, "type": "NgByteSlice" }
+      ]
+    },
+    {
+      "name": "NgPointIds",
+      "size": 16,
+      "alignment": 8,
+      "fields": [
+        { "name": "data", "offset": 0, "type": "const int32_t *" },
+        { "name": "len", "offset": 8, "type": "uint64_t" }
+      ]
+    },
+    {
+      "name": "NgPointKey",
+      "size": 8,
+      "alignment": 4,
+      "fields": [
+        { "name": "slot", "offset": 0, "type": "uint32_t" },
+        { "name": "generation", "offset": 4, "type": "uint32_t" }
+      ]
+    },
+    {
+      "name": "NgPointLookup",
+      "size": 56,
+      "alignment": 8,
+      "fields": [
+        { "name": "kind", "offset": 0, "type": "uint32_t" },
+        { "name": "point_id", "offset": 4, "type": "int32_t" },
+        { "name": "channel", "offset": 8, "type": "NgByteSlice" },
+        { "name": "device", "offset": 24, "type": "NgByteSlice" },
+        { "name": "point_key", "offset": 40, "type": "NgByteSlice" }
+      ]
+    },
+    {
+      "name": "NgPointMetadata",
+      "size": 152,
+      "alignment": 8,
+      "fields": [
+        { "name": "point_id", "offset": 0, "type": "int32_t" },
+        { "name": "channel_id", "offset": 4, "type": "int32_t" },
+        { "name": "device_id", "offset": 8, "type": "int32_t" },
+        { "name": "data_type", "offset": 12, "type": "int16_t" },
+        { "name": "point_type", "offset": 14, "type": "int16_t" },
+        { "name": "access_mode", "offset": 16, "type": "int16_t" },
+        { "name": "logical_type", "offset": 18, "type": "int16_t" },
+        { "name": "flags", "offset": 20, "type": "uint32_t" },
+        { "name": "minimum_bits", "offset": 24, "type": "uint64_t" },
+        { "name": "maximum_bits", "offset": 32, "type": "uint64_t" },
+        { "name": "scale_bits", "offset": 40, "type": "uint64_t" },
+        { "name": "offset_bits", "offset": 48, "type": "uint64_t" },
+        { "name": "channel_name", "offset": 56, "type": "NgByteSlice" },
+        { "name": "device_name", "offset": 72, "type": "NgByteSlice" },
+        { "name": "point_name", "offset": 88, "type": "NgByteSlice" },
+        { "name": "point_key", "offset": 104, "type": "NgByteSlice" },
+        { "name": "unit", "offset": 120, "type": "NgByteSlice" },
+        { "name": "description", "offset": 136, "type": "NgByteSlice" }
+      ]
+    },
+    {
+      "name": "NgPointPatch",
+      "size": 264,
+      "alignment": 8,
+      "fields": [
+        { "name": "device_id", "offset": 0, "type": "int32_t" },
+        { "name": "point_id", "offset": 4, "type": "int32_t" },
+        { "name": "point_key", "offset": 8, "type": "NgByteSlice" },
+        { "name": "value", "offset": 24, "type": "NgScalarValue" },
+        { "name": "source_quality", "offset": 64, "type": "NgSampleSourceQuality" },
+        { "name": "clock_quality", "offset": 112, "type": "NgSampleClockQuality" },
+        { "name": "origin", "offset": 160, "type": "NgSampleOrigin" },
+        { "name": "source_time", "offset": 208, "type": "NgSampleUtc" },
+        { "name": "protocol_time", "offset": 224, "type": "NgSampleUtc" },
+        { "name": "received_time", "offset": 240, "type": "NgSampleUtc" },
+        { "name": "flags", "offset": 256, "type": "uint32_t" },
+        { "name": "source_time_kind", "offset": 260, "type": "uint8_t" },
+        { "name": "source_time_status", "offset": 261, "type": "uint8_t" },
+        { "name": "protocol_time_kind", "offset": 262, "type": "uint8_t" },
+        { "name": "reserved", "offset": 263, "type": "uint8_t" }
+      ]
+    },
+    {
+      "name": "NgPointPatchSource",
+      "size": 24,
+      "alignment": 8,
+      "fields": [
+        { "name": "context", "offset": 0, "type": "const void *" },
+        { "name": "count", "offset": 8, "type": "uint64_t" },
+        { "name": "point", "offset": 16, "type": "uint32_t (*)(const void *, uint64_t, NgPointPatch *)" }
+      ]
+    },
+    {
+      "name": "NgPointReceiver",
+      "size": 16,
+      "alignment": 8,
+      "fields": [
+        { "name": "context", "offset": 0, "type": "void *" },
+        { "name": "receive", "offset": 8, "type": "uint32_t (*)(void *, const NgPointMetadata *, uint64_t)" }
+      ]
+    },
+    {
+      "name": "NgPointSample",
+      "size": 272,
+      "alignment": 8,
+      "fields": [
+        { "name": "point_id", "offset": 0, "type": "int32_t" },
+        { "name": "freshness", "offset": 4, "type": "uint8_t" },
+        { "name": "update_kind", "offset": 5, "type": "uint8_t" },
+        { "name": "source_time_status", "offset": 6, "type": "uint8_t" },
+        { "name": "protocol_time_kind", "offset": 7, "type": "uint8_t" },
+        { "name": "point_key", "offset": 8, "type": "NgByteSlice" },
+        { "name": "value", "offset": 24, "type": "NgScalarValue" },
+        { "name": "source_quality", "offset": 64, "type": "NgSampleSourceQuality" },
+        { "name": "clock_quality", "offset": 112, "type": "NgSampleClockQuality" },
+        { "name": "origin", "offset": 160, "type": "NgSampleOrigin" },
+        { "name": "source_time", "offset": 208, "type": "NgSampleUtc" },
+        { "name": "protocol_time", "offset": 224, "type": "NgSampleUtc" },
+        { "name": "received_time", "offset": 240, "type": "NgSampleUtc" },
+        { "name": "state_changed_at", "offset": 256, "type": "NgSampleUtc" }
+      ]
+    },
+    {
+      "name": "NgReservedNorthwardSubmission",
+      "size": 40,
+      "alignment": 8,
+      "fields": [
+        { "name": "reservation", "offset": 0, "type": "NgNativeObject" },
+        { "name": "received_ns", "offset": 16, "type": "uint64_t" },
+        { "name": "bytes", "offset": 24, "type": "NgByteSlice" }
+      ]
+    },
+    {
+      "name": "NgRetainedContext",
+      "size": 24,
+      "alignment": 8,
+      "fields": [
+        { "name": "context", "offset": 0, "type": "void *" },
+        { "name": "retain", "offset": 8, "type": "uint32_t (*)(void *)" },
+        { "name": "release", "offset": 16, "type": "uint32_t (*)(void *)" }
+      ]
+    },
+    {
+      "name": "NgRevocationAdmission",
+      "size": 144,
+      "alignment": 8,
+      "fields": [
+        { "name": "operation", "offset": 0, "type": "NgOperationRequest" },
+        { "name": "deadline", "offset": 128, "type": "NgDeadline" }
+      ]
+    },
+    {
+      "name": "NgRuntimeNotice",
+      "size": 64,
+      "alignment": 8,
+      "fields": [
+        { "name": "kind", "offset": 0, "type": "uint32_t" },
+        { "name": "app_id", "offset": 4, "type": "int32_t" },
+        { "name": "device_id", "offset": 8, "type": "int32_t" },
+        { "name": "reserved", "offset": 12, "type": "uint32_t" },
+        { "name": "added", "offset": 16, "type": "NgPointIds" },
+        { "name": "updated", "offset": 32, "type": "NgPointIds" },
+        { "name": "removed", "offset": 48, "type": "NgPointIds" }
+      ]
+    },
+    {
+      "name": "NgRuntimeSink",
+      "size": 32,
+      "alignment": 8,
+      "fields": [
+        { "name": "owner", "offset": 0, "type": "NgRetainedContext" },
+        { "name": "deliver", "offset": 24, "type": "uint32_t (*)(void *, NgRuntimeNotice)" }
+      ]
+    },
+    {
+      "name": "NgRuntimeSubscribe",
+      "size": 88,
+      "alignment": 8,
+      "fields": [
+        { "name": "key", "offset": 0, "type": "NgOperationKey" },
+        { "name": "changes", "offset": 16, "type": "NgRuntimeSink" },
+        { "name": "terminal", "offset": 48, "type": "NgOperationReceiver" },
+        { "name": "kind", "offset": 80, "type": "uint32_t" },
+        { "name": "reserved", "offset": 84, "type": "uint32_t" }
+      ]
+    },
+    {
+      "name": "NgSampleBatchEnvelope",
+      "size": 32,
+      "alignment": 8,
+      "fields": [
+        { "name": "device_id", "offset": 0, "type": "int32_t" },
+        { "name": "kind", "offset": 4, "type": "uint32_t" },
+        { "name": "point_counts", "offset": 8, "type": "uint64_t[3]" }
+      ]
+    },
+    {
+      "name": "NgSampleBatchResult",
+      "size": 48,
+      "alignment": 8,
+      "fields": [
+        { "name": "accepted_samples", "offset": 0, "type": "uint64_t" },
+        { "name": "changed_samples", "offset": 8, "type": "uint64_t" },
+        { "name": "byte_limit", "offset": 16, "type": "uint64_t" },
+        { "name": "remaining_before_deadline_ns", "offset": 24, "type": "uint64_t" },
+        { "name": "work_reserved_bytes", "offset": 32, "type": "uint64_t" },
+        { "name": "subject_id", "offset": 40, "type": "int32_t" },
+        { "name": "flags", "offset": 44, "type": "uint32_t" }
+      ]
+    },
+    {
+      "name": "NgSampleBatchSource",
+      "size": 32,
+      "alignment": 8,
+      "fields": [
+        { "name": "context", "offset": 0, "type": "const void *" },
+        { "name": "envelope_count", "offset": 8, "type": "uint64_t" },
+        { "name": "envelope", "offset": 16, "type": "uint32_t (*)(const void *, uint64_t, NgSampleBatchEnvelope *)" },
+        { "name": "point", "offset": 24, "type": "uint32_t (*)(const void *, uint64_t, uint32_t, uint64_t, NgPointSample *)" }
+      ]
+    },
+    {
+      "name": "NgSampleClockQuality",
+      "size": 48,
+      "alignment": 8,
+      "fields": [
+        { "name": "raw", "offset": 0, "type": "NgSampleRawQuality" },
+        { "name": "flags", "offset": 40, "type": "uint8_t" },
+        { "name": "validity", "offset": 41, "type": "uint8_t" },
+        { "name": "clock_failure", "offset": 42, "type": "uint8_t" },
+        { "name": "clock_not_synchronized", "offset": 43, "type": "uint8_t" },
+        { "name": "leap_seconds_known", "offset": 44, "type": "uint8_t" },
+        { "name": "summer_time", "offset": 45, "type": "uint8_t" },
+        { "name": "substituted", "offset": 46, "type": "uint8_t" },
+        { "name": "accuracy", "offset": 47, "type": "uint8_t" }
+      ]
+    },
+    {
+      "name": "NgSampleGeneration",
+      "size": 16,
+      "alignment": 8,
+      "fields": [
+        { "name": "config_epoch", "offset": 0, "type": "uint64_t" },
+        { "name": "session_epoch", "offset": 8, "type": "uint64_t" }
+      ]
+    },
+    {
+      "name": "NgSampleOrigin",
+      "size": 48,
+      "alignment": 8,
+      "fields": [
+        { "name": "source_id", "offset": 0, "type": "NgByteSlice" },
+        { "name": "config_epoch", "offset": 16, "type": "uint64_t" },
+        { "name": "session_epoch", "offset": 24, "type": "uint64_t" },
+        { "name": "source_epoch", "offset": 32, "type": "uint64_t" },
+        { "name": "flags", "offset": 40, "type": "uint32_t" },
+        { "name": "reserved", "offset": 44, "type": "uint32_t" }
+      ]
+    },
+    {
+      "name": "NgSampleRawQuality",
+      "size": 40,
+      "alignment": 8,
+      "fields": [
+        { "name": "protocol", "offset": 0, "type": "NgByteSlice" },
+        { "name": "bytes", "offset": 16, "type": "NgByteSlice" },
+        { "name": "bit_len", "offset": 32, "type": "uint16_t" },
+        { "name": "reserved", "offset": 34, "type": "uint8_t[6]" }
+      ]
+    },
+    {
+      "name": "NgSampleSourceQuality",
+      "size": 48,
+      "alignment": 8,
+      "fields": [
+        { "name": "raw", "offset": 0, "type": "NgSampleRawQuality" },
+        { "name": "validity", "offset": 40, "type": "uint8_t" },
+        { "name": "test", "offset": 41, "type": "uint8_t" },
+        { "name": "reserved", "offset": 42, "type": "uint8_t[6]" }
+      ]
+    },
+    {
+      "name": "NgSampleUtc",
+      "size": 16,
+      "alignment": 8,
+      "fields": [
+        { "name": "unix_seconds", "offset": 0, "type": "int64_t" },
+        { "name": "nanoseconds", "offset": 8, "type": "uint32_t" },
+        { "name": "present", "offset": 12, "type": "uint32_t" }
+      ]
+    },
+    {
+      "name": "NgScalarValue",
+      "size": 40,
+      "alignment": 8,
+      "fields": [
+        { "name": "data_type", "offset": 0, "type": "int16_t" },
+        { "name": "reserved", "offset": 2, "type": "uint8_t[6]" },
+        { "name": "inline_bytes", "offset": 8, "type": "uint8_t[16]" },
+        { "name": "dynamic", "offset": 24, "type": "NgByteSlice" }
+      ]
+    },
+    {
+      "name": "NgSclParseLimits",
+      "size": 104,
+      "alignment": 8,
+      "fields": [
+        { "name": "max_input_bytes", "offset": 0, "type": "uint64_t" },
+        { "name": "max_events", "offset": 8, "type": "uint64_t" },
+        { "name": "max_xml_nodes", "offset": 16, "type": "uint64_t" },
+        { "name": "max_xml_depth", "offset": 24, "type": "uint64_t" },
+        { "name": "max_token_bytes", "offset": 32, "type": "uint64_t" },
+        { "name": "max_attributes_per_node", "offset": 40, "type": "uint64_t" },
+        { "name": "max_decoded_bytes", "offset": 48, "type": "uint64_t" },
+        { "name": "max_namespace_work", "offset": 56, "type": "uint64_t" },
+        { "name": "max_reference_work", "offset": 64, "type": "uint64_t" },
+        { "name": "max_model_nodes", "offset": 72, "type": "uint64_t" },
+        { "name": "max_model_bytes", "offset": 80, "type": "uint64_t" },
+        { "name": "max_type_depth", "offset": 88, "type": "uint64_t" },
+        { "name": "max_expanded_elements", "offset": 96, "type": "uint64_t" }
+      ]
+    },
+    {
+      "name": "NgSdkContract",
+      "size": 8,
+      "alignment": 2,
+      "fields": [
+        { "name": "major", "offset": 0, "type": "uint16_t" },
+        { "name": "minor", "offset": 2, "type": "uint16_t" },
+        { "name": "patch", "offset": 4, "type": "uint16_t" },
+        { "name": "reserved", "offset": 6, "type": "uint16_t" }
+      ]
+    },
+    {
+      "name": "NgSessionCapabilities",
+      "size": 32,
+      "alignment": 8,
+      "fields": [
+        { "name": "version", "offset": 0, "type": "uint64_t" },
+        { "name": "namespace_version", "offset": 8, "type": "uint64_t" },
+        { "name": "pdu_bytes", "offset": 16, "type": "uint32_t" },
+        { "name": "max_items_per_request", "offset": 20, "type": "uint32_t" },
+        { "name": "max_in_flight_requests", "offset": 24, "type": "uint16_t" },
+        { "name": "known", "offset": 26, "type": "uint8_t" },
+        { "name": "reserved", "offset": 27, "type": "uint8_t[5]" }
+      ]
+    },
+    {
+      "name": "NgSouthwardCollectionPlan",
+      "size": 112,
+      "alignment": 8,
+      "fields": [
+        { "name": "generation", "offset": 0, "type": "uint64_t" },
+        { "name": "ingress_generation", "offset": 8, "type": "NgSampleGeneration" },
+        { "name": "cache_key", "offset": 24, "type": "NgCollectionPlanCacheKey" },
+        { "name": "devices", "offset": 80, "type": "const NgSouthwardDevice *" },
+        { "name": "device_count", "offset": 88, "type": "uint64_t" },
+        { "name": "expected", "offset": 96, "type": "const NgCollectionPointSpec *" },
+        { "name": "expected_count", "offset": 104, "type": "uint64_t" }
+      ]
+    },
+    {
+      "name": "NgSouthwardCollectionRequest",
+      "size": 168,
+      "alignment": 8,
+      "fields": [
+        { "name": "operation", "offset": 0, "type": "NgOperationRequest" },
+        { "name": "identity", "offset": 128, "type": "NgCollectionIdentity" },
+        { "name": "deadline", "offset": 152, "type": "NgDeadline" }
+      ]
+    },
+    {
+      "name": "NgSouthwardControlRequest",
+      "size": 488,
+      "alignment": 8,
+      "fields": [
+        { "name": "operation", "offset": 0, "type": "NgOperationRequest" },
+        { "name": "target", "offset": 128, "type": "NgSouthwardControlTarget" },
+        { "name": "origin", "offset": 176, "type": "NgControlOrigin" },
+        { "name": "binding", "offset": 280, "type": "NgControlBindingView" },
+        { "name": "receiving", "offset": 328, "type": "NgHostBudget" },
+        { "name": "deadline", "offset": 384, "type": "NgDeadline" },
+        { "name": "progress", "offset": 400, "type": "NgHostControlProgress" },
+        { "name": "max_footprints", "offset": 464, "type": "uint64_t" },
+        { "name": "max_binding_bytes", "offset": 472, "type": "uint64_t" },
+        { "name": "max_terminal_bytes", "offset": 480, "type": "uint64_t" }
+      ]
+    },
+    {
+      "name": "NgSouthwardControlTarget",
+      "size": 48,
+      "alignment": 8,
+      "fields": [
+        { "name": "device", "offset": 0, "type": "NgNativeObject" },
+        { "name": "model", "offset": 16, "type": "NgNativeObject" },
+        { "name": "arguments", "offset": 32, "type": "const NgControlArgument *" },
+        { "name": "argument_count", "offset": 40, "type": "uint64_t" }
+      ]
+    },
+    {
+      "name": "NgSouthwardDevice",
+      "size": 32,
+      "alignment": 8,
+      "fields": [
+        { "name": "device", "offset": 0, "type": "NgNativeObject" },
+        { "name": "points", "offset": 16, "type": "const NgNativeObject *" },
+        { "name": "point_count", "offset": 24, "type": "uint64_t" }
+      ]
+    },
+    {
+      "name": "NgSouthwardInstanceRequest",
+      "size": 520,
+      "alignment": 8,
+      "fields": [
+        { "name": "request", "offset": 0, "type": "NgOperationRequest" },
+        { "name": "devices", "offset": 128, "type": "const NgSouthwardDevice *" },
+        { "name": "device_count", "offset": 136, "type": "uint64_t" },
+        { "name": "pending_ingress", "offset": 144, "type": "NgHostBudget" },
+        { "name": "revocations", "offset": 200, "type": "NgHostRevocationAuthority" },
+        { "name": "ethernet", "offset": 264, "type": "NgHostEthernetCapture" },
+        { "name": "generations", "offset": 312, "type": "NgHostSampleGeneration" },
+        { "name": "samples", "offset": 352, "type": "NgHostSampleBatch" },
+        { "name": "work", "offset": 408, "type": "NgHostSampleWork" },
+        { "name": "transport", "offset": 456, "type": "NgHostTransportMeter" },
+        { "name": "observer", "offset": 488, "type": "NgHostObserver" }
+      ]
+    },
+    {
+      "name": "NgSouthwardMaterialRequest",
+      "size": 424,
+      "alignment": 8,
+      "fields": [
+        { "name": "operation", "offset": 0, "type": "NgOperationRequest" },
+        { "name": "deadline", "offset": 128, "type": "NgDeadline" },
+        { "name": "revocations", "offset": 144, "type": "NgHostRevocationRead" },
+        { "name": "admission", "offset": 176, "type": "NgRetainedContext" },
+        { "name": "admitted_bytes", "offset": 200, "type": "uint64_t" },
+        { "name": "engineering", "offset": 208, "type": "NgHostEngineeringSources" }
+      ]
+    },
+    {
+      "name": "NgSouthwardSchedule",
+      "size": 32,
+      "alignment": 8,
+      "fields": [
+        { "name": "max_concurrency", "offset": 0, "type": "uint64_t" },
+        { "name": "group", "offset": 8, "type": "uint8_t[16]" },
+        { "name": "group_present", "offset": 24, "type": "uint32_t" },
+        { "name": "reserved", "offset": 28, "type": "uint32_t" }
+      ]
+    }
+  ],
+  "status": {
+    "NG_STATUS_BUSY": 5,
+    "NG_STATUS_CANCELLED": 7,
+    "NG_STATUS_CAPABILITY_UNSUPPORTED": 34,
+    "NG_STATUS_CONFIGURATION": 8,
+    "NG_STATUS_CONTROL_AUTHORITY_REVOKED": 32,
+    "NG_STATUS_CONTROL_RECEIPT_MISSING": 10,
+    "NG_STATUS_CONTROL_STATE": 33,
+    "NG_STATUS_DELIVERY_CAPACITY_INPUT": 15,
+    "NG_STATUS_DELIVERY_CAPACITY_OTHER": 16,
+    "NG_STATUS_DELIVERY_DISCONNECTED": 12,
+    "NG_STATUS_DELIVERY_PAYLOAD": 13,
+    "NG_STATUS_DELIVERY_TRANSIENT": 14,
+    "NG_STATUS_DELIVERY_UNSENT_TOO_LARGE": 35,
+    "NG_STATUS_ETHERNET_STATE": 31,
+    "NG_STATUS_EXPIRED": 9,
+    "NG_STATUS_INVALID_BUFFER": 1,
+    "NG_STATUS_NATIVE_IO": 6,
+    "NG_STATUS_OK": 0,
+    "NG_STATUS_PLUGIN_FAILURE": 2,
+    "NG_STATUS_RESOURCE_LIMIT": 3,
+    "NG_STATUS_RESOURCE_RETIRED": 4,
+    "NG_STATUS_REVOCATION_CAPACITY": 30,
+    "NG_STATUS_REVOCATION_VALIDATION": 29,
+    "NG_STATUS_SAMPLE_ADMISSION_EXPIRED": 27,
+    "NG_STATUS_SAMPLE_CAPACITY": 26,
+    "NG_STATUS_SAMPLE_INACTIVE": 17,
+    "NG_STATUS_SAMPLE_INVALID": 23,
+    "NG_STATUS_SAMPLE_MISSING_BASELINE": 28,
+    "NG_STATUS_SAMPLE_RETIREMENT_UNCONFIRMED": 19,
+    "NG_STATUS_SAMPLE_REVISION_EXHAUSTED": 20,
+    "NG_STATUS_SAMPLE_TYPE_MISMATCH": 24,
+    "NG_STATUS_SAMPLE_UNAVAILABLE": 18,
+    "NG_STATUS_SAMPLE_UNREGISTERED_DEVICE": 21,
+    "NG_STATUS_SAMPLE_UNREGISTERED_POINT": 22,
+    "NG_STATUS_SAMPLE_UNSUPPORTED": 25,
+    "NG_STATUS_SHUTDOWN_INCOMPLETE": 11
+  }
+}

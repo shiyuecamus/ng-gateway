@@ -1,256 +1,257 @@
-//! Check the required topology and recompute matched windows before retiring the worker.
-use super::{admission, pairs, windows::Windows};
-use crate::verify::evidence::read_json;
+//! Recompute measured rates over the actual coordinate selection. Only the
+//! authenticated lifecycle recovery owner may withhold an original failed row.
+use super::{
+    acquisition::Workload as Host,
+    admission,
+    attempts::PAIRS,
+    matrix::{Coordinate, Group, Matrix},
+    method::InputMode,
+    mqtt::Workload as Broker,
+    pairs::{self, Metric},
+    reference::{self, Shape},
+    windows::Windows,
+    Role,
+};
+use crate::verify::Comparison;
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::{collections::BTreeSet, path::Path};
 
-fn series<'a>(value: &'a Value, label: &str) -> AnyhowResult<&'a [Value]> {
-    value[label]
+fn matched(root: &Path, key: Coordinate, row: &Value, policy: &Value) -> AnyhowResult<()> {
+    let trials = row["pairs"]
         .as_array()
-        .map(Vec::as_slice)
-        .with_context(|| format!("Missing measured {label}"))
-}
-
-fn matched(root: &Path, row: &Value, metric: &str, policy: &Value) -> AnyhowResult<()> {
-    let trials = series(row, "pairs")?;
-    ensure!(trials.len() >= 5, "Missing paired {metric} observations");
-    let mut request = json!({"metric":metric,"policy":policy,"pairs":trials});
-    let zero = metric == "ingress";
-    let confirmed = metric == "dirty" && row["scope"] == "fixed_dirty";
-    if metric == "dirty" {
-        request["shape"] =
-            json!({"scope":row["scope"],"points":row["points"],"changed":row["changed"]});
-        request["manifest"] = json!(root.join("ng-gateway-sdk/Cargo.toml"));
-        request["require_confirmed"] = json!(confirmed);
-    }
-    let result = if metric == "preparation" {
-        pairs::preparation(request)?
-    } else {
-        pairs::compare(root, request)?
-    };
+        .context("Missing comparison pairs")?;
+    let metric = Metric::from(key);
     ensure!(
-        result["thermally_matched_pairs"]
-            .as_u64()
-            .is_some_and(|n| n >= 5)
-            && result["thermally_matched_pairs"] == row["thermally_matched_pairs"],
-        "Invalid {metric} thermal cohort"
+        trials.len() == PAIRS && row["complete"] == true && row["error"].is_null(),
+        "Incomplete or failed paired observation for {}",
+        key.label()
     );
-    if zero {
-        let measured = &result["comparison"];
-        ensure!(
-            measured["meets_minimum_throughput"] == true
-                && row["comparison"] == *measured
-                && row["pair_medians"] == result["pair_medians"],
-            "Zero-rule p99 or throughput changed"
-        );
-        ensure!(
-            trials.iter().all(|p| ["candidate", "baseline"]
+    let result = pairs::compare(root, metric, policy, trials)?;
+    result.review(row)?;
+    let measured = &result.summary;
+    ensure!(
+        measured["thermally_matched_pairs"] == PAIRS,
+        "Unmatched thermal cohort for {}",
+        key.label()
+    );
+    if metric == Metric::Ingress {
+        let mut verified = json!({});
+        for role in [Role::Candidate, Role::Baseline] {
+            verified[role.name()] = json!(trials
                 .iter()
-                .all(|&side| p["measured"][side]["state"] == "OBSERVED")),
-            "Failed ingress window"
-        );
-    } else {
+                .map(|p| &p["measured"][role.name()]["ingress"])
+                .collect::<Vec<_>>());
+        }
+        pairs::decision(&verified, policy, &row["zero_rules"])?;
+        let comparison = &measured["comparison"];
         ensure!(
-            row["complete"] == true
-                && result["complete"] == true
-                && row["throughput_ratio"] == result["throughput_ratio"],
-            "Throughput floor or candidate evidence failed for {metric}"
+            comparison["meets_minimum_throughput"] == true,
+            "Zero-rule throughput below threshold"
         );
-        if metric != "preparation" {
+        if comparison["meets_ingress_p99_target"] == false {
             ensure!(
-                trials.iter().all(|p| ["candidate", "baseline"]
-                    .iter()
-                    .all(|&side| p["results"][side]["state"] == "PASSED")),
-                "Failed {metric} window"
+                row["latency_deviation"]
+                    == json!({"target_percent":110,"observed_ratio":comparison["ingress_p99_ratio"],
+                "delta_ns":comparison["ingress_p99_delta_ns"],"status":"target_exceeded"}),
+                "Wrong recorded ingress latency deviation"
+            );
+        } else {
+            ensure!(
+                row.get("latency_deviation").is_none(),
+                "Spurious ingress deviation"
             );
         }
-        for key in [
+    } else {
+        ensure!(
+            measured["complete"] == true,
+            "Insufficient throughput for {}",
+            key.label()
+        );
+        for field in [
             "slow_throughput_ratio",
             "confirmed_throughput_ratio",
             "mqtt_confirmation_policy",
+            "meets_minimum_confirmed_throughput",
         ] {
-            ensure!(row.get(key) == result.get(key), "Wrong {metric} {key}");
-        }
-        if confirmed {
             ensure!(
-                result["meets_minimum_confirmed_throughput"] == true,
-                "Insufficient broker confirmations"
+                row.get(field) == measured.get(field),
+                "Unexpected {:?} metric {field}",
+                metric
+            );
+        }
+        if metric.confirmations().is_some() {
+            ensure!(
+                measured["meets_minimum_confirmed_throughput"] == true,
+                "Missing independent MQTT confirmations"
             );
         }
     }
     Ok(())
 }
 
-pub(in crate::verify) fn verify(
+pub(super) fn verify(root: &Path, matrix: &Matrix, results: &Value) -> AnyhowResult<Value> {
+    validate(root, matrix, results, None)
+}
+
+pub(super) fn unaffected(
     root: &Path,
-    suite: &str,
+    matrix: &Matrix,
     results: &Value,
-    strict: bool,
-) -> AnyhowResult<Value> {
-    let all = matches!(suite, "foundation" | "lifecycle");
+    rejected: &Value,
+) -> AnyhowResult<()> {
     ensure!(
-        all || matches!(suite, "collection" | "delivery"),
-        "Unknown gateway comparison"
+        matrix.suite == Comparison::Lifecycle
+            && std::ptr::eq(
+                rejected,
+                super::resume::failed_coordinate(&results["dirty"])?
+            ),
+        "Foreign rejected lifecycle row"
     );
-    let policy: Value =
-        read_json(&root.join("ng-gateway-xtask/verification/performance/workloads.json"))?;
-    let comparison = &policy["comparison"];
-    let mut checked = Vec::new();
-    let mut windows = Windows::default();
-    for (key, field, values) in [
-        ("zero_rules", "points", &[1000, 10000, 100000][..]),
-        ("mapped_json", "points", &[1, 100, 1000][..]),
-        ("websocket", "subscribers", &[0, 1, 32, 128][..]),
-    ] {
-        if suite == "collection" && key != "zero_rules" {
-            continue;
-        }
-        let data = &results[key];
-        let rows = series(data, "scales")?;
-        if matches!(key, "mapped_json" | "websocket") {
-            windows.workload(key, data, strict)?;
-        }
+    validate(root, matrix, results, Some(rejected))?;
+    Ok(())
+}
+
+fn changes(
+    root: &Path,
+    matrix: &Matrix,
+    dirty: &Value,
+    shape: Shape,
+    row: &Value,
+) -> AnyhowResult<bool> {
+    if let Some(reference) = matrix.changes()?.role(&shape)? {
         ensure!(
-            data["complete"] == true && rows.len() == values.len(),
-            "Incomplete {key} scales"
+            row.get("baseline_status").is_none() && row.get("candidate_rounds").is_none(),
+            "Misapplied baseline limitation"
         );
-        for (row, &expected) in rows.iter().zip(values) {
-            ensure!(
-                row[field] == expected,
-                "Missing, repeated or replaced {key}/{expected}"
-            );
-            matched(
-                root,
-                row,
-                if key == "zero_rules" {
-                    "ingress"
-                } else {
-                    "accepted"
-                },
-                comparison,
-            )?;
-            if key == "zero_rules" && expected == 10000 && suite == "lifecycle" {
-                let guard = pairs::lifecycle(
-                    &json!({"scale":row,"method":data["baseline_method"],"policy":comparison}),
-                )?;
-                ensure!(
-                    guard["combined"] == true
-                        && guard["original_rate_guard"] == row["original_rate_guard"],
-                    "Lifecycle original rate guard failed"
-                );
-            }
-        }
-        checked.push(key);
+        reference.verify(root, dirty, row)?;
+        return Ok(true);
     }
-    if suite != "collection" {
-        let deliveries = series(&results["delivery"], "observations")?;
-        ensure!(
-            deliveries.len() == 4 && results["delivery"]["complete"] == true,
-            "Missing destination cases"
-        );
-        for (row, (count, delay)) in deliveries.iter().zip([(1, 0), (4, 0), (16, 0), (2, 500)]) {
-            let (scope, metric) = if delay == 0 {
-                ("fan_out", "accepted")
-            } else {
-                ("slow_sink", "slow")
-            };
-            ensure!(
-                row["scope"] == scope
-                    && row["destinations"] == count
-                    && row["slow_ack_delay_ms"] == delay,
-                "Wrong {scope} destinations"
-            );
-            matched(root, row, metric, comparison)?;
-        }
-        checked.extend(["fan_out", "slow_sink"]);
-    }
-    if suite != "delivery" {
-        for name in ["native_abi", "snapshot", "collection_prepare"] {
-            matched(
-                root,
-                &results[name],
-                if name == "collection_prepare" {
-                    "preparation"
-                } else {
-                    "accepted"
-                },
-                comparison,
-            )?;
-            checked.push(name);
-        }
-        let dirty = &results["dirty"];
-        let rows = series(dirty, "observations")?;
-        if strict {
-            admission::discarded(rows, suite)?;
-        }
-        let coordinates = [
-            (1000, 1),
-            (1000, 1),
-            (1000, 100),
-            (10000, 1),
-            (10000, 100),
-            (100000, 1),
-            (100000, 100),
-        ];
-        ensure!(
-            dirty["suite"] == suite && dirty["complete"] == true && rows.len() == coordinates.len(),
-            "Incomplete dirty roster"
-        );
-        for (i, (row, (points, changed))) in rows.iter().zip(coordinates).enumerate() {
-            let scope = if i == 0 {
-                "sparse_dirty"
-            } else {
-                "fixed_dirty"
-            };
-            ensure!(
-                row["scope"] == scope && row["points"] == points && row["changed"] == changed,
-                "Incorrect dirty coordinate {scope}/{points}/{changed}"
-            );
-            let limit = series(&policy["fixed_dirty_baseline_limits"], "coordinates")?
+    let rounds = row["candidate_rounds"]
+        .as_array()
+        .context("Missing limited observations")?;
+    let proof = pairs::limited(matrix.suite, shape, rounds, matrix.limited(shape)?)?;
+    ensure!(
+        proof["complete"] == true
+            && row.get("pairs").is_none()
+            && row.get("baseline_variant").is_none()
+            && proof
+                .as_object()
+                .context("Missing approved scope")?
                 .iter()
-                .find(|r| r["points"] == points && r["changed"] == changed && all);
-            if let Some(limit) = limit {
-                let proof = pairs::limited(
-                    &json!({"suite":suite,"minimum":5,"shape":{"scope":scope,"points":points,"changed":changed},"rounds":row["candidate_rounds"],"limit":limit}),
-                )?;
-                ensure!(
-                    proof["complete"] == true
-                        && proof
-                            .as_object()
-                            .context("Missing approved scope")?
-                            .iter()
-                            .all(|(k, v)| row.get(k) == Some(v)),
-                    "Invalid historical limitation for {points}/{changed}"
-                );
-            } else {
-                ensure!(
-                    row.get("baseline_status").is_none(),
-                    "Misapplied baseline limitation"
-                );
-                if !all {
-                    ensure!(
-                        row["baseline_variant"]
-                            == if points == 100000 {
-                                "baseline-repaired"
-                            } else {
-                                "baseline"
-                            },
-                        "Misapplied collection cancellation fix"
-                    );
-                }
-                matched(root, row, "dirty", comparison)?;
+                .all(|(k, v)| row.get(k) == Some(v)),
+        "Invalid historical limitation for {}",
+        shape.label()
+    );
+    Ok(false)
+}
+
+fn validate(
+    root: &Path,
+    matrix: &Matrix,
+    results: &Value,
+    rejected: Option<&Value>,
+) -> AnyhowResult<Value> {
+    let suite = matrix.suite;
+    ensure!(
+        results["zero_rules"].is_object() && results["zero_rules"]["scales"].is_array(),
+        "zero_rules is missing its dedicated original receipt"
+    );
+    ensure!(
+        results
+            .as_object()
+            .is_some_and(|groups| groups.len() == suite.groups().len()),
+        "Foreign or missing workload group"
+    );
+    let mut checked = BTreeSet::new();
+    let mut windows = Windows::default();
+    let comparison = &matrix.policy["comparison"];
+    for &group in suite.groups() {
+        let data = &results[group.key()];
+        let expected = group != Group::Changes || rejected.is_none();
+        ensure!(
+            data["complete"] == expected && data["suite"] == suite.name(),
+            "Wrong group status or suite for {}",
+            group.key()
+        );
+        let records = matrix.rows(group, data)?;
+        match group {
+            Group::Zero => {
+                matrix.zero.check(data, InputMode::Current)?;
+                reference::active(data)?;
             }
+            Group::Changes => {
+                reference::active(data)?;
+                matrix.changes()?.check(data)?;
+                admission::discarded(
+                    data["observations"]
+                        .as_array()
+                        .context("No dirty observations")?,
+                    suite,
+                )?;
+            }
+            Group::Mapping | Group::Monitor => windows.workload(data, &records)?,
+            Group::Delivery | Group::Native | Group::Preparation | Group::Snapshot => {}
         }
-        checked.extend(["sparse_dirty", "fixed_dirty"]);
+        for (key, row) in records {
+            checked.insert(key.workload());
+            match key {
+                Coordinate::Host(Host::Zero(points)) => {
+                    matrix.zero.selection(row)?;
+                    if let Some(old) = row.get("rejected_reference_shutdown") {
+                        super::shutdown::review(suite, old, row)?;
+                    }
+                    if matrix.zero.guarded(points.into()) {
+                        let guard = pairs::lifecycle(
+                            &json!({"scale":row,"method":data["baseline_method"],"policy":comparison}),
+                        )?;
+                        ensure!(
+                            guard["combined"] == true
+                                && guard["original_rate_guard"] == row["original_rate_guard"],
+                            "Lifecycle original rate guard failed"
+                        );
+                    }
+                }
+                Coordinate::Broker(Broker::Dirty(shape))
+                    if !changes(root, matrix, data, shape, row)?
+                        || rejected.is_some_and(|old| std::ptr::eq(old, row)) =>
+                {
+                    continue
+                }
+                _ => {}
+            }
+            matched(root, key, row, comparison)?;
+        }
     }
-    let workload = policy["workloads"]
+    let workloads = matrix.policy["workloads"]
         .as_object()
         .context("Missing workload policy")?;
     ensure!(
-        workload.len() == 10 && checked.iter().all(|name| workload.contains_key(*name)),
+        workloads.len() == 10 && checked.iter().all(|key| workloads.contains_key(*key)),
         "Unknown performance workloads"
     );
-    checked.sort_unstable();
     Ok(json!(checked))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reference::DirtyBaseline;
+    use serde_json::{json, Value};
+    use std::path::Path;
+
+    /// A legacy terminal or the 100,000-point repair cannot select this coordinate.
+    #[test]
+    fn progress_then_stall_requires_its_own_comparison_method() {
+        for suite in ["foundation", "lifecycle", "collection"] {
+            for variant in [Value::Null, json!("baseline"), json!("baseline-repaired")] {
+                let row = json!({"scope":"fixed_dirty","points":10000,"changed":100,"baseline_variant":variant});
+                assert!(
+                    DirtyBaseline::select(suite, &row)
+                        .and_then(|method| method.verify(Path::new("."), &json!({}), &row))
+                        .is_err(),
+                    "{suite} {variant}"
+                );
+            }
+        }
+    }
 }

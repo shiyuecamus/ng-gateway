@@ -1,8 +1,7 @@
 //! Explicit external-peer exercise, outside the no-IO protocol library.
-//! Run with NG_IEC61850_PEER_ADDR pointing at the loopback-only, fixed-commit
-//! libIEC61850 v1.6.1 fixture built by tests/fixtures/run_mms_peer.py:
-//! cargo test -p ng-proto-iec61850 --test mms_peer -- --ignored
-//! This verifies a concrete software peer/profile, not ISO/IEC conformance.
+//! The Rust fixture owner selects a loopback endpoint from the pinned libIEC61850 v1.6.1 build.
+//! Run with `cargo xtask verify fixtures --suite iec61850 --source <canonical-checkout>`.
+//! This exercise is scoped to the software peer and its configured profile.
 
 use acse::{Apdu, AssociateRequest, EntityName, External, Limits as AcseLimits};
 use association::{Association, ConnectResult, Input, Limits as AssociationLimits, Role, State};

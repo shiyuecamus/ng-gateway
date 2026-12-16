@@ -1,20 +1,19 @@
 //! Bind a prepared default-production semantic report to its live inputs.
 
-use super::workspace::git_paths;
+use super::{semantic_fixtures, workspace::git_paths};
+use crate::verify::evidence::{decode, read_json, valid_hash};
 use anyhow::{bail, ensure, Context, Error as AnyhowError, Result as AnyhowResult};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env,
     fs::{self, File},
     io::{BufReader, ErrorKind as StdErrorKind, Read},
     path::{Component, Path, PathBuf},
     process::Command,
 };
 
-const REPORT_DIRECTORY_ENV: &str = "NG_GATEWAY_SEMANTIC_EVIDENCE";
 const RUST_INPUTS: &[&str] = &[
     "*.rs",
     "*Cargo.toml",
@@ -24,33 +23,43 @@ const RUST_INPUTS: &[&str] = &[
     "rust-toolchain.toml",
 ];
 const MAXIMUM_REPORT_BYTES: u64 = 64 * 1024 * 1024;
-const QUALIFIER: &str = "ng-gateway-xtask/semantic/tests/qualify.py";
+const QUALIFIER: &str = "ng-gateway-xtask/src/architecture/semantic_fixtures/mod.rs";
 const QUALIFIED_RULES: [&str; 17] = [
     "AR002", "AR004", "AR005", "AR006", "AR007", "CT004", "CT005", "FD002", "FD003", "FD004",
     "FD005", "FD006", "FD007", "RS003", "RS004", "RS005", "RS007",
 ];
 
 #[derive(Clone, Copy, Deserialize, Serialize, Eq, PartialEq, Ord, PartialOrd)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Span {
     pub(super) start: usize,
     pub(super) end: usize,
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Callee {
     Function {
         crate_root: PathBuf,
         definition: String,
     },
-    TupleConstructor,
-    TupleEnumVariant,
+    TupleConstructor {
+        crate_root: PathBuf,
+        definition: String,
+    },
+    TupleEnumVariant {
+        #[serde(rename = "crate_root")]
+        _owner: PathBuf,
+        #[serde(rename = "definition")]
+        _definition: String,
+    },
     FunctionPointer,
     Closure,
     CallableTrait,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Envelope {
     source_sha256: BTreeMap<PathBuf, String>,
     semantic_executable_path: PathBuf,
@@ -59,7 +68,7 @@ struct Envelope {
     compiler_run_sha256: String,
     source_manifest_path: PathBuf,
     source_manifest_sha256: String,
-    report: Value,
+    report: SemanticReport<Value>,
 }
 
 #[derive(Deserialize)]
@@ -71,7 +80,9 @@ pub(super) struct SourceManifest {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SemanticReport<Query> {
+    #[serde(deserialize_with = "Option::deserialize")]
     target: Option<String>,
     features: Vec<String>,
     no_default_features: bool,
@@ -81,6 +92,7 @@ struct SemanticReport<Query> {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct CrateReport<Query> {
     pub(super) file: PathBuf,
     pub(super) results: Vec<Query>,
@@ -100,16 +112,17 @@ pub(super) struct Identity {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct QualificationTerminal {
-    #[serde(flatten)]
+    schema_version: u8,
+    owner: String,
     identity: Identity,
-    argv: Vec<PathBuf>,
     cwd: PathBuf,
-    exit_code: Option<i32>,
-    stdout_sha256: String,
-    stderr_sha256: String,
-    qualifications_sha256: Option<String>,
-    sdk_use_sites_sha256: Option<String>,
+    release: PathBuf,
+    release_sha256: String,
+    state: String,
+    qualifications_sha256: String,
+    sdk_use_sites_sha256: String,
 }
 
 #[derive(Deserialize)]
@@ -117,6 +130,7 @@ struct QualificationTerminal {
 struct FixtureQualifications {
     schema_version: u8,
     rules: Vec<String>,
+    cases: Value,
 }
 
 impl Identity {
@@ -196,8 +210,8 @@ impl<Query: DeserializeOwned> Receipt<Query> {
         );
         let bytes = fs::read(path)?;
         let envelope: Envelope =
-            serde_json::from_slice(&bytes).context("Read the compiled semantic evidence")?;
-        let report = SemanticReport::<Query>::deserialize(&envelope.report)?;
+            decode(bytes.as_slice()).context("Read the compiled semantic evidence")?;
+        let report = &envelope.report;
         report.require_context(&assembly.mode)?;
         ensure!(
             !report.files.is_empty(),
@@ -208,7 +222,23 @@ impl<Query: DeserializeOwned> Receipt<Query> {
         let receipt = Self {
             sha256: hex::encode(Sha256::digest(bytes)),
             sources,
-            files: report.files,
+            files: envelope
+                .report
+                .files
+                .into_iter()
+                .map(|f| {
+                    let results = f
+                        .results
+                        .into_iter()
+                        .map(serde_json::from_value)
+                        .collect::<Result<Vec<_>, _>>()
+                        .with_context(|| format!("Decode {scope} for {}", f.file.display()))?;
+                    Ok(CrateReport {
+                        file: f.file,
+                        results,
+                    })
+                })
+                .collect::<AnyhowResult<Vec<_>>>()?,
         };
         for required in [
             "Cargo.lock",
@@ -320,10 +350,14 @@ impl SourceManifest {
 }
 
 impl Assembly {
-    pub(super) fn discover(root: &Path) -> AnyhowResult<Self> {
-        let directory = env::var_os(REPORT_DIRECTORY_ENV)
+    pub(super) fn discover(root: &Path, evidence: Option<&Path>) -> AnyhowResult<Self> {
+        let directory = evidence
             .map(|path| {
-                let path = root.join(path).canonicalize()?;
+                ensure!(
+                    path.is_absolute() && path.canonicalize()? == path,
+                    "Redirected semantic evidence"
+                );
+                let path = path.to_path_buf();
                 ensure!(
                     path.starts_with(root) && path.is_dir(),
                     "Semantic evidence directory escaped the project"
@@ -395,9 +429,9 @@ impl Assembly {
                         == identity.source_manifest_sha256,
                 "Semantic compiler, inference output or source manifest changed"
             );
-            let manifest: SourceManifest = serde_json::from_slice(&raw_manifest)?;
+            let manifest: SourceManifest = decode(raw_manifest.as_slice())?;
             manifest.verify(root)?;
-            let output: SemanticReport<Value> = serde_json::from_slice(&raw)?;
+            let output: SemanticReport<Value> = decode(raw.as_slice())?;
             output.require_context(&self.mode)?;
             let mut files = BTreeMap::new();
             for file in output.files {
@@ -419,23 +453,18 @@ impl Assembly {
             .run
             .as_ref()
             .context("Semantic compilation run is unavailable")?;
-        let selection = envelope.report["files"]
-            .as_array()
-            .context("Semantic scope lacks a file selection")?;
-        for file in selection {
-            let relative = file["file"]
-                .as_str()
-                .context("Semantic scope's file is absent")?;
+        for file in &envelope.report.files {
             let available = run
                 .files
-                .get(Path::new(relative))
+                .get(&file.file)
                 .context("Semantic scope contains a file outside the captured compilation")?;
-            let facts = file["results"]
-                .as_array()
-                .context("Missing semantic facts")?;
             ensure!(
-                facts.iter().all(|fact| available.contains(fact)),
-                "Semantic scope contains facts absent from the captured compilation"
+                !file.results.is_empty()
+                    && available
+                        .windows(file.results.len())
+                        .any(|items| items == file.results),
+                "Missing, reordered or duplicated semantic observations for {}",
+                file.file.display()
             );
         }
         for (relative, expected) in &envelope.source_sha256 {
@@ -478,64 +507,80 @@ impl Assembly {
             path.metadata()?.len() <= MAXIMUM_REPORT_BYTES,
             "Fixture terminal exceeds its read limit"
         );
-        let terminal: QualificationTerminal = serde_json::from_slice(&fs::read(path)?)?;
-        let script = Path::new(QUALIFIER);
-        let output = directory.join("rule-qualifications.json");
-        let sdk = directory.join("sdk-use-sites");
-        let expected = [
-            PathBuf::from("-B"),
-            checked_path(root, script)?,
-            run.executable.clone(),
-            PathBuf::from("--suite"),
-            PathBuf::from("complete"),
-            PathBuf::from("--rule-results"),
-            output.clone(),
-            PathBuf::from("--sdk-use-sites"),
-            sdk.clone(),
-        ];
+        let terminal: QualificationTerminal = read_json(&path)?;
+        let output = checked_path(root, &relative.join("rule-qualifications.json"))?;
+        let sdk = checked_path(root, &relative.join("sdk-use-sites/terminal.json"))?;
+        let release = checked_path(root, &terminal.release.join("build-receipt.json"))?;
         ensure!(
-            terminal.identity == run.identity
+            terminal.schema_version == 2
+                && terminal.owner == "architecture::semantic_fixtures::qualify"
+                && terminal.identity == run.identity
                 && terminal.cwd == root
-                && terminal
-                    .argv
-                    .first()
-                    .and_then(|path| path.file_name())
-                    .is_some_and(|name| name == "python3.13")
-                && terminal.argv.get(1..) == Some(expected.as_slice())
-                && self.contains_source(script)
-                && self.contains_source(Path::new(
-                    "ng-gateway-xtask/verification/release/sdk_staging.py"
-                )),
-            "Compiler fixtures used another source, analyzer or suite"
+                && terminal.state == "PASSED"
+                && [
+                    QUALIFIER,
+                    "ng-gateway-xtask/src/architecture/semantic_capture/mod.rs",
+                    "ng-gateway-xtask/src/architecture/semantic_fixtures/staged/mod.rs",
+                    "ng-gateway-xtask/src/sdk/staging.rs"
+                ]
+                .iter()
+                .all(|file| self.contains_source(Path::new(file)))
+                && digest(&release)? == terminal.release_sha256
+                && digest(&sdk)? == terminal.sdk_use_sites_sha256
+                && digest(&output)? == terminal.qualifications_sha256,
+            "Compiler fixtures used another source, analyzer, release or suite"
         );
-        for (name, expected) in [
-            ("rule-qualification.stdout", terminal.stdout_sha256),
-            ("rule-qualification.stderr", terminal.stderr_sha256),
-        ] {
+        let manifest: Value = read_json(&release)?;
+        let proof: Value = read_json(&sdk)?;
+        ensure!(
+            manifest["inputs_sha256"] == serde_json::to_value(&run.manifest.inputs_sha256)?
+                && proof["schema_version"] == 2
+                && proof["release_sha256"] == terminal.release_sha256
+                && proof["archives_sha256"] == manifest["portable_budget"]["archives_sha256"]
+                && proof["archives_sha256"]
+                    .as_object()
+                    .is_some_and(|v| v.len() == 4 && v.values().all(valid_hash))
+                && proof["registry"]["exit_code"] == 0
+                && proof["registry"]["transfers"]["active"] == 0
+                && proof["registry"]["transfers"]["abandoned"] == 0
+                && proof["consumers"].as_object().is_some_and(|m| m.len() == 3),
+            "Unverified SDK archive or registry exchange"
+        );
+        for role in ["budget", "northward", "southward"] {
+            let consumer = &proof["consumers"][role];
             ensure!(
-                digest(&checked_path(root, &relative.join(name))?)? == expected,
-                "Compiler fixture output changed: {name}"
+                consumer["cargo_check_exit"] == 0
+                    && [
+                        "cargo_check_stdout_sha256",
+                        "cargo_check_stderr_sha256",
+                        "cargo_lock_sha256"
+                    ]
+                    .iter()
+                    .all(|&key| valid_hash(&consumer[key]))
+                    && consumer["modes"].as_object().is_some_and(|m| m.len() == 2)
+                    && ["default", "test"].iter().all(|&mode| {
+                        let result = &consumer["modes"][mode];
+                        result["inspected_paths"].as_u64().is_some_and(|n| n > 0)
+                            && valid_hash(&result["report_sha256"])
+                    }),
+                "Missing staged SDK use-site evidence for {role}"
             );
+            for name in ["Cargo.toml", "src/lib.rs"] {
+                let source = format!(
+                    "ng-gateway-xtask/tests/fixtures/policy/AR005/sdk_installation/{role}/{name}"
+                );
+                ensure!(
+                    valid_hash(&consumer["inputs_sha256"][name])
+                        && consumer["inputs_sha256"][name] == manifest["inputs_sha256"][&source],
+                    "Unbound consumer {source}"
+                );
+            }
         }
-        if terminal.exit_code != Some(0) {
-            return Ok(BTreeSet::new());
-        }
-        let sdk_result = checked_path(root, &sdk.strip_prefix(root)?.join("terminal.json"))?;
-        ensure!(
-            sdk_result.metadata()?.len() <= MAXIMUM_REPORT_BYTES
-                && terminal.sdk_use_sites_sha256.as_deref() == Some(digest(&sdk_result)?.as_str()),
-            "Staged SDK consumer use-site results are missing or changed"
-        );
-        let output = checked_path(root, output.strip_prefix(root)?)?;
-        ensure!(
-            output.metadata()?.len() <= MAXIMUM_REPORT_BYTES
-                && terminal.qualifications_sha256.as_deref() == Some(digest(&output)?.as_str()),
-            "Compiler fixture results are missing or changed"
-        );
-        let results: FixtureQualifications = serde_json::from_slice(&fs::read(output)?)?;
+        let results: FixtureQualifications = read_json(&output)?;
         let rules: BTreeSet<_> = results.rules.iter().map(String::as_str).collect();
         ensure!(
-            results.schema_version == 1
+            results.schema_version == 2
+                && semantic_fixtures::complete(&results.cases)
                 && results.rules.len() == rules.len()
                 && rules == BTreeSet::from(QUALIFIED_RULES),
             "Unexpected independent compiler rule fixtures"

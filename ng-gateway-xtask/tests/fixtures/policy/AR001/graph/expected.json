@@ -1,5 +1,12 @@
 {
   "default": [],
+  "tooling": [
+    ["ng-gateway-xtask/direct", "ng-gateway-xtask", "ng-gateway-verification-peer", [["network", "normal"]]],
+    ["ng-gateway-xtask/build", "ng-gateway-xtask", "ng-gateway-bench", [["producer", "build"]]],
+    ["ng-gateway-xtask/transitive", "ng-gateway-xtask", "ng-gateway-bench", [["adapter", "normal"], ["measurement", "normal"]]],
+    ["ng-gateway-verification-peer/engine", "ng-gateway-verification-peer", "ng-gateway-core", [["engine", "normal"]]],
+    ["ng-gateway-core/profile", "ng-gateway-core", "ng-gateway-bench", [["profile", "normal"]]]
+  ],
   "feature_inactive_platform": [],
   "feature_active": [
     {

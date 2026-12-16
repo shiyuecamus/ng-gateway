@@ -1,0 +1,169 @@
+{
+  "schema_version": 1,
+  "role": "opcua",
+  "python": "3.13.13",
+  "abi": "cp313",
+  "packages": {
+    "aiofiles": {
+      "version": "25.1.0",
+      "wheels": {
+        "any": {
+          "name": "aiofiles-25.1.0-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/bc/8a/340a1555ae33d7354dbca4faa54948d76d89a27ceef032c8c3bc661d003e/aiofiles-25.1.0-py3-none-any.whl",
+          "sha256": "abe311e527c862958650f9438e859c1fa7568a141b22abcd015e120e86a85695",
+          "bytes": 14668
+        }
+      }
+    },
+    "aiosqlite": {
+      "version": "0.22.1",
+      "wheels": {
+        "any": {
+          "name": "aiosqlite-0.22.1-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/00/b7/e3bf5133d697a08128598c8d0abc5e16377b51465a33756de24fa7dee953/aiosqlite-0.22.1-py3-none-any.whl",
+          "sha256": "21c002eb13823fad740196c5a2e9d8e62f6243bd9e7e4a1f87fb5e44ecb4fceb",
+          "bytes": 17405
+        }
+      }
+    },
+    "asyncua": {
+      "version": "1.1.5",
+      "wheels": {
+        "any": {
+          "name": "asyncua-1.1.5-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/bf/1b/6cd0cc382dcb6097b6a9f6d749fed7f8860369b0b99372b8106e549396cf/asyncua-1.1.5-py3-none-any.whl",
+          "sha256": "53c690a69e82f8e9a82174c7938d8cf2bff79052fe090ed60a505c9e66f56a58",
+          "bytes": 774717,
+          "modules": {
+            "asyncua/__init__.py": "621cf2a9029d29e21d9baf3d27d1624f281f40e6109fda0fa8c66125790dad57",
+            "asyncua/client/client.py": "ef39228271dbaff31cb9b1fec7903e510417718931a8b2fed52a62811cf22fff",
+            "asyncua/server/server.py": "c11f61d0864e5503b406fc754ee6ea6b384ae912695580c171e31a413349cafc"
+          }
+        }
+      }
+    },
+    "cffi": {
+      "version": "2.1.1",
+      "wheels": {
+        "aarch64-apple-darwin": {
+          "name": "cffi-2.1.1-cp313-cp313-macosx_11_0_arm64.whl",
+          "url": "https://files.pythonhosted.org/packages/55/41/4c7042f317b9217502988f0873af87e16ad606dc20f84e546e3e6ce9764c/cffi-2.1.1-cp313-cp313-macosx_11_0_arm64.whl",
+          "sha256": "19ee6127ee34de7d83ce3d371ebc5ed91addbdcc39f9ab15ce4eb35a4e534971",
+          "bytes": 184764
+        },
+        "x86_64-unknown-linux-gnu": {
+          "name": "cffi-2.1.1-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+          "url": "https://files.pythonhosted.org/packages/95/95/86342356ff5953b3fb06f7ef7c5bee212d45e770abc7218d451b9148313c/cffi-2.1.1-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+          "sha256": "a931079504ecc49efed7744c476a5c343a92fabf66dec2db95edb1b2fdc770e2",
+          "bytes": 221824
+        },
+        "aarch64-unknown-linux-gnu": {
+          "name": "cffi-2.1.1-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.whl",
+          "url": "https://files.pythonhosted.org/packages/37/6f/3b5ce4c3b2192d250f04908f2bfd91ef34552ec8f7716a5d4abdb8d67bb2/cffi-2.1.1-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.whl",
+          "sha256": "f16c709686a78c727bbbf059f92b0bf41c6fc60deec706d2dc19f529175a6125",
+          "bytes": 222369
+        }
+      }
+    },
+    "cryptography": {
+      "version": "51.0.1",
+      "wheels": {
+        "aarch64-apple-darwin": {
+          "name": "cryptography-51.0.1-cp311-abi3-macosx_11_0_arm64.whl",
+          "url": "https://files.pythonhosted.org/packages/49/7f/8e4e67c45d820ac683a7c99e0542f2f2a30cc7431f1233bda41669edbd29/cryptography-51.0.1-cp311-abi3-macosx_11_0_arm64.whl",
+          "sha256": "bd30acaa76c9f3a0037cb2a9250558bf207b98b9fc97dc1322654986f8a789c2",
+          "bytes": 4032048
+        },
+        "x86_64-unknown-linux-gnu": {
+          "name": "cryptography-51.0.1-cp311-abi3-manylinux_2_28_x86_64.whl",
+          "url": "https://files.pythonhosted.org/packages/80/8f/a699c0a3342b6768ea37952b741634fc60bf541ded9da81ab92daba1f41a/cryptography-51.0.1-cp311-abi3-manylinux_2_28_x86_64.whl",
+          "sha256": "da039a0be9bf0d9f45d9993dc73335791f254049fb0acedf83b8af86d6dd99d4",
+          "bytes": 4923092
+        },
+        "aarch64-unknown-linux-gnu": {
+          "name": "cryptography-51.0.1-cp311-abi3-manylinux_2_28_aarch64.whl",
+          "url": "https://files.pythonhosted.org/packages/31/5f/e52f9ec2a834bf8ce6e33e186bed4fcfce784a62d2cdca8d6e7c297d71c9/cryptography-51.0.1-cp311-abi3-manylinux_2_28_aarch64.whl",
+          "sha256": "ebbced27e4707c8871ba65533b3375a2686592f14a5e928d8006ecce8d548c95",
+          "bytes": 4871606
+        }
+      }
+    },
+    "pyopenssl": {
+      "version": "26.5.1",
+      "wheels": {
+        "any": {
+          "name": "pyopenssl-26.5.1-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/7b/8e/39d2bdd0bf6fb2c454cecacfeeb593f38e3f082d6516d41de72f10b05f37/pyopenssl-26.5.1-py3-none-any.whl",
+          "sha256": "4bac4bdf7c4a8004318afbf6291b0a67da0ac5c83c70a277215cd7a846f5df1c",
+          "bytes": 56919
+        }
+      }
+    },
+    "pycparser": {
+      "version": "3.12",
+      "wheels": {
+        "any": {
+          "name": "pycparser-3.12-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/b6/ae/315bbeee126a769cbde43cf4908acb4b40408d8bf8bbf334dd7368d8dadf/pycparser-3.12-py3-none-any.whl",
+          "sha256": "a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e",
+          "bytes": 62600
+        }
+      }
+    },
+    "python-dateutil": {
+      "version": "4.0.0",
+      "wheels": {
+        "any": {
+          "name": "python_dateutil-4.0.0-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/2f/a9/52b89563d154433d79b51ed1eb4842bf7334cb2696891a7fe135618853d7/python_dateutil-4.0.0-py3-none-any.whl",
+          "sha256": "a5e246f79eb80475e691bf93862cead98decd8a498cf53ba0516fcdc0f50dc1c",
+          "bytes": 92853
+        }
+      }
+    },
+    "pytz": {
+      "version": "2026.6",
+      "wheels": {
+        "any": {
+          "name": "pytz-2026.6-py2.py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/b6/25/564f3fc5b70c1398d706c51f2b1470d0ea0b1b2f96fee67877b6f5bdf3b6/pytz-2026.6-py2.py3-none-any.whl",
+          "sha256": "7fed3fee8fd6bd4a2b7b75a8d56021d0624127bf69bd5691f115db929ac570b3",
+          "bytes": 506321
+        }
+      }
+    },
+    "sortedcontainers": {
+      "version": "2.4.0",
+      "wheels": {
+        "any": {
+          "name": "sortedcontainers-2.4.0-py2.py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/32/46/9cb0e58b2deb7f82b84065f37f3bffeb12413f947f9388e4cac22c4621ce/sortedcontainers-2.4.0-py2.py3-none-any.whl",
+          "sha256": "a163dcaede0f1c021485e957a39245190e74249897e2ae4b2aa38595db237ee0",
+          "bytes": 29575
+        }
+      }
+    },
+    "typing-extensions": {
+      "version": "4.16.0",
+      "wheels": {
+        "any": {
+          "name": "typing_extensions-4.16.0-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/49/d3/b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80/typing_extensions-4.16.0-py3-none-any.whl",
+          "sha256": "481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8",
+          "bytes": 45571
+        }
+      }
+    },
+    "tzdata": {
+      "version": "2026.6",
+      "wheels": {
+        "any": {
+          "name": "tzdata-2026.6-py2.py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/0a/66/9a06c2227fedfd4919f0eaaa8b94377d9730882a7e4f95823c9a331ab5e1/tzdata-2026.6-py2.py3-none-any.whl",
+          "sha256": "0a10eec6e13ef16b627fabed9a5f2ba61a62b1c67f327305f4e7e412a70b4aec",
+          "bytes": 348210
+        }
+      }
+    }
+  }
+}

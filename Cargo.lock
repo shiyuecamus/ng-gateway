@@ -2183,6 +2183,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "embassy-futures"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc2d050bdc5c21e0862a89256ed8029ae6c290a93aecefc73084b3002cdebb01"
+
+[[package]]
 name = "embedded-io"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2193,6 +2199,21 @@ name = "embedded-io"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
+
+[[package]]
+name = "embedded-io"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9eb1aa714776b75c7e67e1da744b81a129b3ff919c8712b5e1b32252c1f07cc7"
+
+[[package]]
+name = "embedded-io-async"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2564b9f813c544241430e147d8bc454815ef9ac998878d30cc3055449f7fd4c0"
+dependencies = [
+ "embedded-io 0.7.1",
+]
 
 [[package]]
 name = "encoding_rs"
@@ -2299,6 +2320,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "fallible-iterator"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2acce4a10f12dc2fb14a218589d4f1f62ef011b2d0cc4b3cb1bba8e94da14649"
+
+[[package]]
+name = "fallible-streaming-iterator"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
+
+[[package]]
 name = "fallible_collections"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2315,6 +2348,16 @@ name = "fastrand"
 version = "2.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "37909eebbb50d72f9059c3b6d82c0463f2ff062c9e95845c43a6c9c0355411be"
+
+[[package]]
+name = "filetime"
+version = "0.2.29"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c287a33c7f0a620c38e641e7f60827713987b3c0f26e8ddc9462cc69cf75759"
+dependencies = [
+ "cfg-if",
+ "libc",
+]
 
 [[package]]
 name = "find-msvc-tools"
@@ -2460,6 +2503,16 @@ name = "futures-io"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "53c0fa8157de1303bfffdaa1cc2a673bfffb60102f76b0ef4441659124373fed"
+
+[[package]]
+name = "futures-lite"
+version = "2.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "28aadd44bf60a243dd4f49b467a5ff30fee9e4dbaed326795d433ffa8a561730"
+dependencies = [
+ "futures-core",
+ "pin-project-lite",
+]
 
 [[package]]
 name = "futures-macro"
@@ -3683,6 +3736,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "mqtt-proto"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6dbb3a8c2336da4aa6c6215adf46de3b1dd561a53de713bb3456f7349a1ebd20"
+dependencies = [
+ "bytes",
+ "embassy-futures",
+ "embedded-io 0.7.1",
+ "embedded-io-async",
+ "futures-lite",
+ "simdutf8",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "mqttbytes-core-next"
 version = "0.34.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3730,7 +3798,7 @@ dependencies = [
 
 [[package]]
 name = "ng-driver-cjt188"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3739,6 +3807,7 @@ dependencies = [
  "futures",
  "ng-gateway-models",
  "ng-gateway-sdk",
+ "ng-gateway-test-support",
  "ng-proto-cjt188",
  "serde",
  "serde_json",
@@ -3753,7 +3822,7 @@ dependencies = [
 
 [[package]]
 name = "ng-driver-dlt645"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3778,7 +3847,7 @@ dependencies = [
 
 [[package]]
 name = "ng-driver-dnp3"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -3809,7 +3878,7 @@ dependencies = [
 
 [[package]]
 name = "ng-driver-ethernet-ip"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -3835,7 +3904,7 @@ dependencies = [
 
 [[package]]
 name = "ng-driver-iec104"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -3860,7 +3929,7 @@ dependencies = [
 
 [[package]]
 name = "ng-driver-iec61850"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -3900,7 +3969,7 @@ dependencies = [
 
 [[package]]
 name = "ng-driver-mc"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3909,6 +3978,7 @@ dependencies = [
  "futures",
  "ng-gateway-models",
  "ng-gateway-sdk",
+ "ng-gateway-test-support",
  "ng-proto-mc",
  "serde",
  "serde_json",
@@ -3919,7 +3989,7 @@ dependencies = [
 
 [[package]]
 name = "ng-driver-modbus"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3944,7 +4014,7 @@ dependencies = [
 
 [[package]]
 name = "ng-driver-opcua"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "anyhow",
  "async-opcua-client",
@@ -3979,7 +4049,7 @@ dependencies = [
 
 [[package]]
 name = "ng-driver-s7"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4002,7 +4072,7 @@ dependencies = [
 
 [[package]]
 name = "ng-engineering-iec61850"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "ng-gateway-sdk",
  "ng-proto-iec61850",
@@ -4012,7 +4082,7 @@ dependencies = [
 
 [[package]]
 name = "ng-gateway-app"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "chrono",
  "colored",
@@ -4036,10 +4106,12 @@ dependencies = [
 
 [[package]]
 name = "ng-gateway-bench"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "anyhow",
  "clap",
+ "hex",
+ "libc",
  "ng-driver-modbus",
  "ng-driver-opcua",
  "ng-gateway-models",
@@ -4047,19 +4119,23 @@ dependencies = [
  "ng-gateway-sdk",
  "reqwest",
  "rust_xlsxwriter",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "sysinfo",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "zip",
 ]
 
 [[package]]
 name = "ng-gateway-bin"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "async-opcua-client",
  "async-opcua-types",
@@ -4084,7 +4160,7 @@ dependencies = [
 
 [[package]]
 name = "ng-gateway-common"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4114,7 +4190,7 @@ dependencies = [
 
 [[package]]
 name = "ng-gateway-compression"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "brotli",
  "crc32fast",
@@ -4128,7 +4204,7 @@ dependencies = [
 
 [[package]]
 name = "ng-gateway-contracts"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "chrono",
  "ng-gateway-models",
@@ -4145,7 +4221,7 @@ dependencies = [
 
 [[package]]
 name = "ng-gateway-core"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "actix-web",
  "arc-swap",
@@ -4201,8 +4277,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ng-gateway-device-label"
+version = "0.4.0-rc.1"
+dependencies = [
+ "clap",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "ng-gateway-domain"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -4244,7 +4333,7 @@ dependencies = [
 
 [[package]]
 name = "ng-gateway-macros"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "darling 0.24.1",
  "heck 0.5.0",
@@ -4271,7 +4360,7 @@ dependencies = [
 
 [[package]]
 name = "ng-gateway-native"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4300,7 +4389,7 @@ dependencies = [
 
 [[package]]
 name = "ng-gateway-northward-codec"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "chrono",
  "jmespath",
@@ -4317,7 +4406,7 @@ dependencies = [
 
 [[package]]
 name = "ng-gateway-opcua-codegen"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "async-opcua-codegen",
  "hex",
@@ -4331,7 +4420,7 @@ dependencies = [
 
 [[package]]
 name = "ng-gateway-pki"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "asn1-rs",
  "const-oid 0.9.6",
@@ -4344,7 +4433,7 @@ dependencies = [
 
 [[package]]
 name = "ng-gateway-plugin-runtime"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "maitake-sync",
  "ng-gateway-runtime",
@@ -4362,7 +4451,7 @@ dependencies = [
 
 [[package]]
 name = "ng-gateway-repository"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4392,7 +4481,7 @@ dependencies = [
 
 [[package]]
 name = "ng-gateway-runtime"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "bytes",
  "fallible_collections",
@@ -4451,7 +4540,7 @@ dependencies = [
 
 [[package]]
 name = "ng-gateway-southward-transport"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "ng-gateway-sdk",
  "tokio",
@@ -4461,7 +4550,7 @@ dependencies = [
 
 [[package]]
 name = "ng-gateway-storage"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "libc",
  "ng-gateway-domain",
@@ -4475,9 +4564,10 @@ dependencies = [
 
 [[package]]
 name = "ng-gateway-test-support"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "async-trait",
+ "hex",
  "ng-gateway-domain",
  "ng-gateway-models",
  "ng-gateway-repository",
@@ -4487,6 +4577,7 @@ dependencies = [
  "sea-orm",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "tempfile",
  "tokio-util",
  "uuid",
@@ -4494,7 +4585,7 @@ dependencies = [
 
 [[package]]
 name = "ng-gateway-ui-artifact"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "cap-fs-ext",
  "cap-std",
@@ -4508,7 +4599,7 @@ dependencies = [
 
 [[package]]
 name = "ng-gateway-ui-manifest"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "hex",
  "serde",
@@ -4519,7 +4610,7 @@ dependencies = [
 
 [[package]]
 name = "ng-gateway-utils"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "bytes",
  "chrono",
@@ -4537,8 +4628,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "ng-gateway-verification-peer"
+version = "0.4.0-rc.1"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "flate2",
+ "hex",
+ "http-body",
+ "httparse",
+ "libc",
+ "mqtt-proto",
+ "nix 0.31.3",
+ "quick-xml",
+ "reqwest",
+ "rusqlite",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "signal-hook",
+ "tempfile",
+ "tokio",
+ "uuid",
+ "zip",
+]
+
+[[package]]
 name = "ng-gateway-web"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "actix-cors",
  "actix-files",
@@ -4613,29 +4731,40 @@ dependencies = [
 
 [[package]]
 name = "ng-gateway-xtask"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "anyhow",
  "cap-fs-ext",
  "cap-std",
  "chrono",
  "clap",
+ "flate2",
+ "goblin",
  "hex",
  "libc",
+ "lzma-rust2",
  "ng-gateway-ui-artifact",
+ "ng-gateway-ui-manifest",
  "proc-macro2",
+ "quick-xml",
+ "rustix 1.1.6",
+ "scroll",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "signal-hook",
  "syn 3.0.9",
+ "tar",
  "tempfile",
  "toml_edit 0.25.17+spec-1.1.0",
  "uuid",
+ "zip",
 ]
 
 [[package]]
 name = "ng-plugin-kafka"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -4653,7 +4782,7 @@ dependencies = [
 
 [[package]]
 name = "ng-plugin-opcua-server"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "async-opcua-core",
  "async-opcua-crypto",
@@ -4686,7 +4815,7 @@ dependencies = [
 
 [[package]]
 name = "ng-plugin-pulsar"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4714,7 +4843,7 @@ dependencies = [
 
 [[package]]
 name = "ng-plugin-thingsboard"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -4746,7 +4875,7 @@ dependencies = [
 
 [[package]]
 name = "ng-proto-cjt188"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "bytes",
  "thiserror 2.0.21",
@@ -4754,7 +4883,7 @@ dependencies = [
 
 [[package]]
 name = "ng-proto-dlt645"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "bytes",
  "thiserror 2.0.21",
@@ -4762,7 +4891,7 @@ dependencies = [
 
 [[package]]
 name = "ng-proto-iec104"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "bitfield-struct",
  "bytes",
@@ -4772,7 +4901,7 @@ dependencies = [
 
 [[package]]
 name = "ng-proto-iec61850"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "bytes",
  "quick-xml",
@@ -4782,7 +4911,7 @@ dependencies = [
 
 [[package]]
 name = "ng-proto-mc"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "bytes",
  "thiserror 2.0.21",
@@ -4790,7 +4919,7 @@ dependencies = [
 
 [[package]]
 name = "ng-proto-s7"
-version = "0.0.0-boot"
+version = "0.4.0-rc.1"
 dependencies = [
  "bytes",
  "chrono",
@@ -6113,6 +6242,19 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-util",
+]
+
+[[package]]
+name = "rusqlite"
+version = "0.41.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "da9bba6f3506135e120a6586df05be18b48d18896600646a4bec8f993d91a594"
+dependencies = [
+ "bitflags 2.13.2",
+ "fallible-iterator",
+ "fallible-streaming-iterator",
+ "libsqlite3-sys",
+ "smallvec",
 ]
 
 [[package]]
@@ -7483,6 +7625,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
 
 [[package]]
+name = "tar"
+version = "0.4.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f6221d9a6003c78398e3b239969f352578258df48c8eb051caadae0015bc840"
+dependencies = [
+ "filetime",
+ "libc",
+]
+
+[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7858,6 +8010,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3641d5bbb5349a79e1020a242d251efbc546ad8048d133958323ce9c40a9c9c"
 dependencies = [
  "indexmap 2.13.0",
+ "serde_core",
+ "serde_spanned 1.1.2",
  "toml_datetime 1.1.2+spec-1.1.0",
  "toml_parser",
  "toml_writer",

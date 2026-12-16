@@ -22,7 +22,7 @@ mod error_policy;
 mod fallible_policy;
 
 /// Independent inputs and their separation from compiled workspace source.
-mod fixture_inputs;
+pub(crate) mod fixture_inputs;
 
 /// Compiled ownership facts used by the forwarding review.
 mod function_policy;
@@ -43,12 +43,16 @@ mod module_layout;
 mod public_surface_policy;
 
 /// Ownership contracts for compiled runtime resource construction.
-mod resource_policy;
+pub(crate) mod resource_policy;
 
 /// Authored Rust use sites and macro branches in actual Cargo contexts.
 mod use_site_policy;
 
 /// Source identity of compiled semantic evidence.
+pub(crate) mod semantic_capture;
+pub(crate) mod semantic_fixtures;
+mod semantic_layout;
+mod semantic_queries;
 mod semantic_receipt;
 
 /// Internal Serde round trips with compiled data-flow evidence.

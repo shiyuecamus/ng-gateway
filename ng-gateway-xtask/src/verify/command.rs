@@ -1,171 +1,153 @@
-//! Replay the public command and its exact compiled cases before disposing of scratch data.
+//! Bind each in-process gate to its public invocation, shared build and source snapshot.
 use super::{
     abi::digest,
-    bindings::{self, COMMANDS},
-    cargo,
-    cases::{self, Suite},
-    evidence::read_json,
-    release, terminal,
+    bindings::Gate,
+    evidence::{read_json, Fingerprint},
+    qualification::Coverage,
+    receipts::SUMMARY_LIMIT,
+    terminal::TerminalState,
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
-use serde_json::{json, Value};
-use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-    process::Command,
-};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeMap, path::Path};
 
-pub(super) fn inspect(root: &Path, facts: &Value) -> AnyhowResult<Value> {
-    let command = facts["command"]
-        .as_str()
-        .context("Missing public command")?;
-    let state = &facts["terminal"];
-    let tokens = command.split_ascii_whitespace().collect::<Vec<_>>();
-    let expanded = ["cargo", "run", "--locked", "-p", "ng-gateway-xtask", "--"]
-        .into_iter()
-        .chain(tokens.iter().skip(2).copied())
-        .collect::<Vec<_>>();
-    ensure!(
-        COMMANDS.iter().any(|(_, name)| *name == command)
-            && state["cwd"] == json!(root)
-            && (state["argv"] == json!(tokens) || state["argv"] == json!(expanded)),
-        "Final command terminal is not the normal CLI: {command}"
-    );
-    ensure!(
-        state["exit_code"] == 0 && state.get("report_error").is_none(),
-        "Final command did not finish successfully: {command}"
-    );
-    let stdout = Path::new(facts["log"].as_str().context("Missing public output")?);
-    let source = Path::new(facts["source"].as_str().context("Missing source record")?);
-    ensure!(
-        source.parent() == stdout.parent()
-            && source.ends_with("workspace-inputs.json")
-            && source.canonicalize()? == source
-            && state["workspace_source_report_sha256"] == digest(source)?,
-        "Final command lacks its same-run source snapshot: {command}"
-    );
-    ensure!(
-        state["state"] == "PASSED" && terminal::outcome(state)? == "PASSED",
-        "Final command did not retain current successful inputs: {command}"
-    );
-    let stderr = stdout.with_extension("stderr");
-    ensure!(
-        stdout.canonicalize()? == stdout
-            && stderr.canonicalize()? == stderr
-            && state["log"] == json!({"path":stdout,"sha256":digest(stdout)?})
-            && state["stderr"] == json!({"path":stderr,"sha256":digest(&stderr)?}),
-        "Final command diagnostics are missing or changed: {command}"
-    );
-    let manifest: Value = read_json(source)?;
-    let compiler = Command::new("rustc")
-        .arg("-vV")
-        .current_dir(root)
-        .output()?;
-    ensure!(
-        compiler.status.success()
-            && manifest["toolchain"] == String::from_utf8(compiler.stdout)?.trim()
-            && manifest["source_bindings_sha256"] == bindings::verify(root)?["sha256"]
-            && manifest["suite"] == "foundation"
-            && manifest["source_scope"] == "workspace_rust_and_cargo",
-        "Final command has expired source, policy or toolchain inputs: {command}"
-    );
-    let current = manifest["inputs_sha256"]
-        .as_object()
-        .context("No source inputs")?;
-    let required = facts["required"]
-        .as_array()
-        .context("Missing command input selection")?;
-    ensure!(
-        !required.is_empty()
-            && required.iter().all(|name| name
-                .as_str()
-                .is_some_and(|key| current.get(key).is_some_and(|v| v.is_string()))),
-        "Missing mandatory inputs for {command}"
-    );
-    for (name, sha) in current {
-        let file = root.join(name);
-        if sha.is_null() {
-            ensure!(!file.try_exists()?, "Absent source reappeared: {name}");
-        } else {
-            ensure!(
-                file.starts_with(root) && file.canonicalize()? == file && sha == &digest(&file)?,
-                "Command source changed: {name}"
-            );
-        }
-    }
-    ensure!(
-        manifest["source_sha256"] == release::source_hash(&manifest["inputs_sha256"])?,
-        "Command source manifest changed"
-    );
-    Ok(manifest)
+/// An internal consistency witness, authenticated externally by the producing
+/// job's same-attempt output. Neither underlying file is re-created by a reviewer.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct GateReceipt {
+    report_bytes: u64,
+    commitment: String,
 }
 
-pub(super) fn cases(root: &Path, facts: &Value) -> AnyhowResult<Value> {
-    let suite = match facts["gate"].as_str() {
-        Some("contracts") => Suite::Contracts,
-        Some("schema") => Suite::Schema,
-        Some("system") => Suite::Foundation,
-        _ => anyhow::bail!("Unexpected command for case replay"),
-    };
-    let report = &facts["report"];
-    let directory = Path::new(
-        facts["directory"]
-            .as_str()
-            .context("Missing worker directory")?,
-    );
-    let target = Path::new(facts["target"].as_str().context("Missing build target")?);
-    let artifacts = &facts["files"];
-    let file = |name: &str| -> AnyhowResult<PathBuf> {
-        let path = directory.join(name);
+fn seal(owner: &str, bytes: u64, original: &str, projection: &str) -> AnyhowResult<String> {
+    Ok(hex::encode(Sha256::digest(serde_json::to_vec(&(
+        owner, bytes, original, projection,
+    ))?)))
+}
+
+impl GateReceipt {
+    pub(super) fn capture(base: &Path, gate: Gate, summary: &Value) -> AnyhowResult<Self> {
+        let directory = base.join(gate.name());
+        let body = directory.join("report.json");
+        let row = directory.join("gate.json");
+        let bytes = body.symlink_metadata()?;
+        let hash = digest(&body)?;
         ensure!(
-            path.canonicalize()? == path
-                && path.starts_with(directory)
-                && artifacts[name] == digest(&path)?,
-            "Missing or changed worker evidence: {name}"
+            bytes.is_file()
+                && bytes.len() > 0
+                && row.symlink_metadata()?.is_file()
+                && read_json::<Value>(&row)? == *summary
+                && summary["report_sha256"] == hash,
+            "Original {} report changed before retirement",
+            gate.name()
         );
-        Ok(path)
-    };
-    let cases = cases::checked(suite)?;
-    let rows = report["cases"]
-        .as_array()
-        .context("Missing measured test cases")?;
-    ensure!(
-        !rows.is_empty() && rows.len() == cases.len() && report["passed"] == cases.len(),
-        "Incomplete case execution"
-    );
-    let keys = cases
-        .iter()
-        .map(|case| (case.package.to_owned(), case.target.to_owned()))
-        .collect();
-    let units = cargo::targets(root, &file("cargo-metadata.stdout")?, keys)?;
-    let events = cargo::events(&file("cargo-artifacts.stdout")?)?;
-    let paths = cargo::artifacts(
-        &events,
-        &units,
-        &target.join("release/deps"),
-        report["build"]["feature_selection"] == "all-features",
-    )?;
-    let mut hashes = BTreeMap::new();
-    for (case, row) in cases.iter().zip(rows) {
-        let id = &case.id;
-        let path = paths
-            .get(&(case.package.to_owned(), case.target.to_owned()))
-            .context("Unbound Cargo case")?;
-        if !hashes.contains_key(path) {
-            hashes.insert(path, digest(path)?);
-        }
-        let mut expected = serde_json::to_value(case)?;
-        expected["artifact"] = json!(path);
-        expected["artifact_sha256"] = json!(hashes.get(path));
-        expected["state"] = json!("PASSED");
-        ensure!(
-            &expected == row
-                && cases::passed(
-                    &terminal::log(&file(&format!("case-{id}.stdout"))?)?,
-                    case.name
-                ),
-            "Wrong, stale or failed exact test: {id}"
-        );
+        let commitment = seal(gate.name(), bytes.len(), &hash, &digest(&row)?)?;
+        Ok(Self {
+            report_bytes: bytes.len(),
+            commitment,
+        })
     }
-    Ok(Value::Null)
+
+    pub(super) fn verify(report: &Value, gates: &[Gate]) -> AnyhowResult<()> {
+        let mut originals = BTreeMap::<String, Self>::deserialize(&report["gate_originals"])?;
+        let rows = report["commands"]
+            .as_array()
+            .context("Missing gate terminal")?;
+        ensure!(
+            rows.len() == gates.len() && originals.len() == gates.len(),
+            "Wrong original gate count"
+        );
+        for row in rows {
+            let gate = Gate::try_from(row["command"].as_str().context("Unnamed command")?)?;
+            let receipt = originals
+                .remove(gate.name())
+                .context("Missing or repeated original gate")?;
+            let raw = row["report_sha256"]
+                .as_str()
+                .context("Missing report digest")?;
+            let projection = hex::encode(Sha256::digest(serde_json::to_vec(row)?));
+            let maximum = if matches!(gate, Gate::Architecture | Gate::Audit) {
+                64 * 1024 * 1024
+            } else {
+                SUMMARY_LIMIT
+            };
+            ensure!(
+                gates.contains(&gate)
+                    && (1..=maximum).contains(&receipt.report_bytes)
+                    && receipt.commitment
+                        == seal(gate.name(), receipt.report_bytes, raw, &projection)?,
+                "Substituted original {} report or gate projection",
+                gate.name()
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+struct Completed<'a> {
+    owner: Gate,
+    scope: &'a str,
+    coverage: Coverage,
+    state: TerminalState,
+    exit_code: i32,
+    #[serde(borrow, rename = "report_sha256")]
+    _report: Fingerprint<'a>,
+    #[serde(borrow)]
+    source_sha256: Fingerprint<'a>,
+    #[serde(borrow)]
+    release_sha256: Fingerprint<'a>,
+    #[serde(borrow)]
+    verifier_sha256: Fingerprint<'a>,
+}
+
+impl Gate {
+    /// A child worker or caller-supplied argv cannot stand in for an observed gate.
+    pub(super) fn inspect(self, row: &Value, current: &Value, release: &Value) -> AnyhowResult<()> {
+        let command = self.command();
+        ensure!(
+            row["command"] == command
+                && ["worker_exit", "argv", "terminal"]
+                    .iter()
+                    .all(|&key| row.get(key).is_none()),
+            "Gate record is not the normal CLI for {command}"
+        );
+        let outcome = Completed::deserialize(row).with_context(|| {
+            format!("{command} lacks a verified successful result or same-run source snapshot")
+        })?;
+        ensure!(
+            outcome.state == TerminalState::Passed
+                && outcome.exit_code == 0
+                && outcome.coverage == Coverage::Complete
+                && row.get("error").is_none_or(Value::is_null)
+                && [
+                    "report_error",
+                    "detail",
+                    "failure",
+                    "cleanup_error",
+                    "interruption"
+                ]
+                .iter()
+                .all(|&name| row.get(name).is_none())
+                && row
+                    .get("unresolved")
+                    .is_none_or(|v| v.as_object().is_some_and(|o| o.is_empty())),
+            "{command} did not finish successfully or lacks a verified successful result"
+        );
+        ensure!(
+            outcome.owner == self && outcome.scope == self.scope(),
+            "Wrong gate owner or scope for {command}"
+        );
+        ensure!(
+            outcome.source_sha256 == Fingerprint::try_from(&current["source_sha256"])?
+                && outcome.verifier_sha256 == Fingerprint::try_from(&current["verifier_sha256"])?
+                && outcome.release_sha256 == Fingerprint::try_from(&release["receipt_sha256"])?
+                && outcome.source_sha256 == Fingerprint::try_from(&release["source_sha256"])?,
+            "Missing or changed same-run source snapshot for {command}"
+        );
+        Ok(())
+    }
 }

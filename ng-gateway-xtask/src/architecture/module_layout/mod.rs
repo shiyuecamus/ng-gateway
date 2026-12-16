@@ -13,6 +13,7 @@ use crate::{
     verify::profiles,
 };
 mod compiled;
+mod external;
 mod generated;
 mod macros;
 #[cfg(test)]
@@ -20,25 +21,24 @@ mod qualification;
 mod target_guards;
 
 use super::{
+    authored::Evidence,
+    semantic_capture::Capture,
     semantic_receipt::{standard_library_source, Assembly},
     workspace::Workspace,
 };
-use anyhow::{ensure, Context, Result as AnyhowResult};
+use anyhow::{ensure, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env, fs,
+    fs,
     io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult, Write},
     path::{Path, PathBuf},
-    process::Command,
 };
 use syn::{
     ext::IdentExt, punctuated::Punctuated, spanned::Spanned, Attribute, Expr, Item, ItemMacro,
     ItemMod, Lit, LitStr, Meta, Token,
 };
 
-const TEST_LAYOUT_ENV: &str = "NG_GATEWAY_TEST_LAYOUT_EVIDENCE";
-const CARGO_PROFILE_ENV: &str = "NG_GATEWAY_CARGO_PROFILE_EVIDENCE";
 /// The authored graph is separate from the stable RS/AR rule families.
 #[derive(Default, Serialize)]
 pub(super) struct Report {
@@ -89,13 +89,6 @@ struct NonModuleSource {
     detail: String,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WorkspaceTestLayout {
-    features: Vec<String>,
-    unit_features: BTreeMap<PathBuf, Vec<String>>,
-}
-
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct CargoProfile {
@@ -109,37 +102,18 @@ struct CargoProfile {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum NonModuleState {
-    AuthoredWiringConfirmed,
     CompilerEvidenceConfirmed,
     Deferred,
 }
 
-fn read_cargo_profiles(root: &Path) -> AnyhowResult<Option<BTreeMap<String, CargoProfile>>> {
-    let Some(directory) = env::var_os(CARGO_PROFILE_ENV) else {
-        return Ok(None);
-    };
-    let profiles: BTreeMap<String, CargoProfile> =
-        serde_json::from_value(profiles::inspect(root, Path::new(&directory), false)?)?;
-    Ok(Some(profiles))
-}
-
 impl Report {
     /// Keep Rust scanning intact, then distinguish external source consumers from module roots.
-    pub(super) fn classify_non_module_sources(&mut self, root: &Path) -> AnyhowResult<()> {
-        let output = Command::new("python3.13")
-            .args([
-                "-B",
-                "ng-gateway-xtask/verification/architecture/non_module_sources.py",
-            ])
-            .current_dir(root)
-            .output()
-            .context("Read non-module Rust source ownership")?;
-        ensure!(
-            output.status.success(),
-            "Non-module source ownership failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let reports: Vec<NonModuleSource> = serde_json::from_slice(&output.stdout)?;
+    pub(super) fn classify_non_module_sources(
+        &mut self,
+        root: &Path,
+        evidence: &Evidence<'_>,
+    ) -> AnyhowResult<()> {
+        let reports = external::sources(root, evidence)?;
         let mut seen = BTreeSet::new();
         for source in reports {
             ensure!(
@@ -151,8 +125,7 @@ impl Report {
             }
             if self.unreached_sources.contains(&source.source) {
                 match source.state {
-                    NonModuleState::AuthoredWiringConfirmed
-                    | NonModuleState::CompilerEvidenceConfirmed => {
+                    NonModuleState::CompilerEvidenceConfirmed => {
                         self.unreached_sources.retain(|name| name != &source.source);
                     }
                     NonModuleState::Deferred => {
@@ -180,6 +153,7 @@ impl Report {
         workspace: &Workspace,
         tool_workspace: &Workspace,
         assembly: &mut Assembly,
+        evidence: &Evidence<'_>,
     ) -> AnyhowResult<()> {
         self.inactive_macros = target_guards::prove(root, &self.deferred)?;
         self.deferred.retain(|item| {
@@ -189,7 +163,7 @@ impl Report {
                     .iter()
                     .any(|proved| proved.source == item.source && proved.line == item.line)
         });
-        self.generated_sdk = generated::sdk_layout(root, &self.deferred)?;
+        self.generated_sdk = generated::sdk_layout(root, &self.deferred, evidence.release)?;
         if let Some(layout) = &self.generated_sdk {
             self.deferred.retain(|row| {
                 row.kind != "include_requires_expansion"
@@ -199,8 +173,17 @@ impl Report {
         }
         self.compiled = CompiledReport::read(root, workspace, assembly, None)?;
         self.compiled_macros = MacrosReport::read(root, workspace, assembly, &self.deferred)?;
-        self.bind_test_layout(root, workspace, tool_workspace)?;
-        self.cargo_profiles = read_cargo_profiles(root)?;
+        if let Some(capture) = evidence.semantic {
+            self.bind_test_layout(root, workspace, tool_workspace, capture)?;
+        }
+        self.cargo_profiles = evidence
+            .profiles
+            .map(|dir| -> AnyhowResult<_> {
+                Ok(serde_json::from_value(profiles::inspect(
+                    root, dir, false,
+                )?)?)
+            })
+            .transpose()?;
         self.findings.extend(
             self.compiled
                 .iter()
@@ -249,27 +232,12 @@ impl Report {
         root: &Path,
         workspace: &Workspace,
         tool_workspace: &Workspace,
+        capture: &Capture,
     ) -> AnyhowResult<()> {
-        let Some(directory) = env::var_os(TEST_LAYOUT_ENV).map(PathBuf::from) else {
-            return Ok(());
-        };
-        let verification = Command::new("python3.13")
-            .args([
-                "-B",
-                "ng-gateway-xtask/verification/architecture/capture_semantic.py",
-                "--verify-test-layout",
-            ])
-            .arg(&directory)
-            .current_dir(root)
-            .output()
-            .context("Verify captured Cargo test layout")?;
-        ensure!(
-            verification.status.success(),
-            "Invalid Cargo test layout evidence: {}",
-            String::from_utf8_lossy(&verification.stderr)
-        );
-        let proof: WorkspaceTestLayout = serde_json::from_slice(&verification.stdout)?;
-        let mut assembly = Assembly::for_test_layout(root, &directory, proof.features)?;
+        let proof = &capture.layout;
+        capture.analyzer.current()?;
+        proof.verify(root, &capture.tests)?;
+        let mut assembly = Assembly::for_test_layout(root, &capture.tests, proof.features.clone())?;
         self.compiled_tests =
             CompiledReport::read(root, workspace, &mut assembly, Some(&proof.unit_features))?;
         self.compiled_test_use_sites = UseSitePolicyReport::read(
@@ -285,7 +253,7 @@ impl Report {
             &mut assembly,
             &self.deferred,
         )?);
-        Ok(())
+        assembly.verify_current(root)
     }
 
     /// Report missing source provenance independently of legal Cargo context coverage.

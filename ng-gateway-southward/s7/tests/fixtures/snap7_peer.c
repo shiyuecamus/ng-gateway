@@ -52,7 +52,10 @@ int main(int argc, char **argv) {
     memory[516] = 0xd8; memory[517] = 0x3d; memory[518] = 0xde; memory[519] = 0;
     S7Object server = Srv_Create();
     if (!server) return 4;
-    if (Srv_SetParam(server, p_u16_LocalPort, &port) || Srv_RegisterArea(server, srvAreaDB, 1, memory, sizeof(memory)) || Srv_SetEventsCallback(server, event, NULL) || Srv_StartTo(server, "0.0.0.0")) {
+    if (Srv_SetParam(server, p_u16_LocalPort, &port) ||
+        Srv_RegisterArea(server, srvAreaDB, 1, memory, sizeof(memory)) ||
+        Srv_SetEventsCallback(server, event, NULL) ||
+        Srv_StartTo(server, "127.0.0.1")) {
         Srv_Destroy(&server);
         return 5;
     }

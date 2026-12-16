@@ -27,9 +27,9 @@ use ng_gateway_sdk::{
     },
 };
 
+use ng_gateway_test_support::peer::ScriptPeer;
 use serde_json::Value;
 use std::{
-    env,
     error::Error,
     process::Stdio,
     sync::{
@@ -160,7 +160,7 @@ async fn collect_compiled(
 async fn profiles_collect_aliases_or_fail_complete_record_without_false_quality_and_stop_joins_tcp(
 ) -> Result<(), Box<dyn Error>> {
     init_tracing();
-    let path = env::var("NG_CJT188_REFERENCE_PEER")?;
+
     for (name, profile, fault) in [
         ("standard2004", Cjt188Profile::Standard2004, "normal"),
         ("standard2018", Cjt188Profile::Standard2018, "normal"),
@@ -172,8 +172,8 @@ async fn profiles_collect_aliases_or_fail_complete_record_without_false_quality_
         ("standard2018", Cjt188Profile::Standard2018, "field-bcd"),
         ("standard2018", Cjt188Profile::Standard2018, "trailing"),
     ] {
-        let mut peer = Command::new("python3")
-            .args([&path, "--profile", name, "--fault", fault, "--stdio-stop"])
+        let mut peer = Command::from(ScriptPeer::Cjt188.command(env!("CARGO_MANIFEST_DIR"))?)
+            .args(["--profile", name, "--fault", fault, "--stdio-stop"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())

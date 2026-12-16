@@ -9,10 +9,20 @@ on:
     branches: ["main"]
     paths-ignore: ["README.md"]
 
+# Serialize complete main-branch qualifications before any matrix can be dispatched.
+# Pushes and pull requests must never displace a queued qualification.
+concurrency:
+  group: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'ng-gateway-full-qualification' || github.run_id }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: never
   CARGO_BUILD_JOBS: 2
   RUST_BACKTRACE: 1
+  MQTT_IMAGE: eclipse-mosquitto@sha256:49175e3b4f7609389193c86525f3f235b236b0843cae27960a62fad6649eeebf
+  COLLECTION_MQTT_IMAGE: eclipse-mosquitto@sha256:fa12172a051310efe5bcb7a6a11b77bd5faacb82cbacd7742aa758bf024fd8e4
+  KAFKA_IMAGE: apache/kafka@sha256:9916d60eca5d599550e2c320230808fda342124ba550bb4ac4ea8591803262a0
+  PULSAR_IMAGE: apachepulsar/pulsar@sha256:c30ad1646e00b2a7c9e89de949a91b6506afc5f1bd3f402a23eefc46990def88
 
 jobs:
   quick:
@@ -31,26 +41,19 @@ jobs:
         with:
           components: clippy, rustfmt, rust-src
           cache: false
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.13"
-      - name: Build the verifier before external tests
+      - name: Run independent peer and observer regressions
         run: |
-          cargo build --locked -p ng-gateway-xtask
-          echo "NG_GATEWAY_VERIFIER=$CARGO_TARGET_DIR/debug/ng-gateway-xtask" >> "$GITHUB_ENV"
-          mkdir -p target
-      - name: Run verification tool regressions
-        run: |
-          python3.13 -B -m unittest discover -s ng-gateway-xtask/tests
+          cargo test --locked -p ng-gateway-verification-peer
           node --test ng-gateway-xtask/tests/*.mjs
-      - name: Verify source obligations
-        run: cargo xtask verify bindings
+      - name: Verify source obligations and interpreter boundaries
+        run: |
+          cargo xtask verify bindings
+          cargo xtask verify isolation
       - name: Compile authored Rust and verify independent rule expectations
         run: |
           cargo test --locked -p ng-gateway-xtask
           cargo build --locked -p ng-gateway-xtask
-          python3.13 -B ng-gateway-xtask/verification/architecture/qualify_compiler_audit.py \
-            "$CARGO_TARGET_DIR/debug/ng-gateway-xtask"
+          "$CARGO_TARGET_DIR/debug/ng-gateway-xtask" verify fixtures --suite compiler-audit
       - name: Qualify the ingress observation source
         run: |
           source=ng-gateway-core/src/performance_observer.rs
@@ -69,24 +72,18 @@ jobs:
         with:
           components: clippy, rustfmt, rust-src
           cache: false
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.13'
       - name: Select the workspace Cargo target
         run: echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target" >> "$GITHUB_ENV"
       - name: Install Rust standard library for the cross-target fixture
         run: rustup target add aarch64-unknown-linux-gnu
-      - name: Build the semantic analyzer
+      - name: Check the semantic analyzer
         run: |
           manifest=ng-gateway-xtask/semantic/Cargo.toml
           cargo fmt --manifest-path "$manifest" -- --check
           cargo clippy --locked --manifest-path "$manifest" --all-targets -- -D warnings
-          cargo build --locked --manifest-path "$manifest"
+          cargo test --locked --manifest-path "$manifest"
       - name: Qualify compiler contexts
-        run: |
-          python3.13 -B ng-gateway-xtask/semantic/tests/qualify.py \
-            "$CARGO_TARGET_DIR/debug/ng-gateway-semantic" --suite compiler \
-            --cross-target aarch64-unknown-linux-gnu
+        run: cargo xtask verify fixtures --suite compiler --cross-target aarch64-unknown-linux-gnu
   wire-contract-fixture:
     name: Qualify directional wire schemas
     runs-on: ubuntu-latest
@@ -103,9 +100,6 @@ jobs:
         with:
           components: clippy, rustfmt
           cache: false
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.13"
       - uses: actions/setup-node@v4
         with:
           node-version: '22.21.1'
@@ -114,9 +108,7 @@ jobs:
           version: '10.28.2'
           run_install: false
       - name: Verify Serde, JSON Schema, and TypeScript contracts
-        run: |
-          python3.13 -B ng-gateway-xtask/verification/contracts/qualify_wire_schema.py \
-            "$RUNNER_TEMP/ng-gateway-wire-contract"
+        run: cargo xtask verify fixtures --suite wire
 
   engineering:
     name: Shared Release, four Clippy configurations and six engineering gates
@@ -124,6 +116,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 300
     outputs:
+      verifier: ${{ steps.verifier.outputs.sha256 }}
+      verifier-manifest: ${{ steps.verifier.outputs.manifest }}
+      engineering-terminal: ${{ steps.verifier.outputs.engineering-terminal }}
       ui-tree: ${{ steps.ui.outputs.tree }}
       ui-archive: ${{ steps.ui.outputs.archive }}
     defaults:
@@ -152,11 +147,6 @@ jobs:
           components: clippy, rustfmt, rust-src
           cache: false
 
-      - name: Install Python for the configuration verifier
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.13"
-
       - name: Install protoc (protobuf compiler)
         uses: arduino/setup-protoc@v3
         with:
@@ -165,7 +155,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libsasl2-dev jq cmake ruby
+          sudo apt-get install -y pkg-config libpcap-dev libsasl2-dev jq cmake ruby
 
       - name: Cache cargo registry
         uses: cirruslabs/cache@v4
@@ -195,50 +185,26 @@ jobs:
 
       - name: Install the compiler audit driver before the shared build
         run: |
-          cargo build --locked -p ng-gateway-xtask
-          scope="$RUNNER_TEMP/ng-gateway-compiler-audit"
-          mkdir -p "$scope/clippy" "$scope/release" "$scope/other"
-          install "$CARGO_TARGET_DIR/debug/ng-gateway-xtask" "$scope/ng-gateway-rustc-audit"
-          rustc -W help --color=never > "$scope/lint-registry.txt"
-          export RUSTC_WRAPPER="$scope/ng-gateway-rustc-audit"
-          export NG_GATEWAY_RUSTC_AUDIT_ROOT="$PWD"
-          export NG_GATEWAY_RUSTC_AUDIT_RECEIPTS="$scope/clippy"
-          export NG_GATEWAY_RUSTC_AUDIT_LINTS="$scope/lint-registry.txt"
-          {
-            printf 'RUSTC_WRAPPER=%s\n' "$RUSTC_WRAPPER"
-            printf 'NG_GATEWAY_RUSTC_AUDIT_ROOT=%s\n' "$NG_GATEWAY_RUSTC_AUDIT_ROOT"
-            printf 'NG_GATEWAY_RUSTC_AUDIT_RECEIPTS=%s\n' "$scope/other"
-            printf 'NG_GATEWAY_RUSTC_AUDIT_LINTS=%s\n' "$NG_GATEWAY_RUSTC_AUDIT_LINTS"
-          } >> "$GITHUB_ENV"
+          set -euo pipefail
+          mkdir -p "$CARGO_TARGET_DIR"
+          mkdir "$CARGO_TARGET_DIR/qualification-tool"
+          cargo build --locked -p ng-gateway-xtask --message-format=json-render-diagnostics > "$CARGO_TARGET_DIR/qualification-compiler.stdout"
+          tool="$CARGO_TARGET_DIR/qualification-tool/ng-gateway-xtask"
+          install -m 0755 "$CARGO_TARGET_DIR/debug/ng-gateway-xtask" "$tool"
+          digest="$(sha256sum "$tool" | cut -c1-64)"
+          printf 'NG_GATEWAY_QUALIFICATION_TOOL_SHA256=%s\n' "$digest" >> "$GITHUB_ENV"
 
       - name: Prepare the pinned engineering XSD validator
         run: |
           target="$(rustc -vV | sed -n 's/^host: //p')"
           output="$CARGO_TARGET_DIR/xsd-validator/$target"
-          python3 scripts/build-xsd-validator.py --target "$target" --output "$output"
+          target/qualification-tool/ng-gateway-xtask package xsd --target "$target" --output "$output"
           echo "NG__GENERAL__ENGINEERING__VALIDATOR_PATH=$output/xmllint" >> "$GITHUB_ENV"
 
       - name: Build the independent Modbus reference peer
         run: |
-          source="$RUNNER_TEMP/ng-modbus-reference"
           peers="$CARGO_TARGET_DIR/reference-peers"
-          mkdir -p "$source" "$peers"
-          curl --fail --location --silent --show-error \
-            --output "$source/libmodbus-3.2.0.tar.gz" \
-            https://github.com/stephane/libmodbus/releases/download/v3.2.0/libmodbus-3.2.0.tar.gz
-          (
-            cd "$source"
-            printf '%s  %s\n' 72239f319b9b8483e3d393c5a60865d734fcff18a8abbb2486e389834a2f6ef1 libmodbus-3.2.0.tar.gz |
-              sha256sum --check
-            tar -xzf libmodbus-3.2.0.tar.gz
-            cd libmodbus-3.2.0
-            ./configure --disable-shared --enable-static
-            make -C src -j 2
-          )
-          cc -std=c11 -Wall -Wextra -Werror -O2 -I "$source/libmodbus-3.2.0/src" \
-            ng-gateway-xtask/tests/fixtures/peers/modbus_tcp.c \
-            "$source/libmodbus-3.2.0/src/.libs/libmodbus.a" \
-            -o "$peers/libmodbus-3.2.0-peer"
+          target/qualification-tool/ng-gateway-xtask verify prepare-peers --peer modbus --output "$peers"
           printf 'NG_GATEWAY_MODBUS_REFERENCE_PEER=%s\n' "$peers/libmodbus-3.2.0-peer" >> "$GITHUB_ENV"
 
       - uses: actions/setup-node@v4
@@ -254,67 +220,71 @@ jobs:
           pnpm --dir ng-gateway-ui run postinstall
           pnpm --dir ng-gateway-ui run build:antd
           store="$CARGO_TARGET_DIR/foundation-ui"
-          cargo xtask stage-ui --dist-dir ng-gateway-ui/apps/web-antd/dist --out-dir "$store"
-          cargo xtask verify-ui --dir "$store"
+          target/qualification-tool/ng-gateway-xtask stage-ui --dist-dir ng-gateway-ui/apps/web-antd/dist --out-dir "$store"
+          target/qualification-tool/ng-gateway-xtask verify-ui --dir "$store"
           printf 'NG_UI_ARTIFACT_STORE=%s\n' "$store" >> "$GITHUB_ENV"
-          printf 'NG_UI_ARTIFACT_TREE=%s\n' "$(cat "$store/CURRENT")" >> "$GITHUB_ENV"
+          tree="$(cat "$store/CURRENT")"
+          printf 'NG_UI_ARTIFACT_TREE=%s\n' "$tree" >> "$GITHUB_ENV"
 
       - name: Bind the embedded UI archive for downstream jobs
         id: ui
         if: github.event_name == 'workflow_dispatch'
         run: |
+          set -euo pipefail
           tree="$(cat "$NG_UI_ARTIFACT_STORE/CURRENT")"
+          test "$tree" = "$NG_UI_ARTIFACT_TREE"
           [[ "$tree" =~ ^[0-9a-f]{64}$ ]]
           tar -C "$NG_UI_ARTIFACT_STORE" -cf "$RUNNER_TEMP/gateway-ui.tar" \
             OWNER CURRENT .publish.lock "manifests/$tree.jsonl" "objects/$tree"
+          digest="$(sha256sum "$RUNNER_TEMP/gateway-ui.tar" | cut -d' ' -f1)"
           echo "tree=$tree" >> "$GITHUB_OUTPUT"
-          echo "archive=$(sha256sum "$RUNNER_TEMP/gateway-ui.tar" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "archive=$digest" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'workflow_dispatch'
         with:
-          name: gateway-ui-${{ github.run_attempt }}
+          name: gateway-ui-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/gateway-ui.tar
           if-no-files-found: error
-          retention-days: 1
+          retention-days: ${{ fromJSON(github.retention_days) < 7 && github.retention_days || 7 }}
 
       - name: Verify SDK source and package pinning
-        run: cargo xtask sdk check
+        run: target/qualification-tool/ng-gateway-xtask sdk check
 
-      - name: Run workspace tests
+      - name: Run the shared Release, compiler audit and six engineering gates
+        run: target/qualification-tool/ng-gateway-xtask verify job engineering
+      - name: Verify and seal the original engineering tool
+        id: verifier
         run: |
-          scope="$RUNNER_TEMP/ng-gateway-compiler-audit"
-          release="$CARGO_TARGET_DIR/qualification-release"
-          export NG_GATEWAY_RUSTC_AUDIT_RECEIPTS="$scope/release"
-          if [[ -e "$release" ]]; then
-            printf '%s\n' 'Release evidence directory already exists' >&2
-            exit 1
-          fi
-          test_status=0
-          python3.13 -B ng-gateway-xtask/verification/build_receipt.py "$release" --workspace --run-tests || test_status=$?
-          if [[ -f "$release/build-receipt.json" ]]; then
-            python3.13 -B ng-gateway-xtask/verification/architecture/check_compiler_receipts.py \
-              "$release/cargo-artifacts.stdout" "$scope/release" "$scope/lint-registry.txt" rustc
-            printf 'NG_GATEWAY_BUILD_RECEIPT=%s/build-receipt.json\n' "$release" >> "$GITHUB_ENV"
-          elif [[ "$test_status" -eq 0 ]]; then
-            printf '%s\n' 'Workspace Cargo test did not produce a Release build receipt' >&2
-            exit 1
-          fi
-          exit "$test_status"
-
-      - name: Check the shared Release without starting a paired measurement
-        if: ${{ !cancelled() && env.NG_GATEWAY_BUILD_RECEIPT != '' }}
-        run: |
-          cargo xtask verify job engineering
+          set -euo pipefail
+          digest="$(shasum -a 256 target/qualification/engineering.json | cut -c1-64)"
+          echo "engineering-terminal=$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/engineering/$digest" >> "$GITHUB_OUTPUT"
+          cd target/qualification-tool
+          printf '%s  ng-gateway-xtask\n' "$NG_GATEWAY_QUALIFICATION_TOOL_SHA256" | sha256sum -c -
+          echo "sha256=$NG_GATEWAY_QUALIFICATION_TOOL_SHA256" >> "$GITHUB_OUTPUT"
+          digest="$(sha256sum manifest.json | cut -c1-64)"
+          echo "manifest=$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: gateway-verifier-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/qualification-tool/
+          if-no-files-found: error
+          retention-days: ${{ fromJSON(github.retention_days) < 7 && github.retention_days || 7 }}
       - name: Upload the terminal and measured scope
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: qualification-engineering
+          name: qualification-${{ github.run_id }}-${{ github.run_attempt }}-engineering
           path: target/qualification/engineering.json
           if-no-files-found: error
           retention-days: 7
 
   system-qualification:
+    outputs:
+      system-collection-terminal: ${{ steps.seal.outputs.system-collection-terminal }}
+      system-delivery-terminal: ${{ steps.seal.outputs.system-delivery-terminal }}
+      system-lifecycle-terminal: ${{ steps.seal.outputs.system-lifecycle-terminal }}
+      browser-terminal: ${{ steps.seal.outputs.browser-terminal }}
     name: Live system / ${{ matrix.suite }}
     strategy:
       fail-fast: false
@@ -331,9 +301,29 @@ jobs:
       - name: Check out the recorded UI commit
         run: git submodule update --init --checkout ng-gateway-ui
       - uses: actions-rust-lang/setup-rust-toolchain@v1
-      - uses: actions/setup-python@v7
+      - &download_verifier
+        uses: actions/download-artifact@v4
         with:
-          python-version: '3.13'
+          name: gateway-verifier-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/qualification-tool
+      - &authenticate_verifier
+        name: Authenticate the engineering verifier before running it
+        env:
+          TOOL: ${{ needs.engineering.outputs.verifier }}
+          MANIFEST: ${{ needs.engineering.outputs.verifier-manifest }}
+        run: |
+          set -euo pipefail
+          cd target/qualification-tool
+          [[ "$(uname -sm)" == "Linux x86_64" ]]
+          [[ "$TOOL" =~ ^[0-9a-f]{64}$ && "$MANIFEST" =~ ^[0-9a-f]{64}$ ]]
+          [[ -f ng-gateway-xtask && ! -L ng-gateway-xtask && -f manifest.json && ! -L manifest.json ]]
+          printf '%s  ng-gateway-xtask\n%s  manifest.json\n' "$TOOL" "$MANIFEST" | sha256sum -c -
+          chmod 0755 ng-gateway-xtask
+          printf 'NG_GATEWAY_QUALIFICATION_TOOL_SHA256=%s\nNG_GATEWAY_QUALIFICATION_MANIFEST_SHA256=%s\n' "$TOOL" "$MANIFEST" >> "$GITHUB_ENV"
+      - uses: actions/setup-python@v7
+        if: matrix.suite != 'lifecycle'
+        with:
+          python-version: '3.13.13'
       - uses: actions/setup-node@v4
         with:
           node-version: '22.21.1'
@@ -342,7 +332,7 @@ jobs:
           version: '10.28.2'
       - uses: actions/download-artifact@v4
         with:
-          name: gateway-ui-${{ github.run_attempt }}
+          name: gateway-ui-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/gateway-ui
       - name: Verify the UI built by the engineering job
         env:
@@ -356,24 +346,54 @@ jobs:
           mkdir target/e2e-ui
           tar -xf "$archive" -C target/e2e-ui
           test "$(cat target/e2e-ui/CURRENT)" = "$EXPECTED_TREE"
-          cargo xtask verify-ui --dir target/e2e-ui
+          target/qualification-tool/ng-gateway-xtask verify-ui --dir target/e2e-ui
       - name: Prepare live protocol peers and browser
         run: |
+          set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y libarchive-tools libsasl2-dev protobuf-compiler cmake
+          sudo apt-get install -y libarchive-tools libpcap-dev libsasl2-dev protobuf-compiler cmake
           pnpm --dir ng-gateway-ui install --frozen-lockfile --ignore-scripts
           pnpm --dir ng-gateway-ui run postinstall
-          pnpm --dir ng-gateway-ui/apps/web-antd exec playwright install --with-deps --only-shell chromium
-          python3.13 -B ng-gateway-xtask/tests/build_reference_peers.py --output target/reference-peers
-          python3.13 -m venv target/reference-peers/python
-          target/reference-peers/python/bin/python -m pip install -r ng-gateway-xtask/verification/system/requirements.txt
+          tool=target/qualification-tool/ng-gateway-xtask
+          case "${{ matrix.suite }}" in
+            collection)
+              selected=()
+              audience=browser
+              ;;
+            delivery)
+              selected=(--peer modbus --peer iec104)
+              audience=delivery
+              ;;
+            lifecycle)
+              selected=(--peer modbus)
+              audience=lifecycle
+              ;;
+            *) exit 1 ;;
+          esac
+          receipt="$RUNNER_TEMP/reference-programs.json"
+          "$tool" verify prepare-peers "${selected[@]}" --output target/reference-peers > "$receipt"
+          digest="$(sha256sum "$receipt" | cut -d ' ' -f1)"
+          echo "NG_GATEWAY_REFERENCE_BUILD_SHA256=$digest" >> "$GITHUB_ENV"
+          if [[ "$audience" != lifecycle ]]; then
+            pnpm --dir ng-gateway-ui/apps/web-antd exec playwright install --with-deps --only-shell chromium
+            wheels="$RUNNER_TEMP/reference-wheels"
+            "$tool" verify prepare-wheels --audience "$audience" --output "$wheels"
+            NG_GATEWAY_REFERENCE_PYTHON="$(command -v python3.13)"
+            openssl="$(command -v openssl)"
+            {
+              echo "NG_GATEWAY_REFERENCE_WHEELS=$wheels"
+              echo "NG_GATEWAY_REFERENCE_PYTHON=$NG_GATEWAY_REFERENCE_PYTHON"
+              echo "NG_IEC61850_OPENSSL=$openssl"
+            } >> "$GITHUB_ENV"
+          fi
           host="$(rustc -vV | sed -n 's/^host: //p')"
-          python3.13 scripts/build-xsd-validator.py --target "$host" --output "target/xsd-validator/$host"
+          target/qualification-tool/ng-gateway-xtask package xsd --target "$host" --output "target/xsd-validator/$host"
+          tree="$(cat target/e2e-ui/CURRENT)"
           {
             echo "NG__GENERAL__ENGINEERING__VALIDATOR_PATH=$PWD/target/xsd-validator/$host/xmllint"
             echo "NG_GATEWAY_MODBUS_REFERENCE_PEER=$PWD/target/reference-peers/libmodbus-3.2.0-peer"
             echo "NG_UI_ARTIFACT_STORE=$PWD/target/e2e-ui"
-            echo "NG_UI_ARTIFACT_TREE=$(cat target/e2e-ui/CURRENT)"
+            echo "NG_UI_ARTIFACT_TREE=$tree"
           } >> "$GITHUB_ENV"
       - name: Require a functioning user service manager
         if: matrix.suite == 'lifecycle'
@@ -381,15 +401,35 @@ jobs:
       - name: Require Docker and the live suite
         run: |
           docker info > /dev/null
-          cargo xtask verify job system-${{ matrix.suite }}
+          if [[ "${{ matrix.suite }}" != lifecycle ]]; then
+            docker pull "$MQTT_IMAGE"
+            docker pull "$KAFKA_IMAGE"
+            docker pull "$PULSAR_IMAGE"
+          fi
+          if [[ "${{ matrix.suite }}" == collection ]]; then
+            docker pull "$COLLECTION_MQTT_IMAGE"
+          fi
+          target/qualification-tool/ng-gateway-xtask verify job system-${{ matrix.suite }}
       - name: Exercise the entire Gateway browser suite with the installed cohort
         if: matrix.suite == 'collection'
-        run: cargo xtask verify job browser
+        run: target/qualification-tool/ng-gateway-xtask verify job browser
+      - name: Seal each installed system and its browser cohort
+        id: seal
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: |
+          set -euo pipefail
+          digest="$(shasum -a 256 "target/qualification/system-$SUITE.json" | cut -c1-64)"
+          echo "system-$SUITE-terminal=$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/system-$SUITE/$digest" >> "$GITHUB_OUTPUT"
+          if [[ "$SUITE" == collection ]]; then
+            digest="$(shasum -a 256 target/qualification/browser.json | cut -c1-64)"
+            echo "browser-terminal=$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/browser/$digest" >> "$GITHUB_OUTPUT"
+          fi
       - name: Upload full browser results
         if: always() && matrix.suite == 'collection'
         uses: actions/upload-artifact@v4
         with:
-          name: qualification-browser
+          name: qualification-${{ github.run_id }}-${{ github.run_attempt }}-browser
           path: target/qualification/browser.json
           if-no-files-found: error
           retention-days: 7
@@ -397,12 +437,14 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: qualification-system-${{ matrix.suite }}
+          name: qualification-${{ github.run_id }}-${{ github.run_attempt }}-system-${{ matrix.suite }}
           path: target/qualification/system-${{ matrix.suite }}.json
           if-no-files-found: error
           retention-days: 7
 
   components:
+    outputs:
+      components-terminal: ${{ steps.seal.outputs.components-terminal }}
     name: Component measurements on the measurement profile
     if: github.event_name == 'workflow_dispatch'
     needs: engineering
@@ -420,9 +462,8 @@ jobs:
           for reference in 4a60f565 f96e681e 51944fdf; do git cat-file -e "$reference^{commit}"; done
           docker info > /dev/null
       - uses: actions-rust-lang/setup-rust-toolchain@v1
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.13'
+      - *download_verifier
+      - *authenticate_verifier
       - uses: actions/setup-node@v4
         with:
           node-version: '22.21.1'
@@ -431,7 +472,7 @@ jobs:
           version: '10.28.2'
       - uses: actions/download-artifact@v4
         with:
-          name: gateway-ui-${{ github.run_attempt }}
+          name: gateway-ui-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/gateway-ui
       - name: Verify the UI built by the engineering job
         env:
@@ -445,33 +486,45 @@ jobs:
           mkdir target/e2e-ui
           tar -xf "$archive" -C target/e2e-ui
           test "$(cat target/e2e-ui/CURRENT)" = "$EXPECTED_TREE"
-          cargo xtask verify-ui --dir target/e2e-ui
+          target/qualification-tool/ng-gateway-xtask verify-ui --dir target/e2e-ui
       - name: Prepare the current Gateway and independent peers
         run: |
+          set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y libsasl2-dev protobuf-compiler cmake
+          sudo apt-get install -y libpcap-dev libsasl2-dev protobuf-compiler cmake
           pnpm --dir ng-gateway-ui install --frozen-lockfile --ignore-scripts
           pnpm --dir ng-gateway-ui run postinstall
           host="$(rustc -vV | sed -n 's/^host: //p')"
-          python3.13 scripts/build-xsd-validator.py --target "$host" --output "target/xsd-validator/$host"
-          python3.13 -B ng-gateway-xtask/tests/build_reference_peers.py --peer modbus --output target/reference-peers
+          target/qualification-tool/ng-gateway-xtask package xsd --target "$host" --output "target/xsd-validator/$host"
+          target/qualification-tool/ng-gateway-xtask verify prepare-peers --peer modbus --output target/reference-peers
           export NG__GENERAL__ENGINEERING__VALIDATOR_PATH="$PWD/target/xsd-validator/$host/xmllint"
           export NG_GATEWAY_MODBUS_REFERENCE_PEER="$PWD/target/reference-peers/libmodbus-3.2.0-peer"
           export NG_UI_ARTIFACT_STORE="$PWD/target/e2e-ui"
-          export NG_UI_ARTIFACT_TREE="$(cat target/e2e-ui/CURRENT)"
+          NG_UI_ARTIFACT_TREE="$(cat target/e2e-ui/CURRENT)"
+          export NG_UI_ARTIFACT_TREE
           cargo fetch --locked
-          cargo xtask verify job components
-
+          target/qualification-tool/ng-gateway-xtask verify job components
+      - name: Seal the original component measurements
+        id: seal
+        run: |
+          set -euo pipefail
+          digest="$(shasum -a 256 target/qualification/components.json | cut -c1-64)"
+          echo "components-terminal=$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/components/$digest" >> "$GITHUB_OUTPUT"
       - name: Upload the terminal and measured scope
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: qualification-components
+          name: qualification-${{ github.run_id }}-${{ github.run_attempt }}-components
           path: target/qualification/components.json
           if-no-files-found: error
           retention-days: 7
 
   gateway:
+    outputs:
+      gateway-foundation-terminal: ${{ steps.seal.outputs.gateway-foundation-terminal }}
+      gateway-lifecycle-terminal: ${{ steps.seal.outputs.gateway-lifecycle-terminal }}
+      gateway-collection-terminal: ${{ steps.seal.outputs.gateway-collection-terminal }}
+      gateway-delivery-terminal: ${{ steps.seal.outputs.gateway-delivery-terminal }}
     name: Paired gateway / ${{ matrix.comparison }}
     strategy:
       fail-fast: false
@@ -483,36 +536,37 @@ jobs:
       cancel-in-progress: false
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     needs: engineering
-    runs-on:
-      group: ng-gateway-thermal
-      labels: [self-hosted, linux, x64]
+    runs-on: [self-hosted, linux, x64, ng-gateway-thermal]
+    permissions:
+      contents: read
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Check out and verify the frozen comparison sources
         run: |
+          test "$(uname -sm)" = "Linux x86_64"
           git submodule update --init --checkout ng-gateway-ui
           test "$(git rev-parse HEAD:ng-gateway-ui)" = "$(git -C ng-gateway-ui rev-parse HEAD)"
           git -C ng-gateway-ui cat-file -e 'e8791646^{commit}'
           for reference in 4a60f565 f96e681e 51944fdf; do git cat-file -e "$reference^{commit}"; done
           docker info > /dev/null
       - uses: actions-rust-lang/setup-rust-toolchain@v1
-      - uses: actions/setup-python@v7
         with:
-          python-version: '3.13'
+          cache: false
+      - *download_verifier
+      - *authenticate_verifier
       - uses: actions/setup-node@v4
         with:
           node-version: '22.21.1'
       - uses: pnpm/action-setup@v4
         with:
           version: '10.28.2'
-      - name: Require real Linux thermal counters before building
-        run: node ng-gateway-xtask/verification/performance/admit-workbooks.mjs --check-thermal
       - uses: actions/download-artifact@v4
         with:
-          name: gateway-ui-${{ github.run_attempt }}
+          name: gateway-ui-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/gateway-ui
       - name: Verify the UI built by the engineering job
         env:
@@ -526,34 +580,57 @@ jobs:
           mkdir target/e2e-ui
           tar -xf "$archive" -C target/e2e-ui
           test "$(cat target/e2e-ui/CURRENT)" = "$EXPECTED_TREE"
-          cargo xtask verify-ui --dir target/e2e-ui
+          target/qualification-tool/ng-gateway-xtask verify-ui --dir target/e2e-ui
       - name: Prepare the current Gateway and independent peers
         run: |
+          set -euo pipefail
+          # All checkouts on this host observe the same CPU topology file. This
+          # advisory lock never writes sysfs and dies with the owning descriptors.
+          exec 9</sys/devices/system/cpu/online
+          flock --nonblock --exclusive 9 || {
+            echo "Cannot acquire exclusive ownership of this thermal host" >&2
+            exit 1
+          }
+          node ng-gateway-xtask/verification/performance/admit-workbooks.mjs --check-thermal
+          docker pull "$MQTT_IMAGE"
+          if [[ "${{ matrix.comparison }}" == delivery ]]; then
+            docker pull "$KAFKA_IMAGE"
+          fi
           sudo apt-get update
-          sudo apt-get install -y libsasl2-dev protobuf-compiler cmake
+          sudo apt-get install -y libpcap-dev libsasl2-dev protobuf-compiler cmake
           pnpm --dir ng-gateway-ui install --frozen-lockfile --ignore-scripts
           pnpm --dir ng-gateway-ui run postinstall
           host="$(rustc -vV | sed -n 's/^host: //p')"
-          python3.13 scripts/build-xsd-validator.py --target "$host" --output "target/xsd-validator/$host"
-          python3.13 -B ng-gateway-xtask/tests/build_reference_peers.py --peer modbus --output target/reference-peers
+          target/qualification-tool/ng-gateway-xtask package xsd --target "$host" --output "target/xsd-validator/$host"
+          target/qualification-tool/ng-gateway-xtask verify prepare-peers --peer modbus --output target/reference-peers
           export NG__GENERAL__ENGINEERING__VALIDATOR_PATH="$PWD/target/xsd-validator/$host/xmllint"
           export NG_GATEWAY_MODBUS_REFERENCE_PEER="$PWD/target/reference-peers/libmodbus-3.2.0-peer"
           export NG_UI_ARTIFACT_STORE="$PWD/target/e2e-ui"
-          export NG_UI_ARTIFACT_TREE="$(cat target/e2e-ui/CURRENT)"
+          NG_UI_ARTIFACT_TREE="$(cat target/e2e-ui/CURRENT)"
+          export NG_UI_ARTIFACT_TREE
           cargo fetch --locked
-          cargo xtask verify job gateway-${{ matrix.comparison }}
-
+          target/qualification-tool/ng-gateway-xtask verify job gateway-${{ matrix.comparison }}
+      - name: Seal this comparison without replacing another suite
+        id: seal
+        env:
+          SUITE: ${{ matrix.comparison }}
+        run: |
+          set -euo pipefail
+          digest="$(shasum -a 256 "target/qualification/gateway-$SUITE.json" | cut -c1-64)"
+          echo "gateway-$SUITE-terminal=$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/gateway-$SUITE/$digest" >> "$GITHUB_OUTPUT"
       - name: Upload the terminal and measured scope
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: qualification-gateway-${{ matrix.comparison }}
+          name: qualification-${{ github.run_id }}-${{ github.run_attempt }}-gateway-${{ matrix.comparison }}
           path: target/qualification/gateway-${{ matrix.comparison }}.json
           if-no-files-found: error
           retention-days: 7
 
   sdk-qualification:
     name: SDK archives and dual Linux installation rehearsal
+    outputs:
+      sdk-terminal: ${{ steps.sdk-seal.outputs.sdk-terminal }}
     if: github.event_name == 'workflow_dispatch'
     needs: engineering
     runs-on: ubuntu-latest
@@ -568,29 +645,47 @@ jobs:
       - name: Check out the recorded UI commit
         run: git submodule update --init --checkout ng-gateway-ui
       - uses: actions-rust-lang/setup-rust-toolchain@v1
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.13'
+      - *download_verifier
+      - *authenticate_verifier
       - uses: docker/setup-qemu-action@v3
         with:
           platforms: arm64
       - uses: docker/setup-buildx-action@v3
+      - uses: actions/download-artifact@v4
+        with:
+          name: gateway-ui-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/gateway-ui
       - name: Validate the SDK candidate without publishing
+        env:
+          EXPECTED_TREE: ${{ needs.engineering.outputs.ui-tree }}
+          EXPECTED_ARCHIVE: ${{ needs.engineering.outputs.ui-archive }}
         run: |
           set -euo pipefail
+          docker pull "$MQTT_IMAGE"
+          out="$RUNNER_TEMP/sdk"
+          archive="$RUNNER_TEMP/gateway-ui/gateway-ui.tar"
+          [[ "$EXPECTED_ARCHIVE" =~ ^[0-9a-f]{64}$ && "$EXPECTED_TREE" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  %s\n' "$EXPECTED_ARCHIVE" "$archive" | sha256sum --check
+          mkdir -p "$out/ui" "$out/frontend/app/ng-gateway-ui/apps/web-antd"
+          tar -xf "$archive" -C "$out/ui"
+          test "$(cat "$out/ui/CURRENT")" = "$EXPECTED_TREE"
+          target/qualification-tool/ng-gateway-xtask verify-ui --dir "$out/ui"
+          cp -R "$out/ui/objects/$EXPECTED_TREE" "$out/frontend/app/ng-gateway-ui/apps/web-antd/dist"
           cargo package --locked --registry crates-io -p ng-gateway-error -p ng-gateway-models -p ng-gateway-plugin-wire -p ng-gateway-sdk
-          python3.13 -B ng-gateway-xtask/tests/build_reference_peers.py --peer modbus --output target/reference-peers
-          version="$(python3.13 -c 'import tomllib; print(tomllib.load(open("ng-gateway-sdk/Cargo.toml","rb"))["package"]["version"])')"
+          target/qualification-tool/ng-gateway-xtask verify prepare-peers --peer modbus --output target/reference-peers
+          target/qualification-tool/ng-gateway-xtask sdk check
+          version="$(cargo metadata --locked --no-deps --format-version=1 | jq -er --arg manifest "$PWD/ng-gateway-sdk/Cargo.toml" '
+            [.packages[] | select(.name == "ng-gateway-sdk" and .source == null and .manifest_path == $manifest) | .version] |
+            if length == 1 then .[0] else error("missing or ambiguous SDK package") end')"
           commit="$(git rev-parse HEAD)"
           ui="$(git rev-parse HEAD:ng-gateway-ui)"
-          out="$RUNNER_TEMP/sdk"
           mkdir -p "$out/source/ng-gateway-ui"
           git archive "$commit" | tar -xf - -C "$out/source"
           git -C ng-gateway-ui archive "$ui" | tar -xf - -C "$out/source/ng-gateway-ui"
-          docker buildx build --platform linux/amd64,linux/arm64 --target sdk-reference --build-arg CARGO_BUILD_JOBS=1 --build-arg SDK_VERSION="$version" \
+          docker buildx build --platform linux/amd64,linux/arm64 --target sdk-reference --build-context "ui-builder=$out/frontend" --build-arg CARGO_BUILD_JOBS=1 --build-arg SDK_VERSION="$version" \
             -f "$out/source/deploy/docker/gateway.Dockerfile" --tag "sdk-reference:$commit" \
             --label "org.opencontainers.image.revision=$commit" --label "com.ng-gateway.ui.gitlink=$ui" \
-            --metadata-file "$out/meta.json" --output "type=oci,dest=$out/sdk.tar" "$out/source"
+            --metadata-file "$out/meta.json" --output "type=oci,oci-mediatypes=true,compression=gzip,dest=$out/sdk.tar" "$out/source"
           index="$(jq -er '.["containerimage.digest"]' "$out/meta.json")"
           tar -xOf "$out/sdk.tar" "blobs/sha256/${index#sha256:}" > "$out/index.json"
           child() {
@@ -601,31 +696,47 @@ jobs:
             hash="$(sha256sum "target/package/$package-$version.crate" | cut -d' ' -f1)"
             packages+=(--crate "$package=$hash")
           done
-          cargo xtask verify job sdk -- --commit "$commit" --ui-commit "$ui" --index "$index" \
+          target/qualification-tool/ng-gateway-xtask verify job sdk -- --commit "$commit" --ui-commit "$ui" --index "$index" \
             --amd64 "$(child amd64)" --arm64 "$(child arm64)" "${packages[@]}" \
             --local-archive "$out/sdk.tar" --packages "$PWD/target/package" \
             --modbus-peer "$PWD/target/reference-peers/libmodbus-3.2.0-peer" --output "$out/stage"
+      - name: Seal the original SDK terminal
+        id: sdk-seal
+        run: |
+          set -euo pipefail
+          digest="$(shasum -a 256 target/qualification/sdk.json | cut -c1-64)"
+          echo "sdk-terminal=$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/sdk/$digest" >> "$GITHUB_OUTPUT"
       - name: Upload the terminal and measured scope
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: qualification-sdk
+          name: qualification-${{ github.run_id }}-${{ github.run_attempt }}-sdk
           path: target/qualification/sdk.json
           if-no-files-found: error
           retention-days: 7
 
-  full-qualification:
-    name: Require all Gateway qualification jobs
-    if: always() && github.event_name == 'workflow_dispatch'
-    needs: [quick, compiler-contexts, wire-contract-fixture, engineering, system-qualification, components, gateway, sdk-qualification]
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+  package-matrix:
+    outputs:
+      aarch64-apple-darwin-terminal: ${{ steps.seal.outputs.aarch64-apple-darwin-terminal }}
+      x86_64-apple-darwin-terminal: ${{ steps.seal.outputs.x86_64-apple-darwin-terminal }}
+      aarch64-unknown-linux-gnu-terminal: ${{ steps.seal.outputs.aarch64-unknown-linux-gnu-terminal }}
+      x86_64-unknown-linux-gnu-terminal: ${{ steps.seal.outputs.x86_64-unknown-linux-gnu-terminal }}
+    name: Verify native packages on ${{ matrix.target }}
+    if: github.event_name == 'workflow_dispatch'
+    needs: engineering
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {target: aarch64-apple-darwin, runner: macos-15}
+          - {target: x86_64-apple-darwin, runner: macos-15-intel}
+          - {target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm}
+          - {target: x86_64-unknown-linux-gnu, runner: ubuntu-24.04}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 360
     steps:
-      - name: Reject failures, skipped jobs and cancellations
-        env:
-          PREREQUISITES: ${{ toJSON(needs) }}
-        run: |
-          jq -e 'length == 8 and all(.[]; .result == "success")' <<< "$PREREQUISITES"
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -635,8 +746,303 @@ jobs:
           cache: false
       - uses: actions/download-artifact@v4
         with:
-          pattern: qualification-*
+          name: gateway-ui-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/gateway-ui
+      - name: Verify and stage the exact UI selected by engineering
+        env:
+          EXPECTED_TREE: ${{ needs.engineering.outputs.ui-tree }}
+          EXPECTED_ARCHIVE: ${{ needs.engineering.outputs.ui-archive }}
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/gateway-ui/gateway-ui.tar"
+          [[ "$EXPECTED_ARCHIVE" =~ ^[0-9a-f]{64}$ && "$EXPECTED_TREE" =~ ^[0-9a-f]{64}$ ]]
+          test "$(shasum -a 256 "$archive" | cut -c1-64)" = "$EXPECTED_ARCHIVE"
+          mkdir ng-gateway-web/ui-dist
+          tar -xf "$archive" -C ng-gateway-web/ui-dist
+          test "$(cat ng-gateway-web/ui-dist/CURRENT)" = "$EXPECTED_TREE"
+          cargo xtask verify-ui --dir ng-gateway-web/ui-dist
+      - name: Prepare the Darwin toolchain
+        if: runner.os == 'macOS'
+        run: brew install protobuf cyrus-sasl pkg-config cmake
+      - name: Prepare the native Linux packager
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake clang libclang-dev libpcap-dev libudev-dev libsasl2-dev protobuf-compiler
+          case "$(uname -m)" in
+            aarch64) arch=arm64; checksum=2264e8d533184df26f4b94fd0ee538b860ff9c1b0d0ff592acd7191f2b677e46 ;;
+            x86_64) arch=x86_64; checksum=c9dbdb62bece673053f8a5a002fc26e392b16f239ee23970a0dba506d967dbbd ;;
+            *) exit 1 ;;
+          esac
+          folder="$(mktemp -d "$RUNNER_TEMP/packager.XXXXXXXX")"
+          name="nfpm_2.44.1_Linux_${arch}.tar.gz"
+          curl --proto '=https' --proto-redir '=https' --max-time 90 -fsSL "https://github.com/goreleaser/nfpm/releases/download/v2.44.1/$name" -o "$folder/nfpm.tar.gz"
+          printf '%s  %s\n' "$checksum" "$folder/nfpm.tar.gz" | sha256sum -c -
+          tar -xzf "$folder/nfpm.tar.gz" -C "$folder" nfpm
+          echo "$folder" >> "$GITHUB_PATH"
+      - name: Build and exercise the packages without publication credentials
+        id: seal
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          output="$RUNNER_TEMP/package-inputs/$TARGET"
+          mkdir -p "$output"
+          cargo xtask verify package-target --target "$TARGET" --output "$output"
+          digest="$(shasum -a 256 "$output/result.json" | cut -c1-64)"
+          echo "$TARGET-terminal=$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/$TARGET/$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: platform-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.target }}
+          path: ${{ runner.temp }}/package-inputs/${{ matrix.target }}/result.json
+          if-no-files-found: error
+          retention-days: 7
+
+  packaging-qualification:
+    name: Recompute the four native platform reports
+    outputs:
+      packaging-terminal: ${{ steps.package-seal.outputs.packaging-terminal }}
+    if: github.event_name == 'workflow_dispatch'
+    needs: [engineering, package-matrix]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: git submodule update --init --checkout ng-gateway-ui
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
+      - *download_verifier
+      - *authenticate_verifier
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: platform-${{ github.run_id }}-${{ github.run_attempt }}-*
+          path: target/package-downloads
+          merge-multiple: false
+      - name: Retain independent platform input directories
+        env:
+          NG_GATEWAY_PLATFORM_OUTPUTS: ${{ toJSON(needs.package-matrix.outputs) }}
+        run: |
+          set -euo pipefail
+          mkdir target/package-inputs
+          prefix="platform-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-"
+          for bundle in target/package-downloads/*; do
+            name="${bundle##*/}"
+            [[ "$name" == "$prefix"* && -d "$bundle" && ! -L "$bundle" ]]
+            target="${name#"$prefix"}"
+            [[ "$target" =~ ^(aarch64|x86_64)-(apple-darwin|unknown-linux-gnu)$ ]]
+            mv -T "$bundle" "target/package-inputs/$target"
+          done
+          target/qualification-tool/ng-gateway-xtask verify job packaging -- --inputs "$PWD/target/package-inputs"
+      - name: Seal the original packaging terminal
+        id: package-seal
+        run: |
+          set -euo pipefail
+          digest="$(shasum -a 256 target/qualification/packaging.json | cut -c1-64)"
+          echo "packaging-terminal=$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/packaging/$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: qualification-${{ github.run_id }}-${{ github.run_attempt }}-packaging
+          path: target/qualification/packaging.json
+          if-no-files-found: error
+          retention-days: 7
+
+  isolation:
+    name: Compare the core with and without a reference interpreter
+    if: github.event_name == 'workflow_dispatch'
+    needs: engineering
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    outputs:
+      isolation-terminal: ${{ steps.seal.outputs.isolation-terminal }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: git submodule update --init --checkout ng-gateway-ui
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
+      - *download_verifier
+      - *authenticate_verifier
+      - uses: actions/download-artifact@v4
+        with:
+          name: gateway-ui-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/gateway-ui
+      - uses: docker/setup-buildx-action@v3
+      - name: Provide the selected checkouts and original release inputs
+        env:
+          TREE: ${{ needs.engineering.outputs.ui-tree }}
+          UI_ARCHIVE: ${{ needs.engineering.outputs.ui-archive }}
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/verification-build"
+          mkdir -p "$base"
+          git clone --quiet --no-hardlinks --no-tags "$PWD" "$base/source"
+          git clone --quiet --no-hardlinks --no-tags "$PWD/ng-gateway-ui" "$base/source/ng-gateway-ui"
+          test "$(git -C "$base/source" rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C "$base/source/ng-gateway-ui" rev-parse HEAD)" = "$(git rev-parse HEAD:ng-gateway-ui)"
+          cp "$RUNNER_TEMP/gateway-ui/gateway-ui.tar" "$base/ui.tar"
+          printf '%s  %s\n' "$UI_ARCHIVE" "$base/ui.tar" | sha256sum --check
+          test "$(tar -xOf "$base/ui.tar" CURRENT)" = "$TREE"
+          curl -q -fLsS --proto '=https' --proto-redir '=https' --max-time 90 --max-filesize 8388608 \
+            https://download.gnome.org/sources/libxml2/2.15/libxml2-2.15.4.tar.xz -o "$base/libxml2.tar.xz"
+          printf '%s  %s\n' 98087fd181d9070724f3fbc65c7377db03038eb92bd882374daff44940138821 "$base/libxml2.tar.xz" | sha256sum --check
+      - name: Execute both independent cold environments and inspect their process trees
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/verification-build"
+          mkdir "$RUNNER_TEMP/observations"
+          version=$(sed -n 's/^ARG RUST_VERSION=//p' deploy/docker/gateway.Dockerfile)
+          for stage in plain control; do
+            tag="ng-verify-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT:$stage"
+            docker buildx build --load --platform linux/amd64 --target "$stage" --tag "$tag" \
+              --build-arg "RUST_IMAGE=docker.io/library/rust:$version" \
+              --file ng-gateway-xtask/verification/isolation.Dockerfile "$base"
+            image="$(docker image inspect "$tag" --format '{{.Id}}')"
+            id=$(docker create --network none --pull never --cap-drop ALL --security-opt no-new-privileges \
+              --label "ng-gateway.isolation=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$stage" \
+              -e "NG_GATEWAY_QUALIFICATION_RUN=$GITHUB_RUN_ID" -e "GITHUB_RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT" \
+              "$tag" bash -c '
+                set -euo pipefail
+                test ! -e /work/target
+                test ! -e /work/ng-gateway-xtask/semantic/target
+                test ! -e /var/run/docker.sock
+                mkdir /data/probe /data/build /data/core
+                trace_lane() {
+                  local lane="$1"
+                  shift
+                  strace -ff -v -s 131072 -e trace=%process -o "/data/$lane/exec" -- "$@"
+                }
+                probe=0
+                trace_lane probe /usr/bin/env python3 --version >/data/probe/version 2>&1 || probe=$?
+                printf "%s\n" "$probe" >/data/probe/status
+                trace_lane build cargo build --locked --offline -j "$CARGO_BUILD_JOBS" -p ng-gateway-xtask
+                tool=/data/ng-gateway-xtask
+                install -m 0500 /work/target/debug/ng-gateway-xtask "$tool"
+                cmp /work/target/debug/ng-gateway-xtask "$tool"
+                trace_lane core /usr/bin/time -f "%U %S %e %M %I %O" -o /data/usage "$tool" verify isolation --exercise
+                "$tool" verify isolation --observe "$1" > /data/observed.json
+              ' ng-isolation "$stage")
+            qa=
+            tools=
+            cleanup_experiment() {
+              local cid
+              for cid in "$qa" "$id"; do
+                [[ -n "$cid" ]] || continue
+                if [[ "$(docker inspect --format '{{.State.Running}}' "$cid")" == true ]]; then
+                  docker stop --time 30 "$cid"
+                fi
+                docker rm --volumes "$cid"
+              done
+              if [[ -n "$tools" ]]; then rm -r -- "$tools"; fi
+              docker image rm "$tag"
+            }
+            trap cleanup_experiment EXIT
+            test "$(docker inspect --format '{{.Image}}' "$id")" = "$image"
+            docker start --attach "$id"
+            test "$(docker inspect --format '{{.State.ExitCode}}' "$id")" = 0
+            docker cp "$id:/data/observed.json" "$RUNNER_TEMP/observations/$stage.json"
+            tools="$RUNNER_TEMP/commissioning-$stage"
+            mkdir -m 700 "$tools"
+            docker cp "$id:/data/station/." "$tools"
+            chmod 0755 "$tools"
+            chmod 0555 "$tools"/{ng-gateway-xtask,commissioning,ng-gateway-device-label}
+            # The test deliberately switches UID. Its tracer has access to this
+            # private PID namespace only. The only host input is the read-only tool set.
+            qa=$(docker create --user 0:0 --network none --pull never --read-only --pids-limit 96 \
+                --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add SETUID --cap-add SETGID --cap-add SYS_PTRACE \
+                --security-opt no-new-privileges --tmpfs /tmp:rw,nosuid,nodev,noexec,size=16m \
+                --tmpfs /var/lib/ng-gateway:rw,nosuid,nodev,noexec,mode=0700,size=2m \
+                --tmpfs /qa:rw,nosuid,nodev,noexec,mode=0700,size=2m \
+                --mount "type=bind,src=$tools,dst=/tool,readonly" \
+                --label "ng-gateway.isolation=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$stage-station" \
+                -e "NG_GATEWAY_QUALIFICATION_RUN=$GITHUB_RUN_ID" -e "GITHUB_RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT" \
+                "$tag" /tool/ng-gateway-xtask verify isolation --station "$stage")
+            test "$(docker inspect --format '{{.Image}}' "$qa")" = "$image"
+            docker start --attach "$qa" >"$RUNNER_TEMP/observations/$stage.station"
+            test "$(docker inspect --format '{{.State.ExitCode}}' "$qa")" = 0
+            # The host seals the stopped workloads before either container is removed.
+            core_sha="$(docker cp "$id:/data/core.json" - | tar -xOf - | sha256sum | cut -c1-64)"
+            tool_sha="$(sha256sum "$tools/ng-gateway-xtask" | cut -c1-64)"
+            observed_sha="$(sha256sum "$RUNNER_TEMP/observations/$stage.json" | cut -c1-64)"
+            station_sha="$(sha256sum "$RUNNER_TEMP/observations/$stage.station" | cut -c1-64)"
+            docker inspect "$id" "$qa" | jq -ec \
+              --arg core "$core_sha" --arg tool "$tool_sha" \
+              --arg observation "$observed_sha" --arg station "$station_sha" '
+                def source: {
+                  container: .Id, hostname: .Config.Hostname, image: .Image,
+                  label: .Config.Labels["ng-gateway.isolation"], user: .Config.User,
+                  network: .HostConfig.NetworkMode, status: .State.Status,
+                  exit_code: .State.ExitCode, oom_killed: .State.OOMKilled
+                };
+                {core: (.[0] | source), station: (.[1] | source),
+                 core_sha256: $core, verifier_sha256: $tool,
+                 observed_sha256: $observation, station_sha256: $station}
+              ' >"$RUNNER_TEMP/observations/$stage.origin"
+            docker rm --volumes "$qa"
+            qa=
+            rm -r -- "$tools"
+            tools=
+            docker rm --volumes "$id"
+            id=
+            docker image rm "$tag"
+            trap - EXIT
+          done
+      - name: Compare both observations and seal the prerequisite
+        id: seal
+        run: |
+          set -euo pipefail
+          target/qualification-tool/ng-gateway-xtask verify isolation --pair "$RUNNER_TEMP/observations" > "$RUNNER_TEMP/receipt.json"
+          digest="$(sha256sum "$RUNNER_TEMP/receipt.json" | cut -c1-64)"
+          echo "isolation-terminal=$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/isolation/$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gateway-isolation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/receipt.json
+          if-no-files-found: error
+          retention-days: 7
+
+  full-qualification:
+    name: Require all Gateway qualification jobs
+    if: always() && github.event_name == 'workflow_dispatch'
+    needs: ["quick","compiler-contexts","wire-contract-fixture","engineering","system-qualification","components","gateway","sdk-qualification","package-matrix","packaging-qualification","isolation"]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Reject failures, skipped jobs and cancellations
+        env:
+          PREREQUISITES: ${{ toJSON(needs) }}
+        run: |
+          jq -e 'keys == ["compiler-contexts","components","engineering","gateway","isolation","package-matrix","packaging-qualification","quick","sdk-qualification","system-qualification","wire-contract-fixture"] and all(.[]; .result == "success")' <<< "$PREREQUISITES"
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: git submodule update --init --checkout ng-gateway-ui
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
+      - *download_verifier
+      - *authenticate_verifier
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: qualification-${{ github.run_id }}-${{ github.run_attempt }}-*
           path: target/qualification
-          merge-multiple: true
+          merge-multiple: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: gateway-isolation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/verification-isolation
       - name: Recompute job identities and coverage
-        run: cargo xtask verify signoff target/qualification
+        env:
+          NG_GATEWAY_QUALIFICATION_NEEDS: ${{ toJSON(needs) }}
+        run: target/qualification-tool/ng-gateway-xtask verify signoff target/qualification

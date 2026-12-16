@@ -1,13 +1,21 @@
 //! Publish Cargo images as an immutable, selected gateway build.
 
-use crate::build_artifacts::{is_sha256, open_regular, read_options, BuildManifest, BuildOutput};
-use anyhow::{bail, Context, Result as AnyhowResult};
+use crate::{
+    build_artifacts::{is_sha256, open_regular, read_options, BuildManifest, BuildOutput},
+    package::native::Target,
+    verify::evidence::decode,
+};
+use anyhow::{bail, ensure, Context, Result as AnyhowResult};
 use cap_fs_ext::DirExt;
-use cap_std::{ambient_authority, fs::Dir};
+use cap_std::{
+    ambient_authority,
+    fs::{Dir, MetadataExt},
+};
 use sha2::{Digest, Sha256};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::{
+    collections::BTreeSet,
     fs::{self, File, Permissions, TryLockError},
     io::{self, ErrorKind as StdErrorKind, Read, Write},
     path::{Component, Path, PathBuf},
@@ -18,6 +26,24 @@ const STORE: &str = "ng-gateway-cohorts";
 const OBJECTS: &str = "objects";
 const CURRENT: &str = "CURRENT";
 const MANIFEST_LIMIT: usize = 64 * 1024;
+
+/// Keep the product and each independent native test on one serialized SDK build context.
+pub(super) fn sdk_context(
+    packages: &[String],
+    profile: &str,
+    args: &[String],
+    ui_tree: Option<&str>,
+) -> AnyhowResult<String> {
+    ensure!(
+        !packages.is_empty()
+            && packages.windows(2).all(|pair| pair[0] < pair[1])
+            && packages.iter().any(|name| name == "ng-gateway-bin"),
+        "Invalid native cohort selection"
+    );
+    Ok(serde_json::to_string(&serde_json::json!({
+        "schema":1,"packages":packages,"profile":profile,"cargo_args":args,"ui_tree":ui_tree
+    }))?)
+}
 
 /// Each payload has an independent immutable selection within a Cargo profile.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -94,6 +120,100 @@ pub(super) struct PublishedBuild {
     pub(super) manifest: BuildManifest,
 }
 
+/// An immutable release slot selected by this invocation, independent of CURRENT.
+pub(super) struct PackageCohort {
+    pub(super) directory: Dir,
+    pub(super) manifest: BuildManifest,
+    pub(super) raw: Vec<u8>,
+    objects: Dir,
+    id: String,
+}
+
+impl PackageCohort {
+    /// Resolve each component from Cargo's allowed root, with no symlink traversal.
+    pub(super) fn open(
+        target_root: &Path,
+        source: &Path,
+        target: Target,
+        kind: CohortKind,
+    ) -> AnyhowResult<Self> {
+        ensure!(
+            kind != CohortKind::Host,
+            "Host-only builds cannot be packaged"
+        );
+        let root = target_root.canonicalize()?;
+        let id = source
+            .file_name()
+            .and_then(|v| v.to_str())
+            .filter(|v| is_sha256(v))
+            .context("Missing immutable object id")?;
+        let native = Path::new("release").join(kind.directory()).join(OBJECTS);
+        let explicit = Path::new(target.triple()).join(&native);
+        let slot = if source == root.join(STORE).join(&explicit).join(id) {
+            explicit
+        } else {
+            ensure!(
+                target.native() && source == root.join(STORE).join(&native).join(id),
+                "Wrong package target, profile, or build slot"
+            );
+            native
+        };
+        let base = Dir::open_ambient_dir(&root, ambient_authority())?;
+        let store = base.open_dir_nofollow(STORE)?;
+        let objects = open_slot(&store, &slot, false)?;
+        let directory = objects.open_dir_nofollow(id)?;
+        let (manifest, raw) = read_manifest(&directory, id, kind)?;
+        let origin = manifest
+            .package
+            .as_ref()
+            .context("Missing locked package handoff")?;
+        let expected = (slot.starts_with(target.triple())).then(|| target.triple());
+        ensure!(
+            origin.target.as_deref() == expected,
+            "Build selection disagrees with object slot"
+        );
+        let pinned = Self {
+            directory,
+            manifest,
+            raw,
+            objects,
+            id: id.to_owned(),
+        };
+        pinned.verify_selection()?;
+        Ok(pinned)
+    }
+
+    /// Require the same open object and the exact original set, even after copying.
+    pub(super) fn verify_selection(&self) -> AnyhowResult<()> {
+        let before = self.directory.dir_metadata()?;
+        let after = self.objects.open_dir_nofollow(&self.id)?.dir_metadata()?;
+        ensure!(
+            (before.dev(), before.ino()) == (after.dev(), after.ino())
+                && control_bytes(&self.directory, BuildManifest::FILENAME, MANIFEST_LIMIT)?
+                    == self.raw,
+            "Selected cohort was replaced"
+        );
+        let mut names: BTreeSet<_> = self
+            .manifest
+            .artifacts
+            .iter()
+            .map(|r| r.filename.as_str())
+            .collect();
+        names.insert(BuildManifest::FILENAME);
+        for member in self.directory.entries()? {
+            let entry = member?;
+            let file = entry.file_name();
+            let name = file.to_str().context("Invalid cohort filename")?;
+            ensure!(
+                entry.file_type()?.is_file() && names.remove(name),
+                "Unexpected or redirected cohort member: {name}"
+            );
+        }
+        ensure!(names.is_empty(), "Missing cohort members: {names:?}");
+        Ok(())
+    }
+}
+
 impl BuildPublication {
     /// Hold the producer lock before running Cargo, including for Cross builds.
     pub(super) fn begin(target: &Path) -> AnyhowResult<Self> {
@@ -126,6 +246,7 @@ impl BuildPublication {
             directory,
             manifest,
             images,
+            embedded_ui: _,
         } = output;
         kind.validate(&manifest)?;
         let profile = directory
@@ -160,7 +281,14 @@ impl BuildPublication {
                 options.write(true).create_new(true);
                 for (artifact, image) in manifest.artifacts.iter().zip(images) {
                     let mut file = open_regular(&stage, &artifact.filename, &options)?.into_std();
-                    artifact.copy(image, &mut file)?;
+                    artifact.copy(
+                        image,
+                        &mut file,
+                        manifest
+                            .package
+                            .as_ref()
+                            .map(|_| manifest.build_id.as_str()),
+                    )?;
                     seal_file(&file, 0o755)?;
                 }
                 let mut file = open_regular(&stage, BuildManifest::FILENAME, &options)?.into_std();
@@ -346,15 +474,25 @@ fn selection(slot: &Dir) -> AnyhowResult<Option<String>> {
 
 /// Verify manifest identity, kind and content from an opened immutable object.
 fn read_object(object: &Dir, id: &str, kind: CohortKind) -> AnyhowResult<BuildManifest> {
+    let (manifest, _) = read_manifest(object, id, kind)?;
+    manifest.verify_payloads(object)?;
+    Ok(manifest)
+}
+
+/// Authenticate the original manifest before any manifest-supplied paths are opened.
+fn read_manifest(
+    object: &Dir,
+    id: &str,
+    kind: CohortKind,
+) -> AnyhowResult<(BuildManifest, Vec<u8>)> {
     let bytes = control_bytes(object, BuildManifest::FILENAME, MANIFEST_LIMIT)?;
     if hex::encode(Sha256::digest(&bytes)) != id {
         bail!("Build cohort manifest does not match object {id}");
     }
-    let manifest: BuildManifest = serde_json::from_slice(&bytes)?;
+    let manifest: BuildManifest = decode(bytes.as_slice())?;
     manifest.validate()?;
     kind.validate(&manifest)?;
-    manifest.verify_payloads(object)?;
-    Ok(manifest)
+    Ok((manifest, bytes))
 }
 
 /// Persist a newly staged file before its directory becomes visible.
@@ -410,6 +548,7 @@ mod tests {
             sha256: "a".repeat(64),
         };
         let mut manifest = BuildManifest {
+            package: None,
             build_id: "b".repeat(64),
             artifacts: vec![
                 receipt("ng-gateway-bin"),
@@ -449,8 +588,10 @@ mod tests {
             let (artifacts, images) = captured.into_iter().unzip();
             BuildPublication::begin(&target)?.publish(
                 BuildOutput {
+                    embedded_ui: false,
                     directory: release.clone(),
                     manifest: BuildManifest {
+                        package: None,
                         build_id: "a".repeat(64),
                         artifacts,
                     },

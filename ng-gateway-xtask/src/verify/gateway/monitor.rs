@@ -1,7 +1,6 @@
 //! Observe the original per-reader generation, body, acknowledgement and retirement.
-use super::{
-    distribution, ingress, number, read_json, records, total, ReferenceProtocol, Role, Window,
-};
+use super::{distribution, ingress, number, records, total, ReferenceProtocol, Role, Window};
+use crate::verify::evidence::read_json;
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -304,13 +303,13 @@ pub(super) fn measure(
         json!(received)
     };
     let proof = json!({"ingress":ingress,"accepted_points":accepted,"window_ns":bounds.end-bounds.start,"published_points":ingress["accepted"],"clients":observations});
-    verify_summary(&proof, count, true)?;
+    verify_summary(&proof, count)?;
     Ok(proof)
 }
 
 /// The actor opens one authorized connection at a time and the observer starts
 /// its instance sequence at one. A disconnected reader is never substituted.
-pub(super) fn verify_summary(observed: &Value, count: usize, strict: bool) -> AnyhowResult<()> {
+pub(super) fn verify_summary(observed: &Value, count: usize) -> AnyhowResult<()> {
     ensure!(
         matches!(count, 0 | 1 | 32 | 128),
         "Unknown monitor topology"
@@ -332,7 +331,7 @@ pub(super) fn verify_summary(observed: &Value, count: usize, strict: bool) -> An
             && ingress["accepted"] == published
             && ingress["failed"] == 0
             && ingress["duration_ns"] == observed["window_ns"]
-            && observed["window_ns"] == 20_000_000_000u64,
+            && observed["window_ns"] == super::MEASUREMENT_NS,
         "Monitor and committed ingress disagree"
     );
     let mut accepted = if count == 0 { published } else { 0 };
@@ -371,24 +370,22 @@ pub(super) fn verify_summary(observed: &Value, count: usize, strict: bool) -> An
             );
             previous = delay;
         }
-        if strict {
-            let last = client["final_sequence"]
-                .as_u64()
-                .context("Missing terminal sequence")?;
-            ensure!(
-                last > bodies
-                    && last <= 192
-                    && client["received_batches"] == last
-                    && client["acked_batches"] == last
-                    && client["measured_received"] == bodies
-                    && client["measured_acks"] == bodies
-                    && client["subscribed"] == true
-                    && client["unsubscribed"] == true
-                    && client["close_code"] == 1000
-                    && client["transport_retired"] == true,
-                "Client {index} lacks matching receive, ACK or transport retirement"
-            );
-        }
+        let last = client["final_sequence"]
+            .as_u64()
+            .context("Missing terminal sequence")?;
+        ensure!(
+            last > bodies
+                && last <= 192
+                && client["received_batches"] == last
+                && client["acked_batches"] == last
+                && client["measured_received"] == bodies
+                && client["measured_acks"] == bodies
+                && client["subscribed"] == true
+                && client["unsubscribed"] == true
+                && client["close_code"] == 1000
+                && client["transport_retired"] == true,
+            "Client {index} lacks matching receive, ACK or transport retirement"
+        );
         total(&mut accepted, bodies)?;
     }
     ensure!(

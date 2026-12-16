@@ -18,6 +18,9 @@ mod native_macro_blocks;
 mod public_surface;
 mod rust_use_sites;
 mod serde_flow;
+#[cfg(test)]
+#[path = "../tests/unit/source_contexts.rs"]
+mod source_contexts;
 
 use anyhow::{bail, ensure, Context, Error as AnyhowError, Result as AnyhowResult};
 use expansions::MacroExpansion;

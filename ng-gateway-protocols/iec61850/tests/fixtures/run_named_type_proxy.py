@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Independent pyasn1 0.6.4 alias peer around the pinned engineering publisher.
+"""Independent pyasn1 0.6.5 alias peer around the pinned engineering publisher.
 
 Run outside production: --peer-bin <engineering-test-peer> --port <loopback port>.
 The original publisher supplies every actual type and value. This test peer
@@ -15,13 +15,18 @@ import selectors
 import signal
 import socket
 import subprocess
+import sys
 import threading
 
 import pyasn1
 from pyasn1.codec.ber import decoder, encoder
 from pyasn1.type import char, namedtype, tag, univ
 
-from generate_named_type_vectors import InitiateResponse, ObjectName, Request, TypeSpecification, context
+
+def context(number, constructed=False):
+    """Build a context-specific MMS tag for an untagged choice or service envelope."""
+    shape = tag.tagFormatConstructed if constructed else tag.tagFormatSimple
+    return tag.Tag(tag.tagClassContext, shape, number)
 
 
 def implicit(value, number, cls=tag.tagClassContext):
@@ -32,6 +37,59 @@ def implicit(value, number, cls=tag.tagClassContext):
 def explicit(value, number):
     """Tag an opaque embedded ASN.1 value without decoding its actual type body."""
     return value.subtype(explicitTag=context(number, True))
+
+
+# These live message shapes are intentionally independent of the offline vector generator.
+class DomainName(univ.Sequence):
+    componentType = namedtype.NamedTypes(
+        namedtype.NamedType("domain", char.VisibleString()),
+        namedtype.NamedType("item", char.VisibleString()),
+    )
+
+
+class ObjectName(univ.Choice):
+    componentType = namedtype.NamedTypes(
+        namedtype.NamedType("vmd", implicit(char.VisibleString(), 0)),
+        namedtype.NamedType("domain", implicit(DomainName(), 1)),
+        namedtype.NamedType("association", implicit(char.VisibleString(), 2)),
+    )
+
+
+class TypeSpecification(univ.Choice):
+    componentType = namedtype.NamedTypes(
+        namedtype.NamedType("named", explicit(ObjectName(), 0)),
+        namedtype.NamedType("unsigned", implicit(univ.Integer(), 6)),
+        namedtype.NamedType("boolean", implicit(univ.Null(), 3)),
+    )
+
+
+class Request(univ.Sequence):
+    """GetNamedTypeAttributes uses a constructed tag even for a simple name."""
+
+    tagSet = univ.Sequence.tagSet.tagImplicitly(context(0, True))
+    componentType = namedtype.NamedTypes(
+        namedtype.NamedType("invoke", univ.Integer()),
+        namedtype.NamedType("name", ObjectName().subtype(implicitTag=context(15, True))),
+    )
+
+
+class InitiateDetail(univ.Sequence):
+    componentType = namedtype.NamedTypes(
+        namedtype.NamedType("version", implicit(univ.Integer(), 0)),
+        namedtype.NamedType("parameters", implicit(univ.BitString(), 1)),
+        namedtype.NamedType("services", implicit(univ.BitString(), 2)),
+    )
+
+
+class InitiateResponse(univ.Sequence):
+    tagSet = univ.Sequence.tagSet.tagImplicitly(context(9, True))
+    componentType = namedtype.NamedTypes(
+        namedtype.NamedType("pdu", implicit(univ.Integer(), 0)),
+        namedtype.NamedType("calling", implicit(univ.Integer(), 1)),
+        namedtype.NamedType("called", implicit(univ.Integer(), 2)),
+        namedtype.NamedType("nesting", implicit(univ.Integer(), 3)),
+        namedtype.NamedType("detail", implicit(InitiateDetail(), 4)),
+    )
 
 
 class Invoke(univ.Sequence):
@@ -480,6 +538,10 @@ def association(client, upstream, stopped, nested_arrays):
 
 def main():
     """Own the fixed publisher, bounded workers and sockets through signal shutdown."""
+    if not sys.flags.isolated or not sys.dont_write_bytecode or sys.prefix == sys.base_prefix:
+        raise RuntimeError("Alias test peer requires an isolated -I -B virtual environment")
+    if pyasn1.__version__ != "0.6.5":
+        raise RuntimeError("Alias test peer requires pyasn1 0.6.5")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--peer-bin", required=True)
     parser.add_argument("--port", required=True, type=int)
@@ -487,8 +549,12 @@ def main():
     parser.add_argument("--no-data-reference", action="store_true")
     parser.add_argument("--nested-arrays", action="store_true", help="serve the reviewed 2x3 type/value and two-index member fixture")
     args = parser.parse_args()
-    if pyasn1.__version__ != "0.6.4":
-        raise RuntimeError("Alias test peer requires pyasn1 0.6.4")
+    print("NG_REFERENCE", json.dumps({
+        "entry": sys.executable, "prefix": sys.prefix, "version": sys.version.split()[0],
+        "cacheTag": sys.implementation.cache_tag, "isolated": bool(sys.flags.isolated),
+        "noBytecode": sys.dont_write_bytecode, "library": pyasn1.__version__,
+        "modules": [pyasn1.__file__, decoder.__file__, encoder.__file__],
+    }), file=sys.stderr, flush=True)
     stopped, slots, lock = threading.Event(), threading.BoundedSemaphore(8), threading.Lock()
     active, failures, futures = set(), [], []
     with socket.socket() as port:

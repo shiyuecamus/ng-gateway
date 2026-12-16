@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "role": "mms",
+  "python": "3.13.13",
+  "abi": "cp313",
+  "packages": {
+    "pyasn1": {
+      "version": "0.6.5",
+      "wheels": {
+        "any": {
+          "name": "pyasn1-0.6.5-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/19/1f/3eefd5c84c35cae44549ce1c7f7e58f7945b34f5a6bce07a135438522073/pyasn1-0.6.5-py3-none-any.whl",
+          "sha256": "4017b0fce125096b8573b39c989fdb1a4b19cf761e683398184550fea0e66587",
+          "bytes": 84807,
+          "modules": {
+            "pyasn1/__init__.py": "9b427b053fb83d9fb50a6e50c98e7bdb50577816185e0938bafa18c296c6f84d",
+            "pyasn1/codec/ber/decoder.py": "cce9bdc26f2ef0865e9fd270f2aab6f7f3dd5dba09237e5ac08d089132f39ecc",
+            "pyasn1/codec/ber/encoder.py": "964b55bfd1489151e1f4f45dcc8f5b44c5f08900919e5690fb9db2fd953815ab"
+          }
+        }
+      }
+    }
+  }
+}

@@ -1515,7 +1515,7 @@ checks = [
 ]
 
 [scopes.installed-platform-network-management]
-sources = ["ng-gateway-web/src/lib.rs", "ng-gateway-web/src/api/boot/network/mod.rs", "ng-gateway-core/src/gateway/mod.rs", "ng-gateway-domain/src/ports/network.rs", "ng-gateway-core/src/network/service/mod.rs", "ng-gateway-common/src/lib.rs", "ng-gateway-xtask/src/verify/cases/contracts.rs", "ng-gateway-xtask/verification/contracts/contracts_check.py", "ng-gateway-xtask/src/verify/bindings.rs"]
+sources = ["ng-gateway-web/src/lib.rs", "ng-gateway-web/src/api/boot/network/mod.rs", "ng-gateway-core/src/gateway/mod.rs", "ng-gateway-domain/src/ports/network.rs", "ng-gateway-core/src/network/service/mod.rs", "ng-gateway-common/src/lib.rs", "ng-gateway-xtask/src/verify/cases/contracts.rs", "ng-gateway-xtask/src/verify/contracts/mod.rs", "ng-gateway-xtask/src/verify/bindings.rs"]
 [[scopes.installed-platform-network-management.targets]]
 file = "ng-gateway-web/src/api/boot/network/mod.rs"
 checks = [

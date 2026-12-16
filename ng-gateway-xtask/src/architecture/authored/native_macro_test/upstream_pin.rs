@@ -1,17 +1,24 @@
 //! Accept only the reviewed Tokio test-wrapper pin specialization.
 
 use super::{bounded, checked_path, cut, Artifact, BoundFile, Build, ResultFact, Span, Unresolved};
+use crate::verify::{
+    abi::digest,
+    execution::{CommandSpec, RunContext},
+    receipts,
+};
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
-const OPT_IN: &str = "NG_GATEWAY_UPSTREAM_TOKIO_PIN_EVIDENCE";
+const PIN_HOST: &str = "host: aarch64-apple-darwin";
+const PIN_COMPILER: &str = "commit-hash: 58cf8f9c35b355199727627d07ae34a4e2846d67";
 const TOKIO_ROOT: &str = "third-party/tokio/src/lib.rs";
 const PIN_FILE: &str = "third-party/tokio/src/macros/pin.rs";
 const TEST_FILE: &str = "ng-gateway-core/tests/unit/southward/native_transport_meter.rs";
@@ -159,28 +166,112 @@ pub(super) struct Confirmation {
     upstream_index_sha256: String,
 }
 
+fn eligible(toolchain: &str) -> bool {
+    let mut hosts = toolchain.lines().filter(|line| line.starts_with("host:"));
+    let mut compilers = toolchain
+        .lines()
+        .filter(|line| line.starts_with("commit-hash:"));
+    hosts.next() == Some(PIN_HOST)
+        && hosts.next().is_none()
+        && compilers.next() == Some(PIN_COMPILER)
+        && compilers.next().is_none()
+}
+
+/// Fetch only a pinned upstream archive if it is missing from the installed Cargo cache.
+fn archive(
+    run: &RunContext,
+    folder: &Path,
+    package: &str,
+    version: &str,
+    expected: &str,
+) -> AnyhowResult<PathBuf> {
+    const MAX_ARCHIVE: u64 = 16 * 1024 * 1024;
+    let name = format!("{package}-{version}.crate");
+    let output = folder.join(&name);
+    let home = env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|p| Path::new(&p).join(".cargo")))
+        .context("Missing Cargo home")?;
+    let cached = home.join("registry/cache");
+    if cached.is_dir() {
+        for entry in cached.read_dir()? {
+            let path = entry?.path().join(&name);
+            if path.is_file()
+                && path.canonicalize()? == path
+                && path.metadata()?.len() <= MAX_ARCHIVE
+                && digest(&path)? == expected
+            {
+                fs::copy(path, &output)?;
+                break;
+            }
+        }
+    }
+    if !output.try_exists()? {
+        ensure!(
+            !env::var("CARGO_NET_OFFLINE").is_ok_and(|s| s.eq_ignore_ascii_case("true")),
+            "Offline Cargo cache lacks reviewed {name}"
+        );
+        let mut curl = CommandSpec::tool("curl", folder, Duration::from_secs(20))?;
+        curl.command()
+            .args([
+                "--disable",
+                "--proto",
+                "=https",
+                "--fail",
+                "--silent",
+                "--show-error",
+                "--max-filesize",
+            ])
+            .arg(MAX_ARCHIVE.to_string())
+            .arg("--output")
+            .arg(&output)
+            .arg(format!("https://static.crates.io/crates/{package}/{name}"));
+        curl.run(run, &folder.join(format!("download-{package}")), &[])?
+            .require_success()?;
+    }
+    ensure!(
+        output.canonicalize()? == output
+            && output.metadata()?.len() <= MAX_ARCHIVE
+            && digest(&output)? == expected,
+        "Unverified Tokio archive {name}"
+    );
+    Ok(output)
+}
+
+pub(super) fn capture(
+    root: &Path,
+    folder: &Path,
+    compiler: &str,
+    run: &RunContext,
+) -> AnyhowResult<()> {
+    if !eligible(compiler) {
+        return Ok(());
+    }
+    let mut index = json!({"schema_version":1});
+    for (package, version, expected) in [
+        ("tokio", "1.53.3", TOKIO_ARCHIVE),
+        ("tokio-macros", "2.7.2", MACROS_ARCHIVE),
+    ] {
+        let path = archive(run, folder, package, version, expected)?;
+        index[package.replace('-', "_")] =
+            json!({"path":path.strip_prefix(root)?,"sha256":expected});
+    }
+    receipts::terminal(&folder.join("tokio-pin.json"), &index)
+}
+
 impl Proof {
-    /// Require a versioned explicit opt-in and both upstream publication archives.
+    /// A different host always requires ordinary, fully resolved expansion evidence.
     pub(super) fn discover(
         root: &Path,
         build: &Build,
         units: &Units,
+        folder: &Path,
     ) -> AnyhowResult<Option<Self>> {
-        let Some(relative) = env::var_os(OPT_IN) else {
-            return Ok(None);
-        };
-        if !build
-            .toolchain
-            .lines()
-            .any(|line| line == "host: aarch64-apple-darwin")
-            || !build
-                .toolchain
-                .lines()
-                .any(|line| line == "commit-hash: 58cf8f9c35b355199727627d07ae34a4e2846d67")
-        {
+        if !eligible(&build.toolchain) {
             return Ok(None);
         }
-        let path = checked_path(root, Path::new(&relative))?;
+        let relative = folder.strip_prefix(root)?.join("tokio-pin.json");
+        let path = checked_path(root, &relative)?;
         let bytes = bounded(&path)?;
         let archives: Index = serde_json::from_slice(&bytes)?;
         ensure!(
@@ -219,8 +310,9 @@ impl Proof {
         );
         let proof = Self {
             index: Artifact {
-                path: PathBuf::from(relative),
+                path: relative,
                 sha256: hash(&bytes),
+                bytes: Some(u64::try_from(bytes.len())?),
             },
             archives,
             macros_root: macros_root.clone(),
@@ -362,4 +454,22 @@ impl Proof {
 
 fn hash(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{eligible, PIN_COMPILER, PIN_HOST};
+    #[test]
+    fn only_the_exact_reviewed_host_and_compiler_can_use_the_tokio_specialization() {
+        assert!(eligible(&format!("{PIN_COMPILER}\n{PIN_HOST}\n")));
+        for value in [
+            format!("{PIN_COMPILER}\nhost: x86_64-apple-darwin"),
+            format!("{PIN_COMPILER}\nhost: aarch64-unknown-linux-gnu"),
+            format!("commit-hash: 0123456789\n{PIN_HOST}"),
+            format!("{PIN_COMPILER}\n{PIN_HOST}\nhost: another"),
+            format!("{PIN_COMPILER}\n{PIN_COMPILER}\n{PIN_HOST}"),
+        ] {
+            assert!(!eligible(&value), "{value}");
+        }
+    }
 }

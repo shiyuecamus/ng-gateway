@@ -1,7 +1,11 @@
 #![forbid(unsafe_code)]
-use crate::{architecture::compiler_audit, sdk::Action, verify::Check};
-use anyhow::{Context, Result as AnyhowResult};
-use build_artifacts::{BuildManifest, BuildOutput};
+use crate::{
+    architecture::compiler_audit,
+    sdk::Action,
+    verify::{execution::Interrupted, Check},
+};
+use anyhow::{ensure, Context, Result as AnyhowResult};
+use build_artifacts::{BuildManifest, BuildOutput, PackageInputs};
 use build_cohort::{BuildPublication, CohortKind, PublishedBuild};
 use build_inputs::BuildInputs;
 use clap::{Parser, Subcommand};
@@ -13,12 +17,15 @@ use std::{
     process::{Command, ExitCode},
 };
 
+use toml_edit::{DocumentMut, Item};
+
 mod architecture;
 mod build_artifacts;
 mod build_cohort;
 #[path = "../../ng-gateway-sdk/build_environment.rs"]
 mod build_environment;
 mod build_inputs;
+mod package;
 mod protocol_boundary;
 mod sdk;
 mod sdk_public_paths;
@@ -35,6 +42,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Prepare a pinned XSD backend or a private native package.
+    Package {
+        #[command(subcommand)]
+        command: package::Action,
+    },
     /// Validate engineering, system, deployment and performance contracts.
     Verify {
         #[command(subcommand)]
@@ -201,6 +213,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
 
     let result = match cli.command {
+        Commands::Package { command } => command.run(),
         Commands::Verify { command } => command.run(),
         Commands::Sdk { command } => command.run(),
         Commands::StageUi { dist_dir, out_dir } => workspace_root().and_then(|root| {
@@ -292,23 +305,14 @@ fn command_exit(result: AnyhowResult<()>) -> ExitCode {
         Ok(_) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("❌ Error: {:#}", e);
-            ExitCode::FAILURE
+            match e.downcast_ref::<Interrupted>() {
+                Some(Interrupted(signal)) if (1..=127).contains(signal) => {
+                    ExitCode::from(128 + *signal as u8)
+                }
+                _ => ExitCode::FAILURE,
+            }
         }
     }
-}
-
-fn run_verifier(script: &str, arguments: &[&str]) -> AnyhowResult<()> {
-    let root = workspace_root()?;
-    let status = Command::new("python3.13")
-        .arg("-B")
-        .env("NG_GATEWAY_VERIFIER", env::current_exe()?)
-        .arg(root.join("ng-gateway-xtask/verification").join(script))
-        .args(arguments)
-        .current_dir(root)
-        .status()
-        .with_context(|| format!("Launch verifier {script}"))?;
-    anyhow::ensure!(status.success(), "Verifier {script} failed with {status}");
-    Ok(())
 }
 
 /// Return the cargo-like command to use for building workspace crates.
@@ -567,14 +571,9 @@ fn build_command(args: BuildCommandArgs<'_>) -> AnyhowResult<()> {
         .collect::<Vec<_>>();
     packages.push("ng-gateway-bin".to_owned());
     packages.sort();
-    let context = serde_json::json!({
-        "schema": 1,
-        "packages": &packages,
-        "profile": args.profile,
-        "cargo_args": &cargo_args,
-        "ui_tree": ui_tree,
-    });
-    cmd.env("NG_GATEWAY_BUILD_CONTEXT", serde_json::to_string(&context)?);
+    let context =
+        build_cohort::sdk_context(&packages, args.profile, &cargo_args, ui_tree.as_deref())?;
+    cmd.env("NG_GATEWAY_BUILD_CONTEXT", context);
 
     // Add user-provided cargo arguments
     for arg in &cargo_args {
@@ -601,7 +600,29 @@ fn build_command(args: BuildCommandArgs<'_>) -> AnyhowResult<()> {
         }
     }
 
-    let output = BuildOutput::run(&mut cmd, &inputs, &packages, cross)?;
+    let mut output = BuildOutput::run(&mut cmd, &inputs, &packages, cross)?;
+    if args.cohort_path_file.is_some()
+        && args.profile == "release"
+        && args.kind != CohortKind::Host
+        && cargo_args
+            .iter()
+            .any(|flag| matches!(flag.as_str(), "--locked" | "--frozen"))
+    {
+        if let Some(tree) = ui_tree {
+            let verified = UiArtifactStore::new(ui_store, UiBuildLimits::from_environment()?)?
+                .object(tree.parse()?)?;
+            let sdk = sdk::contract::Contract::read(&workspace_root)?;
+            output.manifest.package = Some(PackageInputs {
+                target: extract_target_triple(&cargo_args),
+                packages,
+                ui_tree: verified.id.to_string(),
+                ui_embedded: output.embedded_ui,
+                cargo_lock_sha256: verify::abi::digest(&workspace_root.join("Cargo.lock"))?,
+                gateway_version: package::version::GatewayVersion::declared(&workspace_root)?,
+                sdk_version: sdk.version,
+            });
+        }
+    }
     let cohort = publication.publish(output, args.kind)?;
 
     println!();
@@ -739,50 +760,38 @@ fn clean_command(clean_all: bool) -> AnyhowResult<()> {
     Ok(())
 }
 
-/// Discover packages (drivers or plugins) in a directory
+/// Discover each actual package without silently ignoring unreadable or redirected manifests.
 fn discover_packages(base_dir: &Path) -> AnyhowResult<Vec<String>> {
-    let mut packages = Vec::new();
-
-    if !base_dir.exists() {
-        return Ok(packages);
-    }
-
-    let entries = fs::read_dir(base_dir)
-        .with_context(|| format!("Failed to read directory: {}", base_dir.display()))?;
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            let cargo_toml = path.join("Cargo.toml");
-            if cargo_toml.exists() {
-                // Read Cargo.toml to get package name
-                if let Ok(content) = fs::read_to_string(&cargo_toml) {
-                    if let Some(name) = extract_package_name(&content) {
-                        packages.push(name);
-                    }
-                }
-            }
+    let mut names = BTreeSet::new();
+    ensure!(
+        base_dir.canonicalize()? == base_dir,
+        "Redirected native package directory"
+    );
+    for entry in fs::read_dir(base_dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() && !entry.file_type()?.is_symlink() {
+            continue;
         }
-    }
-
-    packages.sort();
-    Ok(packages)
-}
-
-/// Extract package name from Cargo.toml content
-fn extract_package_name(content: &str) -> Option<String> {
-    for line in content.lines() {
-        let line = line.trim();
-        if line.starts_with("name") && line.contains('=') {
-            // Parse: name = "package-name"
-            let parts: Vec<&str> = line.split('=').collect();
-            if parts.len() == 2 {
-                let name = parts[1].trim().trim_matches('"').trim_matches('\'');
-                return Some(name.to_string());
-            }
+        let path = entry.path().join("Cargo.toml");
+        if !path.try_exists()? && !path.is_symlink() {
+            continue;
         }
+        ensure!(
+            path.is_file() && path.canonicalize()? == path,
+            "Redirected native package manifest"
+        );
+        let input = fs::read_to_string(&path)?.parse::<DocumentMut>()?;
+        let name = input
+            .get("package")
+            .and_then(|table| table.get("name"))
+            .and_then(Item::as_str)
+            .with_context(|| format!("No package identity in {}", path.display()))?;
+        ensure!(
+            names.insert(name.to_owned()),
+            "Duplicate native package {name}"
+        );
     }
-    None
+    Ok(names.into_iter().collect())
 }
 
 /// Deploy libraries matching a pattern to a destination directory
@@ -909,6 +918,7 @@ mod tests {
             records.push(ArtifactReceipt::capture(&opened, name.as_ref())?.0);
         }
         Ok(BuildManifest {
+            package: None,
             build_id: "a".repeat(64),
             artifacts: records,
         })

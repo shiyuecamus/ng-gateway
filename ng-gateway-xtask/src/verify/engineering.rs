@@ -1,0 +1,559 @@
+//! The normal gates borrow one current Release and never accept an externally supplied build directory.
+use super::{
+    abi::digest,
+    benchmarks,
+    bindings::{self, Gate},
+    cases, checkout,
+    command::GateReceipt,
+    coordinates,
+    evidence::{read_json, valid_hash},
+    execution::{storage::Scratch, Interrupted, RunContext},
+    gateway::driver,
+    native_cases::Catalogue,
+    profiles,
+    qualification::{self, Coverage, Scope},
+    quality_checks, receipts,
+    release::{
+        capture::{ReleaseSet, Selection},
+        inputs::Inputs,
+    },
+    retired::Libraries,
+    terminal::{self, ExitPolicy, ProcessFacts, TerminalState},
+    Comparison, Performance,
+};
+use crate::architecture::{
+    authored::{self, native_macro_test::capture as test_macros, Evidence, Inspection},
+    semantic_capture::Capture,
+};
+use anyhow::{ensure, Context, Result as AnyhowResult};
+use chrono::Utc;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeMap,
+    env,
+    fs::{self, File},
+    io::{self, BufWriter, Write},
+    path::Path,
+    time::Duration,
+};
+
+const FAILURE_DETAIL_CHARS: usize = 4096;
+
+/// Diagnostics are retained only while the current run owns its files.
+fn failure(error: &anyhow::Error) -> Value {
+    let mut status = json!({"state":"UNVERIFIED","detail":format!("{error:#}").chars().take(FAILURE_DETAIL_CHARS).collect::<String>()});
+    if let Some(Interrupted(signal)) = error.downcast_ref::<Interrupted>() {
+        status["state"] = json!("INTERRUPTED");
+        status["external_signal"] = json!(signal);
+    }
+    status
+}
+
+fn captured<T>(result: AnyhowResult<T>, destination: &mut Value) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(error) => {
+            *destination = failure(&error);
+            None
+        }
+    }
+}
+
+struct ReportWriter {
+    file: BufWriter<File>,
+    remaining: u64,
+}
+
+impl Write for ReportWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() as u64 > self.remaining {
+            return Err(io::Error::other("Oversized architecture report"));
+        }
+        let n = self.file.write(buf)?;
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+struct Batch<'a> {
+    root: &'a Path,
+    run: &'a RunContext,
+    base: &'a Path,
+    inputs: &'a Inputs,
+    release: &'a ReleaseSet,
+    verifier: &'a str,
+}
+
+impl Batch<'_> {
+    fn architecture(
+        &self,
+        dir: &Path,
+        strict: bool,
+        evidence: &Evidence<'_>,
+    ) -> AnyhowResult<Value> {
+        let path = dir.join("report.json");
+        let mut writer = ReportWriter {
+            file: BufWriter::new(File::create_new(&path)?),
+            remaining: 64 * 1024 * 1024,
+        };
+        let inspection = if strict {
+            Inspection::FunctionAudit {
+                json: true,
+                require_reviewed: true,
+            }
+        } else {
+            Inspection::Architecture { json: true }
+        };
+        let checked = authored::check(self.root, inspection, evidence, &mut writer);
+        writer.flush()?;
+        drop(writer);
+        if let Err(error) = checked {
+            if let Ok(report) = read_json::<Value>(&path) {
+                return Err(error).context(format!(
+                    "Architecture obligations: {}",
+                    qualification::unresolved(&report)
+                ));
+            }
+            return Err(error);
+        }
+        let report: Value = read_json(&path)?;
+        qualification::architecture(&report, strict)?;
+        Ok(report)
+    }
+
+    fn performance(&self, dir: &Path) -> AnyhowResult<Value> {
+        let path = self
+            .release
+            .roots
+            .intermediates
+            .join("foundation-performance/gateway/current-summary.json");
+        let initial = path.try_exists()?.then(|| digest(&path)).transpose()?;
+        Performance::Gateway.run(Some(Comparison::Foundation))?;
+        self.run.check_active()?;
+        let mut report: Value = read_json(&path)?;
+        ensure!(
+            initial.as_ref() != Some(&digest(&path)?)
+                && report["checkout"] == checkout::current(self.root)?
+                && report["toolchain"] == self.inputs.identity["toolchain"]
+                && report["cargo_lock_sha256"] == self.inputs.hashes["Cargo.lock"]
+                && report["source_sha256"] == self.inputs.identity["source_sha256"]
+                && report["verifier_sha256"] == self.inputs.identity["verifier_sha256"],
+            "Unbound or incomplete foundation comparison"
+        );
+        driver::inspect(self.root, Comparison::Foundation, &report)?;
+        let mut claims =
+            bindings::observations(self.root, &json!({"gate":"performance","observed":{}}))?;
+        ensure!(claims[1] == json!([]), "Missing performance observations");
+        report["source_items"] = claims[0].take();
+        report["scope"] = json!("paired_dynamic_host");
+        receipts::terminal(&dir.join("report.json"), &report)?;
+        Ok(report)
+    }
+
+    fn measure(&self, gate: Gate, evidence: &Evidence<'_>) -> AnyhowResult<Value> {
+        self.run.check_active()?;
+        let directory = self.base.join(gate.name());
+        fs::create_dir(&directory)?;
+        let before = Inputs::capture(self.root, self.run)?;
+        ensure!(
+            &before == self.inputs,
+            "Different inputs before {}",
+            gate.name()
+        );
+        let mut report = match gate {
+            Gate::Architecture | Gate::Audit => {
+                self.architecture(&directory, gate == Gate::Audit, evidence)?
+            }
+            Gate::Performance => self.performance(&directory)?,
+            Gate::Config | Gate::Contracts | Gate::System | Gate::Schema => {
+                let budget = self.run.bounded(Duration::from_secs(2400))?;
+                let report = cases::gate(gate, self.root, &directory, self.release, &budget)?;
+                receipts::terminal(&directory.join("report.json"), &report)?;
+                ensure!(
+                    report["build"] == self.release.identity
+                        && report["inputs_sha256"] == self.inputs.hashes
+                        && report["missing_source_scenarios"] == json!([])
+                        && report["remaining"] == json!([]),
+                    "Gate {} has stale inputs or open obligations: {}",
+                    gate.name(),
+                    qualification::unresolved(&report)
+                );
+                report
+            }
+        };
+        let path = directory.join("report.json");
+        let sha = digest(&path)?;
+        ensure!(
+            Coverage::deserialize(&report["coverage"])? == Coverage::Complete
+                && read_json::<Value>(&path)? == report,
+            "Changed or incomplete {} report",
+            gate.name()
+        );
+        let claims = qualification::claims(gate, &report)?;
+        let mut summary = json!({"command":gate.command(),"state":TerminalState::Passed,"exit_code":0,
+            "owner":gate,"coverage":Coverage::Complete,"scope":report["scope"],"report_sha256":sha,
+            "source_sha256":before.identity["source_sha256"],"release_sha256":self.release.identity["receipt_sha256"],
+            "verifier_sha256":self.verifier,"claims":claims});
+        if coordinates::suite(gate).is_some() {
+            summary["cases"] = coordinates::summarize(gate, &directory, &report)?;
+        }
+        match gate {
+            Gate::Architecture | Gate::Audit => {
+                for (family, rule) in [("FD", "FD004"), ("FD", "FD005"), ("RS", "RS007")] {
+                    let mut observation = report["family_reports"][family]["rules"][rule].take();
+                    ensure!(observation.is_object(), "No rule review for {rule}");
+                    observation["cases_qualified"] = json!(report["qualified_rule_ids"]
+                        .as_array()
+                        .is_some_and(|rules| rules.iter().any(|r| r == rule)));
+                    summary["rule_reviews"][rule] = observation;
+                }
+            }
+            Gate::System => {
+                for field in [
+                    "native_abi_layout",
+                    "retired_paths",
+                    "inv11_selected_path_witnesses",
+                ] {
+                    summary[field] = report[field].take();
+                }
+            }
+            Gate::Performance => {
+                summary["dirty"] = report["host_measurements"]["dirty"].clone();
+                summary["dirty"]["scales"] = summary["dirty"]["observations"].take();
+                summary["host_measurements"] = report["host_measurements"].take();
+            }
+            Gate::Config => {
+                summary["deployments"] = json!({"tests":report["tests"],"compose":report["compose"],"helm":report["helm"],"tools":report["tools"]});
+            }
+            Gate::Contracts => summary["schema_codegen"] = report["schema_codegen"].take(),
+            Gate::Schema => {}
+        }
+        self.release.verify(&BTreeMap::new())?;
+        ensure!(
+            digest(&path)? == sha && before == Inputs::capture(self.root, self.run)?,
+            "Changed inputs during {}",
+            gate.name()
+        );
+        receipts::terminal(&directory.join("gate.json"), &summary)?;
+        ensure!(
+            read_json::<Value>(&directory.join("gate.json"))? == summary,
+            "Replaced public gate result"
+        );
+        Ok(summary)
+    }
+}
+
+/// Read Cargo's command even when a later action failed to finish the Release.
+/// Only the original bounded output and its matching offset may explain a failure.
+struct WorkspaceCommand {
+    state: TerminalState,
+    producer: Value,
+    tests: Option<Value>,
+}
+
+impl WorkspaceCommand {
+    fn read(dir: &Path, source: &Value) -> AnyhowResult<Self> {
+        ensure!(valid_hash(source), "Missing workspace source identity");
+        let producer: Value = read_json(&dir.join("cargo-terminal.json"))?;
+        let state = ProcessFacts::deserialize(&producer)?.verdict(ExitPolicy::Command)?;
+        ensure!(
+            producer["state"] == serde_json::to_value(state)?,
+            "Release terminal contradicts the compiler process"
+        );
+        let tests = (state != TerminalState::Passed).then(|| {
+            Self::failed_tests(dir, source, &producer).unwrap_or_else(|error| failure(&error))
+        });
+        Ok(Self {
+            state,
+            producer,
+            tests,
+        })
+    }
+
+    fn failed_tests(dir: &Path, source: &Value, producer: &Value) -> AnyhowResult<Value> {
+        let original: Value = read_json(&dir.join("workspace-tests.json"))?;
+        let offset = original["test_stdout_start_bytes"]
+            .as_u64()
+            .context("Missing workspace output boundary")?;
+        ensure!(
+            original["cargo_terminal_sha256"] == digest(&dir.join("cargo-terminal.json"))?
+                && original["source_sha256"] == *source
+                && original["command_exit_code"] == producer["exit_code"]
+                && original["command_state"] == producer["state"]
+                && original["build_finished_success"] == true,
+            "Failed test output is from a different command"
+        );
+        let log = dir.join("cargo-test.stdout");
+        ensure!(
+            producer["log"]["sha256"] == digest(&log)?
+                && producer["log"]["bytes"] == log.metadata()?.len(),
+            "Changed failed test output"
+        );
+        Ok(terminal::read_tests(&log, offset)?.0)
+    }
+}
+
+/// Preserve a failed workspace's primary diagnosis independently from a later
+/// assembly error. A passed compiler command never certifies a missing build.
+pub(super) fn assembly_failure(
+    dir: &Path,
+    source: &Value,
+    error: anyhow::Error,
+    report: &mut Value,
+) -> anyhow::Error {
+    let mut unavailable = failure(&error);
+    unavailable["source_sha256"] = source.clone();
+    unavailable["cargo_events_sha256"] = Value::Null;
+    let mut primary = error;
+    if dir.join("cargo-terminal.json").is_file() {
+        match WorkspaceCommand::read(dir, source) {
+            Ok(command) => {
+                unavailable["exit_code"] = command.producer["exit_code"].clone();
+                unavailable["producer"] = command.producer;
+                if let Some(tests) = command.tests {
+                    let cases = tests["failed_cases"]
+                        .as_array()
+                        .and_then(|names| names.first())
+                        .and_then(Value::as_str);
+                    let detail = match cases {
+                        Some(name) => format!(
+                            "Release tests {} (including {})",
+                            command.state,
+                            name.chars().take(FAILURE_DETAIL_CHARS).collect::<String>()
+                        ),
+                        None => format!("Release command {}", command.state),
+                    };
+                    unavailable["assembly_failure"] = failure(&primary);
+                    unavailable["tests"] = tests;
+                    unavailable["state"] = json!(command.state);
+                    unavailable["detail"] = json!(detail);
+                    primary = primary.context(detail);
+                }
+            }
+            Err(read) => unavailable["command_readback"] = failure(&read),
+        }
+    }
+    *report = unavailable;
+    primary
+}
+
+/// A compiled workspace with failed tests is still useful for independent diagnostics.
+/// Keep the unsuccessful command and only parse the passed-suite inventory on success.
+pub(super) fn workspace_result(
+    dir: &Path,
+    identity: &Value,
+    ui_tree: &Value,
+    audit: &Value,
+) -> AnyhowResult<(TerminalState, Value)> {
+    let command = WorkspaceCommand::read(dir, &identity["source_sha256"])?;
+    let mut record = json!({"exit_code":command.producer["exit_code"],"state":command.state,
+        "source_sha256":identity["source_sha256"],"cargo_events_sha256":identity["cargo_events_sha256"],
+        "receipt_sha256":identity["receipt_sha256"],"ui_tree":ui_tree,"compiler_audit":audit});
+    if let Some(tests) = command.tests {
+        record["tests"] = tests;
+        record["producer"] = command.producer;
+    }
+    Ok((command.state, record))
+}
+
+fn record(
+    base: &Path,
+    root: &Path,
+    run: &RunContext,
+    target: &Path,
+    inputs: &Inputs,
+    scope: Scope,
+    report: &mut Value,
+) -> AnyhowResult<()> {
+    let tool = env::current_exe()?.canonicalize()?;
+    let verifier = digest(&tool)?;
+    report["verifier_sha256"] = json!(verifier);
+    if scope != Scope::Architecture {
+        report["benchmark_profiles"] = benchmarks::capture(
+            root,
+            target,
+            &base.join("benchmarks"),
+            inputs.identity["toolchain"]
+                .as_str()
+                .context("Missing compiler identity")?,
+            run,
+        )
+        .unwrap_or_else(|err| failure(&err));
+    }
+    run.check_active()?;
+    let dir = base.join("release");
+    fs::create_dir(&dir)?;
+    let release = match ReleaseSet::capture(root, &dir, target, run, inputs, Selection::Workspace) {
+        Ok(value) => value,
+        Err(error) => {
+            return Err(assembly_failure(
+                &dir,
+                &inputs.identity["source_sha256"],
+                error,
+                &mut report["release"],
+            ))
+        }
+    };
+    let (state, workspace) = workspace_result(
+        &dir,
+        &release.identity,
+        &inputs.external["ui_tree"],
+        &release.manifest["compiler_audit"],
+    )?;
+    report["release"] = workspace;
+    if state == TerminalState::Passed {
+        let mut build = super::compiled::capture(root, &release, run)?;
+        report["release"]["tests"] = build["totals"].take();
+        report["release"]["compiled"] = build["build"].take();
+        if scope.gates().contains(&Gate::System) {
+            report["release"]["compiled"]["consumer_libraries"] =
+                serde_json::to_value(Libraries::capture(root, &release)?)?;
+        }
+    }
+    let native = base.join("native");
+    fs::create_dir(&native)?;
+    let catalogue = captured(
+        Catalogue::capture(root, &release, &native, run),
+        &mut report["native_tests"],
+    );
+    if let Some(catalogue) = &catalogue {
+        report["native_tests"] = catalogue.summary.clone();
+    }
+    run.check_active()?;
+    let semantic = captured(
+        Capture::collect(root, run, &release, base),
+        &mut report["semantic_scopes"],
+    );
+    if let Some(proof) = &semantic {
+        report["semantic_scopes"] = proof.summary.clone();
+        report["release"]["units"] = proof.products.clone();
+    }
+    let mut macro_path = None;
+    if let (Some(catalogue), Some(capture)) = (&catalogue, &semantic) {
+        let folder = base.join("native-macros");
+        fs::create_dir(&folder)?;
+        match test_macros::collect(root, &release, run, capture, &catalogue.path, &folder) {
+            Ok((path, summary)) => {
+                macro_path = Some(path);
+                report["native_tests"]["test_macros"] = summary;
+            }
+            Err(error) => report["native_tests"]["test_macros"] = failure(&error),
+        }
+    }
+    run.check_active()?;
+    let profile_dir = base.join("legal-cargo");
+    let profile_proof = profiles::capture(root, &profile_dir, &release, run);
+    let profiles = profile_proof.is_ok().then_some(profile_dir.as_path());
+    report["cargo_profiles"] = profile_proof.unwrap_or_else(|err| failure(&err));
+    report["quality_checks"] =
+        quality_checks::capture(root, &base.join("quality-checks"), target, inputs, run)
+            .unwrap_or_else(|err| failure(&err));
+    run.check_active()?;
+    let mut evidence = Evidence {
+        semantic: semantic.as_ref(),
+        release: Some(&release),
+        profiles,
+        macros: macro_path.as_deref(),
+        catalogue: catalogue.as_ref().map(|v| v.path.as_path()),
+        contracts: None,
+    };
+    let batch = Batch {
+        root,
+        run,
+        base,
+        inputs,
+        release: &release,
+        verifier: &verifier,
+    };
+    let contracts = base.join(Gate::Contracts.name());
+    let mut originals = BTreeMap::new();
+    report["commands"] = qualification::collect(scope, |gate| {
+        let status = batch.measure(gate, &evidence).and_then(|row| {
+            let receipt = GateReceipt::capture(base, gate, &row)?;
+            ensure!(
+                originals.insert(gate.name(), receipt).is_none(),
+                "Duplicate original gate"
+            );
+            Ok(row)
+        });
+        if gate == Gate::Contracts && status.is_ok() {
+            evidence.contracts = Some(&contracts);
+        }
+        match &status {
+            Ok(_) => println!("Verified {}", gate.command()),
+            Err(error) => eprintln!(
+                "{} failed: {}",
+                gate.command(),
+                format!("{error:#}").chars().take(1024).collect::<String>()
+            ),
+        }
+        status
+    })?;
+    run.check_active()?;
+    report["gate_originals"] = serde_json::to_value(originals)?;
+    ensure!(verifier == digest(&tool)?, "Changed verifier program");
+    let after = Inputs::capture(root, run)?;
+    if after != *inputs {
+        report["input_changes"] = json!(["workspace, method or external inputs"]);
+        anyhow::bail!("Qualification inputs changed");
+    }
+    Ok(())
+}
+
+/// Publish failure and success through the same atomic path, after all owned scratch is gone.
+pub(super) fn capture(root: &Path, target: &Path, scope: Scope, path: &Path) -> AnyhowResult<()> {
+    let run = RunContext::install()?;
+    let scratch = Scratch::new(target)?;
+    let base = scratch.capture("qualification")?;
+    let inputs = Inputs::capture(root, &run)?;
+    let mut report = inputs.identity.clone();
+    report["schema_version"] = json!(qualification::VERSION);
+    report["suite"] = json!(scope);
+    report["at_utc"] = json!(Utc::now().to_rfc3339());
+    report["commands"] = json!(scope
+        .gates()
+        .iter()
+        .map(|gate| json!({"command":gate.command(),
+        "state":"NOT_RUN","coverage":"incomplete","exit_code":null}))
+        .collect::<Vec<_>>());
+    let result = record(&base, root, &run, target, &inputs, scope, &mut report);
+    if let Err(error) = &result {
+        report["failure"] = failure(error);
+    }
+    let cleanup = scratch.close();
+    if let Err(error) = &cleanup {
+        report["cleanup_error"] = json!(format!("{error:#}"));
+    }
+    let interruption = run.check_active();
+    if let Err(error) = &interruption {
+        report["interruption"] = failure(error);
+    }
+    let publication = (|| -> AnyhowResult<()> {
+        fs::create_dir_all(path.parent().context("Missing summary directory")?)?;
+        receipts::terminal(path, &report)?;
+        let raw: Value = read_json(path)?;
+        ensure!(raw == report, "Published summary changed");
+        if result.is_ok() && cleanup.is_ok() && interruption.is_ok() {
+            qualification::verify(root, &raw, &inputs.identity, scope)?;
+        }
+        Ok(())
+    })();
+    let mut primary = interruption.and(result);
+    for result in [cleanup, publication] {
+        if let Err(error) = result {
+            primary = match primary {
+                Ok(()) => Err(error),
+                Err(first) => Err(first).context(format!(
+                    "Additional retirement or publication failure: {error:#}"
+                )),
+            };
+        }
+    }
+    primary?;
+    run.check_active()
+}

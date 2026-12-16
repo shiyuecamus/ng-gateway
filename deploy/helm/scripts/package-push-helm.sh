@@ -8,11 +8,20 @@ DIST_DIR="$REPO_ROOT/target/helm-dist"
 
 # Configuration
 REGISTRY="${REGISTRY:-}" # e.g. oci://registry-1.docker.io/myuser
-PUSH="${PUSH:-true}"
-if [[ -n "${VERSION:-}" ]]; then
-  echo "Error: chart version overrides are not supported by the boot contract."
+PUSH="${PUSH:-false}"
+case "$PUSH" in true|false) ;; *) echo "PUSH must be true or false" >&2; exit 2 ;; esac
+release_args=()
+if [[ "$PUSH" == true ]]; then
+  tag="$(git -C "$REPO_ROOT" describe --tags --exact-match --match 'v[0-9]*' HEAD)"
+  release_args=(--release-tag "$tag")
+fi
+release="$(cd "$REPO_ROOT" && cargo run --quiet --locked -p ng-gateway-xtask -- package version ${release_args[@]+"${release_args[@]}"})"
+product="$(jq -er '.version' <<< "$release")"
+if [[ "${VERSION:-$product}" != "$product" ]]; then
+  echo "Expected the selected Gateway version $product" >&2
   exit 1
 fi
+VERSION="$product"
 
 # Proxy handling for Helm
 # Helm respects HTTP_PROXY, HTTPS_PROXY, and NO_PROXY env vars automatically.
@@ -30,37 +39,30 @@ if [[ -z "$REGISTRY" ]] && [[ "$PUSH" == "true" ]]; then
   exit 1
 fi
 
-echo "[init] Cleaning dist directory: $DIST_DIR"
-rm -rf "$DIST_DIR"
+chart_name="$(yq -er '.name' "$CHART_DIR/Chart.yaml")"
+chart_version="$(yq -er '.version' "$CHART_DIR/Chart.yaml")"
+test "$chart_name" = ng-gateway-chart
+test "$(yq -er '.appVersion' "$CHART_DIR/Chart.yaml")" = "$VERSION"
 mkdir -p "$DIST_DIR"
-
-echo "[lint] Linting chart..."
-helm lint "$CHART_DIR"
-
-echo "[package] Packaging boot chart..."
-helm package "$CHART_DIR" --destination "$DIST_DIR"
-
-PACKAGE_FILE=$(find "$DIST_DIR" -name "*.tgz" -type f | head -n 1)
-
-if [[ -z "$PACKAGE_FILE" ]]; then
-    echo "Error: Package file not found in $DIST_DIR"
-    exit 1
+PACKAGE_FILE="$DIST_DIR/$chart_name-$chart_version.tgz"
+if [[ -e "$PACKAGE_FILE" || -L "$PACKAGE_FILE" ]];then
+  echo "Refusing to replace $PACKAGE_FILE" >&2
+  exit 1
 fi
-
-echo "Found package: $PACKAGE_FILE"
-
-if [[ "$PUSH" == "true" ]]; then
-    echo "[push] Pushing to $REGISTRY..."
-    
-    # Check if registry is OCI
-    if [[ "$REGISTRY" == oci://* ]]; then
-        helm push "$PACKAGE_FILE" "$REGISTRY"
-    else
-        echo "Error: Only OCI registries (oci://...) are supported by this script for helm push."
-        exit 1
-    fi
-    
-    echo "[success] Chart pushed successfully."
-else
-    echo "[skip] Push skipped. Chart available at: $PACKAGE_FILE"
+helm lint "$CHART_DIR"
+helm package "$CHART_DIR" --destination "$DIST_DIR"
+test -f "$PACKAGE_FILE" && test ! -L "$PACKAGE_FILE"
+test "$(helm show chart "$PACKAGE_FILE" | yq -er '.version')" = "$chart_version"
+test "$(helm show chart "$PACKAGE_FILE" | yq -er '.appVersion')" = "$VERSION"
+if [[ "$PUSH" == true ]]; then
+  [[ "$REGISTRY" == oci://* ]] || { echo "An OCI registry is required" >&2; exit 1; }
+  destination="${REGISTRY%/}/$chart_name"
+  diagnostic="$(mktemp)"
+  trap 'rm -- "$diagnostic"' EXIT
+  if helm show chart "$destination" --version "$chart_version" >/dev/null 2>"$diagnostic" ||
+      ! grep -Eq 'MANIFEST_UNKNOWN|manifest unknown|: not found$' "$diagnostic"; then
+    echo "Could not establish that $destination:$chart_version is absent" >&2
+    exit 1
+  fi
+  helm push "$PACKAGE_FILE" "$REGISTRY"
 fi

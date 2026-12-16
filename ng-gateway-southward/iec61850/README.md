@@ -173,17 +173,13 @@ MMS 传输必须显式选择 `transport.kind: "tcp"` 或 `"tls"`，TLS 失败不
 ```sh
 cargo test -p ng-driver-iec61850 -p ng-proto-iec61850 --all-targets
 cargo clippy -p ng-driver-iec61850 -p ng-proto-iec61850 --all-targets -- -D warnings
-python3 ng-gateway-protocols/iec61850/tests/fixtures/run_mms_peer.py /tmp/ng-iec61850-independent-peer all
+NG_IEC61850_OPENSSL="$openssl3" cargo xtask verify fixtures --suite iec61850 --source "$reference_source"
 ```
 
-外部对端固定为 libIEC61850 v1.6.1 commit `a13961110b8238d2d8ea577c1fb7592ba3017ad8`，下载、构建和二进制均在产品仓库之外。脚本验证提交和源文件状态，显式执行 Ed1／Ed2／Ed2.1 的 RCB、GI、持续变化、双来源交错、健康扫描与半开故障，随后构建完整 release 宿主／插件队列，并逐版运行真实 Core 动态加载、GI／补丁、北向快照和断链失鲜测试；所有参考进程都须确认退出。测试仅通过公开的 libIEC61850 API 与真实 loopback TCP 互操作，没有把独立协议实现引入产品。
+`reference_source` 是仓库外干净的 libIEC61850 v1.6.1 检出，使用绝对路径并固定到 `a13961110b8238d2d8ea577c1fb7592ba3017ad8`。`openssl3` 指向本次选定的 OpenSSL 3 可执行文件。工具核对 Git 身份、源码和静态模型，在临时目录分别构建默认对端与 1、2 个并发调用槽的对端。每个窗口在 Ed1、Ed2 和 Ed2.1 分别验证轮询不越窗及最后控制槽保留，共 12 项。所有对端只监听回环地址，测试结束后回收进程和临时目录。
 
-脚本构建完成后，可在隔离宿主验收时前台运行：
+测试从 Cargo 实际编译事件选取可执行文件，逐一核对完整测试名，覆盖明确读写、隐藏目录、参数、报告预检、GI、分段、溢出和控制响应。Ed1 的固定发布端没有 `ResvTms` 字段，预算与启动检查使用隐式保留，双客户定时预约仅适用于 Ed2 和 Ed2.1。三个版次均执行错误预约拒绝测试。最后用同次构建的完整宿主、驱动和插件执行真实 Core 动态加载、断连失鲜及溢出后新 GI 恢复。
 
-```sh
-/tmp/ng-iec61850-independent-peer/mms-test-peer server 12002
-```
-
-该进程仅绑定 127.0.0.1；输出 `READY` 后可连接，使用 SIGTERM/SIGINT 停止。`server-hidden 12003` 模式拒绝 LD 目录访问，但允许具体变量的 GVA/Read，用于验证目录权限与绑定证据的区别。普通 `server` 模式对 `MMXU1` Read 明确拒绝，可验证逐点失鲜；测试脚本另用专门的 `server-stream-*` 进程提供真实报告变化流。
+单独排查时可以将 `cargo xtask verify prepare-peers --peer iec61850 --output "$private_output"` 生成的 `mms-peer` 用作受控对端。只在私有实验环境运行，等到输出 `READY` 后再连接。用 SIGTERM 或 SIGINT 停止并等待原进程退出。
 
 这些证据包括真实 Core 跨动态库的数据闭环和固定对端的控制互测，但不构成完整 ISO 9506／IEC 61850-8-1 条款符合性、客户 IED 的控制权限与保护逻辑验证、完整浏览器工程表单流程、目标硬件容量／7×24 验收或现场多厂家认证声明。客户 IED 的 PICS／PIXIT／TICS、CID／SCD 以及 ROC-RK3588 Ubuntu／10GE 实机仍需逐项验收。

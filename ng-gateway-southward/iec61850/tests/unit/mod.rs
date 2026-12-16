@@ -4459,7 +4459,7 @@ fn large_read_request(name: &str) -> Request<'_> {
 }
 
 #[tokio::test]
-#[ignore = "requires the fixed-commit external MMS peer; run with run_mms_peer.py"]
+#[ignore = "requires the fixed-commit external MMS peer via cargo xtask verify fixtures --suite iec61850"]
 async fn reference_peer_negotiated_window_holds_two_real_requests() -> AnyhowResult<()> {
     let target = peer()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -4558,7 +4558,7 @@ async fn reference_peer_negotiated_window_holds_two_real_requests() -> AnyhowRes
 }
 
 #[tokio::test]
-#[ignore = "requires the fixed-commit external MMS peer; run with run_mms_peer.py"]
+#[ignore = "requires the fixed-commit external MMS peer via cargo xtask verify fixtures --suite iec61850"]
 async fn reference_peer_cancelled_partial_send_cannot_reuse_its_association() -> AnyhowResult<()> {
     let target = peer()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -4646,7 +4646,7 @@ async fn reference_peer_cancelled_partial_send_cannot_reuse_its_association() ->
 }
 
 #[tokio::test]
-#[ignore = "requires the fixed-commit external MMS peer; run with run_mms_peer.py"]
+#[ignore = "requires the fixed-commit external MMS peer via cargo xtask verify fixtures --suite iec61850"]
 async fn reference_peer_reader_observes_close_while_writer_is_backpressured() -> AnyhowResult<()> {
     let target = peer()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -4745,7 +4745,7 @@ async fn reference_peer_reader_observes_close_while_writer_is_backpressured() ->
 }
 
 #[tokio::test]
-#[ignore = "requires the fixed-commit external MMS peer; run with run_mms_peer.py"]
+#[ignore = "requires the fixed-commit external MMS peer via cargo xtask verify fixtures --suite iec61850"]
 async fn reference_peer_two_poll_jobs_overlap_and_survive_reordered_responses() -> AnyhowResult<()>
 {
     let target = peer()?;
@@ -4835,7 +4835,7 @@ async fn reference_peer_two_poll_jobs_overlap_and_survive_reordered_responses() 
 }
 
 #[tokio::test]
-#[ignore = "requires the fixed-commit external MMS peer; run with run_mms_peer.py"]
+#[ignore = "requires the fixed-commit external MMS peer via cargo xtask verify fixtures --suite iec61850"]
 async fn reference_peer_one_poll_keeps_all_chunks_under_a_single_host_attempt() -> AnyhowResult<()>
 {
     let mut second =
@@ -4879,7 +4879,7 @@ async fn reference_peer_one_poll_keeps_all_chunks_under_a_single_host_attempt() 
 }
 
 #[tokio::test]
-#[ignore = "requires the fixed-commit external MMS peer; run with run_mms_peer.py"]
+#[ignore = "requires the fixed-commit external MMS peer via cargo xtask verify fixtures --suite iec61850"]
 async fn reference_peer_cancelled_poll_does_not_complete_or_block_another_ticket(
 ) -> AnyhowResult<()> {
     let target = peer()?;
@@ -5000,7 +5000,7 @@ async fn reference_peer_cancelled_poll_does_not_complete_or_block_another_ticket
 }
 
 #[tokio::test]
-#[ignore = "requires the fixed-commit external MMS peer; run with run_mms_peer.py"]
+#[ignore = "requires the fixed-commit external MMS peer via cargo xtask verify fixtures --suite iec61850"]
 async fn reference_peer_window_one_expires_queued_poll_without_transmitting_it() -> AnyhowResult<()>
 {
     let target = peer()?;
@@ -5797,6 +5797,15 @@ fn report_before_enable_write_bytes_is_rejected_then_retained_when_sent() -> Any
     Ok(())
 }
 
+/// The fixed Ed1 publisher has no ResvTms field. Timed reservation starts with the Ed2 model.
+fn buffered_reservation(edition: &str) -> Option<ReservationPolicy> {
+    match edition {
+        "ed1" => Some(ReservationPolicy::BrImplicitNoReservationField),
+        "ed2" | "ed21" => Some(ReservationPolicy::BrTimed { seconds: 60 }),
+        _ => None,
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires fixed-commit external Ed1/Ed2/Ed2.1 reporting peers"]
 async fn reference_peer_report_source_preflight_checks_actual_edition_capabilities(
@@ -5806,11 +5815,7 @@ async fn reference_peer_report_source_preflight_checks_actual_edition_capabiliti
         return Err(anyhow!("report preflight peer must use loopback"));
     }
     let edition = env::var("NG_IEC61850_PEER_EDITION")?;
-    let valid = match edition.as_str() {
-        "ed1" => ReservationPolicy::BrImplicitNoReservationField,
-        "ed2" | "ed21" => ReservationPolicy::BrTimed { seconds: 60 },
-        _ => return Err(anyhow!("unsupported report peer edition")),
-    };
+    let valid = buffered_reservation(&edition).context("unsupported report peer edition")?;
     report_source_preflight(address.port(), ReportKind::Buffered, valid).await??;
     report_source_preflight(
         address.port(),
@@ -5833,11 +5838,8 @@ async fn reference_peer_report_source_preflight_checks_actual_edition_capabiliti
 #[ignore = "requires fresh fixed-commit external Ed1/Ed2/Ed2.1 reporting peers"]
 async fn reference_peer_live_rcb_activation_keeps_early_reports_bound() -> AnyhowResult<()> {
     let edition = env::var("NG_IEC61850_PEER_EDITION")?;
-    let buffered_policy = match edition.as_str() {
-        "ed1" => ReservationPolicy::BrImplicitNoReservationField,
-        "ed2" | "ed21" => ReservationPolicy::BrTimed { seconds: 60 },
-        _ => return Err(anyhow!("unsupported report peer edition")),
-    };
+    let buffered_policy =
+        buffered_reservation(&edition).context("unsupported report peer edition")?;
     for (key, kind, policy) in [
         (
             "NG_IEC61850_ACTIVATION_BRCB_PEER_ADDR",
@@ -5998,11 +6000,8 @@ async fn reference_peer_live_rcb_activation_keeps_early_reports_bound() -> Anyho
 async fn reference_peer_report_stream_applies_changes_after_gi_and_stops_on_cancel(
 ) -> AnyhowResult<()> {
     let edition = env::var("NG_IEC61850_PEER_EDITION")?;
-    let buffered_policy = match edition.as_str() {
-        "ed1" => ReservationPolicy::BrImplicitNoReservationField,
-        "ed2" | "ed21" => ReservationPolicy::BrTimed { seconds: 60 },
-        _ => return Err(anyhow!("unsupported report stream peer edition")),
-    };
+    let buffered_policy =
+        buffered_reservation(&edition).context("unsupported report stream peer edition")?;
     let address: SocketAddr = env::var("NG_IEC61850_STREAM_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("report stream peer must use loopback"));
@@ -6230,11 +6229,8 @@ async fn reference_peer_segmented_brcb_gi_preserves_entry_identity_across_fragme
     if !address.ip().is_loopback() {
         return Err(anyhow!("segmented BRCB peer must use loopback"));
     }
-    let policy = match env::var("NG_IEC61850_PEER_EDITION")?.as_str() {
-        "ed1" => ReservationPolicy::BrImplicitNoReservationField,
-        "ed2" | "ed21" => ReservationPolicy::BrTimed { seconds: 60 },
-        _ => return Err(anyhow!("unsupported segmented BRCB peer edition")),
-    };
+    let policy = buffered_reservation(&env::var("NG_IEC61850_PEER_EDITION")?)
+        .context("unsupported segmented BRCB peer edition")?;
     let (handle, ingress) = segmented_report_handle(
         address.port(),
         ReportKind::Buffered,
@@ -6735,11 +6731,8 @@ async fn buffered_gi_segment_loss(
 #[ignore = "requires a separate fixed-commit BRCB peer for a real missing middle segment"]
 async fn reference_peer_missing_middle_brcb_gi_segment_never_admits_current() -> AnyhowResult<()> {
     let address: SocketAddr = env::var("NG_IEC61850_BRCB_MIDDLE_LOSS_ADDR")?.parse()?;
-    let policy = match env::var("NG_IEC61850_PEER_EDITION")?.as_str() {
-        "ed1" => ReservationPolicy::BrImplicitNoReservationField,
-        "ed2" | "ed21" => ReservationPolicy::BrTimed { seconds: 60 },
-        _ => return Err(anyhow!("unsupported buffered loss peer edition")),
-    };
+    let policy = buffered_reservation(&env::var("NG_IEC61850_PEER_EDITION")?)
+        .context("unsupported buffered loss peer edition")?;
     buffered_gi_segment_loss(address, policy, OmittedBrcbSegment::Middle).await
 }
 
@@ -6748,11 +6741,8 @@ async fn reference_peer_missing_middle_brcb_gi_segment_never_admits_current() ->
 async fn reference_peer_missing_final_brcb_gi_segment_expires_without_current() -> AnyhowResult<()>
 {
     let address: SocketAddr = env::var("NG_IEC61850_BRCB_FINAL_LOSS_ADDR")?.parse()?;
-    let policy = match env::var("NG_IEC61850_PEER_EDITION")?.as_str() {
-        "ed1" => ReservationPolicy::BrImplicitNoReservationField,
-        "ed2" | "ed21" => ReservationPolicy::BrTimed { seconds: 60 },
-        _ => return Err(anyhow!("unsupported buffered loss peer edition")),
-    };
+    let policy = buffered_reservation(&env::var("NG_IEC61850_PEER_EDITION")?)
+        .context("unsupported buffered loss peer edition")?;
     buffered_gi_segment_loss(address, policy, OmittedBrcbSegment::Final).await
 }
 
@@ -6767,11 +6757,8 @@ async fn reference_peer_real_brcb_buffer_overflow_ends_the_current_source() -> A
     if pid == 0 || pid == process::id() {
         return Err(anyhow!("overflow peer process identity is invalid"));
     }
-    let policy = match env::var("NG_IEC61850_PEER_EDITION")?.as_str() {
-        "ed1" => ReservationPolicy::BrImplicitNoReservationField,
-        "ed2" | "ed21" => ReservationPolicy::BrTimed { seconds: 60 },
-        _ => return Err(anyhow!("unsupported overflow peer edition")),
-    };
+    let policy = buffered_reservation(&env::var("NG_IEC61850_PEER_EDITION")?)
+        .context("unsupported overflow peer edition")?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let proxy_port = listener.local_addr()?.port();
     let (pause_sender, mut pause_receiver) = oneshot::channel::<()>();
@@ -7134,11 +7121,8 @@ async fn reference_peer_segmented_brcb_change_waits_for_the_final_network_fragme
 ) -> AnyhowResult<()> {
     let address: SocketAddr = env::var("NG_IEC61850_SEGMENT_BRCB_STREAM_PEER_ADDR")?.parse()?;
     let peer_pid = env::var("NG_IEC61850_SEGMENT_BRCB_STREAM_PEER_PID")?.parse()?;
-    let policy = match env::var("NG_IEC61850_PEER_EDITION")?.as_str() {
-        "ed1" => ReservationPolicy::BrImplicitNoReservationField,
-        "ed2" | "ed21" => ReservationPolicy::BrTimed { seconds: 60 },
-        _ => return Err(anyhow!("unsupported buffered stream peer edition")),
-    };
+    let policy = buffered_reservation(&env::var("NG_IEC61850_PEER_EDITION")?)
+        .context("unsupported buffered stream peer edition")?;
     segmented_change_waits_for_final_network_fragment(
         address,
         peer_pid,
@@ -7154,11 +7138,8 @@ async fn reference_peer_segmented_brcb_change_waits_for_the_final_network_fragme
 async fn reference_peer_two_rcbs_keep_the_first_source_live_during_the_second_gi(
 ) -> AnyhowResult<()> {
     let edition = env::var("NG_IEC61850_PEER_EDITION")?;
-    let buffered_policy = match edition.as_str() {
-        "ed1" => ReservationPolicy::BrImplicitNoReservationField,
-        "ed2" | "ed21" => ReservationPolicy::BrTimed { seconds: 60 },
-        _ => return Err(anyhow!("unsupported two-RCB peer edition")),
-    };
+    let buffered_policy =
+        buffered_reservation(&edition).context("unsupported two-RCB peer edition")?;
     let address: SocketAddr = env::var("NG_IEC61850_TWO_RCB_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("two-RCB peer must use loopback"));
@@ -7281,11 +7262,8 @@ async fn reference_peer_two_rcbs_keep_the_first_source_live_during_the_second_gi
 #[ignore = "requires a separate fixed-commit peer for the complete report owner"]
 async fn reference_peer_full_report_owner_stays_live_after_both_gi_baselines() -> AnyhowResult<()> {
     let edition = env::var("NG_IEC61850_PEER_EDITION")?;
-    let buffered_policy = match edition.as_str() {
-        "ed1" => ReservationPolicy::BrImplicitNoReservationField,
-        "ed2" | "ed21" => ReservationPolicy::BrTimed { seconds: 60 },
-        _ => return Err(anyhow!("unsupported report owner peer edition")),
-    };
+    let buffered_policy =
+        buffered_reservation(&edition).context("unsupported report owner peer edition")?;
     let address: SocketAddr = env::var("NG_IEC61850_OWNER_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("report owner peer must use loopback"));
@@ -7358,11 +7336,8 @@ async fn reference_peer_full_report_owner_stays_live_after_both_gi_baselines() -
 async fn reference_peer_rcb_health_reads_both_sources_while_reports_interleave() -> AnyhowResult<()>
 {
     let edition = env::var("NG_IEC61850_PEER_EDITION")?;
-    let buffered_policy = match edition.as_str() {
-        "ed1" => ReservationPolicy::BrImplicitNoReservationField,
-        "ed2" | "ed21" => ReservationPolicy::BrTimed { seconds: 60 },
-        _ => return Err(anyhow!("unsupported RCB health peer edition")),
-    };
+    let buffered_policy =
+        buffered_reservation(&edition).context("unsupported RCB health peer edition")?;
     let address: SocketAddr = env::var("NG_IEC61850_HEALTH_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("RCB health peer must use loopback"));
@@ -7447,11 +7422,8 @@ async fn reference_peer_rcb_health_reads_both_sources_while_reports_interleave()
 #[ignore = "requires a separate fixed-commit peer and a downstream-loss TCP proxy"]
 async fn reference_peer_silent_half_open_expires_the_rcb_health_read() -> AnyhowResult<()> {
     let edition = env::var("NG_IEC61850_PEER_EDITION")?;
-    let buffered_policy = match edition.as_str() {
-        "ed1" => ReservationPolicy::BrImplicitNoReservationField,
-        "ed2" | "ed21" => ReservationPolicy::BrTimed { seconds: 60 },
-        _ => return Err(anyhow!("unsupported health-loss peer edition")),
-    };
+    let buffered_policy =
+        buffered_reservation(&edition).context("unsupported health-loss peer edition")?;
     let target: SocketAddr = env::var("NG_IEC61850_HEALTH_LOSS_PEER_ADDR")?.parse()?;
     if !target.ip().is_loopback() {
         return Err(anyhow!("health-loss peer must use loopback"));
@@ -7629,11 +7601,8 @@ async fn reference_peer_silent_half_open_expires_the_rcb_health_read() -> Anyhow
 async fn reference_peer_report_supervisor_connects_only_after_all_host_gi_receipts(
 ) -> AnyhowResult<()> {
     let edition = env::var("NG_IEC61850_PEER_EDITION")?;
-    let buffered_policy = match edition.as_str() {
-        "ed1" => ReservationPolicy::BrImplicitNoReservationField,
-        "ed2" | "ed21" => ReservationPolicy::BrTimed { seconds: 60 },
-        _ => return Err(anyhow!("unsupported report readiness peer edition")),
-    };
+    let buffered_policy =
+        buffered_reservation(&edition).context("unsupported report readiness peer edition")?;
     let address: SocketAddr = env::var("NG_IEC61850_READY_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("report readiness peer must use loopback"));
@@ -7662,11 +7631,8 @@ async fn reference_peer_report_supervisor_connects_only_after_all_host_gi_receip
 #[ignore = "requires a separate fixed-commit peer for failed report startup"]
 async fn reference_peer_rejected_second_gi_never_publishes_connected() -> AnyhowResult<()> {
     let edition = env::var("NG_IEC61850_PEER_EDITION")?;
-    let buffered_policy = match edition.as_str() {
-        "ed1" => ReservationPolicy::BrImplicitNoReservationField,
-        "ed2" | "ed21" => ReservationPolicy::BrTimed { seconds: 60 },
-        _ => return Err(anyhow!("unsupported rejected-GI peer edition")),
-    };
+    let buffered_policy =
+        buffered_reservation(&edition).context("unsupported rejected-GI peer edition")?;
     let address: SocketAddr = env::var("NG_IEC61850_REJECT_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("rejected-GI peer must use loopback"));
@@ -7719,11 +7685,8 @@ async fn reference_peer_rejected_second_gi_never_publishes_connected() -> Anyhow
 #[ignore = "requires a separate fixed-commit peer for the aggregate startup deadline"]
 async fn reference_peer_report_startup_deadline_joins_without_connected() -> AnyhowResult<()> {
     let edition = env::var("NG_IEC61850_PEER_EDITION")?;
-    let buffered_policy = match edition.as_str() {
-        "ed1" => ReservationPolicy::BrImplicitNoReservationField,
-        "ed2" | "ed21" => ReservationPolicy::BrTimed { seconds: 60 },
-        _ => return Err(anyhow!("unsupported startup-deadline peer edition")),
-    };
+    let buffered_policy =
+        buffered_reservation(&edition).context("unsupported startup-deadline peer edition")?;
     let address: SocketAddr = env::var("NG_IEC61850_TIMEOUT_PEER_ADDR")?.parse()?;
     if !address.ip().is_loopback() {
         return Err(anyhow!("startup-deadline peer must use loopback"));
@@ -7919,7 +7882,7 @@ async fn reference_peer_mixed_editions_report_preflight_is_isolated() -> AnyhowR
 }
 
 #[tokio::test]
-#[ignore = "requires all three fixed-commit external Edition peers; run with run_mms_peer.py"]
+#[ignore = "requires all three fixed-commit external Edition peers via cargo xtask verify fixtures --suite iec61850"]
 async fn reference_peer_mixed_editions_have_independent_live_associations() -> AnyhowResult<()> {
     let addresses = [
         env::var("NG_IEC61850_PEER_ED1_ADDR")?,
@@ -9052,7 +9015,7 @@ where
 }
 
 #[tokio::test]
-#[ignore = "requires the fixed-commit external report peer; run with run_mms_peer.py"]
+#[ignore = "requires the fixed-commit external report peer via cargo xtask verify fixtures --suite iec61850"]
 async fn reference_peer_report_before_enable_response_keeps_write_correlated() -> AnyhowResult<()> {
     let target: SocketAddr = env::var("NG_IEC61850_REPORT_PEER_ADDR")?.parse()?;
     if !target.ip().is_loopback() {
@@ -9752,8 +9715,11 @@ async fn reference_peer_report_pending_budget_precedes_projection_and_connected(
 {
     let address: SocketAddr = env::var("NG_IEC61850_READY_PEER_ADDR")?.parse()?;
     assert!(address.ip().is_loopback());
-    let (mut context, ingress) =
-        two_source_report_context(address.port(), ReservationPolicy::BrTimed { seconds: 60 })?;
+    let (mut context, ingress) = two_source_report_context(
+        address.port(),
+        buffered_reservation(&env::var("NG_IEC61850_PEER_EDITION")?)
+            .context("unsupported report budget peer edition")?,
+    )?;
     let budget = {
         let root = ByteBudget::control_bytes().expect("test root layout");
         ByteBudget::try_new(root.checked_add(0).expect("test quota total"))
@@ -9815,8 +9781,11 @@ async fn reference_peer_report_global_staging_credit_lives_until_native_owner_st
 ) -> AnyhowResult<()> {
     let address: SocketAddr = env::var("NG_IEC61850_READY_PEER_ADDR")?.parse()?;
     assert!(address.ip().is_loopback());
-    let (context, ingress) =
-        two_source_report_context(address.port(), ReservationPolicy::BrTimed { seconds: 60 })?;
+    let (context, ingress) = two_source_report_context(
+        address.port(),
+        buffered_reservation(&env::var("NG_IEC61850_PEER_EDITION")?)
+            .context("unsupported report budget peer edition")?,
+    )?;
     let budget = context.pending_ingress.clone();
     assert_eq!(
         budget.used_bytes(),

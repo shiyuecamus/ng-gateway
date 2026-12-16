@@ -1,6 +1,6 @@
 [package]
 name = "ng-driver-cjt188"
-version = "0.0.0-boot"
+version.workspace = true
 edition = "2021"
 publish = false
 rust-version = { workspace = true }
@@ -29,6 +29,9 @@ arc-swap = { version = "1.9.2" }
 
 [dev-dependencies]
 tracing-subscriber = { version = "0.3.23" }
+
+[dev-dependencies.ng-gateway-test-support]
+path = "../../tests/support"
 
 [lints]
 workspace = true

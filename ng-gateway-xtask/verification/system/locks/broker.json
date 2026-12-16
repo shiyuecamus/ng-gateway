@@ -1,0 +1,92 @@
+{
+  "schema_version": 1,
+  "role": "broker",
+  "python": "3.13.13",
+  "abi": "cp313",
+  "packages": {
+    "certifi": {
+      "version": "2026.7.22",
+      "wheels": {
+        "any": {
+          "name": "certifi-2026.7.22-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/0b/a7/71ac2cff56fec219ed242bb11b8efb69fcc4bec75db06fb7bfe35de520e6/certifi-2026.7.22-py3-none-any.whl",
+          "sha256": "62f22742b58a1a33014a2b6b706588a8d7e2a88ae7bd1a6ebe8c992928483775",
+          "bytes": 136983
+        }
+      }
+    },
+    "kafka-python": {
+      "version": "2.3.2",
+      "wheels": {
+        "any": {
+          "name": "kafka_python-2.3.2-py2.py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/4f/db/cfe23cfacc9aabeef59e349aa6c2738d195df1d56ccf8c31362abdd68ddb/kafka_python-2.3.2-py2.py3-none-any.whl",
+          "sha256": "e8a5e6f2c4ce13a8041669337038d5125e0e09e6d6f0911902ae5939e5b9595e",
+          "bytes": 326623,
+          "modules": {
+            "kafka/__init__.py": "e1dbc7299031983ff8b5f279c067115765fbf2f3dc9bcbec528a9c7942debe30",
+            "kafka/consumer/group.py": "1081d147b57a882771f6b2ac602c869f9d55cfc13dd229d5d556c51d1d0fbc7d"
+          }
+        }
+      }
+    },
+    "lz4": {
+      "version": "4.4.5",
+      "wheels": {
+        "aarch64-apple-darwin": {
+          "name": "lz4-4.4.5-cp313-cp313-macosx_11_0_arm64.whl",
+          "url": "https://files.pythonhosted.org/packages/8f/3f/ea3334e59de30871d773963997ecdba96c4584c5f8007fd83cfc8f1ee935/lz4-4.4.5-cp313-cp313-macosx_11_0_arm64.whl",
+          "sha256": "b424df1076e40d4e884cfcc4c77d815368b7fb9ebcd7e634f937725cd9a8a72a",
+          "bytes": 207163
+        },
+        "x86_64-unknown-linux-gnu": {
+          "name": "lz4-4.4.5-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl",
+          "url": "https://files.pythonhosted.org/packages/d2/fb/ba9256c48266a09012ed1d9b0253b9aa4fe9cdff094f8febf5b26a4aa2a2/lz4-4.4.5-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl",
+          "sha256": "451039b609b9a88a934800b5fc6ee401c89ad9c175abf2f4d9f8b2e4ef1afc64",
+          "bytes": 1368257
+        },
+        "aarch64-unknown-linux-gnu": {
+          "name": "lz4-4.4.5-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl",
+          "url": "https://files.pythonhosted.org/packages/89/d1/f1d259352227bb1c185288dd694121ea303e43404aa77560b879c90e7073/lz4-4.4.5-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl",
+          "sha256": "533298d208b58b651662dd972f52d807d48915176e5b032fb4f8c3b6f5fe535c",
+          "bytes": 1279639
+        }
+      }
+    },
+    "pulsar-client": {
+      "version": "3.8.0",
+      "wheels": {
+        "aarch64-apple-darwin": {
+          "name": "pulsar_client-3.8.0-cp313-cp313-macosx_13_0_universal2.whl",
+          "url": "https://files.pythonhosted.org/packages/51/9b/ee606900d2e5177d02c623de92636d15e29c201f6de02930219e73c42635/pulsar_client-3.8.0-cp313-cp313-macosx_13_0_universal2.whl",
+          "sha256": "6a5fbbe3e45aa3edcad98330f6532725acba0b980fa7f329789625adcb932dd9",
+          "bytes": 9412154,
+          "modules": {
+            "_pulsar.cpython-313-darwin.so": "4105a0693221f7c79b50cc67c682083d31f06803ab6360ede0b51c7c532aafdc",
+            "pulsar/__init__.py": "712e3db843659b180952a57d037831ec0a14608cf6ba76226f0e745e8eca09e6"
+          }
+        },
+        "x86_64-unknown-linux-gnu": {
+          "name": "pulsar_client-3.8.0-cp313-cp313-manylinux_2_28_x86_64.whl",
+          "url": "https://files.pythonhosted.org/packages/f8/62/73a6370e7e03f3fb0a29ec907bbfce9eed58ff5a48f13f0adaa8c900ca17/pulsar_client-3.8.0-cp313-cp313-manylinux_2_28_x86_64.whl",
+          "sha256": "82eda7a363d3489493327eb0ada9b9bc017739e176b7507b3c367a65539cecf4",
+          "bytes": 6590845,
+          "modules": {
+            "_pulsar.cpython-313-x86_64-linux-gnu.so": "36f45571e6f72f366e9080f1c186248ed27688d579de7fb021d04241289a7abc",
+            "pulsar/__init__.py": "712e3db843659b180952a57d037831ec0a14608cf6ba76226f0e745e8eca09e6"
+          }
+        },
+        "aarch64-unknown-linux-gnu": {
+          "name": "pulsar_client-3.8.0-cp313-cp313-manylinux_2_28_aarch64.whl",
+          "url": "https://files.pythonhosted.org/packages/e5/b3/b95c472b75c3f479abaf6a8c6de7fa27e6f375fc6b6d249e0da40302b10f/pulsar_client-3.8.0-cp313-cp313-manylinux_2_28_aarch64.whl",
+          "sha256": "76a8d92f2ae55b5b675ced4b4a53ec23ef5adf390c12ed9f1a5df8399c2d2cc0",
+          "bytes": 6671478,
+          "modules": {
+            "_pulsar.cpython-313-aarch64-linux-gnu.so": "a965f1ba0f42433535cfed48f99e2c0b7c534f55f9a5b6ac8ac660a4646a8c9f",
+            "pulsar/__init__.py": "712e3db843659b180952a57d037831ec0a14608cf6ba76226f0e745e8eca09e6"
+          }
+        }
+      }
+    }
+  }
+}

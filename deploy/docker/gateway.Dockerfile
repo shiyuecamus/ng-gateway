@@ -65,6 +65,7 @@ RUN ls -lh /app/ng-gateway-ui/apps/web-antd/dist/ || (echo "Build failed: dist d
 # This base image is reused by planner/cacher/builder to avoid repeating apt installs
 # ==============================================================================
 FROM rust:${RUST_VERSION} AS build-base
+ARG CARGO_BUILD_JOBS=2
 
 ARG HTTP_PROXY
 ARG HTTPS_PROXY
@@ -88,7 +89,7 @@ RUN apt-get update && \
       # Keep perl available (commonly required by OpenSSL source build toolchain).
       perl \
       cmake \
-      python3 && \
+      curl && \
     rm -rf /var/lib/apt/lists/*
 
 # Install cargo-chef once in the shared build base to avoid repeating it per stage.
@@ -132,6 +133,10 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # STAGE 3: Builder - Build and stage the application and modules
 # ==============================================================================
 FROM build-base AS builder
+ARG TARGETARCH
+ARG CARGO_BUILD_JOBS=2
+ARG XSD_VALIDATOR_SOURCE_ARCHIVE
+ARG XSD_VALIDATOR_CMAKE_TOOLCHAIN
 WORKDIR /app
 
 # Copy entire workspace (stable + simple).
@@ -160,20 +165,21 @@ RUN workdir="$(mktemp -d)" && \
     -- --locked && \
     IFS= read -r cohort < "$workdir/cohort" && \
     target="$(rustc -vV | sed -n 's/^host: //p')" && \
-    python3 -B scripts/stage-build-cohort.py \
-      --source "$cohort" --output /app/gateway-release --target "${target}"
-
-# Stage and verify the target validator alongside the host and modules.
-RUN target="$(rustc -vV | sed -n 's/^host: //p')" && \
-    python3 -B scripts/build-xsd-validator.py --target "${target}" \
-      --output /app/gateway-release/libexec --cache-dir /app/target/xsd-runtime/build && \
+    case "${TARGETARCH}:${target}" in amd64:x86_64-unknown-linux-gnu|arm64:aarch64-unknown-linux-gnu) ;; *) exit 1 ;; esac && \
+    set -- package stage --cohort "$cohort" --kind full \
+      --output /app/gateway-release --target "$target" --cache-dir "/app/target/xsd-validator/$target/build" && \
+    if [ -n "$XSD_VALIDATOR_SOURCE_ARCHIVE" ]; then set -- "$@" --source-archive "$XSD_VALIDATOR_SOURCE_ARCHIVE"; fi && \
+    if [ -n "$XSD_VALIDATOR_CMAKE_TOOLCHAIN" ]; then set -- "$@" --cmake-toolchain "$XSD_VALIDATOR_CMAKE_TOOLCHAIN"; fi && \
+    cargo xtask "$@" && \
     /bin/bash deploy/linux/scripts/runtime/verify-builtin.sh --package-only /app/gateway-release
 
 # Build the SDK reference independently so only its two modules enter its release cohort.
 FROM build-base AS sdk-reference-builder
 ARG TARGETARCH
 ARG SDK_VERSION
-ARG CARGO_BUILD_JOBS
+ARG CARGO_BUILD_JOBS=2
+ARG XSD_VALIDATOR_SOURCE_ARCHIVE
+ARG XSD_VALIDATOR_CMAKE_TOOLCHAIN
 WORKDIR /app
 COPY . .
 COPY --from=ui-builder /app/ng-gateway-ui/apps/web-antd/dist/ /tmp/ng-ui-dist/
@@ -182,17 +188,34 @@ ENV RUSTFLAGS="-C strip=symbols"
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,id=ng-gateway-sdk-reference-${TARGETARCH},target=/app/target,sharing=locked \
-    python3 -c 'import os, tomllib; v=tomllib.load(open("ng-gateway-sdk/Cargo.toml","rb"))["package"]["version"]; raise SystemExit(v != os.environ["SDK_VERSION"])' && \
+    test -n "$SDK_VERSION" && \
+    workdir="$(mktemp -d)" && trap 'rm -r -- "$workdir"' EXIT && \
     cargo xtask stage-ui --dist-dir /tmp/ng-ui-dist --out-dir ng-gateway-web/ui-dist && \
     cargo xtask verify-ui --dir ng-gateway-web/ui-dist && \
     cargo xtask build --sdk-reference --profile release --without-ui --no-deploy \
-      --cohort-path-file /tmp/sdk-reference-cohort -- --locked && \
-    IFS= read -r cohort < /tmp/sdk-reference-cohort && \
+      --cohort-path-file "$workdir/cohort" -- --locked && \
+    IFS= read -r cohort < "$workdir/cohort" && \
     target="$(rustc -vV | sed -n 's/^host: //p')" && \
-    python3 -B scripts/stage-build-cohort.py --sdk-reference \
-      --source "$cohort" --output /app/sdk-reference-release --target "${target}" && \
-    python3 -B scripts/build-xsd-validator.py --target "${target}" \
-      --output /app/sdk-reference-release/libexec --cache-dir /app/target/xsd-runtime/build
+    case "${TARGETARCH}:${target}" in amd64:x86_64-unknown-linux-gnu|arm64:aarch64-unknown-linux-gnu) ;; *) exit 1 ;; esac && \
+    set -- package stage --cohort "$cohort" --kind sdk-reference --sdk-version "$SDK_VERSION" \
+      --output /app/sdk-reference-release --target "$target" --cache-dir "/app/target/xsd-validator/$target/build" && \
+    if [ -n "$XSD_VALIDATOR_SOURCE_ARCHIVE" ]; then set -- "$@" --source-archive "$XSD_VALIDATOR_SOURCE_ARCHIVE"; fi && \
+    if [ -n "$XSD_VALIDATOR_CMAKE_TOOLCHAIN" ]; then set -- "$@" --cmake-toolchain "$XSD_VALIDATOR_CMAKE_TOOLCHAIN"; fi && \
+    cargo xtask "$@"
+
+# This disposable test output is never inherited by a distribution image.
+FROM sdk-reference-builder AS systemd-probe-builder
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,id=ng-gateway-sdk-reference-${TARGETARCH},target=/app/target,sharing=locked \
+    cargo build --locked -j "$CARGO_BUILD_JOBS" -p ng-gateway-verification-peer --bin ng-gateway-verification-peer && \
+    install -m 0500 target/debug/ng-gateway-verification-peer /app/service-probe
+
+FROM scratch AS systemd-verification
+COPY --from=systemd-probe-builder /app/service-probe /ng-gateway-verification-peer
+COPY --from=sdk-reference-builder /app/sdk-reference-release/bin/ng-gateway-bin /ng-gateway-bin
+COPY --from=sdk-reference-builder /app/sdk-reference-release/libexec/xmllint /xmllint
+COPY deploy/linux/systemd/ng-gateway.service /ng-gateway.service
 
 FROM ${BASE_IMAGE} AS sdk-reference
 ARG SDK_VERSION
@@ -203,8 +226,9 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=sdk-reference-builder /app/sdk-reference-release/ ./
-COPY deploy/docker/resources/sdk-reference.toml /app/gateway.toml
-COPY LICENSE /app/LICENSE
+# The SDK operator may run as a non-root UID even when the build context has a private umask.
+COPY --chmod=0644 deploy/docker/resources/sdk-reference.toml /app/gateway.toml
+COPY --chmod=0644 LICENSE /app/LICENSE
 EXPOSE 5678
 CMD ["./bin/ng-gateway-bin", "--config", "/app/gateway.toml"]
 
@@ -213,6 +237,8 @@ CMD ["./bin/ng-gateway-bin", "--config", "/app/gateway.toml"]
 # This stage copies the compiled binary and drivers into a minimal base image
 # ==============================================================================
 FROM ${BASE_IMAGE} AS runtime
+ARG GATEWAY_VERSION
+LABEL org.opencontainers.image.version="${GATEWAY_VERSION}"
 
 ARG HTTP_PROXY
 ARG HTTPS_PROXY
@@ -251,6 +277,9 @@ COPY deploy/docker/resources/gateway.toml /app/gateway.toml
 
 # Copy only a verified immutable filesystem resource source.
 COPY --from=builder /app/ng-gateway-web/ui-dist/ /app/ui/
+
+# Check the actual executable before exporting any runtime image.
+RUN test -n "$GATEWAY_VERSION" && test "$(./ng-gateway-bin --version)" = "ng-gateway $GATEWAY_VERSION"
 
 # Set environment variables
 ENV RUST_LOG=info

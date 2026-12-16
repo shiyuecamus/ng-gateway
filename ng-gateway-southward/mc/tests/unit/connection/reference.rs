@@ -1,8 +1,9 @@
-//! Actual session I/O against an independent Mitsubishi-manual-based Python memory peer.
+//! Actual MC sessions with VirtualMelsecR and the limited manual 1E / long-record adapter.
 
 use super::*;
 use crate::value_codec::McCodec;
 use ng_gateway_models::value::{data_type::DataType, NGValue};
+use ng_gateway_test_support::peer::ScriptPeer;
 use ng_proto_mc::{
     device::{Address, Addressing},
     frame::Format,
@@ -10,7 +11,6 @@ use ng_proto_mc::{
 };
 use serde_json::Value;
 use std::{
-    env,
     error::Error,
     io::{Error as IoError, Result as StdResult},
     process::Stdio,
@@ -316,7 +316,7 @@ async fn nondefault_four_e_byte_admission_expires_before_wire_then_recovers() ->
 }
 
 #[tokio::test]
-#[ignore = "requires NG_MC_REFERENCE_PEER pointing to the independent vendor-manual Python peer"]
+#[ignore = "requires the source-pinned MC server and bounded 1E reference"]
 async fn vendor_peer_actual_collection_writes_long_services_rejection_and_joined_shutdown(
 ) -> TestResult {
     for (format, addressing) in [
@@ -326,9 +326,13 @@ async fn vendor_peer_actual_collection_writes_long_services_rejection_and_joined
         (Format::ThreeE, Addressing::Extended),
         (Format::FourE, Addressing::Extended),
     ] {
-        let fixture = env::var("NG_MC_REFERENCE_PEER")?;
-        let mut child: Child = Command::new("python3")
-            .args(["-u", &fixture])
+        let family = match format {
+            Format::OneE => "1e",
+            Format::ThreeE => "3e",
+            Format::FourE => "4e",
+        };
+        let mut child: Child = Command::from(ScriptPeer::Mc.command(env!("CARGO_MANIFEST_DIR"))?)
+            .args(["--frame", family])
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .kill_on_drop(true)
@@ -508,6 +512,31 @@ async fn vendor_peer_actual_collection_writes_long_services_rejection_and_joined
             .await??
             .success());
         let output = output_owner.await??;
+        let records = output
+            .lines()
+            .filter_map(|line| line.strip_prefix("EVENT "))
+            .map(serde_json::from_str::<Value>)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert!(!records.is_empty());
+        assert!(records.iter().all(|row| row["family"] == family
+            && row["requestHex"]
+                .as_str()
+                .is_some_and(|raw| !raw.is_empty())
+            && row["responseHex"]
+                .as_str()
+                .is_some_and(|raw| !raw.is_empty())));
+        assert_eq!(records.iter().filter(|row| row["status"] != 0).count(), 1);
+        assert!(records
+            .iter()
+            .any(|row| row["command"] == 0x0401 && row["status"] == 0));
+        assert!(records.iter().any(
+            |row| matches!(row["command"].as_u64(), Some(0x1401 | 0x1402)) && row["status"] == 0
+        ));
+        if format != Format::OneE {
+            assert!(records
+                .iter()
+                .any(|row| row["implementation"] == "virtualmelsecr" && row["status"] == 0));
+        }
         let final_line = output
             .lines()
             .find_map(|line| line.strip_prefix("FINAL "))
@@ -522,10 +551,7 @@ async fn vendor_peer_actual_collection_writes_long_services_rejection_and_joined
         }
         println!(
             "MC independent profile {format:?}/{addressing:?} PASS: {} requests; {final_line}",
-            output
-                .lines()
-                .filter(|line| line.starts_with("EVENT "))
-                .count()
+            records.len()
         );
     }
     Ok(())

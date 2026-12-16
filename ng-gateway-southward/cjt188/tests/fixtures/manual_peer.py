@@ -16,6 +16,14 @@ p.add_argument('--profile', choices=['standard2004', 'standard2018', 'yiduWaterV
 p.add_argument('--stdio-stop', action='store_true')
 p.add_argument('--fault', choices=['normal', 'exception', 'sequence', 'cipher', 'field-bcd', 'trailing', 'markers'], default='normal')
 a = p.parse_args()
+if not sys.flags.isolated or not sys.dont_write_bytecode or sys.prefix == sys.base_prefix:
+    raise RuntimeError("The independent peer requires an isolated -I -B virtual environment")
+print("NG_REFERENCE", json.dumps({
+    "entry": sys.executable, "prefix": sys.prefix, "version": sys.version.split()[0],
+    "cacheTag": sys.implementation.cache_tag, "isolated": bool(sys.flags.isolated),
+    "noBytecode": sys.dont_write_bytecode, "library": None,
+    "modules": [],
+}), file=sys.stderr, flush=True)
 stop = threading.Event()
 lock = threading.Lock()
 stats = {'reads': 0, 'writes': 0, 'active': 0, 'requests': [], 'profile': a.profile, 'fault': a.fault}

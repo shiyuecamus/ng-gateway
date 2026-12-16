@@ -16,11 +16,13 @@ use ng_gateway_runtime::{
     },
     allocation::Shared,
 };
+use ng_gateway_test_support::peer;
 use serde_json::Value;
 use std::{
     error::Error as StdError,
     fs,
     io::{ErrorKind as StdErrorKind, Result as StdResult},
+    os::unix::fs::PermissionsExt,
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -103,7 +105,7 @@ fn input(original: &ByteBudget, arrival: Instant) -> StdResult<(RequestInput<()>
     Ok((input, gate))
 }
 
-/// An owned Python peer speaks the documented native commands over real Linux Unix datagrams.
+/// An independently compiled peer speaks the documented native commands over real Linux Unix datagrams.
 struct Peer {
     /// Only this private directory and its server socket belong to this fixture.
     directory: TempDir,
@@ -117,45 +119,11 @@ impl Peer {
         let directory = TempDirBuilder::new()
             .prefix("ng-hostapd-owner-")
             .tempdir()?;
-        let code = r#"
-import errno,json,pathlib,socket,sys,time
-root=pathlib.Path(sys.argv[1]);mode=sys.argv[2];stations=int(sys.argv[3]);payload=int(sys.argv[4])
-server=socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM);server.bind(str(root/'wlan0'));server.settimeout(.05)
-(root/'ready').write_text('ready')
-requests=[];previous=None;index=0;address=None
-while True:
- try:command,address=server.recvfrom(128)
- except socket.timeout:
-  if address is not None and (root/'release').exists():break
-  continue
- requests.append(command.decode('ascii'))
- (root/'entered').write_text('entered')
- assert command == (b'STA-FIRST' if previous is None else b'STA-NEXT '+previous),(command,previous)
- if mode in ['timeout','partial_timeout'] and (mode=='timeout' or index==1):break
- if mode=='oversize':server.sendto(b'x'*payload,address);break
- if mode=='malformed':server.sendto(b'not-a-station\n',address);break
- if mode=='cycle' and previous is not None:server.sendto(previous+b'\nsignal=-20\n',address);break
- if index>=stations:server.sendto(b'FAIL\n',address);break
- if mode=='slow':time.sleep(.03)
- digits=f'{index:010x}';mac=('02:'+':'.join(digits[i:i+2] for i in range(0,10,2))).encode()
- try:server.sendto(mac+b'\nsignal=-20\n',address)
- except OSError as error:
-  if mode!='slow' or error.errno not in [errno.ECONNREFUSED,errno.ENOENT]:raise
-  (root/'peer-result.json').write_text(json.dumps({'requests':requests,'stations_sent':index,'abstract_address':address.hex(),'client_address_retired':True}))
-  sys.exit(0)
- previous=mac;index+=1
-while not (root/'release').exists():time.sleep(.005)
-retired=False
-try:server.sendto(b'X',address)
-except OSError as error:
- assert error.errno in [errno.ECONNREFUSED,errno.ENOENT],error
- retired=True
-assert retired,'client abstract address survived its query'
-(root/'peer-result.json').write_text(json.dumps({'requests':requests,'stations_sent':index,'abstract_address':address.hex(),'client_address_retired':retired}))
-"#;
-        let child = Command::new("python3")
-            .args(["-c", code])
-            .arg(directory.path())
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))?;
+        let child = Command::new(peer::executable()?)
+            .current_dir(directory.path())
+            .env_clear()
+            .arg("hostapd")
             .arg(mode)
             .arg(stations.to_string())
             .arg(payload.to_string())
@@ -210,9 +178,23 @@ assert retired,'client abstract address survived its query'
             }
             time::sleep(Duration::from_millis(5)).await;
         }
-        Ok(serde_json::from_slice(&fs::read(
-            self.directory.path().join("peer-result.json"),
-        )?)?)
+        let report: Value =
+            serde_json::from_slice(&fs::read(self.directory.path().join("peer-result.json"))?)?;
+        let address = hex::decode(
+            report["abstract_address"]
+                .as_str()
+                .ok_or("Missing peer address")?,
+        )?;
+        let identity = address
+            .strip_prefix(b"\0nggw-")
+            .ok_or("Expected a Linux abstract address")?;
+        assert_eq!(identity.len(), 32);
+        assert_eq!(
+            uuid::Uuid::parse_str(std::str::from_utf8(identity)?)?.get_version_num(),
+            4
+        );
+        assert_eq!(report["client_address_retired"], true);
+        Ok(report)
     }
 }
 
@@ -266,7 +248,9 @@ async fn native_enumeration_counts_past_255_and_retires_exact_abstract_address(
             .len(),
         301
     );
-    assert_eq!(result["client_address_retired"], true);
+    assert_eq!(result["stations_sent"], 300);
+    assert_eq!(result["requests"][0], "STA-FIRST");
+    assert_eq!(result["requests"][300], "STA-NEXT 02:00:00:00:01:2b");
     Ok(())
 }
 

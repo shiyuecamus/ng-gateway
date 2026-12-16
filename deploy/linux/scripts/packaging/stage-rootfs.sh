@@ -51,7 +51,8 @@ echo ""
 # - We enable `ui-embedded` so Linux packages contain embedded UI by default.
 mkdir -p "${opt_root}"
 staging_dir="$(mktemp -d "${opt_root}/.ng-gateway-stage.XXXXXXXX")"
-trap 'rm -rf -- "${staging_dir}"' EXIT
+trap 'rm -r -- "${staging_dir}"' EXIT
+staging_dir="$(cd "$staging_dir" && pwd -P)"
 cargo xtask build \
   --profile "${PROFILE}" \
   --without-ui \
@@ -65,20 +66,18 @@ IFS= read -r cohort < "${staging_dir}/cohort"
 
 target_dir="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
 opt_dir="${staging_dir}/ng-gateway"
-python3 -B "${REPO_ROOT}/scripts/stage-build-cohort.py" \
-  --source "$cohort" --output "${opt_dir}" --target "${TARGET_TRIPLE}"
-mkdir -p "${opt_dir}/data"
-
-# Build directly into this package's private payload, sharing only the pinned archive.
-xsd_cache="${target_dir}/xsd-validator/${TARGET_TRIPLE}/build"
-xsd_arguments=(--target "${TARGET_TRIPLE}" --output "${opt_dir}/libexec" --cache-dir "${xsd_cache}")
+# Stage native images and the pinned validator into one exclusively published payload.
+stage=(package stage --cohort "$cohort" --kind full --target "${TARGET_TRIPLE}" --output "${opt_dir}"
+  --cache-dir "${target_dir}/xsd-validator/${TARGET_TRIPLE}/build")
 if [[ -n "${XSD_VALIDATOR_SOURCE_ARCHIVE:-}" ]]; then
-  xsd_arguments+=(--source-archive "${XSD_VALIDATOR_SOURCE_ARCHIVE}")
+  stage+=(--source-archive "${XSD_VALIDATOR_SOURCE_ARCHIVE}")
 fi
 if [[ -n "${XSD_VALIDATOR_CMAKE_TOOLCHAIN:-}" ]]; then
-  xsd_arguments+=(--cmake-toolchain "${XSD_VALIDATOR_CMAKE_TOOLCHAIN}")
+  stage+=(--cmake-toolchain "${XSD_VALIDATOR_CMAKE_TOOLCHAIN}")
 fi
-python3 -B "${REPO_ROOT}/scripts/build-xsd-validator.py" "${xsd_arguments[@]}"
+cargo xtask "${stage[@]}"
+bash "${REPO_ROOT}/deploy/linux/scripts/runtime/verify-builtin.sh" --package-only "${opt_dir}"
+mkdir -p "${opt_dir}/data"
 
 # Config and runtime directories (/etc/ng-gateway, /var/lib/ng-gateway) are
 # created by postinstall.sh at install time — NOT included in the package

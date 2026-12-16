@@ -41,25 +41,44 @@ enum Query {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum Body {
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Body {
     Declaration,
-    Other,
+    Other {
+        statements: usize,
+    },
     SingleTailCall {
         callee: Callee,
         awaited: bool,
         positional_parameters: bool,
         arguments_with_adjustments: usize,
-        #[serde(default)]
         same_shared_reference_reborrows: usize,
         return_adjusted: bool,
+        #[serde(default, deserialize_with = "Receiver::recorded")]
         receiver: Option<Receiver>,
     },
 }
 
-#[derive(Deserialize)]
-struct Receiver {
-    adjusted: bool,
+#[derive(Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Receiver {
+    pub(super) binding: Binding,
+    pub(super) adjusted: bool,
+}
+
+impl Receiver {
+    // A missing receiver denotes a plain function call. Null is not emitted.
+    fn recorded<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Self>, D::Error> {
+        Self::deserialize(input).map(Some)
+    }
+}
+
+#[derive(Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Binding {
+    SelfParameter,
+    FirstParameter,
+    Other,
 }
 
 #[derive(Deserialize)]
@@ -100,9 +119,9 @@ enum UnaryUse {
     Unused,
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum Association {
+pub(super) enum Association {
     Free,
     Inherent,
     Trait,

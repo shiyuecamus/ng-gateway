@@ -37,7 +37,6 @@ helm install my-gateway ./ng-gateway -f my-values.yaml
 
 # Install with custom values and set parameters
 helm install my-gateway ./ng-gateway \
-  --set gateway.image.tag=0.0.0-boot \
   --set gateway.service.type=NodePort
 ```
 
@@ -102,7 +101,7 @@ The following table lists the configurable parameters and their default values.
 | --- | --- | --- |
 | `gateway.enabled` | Enable gateway deployment | `true` |
 | `gateway.image.repository` | Gateway image repository | `ng-gateway` |
-| `gateway.image.tag` | Gateway image tag | `latest` |
+| `gateway.image.tag` | Exact Gateway image tag. Empty uses `Chart.appVersion`. | `""` |
 | `gateway.replicaCount` | Number of gateway replicas | `1` |
 | `gateway.service.type` | Gateway service type | `ClusterIP` |
 | `gateway.service.httpPort` | Gateway HTTP port | `8978` |
@@ -367,7 +366,7 @@ helm upgrade my-gateway ./ng-gateway -f new-values.yaml
 
 # Upgrade with set parameters
 helm upgrade my-gateway ./ng-gateway \
-  --set gateway.image.tag=v1.1.0
+  --set gateway.image.tag=1.1.0
 ```
 
 ## Uninstallation

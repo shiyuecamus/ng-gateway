@@ -1,11 +1,17 @@
 //! Cargo-declared workspace inputs shared by repository architecture checks.
 
+use crate::verify::{
+    evidence::decode,
+    execution::{CommandSpec, RunContext},
+};
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::Deserialize;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
+    fs,
     path::{Component, Path, PathBuf},
     process::Command,
+    time::Duration,
 };
 
 /// List tracked and nonignored paths selected by Git from this workspace.
@@ -69,10 +75,14 @@ pub(crate) struct Member {
     pub(crate) id: String,
     /// Package name before dependency aliases.
     pub(crate) name: String,
+    /// Effective version after Cargo resolves workspace inheritance.
+    pub(crate) version: String,
     /// Cargo's absolute manifest path, verified to lie inside the checkout.
     pub(crate) manifest_path: PathBuf,
     /// Declared dependency edges, including dev and build declarations.
     pub(crate) dependencies: Vec<Dependency>,
+    /// Cargo's own feature names, including implicit optional dependency features.
+    pub(crate) features: BTreeMap<String, Vec<String>>,
     /// All declared compilation entrypoints for this package.
     pub(crate) targets: Vec<Target>,
 }
@@ -106,15 +116,17 @@ pub(crate) struct Dependency {
 #[derive(Deserialize)]
 pub(crate) struct Target {
     /// Exact name of the target in the Cargo declaration.
-    #[serde(default)]
     pub(crate) name: String,
     /// Edition of this Cargo compilation entrypoint.
-    #[serde(default)]
     pub(crate) edition: String,
     /// Target kinds as declared by Cargo.
     pub(crate) kind: Vec<String>,
     /// Compiler crate types for the target.
     pub(crate) crate_types: Vec<String>,
+    /// Whether Cargo includes the target in an ordinary workspace test command.
+    pub(crate) test: bool,
+    /// Whether the workspace also runs a documentation test suite for this target.
+    pub(crate) doctest: bool,
     /// Source file that Cargo compiles as the entrypoint.
     pub(crate) src_path: PathBuf,
 }
@@ -138,10 +150,35 @@ impl Workspace {
         Self::decode(root, &output.stdout)
     }
 
+    /// Load locked declarations through the same bounded process owner as compiler analysis.
+    pub(crate) fn capture(root: &Path, run: &RunContext, stem: &Path) -> AnyhowResult<Self> {
+        let mut command = CommandSpec::cargo(root, Duration::from_secs(45))?;
+        command.command().args([
+            "metadata",
+            "--locked",
+            "--offline",
+            "--no-deps",
+            "--format-version",
+            "1",
+        ]);
+        let outcome = command.run(run, stem, &[])?;
+        outcome.require_success()?;
+        let bytes = fs::read(outcome.log.context("Missing workspace metadata")?.path)?;
+        let data: Declared = decode(bytes.as_slice())?;
+        ensure!(
+            data.packages.len() == data.workspace_members.len(),
+            "Additional Cargo packages in declaration-only graph"
+        );
+        Self::declared(root.to_owned(), data)
+    }
+
     /// Resolve metadata only when it proves complete membership in the requested workspace.
     fn decode(root: PathBuf, bytes: &[u8]) -> AnyhowResult<Self> {
-        let report: Declared =
-            serde_json::from_slice(bytes).context("Invalid Cargo declarations")?;
+        let report: Declared = decode(bytes).context("Invalid Cargo declarations")?;
+        Self::declared(root, report)
+    }
+
+    fn declared(root: PathBuf, report: Declared) -> AnyhowResult<Self> {
         ensure!(
             report.workspace_root == root && !report.workspace_members.is_empty(),
             "Cargo returned a different or empty workspace: {}",
@@ -256,9 +293,12 @@ mod tests {
         json!({
             "id": id,
             "name": name,
+            "version": "1.0.0",
             "manifest_path": folder.join("Cargo.toml"),
             "dependencies": [],
-            "targets": [{"kind": ["lib"], "crate_types": ["lib"], "src_path": folder.join("lib.rs")}]
+            "features":{},
+            "targets": [{"name":name,"edition":"2021","test":true,"doctest":false,
+                "kind": ["lib"], "crate_types": ["lib"], "src_path": folder.join("lib.rs")}]
         })
     }
 
@@ -284,6 +324,37 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["renamed-engine"]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn omitted_target_switches_cannot_remove_a_compilation_unit() -> AnyhowResult<()> {
+        let scratch = tempfile::tempdir()?;
+        let root = scratch.path().canonicalize()?;
+        let complete = package(&root, "internal", "member", "engine");
+        let inspect = |member: &Value| -> AnyhowResult<Workspace> {
+            let bytes = serde_json::to_vec(
+                &json!({"workspace_root":root,"workspace_members":["member"],"packages":[member]}),
+            )?;
+            Workspace::decode(root.clone(), &bytes)
+        };
+        inspect(&complete)?;
+        for (pointer, key) in [
+            ("/targets/0", "test"),
+            ("/targets/0", "doctest"),
+            ("/targets/0", "name"),
+            ("/targets/0", "edition"),
+            ("", "version"),
+            ("", "features"),
+        ] {
+            let mut missing = complete.clone();
+            missing
+                .pointer_mut(pointer)
+                .and_then(Value::as_object_mut)
+                .expect("registered field")
+                .remove(key);
+            assert!(inspect(&missing).is_err(), "Missing Cargo field {key}");
+        }
         Ok(())
     }
 
