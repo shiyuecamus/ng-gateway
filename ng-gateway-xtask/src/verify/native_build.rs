@@ -8,12 +8,18 @@ use super::{
     release::capture::{build_command, terminal_record},
     system::{DRIVERS, PLUGINS},
 };
-use crate::package::native::{ImageKind, Target};
+use crate::{
+    architecture::compiler_audit::receipts::Driver,
+    build_artifacts,
+    package::native::{ImageKind, Target},
+};
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    env::consts,
+    fs::{self, File},
+    io::Seek,
     path::Path,
     time::Duration,
 };
@@ -198,7 +204,7 @@ pub(super) fn products(
     roots: &CargoRoots,
     directory: &Path,
     run: &RunContext,
-    driver: &crate::architecture::compiler_audit::receipts::Driver,
+    driver: &Driver,
 ) -> AnyhowResult<Value> {
     let host = select(root, events, &roots.intermediates, None)?;
     let names = host["packages"]
@@ -275,7 +281,7 @@ pub(super) fn products(
         let path = roots
             .products
             .join("release")
-            .join(format!("lib{name}{}", std::env::consts::DLL_SUFFIX));
+            .join(format!("lib{name}{}", consts::DLL_SUFFIX));
         ensure!(
             row["filenames"]
                 .as_array()
@@ -285,10 +291,10 @@ pub(super) fn products(
             "Wrong production artifact {}",
             path.display()
         );
-        let mut file = fs::File::open(&path)?;
+        let mut file = File::open(&path)?;
         Target::host()?.verify(&mut file, ImageKind::Library)?;
-        std::io::Seek::rewind(&mut file)?;
-        let sha = crate::build_artifacts::checksum(&mut file, None, Some(sdk))?;
+        Seek::rewind(&mut file)?;
+        let sha = build_artifacts::checksum(&mut file, None, Some(sdk))?;
         ensure!(images.insert(path, sha).is_none(), "Repeated native image");
     }
     let recorded = serde_json::to_value(&images)?;

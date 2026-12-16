@@ -3,17 +3,24 @@ use super::{compiler::CompiledUnit, live::SystemRun};
 use crate::{
     architecture::workspace::Workspace,
     build_artifacts::is_sha256,
-    sdk::staging::Published,
+    sdk::staging::{self, Published},
     verify::{
         abi::digest,
         browser::{Browser, Selection},
         cargo, cases,
         execution::{build_jobs, storage::CargoRoots, CommandSpec, ProcessOutcome, RunContext},
-        iec61850,
+        iec61850::{
+            self,
+            review::{self as iec61850_review, Collection},
+            Basis,
+        },
         peers::{
             modbus,
             prepare::{Prepared, Protocol, References},
-            runtime::{observed, Runtime},
+            runtime::{
+                observed::{self, Provisioned},
+                Runtime,
+            },
             Audience, Reference,
         },
         release::capture::{build_command, ReleaseSet},
@@ -32,7 +39,7 @@ use std::{
 };
 
 #[cfg(test)]
-#[path = "../../../tests/unit/acquisition_receipts.rs"]
+#[path = "../../../../tests/unit/acquisition_receipts.rs"]
 mod tests;
 
 const TEST: &str = "reference_peer";
@@ -335,7 +342,7 @@ pub(in crate::verify) fn exercise(job: &SystemRun<'_>) -> AnyhowResult<Value> {
     fs::create_dir(&iec)?;
     let report = iec61850::qualify(
         job.root,
-        iec61850::Basis::Collection {
+        Basis::Collection {
             refs,
             host: &job.host,
             peer: &job.peer,
@@ -522,8 +529,7 @@ pub(super) fn review(
         .as_object()
         .context("No live protocol cases")?;
     let refs = BTreeMap::<Protocol, Prepared>::deserialize(&acquisition["references"]["prepared"])?;
-    let runtime =
-        observed::Provisioned::deserialize(&verified["opcua_read_window"]["protocol_runtime"])?;
+    let runtime = Provisioned::deserialize(&verified["opcua_read_window"]["protocol_runtime"])?;
     let release = Linked::deserialize(manifest)?;
     let compiler = Compilation::deserialize(&acquisition["compiler"])?;
     compiler.verify(
@@ -590,14 +596,10 @@ pub(super) fn review(
         .get(&Protocol::Iec61850)
         .context("Missing prepared IEC applications")?
         .files;
-    let selected = iec61850::review::Collection {
+    let selected = Collection {
         programs,
         cohort: BTreeMap::deserialize(cohort)?,
     };
-    iec61850::review::verify(root, iec, peer, Some(selected))?;
-    crate::sdk::staging::verify_collection(
-        root,
-        &verified["external_driver_attribute_scopes"],
-        peer,
-    )
+    iec61850_review::verify(root, iec, peer, Some(selected))?;
+    staging::verify_collection(root, &verified["external_driver_attribute_scopes"], peer)
 }

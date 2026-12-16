@@ -1,5 +1,13 @@
 //! Independent compact inventory for the delivery CI and signoff counterexamples.
-use crate::verify::gateway::{windows::binding, workbook};
+use super::{tests as ci_tests, Job};
+use crate::{
+    package::xsd::tests as xsd_tests,
+    verify::{
+        evidence,
+        gateway::{driver, windows::binding, workbook::tests as workbook_tests},
+        Comparison,
+    },
+};
 use anyhow::{Context, Result as AnyhowResult};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -107,7 +115,7 @@ fn mqtt(row: &mut Value, n: usize, stamp: u64) {
 }
 
 pub(super) fn bind(root: &Path, report: &mut Value) -> AnyhowResult<()> {
-    let policy: Value = crate::verify::evidence::read_json(
+    let policy: Value = evidence::read_json(
         &root.join("ng-gateway-xtask/verification/performance/workloads.json"),
     )?;
     let mut state = identity();
@@ -144,10 +152,9 @@ pub(super) fn bind(root: &Path, report: &mut Value) -> AnyhowResult<()> {
     report["ui_tree"] = json!(hex::encode(tree.finalize()));
     let header = json!({"schema":2,"tree_id":report["ui_tree"],"files":1,"bytes":2});
     let entry = json!({"path":"index.html","bytes":2,"sha256":hex::encode(page)});
-    let validator =
-        crate::package::xsd::tests::approved_validator("x86_64-unknown-linux-gnu", &hash(14));
+    let validator = xsd_tests::approved_validator("x86_64-unknown-linux-gnu", &hash(14));
     report["external_inputs"] = json!({"ui_manifest":format!("{header}\n{entry}\n"),"validator":validator,"modbus_peer_sha256":hash(13)});
-    report["workbooks"] = workbook::tests::inventory(COMPILER, false)?;
+    report["workbooks"] = workbook_tests::inventory(COMPILER, false)?;
     let build = json!({"candidate":{"collector":product(100,None,None),"mapping":product(110,Some("kafka"),None),"mqtt":product(120,Some("thingsboard"),None)},
         "baseline":{"zero":product(200,None,Some("e42848416ac95520b09db4c67a8bf3900eb5a9b7086ec5a0562fdb4ba877464d")),
         "zero-repaired":product(210,None,Some("265f3cbe1fb37f0abfd5fde90c1e51fa13106e1661894ca9a2d2c224053daf74")),
@@ -296,25 +303,21 @@ pub(super) fn bind(root: &Path, report: &mut Value) -> AnyhowResult<()> {
 fn rewriting_a_receipt_and_its_outer_digest_does_not_hide_an_unowned_delivery() -> AnyhowResult<()>
 {
     let root = crate::workspace_root()?;
-    let original = super::tests::delivery(&root)?;
+    let original = ci_tests::delivery(&root)?;
     let current = identity();
     let check = |changed: &Value, pass: bool, case: &str| -> AnyhowResult<()> {
-        let mut seal = json!({"job":"gateway-delivery","command":super::Job::GatewayDelivery.invocation(),
+        let mut seal = json!({"job":"gateway-delivery","command":Job::GatewayDelivery.invocation(),
             "arguments":[],"identity":current,"verifier_sha256":current["verifier_sha256"],"elapsed_ms":1,"exit_code":0,
             "error":null,"report_sha256":super::fingerprint(changed)?,"report":changed});
-        super::tests::bind_process(&mut seal)?;
+        ci_tests::bind_process(&mut seal)?;
         for (path, result) in [
             (
                 "readback",
-                crate::verify::gateway::driver::inspect(
-                    &root,
-                    crate::verify::Comparison::Delivery,
-                    changed,
-                ),
+                driver::inspect(&root, Comparison::Delivery, changed),
             ),
             (
                 "CI",
-                super::inspect(&root, &current, super::Job::GatewayDelivery, changed, &[]),
+                super::inspect(&root, &current, Job::GatewayDelivery, changed, &[]),
             ),
             ("signoff", super::received(&root, &current, &seal).map(drop)),
         ] {
@@ -350,13 +353,7 @@ fn rewriting_a_receipt_and_its_outer_digest_does_not_hide_an_unowned_delivery() 
             _ => anyhow::bail!("Unknown mapping case"),
         }
         sample["window_sha256"] = json!(binding(&sample["window_proof"], sample)?);
-        if crate::verify::gateway::driver::inspect(
-            &root,
-            crate::verify::Comparison::Delivery,
-            &altered,
-        )
-        .is_ok()
-        {
+        if driver::inspect(&root, Comparison::Delivery, &altered).is_ok() {
             weak.push(case);
         } else {
             check(&altered, false, case)?;
@@ -546,9 +543,9 @@ fn rewriting_a_receipt_and_its_outer_digest_does_not_hide_an_unowned_delivery() 
 fn mismatched_qualification_sources_cannot_authorize_a_gateway_job() -> AnyhowResult<()> {
     let root = crate::workspace_root()?;
     let current = identity();
-    let data = super::tests::delivery(&root)?;
+    let data = ci_tests::delivery(&root)?;
     let inspect = |selected: &Value, value: &Value| {
-        super::inspect(&root, selected, super::Job::GatewayDelivery, value, &[])
+        super::inspect(&root, selected, Job::GatewayDelivery, value, &[])
     };
     inspect(&current, &data)?;
     let mut admitted = Vec::new();

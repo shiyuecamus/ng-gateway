@@ -1,17 +1,27 @@
 //! Reconcile terminal CI results from one immutable checkout and one workflow attempt.
+use self::{
+    inputs::Selected,
+    upstream::{Original, Outputs, Producer},
+};
 use super::{
     abi::digest,
+    cargo,
     cases::Suite,
     checkout,
-    evidence::{read_json, read_sealed_summary, valid_hash, Fingerprint},
+    evidence::{self, read_json, read_sealed_summary, valid_hash, Fingerprint},
     execution::{
         now_ns, storage::Scratch, CommandSpec, Interrupted, Interval, ProcessOutcome, RunContext,
     },
-    gateway::driver,
+    gateway::{driver, resume},
+    isolation::experiment,
     lifecycle::manager::Manager,
-    packaging, profilers, qualification, receipts,
+    packaging,
+    peers::runtime,
+    profilers,
+    qualification::{self, Scope},
+    receipts,
     release::inputs::Inputs,
-    system,
+    system::{self, cohort, compiler, live},
     terminal::TerminalState,
     Comparison,
 };
@@ -20,15 +30,17 @@ use crate::{
     sdk::{arguments::Verification, record},
     workspace_root,
 };
-use anyhow::{ensure, Context, Result as AnyhowResult};
+use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
+use chrono::NaiveDate;
 use clap::ValueEnum;
+use semver::Version;
 use serde::{de::IgnoredAny, Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     env, fs,
-    path::{Path, PathBuf},
+    path::{self, Path, PathBuf},
     process::Command,
     time::Duration,
 };
@@ -229,9 +241,8 @@ impl<'a> Toolchain<'a> {
                     .bytes()
                     .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
         };
-        let date_ok = |date: &str| {
-            date.len() == 10 && chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok()
-        };
+        let date_ok =
+            |date: &str| date.len() == 10 && NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok();
         ensure!(
             lines.next().is_none()
                 && hex_id(commit, 40)
@@ -239,7 +250,7 @@ impl<'a> Toolchain<'a> {
                 && host == target.triple()
                 && release == env!("CARGO_PKG_RUST_VERSION")
                 && banner == format!("rustc {release} ({} {date})", &commit[..9])
-                && semver::Version::parse(llvm).is_ok()
+                && Version::parse(llvm).is_ok()
                 && hex_id(cargo_id.0, 9)
                 && date_ok(cargo_id.1),
             "Inconsistent compiler revision, target, LLVM or Cargo build"
@@ -327,7 +338,7 @@ fn qualification_identity(root: &Path, producer: bool) -> AnyhowResult<Value> {
     let executable = env::current_exe()?.canonicalize()?;
     let hash = digest(&executable)?;
     current["verifier_sha256"] = json!(hash);
-    inputs::Selected::try_from(&current)?;
+    Selected::try_from(&current)?;
     if env::var_os("GITHUB_ACTIONS").is_none() {
         ensure!(
             current["attempt"] == "local",
@@ -337,7 +348,7 @@ fn qualification_identity(root: &Path, producer: bool) -> AnyhowResult<Value> {
         return Ok(current);
     }
     ensure!(
-        crate::package::native::Target::LinuxIntel.native(),
+        Target::LinuxIntel.native(),
         "Top-level CI receipts require the shared Linux x86_64 verifier"
     );
     let directory = root.join("target/qualification-tool");
@@ -360,7 +371,7 @@ fn qualification_identity(root: &Path, producer: bool) -> AnyhowResult<Value> {
         "sha256":hash});
     if producer {
         let path = root.join("target/qualification-compiler.stdout");
-        let messages = super::cargo::events(&path)?;
+        let messages = cargo::events(&path)?;
         let mut candidates = messages
             .iter()
             .filter(|item| item["reason"] == "compiler-artifact" && item["target"]["name"] == name);
@@ -407,7 +418,7 @@ fn qualification_identity(root: &Path, producer: bool) -> AnyhowResult<Value> {
 }
 
 impl TryFrom<&str> for Job {
-    type Error = anyhow::Error;
+    type Error = AnyhowError;
 
     fn try_from(name: &str) -> AnyhowResult<Self> {
         Self::from_str(name, false).map_err(|_| anyhow::anyhow!("Unknown qualification job {name}"))
@@ -430,15 +441,12 @@ fn inspect(
     data: &Value,
     args: &[String],
 ) -> AnyhowResult<()> {
-    let selected = inputs::Selected::try_from(identity)?;
+    let selected = Selected::try_from(identity)?;
     match job {
         Job::Packaging => packaging::verify(root, identity, data),
-        Job::Engineering => qualification::verify(
-            root,
-            data,
-            selected.engineering,
-            qualification::Scope::Engineering,
-        ),
+        Job::Engineering => {
+            qualification::verify(root, data, selected.engineering, Scope::Engineering)
+        }
         Job::Sdk => {
             let request = Verification::local(args)?;
             ensure!(
@@ -457,7 +465,7 @@ fn inspect(
                 "Incomplete Playwright suite"
             );
             system::journeys_receipt(root, data)?;
-            system::cohort::review(
+            cohort::review(
                 root,
                 data,
                 &data["build_id"],
@@ -491,7 +499,7 @@ fn inspect(
             match job.workload()? {
                 Workload::System(suite) => {
                     selected.product(data)?;
-                    let (name, _) = system::live::owner(suite)?;
+                    let (name, _) = live::owner(suite)?;
                     ensure!(
                         data["state"] == "PASSED"
                             && data["schema_version"] == 2
@@ -502,7 +510,7 @@ fn inspect(
                             && valid_hash(&data["cargo_events_sha256"]),
                         "Failed or interrupted system job {name}"
                     );
-                    system::compiler::compilation(root, suite, data, selected.engineering)?;
+                    compiler::compilation(root, suite, data, selected.engineering)?;
                     system::registered(suite, data)?;
                     let manager = matches!(suite, Suite::Lifecycle)
                         .then(|| Manager::for_job(args))
@@ -548,7 +556,7 @@ fn artifact(root: &Path, job: Job, args: &[String]) -> AnyhowResult<Value> {
             Workload::Gateway(suite) => perf(suite.name(), "gateway"),
             Workload::System(suite) => root.join(format!(
                 "ng-gateway-xtask/verification/results/{}-system/current-results.json",
-                system::live::owner(suite)?.0
+                live::owner(suite)?.0
             )),
         },
     };
@@ -591,18 +599,18 @@ fn record_platforms(
     let start = now_ns()?;
     let attempt = (|| {
         ensure!(
-            crate::package::native::Target::LinuxIntel.native(),
+            Target::LinuxIntel.native(),
             "Packaging aggregation must use the Linux x86_64 verifier"
         );
         run.check_active()?;
-        let directory = std::path::absolute(&args[1])?;
+        let directory = path::absolute(&args[1])?;
         let report = packaging::aggregate(root, identity_before, &directory)?;
         if VerifierSource::deserialize(&identity_before["verifier_source"])?
             == VerifierSource::Engineering
         {
             let text = env::var("NG_GATEWAY_PLATFORM_OUTPUTS")
                 .context("Missing package matrix outputs")?;
-            let outputs = super::evidence::decode(text.as_bytes())?;
+            let outputs = evidence::decode(text.as_bytes())?;
             let expected = upstream::platforms(&outputs, identity_before)?;
             upstream::check_platforms(&expected, &report)?;
         }
@@ -643,7 +651,7 @@ fn record_platforms(
 }
 
 pub(super) fn run(selected: Job, args: &[String]) -> AnyhowResult<()> {
-    super::gateway::resume::formal()?;
+    resume::formal()?;
     let root = workspace_root()?;
     let command = selected.invocation();
     let key = selected.to_possible_value().context("Missing job name")?;
@@ -720,7 +728,7 @@ pub(super) fn run(selected: Job, args: &[String]) -> AnyhowResult<()> {
     ) {
         spec.inherit(&[
             "NG_GATEWAY_REFERENCE_BUILD_SHA256",
-            super::peers::runtime::INTERPRETER,
+            runtime::INTERPRETER,
             "NG_GATEWAY_REFERENCE_WHEELS",
             "NG_IEC61850_OPENSSL",
             "PLAYWRIGHT_BROWSERS_PATH",
@@ -953,7 +961,7 @@ fn inventory<'a>(
 fn terminals(
     directory: &Path,
     current: &Value,
-    seals: Option<&BTreeMap<Job, upstream::Original>>,
+    seals: Option<&BTreeMap<Job, Original>>,
 ) -> AnyhowResult<Vec<Value>> {
     ensure!(
         directory.is_dir() && directory.canonicalize()? == directory,
@@ -1005,10 +1013,7 @@ fn terminals(
             let expected = seals
                 .and_then(|items| items.get(&job))
                 .context("Missing independently sealed terminal")?
-                .for_role(
-                    run.context("Missing workflow run")?,
-                    upstream::Producer::Job(job),
-                )?;
+                .for_role(run.context("Missing workflow run")?, Producer::Job(job))?;
             read_sealed_summary(&path, expected)?
         } else {
             read_json(&path)?
@@ -1023,7 +1028,7 @@ fn terminals(
 }
 
 pub(super) fn signoff(directory: PathBuf) -> AnyhowResult<()> {
-    super::gateway::resume::formal()?;
+    resume::formal()?;
     let root = workspace_root()?;
     let current = qualification_identity(&root, false)?;
     let authority = if VerifierSource::deserialize(&current["verifier_source"])?
@@ -1031,13 +1036,13 @@ pub(super) fn signoff(directory: PathBuf) -> AnyhowResult<()> {
     {
         let data =
             env::var("NG_GATEWAY_QUALIFICATION_NEEDS").context("Missing workflow prerequisites")?;
-        let needs = super::evidence::decode(data.as_bytes())?;
-        Some(upstream::Outputs::review(&needs, &current)?)
+        let needs = evidence::decode(data.as_bytes())?;
+        Some(Outputs::review(&needs, &current)?)
     } else {
         None
     };
     let rows = terminals(
-        &std::path::absolute(directory)?,
+        &path::absolute(directory)?,
         &current,
         authority.as_ref().map(|outputs| &outputs.jobs),
     )?;
@@ -1083,13 +1088,12 @@ pub(super) fn signoff(directory: PathBuf) -> AnyhowResult<()> {
             "Different independently sealed engineering UI"
         );
         let check = root.join("target/verification-isolation/receipt.json");
-        let isolation = approved.isolation.for_role(
-            RunIdentity::hosted(&current)?,
-            upstream::Producer::Isolation,
-        )?;
+        let isolation = approved
+            .isolation
+            .for_role(RunIdentity::hosted(&current)?, Producer::Isolation)?;
         let isolated = read_sealed_summary(&check, isolation)
             .context("Missing or altered isolation receipts")?;
-        super::isolation::experiment::review(&root, &isolated, &current)?;
+        experiment::review(&root, &isolated, &current)?;
         ensure!(
             isolated["plain"]["core"]["ui_tree"] == approved.ui && digest(&check)? == isolation,
             "Unbound or replaced isolation UI or receipt"
@@ -1125,11 +1129,21 @@ mod delivery_inventory;
 
 #[cfg(test)]
 mod tests {
-    use super::{accepted_args, fingerprint, inspect, inventory, sealed, Job};
-    use crate::{verify::gateway::windows::binding, workspace_root};
+    use super::{
+        accepted_args, delivery_inventory, fingerprint, inspect, inventory, sealed,
+        upstream::{Original, Producer},
+        Job, RunIdentity,
+    };
+    use crate::{
+        verify::{
+            gateway::{driver, windows::binding},
+            Comparison,
+        },
+        workspace_root,
+    };
     use anyhow::Result as AnyhowResult;
     use serde_json::{json, Value};
-    use std::path::Path;
+    use std::{collections::BTreeMap, fs, path::Path};
 
     const JOBS: [&str; 12] = [
         "engineering",
@@ -1152,30 +1166,20 @@ mod tests {
         let root = temp.path().canonicalize()?;
         let bundle = root.join("qualification-77-2-packaging");
         let current = json!({"run":"77","attempt":"2","verifier_source":"engineering"});
-        std::fs::create_dir(&bundle)?;
+        fs::create_dir(&bundle)?;
         let record = bundle.join("packaging.json");
-        std::fs::write(&record, r#"{"job":"packaging"}"#)?;
-        let run = super::RunIdentity::hosted(&current)?;
+        fs::write(&record, r#"{"job":"packaging"}"#)?;
+        let run = RunIdentity::hosted(&current)?;
         let digest = super::digest(&record)?;
-        let exports = std::collections::BTreeMap::from([(
-            "packaging-terminal",
-            format!("77/2/packaging/{digest}"),
-        )]);
-        let wire = std::collections::BTreeMap::from([(
-            "packaging-terminal",
-            exports["packaging-terminal"].as_str(),
-        )]);
-        let origin = super::upstream::Original::read(
-            &wire,
-            run,
-            super::upstream::Producer::Job(Job::Packaging),
-        )?;
-        let seals = std::collections::BTreeMap::from([(Job::Packaging, origin)]);
+        let exports = BTreeMap::from([("packaging-terminal", format!("77/2/packaging/{digest}"))]);
+        let wire = BTreeMap::from([("packaging-terminal", exports["packaging-terminal"].as_str())]);
+        let origin = Original::read(&wire, run, Producer::Job(Job::Packaging))?;
+        let seals = BTreeMap::from([(Job::Packaging, origin)]);
         assert_eq!(super::terminals(&root, &current, Some(&seals))?.len(), 1);
-        std::fs::write(bundle.join("other.json"), "{}")?;
+        fs::write(bundle.join("other.json"), "{}")?;
         assert!(super::terminals(&root, &current, Some(&seals)).is_err());
-        std::fs::remove_file(bundle.join("other.json"))?;
-        std::fs::rename(&bundle, root.join("qualification-77-1-packaging"))?;
+        fs::remove_file(bundle.join("other.json"))?;
+        fs::rename(&bundle, root.join("qualification-77-1-packaging"))?;
         assert!(super::terminals(&root, &current, Some(&seals)).is_err());
         Ok(())
     }
@@ -1406,7 +1410,7 @@ mod tests {
 
     fn sample(metric: &str, size: usize, role: &str, start: u64) -> AnyhowResult<Value> {
         let raw = |value: u64| format!("{value:064x}");
-        let resource = |at: u64| json!({"monotonic_ns":at.to_string(),"thermal_state":super::delivery_inventory::THERMAL,"rss_bytes":64,"threads":2,"open_file_descriptors":7});
+        let resource = |at: u64| json!({"monotonic_ns":at.to_string(),"thermal_state":delivery_inventory::THERMAL,"rss_bytes":64,"threads":2,"open_file_descriptors":7});
         let resources = json!({"start":resource(start),"end":resource(start+20_000_000_000)});
         if metric == "ingress" {
             return Ok(
@@ -1577,14 +1581,14 @@ mod tests {
         }
         let mut report = json!({"coverage":"complete","remaining":[],"profile":"release","domain":"delivery","suite":"gateway",
             "workloads":["fan_out","mapped_json","slow_sink","websocket","zero_rules"],"host_measurements":data});
-        super::delivery_inventory::bind(root, &mut report)?;
+        delivery_inventory::bind(root, &mut report)?;
         Ok(report)
     }
 
     #[test]
     fn identical_metrics_require_independent_windows_and_retired_readers() -> AnyhowResult<()> {
         let root = workspace_root()?;
-        let identity = super::delivery_inventory::identity();
+        let identity = delivery_inventory::identity();
         let source = delivery(&root)?;
         inspect(&root, &identity, Job::GatewayDelivery, &source, &[])?;
         let mut rows = Vec::new();
@@ -1687,12 +1691,7 @@ mod tests {
                 .iter()
                 .find(|row| row["job"] == "gateway-delivery")
                 .expect("delivery row");
-            let local = crate::verify::gateway::driver::inspect(
-                &root,
-                crate::verify::Comparison::Delivery,
-                report,
-            )
-            .expect_err(problem);
+            let local = driver::inspect(&root, Comparison::Delivery, report).expect_err(problem);
             let signed = super::received(&root, &identity, item).expect_err(problem);
             let error =
                 inspect(&root, &identity, Job::GatewayDelivery, report, &[]).expect_err(problem);

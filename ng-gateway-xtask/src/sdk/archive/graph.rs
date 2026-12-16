@@ -3,7 +3,7 @@ use crate::{
     build_artifacts::is_sha256,
     sdk::contract::{Dependency, Package, PACKAGES},
 };
-use anyhow::{ensure, Context, Result as AnyhowResult};
+use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
 use semver::VersionReq;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,7 +25,7 @@ pub(in crate::sdk) struct Edge {
 }
 
 impl TryFrom<&Dependency> for Edge {
-    type Error = anyhow::Error;
+    type Error = AnyhowError;
 
     fn try_from(edge: &Dependency) -> AnyhowResult<Self> {
         ensure!(

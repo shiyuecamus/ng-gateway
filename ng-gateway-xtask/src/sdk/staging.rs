@@ -2,8 +2,8 @@
 use super::{
     archive::Archives,
     arguments::Stage,
-    consumers::{Consumer, Product, Role, FIXTURES},
-    contract::Contract,
+    consumers::{self, Consumer, Product, Role, FIXTURES},
+    contract::{self, Contract},
     installation::Installation,
     qualification::Trace,
     registry::{Client, Receipt},
@@ -23,12 +23,13 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
-    fs::{self, File},
-    io::Write,
+    fs::{self, File, Permissions},
+    io::{self, Write},
     os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
+    path::{self, Path, PathBuf},
     time::Duration,
 };
+use tempfile::Builder as TempBuilder;
 
 /// Check the native loader and execution permission before creating resources.
 pub(super) struct Program {
@@ -38,7 +39,7 @@ pub(super) struct Program {
 
 impl Program {
     pub(super) fn open(path: &str) -> AnyhowResult<Self> {
-        let source = std::path::absolute(path)?;
+        let source = path::absolute(path)?;
         ensure!(
             source.symlink_metadata()?.is_file(),
             "Expected a regular executable: {}",
@@ -156,7 +157,7 @@ impl Published {
     pub(crate) fn prepare(root: &Path, directory: &Path, run: &RunContext) -> AnyhowResult<Self> {
         fs::create_dir(directory)?;
         let commit = super::revision(root, run, &directory.join("revision"))?;
-        let (contract, graph) = super::contract::check(root, run)?;
+        let (contract, graph) = contract::check(root, run)?;
         let mut cargo = CommandSpec::cargo(root, Duration::from_secs(1800))?;
         cargo
             .command()
@@ -171,7 +172,7 @@ impl Published {
                 "-j",
                 "2",
             ]);
-        for name in super::contract::PACKAGES {
+        for name in contract::PACKAGES {
             cargo.command().args(["-p", name]);
         }
         cargo
@@ -192,11 +193,7 @@ impl Published {
     /// Bind the actual consumed example to the original input manifest of this Release.
     fn sources(&self, consumer: &Consumer, inputs: &Value) -> AnyhowResult<()> {
         for (file, sha) in &consumer.inputs {
-            let name = format!(
-                "{}/{}/{file}",
-                super::consumers::FIXTURES,
-                consumer.role.name()
-            );
+            let name = format!("{}/{}/{file}", consumers::FIXTURES, consumer.role.name());
             ensure!(inputs[&name] == *sha, "Unbound external source {name}");
         }
         for path in [
@@ -219,9 +216,7 @@ impl Published {
         release: &Path,
         inputs: &Value,
     ) -> AnyhowResult<Value> {
-        let owner = tempfile::Builder::new()
-            .prefix("ng-portable-budget-")
-            .tempdir()?;
+        let owner = TempBuilder::new().prefix("ng-portable-budget-").tempdir()?;
         let base = owner.path().canonicalize()?;
         let (mut result, registry) = self.archives.serve(
             run,
@@ -245,8 +240,8 @@ impl Published {
                 let image =
                     release.join(product.image.file_name().context("No budget image name")?);
                 let mut file = File::create_new(&image)?;
-                std::io::copy(&mut File::open(&product.image)?, &mut file)?;
-                file.set_permissions(fs::Permissions::from_mode(0o500))?;
+                io::copy(&mut File::open(&product.image)?, &mut file)?;
+                file.set_permissions(Permissions::from_mode(0o500))?;
                 file.sync_all()?;
                 ensure!(
                     digest(&image)? == product.proof["image_sha256"],
@@ -270,9 +265,7 @@ impl Published {
         inputs: &Value,
         mut inspect: impl FnMut(&RunContext, &Consumer) -> AnyhowResult<Value>,
     ) -> AnyhowResult<Value> {
-        let owner = tempfile::Builder::new()
-            .prefix("ng-sdk-use-sites-")
-            .tempdir()?;
+        let owner = TempBuilder::new().prefix("ng-sdk-use-sites-").tempdir()?;
         let base = owner.path().canonicalize()?;
         let (observed,registry)=self.archives.serve(run,&self.peer,&base.join("registry"),3,Client::Local,|scope,index|{
             let mut cases=BTreeMap::new();
@@ -406,7 +399,7 @@ impl Published {
         run: &RunContext,
     ) -> AnyhowResult<Value> {
         const IMAGE:&str="eclipse-mosquitto@sha256:fa12172a051310efe5bcb7a6a11b77bd5faacb82cbacd7742aa758bf024fd8e4";
-        let storage = tempfile::Builder::new()
+        let storage = TempBuilder::new()
             .prefix("ng-external-install-")
             .tempdir()?;
         let base = storage.path().canonicalize()?;
@@ -513,7 +506,7 @@ impl Stage {
         contract: &Contract,
         run: &RunContext,
     ) -> AnyhowResult<()> {
-        let storage = tempfile::Builder::new().prefix("ng-sdk-stage-").tempdir()?;
+        let storage = TempBuilder::new().prefix("ng-sdk-stage-").tempdir()?;
         let base = storage.path().canonicalize()?;
         let result = (|| -> AnyhowResult<Value> {
             let host = Program::open(&self.host)?;

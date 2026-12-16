@@ -20,6 +20,7 @@ use crate::{
     },
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
+use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -30,6 +31,7 @@ use std::{
     time::Duration,
 };
 use tar::{Builder, Header};
+use tempfile::TempDir;
 
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -54,7 +56,7 @@ struct Response {
 struct Body {
     path: PathBuf,
     response: Response,
-    directory: tempfile::TempDir,
+    directory: TempDir,
 }
 
 impl Body {
@@ -110,7 +112,7 @@ fn indexed(data: &str, name: &str, version: &str, expected: &str) -> AnyhowResul
         ensure!(
             row.name == name
                 && is_sha256(&row.cksum)
-                && versions.insert(semver::Version::parse(&row.vers)?),
+                && versions.insert(Version::parse(&row.vers)?),
             "Ambiguous Cargo registry entry for {name}"
         );
         if row.vers == version {

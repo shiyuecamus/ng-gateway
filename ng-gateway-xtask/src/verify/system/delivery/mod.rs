@@ -21,7 +21,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env, fs,
+    env::consts,
+    fs,
     path::Path,
     time::Duration,
 };
@@ -299,7 +300,7 @@ pub(in crate::verify) fn exercise(job: &SystemRun<'_>) -> AnyhowResult<Value> {
     job.release.verify(&programs)?;
     let image = job.host.directory.join(format!(
         "libng_plugin_thingsboard.{}",
-        env::consts::DLL_EXTENSION
+        consts::DLL_EXTENSION
     ));
     let mqtt = native(job.root, &job.work, binary, &image, &job.peer, job.scope)?;
     job.release.verify(&programs)?;

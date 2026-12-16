@@ -1,7 +1,7 @@
 //! The upstream directory format, NuGet inputs and target selection are independently checked.
 use super::{archive_info, check_projects, cohort, expected_members, sdk_pin, Target, PROJECTS};
 use anyhow::Result as AnyhowResult;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 #[test]
@@ -29,7 +29,8 @@ fn a_platform_name_cannot_substitute_an_sdk_with_the_same_version() -> AnyhowRes
         let (rid, hash) = sdk_pin(target);
         let url=format!("https://builds.dotnet.microsoft.com/dotnet/Sdk/8.0.426/dotnet-sdk-8.0.426-{rid}.tar.gz");
         let file = json!({"rid":rid,"hash":hash,"url":url});
-        let releases = |files: serde_json::Value| json!({"releases":[{"sdks":[{"version":"8.0.426","files":files}]}]});
+        let releases =
+            |files: Value| json!({"releases":[{"sdks":[{"version":"8.0.426","files":files}]}]});
         let data = releases(json!([file]));
         assert_eq!(archive_info(&data, target)?.0, url);
         assert!(archive_info(&releases(json!([file, file])), target).is_err());

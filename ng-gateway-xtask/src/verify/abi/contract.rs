@@ -6,6 +6,7 @@ use crate::{
     verify::evidence::decode,
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
+use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -142,7 +143,7 @@ impl Contract {
                 && data.entry.name == format!("ng_gateway_plugin_v{}", data.abi_major)
                 && data.entry.alias == format!("NgPluginEntryV{}", data.abi_major)
                 && source.package == "ng-gateway-sdk"
-                && semver::Version::parse(&source.version).is_ok()
+                && Version::parse(&source.version).is_ok()
                 && source.registry == "https://index.crates.io/ng/-g/ng-gateway-sdk"
                 && is_git_commit(&source.commit)
                 && !source.extraction.is_empty()

@@ -2,7 +2,7 @@
 use crate::verify::{
     abi::digest,
     evidence::{read_json, valid_hash},
-    gateway::{acquisition::Workload as Host, mapping, matrix::Coordinate, monitor, Role},
+    gateway::{acquisition::Workload as Host, mapping::round, matrix::Coordinate, monitor, Role},
     terminal::{self, TerminalState},
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
@@ -389,7 +389,7 @@ impl Windows {
                 )
             }
             Coordinate::Mapping(points) => {
-                mapping::round::verify_window(sample, points, role)?;
+                round::verify_window(sample, points, role)?;
                 let topic = sample["broker"]["topic"]
                     .as_str()
                     .context("Missing mapping topic")?;

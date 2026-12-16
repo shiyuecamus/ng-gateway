@@ -8,11 +8,13 @@ use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde_json::Value;
 use std::{
     cell::Cell,
+    collections::BTreeSet,
     fs::{self, File},
     io::Write,
     net::SocketAddrV4,
     os::unix::fs::FileTypeExt,
     path::{Path, PathBuf},
+    thread,
     time::Duration,
 };
 use uuid::Uuid;
@@ -296,7 +298,7 @@ impl Session<'_> {
             match result {
                 Ok(_) => return Ok(()),
                 Err(error) if error.to_string().contains("Connection refused") => {
-                    std::thread::sleep(Duration::from_millis(100))
+                    thread::sleep(Duration::from_millis(100))
                 }
                 Err(error) => return Err(error),
             }
@@ -353,7 +355,7 @@ fn sdk_packets(raw: &str, topic: &str) -> AnyhowResult<Vec<Value>> {
         raw.lines().count() as u64 == SDK_SAMPLE && raw.ends_with('\n'),
         "Incomplete independent subscriber sample"
     );
-    let mut received = std::collections::BTreeSet::new();
+    let mut received = BTreeSet::new();
     raw.lines()
         .map(|line| {
             let mut parts = line.split(':');

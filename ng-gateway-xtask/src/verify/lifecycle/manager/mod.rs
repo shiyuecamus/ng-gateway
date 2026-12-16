@@ -12,12 +12,13 @@ use super::super::{
 };
 use crate::{
     package::native::{ImageKind, Target},
-    sdk::contract,
+    sdk::contract::Contract,
+    verify::receipts,
 };
-use anyhow::{ensure, Context, Result as AnyhowResult};
+use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::Digest;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
@@ -85,7 +86,7 @@ impl<'a> Manager<'a> {
         match (platform.linux(), selected) {
             (true, None) => Ok(Self::Local(platform)),
             (false, Some(name)) => {
-                machine(name).map_err(anyhow::Error::msg)?;
+                machine(name).map_err(AnyhowError::msg)?;
                 Ok(Self::Guest(name))
             }
             (false, None) => {
@@ -223,7 +224,7 @@ fn prepare_guest(
     let engine = Engine::local(&work.join("engine"), run)?;
     let buildx = engine.buildx(run)?;
     let ui = Engine::ui_context(work, &inputs.store, &inputs.ui_tree)?;
-    let sdk = contract::Contract::read(root)?;
+    let sdk = Contract::read(root)?;
     let version = sdk.version.as_str();
     let output = work.join("guest-release");
     let install = format!("type=local,dest={}", output.display());
@@ -256,7 +257,7 @@ fn prepare_guest(
         buildx == digest(&engine.buildx_program()?)?,
         "Replaced Buildx client"
     );
-    crate::verify::receipts::terminal(
+    receipts::terminal(
         &work.join("linux-build.json"),
         &serde_json::to_value(build)?,
     )?;
@@ -304,7 +305,7 @@ fn check_properties(item: &Value, name: &str) -> AnyhowResult<()> {
 pub(super) struct RunId(Uuid);
 
 impl TryFrom<String> for RunId {
-    type Error = anyhow::Error;
+    type Error = AnyhowError;
     fn try_from(value: String) -> AnyhowResult<Self> {
         let id = Uuid::parse_str(&value)?;
         ensure!(
@@ -733,7 +734,7 @@ pub(in crate::verify) fn verify(
         bytes.push(b'\n');
         let log = command.log.as_ref().context("Missing service output")?;
         ensure!(
-            item.sha256 == hex::encode(sha2::Sha256::digest(&bytes))
+            item.sha256 == hex::encode(Sha256::digest(&bytes))
                 && log.bytes == bytes.len() as u64
                 && item.sha256 == log.sha256,
             "Systemd readback differs from the original {} process bytes",

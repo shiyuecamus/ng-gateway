@@ -15,8 +15,9 @@ use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde_json::{json, Value};
 use std::{
     cell::Cell,
+    env::consts,
     fs::{self, File},
-    io::{Read, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
@@ -63,7 +64,7 @@ impl<'a> Installation<'a> {
         let modules = ["southward", "northward"].map(|name| {
             work.join(format!(
                 "libfoundation_sdk_{name}_consumer{}",
-                std::env::consts::DLL_SUFFIX
+                consts::DLL_SUFFIX
             ))
         });
         let mut hashes = [String::new(), String::new()];
@@ -73,7 +74,7 @@ impl<'a> Installation<'a> {
                 "Wrong registry module"
             );
             let mut out = File::create_new(&modules[i])?;
-            std::io::copy(&mut File::open(&product.image)?, &mut out)?;
+            io::copy(&mut File::open(&product.image)?, &mut out)?;
             out.sync_all()?;
             hashes[i] = digest(&modules[i])?;
             ensure!(

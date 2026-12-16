@@ -3,6 +3,7 @@ use super::{field, positive, ROUTES};
 use crate::verify::{
     evidence::{bounded_records, decode},
     execution::RunContext,
+    gateway,
     kafka::partitions::Topics,
     peers::modbus::VERSION,
 };
@@ -18,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const READ_LIMIT: u32 = super::super::HOLDING_REGISTERS_PER_READ;
+const READ_LIMIT: u32 = gateway::HOLDING_REGISTERS_PER_READ;
 const BOUNDARIES: usize = 12;
 const LINE: u64 = 512;
 

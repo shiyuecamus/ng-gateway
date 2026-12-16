@@ -14,10 +14,14 @@ use crate::{
 };
 use anyhow::{Context, Result as AnyhowResult};
 use serde_json::json;
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+};
 use toml_edit::DocumentMut;
 
-fn workspace() -> AnyhowResult<std::path::PathBuf> {
+fn workspace() -> AnyhowResult<PathBuf> {
     Ok(workspace_root()?.canonicalize()?)
 }
 
@@ -214,7 +218,7 @@ fn actual_git_overlays_change_exactly_the_registered_sources() -> AnyhowResult<(
                     .iter()
                     .filter(|(k, v)| baseline.get(*k) != Some(*v))
                     .map(|(k, _)| k.as_str())
-                    .collect::<std::collections::BTreeSet<_>>();
+                    .collect::<BTreeSet<_>>();
                 let allowed = if kind == DirtyBaseline::NativeWait {
                     reference::NATIVE_FILES.as_slice()
                 } else {

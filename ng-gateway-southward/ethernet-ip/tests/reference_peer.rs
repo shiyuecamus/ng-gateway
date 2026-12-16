@@ -13,7 +13,7 @@ use rust_ethernet_ip::{
     },
     error::EtherNetIpError,
     tag_path::TagPath as TagPathTagPath,
-    EipClient, PlcValue, Result as RustEthernetIpResult, RoutePath, TagPath,
+    EipClient, EtherNetIpStream, PlcValue, Result as RustEthernetIpResult, RoutePath, TagPath,
 };
 use rust_ethernet_ip_protocol::{
     cip::ControllerIdentity,
@@ -22,6 +22,7 @@ use rust_ethernet_ip_protocol::{
 };
 use serde_json::Value;
 use std::{
+    collections::BTreeSet,
     env,
     error::Error,
     fs, future,
@@ -126,7 +127,7 @@ fn binary_for(role: &str, variable: &str) -> TestResult<String> {
     {
         return Err("Unregistered CIP reference set".into());
     }
-    let mut distinct = std::collections::BTreeSet::new();
+    let mut distinct = BTreeSet::new();
     for format in ["counted", "direct", "packed"] {
         let member = variants.get(format).ok_or("Missing CIP variant")?;
         let name = format!("cip-{format}-peer");
@@ -366,7 +367,7 @@ impl NativePeer {
     }
 
     async fn admit(
-        stream: impl rust_ethernet_ip::EtherNetIpStream + 'static,
+        stream: impl EtherNetIpStream + 'static,
         route: Option<u8>,
         mode: MessagingMode,
         profile: ValueCodec,

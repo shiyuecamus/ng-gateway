@@ -4,9 +4,9 @@ use super::{
     cases::{self, Suite},
     execution::RunContext,
     release::capture::ReleaseSet,
-    retired,
+    retired::{self, Libraries},
 };
-use crate::package::native::Target;
+use crate::{build_artifacts, package::native::Target};
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -64,8 +64,7 @@ pub(super) fn measure(
     );
     report["inv11_selected_path_witnesses"] = parser_witnesses(cases)?;
     report["invariants_outside_registry"] = json!([]);
-    report["consumer_libraries"] =
-        serde_json::to_value(retired::Libraries::capture(root, release)?)?;
+    report["consumer_libraries"] = serde_json::to_value(Libraries::capture(root, release)?)?;
     let abi_folder = dir.join("sdk-abi");
     fs::create_dir(&abi_folder)?;
     let events = release.directory.join("cargo-artifacts.stdout");
@@ -107,10 +106,9 @@ pub(super) fn inspect(
 ) -> AnyhowResult<()> {
     let events = events
         .as_str()
-        .filter(|s| crate::build_artifacts::is_sha256(s))
+        .filter(|s| build_artifacts::is_sha256(s))
         .context("Missing foundation compiler identity")?;
-    let libraries =
-        retired::Libraries::deserialize(selected).context("Missing foundation libraries")?;
+    let libraries = Libraries::deserialize(selected).context("Missing foundation libraries")?;
     abi::inspect(
         root,
         &report["native_abi_layout"],

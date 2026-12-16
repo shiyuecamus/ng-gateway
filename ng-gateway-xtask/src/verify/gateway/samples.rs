@@ -1,6 +1,6 @@
 //! Check durable admission, independent read coverage and the process that owned a window.
 use super::{
-    admission,
+    admission::{self, Counters},
     ingress::{Trace, TraceSet},
     trials::count,
     workbook::{Input, Originals},
@@ -366,7 +366,7 @@ impl Inventory {
         Ok(Self { channels, reads })
     }
 
-    pub(super) fn counters(&self, out: &Path, mode: admission::Counters) -> AnyhowResult<Value> {
+    pub(super) fn counters(&self, out: &Path, mode: Counters) -> AnyhowResult<Value> {
         admission::collect(out, &self.channels, mode)
     }
 }

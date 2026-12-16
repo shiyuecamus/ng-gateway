@@ -2,9 +2,9 @@
 //! Never run it in the unprivileged compiler or against a developer installation.
 use self::journey::Journey;
 use super::{
-    experiment::Environment,
+    experiment::{self, Environment},
     origin::{Captured, Phase},
-    trace,
+    trace::{self, Scope},
 };
 use crate::{
     build_artifacts::is_sha256,
@@ -16,6 +16,7 @@ use crate::{
     },
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
+use rustix::process as unix_process;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{env, fs, os::unix::fs::PermissionsExt, path::Path, time::Duration};
@@ -148,7 +149,7 @@ impl Record {
             &self.selection.verifier,
         )?;
         let history = &self.trace.history;
-        history.verify(trace::Scope::Core)?;
+        history.verify(Scope::Core)?;
         ensure!(
             history.programs.len() == 2
                 && history.programs.get(SUITE) == Some(&1)
@@ -164,7 +165,7 @@ pub(super) fn execute(environment: Environment) -> AnyhowResult<Value> {
     let dir = Path::new("/tool");
     ensure!(
         cfg!(target_os = "linux")
-            && rustix::process::geteuid().is_root()
+            && unix_process::geteuid().is_root()
             && Path::new("/.dockerenv").is_file()
             && !Path::new("/var/run/docker.sock").try_exists()?
             && env::current_exe()?.canonicalize()? == dir.join(TOOL)
@@ -219,8 +220,8 @@ pub(super) fn execute(environment: Environment) -> AnyhowResult<Value> {
     let journey = Journey::capture(&traces, &stderr.path, &trace.history)?;
     let proof = Record {
         environment,
-        run: env::var(super::experiment::RUN)?,
-        attempt: env::var(super::experiment::ATTEMPT)?,
+        run: env::var(experiment::RUN)?,
+        attempt: env::var(experiment::ATTEMPT)?,
         selection,
         command: arguments().into_iter().map(str::to_owned).collect(),
         process: observed.facts,

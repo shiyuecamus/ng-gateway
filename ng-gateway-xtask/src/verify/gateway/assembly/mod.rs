@@ -1,16 +1,16 @@
 //! Resolve each measured product from a specific Cargo event before another build can replace it.
 use super::{
-    staging::{self, Overlay, Prepared},
+    staging::{catalog, Overlay, Prepared},
     Role,
 };
 use crate::{
     package::native::{ImageKind, Target},
     verify::{
         abi::digest,
-        cargo,
+        cargo::{self, Target as CargoTarget},
         evidence::read_json,
         execution::{storage::CargoRoots, CommandSpec, RunContext},
-        receipts,
+        native_build, receipts,
         release::capture::{build_command, terminal_record},
         terminal::TerminalState,
     },
@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env,
+    env::{self, consts},
     fs::{self, File},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -61,14 +61,14 @@ impl Product {
             Self::Modbus | Self::Kafka | Self::Thingsboard => format!(
                 "lib{}.{}",
                 self.package().replace('-', "_"),
-                env::consts::DLL_EXTENSION
+                consts::DLL_EXTENSION
             ),
         }
     }
 
     fn select(
         self,
-        unit: &cargo::Target,
+        unit: &CargoTarget,
         events: &[Value],
         target: &Path,
         feature: Option<&str>,
@@ -279,7 +279,7 @@ impl<'a> Recipe<'a> {
         }
         if let Some(name) = feature {
             ensure!(
-                graph != Graph::Mapping && name == staging::catalog::feature()?,
+                graph != Graph::Mapping && name == catalog::feature()?,
                 "Unexpected observed feature"
             );
             args.extend(["--features", name]);
@@ -351,10 +351,7 @@ impl Assembly {
 
     pub(super) fn sdk_identity(&self, root: &Path) -> AnyhowResult<String> {
         self.verify()?;
-        crate::verify::native_build::measurement_identity(
-            root,
-            &cargo::events(&self.compiler.path)?,
-        )
+        native_build::measurement_identity(root, &cargo::events(&self.compiler.path)?)
     }
 
     pub(super) fn hashes(&self) -> AnyhowResult<Value> {

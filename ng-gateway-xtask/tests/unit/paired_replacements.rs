@@ -1,6 +1,9 @@
 //! The rejected pair and its replacement both retain their original two process positions.
 use super::{collect, Admission, Attempt, Budget, Comparison, Role, Scope, Shape};
-use crate::verify::gateway::{admission, pairs};
+use crate::verify::gateway::{
+    admission,
+    pairs::{self, Metric},
+};
 use anyhow::{Context, Result as AnyhowResult};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -77,7 +80,7 @@ fn a_silent_baseline_replaces_the_pair_in_order_and_never_erases_the_original() 
     );
     let verdict = pairs::compare(
         &crate::workspace_root()?,
-        pairs::Metric::Changes(shape),
+        Metric::Changes(shape),
         &json!({"minimum_pairs":5,"throughput_retained_percent_minimum":95}),
         result["pairs"].as_array().context("No pairs")?,
     )?

@@ -2,9 +2,9 @@
 use self::payload::Payload;
 use super::{
     abi::digest,
-    ci,
+    ci::{self, Toolchain},
     evidence::{read_json, valid_hash, Fingerprint},
-    execution::{storage::Scratch, CommandSpec, RunContext},
+    execution::{self, storage::Scratch, CommandSpec, RunContext},
     receipts,
 };
 use crate::{
@@ -16,11 +16,12 @@ use anyhow::{ensure, Context, Result as AnyhowResult};
 use ng_gateway_ui_artifact::{UiArtifactStore, UiBuildLimits};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::Digest;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env, fs,
-    path::{Path, PathBuf},
+    env,
+    fs::{self, File},
+    path::{self, Path, PathBuf},
     time::Duration,
 };
 
@@ -84,7 +85,7 @@ fn packager(root: &Path, work: &Path) -> AnyhowResult<CommandSpec> {
     ]);
     cmd.command()
         .env("TMPDIR", work)
-        .env("CARGO_BUILD_JOBS", super::execution::build_jobs());
+        .env("CARGO_BUILD_JOBS", execution::build_jobs());
     Ok(cmd)
 }
 
@@ -154,8 +155,8 @@ fn same_checkout(current: &Value, other: &Value, target: Target) -> AnyhowResult
             "Different package source or run for {field}"
         );
     }
-    let (_, expected) = ci::Toolchain::read(current)?;
-    let (host, observed) = ci::Toolchain::read(other)?;
+    let (_, expected) = Toolchain::read(current)?;
+    let (host, observed) = Toolchain::read(other)?;
     ensure!(
         host == target && observed == expected,
         "Wrong target compiler or Cargo build identity"
@@ -270,7 +271,7 @@ impl Report {
                 Artifact::Homebrew => {
                     ensure!(
                         proof["checksum_sha256"]
-                            == hex::encode(sha2::Sha256::digest(format!("{}\n", package.sha256)))
+                            == hex::encode(Sha256::digest(format!("{}\n", package.sha256)))
                             && valid_hash(&proof["startup"]["peer_sha256"]),
                         "Invalid Homebrew or readiness digest"
                     );
@@ -359,7 +360,7 @@ pub(super) fn verify(root: &Path, identity: &Value, value: &Value) -> AnyhowResu
         let raw = &entry["report"];
         let report = Report::deserialize(raw)?;
         ensure!(
-            entry["input_sha256"] == hex::encode(sha2::Sha256::digest(serde_json::to_vec(raw)?)),
+            entry["input_sha256"] == hex::encode(Sha256::digest(serde_json::to_vec(raw)?)),
             "Platform source bytes changed"
         );
         report.verify(root, identity, target)?;
@@ -390,12 +391,12 @@ pub(super) fn run(target: Target, output: PathBuf) -> AnyhowResult<()> {
     let run = RunContext::install()?;
     let identity = ci::identity(&root)?;
     let product = GatewayVersion::resolve(&root, &run)?;
-    let output = std::path::absolute(output)?;
+    let output = path::absolute(output)?;
     ensure!(
         output.is_dir() && output.canonicalize()? == output && output.read_dir()?.next().is_none(),
         "Expected an empty, canonical platform result directory"
     );
-    let lock = fs::File::open(&output)?;
+    let lock = File::open(&output)?;
     lock.try_lock()
         .context("Another platform result writer is active")?;
     let current = env::current_exe()?;

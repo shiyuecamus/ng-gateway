@@ -1,7 +1,10 @@
 //! Decode the outcome of each intended gate before checking its domain evidence.
 use super::{Coverage, Fingerprint, Gate, Scope, TerminalState};
 use anyhow::{ensure, Context, Result as AnyhowResult};
-use serde::{de::value::BorrowedStrDeserializer, Deserialize, Deserializer};
+use serde::{
+    de::{value::BorrowedStrDeserializer, IgnoredAny},
+    Deserialize, Deserializer,
+};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -42,8 +45,8 @@ pub(super) struct Release<'a> {
     #[serde(borrow)]
     pub(super) source_sha256: Fingerprint<'a>,
     detail: Option<&'a str>,
-    error: Option<serde::de::IgnoredAny>,
-    assembly_failure: Option<serde::de::IgnoredAny>,
+    error: Option<IgnoredAny>,
+    assembly_failure: Option<IgnoredAny>,
 }
 
 #[derive(Debug)]

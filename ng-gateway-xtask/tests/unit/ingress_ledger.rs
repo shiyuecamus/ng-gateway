@@ -1,6 +1,6 @@
 //! Recover ingress from the original window, including real allocator and collector counters.
 use super::{measure, Window};
-use crate::verify::gateway::admission;
+use crate::verify::gateway::admission::{self, Counters};
 use anyhow::Result as AnyhowResult;
 use serde_json::json;
 use std::{collections::BTreeSet, fs};
@@ -112,13 +112,7 @@ fn all_three_collector_series_are_monotonic() -> AnyhowResult<()> {
     let start = dir.path().join("start.prom");
     let end = dir.path().join("end.prom");
     fs::write(start, metrics([8, 3, 2]))?;
-    let inspect = || {
-        admission::collect(
-            dir.path(),
-            &BTreeSet::from([7]),
-            admission::Counters::Normal,
-        )
-    };
+    let inspect = || admission::collect(dir.path(), &BTreeSet::from([7]), Counters::Normal);
     fs::write(&end, metrics([18, 3, 2]))?;
     let observed = inspect()?;
     assert_eq!(observed["success"], 10);

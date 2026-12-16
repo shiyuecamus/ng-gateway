@@ -4,7 +4,7 @@ use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde_json::{json, Value};
 use std::{
     fs::{self, OpenOptions, Permissions},
-    io::ErrorKind,
+    io::ErrorKind as StdErrorKind,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
@@ -72,7 +72,7 @@ fn available(target: &Path) -> AnyhowResult<()> {
                 .open(&path)
             {
                 Ok(file) => file,
-                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) if e.kind() == StdErrorKind::NotFound => continue,
                 Err(e) => {
                     return Err(e).with_context(|| format!("Inspect Cargo lock {}", path.display()))
                 }
@@ -150,7 +150,10 @@ mod tests {
     use super::{CargoRoots, Scratch};
     use anyhow::Result as AnyhowResult;
     use serde_json::json;
-    use std::{fs, os::unix::fs::symlink};
+    use std::{
+        fs::{self, File},
+        os::unix::fs::symlink,
+    };
 
     /// R067. The comparator borrows the suite cache across all workloads.
     #[test]
@@ -208,7 +211,7 @@ mod tests {
         for profile in ["debug", "release"] {
             fs::create_dir(target.join(profile))?;
             for name in [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"] {
-                let file = fs::File::create_new(target.join(profile).join(name))?;
+                let file = File::create_new(target.join(profile).join(name))?;
                 file.try_lock()?;
                 let failure = Scratch::new(&target)
                     .err()

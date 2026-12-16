@@ -3,8 +3,11 @@ use super::{
     reference::{COLLECTION_REPAIR_PATCH, COLLECTION_REPAIR_SHA},
     staging::Overlay,
 };
-use crate::verify::{abi::digest, evidence::decode, Comparison};
-use anyhow::{ensure, Context, Result as AnyhowResult};
+use crate::{
+    build_artifacts,
+    verify::{abi::digest, evidence::decode, Comparison},
+};
+use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, path::Path};
 
@@ -26,7 +29,7 @@ impl Comparison {
 }
 
 impl TryFrom<&str> for Comparison {
-    type Error = anyhow::Error;
+    type Error = AnyhowError;
     fn try_from(value: &str) -> AnyhowResult<Self> {
         [
             Self::Foundation,
@@ -93,7 +96,7 @@ fn original(data: &Value) -> AnyhowResult<()> {
                     .as_array()
                     .is_some_and(|hashes| hashes.len() == receipts
                         && hashes.iter().all(|hash| hash.as_str().is_some_and(|s| {
-                            crate::build_artifacts::is_sha256(s) && identities.insert(s)
+                            build_artifacts::is_sha256(s) && identities.insert(s)
                         }))),
             "Invalid lifecycle historical observations"
         );

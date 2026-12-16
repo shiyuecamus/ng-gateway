@@ -3,23 +3,27 @@ mod round;
 
 use super::{
     assembly::{Assembly, Product},
+    queues,
     reference::{Scope, Shape},
-    trials::Physical,
+    trials::{self, Physical},
     workbook::Input,
 };
-use crate::verify::{
-    abi::digest,
-    broker::{
-        observer::{self, Reader},
-        routing::{self, Event, Route, Subject},
-        Broker,
+use crate::{
+    build_artifacts,
+    verify::{
+        abi::digest,
+        broker::{
+            observer::{self, Reader},
+            routing::{self, Event, Route, Subject},
+            Broker,
+        },
+        evidence::{decode, read_json, records, valid_hash},
+        execution::{ProcessOutcome, RunContext, ServiceExit},
+        peer::Peer,
+        peers::{await_file, NATIVE_BROKER},
+        receipts,
+        terminal::{self, ExitPolicy, ProcessFacts, TerminalState},
     },
-    evidence::{decode, read_json, records, valid_hash},
-    execution::{ProcessOutcome, RunContext, ServiceExit},
-    peer::Peer,
-    peers::{await_file, NATIVE_BROKER},
-    receipts,
-    terminal::{ExitPolicy, ProcessFacts, TerminalState},
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
@@ -27,7 +31,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    fs::{self, File},
+    io::Write,
+    ops::Range,
     path::Path,
     time::Duration,
 };
@@ -245,8 +251,8 @@ impl Round<'_> {
             let logs=session.logs(run)?;
             let identity=session.identity(run)?;
             let monitor=dir.join("broker.log");
-            let mut output=fs::File::create_new(&monitor)?;
-            std::io::Write::write_all(&mut output,logs.as_bytes())?;
+            let mut output=File::create_new(&monitor)?;
+            Write::write_all(&mut output,logs.as_bytes())?;
             output.sync_all()?;
             ensure!(read_json::<Ready>(&relay.join("ready.json"))?==ready
                 && read_json::<Ready>(&dir.join("relay-ready.json"))?==ready
@@ -254,7 +260,7 @@ impl Round<'_> {
                 && read_json::<Value>(&dir.join("subscriber-terminal.json"))?==client
                 && self.schedule(dir,&ready)?==plan && read_json::<Value>(&dir.join("schedule.json"))?==plan,
                 "Replaced MQTT observation or role schedule");
-            let actor_terminal=super::trials::read_terminal(self.physical.root,dir,&plan)?;
+            let actor_terminal=trials::read_terminal(self.physical.root,dir,&plan)?;
             ensure!(actor_terminal["state"]==json!(actor.state)
                 && actor_terminal["log"]==json!(actor.log) && actor_terminal["stderr"]==json!(actor.stderr),
                 "Substituted actor terminal");
@@ -264,7 +270,7 @@ impl Round<'_> {
     }
 }
 
-fn interval(row: &Value) -> AnyhowResult<std::ops::Range<u64>> {
+fn interval(row: &Value) -> AnyhowResult<Range<u64>> {
     let value = &row["monotonic_ns"];
     let range = value["start"]
         .as_u64()
@@ -345,7 +351,7 @@ fn inspect(
         "Different MQTT observer or unretired destination"
     );
     let path = dir.join("broker.log");
-    let logs = crate::verify::terminal::log(&path)?;
+    let logs = terminal::log(&path)?;
     let mut events = Vec::new();
     records(&dir.join("ng-audit.stdout"), |_, line| {
         ensure!(
@@ -396,7 +402,7 @@ impl Lane {
         &self,
         base: &Path,
         lane: usize,
-        period: &std::ops::Range<u64>,
+        period: &Range<u64>,
         delay_ms: u64,
         deliveries: &[&Route],
     ) -> AnyhowResult<()> {
@@ -490,7 +496,7 @@ impl Workload {
                 && session["image_id"]
                     .as_str()
                     .and_then(|s| s.strip_prefix("sha256:"))
-                    .is_some_and(crate::build_artifacts::is_sha256)
+                    .is_some_and(build_artifacts::is_sha256)
                 && session["port"]
                     .as_u64()
                     .is_some_and(|n| (1..=65535).contains(&n))
@@ -527,9 +533,9 @@ impl Workload {
                     && lane.connections > 0
                     && (1..=max_records).contains(&lane.records)
                     && (1..=64 * 1024 * 1024).contains(&lane.bytes)
-                    && crate::build_artifacts::is_sha256(&lane.sha256)
+                    && build_artifacts::is_sha256(&lane.sha256)
                     && identities.insert(&lane.sha256)
-                    && crate::build_artifacts::is_sha256(&lane.wire_sha256),
+                    && build_artifacts::is_sha256(&lane.wire_sha256),
                 "Missing MQTT destination trace"
             );
             let delivered = match self {
@@ -561,7 +567,7 @@ impl Workload {
                     lane.records as u64
                 }
             };
-            super::queues::verify(&queues[i], delivered)?;
+            queues::verify(&queues[i], delivered)?;
         }
         Ok(())
     }

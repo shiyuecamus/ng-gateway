@@ -13,8 +13,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    fs, mem,
     path::{Path, PathBuf},
+    slice,
 };
 
 const LIB: &str = "consumer/src/lib.rs";
@@ -370,7 +371,7 @@ fn roots<'a>(workspace: &Path, files: &'a mut [CrateReport<Answer>]) -> AnyhowRe
             context.segments == [owner, "body"] && context.crate_root == lib,
             "Wrong binding scope"
         );
-        let bound = std::mem::take(&mut context.bindings);
+        let bound = mem::take(&mut context.bindings);
         let [ty, value] = bound.as_slice() else {
             anyhow::bail!("Missing dual namespace binding")
         };
@@ -907,9 +908,9 @@ fn cross(fixture: &Fixture<'_>, target: &str) -> AnyhowResult<()> {
         ensure!(
             context.segments == [segment]
                 && context.cfg_values.get("target_arch").map(Vec::as_slice)
-                    == Some(std::slice::from_ref(&arch))
+                    == Some(slice::from_ref(&arch))
                 && context.cfg_values.get("target_os").map(Vec::as_slice)
-                    == Some(std::slice::from_ref(&os)),
+                    == Some(slice::from_ref(&os)),
             "Mismatched cross-target source {file}"
         );
     }

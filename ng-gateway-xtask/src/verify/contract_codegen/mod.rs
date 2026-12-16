@@ -1,7 +1,8 @@
 //! Directional management declarations are generated from compiled Rust cases, then consumed by UI TypeScript.
 use super::{
     abi::digest,
-    cases, contracts,
+    cases,
+    contracts::{self, Registry, Roots, Rule},
     evidence::{read_json, valid_hash},
     execution::{CommandSpec, RunContext},
     receipts,
@@ -10,10 +11,12 @@ use super::{
     wire_fixtures::{self, FIXTURE},
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
+use semver::Version;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
+    io,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -52,11 +55,8 @@ fn text<'a>(row: &'a Value, key: &str) -> AnyhowResult<&'a str> {
 }
 
 /// Confirm all producer, formatter and actual consumer bytes both before and after generation.
-pub(super) fn inputs(
-    root: &Path,
-    roots: &contracts::Roots,
-) -> AnyhowResult<BTreeMap<PathBuf, String>> {
-    contracts::Registry::check_selection(roots)?;
+pub(super) fn inputs(root: &Path, roots: &Roots) -> AnyhowResult<BTreeMap<PathBuf, String>> {
+    Registry::check_selection(roots)?;
     let mut names = BTreeSet::from(
         [
             "ng-gateway-xtask/src/verify/contract_codegen/mod.rs",
@@ -208,7 +208,7 @@ impl<'a> Generator<'a> {
                 root.join(FIXTURE).join(name)
             };
             let copy = workspace.join(name);
-            std::io::copy(&mut File::open(&original)?, &mut File::create_new(&copy)?)?;
+            io::copy(&mut File::open(&original)?, &mut File::create_new(&copy)?)?;
             ensure!(
                 digest(&original)? == digest(&copy)?,
                 "Changed schema tool input"
@@ -217,7 +217,7 @@ impl<'a> Generator<'a> {
         let package: Value = read_json(&workspace.join("package.json"))?;
         let pnpm = text(&package, "packageManager")?.to_owned();
         ensure!(
-            pnpm.starts_with("pnpm@") && pnpm[5..].parse::<semver::Version>().is_ok(),
+            pnpm.starts_with("pnpm@") && pnpm[5..].parse::<Version>().is_ok(),
             "Unpinned contract generator package manager"
         );
         let mut install = tool("corepack", &workspace, 300)?;
@@ -236,7 +236,7 @@ impl<'a> Generator<'a> {
     fn generate(
         &self,
         resource: &str,
-        rule: &contracts::Rule,
+        rule: &Rule,
         case: &Value,
         dir: &Path,
     ) -> AnyhowResult<Value> {
@@ -317,7 +317,7 @@ pub(super) fn qualify(
     release: &ReleaseSet,
     run: &RunContext,
     cases: &Value,
-    registry: &contracts::Registry,
+    registry: &Registry,
 ) -> AnyhowResult<Value> {
     fs::create_dir(dir)?;
     let roots = &registry.roots;

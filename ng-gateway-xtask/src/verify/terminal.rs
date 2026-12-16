@@ -1,4 +1,5 @@
 //! A worker's exit code cannot overrule interruption, leaked children or cleanup failures.
+use super::execution;
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use chrono::{DateTime, TimeDelta};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -7,7 +8,7 @@ use sha2::{Digest, Sha256};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use std::{
     collections::BTreeSet,
-    fmt,
+    fmt::{Display, Formatter, Result as FmtResult},
     fs::{self, File},
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::Path,
@@ -36,8 +37,8 @@ impl From<TerminalState> for &'static str {
     }
 }
 
-impl fmt::Display for TerminalState {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for TerminalState {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         f.write_str(<&str>::from(*self))
     }
 }
@@ -144,7 +145,7 @@ impl TerminalState {
 pub(super) fn log(path: &Path) -> AnyhowResult<String> {
     let meta = path.symlink_metadata()?;
     ensure!(
-        meta.is_file() && meta.len() <= super::execution::LOG_BYTES,
+        meta.is_file() && meta.len() <= execution::LOG_BYTES,
         "Oversized or redirected case log"
     );
     let text = fs::read_to_string(path)?;
@@ -213,7 +214,7 @@ pub(super) fn read_tests(path: &Path, offset: u64) -> AnyhowResult<(Value, Vec<V
     let mut file = File::open(path)?;
     let size = file.metadata()?.len();
     ensure!(
-        size > offset && size <= super::execution::LOG_BYTES,
+        size > offset && size <= execution::LOG_BYTES,
         "Missing or oversized Release test output"
     );
     file.seek(SeekFrom::Start(offset))?;

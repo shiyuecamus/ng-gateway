@@ -1,7 +1,9 @@
 //! Refusal applies to failed probes as well as successful interpreter executions.
-use super::{super::experiment::Environment, interpreter, invocation, Scope};
+use super::{super::experiment::Environment, interpreter, invocation, History, Scope};
+use crate::verify::execution::RunContext;
 use anyhow::{Context, Result as AnyhowResult};
-use std::path::Path;
+use serde_json::Value;
+use std::{fs, path::Path};
 
 #[test]
 fn unsuccessful_hidden_probes_and_incomplete_execve_records_are_visible() -> AnyhowResult<()> {
@@ -33,10 +35,8 @@ fn executable_names_must_agree_with_attempts_and_the_selected_probe() -> AnyhowR
     let raw = serde_json::json!({"traces":2,"processes":2,"attempts":2,"completed":2,
         "interpreter_attempts":0,"interpreter_execs":0,"inspected":2,
         "programs":{"cargo":1,"rustc":1},"original_sha256":sha,"images_sha256":sha,"links_sha256":sha});
-    let parse = |v: &serde_json::Value| -> AnyhowResult<super::History> {
-        Ok(serde_json::from_value(v.clone())?)
-    };
-    let check = |v: &serde_json::Value| parse(v)?.verify(Scope::Core);
+    let parse = |v: &Value| -> AnyhowResult<History> { Ok(serde_json::from_value(v.clone())?) };
+    let check = |v: &Value| parse(v)?.verify(Scope::Core);
     check(&raw)?;
     let mut passed = Vec::new();
     for (field, change) in [
@@ -59,7 +59,7 @@ fn executable_names_must_agree_with_attempts_and_the_selected_probe() -> AnyhowR
     control["interpreter_execs"] = serde_json::json!(1);
     control["inspected"] = serde_json::json!(0);
     control["programs"] = serde_json::json!({"env":1,"python3":1});
-    let confirm = |v: &serde_json::Value| parse(v)?.verify(Scope::Probe(Environment::Control));
+    let confirm = |v: &Value| parse(v)?.verify(Scope::Probe(Environment::Control));
     confirm(&control)?;
     for programs in [
         serde_json::json!({"env":1,"node":1}),
@@ -79,17 +79,17 @@ fn executable_names_must_agree_with_attempts_and_the_selected_probe() -> AnyhowR
 
 #[test]
 fn a_process_tree_cannot_contain_an_orphan_without_an_exec_record() -> AnyhowResult<()> {
-    let run = crate::verify::execution::RunContext::install()?;
+    let run = RunContext::install()?;
     let scratch = tempfile::tempdir()?;
     let dir = scratch.path().canonicalize()?;
-    std::fs::write(dir.join("exec.40"),concat!(
+    fs::write(dir.join("exec.40"),concat!(
        "execve(\"/usr/bin/env\", [\"env\", \"python3\", \"--version\"], []) = 0\n",
        "execve(\"/usr/bin/python3\", [\"python3\", \"--version\"], []) = -1 ENOENT (No such file or directory)\n",
        "+++ exited with 127 +++\n"
     ))?;
     let trace = super::read(&dir, Scope::Probe(Environment::Plain), &run)?;
     assert_eq!(trace.interpreter_attempts, 1);
-    std::fs::write(dir.join("exec.41"), "+++ exited with 0 +++\n")?;
+    fs::write(dir.join("exec.41"), "+++ exited with 0 +++\n")?;
     assert!(super::read(&dir, Scope::Probe(Environment::Plain), &run).is_err());
     Ok(())
 }

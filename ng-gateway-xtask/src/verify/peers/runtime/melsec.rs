@@ -1,5 +1,5 @@
 //! Build VirtualMelsecR independently. Its native extensions and Python files never enter a product.
-use super::{command, installed_files, site, Build, ABI, PYTHON};
+use super::{command, installed_files, site, Build, RunContext, ABI, PYTHON};
 use crate::{
     build_artifacts::is_sha256,
     package::native::Target,
@@ -216,7 +216,7 @@ impl Proof {
         work: &Path,
         upstream: &Path,
         entry: &Path,
-        run: &super::RunContext,
+        run: &RunContext,
     ) -> AnyhowResult<Self> {
         let lock = Lock::load(root)?;
         let dir = work.join("melsec-build");

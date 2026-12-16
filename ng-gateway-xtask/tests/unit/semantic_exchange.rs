@@ -2,7 +2,7 @@
 use super::{verify_exchange, Analyzer, AnalyzerProduct};
 use anyhow::{Context, Result as AnyhowResult};
 use serde_json::json;
-use std::{env, ffi::OsStr, fs};
+use std::{env, ffi::OsStr, fs, slice};
 
 /// The analyzer's Cargo check must use the caller's bounded compilation slots.
 #[test]
@@ -130,7 +130,7 @@ fn release_analysis_requires_the_selected_non_test_cargo_unit() -> AnyhowResult<
         "profile":{"test":false,"debug_assertions":false,"opt_level":"3"},
         "executable":exe,"filenames":[exe]});
     let read = |events: &[_]| AnalyzerProduct::select(&workspace, &output, events);
-    assert_eq!(read(std::slice::from_ref(&unit))?, exe);
+    assert_eq!(read(slice::from_ref(&unit))?, exe);
     assert!(read(&[unit.clone(), unit.clone()]).is_err());
     for (path, replacement) in [
         ("/profile/opt_level", json!("0")),

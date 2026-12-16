@@ -1,6 +1,7 @@
 //! Strict, bounded exchange with the independent runtime drivers.
 use super::receipts::SUMMARY_LIMIT;
-use anyhow::{ensure, Context, Result as AnyhowResult};
+use crate::build_artifacts;
+use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
 use ng_gateway_ui_manifest::{UiManifestDecoder, UiManifestLimits, UiTreeId, UiTreeSummary};
 use serde::{
     de::{
@@ -15,7 +16,8 @@ use std::{
     borrow::Cow,
     fmt::{Formatter, Result as FmtResult},
     fs::{File, Metadata, OpenOptions},
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Read, Result as StdResult, Write},
+    iter,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
     str::from_utf8,
@@ -26,11 +28,11 @@ use std::{
 pub(crate) struct Transcript(Sha256);
 
 impl Write for Transcript {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+    fn write(&mut self, bytes: &[u8]) -> StdResult<usize> {
         self.0.update(bytes);
         Ok(bytes.len())
     }
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> StdResult<()> {
         Ok(())
     }
 }
@@ -98,7 +100,7 @@ impl<'de> Visitor<'de> for UniqueVisitor {
                     }
                     // Let Number authenticate the codec's key and literal. No
                     // input-supplied member can enter this branch.
-                    let entry = std::iter::once((tag, token));
+                    let entry = iter::once((tag, token));
                     let number = Number::deserialize(MapDeserializer::<_, A::Error>::new(entry))?;
                     if !number.as_f64().is_some_and(f64::is_finite) {
                         return Err(A::Error::custom("Non-finite JSON number"));
@@ -131,7 +133,7 @@ pub(crate) struct Fingerprint<'a>(&'a str);
 impl<'a, 'de: 'a> Deserialize<'de> for Fingerprint<'a> {
     fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
         let text = <&'de str>::deserialize(input)?;
-        if !crate::build_artifacts::is_sha256(text) {
+        if !build_artifacts::is_sha256(text) {
             return Err(D::Error::custom("Missing canonical SHA-256"));
         }
         Ok(Self(text))
@@ -145,16 +147,14 @@ impl<'a> From<Fingerprint<'a>> for &'a str {
 }
 
 impl<'a> TryFrom<&'a Value> for Fingerprint<'a> {
-    type Error = anyhow::Error;
+    type Error = AnyhowError;
     fn try_from(value: &'a Value) -> AnyhowResult<Self> {
         Self::deserialize(value).context("Missing canonical SHA-256")
     }
 }
 
 pub(crate) fn valid_hash(value: &Value) -> bool {
-    value
-        .as_str()
-        .is_some_and(crate::build_artifacts::is_sha256)
+    value.as_str().is_some_and(build_artifacts::is_sha256)
 }
 
 pub(crate) fn decode<T: DeserializeOwned>(stream: impl Read) -> AnyhowResult<T> {
@@ -254,7 +254,7 @@ impl UiManifest {
 /// Authenticate the exact bytes to be decoded. The seal comes from a different job.
 pub(super) fn read_sealed_summary(path: &Path, expected: &str) -> AnyhowResult<Value> {
     ensure!(
-        crate::build_artifacts::is_sha256(expected) && path.canonicalize()? == path,
+        build_artifacts::is_sha256(expected) && path.canonicalize()? == path,
         "Invalid qualification identity or path"
     );
     let (mut file, metadata) = open_input(path, SUMMARY_LIMIT)?;

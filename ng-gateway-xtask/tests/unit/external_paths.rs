@@ -3,7 +3,7 @@ use super::{checked_diagnostics, SURFACES};
 use anyhow::Result as AnyhowResult;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, fs};
+use std::{collections::BTreeSet, fs, path::Path};
 
 /// Exercise two Cargo contexts for the SDK, including the legal case of
 /// identical bytes in two independently selected artifacts.
@@ -65,7 +65,7 @@ fn dependency_failures_never_satisfy_a_retired_path() -> AnyhowResult<()> {
     let log = tmp.path().join("raw.stderr");
     let program = "pub use retired::Original;";
     fs::write(&source, program)?;
-    let row = |file: &std::path::Path, code: &str, primary: bool| {
+    let row = |file: &Path, code: &str, primary: bool| {
         json!({"code":{"code":code},"level":"error","message":"unavailable",
         "spans":[{"file_name":file,"is_primary":primary,"byte_start":8,"byte_end":15,"line_start":1,"text":[{"text":program}]}]})
     };

@@ -1,7 +1,8 @@
 //! Create, interrupt and consume two private Kafka topics through the image's own CLI.
-use super::{serve, Broker, Session, CONSUMER};
+use super::{serve, Broker, Identity, Session, CONSUMER};
 use crate::verify::{abi::digest, docker::Engine, execution::RunContext, peer::Peer};
 use anyhow::{ensure, Context, Result as AnyhowResult};
+use chrono::DateTime;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{fs, path::Path, process::Command};
@@ -18,7 +19,7 @@ pub(in crate::verify) fn verify(
     image: &Value,
     offsets: &Value,
 ) -> AnyhowResult<[usize; 2]> {
-    let selected = super::Identity::deserialize(&broker["identity"])?;
+    let selected = Identity::deserialize(&broker["identity"])?;
     selected.selected(
         Broker::Kafka,
         broker["version"].as_str().context("No Kafka release")?,
@@ -29,7 +30,7 @@ pub(in crate::verify) fn verify(
             && totals.iter().all(|n| (1..=MAX_RECORDS).contains(n))
             && broker["startup"]
                 .as_str()
-                .is_some_and(|stamp| chrono::DateTime::parse_from_rfc3339(stamp).is_ok())
+                .is_some_and(|stamp| DateTime::parse_from_rfc3339(stamp).is_ok())
             && broker["topic"]
                 .as_str()
                 .and_then(|name| name.strip_prefix("foundation-mapped-"))
@@ -71,7 +72,7 @@ pub(in crate::verify) struct Topics<'a> {
 }
 
 pub(in crate::verify) fn recorded_schedule(broker: &Value) -> AnyhowResult<Value> {
-    let identity = super::Identity::deserialize(&broker["identity"])?;
+    let identity = Identity::deserialize(&broker["identity"])?;
     identity.selected(
         Broker::Kafka,
         broker["version"]

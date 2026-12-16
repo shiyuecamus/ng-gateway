@@ -4,7 +4,7 @@ use anyhow::{ensure, Context, Result as AnyhowResult};
 use reqwest::{
     header::{ACCEPT, LOCATION},
     redirect::Policy,
-    Client, Response, StatusCode, Url,
+    retry, Client, Error as HttpError, Response, StatusCode, Url,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -96,7 +96,7 @@ fn client() -> AnyhowResult<Client> {
         .no_proxy()
         .https_only(true)
         .redirect(Policy::none())
-        .retry(reqwest::retry::never())
+        .retry(retry::never())
         .user_agent("ng-gateway-sdk-verification")
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(30))
@@ -111,13 +111,13 @@ struct Authorization {
 
 async fn anonymous(client: &Client) -> AnyhowResult<Authorization> {
     let mut grant=client.get(format!("https://auth.docker.io/token?service=registry.docker.io&scope=repository%3A{REPOSITORY}%3Apull"))
-        .send().await.map_err(reqwest::Error::without_url)?;
+        .send().await.map_err(HttpError::without_url)?;
     ensure!(
         grant.status() == StatusCode::OK,
         "No anonymous Docker grant"
     );
     let mut raw = Vec::new();
-    while let Some(chunk) = grant.chunk().await.map_err(reqwest::Error::without_url)? {
+    while let Some(chunk) = grant.chunk().await.map_err(HttpError::without_url)? {
         ensure!(raw.len() + chunk.len() <= 65536, "Oversized registry grant");
         raw.extend_from_slice(&chunk);
     }
@@ -144,7 +144,7 @@ async fn get(object: &Object, url: &str) -> AnyhowResult<Response> {
             "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json",
         );
     }
-    let response = request.send().await.map_err(reqwest::Error::without_url)?;
+    let response = request.send().await.map_err(HttpError::without_url)?;
     if matches!(object, Object::Blob { .. }) && response.status() == StatusCode::TEMPORARY_REDIRECT
     {
         let location = response
@@ -156,7 +156,7 @@ async fn get(object: &Object, url: &str) -> AnyhowResult<Response> {
             .get(cdn(location)?)
             .send()
             .await
-            .map_err(reqwest::Error::without_url)
+            .map_err(HttpError::without_url)
             .map_err(Into::into);
     }
     Ok(response)
@@ -193,11 +193,7 @@ async fn receive(object: Object) -> AnyhowResult<()> {
         .open("body")?;
     let mut seen = 0u64;
     let mut hash = Sha256::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(reqwest::Error::without_url)?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(HttpError::without_url)? {
         seen = seen
             .checked_add(chunk.len() as u64)
             .context("Download overflow")?;

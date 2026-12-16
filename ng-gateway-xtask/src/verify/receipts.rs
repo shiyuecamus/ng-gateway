@@ -1,13 +1,16 @@
 //! Serialize immutable terminals and two-generation display summaries on the same volume.
 use super::evidence::decode;
 use anyhow::{ensure, Context, Result as AnyhowResult};
-use rustix::fs::{openat, renameat, renameat_with, unlinkat, AtFlags, Mode, OFlags, RenameFlags};
+use rustix::{
+    fs::{openat, renameat, renameat_with, unlinkat, AtFlags, Mode, OFlags, RenameFlags},
+    io::Errno,
+};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
     ffi::OsStr,
     fs::{File, OpenOptions},
-    io::{self, Read, Seek, Write},
+    io::{self, BufWriter, Error as IoError, Read, Result as StdResult, Seek, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
 };
@@ -38,16 +41,16 @@ impl<W> Summary<W> {
 }
 
 impl<W: Write> Write for Summary<W> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+    fn write(&mut self, buf: &[u8]) -> StdResult<usize> {
         if buf.len() as u64 > self.remaining {
-            return Err(io::Error::other("Oversized qualification summary"));
+            return Err(IoError::other("Oversized qualification summary"));
         }
         let n = self.sink.write(buf)?;
         self.remaining -= n as u64;
         Ok(n)
     }
 
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> StdResult<()> {
         self.sink.flush()
     }
 }
@@ -121,7 +124,7 @@ impl<'a> Staging<'a> {
             return result;
         }
         match unlinkat(self.directory, self.name.as_str(), AtFlags::empty()) {
-            Ok(()) | Err(rustix::io::Errno::NOENT) => result,
+            Ok(()) | Err(Errno::NOENT) => result,
             Err(error) => result.context(format!("Could not retire staging file: {error}")),
         }
     }
@@ -149,7 +152,7 @@ fn publish_in(directory: File, name: &OsStr, row: &impl Serialize) -> AnyhowResu
     let published = Staging::create(&directory).and_then(|mut staging| {
         let result = (|| -> AnyhowResult<()> {
             {
-                let mut stream = io::BufWriter::new(&mut staging.file);
+                let mut stream = BufWriter::new(&mut staging.file);
                 serde_json::to_writer(&mut stream, row)?;
                 stream.flush()?;
             }
@@ -181,7 +184,7 @@ fn publish_in(directory: File, name: &OsStr, row: &impl Serialize) -> AnyhowResu
                         })();
                         backup.finish(result)?;
                     }
-                    Err(rustix::io::Errno::NOENT) => {}
+                    Err(Errno::NOENT) => {}
                     Err(error) => return Err(error.into()),
                 }
             }
@@ -227,7 +230,7 @@ mod tests {
     use serde_json::json;
     use std::{
         ffi::OsStr,
-        fs,
+        fs::{self, File},
         os::unix::fs::{symlink, PermissionsExt},
     };
 
@@ -289,7 +292,7 @@ mod tests {
         assert!(terminal(&path, &new).is_err());
         assert_eq!(fs::read(&path)?, serde_json::to_vec(&old)?);
         fs::remove_dir(&previous)?;
-        let owner = fs::File::open(&root)?;
+        let owner = File::open(&root)?;
         owner.try_lock()?;
         assert!(terminal(&path, &new).is_err());
         owner.unlock()?;
@@ -329,11 +332,11 @@ mod tests {
         let file = OsStr::new("worker.json");
         let receipt = json!({"exit_code":0});
         for first in [true, false] {
-            let owner = fs::File::open(&root)?;
+            let owner = File::open(&root)?;
             let inherited = owner.try_clone()?;
             let result = publish_in(owner, file, &receipt);
             assert_eq!(result.is_ok(), first);
-            let next = fs::File::open(&root)?;
+            let next = File::open(&root)?;
             next.try_lock()?;
             assert!(inherited.try_lock().is_err());
             next.unlock()?;

@@ -21,11 +21,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
-    fs,
+    fs::{self, DirBuilder, OpenOptions},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-    path::Path,
+    path::{self, Path},
+    thread,
     time::{Duration, Instant},
 };
+use tempfile::Builder as TempBuilder;
 
 use uuid::Uuid;
 
@@ -422,7 +424,7 @@ impl Destination for Publication<'_> {
     }
     fn pause(&mut self) -> AnyhowResult<()> {
         self.remote.run.check_active()?;
-        std::thread::sleep(POLL_INTERVAL);
+        thread::sleep(POLL_INTERVAL);
         self.remote.run.check_active()
     }
     fn final_read(&mut self) -> AnyhowResult<()> {
@@ -435,7 +437,7 @@ impl Publish {
     /// A single local lock protects all worktrees of the release repository.
     /// Remote identities are checked separately immediately before each transfer.
     pub(super) fn run(self, root: &Path, run: &RunContext) -> AnyhowResult<()> {
-        let receipt = std::path::absolute(&self.staged_receipt)?;
+        let receipt = path::absolute(&self.staged_receipt)?;
         let common = git(
             root,
             &["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -445,7 +447,7 @@ impl Publish {
             directory.is_absolute() && directory.is_dir(),
             "Missing common Git directory"
         );
-        let lock = fs::OpenOptions::new()
+        let lock = OpenOptions::new()
             .create(true)
             .append(true)
             .mode(0o600)
@@ -455,7 +457,7 @@ impl Publish {
         lock.try_lock().context("Another SDK publisher is active")?;
         let (staged, original) = preflight(root, &receipt)?;
         let (contract, graph) = contract::check(root, run)?;
-        let archive = std::path::absolute(&self.oci_archive)?;
+        let archive = path::absolute(&self.oci_archive)?;
         let archives = Archives::open(
             root,
             Path::new(&self.packages),
@@ -472,18 +474,16 @@ impl Publish {
             &archive,
         )?;
         let selected = &reviewed.selected;
-        let private = tempfile::Builder::new()
-            .prefix("ng-sdk-publish-")
-            .tempdir()?;
+        let private = TempBuilder::new().prefix("ng-sdk-publish-").tempdir()?;
         let work = private.path().canonicalize()?;
-        let output = std::path::absolute(&self.output)?;
+        let output = path::absolute(&self.output)?;
         fs::create_dir_all(&output)?;
         let out = output.canonicalize()?.join(format!(
             "sdk-{}-publish-{}",
             contract.version,
             Uuid::new_v4().simple()
         ));
-        fs::DirBuilder::new().mode(0o700).create(&out)?;
+        DirBuilder::new().mode(0o700).create(&out)?;
         eprintln!("SDK publication receipts: {}", out.display());
         let attempt = (|| {
             let main = remote_head(root, &selected.commit, run, &work)?;

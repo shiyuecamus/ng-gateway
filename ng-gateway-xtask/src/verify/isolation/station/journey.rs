@@ -1,5 +1,9 @@
 //! Bind actual commissioning invocations to their parent, wait status and scenario.
-use super::{arguments, trace, PROGRAM};
+use super::{
+    arguments,
+    trace::{self, History},
+    PROGRAM,
+};
 use crate::{
     build_artifacts::is_sha256,
     verify::{
@@ -12,8 +16,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    fs, iter,
     path::Path,
+    slice,
 };
 
 /// The test reports the scenario after waiting for its own child. The verifier
@@ -206,7 +211,7 @@ impl Journey {
         Ok(worker.events)
     }
 
-    pub(super) fn verify(&self, proof: &trace::History) -> AnyhowResult<()> {
+    pub(super) fn verify(&self, proof: &History) -> AnyhowResult<()> {
         let total = Scenario::required();
         ensure!(
             self.observed.len() == total
@@ -262,9 +267,9 @@ impl Journey {
         let mut reported = self.observed.iter();
         for group in GUARDS
             .iter()
-            .map(std::slice::from_ref)
-            .chain(std::iter::once(PUBLISHERS))
-            .chain(AFTER.iter().map(std::slice::from_ref))
+            .map(slice::from_ref)
+            .chain(iter::once(PUBLISHERS))
+            .chain(AFTER.iter().map(slice::from_ref))
         {
             let mut expected = group.iter().copied().collect::<BTreeSet<_>>();
             let mut running = BTreeSet::new();
@@ -414,11 +419,7 @@ impl Task {
 
 impl Journey {
     /// Recover the process order and CLI outcomes before the private tmpfs is retired.
-    pub(super) fn capture(
-        dir: &Path,
-        outcomes: &Path,
-        proof: &trace::History,
-    ) -> AnyhowResult<Self> {
+    pub(super) fn capture(dir: &Path, outcomes: &Path, proof: &History) -> AnyhowResult<Self> {
         let mut observed = Vec::new();
         bounded_records(outcomes, 16 * 1024, 1024, |_, line| {
             ensure!(

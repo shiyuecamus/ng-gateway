@@ -2,35 +2,37 @@
 use super::{
     abi::digest,
     broker::browser::{self as mqtt, Purpose},
+    cases::Suite,
     checkout,
     ethernet_ip::logix,
     evidence::{read_json, valid_hash},
-    execution::storage::Scratch,
-    execution::{CommandSpec, ProcessOutcome, RunContext},
+    execution::{storage::Scratch, CommandSpec, ProcessOutcome, RunContext},
     iec61850::BrowserReference,
     kafka,
     peer::Peer,
-    peers::prepare::References,
     peers::{
+        prepare::References,
         runtime::{observed, Runtime},
         Audience,
     },
     receipts,
-    system::{self, BROWSER_CASES},
-    system::{cohort::Native, inputs::ContextInputs},
+    system::{self, cohort::Native, compiler, inputs::ContextInputs, live, BROWSER_CASES},
     terminal::{ExitPolicy, ProcessFacts, TerminalState},
 };
 use crate::{package::native::Target, workspace_root};
 use anyhow::{ensure, Context, Result as AnyhowResult};
+use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeSet,
     env, fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
 };
+use tempfile::Builder as TempBuilder;
 
 pub(super) mod catalog;
 pub(super) mod namespaces;
@@ -486,7 +488,7 @@ impl Browser {
         selection: Selection,
         bind: impl Fn(&mut Command) -> AnyhowResult<()>,
     ) -> AnyhowResult<Value> {
-        let scratch = tempfile::Builder::new().prefix("ng-pw-").tempdir()?;
+        let scratch = TempBuilder::new().prefix("ng-pw-").tempdir()?;
         let dir = scratch.path().canonicalize()?;
         let result = (|| -> AnyhowResult<Value> {
             let discovery = dir.join("discovery");
@@ -606,14 +608,9 @@ fn exercise(root: &Path, work: &Path, run: &RunContext) -> AnyhowResult<Value> {
             && parent["toolchain"] == proof["toolchain"],
         "Browser requires this collection's successful installed cohort"
     );
-    system::compiler::compilation(
-        root,
-        super::cases::Suite::Collection,
-        &parent,
-        &inputs.source.identity,
-    )?;
-    system::registered(super::cases::Suite::Collection, &parent)?;
-    system::external(root, super::cases::Suite::Collection, &parent, None)?;
+    compiler::compilation(root, Suite::Collection, &parent, &inputs.source.identity)?;
+    system::registered(Suite::Collection, &parent)?;
+    system::external(root, Suite::Collection, &parent, None)?;
     proof["collection_sha256"] = json!(sha);
     let client = Browser::open(root, work, run)?;
     let peer = Peer::build(root, work, run)?;
@@ -626,7 +623,7 @@ fn exercise(root: &Path, work: &Path, run: &RunContext) -> AnyhowResult<Value> {
     let project = work.join("logix");
     fs::create_dir(&project)?;
     let logix = logix::prepare(root, &project, run)?;
-    let started = chrono::Utc::now();
+    let started = Utc::now();
     let results = client.live(run, work, &peer, &runtime, Selection::Full, |command| {
         inputs.bind(command, &native)?;
         references.bind_browser(command)?;
@@ -647,7 +644,7 @@ fn exercise(root: &Path, work: &Path, run: &RunContext) -> AnyhowResult<Value> {
         .context("No journeys")?
         .values()
         .map(|row| row["file"].as_str().context("Missing file coordinate"))
-        .collect::<AnyhowResult<std::collections::BTreeSet<_>>>()?;
+        .collect::<AnyhowResult<BTreeSet<_>>>()?;
     proof["files"] = json!(files);
     let Value::Object(fields) = results else {
         anyhow::bail!("Invalid Playwright receipt")
@@ -675,7 +672,7 @@ pub(super) fn run() -> AnyhowResult<()> {
     let root = workspace_root()?.canonicalize()?;
     let run = RunContext::install()?;
     let scratch = Scratch::new(&root.join("target"))?;
-    let file = system::live::publication(&root, "browser")?;
+    let file = live::publication(&root, "browser")?;
     let work = scratch.capture("browser")?;
     let result = exercise(&root, &work, &run);
     let report = match (result, scratch.close()) {

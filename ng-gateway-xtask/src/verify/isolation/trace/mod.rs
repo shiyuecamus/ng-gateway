@@ -1,8 +1,11 @@
 //! Decode raw strace process trees before discarding the private per-PID logs.
-use super::{hash, source};
-use crate::verify::{
-    abi::digest,
-    execution::{CommandSpec, RunContext},
+use super::{experiment::Environment, hash, source};
+use crate::{
+    build_artifacts,
+    verify::{
+        abi::digest,
+        execution::{CommandSpec, RunContext},
+    },
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
@@ -12,6 +15,7 @@ use std::{
     fs::{self, File},
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
+    str,
     time::Duration,
 };
 
@@ -39,7 +43,7 @@ const MAX_TRACES: usize = 250_000;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Scope {
     Core,
-    Probe(super::experiment::Environment),
+    Probe(Environment),
 }
 
 impl History {
@@ -66,7 +70,7 @@ impl History {
                     &self.images_sha256
                 ]
                 .into_iter()
-                .all(|s| crate::build_artifacts::is_sha256(s)),
+                .all(|s| build_artifacts::is_sha256(s)),
             "Inconsistent process, trace or executable counts"
         );
         let mut executions = 0;
@@ -92,7 +96,7 @@ impl History {
                 "Undeclared interpreter attempt or missing image inspection"
             ),
             Scope::Probe(mode) => {
-                let expected = u64::from(mode == super::experiment::Environment::Control);
+                let expected = u64::from(mode == Environment::Control);
                 ensure!(
                     self.processes == 1
                         && self.inspected == 0
@@ -244,7 +248,7 @@ pub(super) fn read(dir: &Path, scope: Scope, run: &RunContext) -> AnyhowResult<H
                 "Oversized or incomplete process observation"
             );
             sha.update(&bytes);
-            let line = std::str::from_utf8(&bytes)?.trim_end();
+            let line = str::from_utf8(&bytes)?.trim_end();
             terminal = line.starts_with("+++ exited with ")
                 || line.starts_with("+++ killed by ")
                 || line.contains("superseded by execve");

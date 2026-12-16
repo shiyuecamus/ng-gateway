@@ -8,7 +8,7 @@ use super::{
     release::capture::ReleaseSet,
     terminal::{self, TerminalState},
 };
-use crate::workspace_root;
+use crate::{package::version::GatewayVersion, workspace_root};
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -484,7 +484,7 @@ pub(super) fn measure(
         port: default_port()?,
         run: &budget,
     };
-    let product = crate::package::version::GatewayVersion::declared(root)?.to_string();
+    let product = GatewayVersion::declared(root)?.to_string();
     let mut compose = Vec::new();
     for (index, file) in COMPOSE.into_iter().enumerate() {
         let folder = dir.join(format!("compose-{index}"));

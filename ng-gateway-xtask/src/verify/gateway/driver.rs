@@ -1,10 +1,10 @@
 //! Run a single registered host comparison in one private workspace.
 use super::{
-    cohort::Cohort, coverage, matrix::Matrix, rounds::Experiment, sdk_mapping, trials::Physical,
-    workbook::Batch,
+    cohort::Cohort, coverage, matrix::Matrix, review, rounds::Experiment, sdk_mapping, thermal,
+    trials::Physical, workbook::Batch,
 };
 use crate::{
-    package::{native::Target, xsd},
+    package::{native::Target, xsd::Manifest},
     verify::{
         abi::digest,
         evidence::{read_json, valid_hash, UiManifest},
@@ -28,7 +28,7 @@ const MODE: &str = "gateway";
 #[serde(deny_unknown_fields)]
 struct External {
     ui_manifest: UiManifest,
-    validator: xsd::Manifest,
+    validator: Manifest,
     modbus_peer_sha256: String,
 }
 
@@ -36,7 +36,7 @@ impl External {
     fn capture(inputs: &ContextInputs) -> AnyhowResult<Self> {
         Ok(Self {
             ui_manifest: UiManifest::read(&inputs.store, inputs.ui_tree.parse()?)?,
-            validator: xsd::Manifest::read(
+            validator: Manifest::read(
                 inputs
                     .validator
                     .parent()
@@ -73,7 +73,7 @@ fn execute(job: &Invocation<'_>, suite: Comparison) -> AnyhowResult<Value> {
         "Changed host build or external input"
     );
     let mut report = json!({"schema_version":3,"domain":suite.name(),"suite":MODE,"profile":"release",
-        "coverage":"incomplete","remaining":[suite.name()],"thermal":super::thermal::capture(job.root,&work,job.run)?});
+        "coverage":"incomplete","remaining":[suite.name()],"thermal":thermal::capture(job.root,&work,job.run)?});
     resources.identify(&mut report)?;
     job.identify(&mut report)?;
     let originals = External::capture(&resources)?;
@@ -139,7 +139,7 @@ fn execute(job: &Invocation<'_>, suite: Comparison) -> AnyhowResult<Value> {
     let verdict =
         coverage::verify(job.root, &matrix, &report["host_measurements"]).and_then(|groups| {
             report["workloads"] = groups;
-            super::review::inputs(&matrix, &report)?;
+            review::inputs(&matrix, &report)?;
             Ok(())
         });
     match verdict {
@@ -198,7 +198,7 @@ pub(in crate::verify) fn inspect(
     }
     let groups = coverage::verify(root, &matrix, &report["host_measurements"])?;
     ensure!(report["workloads"] == groups, "Mismatched workload summary");
-    super::review::inputs(&matrix, report)
+    review::inputs(&matrix, report)
 }
 
 pub(in crate::verify) fn run(suite: Comparison) -> AnyhowResult<()> {

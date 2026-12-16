@@ -1,22 +1,24 @@
 //! Run a fixed, serial comparison. The independent readers finish before the next role opens.
 use super::{
-    acquisition::{self, Workload as Host},
-    attempts::{self, Budget, PAIRS},
+    acquisition::{Round as AcquisitionRound, Workload as Host},
+    attempts::{self, Admission, Budget, PAIRS},
     cohort::Cohort,
     ingress::TraceSet,
-    mapping,
+    mapping::round::Round as MappingRound,
     matrix::{Coordinate, Group, Matrix},
-    mqtt::{self, Workload as Broker},
+    mqtt::{Round as MqttRound, Workload as Broker},
     pairs,
     reference::Shape,
-    shutdown,
+    resume, shutdown,
     staging::Overlay,
     trials::Physical,
     windows, Role,
 };
 use crate::verify::{
-    kafka::{self, partitions},
+    evidence,
+    kafka::{partitions, Session},
     peer::Peer,
+    receipts,
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde_json::{json, Value};
@@ -56,7 +58,7 @@ impl Experiment<'_> {
         kind: Coordinate,
         role: Role,
         dir: &Path,
-        broker: Option<&kafka::Session<'_>>,
+        broker: Option<&Session<'_>>,
         unique: &mut TraceSet,
     ) -> AnyhowResult<Value> {
         self.physical.run.check_active()?;
@@ -64,14 +66,14 @@ impl Experiment<'_> {
         let physical = self.physical;
         let contract = self.matrix.suite;
         let result = match kind {
-            Coordinate::Host(workload) => acquisition::Round {
+            Coordinate::Host(workload) => AcquisitionRound {
                 workload,
                 physical,
                 assembly,
                 source,
             }
             .measure(dir, contract, unique),
-            Coordinate::Broker(workload) => mqtt::Round {
+            Coordinate::Broker(workload) => MqttRound {
                 workload,
                 physical,
                 assembly,
@@ -80,7 +82,7 @@ impl Experiment<'_> {
             }
             .measure(dir, contract, unique),
             Coordinate::Mapping(points) => {
-                let settings = mapping::round::Round {
+                let settings = MappingRound {
                     physical,
                     assembly,
                     source,
@@ -104,7 +106,7 @@ impl Experiment<'_> {
         &self,
         dir: &Path,
         kind: Coordinate,
-        broker: Option<&kafka::Session<'_>>,
+        broker: Option<&Session<'_>>,
         unique: &mut TraceSet,
     ) -> AnyhowResult<Value> {
         let zero = matches!(kind, Coordinate::Host(Host::Zero(_)));
@@ -167,7 +169,7 @@ impl Experiment<'_> {
 
     pub(super) fn complete_replacement(&self, dir: &Path, shape: Shape) -> AnyhowResult<Value> {
         ensure!(
-            super::resume::lifecycle_fault(self.matrix.suite, shape),
+            resume::lifecycle_fault(self.matrix.suite, shape),
             "Not a registered continuation"
         );
         fs::create_dir(dir)?;
@@ -216,7 +218,7 @@ impl Experiment<'_> {
             })?;
         let mut summary = self.compare(item, result["pairs"].take())?;
         summary["baseline_variant"] = json!(variant.name());
-        for condition in [attempts::Admission::Collector, attempts::Admission::Silence] {
+        for condition in [Admission::Collector, Admission::Silence] {
             if let Some(value) = result.get_mut(condition.field()) {
                 summary[condition.field()] = value.take();
             }
@@ -229,7 +231,7 @@ impl Experiment<'_> {
         group: Group,
         base: &Path,
         sequence: &mut Sequence,
-        broker: Option<&kafka::Session<'_>>,
+        broker: Option<&Session<'_>>,
     ) -> AnyhowResult<Value> {
         let mut report = self.cohort.header(self.matrix, group)?;
         let mut rows = Vec::new();
@@ -282,9 +284,8 @@ impl Experiment<'_> {
             self.physical.run.check_active()?;
             let work = base.join(group.key());
             fs::create_dir(&work)?;
-            let mut collect = |broker: Option<&kafka::Session<'_>>| {
-                self.group(group, &work, &mut sequence, broker)
-            };
+            let mut collect =
+                |broker: Option<&Session<'_>>| self.group(group, &work, &mut sequence, broker);
             let result = if group == Group::Mapping {
                 partitions::mapped(&work, self.peer, self.physical.run, |session| {
                     collect(Some(session))
@@ -296,8 +297,8 @@ impl Experiment<'_> {
                 format!("Read {} original {}", self.matrix.suite.name(), group.key())
             })?;
             let path = work.join("comparison.json");
-            crate::verify::receipts::terminal(&path, &measured)?;
-            let record: Value = crate::verify::evidence::read_json(&path)?;
+            receipts::terminal(&path, &measured)?;
+            let record: Value = evidence::read_json(&path)?;
             ensure!(
                 record == measured,
                 "Changed measurement record {}",

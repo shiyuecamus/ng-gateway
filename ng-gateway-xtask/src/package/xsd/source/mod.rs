@@ -10,8 +10,9 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     fs::{self, File, OpenOptions},
-    io::{self, BufReader, ErrorKind, Read, Seek, Write},
+    io::{self, BufReader, ErrorKind as StdErrorKind, Read, Seek, Write},
     path::{Path, PathBuf},
+    str,
     time::Duration,
 };
 use tar::{Archive, EntryType};
@@ -74,7 +75,7 @@ fn extract(input: impl Read, root: &Path) -> AnyhowResult<()> {
             "Unsupported libxml2 archive entry"
         );
         let raw = entry.path_bytes();
-        let name = std::str::from_utf8(&raw)?;
+        let name = str::from_utf8(&raw)?;
         let name = if kind == EntryType::Directory {
             name.strip_suffix('/').unwrap_or(name)
         } else {
@@ -140,7 +141,7 @@ impl Options {
             let file = cache.join(RELEASE.archive());
             match file.symlink_metadata() {
                 Ok(_) => snapshot(&file, &private)?,
-                Err(e) if e.kind() == ErrorKind::NotFound => {
+                Err(e) if e.kind() == StdErrorKind::NotFound => {
                     let mut spec = CommandSpec::tool("curl", work, Duration::from_secs(35))?;
                     spec.limit_output(COMPRESSED_LIMIT)?;
                     spec.command().args([
@@ -174,7 +175,7 @@ impl Options {
                     staged.as_file().sync_all()?;
                     match staged.persist_noclobber(&file) {
                         Ok(_) => File::open(&cache)?.sync_all()?,
-                        Err(err) if err.error.kind() == ErrorKind::AlreadyExists => {
+                        Err(err) if err.error.kind() == StdErrorKind::AlreadyExists => {
                             checked_bytes(&file)?;
                         }
                         Err(err) => return Err(err.into()),

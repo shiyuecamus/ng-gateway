@@ -1,6 +1,6 @@
 //! A zero exit is only one prerequisite for comparing cold environments.
-use super::{hash, Behavior, Target, Task, UiManifest, SCHEMA};
-use crate::package::xsd::tests::approved_validator;
+use super::{hash, observer, Behavior, Observation, Target, Task, UiManifest, SCHEMA};
+use crate::{package::xsd::tests::approved_validator, verify::execution::RunContext};
 use anyhow::{Context, Result as AnyhowResult};
 use ng_gateway_ui_artifact::{UiArtifactStore, UiBuildLimits};
 use serde_json::{json, Value};
@@ -15,7 +15,7 @@ fn abbreviated_messages_cannot_claim_isolated_task_coverage() -> AnyhowResult<()
         "test fake::every_required_upstream_and_original_terminal_has_a_distinct_owner ... ok\n",
     );
     let wire = r#"{"scope":"independent_directional_wire_fixture","rule":"CT007","typescript_rejections":[null]}"#;
-    let run = crate::verify::execution::RunContext::install()?;
+    let run = RunContext::install()?;
     let mut accepted = Vec::new();
     for (task, stdout, stderr) in [
         (Task::BenchModbus, "test unknown ... ok\n", ""),
@@ -47,8 +47,8 @@ fn abbreviated_messages_cannot_claim_isolated_task_coverage() -> AnyhowResult<()
     ] {
         let dir=tempfile::tempdir()?;
         let stem=dir.path().join(if task.tests(){"cargo-test"}else{"command"});
-        std::fs::write(stem.with_extension("stdout"),stdout)?;
-        std::fs::write(stem.with_extension("stderr"),stderr)?;
+        fs::write(stem.with_extension("stdout"),stdout)?;
+        fs::write(stem.with_extension("stderr"),stderr)?;
         if task.outcome(&root,dir.path(),&run,Target::host()?,"").is_ok(){
             accepted.push(task);
         }
@@ -65,7 +65,7 @@ fn abbreviated_messages_cannot_claim_isolated_task_coverage() -> AnyhowResult<()
 #[test]
 fn the_observer_plan_accounts_for_every_identity_and_result() -> AnyhowResult<()> {
     let root = crate::workspace_root()?;
-    let script = super::observer::declarations(&root)?;
+    let script = observer::declarations(&root)?;
     let mut stdout = String::from("TAP version 13\n");
     for (i, name) in script.iter().enumerate() {
         stdout.push_str(&format!(
@@ -75,7 +75,7 @@ fn the_observer_plan_accounts_for_every_identity_and_result() -> AnyhowResult<()
     }
     let count = script.len();
     stdout.push_str(&format!("1..{count}\n# tests {count}\n# suites 0\n# pass {count}\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 46.1\n"));
-    assert_eq!(super::observer::capture(&root, &stdout)?, script);
+    assert_eq!(observer::capture(&root, &stdout)?, script);
     for change in [
         stdout.replace(&script[1], &script[0]),
         stdout.replace("ok 2 -", "not ok 2 -"),
@@ -86,7 +86,7 @@ fn the_observer_plan_accounts_for_every_identity_and_result() -> AnyhowResult<()
         stdout.trim_end().to_owned(),
         format!("{stdout}ok 999 - unknown\n"),
     ] {
-        assert!(super::observer::capture(&root, &change).is_err());
+        assert!(observer::capture(&root, &change).is_err());
     }
     Ok(())
 }
@@ -257,7 +257,7 @@ fn the_original_contract_output_includes_the_final_line_break() -> AnyhowResult<
         "stdout":hash(format!("{text}\n")),"stderr":hash(""),"elapsed_ms":100,
         "behavior":{"source":"facts","observations":[text]}});
     let check = |input: &Value| -> AnyhowResult<()> {
-        let observation: super::Observation = serde_json::from_value(input.clone())?;
+        let observation: Observation = serde_json::from_value(input.clone())?;
         let normalized = Task::Contracts.review(
             &crate::workspace_root()?,
             Target::host()?,

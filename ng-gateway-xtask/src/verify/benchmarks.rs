@@ -1,11 +1,11 @@
 //! Resolve legal benchmark targets and require the exact rejection for both invalid graphs.
 use super::{
     abi::digest,
-    cargo,
+    cargo::{self, Target as CargoTarget},
     evidence::{read_json, valid_hash},
     execution::{build_jobs, CommandSpec, RunContext},
     gateway::workbook::{self, Batch},
-    libtest,
+    libtest::{self, Binary},
     release::capture::registered,
     terminal::{self, TerminalState},
 };
@@ -104,7 +104,7 @@ pub(super) fn capture(
     Ok(records)
 }
 
-fn declared(root: &Path, folder: &Path) -> AnyhowResult<Vec<cargo::Target>> {
+fn declared(root: &Path, folder: &Path) -> AnyhowResult<Vec<CargoTarget>> {
     let metadata = folder.join("metadata.stdout");
     let graph: Value = read_json(&metadata)?;
     let mut packages = graph["packages"]
@@ -271,7 +271,7 @@ fn inspect(root: &Path, folder: &Path, run: &RunContext) -> AnyhowResult<Value> 
                 .map(|(unit, sha256)| {
                     (
                         target.join("release/deps").join(&unit),
-                        libtest::Binary {
+                        Binary {
                             unit,
                             sha256,
                             proc_macro: false,

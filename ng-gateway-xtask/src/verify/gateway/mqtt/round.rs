@@ -10,11 +10,12 @@ use crate::verify::{
         ingress::TraceSet,
         queues::Queues,
         reference::{Shape, NATIVE_WAIT_SOURCE, OBSERVED},
+        resume,
         samples::{self, Inventory, Resources},
         trials::{self, Physical},
         windows, Role, Window,
     },
-    terminal::ProcessFacts,
+    terminal::{ProcessFacts, TerminalState},
     Comparison,
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
@@ -33,7 +34,7 @@ impl Round<'_> {
         seen: &mut TraceSet,
     ) -> AnyhowResult<Value> {
         let observation = self.run(dir)?;
-        if observation.actor.state == crate::verify::terminal::TerminalState::Passed {
+        if observation.actor.state == TerminalState::Passed {
             self.physical
                 .verify(dir, &observation.plan, &observation.actor)?;
         }
@@ -162,7 +163,7 @@ fn collector(dir: &Path, inventory: &Inventory, counts: Value) -> AnyhowResult<V
         raw.insert(name, digest(&folder.join(name))?);
     }
     Ok(
-        json!({"state":"FAILED","exit_code":0,"detail":crate::verify::gateway::resume::COLLECTOR_FAILURE,
+        json!({"state":"FAILED","exit_code":0,"detail":resume::COLLECTOR_FAILURE,
         "collectors":counts,"real_modbus_reads":inventory.reads,
             "ingress_sha256":raw["ingress.tsv"],"broker_sha256":digest(&dir.join("broker/lane-0.jsonl"))?,
             "dirty_sha256":digest(&dir.join("output/dirty-delivery.tsv"))?,"raw_sha256":raw}),
@@ -200,9 +201,7 @@ impl Workload {
                             && plan["source_sha256"] == OBSERVED
                             && (Admission::for_shape(suite, shape)
                                 == Some(Admission::Collector)
-                                || crate::verify::gateway::resume::lifecycle_fault(
-                                    suite, shape,
-                                )) =>
+                                || resume::lifecycle_fault(suite, shape)) =>
                     {
                         let fault = inventory
                             .counters(&out, Counters::CollectorFailure)

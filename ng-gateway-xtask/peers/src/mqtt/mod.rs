@@ -2,8 +2,11 @@
 mod frame;
 mod observe;
 
-use self::frame::Packet;
-use anyhow::{ensure, Context, Result as AnyhowResult};
+use self::{
+    frame::Packet,
+    observe::{Lane, Publication},
+};
+use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
 use rustix::process::getppid;
 use serde::Deserialize;
 use serde_json::json;
@@ -48,13 +51,13 @@ struct Input {
 
 enum Mode {
     Hold(Rc<Signals>),
-    Observe(Rc<observe::Lane>),
+    Observe(Rc<Lane>),
 }
 
 enum Submission {
     Auxiliary,
     Hold,
-    Record(observe::Publication),
+    Record(Publication),
 }
 
 /// QoS 1 responses must arrive in the order of their corresponding publications.
@@ -101,7 +104,7 @@ impl Mode {
         let entry = match self {
             _ if !telemetry => Submission::Auxiliary,
             Self::Hold(_) => Submission::Hold,
-            Self::Observe(_) => Submission::Record(observe::Publication::capture(frame, publish)?),
+            Self::Observe(_) => Submission::Record(Publication::capture(frame, publish)?),
         };
         pending.reserve(id, entry, limit)
     }
@@ -186,7 +189,7 @@ async fn connection(
             mode.reserve(&pending, &frame)?;
             frame.write(&mut to_broker).await?;
         }
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, AnyhowError>(())
     };
     let receive = async {
         while let Some(frame) = Packet::read(&mut from_broker).await? {
@@ -219,7 +222,7 @@ async fn connection(
                 _ => anyhow::bail!("Wrong MQTT publication owner"),
             }
         }
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, AnyhowError>(())
     };
     select! {result=send=>result?,result=receive=>result?}
     ensure!(
@@ -261,7 +264,7 @@ async fn monitor(port: u16, stop: &AtomicBool) -> AnyhowResult<()> {
         while let Some(outcome) = workers.join_next().await {
             outcome??;
         }
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, AnyhowError>(())
     })
     .await
     .context("Relay sockets remained active after shutdown")??;

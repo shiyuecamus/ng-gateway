@@ -19,7 +19,7 @@ use crate::{
     },
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -171,7 +171,7 @@ struct Profile {
 
 // Role-specific fields are omitted by the producer for other consumers.
 // A present null is never a valid command, digest or observation.
-fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
     decoder: D,
 ) -> Result<Option<T>, D::Error> {
     T::deserialize(decoder).map(Some)

@@ -1,5 +1,5 @@
 //! Read pinned Git blobs without consulting replacement objects, filters, or a developer checkout.
-use super::super::reference::REVISION;
+use super::{super::reference::REVISION, catalog};
 use crate::verify::{
     abi::digest,
     execution::{CommandSpec, RunContext},
@@ -262,7 +262,7 @@ impl<'a> Git<'a> {
                 .open(&path)?;
             output.write_all(contents)?;
             if baseline_file(&record.name) {
-                original.insert(record.name.clone(), super::catalog::hash(contents));
+                original.insert(record.name.clone(), catalog::hash(contents));
             }
             Ok(())
         })?;

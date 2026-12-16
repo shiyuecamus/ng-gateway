@@ -7,11 +7,12 @@ use crate::{
     verify::{
         abi::digest,
         cases::{Case, Suite},
+        evidence,
         execution::{build_jobs, storage::CargoRoots, CommandSpec, ProcessOutcome, RunContext},
         native_build,
         peer::Peer,
         receipts,
-        system::compiler::CompiledUnit,
+        system::{cohort::Native, compiler::CompiledUnit},
         terminal::TerminalState,
     },
 };
@@ -39,11 +40,7 @@ pub(crate) struct ReleaseSet {
 pub(in crate::verify) enum Selection<'a> {
     Workspace,
     Configuration,
-    Cases(
-        Suite,
-        &'a [Case],
-        Option<&'a crate::verify::system::cohort::Native>,
-    ),
+    Cases(Suite, &'a [Case], Option<&'a Native>),
 }
 
 impl Selection<'_> {
@@ -382,8 +379,7 @@ impl ReleaseSet {
         let path = dir.join("cargo-artifacts.stdout");
         let events = cargo::events(&path)?;
         if let Selection::Cases(_, _, Some(host)) = selection {
-            let metadata: Value =
-                crate::verify::evidence::read_json(&dir.join("cargo-metadata.stdout"))?;
+            let metadata: Value = evidence::read_json(&dir.join("cargo-metadata.stdout"))?;
             let sdk = metadata["packages"]
                 .as_array()
                 .context("No Cargo packages")?

@@ -9,7 +9,7 @@ use crate::{
     },
     workspace_root,
 };
-use anyhow::{ensure, Context, Result as AnyhowResult};
+use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -108,7 +108,7 @@ pub(in crate::verify) fn failure(
     path: &Path,
     domain: &str,
     mode: &str,
-    error: &anyhow::Error,
+    error: &AnyhowError,
 ) -> AnyhowResult<()> {
     let signal = error.downcast_ref::<Interrupted>().map(|s| s.0);
     let reason = format!("{error:#}");

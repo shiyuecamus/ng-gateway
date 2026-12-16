@@ -1,17 +1,19 @@
 //! Give each MQTT journey an isolated Mosquitto listener and the image's official clients.
 use super::{
-    observer,
+    observer::{self, Reader},
     routing::{message, Subject},
     Broker, Session,
 };
-use crate::verify::{
-    abi::digest,
-    evidence::decode,
-    evidence::valid_hash,
-    execution::{CommandSpec, RunContext},
-    iec61850,
-    peers::{Audience, NATIVE_BROKER},
-    terminal::TerminalState,
+use crate::{
+    build_artifacts,
+    verify::{
+        abi::digest,
+        evidence::{self, decode, valid_hash},
+        execution::{CommandSpec, RunContext},
+        iec61850,
+        peers::{Audience, NATIVE_BROKER},
+        terminal::TerminalState,
+    },
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
@@ -211,7 +213,7 @@ fn listener(session: &Session<'_>, run: &RunContext, ca: Option<PathBuf>) -> Any
         stream: session
             .owner
             .work
-            .join(observer::Reader::Browser.name())
+            .join(Reader::Browser.name())
             .with_extension("stdout"),
     })
 }
@@ -241,8 +243,8 @@ where
                 && services.insert(role, binding).is_none(),
             "Duplicate MQTT owner"
         );
-        let (((result,mut terminals),ui),subscriber)=observer::with_client(&dir,session,role.into(),observer::Reader::Audit,run,||{
-            observer::with_client(&dir,session,role.into(),observer::Reader::Browser,run,||{
+        let (((result,mut terminals),ui),subscriber)=observer::with_client(&dir,session,role.into(),Reader::Audit,run,||{
+            observer::with_client(&dir,session,role.into(),Reader::Browser,run,||{
                 if remaining.is_empty(){
                     Ok((client(services,&owner.endpoint)?,BTreeMap::new()))
                 } else {
@@ -262,7 +264,7 @@ where
             &ui.log.as_ref().context("No UI stream")?.path,&observed,&after.id)?;
         let controls=if role==Purpose::GatewayRpc {
             let path=root.join("mqtt-observations/control-effects.json");
-            let raw=crate::verify::evidence::read_json::<Value>(&path)?;
+            let raw=evidence::read_json::<Value>(&path)?;
             traffic::controls(&payloads["routes"],&raw)?;
             raw
         } else {Value::Null};
@@ -528,17 +530,17 @@ pub(in crate::verify) fn verify(data: &Value, audience: Audience) -> AnyhowResul
                 && ports.insert(binding.port)
                 && binding.ca.is_some() == (role == Purpose::DeviceRpc)
                 && binding.owner.starts_with("ng-sdk-")
-                && crate::build_artifacts::is_sha256(&binding.id)
+                && build_artifacts::is_sha256(&binding.id)
                 && leases.insert(binding.id.clone())
                 && binding
                     .image_id
                     .strip_prefix("sha256:")
-                    .is_some_and(crate::build_artifacts::is_sha256),
+                    .is_some_and(build_artifacts::is_sha256),
             "Reused or unregistered MQTT service"
         );
         for (field, reader) in [
-            ("subscriber", observer::Reader::Audit),
-            ("browser_subscriber", observer::Reader::Browser),
+            ("subscriber", Reader::Audit),
+            ("browser_subscriber", Reader::Browser),
         ] {
             let process = &proof[field];
             let argv = Vec::<String>::deserialize(&process["argv"])?;
@@ -561,7 +563,7 @@ pub(in crate::verify) fn verify(data: &Value, audience: Audience) -> AnyhowResul
                     && process["log"]["bytes"]
                         .as_u64()
                         .is_some_and(|n| n > 0 && n <= observer::CLIENT_LOG_BYTES)
-                    && (reader != observer::Reader::Browser
+                    && (reader != Reader::Browser
                         || process["log"]["path"] == json!(binding.stream)),
                 "Incomplete MQTT observer terminal"
             );

@@ -14,7 +14,7 @@ use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env,
+    env::{self, consts},
     fs::{self, File},
     io::Write,
     path::{Path, PathBuf},
@@ -461,7 +461,7 @@ impl Consumer {
         let name = self.role.package().replace('-', "_");
         let image = target
             .join("release")
-            .join(format!("lib{name}{}", env::consts::DLL_SUFFIX));
+            .join(format!("lib{name}{}", consts::DLL_SUFFIX));
         ensure!(
             matching.next().is_none()
                 && row["target"]["name"] == name

@@ -4,6 +4,7 @@ use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
 
 pub(super) const GATEWAY: &str = "v1/gateway/rpc";
 pub(super) const TELEMETRY: &str = "v1/gateway/telemetry";
@@ -99,7 +100,7 @@ fn topic(frame: &str) -> AnyhowResult<&str> {
 }
 
 /// A connection probe carries an attempt number. It never publishes or receives a PUBACK.
-fn sdk_connection(id: &str) -> AnyhowResult<Option<uuid::Uuid>> {
+fn sdk_connection(id: &str) -> AnyhowResult<Option<Uuid>> {
     if let Some(n) = id.strip_prefix("probe-") {
         ensure!(
             n.parse::<u64>().is_ok_and(|i| i > 0 && i.to_string() == n),
@@ -107,7 +108,7 @@ fn sdk_connection(id: &str) -> AnyhowResult<Option<uuid::Uuid>> {
         );
         return Ok(None);
     }
-    Ok(Some(uuid::Uuid::parse_str(id)?))
+    Ok(Some(Uuid::parse_str(id)?))
 }
 
 /// The reference plugin creates one client per delivery UUID. Each packet belongs
@@ -135,7 +136,7 @@ pub(in crate::verify) fn sdk_acknowledgements(logs: &str, expected: &str) -> Any
             );
         } else if let Some(frame) = line.strip_prefix("Received PUBLISH from foundation-") {
             let (client, packet) = frame.split_once(' ').context("Missing SDK publisher")?;
-            let id = uuid::Uuid::parse_str(client)?;
+            let id = Uuid::parse_str(client)?;
             let (mid, _) = message(packet)?;
             ensure!(
                 topic(packet)? == expected
@@ -147,7 +148,7 @@ pub(in crate::verify) fn sdk_acknowledgements(logs: &str, expected: &str) -> Any
             let (client, packet) = ack
                 .split_once(" (m")
                 .context("Missing SDK publisher acknowledgement")?;
-            let id = uuid::Uuid::parse_str(client)?;
+            let id = Uuid::parse_str(client)?;
             let (mid, code) = packet
                 .split_once(", rc")
                 .context("Malformed SDK broker response")?;

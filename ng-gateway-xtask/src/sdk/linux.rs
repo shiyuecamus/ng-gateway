@@ -23,6 +23,8 @@ use crate::{
     },
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
+use rustix::process as unix_process;
+use semver::Version;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -221,8 +223,8 @@ impl Detached<'_> {
                 "--user",
                 &format!(
                     "{}:{}",
-                    rustix::process::geteuid().as_raw(),
-                    rustix::process::getegid().as_raw()
+                    unix_process::geteuid().as_raw(),
+                    unix_process::getegid().as_raw()
                 ),
                 "--mount",
                 &format!("type=bind,src={root},dst=/source"),
@@ -370,7 +372,7 @@ pub(super) fn serde_pin(lock: &str) -> AnyhowResult<SerdePin> {
     ensure!(
         packages.next().is_none()
             && value.source == EXTERNAL
-            && semver::Version::parse(&value.version).is_ok()
+            && Version::parse(&value.version).is_ok()
             && is_sha256(&value.checksum),
         "Missing or ambiguous external serde source"
     );

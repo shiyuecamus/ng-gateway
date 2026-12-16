@@ -1,6 +1,6 @@
 //! Each ignored libtest is assigned an explicit independent server or an existing owner.
 use super::build::Application;
-use anyhow::{ensure, Result as AnyhowResult};
+use anyhow::{ensure, Error as AnyhowError, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -45,7 +45,7 @@ impl Window {
 }
 
 impl TryFrom<u8> for Window {
-    type Error = anyhow::Error;
+    type Error = AnyhowError;
 
     fn try_from(value: u8) -> AnyhowResult<Self> {
         Self::ALL

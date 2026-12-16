@@ -1,4 +1,5 @@
 //! Independent policy fixtures exercise the same HIR process as production analysis.
+use self::ownership::FunctionRule;
 use super::{
     fixture_inputs::Fixtures,
     semantic_capture::{Analyzer, Expected, Query},
@@ -16,6 +17,7 @@ use crate::{
     workspace_root,
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
+use proc_macro2::Span;
 use serde_json::{json, Value};
 use std::{
     cell::Cell,
@@ -25,6 +27,7 @@ use std::{
     time::Duration,
 };
 use syn::{spanned::Spanned, visit::Visit, ImplItemFn, ItemFn};
+use tempfile::Builder as TempBuilder;
 
 pub(crate) mod contexts;
 mod conversion;
@@ -234,7 +237,7 @@ fn token(source: &str, needle: &str, kind: Query) -> AnyhowResult<Value> {
 struct Functions<'a> {
     name: &'a str,
     associated: bool,
-    spans: Vec<proc_macro2::Span>,
+    spans: Vec<Span>,
 }
 
 impl<'ast> Visit<'ast> for Functions<'_> {
@@ -312,16 +315,16 @@ const CHECKS: [(&str, Check); 17] = [
     ("CT004/serde_flow", conversion::flows),
     ("CT005/error_causes", conversion::errors),
     ("FD002/factory_owner", |f| {
-        ownership::functions(f, ownership::FunctionRule::Factory)
+        ownership::functions(f, FunctionRule::Factory)
     }),
     ("FD003/unary_owner", |f| {
-        ownership::functions(f, ownership::FunctionRule::Unary)
+        ownership::functions(f, FunctionRule::Unary)
     }),
     ("FD004/multi_owner", |f| {
-        ownership::functions(f, ownership::FunctionRule::Multiple)
+        ownership::functions(f, FunctionRule::Multiple)
     }),
     ("FD006/conversion_traits", |f| {
-        ownership::functions(f, ownership::FunctionRule::Conversion)
+        ownership::functions(f, FunctionRule::Conversion)
     }),
     ("FD007/persistence_ports", ownership::persistence),
     ("RS003/source_origins", imports::origins),
@@ -341,7 +344,7 @@ pub(super) fn qualify(
     identity: &Value,
 ) -> AnyhowResult<()> {
     let scope = run.bounded(Duration::from_secs(1200))?;
-    let storage = tempfile::Builder::new()
+    let storage = TempBuilder::new()
         .prefix("ng-semantic-qualification-")
         .tempdir()?;
     let owner = storage.path().canonicalize()?;

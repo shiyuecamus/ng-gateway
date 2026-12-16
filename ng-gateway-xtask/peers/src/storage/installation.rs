@@ -1,12 +1,15 @@
 //! SQLite operations restricted to an identified, freshly initialized verification installation.
 use super::{identify, read_only, FileId};
 use anyhow::{ensure, Context, Result as AnyhowResult};
-use rusqlite::{types::FromSqlError, Connection, OpenFlags, TransactionBehavior};
+use rusqlite::{
+    types::FromSqlError, Connection, OpenFlags, Result as SqliteResult, TransactionBehavior,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    env, fs,
-    io::{self, Read},
+    env::{self, consts},
+    fs::{self, File},
+    io::{ErrorKind as StdErrorKind, Read},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -32,7 +35,7 @@ impl Role {
             Self::Driver => "libng_driver_modbus",
             Self::Plugin => "libng_plugin_thingsboard",
         };
-        format!("{base}{}", env::consts::DLL_SUFFIX)
+        format!("{base}{}", consts::DLL_SUFFIX)
     }
     pub(crate) fn folder(self) -> PathBuf {
         PathBuf::from(format!("{}s/custom", self.name()))
@@ -53,7 +56,7 @@ pub(crate) struct Installation {
 }
 
 fn digest(file: &Path) -> AnyhowResult<String> {
-    let mut data = fs::File::open(file)?;
+    let mut data = File::open(file)?;
     let mut sha = Sha256::new();
     let mut buffer = [0; 65536];
     loop {
@@ -110,7 +113,7 @@ impl Installation {
             let mut records = stmt.query([sha])?;
             let record = records
                 .next()?
-                .map(|row| -> rusqlite::Result<Installed> {
+                .map(|row| -> SqliteResult<Installed> {
                     Ok(Installed {
                         id: row.get(0)?,
                         path: row.get(1)?,
@@ -210,7 +213,7 @@ impl Installation {
                         ensure!(meta.is_file(), "Invalid multipart spool");
                         total = total.checked_add(meta.len()).context("Oversized upload")?;
                     }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) if e.kind() == StdErrorKind::NotFound => continue,
                     Err(e) => return Err(e.into()),
                 }
             }
@@ -258,7 +261,7 @@ fn catalogue(db: &Connection) -> AnyhowResult<Catalog> {
         db.prepare("SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name")?;
     let rows = stmt
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+        .collect::<SqliteResult<Vec<_>>>()?;
     Ok(rows)
 }
 

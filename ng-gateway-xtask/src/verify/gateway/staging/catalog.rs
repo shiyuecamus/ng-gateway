@@ -2,7 +2,7 @@
 use super::tree::{safe, Blob, Git};
 use crate::verify::{
     abi::digest,
-    evidence::decode,
+    evidence::{self, decode},
     gateway::reference::{
         COLLECTION_REPAIR_PATCH, COLLECTION_REPAIR_SHA, NATIVE_WAIT_PATCH, NATIVE_WAIT_SHA,
         REVISION,
@@ -367,5 +367,5 @@ pub(in crate::verify::gateway) fn policy(root: &Path) -> AnyhowResult<Value> {
             && digest(&file)? == "e291012cd84ec3d3f56ad80d6440344023ebc74a047fb86ad418c12f10986f0f",
         "Changed registered workload policy"
     );
-    crate::verify::evidence::read_json(&file)
+    evidence::read_json(&file)
 }

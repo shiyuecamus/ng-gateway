@@ -26,11 +26,13 @@ use std::{
     cell::Cell,
     collections::BTreeSet,
     fs::{self, File},
+    io,
     net::Ipv4Addr,
     os::unix::fs::MetadataExt,
     path::Path,
     time::Duration,
 };
+use tar::{Builder as TarBuilder, EntryType, Header};
 use uuid::Uuid;
 
 const IDENTITY: &str = "data/ng-gateway.db.identity/installation.json";
@@ -70,7 +72,7 @@ fn snapshot(root: &Path, dest: &Path) -> AnyhowResult<String> {
                 let mut from = File::open(&source)?;
                 let mut copy = File::create_new(&output)?;
                 ensure!(
-                    std::io::copy(&mut from, &mut copy)? == meta.len(),
+                    io::copy(&mut from, &mut copy)? == meta.len(),
                     "Short SDK snapshot"
                 );
                 fs::set_permissions(&output, meta.permissions())?;
@@ -381,7 +383,7 @@ impl Instance<'_> {
 
     fn restore(&self, root: &Path) -> AnyhowResult<()> {
         let data = root.join("data");
-        let mut tar = tar::Builder::new(Vec::new());
+        let mut tar = TarBuilder::new(Vec::new());
         let mut pending = vec![data.clone()];
         let mut bytes = 0;
         let mut entries = 0;
@@ -402,16 +404,16 @@ impl Instance<'_> {
                         && info.mode() & 0o022 == 0,
                     "Unexpected restore entry or mode"
                 );
-                let mut header = tar::Header::new_gnu();
+                let mut header = Header::new_gnu();
                 header.set_uid(0);
                 header.set_gid(0);
                 header.set_mode(info.mode() & 0o777);
                 let name = path.strip_prefix(&data)?;
                 if info.is_dir() {
-                    header.set_entry_type(tar::EntryType::Directory);
+                    header.set_entry_type(EntryType::Directory);
                     header.set_size(0);
                     header.set_cksum();
-                    tar.append_data(&mut header, name, std::io::empty())?;
+                    tar.append_data(&mut header, name, io::empty())?;
                     pending.push(path);
                 } else {
                     bytes =

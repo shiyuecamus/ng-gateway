@@ -1,5 +1,6 @@
 //! Isolated, hash-locked environments for the independent protocol observers.
-use super::{source::Build, Audience, Reference};
+use self::melsec::{Lock as MelsecLock, Proof};
+use super::{prepare, source::Build, Audience, Reference};
 use crate::{
     build_artifacts::is_sha256,
     package::native::Target,
@@ -18,12 +19,13 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env,
     fmt::Write as _,
-    fs,
+    fs::{self, File},
     io::Read,
-    path::{Path, PathBuf},
+    path::{self, Path, PathBuf},
     process::Command,
     time::Duration,
 };
+use tempfile::Builder as TempBuilder;
 use zip::ZipArchive;
 
 mod melsec;
@@ -222,7 +224,7 @@ impl Selection {
         let mut wheels = BTreeMap::new();
         let mut expected = BTreeSet::new();
         let mut brokers = BTreeSet::new();
-        melsec::Lock::load(root)?;
+        MelsecLock::load(root)?;
         files.insert(melsec::LOCK.into(), digest(&root.join(melsec::LOCK))?);
         for stack in [
             Stack::Manual,
@@ -336,7 +338,7 @@ pub(in crate::verify) fn acquire(audience: Audience, output: PathBuf) -> AnyhowR
     let root = workspace_root()?.canonicalize()?;
     let selected = Selection::load(&root, audience, Target::host()?)?;
     let run = RunContext::install()?;
-    let path = std::path::absolute(output)?;
+    let path = path::absolute(output)?;
     let parent = path.parent().context("No wheelhouse parent")?;
     fs::create_dir_all(parent)?;
     let parent = parent.canonicalize()?;
@@ -345,13 +347,13 @@ pub(in crate::verify) fn acquire(audience: Audience, output: PathBuf) -> AnyhowR
         !destination.try_exists()? && !destination.is_symlink(),
         "Wheelhouse already exists"
     );
-    let stage = tempfile::Builder::new()
+    let stage = TempBuilder::new()
         .prefix(".reference-wheels-")
         .tempdir_in(&parent)?;
     let mut fetch = Build::new(stage.path(), &run)?;
     let mut files = BTreeMap::new();
     if selected.inputs.packages.contains_key(&Stack::Melsec) {
-        melsec::Lock::load(&root)?.acquire(&mut fetch, &mut files)?;
+        MelsecLock::load(&root)?.acquire(&mut fetch, &mut files)?;
     }
     for (name, wheel) in selected.wheels {
         let file = fetch.download(&wheel.url, &name, wheel.bytes)?;
@@ -359,7 +361,7 @@ pub(in crate::verify) fn acquire(audience: Audience, output: PathBuf) -> AnyhowR
         files.insert(name, wheel.sha256);
     }
     fs::create_dir(&destination)?;
-    if let Err(error) = super::prepare::publish(stage.path(), &destination, &files, &run) {
+    if let Err(error) = prepare::publish(stage.path(), &destination, &files, &run) {
         if let Err(cleanup) = fs::remove_dir(&destination) {
             return Err(error).context(format!("Retire wheelhouse: {cleanup}"));
         }
@@ -477,7 +479,7 @@ fn verify_installation(
     for package in packages.values() {
         let file = wheelhouse.join(&package.wheel);
         ensure!(digest(&file)? == package.sha256, "Changed staged wheel");
-        let mut zip = ZipArchive::new(fs::File::open(file)?)?;
+        let mut zip = ZipArchive::new(File::open(file)?)?;
         for index in 0..zip.len() {
             let mut entry = zip.by_index(index)?;
             let relative = entry
@@ -618,7 +620,7 @@ pub(in crate::verify) struct Runtime {
     entries: BTreeMap<Stack, PathBuf>,
     audience: Audience,
     steps: Value,
-    melsec: Option<melsec::Proof>,
+    melsec: Option<Proof>,
 }
 
 impl Runtime {
@@ -683,7 +685,7 @@ impl Runtime {
             let entry = make_env(&mut build, &base, stack.name(), false)?;
             if stack == Stack::Melsec {
                 ensure!(packages.is_empty(), "Unregistered MC wheels");
-                melsec = Some(melsec::Proof::build(root, work, wheels, &entry, run)?);
+                melsec = Some(Proof::build(root, work, wheels, &entry, run)?);
             } else {
                 install(&mut build, &pip, &entry, &stage, stack, packages)
                     .with_context(|| format!("Install independent {} stack", stack.name()))?;

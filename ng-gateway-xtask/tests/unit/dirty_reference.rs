@@ -76,8 +76,7 @@ fn only_the_measured_two_file_collection_overlay_can_supply_100k() -> AnyhowResu
 fn current_product_cannot_claim_an_archived_role_even_with_original_inputs() -> AnyhowResult<()> {
     super::active(&json!({}))?;
     for field in ["retained_100000", "retained_fixed"] {
-        let input =
-            json!({(field):"prior","product_revision":super::super::staging::catalog::PRODUCT});
+        let input = json!({(field):"prior","product_revision":catalog::PRODUCT});
         assert!(super::active(&input).is_err_and(|e| e.to_string().contains("product changed")));
     }
     Ok(())

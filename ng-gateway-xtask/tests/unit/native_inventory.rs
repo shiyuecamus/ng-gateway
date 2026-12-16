@@ -2,7 +2,8 @@
 use super::{BuildManifest, Kind, Opened, Proof, Target};
 use crate::{
     build_artifacts::{ArtifactReceipt, PackageInputs},
-    sdk::contract,
+    package::version::GatewayVersion,
+    sdk::contract::Contract,
     verify::abi::digest,
     workspace_root,
 };
@@ -22,8 +23,8 @@ fn named_products_require_their_actual_platform_and_independent_files() -> Anyho
         ui_tree: tree.clone(),
         ui_embedded: true,
         cargo_lock_sha256: digest(&root.join("Cargo.lock"))?,
-        gateway_version: crate::package::version::GatewayVersion::declared(&root)?,
-        sdk_version: contract::Contract::read(&root)?.version,
+        gateway_version: GatewayVersion::declared(&root)?,
+        sdk_version: Contract::read(&root)?.version,
     };
     let mut inventory = BTreeMap::new();
     let mut opened = BTreeMap::new();

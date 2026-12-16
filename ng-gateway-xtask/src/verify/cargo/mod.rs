@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::File,
+    fs::{self, File},
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     time::Duration,
@@ -99,7 +99,7 @@ fn kind(target: &Value, selected: &str) -> bool {
 /// Cargo's metadata test flag does not imply a libtest harness. A target
 /// with harness=false can run its own main and ignore all test filters.
 fn harness(manifest: &Path, package: &str, target: &str, declaration: &Value) -> AnyhowResult<()> {
-    let contents = std::fs::read_to_string(manifest)?.parse::<DocumentMut>()?;
+    let contents = fs::read_to_string(manifest)?.parse::<DocumentMut>()?;
     ensure!(
         contents
             .get("package")

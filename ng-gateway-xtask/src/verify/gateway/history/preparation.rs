@@ -1,11 +1,11 @@
 //! Revalidate the source manifest, real Cargo pins, and physical preparation phases of a read-only receipt.
-use super::{successful, Archive, Role};
+use super::{super::attempts, successful, tree, Archive, Role};
 use crate::verify::{
     abi::digest,
     cargo,
     evidence::{read_json, valid_hash},
     gateway::{
-        pairs,
+        pairs::{self, Metric},
         preparation::round,
         reference::{ORIGINAL, REVISION},
         samples::Resources,
@@ -14,10 +14,10 @@ use crate::verify::{
     release::source_hash,
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env,
+    env::consts,
     os::unix::fs::MetadataExt,
     path::Path,
 };
@@ -36,7 +36,7 @@ const FILES: [(&str, &str); 11] = [
     ("sqlite", "sqlite-readback.json"),
 ];
 
-fn object(value: &Value) -> AnyhowResult<&serde_json::Map<String, Value>> {
+fn object(value: &Value) -> AnyhowResult<&Map<String, Value>> {
     value
         .as_object()
         .context("Expected archived preparation map")
@@ -111,7 +111,7 @@ impl Archive<'_> {
             for (name, sha) in object(after)? {
                 ensure!(
                     valid_hash(sha)
-                        && super::tree::safe(name)
+                        && tree::safe(name)
                         && digest(&super::location(self.root, &root.join(name))?)? == *sha,
                     "Changed historical preparation source"
                 );
@@ -171,7 +171,7 @@ impl Archive<'_> {
             let name = if key == "host" {
                 program.to_owned()
             } else {
-                format!("lib{program}.{}", env::consts::DLL_EXTENSION)
+                format!("lib{program}.{}", consts::DLL_EXTENSION)
             };
             let original = target.join(profile).join(&name);
             let mut events = rows.iter().filter(|event| {
@@ -423,13 +423,10 @@ impl Archive<'_> {
             }
             data.push(json!({"pair":i+1,"order":order,"results":results}));
         }
-        ensure!(
-            data.len() >= super::super::attempts::PAIRS,
-            "Insufficient archived pairs"
-        );
+        ensure!(data.len() >= attempts::PAIRS, "Insufficient archived pairs");
         let mut result = pairs::compare(
             self.root,
-            pairs::Metric::Preparation,
+            Metric::Preparation,
             &self.policy["comparison"],
             &data,
         )?

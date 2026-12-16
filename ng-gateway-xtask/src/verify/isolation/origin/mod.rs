@@ -1,5 +1,8 @@
 //! Join the guest observations with the Docker host's independent launch records.
-use super::{experiment::Environment, trace};
+use super::{
+    experiment::Environment,
+    trace::{self, History, Scope},
+};
 use crate::{
     build_artifacts::is_sha256,
     verify::{abi::digest, evidence::Transcript, execution::RunContext},
@@ -26,7 +29,7 @@ pub(super) struct Captured {
     instance: String,
     observer_sha256: String,
     #[serde(flatten)]
-    pub(super) history: trace::History,
+    pub(super) history: History,
 }
 
 /// Keep the published flat form while checking every field at the decoding boundary.
@@ -57,7 +60,7 @@ impl From<ObservedTrace> for Captured {
             environment: row.environment,
             instance: row.instance,
             observer_sha256: row.observer_sha256,
-            history: trace::History {
+            history: History {
                 traces: row.traces,
                 processes: row.processes,
                 attempts: row.attempts,
@@ -85,8 +88,8 @@ impl Captured {
         let observer_sha256 = digest(&observer)?;
         let instance = fs::read_to_string("/etc/hostname")?.trim().to_owned();
         let policy = match phase {
-            Phase::Probe => trace::Scope::Probe(environment),
-            Phase::Bootstrap | Phase::Execution | Phase::Station => trace::Scope::Core,
+            Phase::Probe => Scope::Probe(environment),
+            Phase::Bootstrap | Phase::Execution | Phase::Station => Scope::Core,
         };
         let history = trace::read(dir, policy, run)?;
         ensure!(

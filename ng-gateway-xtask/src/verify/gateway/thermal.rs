@@ -12,7 +12,7 @@ use crate::{
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::BTreeMap, env, fs, path::Path, time::Duration};
+use std::{collections::BTreeMap, env::consts, fs, path::Path, time::Duration};
 
 const ACTOR: &str = "ng-gateway-xtask/verification/performance/admit-workbooks.mjs";
 const ONLINE: &str = "/sys/devices/system/cpu/online";
@@ -71,8 +71,8 @@ pub(super) fn capture(root: &Path, work: &Path, scope: &RunContext) -> AnyhowRes
         .to_owned();
     let result = Probe {
         command: argv,
-        platform: env::consts::OS.to_owned(),
-        arch: env::consts::ARCH.to_owned(),
+        platform: consts::OS.to_owned(),
+        arch: consts::ARCH.to_owned(),
         online_before: before,
         online_after: after,
         state: raw.trim().to_owned(),

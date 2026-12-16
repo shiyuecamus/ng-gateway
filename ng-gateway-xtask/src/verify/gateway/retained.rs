@@ -1,18 +1,18 @@
 //! Re-read every retained raw role. This code never opens a transport or starts a producer.
 use super::{
-    acquisition,
+    acquisition::{Round as AcquisitionRound, Workload as AcquisitionWorkload},
     attempts::{Admission, Attempt, PAIRS},
     ingress::TraceSet,
-    mapping,
+    mapping::round::Round as MappingRound,
     matrix::Coordinate,
-    mqtt::{self, Workload},
+    mqtt::{Round as MqttRound, Workload},
     rounds::Experiment,
     trials, Role,
 };
 use crate::verify::{abi::digest, evidence::read_json, terminal};
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde_json::{json, Value};
-use std::{collections::BTreeSet, path::Path};
+use std::{collections::BTreeSet, path::Path, slice};
 
 #[derive(Default)]
 pub(super) struct Replay {
@@ -49,21 +49,21 @@ impl Replay {
         );
         self.time = trials::count(&end)?;
         let actual = match coordinate {
-            Coordinate::Host(workload) => acquisition::Round {
+            Coordinate::Host(workload) => AcquisitionRound {
                 physical,
                 assembly,
                 source,
                 workload,
             }
             .replay(dir, &mut self.ingress)?,
-            Coordinate::Mapping(points) => mapping::round::Round {
+            Coordinate::Mapping(points) => MappingRound {
                 physical,
                 assembly,
                 source,
                 points,
             }
             .replay(dir, original)?,
-            Coordinate::Broker(workload) => mqtt::Round {
+            Coordinate::Broker(workload) => MqttRound {
                 physical,
                 assembly,
                 source,
@@ -117,7 +117,7 @@ impl Replay {
             } else {
                 None
             };
-            let zero = matches!(key, Coordinate::Host(acquisition::Workload::Zero(_)));
+            let zero = matches!(key, Coordinate::Host(AcquisitionWorkload::Zero(_)));
             let mut attempts = 0usize;
             for (i, pair) in rows.iter().enumerate() {
                 let order = Role::order(i + 1);
@@ -212,7 +212,7 @@ impl Replay {
                     .context("Missing original scales")?
                     .as_slice()
             } else {
-                std::slice::from_ref(&previous)
+                slice::from_ref(&previous)
             };
             let expected = exp.matrix.coordinates(group)?;
             ensure!(

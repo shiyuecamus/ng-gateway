@@ -1,13 +1,34 @@
 //! Verification entry points. Each suite must close all of its own obligations.
+use self::{
+    bindings::Gate,
+    ci::Job,
+    gateway::{
+        driver,
+        history::frozen::Historical,
+        resume::{self, Request},
+    },
+    isolation::Options,
+    lifecycle::manager::Manager,
+    peers::{
+        prepare::{self, Protocol},
+        runtime, Audience,
+    },
+    qualification::Scope,
+    system::live,
+};
 use crate::{
-    architecture::authored::{self, coverage::locked_fixtures, Inspection},
+    architecture::{
+        authored::{self, coverage::locked_fixtures, Evidence, Inspection},
+        compiler_audit::qualification as compiler_qualification,
+        semantic_fixtures,
+    },
     package::native::Target,
     verify::cases::Suite,
     workspace_root,
 };
 use anyhow::{ensure, Result as AnyhowResult};
 use clap::{Subcommand, ValueEnum};
-use std::{path::PathBuf, slice};
+use std::{io, path::PathBuf, slice};
 
 pub(crate) mod abi;
 mod benchmarks;
@@ -105,14 +126,14 @@ pub(super) enum Check {
         #[arg(long)]
         output: PathBuf,
         #[arg(long, value_enum)]
-        audience: peers::Audience,
+        audience: Audience,
     },
     /// Build the selected upstream applications and publish their checked receipts.
     PreparePeers {
         #[arg(long)]
         output: PathBuf,
         #[arg(long, value_enum)]
-        peer: Vec<peers::prepare::Protocol>,
+        peer: Vec<Protocol>,
     },
     /// Exercise the registered independent compiler or protocol fixture.
     Fixtures {
@@ -137,7 +158,7 @@ pub(super) enum Check {
     /// Run one required qualification on a frozen checkout and record its terminal.
     Job {
         #[arg(value_enum)]
-        job: ci::Job,
+        job: Job,
         #[arg(last = true)]
         inputs: Vec<String>,
     },
@@ -148,7 +169,7 @@ pub(super) enum Check {
     /// Check the actual definitions, callers, retired paths and resource contracts.
     Bindings,
     /// Inspect both execution trees and the registered independent roles.
-    Isolation(isolation::Options),
+    Isolation(Options),
     /// Run the six shared Release gates without starting a paired comparison.
     Engineering,
     /// Run all foundational gates on one Release, including the paired gateway comparison.
@@ -187,7 +208,7 @@ pub(super) enum Check {
     /// Recompute one pinned historical scope without running a stored executable.
     ReplayPerformance {
         #[arg(value_enum)]
-        scope: gateway::history::frozen::Historical,
+        scope: Historical,
         evidence: PathBuf,
     },
     /// Run release profilers, paired host trials, or both.
@@ -219,18 +240,18 @@ fn machine(name: &str) -> Result<String, String> {
 impl Check {
     pub(super) fn run(self) -> AnyhowResult<()> {
         match self {
-            Self::PrepareWheels { output, audience } => peers::runtime::acquire(audience, output),
-            Self::PreparePeers { output, peer } => peers::prepare::run(output, peer),
+            Self::PrepareWheels { output, audience } => runtime::acquire(audience, output),
+            Self::PreparePeers { output, peer } => prepare::run(output, peer),
             Self::Fixtures {
                 suite: FixtureSuite::CompilerAudit,
                 source: None,
                 cross_target: None,
-            } => crate::architecture::compiler_audit::qualification::run(),
+            } => compiler_qualification::run(),
             Self::Fixtures {
                 suite: FixtureSuite::Compiler,
                 source: None,
                 cross_target: Some(target),
-            } => crate::architecture::semantic_fixtures::compiler(&target),
+            } => semantic_fixtures::compiler(&target),
             Self::Fixtures {
                 suite: FixtureSuite::Wire,
                 source: None,
@@ -266,10 +287,8 @@ impl Check {
                 );
                 Ok(())
             }
-            Self::Foundation { recheck } => {
-                qualification::run(qualification::Scope::Foundation, recheck)
-            }
-            Self::Engineering => qualification::run(qualification::Scope::Engineering, false),
+            Self::Foundation { recheck } => qualification::run(Scope::Foundation, recheck),
+            Self::Engineering => qualification::run(Scope::Engineering, false),
             Self::Architecture {
                 format,
                 qualify,
@@ -277,7 +296,7 @@ impl Check {
             } => {
                 if qualify {
                     locked_fixtures(&workspace_root()?)?;
-                    return qualification::run(qualification::Scope::Architecture, false);
+                    return qualification::run(Scope::Architecture, false);
                 }
                 let json = matches!(format, Output::Json);
                 let inspection = if require_reviewed {
@@ -291,13 +310,13 @@ impl Check {
                 authored::check(
                     &workspace_root()?,
                     inspection,
-                    &authored::Evidence::default(),
-                    std::io::stdout().lock(),
+                    &Evidence::default(),
+                    io::stdout().lock(),
                 )
             }
-            Self::Contracts => cases::standalone(bindings::Gate::Contracts),
-            Self::Config => cases::standalone(bindings::Gate::Config),
-            Self::Schema => cases::standalone(bindings::Gate::Schema),
+            Self::Contracts => cases::standalone(Gate::Contracts),
+            Self::Config => cases::standalone(Gate::Config),
+            Self::Schema => cases::standalone(Gate::Schema),
             Self::Abi => abi::run(),
             Self::System {
                 suite,
@@ -318,13 +337,13 @@ impl Check {
 impl System {
     fn run(self, systemd_machine: Option<&str>) -> AnyhowResult<()> {
         match self {
-            Self::Foundation => cases::standalone(bindings::Gate::System),
+            Self::Foundation => cases::standalone(Gate::System),
             Self::Lifecycle => {
-                let owner = lifecycle::manager::Manager::select(Target::host()?, systemd_machine)?;
-                system::live::run(Suite::Lifecycle, Some(owner))
+                let owner = Manager::select(Target::host()?, systemd_machine)?;
+                live::run(Suite::Lifecycle, Some(owner))
             }
-            Self::Collection => system::live::run(Suite::Collection, None),
-            Self::Delivery => system::live::run(Suite::Delivery, None),
+            Self::Collection => live::run(Suite::Collection, None),
+            Self::Delivery => live::run(Suite::Delivery, None),
             Self::All => {
                 let mut errors = Vec::new();
                 for suite in [
@@ -354,8 +373,8 @@ impl Performance {
             comparison.is_none() || matches!(self, Self::Gateway),
             "A comparison can only restrict the gateway suite"
         );
-        let request = gateway::resume::request(self, comparison)?;
-        if request != gateway::resume::Request::Current {
+        let request = resume::request(self, comparison)?;
+        if request != Request::Current {
             return request.replay();
         }
         if matches!(self, Self::Components | Self::All) {
@@ -372,7 +391,7 @@ impl Performance {
                 .as_ref()
                 .map_or(contracts.as_slice(), slice::from_ref)
             {
-                gateway::driver::run(*contract)?;
+                driver::run(*contract)?;
             }
         }
         Ok(())

@@ -18,11 +18,11 @@ use std::{
     io::{self, BufReader, Read, Write},
     os::unix::fs::{symlink, MetadataExt, PermissionsExt},
     path::{Component, Path, PathBuf},
-    thread,
+    str, thread,
     time::{Duration, Instant},
 };
 use tar::Archive;
-use toml_edit::{value, DocumentMut, Table};
+use toml_edit::{value, DocumentMut, Item, Table};
 
 const MAX_BYTES: u64 = 1024 * 1024 * 1024;
 
@@ -170,7 +170,7 @@ fn configure(
     );
     config["web"]["host"] = value("127.0.0.1");
     config["web"]["port"] = value(i64::from(port));
-    config["web"]["tls"] = toml_edit::Item::Table(Table::new());
+    config["web"]["tls"] = Item::Table(Table::new());
     config["web"]["tls"]["mode"] = value("disabled");
     let path = work.join("gateway.toml");
     File::create_new(&path)?.write_all(config.to_string().as_bytes())?;
@@ -195,7 +195,7 @@ fn fetch(
         .position(|&b| b == b'\n')
         .context("No HTTP status")?;
     Ok((
-        std::str::from_utf8(&bytes[..end])?.parse()?,
+        str::from_utf8(&bytes[..end])?.parse()?,
         bytes[end + 1..].to_vec(),
     ))
 }

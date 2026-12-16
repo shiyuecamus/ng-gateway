@@ -4,13 +4,13 @@ use reqwest::{header::CONTENT_TYPE, redirect::Policy, Client, Method};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    env,
+    env::consts,
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, ErrorKind as StdErrorKind, Read, Write},
     net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream},
     os::unix::fs::OpenOptionsExt,
     path::Path,
-    str::FromStr,
+    str::{self, FromStr},
     thread,
     time::{Duration, Instant},
 };
@@ -37,7 +37,7 @@ pub(super) fn select_port() -> AnyhowResult<()> {
 }
 
 pub(super) fn local_port() -> AnyhowResult<u16> {
-    let port = std::str::from_utf8(&local(PORT, 5)?)?.parse::<u16>()?;
+    let port = str::from_utf8(&local(PORT, 5)?)?.parse::<u16>()?;
     ensure!(port > 0, "Missing temporary port");
     Ok(port)
 }
@@ -116,7 +116,7 @@ pub(super) fn wait_for_reference() -> AnyhowResult<()> {
                 println!("{port}");
                 return Ok(());
             }
-            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+            Err(e) if e.kind() == StdErrorKind::ConnectionRefused => {
                 thread::sleep(Duration::from_millis(10))
             }
             Err(e) => return Err(e.into()),
@@ -214,7 +214,7 @@ fn local(name: &str, limit: u64) -> AnyhowResult<Vec<u8>> {
 /// Fixed filenames prevent a URI or request from selecting arbitrary local bytes.
 fn upload(role: &str, target: Option<Value>) -> AnyhowResult<(String, Vec<u8>)> {
     let suffix = match target.as_ref().and_then(Value::as_str) {
-        Some("host") => env::consts::DLL_SUFFIX,
+        Some("host") => consts::DLL_SUFFIX,
         Some("linux") => ".so",
         _ => anyhow::bail!("Unregistered SDK module target"),
     };
@@ -248,7 +248,7 @@ async fn exchange(input: Request) -> AnyhowResult<()> {
     let auth = input.path == LOGIN;
     if !auth && !ready && input.path != "/index.html" {
         let token = local(AUTH, 16384)?;
-        request = request.bearer_auth(std::str::from_utf8(&token)?);
+        request = request.bearer_auth(str::from_utf8(&token)?);
     }
     let role = match input.path.as_str() {
         "/api/driver/probe" | "/api/driver/install" => Some("southward"),

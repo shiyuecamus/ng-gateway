@@ -14,6 +14,7 @@ use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
+    env,
     path::{Path, PathBuf},
 };
 
@@ -66,7 +67,7 @@ fn command(row: &Value, outer: bool) -> AnyhowResult<()> {
     } else {
         let (first, suffix) = argv.split_first().context("Empty lifecycle argv")?;
         ensure!(
-            Path::new(first) == std::env::current_exe()?.canonicalize()?,
+            Path::new(first) == env::current_exe()?.canonicalize()?,
             "Another verifier issued the retained invocation"
         );
         suffix

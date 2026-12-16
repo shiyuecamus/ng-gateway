@@ -1,13 +1,19 @@
 //! The publication boundary must fail before obtaining any network capability.
 use super::{advance, preflight, Access, Destination, Object, State, Transfer, PACKAGES};
 use crate::{
-    sdk::contract,
+    sdk::contract::Contract,
     verify::execution::{CommandSpec, RunContext},
     workspace_root,
 };
 use anyhow::{ensure, Result as AnyhowResult};
 use serde_json::json;
-use std::{env, fs, time::Duration};
+use std::{
+    env,
+    fs::{self, File},
+    process, thread,
+    time::Duration,
+};
+use tempfile::TempDir;
 
 /// R043: stale SDK or ABI, and a different checkout even when metadata matches.
 #[test]
@@ -15,7 +21,7 @@ fn stale_staging_is_rejected_before_remote_queries() -> AnyhowResult<()> {
     let root = workspace_root()?.canonicalize()?;
     let dir = tempfile::tempdir()?;
     let path = dir.path().canonicalize()?.join("staged.json");
-    let sdk = contract::Contract::read(&root)?;
+    let sdk = Contract::read(&root)?;
     let version = sdk.version.as_str();
     let abi = u64::from(sdk.major);
     for (release, major) in [(version, abi - 1), ("0.2.0", abi)] {
@@ -38,7 +44,7 @@ fn stale_staging_is_rejected_before_remote_queries() -> AnyhowResult<()> {
 /// All test writes are confined to a new temporary directory. No executable, URL, token or
 /// registry configuration is accepted by this implementation.
 struct Isolated {
-    dir: tempfile::TempDir,
+    dir: TempDir,
     transfers: Vec<Object>,
     prepared: Vec<Object>,
     pending: Option<Object>,
@@ -68,7 +74,7 @@ impl Isolated {
 
     fn publish(&self, key: Object) -> AnyhowResult<()> {
         let file = self.dir.path().join(key.name());
-        fs::File::create_new(&file)?;
+        File::create_new(&file)?;
         fs::write(file, key.name())?;
         Ok(())
     }
@@ -193,9 +199,9 @@ fn uncertain_tool_exits_require_readback_and_do_not_authorize_retries() -> Anyho
     if let Ok(mode) = env::var(ROLE) {
         eprintln!("disposable diagnostic");
         match mode.as_str() {
-            "timeout" => std::thread::sleep(Duration::from_secs(4)),
-            "cargo" => std::process::exit(101),
-            "client" => std::process::exit(1),
+            "timeout" => thread::sleep(Duration::from_secs(4)),
+            "cargo" => process::exit(101),
+            "client" => process::exit(1),
             _ => anyhow::bail!("Unregistered test role"),
         }
         return Ok(());

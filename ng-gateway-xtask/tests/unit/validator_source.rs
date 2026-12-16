@@ -1,7 +1,11 @@
 //! Negative archive cases independent of the pin and of the CMake build.
 use super::{extract, snapshot, RELEASE, SOURCE_SHA256};
 use anyhow::Result as AnyhowResult;
-use std::{fs, io::Cursor, os::unix::fs::symlink};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::Cursor,
+    os::unix::fs::symlink,
+};
 use tar::{Builder, EntryType, Header};
 
 /// Construct headers directly so the producer's own sanitization cannot mask a bad path.
@@ -74,8 +78,8 @@ fn a_requested_archive_must_be_regular_bounded_and_match_the_pin() -> AnyhowResu
     let link = root.join("redirect");
     symlink(&archive, &link)?;
     assert!(snapshot(&link, &output).is_err());
-    fs::File::open(&archive)?.metadata()?;
-    fs::OpenOptions::new()
+    File::open(&archive)?.metadata()?;
+    OpenOptions::new()
         .write(true)
         .open(&archive)?
         .set_len(8 * 1024 * 1024 + 1)?;

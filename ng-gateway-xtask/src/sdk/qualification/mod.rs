@@ -1,12 +1,19 @@
 //! Validate independent budget callbacks and product journeys before recording a release.
-use super::{compilation::Build, consumers::Role, record::Selection};
+use super::{
+    compilation::Build,
+    consumers::Role,
+    record::{self, Selection},
+};
 use crate::{
     build_artifacts::is_sha256,
     package::native::Target,
-    verify::terminal::{ExitPolicy, ProcessFacts, TerminalState},
+    verify::{
+        broker,
+        terminal::{ExitPolicy, ProcessFacts, TerminalState},
+    },
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
-use serde::Deserialize;
+use serde::{de::Error as DeserializeError, Deserialize, Deserializer};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
@@ -102,12 +109,12 @@ impl Delivery {
                     && !row.owner.is_nil()
                     && row.revision == initial.revision
                     && row.value == expected
-                    && (1..=crate::verify::broker::SDK_SAMPLE).contains(&row.matched)
+                    && (1..=broker::SDK_SAMPLE).contains(&row.matched)
                     && row.matched == count
                     && row
                         .after
                         .checked_sub(row.before)
-                        .is_some_and(|n| n >= crate::verify::broker::SDK_SAMPLE)
+                        .is_some_and(|n| n >= broker::SDK_SAMPLE)
                     && is_sha256(&row.subscription_sha256),
                 "Inconsistent SDK delivery, telemetry or producer confirmation"
             );
@@ -122,12 +129,12 @@ impl Delivery {
     }
 }
 
-fn linux<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Target, D::Error> {
+fn linux<'de, D: Deserializer<'de>>(value: D) -> Result<Target, D::Error> {
     let platform = String::deserialize(value)?;
     Target::LINUX
         .into_iter()
         .find(|t| t.platform().ok() == Some(&platform))
-        .ok_or_else(|| serde::de::Error::custom("Unregistered SDK platform"))
+        .ok_or_else(|| DeserializeError::custom("Unregistered SDK platform"))
 }
 
 #[derive(Deserialize)]
@@ -223,7 +230,7 @@ pub(super) struct Qualification {
 
 fn case(value: &Value) -> AnyhowResult<Value> {
     ensure!(!value.is_null(), "Missing SDK case");
-    let id = super::record::hash(value)?;
+    let id = record::hash(value)?;
     Ok(json!({"exit_code":0,"result_sha256":id}))
 }
 

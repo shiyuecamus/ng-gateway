@@ -1,6 +1,7 @@
 //! Explicit historical diagnostics and the one authorized lifecycle continuation.
 mod gate;
 
+use self::gate::Original;
 use super::{
     attempts::{Admission, PAIRS},
     cohort::Cohort,
@@ -29,6 +30,7 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
 };
+use tempfile::Builder as TempBuilder;
 
 const MODBUS: &str = "NG_GATEWAY_MODBUS_PAIR_RECEIPT";
 const PREPARATION: &str = "NG_GATEWAY_COLLECTION_PREPARE_RECEIPT";
@@ -289,7 +291,7 @@ fn held(root: &Path, original: &Path, fresh: &Path, scope: &RunContext) -> Anyho
     );
     let matrix = Matrix::read(root, Comparison::Lifecycle)?;
     let runtime = ContextInputs::capture(root, scope)?;
-    let original = gate::Original::read(root, original, &matrix, &runtime, scope)?;
+    let original = Original::read(root, original, &matrix, &runtime, scope)?;
     let report = &original.report;
     let held = &original.worker;
     let input = Batch::retained(
@@ -324,7 +326,7 @@ fn held(root: &Path, original: &Path, fresh: &Path, scope: &RunContext) -> Anyho
     original.verify()?;
     runtime.verify(root, scope)?;
     scope.check_active()?;
-    let directory = tempfile::Builder::new()
+    let directory = TempBuilder::new()
         .prefix("lifecycle-performance-")
         .tempdir_in(fresh)?;
     let result = (|| {

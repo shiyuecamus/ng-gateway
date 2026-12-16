@@ -1,7 +1,7 @@
 //! Corroborate broker traffic with the installed app's own quota and completion counters.
 use super::mqtt::Workload;
 use crate::verify::evidence::read_json;
-use anyhow::{ensure, Context, Result as AnyhowResult};
+use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -22,7 +22,7 @@ impl From<Amount> for String {
 }
 
 impl TryFrom<String> for Amount {
-    type Error = anyhow::Error;
+    type Error = AnyhowError;
     fn try_from(text: String) -> AnyhowResult<Self> {
         let n = text.parse::<u64>()?;
         ensure!(n.to_string() == text, "Noncanonical quota amount");

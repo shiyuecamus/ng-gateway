@@ -10,8 +10,8 @@ use crate::verify::{
     gateway::{
         assembly::{Assembly, Graph, Product},
         matrix::Coordinate,
-        trials::{count, Physical},
-        windows,
+        trials::{self, count, Physical},
+        windows::{self, Windows},
         workbook::{Batch, Input},
         Role, HOLDING_REGISTERS_PER_READ,
     },
@@ -171,8 +171,7 @@ impl Round<'_> {
         let broker = &expected["broker"];
         let offsets = partitions::verify(broker, &expected["broker_image"], &expected["offsets"])?;
         let plan = self.schedule(partitions::recorded_schedule(broker)?)?;
-        let terminal =
-            crate::verify::gateway::trials::read_terminal(self.physical.root, dir, &plan)?;
+        let terminal = trials::read_terminal(self.physical.root, dir, &plan)?;
         ensure!(
             terminal["state"] == "PASSED" && expected.get("pause").is_none(),
             "Different mapping mode"
@@ -405,7 +404,7 @@ pub(in crate::verify::gateway) fn verify_window(
 
 pub(in crate::verify) fn verify_recovery(sample: &Value) -> AnyhowResult<()> {
     let proof = &sample["window_proof"];
-    windows::Windows::default().sample(
+    Windows::default().sample(
         Coordinate::Mapping(RECOVERY_POINTS),
         Role::Candidate,
         sample,

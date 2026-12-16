@@ -6,7 +6,10 @@ use crate::{
         abi::digest,
         evidence::read_json,
         execution::{CommandSpec, RunContext},
-        peers::source::{verify_file, Build, GitArchive},
+        peers::{
+            prepare::{Protocol, References},
+            source::{verify_file, Build, GitArchive},
+        },
     },
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
@@ -202,11 +205,8 @@ pub(super) struct Images {
 }
 
 impl Images {
-    pub(super) fn prepared(
-        refs: &crate::verify::peers::prepare::References,
-        archive: &GitArchive,
-    ) -> AnyhowResult<Self> {
-        let role = crate::verify::peers::prepare::Protocol::Iec61850;
+    pub(super) fn prepared(refs: &References, archive: &GitArchive) -> AnyhowResult<Self> {
+        let role = Protocol::Iec61850;
         let mut record = refs.receipt(role)?;
         let proof = record["build"].take();
         ensure!(

@@ -7,16 +7,19 @@ use super::{
     receipts,
     terminal::{self, TerminalState},
 };
-use crate::{architecture::fixture_inputs::Fixtures, workspace_root};
+use crate::{architecture::fixture_inputs::Fixtures, build_artifacts, workspace_root};
 use anyhow::{ensure, Context, Result as AnyhowResult};
+use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
     fs,
     path::{Path, PathBuf},
     time::Duration,
 };
+use tempfile::Builder as TempBuilder;
 
 pub(super) const FIXTURE: &str = "ng-gateway-xtask/tests/fixtures/policy/CT007/directional_schema";
 const CONTRACT: &str = "tests::emits_directional_wire_and_runs_real_serde";
@@ -232,7 +235,7 @@ impl Report {
                 && versions
                     .get("node")
                     .and_then(|s| s.strip_prefix('v'))
-                    .is_some_and(|ver| semver::Version::parse(ver).is_ok()),
+                    .is_some_and(|ver| Version::parse(ver).is_ok()),
             "Unregistered wire fixture identity or tools"
         );
         check_rejections(&self.typescript_rejections)?;
@@ -249,7 +252,7 @@ impl Report {
                 && self
                     .outputs_sha256
                     .values()
-                    .all(|s| crate::build_artifacts::is_sha256(s)),
+                    .all(|s| build_artifacts::is_sha256(s)),
             "Incomplete directional wire products"
         );
         Ok(())
@@ -269,9 +272,7 @@ fn outputs(workspace: &Path) -> AnyhowResult<BTreeMap<PathBuf, String>> {
             ensure!(
                 path.canonicalize()? == path
                     && entries.len() == files.len()
-                    && files
-                        .iter()
-                        .all(|n| entries.contains(std::ffi::OsStr::new(n))),
+                    && files.iter().all(|n| entries.contains(OsStr::new(n))),
                 "Missing or extra generated output in {dir}"
             );
             for &name in files {
@@ -299,7 +300,7 @@ fn outputs(workspace: &Path) -> AnyhowResult<BTreeMap<PathBuf, String>> {
 pub(super) fn run() -> AnyhowResult<()> {
     let root = workspace_root()?;
     let run = RunContext::install()?;
-    let temp = tempfile::Builder::new().prefix("ng-wire-").tempdir()?;
+    let temp = TempBuilder::new().prefix("ng-wire-").tempdir()?;
     let base = temp.path().canonicalize()?;
     let source = root.join(FIXTURE);
     let work = base.join("fixture");

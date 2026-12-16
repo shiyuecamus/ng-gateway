@@ -1,15 +1,16 @@
 //! Different test IDs with the same role and mode cannot cover a missing independent journey.
-use super::{required, Audience, Reference};
+use super::{mc, meters, mms, opcua, required, Audience, Child, Reference};
 use anyhow::{Context, Result as AnyhowResult};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
+use std::fs;
 
 #[test]
 fn missing_or_substituted_registered_service_is_not_a_complete_role_set() -> AnyhowResult<()> {
     let mut windows = json!({
         "one":{"file":"opcua-read-window.spec.ts","title":"OPC UA readWindow retains a bounded original Read journey"},
         "two":{"file":"opcua-read-window.spec.ts","title":"OPC UA tooManyOperations retains a bounded original Read journey"}});
-    let select = |rows: &serde_json::Value| {
+    let select = |rows: &Value| {
         let journeys = rows.as_object().context("Missing browser catalogue")?;
         required(Audience::Collection, journeys)
     };
@@ -43,30 +44,30 @@ fn a_successful_service_cannot_omit_its_business_result() -> AnyhowResult<()> {
     let scratch = tempfile::tempdir()?;
     let dir = scratch.path().canonicalize()?;
     let logs = dir.join("observations");
-    std::fs::create_dir(&logs)?;
-    std::fs::create_dir(dir.join("recovery"))?;
+    fs::create_dir(&logs)?;
+    fs::create_dir(dir.join("recovery"))?;
     let output = logs.join("owned.stdout");
     let path = logs.join("owned.json");
     let original=b"{\"port\":61234}\n{\"profile\":\"standard2004\",\"fault\":\"normal\",\"reads\":1,\"writes\":0,\"active\":0,\"requests\":[\"6810010000000000000103901f012d16\"]}\n";
-    std::fs::write(&output, original)?;
+    fs::write(&output, original)?;
     let child = json!({"role":"cjt188","args":["--profile","standard2004"],"bytes":original.len()+90,"code":0,
         "journey":"read-2004","reports":["{}"],"pid":174,"signal":null,"stdoutBytes":original.len(),
         "stdoutSha256":crate::verify::abi::digest(&output)?});
-    std::fs::write(&path, serde_json::to_vec(&child)?)?;
+    fs::write(&path, serde_json::to_vec(&child)?)?;
     let proof = super::capture(&dir)?;
-    let process = super::Child::deserialize(&child)?;
-    let replay = |body: &serde_json::Value| {
+    let process = Child::deserialize(&child)?;
+    let replay = |body: &Value| {
         super::check_service(
             &process,
             "cjt188-kernel.spec.ts",
             "CJ/T188 standard2004 closes native collection",
             body,
-            &serde_json::Value::Null,
+            &Value::Null,
         )
     };
     let receipt = &proof["sessions"][0]["payload"];
     replay(receipt)?;
-    assert!(replay(&serde_json::Value::Null).is_err());
+    assert!(replay(&Value::Null).is_err());
     for (key, invalid) in [
         ("reads", json!(0)),
         ("writes", json!(1)),
@@ -80,9 +81,9 @@ fn a_successful_service_cannot_omit_its_business_result() -> AnyhowResult<()> {
     }
     let mut changed = original.to_vec();
     changed[10] = b'0';
-    std::fs::write(&output, &changed)?;
+    fs::write(&output, &changed)?;
     assert!(super::capture(&dir).is_err());
-    std::fs::remove_file(&output)?;
+    fs::remove_file(&output)?;
     assert!(super::capture(&dir).is_err());
     Ok(())
 }
@@ -104,8 +105,8 @@ fn meter_continuations_and_control_dispositions_are_not_interchangeable() -> Any
 {"state":"connectionClosed","activeConnections":0}
 {"state":"final","reads":1,"writes":2,"activeConnections":0,"controls":{"clearMaximum":1},"values":{"256":"00150000"}}
 "#;
-    let review = |row: &serde_json::Value| {
-        super::meters::read_electric(
+    let review = |row: &Value| {
+        meters::read_electric(
             &[
                 "--version",
                 "2007",
@@ -117,8 +118,8 @@ fn meter_continuations_and_control_dispositions_are_not_interchangeable() -> Any
             row,
         )
     };
-    std::fs::write(&path, input)?;
-    let mut row = super::meters::electric(&path)?;
+    fs::write(&path, input)?;
+    let mut row = meters::electric(&path)?;
     review(&row)?;
     row["actions"][0][1]["acknowledged"] = json!(true);
     assert!(review(&row).is_err());
@@ -129,9 +130,9 @@ fn meter_continuations_and_control_dispositions_are_not_interchangeable() -> Any
         input.replace("\"state\":\"write\"", "\"state\":\"unknown\""),
         input.replace("34120000", "00150000"),
     ] {
-        std::fs::write(&path, &replaced)?;
+        fs::write(&path, &replaced)?;
         assert!(
-            super::meters::electric(&path).is_err(),
+            meters::electric(&path).is_err(),
             "Changed wire evidence: {replaced}"
         );
     }
@@ -150,8 +151,8 @@ fn mc_serial_and_operation_bind_each_success_and_the_range_refusal() -> AnyhowRe
         "terminal":{"d100":15,"d120":0,"d121":0,"lt0":"0000000000000000","activeConnections":0},
         "writes":[write("640000a801000a00",response,0),write("640000a801000f00",response,0),
             write("0f2700a801000100","d4003412000000ffff03000b0056c000ffff030001140000",0xc056)]});
-    let review = |body: &serde_json::Value| {
-        super::mc::verify(
+    let review = |body: &Value| {
+        mc::verify(
             &["--frame", "4e", "--port", "6789"],
             "MC qL/4e native kernel",
             body,
@@ -190,12 +191,12 @@ fn concurrent_mms_alias_scopes_need_a_distinct_invocation_in_the_same_associatio
         {"scope":"vmd","variable":2,"invoke":4},{"scope":"vmd","variable":1,"invoke":5},
         {"scope":"domain","variable":1,"invoke":6},{"scope":"domain","variable":2,"invoke":7},
         {"scope":"association","variable":2,"invoke":8},{"scope":"association","variable":1,"invoke":9}]});
-    super::mms::verify(&json!([session, session]))?;
+    mms::verify(&json!([session, session]))?;
     session["queries"][1]["invoke"] = json!(4);
-    assert!(super::mms::verify(&json!([session])).is_err());
+    assert!(mms::verify(&json!([session])).is_err());
     session["queries"][1]["invoke"] = json!(5);
     session["queries"][1]["variable"] = json!(2);
-    assert!(super::mms::verify(&json!([session])).is_err());
+    assert!(mms::verify(&json!([session])).is_err());
     Ok(())
 }
 
@@ -211,11 +212,11 @@ fn the_stock_malformed_ack_cannot_be_replaced_with_a_success_or_an_empty_request
 {"event":"publishAcknowledgements","requestHandle":30,"expectedResultCount":1,"results":[],"stockMalformedResults":true}
 "#;
     let check = |stream: &str| -> AnyhowResult<()> {
-        std::fs::write(&file, stream)?;
-        super::opcua::verify(
+        fs::write(&file, stream)?;
+        opcua::verify(
             &["7780", "malformedAckResults"],
             &json!("1.1.5"),
-            &super::opcua::capture(&file)?,
+            &opcua::capture(&file)?,
         )
     };
     check(response)?;

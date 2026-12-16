@@ -16,17 +16,19 @@ use crate::{
         bindings::{self, Gate},
         cases::{self, Suite},
         evidence::read_json,
-        gateway::workbook,
+        gateway::workbook::tests as workbook_tests,
         profiles,
         qualification::{self, Scope},
+        quality_checks::{self, tests as quality_tests},
         retired::tests::consumer_records,
+        ui_assertions,
     },
     workspace_root,
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{fs, path::Path};
+use std::{collections::BTreeMap, fs, path::Path};
 
 fn original_output(current: &Value, name: &str, file: &Path) -> AnyhowResult<Original> {
     let run = RunIdentity::hosted(current)?;
@@ -38,7 +40,7 @@ fn original_output(current: &Value, name: &str, file: &Path) -> AnyhowResult<Ori
         super::digest(file)?
     );
     Original::read(
-        &std::collections::BTreeMap::from([(export.as_str(), seal.as_str())]),
+        &BTreeMap::from([(export.as_str(), seal.as_str())]),
         run,
         Producer::Job(Job::try_from(name)?),
     )
@@ -287,12 +289,12 @@ fn sample(root: &Path) -> AnyhowResult<(Value, Value)> {
     report["cargo_profiles"]["iec_assets"] = json!({"release/deps/ng_proto_iec61850-0123456789abcdef.d":{"count":38,"depfile_sha256":sha}});
     let recorded = json!({"release_sha256":report["release"]["receipt_sha256"],"profiles":report["cargo_profiles"]["profiles"],"iec_assets":report["cargo_profiles"]["iec_assets"]});
     report["cargo_profiles"]["original_sha256"] = json!(fingerprint(&recorded)?);
-    for (check, argv) in crate::verify::quality_checks::COMMANDS {
+    for (check, argv) in quality_checks::COMMANDS {
         let name = check.name();
         report["quality_checks"][name] = json!({"state":"PASSED","exit_code":0,"stdout_sha256":sha,
-            "stderr_sha256":sha,"terminal_sha256":sha,"command_sha256":crate::verify::quality_checks::signature(argv)?});
+            "stderr_sha256":sha,"terminal_sha256":sha,"command_sha256":quality_checks::signature(argv)?});
     }
-    let programs = crate::verify::ui_assertions::inventory(root)?;
+    let programs = ui_assertions::inventory(root)?;
     let discovery = &mut report["quality_checks"]["ui_discovery"];
     let origin = "/different-builder/checkout/ng-gateway-ui";
     discovery["ui_root"] = json!(origin);
@@ -326,7 +328,7 @@ fn sample(root: &Path) -> AnyhowResult<(Value, Value)> {
     report["quality_checks"]["ui_discovery"]["stdout_bytes"] = json!(transcript.len());
     report["quality_checks"]["ui_discovery"]["selected"] = selected;
     report["quality_checks"]["ui_declarations"]["artifact_sha256"] = json!(sha);
-    crate::verify::quality_checks::tests::select_artifact(&mut report)?;
+    quality_tests::select_artifact(&mut report)?;
     for (name, cmd) in benchmarks::commands() {
         let mut row = json!({"command":cmd,"stdout_sha256":sha,"stderr_sha256":sha});
         if matches!(name, "modbus" | "opcua") {
@@ -358,7 +360,7 @@ fn sample(root: &Path) -> AnyhowResult<(Value, Value)> {
             row["rejection"] = json!("select exactly one driver feature: modbus or opcua");
         }
         if name == "modbus" {
-            row["workload"] = workbook::tests::inventory(&compiler, true)?;
+            row["workload"] = workbook_tests::inventory(&compiler, true)?;
         }
         report["benchmark_profiles"][name] = row;
     }
@@ -989,7 +991,7 @@ fn engineering_download_requires_the_digest_emitted_before_upload() -> AnyhowRes
     let mut row = json!({"job":"engineering","report":{"units":{"owner":"original"}}});
     row["report_sha256"] = json!(fingerprint(&row["report"])?);
     fs::write(&path, serde_json::to_vec(&row)?)?;
-    let seal = std::collections::BTreeMap::from([(
+    let seal = BTreeMap::from([(
         Job::Engineering,
         original_output(&public, "engineering", &path)?,
     )]);
@@ -1030,7 +1032,7 @@ fn recomputing_both_consumer_and_outer_hashes_cannot_replace_an_upstream_job() -
             row["report_sha256"] = json!(fingerprint(&row["report"])?);
             fs::write(&file, serde_json::to_vec(&row)?)?;
         }
-        let seals = std::collections::BTreeMap::from([(
+        let seals = BTreeMap::from([(
             Job::try_from(name)?,
             original_output(&current, name, &file)?,
         )]);

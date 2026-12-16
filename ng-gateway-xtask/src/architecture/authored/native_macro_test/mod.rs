@@ -138,6 +138,18 @@ struct Unit {
     executable_sha256: String,
 }
 
+impl Report {
+    /// Generated attribute blocks are separate from the authored macro call sites.
+    pub(super) fn incomplete(&self) -> bool {
+        !self.unresolved.is_empty()
+            || self.confirmed.is_empty()
+            || self
+                .confirmed
+                .iter()
+                .any(|item| item.exact_behavior_terminal_sha256.is_none())
+    }
+}
+
 #[derive(Serialize)]
 pub(super) struct Report {
     scope: &'static str,

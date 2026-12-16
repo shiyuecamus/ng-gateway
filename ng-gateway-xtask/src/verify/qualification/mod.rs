@@ -2,19 +2,24 @@
 use super::{
     benchmarks,
     bindings::{self, Gate},
-    coordinates,
+    command::GateReceipt,
+    compiled, coordinates, engineering,
     evidence::{read_json, valid_hash, Fingerprint},
+    execution::RunContext,
     profiles::SELECTIONS,
-    quality_checks::Check,
+    quality_checks::{self, Check},
+    release::inputs::Inputs,
     terminal::TerminalState,
+    ui_assertions,
 };
-use crate::workspace_root;
-use anyhow::{ensure, Context, Result as AnyhowResult};
-use serde::{Deserialize, Serialize};
+use crate::{architecture::authored::native_macro_test::capture, workspace_root};
+use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
+use serde::{de::IgnoredAny, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
+    ops::Range,
     path::Path,
 };
 
@@ -58,7 +63,7 @@ impl Scope {
 }
 
 impl TryFrom<&str> for Scope {
-    type Error = anyhow::Error;
+    type Error = AnyhowError;
     fn try_from(value: &str) -> AnyhowResult<Self> {
         Ok(match value {
             "architecture" => Self::Architecture,
@@ -176,6 +181,15 @@ pub(super) fn unresolved(report: &Value) -> Value {
         }
     }
     if let Some(families) = report["family_reports"].as_object() {
+        let macros = &report["compiled_native_macros"];
+        for (role, entries) in [
+            ("production", &macros["pending"]),
+            ("test", &macros["test"]["unresolved"]),
+        ] {
+            if let Some(items) = entries.as_array().filter(|list| !list.is_empty()) {
+                remaining["native_macros"][role] = json!({"count":items.len(), "first":items[0]});
+            }
+        }
         for (family, group) in families {
             for severity in ["hard", "review"] {
                 remaining["architecture_findings"][family][severity] = json!(group
@@ -203,8 +217,8 @@ pub(super) fn run(scope: Scope, recheck: bool) -> AnyhowResult<()> {
             path.is_file() && !path.is_symlink(),
             "Current {suite} results are missing"
         );
-        let run = super::execution::RunContext::install()?;
-        let current = super::release::inputs::Inputs::capture(&root, &run)?;
+        let run = RunContext::install()?;
+        let current = Inputs::capture(&root, &run)?;
         let result: Value = read_json(&path)?;
         verify(&root, &result, &current.identity, scope)?;
         println!(
@@ -214,7 +228,7 @@ pub(super) fn run(scope: Scope, recheck: bool) -> AnyhowResult<()> {
         );
         return Ok(());
     }
-    super::engineering::capture(&root, &target, scope, &path)?;
+    engineering::capture(&root, &target, scope, &path)?;
     println!(
         "{suite} verified: {} commands, {}",
         scope.gates().len(),
@@ -257,6 +271,84 @@ fn exact(
 
 fn positive(value: &Value) -> bool {
     value.as_u64().is_some_and(|n| n != 0)
+}
+
+/// Keep the compiled obligations for both Cargo modes separate. Source
+/// membership and the full expansions are checked while the originals live.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UseSites<'a> {
+    #[serde(borrow)]
+    receipt_sha256: Fingerprint<'a>,
+    target_roots: usize,
+    physical_modules: usize,
+    inspected_paths: usize,
+    findings: Vec<IgnoredAny>,
+}
+
+impl UseSites<'_> {
+    fn complete(&self) -> bool {
+        self.target_roots != 0
+            && self.physical_modules != 0
+            && self.inspected_paths != 0
+            && self.findings.is_empty()
+    }
+}
+
+#[derive(Deserialize)]
+struct MacroBoundary<'a> {
+    pending: Vec<IgnoredAny>,
+    #[serde(borrow)]
+    test: TestExpansions<'a>,
+}
+
+#[derive(Deserialize)]
+struct TestExpansions<'a> {
+    unresolved: Vec<IgnoredAny>,
+    behavior_bound_items: usize,
+    #[serde(borrow)]
+    confirmed: Vec<TestExpansion<'a>>,
+}
+
+#[derive(Deserialize)]
+struct TestExpansion<'a> {
+    file: &'a str,
+    item: Range<usize>,
+    callee: Range<usize>,
+    test_selector: &'a str,
+    #[serde(borrow)]
+    exact_behavior_terminal_sha256: Fingerprint<'a>,
+}
+
+impl MacroBoundary<'_> {
+    fn complete(&self) -> bool {
+        if !self.pending.is_empty()
+            || !self.test.unresolved.is_empty()
+            || self.test.confirmed.is_empty()
+        {
+            return false;
+        }
+        // Multiple assertions in one test share its terminal but not its call site.
+        let mut calls = BTreeSet::new();
+        let mut owners = BTreeMap::new();
+        for fact in &self.test.confirmed {
+            let item = (fact.file, fact.item.start, fact.item.end);
+            let behavior = (fact.test_selector, fact.exact_behavior_terminal_sha256);
+            if fact.file.is_empty()
+                || fact.test_selector.is_empty()
+                || fact.callee.is_empty()
+                || fact.callee.start < fact.item.start
+                || fact.callee.end > fact.item.end
+                || !calls.insert((fact.file, fact.callee.start, fact.callee.end))
+                || owners
+                    .insert(item, behavior)
+                    .is_some_and(|old| old != behavior)
+            {
+                return false;
+            }
+        }
+        owners.len() == self.test.behavior_bound_items
+    }
 }
 
 pub(super) fn architecture(report: &Value, strict: bool) -> AnyhowResult<()> {
@@ -306,6 +398,19 @@ pub(super) fn architecture(report: &Value, strict: bool) -> AnyhowResult<()> {
             .all(|&k| positive(&layout[k])),
         "Incomplete or noncompliant module layout report"
     );
+    let default_sites = UseSites::deserialize(&report["compiled_use_sites"])
+        .context("Missing default use-site evidence")?;
+    let test_sites = UseSites::deserialize(&layout["compiled_test_use_sites"])
+        .context("Missing test use-site evidence")?;
+    ensure!(
+        default_sites.complete()
+            && test_sites.complete()
+            && default_sites.receipt_sha256 != test_sites.receipt_sha256,
+        "Open or substituted use-site evidence"
+    );
+    let macros = MacroBoundary::deserialize(&report["compiled_native_macros"])
+        .context("Missing or invalid native macro evidence")?;
+    ensure!(macros.complete(), "Unresolved native macro evidence");
     let protocols = &report["protocol_boundaries"];
     ensure!(
         protocols["status"] == "checked" && protocols["overview"].is_object(),
@@ -510,7 +615,7 @@ struct Profiles<'a> {
     state: TerminalState,
     #[serde(borrow)]
     profiles: BTreeMap<&'a str, Profile<'a>>,
-    error: Option<serde::de::IgnoredAny>,
+    error: Option<IgnoredAny>,
 }
 
 // Detailed assertion, manifest, and discovery fields are checked separately
@@ -531,7 +636,7 @@ struct QualityCheck<'a> {
     artifact_sha256: Option<Fingerprint<'a>>,
     suites: Option<u64>,
     tests: Option<u64>,
-    error: Option<serde::de::IgnoredAny>,
+    error: Option<IgnoredAny>,
 }
 
 fn quality(result: &Value) -> AnyhowResult<()> {
@@ -558,10 +663,10 @@ fn quality(result: &Value) -> AnyhowResult<()> {
         .as_object()
         .context("Missing engineering outcomes")?;
     ensure!(
-        checks.len() == super::quality_checks::COMMANDS.len(),
+        checks.len() == quality_checks::COMMANDS.len(),
         "Different engineering command inventory"
     );
-    for (selected, argv) in super::quality_checks::COMMANDS {
+    for (selected, argv) in quality_checks::COMMANDS {
         let name = selected.name();
         let row = checks
             .get(name)
@@ -572,7 +677,7 @@ fn quality(result: &Value) -> AnyhowResult<()> {
             check.state == TerminalState::Passed
                 && check.exit_code == 0
                 && check.error.is_none()
-                && <&str>::from(check.command_sha256) == super::quality_checks::signature(argv)?
+                && <&str>::from(check.command_sha256) == quality_checks::signature(argv)?
                 && row.get("detail").is_none(),
             "Missing or changed successful {name} outcome"
         );
@@ -585,7 +690,7 @@ fn quality(result: &Value) -> AnyhowResult<()> {
                 check.suites.is_some_and(|n| n > 0) && check.tests.is_some_and(|n| n > 0),
                 "Missing current UI unit test results"
             ),
-            Check::Artifact => super::quality_checks::verify_artifact(&release["ui_tree"], row)?,
+            Check::Artifact => quality_checks::verify_artifact(&release["ui_tree"], row)?,
             Check::Format
             | Check::Discovery
             | Check::Typecheck
@@ -666,7 +771,7 @@ struct CompilationStatus<'a> {
     // A failed inference can precede fixture execution. Only an observed zero
     // exit can establish that the fixture phase ran successfully.
     fixture_qualification_exit: Option<i32>,
-    error: Option<serde::de::IgnoredAny>,
+    error: Option<IgnoredAny>,
     detail: Option<&'a str>,
 }
 
@@ -719,10 +824,10 @@ fn finish(root: &Path, result: &Value, scope: Scope, inventory: Inventory<'_>) -
     }
     quality(result)?;
     coordinates::verify(root, result)?;
-    super::command::GateReceipt::verify(result, scope.gates())?;
-    super::ui_assertions::verify(root, &result["quality_checks"])?;
-    super::compiled::verify(root, result)?;
-    crate::architecture::authored::native_macro_test::capture::verify(
+    GateReceipt::verify(result, scope.gates())?;
+    ui_assertions::verify(root, &result["quality_checks"])?;
+    compiled::verify(root, result)?;
+    capture::verify(
         root,
         &result["native_tests"]["test_macros"],
         &release["cargo_events_sha256"],

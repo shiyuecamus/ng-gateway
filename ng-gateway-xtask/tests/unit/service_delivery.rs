@@ -1,5 +1,5 @@
 //! Guest selection and registration are independent of the historical performance observer.
-use super::{inspect, Manager, Scenario, Target, HOST, UNIT, XML};
+use super::{inspect, Installation, Manager, Scenario, Target, HOST, UNIT, XML};
 use crate::{
     verify::cases::{self, Suite},
     workspace_root, Cli,
@@ -205,7 +205,7 @@ fn service_selection_keeps_all_cases_and_the_original_guest_identity() -> Anyhow
     let group = json!({"execution":"local","uid":10,"target":Target::LinuxArm.triple(),
         "manager":"255","host_sha256":selected[HOST],"unit_sha256":selected[UNIT],
         "validator_sha256":selected[XML],"files":selected,"cases":cases});
-    let installation = super::Installation {
+    let installation = Installation {
         owner: Manager::select(Target::LinuxArm, None)?,
         host: &selected[HOST],
         validator: &selected[XML],
@@ -213,7 +213,7 @@ fn service_selection_keeps_all_cases_and_the_original_guest_identity() -> Anyhow
     };
     let verify = |record: &Value| super::verify(&root, record, installation);
     verify(&group)?;
-    let guest = super::Installation {
+    let guest = Installation {
         owner: Manager::select(Target::MacArm, Some("private-guest"))?,
         ..installation
     };
@@ -240,15 +240,15 @@ fn service_selection_keeps_all_cases_and_the_original_guest_identity() -> Anyhow
         "All cases silently switched to a different guest"
     );
     for changed in [
-        super::Installation {
+        Installation {
             host: &selected[XML],
             ..installation
         },
-        super::Installation {
+        Installation {
             validator: &selected[HOST],
             ..installation
         },
-        super::Installation {
+        Installation {
             runner: &selected[HOST],
             ..installation
         },

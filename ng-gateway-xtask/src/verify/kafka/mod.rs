@@ -4,7 +4,14 @@ use crate::build_artifacts::is_sha256;
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command, thread, time::Duration};
+use std::{
+    fs::{self, Permissions},
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    process::Command,
+    thread,
+    time::Duration,
+};
 use uuid::Uuid;
 
 pub(super) mod partitions;
@@ -233,7 +240,7 @@ fn configure_pulsar(
     }
     ensure!(counts == [1, 1], "Ambiguous Pulsar configuration");
     fs::write(&file, &changed)?;
-    fs::set_permissions(&file, fs::Permissions::from_mode(0o644))?;
+    fs::set_permissions(&file, Permissions::from_mode(0o644))?;
     engine.execute(run, &["cp", name, &target], 20)?;
     let actual = work.join("installed.conf");
     engine.execute(

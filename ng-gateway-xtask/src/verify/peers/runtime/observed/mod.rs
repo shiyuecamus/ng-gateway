@@ -1,18 +1,19 @@
 //! Bind actual Playwright worker children to the selected role, loaded wheel and journey.
-use super::{melsec, site, Audience, Inputs, Reference, Selection, Stack, PYTHON};
+use super::{melsec::Proof, site, Audience, Inputs, Reference, Selection, Stack, PYTHON};
 use crate::{
     build_artifacts::is_sha256,
     package::native::Target,
     verify::{
         abi::digest,
+        broker::browser,
         evidence::{decode, read_json, valid_hash},
-        kafka::time,
+        kafka::time::{self, Reading},
         terminal::{ExitPolicy, ProcessFacts, TerminalState},
     },
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -118,7 +119,7 @@ pub(in crate::verify) struct Provisioned {
     base_sha256: String,
     entries: BTreeMap<Stack, PathBuf>,
     provisioning: Vec<Value>,
-    melsec: Option<melsec::Proof>,
+    melsec: Option<Proof>,
 }
 
 impl Provisioned {
@@ -436,7 +437,7 @@ fn check_service(
 /// Expand the independently registered scenarios before consuming any child rows.
 fn required(
     audience: Audience,
-    journeys: &serde_json::Map<String, Value>,
+    journeys: &Map<String, Value>,
 ) -> AnyhowResult<BTreeSet<(String, Reference, String)>> {
     let mut required = BTreeSet::new();
     let mut select = |file: &str, prefix: &str, roles: &[Reference]| -> AnyhowResult<()> {
@@ -553,7 +554,7 @@ pub(in crate::verify) fn verify(
     report: &Value,
     local: bool,
 ) -> AnyhowResult<()> {
-    crate::verify::broker::browser::verify(report, audience)?;
+    browser::verify(report, audience)?;
     let runtime = Provisioned::deserialize(&report["protocol_runtime"])?;
     runtime.verify(root, audience)?;
     let journeys = report["journeys"]
@@ -661,7 +662,7 @@ pub(in crate::verify) fn verify(
                 file == "time-semantics.spec.ts",
                 "Time probe outside selected spec"
             );
-            times.push(time::Reading {
+            times.push(Reading {
                 journey: child.journey,
                 role: child.role,
                 args: child.args,

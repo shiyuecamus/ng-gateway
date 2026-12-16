@@ -3,7 +3,9 @@ use super::{
     acquisition::Workload as Host,
     assembly::{Graph, Product},
     attempts::{Admission, PAIRS},
+    ingress,
     matrix::{Coordinate, Group, Matrix},
+    mqtt::Workload,
     observation::{Clock, Identity, Ingress, Mqtt, Preparation, Resources, Span},
     reference,
     samples::PhysicalChannel,
@@ -15,6 +17,7 @@ use super::{
     Role, MEASUREMENT_NS,
 };
 use crate::{
+    build_artifacts,
     package::native::Target,
     verify::{
         evidence::Fingerprint,
@@ -142,7 +145,7 @@ impl<'a> Sources<'a> {
 
     fn check(&self, matrix: &Matrix, report: &Value) -> AnyhowResult<BTreeSet<String>> {
         let program = &self.assembly;
-        super::ingress::sources(
+        ingress::sources(
             &report["assembly"],
             self.source_sha256.into(),
             reference::ORIGINAL,
@@ -231,7 +234,7 @@ impl Raw {
         }
         for channel in rows {
             ensure!(
-                crate::build_artifacts::is_sha256(&channel.trace_sha256)
+                build_artifacts::is_sha256(&channel.trace_sha256)
                     && self.observations.insert(channel.trace_sha256),
                 "Missing or repeated physical trace"
             );
@@ -324,11 +327,11 @@ impl Raw {
                 self.unique(traffic.broker_log_sha256)?;
                 self.unique(observed.ingress_sha256)?;
                 match workload {
-                    super::mqtt::Workload::Dirty(_) => {
+                    Workload::Dirty(_) => {
                         self.unique(Fingerprint::try_from(&sample["dirty_sha256"])?)?;
                         self.unique(Fingerprint::try_from(&sample["broker_sha256"])?)?;
                     }
-                    super::mqtt::Workload::FanOut(_) | super::mqtt::Workload::SlowSink => {
+                    Workload::FanOut(_) | Workload::SlowSink => {
                         self.unique(Fingerprint::try_from(&sample["delivery_sha256"])?)?;
                     }
                 }

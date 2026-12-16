@@ -4,7 +4,7 @@ use crate::{
     verify::{
         abi::digest,
         cargo,
-        evidence::read_json,
+        evidence::{self, read_json},
         execution::{build_jobs, storage::CargoRoots, CommandSpec, RunContext, ServiceExit},
         peer::Peer,
         terminal::{ExitPolicy, ProcessFacts, TerminalState},
@@ -229,7 +229,7 @@ pub(in crate::verify) fn verify(record: &Value, host: &str) -> AnyhowResult<()> 
         let (policy, state, code) = if stage == Stage::Aborted {
             ensure!(
                 item["executable_sha256"] != host
-                    && crate::verify::evidence::valid_hash(&item["executable_sha256"])
+                    && evidence::valid_hash(&item["executable_sha256"])
                     && process.termination_signal == Some(libc::SIGABRT),
                 "Missing real SIGABRT"
             );
@@ -247,8 +247,8 @@ pub(in crate::verify) fn verify(record: &Value, host: &str) -> AnyhowResult<()> 
                 && process.verdict(policy)? == state
                 && item["state"] == json!(state)
                 && item["pid"].as_u64().is_some_and(|p| p > 1)
-                && crate::verify::evidence::valid_hash(&item["stdout_sha256"])
-                && crate::verify::evidence::valid_hash(&item["stderr_sha256"]),
+                && evidence::valid_hash(&item["stdout_sha256"])
+                && evidence::valid_hash(&item["stderr_sha256"]),
             "Wrong termination during {}",
             stage.name()
         );
@@ -278,8 +278,8 @@ pub(in crate::verify) fn verify(record: &Value, host: &str) -> AnyhowResult<()> 
             && record["original_exit"]["run_id"] == first.to_string()
             && record["final_exit"]["outcome"] == "clean"
             && record["final_exit"]["run_id"] == recovered.to_string()
-            && crate::verify::evidence::valid_hash(&record["validator_sha256"])
-            && crate::verify::evidence::valid_hash(&record["cargo_events_sha256"]),
+            && evidence::valid_hash(&record["validator_sha256"])
+            && evidence::valid_hash(&record["cargo_events_sha256"]),
         "Unconfirmed process run lost or incorrectly sealed"
     );
     Ok(())

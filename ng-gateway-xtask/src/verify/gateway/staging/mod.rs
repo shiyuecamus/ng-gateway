@@ -10,6 +10,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
+    str,
 };
 
 pub(super) mod catalog;
@@ -105,7 +106,7 @@ impl Contract {
             &["apply", "--no-index", "--numstat", "-z", "-"],
             self.patch(change)?,
         )?;
-        let text = std::str::from_utf8(&raw)?;
+        let text = str::from_utf8(&raw)?;
         ensure!(text.ends_with('\0'), "Truncated overlay metadata");
         let mut names = BTreeSet::new();
         for item in text.split_terminator('\0') {

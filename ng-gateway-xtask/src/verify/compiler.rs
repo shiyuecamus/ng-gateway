@@ -1,7 +1,7 @@
 //! Compile consumers independently against exact libraries emitted by the selected Cargo build.
 use super::{
     abi::digest,
-    contracts,
+    contracts::{self, Consumer, SortDiagnostic},
     evidence::{decode, read_json, records},
     execution::{CommandSpec, RunContext},
     receipts,
@@ -14,7 +14,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env, fs,
+    env::consts,
+    fs, iter,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -50,7 +51,7 @@ pub(super) fn libraries(
 ) -> AnyhowResult<BTreeMap<PathBuf, String>> {
     let kind = if proc_macro { "proc-macro" } else { "lib" };
     let extension = if proc_macro {
-        env::consts::DLL_EXTENSION
+        consts::DLL_EXTENSION
     } else {
         "rlib"
     };
@@ -267,7 +268,7 @@ impl Probe<'_> {
                 .arg(format!("{name}={}", library.display()));
         }
         compiler.arg(self.source).arg("-o").arg(&meta);
-        let argv = std::iter::once(compiler.get_program())
+        let argv = iter::once(compiler.get_program())
             .chain(compiler.get_args())
             .map(|arg| {
                 arg.to_str()
@@ -385,7 +386,7 @@ pub(crate) fn opcua(
             &source,
             &stem.with_extension("stderr"),
             observed,
-            contracts::Consumer::Opcua,
+            Consumer::Opcua,
         )?;
         ensure!(
             case["source_sha256"] == *source_hash,
@@ -412,7 +413,7 @@ pub(crate) fn sort(
     let fixture = root.join(SORT);
     let consumer = dir.join("consumer");
     let expected = fixture.join("expected.json");
-    let plan: BTreeMap<String, Option<contracts::SortDiagnostic>> = read_json(&expected)?;
+    let plan: BTreeMap<String, Option<SortDiagnostic>> = read_json(&expected)?;
     let names = BTreeSet::from(["legacy.rs", "orphan.rs", "pure.rs"]);
     ensure!(
         plan.keys().map(String::as_str).eq(names.iter().copied())
@@ -497,7 +498,7 @@ pub(crate) fn sort(
                     &source,
                     &stem.with_extension("stderr"),
                     observed,
-                    contracts::Consumer::Sort {
+                    Consumer::Sort {
                         expected: plan[name].as_ref(),
                         libraries: &probe.libraries,
                     },

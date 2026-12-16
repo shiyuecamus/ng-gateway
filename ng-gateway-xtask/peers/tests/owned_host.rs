@@ -1,17 +1,19 @@
 //! Transport roles must not contact an arbitrary URL or open a substituted database.
-use anyhow::{Context, Result as AnyhowResult};
+use anyhow::{ensure, Context, Result as AnyhowResult};
+use httparse::Request as HttpRequest;
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::{
     env, fs,
-    io::{Read, Write},
-    net::TcpListener,
+    io::{ErrorKind as StdErrorKind, Read, Write},
+    net::{TcpListener, TcpStream},
     os::unix::fs::{symlink, MetadataExt},
     path::Path,
     process::{Command, Output, Stdio},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
+use uuid::Uuid;
 
 fn request(root: &Path, role: &str, body: &Value) -> AnyhowResult<Output> {
     let exe = env::var_os("CARGO_BIN_EXE_ng-gateway-verification-peer")
@@ -184,11 +186,113 @@ fn quota_receipts_require_the_owned_generation_and_reject_extra_rows() -> Anyhow
     Ok(())
 }
 
+const HEAD_BYTES: usize = 2048;
+
+/// Darwin can propagate the listener's nonblocking mode to accepted sockets.
+/// A single read need not contain the entire request line, even on loopback.
+fn request_head(stream: &mut TcpStream, method: &str, path: &str) -> AnyhowResult<()> {
+    stream.set_nonblocking(false)?;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut header = [0; HEAD_BYTES];
+    let mut used = 0;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(
+            !remaining.is_zero(),
+            "Timed out waiting for the request head"
+        );
+        ensure!(used < header.len(), "Oversized loopback request head");
+        stream.set_read_timeout(Some(remaining))?;
+        let count = stream.read(&mut header[used..])?;
+        ensure!(count > 0, "Incomplete loopback request head");
+        used += count;
+        // Even an empty one-character header consumes four bytes on the wire.
+        let mut fields = [httparse::EMPTY_HEADER; HEAD_BYTES / 4];
+        let mut head = HttpRequest::new(&mut fields);
+        if head.parse(&header[..used])?.is_complete() {
+            ensure!(
+                head.method == Some(method) && head.path == Some(path) && head.version == Some(1),
+                "Wrong loopback request target"
+            );
+            return Ok(());
+        }
+    }
+}
+
+/// Respond once, or intentionally close a fully received request before sending any headers.
+fn observe(
+    listener: TcpListener,
+    method: &str,
+    path: &str,
+    reply: Option<&str>,
+) -> AnyhowResult<()> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((connection, peer)) => {
+                ensure!(peer.ip().is_loopback(), "Unowned HTTP client");
+                break connection;
+            }
+            Err(error) if error.kind() == StdErrorKind::WouldBlock => {
+                ensure!(Instant::now() < deadline, "No direct loopback request");
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
+    request_head(&mut stream, method, path)?;
+    if let Some(response) = reply {
+        stream.set_write_timeout(Some(Duration::from_secs(1)))?;
+        write!(stream, "HTTP/1.1 {response}")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_split_or_unfinished_loopback_header_is_not_a_complete_request_line() -> AnyhowResult<()> {
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let mut sender = TcpStream::connect(listener.local_addr()?)?;
+    let (mut receiver, _) = listener.accept()?;
+    receiver.set_nonblocking(true)?;
+    assert!(receiver
+        .peek(&mut [0; 1])
+        .is_err_and(|err| err.kind() == StdErrorKind::WouldBlock));
+    sender.write_all(b"GET /hea")?;
+    let continuation = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(25));
+        sender.write_all(b"lth/ready HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    });
+    let result = request_head(&mut receiver, "GET", "/health/ready");
+    continuation
+        .join()
+        .map_err(|_| anyhow::anyhow!("Split request failed"))??;
+    result?;
+    for (payload, reason) in [
+        (b"GET /health/ready HTTP/1.1\r\n".to_vec(), "Incomplete"),
+        (b"POST /health/ready HTTP/1.1\r\n\r\n".to_vec(), "Wrong"),
+        (
+            b"GET /health/ready-extra HTTP/1.1\r\n\r\n".to_vec(),
+            "Wrong",
+        ),
+        (vec![b'X'; HEAD_BYTES + 1], "Oversized"),
+    ] {
+        let mut sender = TcpStream::connect(listener.local_addr()?)?;
+        let (mut receiver, _) = listener.accept()?;
+        sender.write_all(&payload)?;
+        drop(sender);
+        let cause = request_head(&mut receiver, "GET", "/health/ready")
+            .expect_err("Invalid bounded request");
+        assert!(cause.to_string().contains(reason), "{cause}");
+    }
+    Ok(())
+}
+
 /// R089. Exercise the real client with a dead proxy and a redirect to the successful health route.
 #[test]
 fn lifecycle_health_uses_only_the_owned_address_and_never_follows_redirects() -> AnyhowResult<()> {
     let dir = tempfile::tempdir()?;
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    listener.set_nonblocking(true)?;
     fs::write(
         dir.path().join(".gateway-port"),
         listener.local_addr()?.port().to_string(),
@@ -203,6 +307,9 @@ fn lifecycle_health_uses_only_the_owned_address_and_never_follows_redirects() ->
         ),
         ("ready", "200 OK\r\nContent-Length: 3\r\n\r\nOK!", false),
     ] {
+        let client = listener.try_clone()?;
+        let server =
+            thread::spawn(move || observe(client, "GET", &format!("/health/{name}"), Some(reply)));
         let peer = Command::new(&exe)
             .current_dir(dir.path())
             .env_clear()
@@ -210,39 +317,16 @@ fn lifecycle_health_uses_only_the_owned_address_and_never_follows_redirects() ->
             .env("http_proxy", "http://127.0.0.1:1")
             .env("NO_PROXY", "")
             .args(["gateway-health", name])
-            .stdout(Stdio::piped())
-            .spawn()?;
-        let client = listener.try_clone()?;
-        client.set_nonblocking(true)?;
-        let server = thread::spawn(move || -> AnyhowResult<()> {
-            for _ in 0..300 {
-                match client.accept() {
-                    Ok((mut stream, _)) => {
-                        stream.set_read_timeout(Some(Duration::from_secs(1)))?;
-                        let mut header = [0; 2048];
-                        let size = stream.read(&mut header)?;
-                        assert!(header[..size]
-                            .starts_with(format!("GET /health/{name} HTTP/1.1").as_bytes()));
-                        write!(stream, "HTTP/1.1 {reply}")?;
-                        return Ok(());
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10))
-                    }
-                    Err(error) => return Err(error.into()),
-                }
-            }
-            anyhow::bail!("No direct loopback request");
-        });
-        let result = peer.wait_with_output()?;
+            .output();
         server
             .join()
             .map_err(|_| anyhow::anyhow!("Health fixture failed"))??;
+        let result = peer?;
         assert!(result.status.success());
         assert_eq!(serde_json::from_slice::<bool>(&result.stdout)?, outcome);
         assert!(listener
             .accept()
-            .is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock));
+            .is_err_and(|e| e.kind() == StdErrorKind::WouldBlock));
     }
     Ok(())
 }
@@ -253,8 +337,8 @@ fn lifecycle_journal_is_read_only_and_requires_both_slot_and_inode() -> AnyhowRe
     fs::create_dir(root.path().join("data"))?;
     let file = root.path().join("data/ng-gateway.db");
     let conn = Connection::open(&file)?;
-    let first = uuid::Uuid::new_v4().to_string();
-    let previous = uuid::Uuid::new_v4().to_string();
+    let first = Uuid::new_v4().to_string();
+    let previous = Uuid::new_v4().to_string();
     conn.execute_batch(
         "CREATE TABLE gateway_run(slot INTEGER PRIMARY KEY,run_id TEXT,publication_wakes INTEGER);",
     )?;
@@ -302,34 +386,16 @@ fn closed_before_headers_only_marks_readiness_unavailable() -> AnyhowResult<()> 
         ("POST", "/api/auth/login", false),
     ] {
         let port = listener.try_clone()?;
-        let server = thread::spawn(move || -> AnyhowResult<()> {
-            for _ in 0..300 {
-                match port.accept() {
-                    Ok((mut connection, _)) => {
-                        let mut header = [0; 2048];
-                        connection.set_read_timeout(Some(Duration::from_secs(1)))?;
-                        let n = connection.read(&mut header)?;
-                        assert!(
-                            header[..n].starts_with(format!("{method} {path} HTTP/1.1").as_bytes())
-                        );
-                        return Ok(());
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10))
-                    }
-                    Err(err) => return Err(err.into()),
-                }
-            }
-            anyhow::bail!("Owned client not observed")
-        });
+        let server = thread::spawn(move || observe(port, method, path, None));
         let observed = request(
             dir.path(),
             "gateway-http",
             &json!({"method":method,"path":path}),
-        )?;
+        );
         server
             .join()
             .map_err(|_| anyhow::anyhow!("HTTP disconnect fixture failed"))??;
+        let observed = observed?;
         assert_eq!(observed.status.success(), ready);
         if ready {
             assert_eq!(observed.stdout, b"0\n");

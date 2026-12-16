@@ -9,13 +9,14 @@ use super::{
     mqtt::Workload as Broker,
     pairs::{self, Metric},
     reference::{self, Shape},
+    resume, shutdown,
     windows::Windows,
     Role,
 };
 use crate::verify::Comparison;
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde_json::{json, Value};
-use std::{collections::BTreeSet, path::Path};
+use std::{collections::BTreeSet, path::Path, ptr};
 
 fn matched(root: &Path, key: Coordinate, row: &Value, policy: &Value) -> AnyhowResult<()> {
     let trials = row["pairs"]
@@ -102,10 +103,7 @@ pub(super) fn unaffected(
 ) -> AnyhowResult<()> {
     ensure!(
         matrix.suite == Comparison::Lifecycle
-            && std::ptr::eq(
-                rejected,
-                super::resume::failed_coordinate(&results["dirty"])?
-            ),
+            && ptr::eq(rejected, resume::failed_coordinate(&results["dirty"])?),
         "Foreign rejected lifecycle row"
     );
     validate(root, matrix, results, Some(rejected))?;
@@ -199,7 +197,7 @@ fn validate(
                 Coordinate::Host(Host::Zero(points)) => {
                     matrix.zero.selection(row)?;
                     if let Some(old) = row.get("rejected_reference_shutdown") {
-                        super::shutdown::review(suite, old, row)?;
+                        shutdown::review(suite, old, row)?;
                     }
                     if matrix.zero.guarded(points.into()) {
                         let guard = pairs::lifecycle(
@@ -214,7 +212,7 @@ fn validate(
                 }
                 Coordinate::Broker(Broker::Dirty(shape))
                     if !changes(root, matrix, data, shape, row)?
-                        || rejected.is_some_and(|old| std::ptr::eq(old, row)) =>
+                        || rejected.is_some_and(|old| ptr::eq(old, row)) =>
                 {
                     continue
                 }

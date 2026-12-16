@@ -1,6 +1,7 @@
 //! Inspect only the populated NodeId and Browse Path cells of the exported Points sheet.
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use quick_xml::{
+    escape,
     events::{BytesStart, Event},
     Reader,
 };
@@ -112,7 +113,7 @@ fn strings(xml: &str) -> AnyhowResult<Vec<String>> {
                 current
                     .as_mut()
                     .context("Text outside a shared string")?
-                    .push_str(&quick_xml::escape::unescape(&value)?);
+                    .push_str(&escape::unescape(&value)?);
             }
             Event::End(tag) if tag.name().as_ref() == "si" => {
                 values.push(current.take().context("No open shared string")?)

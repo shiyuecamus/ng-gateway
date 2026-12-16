@@ -3,13 +3,16 @@ use super::streams::{self, Streams};
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use rustix::{
     io::Errno,
-    process::{getpgrp, kill_process_group, waitid, Pid, Signal, WaitId, WaitIdOptions},
+    process::{
+        self as unix_process, getpgrp, kill_process_group, waitid, Pid, Signal, WaitId,
+        WaitIdOptions,
+    },
 };
 use std::{
-    io::{ErrorKind, Read},
+    io::{ErrorKind as StdErrorKind, Read},
     os::unix::process::CommandExt,
     process::{Child, Command, ExitStatus, Stdio},
-    thread,
+    str, thread,
     time::{Duration, Instant},
 };
 
@@ -48,8 +51,8 @@ fn members(group: Pid) -> AnyhowResult<Vec<i32>> {
                     );
                     data.extend_from_slice(&chunk[..n]);
                 }
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                Err(e) if e.kind() == StdErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == StdErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(1))
                 }
                 Err(e) => return Err(e.into()),
@@ -75,7 +78,7 @@ fn members(group: Pid) -> AnyhowResult<Vec<i32>> {
         "Invalid process roster: {status}"
     );
     let mut live = Vec::new();
-    for line in std::str::from_utf8(&bytes)?.lines() {
+    for line in str::from_utf8(&bytes)?.lines() {
         let mut fields = line.split_ascii_whitespace();
         let pid = fields.next().context("Missing PID")?.parse::<i32>()?;
         let pgid = fields
@@ -144,7 +147,7 @@ impl Group {
             !self.exited()? && self.id != Pid::INIT,
             "Installation host exited before interruption"
         );
-        rustix::process::kill_process(self.id, Signal::KILL)
+        unix_process::kill_process(self.id, Signal::KILL)
             .context("Interrupt installation submission")
     }
 

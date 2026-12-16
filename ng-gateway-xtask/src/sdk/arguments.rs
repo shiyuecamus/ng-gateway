@@ -1,9 +1,13 @@
 //! Finite SDK command inputs shared by the CLI and CI receipt verifier.
-use super::contract::PACKAGES;
+use super::{archive::Archives, contract::PACKAGES};
 use crate::build_artifacts::{is_git_commit, is_sha256};
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use clap::{Args, Parser};
-use std::{collections::BTreeSet, str::FromStr};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    iter,
+    str::FromStr,
+};
 
 fn path(input: &str) -> Result<String, String> {
     if input.trim().is_empty() || input.starts_with('-') || input.contains(['\r', '\n', '\0']) {
@@ -103,7 +107,7 @@ pub(crate) struct Verification {
 
 impl Verification {
     /// Verify the actual immutable archive set, not the last value for a repeated key.
-    pub(super) fn archives(&self, checked: &super::archive::Archives) -> AnyhowResult<()> {
+    pub(super) fn archives(&self, checked: &Archives) -> AnyhowResult<()> {
         self.validate()?;
         ensure!(
             self.crates
@@ -114,7 +118,7 @@ impl Verification {
         Ok(())
     }
 
-    pub(super) fn checksums(&self) -> std::collections::BTreeMap<String, String> {
+    pub(super) fn checksums(&self) -> BTreeMap<String, String> {
         self.crates
             .iter()
             .map(|item| (item.package.clone(), item.sha256.clone()))
@@ -142,7 +146,7 @@ impl Verification {
     /// Parse CI arguments without invoking an action, including when passed --help.
     pub(crate) fn local(args: &[String]) -> AnyhowResult<Self> {
         let parsed =
-            Self::try_parse_from(std::iter::once("verify").chain(args.iter().map(String::as_str)))
+            Self::try_parse_from(iter::once("verify").chain(args.iter().map(String::as_str)))
                 .context("Invalid SDK verification arguments")?;
         parsed.validate()?;
         ensure!(

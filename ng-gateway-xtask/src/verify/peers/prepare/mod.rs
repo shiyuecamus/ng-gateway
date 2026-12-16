@@ -1,6 +1,7 @@
 //! Publish only verified, role-specific applications. Never expose a source or compiler tree.
 use super::{modbus, native, Audience};
 use crate::{
+    build_artifacts,
     package::native::{ImageKind, Target},
     verify::{
         abi::digest,
@@ -23,7 +24,7 @@ use std::{
     env,
     fs::{self, File},
     os::unix::fs::{MetadataExt, PermissionsExt},
-    path::{Path, PathBuf},
+    path::{self, Path, PathBuf},
     process::Command,
 };
 use tempfile::Builder;
@@ -258,7 +259,7 @@ pub(super) fn publish(
 pub(in crate::verify) fn run(output: PathBuf, requested: Vec<Protocol>) -> AnyhowResult<()> {
     let roles = selected(requested)?;
     let root = workspace_root()?;
-    let selected = std::path::absolute(output)?;
+    let selected = path::absolute(output)?;
     let parent = selected.parent().context("Output has no parent")?;
     fs::create_dir_all(parent)?;
     let parent = parent.canonicalize()?;
@@ -653,9 +654,9 @@ fn inspect_index(
         let expected = role.members(platform);
         ensure!(
             files.keys().eq(&expected)
-                && files.values().all(|v| crate::build_artifacts::is_sha256(v))
+                && files.values().all(|v| build_artifacts::is_sha256(v))
                 && files.values().collect::<BTreeSet<_>>().len() == files.len()
-                && crate::build_artifacts::is_sha256(&receipt.receipt_sha256),
+                && build_artifacts::is_sha256(&receipt.receipt_sha256),
             "Different or duplicate reference products"
         );
     }

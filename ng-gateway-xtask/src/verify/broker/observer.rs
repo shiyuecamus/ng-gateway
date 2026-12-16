@@ -8,7 +8,12 @@ use crate::verify::{
     execution::{CommandSpec, ProcessOutcome, RunContext},
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
-use std::{fs, path::Path, thread, time::Duration};
+use std::{
+    fs,
+    path::Path,
+    thread::{self, Builder as ThreadBuilder},
+    time::Duration,
+};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(in crate::verify) enum Reader {
@@ -108,7 +113,7 @@ pub(in crate::verify) fn with_client<T>(
     }
     let output = dir.join(reader.name());
     thread::scope(|scope| {
-        let process = thread::Builder::new()
+        let process = ThreadBuilder::new()
             .name("mosquitto-observer".into())
             .spawn_scoped(scope, || command.run(run, &output, &[]))?;
         let marker = format!("Sending SUBACK to {}", reader.name());

@@ -1,5 +1,5 @@
 //! One short-lived owner of the selected case assembly and each live system observation.
-use super::{cohort::Native, compiler::compilation, inputs::ContextInputs};
+use super::{acquisition, cohort::Native, compiler::compilation, delivery, inputs::ContextInputs};
 use crate::{
     verify::{
         abi::digest,
@@ -10,13 +10,16 @@ use crate::{
         peer::Peer,
         peers::{prepare::References, Audience},
         receipts,
-        release::capture::{ReleaseSet, Selection},
+        release::{
+            capture::{ReleaseSet, Selection},
+            inputs::Inputs,
+        },
         terminal::{self, ExitPolicy, TerminalState},
     },
     workspace_root,
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -82,8 +85,8 @@ fn components(report: &mut Value, work: &Path) -> AnyhowResult<()> {
     let cases = report["cases"]
         .as_array()
         .context("Missing compiled system cases")?;
-    let mut observed = serde_json::Map::new();
-    let mut failures = serde_json::Map::new();
+    let mut observed = Map::new();
+    let mut failures = Map::new();
     for case in cases {
         let id = case["id"].as_str().context("No case ID")?;
         let mut item = case.clone();
@@ -184,8 +187,8 @@ fn exercise(
     };
     let verified = match (suite, manager) {
         (Suite::Lifecycle, Some(owner)) => lifecycle::exercise(&job, owner)?,
-        (Suite::Collection, None) => super::acquisition::exercise(&job)?,
-        (Suite::Delivery, None) => super::delivery::exercise(&job)?,
+        (Suite::Collection, None) => acquisition::exercise(&job)?,
+        (Suite::Delivery, None) => delivery::exercise(&job)?,
         _ => anyhow::bail!("Wrong service selection for {name}"),
     };
     job.host.verify()?;
@@ -261,7 +264,7 @@ pub(in crate::verify) fn run(suite: Suite, manager: Option<Manager<'_>>) -> Anyh
     receipts::terminal(&path, &report)?;
     let raw = read_json::<Value>(&path)?;
     ensure!(raw == report, "Replaced system result");
-    let (observed, _) = crate::verify::release::inputs::Inputs::provenance(&root, &run)?;
+    let (observed, _) = Inputs::provenance(&root, &run)?;
     compilation(&root, suite, &raw, &observed)?;
     super::registered(suite, &raw)?;
     super::external(&root, suite, &raw, manager)?;

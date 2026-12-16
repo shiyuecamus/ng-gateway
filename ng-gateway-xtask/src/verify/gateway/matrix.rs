@@ -5,15 +5,16 @@ use super::{
     assembly::Graph,
     method::Method,
     mqtt::Workload as Mqtt,
+    pairs,
     reference::{DirtyBaseline, DirtyMethod, Scope, Shape},
-    staging::Overlay,
+    staging::{catalog, Overlay},
     workbook::Input,
 };
 use crate::verify::Comparison;
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, iter, path::Path, slice};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Ord, PartialOrd)]
 pub(super) enum Group {
@@ -165,10 +166,10 @@ pub(super) struct Matrix {
 }
 
 impl Matrix {
-    pub(super) fn read(root: &std::path::Path, suite: Comparison) -> AnyhowResult<Self> {
-        let policy = super::staging::catalog::policy(root)?;
+    pub(super) fn read(root: &Path, suite: Comparison) -> AnyhowResult<Self> {
+        let policy = catalog::policy(root)?;
         let workloads = &policy["workloads"];
-        super::pairs::validate_policy(&policy["comparison"], true)?;
+        pairs::validate_policy(&policy["comparison"], true)?;
         ensure!(
             workloads["zero_rules"]["baseline_topology"]
                 == json!({"channels":1,"devices":1,"points":1000,"period_ms":100,"rules":0,"sinks":0,"websockets":0})
@@ -239,7 +240,7 @@ impl Matrix {
         );
         let w = &self.policy["workloads"];
         Ok(match group {
-            Group::Zero => std::iter::once(u32::deserialize(
+            Group::Zero => iter::once(u32::deserialize(
                 &w["zero_rules"]["baseline_topology"]["points"],
             )?)
             .chain(Vec::<u32>::deserialize(
@@ -284,7 +285,7 @@ impl Matrix {
                 .as_array()
                 .context("Missing comparison roster")?
                 .as_slice(),
-            None => std::slice::from_ref(data),
+            None => slice::from_ref(data),
         };
         let keys = self.coordinates(group)?;
         ensure!(

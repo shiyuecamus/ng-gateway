@@ -1,5 +1,6 @@
 //! Independent fragments and exact revisions for a three-register, two-destination trace.
 use super::{inspect, History};
+use crate::verify::evidence;
 use anyhow::{Context, Result as AnyhowResult};
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, fs, path::Path};
@@ -124,9 +125,7 @@ fn immutable_selections_survive_actual_source_and_sink_replacement() -> AnyhowRe
         .map(|v| v["owner"].as_str().context("Missing replacement owner"))
         .collect::<AnyhowResult<BTreeSet<_>>>()?;
     assert_eq!(examples, BTreeSet::from(["source", "sink"]));
-    assert!(crate::verify::evidence::valid_hash(
-        &a["final_readback_sha256"]
-    ));
+    assert!(evidence::valid_hash(&a["final_readback_sha256"]));
     Ok(())
 }
 

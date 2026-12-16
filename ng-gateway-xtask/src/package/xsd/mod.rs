@@ -19,10 +19,11 @@ use clap::Args;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
+    fmt::{Display, Formatter, Result as FmtResult},
     fs::{self, File, Permissions},
     io::Read,
     os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::Duration,
 };
 use tempfile::Builder;
@@ -43,8 +44,8 @@ const RELEASE: XsdRelease = XsdRelease {
 };
 const COPYRIGHT_SHA256: &str = "5d4873884a890122a4b9b20ad56ac6f7da1d796a5bfcf04a427970ac96217626";
 
-impl std::fmt::Display for XsdRelease {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for XsdRelease {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
     }
 }
@@ -111,10 +112,9 @@ fn source_mapping(work: &Path) -> AnyhowResult<String> {
     ensure!(
         work.is_absolute()
             && work.file_name().is_some()
-            && work.components().all(|p| matches!(
-                p,
-                std::path::Component::RootDir | std::path::Component::Normal(_)
-            ))
+            && work
+                .components()
+                .all(|p| matches!(p, Component::RootDir | Component::Normal(_)))
             && !path.chars().any(char::is_control)
             && !path.contains(['"', '\\', '$', '`', '#', ';', '=']),
         "Invalid XSD compiler prefix"
@@ -203,10 +203,9 @@ impl Manifest {
                 ensure!(
                     path.is_absolute()
                         && path.file_name().is_some()
-                        && path.components().all(|part| matches!(
-                            part,
-                            std::path::Component::RootDir | std::path::Component::Normal(_)
-                        ))
+                        && path
+                            .components()
+                            .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
                         && !flag.contains(['\r', '\n', '\0']),
                     "Invalid XSD toolchain location"
                 );

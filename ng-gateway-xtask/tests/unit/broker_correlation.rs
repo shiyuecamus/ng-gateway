@@ -1,6 +1,6 @@
 //! The two real Mosquitto directions use independent packet identifier spaces.
 use super::{check_order, correlate, link, Event, Purpose};
-use crate::verify::broker::routing::GATEWAY;
+use crate::verify::broker::routing::{self, GATEWAY};
 use anyhow::Result as AnyhowResult;
 
 const CONNECT:&str="1: New client connected from 127.0.0.1:31001 as ng-audit (p2, c1, k60).\n2: New client connected from 127.0.0.1:31002 as tb-iec-e2e (p2, c1, k60).\n";
@@ -119,7 +119,7 @@ fn external_sdk_confirmations_cannot_be_reused_across_clients() -> AnyhowResult<
     let data =
         format!("2: Received PUBLISH from {id} (d0, q1, r0, m8, '{topic}', ... (36 bytes))\n");
     let ack = format!("3: Sending PUBACK to {id} (m8, rc0)\n");
-    let run = |s: &str| crate::verify::broker::routing::sdk_acknowledgements(s, topic);
+    let run = |s: &str| routing::sdk_acknowledgements(s, topic);
     let good = format!("{open}{data}{ack}");
     assert_eq!(run(&good)?, 1);
     let probe = open.replace(id, "foundation-probe-1");

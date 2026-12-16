@@ -5,10 +5,12 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    env, fs,
+    env,
+    fs::{self, OpenOptions},
     io::{self, Read},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
+    str,
     time::Duration,
 };
 use uuid::Uuid;
@@ -160,7 +162,7 @@ fn request<T: DeserializeOwned>() -> AnyhowResult<T> {
 fn source_hash(path: &Path, id: FileId) -> AnyhowResult<[u8; 32]> {
     const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
     identify(path, id.device, id.inode)?;
-    let source = fs::OpenOptions::new()
+    let source = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
@@ -213,7 +215,7 @@ pub(super) fn quota_journal() -> AnyhowResult<()> {
                 match row.get_ref(column)? {
                     ValueRef::Text(s)
                         if s.len() <= max_chars * 4
-                            && std::str::from_utf8(s)?.chars().count() <= max_chars => {}
+                            && str::from_utf8(s)?.chars().count() <= max_chars => {}
                     ValueRef::Null if matches!(column, 5 | 6) => {}
                     _ => anyhow::bail!("Invalid quota journal field {column}"),
                 }

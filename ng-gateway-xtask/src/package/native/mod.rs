@@ -24,7 +24,7 @@ use goblin::{
     },
 };
 use scroll::{Pread, LE};
-use serde::{Deserialize, Serialize};
+use serde::{de::Error as DeserializeError, Deserialize, Deserializer, Serialize, Serializer};
 use std::{
     env::consts::{ARCH, OS},
     io::{Read, Seek, SeekFrom},
@@ -40,15 +40,15 @@ pub(crate) enum Target {
 }
 
 impl Serialize for Target {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(self.triple())
     }
 }
 
 impl<'de> Deserialize<'de> for Target {
-    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
         let triple = String::deserialize(input)?;
-        Self::from_str(&triple, false).map_err(serde::de::Error::custom)
+        Self::from_str(&triple, false).map_err(DeserializeError::custom)
     }
 }
 

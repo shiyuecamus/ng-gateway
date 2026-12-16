@@ -13,6 +13,7 @@ use std::{
     io::{self, Read},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    str,
     time::Duration,
 };
 use tar::{Archive, EntryType};
@@ -380,7 +381,7 @@ pub(in crate::verify) fn extract(
             "No linked, sparse or special members in a reference"
         );
         let raw = entry.path_bytes();
-        let relative = std::str::from_utf8(&raw)?;
+        let relative = str::from_utf8(&raw)?;
         if matches!(relative, "." | "./") && kind.is_dir() && i == 0 && entry.size() == 0 {
             continue;
         }

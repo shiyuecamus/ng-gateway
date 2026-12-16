@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     fs::{File, OpenOptions, Permissions},
-    io::{self, BufWriter, Read, Seek, Write},
+    io::{self, BufWriter, ErrorKind as StdErrorKind, Read, Result as StdResult, Seek, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{self, Component, Path, PathBuf},
 };
@@ -130,7 +130,7 @@ impl Request {
         let parent = path.parent().context("Missing workload parent")?;
         let name = path.file_name().context("Missing workload folder name")?;
         ensure!(
-            matches!(path.symlink_metadata(),Err(error) if error.kind()==io::ErrorKind::NotFound),
+            matches!(path.symlink_metadata(),Err(error) if error.kind()==StdErrorKind::NotFound),
             "Workload destination already exists"
         );
         let owner = File::open(parent)?;
@@ -187,7 +187,7 @@ enum Cell<'a> {
 }
 
 /// Only a single row of values is retained, even at the largest registered scale.
-fn row(output: &mut impl Write, number: u32, cells: &[Cell<'_>]) -> io::Result<()> {
+fn row(output: &mut impl Write, number: u32, cells: &[Cell<'_>]) -> StdResult<()> {
     write!(output, r#"<row r="{number}">"#)?;
     for (letter, value) in ('A'..='K').zip(cells) {
         write!(output, r#"<c r="{letter}{number}""#)?;
@@ -222,7 +222,7 @@ impl Input {
         }
     }
 
-    fn fill(self, output: &mut impl Write, channel: u32) -> io::Result<()> {
+    fn fill(self, output: &mut impl Write, channel: u32) -> StdResult<()> {
         write!(output, r#"<worksheet xmlns="{SHEET}"><sheetData>"#)?;
         row(output, 1, &HEADINGS.map(Cell::Text))?;
         for point in 0..self.points().min(MAX_CHANNEL_POINTS) {

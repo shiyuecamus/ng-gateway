@@ -5,14 +5,15 @@ use crate::{
     workspace_root,
 };
 use anyhow::{Context, Result as AnyhowResult};
+use semver::Version;
 use std::{fs, time::Duration};
 use toml_edit::DocumentMut;
 
 #[test]
 fn only_numeric_prerelease_segments_preserve_the_order_on_all_package_managers() -> AnyhowResult<()>
 {
-    let older = semver::Version::parse("0.4.0-rc10")?;
-    let newer = semver::Version::parse("0.4.0-rc2")?;
+    let older = Version::parse("0.4.0-rc10")?;
+    let newer = Version::parse("0.4.0-rc2")?;
     assert!(older < newer);
     for invalid in [
         "0.4.0-rc10",

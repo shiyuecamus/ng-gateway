@@ -1,30 +1,32 @@
 //! Only the isolated native fixture may submit the two registered product images.
 use super::{client, local, local_port, multipart, LOGIN, MAX_RESPONSE};
 use crate::storage::installation::{Installation, Installed, Lock, Role};
-use anyhow::{ensure, Context as _, Result as AnyhowResult};
+use anyhow::{ensure, Context as _, Error as AnyhowError, Result as AnyhowResult};
 use bytes::Bytes;
 use http_body::{Body, Frame, SizeHint};
 use reqwest::{
     header::{CONNECTION, CONTENT_LENGTH, CONTENT_TYPE},
-    Client, RequestBuilder, Response,
+    Body as RequestBody, Client, RequestBuilder, Response,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
+    env,
     fs::{self, File, OpenOptions},
     future::Future,
-    io::{self, Read, Write},
+    io::{self, Error as IoError, ErrorKind as StdErrorKind, Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     pin::Pin,
+    str,
     task::{Context, Poll},
     time::{Duration, Instant},
 };
 use tokio::{
     runtime::Builder,
-    sync::oneshot,
+    sync::oneshot::{self, Receiver, Sender},
     task::JoinHandle,
     time::{sleep, timeout},
 };
@@ -170,8 +172,7 @@ impl Host {
             owned.write_all(secret.as_bytes())?;
             owned.sync_all()?;
         }
-        host.login(std::str::from_utf8(&local(SESSION, 256)?)?)
-            .await?;
+        host.login(str::from_utf8(&local(SESSION, 256)?)?).await?;
         Ok(host)
     }
 
@@ -227,16 +228,16 @@ impl Host {
 struct Paused {
     first: Option<Bytes>,
     remainder: Option<Bytes>,
-    gate: oneshot::Receiver<()>,
+    gate: Receiver<()>,
 }
 
 impl Body for Paused {
     type Data = Bytes;
-    type Error = io::Error;
+    type Error = IoError;
     fn poll_frame(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
+    ) -> Poll<Option<Result<Frame<Bytes>, IoError>>> {
         if let Some(first) = self.first.take() {
             return Poll::Ready(Some(Ok(Frame::data(first))));
         }
@@ -249,7 +250,7 @@ impl Body for Paused {
                 Poll::Ready(self.remainder.take().map(|body| Ok(Frame::data(body))))
             }
             Poll::Ready(Err(_)) => {
-                Poll::Ready(Some(Err(io::Error::other("Cancelled multipart upload"))))
+                Poll::Ready(Some(Err(IoError::other("Cancelled multipart upload"))))
             }
         }
     }
@@ -264,7 +265,7 @@ impl Body for Paused {
 }
 
 struct Pending {
-    gate: Option<oneshot::Sender<()>>,
+    gate: Option<Sender<()>>,
     task: JoinHandle<AnyhowResult<(u16, Value)>>,
 }
 
@@ -273,7 +274,7 @@ impl Pending {
         let (request, mut data) = host.upload(role, checksum)?;
         let (release, gate) = oneshot::channel();
         let first = data.split_to(data.len() / 2);
-        let body = reqwest::Body::wrap(Paused {
+        let body = RequestBody::wrap(Paused {
             first: Some(first),
             remainder: Some(data),
             gate,
@@ -326,7 +327,7 @@ fn published(role: Role) -> AnyhowResult<Vec<PathBuf>> {
     let mut files = Vec::new();
     if folder.try_exists()? {
         ensure!(
-            folder.canonicalize()? == std::env::current_dir()?.join(&folder),
+            folder.canonicalize()? == env::current_dir()?.join(&folder),
             "Redirected native folder"
         );
         for item in folder.read_dir()? {
@@ -351,7 +352,7 @@ fn submission(role: Role, expected: &str) -> AnyhowResult<Option<Value>> {
         return Ok(None);
     }
     ensure!(
-        journal.canonicalize()? == std::env::current_dir()?.join(&journal),
+        journal.canonicalize()? == env::current_dir()?.join(&journal),
         "Redirected registration journal"
     );
     let mut selected = None;
@@ -362,7 +363,7 @@ fn submission(role: Role, expected: &str) -> AnyhowResult<Option<Value>> {
         }
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) if e.kind() == StdErrorKind::NotFound => continue,
             Err(e) => return Err(e.into()),
         };
         ensure!(
@@ -430,7 +431,7 @@ async fn authorization(host: &Host, db: &Installation, request: &Request) -> Any
                     == json!({"error":"Service Unavailable","message":"ServiceUnavailable"}),
             "Malformed policy did not produce the contracted refusal"
         );
-        Ok::<_, anyhow::Error>(status)
+        Ok::<_, AnyhowError>(status)
     }
     .await;
     let (failure, restored) = match (observed, fault.restore()) {
@@ -586,7 +587,7 @@ async fn sample(host: &Host, mib: u16) -> AnyhowResult<Value> {
     )
     .await?;
     ensure!(
-        status == 200 && std::str::from_utf8(&raw)?.contains("process_memory_rss_bytes"),
+        status == 200 && str::from_utf8(&raw)?.contains("process_memory_rss_bytes"),
         "Missing live process measurements"
     );
     let quota = api(host.get(QUOTAS)).await?;

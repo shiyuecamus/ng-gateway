@@ -1,7 +1,7 @@
 //! Compile the stable source responsibilities next to the commands that exercise them.
 use super::{evidence::valid_hash, iec_assets};
 use crate::architecture::resource_policy;
-use anyhow::{ensure, Context, Result as AnyhowResult};
+use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -428,7 +428,8 @@ const OBLIGATIONS: [Obligation; 20] = [
         },
         caller: Site {
             path: "ng-gateway-xtask/src/verify/mod.rs",
-            fragment: "qualification::run(qualification::Scope::Foundation, recheck)",
+            fragment:
+                "Self::Foundation { recheck } => qualification::run(Scope::Foundation, recheck)",
         },
         migrated: false,
         retired: &[],
@@ -612,7 +613,7 @@ impl Gate {
 }
 
 impl TryFrom<&str> for Gate {
-    type Error = anyhow::Error;
+    type Error = AnyhowError;
     fn try_from(command: &str) -> AnyhowResult<Self> {
         Self::ALL
             .into_iter()

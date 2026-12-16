@@ -19,10 +19,11 @@ use crate::verify::{
     system::cohort::{Native, Proof},
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
-use serde::Deserialize;
+use serde::{de::IgnoredAny, Deserialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    iter,
     path::Path,
 };
 
@@ -65,7 +66,7 @@ struct Preparation<'a> {
     startup: Vec<Server<'a>>,
     // The acquisition owner checks all Git operations and the original archive.
     #[serde(rename = "steps")]
-    _steps: serde::de::IgnoredAny,
+    _steps: IgnoredAny,
 }
 
 /// Bind all four default applications and the independently terminated association test.
@@ -133,7 +134,7 @@ impl<'a> Windows<'a> {
         let mut headers = BTreeSet::new();
         let mut programs = BTreeSet::new();
         let mut roles = BTreeMap::new();
-        for build in std::iter::once(original).chain(&self.builds) {
+        for build in iter::once(original).chain(&self.builds) {
             let control = build
                 .programs
                 .get(Application::Control.file())

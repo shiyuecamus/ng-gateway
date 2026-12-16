@@ -8,7 +8,7 @@ use std::{
     fs,
     net::Ipv4Addr,
     path::Path,
-    thread,
+    str, thread,
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -123,7 +123,7 @@ impl Api<'_> {
             .iter()
             .position(|b| *b == b'\n')
             .context("No HTTP status")?;
-        let status = std::str::from_utf8(&bytes[..split])?.parse::<u16>()?;
+        let status = str::from_utf8(&bytes[..split])?.parse::<u16>()?;
         Ok((status, bytes[split + 1..].to_vec()))
     }
 

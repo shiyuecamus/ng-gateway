@@ -17,8 +17,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    env,
-    fs::{self, File},
+    env::consts,
+    fs::{self, DirBuilder, File, Permissions},
     os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     thread,
@@ -79,7 +79,7 @@ pub(super) struct Products {
 impl Products {
     pub(super) fn open(dir: &Path) -> AnyhowResult<Self> {
         let host = dir.join("ng-gateway-bin");
-        let library = |name: &str| dir.join(format!("lib{name}{}", env::consts::DLL_SUFFIX));
+        let library = |name: &str| dir.join(format!("lib{name}{}", consts::DLL_SUFFIX));
         let driver = library("ng_driver_modbus");
         let plugin = library("ng_plugin_thingsboard");
         let files = [
@@ -143,12 +143,12 @@ impl<'a> Lab<'a> {
         }))?;
         let owner = Uuid::new_v4().simple().to_string();
         let work = work.join(&owner);
-        fs::DirBuilder::new().mode(0o700).create(&work)?;
+        DirBuilder::new().mode(0o700).create(&work)?;
         fs::write(work.join(".verification-installation"), owner.as_bytes())?;
         for source in [&products.driver, &products.plugin] {
             let local = work.join(source.file_name().context("Unnamed native module")?);
             fs::copy(source, &local)?;
-            fs::set_permissions(&local, fs::Permissions::from_mode(0o500))?;
+            fs::set_permissions(&local, Permissions::from_mode(0o500))?;
             ensure!(
                 digest(source)? == digest(&local)?,
                 "Changed native image copy"

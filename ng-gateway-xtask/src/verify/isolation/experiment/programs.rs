@@ -4,7 +4,12 @@ use crate::{
     architecture::workspace::Workspace,
     build_artifacts::is_sha256,
     verify::{
-        abi::digest, benchmarks::BENCH, cargo, evidence::Transcript, execution::RunContext, libtest,
+        abi::digest,
+        benchmarks::BENCH,
+        cargo,
+        evidence::Transcript,
+        execution::RunContext,
+        libtest::{self, Binary},
     },
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
@@ -201,7 +206,7 @@ impl Runs {
                 selected
                     .insert(
                         program.to_owned(),
-                        libtest::Binary {
+                        Binary {
                             unit: source.to_owned(),
                             sha256,
                             proc_macro: owner.kind == ["proc-macro"],

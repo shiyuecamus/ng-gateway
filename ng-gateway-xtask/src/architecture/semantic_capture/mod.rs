@@ -16,7 +16,7 @@ use crate::verify::{
     terminal::{ExitPolicy, TerminalState},
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
-use serde::{Deserialize, Serialize};
+use serde::{de::IgnoredAny, Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -334,7 +334,7 @@ struct Observed<'a> {
     all_targets: bool,
     test_cfg: bool,
     #[serde(rename = "files")]
-    _files: serde::de::IgnoredAny,
+    _files: IgnoredAny,
 }
 
 fn verify_exchange(request: &Value, report: &Value) -> AnyhowResult<()> {

@@ -3,6 +3,7 @@ use super::{
     abi::digest,
     cargo,
     evidence::{read_json, valid_hash},
+    execution,
     terminal::TerminalState,
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
@@ -94,7 +95,7 @@ fn terminal_proof(directory: &Path, manifest: &Value, events: &Path) -> AnyhowRe
     );
     let length = events.metadata()?.len();
     ensure!(
-        length <= super::execution::LOG_BYTES && record["test_stdout_start_bytes"] == length,
+        length <= execution::LOG_BYTES && record["test_stdout_start_bytes"] == length,
         "Invalid workspace test stdout boundary"
     );
     let mut source = BufReader::new(File::open(stdout)?).take(length);

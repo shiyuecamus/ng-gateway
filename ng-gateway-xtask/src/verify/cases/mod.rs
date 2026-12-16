@@ -4,7 +4,7 @@ use super::{
     bindings::{self, Gate},
     cargo::{self, Target},
     config,
-    contracts::Directional,
+    contracts::{self as contract_checks, Directional},
     coordinates,
     execution::{storage::Scratch, CommandSpec, RunContext},
     foundation as foundation_gate,
@@ -573,7 +573,7 @@ pub(super) fn gate(
         Gate::Config => return config::measure(root, dir, release, run),
         Gate::Contracts => (
             Suite::Contracts,
-            super::contracts::measure(root, dir, release, run)?,
+            contract_checks::measure(root, dir, release, run)?,
         ),
         Gate::Schema => (Suite::Schema, measure(Suite::Schema, dir, release, run)?),
         Gate::System => (

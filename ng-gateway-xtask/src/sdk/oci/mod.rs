@@ -1,6 +1,6 @@
 //! Validate OCI descriptor paths, sizes, platform selection and original content digests.
 use self::descriptor::{Configuration, Descriptor, Index, LayoutIndex, Manifest};
-use super::contract::SdkVersion;
+use super::{compilation, contract::SdkVersion};
 use crate::{
     build_artifacts::is_sha256,
     package::{native::Target, version::GatewayVersion},
@@ -15,7 +15,9 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{Read, Seek, SeekFrom},
+    iter,
     path::{Path, PathBuf},
+    str,
 };
 use tar::{Archive, Builder, Header};
 
@@ -106,8 +108,7 @@ pub(super) fn sha(digest: &str) -> AnyhowResult<&str> {
 /// Check the original JSON bytes before parsing. Reserializing a document changes its OCI identity.
 fn document<T: DeserializeOwned>(text: &str, id: &str) -> AnyhowResult<T> {
     ensure!(
-        (1..=DESCRIPTOR).contains(&(text.len() as u64))
-            && sha(id)? == super::compilation::checksum(text),
+        (1..=DESCRIPTOR).contains(&(text.len() as u64)) && sha(id)? == compilation::checksum(text),
         "Different OCI metadata"
     );
     decode(text.as_bytes())
@@ -189,7 +190,7 @@ impl Layout {
         let mut archive = Archive::new(File::open(path)?);
         for item in archive.entries()?.raw(true) {
             let mut entry = item?;
-            let name = std::str::from_utf8(&entry.path_bytes())?.to_owned();
+            let name = str::from_utf8(&entry.path_bytes())?.to_owned();
             ensure!(
                 seen.len() < 4096 && seen.insert(name.clone()) && entry.link_name_bytes().is_none(),
                 "Repeated or linked OCI entry"
@@ -285,7 +286,7 @@ impl Layout {
             .take(member.size)
             .read_to_string(&mut text)?;
         ensure!(
-            text.len() as u64 == member.size && sha(key)? == super::compilation::checksum(&text),
+            text.len() as u64 == member.size && sha(key)? == compilation::checksum(&text),
             "OCI metadata changed"
         );
         Ok(text)
@@ -423,7 +424,7 @@ impl Layout {
         tar.append_data(&mut head, "manifest.json", info.as_slice())?;
         let mut written = BTreeSet::new();
         for (filename, id) in
-            std::iter::once((&config, &image.config)).chain(layers.iter().zip(&image.layers))
+            iter::once((&config, &image.config)).chain(layers.iter().zip(&image.layers))
         {
             if !written.insert(id) {
                 continue;

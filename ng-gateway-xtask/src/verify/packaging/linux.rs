@@ -8,7 +8,7 @@ use crate::{
         abi::digest,
         docker::{Engine, Guest, LoadedImage},
         evidence::{decode, valid_hash},
-        execution::RunContext,
+        execution::{self, RunContext},
         terminal::TerminalState,
     },
 };
@@ -19,10 +19,11 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use std::{
+    collections::BTreeSet,
     fs::{self, File},
     io::Write,
     path::Path,
-    thread,
+    thread::{self, Builder as ThreadBuilder},
     time::{Duration, Instant},
 };
 use toml_edit::{value, DocumentMut, Item, Table};
@@ -193,7 +194,7 @@ fn boot(
     let owner = guest.run;
     thread::scope(|scope| -> AnyhowResult<Value> {
         let start = Instant::now();
-        let monitor = thread::Builder::new()
+        let monitor = ThreadBuilder::new()
             .stack_size(2 * 1024 * 1024)
             .spawn_scoped(scope, move || command.run(owner, &output, &[]))?;
         let sample = (|| -> AnyhowResult<String> {
@@ -525,7 +526,7 @@ pub(super) fn verify_package(
     let expected = if deb {
         ensure!(
             metadata.lines().count() == 3
-                && metadata.lines().collect::<std::collections::BTreeSet<_>>()
+                && metadata.lines().collect::<BTreeSet<_>>()
                     == [
                         "Package: ng-gateway",
                         &format!("Version: {version}"),
@@ -562,7 +563,7 @@ pub(super) fn verify_package(
     let deps = dependencies
         .split([',', '\n'])
         .map(str::trim)
-        .collect::<std::collections::BTreeSet<_>>();
+        .collect::<BTreeSet<_>>();
     ensure!(
         deps.contains("ca-certificates")
             && deps.contains("util-linux")
@@ -636,10 +637,7 @@ impl Linux<'_> {
                     "--build-arg",
                     &format!("GATEWAY_VERSION={}", self.version),
                     "--build-arg",
-                    &format!(
-                        "CARGO_BUILD_JOBS={}",
-                        crate::verify::execution::build_jobs()
-                    ),
+                    &format!("CARGO_BUILD_JOBS={}", execution::build_jobs()),
                     "--file",
                     root.join("deploy/docker/gateway.Dockerfile")
                         .to_str()

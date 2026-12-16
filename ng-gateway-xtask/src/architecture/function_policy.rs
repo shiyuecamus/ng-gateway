@@ -5,7 +5,7 @@ use super::{
     workspace::Workspace,
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::{
     collections::BTreeSet,
     fs,
@@ -68,7 +68,7 @@ pub(super) struct Receiver {
 
 impl Receiver {
     // A missing receiver denotes a plain function call. Null is not emitted.
-    fn recorded<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Self>, D::Error> {
+    fn recorded<'de, D: Deserializer<'de>>(input: D) -> Result<Option<Self>, D::Error> {
         Self::deserialize(input).map(Some)
     }
 }

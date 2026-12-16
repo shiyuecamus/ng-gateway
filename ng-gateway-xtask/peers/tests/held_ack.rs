@@ -4,7 +4,7 @@ use rustix::process::{kill_process, Pid, Signal};
 use serde_json::{json, Value};
 use std::{
     env, fs,
-    io::{ErrorKind, Read, Write},
+    io::{ErrorKind as StdErrorKind, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
     process::{Child, Command, Stdio},
     thread,
@@ -67,7 +67,7 @@ fn only_the_original_telemetry_puback_is_delayed_and_consumed_once() -> AnyhowRe
         let mut server = loop {
             match broker.accept() {
                 Ok((s, _)) => break s,
-                Err(err) if err.kind() == ErrorKind::WouldBlock => bounded()?,
+                Err(err) if err.kind() == StdErrorKind::WouldBlock => bounded()?,
                 Err(err) => return Err(err.into()),
             }
         };
@@ -106,7 +106,7 @@ fn only_the_original_telemetry_puback_is_delayed_and_consumed_once() -> AnyhowRe
     let err = first.read(&mut answer).expect_err("ACK escaped early");
     assert!(matches!(
         err.kind(),
-        ErrorKind::TimedOut | ErrorKind::WouldBlock
+        StdErrorKind::TimedOut | StdErrorKind::WouldBlock
     ));
     fs::write(dir.path().join("release-puback"), b"release\n")?;
     first.set_read_timeout(Some(Duration::from_secs(2)))?;

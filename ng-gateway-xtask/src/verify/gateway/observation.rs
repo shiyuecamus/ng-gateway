@@ -251,7 +251,7 @@ pub(super) struct Broker<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Coordinate, Host, Identity, Preparation, Resources, Role};
+    use super::{Clock, Coordinate, Host, Identity, Preparation, Resources, Role};
     use anyhow::Result as AnyhowResult;
     use serde::Deserialize;
     use serde_json::{json, Value};
@@ -289,7 +289,7 @@ mod tests {
             let mut changed = data.clone();
             changed[field] = invalid;
             if field == "execution" {
-                assert!(super::Clock::deserialize(&changed[field]).is_err());
+                assert!(Clock::deserialize(&changed[field]).is_err());
             } else {
                 assert!(inspect(&changed).is_err(), "{field}");
             }

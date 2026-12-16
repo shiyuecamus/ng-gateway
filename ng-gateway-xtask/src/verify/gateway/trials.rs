@@ -1,15 +1,19 @@
 //! Keep the runtime schedule, child status, received records and measurement selection together.
 use super::{
     assembly::{Artifact, Assembly, Product},
+    samples,
     workbook::{Batch, Input},
     Role, Window,
 };
-use crate::verify::{
-    abi::digest,
-    evidence::{read_json, valid_hash},
-    execution::{CommandSpec, ProcessOutcome, RunContext},
-    receipts,
-    terminal::{self, TerminalState},
+use crate::{
+    build_artifacts,
+    verify::{
+        abi::digest,
+        evidence::{read_json, valid_hash},
+        execution::{CommandSpec, ProcessOutcome, RunContext},
+        receipts,
+        terminal::{self, TerminalState},
+    },
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde_json::{json, Value};
@@ -92,7 +96,7 @@ impl<'a> Physical<'a> {
         self.peer.verify()?;
         self.validator.verify()?;
         ensure!(
-            crate::build_artifacts::is_sha256(source),
+            build_artifacts::is_sha256(source),
             "Missing physical source hash"
         );
         let mut schedule = json!({"role":assembly.role,"period_ms":self.period_ms,"points":points,
@@ -179,7 +183,7 @@ impl<'a> Physical<'a> {
                 && valid_hash(&report["source_sha256"]),
             "Wrong role, source or runtime configuration"
         );
-        super::samples::verify_host(out, &report)?;
+        samples::verify_host(out, &report)?;
         let mut artifacts = vec![
             &schedule["host"],
             &schedule["image"],

@@ -13,9 +13,10 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
-    fs::File,
+    fs::{self, File},
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
+    str,
     time::Duration,
 };
 
@@ -397,7 +398,7 @@ pub(super) fn capture(
     let (summary, mut suites) = terminal::read_tests(&out, offset)?;
     let mut reader = File::open(&out)?;
     let work = dir.join("test-inventory");
-    std::fs::create_dir(&work)?;
+    fs::create_dir(&work)?;
     let selection = Launches::new(root, &work, programs, run)?;
     for (ordinal, row) in suites.iter_mut().enumerate() {
         let launch = launches
@@ -417,7 +418,7 @@ pub(super) fn capture(
             raw.len() as u64 == bytes && row["stdout_sha256"] == hash(&raw),
             "Replaced libtest output"
         );
-        let (events, last) = observations(std::str::from_utf8(&raw)?)?;
+        let (events, last) = observations(str::from_utf8(&raw)?)?;
         let owner = selection.select(launch, ordinal, &events)?;
         row["owner"] = serde_json::to_value(owner)?;
         row["events"] = serde_json::to_value(events)?;

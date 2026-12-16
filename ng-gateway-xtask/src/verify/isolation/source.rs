@@ -1,5 +1,5 @@
 //! Inspect the bytes that can enter an executable tree, including renamed or generated programs.
-use crate::verify::peers::Reference;
+use crate::verify::peers::{self, Audience, Reference};
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use std::{
@@ -7,8 +7,9 @@ use std::{
     fs::File,
     io::{Cursor, Read},
     path::Path,
-    str::FromStr,
+    str::{self, FromStr},
 };
+use syn::{LitByteStr, LitStr};
 use zip::ZipArchive;
 
 const SOURCE_LIMIT: u64 = 16 * 1024 * 1024;
@@ -69,14 +70,14 @@ fn tokens(name: &str, stream: TokenStream, strings: &mut String) -> AnyhowResult
             TokenTree::Literal(value) => {
                 let text = value.to_string();
                 if text.starts_with(['r', '"', 'b']) {
-                    if let Ok(literal) = syn::parse_str::<syn::LitStr>(&text) {
+                    if let Ok(literal) = syn::parse_str::<LitStr>(&text) {
                         let literal = literal.value();
                         if registered_literal(name, &literal) {
                             strings.push(';');
                         } else {
                             strings.push_str(&literal);
                         }
-                    } else if let Ok(literal) = syn::parse_str::<syn::LitByteStr>(&text) {
+                    } else if let Ok(literal) = syn::parse_str::<LitByteStr>(&text) {
                         strings.push_str(&String::from_utf8_lossy(&literal.value()));
                     }
                 }
@@ -149,22 +150,18 @@ pub(super) fn shebang(bytes: &[u8]) -> bool {
 /// Match reviewed protocol literals, never the enclosing source file. Negative
 /// examples and the scanner itself are inspected separately from live commands.
 fn registered_literal(name: &str, value: &str) -> bool {
-    let roles = crate::verify::peers::Audience::Browser.roles();
+    let roles = Audience::Browser.roles();
     match name {
         "ng-gateway-xtask/src/verify/peers/mod.rs" => {
             roles
                 .iter()
                 .any(|role| value == role.script() || value == role.interpreter())
-                || crate::verify::peers::ENCODERS
-                    .iter()
-                    .any(|(path, _)| value == *path)
+                || peers::ENCODERS.iter().any(|(path, _)| value == *path)
                 || value == "kafka-python"
         }
         "ng-gateway-xtask/src/verify/release/inputs.rs" => {
             roles.iter().any(|role| value == role.script())
-                || crate::verify::peers::ENCODERS
-                    .iter()
-                    .any(|(path, _)| value == *path)
+                || peers::ENCODERS.iter().any(|(path, _)| value == *path)
         }
         "tests/support/src/peer.rs" => {
             [Reference::Cjt188, Reference::Dlt645, Reference::Mc]
@@ -556,7 +553,7 @@ fn executable_text(name: &str, text: &str, exec: bool) -> AnyhowResult<()> {
                     ||line=="RUN ldconfig && ln -s python3.13 /usr/local/bin/python3 && ln -s python3.13 /usr/local/bin/python"
             }
             "ng-gateway-ui/pnpm-lock.yaml"=>matches!(line,"'@cspell/dict-python@4.2.25':"|"'@cspell/dict-python': 4.2.25"),
-            "ng-gateway-ui/turbo.json"=>crate::verify::peers::Audience::Browser.roles().iter()
+            "ng-gateway-ui/turbo.json"=>Audience::Browser.roles().iter()
                 .any(|role|line.trim_end_matches(',')==format!("\"{}\"",role.interpreter())),
             CHECK_WORKFLOW => workflow.contains(&i),
             "ng-gateway-xtask/src/package/xsd/mod.rs"|"ng-gateway-xtask/tests/unit/validator_identity.rs" =>!forbidden(&line.replace("-DLIBXML2_WITH_PYTHON=OFF","")),
@@ -608,7 +605,7 @@ fn source_bytes(name: &str, bytes: &[u8], exec: bool) -> AnyhowResult<()> {
         );
         return Ok(());
     }
-    match std::str::from_utf8(bytes) {
+    match str::from_utf8(bytes) {
         Ok(text) => executable_text(name, text, exec),
         Err(_) if !exec => Ok(()),
         Err(e) => Err(e).context("Non-UTF-8 executable"),

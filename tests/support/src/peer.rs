@@ -4,22 +4,22 @@ use sha2::{Digest, Sha256};
 use std::{
     env,
     error::Error as StdError,
-    fs::{File, Permissions},
-    io::{self, Read},
+    fs::{self, File, Permissions},
+    io::{self, Error as IoError, Read, Result as StdResult},
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Command,
 };
 
 /// Hash the opened file and refuse a path that changes identity while it is being read.
-pub fn file_sha256(program: &Path) -> io::Result<String> {
+pub fn file_sha256(program: &Path) -> StdResult<String> {
     if program.canonicalize()? != program {
-        return Err(io::Error::other("Redirected peer input"));
+        return Err(IoError::other("Redirected peer input"));
     }
     let mut file = File::open(program)?;
     let identity = file.metadata()?;
     if !identity.is_file() {
-        return Err(io::Error::other("Expected regular peer input"));
+        return Err(IoError::other("Expected regular peer input"));
     }
     let mut hash = Sha256::new();
     let mut buffer = [0_u8; 65_536];
@@ -32,7 +32,7 @@ pub fn file_sha256(program: &Path) -> io::Result<String> {
     }
     let current = program.symlink_metadata()?;
     if !current.is_file() || current.ino() != identity.ino() || current.dev() != identity.dev() {
-        return Err(io::Error::other("Peer input identity changed"));
+        return Err(IoError::other("Peer input identity changed"));
     }
     Ok(hex::encode(hash.finalize()))
 }
@@ -127,7 +127,7 @@ pub enum ScriptPeer {
 
 impl ScriptPeer {
     /// Verify the venv entry and this crate's own script. Never replace the venv path with its base binary.
-    pub fn command(self, manifest_dir: &str) -> io::Result<Command> {
+    pub fn command(self, manifest_dir: &str) -> StdResult<Command> {
         let (variable, filename) = match self {
             Self::Cjt188 => ("NG_CJT188_REFERENCE_PEER", "manual_peer.py"),
             Self::Dlt645 => ("NG_DLT645_REFERENCE_PEER", "manual_peer.py"),
@@ -142,23 +142,23 @@ impl ScriptPeer {
         };
         let python = PathBuf::from(
             env::var_os(interpreter)
-                .ok_or_else(|| io::Error::other("Missing isolated reference interpreter"))?,
+                .ok_or_else(|| IoError::other("Missing isolated reference interpreter"))?,
         );
         let config = python
             .parent()
             .and_then(Path::parent)
-            .ok_or_else(|| io::Error::other("Missing virtual environment"))?
+            .ok_or_else(|| IoError::other("Missing virtual environment"))?
             .join("pyvenv.cfg");
         if !python.is_absolute()
             || !python.is_file()
             || python.file_name() != Some("python".as_ref())
-            || !std::fs::read_to_string(config)?
+            || !fs::read_to_string(config)?
                 .lines()
                 .any(|line| line == "include-system-site-packages = false")
             || env::var_os(variable).as_deref() != Some(fixture.as_os_str())
             || fixture.canonicalize()? != fixture
         {
-            return Err(io::Error::other("Unbound protocol reference program"));
+            return Err(IoError::other("Unbound protocol reference program"));
         }
         let mut command = Command::new(python);
         command.env_clear().args(["-I", "-B", "-u"]).arg(fixture);

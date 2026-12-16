@@ -5,7 +5,7 @@ use super::{
     bindings::{self, Gate},
     cases, checkout,
     command::GateReceipt,
-    coordinates,
+    compiled, coordinates,
     evidence::{read_json, valid_hash},
     execution::{storage::Scratch, Interrupted, RunContext},
     gateway::driver,
@@ -25,7 +25,7 @@ use crate::architecture::{
     authored::{self, native_macro_test::capture as test_macros, Evidence, Inspection},
     semantic_capture::Capture,
 };
-use anyhow::{ensure, Context, Result as AnyhowResult};
+use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -33,7 +33,7 @@ use std::{
     collections::BTreeMap,
     env,
     fs::{self, File},
-    io::{self, BufWriter, Write},
+    io::{BufWriter, Error as IoError, Result as StdResult, Write},
     path::Path,
     time::Duration,
 };
@@ -41,7 +41,7 @@ use std::{
 const FAILURE_DETAIL_CHARS: usize = 4096;
 
 /// Diagnostics are retained only while the current run owns its files.
-fn failure(error: &anyhow::Error) -> Value {
+fn failure(error: &AnyhowError) -> Value {
     let mut status = json!({"state":"UNVERIFIED","detail":format!("{error:#}").chars().take(FAILURE_DETAIL_CHARS).collect::<String>()});
     if let Some(Interrupted(signal)) = error.downcast_ref::<Interrupted>() {
         status["state"] = json!("INTERRUPTED");
@@ -66,16 +66,16 @@ struct ReportWriter {
 }
 
 impl Write for ReportWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+    fn write(&mut self, buf: &[u8]) -> StdResult<usize> {
         if buf.len() as u64 > self.remaining {
-            return Err(io::Error::other("Oversized architecture report"));
+            return Err(IoError::other("Oversized architecture report"));
         }
         let n = self.file.write(buf)?;
         self.remaining -= n as u64;
         Ok(n)
     }
 
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self) -> StdResult<()> {
         self.file.flush()
     }
 }
@@ -303,9 +303,9 @@ impl WorkspaceCommand {
 pub(super) fn assembly_failure(
     dir: &Path,
     source: &Value,
-    error: anyhow::Error,
+    error: AnyhowError,
     report: &mut Value,
-) -> anyhow::Error {
+) -> AnyhowError {
     let mut unavailable = failure(&error);
     unavailable["source_sha256"] = source.clone();
     unavailable["cargo_events_sha256"] = Value::Null;
@@ -407,7 +407,7 @@ fn record(
     )?;
     report["release"] = workspace;
     if state == TerminalState::Passed {
-        let mut build = super::compiled::capture(root, &release, run)?;
+        let mut build = compiled::capture(root, &release, run)?;
         report["release"]["tests"] = build["totals"].take();
         report["release"]["compiled"] = build["build"].take();
         if scope.gates().contains(&Gate::System) {

@@ -1,5 +1,5 @@
 //! Replay only the two approved historical sampling manifests. No archived binary or script is started.
-use super::{successful, Archive, Role};
+use super::{successful, Archive, File, Role};
 use crate::verify::{
     abi::digest,
     cargo,
@@ -11,9 +11,10 @@ use crate::verify::{
         dirty, ingress,
         method::{InputMode, Method},
         mqtt::Workload,
-        pairs,
+        pairs::{self, Metric},
         queues::Queues,
-        reference::{self, DirtyMethod, Scope, Shape},
+        reference::{self, DirtyBaseline, DirtyMethod, Scope, Shape},
+        resume,
         samples::Resources,
         staging::{
             catalog::{self, Contract, PRODUCT, TOOLS},
@@ -33,9 +34,10 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env,
+    env::consts,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
+    str,
 };
 
 const ZERO: &str = "d24e53382aaa21e5aee1c021c6767535173d070d6f79bb54fde824fffcf69bff";
@@ -89,7 +91,7 @@ fn sources(
                 blob.name == BENCH
                     && hash == LF
                     && observed == CRLF
-                    && catalog::hash(std::str::from_utf8(bytes)?.replace('\n', "\r\n").as_bytes())
+                    && catalog::hash(str::from_utf8(bytes)?.replace('\n', "\r\n").as_bytes())
                         == CRLF,
                 "Changed sampling source outside the approved non-built input"
             );
@@ -135,7 +137,7 @@ fn sources(
 
 impl Historical {
     pub(in crate::verify) fn read(self, name: &Path) -> AnyhowResult<()> {
-        crate::verify::gateway::resume::formal()?;
+        resume::formal()?;
         let root = crate::workspace_root()?.canonicalize()?;
         let origin = super::location(&root, name)?;
         let run = RunContext::install()?;
@@ -227,7 +229,7 @@ impl FrozenRun<'_> {
             work.join("baseline-repaired")
         };
         let reference = if dirty {
-            Overlay::Dirty(reference::DirtyBaseline::Original)
+            Overlay::Dirty(DirtyBaseline::Original)
         } else {
             Overlay::ZeroRepair
         };
@@ -479,7 +481,7 @@ impl FrozenRun<'_> {
             if change.is_some() {
                 self.archive.file(&plan[name])?;
             } else {
-                let tool = super::File::deserialize(&plan[name])?;
+                let tool = File::deserialize(&plan[name])?;
                 ensure!(
                     tool.path.is_absolute()
                         && tool.path.canonicalize()? == tool.path
@@ -668,8 +670,8 @@ impl FrozenRun<'_> {
                 && index["compiler"] == self.archive.inputs.identity["toolchain"]
                 && index["machine"]
                     .as_str()
-                    .is_some_and(|arch| arch == env::consts::ARCH
-                        || (arch == "arm64" && env::consts::ARCH == "aarch64")),
+                    .is_some_and(|arch| arch == consts::ARCH
+                        || (arch == "arm64" && consts::ARCH == "aarch64")),
             "Different historical zero-rule machine or coordinate"
         );
         let mut seen = BTreeSet::new();
@@ -688,7 +690,7 @@ impl FrozenRun<'_> {
         }
         let policy = &self.archive.policy["comparison"];
         let mut outcome =
-            pairs::compare(self.archive.root, pairs::Metric::Ingress, policy, &rows)?.summary;
+            pairs::compare(self.archive.root, Metric::Ingress, policy, &rows)?.summary;
         ensure!(
             outcome["thermally_matched_pairs"] == PAIRS
                 && outcome["comparison"]["meets_minimum_throughput"] == true,
@@ -841,7 +843,7 @@ impl FrozenRun<'_> {
             }
             let replay = pairs::compare(
                 self.archive.root,
-                pairs::Metric::ArchivedChanges,
+                Metric::ArchivedChanges,
                 &policy["comparison"],
                 &observations,
             )?

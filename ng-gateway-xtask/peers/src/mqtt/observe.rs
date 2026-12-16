@@ -1,6 +1,6 @@
 //! A trace belongs to one destination, with at most two simultaneous independent connections.
 use super::{connection, frame::Packet, marker, Mode};
-use anyhow::{ensure, Context, Result as AnyhowResult};
+use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
 use bytes::Bytes;
 use mqtt_proto::v3::Publish;
 use rustix::{
@@ -12,13 +12,17 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeMap,
     fs::File,
     io::Write,
     net::Ipv4Addr,
     process,
     rc::Rc,
     str,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 use tokio::{
@@ -240,7 +244,7 @@ async fn listen(
         while let Some(worker) = workers.join_next().await {
             worker??;
         }
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, AnyhowError>(())
     })
     .await
     .context("MQTT clients remained connected during retirement")??;
@@ -261,7 +265,7 @@ async fn listen(
     })
 }
 
-pub(super) async fn monitor(input: Request, stop: std::sync::Arc<AtomicBool>) -> AnyhowResult<()> {
+pub(super) async fn monitor(input: Request, stop: Arc<AtomicBool>) -> AnyhowResult<()> {
     let limits = input.workload.limits()?;
     let port = input.broker_port;
     ensure!(
@@ -290,15 +294,15 @@ pub(super) async fn monitor(input: Request, stop: std::sync::Arc<AtomicBool>) ->
                 wire: Sha256::new(),
             }),
         });
-        let cancelled = std::sync::Arc::clone(&stop);
+        let cancelled = Arc::clone(&stop);
         tasks.spawn_local(async move {
-            Ok::<_, anyhow::Error>((index, listen(listener, lane, port, &cancelled).await?))
+            Ok::<_, AnyhowError>((index, listen(listener, lane, port, &cancelled).await?))
         });
     }
     let ready = json!({"ports":ports,"pid":process::id(),"broker_port":port,"slow_ack_delay_ms":limits.delay_ms,
         "max_lane_records":limits.records,"max_pending_packets":limits.pending,"client_prefix":input.client_prefix});
     marker("ready.json", &serde_json::to_vec(&ready)?)?;
-    let mut lanes = std::collections::BTreeMap::new();
+    let mut lanes = BTreeMap::new();
     while let Some(result) = tasks.join_next().await {
         let (index, trace) = result??;
         lanes.insert(index, trace);

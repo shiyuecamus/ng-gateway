@@ -6,7 +6,8 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    fs::{self, File as FsFile},
+    io,
     path::{Component, Path, PathBuf},
 };
 use syn::{
@@ -252,8 +253,8 @@ impl Fixtures {
                 from.canonicalize()? == from && parent.canonicalize()? == parent && from.is_file(),
                 "Redirected fixture input"
             );
-            let mut output = fs::File::create_new(&to)?;
-            std::io::copy(&mut fs::File::open(&from)?, &mut output)?;
+            let mut output = FsFile::create_new(&to)?;
+            io::copy(&mut FsFile::open(&from)?, &mut output)?;
             ensure!(
                 digest(&to)? == *sha && digest(&from)? == *sha,
                 "Fixture changed during staging"

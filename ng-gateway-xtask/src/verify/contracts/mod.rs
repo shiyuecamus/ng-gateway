@@ -1,7 +1,7 @@
 //! Wire roots are derived from registered Rust cases, never an independent list of UI files.
 use super::{
     abi::digest,
-    cases::{self, Suite},
+    cases::{self, Case, Suite},
     compiler::{self, Stage},
     contract_codegen,
     evidence::read_json,
@@ -60,7 +60,7 @@ pub(super) struct Registry {
 }
 
 impl Directional {
-    fn bind(self, case: &cases::Case) -> AnyhowResult<Rule> {
+    fn bind(self, case: &Case) -> AnyhowResult<Rule> {
         let Self {
             module,
             resource,
@@ -114,7 +114,7 @@ impl Directional {
 }
 
 impl Registry {
-    fn collect(cases: Vec<cases::Case>) -> AnyhowResult<Self> {
+    fn collect(cases: Vec<Case>) -> AnyhowResult<Self> {
         let mut roots = Roots::new();
         let mut obligations = BTreeMap::<_, Vec<_>>::new();
         let mut variables = BTreeSet::new();
@@ -284,7 +284,7 @@ pub(crate) fn outputs(facts: &Value) -> AnyhowResult<Value> {
     }
     ensure!(
         *inputs
-            == *serde_json::to_value(super::contract_codegen::inputs(&root, roots)?)?
+            == *serde_json::to_value(contract_codegen::inputs(&root, roots)?)?
                 .as_object()
                 .context("Missing directional inputs")?,
         "Missing or changed actual TypeScript consumer, tool or management module"

@@ -4,6 +4,7 @@ use anyhow::{ensure, Result as AnyhowResult};
 use rustix::process::getppid;
 use serde_json::json;
 use std::{
+    io::{self, Write},
     path::PathBuf,
     process::{Command, Stdio},
     sync::atomic::AtomicUsize,
@@ -109,12 +110,12 @@ fn early_close_and_repeated_native_terminal_do_not_retire_unobserved_requests() 
 fn handoff_requires_a_real_newline_and_rejects_eof_even_without_a_poll_event() -> AnyhowResult<()> {
     for message in [b"".as_slice(), b"x", b"\n"] {
         let (mut binding, _) = pair()?;
-        let (reader, mut writer) = std::io::pipe()?;
+        let (reader, mut writer) = io::pipe()?;
         super::nonblocking(&reader)?;
         binding.awaiting = Some(Instant::now());
         binding.acknowledge(&reader)?;
         assert!(!binding.retired());
-        std::io::Write::write_all(&mut writer, message)?;
+        Write::write_all(&mut writer, message)?;
         drop(writer);
         let answer = binding.acknowledge(&reader);
         assert_eq!(answer.is_ok(), message == b"\n");

@@ -1,5 +1,6 @@
 //! Resource summaries and trace ownership remain independently checkable after reduction.
 use super::{preparation, sdk_mapping, windows, ReferenceProtocol};
+use crate::verify::abi;
 use anyhow::{Context, Result as AnyhowResult};
 use serde_json::json;
 use std::fs;
@@ -161,7 +162,7 @@ fn mapping_summary_recomputes_all_stages_from_the_measured_coordinates() -> Anyh
         ("program", json!("sdk_mapping_profile")),
         ("feature", json!("modbus")),
         ("profile", json!("release")),
-        ("sha256", json!(crate::verify::abi::digest(&path)?)),
+        ("sha256", json!(abi::digest(&path)?)),
         ("artifact_sha256", json!("a".repeat(64))),
         ("terminal_sha256", json!("b".repeat(64))),
         ("cargo_events_sha256", json!("c".repeat(64))),

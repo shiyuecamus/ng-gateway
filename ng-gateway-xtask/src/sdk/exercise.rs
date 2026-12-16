@@ -14,9 +14,13 @@ use crate::verify::{
     abi::digest, broker::Broker, checkout, docker::Engine, execution::RunContext, peer::Peer,
     peers::NATIVE_BROKER,
 };
-use anyhow::{ensure, Context, Result as AnyhowResult};
+use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
 use serde_json::{json, Value};
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{self, Path},
+};
+use tempfile::Builder as TempBuilder;
 
 impl Verification {
     /// Both input modes must pass exactly the same OCI reader and runtime observations.
@@ -28,15 +32,13 @@ impl Verification {
         run: &RunContext,
     ) -> AnyhowResult<()> {
         self.archives(archives)?;
-        let output = std::path::absolute(&self.output)?;
+        let output = path::absolute(&self.output)?;
         ensure!(!output.try_exists()?, "An SDK result already exists");
         let selected = self.selection();
         let staged = self.local_archive.is_some();
         let identity = checkout::current(root)?;
         let modbus = Program::open(&self.modbus_peer)?;
-        let scratch = tempfile::Builder::new()
-            .prefix("ng-sdk-consumption-")
-            .tempdir()?;
+        let scratch = TempBuilder::new().prefix("ng-sdk-consumption-").tempdir()?;
         let work = scratch.path().canonicalize()?;
         ensure!(
             !work.starts_with(root) && work.read_dir()?.next().is_none(),
@@ -113,7 +115,7 @@ impl Verification {
                 digest(&archive)? == before,
                 "SDK archive changed during qualification"
             );
-            Ok::<Value, anyhow::Error>(
+            Ok::<Value, AnyhowError>(
                 json!({"selection":selected,"version":contract.version,"abi":contract.major,
                 "checkout":identity,"modbus_peer_sha256":modbus.hash,"verification_peer_sha256":peer.sha256,
                 "local_archive_sha256":staged.then_some(&before),"documents":documents,

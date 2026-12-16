@@ -1,12 +1,12 @@
 //! Differential controls for production and test artifacts reported by Cargo.
-use super::{build_prefix, events, libraries, programs};
+use super::{build_prefix, events, libraries, programs, BenchProgram};
 use crate::{
     verify::{abi::digest, native_build::select},
     workspace_root,
 };
 use anyhow::{Context, Result as AnyhowResult};
 use serde_json::{json, Value};
-use std::{fs, path::Path};
+use std::{env, fs, path::Path};
 
 /// R012. A live library path doesn't attest to the bytes emitted earlier.
 #[test]
@@ -210,7 +210,7 @@ fn a_generator_cannot_take_the_mapping_profilers_coordinate() -> AnyhowResult<()
     let release = target.join("release");
     fs::create_dir(&release)?;
     let tool = release.join("sdk_mapping_profile");
-    fs::copy(std::env::current_exe()?, &tool)?;
+    fs::copy(env::current_exe()?, &tool)?;
     let events = target.join("events");
     let metadata = target.join("metadata");
     let name = "ng-gateway-bench";
@@ -241,7 +241,7 @@ fn a_generator_cannot_take_the_mapping_profilers_coordinate() -> AnyhowResult<()
                 json!({"reason":"build-finished","success":true})
             ),
         )?;
-        let result = super::BenchProgram::SdkMapping
+        let result = BenchProgram::SdkMapping
             .select(&root, &metadata, &events, &target)
             .map(|tool| tool.executable);
         assert_eq!(result.is_ok(), pass, "{file} {feature}: {result:?}");

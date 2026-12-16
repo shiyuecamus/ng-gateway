@@ -1,5 +1,5 @@
 //! Reconstruct the pinned Vitest listing from independently observed test titles and locations.
-use super::{abi::digest, checkout, evidence::read_json};
+use super::{abi::digest, checkout, evidence::read_json, execution};
 use crate::build_artifacts::is_sha256;
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 /// Match the pinned Vitest source patterns after applying the workspace exclusion list.
@@ -242,14 +242,12 @@ pub(super) fn verify(root: &Path, checks: &Value) -> AnyhowResult<()> {
     let order = Vec::<PathBuf>::deserialize(&discovered["order"])?;
     let bytes = discovered["stdout_bytes"]
         .as_u64()
-        .filter(|n| (1..=super::execution::LOG_BYTES).contains(n))
+        .filter(|n| (1..=execution::LOG_BYTES).contains(n))
         .context("Invalid discovery size")?;
     ensure!(
         origin.is_absolute()
             && origin.file_name().is_some_and(|p| p == "ng-gateway-ui")
-            && !origin
-                .components()
-                .any(|p| p == std::path::Component::ParentDir)
+            && !origin.components().any(|p| p == Component::ParentDir)
             && order.len() == sources.len()
             && order
                 .iter()

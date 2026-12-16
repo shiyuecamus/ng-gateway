@@ -7,8 +7,8 @@ use nix::{
 };
 use rustix::{
     event::{poll, PollFd, PollFlags},
-    fs::{fcntl_getfl, fcntl_setfl, OFlags},
-    io::{fcntl_getfd, fcntl_setfd, Errno, FdFlags},
+    fs::{self as unix_fs, fcntl_getfl, fcntl_setfl, FileType, OFlags},
+    io::{self as unix_io, fcntl_getfd, fcntl_setfd, Errno, FdFlags},
     process::{getppid, kill_process, Pid, Signal},
     time::Timespec,
 };
@@ -22,7 +22,7 @@ use signal_hook::{
 use std::{
     ffi::OsString,
     fs::File,
-    io::{self, ErrorKind, Read, Write},
+    io::{self, ErrorKind as StdErrorKind, Read, Write},
     os::fd::{AsFd, OwnedFd},
     path::{Path, PathBuf},
     process::{Child, ChildStdout, Command, ExitCode, ExitStatus, Stdio},
@@ -117,12 +117,9 @@ impl Transport {
             "Driver was already released"
         );
         let input = io::stdin();
-        let kind = rustix::fs::FileType::from_raw_mode(rustix::fs::fstat(&input)?.st_mode);
+        let kind = FileType::from_raw_mode(unix_fs::fstat(&input)?.st_mode);
         ensure!(
-            matches!(
-                kind,
-                rustix::fs::FileType::Fifo | rustix::fs::FileType::Socket
-            ),
+            matches!(kind, FileType::Fifo | FileType::Socket),
             "Driver handshake requires a private pipe"
         );
         nonblocking(&input)?;
@@ -149,7 +146,7 @@ impl Transport {
                 "Darwin driver-open handshake timed out"
             );
             let mut byte = [0_u8; 1];
-            match rustix::io::read(control, &mut byte) {
+            match unix_io::read(control, &mut byte) {
                 Ok(1) if byte == *b"\n" => {
                     self.slave.take();
                     self.awaiting = None;
@@ -360,8 +357,8 @@ impl Trace {
                         }
                     }
                 }
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(false),
+                Err(e) if e.kind() == StdErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == StdErrorKind::WouldBlock => return Ok(false),
                 Err(e) => return Err(e.into()),
             }
         }

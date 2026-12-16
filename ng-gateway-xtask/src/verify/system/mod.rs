@@ -1,15 +1,21 @@
 //! Join registration, executable ownership, real peer readbacks and process retirement.
 use super::{
     abi::digest,
-    browser::{catalog::Case as BrowserCase, Selection},
+    broker,
+    browser::{catalog::Case as BrowserCase, namespaces, Selection},
     cases::{self, Suite},
     evidence::{read_json, valid_hash},
     execution::ProcessOutcome,
     foundation,
-    lifecycle::manager::{self, Installation, Manager},
+    gateway::mapping::round,
+    lifecycle::{
+        abort, installation as lifecycle_installation,
+        manager::{self, Installation, Manager},
+    },
     peers::{prepare::inspect_report, runtime::observed, Audience},
     terminal::{ExitPolicy, ProcessFacts, TerminalState},
 };
+use crate::sdk::qualification::Delivery;
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -192,7 +198,7 @@ fn collection(root: &Path, verified: &Value, files: &Value) -> AnyhowResult<()> 
         &samples["after_restart"],
     ];
     let [a, b, c] = counts.map(|n| n.as_u64().context("Missing SDK telemetry count"));
-    crate::sdk::qualification::Delivery::verify(
+    Delivery::verify(
         &serde_json::from_value(samples["deliveries"].clone())?,
         [a?, b?, c?],
     )?;
@@ -204,7 +210,7 @@ fn collection(root: &Path, verified: &Value, files: &Value) -> AnyhowResult<()> 
             && external["broker_acknowledged"] == true
             && external["broker_confirmations"]
                 .as_u64()
-                .is_some_and(|n| n >= 3 * super::broker::SDK_SAMPLE)
+                .is_some_and(|n| n >= 3 * broker::SDK_SAMPLE)
             && samples["attribute_scopes"] == json!({"client":12,"shared":13,"server":14}),
         "Unconfirmed attribute, replay or installed driver readback"
     );
@@ -235,7 +241,7 @@ fn delivery(root: &Path, verified: &Value) -> AnyhowResult<()> {
         let confirmed = u128::from(count(&route["broker_physical_points"])?)
             + u128::from(count(&route["broker_retained_points"])?);
         ensure!(
-            route["final_points"] == super::gateway::mapping::round::RECOVERY_POINTS
+            route["final_points"] == round::RECOVERY_POINTS
                 && count(&route["complete_publications"])? > 0
                 && (key != "a" || replaced > 0)
                 && confirmed > 0
@@ -283,7 +289,7 @@ pub(super) fn installation(row: &Value) -> AnyhowResult<Value> {
 
 fn lifecycle(verified: &Value) -> AnyhowResult<()> {
     let native = &verified["native_installation"];
-    super::lifecycle::installation::verify(native)?;
+    lifecycle_installation::verify(native)?;
     hashes(native, &["sha256"])?;
     hashes(&native["products"], &["host", "image", "thingsboard"])?;
     let profiles = native["profiles"]
@@ -298,7 +304,7 @@ fn lifecycle(verified: &Value) -> AnyhowResult<()> {
         "Missing memory profile"
     );
     let recovery = &verified["abort_recovery"];
-    super::lifecycle::abort::verify(
+    abort::verify(
         recovery,
         native["products"]["host"]
             .as_str()
@@ -530,7 +536,7 @@ pub(super) fn journeys_receipt(root: &Path, data: &Value) -> AnyhowResult<()> {
             .context("Missing browser verifier")?,
     )?;
     ensure!(
-        data["namespaces"] == json!(super::browser::namespaces::expected())
+        data["namespaces"] == json!(namespaces::expected())
             && valid_hash(&data["workbook_peer_sha256"])
             && valid_hash(&data["collection_sha256"])
             && valid_hash(&data["logix"]["manifest_sha256"])

@@ -1,8 +1,17 @@
 //! Regression matrix for command boundaries, complete coverage and the actual UI compiler output.
 use super::{architecture, bindings, quality, structure, verify, Gate, Scope, SELECTIONS};
-use crate::workspace_root;
+use crate::{
+    verify::{
+        abi, engineering, evidence,
+        quality_checks::{self, tests as quality_tests},
+        receipts,
+        terminal::TerminalState,
+    },
+    workspace_root,
+};
 use anyhow::{Context, Result as AnyhowResult};
 use serde_json::{json, Value};
+use std::{collections::BTreeSet, fs};
 
 /// R016/R017. An internal worker, the wrong gate, a failed step and an unrelated snapshot are distinct failures.
 #[test]
@@ -198,13 +207,13 @@ fn compiler_profiles_and_embedded_ui_are_independent_obligations() -> AnyhowResu
         report["cargo_profiles"]["profiles"][label] =
             json!({"roots":1,"units":1,"events_sha256":sha});
     }
-    for (check, argv) in crate::verify::quality_checks::COMMANDS {
+    for (check, argv) in quality_checks::COMMANDS {
         let name = check.name();
         report["quality_checks"][name] = json!({"state":"PASSED","exit_code":0,"stdout_sha256":sha,
-            "stderr_sha256":sha,"terminal_sha256":sha,"command_sha256":crate::verify::quality_checks::signature(argv)?});
+            "stderr_sha256":sha,"terminal_sha256":sha,"command_sha256":quality_checks::signature(argv)?});
     }
     report["quality_checks"]["ui_declarations"]["artifact_sha256"] = json!(sha);
-    crate::verify::quality_checks::tests::select_artifact(&mut report)?;
+    quality_tests::select_artifact(&mut report)?;
     report["quality_checks"]["ui_unit"]["suites"] = json!(1);
     report["quality_checks"]["ui_unit"]["tests"] = json!(1);
     quality(&report)?;
@@ -252,7 +261,7 @@ fn each_required_source_rule_and_invariant_has_one_owner() -> AnyhowResult<()> {
     let assignments = Gate::ALL
         .iter()
         .flat_map(|gate| bindings::claims(gate.name()).into_keys())
-        .collect::<std::collections::BTreeSet<_>>();
+        .collect::<BTreeSet<_>>();
     assert_eq!(
         actual["items"].as_object().context("Missing items")?.len(),
         20
@@ -305,6 +314,18 @@ fn strict_audit_rejects_each_incomplete_family_or_pending_review() -> AnyhowResu
         report["family_reports"][family] = json!({"coverage":"complete","authored_rows":counts,"other_producer_rows":counts,
             "rules_inspected":bindings::rules().into_iter().filter(|s|s.starts_with(family)).collect::<Vec<_>>()});
     }
+    let use_sites = json!({"receipt_sha256":"1".repeat(64),"target_roots":2,
+        "physical_modules":3,"inspected_paths":12,"findings":[]});
+    report["compiled_use_sites"] = use_sites.clone();
+    report["module_layout"]["compiled_test_use_sites"] = use_sites;
+    report["module_layout"]["compiled_test_use_sites"]["receipt_sha256"] = json!("2".repeat(64));
+    let assertion = |start: usize| {
+        json!({"file":"tests/native.rs","item":{"start":1,"end":250},
+        "callee":{"start":start,"end":start+9},"test_selector":"native_bytes",
+        "exact_behavior_terminal_sha256":"3".repeat(64)})
+    };
+    report["compiled_native_macros"] = json!({"pending":[],"test":{"unresolved":[],
+        "behavior_bound_items":1,"confirmed":[assertion(50),assertion(100)]}});
     architecture(&report, true)?;
     let mut strict_ct = report["family_reports"]["CT"]["rules_inspected"].clone();
     strict_ct.as_array_mut().context("CT inventory")?.pop();
@@ -312,6 +333,7 @@ fn strict_audit_rejects_each_incomplete_family_or_pending_review() -> AnyhowResu
         .into_iter()
         .filter(|s| s != "RS001")
         .collect::<Vec<_>>();
+    let mut accepted = Vec::new();
     for (path, replacement, reason) in [
         (
             "/coverage",
@@ -319,6 +341,79 @@ fn strict_audit_rejects_each_incomplete_family_or_pending_review() -> AnyhowResu
             "Incomplete command report",
         ),
         ("/module_layout", None, "module layout report"),
+        (
+            "/compiled_use_sites/findings",
+            Some(json!([{"rule":"qualified_type"}])),
+            "use-site evidence",
+        ),
+        (
+            "/module_layout/compiled_test_use_sites",
+            None,
+            "use-site evidence",
+        ),
+        (
+            "/module_layout/compiled_test_use_sites/findings",
+            Some(json!([null])),
+            "use-site evidence",
+        ),
+        (
+            "/module_layout/compiled_test_use_sites/receipt_sha256",
+            Some(json!("1".repeat(64))),
+            "use-site evidence",
+        ),
+        (
+            "/compiled_native_macros/pending",
+            Some(json!([{"reason":"missing expansion"}])),
+            "native macro evidence",
+        ),
+        (
+            "/compiled_native_macros/test",
+            None,
+            "native macro evidence",
+        ),
+        (
+            "/compiled_native_macros/test/confirmed/1",
+            Some(assertion(50)),
+            "native macro evidence",
+        ),
+        (
+            "/compiled_native_macros/test/confirmed/1",
+            Some(assertion(248)),
+            "native macro evidence",
+        ),
+        (
+            "/compiled_native_macros/test/confirmed/1/exact_behavior_terminal_sha256",
+            Some(json!("4".repeat(64))),
+            "native macro evidence",
+        ),
+        (
+            "/compiled_native_macros/test/behavior_bound_items",
+            Some(json!(2)),
+            "native macro evidence",
+        ),
+        (
+            "/compiled_native_macros/test/unresolved",
+            None,
+            "native macro evidence",
+        ),
+        (
+            "/compiled_native_macros/test/unresolved",
+            Some(Value::Null),
+            "native macro evidence",
+        ),
+        (
+            "/compiled_native_macros/test/unresolved",
+            Some(json!([{
+                "file":"ng-gateway-core/tests/unit/southward/native_transport_meter.rs",
+                "definition":"macros::pin::pin","reason":"generated_vendor_or_unlowered_test_boundary"
+            }])),
+            "native macro evidence",
+        ),
+        (
+            "/compiled_native_macros/test/confirmed/0/exact_behavior_terminal_sha256",
+            Some(Value::Null),
+            "native macro evidence",
+        ),
         ("/protocol_boundaries", None, "protocol boundary check"),
         ("/public_paths", None, "public_paths check"),
         ("/public_paths/count", Some(json!(0)), "public_paths check"),
@@ -392,9 +487,15 @@ fn strict_audit_rejects_each_incomplete_family_or_pending_review() -> AnyhowResu
                 .remove(key)
                 .context("No field to remove")?;
         }
-        let error = architecture(&changed, true).unwrap_err();
-        assert!(error.to_string().contains(reason), "{path}: {error}");
+        match architecture(&changed, true) {
+            Ok(()) => accepted.push(path),
+            Err(error) => assert!(error.to_string().contains(reason), "{path}: {error}"),
+        }
     }
+    assert!(
+        accepted.is_empty(),
+        "Accepted corrupt audit fields: {accepted:?}"
+    );
     Ok(())
 }
 
@@ -404,9 +505,9 @@ fn failure_still_records_every_command_in_inventory_order() -> AnyhowResult<()> 
     let scratch = tempfile::tempdir()?;
     let work = scratch.path().canonicalize()?;
     let release = work.join("release");
-    std::fs::create_dir(&release)?;
+    fs::create_dir(&release)?;
     let prefix = "{\"reason\":\"build-finished\",\"success\":true}\n";
-    std::fs::write(
+    fs::write(
         release.join("cargo-test.stdout"),
         format!("{prefix}\nrunning 6 tests\ntest one ... ok\ntest two ... ok\ntest broken ... FAILED\ntest doc1 ... ignored\ntest doc2 ... ignored\ntest doc3 ... ignored\n\ntest result: FAILED. 2 passed; 1 failed; 3 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"),
     )?;
@@ -417,26 +518,20 @@ fn failure_still_records_every_command_in_inventory_order() -> AnyhowResult<()> 
     let producer = json!({"state":"FAILED","exit_code":101,"external_signal":null,"termination_signal":null,"term_sent":false,"kill_sent":false,
         "runner_error":null,"cleanup_error":null,"environment_stop":null,"unretired_group_members_after_leader_exit":[],
         "error":"test broken ... FAILED","log":{"sha256":crate::verify::abi::digest(&log)?,"bytes":log.metadata()?.len()}});
-    crate::verify::receipts::terminal(&file, &producer)?;
+    receipts::terminal(&file, &producer)?;
     let identity = json!({"source_sha256":"b".repeat(64),"cargo_events_sha256":"2".repeat(64),"receipt_sha256":"3".repeat(64)});
-    crate::verify::receipts::terminal(
+    receipts::terminal(
         &release.join("workspace-tests.json"),
-        &json!({"schema_version":1,"source_sha256":identity["source_sha256"],"cargo_terminal_sha256":crate::verify::abi::digest(&file)?,
+        &json!({"schema_version":1,"source_sha256":identity["source_sha256"],"cargo_terminal_sha256":abi::digest(&file)?,
         "test_stdout_start_bytes":prefix.len(),"command_exit_code":101,"command_state":"FAILED","build_finished_success":true}),
     )?;
-    let read = || {
-        crate::verify::engineering::workspace_result(
-            &release,
-            &identity,
-            &json!("1".repeat(64)),
-            &Value::Null,
-        )
-    };
+    let read =
+        || engineering::workspace_result(&release, &identity, &json!("1".repeat(64)), &Value::Null);
     let (status, original) = read()?;
-    assert_eq!(status, crate::verify::terminal::TerminalState::Failed);
+    assert_eq!(status, TerminalState::Failed);
     let unavailable = || {
         let mut row = Value::Null;
-        let error = crate::verify::engineering::assembly_failure(
+        let error = engineering::assembly_failure(
             &release,
             &identity["source_sha256"],
             anyhow::anyhow!("archive rejected"),
@@ -454,7 +549,7 @@ fn failure_still_records_every_command_in_inventory_order() -> AnyhowResult<()> 
     );
     assert!(partial.get("receipt_sha256").is_none());
     report["release"] = original;
-    std::fs::write(&log, b"another stream")?;
+    fs::write(&log, b"another stream")?;
     let (_, changed) = read()?;
     assert_eq!(changed["producer"], producer);
     assert_eq!(changed["tests"]["state"], "UNVERIFIED");
@@ -462,7 +557,7 @@ fn failure_still_records_every_command_in_inventory_order() -> AnyhowResult<()> 
     assert_eq!(damaged["tests"]["state"], "UNVERIFIED");
     assert_eq!(damaged["producer"], producer);
     let passed = work.join("compiled");
-    std::fs::create_dir(&passed)?;
+    fs::create_dir(&passed)?;
     let mut success = producer.clone();
     success["exit_code"] = json!(0);
     success["state"] = json!("PASSED");
@@ -470,9 +565,9 @@ fn failure_still_records_every_command_in_inventory_order() -> AnyhowResult<()> 
         .as_object_mut()
         .context("No command")?
         .remove("error");
-    crate::verify::receipts::terminal(&passed.join("cargo-terminal.json"), &success)?;
+    receipts::terminal(&passed.join("cargo-terminal.json"), &success)?;
     let mut partial = Value::Null;
-    let reason = crate::verify::engineering::assembly_failure(
+    let reason = engineering::assembly_failure(
         &passed,
         &identity["source_sha256"],
         anyhow::anyhow!("archive rejected"),
@@ -489,10 +584,10 @@ fn failure_still_records_every_command_in_inventory_order() -> AnyhowResult<()> 
         Ok(json!({"command":command,"state":"FAILED","coverage":"incomplete","exit_code":1}))
     })?;
     let dir = work.join("foundation");
-    std::fs::create_dir(&dir)?;
+    fs::create_dir(&dir)?;
     let path = dir.join("current-results.json");
-    crate::verify::receipts::terminal(&path, &report)?;
-    let observed: Value = crate::verify::evidence::read_json(&path)?;
+    receipts::terminal(&path, &report)?;
+    let observed: Value = evidence::read_json(&path)?;
     assert_eq!(observed, report);
     assert_eq!(executed.first().context("No first command")?, "contracts");
     assert_eq!(executed.len(), Gate::ALL.len());
@@ -505,7 +600,7 @@ fn failure_still_records_every_command_in_inventory_order() -> AnyhowResult<()> 
     for (index, gate) in Gate::ALL.iter().enumerate() {
         assert_eq!(observed["commands"][index]["command"], gate.command());
     }
-    assert_eq!(std::fs::read_dir(dir)?.count(), 1);
+    assert_eq!(fs::read_dir(dir)?.count(), 1);
     Ok(())
 }
 

@@ -14,8 +14,9 @@ use serde_json::Value;
 use std::{
     cell::Cell,
     fs,
-    os::unix::fs::FileTypeExt,
+    os::unix::fs::{self as unix_fs, FileTypeExt},
     path::{Path, PathBuf},
+    process::Command,
     time::Duration,
 };
 use uuid::Uuid;
@@ -128,7 +129,7 @@ impl Engine {
         let hash = digest(&plugin)?;
         let plugins = self.work.join(".docker/cli-plugins");
         fs::create_dir_all(&plugins)?;
-        std::os::unix::fs::symlink(&plugin, plugins.join("docker-buildx"))?;
+        unix_fs::symlink(&plugin, plugins.join("docker-buildx"))?;
         let version = self.read(run, &["buildx", "version"], 10)?;
         ensure!(
             version.contains("github.com/docker/buildx") && digest(&plugin)? == hash,
@@ -305,7 +306,7 @@ impl Engine {
     }
 
     /// Give a child the same local socket, independent of the user's context and Docker home.
-    pub(super) fn bind(&self, command: &mut std::process::Command) {
+    pub(super) fn bind(&self, command: &mut Command) {
         command
             .env_remove("DOCKER_CONTEXT")
             .env("DOCKER_HOST", &self.endpoint);

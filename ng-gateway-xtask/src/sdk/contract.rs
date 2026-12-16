@@ -3,11 +3,13 @@ use crate::verify::{
     evidence::read_json,
     execution::{CommandSpec, RunContext},
 };
-use anyhow::{ensure, Context, Result as AnyhowResult};
-use serde::{Deserialize, Serialize};
+use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
+use semver::Version;
+use serde::{de::Error as DeserializeError, Deserialize, Deserializer, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fmt, fs,
+    fmt::{Display, Formatter, Result as FmtResult},
+    fs,
     path::{Path, PathBuf},
     str::FromStr,
     time::Duration,
@@ -75,10 +77,10 @@ pub(crate) struct SdkVersion {
 }
 
 impl FromStr for SdkVersion {
-    type Err = anyhow::Error;
+    type Err = AnyhowError;
 
     fn from_str(value: &str) -> AnyhowResult<Self> {
-        let version = semver::Version::parse(value).context("Invalid SDK SemVer")?;
+        let version = Version::parse(value).context("Invalid SDK SemVer")?;
         ensure!(
             version.pre.is_empty() && version.build.is_empty(),
             "SDK {value} cannot be encoded by the public three-component contract"
@@ -96,15 +98,15 @@ impl FromStr for SdkVersion {
 }
 
 impl<'de> Deserialize<'de> for SdkVersion {
-    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
         String::deserialize(input)?
             .parse()
-            .map_err(serde::de::Error::custom)
+            .map_err(DeserializeError::custom)
     }
 }
 
-impl fmt::Display for SdkVersion {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for SdkVersion {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         f.write_str(&self.canonical)
     }
 }
@@ -337,6 +339,7 @@ mod tests {
     use anyhow::Result as AnyhowResult;
     use serde_json::{json, Value};
     use std::{fs, path::Path};
+    use toml_edit::DocumentMut;
 
     #[test]
     fn published_sdk_is_a_lossless_u16_triplet() -> AnyhowResult<()> {
@@ -373,7 +376,7 @@ mod tests {
         for suffix in ["", "-rc.1", "+rebuilt", "-rc.2+vendor"] {
             for name in PACKAGES {
                 let input = fs::read_to_string(root.join(name).join("Cargo.toml"))?;
-                let mut document = input.parse::<toml_edit::DocumentMut>()?;
+                let mut document = input.parse::<DocumentMut>()?;
                 document["package"]["version"] =
                     toml_edit::value(format!("{}{suffix}", selected.version));
                 fs::create_dir_all(dir.path().join(name))?;

@@ -1,7 +1,15 @@
 //! Changes in meaning, paths and execution modes must not be hidden by file extensions.
-use super::source::{check, reference, script_name};
+use super::{
+    source::{check, reference, script_name},
+    Retired,
+};
 use anyhow::Result as AnyhowResult;
-use std::{fs, io::Write, os::unix::fs::symlink, path::Path};
+use std::{
+    fs,
+    io::{Cursor, Write},
+    os::unix::fs::symlink,
+    path::Path,
+};
 use zip::{write::SimpleFileOptions, ZipWriter};
 
 #[test]
@@ -98,7 +106,7 @@ fn aliases_generated_imports_and_redirected_files_do_not_count_as_removal() -> A
     let link = base.join("redirect");
     symlink(&service, &link)?;
     assert!(reference(&link).is_err());
-    let mut zip = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     zip.start_file("__main__.py", SimpleFileOptions::default())?;
     zip.write_all(b"print(1)")?;
     let payload = zip.finish()?.into_inner();
@@ -162,7 +170,7 @@ fn an_approved_owner_does_not_register_a_second_command() -> AnyhowResult<()> {
 #[test]
 fn a_nested_archive_or_renamed_launcher_is_not_data() -> AnyhowResult<()> {
     let bundle = |name: &str, content: &[u8]| -> AnyhowResult<Vec<u8>> {
-        let mut archive = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
         archive.start_file(name, SimpleFileOptions::default())?;
         archive.write_all(content)?;
         Ok(archive.finish()?.into_inner())
@@ -197,7 +205,7 @@ fn an_untracked_program_cannot_borrow_an_upstream_directory() -> AnyhowResult<()
     let file = base.join(name);
     fs::create_dir_all(base.join("third-party/h2/fixtures"))?;
     fs::write(&file, b"#!/bin/sh\nexec python3 hidden\n")?;
-    let retired = super::Retired {
+    let retired = Retired {
         objects: Default::default(),
         hashes: Default::default(),
         sources: String::new(),

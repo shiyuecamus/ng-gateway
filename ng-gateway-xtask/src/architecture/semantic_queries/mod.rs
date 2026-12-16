@@ -4,7 +4,7 @@ use super::{semantic_receipt::checked_path, workspace::Workspace};
 use crate::verify::{abi::digest, evidence::valid_hash};
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
@@ -307,7 +307,7 @@ impl Queries {
             .iter()
             .filter(|(key, _)| key.as_str() != "files")
             .map(|(k, v)| (k.clone(), v.clone()))
-            .collect::<serde_json::Map<_, _>>();
+            .collect::<Map<_, _>>();
         for (scope, selected) in &self.scopes {
             let mut envelope = identity.clone();
             let mut sources = BTreeMap::new();

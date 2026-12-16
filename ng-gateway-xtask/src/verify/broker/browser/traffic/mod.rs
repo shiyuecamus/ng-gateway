@@ -5,6 +5,7 @@ use crate::verify::{
     evidence::{decode, read_json, records},
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
+use chrono::DateTime;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -100,7 +101,7 @@ fn application(role: Purpose, events: &[Route]) -> AnyhowResult<()> {
                     .as_str()
                     .context("Missing telemetry timestamp")?;
                 ensure!(
-                    group["ts"] == chrono::DateTime::parse_from_rfc3339(time)?.timestamp_millis(),
+                    group["ts"] == DateTime::parse_from_rfc3339(time)?.timestamp_millis(),
                     "Broker telemetry clock mismatch"
                 );
                 match sample["freshness"].as_str() {

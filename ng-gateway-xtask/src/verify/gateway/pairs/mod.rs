@@ -3,6 +3,7 @@ use super::{
     acquisition::Workload as Host,
     attempts::PAIRS,
     matrix::Coordinate,
+    method,
     mqtt::Workload as Broker,
     reference::{Scope, Shape},
     Role, SECOND,
@@ -568,7 +569,7 @@ fn preparation(rows: &[Value]) -> AnyhowResult<Decision> {
 }
 
 pub(in crate::verify) fn lifecycle(facts: &Value) -> AnyhowResult<Value> {
-    super::method::verify_guard(&facts["method"])?;
+    method::verify_guard(&facts["method"])?;
     validate_policy(&facts["policy"], true)?;
     let mut centers = json!({});
     let mut reference = Rate {
@@ -713,7 +714,7 @@ pub(super) fn limited(
 mod tests {
     use super::{compare, ratio, retained, Metric, Rate};
     use anyhow::{Context, Result as AnyhowResult};
-    use serde_json::json;
+    use serde_json::{json, Value};
     use std::path::Path;
     #[test]
     fn identical_windows_preserve_boundary_decisions() -> AnyhowResult<()> {
@@ -736,7 +737,7 @@ mod tests {
         let mut input = json!({"metric":"accepted","policy":{"minimum_pairs":5,"throughput_retained_percent_minimum":95},
             "pairs":[{"pair":1,"order":["baseline","candidate"],"results":{"baseline":good,"candidate":good}}]});
         let here = Path::new(".");
-        let measured = |value: &serde_json::Value| -> AnyhowResult<serde_json::Value> {
+        let measured = |value: &Value| -> AnyhowResult<Value> {
             Ok(compare(
                 here,
                 Metric::Accepted,

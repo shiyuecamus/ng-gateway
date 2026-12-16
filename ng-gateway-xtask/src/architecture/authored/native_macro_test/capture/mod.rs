@@ -12,7 +12,11 @@ use crate::{
         semantic_receipt::checked_path,
     },
     verify::{
-        abi::digest, evidence::read_json, execution::RunContext, native_cases::reference, receipts,
+        abi::digest,
+        evidence::{self, read_json},
+        execution::RunContext,
+        native_cases::reference,
+        receipts,
         release::capture::ReleaseSet,
     },
 };
@@ -283,7 +287,7 @@ pub(crate) fn verify(root: &Path, proof: &Value, events: &Value) -> AnyhowResult
             && proof["cargo_events_sha256"] == *events
             && ["request_sha256", "output_sha256", "evidence_sha256"]
                 .iter()
-                .all(|&key| crate::verify::evidence::valid_hash(&proof[key])),
+                .all(|&key| evidence::valid_hash(&proof[key])),
         "Native macro, invocation or behavior coverage differs from the current sources"
     );
     Ok(())

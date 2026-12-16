@@ -3,7 +3,7 @@
 use super::{ModuleContext, Request};
 use anyhow::{Context, Result as AnyhowResult};
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::Path};
 
 #[test]
 fn distinct_cfg_and_module_owners_survive_but_identical_views_do_not() -> AnyhowResult<()> {
@@ -43,7 +43,7 @@ fn distinct_cfg_and_module_owners_survive_but_identical_views_do_not() -> Anyhow
 
 #[test]
 fn canonical_source_aliases_and_unscoped_subprojects_fail_before_cargo() -> AnyhowResult<()> {
-    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"));
     let modules = |file: &str| json!({"file":file,"queries":[{"kind":"crate_modules"}]});
     for (additional, files, reason) in [
         (

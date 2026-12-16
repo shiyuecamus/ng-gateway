@@ -1,6 +1,11 @@
 //! External verification processes. The peer never decides qualification.
 #![forbid(unsafe_code)]
 
+use self::{
+    mqtt::Role,
+    registry::upstream,
+    service::{installation, Health},
+};
 use anyhow::{bail, Result as AnyhowResult};
 use std::{env, process::ExitCode};
 
@@ -49,8 +54,8 @@ fn main() -> AnyhowResult<ExitCode> {
         }
         Some("gateway-health") => {
             let endpoint = match arguments.next().as_deref().and_then(|v| v.to_str()) {
-                Some("ready") => service::Health::Ready,
-                Some("live") => service::Health::Live,
+                Some("ready") => Health::Ready,
+                Some("live") => Health::Live,
                 _ => bail!("Missing health role"),
             };
             if arguments.next().is_some() {
@@ -60,7 +65,7 @@ fn main() -> AnyhowResult<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Some("native-installation") if arguments.next().is_none() => {
-            service::installation::run()?;
+            installation::run()?;
             Ok(ExitCode::SUCCESS)
         }
         Some("gateway-runs") if arguments.next().is_none() => {
@@ -80,15 +85,15 @@ fn main() -> AnyhowResult<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Some("hold-puback") if arguments.next().is_none() => {
-            mqtt::serve(mqtt::Role::Hold)?;
+            mqtt::serve(Role::Hold)?;
             Ok(ExitCode::SUCCESS)
         }
         Some("observe-puback") if arguments.next().is_none() => {
-            mqtt::serve(mqtt::Role::Observe)?;
+            mqtt::serve(Role::Observe)?;
             Ok(ExitCode::SUCCESS)
         }
         Some("registry-fetch") if arguments.next().is_none() => {
-            registry::upstream::fetch()?;
+            upstream::fetch()?;
             Ok(ExitCode::SUCCESS)
         }
         Some("registry") if arguments.next().is_none() => {

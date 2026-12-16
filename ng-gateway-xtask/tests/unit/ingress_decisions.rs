@@ -1,6 +1,15 @@
 //! Evidence of a latency deviation is kept separately from the hard throughput condition.
-use super::{ingress::TraceSet, pairs, staging::catalog, Role, Window};
-use crate::{verify::gateway::coverage, workspace_root};
+use super::{
+    ingress::{self, TraceSet},
+    matrix::Matrix,
+    pairs,
+    staging::catalog,
+    Role, Window,
+};
+use crate::{
+    verify::{gateway::coverage, Comparison},
+    workspace_root,
+};
 use anyhow::{Context, Result as AnyhowResult};
 use serde_json::{json, Value};
 use std::{fs, path::Path};
@@ -43,7 +52,7 @@ fn result(count: u64, latency: u64) -> Value {
 
 fn read(dir: &Path, raw: &Value, report: &Value) -> AnyhowResult<()> {
     let policy = catalog::policy(&workspace_root()?)?;
-    super::ingress::sources(raw, LIVE, BASE)?;
+    ingress::sources(raw, LIVE, BASE)?;
     let rows = raw["pairs"].as_array().context("Missing pairs")?;
     let window = serde_json::from_value::<Window>(policy["observation"].clone())?;
     let mut traces = TraceSet::default();
@@ -99,7 +108,7 @@ fn a_generic_ingress_table_cannot_qualify_any_full_gateway_suite() -> AnyhowResu
     {
         table[key] = observations(&dir, 95, 105)?["pairs"].take();
     }
-    let matrix = super::matrix::Matrix::read(&root, crate::verify::Comparison::Foundation)?;
+    let matrix = Matrix::read(&root, Comparison::Foundation)?;
     let failure = coverage::verify(&root, &matrix, &table).expect_err("Generic coverage");
     assert!(
         failure

@@ -4,7 +4,8 @@ use super::{
     assembly::Assembly,
     ingress::TraceSet,
     matrix::Coordinate,
-    monitor, native, preparation,
+    monitor, native,
+    preparation::round,
     samples::{self, Inventory, Resources},
     shutdown, snapshot,
     trials::{self, count, Physical},
@@ -12,7 +13,11 @@ use super::{
     workbook::Input,
     Role, Window,
 };
-use crate::verify::{abi::digest, terminal::TerminalState, Comparison};
+use crate::verify::{
+    abi::digest,
+    terminal::{ProcessFacts, TerminalState},
+    Comparison,
+};
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, fs, path::Path, time::Duration};
@@ -170,8 +175,7 @@ impl Round<'_> {
         ensure!(terminal["state"] == "PASSED", "Unverified host measurement");
         let verified = Physical::read_output(&dir.join("output"), &plan)?;
         let mut value = self.read(dir, &plan, &verified, seen)?;
-        let actor: crate::verify::terminal::ProcessFacts =
-            serde_json::from_value(terminal.clone())?;
+        let actor: ProcessFacts = serde_json::from_value(terminal.clone())?;
         value["actor"] = json!(actor);
         value["execution"] = trials::interval(dir, &terminal)?;
         value["products"] = self.assembly.hashes()?;
@@ -230,9 +234,7 @@ impl Round<'_> {
                 data["resident_owners"] = resources.resident;
                 data
             }
-            Workload::Preparation => {
-                preparation::round::read(&output, report, role, &resources.process, true)?
-            }
+            Workload::Preparation => round::read(&output, report, role, &resources.process, true)?,
             Workload::Monitor(clients) => {
                 let mut item = monitor::measure(&output, role, clients, window)?;
                 item["resources"] = resources.process;

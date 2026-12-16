@@ -1,6 +1,6 @@
 //! Bind every live IEC 61850 case to its exact edition, executable, reference and operating mode.
 use self::{
-    build::{Application, Images},
+    build::{Application, Images, Variant},
     capture::Capture,
     libtests::{Binary, Compiled},
     matrix::{Edition, Endpoint, Mode, Setup, Window, CORE_GI, CORE_OVERFLOW, DRIVERS, MMS_TEST},
@@ -13,6 +13,7 @@ use super::{
     peer::Peer,
     peers::{
         self,
+        prepare::References,
         source::{Build, GitArchive, Pin},
     },
     system::cohort::Native,
@@ -25,6 +26,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
     path::{Path, PathBuf},
+    process::Command,
     time::Duration,
 };
 
@@ -193,7 +195,7 @@ impl Lab<'_> {
                 self.root,
                 &dir,
                 source,
-                build::Variant::Restricted(window),
+                Variant::Restricted(window),
                 self.run,
             )?;
             for edition in Edition::ALL {
@@ -337,7 +339,7 @@ impl Lab<'_> {
 pub(super) enum Basis<'a> {
     Isolated(&'a Path),
     Collection {
-        refs: &'a peers::prepare::References,
+        refs: &'a References,
         host: &'a Native,
         peer: &'a Peer,
     },
@@ -379,7 +381,7 @@ pub(super) fn qualify(
         Basis::Isolated(_) => {
             let default = dir.join("default");
             fs::create_dir(&default)?;
-            build::compile(root, &default, &archive, build::Variant::Default, run)?
+            build::compile(root, &default, &archive, Variant::Default, run)?
         }
         Basis::Collection { refs, .. } => Images::prepared(refs, &archive)?,
     };
@@ -454,7 +456,7 @@ pub(super) fn prepare(
     let archive = origin.fetch(UPSTREAM)?;
     let dir = work.join("default");
     fs::create_dir(&dir)?;
-    let images = build::compile(root, &dir, &archive, build::Variant::Default, run)?;
+    let images = build::compile(root, &dir, &archive, Variant::Default, run)?;
     let hosts = Hosts {
         images: &images,
         peer,
@@ -518,7 +520,7 @@ impl BrowserReference {
         let provider = provider_build.fetch(MBED_TLS)?;
         let folder = dir.join("native-tls");
         fs::create_dir(&folder)?;
-        let images = build::compile(root, &folder, &source, build::Variant::Tls(&provider), run)?;
+        let images = build::compile(root, &folder, &source, Variant::Tls(&provider), run)?;
         provider.recheck(&mut provider_build)?;
         source.recheck(&mut original)?;
         Ok(Self {
@@ -530,7 +532,7 @@ impl BrowserReference {
         })
     }
 
-    pub(super) fn bind(&self, command: &mut std::process::Command) -> AnyhowResult<()> {
+    pub(super) fn bind(&self, command: &mut Command) -> AnyhowResult<()> {
         ensure!(
             digest(&self.openssl)? == self.openssl_sha256,
             "Different TLS tool"

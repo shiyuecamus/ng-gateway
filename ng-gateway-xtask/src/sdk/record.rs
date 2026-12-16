@@ -16,6 +16,7 @@ use crate::{
     package::native::Target,
     verify::{
         abi::digest,
+        checkout,
         evidence::{read_json, Transcript},
         receipts,
     },
@@ -448,13 +449,7 @@ impl Reviewed {
                 && claimed.local_archive_sha256.as_ref() == Some(&archive_sha256),
             "The OCI archive differs from staging"
         );
-        let expected = claimed.summary(
-            root,
-            &selected,
-            &crate::verify::checkout::current(root)?,
-            true,
-            &raw,
-        )?;
+        let expected = claimed.summary(root, &selected, &checkout::current(root)?, true, &raw)?;
         ensure!(
             expected == *receipt
                 && digest(path)? == staged_sha256

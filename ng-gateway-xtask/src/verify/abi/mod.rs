@@ -28,7 +28,10 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use syn::{GenericArgument, Item, PathArguments, PointerMutability, ReturnType, Type, Visibility};
+use syn::{
+    Expr, ExprLit, GenericArgument, Item, Lit, PathArguments, PointerMutability, ReturnType, Type,
+    Visibility,
+};
 
 pub(crate) fn digest(path: &Path) -> AnyhowResult<String> {
     let mut hash = Sha256::new();
@@ -160,9 +163,9 @@ impl Signature {
     }
 }
 
-fn integer(value: &syn::Expr) -> AnyhowResult<u32> {
-    let syn::Expr::Lit(syn::ExprLit {
-        lit: syn::Lit::Int(number),
+fn integer(value: &Expr) -> AnyhowResult<u32> {
+    let Expr::Lit(ExprLit {
+        lit: Lit::Int(number),
         ..
     }) = value
     else {

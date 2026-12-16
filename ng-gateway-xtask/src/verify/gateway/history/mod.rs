@@ -1,6 +1,9 @@
 //! A read-only historical index can describe a previous experiment. It cannot provide a live window.
 use super::{
-    ingress, pairs,
+    attempts,
+    ingress::TraceSet,
+    pairs,
+    resume::Receipt,
     staging::{catalog, tree},
     Role, Window,
 };
@@ -129,17 +132,13 @@ impl Archive<'_> {
         Ok(())
     }
 
-    pub(super) fn diagnostic(
-        &self,
-        file: &Path,
-        method: super::resume::Receipt,
-    ) -> AnyhowResult<Value> {
+    pub(super) fn diagnostic(&self, file: &Path, method: Receipt) -> AnyhowResult<Value> {
         self.run.check_active()?;
         let selected = location(self.root, file)?;
         let hash = digest(&selected)?;
         let report = match method {
-            super::resume::Receipt::Modbus => self.paired(&selected)?,
-            super::resume::Receipt::Preparation => self.preparation(&selected)?,
+            Receipt::Modbus => self.paired(&selected)?,
+            Receipt::Preparation => self.preparation(&selected)?,
         };
         ensure!(
             hash == digest(&selected)?,
@@ -309,7 +308,7 @@ impl Archive<'_> {
             .as_array()
             .context("No original comparisons")?;
         ensure!(
-            trials.len() >= super::attempts::PAIRS,
+            trials.len() >= attempts::PAIRS,
             "Insufficient original comparisons"
         );
         let window = Window::deserialize(observer)?;
@@ -516,7 +515,7 @@ impl Archive<'_> {
             "Modbus process did not retire or did not corroborate the sampled batch"
         );
         let row_summary = &row["ingress"];
-        let evidence = ingress::TraceSet::default().original(
+        let evidence = TraceSet::default().original(
             trace.parent().context("No historical trace directory")?,
             Some("ingress.tsv"),
             window,

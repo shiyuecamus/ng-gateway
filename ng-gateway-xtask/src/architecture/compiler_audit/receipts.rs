@@ -9,7 +9,7 @@ use crate::verify::{
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sha2::Digest;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
@@ -557,7 +557,7 @@ impl Audit<'_> {
         Ok(
             json!({"compiler":self.compiler,"events_sha256":raw_digest,"lint_registry_sha256":lint_digest,
             "matched":matched.len(),"fresh_without_current_invocation":fresh,
-            "matches_sha256":hex::encode(sha2::Sha256::digest(serde_json::to_vec(&facts)?))}),
+            "matches_sha256":hex::encode(Sha256::digest(serde_json::to_vec(&facts)?))}),
         )
     }
 }

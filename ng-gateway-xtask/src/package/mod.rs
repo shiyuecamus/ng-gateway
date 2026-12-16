@@ -1,11 +1,11 @@
 //! Build target-specific artifacts without publishing them.
-use self::{native::Target, stage::Stage, xsd::Options};
+use self::{native::Target, stage::Stage, version::GatewayVersion, xsd::Options};
 use crate::verify::execution::RunContext;
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use clap::Subcommand;
 use std::{
-    fs::{self, File, OpenOptions},
-    io::{self, ErrorKind, Read, Write},
+    fs::{self, File, OpenOptions, Permissions},
+    io::{self, ErrorKind as StdErrorKind, Read, Result as StdResult, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{self, Component, Path, PathBuf},
 };
@@ -51,7 +51,7 @@ impl Action {
                 target,
             } => {
                 let root = crate::workspace_root()?.canonicalize()?;
-                let selected = version::GatewayVersion::resolve(&root, &run)?;
+                let selected = GatewayVersion::resolve(&root, &run)?;
                 if let Some(tag) = release_tag {
                     selected.verify_tag(&root, &tag)?;
                 }
@@ -87,10 +87,10 @@ fn directory(path: &Path) -> AnyhowResult<PathBuf> {
                 "Redirected or non-directory path: {}",
                 at.display()
             ),
-            Err(error) if error.kind() == ErrorKind::NotFound => {
+            Err(error) if error.kind() == StdErrorKind::NotFound => {
                 match fs::create_dir(&at) {
                     Ok(()) => {}
-                    Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+                    Err(err) if err.kind() == StdErrorKind::AlreadyExists => {}
                     Err(err) => return Err(err.into()),
                 }
                 ensure!(
@@ -129,13 +129,13 @@ fn write_file(path: &Path, mut source: impl Read, mode: u32) -> AnyhowResult<()>
         .open(path)?;
     io::copy(&mut source, &mut file)?;
     file.flush()?;
-    file.set_permissions(fs::Permissions::from_mode(mode))?;
+    file.set_permissions(Permissions::from_mode(mode))?;
     file.sync_all()?;
     Ok(())
 }
 
 /// A build failure and a scratch retirement failure are independent facts.
-fn retired<T>(result: AnyhowResult<T>, cleanup: io::Result<()>) -> AnyhowResult<T> {
+fn retired<T>(result: AnyhowResult<T>, cleanup: StdResult<()>) -> AnyhowResult<T> {
     match (result, cleanup) {
         (result, Ok(())) => result,
         (Ok(_), Err(e)) => Err(e).context("Remove temporary package inputs"),

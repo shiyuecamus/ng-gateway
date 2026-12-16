@@ -1,14 +1,15 @@
 //! Build one host and all native modules in a temporary Cargo product directory.
 use super::{DRIVERS, PLUGINS};
 use crate::{
-    build_artifacts::BuildManifest,
+    build_artifacts::{self, BuildManifest},
     build_cohort::{sdk_context, CohortKind, PublishedBuild},
     discover_packages,
     package::{
         native::{ImageKind, Target},
         stage::Kind,
+        version::GatewayVersion,
     },
-    sdk::contract,
+    sdk::contract::Contract,
     verify::{
         abi::digest,
         execution::{build_jobs, storage::CargoRoots, CommandSpec, RunContext},
@@ -21,7 +22,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env, fs,
+    env::{self, consts},
+    fs::{self, File},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::Duration,
@@ -67,9 +69,8 @@ impl Proof {
                 package.target.is_none()
                     && package.ui_tree == tree
                     && package.cargo_lock_sha256 == digest(&root.join("Cargo.lock"))?
-                    && package.gateway_version
-                        == crate::package::version::GatewayVersion::declared(root)?
-                    && package.sdk_version == contract::Contract::read(root)?.version,
+                    && package.gateway_version == GatewayVersion::declared(root)?
+                    && package.sdk_version == Contract::read(root)?.version,
                 "Different native build inputs"
             );
             expected
@@ -280,7 +281,7 @@ impl Native {
                 path.canonicalize()? == path && path.is_file(),
                 "Redirected native image"
             );
-            let mut source = fs::File::open(&path)?;
+            let mut source = File::open(&path)?;
             let physical = source.metadata()?;
             let kind = if item.filename == manifest.host_filename()? {
                 ImageKind::Program
@@ -288,8 +289,7 @@ impl Native {
                 ImageKind::Library
             };
             target.verify(&mut source, kind)?;
-            let sha256 =
-                crate::build_artifacts::checksum(&mut source, None, Some(&manifest.build_id))?;
+            let sha256 = build_artifacts::checksum(&mut source, None, Some(&manifest.build_id))?;
             opened.insert(
                 item.filename.clone(),
                 Opened {
@@ -342,7 +342,7 @@ impl Native {
     }
 
     pub(in crate::verify) fn iec_filename() -> String {
-        format!("libng_driver_iec61850.{}", env::consts::DLL_EXTENSION)
+        format!("libng_driver_iec61850.{}", consts::DLL_EXTENSION)
     }
 
     pub(in crate::verify) fn iec_library(&self) -> AnyhowResult<PathBuf> {

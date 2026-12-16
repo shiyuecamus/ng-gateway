@@ -5,8 +5,8 @@ use super::{
     cargo,
     evidence::{read_json, valid_hash},
     execution::RunContext,
-    libtest,
-    profiles::{self, Domain},
+    libtest::{self, Binary},
+    profiles::{self, Domain, Selection},
     release::capture::ReleaseSet,
 };
 use crate::{
@@ -81,7 +81,7 @@ pub(super) fn capture(root: &Path, release: &ReleaseSet, run: &RunContext) -> An
             selected
                 .insert(
                     executable.to_owned(),
-                    libtest::Binary {
+                    Binary {
                         unit: name.to_str().context("Nonportable test path")?.to_owned(),
                         sha256: sha.clone(),
                         proc_macro: target["kind"] == json!(["proc-macro"]),
@@ -290,7 +290,7 @@ struct ClippyContext<'a> {
     kind: Vec<&'a str>,
     #[serde(borrow)]
     features: Vec<&'a str>,
-    domain: profiles::Domain,
+    domain: Domain,
     test: bool,
     fresh: bool,
     dep_info_sha256: &'a str,
@@ -443,7 +443,7 @@ fn clippy_graph(
             if selection.selects(unit.package) {
                 if let Some(driver) = selection.driver() {
                     ensure!(unit.features == [driver], "Wrong driver graph in {name}");
-                } else if selection == profiles::Selection::AllFeatures {
+                } else if selection == Selection::AllFeatures {
                     ensure!(
                         unit.features.len() == owner.features.len(),
                         "Missing features for {dep}"
@@ -463,7 +463,7 @@ fn clippy_graph(
             "No current invocation or missing Clippy context in {name}: {:?}",
             required.first()
         );
-        if selection == profiles::Selection::AllFeatures {
+        if selection == Selection::AllFeatures {
             audit.verify("clippy-driver", &profile["events_sha256"])?;
             ensure!(
                 audit.matched == units.len() - fresh

@@ -18,7 +18,7 @@ use signal_hook::{
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
-    io::{self, ErrorKind, Read, Write},
+    io::{self, ErrorKind as StdErrorKind, Read, Result as StdResult, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
     os::unix::fs::OpenOptionsExt,
     process,
@@ -184,7 +184,7 @@ impl Client {
         &mut self,
         registry: &Registry,
         served: &mut BTreeMap<String, u32>,
-    ) -> io::Result<bool> {
+    ) -> StdResult<bool> {
         if self.started.elapsed() >= DEADLINE {
             return Ok(true);
         }
@@ -194,7 +194,7 @@ impl Client {
             match self.stream.read(&mut buf[..remaining]) {
                 Ok(0) => return Ok(true),
                 Ok(size) => self.header.extend_from_slice(&buf[..size]),
-                Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(false),
+                Err(e) if e.kind() == StdErrorKind::WouldBlock => return Ok(false),
                 Err(e) => return Err(e),
             }
             self.reply = registry.response(&self.header);
@@ -215,7 +215,7 @@ impl Client {
         match self.stream.write(&pending[..pending.len().min(64 * 1024)]) {
             Ok(0) => return Ok(true),
             Ok(n) => reply.sent += n,
-            Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(false),
+            Err(e) if e.kind() == StdErrorKind::WouldBlock => return Ok(false),
             Err(e) => return Err(e),
         }
         if reply.sent == reply.header.len() + payload.len() {
@@ -277,7 +277,7 @@ pub(super) fn serve() -> AnyhowResult<()> {
         while active.len() < MAX_CLIENTS {
             let (stream, peer) = match listener.accept() {
                 Ok(accepted) => accepted,
-                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == StdErrorKind::WouldBlock => break,
                 Err(error) => return Err(error.into()),
             };
             accepted += 1;
@@ -300,9 +300,9 @@ pub(super) fn serve() -> AnyhowResult<()> {
                 Err(e)
                     if matches!(
                         e.kind(),
-                        ErrorKind::ConnectionReset
-                            | ErrorKind::BrokenPipe
-                            | ErrorKind::ConnectionAborted
+                        StdErrorKind::ConnectionReset
+                            | StdErrorKind::BrokenPipe
+                            | StdErrorKind::ConnectionAborted
                     ) =>
                 {
                     abandoned += 1

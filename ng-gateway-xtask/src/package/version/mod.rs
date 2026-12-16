@@ -4,17 +4,22 @@ use crate::{
     architecture::workspace::Workspace,
     verify::{checkout, execution::RunContext},
 };
-use anyhow::{ensure, Context, Result as AnyhowResult};
+use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
 use semver::Version;
-use serde::{Deserialize, Serialize};
-use std::{fmt, fs, path::Path, str::FromStr};
+use serde::{de::Error as DeserializeError, Deserialize, Deserializer, Serialize, Serializer};
+use std::{
+    fmt::{Display, Formatter, Result as FmtResult},
+    fs,
+    path::Path,
+    str::FromStr,
+};
 use toml_edit::DocumentMut;
 
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd)]
 pub(crate) struct GatewayVersion(Version);
 
 impl FromStr for GatewayVersion {
-    type Err = anyhow::Error;
+    type Err = AnyhowError;
     fn from_str(text: &str) -> AnyhowResult<Self> {
         let value = Version::parse(text).context("Invalid gateway SemVer")?;
         // SemVer compares mixed identifiers lexically, while dpkg and RPM
@@ -33,23 +38,23 @@ impl FromStr for GatewayVersion {
     }
 }
 
-impl fmt::Display for GatewayVersion {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for GatewayVersion {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
         self.0.fmt(formatter)
     }
 }
 
 impl Serialize for GatewayVersion {
-    fn serialize<S: serde::Serializer>(&self, output: S) -> Result<S::Ok, S::Error> {
+    fn serialize<S: Serializer>(&self, output: S) -> Result<S::Ok, S::Error> {
         output.collect_str(self)
     }
 }
 
 impl<'de> Deserialize<'de> for GatewayVersion {
-    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
         String::deserialize(input)?
             .parse()
-            .map_err(serde::de::Error::custom)
+            .map_err(DeserializeError::custom)
     }
 }
 
@@ -226,5 +231,5 @@ impl GatewayVersion {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/product_version.rs"]
+#[path = "../../../tests/unit/product_version.rs"]
 mod tests;

@@ -4,7 +4,7 @@ use super::{
     matrix::{Coordinate, Group, Matrix},
     method::ZeroRole,
     reference::{self, DirtyBaseline},
-    staging::{Frozen, Overlay, Prepared},
+    staging::{catalog, Frozen, Overlay, Prepared},
     Role,
 };
 use crate::verify::{abi::digest, execution::RunContext};
@@ -107,7 +107,7 @@ impl Cohort {
             source,
             candidates,
             controls,
-            approval: super::staging::catalog::APPROVAL_SHA.into(),
+            approval: catalog::APPROVAL_SHA.into(),
         };
         ensure!(
             cohort.proof()? == *approved,

@@ -5,7 +5,7 @@ use crate::{
     build_artifacts::is_sha256,
     verify::{
         abi::digest,
-        cargo,
+        cargo::Target as CargoTarget,
         cases::{self, Suite},
         evidence::Fingerprint,
         execution::{Interval, LOG_BYTES},
@@ -38,7 +38,7 @@ impl CompiledUnit {
     /// Keep Cargo's original unit, feature selection, and executable together.
     pub(in crate::verify) fn capture(
         root: &Path,
-        target: &cargo::Target,
+        target: &CargoTarget,
         events: &[Value],
         program: &Path,
     ) -> AnyhowResult<Self> {

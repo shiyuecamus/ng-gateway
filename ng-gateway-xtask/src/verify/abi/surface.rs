@@ -5,6 +5,7 @@ use super::contract::{compare_type, Contract, Structure};
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use std::collections::BTreeSet;
+use syn::LitInt;
 
 // v3 uses balanced C declarations composed solely of identifiers, punctuation
 // and integer literals. Ignore documentation emitted by the token lexer.
@@ -139,7 +140,7 @@ pub(super) fn check(header: &str, contract: &Contract) -> AnyhowResult<()> {
                     );
                     if label.starts_with("NG_STATUS_") || label == "NG_ABI_MAJOR" {
                         let literal = rest.first().context("Missing C status value")?;
-                        let value = syn::parse_str::<syn::LitInt>(&literal.to_string())?
+                        let value = syn::parse_str::<LitInt>(&literal.to_string())?
                             .base10_parse::<u32>()?;
                         ensure!(
                             rest.get(1)

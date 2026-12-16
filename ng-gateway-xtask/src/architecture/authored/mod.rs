@@ -42,7 +42,7 @@ use crate::{
     },
     protocol_boundary::{self, Overview},
     sdk_public_paths, test_layout,
-    verify::bindings,
+    verify::{bindings, release::capture::ReleaseSet},
 };
 use anyhow::{anyhow, ensure, Context, Result as AnyhowResult};
 use proc_macro2::{extra, Span, TokenTree};
@@ -737,7 +737,7 @@ pub(crate) struct Evidence<'a> {
     pub(crate) catalogue: Option<&'a Path>,
     pub(crate) contracts: Option<&'a Path>,
     pub(crate) profiles: Option<&'a Path>,
-    pub(crate) release: Option<&'a crate::verify::release::capture::ReleaseSet>,
+    pub(crate) release: Option<&'a ReleaseSet>,
 }
 
 /// Read all current first-party Cargo sources, including edited and untracked files.

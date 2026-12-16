@@ -3,25 +3,25 @@ use super::{
     abi::digest,
     cargo, cases,
     evidence::{decode, valid_hash},
-    execution::{storage::CargoRoots, CommandSpec, RunContext},
+    execution::{self, storage::CargoRoots, CommandSpec, RunContext},
     gateway::preparation,
     native_build, native_cases,
     performance::{self, runner, Domain, Input, TRIALS},
     receipts,
-    release::capture::build_command,
+    release::capture::{self as release_capture, build_command},
     terminal::{self, ExitPolicy, ProcessFacts, TerminalState},
 };
 use crate::{
     package::native::{ImageKind, Target},
     workspace_root,
 };
-use anyhow::{ensure, Context, Result as AnyhowResult};
+use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env,
+    env::{self, consts},
     fs::{self, File},
     path::{Path, PathBuf},
     time::Duration,
@@ -148,7 +148,7 @@ enum Timer {
 
 impl Timer {
     fn current() -> AnyhowResult<Self> {
-        match env::consts::OS {
+        match consts::OS {
             "macos" => Ok(Self::Darwin),
             "linux" => Ok(Self::Linux),
             _ => anyhow::bail!("Unsupported component process timer"),
@@ -377,13 +377,13 @@ impl Build {
         let meta = selected.log.context("Missing profiler metadata")?;
         let mut build = build_command(root, Duration::from_secs(1800))?;
         roots.configure(&mut build);
-        let jobs = super::execution::build_jobs();
+        let jobs = execution::build_jobs();
         build
             .command()
             .args(build_args(jobs))
             .env("RUSTFLAGS", "--cfg ng_measurement");
         let outcome = build.run(run, &work.join("profiles"), &[])?;
-        let record = super::release::capture::terminal_record(&outcome, &roots)?;
+        let record = release_capture::terminal_record(&outcome, &roots)?;
         receipts::terminal(&work.join("compiler.json"), &record)?;
         outcome.require_success()?;
         let events = outcome.log.context("Missing profiler Cargo events")?;
@@ -808,7 +808,7 @@ pub(super) fn run() -> AnyhowResult<()> {
     let root = workspace_root()?.canonicalize()?;
     let paths = [Domain::Collection, Domain::Delivery].map(|domain| {
         let path = runner::output(&root, domain.name(), "components")?;
-        Ok::<_, anyhow::Error>((domain, path))
+        Ok::<_, AnyhowError>((domain, path))
     });
     let paths = paths.into_iter().collect::<AnyhowResult<Vec<_>>>()?;
     let result = runner::capture(|job| {

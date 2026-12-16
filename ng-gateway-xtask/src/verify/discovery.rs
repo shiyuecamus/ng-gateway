@@ -14,6 +14,7 @@ use syn::{
     Expr, ExprCall, ExprMethodCall, ImplItemFn, ItemFn, ItemImpl, Macro, Member, Path as RustPath,
     Signature, TraitItemFn, Type, TypeReference,
 };
+use toml_edit::de;
 
 #[derive(Serialize)]
 struct Site {
@@ -317,7 +318,7 @@ pub(crate) fn registered(root: &Path, path: &Path) -> AnyhowResult<Value> {
             && path.metadata()?.len() <= 64 * 1024 * 1024,
         "Invalid semantic query registry"
     );
-    let registry: Registry = toml_edit::de::from_str(&fs::read_to_string(path)?)?;
+    let registry: Registry = de::from_str(&fs::read_to_string(path)?)?;
     ensure!(
         !registry.scopes.is_empty(),
         "No semantic scopes were registered"

@@ -1,8 +1,8 @@
 //! A change in the UI include or an indirect lock is independent of top-level requirements.
-use super::{Audience, Selection, Stack, Target, UI_REQUIREMENTS};
+use super::{Audience, Reference, Selection, Stack, Target, UI_REQUIREMENTS};
 use crate::workspace_root;
 use anyhow::{Context, Result as AnyhowResult};
-use std::fs;
+use std::{fs, path::Path};
 
 #[test]
 fn selected_interpreters_cover_only_the_roles_of_the_owner() -> AnyhowResult<()> {
@@ -40,7 +40,7 @@ fn ui_only_pin_edit_or_a_changed_dependency_cannot_reuse_the_parent_hash() -> An
     let root = workspace_root()?.canonicalize()?;
     let temp = tempfile::tempdir()?;
     let dir = temp.path().canonicalize()?;
-    let read = |dir: &std::path::Path| Selection::load(dir, Audience::Browser, Target::LinuxIntel);
+    let read = |dir: &Path| Selection::load(dir, Audience::Browser, Target::LinuxIntel);
     let original = read(&root)?;
     for path in original.inputs.files.keys() {
         let dest = dir.join(path);
@@ -48,7 +48,7 @@ fn ui_only_pin_edit_or_a_changed_dependency_cannot_reuse_the_parent_hash() -> An
         fs::copy(root.join(path), dest)?;
     }
     assert!(original.inputs == read(&dir)?.inputs);
-    let broker = dir.join(super::Reference::Kafka.script());
+    let broker = dir.join(Reference::Kafka.script());
     let program = fs::read(&broker)?;
     fs::write(&broker, b"print('substitute')\n")?;
     assert!(read(&dir)

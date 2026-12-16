@@ -1,13 +1,21 @@
 //! Cold command inventory used only by the two disconnected CI containers.
+use self::programs::Runs;
 use super::{
     hash, observer,
     origin::{Captured, Origin, Phase},
-    station, trace,
+    station::{self, Selection},
+    trace::Scope,
 };
 use crate::{
-    architecture::{compiler_audit, semantic_fixtures},
+    architecture::{
+        compiler_audit::qualification as compiler_qualification, semantic_fixtures::contexts,
+    },
     build_artifacts::is_sha256,
-    package::{native::Target, xsd},
+    package::{
+        native::Target,
+        xsd::{self, Manifest},
+    },
+    sdk::contract::Contract,
     verify::{
         abi::digest,
         bindings,
@@ -15,21 +23,25 @@ use crate::{
         checkout, config,
         evidence::{decode, read_json, read_sealed_summary, valid_hash, UiManifest},
         execution::{build_jobs, CommandSpec, RunContext},
-        gateway::{sdk_mapping, workbook},
+        gateway::{
+            sdk_mapping,
+            workbook::{self, Batch},
+        },
         receipts,
         terminal::{self, ExitPolicy, ProcessFacts, TerminalState},
-        wire_fixtures,
+        wire_fixtures::Report,
     },
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use clap::ValueEnum;
+use rustix::process as unix_process;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
     path::Path,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 mod programs;
@@ -273,9 +285,7 @@ impl Task {
         tree: &str,
     ) -> AnyhowResult<Behavior> {
         if self.tests() {
-            return Ok(Behavior::Tests(programs::Runs::capture(
-                root, self, dir, run,
-            )?));
+            return Ok(Behavior::Tests(Runs::capture(root, self, dir, run)?));
         }
         let stdout = terminal::log(&dir.join("command.stdout"))?;
         let stderr = terminal::log(&dir.join("command.stderr"))?;
@@ -320,7 +330,7 @@ impl Task {
                     .context("Missing validator directory")?;
                 xsd::validate(directory, Target::host()?)?;
                 return Ok(Behavior::Validator {
-                    manifest: Box::new(xsd::Manifest::read(directory)?),
+                    manifest: Box::new(Manifest::read(directory)?),
                     stdout,
                 });
             }
@@ -396,7 +406,7 @@ impl Task {
                 exact(format!("Verified {n} of {n} registered {label} cases"))?;
             }
             Self::Sdk => {
-                let contract = crate::sdk::contract::Contract::read(root)?;
+                let contract = Contract::read(root)?;
                 let version = contract.version;
                 let abi = contract.major;
                 exact(format!("SDK {version} / ABI v{abi}: four packages, three consumers and release documentation verified"))?;
@@ -412,7 +422,7 @@ impl Task {
                 bindings::invariants().len()
             ))?,
             Self::CompilerAudit => {
-                let cases = compiler_audit::qualification::expected_invocations(root)?;
+                let cases = compiler_qualification::expected_invocations(root)?;
                 let expected = cases
                     .into_iter()
                     .map(|(name, n)| format!("RS006 {name} matched {n} actual invocation(s)"))
@@ -425,7 +435,7 @@ impl Task {
                 );
             }
             Self::Compiler => {
-                let total = semantic_fixtures::contexts::expected_queries(root)?;
+                let total = contexts::expected_queries(root)?;
                 exact(format!("Verified {total} semantic results, two shared source contexts, one feature activation and eight refusals"))?;
             }
             Self::Config => exact(format!(
@@ -460,14 +470,14 @@ impl Task {
     deny_unknown_fields
 )]
 enum Behavior {
-    Tests(programs::Runs),
-    Wire(wire_fixtures::Report),
+    Tests(Runs),
+    Wire(Report),
     Ui {
         manifest: UiManifest,
         stdout: String,
     },
     Validator {
-        manifest: Box<xsd::Manifest>,
+        manifest: Box<Manifest>,
         stdout: String,
     },
     Facts(Vec<String>),
@@ -497,7 +507,7 @@ fn guard(root: &Path) -> AnyhowResult<()> {
             && fs::read_dir("/sys/class/net")?
                 .all(|item| item.is_ok_and(|e| e.file_name() == "lo"))
             && env::var_os("VIRTUAL_ENV").is_none()
-            && !rustix::process::geteuid().is_root(),
+            && !unix_process::geteuid().is_root(),
         "Isolation execution requires the non-root, disconnected verification image"
     );
     Ok(())
@@ -550,7 +560,7 @@ pub(super) fn exercise(root: &Path) -> AnyhowResult<()> {
                 );
             }
         }
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let task_dir = dir.join(format!("{task:?}"));
         fs::create_dir(&task_dir)?;
         let stem = task_dir.join(if task.tests() {
@@ -564,7 +574,7 @@ pub(super) fn exercise(root: &Path) -> AnyhowResult<()> {
         let stdout = step.log.context("No core output")?;
         let stderr = step.stderr.context("No core diagnostics")?;
         if task == Task::StationBuild {
-            station_programs = Some(station::Selection::stage(
+            station_programs = Some(Selection::stage(
                 root,
                 &stdout.path,
                 Path::new(RUNTIME),
@@ -600,7 +610,7 @@ pub(super) fn exercise(root: &Path) -> AnyhowResult<()> {
     result.require_success()?;
     let compiler = fs::read_to_string(result.log.context("Missing rustc version")?.path)?;
     let requested = workbook::complete_set();
-    let batch = workbook::Batch::generate(
+    let batch = Batch::generate(
         root,
         &root.join("target"),
         &dir.join("physical"),
@@ -620,7 +630,7 @@ pub(super) fn exercise(root: &Path) -> AnyhowResult<()> {
         anyhow::bail!("No executed validator manifest")
     };
     ensure!(
-        xsd::Manifest::read(&data.join("validator"))? == **manifest,
+        Manifest::read(&data.join("validator"))? == **manifest,
         "Validator changed during isolated tests"
     );
     ensure!(
@@ -763,7 +773,7 @@ fn confirm(
         .context("No isolated verifier")?;
     let probe = Captured::deserialize(&row["probe"])?;
     probe.verify(Phase::Probe, environment, probe.instance(), verifier)?;
-    probe.history.verify(trace::Scope::Probe(environment))?;
+    probe.history.verify(Scope::Probe(environment))?;
     ensure!(
         if positive {
             row["probe_exit"] == 0 && row["version"] == "Python 3.13.13"
@@ -778,8 +788,8 @@ fn confirm(
     actual.verify(Phase::Execution, environment, probe.instance(), verifier)?;
     let build = build.history;
     let actual = actual.history;
-    build.verify(trace::Scope::Core)?;
-    actual.verify(trace::Scope::Core)?;
+    build.verify(Scope::Core)?;
+    actual.verify(Scope::Core)?;
     ensure!(
         build.original_sha256 != actual.original_sha256
             && build.programs.contains_key("cargo")

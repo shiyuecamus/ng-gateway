@@ -4,14 +4,15 @@ pub(super) mod installation;
 pub(super) mod manager;
 mod retention;
 
+use self::{abort::Fault, installation::Products, manager::Manager};
 use super::system::live::SystemRun;
 use anyhow::Result as AnyhowResult;
 use serde_json::{json, Value};
 
-pub(super) fn exercise(job: &SystemRun<'_>, selected: manager::Manager<'_>) -> AnyhowResult<Value> {
+pub(super) fn exercise(job: &SystemRun<'_>, selected: Manager<'_>) -> AnyhowResult<Value> {
     let inputs = &job.inputs;
     let work = &job.work;
-    let products = installation::Products::open(&job.host.directory)?;
+    let products = Products::open(&job.host.directory)?;
     let native = installation::exercise(
         &work.join("installation"),
         &products,
@@ -19,7 +20,7 @@ pub(super) fn exercise(job: &SystemRun<'_>, selected: manager::Manager<'_>) -> A
         &job.peer,
         job.scope,
     )?;
-    let fault = abort::Fault::build(job.root, work, job.scope)?;
+    let fault = Fault::build(job.root, work, job.scope)?;
     let recovery = abort::exercise(
         &work.join("recovery"),
         &products.host,

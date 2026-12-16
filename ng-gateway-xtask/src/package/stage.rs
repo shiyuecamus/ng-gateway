@@ -2,13 +2,17 @@
 use super::{
     directory,
     native::{ImageKind, Target},
-    regular, retired, write_file, xsd, HOST,
+    regular, retired,
+    version::GatewayVersion,
+    write_file,
+    xsd::{self, Options},
+    HOST,
 };
 use crate::{
     build_artifacts::{is_sha256, open_regular, read_options, BuildManifest},
     build_cohort::{CohortKind, PackageCohort},
     build_inputs::BuildInputs,
-    sdk::contract,
+    sdk::contract::{Contract, SdkVersion},
     verify::{
         abi::digest,
         execution::RunContext,
@@ -24,7 +28,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env,
     fs::{self, File, OpenOptions, Permissions},
-    io::ErrorKind,
+    io::ErrorKind as StdErrorKind,
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{self, Path, PathBuf},
 };
@@ -60,9 +64,9 @@ pub(crate) struct Stage {
     #[arg(long)]
     output: PathBuf,
     #[arg(long, required_if_eq("kind", "sdk-reference"))]
-    sdk_version: Option<contract::SdkVersion>,
+    sdk_version: Option<SdkVersion>,
     #[command(flatten)]
-    validator: xsd::Options,
+    validator: Options,
 }
 
 impl Kind {
@@ -131,7 +135,7 @@ impl Stage {
             (self.kind == Kind::SdkReference) == self.sdk_version.is_some(),
             "--sdk-version is required only for sdk-reference"
         );
-        let sdk = contract::Contract::read(root)?;
+        let sdk = Contract::read(root)?;
         if let Some(expected) = &self.sdk_version {
             ensure!(
                 sdk.version == *expected,
@@ -152,7 +156,7 @@ impl Stage {
             .context("Missing package origin")?;
         ensure!(
             sdk.version == delivery.sdk_version
-                && delivery.gateway_version == super::version::GatewayVersion::declared(root)?
+                && delivery.gateway_version == GatewayVersion::declared(root)?
                 && delivery.cargo_lock_sha256 == digest(&root.join("Cargo.lock"))?,
             "Changed product, SDK or Cargo lock since cohort publication"
         );
@@ -189,7 +193,7 @@ impl Stage {
         );
         let parent = directory(output.parent().context("Missing package parent")?)?;
         ensure!(
-            matches!(output.symlink_metadata(),Err(error) if error.kind()==ErrorKind::NotFound),
+            matches!(output.symlink_metadata(),Err(error) if error.kind()==StdErrorKind::NotFound),
             "Package output already exists or is inaccessible"
         );
         let owner = File::open(&parent)?;

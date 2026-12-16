@@ -13,10 +13,12 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
+    fmt::{Display, Formatter, Result as FmtResult},
     fs,
     path::{Path, PathBuf},
     time::Duration,
 };
+use tempfile::Builder as TempBuilder;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -410,8 +412,8 @@ fn sources(root: &Path) -> AnyhowResult<BTreeMap<PathBuf, String>> {
 #[derive(Debug)]
 struct ScenarioFailed;
 
-impl std::fmt::Display for ScenarioFailed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for ScenarioFailed {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         f.write_str("AP scenario failed")
     }
 }
@@ -529,7 +531,7 @@ pub(super) fn run() -> AnyhowResult<()> {
     );
     let root = workspace_root()?;
     let run = RunContext::install()?;
-    let temporary = tempfile::Builder::new().prefix("ng-ap-").tempdir()?;
+    let temporary = TempBuilder::new().prefix("ng-ap-").tempdir()?;
     let base = temporary.path().canonicalize()?;
     let peer = Peer::build(&root, &base, &run)?;
     let selection = [Suite::Bootstrap, Suite::Mode]

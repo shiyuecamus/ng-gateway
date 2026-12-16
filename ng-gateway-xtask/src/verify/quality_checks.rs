@@ -2,7 +2,7 @@
 use super::{
     abi::digest,
     evidence::{read_json, UiManifest},
-    execution::{CommandSpec, ProcessOutcome, RunContext},
+    execution::{self, CommandSpec, ProcessOutcome, RunContext},
     receipts,
     release::inputs::Inputs,
     terminal::{self, ExitPolicy, TerminalState},
@@ -257,7 +257,7 @@ pub(super) fn capture(
             "SDKROOT",
         ]);
         spec.command()
-            .env("CARGO_BUILD_JOBS", super::execution::build_jobs())
+            .env("CARGO_BUILD_JOBS", execution::build_jobs())
             .env("CARGO_TARGET_DIR", target);
         for word in &args[1..] {
             match *word {

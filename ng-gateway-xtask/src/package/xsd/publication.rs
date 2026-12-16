@@ -10,7 +10,7 @@ use rustix::fs::{renameat_with, RenameFlags};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions, Permissions},
-    io::{ErrorKind, Read},
+    io::{ErrorKind as StdErrorKind, Read},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
 };
@@ -37,7 +37,7 @@ fn identity(path: &Path) -> AnyhowResult<Option<String>> {
             );
             Ok(Some(digest(path)?))
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == StdErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
 }
@@ -97,7 +97,7 @@ fn recover(output: &Path) -> AnyhowResult<()> {
     let journal = output.join(PENDING);
     let meta = match journal.symlink_metadata() {
         Ok(meta) => meta,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == StdErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.into()),
     };
     ensure!(

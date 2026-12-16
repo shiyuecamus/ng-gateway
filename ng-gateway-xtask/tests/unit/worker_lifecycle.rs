@@ -1,9 +1,9 @@
 //! Use this test executable as a controlled worker. No shell or interpreter participates.
-use super::{CommandSpec, ProcessOutcome, RunContext, ServiceExit};
+use super::{CommandSpec, Output, ProcessOutcome, RunContext, ServiceExit};
 use crate::verify::{
     cases,
     evidence::decode,
-    terminal::{self, ProcessFacts, TerminalState},
+    terminal::{self, ExitPolicy, ProcessFacts, TerminalState},
 };
 use anyhow::{bail, ensure, Context, Result as AnyhowResult};
 use rustix::process::{kill_process, Pid, Signal};
@@ -12,8 +12,8 @@ use serde_json::{json, Value};
 use signal_hook::{consts::SIGTERM, flag};
 use std::{
     env,
-    fs::{self, File},
-    io::{self, Read, Write},
+    fs::{self, File, Permissions},
+    io::{self, Error as IoError, Read, Write},
     os::unix::fs::PermissionsExt,
     path::Path,
     process::{self, Child, Command, Stdio},
@@ -185,7 +185,7 @@ fn child_role(role: &str) -> AnyhowResult<()> {
             } else {
                 libc::EDQUOT
             };
-            eprintln!("{}", io::Error::from_raw_os_error(number));
+            eprintln!("{}", IoError::from_raw_os_error(number));
             process::exit(1);
         }
         other => bail!("Unrecognized fixture: {other}"),
@@ -254,12 +254,12 @@ fn service_is_waited_on_success_and_client_error() -> AnyhowResult<()> {
             let mut replay = serde_json::to_value(&report)?;
             replay["role"] = json!("service");
             assert_eq!(
-                ProcessFacts::deserialize(&replay)?.verdict(terminal::ExitPolicy::Command)?,
+                ProcessFacts::deserialize(&replay)?.verdict(ExitPolicy::Command)?,
                 TerminalState::RunnerError
             );
             assert!(TerminalState::read_command(&replay).is_err());
             assert_eq!(
-                report.facts.verdict(terminal::ExitPolicy::Service)?,
+                report.facts.verdict(ExitPolicy::Service)?,
                 TerminalState::Passed
             );
         } else {
@@ -468,7 +468,7 @@ fn duplex_input_output_and_overflow_are_bounded() -> AnyhowResult<()> {
     flood.limit_output(8192)?;
     assert!(flood.limit_output(8193).is_err());
     assert_eq!(
-        super::Output::KafkaTopic.limits()?,
+        Output::KafkaTopic.limits()?,
         (512 * 1024 * 1024, super::LOG_BYTES)
     );
     let result = flood.run(&run, &root.join("flood"), &[])?;
@@ -490,7 +490,7 @@ fn permission_failure_has_no_child_exit() -> AnyhowResult<()> {
     let root = dir.path().canonicalize()?;
     let tool = root.join("denied");
     fs::write(&tool, b"denied")?;
-    fs::set_permissions(&tool, fs::Permissions::from_mode(0o600))?;
+    fs::set_permissions(&tool, Permissions::from_mode(0o600))?;
     let result = CommandSpec::new(&tool, &root, Duration::from_secs(1))?.run(
         &RunContext::install()?,
         &root.join("attempt"),
@@ -579,7 +579,7 @@ fn real_abort_is_distinct_from_a_normal_exit_and_unconfirmed_readiness() -> Anyh
             assert_eq!(report.facts.exit_code, Some(-libc::SIGABRT));
             assert_eq!(report.facts.termination_signal, Some(libc::SIGABRT));
             assert!(!report.facts.kill_sent && !report.facts.term_sent);
-            assert_eq!(report.state, crate::verify::terminal::TerminalState::Failed);
+            assert_eq!(report.state, TerminalState::Failed);
         } else {
             let reason = result.expect_err("An ordinary or unarmed exit must not prove a fault");
             let detail = format!("{reason:#}");
@@ -622,7 +622,7 @@ fn only_confirmed_submissions_may_receive_the_injected_kill() -> AnyhowResult<()
             assert_eq!(terminal.facts.termination_signal, Some(libc::SIGKILL));
             assert!(terminal.facts.kill_sent && !terminal.facts.term_sent);
             assert_eq!(
-                terminal.facts.verdict(terminal::ExitPolicy::Command)?,
+                terminal.facts.verdict(ExitPolicy::Command)?,
                 TerminalState::RunnerError
             );
             assert!(TerminalState::read_command(&serde_json::to_value(&terminal)?).is_err());

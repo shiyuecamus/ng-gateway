@@ -1,5 +1,8 @@
 //! Review the original protocol builds while their outputs are present and again off-host.
-use super::{iec61850, modbus, native, Protocol, Record, Target};
+use super::{
+    iec61850::{self, review as iec61850_review},
+    modbus, native, Protocol, Record, Target,
+};
 use crate::{
     build_artifacts::is_sha256,
     verify::{
@@ -235,7 +238,7 @@ impl Record {
             }
             Protocol::Iec61850 => {
                 from_git(build, iec61850::UPSTREAM, &[])?;
-                let fixtures = iec61850::review::prepared(root, build, &self.files)?;
+                let fixtures = iec61850_review::prepared(root, build, &self.files)?;
                 let steps = commands(
                     &build["build"],
                     &[

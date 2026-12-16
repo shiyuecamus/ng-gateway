@@ -1,5 +1,9 @@
 //! Authenticate the sole zero-rule failure that permits a complete replacement cohort.
-use super::{admission, attempts::PAIRS, trials, Role};
+use super::{
+    admission::{self, Counters},
+    attempts::PAIRS,
+    samples, trials, Role,
+};
 use crate::verify::{
     abi::digest,
     evidence::{decode, read_json, records, valid_hash},
@@ -83,17 +87,13 @@ pub(super) fn authenticate(root: &Path, dir: &Path, plan: &Value) -> AnyhowResul
                 .len()
                 == 10
             && active["state"] == "active"
-            && super::trials::count(&active["appliedRevision"])? > 0
+            && trials::count(&active["appliedRevision"])? > 0
             && active["appliedRevision"] == active["desiredRevision"]
             && valid_hash(&applied["workbook_sha256"])
             && applied["workbook_sha256"] == plan["channels"][0]["sha256"],
         "The failed original role did not admit the registered topology"
     );
-    let collectors = admission::collect(
-        &output,
-        &BTreeSet::from([channel]),
-        admission::Counters::Normal,
-    )?;
+    let collectors = admission::collect(&output, &BTreeSet::from([channel]), Counters::Normal)?;
     let mut reads = 0;
     records(&output.join("channel-1-peer.jsonl"), |index, raw| {
         let row: Value = decode(raw.as_bytes())?;
@@ -104,7 +104,7 @@ pub(super) fn authenticate(root: &Path, dir: &Path, plan: &Value) -> AnyhowResul
             );
         } else if row.get("function").is_some() {
             reads += 1;
-            super::samples::range(&row, 10, 1000, reads)?;
+            samples::range(&row, 10, 1000, reads)?;
         } else {
             ensure!(
                 row["reads"] == reads && row["writes"] == 0 && row["active"].is_u64(),

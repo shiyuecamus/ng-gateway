@@ -1,5 +1,5 @@
 //! Exercise the same tar and descriptor reader that prepares each Linux SDK installation.
-use super::{Layout, Target, CONFIG, INDEX, LAYER, MANIFEST};
+use super::{Layout, Release, Target, CONFIG, INDEX, LAYER, MANIFEST};
 use anyhow::{ensure, Result as AnyhowResult};
 use flate2::{write::GzEncoder, Compression};
 use serde_json::{json, Value};
@@ -194,7 +194,7 @@ fn approved_compressed_layer_must_match_its_uncompressed_rootfs_identity() -> An
 fn every_public_linux_configuration_requires_the_exact_deployment_labels() -> AnyhowResult<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path().canonicalize()?;
-    let expected = super::Release {
+    let expected = Release {
         version: &VERSION.parse()?,
         commit: RELEASE,
         ui: UI,

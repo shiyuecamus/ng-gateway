@@ -1,7 +1,12 @@
 //! One synchronous owner per external command and its operating-system group.
-use super::terminal::{ExitPolicy, ProcessFacts, TerminalState};
+use self::group::Retirement;
+use super::{
+    kafka,
+    terminal::{ExitPolicy, ProcessFacts, TerminalState},
+};
+use crate::{build_artifacts, verify::abi};
 use anyhow::{ensure, Context, Result as AnyhowResult};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use group::Group;
 use rustix::{
     fs::statvfs,
@@ -18,11 +23,11 @@ use signal_hook::{
 use std::{
     env,
     ffi::OsStr,
-    fmt,
+    fmt::{Display, Formatter, Result as FmtResult},
     fs::File,
     io::{Read, Seek, SeekFrom},
-    os::unix::fs::PermissionsExt,
-    os::unix::process::ExitStatusExt,
+    iter,
+    os::unix::{fs::PermissionsExt, process::ExitStatusExt},
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -30,7 +35,7 @@ use std::{
         mpsc::{sync_channel, Receiver, SyncSender, TryRecvError},
         Arc,
     },
-    thread,
+    thread::{self, Builder as ThreadBuilder},
     time::{Duration, Instant},
 };
 use streams::{Log, Output, Streams};
@@ -60,8 +65,8 @@ pub(crate) fn build_jobs() -> &'static str {
 #[derive(Debug)]
 pub(crate) struct Interrupted(pub(crate) i32);
 
-impl fmt::Display for Interrupted {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for Interrupted {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         write!(f, "INTERRUPTED by external signal {}", self.0)
     }
 }
@@ -384,10 +389,7 @@ impl CommandSpec {
     ) -> AnyhowResult<ProcessOutcome> {
         ensure!(
             matches!(self.limit, Output::Logs(LOG_BYTES))
-                && self
-                    .command
-                    .get_args()
-                    .any(|arg| arg == super::kafka::CONSUMER),
+                && self.command.get_args().any(|arg| arg == kafka::CONSUMER),
             "Only the registered Kafka consumer can stream a topic"
         );
         self.limit = Output::KafkaTopic;
@@ -528,7 +530,7 @@ impl CommandSpec {
         });
         self.poll = self.poll.min(Duration::from_millis(25));
         thread::scope(move |scope| {
-            let monitor = thread::Builder::new()
+            let monitor = ThreadBuilder::new()
                 .name("service-retirement".into())
                 .stack_size(2 * 1024 * 1024)
                 .spawn_scoped(scope, move || {
@@ -634,7 +636,7 @@ impl CommandSpec {
             .get_current_dir()
             .context("Missing command directory")?
             .to_owned();
-        let argv = std::iter::once(self.command.get_program())
+        let argv = iter::once(self.command.get_program())
             .chain(self.command.get_args())
             .map(|word: &OsStr| {
                 word.to_str()
@@ -736,7 +738,7 @@ impl CommandSpec {
                     group.retire(&mut streams, completed, self.term_grace, self.kill_grace);
                 (result, retired)
             }
-            Err(reason) => (reason, group::Retirement::default()),
+            Err(reason) => (reason, Retirement::default()),
         };
         let mut cleanup = retirement.cleanup;
         let [log, stderr] = streams.finish().map(|s| {
@@ -851,7 +853,7 @@ impl ProcessOutcome {
             "Missing, interrupted or invalid job process"
         );
         ensure!(
-            self.cwd.is_absolute() && chrono::DateTime::parse_from_rfc3339(&self.at_utc).is_ok(),
+            self.cwd.is_absolute() && DateTime::parse_from_rfc3339(&self.at_utc).is_ok(),
             "Wrong working directory or launch time"
         );
         let stdout = self.log.as_ref().context("Missing worker stdout")?;
@@ -868,7 +870,7 @@ impl ProcessOutcome {
                         .file_name()
                         .is_some_and(|n| n == stem.with_extension(role).as_os_str())
                     && stream.bytes <= LOG_BYTES
-                    && crate::build_artifacts::is_sha256(&stream.sha256),
+                    && build_artifacts::is_sha256(&stream.sha256),
                 "Missing or substituted worker {role}"
             );
         }
@@ -887,7 +889,7 @@ impl ProcessOutcome {
                     && meta.is_file()
                     && meta.len() == stream.bytes
                     && stream.bytes <= LOG_BYTES
-                    && crate::verify::abi::digest(&expected)? == stream.sha256,
+                    && abi::digest(&expected)? == stream.sha256,
                 "Changed original command {extension}"
             );
         }

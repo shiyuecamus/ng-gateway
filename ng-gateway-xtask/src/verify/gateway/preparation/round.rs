@@ -9,7 +9,10 @@ use crate::verify::{
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 const READS: &str = "ng_gateway_southward_point_read_total{";
 
@@ -66,7 +69,7 @@ fn accepted(path: &Path, channel: u64) -> AnyhowResult<u64> {
             return Ok(());
         };
         let (labels, sample) = body.split_once('}').context("Missing counter labels")?;
-        let mut keys = std::collections::BTreeMap::new();
+        let mut keys = BTreeMap::new();
         for pair in labels.split(',') {
             let (key, value) = pair
                 .split_once('=')

@@ -9,11 +9,11 @@ use std::{
     fs::{self, File},
     io::{Read, Write},
     os::unix::fs::symlink,
-    path::Path,
+    path::{Path, PathBuf},
 };
 use zip::{write::SimpleFileOptions, CompressionMethod, DateTime, ZipArchive, ZipWriter};
 
-fn original(name: &str) -> std::path::PathBuf {
+fn original(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/workloads")
         .join(name)

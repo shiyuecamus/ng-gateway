@@ -1,5 +1,8 @@
 //! Keep reference protocols separate from the executable verification and package graphs.
-use self::source::{check, reference, script_name};
+use self::{
+    experiment::Environment,
+    source::{check, reference, script_name},
+};
 use super::{
     checkout::git,
     execution::{CommandSpec, RunContext},
@@ -12,10 +15,11 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
-    io::{BufRead, BufReader, Read},
+    fs::{self, File},
+    io::{self, BufRead, BufReader, Read},
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
+    str,
     time::Duration,
 };
 
@@ -91,7 +95,7 @@ impl Retired {
         ]);
         let result = git.run(&run, &temp.path().join("original"), ids.as_bytes())?;
         result.require_success()?;
-        let mut reader = BufReader::new(fs::File::open(
+        let mut reader = BufReader::new(File::open(
             result.log.context("Missing original sources")?.path,
         )?);
         let mut hashes = BTreeSet::new();
@@ -114,7 +118,7 @@ impl Retired {
             reader.read_exact(&mut delimiter)?;
             ensure!(delimiter == *b"\n", "Original blob delimiter");
             let sha = hash(&raw);
-            let callers = std::str::from_utf8(&raw)?
+            let callers = str::from_utf8(&raw)?
                 .lines()
                 .map(str::trim)
                 .filter(|s| {
@@ -460,9 +464,9 @@ pub(crate) struct Options {
     #[arg(long)]
     exercise: bool,
     #[arg(long, value_enum)]
-    station: Option<experiment::Environment>,
+    station: Option<Environment>,
     #[arg(long, value_enum)]
-    observe: Option<experiment::Environment>,
+    observe: Option<Environment>,
     #[arg(long)]
     pair: Option<PathBuf>,
 }
@@ -470,7 +474,7 @@ pub(crate) struct Options {
 impl Options {
     pub(super) fn run(self) -> AnyhowResult<()> {
         if let Some(mode) = self.station {
-            return receipts::line(&station::execute(mode)?, std::io::stdout().lock());
+            return receipts::line(&station::execute(mode)?, io::stdout().lock());
         }
         let root = workspace_root()?.canonicalize()?;
         if self.exercise {
@@ -483,6 +487,6 @@ impl Options {
         } else {
             inspect(&root)?
         };
-        receipts::line(&result, std::io::stdout().lock())
+        receipts::line(&result, io::stdout().lock())
     }
 }

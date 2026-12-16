@@ -1,6 +1,6 @@
 //! Join independent Git, file inventory and compiler observations before accepting any job.
 use crate::{build_artifacts::is_git_commit, verify::evidence::Fingerprint};
-use anyhow::{ensure, Context, Result as AnyhowResult};
+use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
 use serde_json::Value;
 
 pub(super) const FILES: [(&str, &str); 5] = [
@@ -25,7 +25,7 @@ pub(super) struct Selected<'a> {
 }
 
 impl<'a> TryFrom<&'a Value> for Selected<'a> {
-    type Error = anyhow::Error;
+    type Error = AnyhowError;
 
     fn try_from(current: &'a Value) -> AnyhowResult<Self> {
         let head = current["head"]

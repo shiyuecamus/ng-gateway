@@ -1,6 +1,6 @@
 //! Multiplex the three pipes without blocking on any one producer or consumer.
 use super::LOG_BYTES;
-use crate::verify::abi::digest;
+use crate::verify::{abi::digest, kafka};
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use rustix::{
     event::{poll, PollFd, PollFlags},
@@ -12,7 +12,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions},
-    io::{self, pipe, ErrorKind, PipeReader, PipeWriter, Read, Write},
+    io::{
+        pipe, ErrorKind as StdErrorKind, PipeReader, PipeWriter, Read, Result as StdResult, Write,
+    },
     os::{fd::AsFd, unix::fs::OpenOptionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -33,7 +35,7 @@ impl Output {
                 Ok((bytes, bytes))
             }
             Self::Logs(_) | Self::Private(_) => anyhow::bail!("Invalid command I/O budget"),
-            Self::KafkaTopic => Ok((crate::verify::kafka::TOPIC_BYTES, LOG_BYTES)),
+            Self::KafkaTopic => Ok((kafka::TOPIC_BYTES, LOG_BYTES)),
         }
     }
 }
@@ -49,7 +51,7 @@ pub(crate) struct Log {
 }
 
 /// Only the parent's ends are nonblocking. The child retains normal buffering.
-pub(super) fn nonblocking(fd: &impl AsFd) -> io::Result<()> {
+pub(super) fn nonblocking(fd: &impl AsFd) -> StdResult<()> {
     fcntl_setfl(fd, fcntl_getfl(fd)? | OFlags::NONBLOCK)?;
     Ok(())
 }
@@ -104,7 +106,12 @@ impl Sink {
                 return Ok(false);
             }
             Ok(n) => n,
-            Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    StdErrorKind::Interrupted | StdErrorKind::WouldBlock
+                ) =>
+            {
                 return Ok(false)
             }
             Err(e) => return Err(e.into()),
@@ -201,7 +208,11 @@ impl<'a> Streams<'a> {
                         self.stdin = None;
                     }
                 }
-                Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        StdErrorKind::Interrupted | StdErrorKind::WouldBlock
+                    ) => {}
                 Err(e) => return Err(e).context("Deliver command input"),
             }
         }

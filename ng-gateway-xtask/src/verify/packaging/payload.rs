@@ -5,8 +5,10 @@ use crate::{
     package::{
         native::{ImageKind, Target},
         stage::Kind,
+        version::GatewayVersion,
         xsd,
     },
+    sdk::contract::Contract,
     verify::{
         abi::digest,
         evidence::{decode, valid_hash},
@@ -292,9 +294,8 @@ impl Payload {
                 && select.ui_tree == ui
                 && select.ui_embedded != runtime
                 && select.target.as_deref() == (!runtime).then_some(target.triple())
-                && select.gateway_version
-                    == crate::package::version::GatewayVersion::declared(root)?
-                && crate::sdk::contract::Contract::read(root)?.version == select.sdk_version,
+                && select.gateway_version == GatewayVersion::declared(root)?
+                && Contract::read(root)?.version == select.sdk_version,
             "Wrong build target, UI, SDK or lock"
         );
         let paths = Kind::Full.files(&manifest, target)?;

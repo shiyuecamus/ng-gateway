@@ -4,7 +4,7 @@ use super::{field, GatewayProcess, TestResult};
 use ng_gateway_test_support::peer;
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
-use std::{os::unix::fs::MetadataExt, process::Stdio, time::Duration};
+use std::{error::Error as StdError, os::unix::fs::MetadataExt, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
@@ -64,9 +64,7 @@ impl GatewayProcess {
         })
         .await;
         let status = match observation
-            .map_err(|e| -> Box<dyn std::error::Error> {
-                format!("Quota journal deadline: {e}").into()
-            })
+            .map_err(|e| -> Box<dyn StdError> { format!("Quota journal deadline: {e}").into() })
             .and_then(|result| result)
         {
             Ok(status) => status,

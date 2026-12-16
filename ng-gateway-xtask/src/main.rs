@@ -1,4 +1,9 @@
 #![forbid(unsafe_code)]
+use self::{
+    package::{version::GatewayVersion, Action as PackageAction},
+    sdk::contract::Contract,
+    verify::abi,
+};
 use crate::{
     architecture::compiler_audit,
     sdk::Action,
@@ -45,7 +50,7 @@ enum Commands {
     /// Prepare a pinned XSD backend or a private native package.
     Package {
         #[command(subcommand)]
-        command: package::Action,
+        command: PackageAction,
     },
     /// Validate engineering, system, deployment and performance contracts.
     Verify {
@@ -611,14 +616,14 @@ fn build_command(args: BuildCommandArgs<'_>) -> AnyhowResult<()> {
         if let Some(tree) = ui_tree {
             let verified = UiArtifactStore::new(ui_store, UiBuildLimits::from_environment()?)?
                 .object(tree.parse()?)?;
-            let sdk = sdk::contract::Contract::read(&workspace_root)?;
+            let sdk = Contract::read(&workspace_root)?;
             output.manifest.package = Some(PackageInputs {
                 target: extract_target_triple(&cargo_args),
                 packages,
                 ui_tree: verified.id.to_string(),
                 ui_embedded: output.embedded_ui,
-                cargo_lock_sha256: verify::abi::digest(&workspace_root.join("Cargo.lock"))?,
-                gateway_version: package::version::GatewayVersion::declared(&workspace_root)?,
+                cargo_lock_sha256: abi::digest(&workspace_root.join("Cargo.lock"))?,
+                gateway_version: GatewayVersion::declared(&workspace_root)?,
                 sdk_version: sdk.version,
             });
         }

@@ -3,7 +3,7 @@ use anyhow::{bail, ensure, Result as AnyhowResult};
 use std::{
     env,
     ffi::OsString,
-    io::{self, ErrorKind, Read, Write},
+    io::{self, ErrorKind as StdErrorKind, Read, Write},
     path::Path,
     process::ExitCode,
     thread,
@@ -57,7 +57,7 @@ pub(super) fn run(arguments: impl Iterator<Item = OsString>) -> AnyhowResult<Exi
             let mut diagnostic = io::stdout().lock();
             for _ in 0..128 {
                 if let Err(error) = diagnostic.write_all(&[b'x'; 8192]) {
-                    if error.kind() == ErrorKind::BrokenPipe {
+                    if error.kind() == StdErrorKind::BrokenPipe {
                         break;
                     }
                     return Err(error.into());

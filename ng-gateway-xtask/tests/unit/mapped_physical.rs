@@ -2,13 +2,13 @@
 use super::{Pause, RangeCut, Reply, Scans};
 use anyhow::Result as AnyhowResult;
 use serde_json::{json, Value};
-use std::fs;
+use std::{fs, path::Path};
 
 fn frame(address: u32, count: u32, read: u64) -> Value {
     json!({"function":3,"unit":1,"address":address,"quantityOrValue":count,"reads":read,"writes":0,"atNs":read*13})
 }
 
-fn trace(file: &std::path::Path, frames: &[Value]) -> AnyhowResult<()> {
+fn trace(file: &Path, frames: &[Value]) -> AnyhowResult<()> {
     let mut bytes = String::from("{\"mode\":\"tcp\",\"library\":\"3.2.0\",\"port\":20901}\n");
     for row in frames {
         bytes += &format!("{row}\n");

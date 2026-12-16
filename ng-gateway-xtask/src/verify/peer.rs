@@ -9,8 +9,8 @@ use crate::package::native::{ImageKind, Target};
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde_json::{json, Value};
 use std::{
-    fs::{self, File},
-    io::Seek,
+    fs::{self, File, Permissions},
+    io::{self, Seek},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
@@ -100,8 +100,8 @@ impl Peer {
         let mut built = File::open(&executable)?;
         Target::host()?.verify(&mut built, ImageKind::Program)?;
         built.rewind()?;
-        std::io::copy(&mut built, &mut file)?;
-        file.set_permissions(fs::Permissions::from_mode(0o500))?;
+        io::copy(&mut built, &mut file)?;
+        file.set_permissions(Permissions::from_mode(0o500))?;
         file.sync_all()?;
         ensure!(
             digest(&executable)? == sha256 && digest(&path)? == sha256,

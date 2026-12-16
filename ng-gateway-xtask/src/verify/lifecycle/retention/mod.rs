@@ -298,5 +298,5 @@ pub(super) fn verify(record: &Value) -> AnyhowResult<()> {
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/runtime_retention.rs"]
+#[path = "../../../../tests/unit/runtime_retention.rs"]
 mod tests;

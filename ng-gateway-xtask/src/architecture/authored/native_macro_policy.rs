@@ -232,6 +232,10 @@ impl Report {
 
     pub(super) fn has_pending_expansions(&self) -> bool {
         !self.pending.is_empty()
+            || self
+                .test
+                .as_ref()
+                .is_none_or(NativeMacroTestReport::incomplete)
     }
 }
 

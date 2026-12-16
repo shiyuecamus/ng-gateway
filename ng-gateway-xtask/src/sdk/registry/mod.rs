@@ -1,6 +1,7 @@
 //! Convert Cargo's staging index to an anonymous, read-only four-package source.
 use super::{
     archive::{graph::Edge, Archives},
+    consumers::Role,
     contract::{SdkVersion, PACKAGES},
 };
 use crate::{
@@ -13,7 +14,7 @@ use crate::{
         terminal::{ExitPolicy, ProcessFacts, TerminalState},
     },
 };
-use anyhow::{ensure, Context, Result as AnyhowResult};
+use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -23,7 +24,7 @@ use std::{
     io::{Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::Path,
-    thread,
+    str, thread,
     time::{Duration, Instant},
 };
 
@@ -112,7 +113,7 @@ impl Receipt {
         version: &str,
         archives: &BTreeMap<String, String>,
         peer: &str,
-        clients: &[super::consumers::Role],
+        clients: &[Role],
     ) -> AnyhowResult<String> {
         ensure!(
             !clients.is_empty()
@@ -196,7 +197,7 @@ struct StagedDependency {
 }
 
 impl TryFrom<&StagedDependency> for Edge {
-    type Error = anyhow::Error;
+    type Error = AnyhowError;
     fn try_from(input: &StagedDependency) -> AnyhowResult<Self> {
         let features = input.features.iter().cloned().collect::<BTreeSet<_>>();
         ensure!(
@@ -284,7 +285,7 @@ impl Archives {
             );
             let raw = read_member(&staged.join("index/ng/-g").join(name), 1024 * 1024)?;
             let mut selected = None;
-            for line in std::str::from_utf8(&raw)?.lines() {
+            for line in str::from_utf8(&raw)?.lines() {
                 let row: StagedPackage = decode(line.as_bytes())
                     .with_context(|| format!("Decode Cargo staging index for {name}"))?;
                 ensure!(row.name == name, "Invalid staged index entry");
