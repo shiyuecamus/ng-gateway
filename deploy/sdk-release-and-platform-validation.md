@@ -61,6 +61,14 @@ Homebrew 下载路径使用原始 Git 标签，Formula 的版本、文件名和�
 
 ## SDK 0.5.0 发版流程
 
+### Linux x64 的指令集兼容性
+
+本次参考宿主的 `rand` 启用了 `chacha20` 的 `rng` 特性。Rust 的 `x86_64-unknown-linux-gnu` 默认目标支持 SSE2，不能假定存在 SSE4.1。`chacha20 0.10.0` 的 SSE2 路径调用了[要求 SSE4.1 的函数](https://doc.rust-lang.org/core/arch/x86_64/fn._mm_extract_epi32.html)。根锁已采用[上游修复](https://github.com/RustCrypto/stream-ciphers/pull/580)所在的 `0.10.2`。即使一次优化构建能在模拟器上运行，也须核对[调用所需的目标特性](https://doc.rust-lang.org/reference/attributes/codegen.html#the-target_feature-attribute)。
+
+升级时用 `rustc --print cfg --target x86_64-unknown-linux-gnu` 确认默认指令集，再用 `cargo tree --locked --offline --target x86_64-unknown-linux-gnu -p ng-gateway-bin -e normal,build -i chacha20` 核对实际依赖来源。分别记录参考宿主的根锁、归档内锁和仓外消费者独立解析的锁。上游撤回的版本仍可能存在于已有锁中，[新解析的依赖图](https://doc.rust-lang.org/cargo/reference/resolver.html#yanked-versions)需单独验证。
+
+### 发行凭据
+
 维护者核对四个包的 owner 和发布权限。需要补配时，在 crates.io 为这四个包创建限时 Token，在自己的终端交互执行 `cargo login --registry crates-io`，或配置 GitHub Actions Trusted Publishing。[SDK owner](https://crates.io/api/v1/crates/ng-gateway-sdk/owners) · [创建 crates.io Token](https://crates.io/settings/tokens) · [Trusted Publishing](https://crates.io/docs/trusted-publishing)
 
 Docker Hub 使用对 `shiyuecamus/ng-gateway` 有推送权的身份。本机可通过 `docker login --username shiyuecamus` 交互输入读写 Token。使用 Actions 时，在仓库 `Settings → Secrets and variables → Actions` 核对 `DOCKERHUB_USERNAME` 和 `DOCKERHUB_TOKEN`。凭据留在凭据提供器或 Secrets 中，交接只记录账号、用途和已配置状态。[Docker Hub 仓库](https://hub.docker.com/r/shiyuecamus/ng-gateway) · [Docker 访问令牌](https://docs.docker.com/security/access-tokens/)

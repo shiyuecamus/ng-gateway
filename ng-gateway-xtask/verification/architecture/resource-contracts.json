@@ -1,7 +1,7 @@
 {
   "suite": "foundation",
   "schema_version": 3,
-  "cargo_lock_sha256": "4059b5cdba2889751dea9865c345f86965affd2864f820da91893d6200c7bf10",
+  "cargo_lock_sha256": "ddcad5c8c6b3f139a7be37ca41f1d8cdc6e33d1696cbabe347ddfdf8093103d0",
   "sites": [
     {
       "file": "ng-gateway-core/src/northward/extension/mod.rs",
