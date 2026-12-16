@@ -107,7 +107,7 @@ mkdir -p "${root}/certs"
 mkdir -p "${root}/pki/own" "${root}/pki/private"
 
 # Default config for Homebrew (embedded UI mode)
-cp -f "${HB_DIR}/resources/gateway.toml" "${root}/gateway.toml"
+install -m 0644 "${HB_DIR}/resources/gateway.toml" "${root}/gateway.toml"
 
 echo "[pack] tar.gz"
 cd "$workdir"

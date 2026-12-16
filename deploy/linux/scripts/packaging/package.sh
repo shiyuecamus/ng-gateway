@@ -62,7 +62,8 @@ for format in "${formats[@]}"; do
   dir="$work/$format"
   mkdir -p "$dir/rootfs" "$dir/hooks"
   [[ "$(sha256sum -- "$snapshot")" == "$hash" ]]
-  tar -C "$dir/rootfs" -xf "$snapshot"
+  # Restore the exact modes from our private, verified snapshot for both packagers.
+  tar -C "$dir/rootfs" --same-permissions -xf "$snapshot"
   payload="$dir/rootfs/opt/ng-gateway"
   bash "$payload/scripts/verify-builtin.sh" --package-only "$payload"
   diff -qr "$work/source" "$dir/rootfs"

@@ -85,45 +85,18 @@ mkdir -p "${opt_dir}/data"
 # /opt and /etc, which causes "not empty" warnings on purge.
 
 echo "[stage] default config"
-linux_cfg="${REPO_ROOT}/deploy/linux/resources/gateway.toml"
-repo_cfg="${REPO_ROOT}/gateway.toml"
-if [[ -f "${linux_cfg}" ]]; then
-  cp -f "${linux_cfg}" "${opt_dir}/gateway.toml"
-elif [[ -f "${repo_cfg}" ]]; then
-  cp -f "${repo_cfg}" "${opt_dir}/gateway.toml"
-else
-  echo "error: default config not found: ${linux_cfg} or ${repo_cfg}"
-  exit 1
-fi
+install -m 0644 "${REPO_ROOT}/deploy/linux/resources/gateway.toml" "${opt_dir}/gateway.toml"
 
-# Runtime scripts required by postinstall/systemd on the installed device.
+# These are public package inputs. A private checkout must not change the installed modes.
 echo "[stage] runtime scripts"
-mkdir -p "${opt_dir}/systemd" "${opt_dir}/scripts"
-install -m 0644 "${REPO_ROOT}/deploy/linux/systemd/ng-gateway-ap-bootstrap.service" \
-  "${opt_dir}/systemd/ng-gateway-ap-bootstrap.service"
-for unit in ng-gateway-ap-setup.service ng-gateway-hostapd.service ng-gateway-dnsmasq.service ng-gateway-ap-auto.service ng-gateway-first-boot.service ng-gateway-installation.service; do
-  src="${REPO_ROOT}/deploy/linux/systemd/${unit}"
-  if [[ -f "$src" ]]; then
-    cp -f "$src" "${opt_dir}/systemd/${unit}"
-  fi
+install -d -m 0755 "${opt_dir}/systemd" "${opt_dir}/scripts"
+for unit in ng-gateway.service ng-gateway-{ap-bootstrap,ap-setup,hostapd,dnsmasq,ap-auto,first-boot,installation}.service; do
+  install -m 0644 "${REPO_ROOT}/deploy/linux/systemd/${unit}" "${opt_dir}/systemd/${unit}"
 done
-cp -f "${REPO_ROOT}/deploy/linux/scripts/shared/_common.sh" "${opt_dir}/scripts/_common.sh"
-chmod +x "${opt_dir}/scripts/_common.sh"
-install -m 0755 "${REPO_ROOT}/deploy/linux/scripts/runtime/verify-builtin.sh" "${opt_dir}/scripts/verify-builtin.sh"
-install -m 0755 "${REPO_ROOT}/deploy/linux/scripts/runtime/initialize-config.sh" "${opt_dir}/scripts/initialize-config.sh"
-for script in init-network.sh ap-setup.sh ap-teardown.sh ap-auto-provision.sh first-boot-resize.sh verify-image.sh; do
-  src="${REPO_ROOT}/deploy/linux/scripts/runtime/${script}"
-  if [[ -f "$src" ]]; then
-    cp -f "$src" "${opt_dir}/scripts/${script}"
-    chmod +x "${opt_dir}/scripts/${script}"
-  fi
+install -m 0755 "${REPO_ROOT}/deploy/linux/scripts/shared/_common.sh" "${opt_dir}/scripts/_common.sh"
+for script in verify-builtin.sh initialize-config.sh init-network.sh ap-setup.sh ap-teardown.sh ap-auto-provision.sh first-boot-resize.sh verify-image.sh; do
+  install -m 0755 "${REPO_ROOT}/deploy/linux/scripts/runtime/${script}" "${opt_dir}/scripts/${script}"
 done
-
-# ng-gateway main service unit (always deployed).
-main_unit="${REPO_ROOT}/deploy/linux/systemd/ng-gateway.service"
-if [[ -f "$main_unit" ]]; then
-  cp -f "$main_unit" "${opt_dir}/systemd/ng-gateway.service"
-fi
 
 mv "${opt_dir}" "${opt_root}/"
 echo "[ok] staged rootfs at: ${ROOTFS_DIR}"

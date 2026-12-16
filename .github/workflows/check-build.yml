@@ -787,6 +787,8 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
+          # A private build must still install each public payload member with its specified mode.
+          umask 077
           output="$RUNNER_TEMP/package-inputs/$TARGET"
           mkdir -p "$output"
           cargo xtask verify package-target --target "$TARGET" --output "$output"
