@@ -769,18 +769,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake clang libclang-dev libpcap-dev libudev-dev libsasl2-dev protobuf-compiler
-          case "$(uname -m)" in
-            aarch64) arch=arm64; checksum=2264e8d533184df26f4b94fd0ee538b860ff9c1b0d0ff592acd7191f2b677e46 ;;
-            x86_64) arch=x86_64; checksum=c9dbdb62bece673053f8a5a002fc26e392b16f239ee23970a0dba506d967dbbd ;;
-            *) exit 1 ;;
-          esac
-          folder="$(mktemp -d "$RUNNER_TEMP/packager.XXXXXXXX")"
-          name="nfpm_2.44.1_Linux_${arch}.tar.gz"
-          curl --proto '=https' --proto-redir '=https' --max-time 90 -fsSL "https://github.com/goreleaser/nfpm/releases/download/v2.44.1/$name" -o "$folder/nfpm.tar.gz"
-          printf '%s  %s\n' "$checksum" "$folder/nfpm.tar.gz" | sha256sum -c -
-          tar -xzf "$folder/nfpm.tar.gz" -C "$folder" nfpm
-          echo "$folder" >> "$GITHUB_PATH"
+          sudo apt-get install -y --no-install-recommends cmake clang libclang-dev libpcap-dev libudev-dev libsasl2-dev protobuf-compiler curl jq rpm rpm2cpio
       - name: Build and exercise the packages without publication credentials
         id: seal
         env:

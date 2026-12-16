@@ -68,6 +68,8 @@ deploy/linux/
 
 ### 打包
 
+在 Linux 构建机上安装 `curl`、`jq` 和 GNU tar。生成 RPM 还需要 `rpm` 和 `rpm2cpio`。打包入口为本次作业准备经过核验的 nFPM，无须全局安装 Go 或 nFPM。离线环境可用 `NFPM_SOURCE_ARCHIVE` 指定[官方发布页](https://github.com/goreleaser/nfpm/releases)上的原始 Linux 压缩包。交叉构建时按**构建机**选工具包，按 `TARGET_TRIPLE` 选网关产物。两者可以使用不同的 CPU 架构。
+
 ```bash
 # 同架构的两个包从一次构建产生
 TARGET_TRIPLE=aarch64-unknown-linux-gnu bash deploy/linux/scripts/packaging/package.sh --format both
@@ -131,8 +133,9 @@ bash deploy/linux/scripts/factory/flash-image.sh --help
 ### `.deb` / `.rpm` 生成
 
 ```text
-release-publish.yml
+check-build.yml / release-publish.yml
   └─ deploy/linux/scripts/packaging/package.sh
+      ├─ cargo xtask package nfpm
       ├─ deploy/linux/scripts/packaging/stage-rootfs.sh
       ├─ deploy/linux/scripts/packaging/render-nfpm-config.sh
       ├─ nfpm/*.tmpl
@@ -140,6 +143,14 @@ release-publish.yml
       ├─ deploy/linux/scripts/hooks/preremove.sh
       └─ deploy/linux/scripts/hooks/postremove.sh
 ```
+
+#### 复核或升级打包器
+
+[nFPM 工具选择](../../ng-gateway-xtask/src/package/nfpm.rs)统一维护发行版本和两个 Linux 宿主归档的 SHA-256。在线下载和离线读取都在解压前核验同一份字节，再校验唯一的 `nfpm` 可执行文件及其 ELF 架构。指定归档不合格时直接退出。构建结束后随私有目录回收该程序。
+
+升级时将发布页的资产摘要和官方 `checksums.txt` 逐文件对照，用同一份安装载荷比较两个版本生成的包头、依赖、文件权限、内容和安装钩子。在隔离目标中检查实际安装、重启、重装和移除，确认配置和数据库按约定保留。已有工具产生的历史包保持原样。
+
+旧版 nFPM 2.44.1 使用的 [rpmpack](https://github.com/google/rpmpack/blob/v0.7.1/rpm.go) 以各文件正文的字节和填写归档长度。[RPM 4.18 的转换器](https://github.com/rpm-software-management/rpm/blob/rpm-4.18.0-release/rpm2cpio.c)按整个解压流判断成功，字节数还包括 CPIO 头、路径、填充和尾记录。[nFPM 2.48.0 更换了 RPM 实现](https://github.com/goreleaser/nfpm/releases/tag/v2.48.0)。打包入口在公开输出文件前要求 `rpm2cpio` 正常退出，且实际流长度等于 RPM 头中的 `LONGARCHIVESIZE`。
 
 ### `stage-rootfs.sh` 负责什么
 

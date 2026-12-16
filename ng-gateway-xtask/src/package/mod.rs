@@ -11,6 +11,7 @@ use std::{
 };
 
 pub(crate) mod native;
+mod nfpm;
 pub(crate) mod stage;
 pub(crate) mod version;
 pub(crate) mod xsd;
@@ -30,6 +31,14 @@ pub(crate) enum Action {
     },
     /// Stage the immutable output of a single locked release build.
     Stage(Stage),
+    /// Prepare the verified Linux host packager in a private directory.
+    Nfpm {
+        #[arg(long)]
+        output: PathBuf,
+        /// Use an offline copy of the official archive for this build host.
+        #[arg(long)]
+        source_archive: Option<PathBuf>,
+    },
     /// Build and validate the pinned libxml2 backend for one explicit target.
     Xsd {
         #[arg(long, value_enum)]
@@ -59,6 +68,10 @@ impl Action {
                 Ok(())
             }
             Self::Stage(stage) => stage.publish(&run),
+            Self::Nfpm {
+                output,
+                source_archive,
+            } => nfpm::install(&run, &output, source_archive.as_deref()),
             Self::Xsd {
                 target,
                 output,

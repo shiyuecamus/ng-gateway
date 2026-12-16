@@ -76,6 +76,7 @@ fn packager(root: &Path, work: &Path) -> AnyhowResult<CommandSpec> {
         "RUSTUP_HOME",
         "RUSTUP_TOOLCHAIN",
         "CARGO_NET_OFFLINE",
+        "NFPM_SOURCE_ARCHIVE",
         "XSD_VALIDATOR_SOURCE_ARCHIVE",
         "XSD_VALIDATOR_CMAKE_TOOLCHAIN",
         "PROTOC",

@@ -47,6 +47,15 @@ for format in "${formats[@]}"; do
   fi
 done
 
+# Select the build host independently of the package target, including for cross builds.
+prepare=(package nfpm --output "$work/tools")
+if [[ -n "${NFPM_SOURCE_ARCHIVE:-}" ]]; then
+  prepare+=(--source-archive "$NFPM_SOURCE_ARCHIVE")
+fi
+(cd "$REPO_ROOT" && cargo run --quiet --locked -p ng-gateway-xtask -- "${prepare[@]}")
+packager="$work/tools/nfpm"
+"$packager" --version
+
 # Only the fresh root created here is eligible. Never import an arbitrary staging path.
 mkdir "$work/source"
 ROOTFS_DIR="$work/source" PROFILE=release bash "$SCRIPT_DIR/stage-rootfs.sh"
@@ -78,8 +87,20 @@ for format in "${formats[@]}"; do
       SYSTEMD_UNIT=rootfs/opt/ng-gateway/systemd/ng-gateway.service \
       POSTINSTALL=hooks/postinstall.sh PREREMOVE=hooks/preremove.sh POSTREMOVE=hooks/postremove.sh \
       bash "$SCRIPT_DIR/render-nfpm-config.sh"
-    nfpm package -f nfpm.yaml -p "$format" -t "$work/$pkg"
+    "$packager" package -f nfpm.yaml -p "$format" -t "$work/$pkg"
   )
+  if [[ "$format" == rpm ]]; then
+    # LONGARCHIVESIZE includes the CPIO headers, filenames, padding and trailer.
+    declared="$(rpm -qp --qf '%{LONGARCHIVESIZE}' "$work/$pkg")"
+    if ! actual="$(rpm2cpio "$work/$pkg" | wc -c)"; then
+      echo "error: rpm2cpio rejected $pkg (declared $declared bytes, streamed $actual)" >&2
+      exit 1
+    fi
+    if [[ ! "$declared" =~ ^[1-9][0-9]*$ || "$actual" != "$declared" ]]; then
+      echo "error: $pkg declares $declared archive bytes but contains $actual" >&2
+      exit 1
+    fi
+  fi
   diff -qr "$work/source" "$dir/rootfs"
   [[ "$(sha256sum -- "$snapshot")" == "$hash" ]]
 done

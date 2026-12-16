@@ -51,6 +51,8 @@ cargo xtask verify abi
 
 Homebrew 下载路径使用原始 Git 标签，Formula 的版本、文件名和两种架构的 SHA-256 从实际 tarball 得到。Helm `version` 标识 chart，`appVersion` 标识默认应用镜像，两者可独立演进。更新产品时同步核对 `appVersion`，chart 的内容或安装行为变化时另行提升 `version`。离线打包只改临时副本中的镜像配置。用 `helm show chart` 及 `helm template` 核对元数据和最终渲染的镜像。用 `dpkg-deb -f "$deb_file" Version` 与 `rpm -qp --qf '%{VERSION}-%{RELEASE}\n' "$rpm_file"` 读取实际包头，再用包管理器验证 `rc.2 < rc.10 < 稳定版 < 下一补丁版`。[Helm Chart](https://helm.sh/docs/topics/charts/) · [仓库 Chart](helm/ng-gateway/Chart.yaml) · [镜像渲染](helm/ng-gateway/templates/_helpers.tpl) · [nFPM 版本字段](https://nfpm.goreleaser.com/docs/configuration/)
 
+Linux 资格与产品发布都由同一个[打包入口](linux/scripts/packaging/package.sh)取得构建宿主对应的 nFPM。按[打包器升级步骤](linux/README.md#复核或升级打包器)复核上游归档、实际包头、RPM 解压流长度和安装钩子。打包器升级会改变制品身份，已公开的旧包不得覆盖。
+
 ### 断点续发与升级验收
 
 - **产品作业。** [发布工作流](../.github/workflows/release-publish.yml)只响应 GitHub Release 的 `published` 事件。先在隔离环境核对候选，不在普通推送或 PR 上传。事件标签、提交、预发布标记和 Cargo 版本必须一致。已有附件、被占用的 OCI 或 chart 目的地、无法判明的远端响应都会中止本次自动写入。稳定 Homebrew tap 只接受稳定版。产品作业不写 `latest`。若某项已公开，先保留原件并按下条逐一确认，禁止原样重跑发布作业。

@@ -10,7 +10,6 @@ permissions:
 env:
   RELEASE_TAG: ${{ github.event.release.tag_name }}
   REPO: ${{ github.repository }}
-  NFPM_VERSION: v2.44.1
 
 concurrency:
   group: gateway-product-publication
@@ -338,7 +337,7 @@ jobs:
           TARGET_TRIPLE: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          packages=(cmake curl protobuf-compiler)
+          packages=(cmake curl jq protobuf-compiler rpm rpm2cpio)
           if [[ "$TARGET_TRIPLE" == "aarch64-unknown-linux-gnu" ]]; then
             packages+=(gcc-aarch64-linux-gnu libc6-dev-arm64-cross)
             toolchain="${RUNNER_TEMP}/xsd-aarch64-linux-gnu.cmake"
@@ -363,18 +362,6 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: cross
-
-      - name: Setup Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: stable
-
-      - name: Install nfpm
-        run: |
-          set -euo pipefail
-          go install "github.com/goreleaser/nfpm/v2/cmd/nfpm@${NFPM_VERSION}"
-          echo "${HOME}/go/bin" >> "${GITHUB_PATH}"
-          nfpm --version
 
       - name: Stage the target once and package both distributions
         env:
