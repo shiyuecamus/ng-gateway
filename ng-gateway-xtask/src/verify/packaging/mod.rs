@@ -19,8 +19,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env,
-    fs::{self, File},
+    env, fs,
     path::{self, Path, PathBuf},
     time::Duration,
 };
@@ -41,7 +40,7 @@ enum Artifact {
     Runtime,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Package {
     format: Artifact,
@@ -52,7 +51,7 @@ struct Package {
     validation: Value,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Report {
     schema_version: u32,
@@ -323,7 +322,7 @@ pub(super) fn aggregate(root: &Path, identity: &Value, directory: &Path) -> Anyh
             Target::ALL.iter().any(|t| t.triple() == name) && path.read_dir()?.count() == 1,
             "Unexpected or incomplete platform input {name}"
         );
-        let raw = path.join("result.json");
+        let raw = path.join(receipts::PLATFORM_RESULT);
         let meta = raw.symlink_metadata()?;
         ensure!(
             meta.is_file() && meta.len() <= receipts::SUMMARY_LIMIT && raw.canonicalize()? == raw,
@@ -390,15 +389,25 @@ pub(super) fn run(target: Target, output: PathBuf) -> AnyhowResult<()> {
     let root = workspace_root()?;
     let run = RunContext::install()?;
     let identity = ci::identity(&root)?;
-    let product = GatewayVersion::resolve(&root, &run)?;
-    let output = path::absolute(output)?;
-    ensure!(
-        output.is_dir() && output.canonicalize()? == output && output.read_dir()?.next().is_none(),
-        "Expected an empty, canonical platform result directory"
+    let report = receipts::single_result(&path::absolute(output)?, || {
+        capture(&root, &run, &identity, target)
+    })?;
+    report.verify(&root, &identity, target)?;
+    println!(
+        "{} verified: {} deliverables",
+        target.triple(),
+        report.packages.len()
     );
-    let lock = File::open(&output)?;
-    lock.try_lock()
-        .context("Another platform result writer is active")?;
+    Ok(())
+}
+
+fn capture(
+    root: &Path,
+    run: &RunContext,
+    identity: &Value,
+    target: Target,
+) -> AnyhowResult<Report> {
+    let product = GatewayVersion::resolve(root, run)?;
     let current = env::current_exe()?;
     let verifier = digest(&current)?;
     let store = root.join("ng-gateway-web/ui-dist");
@@ -412,7 +421,7 @@ pub(super) fn run(target: Target, output: PathBuf) -> AnyhowResult<()> {
     let scratch = Scratch::new(&target_dir)?;
     let inspected = (|| -> AnyhowResult<Report> {
         let work = scratch.capture("package")?;
-        let uname = checked_command(&root, &work, &run, "uname", &["-sm"])?;
+        let uname = checked_command(root, &work, run, "uname", &["-sm"])?;
         ensure!(
             uname == host_name(target),
             "Different target execution architecture: {uname}"
@@ -427,9 +436,9 @@ pub(super) fn run(target: Target, output: PathBuf) -> AnyhowResult<()> {
             })
         } else {
             let state = checked_command(
-                &root,
+                root,
                 &work,
-                &run,
+                run,
                 "sysctl",
                 &["-in", "sysctl.proc_translated"],
             )?;
@@ -440,10 +449,10 @@ pub(super) fn run(target: Target, output: PathBuf) -> AnyhowResult<()> {
             state == "1"
         };
         let packages = if target.linux() {
-            linux::capture(&root, &work, target, &tree, &index, &run, &product)?
+            linux::capture(root, &work, target, &tree, &index, run, &product)?
         } else {
             vec![homebrew::capture(
-                &root, &work, target, &tree, &index, &run, &product,
+                root, &work, target, &tree, &index, run, &product,
             )?]
         };
         Ok(Report {
@@ -473,19 +482,10 @@ pub(super) fn run(target: Target, output: PathBuf) -> AnyhowResult<()> {
     };
     report.resources_retired = true;
     ensure!(
-        digest(&current)? == verifier && ci::identity(&root)? == identity,
+        digest(&current)? == verifier && ci::identity(root)? == *identity,
         "Platform sources or verifier changed"
     );
-    report.verify(&root, &identity, target)?;
+    report.verify(root, identity, target)?;
     run.check_active()?;
-    let path = output.join("result.json");
-    receipts::terminal(&path, &serde_json::to_value(&report)?)?;
-    let readback: Report = read_json(&path)?;
-    readback.verify(&root, &identity, target)?;
-    println!(
-        "{} verified: {} deliverables",
-        target.triple(),
-        report.packages.len()
-    );
-    Ok(())
+    Ok(report)
 }

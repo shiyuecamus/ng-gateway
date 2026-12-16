@@ -1,11 +1,11 @@
 //! Serialize immutable terminals and two-generation display summaries on the same volume.
-use super::evidence::decode;
+use super::evidence::{decode, read_json};
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use rustix::{
     fs::{openat, renameat, renameat_with, unlinkat, AtFlags, Mode, OFlags, RenameFlags},
     io::Errno,
 };
-use serde::Serialize;
+use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
 use std::{
     ffi::OsStr,
@@ -17,6 +17,7 @@ use std::{
 use uuid::Uuid;
 
 pub(crate) const SUMMARY_LIMIT: u64 = 20 * 1024 * 1024;
+pub(super) const PLATFORM_RESULT: &str = "result.json";
 
 /// Reject oversized input as it is written. The temporary file is never a terminal.
 struct Staging<'a> {
@@ -130,75 +131,127 @@ impl<'a> Staging<'a> {
     }
 }
 
-/// Save a finite typed record. Only the two existing rolling names allow replacement.
-fn write_record(path: &Path, row: &impl Serialize) -> AnyhowResult<()> {
-    let parent = path.parent().context("Missing result directory")?;
-    let name = path.file_name().context("Missing result name")?;
+fn open_directory(parent: &Path) -> AnyhowResult<File> {
     ensure!(
         parent.canonicalize()? == parent,
         "Redirected result directory"
     );
-    let directory = OpenOptions::new()
+    OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(parent)?;
-    publish_in(directory, name, row)
+        .open(parent)
+        .with_context(|| format!("Open result directory {}", parent.display()))
 }
 
-fn publish_in(directory: File, name: &OsStr, row: &impl Serialize) -> AnyhowResult<()> {
+/// One owner holds the directory through capture, atomic publication and any readback.
+fn locked<T>(directory: File, write: impl FnOnce(&File) -> AnyhowResult<T>) -> AnyhowResult<T> {
     directory.try_lock().context("Result directory is busy")?;
     // The lock belongs to the open file description. A concurrent spawn can
     // retain a duplicate until exec, so closing this descriptor is insufficient.
-    let published = Staging::create(&directory).and_then(|mut staging| {
-        let result = (|| -> AnyhowResult<()> {
-            {
-                let mut stream = BufWriter::new(&mut staging.file);
-                serde_json::to_writer(&mut stream, row)?;
-                stream.flush()?;
-            }
-            staging.seal()?;
-            let previous = match name.to_str() {
-                Some("current-results.json") => Some("previous-results.json"),
-                Some("current-summary.json") => Some("previous-summary.json"),
-                _ => None,
-            };
-            if let Some(previous) = previous {
-                let old = openat(
-                    &directory,
-                    name,
-                    OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW,
-                    Mode::empty(),
-                );
-                match old {
-                    Ok(fd) => {
-                        let old = File::from(fd);
-                        ensure!(
-                            old.metadata()?.is_file() && old.metadata()?.len() <= SUMMARY_LIMIT,
-                            "Invalid current summary"
-                        );
-                        let mut backup = Staging::create(&directory)?;
-                        let result = (|| -> AnyhowResult<()> {
-                            io::copy(&mut old.take(SUMMARY_LIMIT + 1), &mut backup.file)?;
-                            backup.seal()?;
-                            backup.publish(OsStr::new(previous), true)
-                        })();
-                        backup.finish(result)?;
-                    }
-                    Err(Errno::NOENT) => {}
-                    Err(error) => return Err(error.into()),
-                }
-            }
-            staging.publish(name, previous.is_some())
-        })();
-        staging.finish(result)
-    });
+    let published = write(&directory);
     match (published, directory.unlock()) {
         (result, Ok(())) => result,
-        (Ok(()), Err(error)) => Err(error).context("Release result directory lock"),
+        (Ok(_), Err(error)) => Err(error).context("Release result directory lock"),
         (Err(original), Err(unlock)) => {
             Err(original).context(format!("Could not release result directory lock: {unlock}"))
         }
     }
+}
+
+/// Only the two existing rolling names allow replacement.
+fn publish_locked(directory: &File, name: &OsStr, row: &impl Serialize) -> AnyhowResult<()> {
+    let mut staging = Staging::create(directory)?;
+    let result = (|| -> AnyhowResult<()> {
+        {
+            let mut stream = BufWriter::new(&mut staging.file);
+            serde_json::to_writer(&mut stream, row)?;
+            stream.flush()?;
+        }
+        staging.seal()?;
+        let previous = match name.to_str() {
+            Some("current-results.json") => Some("previous-results.json"),
+            Some("current-summary.json") => Some("previous-summary.json"),
+            _ => None,
+        };
+        if let Some(previous) = previous {
+            let old = openat(
+                directory,
+                name,
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW,
+                Mode::empty(),
+            );
+            match old {
+                Ok(fd) => {
+                    let old = File::from(fd);
+                    ensure!(
+                        old.metadata()?.is_file() && old.metadata()?.len() <= SUMMARY_LIMIT,
+                        "Invalid current summary"
+                    );
+                    let mut backup = Staging::create(directory)?;
+                    let result = (|| -> AnyhowResult<()> {
+                        io::copy(&mut old.take(SUMMARY_LIMIT + 1), &mut backup.file)?;
+                        backup.seal()?;
+                        backup.publish(OsStr::new(previous), true)
+                    })();
+                    backup.finish(result)?;
+                }
+                Err(Errno::NOENT) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        staging.publish(name, previous.is_some())
+    })();
+    staging.finish(result)
+}
+
+/// Capture one installation result in its exclusively reserved directory.
+pub(super) fn single_result<T: Serialize + DeserializeOwned + PartialEq>(
+    output: &Path,
+    capture: impl FnOnce() -> AnyhowResult<T>,
+) -> AnyhowResult<T> {
+    locked(open_directory(output)?, |directory| {
+        let original = directory.metadata()?;
+        let check_directory = || -> AnyhowResult<()> {
+            let current = output.symlink_metadata()?;
+            ensure!(
+                current.is_dir()
+                    && output.canonicalize()? == output
+                    && (current.dev(), current.ino()) == (original.dev(), original.ino()),
+                "Platform result directory changed during capture"
+            );
+            Ok(())
+        };
+        let require_empty = || -> AnyhowResult<()> {
+            check_directory()?;
+            ensure!(
+                output.read_dir()?.next().is_none(),
+                "Expected an empty platform result directory"
+            );
+            Ok(())
+        };
+        require_empty()?;
+        let result = capture()?;
+        require_empty()?;
+        let path = output.join(PLATFORM_RESULT);
+        publish_locked(directory, OsStr::new(PLATFORM_RESULT), &result)
+            .with_context(|| format!("Publish platform result {}", path.display()))?;
+        check_directory()?;
+        let readback = read_json(&path)?;
+        let mut entries = output.read_dir()?;
+        let only = entries
+            .next()
+            .transpose()?
+            .context("Lost platform result")?;
+        ensure!(
+            only.file_name() == PLATFORM_RESULT
+                && only.file_type()?.is_file()
+                && entries.next().is_none()
+                && result == readback,
+            "Changed or unexpected platform result"
+        );
+        check_directory()?;
+        Ok(readback)
+    })
 }
 
 /// Withhold output until serialization and the trailing newline fit the receipt budget.
@@ -213,7 +266,14 @@ pub(super) fn line(value: &Value, mut sink: impl Write) -> AnyhowResult<()> {
 
 /// Include the original command failure even when the operating system refuses publication.
 pub(crate) fn terminal(path: &Path, row: &Value) -> AnyhowResult<()> {
-    write_record(path, row).with_context(|| {
+    let write = || {
+        let parent = path.parent().context("Missing result directory")?;
+        let name = path.file_name().context("Missing result name")?;
+        locked(open_directory(parent)?, |directory| {
+            publish_locked(directory, name, row)
+        })
+    };
+    write().with_context(|| {
         format!(
             "{}; cannot publish terminal {}",
             row["error"].as_str().unwrap_or("No valid terminal"),
@@ -224,7 +284,7 @@ pub(crate) fn terminal(path: &Path, row: &Value) -> AnyhowResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{line, publish_in, terminal};
+    use super::{line, locked, publish_locked, terminal};
     use crate::verify::{abi::digest, evidence::read_sealed_summary};
     use anyhow::Result as AnyhowResult;
     use serde_json::json;
@@ -334,7 +394,7 @@ mod tests {
         for first in [true, false] {
             let owner = File::open(&root)?;
             let inherited = owner.try_clone()?;
-            let result = publish_in(owner, file, &receipt);
+            let result = locked(owner, |directory| publish_locked(directory, file, &receipt));
             assert_eq!(result.is_ok(), first);
             let next = File::open(&root)?;
             next.try_lock()?;

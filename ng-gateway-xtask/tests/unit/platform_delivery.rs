@@ -3,10 +3,87 @@ use super::{
     aggregate, check_startup, filenames, linux::verify_runtime, same_checkout, Artifact, Package,
     Target,
 };
+use crate::verify::receipts;
 use anyhow::{Context, Result as AnyhowResult};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, fs, os::unix::fs::symlink};
+
+#[test]
+fn the_platform_owner_publishes_while_an_independent_writer_is_excluded() -> AnyhowResult<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let output = root.join("result.json");
+    let result = json!({"target":"aarch64-apple-darwin","resources_retired":true});
+    let observed = receipts::single_result(&root, || {
+        let competitor = receipts::terminal(&output, &json!({"substitution":true})).unwrap_err();
+        assert!(format!("{competitor:#}").contains("Result directory is busy"));
+        assert!(!output.exists());
+        Ok(result.clone())
+    })?;
+    assert_eq!(observed, result);
+    assert_eq!(fs::read(&output)?, serde_json::to_vec(&result)?);
+    assert_eq!(fs::read_dir(&root)?.count(), 1);
+    let retry = receipts::single_result(&root, || Ok(Value::Null)).unwrap_err();
+    assert!(format!("{retry:#}").contains("empty"));
+    assert_eq!(fs::read(&output)?, serde_json::to_vec(&result)?);
+    Ok(())
+}
+
+#[test]
+fn a_platform_capture_cannot_follow_a_swapped_directory_or_take_over_foreign_files(
+) -> AnyhowResult<()> {
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().canonicalize()?;
+    let output = base.join("output");
+    let original = base.join("original");
+    fs::create_dir(&output)?;
+    let changed = receipts::single_result(&output, || {
+        fs::rename(&output, &original)?;
+        fs::create_dir(&output)?;
+        Ok(true)
+    })
+    .unwrap_err();
+    assert!(changed.to_string().contains("directory changed"));
+    for dir in [&output, &original] {
+        assert!(fs::read_dir(dir)?.next().is_none());
+    }
+    let alias = base.join("redirected");
+    symlink(&original, &alias)?;
+    let redirected = receipts::single_result(&alias, || Ok(true)).unwrap_err();
+    assert!(redirected
+        .to_string()
+        .contains("Redirected result directory"));
+    for name in ["other.json", "result.json"] {
+        let file = output.join(name);
+        let collision = receipts::single_result(&output, || {
+            fs::write(&file, b"existing")?;
+            Ok(true)
+        })
+        .unwrap_err();
+        assert!(collision.to_string().contains("empty"));
+        assert_eq!(fs::read(&file)?, b"existing");
+        assert_eq!(fs::read_dir(&output)?.count(), 1);
+        fs::remove_file(file)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_failed_platform_capture_preserves_the_error_and_allows_a_fresh_attempt() -> AnyhowResult<()> {
+    let temp = tempfile::tempdir()?;
+    let output = temp.path().canonicalize()?;
+    let failure = receipts::single_result(&output, || -> AnyhowResult<bool> {
+        anyhow::bail!("installation refused")
+    })
+    .unwrap_err();
+    assert_eq!(failure.to_string(), "installation refused");
+    assert!(fs::read_dir(&output)?.next().is_none());
+    let report = receipts::single_result(&output, || Ok([1_u64, 2]))?;
+    assert_eq!(report, [1, 2]);
+    assert_eq!(fs::read(output.join("result.json"))?, b"[1,2]");
+    Ok(())
+}
 
 #[test]
 fn only_four_direct_platform_receipts_can_form_a_matrix() -> AnyhowResult<()> {
