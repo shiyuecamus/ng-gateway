@@ -7,10 +7,15 @@ use nix::{
 };
 use rustix::{
     event::{poll, PollFd, PollFlags},
-    fs::{self as unix_fs, fcntl_getfl, fcntl_setfl, FileType, OFlags},
-    io::{self as unix_io, fcntl_getfd, fcntl_setfd, Errno, FdFlags},
+    fs::{fcntl_getfl, fcntl_setfl, OFlags},
+    io::{fcntl_getfd, fcntl_setfd, Errno, FdFlags},
     process::{getppid, kill_process, Pid, Signal},
     time::Timespec,
+};
+#[cfg(target_os = "macos")]
+use rustix::{
+    fs::{self as unix_fs, FileType},
+    io as unix_io,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
