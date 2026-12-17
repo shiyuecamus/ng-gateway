@@ -60,7 +60,11 @@ jobs:
         run: |
           source=ng-gateway-core/src/performance_observer.rs
           rustfmt --check --edition 2021 "$source"
-          rustc --edition 2021 --test -D warnings "$source" -o "$RUNNER_TEMP/ingress-observer"
+          # The standalone test uses the same measurement implementation as Core's unit tests.
+          cargo build --locked --offline -p ng-gateway-test-support --lib
+          rustc --edition 2021 --test -D warnings "$source" \
+            --extern "ng_gateway_test_support=$CARGO_TARGET_DIR/debug/libng_gateway_test_support.rlib" \
+            -L "dependency=$CARGO_TARGET_DIR/debug/deps" -o "$RUNNER_TEMP/ingress-observer"
           "$RUNNER_TEMP/ingress-observer"
   compiler-contexts:
     name: Check cross-target resolution and semantic analyzer
@@ -184,10 +188,13 @@ jobs:
 
       - name: Verify the generated Homebrew Formula
         env:
-          URL: https://example.invalid/ng-gateway-fixture.tar.gz
-          SHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          SHA256_ARM64: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          SHA256_AMD64: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
         run: |
-          bash deploy/homebrew/scripts/generate-formula.sh --output "$RUNNER_TEMP/ng-gateway.rb"
+          version="$(cargo run --quiet --locked --offline -p ng-gateway-xtask -- package version | jq -er '.version')"
+          URL_ARM64="https://example.invalid/ng-gateway-$version-darwin-arm64.tar.gz" \
+          URL_AMD64="https://example.invalid/ng-gateway-$version-darwin-amd64.tar.gz" \
+            bash deploy/homebrew/scripts/generate-formula.sh --output "$RUNNER_TEMP/ng-gateway.rb"
           ruby -c "$RUNNER_TEMP/ng-gateway.rb"
 
       - name: Install the compiler audit driver before the shared build
