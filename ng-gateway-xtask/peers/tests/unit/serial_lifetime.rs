@@ -3,8 +3,12 @@ use super::{retire, supervise, Phase, Trace, Transport, READY};
 use anyhow::{ensure, Result as AnyhowResult};
 use rustix::process::getppid;
 use serde_json::json;
+#[cfg(target_os = "macos")]
 use std::{
     io::{self, Write},
+    thread,
+};
+use std::{
     path::PathBuf,
     process::{Command, Stdio},
     sync::atomic::AtomicUsize,
@@ -112,14 +116,53 @@ fn handoff_requires_a_real_newline_and_rejects_eof_even_without_a_poll_event() -
         let (mut binding, _) = pair()?;
         let (reader, mut writer) = io::pipe()?;
         super::nonblocking(&reader)?;
-        binding.awaiting = Some(Instant::now());
+        let start = Instant::now();
+        binding.awaiting = Some(start);
         binding.acknowledge(&reader)?;
         assert!(!binding.retired());
-        Write::write_all(&mut writer, message)?;
+        assert_eq!(binding.awaiting, Some(start));
+        writer.write_all(message)?;
+        // Model a concurrent spawn retaining a writer until exec. With no input,
+        // the first read after close must still be pending, not EOF or success.
+        let mut inherited = Some(writer.try_clone()?);
         drop(writer);
-        let answer = binding.acknowledge(&reader);
-        assert_eq!(answer.is_ok(), message == b"\n");
-        assert_eq!(binding.retired(), message == b"\n");
+
+        // A nonblocking step can still be pending. Require the actual terminal
+        // transition without relying on a Darwin poll hangup notification.
+        let answer = loop {
+            let step = binding.acknowledge(&reader);
+            if step.is_err() || binding.retired() {
+                break step;
+            }
+            assert_eq!(binding.awaiting, Some(start));
+            ensure!(start.elapsed() < READY, "No terminal state for {message:?}");
+            if let Some(last) = inherited.take() {
+                drop(last);
+            } else {
+                thread::sleep(super::POLL);
+            }
+        };
+        if message.is_empty() {
+            assert!(
+                inherited.is_none(),
+                "EOF reported while a writer was still open"
+            );
+        }
+        if message == b"\n" {
+            answer?;
+            assert!(binding.retired());
+            assert!(binding.awaiting.is_none());
+        } else {
+            let Err(error) = answer else {
+                anyhow::bail!("Driver-open handshake accepted invalid input {message:?}");
+            };
+            assert_eq!(
+                error.to_string(),
+                "Missing Darwin driver-open handshake",
+                "Unexpected result for {message:?}"
+            );
+            assert!(!binding.retired());
+        }
     }
     Ok(())
 }

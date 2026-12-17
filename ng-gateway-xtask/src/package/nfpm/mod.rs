@@ -5,7 +5,7 @@ use super::{
     regular, retired,
 };
 use crate::verify::execution::{CommandSpec, RunContext};
-use anyhow::{ensure, Context, Result as AnyhowResult};
+use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
 use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
 use std::{
@@ -30,7 +30,7 @@ struct Distribution {
 }
 
 impl TryFrom<Target> for Distribution {
-    type Error = anyhow::Error;
+    type Error = AnyhowError;
 
     fn try_from(host: Target) -> AnyhowResult<Self> {
         let (arch, sha256) = match host {
@@ -151,5 +151,5 @@ pub(super) fn install(run: &RunContext, output: &Path, source: Option<&Path>) ->
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/packager_selection.rs"]
+#[path = "../../../tests/unit/packager_selection.rs"]
 mod tests;
