@@ -433,6 +433,7 @@ pub(in crate::architecture) fn current_tests(
         run.schema_version == 1,
         "Unsupported current native test catalogue version"
     );
+    ensure!(!run.cases.is_empty(), "Empty current native test catalogue");
     let manifest = checked_bytes(&checked_path(root, Path::new("Cargo.toml"))?)?;
     let manifest = std_str::from_utf8(&manifest)?.parse::<DocumentMut>()?;
     let release = manifest

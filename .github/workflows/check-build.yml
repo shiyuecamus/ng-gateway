@@ -41,6 +41,8 @@ jobs:
         with:
           components: clippy, rustfmt, rust-src
           cache: false
+      - name: Fetch the locked workspace for offline cross-target graph checks
+        run: cargo fetch --locked
       - name: Run independent peer and observer regressions
         run: |
           cargo test --locked -p ng-gateway-verification-peer
@@ -166,6 +168,11 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-
+
+      - name: Prepare the locked sources for offline engineering checks
+        run: |
+          cargo fetch --locked
+          cargo fetch --locked --manifest-path ng-gateway-xtask/semantic/Cargo.toml
 
       - name: Boot factory artifact contract
         run: bash deploy/linux/scripts/factory/tests/boot-artifact.sh

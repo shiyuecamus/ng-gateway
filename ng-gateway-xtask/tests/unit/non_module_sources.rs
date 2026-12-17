@@ -1,20 +1,27 @@
 //! External Rust source classification requires the original current consumer.
-use super::{identity, sources, Evidence, NonModuleState, IDENTITY, TEMPLATE};
+use super::{digest, identity, sources, Evidence, NonModuleState, IDENTITY, TEMPLATE};
 use crate::{architecture::authored::native_review, workspace_root};
 use anyhow::{Context, Result as AnyhowResult};
 use std::{fs, path::Path};
+use tempfile::TempDir;
+
+/// A private checkout keeps the catalogue under its root even with an external Cargo target.
+fn identity_checkout() -> AnyhowResult<TempDir> {
+    let actual = workspace_root()?;
+    let owner = tempfile::tempdir()?;
+    for name in [TEMPLATE, IDENTITY, "Cargo.toml"] {
+        let path = owner.path().join(name);
+        fs::create_dir_all(path.parent().context("Missing parent")?)?;
+        fs::copy(actual.join(name), path)?;
+    }
+    Ok(owner)
+}
 
 /// R101. Merely including the right template cannot prove it was compiled or loaded.
 #[test]
 fn correct_and_changed_wiring_both_wait_for_live_materialization() -> AnyhowResult<()> {
-    let actual = workspace_root()?;
-    let owner = tempfile::tempdir()?;
+    let owner = identity_checkout()?;
     let root = owner.path().canonicalize()?;
-    for name in [TEMPLATE, IDENTITY] {
-        let path = root.join(name);
-        fs::create_dir_all(path.parent().context("Missing parent")?)?;
-        fs::copy(actual.join(name), path)?;
-    }
     let first = identity(&root, &Evidence::default())?;
     assert!(matches!(first.state, NonModuleState::Deferred));
     let current = root.join(IDENTITY);
@@ -36,9 +43,9 @@ fn correct_and_changed_wiring_both_wait_for_live_materialization() -> AnyhowResu
 /// R102. Neither a catalogue name nor an empty current batch proves the identity template.
 #[test]
 fn empty_catalogue_cannot_discharge_both_role_obligations() -> AnyhowResult<()> {
-    let root = workspace_root()?;
-    let work = tempfile::tempdir_in(root.join("target"))?;
-    let file = work.path().join("native-tests.json");
+    let work = identity_checkout()?;
+    let root = work.path().canonicalize()?;
+    let file = root.join("native-tests.json");
     fs::write(&file, r#"{"schema_version":1,"cases":[]}"#)?;
     let evidence = Evidence {
         catalogue: Some(&file),
@@ -48,7 +55,27 @@ fn empty_catalogue_cannot_discharge_both_role_obligations() -> AnyhowResult<()> 
         identity(&root, &evidence)?.state,
         NonModuleState::Deferred
     ));
-    assert!(native_review::current_tests(&root, Some(&file)).is_err());
+    let Err(missing) = native_review::current_tests(&root, Some(&file)) else {
+        anyhow::bail!("A catalogue without Cargo evidence was accepted");
+    };
+    assert!(format!("{missing:#}").contains("missing field `cargo_events`"));
+
+    // A well-formed build completion cannot substitute for a native test witness.
+    let events = root.join("cargo.jsonl");
+    fs::write(
+        &events,
+        b"{\"reason\":\"build-finished\",\"success\":true}\n",
+    )?;
+    let empty = serde_json::json!({
+        "schema_version":1,
+        "cargo_events":{"path":"cargo.jsonl","sha256":digest(&events)?},
+        "cases":[]
+    });
+    fs::write(&file, serde_json::to_vec(&empty)?)?;
+    let Err(error) = native_review::current_tests(&root, Some(&file)) else {
+        anyhow::bail!("An empty current native catalogue supplied test witnesses");
+    };
+    assert_eq!(error.to_string(), "Empty current native test catalogue");
     work.close()?;
     Ok(())
 }
