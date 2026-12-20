@@ -226,7 +226,7 @@ fn application(role: Purpose, events: &[Route], controls: &Value) -> AnyhowResul
     }
     let clock_source = match role {
         Purpose::Modbus => Some(ClockSource::Modbus),
-        Purpose::Iec104 => Some(ClockSource::Iec104),
+        Purpose::Iec104 => Some(ClockSource::Iec104TestFrame),
         Purpose::DeviceRpc | Purpose::GatewayRpc => None,
     };
     if let Some(source) = clock_source {

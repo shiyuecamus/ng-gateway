@@ -269,7 +269,7 @@ fn field_time(sample: &Value, name: &str) -> AnyhowResult<i64> {
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(in crate::verify) enum ClockSource {
     Modbus,
-    Iec104,
+    Iec104TestFrame,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Ord, PartialOrd)]
@@ -313,16 +313,29 @@ enum Update {
     Freshness,
 }
 
-#[derive(Deserialize, Eq, PartialEq)]
+#[derive(Deserialize)]
 #[serde(variant_identifier, rename_all = "camelCase")]
 enum Validity {
     Unknown,
-    Good,
+    Questionable,
 }
 
 #[derive(Deserialize)]
-struct Quality {
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SinglePointQuality<'a> {
+    protocol: &'a str,
+    bytes: [u8; 1],
+    bit_len: u16,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Quality<'a> {
     validity: Validity,
+    #[serde(deserialize_with = "Option::deserialize")]
+    test: Option<bool>,
+    #[serde(borrow, deserialize_with = "Option::deserialize")]
+    raw: Option<SinglePointQuality<'a>>,
 }
 
 #[derive(Deserialize, Eq, PartialEq)]
@@ -346,7 +359,8 @@ struct Stamp<'a> {
 #[serde(rename_all = "camelCase")]
 pub(in crate::verify) struct Sample<'a> {
     pub(in crate::verify) freshness: Freshness,
-    source_quality: Quality,
+    #[serde(borrow)]
+    source_quality: Quality<'a>,
     source_time_status: Availability,
     #[serde(borrow, deserialize_with = "Option::deserialize")]
     source_time: Option<&'a str>,
@@ -359,19 +373,41 @@ pub(in crate::verify) struct Sample<'a> {
 
 impl<'a> Sample<'a> {
     fn read(raw: &'a Value, source: ClockSource) -> AnyhowResult<Self> {
-        let sample = Self::deserialize(raw)?;
+        let sample = Self::deserialize(raw).with_context(|| match source {
+            ClockSource::Modbus => "Invalid Modbus clock observation",
+            ClockSource::Iec104TestFrame => "Invalid IEC 104 test frame observation",
+        })?;
         match source {
             ClockSource::Modbus => ensure!(
                 sample.source_time.is_none()
                     && sample.source_time_status == Availability::NotProvided
-                    && sample.source_quality.validity == Validity::Unknown,
+                    && matches!(
+                        sample.source_quality,
+                        Quality {
+                            validity: Validity::Unknown,
+                            test: None,
+                            raw: None,
+                        }
+                    ),
                 "Modbus sample invented a source clock or quality"
             ),
-            ClockSource::Iec104 => ensure!(
+            // The peer clears the CP56 invalid flag but leaves the ASDU test bit set.
+            ClockSource::Iec104TestFrame => ensure!(
                 sample.source_time == Some("2026-06-05T03:18:01.234Z")
                     && sample.source_time_status == Availability::Provided
-                    && sample.source_quality.validity == Validity::Good,
-                "Changed IEC 104 source time or quality"
+                    && matches!(
+                        sample.source_quality,
+                        Quality {
+                            validity: Validity::Questionable,
+                            test: Some(true),
+                            raw: Some(SinglePointQuality {
+                                protocol: "iec104-siq",
+                                bytes: [0x01],
+                                bit_len: 8,
+                            }),
+                        }
+                    ),
+                "Changed IEC 104 test indication, SIQ or source time"
             ),
         }
         let received = DateTime::parse_from_rfc3339(sample.received_time)?;
@@ -390,7 +426,7 @@ impl<'a> Sample<'a> {
                     "Wrong current update"
                 );
                 match clock {
-                    ClockSource::Iec104 => (
+                    ClockSource::Iec104TestFrame => (
                         Origin::Source,
                         DateTime::parse_from_rfc3339(
                             sample.source_time.context("Missing IEC source time")?,
@@ -426,7 +462,7 @@ impl<'a> Sample<'a> {
                 && raw["pointKey"] == "steady-value"
                 && match source {
                     ClockSource::Modbus => raw["value"].as_u64() == Some(10),
-                    ClockSource::Iec104 => raw["value"].as_bool() == Some(true),
+                    ClockSource::Iec104TestFrame => raw["value"].as_bool() == Some(true),
                 },
             "Wrong telemetry point or steady value"
         );
@@ -510,7 +546,7 @@ fn check_messages(
                 message.observed_at_ms < recovery.resumed_at,
                 "Current sample after recovery"
             );
-            if protocol == ClockSource::Iec104 {
+            if protocol == ClockSource::Iec104TestFrame {
                 ensure!(
                     message.broker_time_ms > time,
                     "Producer substituted source time"
@@ -556,11 +592,11 @@ fn check_opcua(read: &Reading, recovery: &Recovery, protocol: ClockSource) -> An
     let ua = &read.payload;
     let measured = Sample::read(&ua["metadata"], protocol)?;
     measured.observed(read.freshness, recovery)?;
-    // OPC UA Part 6 status values are independent of the JSON freshness indicator.
-    let (server, status) = match (read.freshness, protocol) {
-        (Freshness::Stale, _) => (measured.state_changed_at, 0x8031_0000u32), // BadNoCommunication
-        (Freshness::Current, ClockSource::Modbus) => (measured.received_time, 0x4000_0000), // Uncertain
-        (Freshness::Current, ClockSource::Iec104) => (measured.received_time, 0),           // Good
+    // Both selected samples are Uncertain while current: Modbus has no source
+    // quality and the IEC 104 indication is a test. Staleness takes precedence.
+    let (server, status) = match read.freshness {
+        Freshness::Stale => (measured.state_changed_at, 0x8031_0000u32), // BadNoCommunication
+        Freshness::Current => (measured.received_time, 0x4000_0000),     // Uncertain
     };
     ensure!(
         u32::deserialize(&ua["status"])? == status
@@ -612,7 +648,7 @@ pub(in crate::verify) fn review(
                 leases.iec104.as_ref() == Some(id),
                 "Unallocated reference topic"
             );
-            (ClockSource::Iec104, "native iec104 ")
+            (ClockSource::Iec104TestFrame, "native iec104 ")
         };
         let journey = &report["journeys"][&recovery.journey];
         ensure!(
@@ -657,11 +693,51 @@ pub(in crate::verify) fn review(
 #[cfg(test)]
 mod tests {
     use super::{
-        check_data_time, check_opcua, ClockSource, Freshness, Reading, Recovery, Reference,
+        check_data_time, check_opcua, ClockSource, Freshness, Reading, Recovery, Reference, Sample,
     };
     use anyhow::{Context, Result as AnyhowResult};
     use serde::Deserialize;
     use serde_json::{json, Value};
+
+    // reference_peer.c "time" mode sends M_SP_TB_1, COT 0x83 and SIQ 0x01.
+    fn timed_test_point() -> Value {
+        let time = "2026-06-05T03:18:01.234Z";
+        json!({
+            "pointId": 1, "pointKey": "steady-value", "value": true,
+            "freshness": "current", "updateKind": "observation",
+            "sourceTime": time, "sourceTimeStatus": "provided",
+            "receivedTime": "2026-06-05T03:18:02.100Z", "stateChangedAt": "2026-06-05T03:18:02.100Z",
+            "dataTime": {"origin": "source", "time": time, "fallback": null},
+            "sourceQuality": {"validity": "questionable", "test": true,
+                "raw": {"protocol": "iec104-siq", "bytes": [1], "bitLen": 8}}
+        })
+    }
+
+    #[test]
+    fn a_valid_cp56_timestamp_cannot_erase_the_asdu_test_flag() -> AnyhowResult<()> {
+        let sample = timed_test_point();
+        for (key, replacement) in [
+            ("/sourceQuality/validity", json!("good")),
+            ("/sourceQuality/validity", json!("unknown")),
+            ("/sourceQuality/validity", json!({"questionable":null})),
+            ("/sourceQuality/test", json!(false)),
+            ("/sourceQuality/test", Value::Null),
+            ("/sourceQuality/raw/protocol", json!("iec104-diq")),
+            ("/sourceQuality/raw/bitLen", json!(1)),
+            ("/sourceQuality/raw/bytes", json!([0])),
+            ("/sourceQuality/raw/bytes", json!([1, 0])),
+            ("/sourceQuality/raw/bytes", json!([129])),
+            ("/sourceQuality/raw", Value::Null),
+        ] {
+            let mut changed = sample.clone();
+            *changed.pointer_mut(key).context("Missing quality field")? = replacement;
+            assert!(
+                Sample::publication(&changed, ClockSource::Iec104TestFrame).is_err(),
+                "{key}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn missing_source_time_cannot_impersonate_a_provided_or_stale_clock() -> AnyhowResult<()> {
@@ -672,7 +748,7 @@ mod tests {
         )?;
         let row = json!({"pointId":1,"pointKey":"steady-value","value":10,"freshness":"current","updateKind":"observation",
             "sourceTime":null,"sourceTimeStatus":"notProvided","receivedTime":received,"stateChangedAt":received,
-            "sourceQuality":{"validity":"unknown"},"dataTime":{"origin":"gatewayReceived","time":received,
+            "sourceQuality":{"validity":"unknown","test":null,"raw":null},"dataTime":{"origin":"gatewayReceived","time":received,
             "fallback":{"kind":"unavailable","status":"notProvided"}}});
         check_data_time(&row, Freshness::Current, &recovery, ClockSource::Modbus)?;
         let mut accepted = Vec::new();
@@ -680,6 +756,11 @@ mod tests {
             ("/sourceTimeStatus", json!("provided")),
             ("/sourceTimeStatus", json!("unregistered")),
             ("/sourceQuality/validity", json!("good")),
+            ("/sourceQuality/test", json!(false)),
+            (
+                "/sourceQuality/raw",
+                json!({"protocol":"iec104-siq","bytes":[1],"bitLen":8}),
+            ),
             ("/dataTime/fallback", Value::Null),
             ("/dataTime/fallback/status", json!("notBound")),
             ("/value", json!(0)),
@@ -691,6 +772,14 @@ mod tests {
             {
                 accepted.push(field);
             }
+        }
+        for key in ["raw", "test"] {
+            let mut missing = row.clone();
+            missing["sourceQuality"]
+                .as_object_mut()
+                .context("Missing source quality")?
+                .remove(key);
+            assert!(Sample::publication(&missing, ClockSource::Modbus).is_err());
         }
         let mut ua = Reading {
             freshness: Freshness::Current,
@@ -713,17 +802,22 @@ mod tests {
             accepted.push("status");
         }
         let source = "2026-06-05T03:18:01.234Z";
-        let mut timed = row.clone();
-        timed["value"] = json!(true);
-        timed["sourceTime"] = json!(source);
-        timed["sourceTimeStatus"] = json!("provided");
-        timed["sourceQuality"]["validity"] = json!("good");
-        timed["dataTime"] = json!({"origin":"source","time":source,"fallback":null});
-        check_data_time(&timed, Freshness::Current, &recovery, ClockSource::Iec104)?;
+        let timed = timed_test_point();
+        check_data_time(
+            &timed,
+            Freshness::Current,
+            &recovery,
+            ClockSource::Iec104TestFrame,
+        )?;
         ua.payload["metadata"] = timed.clone();
         ua.payload["sourceTimestamp"] = json!(source);
-        check_opcua(&ua, &recovery, ClockSource::Iec104)?;
-        for (clock, mut stale) in [(ClockSource::Iec104, timed), (ClockSource::Modbus, row)] {
+        assert!(check_opcua(&ua, &recovery, ClockSource::Iec104TestFrame).is_err());
+        ua.payload["status"] = json!(0x4000_0000);
+        check_opcua(&ua, &recovery, ClockSource::Iec104TestFrame)?;
+        for (clock, mut stale) in [
+            (ClockSource::Iec104TestFrame, timed),
+            (ClockSource::Modbus, row),
+        ] {
             stale["freshness"] = json!("stale");
             stale["updateKind"] = json!("freshness");
             stale["stateChangedAt"] = json!(changed);
@@ -734,6 +828,9 @@ mod tests {
             ua.freshness = Freshness::Stale;
             ua.payload = json!({"metadata":stale,"status":0x8031_0000u32,"serverTimestamp":changed,"sourceTimestamp":stale["sourceTime"]});
             check_opcua(&ua, &recovery, clock)?;
+            ua.payload["status"] = json!(0x4000_0000);
+            assert!(check_opcua(&ua, &recovery, clock).is_err());
+            ua.payload["status"] = json!(0x8031_0000u32);
             ua.payload["serverTimestamp"] = json!(received);
             assert!(check_opcua(&ua, &recovery, clock).is_err());
             stale["dataTime"]

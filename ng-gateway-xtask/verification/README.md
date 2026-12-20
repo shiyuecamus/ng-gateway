@@ -101,6 +101,8 @@ MC 3E、4E 的解析、读写、随机访问与响应使用 VirtualMelsecR 0.1.0
 
 浏览器先使用同一个 Headless Shell 发现用例，再核对每个用例的文件、位置、项目、标题和 ID。发现阶段没有执行结果，执行阶段只接受一次成功。注册清单、实际目录、Playwright 结果和子进程分别核验。时间用例同时检查采样值、数据时钟、状态变化和源质量。控制回放须指向原操作，不能用一次接受请求代替最终执行证据。
 
+时间用例的 [IEC 104 对端](../../ng-gateway-protocols/iec104/tests/fixtures/reference_peer.c) 在 `time` 模式发送带测试标志的单点报文。CP56Time2a 给出有效源时间，传送原因字节 `0x83` 的测试标志仍然有效。[驱动](../../ng-gateway-southward/iec104/src/handle/mod.rs) 保留 SIQ 原字节 `0x01`，标记 `test=true` 和 `questionable`。该用例的 Modbus 对端没有源时间或质量标志，质量为 `unknown`。[OPC UA](../../ng-gateway-northward/opcua-server/src/codec.rs) 对这两个当前值均返回 `Uncertain`，失联后返回 `BadNoCommunication`。这些预期只适用于这里选定的报文。
+
 ### 性能验证
 
 `cargo xtask verify performance --suite components` 通过 Cargo 的 `measurement` 测试制品运行 Core 内两个 profiler、编码器和 Web 监控各一个 profiler。每个 profiler 每轮使用独立进程。检查 14 个采集坐标和 23 个投递坐标，每项五轮。Core 与 Modbus 动态库必须有相同的 SDK 构建身份。macOS 的 `/usr/bin/time -l` 以字节记录峰值 RSS，Linux 使用 `/usr/bin/time` 的 `%M` 并将 KiB 换算为字节。
