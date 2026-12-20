@@ -173,6 +173,50 @@ fn observation(n: usize, client: String, topic: String, body: &Value) -> AnyhowR
 }
 
 #[test]
+fn mqtt_current_and_stale_clocks_belong_to_one_ordered_observation() -> AnyhowResult<()> {
+    let first = "2026-06-05T03:18:02.100Z";
+    let next = "2026-06-05T03:18:02.600Z";
+    let commit = "2026-06-05T03:18:02.100001Z";
+    let make = |n, received: &str, changed: &str, stale, ts: i64| {
+        let mut value = json!({
+            "pointId":1,"pointKey":"steady-value","value":10,"freshness":"current",
+            "updateKind":"observation","sourceTime":null,"sourceTimeStatus":"notProvided",
+            "sourceQuality":{"validity":"unknown","test":null,"raw":null},
+            "stateChangedAt":changed,"receivedTime":received,
+            "dataTime":{"origin":"gatewayReceived","time":received,
+                        "fallback":{"kind":"unavailable","status":"notProvided"}}
+        });
+        if stale {
+            value["updateKind"] = json!("freshness");
+            value["freshness"] = json!("stale");
+            value["dataTime"] =
+                json!({"origin":"gatewayStateChanged","time":changed,"fallback":null});
+        }
+        observation(
+            n,
+            "time-output".into(),
+            routing::TELEMETRY.into(),
+            &json!({"device":[{"ts":ts,"values":{"steady-value":value}}]}),
+        )
+    };
+    let mut rows = vec![
+        make(1, first, commit, false, 1_780_629_482_100)?,
+        make(2, next, commit, false, 1_780_629_482_600)?,
+        make(3, next, "2026-06-05T03:19:05Z", true, 1_780_629_545_000)?,
+    ];
+    application(Purpose::Modbus, &rows, &Value::Null)?;
+    rows[2] = make(
+        3,
+        first,
+        "2026-06-05T03:18:02.200Z",
+        true,
+        1_780_629_482_200,
+    )?;
+    assert!(application(Purpose::Modbus, &rows, &Value::Null).is_err());
+    Ok(())
+}
+
+#[test]
 fn device_status_is_bound_to_the_selected_gateway_version() -> AnyhowResult<()> {
     let version = GatewayVersion::declared(&workspace_root()?)?;
     let changed = if version == "2.7.0".parse::<GatewayVersion>()? {

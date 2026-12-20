@@ -230,7 +230,7 @@ fn application(role: Purpose, events: &[Route], controls: &Value) -> AnyhowResul
         Purpose::DeviceRpc | Purpose::GatewayRpc => None,
     };
     if let Some(source) = clock_source {
-        let mut current = false;
+        let mut current = None;
         let mut stale = false;
         for event in events {
             ensure!(
@@ -247,17 +247,30 @@ fn application(role: Purpose, events: &[Route], controls: &Value) -> AnyhowResul
                 };
                 let sample = Sample::publication(value, source)?;
                 ensure!(
-                    i64::deserialize(&group["ts"])? == sample.timestamp_ms()?,
+                    i64::deserialize(&group["ts"])? == sample.timestamp_ms,
                     "Broker telemetry clock mismatch"
                 );
-                match sample.freshness {
-                    Freshness::Current if !stale => current = true,
-                    Freshness::Stale if current => stale = true,
+                match (sample.freshness, current) {
+                    (Freshness::Current, prior) if !stale => {
+                        current = Some(match prior {
+                            None => (sample.received, sample.changed),
+                            Some((received, changed)) => {
+                                (sample.received.max(received), sample.changed.max(changed))
+                            }
+                        });
+                    }
+                    (Freshness::Stale, Some((received, changed))) => {
+                        ensure!(
+                            sample.received >= received && sample.changed > changed,
+                            "MQTT disconnect predates a current observation"
+                        );
+                        stale = true;
+                    }
                     _ => anyhow::bail!("Out-of-order MQTT freshness"),
                 }
             }
         }
-        ensure!(current && stale, "Incomplete MQTT time series");
+        ensure!(stale, "Incomplete MQTT time series");
         return Ok(());
     }
     let ids: &[u32] = match role {

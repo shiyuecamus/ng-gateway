@@ -103,6 +103,8 @@ MC 3E、4E 的解析、读写、随机访问与响应使用 VirtualMelsecR 0.1.0
 
 时间用例的 [IEC 104 对端](../../ng-gateway-protocols/iec104/tests/fixtures/reference_peer.c) 在 `time` 模式发送带测试标志的单点报文。CP56Time2a 给出有效源时间，传送原因字节 `0x83` 的测试标志仍然有效。[驱动](../../ng-gateway-southward/iec104/src/handle/mod.rs) 保留 SIQ 原字节 `0x01`，标记 `test=true` 和 `questionable`。该用例的 Modbus 对端没有源时间或质量标志，质量为 `unknown`。[OPC UA](../../ng-gateway-northward/opcua-server/src/codec.rs) 对这两个当前值均返回 `Uncertain`，失联后返回 `BadNoCommunication`。这些预期只适用于这里选定的报文。
 
+接收时间记录驱动何时收到观测，状态变化时间记录 [Core 提交语义变化](../../ng-gateway-core/src/southward/state/mod.rs) 的时刻。首次提交可以晚于接收。[同值重采](../../ng-gateway-core/src/southward/state/pages.rs) 保留上一次状态变化时间。当前观测的两个时钟都必须早于独立记录的失联边界。失联消息保留最后接收时间，以新状态时间作为数据时钟。
+
 ### 性能验证
 
 `cargo xtask verify performance --suite components` 通过 Cargo 的 `measurement` 测试制品运行 Core 内两个 profiler、编码器和 Web 监控各一个 profiler。每个 profiler 每轮使用独立进程。检查 14 个采集坐标和 23 个投递坐标，每项五轮。Core 与 Modbus 动态库必须有相同的 SDK 构建身份。macOS 的 `/usr/bin/time -l` 以字节记录峰值 RSS，Linux 使用 `/usr/bin/time` 的 `%M` 并将 KiB 换算为字节。

@@ -2,7 +2,7 @@
 use super::{valid_id, Broker, Identity};
 use crate::verify::peers::{Audience, Reference};
 use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
-use chrono::DateTime;
+use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -357,8 +357,8 @@ struct Stamp<'a> {
 /// Transport-specific fields are checked only at their respective boundaries.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(in crate::verify) struct Sample<'a> {
-    pub(in crate::verify) freshness: Freshness,
+struct SampleFields<'a> {
+    freshness: Freshness,
     #[serde(borrow)]
     source_quality: Quality<'a>,
     source_time_status: Availability,
@@ -371,9 +371,20 @@ pub(in crate::verify) struct Sample<'a> {
     data_time: Stamp<'a>,
 }
 
+/// The host stamps a semantic change on commit. An unchanged read advances
+/// receipt time only. Either clock can therefore be the later current instant.
+pub(in crate::verify) struct Sample<'a> {
+    pub(in crate::verify) freshness: Freshness,
+    pub(in crate::verify) timestamp_ms: i64,
+    pub(in crate::verify) received: DateTime<FixedOffset>,
+    pub(in crate::verify) changed: DateTime<FixedOffset>,
+    source_time: Option<&'a str>,
+    change_text: &'a str,
+}
+
 impl<'a> Sample<'a> {
     fn read(raw: &'a Value, source: ClockSource) -> AnyhowResult<Self> {
-        let sample = Self::deserialize(raw).with_context(|| match source {
+        let sample = SampleFields::deserialize(raw).with_context(|| match source {
             ClockSource::Modbus => "Invalid Modbus clock observation",
             ClockSource::Iec104TestFrame => "Invalid IEC 104 test frame observation",
         })?;
@@ -422,7 +433,7 @@ impl<'a> Sample<'a> {
             }
             (Freshness::Current, clock) => {
                 ensure!(
-                    sample.update_kind == Update::Observation && changed <= received,
+                    sample.update_kind == Update::Observation,
                     "Wrong current update"
                 );
                 match clock {
@@ -450,7 +461,14 @@ impl<'a> Sample<'a> {
                 && data.fallback == fallback,
             "Clock origin, fallback or timestamp mismatch"
         );
-        Ok(sample)
+        Ok(Self {
+            freshness: sample.freshness,
+            timestamp_ms: time.timestamp_millis(),
+            received,
+            changed,
+            source_time: sample.source_time,
+            change_text: sample.state_changed_at,
+        })
     }
 
     pub(in crate::verify) fn publication(
@@ -472,15 +490,16 @@ impl<'a> Sample<'a> {
     fn observed(&self, phase: Freshness, recovery: &Recovery) -> AnyhowResult<()> {
         ensure!(
             self.freshness == phase
-                && (phase != Freshness::Stale
-                    || self.state_changed_at == recovery.state_changed_at),
+                && match phase {
+                    Freshness::Current => {
+                        let disconnect = DateTime::parse_from_rfc3339(&recovery.state_changed_at)?;
+                        self.received < disconnect && self.changed < disconnect
+                    }
+                    Freshness::Stale => self.change_text == recovery.state_changed_at,
+                },
             "Clock observation belongs to a different recovery"
         );
         Ok(())
-    }
-
-    pub(in crate::verify) fn timestamp_ms(&self) -> AnyhowResult<i64> {
-        instant(self.data_time.time)
     }
 }
 
@@ -492,7 +511,7 @@ fn check_data_time(
 ) -> AnyhowResult<i64> {
     let metadata = Sample::publication(sample, source)?;
     metadata.observed(state, recovery)?;
-    metadata.timestamp_ms()
+    Ok(metadata.timestamp_ms)
 }
 
 fn check_messages(
@@ -595,12 +614,12 @@ fn check_opcua(read: &Reading, recovery: &Recovery, protocol: ClockSource) -> An
     // Both selected samples are Uncertain while current: Modbus has no source
     // quality and the IEC 104 indication is a test. Staleness takes precedence.
     let (server, status) = match read.freshness {
-        Freshness::Stale => (measured.state_changed_at, 0x8031_0000u32), // BadNoCommunication
-        Freshness::Current => (measured.received_time, 0x4000_0000),     // Uncertain
+        Freshness::Stale => (measured.changed, 0x8031_0000u32), // BadNoCommunication
+        Freshness::Current => (measured.received, 0x4000_0000), // Uncertain
     };
     ensure!(
         u32::deserialize(&ua["status"])? == status
-            && field_time(ua, "serverTimestamp")? == instant(server)?,
+            && field_time(ua, "serverTimestamp")? == server.timestamp_millis(),
         "OPC UA status or server timestamp mismatch"
     );
     match measured.source_time {
@@ -735,6 +754,36 @@ mod tests {
                 Sample::publication(&changed, ClockSource::Iec104TestFrame).is_err(),
                 "{key}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn current_clocks_are_bounded_by_disconnect_not_by_each_other() -> AnyhowResult<()> {
+        let stale = "2026-06-05T03:19:05Z";
+        let recovery = Recovery::deserialize(
+            &json!({"run":"test","owner":"owner","journey":"clock","resumedAt":1800000000000i64,"stateChangedAt":stale,"phases":{}}),
+        )?;
+        let verify = |point: &Value| {
+            check_data_time(
+                point,
+                Freshness::Current,
+                &recovery,
+                ClockSource::Iec104TestFrame,
+            )
+        };
+        let mut point = timed_test_point();
+        // The first semantic commit follows receipt. Later identical reads keep that commit.
+        point["stateChangedAt"] = json!("2026-06-05T03:18:02.100001Z");
+        let original = verify(&point)?;
+        point["receivedTime"] = json!("2026-06-05T03:18:02.600Z");
+        assert_eq!(verify(&point)?, original);
+        for field in ["stateChangedAt", "receivedTime"] {
+            for invalid in [stale, "2026-06-05T03:19:06Z", "not-a-clock"] {
+                let mut replaced = point.clone();
+                replaced[field] = json!(invalid);
+                assert!(verify(&replaced).is_err(), "{field}: {invalid}");
+            }
         }
         Ok(())
     }
