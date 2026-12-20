@@ -6,7 +6,7 @@ use crate::{
         abi::digest,
         ci::Job,
         execution::{CommandSpec, RunContext},
-        terminal::TerminalState,
+        terminal::ExitPolicy,
     },
     workspace_root,
 };
@@ -14,7 +14,7 @@ use anyhow::{Context, Result as AnyhowResult};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use serde_saphyr::{from_slice_with_options, options, MergeKeyPolicy};
-use std::{collections::BTreeMap, fs, time::Duration};
+use std::{collections::BTreeMap, fs, os::unix::fs::symlink, path::Path, time::Duration};
 
 #[derive(Deserialize)]
 struct Workflow {
@@ -53,42 +53,131 @@ fn engineering_exports_bind_each_original_before_any_output_is_appended() -> Any
     fs::write(&tool, b"verifier")?;
     fs::write(&manifest, b"{\"source\":1}\n")?;
     fs::write(&terminal, b"{\"job\":\"engineering\"}\n")?;
+    fs::write(&outputs, b"other-step=preserved\n")?;
     let expected = digest(&tool)?;
     let run = RunContext::install()?;
-    let seal = |name: &str| -> AnyhowResult<_> {
+    let mut serial = 0;
+    let mut seal = |id: Option<&str>,
+                    attempt: Option<&str>,
+                    hash: Option<&str>,
+                    refusal: Option<&str>|
+     -> AnyhowResult<()> {
+        serial += 1;
+        let label = format!("seal-{serial}");
+        let log = root.join(&label);
         let mut command = CommandSpec::tool("bash", &root, Duration::from_secs(15))?;
         command
             .command()
             .arg(&script)
-            .env("GITHUB_RUN_ID", "67")
-            .env("GITHUB_RUN_ATTEMPT", "3")
-            .env("NG_GATEWAY_QUALIFICATION_TOOL_SHA256", &expected)
             .env("GITHUB_OUTPUT", &outputs);
-        command.run(&run, &root.join(name), &[])
-    };
-    seal("positive")?.require_success()?;
-    let lines = fs::read_to_string(&outputs)?;
-    let expected_lines = format!(
-        "engineering-terminal=67/3/engineering/{}\nsha256={expected}\nmanifest={}\n",
-        digest(&terminal)?,
-        digest(&manifest)?
-    );
-    assert_eq!(lines, expected_lines);
-    for (name, path) in [
-        ("terminal", &terminal),
-        ("manifest", &manifest),
-        ("verifier", &tool),
-    ] {
-        let original = fs::read(path)?;
-        if path == &tool {
-            fs::write(path, b"foreign")?;
-        } else {
-            fs::remove_file(path)?;
+        for (field, value) in [
+            ("GITHUB_RUN_ID", id),
+            ("GITHUB_RUN_ATTEMPT", attempt),
+            ("NG_GATEWAY_QUALIFICATION_TOOL_SHA256", hash),
+        ] {
+            if let Some(value) = value {
+                command.command().env(field, value);
+            }
         }
-        assert_eq!(seal(name)?.state, TerminalState::Failed);
-        assert_eq!(fs::read_to_string(&outputs)?, lines);
-        fs::write(path, original)?;
+        let before = fs::read(&outputs)?;
+        let result = command.run(&run, &log, &[])?;
+        let (stdout, stderr) = result.original_logs(&log)?;
+        assert_eq!(stdout.bytes, 0);
+        let after = fs::read(&outputs)?;
+        match refusal {
+            Some(reason) => {
+                assert!(
+                    after == before,
+                    "Output changed for {id:?}/{attempt:?}: {reason}"
+                );
+                result.confirmed_refusal(Path::new(&label), 1)?;
+                assert_eq!(fs::read_to_string(&stderr.path)?, format!("{reason}\n"));
+            }
+            None => {
+                result.confirmed_exit(Path::new(&label), ExitPolicy::Command)?;
+                assert_eq!(stderr.bytes, 0);
+                let addition = format!(
+                    "engineering-terminal={}/{}/engineering/{}\nsha256={expected}\nmanifest={}\n",
+                    id.context("Missing valid run")?,
+                    attempt.context("Missing valid attempt")?,
+                    digest(&terminal)?,
+                    digest(&manifest)?
+                );
+                assert_eq!(after, [before.as_slice(), addition.as_bytes()].concat());
+            }
+        }
+        Ok(())
+    };
+    let valid = Some(expected.as_str());
+    let id = Some("551");
+    let attempt = Some("3");
+    seal(id, attempt, valid, None)?;
+    let max = u64::MAX.to_string();
+    seal(Some("1"), Some(&max), valid, None)?;
+    seal(Some(&max), Some("9223372036854775808"), valid, None)?;
+
+    let invalid_id = Some("Invalid GITHUB_RUN_ID");
+    let invalid_attempt = Some("Invalid GITHUB_RUN_ATTEMPT");
+    for bad in [
+        Some("0"),
+        Some("01"),
+        None,
+        Some(""),
+        Some("x"),
+        Some("foo"),
+        Some("+1"),
+        Some("-1"),
+        Some(" 1"),
+        Some("1 "),
+        Some("1\n"),
+        Some("１"),
+        Some("18446744073709551616"),
+        Some("100000000000000000000"),
+    ] {
+        seal(id, bad, valid, invalid_attempt)?;
+        seal(bad, attempt, valid, invalid_id)?;
     }
+    for both in ["", "0"] {
+        seal(Some(both), Some(both), valid, invalid_id)?;
+    }
+
+    let malformed = Some("Invalid NG_GATEWAY_QUALIFICATION_TOOL_SHA256");
+    for bad in [
+        None,
+        Some(""),
+        Some(&expected[..63]),
+        Some(&format!("{expected}0")),
+        Some(&expected.to_ascii_uppercase()),
+        Some(&"g".repeat(64)),
+    ] {
+        seal(id, attempt, bad, malformed)?;
+    }
+    seal(
+        id,
+        attempt,
+        Some(&"0".repeat(64)),
+        Some("Engineering verifier changed"),
+    )?;
+    fs::write(&tool, b"foreign")?;
+    seal(id, attempt, valid, Some("Engineering verifier changed"))?;
+    fs::write(&tool, b"verifier")?;
+
+    for path in [&terminal, &manifest, &tool] {
+        let reason = format!(
+            "Missing or redirected engineering input {}",
+            path.strip_prefix(&root)?.display()
+        );
+        let original = root.join("original");
+        fs::rename(path, &original)?;
+        seal(id, attempt, valid, Some(&reason))?;
+        symlink(&original, path)?;
+        seal(id, attempt, valid, Some(&reason))?;
+        fs::remove_file(path)?;
+        fs::write(path, b"")?;
+        seal(id, attempt, valid, Some(&reason))?;
+        fs::rename(original, path)?;
+    }
+    seal(id, attempt, valid, None)?;
     owner.close()?;
     Ok(())
 }

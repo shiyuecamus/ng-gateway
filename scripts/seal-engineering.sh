@@ -2,8 +2,21 @@
 # Seal the exact three engineering outputs after the worker has exited successfully.
 set -euo pipefail
 
-[[ $GITHUB_RUN_ID =~ ^[1-9][0-9]*$ && $GITHUB_RUN_ATTEMPT =~ ^[1-9][0-9]*$ ]]
-[[ $NG_GATEWAY_QUALIFICATION_TOOL_SHA256 =~ ^[0-9a-f]{64}$ ]]
+# Match RunIdentity::hosted without converting a u64 to signed shell arithmetic.
+export LC_ALL=C
+valid_workflow_number() {
+  local value=$1 limit=18446744073709551616
+  # A shared prefix makes the equal-width comparison explicitly lexical.
+  [[ $value =~ ^[1-9][0-9]*$ ]] &&
+    [[ ${#value} -lt ${#limit} || ( ${#value} -eq ${#limit} && "u64:$value" < "u64:$limit" ) ]]
+}
+
+valid_workflow_number "${GITHUB_RUN_ID-}" || { echo 'Invalid GITHUB_RUN_ID' >&2; exit 1; }
+valid_workflow_number "${GITHUB_RUN_ATTEMPT-}" || { echo 'Invalid GITHUB_RUN_ATTEMPT' >&2; exit 1; }
+[[ ${NG_GATEWAY_QUALIFICATION_TOOL_SHA256-} =~ ^[0-9a-f]{64}$ ]] || {
+  echo 'Invalid NG_GATEWAY_QUALIFICATION_TOOL_SHA256' >&2
+  exit 1
+}
 
 tool=target/qualification-tool/ng-gateway-xtask
 manifest=target/qualification-tool/manifest.json
