@@ -135,7 +135,18 @@ MC 3E、4E 的解析、读写、随机访问与响应使用 VirtualMelsecR 0.1.0
 cargo xtask verify architecture --qualify
 ```
 
-运行前检查 SDK 四个公共包及其继承的工作区 `Cargo.toml`。这条路径会执行离线 [Cargo 打包](https://doc.rust-lang.org/cargo/commands/cargo-package.html)，并核验包内 `.cargo_vcs_info.json` 的提交和路径。未提交的打包输入会阻止生成可用归档。若测试失败后又遇到装配错误，查看 `release.tests` 的用例和计数、`release.producer` 的进程终态以及 `release.assembly_failure` 的后续原因。
+工程或独立架构验收首次使用空 Cargo 缓存时，在仓库根目录联网准备各自的锁和 SDK 归档依赖。采集套件同样需要最后一步。
+
+```bash
+cargo fetch --locked
+cargo fetch --locked --manifest-path ng-gateway-xtask/semantic/Cargo.toml
+for lock in ng-gateway-xtask/tests/fixtures/policy/*/*/Cargo.lock; do
+  cargo fetch --locked --manifest-path "${lock%/*}/Cargo.toml"
+done
+bash scripts/fetch-sdk-archive-deps.sh
+```
+
+[Cargo 打包](https://doc.rust-lang.org/cargo/commands/cargo-package.html)会移除工作区补丁。准备脚本按规范化归档解析第三方来源，在临时目录中用同批的本地包满足 SDK 内部依赖，结束即删除。实际验收仍在新目录执行 `cargo package --locked --offline`，编译四个包并核验包内锁、校验和及 `.cargo_vcs_info.json` 的提交和路径。未提交的打包输入会阻止生成可用归档。若测试失败后又遇到装配错误，查看 `release.tests` 的用例和计数、`release.producer` 的进程终态以及 `release.assembly_failure` 的后续原因。
 
 这条命令会重新构建并测试工作区，采集 Native 行为和 HIR 证据，检查 Clippy、UI 与契约，并执行架构和函数职责检查。它需要上述真实 UI、编译器源码、独立协议对端和容器环境。运行期间保持主仓和 UI 内容不变。结果写入 `target/architecture/current-results.json`，不能用于签收整机性能、外部系统或正式发行。
 

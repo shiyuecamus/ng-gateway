@@ -179,6 +179,10 @@ jobs:
         run: |
           cargo fetch --locked
           cargo fetch --locked --manifest-path ng-gateway-xtask/semantic/Cargo.toml
+          for lock in ng-gateway-xtask/tests/fixtures/policy/*/*/Cargo.lock; do
+            cargo fetch --locked --manifest-path "${lock%/*}/Cargo.toml"
+          done
+          bash scripts/fetch-sdk-archive-deps.sh
 
       - name: Boot factory artifact contract
         run: bash deploy/linux/scripts/factory/tests/boot-artifact.sh
@@ -405,6 +409,9 @@ jobs:
             echo "NG_GATEWAY_REFERENCE_PYTHON=${NG_GATEWAY_REFERENCE_PYTHON:?}"
             echo "NG_IEC61850_OPENSSL=$openssl"
           } >> "$GITHUB_ENV"
+      - name: Prepare registry sources for offline SDK installation
+        if: matrix.suite == 'collection'
+        run: bash scripts/fetch-sdk-archive-deps.sh
       - name: Require a functioning user service manager
         if: matrix.suite == 'lifecycle'
         run: systemctl --user show-environment >/dev/null
