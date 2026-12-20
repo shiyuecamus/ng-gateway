@@ -9,7 +9,8 @@ use super::{
     mqtt::Workload as Broker,
     pairs::{self, Decision},
     reference::{self, Shape},
-    resume, shutdown,
+    resume::{self, Rejected},
+    shutdown,
     windows::Windows,
 };
 use crate::verify::Comparison;
@@ -53,7 +54,7 @@ pub(super) fn unaffected<'a>(
     root: &Path,
     matrix: &Matrix,
     results: &'a Value,
-) -> AnyhowResult<resume::Rejected<'a>> {
+) -> AnyhowResult<Rejected<'a>> {
     ensure!(
         matrix.suite == Comparison::Lifecycle,
         "Foreign recovery suite"

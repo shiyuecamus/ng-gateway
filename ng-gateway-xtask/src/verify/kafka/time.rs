@@ -1,7 +1,7 @@
 //! Derive the four telemetry destinations from the verifier's allocation, not consumer claims.
 use super::{valid_id, Broker, Identity};
 use crate::verify::peers::{Audience, Reference};
-use anyhow::{ensure, Context, Result as AnyhowResult};
+use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
 use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -280,7 +280,7 @@ pub(in crate::verify) enum Freshness {
 }
 
 impl TryFrom<&str> for Freshness {
-    type Error = anyhow::Error;
+    type Error = AnyhowError;
 
     fn try_from(raw: &str) -> AnyhowResult<Self> {
         match raw {

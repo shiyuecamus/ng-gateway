@@ -1,5 +1,9 @@
 //! Resource summaries and trace ownership remain independently checkable after reduction.
-use super::{preparation, sdk_mapping, windows, ReferenceProtocol};
+use super::{
+    preparation,
+    sdk_mapping::{self, Matrix},
+    windows, ReferenceProtocol,
+};
 use crate::verify::abi;
 use anyhow::{Context, Result as AnyhowResult};
 use serde_json::json;
@@ -21,9 +25,7 @@ fn sdk_mapping_requires_every_real_stage_and_iteration() -> AnyhowResult<()> {
     }
     let read = |rows: &[String]| {
         fs::write(&output, format!("{header}\n{}\n", rows.join("\n")))?;
-        sdk_mapping::Matrix::read(&output)?
-            .inspect()
-            .map(|(summary, _)| summary)
+        Matrix::read(&output)?.inspect().map(|(summary, _)| summary)
     };
     let result = read(&lines)?;
     assert_eq!(result["iterations"], 960);
@@ -159,7 +161,7 @@ fn mapping_summary_recomputes_all_stages_from_the_measured_coordinates() -> Anyh
         ));
     }
     fs::write(&path, raw)?;
-    let (mut result, _) = sdk_mapping::Matrix::read(&path)?.inspect()?;
+    let (mut result, _) = Matrix::read(&path)?.inspect()?;
     for (key, value) in [
         ("program", json!("sdk_mapping_profile")),
         ("feature", json!("modbus")),

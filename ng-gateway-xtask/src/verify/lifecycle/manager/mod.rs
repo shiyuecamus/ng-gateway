@@ -17,7 +17,7 @@ use crate::{
     verify::receipts,
 };
 use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -45,8 +45,8 @@ pub(in crate::verify) enum Scenario {
     ShutdownDeadline,
 }
 
-impl serde::Serialize for Scenario {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+impl Serialize for Scenario {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(self.name())
     }
 }

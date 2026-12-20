@@ -1,7 +1,9 @@
 //! Independent checks for function ownership, coercions and repository boundaries.
 use super::{cases, rows, token, Fixture, Functions, Query};
 use crate::architecture::{
-    function_policy::{self, Association, Body, Construction, MultipleInputs, UnaryUse},
+    function_policy::{
+        Association, Body, Construction, MultipleInputs, Query as FunctionQuery, UnaryUse,
+    },
     semantic_receipt::{Callee, Span},
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
@@ -144,7 +146,7 @@ pub(super) fn functions(f: &Fixture<'_>, rule: FunctionRule) -> AnyhowResult<()>
         .split_at_checked(selectors.len())
         .context("Incomplete owner queries")?;
     for (row, (name, kind, case)) in answers.iter().zip(selectors) {
-        let function_policy::Query::FunctionBody {
+        let FunctionQuery::FunctionBody {
             span,
             crate_root,
             definition,
@@ -156,7 +158,7 @@ pub(super) fn functions(f: &Fixture<'_>, rule: FunctionRule) -> AnyhowResult<()>
             multiple_inputs,
             body,
             ..
-        } = function_policy::Query::deserialize(row)?;
+        } = FunctionQuery::deserialize(row)?;
         ensure!(
             definition.rsplit("::").next() == Some(name)
                 && association == kind

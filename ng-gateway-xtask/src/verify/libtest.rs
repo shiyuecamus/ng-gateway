@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{build_artifacts::is_sha256, package::native::Target};
 use anyhow::{ensure, Context, Result as AnyhowResult};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -31,8 +31,8 @@ enum ResultKind {
     Ignored,
 }
 
-impl serde::Serialize for ResultKind {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+impl Serialize for ResultKind {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(match self {
             Self::Passed => "passed",
             Self::Ignored => "ignored",

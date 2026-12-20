@@ -4,7 +4,8 @@ use crate::{
     verify::gateway::{
         acquisition::Workload,
         matrix::{Coordinate, Matrix},
-        pairs, Role,
+        pairs::Decision,
+        Role,
     },
     workspace_root,
 };
@@ -171,7 +172,7 @@ fn the_higher_cohort_median_is_an_additional_exact_guard() -> AnyhowResult<()> {
         };
         let observations=(1..=n).map(|pair|json!({"pair":pair,"order":Role::order(pair),"measured":{
             "baseline":side(base,"nominal"),"candidate":side(amount, if thermal {"nominal"} else {"hot"})}})).collect::<Vec<_>>();
-        let decision = pairs::Decision::selected(
+        let decision = Decision::selected(
             &root,
             &matrix,
             Coordinate::Host(Workload::Zero(10000)),

@@ -11,6 +11,7 @@ use crate::{
     },
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -27,7 +28,7 @@ pub(super) const ADMISSION: &str =
     "admission::one_plan_owns_one_exact_charge_until_the_last_reference";
 pub(super) const EXTERNAL: &str = "registry+https://github.com/rust-lang/crates.io-index";
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Deserialize)]
 #[serde(variant_identifier, rename_all = "lowercase")]
 pub(super) enum Role {
     Southward,
@@ -35,8 +36,8 @@ pub(super) enum Role {
     Budget,
 }
 
-impl serde::Serialize for Role {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+impl Serialize for Role {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(self.name())
     }
 }
@@ -219,7 +220,7 @@ pub(crate) struct Consumer {
 }
 
 /// The distributed source and the registry-selected compilation have distinct manifests.
-#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ConsumerInputs {
     pub(super) release: BTreeMap<String, String>,

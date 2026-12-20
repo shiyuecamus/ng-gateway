@@ -5,7 +5,7 @@ use super::{
     cases::Suite,
     checkout,
     ethernet_ip::logix,
-    evidence::read_json,
+    evidence::{read_json, read_sealed_summary},
     execution::{storage::Scratch, CommandSpec, ProcessOutcome, RunContext},
     iec61850::BrowserReference,
     kafka,
@@ -504,7 +504,7 @@ fn exercise(root: &Path, work: &Path, run: &RunContext) -> AnyhowResult<Value> {
     let collection =
         root.join("ng-gateway-xtask/verification/results/collection-system/current-results.json");
     let sha = digest(&collection)?;
-    let parent = super::evidence::read_sealed_summary(&collection, &sha)?;
+    let parent = read_sealed_summary(&collection, &sha)?;
     ensure!(
         parent["checkout"] == proof["checkout"]
             && parent["ui_tree"] == inputs.ui_tree

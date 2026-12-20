@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     architecture::{
-        compiler_audit::{qualification as compiler_qualification, EXECUTABLE_NAME},
+        compiler_audit::{qualification::Report as CompilerAuditReport, EXECUTABLE_NAME},
         semantic_fixtures::contexts,
     },
     build_artifacts::is_sha256,
@@ -19,7 +19,7 @@ use crate::{
     sdk::contract::Contract,
     verify::{
         abi::digest,
-        bindings,
+        bindings::{self, Registration},
         cases::{self, Suite},
         checkout, config,
         evidence::{decode, read_json, read_sealed_summary, valid_hash, UiManifest},
@@ -476,8 +476,8 @@ impl Task {
     deny_unknown_fields
 )]
 enum Behavior {
-    Sources(bindings::Registration),
-    CompilerAudit(compiler_qualification::Report),
+    Sources(Registration),
+    CompilerAudit(CompilerAuditReport),
     Tests(Runs),
     Wire(Report),
     Ui {

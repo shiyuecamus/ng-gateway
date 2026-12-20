@@ -9,7 +9,7 @@ use super::{
     rounds::Experiment,
     trials, Role,
 };
-use crate::verify::{abi::digest, evidence::read_json, terminal};
+use crate::verify::{abi::digest, evidence::read_json, terminal::MeasurementEnd};
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -50,10 +50,8 @@ impl Replay {
         let digest = execution["terminal_sha256"]
             .as_str()
             .context("Missing process digest")?;
-        let terminal::MeasurementEnd::Monotonic(end) = terminal::MeasurementEnd::read(
-            &record,
-            Some(terminal::MeasurementEnd::Monotonic(self.time)),
-        )?
+        let MeasurementEnd::Monotonic(end) =
+            MeasurementEnd::read(&record, Some(MeasurementEnd::Monotonic(self.time)))?
         else {
             anyhow::bail!("A retained worker needs the outer monotonic clock")
         };

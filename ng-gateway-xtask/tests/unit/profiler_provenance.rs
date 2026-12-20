@@ -5,7 +5,7 @@ use super::{
 };
 use anyhow::{Context, Result as AnyhowResult};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 #[test]
@@ -122,7 +122,7 @@ fn component_cases_cannot_supply_a_sibling_process_or_a_different_trial() -> Any
 fn each_timed_program_has_one_non_overlapping_process_and_the_right_case() -> AnyhowResult<()> {
     let program = "ng_gateway_core-1234567890abcdef";
     let owner = Profiler::State;
-    let row = |n: u64, start: u64| -> AnyhowResult<serde_json::Value> {
+    let row = |n: u64, start: u64| -> AnyhowResult<Value> {
         let stem = format!("/source/target/verification-owned/components/state-run-{n}");
         let log = |ext: &str| json!({"path":format!("{stem}.{ext}"),"sha256":format!("{n:064x}"),"bytes":10});
         let terminal = json!({"cwd":"/source","state":"PASSED","at_utc":"2026-12-17T00:00:01Z",

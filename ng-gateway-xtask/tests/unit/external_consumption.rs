@@ -2,8 +2,8 @@
 use super::{Archives, Consumer, Role, Target, Unit, EXTERNAL, PACKAGES};
 use crate::verify::abi::digest;
 use anyhow::Result as AnyhowResult;
-use serde_json::json;
-use std::{collections::BTreeMap, fs, os::unix::fs::symlink, path::Path};
+use serde_json::{json, Value};
+use std::{collections::BTreeMap, fs, os::unix::fs::symlink, path::Path, slice::from_ref};
 
 const INDEX: &str = "sparse+http://127.0.0.1:29167/";
 
@@ -125,8 +125,7 @@ fn cargo_consumer_must_be_a_fresh_local_release_library() -> AnyhowResult<()> {
         let id = format!("path+file:///source#{package}@0.1.0");
         let graph = json!({"workspace_root":root,"target_directory":"/source/target","workspace_members":[id],
             "packages":[{"id":id,"name":package,"version":"0.1.0","manifest_path":"/source/Cargo.toml","source":null}]});
-        let missing =
-            |graph: &serde_json::Value| Unit::select(role, root, Target::LinuxArm, graph).is_err();
+        let missing = |graph: &Value| Unit::select(role, root, Target::LinuxArm, graph).is_err();
         let mut altered = graph.clone();
         altered["packages"][0]["source"] = json!(EXTERNAL);
         assert!(missing(&altered));
@@ -146,7 +145,7 @@ fn cargo_consumer_must_be_a_fresh_local_release_library() -> AnyhowResult<()> {
             let event = json!({"reason":"compiler-artifact","package_id":id,"manifest_path":"/source/Cargo.toml","fresh":false,
                 "target":{"name":name,"kind":["cdylib"],"crate_types":["cdylib"],"src_path":"/source/src/lib.rs"},
                 "profile":{"test":false,"debug_assertions":false},"filenames":[path],"compiler_extension":true});
-            let (original, _) = unit.product(std::slice::from_ref(&event))?;
+            let (original, _) = unit.product(from_ref(&event))?;
             assert_eq!(original, Path::new(&path));
             assert!(unit.product(&[event.clone(), event.clone()]).is_err());
             for (field, other) in [

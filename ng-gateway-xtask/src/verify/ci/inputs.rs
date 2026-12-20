@@ -11,7 +11,7 @@ use crate::{
 use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
 use serde_json::{json, Value};
 use std::{
-    io::ErrorKind,
+    io::ErrorKind as StdErrorKind,
     num::NonZeroU64,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -34,7 +34,7 @@ impl Publication {
                 );
                 Some((entry.dev(), entry.ino()))
             }
-            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) if error.kind() == StdErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
         };
         Ok(Self { path, previous })

@@ -16,7 +16,7 @@ use super::{
     terminal::TerminalState,
 };
 use crate::sdk::qualification::Delivery;
-use anyhow::{ensure, Context, Result as AnyhowResult};
+use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -52,7 +52,7 @@ pub(crate) const PLUGINS: [&str; 4] = ["kafka", "opcua_server", "pulsar", "thing
 pub(crate) struct Revision(i64);
 
 impl TryFrom<&str> for Revision {
-    type Error = anyhow::Error;
+    type Error = AnyhowError;
     fn try_from(raw: &str) -> AnyhowResult<Self> {
         ensure!(
             !raw.starts_with('0') && raw.bytes().all(|b| b.is_ascii_digit()),

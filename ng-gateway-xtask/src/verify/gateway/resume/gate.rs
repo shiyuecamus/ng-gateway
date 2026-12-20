@@ -12,7 +12,7 @@ use crate::{
             matrix::Coordinate,
             mqtt::Workload,
             reference::{Scope, Shape},
-            sdk_mapping,
+            sdk_mapping::{self, Matrix},
             thermal::History,
         },
         peer::Peer,
@@ -287,7 +287,7 @@ impl Original {
                 && state.cwd == root
                 && state.monotonic_ns.start >= inner.monotonic_ns.start
                 && state.monotonic_ns.end <= inner.monotonic_ns.end
-                && sdk_mapping::Matrix::read(&output.path)? == mapped.samples,
+                && Matrix::read(&output.path)? == mapped.samples,
             "Different original SDK mapping run"
         );
         let mut evidence = BTreeMap::new();
@@ -356,7 +356,7 @@ mod tests {
     };
     use anyhow::Result as AnyhowResult;
     use serde_json::json;
-    use std::{fs, time::Duration};
+    use std::{env::current_exe, fs, iter::once, time::Duration};
 
     #[test]
     fn only_the_original_canonical_failure_label_can_select_a_replay() -> AnyhowResult<()> {
@@ -413,19 +413,14 @@ mod tests {
             .collect();
         command.issued(Issuer::Outer)?;
         assert!(command.issued(Issuer::Worker).is_err());
-        command.argv = std::iter::once(
-            std::env::current_exe()?
-                .canonicalize()?
-                .display()
-                .to_string(),
-        )
-        .chain(
-            Job::GatewayLifecycle
-                .invocation()
-                .iter()
-                .map(|s| s.to_string()),
-        )
-        .collect();
+        command.argv = once(current_exe()?.canonicalize()?.display().to_string())
+            .chain(
+                Job::GatewayLifecycle
+                    .invocation()
+                    .iter()
+                    .map(|s| s.to_string()),
+            )
+            .collect();
         command.issued(Issuer::Worker)?;
         command.argv.push("foreign".into());
         assert!(command.issued(Issuer::Worker).is_err());

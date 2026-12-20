@@ -12,7 +12,7 @@ use crate::{
         evidence::{read_json, valid_hash},
         execution::{streams::Log, CommandSpec, ProcessOutcome, RunContext},
         receipts,
-        terminal::{self, TerminalState},
+        terminal::{MeasurementEnd, TerminalState},
     },
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
@@ -242,7 +242,7 @@ pub(super) fn read_terminal(
         );
         Log::deserialize(&terminal[field])?.verify(&path)?;
     }
-    terminal::MeasurementEnd::read(&terminal, None)?;
+    MeasurementEnd::read(&terminal, None)?;
     Ok((state, terminal))
 }
 

@@ -29,6 +29,7 @@ use std::{
     collections::BTreeSet,
     env,
     ffi::OsString,
+    mem::replace,
     path::{Path, PathBuf},
 };
 use tempfile::Builder as TempBuilder;
@@ -395,7 +396,7 @@ fn held(root: &Path, original: &Path, fresh: &Path, scope: &RunContext) -> Anyho
         .as_array_mut()
         .and_then(|rows| rows.get_mut(index))
         .context("Lost lifecycle coordinate")?;
-    let rejected = std::mem::replace(slot, new);
+    let rejected = replace(slot, new);
     summary["dirty"]["complete"] = json!(true);
     coverage::verify(root, &matrix, summary)?;
     let mut diagnostic = json!({"mode":"lifecycle_recovery","formal_acceptance":false,"original":original.verify()?});

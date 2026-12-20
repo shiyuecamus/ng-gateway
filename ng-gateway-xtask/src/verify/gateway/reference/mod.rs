@@ -5,7 +5,7 @@ use crate::verify::{
     Comparison,
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, path::Path};
 
@@ -77,8 +77,8 @@ pub(super) enum Scope {
     FixedDirty,
 }
 
-impl serde::Serialize for Scope {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+impl Serialize for Scope {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(self.name())
     }
 }

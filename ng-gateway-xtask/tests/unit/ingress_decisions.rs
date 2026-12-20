@@ -2,7 +2,7 @@
 use super::{
     ingress::{self, TraceSet},
     matrix::Matrix,
-    pairs,
+    pairs::IngressScore,
     staging::catalog,
     Role, Window,
 };
@@ -75,8 +75,8 @@ fn read(dir: &Path, raw: &Value, report: &Value) -> AnyhowResult<()> {
     Ok(())
 }
 
-fn score(frames: &Value, policy: &Value) -> AnyhowResult<pairs::IngressScore> {
-    pairs::IngressScore::original(
+fn score(frames: &Value, policy: &Value) -> AnyhowResult<IngressScore> {
+    IngressScore::original(
         frames["baseline"]
             .as_array()
             .context("No original baseline")?,

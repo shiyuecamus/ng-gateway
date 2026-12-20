@@ -3,8 +3,10 @@ use super::{
     architecture, bindings, quality, structure, verify, Coverage, Gate, Scope, SELECTIONS,
 };
 use crate::{
+    build_artifacts::is_sha256,
     verify::{
         abi,
+        bindings::Observation,
         cases::{self, CaseState, Suite},
         ci::Job,
         engineering, evidence,
@@ -22,6 +24,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Debug,
     fs,
+    mem::replace,
     path::Path,
 };
 
@@ -69,7 +72,7 @@ fn a_scenario_must_refer_to_the_selected_libtest_and_owner() -> AnyhowResult<()>
     let program = Path::new("/original/test");
     let digest = "a".repeat(64);
     let observations = bindings::observations(Gate::Contracts, |name| {
-        selected.get(name).map(|case| bindings::Observation {
+        selected.get(name).map(|case| Observation {
             state: CaseState::Passed,
             artifact: program,
             sha256: &digest,
@@ -106,7 +109,7 @@ fn a_scenario_must_refer_to_the_selected_libtest_and_owner() -> AnyhowResult<()>
         } else {
             &mut source["scenarios"][0][field]
         };
-        let original = std::mem::replace(entry, replacement);
+        let original = replace(entry, replacement);
         if super::claims(Gate::Contracts, &report).is_ok() {
             accepted.push(field);
         }
@@ -441,9 +444,7 @@ fn each_required_source_rule_and_invariant_has_one_owner() -> AnyhowResult<()> {
         .iter()
         .flat_map(|gate| bindings::claims(*gate).into_keys())
         .collect::<BTreeSet<_>>();
-    assert!(crate::build_artifacts::is_sha256(
-        &actual.source_bindings_sha256
-    ));
+    assert!(is_sha256(&actual.source_bindings_sha256));
     assert_eq!(assignments, bindings::source_ids());
     assert!(Gate::try_from("unassigned").is_err());
     let Err(error) = bindings::observations(Gate::Audit, |_| None) else {

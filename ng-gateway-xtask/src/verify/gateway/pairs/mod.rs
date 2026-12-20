@@ -811,7 +811,7 @@ pub(super) fn limited(
 
 #[cfg(test)]
 mod tests {
-    use super::{compare, ratio, retained, Metric, Rate};
+    use super::{compare, ratio, retained, Metric, Rate, Role};
     use anyhow::{Context, Result as AnyhowResult};
     use serde_json::{json, Value};
     use std::path::Path;
@@ -824,7 +824,7 @@ mod tests {
         };
         let mut rows = (1..=5)
             .map(|pair| {
-                json!({"pair":pair,"order":super::Role::order(pair),
+                json!({"pair":pair,"order":Role::order(pair),
             "results":{"baseline":side("baseline"),"candidate":side("candidate")}})
             })
             .collect::<Vec<_>>();

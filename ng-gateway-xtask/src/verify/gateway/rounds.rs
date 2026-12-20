@@ -8,7 +8,7 @@ use super::{
     matrix::{Coordinate, Group, Matrix},
     mqtt::{Round as MqttRound, Workload as Broker},
     observation::State,
-    pairs,
+    pairs::{self, Decision},
     reference::Shape,
     resume, shutdown,
     staging::Overlay,
@@ -147,7 +147,7 @@ impl Experiment<'_> {
         let rows = observations
             .as_array()
             .context("No measurements for comparison")?;
-        let verdict = pairs::Decision::selected(self.physical.root, self.matrix, kind, rows)?;
+        let verdict = Decision::selected(self.physical.root, self.matrix, kind, rows)?;
         let mut row = verdict.publish(observations)?;
         add(&mut row, kind.describe())?;
         Ok(row)

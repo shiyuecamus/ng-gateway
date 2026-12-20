@@ -8,7 +8,7 @@ use super::{
     cargo,
     cases::Suite,
     checkout,
-    evidence::{self, read_json, read_sealed_summary, valid_hash, Fingerprint},
+    evidence::{self, read_json, read_sealed_summary, valid_hash, Fingerprint, Transcript},
     execution::{
         now_ns, storage::Scratch, CommandSpec, Interrupted, Interval, ProcessOutcome, RunContext,
     },
@@ -34,11 +34,12 @@ use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
 use chrono::NaiveDate;
 use clap::ValueEnum;
 use semver::Version;
-use serde::{de::IgnoredAny, Deserialize, Serialize};
+use serde::{de::IgnoredAny, ser::Error as SerdeError, Deserialize, Serialize, Serializer};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
-    env, fs,
+    env::{self, VarError},
+    fs,
     path::{self, Path, PathBuf},
     process::Command,
     time::Duration,
@@ -75,10 +76,10 @@ pub(crate) enum Job {
 }
 
 impl Serialize for Job {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let selected = self
             .to_possible_value()
-            .ok_or_else(|| serde::ser::Error::custom("Unregistered qualification job"))?;
+            .ok_or_else(|| S::Error::custom("Unregistered qualification job"))?;
         serializer.serialize_str(selected.get_name())
     }
 }
@@ -320,11 +321,11 @@ pub(super) fn identity(root: &Path) -> AnyhowResult<Value> {
     }
     let hosted = env::var_os("GITHUB_ACTIONS").is_some();
     let run = match env::var("GITHUB_RUN_ID") {
-        Err(env::VarError::NotPresent) if !hosted => env::var("NG_GATEWAY_QUALIFICATION_RUN")?,
+        Err(VarError::NotPresent) if !hosted => env::var("NG_GATEWAY_QUALIFICATION_RUN")?,
         value => value.context("Missing or invalid qualification run identity")?,
     };
     let attempt = match env::var("GITHUB_RUN_ATTEMPT") {
-        Err(env::VarError::NotPresent) if !hosted => "local".to_owned(),
+        Err(VarError::NotPresent) if !hosted => "local".to_owned(),
         value => value.context("Missing or invalid qualification attempt")?,
     };
     ensure!(
@@ -426,11 +427,7 @@ fn qualification_identity(root: &Path, producer: bool) -> AnyhowResult<Value> {
         None
     };
     let supplied = match env::var("NG_GATEWAY_QUALIFICATION_MANIFEST_SHA256") {
-        Err(env::VarError::NotPresent)
-            if env::var("GITHUB_JOB").as_deref() == Ok("engineering") =>
-        {
-            None
-        }
+        Err(VarError::NotPresent) if env::var("GITHUB_JOB").as_deref() == Ok("engineering") => None,
         value => Some(value.context("Missing distributed tool manifest authority")?),
     };
     let fingerprint = verifier_manifest(&manifest, expected, emitted, supplied)?;
@@ -576,7 +573,7 @@ fn inspect(
 }
 
 fn fingerprint(value: &Value) -> AnyhowResult<String> {
-    let mut transcript = evidence::Transcript::default();
+    let mut transcript = Transcript::default();
     serde_json::to_writer(&mut transcript, value)?;
     Ok(transcript.finish())
 }
@@ -1167,20 +1164,23 @@ mod delivery_inventory;
 #[cfg(test)]
 mod tests {
     use super::{
-        accepted_args, delivery_inventory, fingerprint, inspect, inventory, sealed,
+        accepted_args, delivery_inventory, fingerprint,
+        inputs::Artifact,
+        inspect, inventory, sealed,
         upstream::{Original, Producer},
         Job, RunIdentity,
     };
     use crate::{
         verify::{
+            execution::{CommandSpec, RunContext},
             gateway::{driver, windows::binding},
-            Comparison,
+            qualification, receipts, Comparison,
         },
         workspace_root,
     };
     use anyhow::{Context, Result as AnyhowResult};
     use serde_json::{json, Value};
-    use std::{collections::BTreeMap, fs, path::Path};
+    use std::{collections::BTreeMap, fs, path::Path, time::Duration};
 
     const JOBS: [&str; 12] = [
         "engineering",
@@ -1230,19 +1230,19 @@ mod tests {
         let file = output.join("current-results.json");
         let previous =
             json!({"suite":"engineering","commands":[{"state":"PASSED","coverage":"complete"}]});
-        super::receipts::terminal(&file, &previous)?;
-        let select = || super::Artifact::select(&root, Job::Engineering, None);
+        receipts::terminal(&file, &previous)?;
+        let select = || Artifact::select(&root, Job::Engineering, None);
         assert!(
             select()?.read().is_err(),
             "A stale result was selected without a new publication"
         );
         let replaced = select()?;
-        super::receipts::terminal(&file, &previous)?;
+        receipts::terminal(&file, &previous)?;
         assert_eq!(replaced.read()?, previous);
         let new = select()?;
-        let failed = json!({"schema_version":super::qualification::VERSION,"suite":"engineering","source_sha256":"a".repeat(64),
+        let failed = json!({"schema_version":qualification::VERSION,"suite":"engineering","source_sha256":"a".repeat(64),
             "commands":[{"coverage":"incomplete","state":"UNVERIFIED","exit_code":null,"detail":"diagnostic"}]});
-        super::receipts::terminal(&file, &failed)?;
+        receipts::terminal(&file, &failed)?;
         let retained = new.read()?;
         assert_eq!(retained, failed);
         let owner = json!({"engineering":{"source_sha256":"a".repeat(64)}});
@@ -1252,17 +1252,14 @@ mod tests {
             &retained
         ));
         let scratch = tempfile::tempdir_in(&root)?;
-        let mut worker = super::CommandSpec::new(
-            &fs::canonicalize("/bin/sh")?,
-            &root,
-            super::Duration::from_secs(5),
-        )?;
+        let mut worker =
+            CommandSpec::new(&fs::canonicalize("/bin/sh")?, &root, Duration::from_secs(5))?;
         worker.command().args([
             "-c",
             "echo release-failed >&2; echo ::test-control:: >&2; exit 1",
         ]);
         let outcome = worker.run(
-            &super::RunContext::install()?,
+            &RunContext::install()?,
             &scratch.path().join("command"),
             &[],
         )?;

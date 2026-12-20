@@ -7,12 +7,13 @@ use crate::verify::{
     terminal::{ExitPolicy, ProcessFacts, TerminalState},
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
+    str::from_utf8,
 };
 
 const FILE: &str = "ng-gateway-xtask/verification/browser-cases.json";
@@ -69,8 +70,8 @@ enum Status {
     Interrupted,
 }
 
-impl serde::Serialize for Status {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+impl Serialize for Status {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(match self {
             Self::Passed => "passed",
             Self::Skipped => "skipped",
@@ -308,7 +309,7 @@ impl Selection {
                 Some(&hex::encode(Sha256::digest(&bytes))) == source.files.get(name),
                 "Changed Playwright source {name}"
             );
-            let text = std::str::from_utf8(&bytes)?;
+            let text = from_utf8(&bytes)?;
             let lines = text.lines().collect::<Vec<_>>();
             for (id, case) in selected.iter().filter(|(_, v)| v.file == name) {
                 ensure!(

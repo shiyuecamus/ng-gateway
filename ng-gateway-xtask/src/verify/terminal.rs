@@ -1,5 +1,8 @@
 //! A worker's exit code cannot overrule interruption, leaked children or cleanup failures.
-use super::{evidence::bounded_bytes, execution};
+use super::{
+    evidence::bounded_bytes,
+    execution::{self, Interval},
+};
 use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
 use chrono::{DateTime, FixedOffset, TimeDelta};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -8,6 +11,7 @@ use sha2::{Digest, Sha256};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use std::{
     collections::BTreeSet,
+    error::Error as StdError,
     fmt::{Display, Formatter, Result as FmtResult},
     fs::File,
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
@@ -212,7 +216,7 @@ impl Display for InconsistentExit {
     }
 }
 
-impl std::error::Error for InconsistentExit {}
+impl StdError for InconsistentExit {}
 
 impl TerminalState {
     /// Project a failed system or performance invocation without interpreting its diagnostics.
@@ -259,7 +263,7 @@ impl MeasurementEnd {
             .filter(|s| s.is_finite() && *s > 0.0)
             .context("Invalid performance run duration")?;
         if let Some(value) = terminal.get("monotonic_ns") {
-            let interval = execution::Interval::deserialize(value)
+            let interval = Interval::deserialize(value)
                 .context("Invalid monotonic performance run interval")?;
             interval
                 .duration(elapsed)

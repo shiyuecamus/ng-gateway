@@ -2,8 +2,8 @@
 use super::{rows, Fixture, Functions, Query};
 use crate::architecture::{
     dependency_graph::CRATES_IO_SOURCE,
-    error_policy,
-    serde_flow_policy::{self, DataFlow, Representation},
+    error_policy::Query as ErrorQuery,
+    serde_flow_policy::{DataFlow, Query as SerdeQuery, Representation},
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::Deserialize;
@@ -13,12 +13,12 @@ use std::{
     fs,
     path::PathBuf,
 };
-use syn::{spanned::Spanned, Item};
+use syn::{spanned::Spanned, File, Item};
 use toml_edit::{DocumentMut, Item as TomlItem};
 
 const FILE: &str = "src/lib.rs";
 
-fn conversion(syntax: &syn::File, source: &str, header: &str) -> AnyhowResult<Value> {
+fn conversion(syntax: &File, source: &str, header: &str) -> AnyhowResult<Value> {
     let mut candidates = syntax
         .items
         .iter()
@@ -68,7 +68,7 @@ pub(super) fn errors(f: &Fixture<'_>) -> AnyhowResult<()> {
         .canonicalize()?
         .join("lib/rustlib/src/rust/library/core/src/lib.rs");
     for (row, case) in f.results(FILE, requests)?.iter().zip(expected) {
-        let error_policy::Query::ErrorConversion {
+        let ErrorQuery::ErrorConversion {
             implementation_crate_root,
             conversion_trait,
             source_type,
@@ -77,7 +77,7 @@ pub(super) fn errors(f: &Fixture<'_>) -> AnyhowResult<()> {
             destination_is_unit,
             display_only,
             ..
-        } = error_policy::Query::deserialize(row)?;
+        } = ErrorQuery::deserialize(row)?;
         ensure!(
             implementation_crate_root == f.workspace.join(FILE)
                 && source_type.split('<').next() == Some(case.source.as_str())
@@ -149,12 +149,12 @@ pub(super) fn flows(f: &Fixture<'_>) -> AnyhowResult<()> {
     let codec = PathBuf::deserialize(&codec)?;
     let derive = PathBuf::deserialize(&derive)?;
     for (row, case) in f.results(FILE, requests)?.iter().zip(expected) {
-        let serde_flow_policy::Query::SerdeFlow {
+        let SerdeQuery::SerdeFlow {
             crate_root,
             definition,
             flows,
             ..
-        } = serde_flow_policy::Query::deserialize(row)?;
+        } = SerdeQuery::deserialize(row)?;
         ensure!(
             definition == case.function && crate_root == path,
             "Unrelated Serde flow"

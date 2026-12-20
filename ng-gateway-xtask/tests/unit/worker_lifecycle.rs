@@ -4,7 +4,7 @@ use crate::verify::{
     cases,
     evidence::decode,
     performance::runner,
-    terminal::{self, EnvironmentStop, ExitPolicy, ProcessFacts, TerminalState},
+    terminal::{self, EnvironmentStop, ExitPolicy, MeasurementEnd, ProcessFacts, TerminalState},
 };
 use anyhow::{bail, ensure, Context, Result as AnyhowResult};
 use rustix::process::{kill_process, Pid, Signal};
@@ -48,18 +48,16 @@ fn real_process_intervals_survive_backward_wall_time() -> AnyhowResult<()> {
         assert_eq!(response.state, TerminalState::Passed);
         let mut record = serde_json::to_value(&response)?;
         record["at_utc"] = json!(at);
-        end = Some(terminal::MeasurementEnd::read(&record, end)?);
+        end = Some(MeasurementEnd::read(&record, end)?);
         assert_eq!(
             end,
-            Some(terminal::MeasurementEnd::Monotonic(
-                response.monotonic_ns.end
-            ))
+            Some(MeasurementEnd::Monotonic(response.monotonic_ns.end))
         );
         record
             .as_object_mut()
             .context("Invalid terminal")?
             .remove("monotonic_ns");
-        let wall = terminal::MeasurementEnd::read(&record, legacy);
+        let wall = MeasurementEnd::read(&record, legacy);
         if ordinal == 0 {
             legacy = Some(wall?);
         } else {

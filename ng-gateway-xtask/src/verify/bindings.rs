@@ -1,6 +1,6 @@
 //! Compile the stable source responsibilities next to the commands that exercise them.
 use super::{
-    cases::{Case, CaseState},
+    cases::{registered, Case, CaseState},
     config, coordinates,
     evidence::Fingerprint,
     iec_assets,
@@ -13,7 +13,7 @@ use crate::{
     build_artifacts::is_sha256,
 };
 use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -627,7 +627,7 @@ const OBLIGATIONS: &[Obligation] = &[
 ];
 
 /// The display order is independent of the obligations assigned to each scope.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
 #[serde(variant_identifier, rename_all = "lowercase")]
 pub(super) enum Gate {
     Architecture,
@@ -639,8 +639,8 @@ pub(super) enum Gate {
     Performance,
 }
 
-impl serde::Serialize for Gate {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+impl Serialize for Gate {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(self.name())
     }
 }
@@ -893,7 +893,7 @@ pub(super) fn confirm(gate: Gate, report: &Value) -> AnyhowResult<BTreeSet<&'sta
     }
     let mut programs = BTreeMap::new();
     if let Some(suite) = coordinates::suite(gate) {
-        let cases = super::cases::registered(suite);
+        let cases = registered(suite);
         let rows = report["cases"]
             .as_array()
             .context("No measured source cases")?;

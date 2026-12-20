@@ -1,7 +1,7 @@
 //! Check effective deployment settings before the Gateway startup parser consumes them.
 use super::{
     abi::digest,
-    bindings::{self, Gate},
+    bindings::{self, Gate, Observation},
     cargo,
     cases::CaseState,
     evidence::decode,
@@ -554,7 +554,7 @@ pub(super) fn measure(
         .get(test)
         .context("No configuration executable hash")?;
     let claims = bindings::observations(Gate::Config, |name| {
-        tested.contains(name).then_some(bindings::Observation {
+        tested.contains(name).then_some(Observation {
             state: CaseState::Passed,
             artifact: test,
             sha256,

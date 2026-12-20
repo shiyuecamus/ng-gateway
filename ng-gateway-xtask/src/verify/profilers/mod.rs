@@ -17,14 +17,14 @@ use crate::{
     workspace_root,
 };
 use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env::{self, consts},
     fs::{self, File},
     io::Write,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::Duration,
 };
 
@@ -39,8 +39,8 @@ pub(super) enum Profiler {
     Ws,
 }
 
-impl serde::Serialize for Profiler {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+impl Serialize for Profiler {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(self.name())
     }
 }
@@ -155,8 +155,8 @@ enum Timer {
     Linux,
 }
 
-impl serde::Serialize for Timer {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+impl Serialize for Timer {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(match self {
             Self::Darwin => "darwin",
             Self::Linux => "linux",
@@ -775,7 +775,7 @@ impl<'a> Trials<'a> {
             work.starts_with(&target)
                 && work
                     .components()
-                    .all(|part| !matches!(part, std::path::Component::ParentDir))
+                    .all(|part| !matches!(part, Component::ParentDir))
                 && self.directory.get_or_insert_with(|| work.to_owned()) == work
                 && argv.next() == Some("/usr/bin/time")
                 && trial

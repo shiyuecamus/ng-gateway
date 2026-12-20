@@ -12,8 +12,8 @@ use crate::{
     },
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde::{de::value::StrDeserializer, Deserialize, Serialize};
+use serde_json::{json, Error as JsonError, Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -618,9 +618,9 @@ pub(in crate::verify) fn verify(
             )?),
             Reference::OpcuaControl => {
                 let mode = child.args.last().context("Missing UA control mode")?;
-                Probe::Control(Access::deserialize(serde::de::value::StrDeserializer::<
-                    serde_json::Error,
-                >::new(mode))?)
+                Probe::Control(Access::deserialize(StrDeserializer::<JsonError>::new(
+                    mode,
+                ))?)
             }
             _ => {
                 check_service(&child, file, title, &row.payload, &version)?;

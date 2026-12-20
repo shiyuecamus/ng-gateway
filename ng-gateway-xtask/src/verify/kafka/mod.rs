@@ -2,7 +2,7 @@
 use super::{abi::digest, docker::Engine, execution::RunContext, peer::Peer};
 use crate::build_artifacts::is_sha256;
 use anyhow::{ensure, Context, Result as AnyhowResult};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{json, Value};
 use std::{
     fs::{self, Permissions},
@@ -38,8 +38,8 @@ pub(super) enum Broker {
     Pulsar,
 }
 
-impl serde::Serialize for Broker {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+impl Serialize for Broker {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(match self {
             Self::Kafka => "kafka",
             Self::Pulsar => "pulsar",

@@ -25,7 +25,8 @@ use crate::verify::{
     },
     peers::modbus::VERSION,
     release::inputs::Inputs,
-    terminal, Comparison,
+    terminal::MeasurementEnd,
+    Comparison,
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use clap::ValueEnum;
@@ -35,7 +36,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env::consts,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     str,
 };
 
@@ -380,7 +381,7 @@ impl FrozenRun<'_> {
                         && pinned == dir.join(actual.file_name().context("Missing image name")?)
                         && actual
                             .components()
-                            .all(|part| !matches!(part, std::path::Component::ParentDir)),
+                            .all(|part| !matches!(part, Component::ParentDir)),
                     "Unrelated historical product or Cargo unit"
                 );
                 selection.verify(
@@ -684,7 +685,7 @@ impl FrozenRun<'_> {
             let dir = base.join("points-100000").join(format!("pair-{n}"));
             for role in order {
                 let (plan, command) = self.original(&dir, role, None, false)?;
-                end = Some(terminal::MeasurementEnd::read(&command, end)?);
+                end = Some(MeasurementEnd::read(&command, end)?);
                 roles[role.name()] = self.read(&dir, role, &plan, None, &mut seen)?;
             }
             rows.push(json!({"pair":n,"order":order,"measured":roles}));
@@ -707,7 +708,7 @@ impl FrozenRun<'_> {
         shape: Shape,
         role: Role,
         earlier: Option<&Value>,
-        clock: &mut Option<terminal::MeasurementEnd>,
+        clock: &mut Option<MeasurementEnd>,
         seen: &mut BTreeSet<String>,
     ) -> AnyhowResult<Value> {
         let prior = earlier
@@ -715,7 +716,7 @@ impl FrozenRun<'_> {
             .transpose()?;
         let failed = prior == Some(TerminalState::Failed);
         let (plan, command) = self.original(path, role, Some(shape), failed)?;
-        *clock = Some(terminal::MeasurementEnd::read(&command, *clock)?);
+        *clock = Some(MeasurementEnd::read(&command, *clock)?);
         if failed {
             let exit: Value = read_json(&path.join("baseline/process-retirement.json"))?;
             ensure!(

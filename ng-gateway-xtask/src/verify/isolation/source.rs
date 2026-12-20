@@ -7,7 +7,7 @@ use crate::{
         cases::Suite,
         checkout::git,
         kafka::Broker,
-        peers::{self, Audience, Reference, NATIVE_BROKER},
+        peers::{self, runtime::PYTHON, Audience, Reference, NATIVE_BROKER},
     },
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
@@ -485,8 +485,7 @@ fn workflow_roles(text: &str) -> AnyhowResult<()> {
                     ensure!(
                         item.condition == Some(CLIENTS)
                             && item.uses == Some(SETUP)
-                            && item.with
-                                == BTreeMap::from([("python-version", peers::runtime::PYTHON)])
+                            && item.with == BTreeMap::from([("python-version", PYTHON)])
                             && item.run.is_none()
                             && item.env.is_empty(),
                         "Reference interpreter setup escaped its suite"

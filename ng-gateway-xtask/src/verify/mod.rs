@@ -28,7 +28,7 @@ use crate::{
 };
 use anyhow::{ensure, Result as AnyhowResult};
 use clap::{Subcommand, ValueEnum};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use std::{io, path::PathBuf, slice};
 
 pub(crate) mod abi;
@@ -122,7 +122,7 @@ pub(super) enum Comparison {
 }
 
 impl Serialize for Comparison {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(self.name())
     }
 }

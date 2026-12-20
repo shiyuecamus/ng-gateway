@@ -15,7 +15,7 @@ use super::{
 };
 use crate::{architecture::authored::native_macro_test::capture, workspace_root};
 use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
-use serde::{de::IgnoredAny, Deserialize, Serialize};
+use serde::{de::IgnoredAny, Deserialize, Serialize, Serializer};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -40,7 +40,7 @@ pub(super) enum Scope {
 }
 
 impl Serialize for Scope {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(self.name())
     }
 }
@@ -90,7 +90,7 @@ pub(super) enum Coverage {
 }
 
 impl Serialize for Coverage {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(match self {
             Self::Complete => "complete",
             Self::Incomplete => "incomplete",

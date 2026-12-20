@@ -1,7 +1,7 @@
 //! Directional management declarations are generated from compiled Rust cases, then consumed by UI TypeScript.
 use super::{
     abi::digest,
-    cases,
+    cases::{self, CaseState},
     contracts::{self, Registry, Roots, Rule},
     evidence::{read_json, valid_hash},
     execution::{CommandSpec, RunContext},
@@ -248,7 +248,7 @@ impl<'a> Generator<'a> {
         ensure!(
             case["package"] == "ng-gateway-contracts"
                 && case["target"] == "lib"
-                && cases::CaseState::deserialize(&case["state"])? == cases::CaseState::Passed
+                && CaseState::deserialize(&case["state"])? == CaseState::Passed
                 && case["name"] == name
                 && case["source"] == rule.source
                 && case["id"] == rule.id

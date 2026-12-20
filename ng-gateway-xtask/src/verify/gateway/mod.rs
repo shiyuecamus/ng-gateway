@@ -1,7 +1,7 @@
 //! Evaluate the samples produced by real hosts, independent peers and broker clients.
 use super::evidence::{decode, records};
 use anyhow::{ensure, Context, Result as AnyhowResult};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{json, Value};
 use std::ops::Range;
 
@@ -67,8 +67,8 @@ pub(super) enum Role {
     Candidate,
 }
 
-impl serde::Serialize for Role {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+impl Serialize for Role {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(self.name())
     }
 }

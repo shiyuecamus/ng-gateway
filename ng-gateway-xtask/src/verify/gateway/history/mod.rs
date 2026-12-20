@@ -3,7 +3,7 @@ use super::{
     assembly::Product,
     attempts,
     ingress::TraceSet,
-    pairs,
+    pairs::IngressScore,
     resume::Receipt,
     staging::{catalog, tree},
     Role, Window,
@@ -14,10 +14,10 @@ use crate::verify::{
     execution::RunContext,
     peers::modbus::VERSION,
     release::{inputs::Inputs, source_hash},
-    terminal::{self, TerminalState},
+    terminal::{self, MeasurementEnd, TerminalState},
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
-use serde::Deserialize;
+use serde::{de::IgnoredAny, Deserialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -168,7 +168,7 @@ struct Command<'a> {
     _no_environment_stop: (),
     #[serde(rename = "runner_error")]
     _no_runner_error: (),
-    cleanup_error: Option<serde::de::IgnoredAny>,
+    cleanup_error: Option<IgnoredAny>,
     unretired_group_members_after_leader_exit: Vec<i32>,
 }
 
@@ -440,7 +440,7 @@ impl Archive<'_> {
                 raw.push(binding);
             }
         }
-        let result = pairs::IngressScore::original(
+        let result = IngressScore::original(
             frames
                 .get(&Role::Baseline)
                 .context("Missing original baseline")?,
@@ -471,7 +471,7 @@ impl Archive<'_> {
         build: &Original<'_>,
         window: Window,
         topology: &Value,
-        clock: &mut Option<terminal::MeasurementEnd>,
+        clock: &mut Option<MeasurementEnd>,
     ) -> AnyhowResult<(Value, Value)> {
         let trace = location(
             self.root,
@@ -509,7 +509,7 @@ impl Archive<'_> {
         }
         let command: Value = read_json(&case.join("terminal.json"))?;
         let execution = Command::read(&command, TerminalState::Passed)?;
-        *clock = Some(terminal::MeasurementEnd::read(&command, *clock)?);
+        *clock = Some(MeasurementEnd::read(&command, *clock)?);
         let harness = location(self.root, &case.join("collect.mjs"))?;
         ensure!(
             execution.cwd == self.root

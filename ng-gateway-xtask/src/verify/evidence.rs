@@ -16,7 +16,7 @@ use std::{
     borrow::Cow,
     fmt::{Formatter, Result as FmtResult},
     fs::{File, Metadata, OpenOptions},
-    io::{BufRead, BufReader, Read, Result as StdResult, Write},
+    io::{copy, BufRead, BufReader, Read, Result as StdResult, Write},
     iter,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
@@ -207,7 +207,7 @@ pub(crate) fn unchanged(path: &Path, before: &Metadata) -> AnyhowResult<()> {
 pub(super) fn regular_digest(path: &Path, limit: u64) -> AnyhowResult<String> {
     let (file, metadata) = open_input(path, limit)?;
     let mut hash = Transcript::default();
-    let count = std::io::copy(&mut file.take(metadata.len()), &mut hash)?;
+    let count = copy(&mut file.take(metadata.len()), &mut hash)?;
     unchanged(path, &metadata)?;
     ensure!(
         count == metadata.len(),

@@ -1,7 +1,7 @@
 //! Register behavior, select the Cargo test executable and require an exact libtest verdict.
 use super::{
     abi::digest,
-    bindings::{self, Gate},
+    bindings::{self, Gate, Observation, Observations},
     cargo::{self, Target},
     config,
     contracts::{self as contract_checks, Directional},
@@ -21,7 +21,7 @@ use super::{
 use crate::workspace_root;
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use clap::ValueEnum;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -106,8 +106,8 @@ pub(super) enum CaseState {
     Missing,
 }
 
-impl serde::Serialize for CaseState {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+impl Serialize for CaseState {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(match self {
             Self::Passed => "PASSED",
             Self::Failed => "FAILED",
@@ -593,7 +593,7 @@ pub(super) fn measure(
             .map(|r| (r.case.id.as_str(), r))
             .collect::<BTreeMap<_, _>>();
         bindings::observations(gate, |name| {
-            observed.get(name).map(|row| bindings::Observation {
+            observed.get(name).map(|row| Observation {
                 state: row.state,
                 artifact: &row.artifact,
                 sha256: &row.artifact_sha256,
@@ -601,7 +601,7 @@ pub(super) fn measure(
             })
         })?
     } else {
-        bindings::Observations::default()
+        Observations::default()
     };
     Ok(
         json!({"suite":suite_name,"selected_profile":"release","scope":gate.scope(),

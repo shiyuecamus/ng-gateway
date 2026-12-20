@@ -6,7 +6,7 @@ use crate::{
         native::{ImageKind, Target},
         stage::Kind,
         version::GatewayVersion,
-        xsd,
+        xsd::{self, Manifest as XsdManifest},
     },
     sdk::contract::Contract,
     verify::{
@@ -64,7 +64,7 @@ struct ValidatorRun {
 }
 
 impl ValidatorRun {
-    fn verify(&self, manifest: &xsd::Manifest, target: Target) -> AnyhowResult<()> {
+    fn verify(&self, manifest: &XsdManifest, target: Target) -> AnyhowResult<()> {
         ensure!(
             manifest.version == "2.15.4"
                 && manifest.target == target
@@ -352,7 +352,7 @@ impl Payload {
         for (name, (original, mode)) in auxiliary(kind) {
             expected.insert(name, (digest(&root.join(original))?, mode));
         }
-        let validator = xsd::Manifest::packaged(self.validator_manifest.as_bytes(), target)?;
+        let validator = XsdManifest::packaged(self.validator_manifest.as_bytes(), target)?;
         self.xsd.verify(&validator, target)?;
         let binary = validator.binary_sha256;
         let metadata = hash(self.validator_manifest.as_bytes());
@@ -389,7 +389,8 @@ impl Payload {
 
 #[cfg(test)]
 mod tests {
-    use super::{xsd, Target, ValidatorRun};
+    use super::{Target, ValidatorRun, XsdManifest};
+    use crate::package::xsd::tests::approved_validator;
     use anyhow::Result as AnyhowResult;
     use serde_json::json;
 
@@ -398,7 +399,7 @@ mod tests {
     fn matching_build_and_probe_cannot_approve_another_source() -> AnyhowResult<()> {
         let target = Target::LinuxArm;
         let hash = "a".repeat(64);
-        let original = xsd::tests::approved_validator(target.triple(), &hash);
+        let original = approved_validator(target.triple(), &hash);
         let mut run = ValidatorRun {
             target,
             sha256: hash,
@@ -408,7 +409,7 @@ mod tests {
             valid: "- validates\n".into(),
             refused: "Element 'sample': invalid xs:unsignedShort\n- fails to validate\n".into(),
         };
-        let manifest = xsd::Manifest::packaged(&serde_json::to_vec(&original)?, target)?;
+        let manifest = XsdManifest::packaged(&serde_json::to_vec(&original)?, target)?;
         run.verify(&manifest, target)?;
         for (key, value) in [
             ("version", json!("2.15.5")),
@@ -419,7 +420,7 @@ mod tests {
         ] {
             let mut changed = original.clone();
             changed[key] = value;
-            let wrong: xsd::Manifest = serde_json::from_value(changed)?;
+            let wrong: XsdManifest = serde_json::from_value(changed)?;
             assert!(run.verify(&wrong, target).is_err(), "{key}");
         }
         run.valid = "- never validates".into();

@@ -3,7 +3,7 @@ use crate::verify::{
     abi::digest,
     evidence::{read_json, valid_hash},
     gateway::{acquisition::Workload as Host, mapping::round, matrix::Coordinate, monitor, Role},
-    terminal::{self, TerminalState},
+    terminal::{MeasurementEnd, TerminalState},
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
@@ -162,7 +162,7 @@ pub(super) fn capture_sample(
             && outcome["argv"][3] == json!(output),
         "Source, schedule or process identity mismatch for {metric}/{role:?}"
     );
-    terminal::MeasurementEnd::read(&outcome, None)?;
+    MeasurementEnd::read(&outcome, None)?;
     let coordinate = if monitor {
         &schedule["monitor"]["subscribers"]
     } else {

@@ -9,7 +9,7 @@ use serde::{
     de::{value::MapDeserializer, Error as SerdeError},
     Deserialize, Deserializer,
 };
-use serde_json::Value;
+use serde_json::{Error as JsonError, Value};
 use std::{collections::BTreeMap, time::Duration};
 use uuid::Uuid;
 
@@ -421,7 +421,7 @@ impl<'a> Observation<'a> {
                 )
             })
             .map(|(key, value)| (key.as_str(), value));
-        let phase = MapDeserializer::<_, serde_json::Error>::new(fields);
+        let phase = MapDeserializer::<_, JsonError>::new(fields);
         let (resumed, deadline) = match scenario {
             Scenario::Lifecycle | Scenario::Watchdog => {
                 let pulse = Pulse::deserialize(phase)?;
