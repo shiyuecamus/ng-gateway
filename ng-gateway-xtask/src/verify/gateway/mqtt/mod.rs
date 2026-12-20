@@ -18,7 +18,7 @@ use crate::{
             Broker,
         },
         evidence::{decode, read_json, records, valid_hash},
-        execution::{ProcessOutcome, RunContext, ServiceExit},
+        execution::{streams::Log, ProcessOutcome, RunContext, ServiceExit},
         peer::Peer,
         peers::{await_file, NATIVE_BROKER},
         receipts,
@@ -260,8 +260,8 @@ impl Round<'_> {
                 && read_json::<Value>(&dir.join("subscriber-terminal.json"))?==client
                 && self.schedule(dir,&ready)?==plan && read_json::<Value>(&dir.join("schedule.json"))?==plan,
                 "Replaced MQTT observation or role schedule");
-            let actor_terminal=trials::read_terminal(self.physical.root,dir,&plan)?;
-            ensure!(actor_terminal["state"]==json!(actor.state)
+            let (state,actor_terminal)=trials::read_terminal(self.physical.root,dir,&plan)?;
+            ensure!(state==actor.state
                 && actor_terminal["log"]==json!(actor.log) && actor_terminal["stderr"]==json!(actor.stderr),
                 "Substituted actor terminal");
             let checked=inspect(dir,&ready,&process,&client,&actor_terminal,self.peer,&identity)?;
@@ -283,20 +283,16 @@ fn interval(row: &Value) -> AnyhowResult<Range<u64>> {
 fn check_process(dir: &Path, name: &str, terminal: &Value, policy: ExitPolicy) -> AnyhowResult<()> {
     ensure!(
         ProcessFacts::deserialize(terminal)?.verdict(policy)? == TerminalState::Passed
-            && terminal["state"] == "PASSED",
+            && TerminalState::deserialize(&terminal["state"])? == TerminalState::Passed,
         "Unretired or failed {name}"
     );
     for (key, ext) in [("log", "stdout"), ("stderr", "stderr")] {
-        let actual = &terminal[key];
         let path = dir.join(name).with_extension(ext);
         ensure!(
-            actual["path"] == json!(path)
-                && path.canonicalize()? == path
-                && path.is_file()
-                && actual["bytes"] == path.metadata()?.len()
-                && actual["sha256"] == digest(&path)?,
-            "Changed MQTT process output"
+            path.canonicalize()? == path,
+            "Redirected MQTT process stream"
         );
+        Log::deserialize(&terminal[key])?.verify(&path)?;
     }
     Ok(())
 }

@@ -2,10 +2,10 @@
 use self::group::Retirement;
 use super::{
     kafka,
-    terminal::{ExitPolicy, ProcessFacts, TerminalState},
+    terminal::{EnvironmentStop, ExitPolicy, ProcessFacts, TerminalState},
 };
-use crate::{build_artifacts, verify::abi};
-use anyhow::{ensure, Context, Result as AnyhowResult};
+use crate::build_artifacts;
+use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
 use chrono::{DateTime, Utc};
 use group::Group;
 use rustix::{
@@ -42,7 +42,7 @@ use streams::{Log, Output, Streams};
 
 mod group;
 pub(crate) mod storage;
-mod streams;
+pub(super) mod streams;
 #[cfg(test)]
 #[path = "../../../tests/unit/worker_lifecycle.rs"]
 mod tests;
@@ -115,7 +115,7 @@ impl RunContext {
             Some(Stop::Signal(number)) => {
                 Err(anyhow::anyhow!("Run was cancelled").context(Interrupted(number)))
             }
-            Some(Stop::Timeout) => anyhow::bail!("ENVIRONMENT_DECLARED_OPERATION_TIMEOUT"),
+            Some(Stop::Timeout) => Err(AnyhowError::msg(EnvironmentStop::Deadline)),
             Some(Stop::ServiceExited) => anyhow::bail!("Required service exited"),
             _ => anyhow::bail!("Command coordinator exited"),
         }
@@ -216,8 +216,8 @@ pub(crate) struct CommandSpec {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Interval {
-    pub(super) start: u64,
-    pub(super) end: u64,
+    pub(crate) start: u64,
+    pub(crate) end: u64,
 }
 
 impl Interval {
@@ -244,9 +244,9 @@ pub(crate) struct ProcessOutcome {
     #[serde(flatten)]
     pub(crate) facts: ProcessFacts,
     pub(crate) argv: Vec<String>,
-    pub(super) cwd: PathBuf,
+    pub(crate) cwd: PathBuf,
     at_utc: String,
-    pub(super) monotonic_ns: Interval,
+    pub(crate) monotonic_ns: Interval,
     elapsed_seconds: f64,
     free_bytes_at_start: Option<u64>,
     minimum_free_bytes: Option<u64>,
@@ -267,7 +267,7 @@ struct CommandRecord {
     #[serde(deserialize_with = "Option::deserialize")]
     external_signal: Option<i32>,
     #[serde(deserialize_with = "Option::deserialize")]
-    environment_stop: Option<String>,
+    environment_stop: Option<EnvironmentStop>,
     #[serde(deserialize_with = "Option::deserialize")]
     runner_error: Option<String>,
     #[serde(deserialize_with = "Option::deserialize")]
@@ -753,7 +753,7 @@ impl CommandSpec {
         match result {
             Ok(Stop::Completed | Stop::RetireService) => {}
             Ok(Stop::Signal(number)) => external_signal = Some(number),
-            Ok(Stop::Timeout) => environment_stop = Some("ENVIRONMENT_DECLARED_OPERATION_TIMEOUT"),
+            Ok(Stop::Timeout) => environment_stop = Some(EnvironmentStop::Deadline),
             Ok(Stop::CallerExited) => runner_error = Some("Command coordinator exited".to_owned()),
             Ok(Stop::ServiceExited) => runner_error = Some("Required service exited".to_owned()),
             Err(error) => runner_error = Some(format!("{error:#}")),
@@ -775,7 +775,7 @@ impl CommandSpec {
             exit_code,
             termination_signal,
             external_signal,
-            environment_stop: environment_stop.map(str::to_owned),
+            environment_stop,
             runner_error,
             cleanup_error,
             unretired_group_members_after_leader_exit: retirement.leaked,
@@ -852,6 +852,21 @@ impl ProcessOutcome {
             self.state == expected && self.facts.verdict(policy)? == expected,
             "Missing, interrupted or invalid job process"
         );
+        self.measured_streams(stem)
+    }
+
+    /// A negative fixture must reach its precise refusal without an abnormal stop.
+    pub(crate) fn confirmed_refusal(&self, stem: &Path, code: u8) -> AnyhowResult<Duration> {
+        ensure!(
+            self.facts.exit_code == Some(i32::from(code))
+                && self.state == TerminalState::Failed
+                && self.facts.verdict(ExitPolicy::Command)? == self.state,
+            "Wrong command refusal or abnormal termination"
+        );
+        self.measured_streams(stem)
+    }
+
+    fn measured_streams(&self, stem: &Path) -> AnyhowResult<Duration> {
         ensure!(
             self.cwd.is_absolute() && DateTime::parse_from_rfc3339(&self.at_utc).is_ok(),
             "Wrong working directory or launch time"
@@ -882,16 +897,7 @@ impl ProcessOutcome {
         let stdout = self.log.as_ref().context("Missing original stdout")?;
         let stderr = self.stderr.as_ref().context("Missing original stderr")?;
         for (stream, extension) in [(stdout, "stdout"), (stderr, "stderr")] {
-            let expected = stem.with_extension(extension);
-            let meta = expected.symlink_metadata()?;
-            ensure!(
-                stream.path == expected
-                    && meta.is_file()
-                    && meta.len() == stream.bytes
-                    && stream.bytes <= LOG_BYTES
-                    && abi::digest(&expected)? == stream.sha256,
-                "Changed original command {extension}"
-            );
+            stream.verify(&stem.with_extension(extension))?;
         }
         Ok((stdout, stderr))
     }
@@ -938,10 +944,17 @@ impl ProcessOutcome {
             self.facts.unretired_group_members_after_leader_exit,
             diagnostic
         );
-        Err(if let Some(signal) = self.facts.external_signal {
+        Err(self.failure_context(error))
+    }
+
+    /// Keep the primary observation even when the caller supplies a redacted diagnostic.
+    pub(super) fn failure_context(&self, error: AnyhowError) -> AnyhowError {
+        if let Some(signal) = self.facts.external_signal {
             error.context(Interrupted(signal))
+        } else if let Some(stop) = &self.facts.environment_stop {
+            error.context(stop.clone())
         } else {
             error
-        })
+        }
     }
 }

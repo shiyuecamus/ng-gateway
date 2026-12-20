@@ -264,7 +264,8 @@ fn runtime(indexed: bool) -> AnyhowResult<Package> {
         "buildx_sha256":sha("engine"),"metadata_sha256":sha(&meta),"ui_tree":sha("ui"),"startup":{}});
     Ok(serde_json::from_value(
         json!({"format":"runtime","filename":"ng-gateway-1.2.3-linux-arm64.oci.tar","sha256":sha("archive"),"bytes":1,
-        "payload":{"files":{},"build_manifest":"","validator_manifest":"","xsd":{}},"validation":detail}),
+        "payload":{"files":{},"build_manifest":"","validator_manifest":"","xsd":{"target":Target::LinuxArm,
+            "sha256":sha("validator"),"version":"","valid":"","refused":""}},"validation":detail}),
     )?)
 }
 

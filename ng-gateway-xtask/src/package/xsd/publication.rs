@@ -215,7 +215,8 @@ pub(super) fn install(prepared: &Path, output: &Path, target: Target) -> AnyhowR
             }
             directory.sync_all()?;
         }
-        validate(output, target)
+        validate(output, target)?;
+        Ok(())
     })();
     if let Err(error) = result {
         if let Err(recovery) =

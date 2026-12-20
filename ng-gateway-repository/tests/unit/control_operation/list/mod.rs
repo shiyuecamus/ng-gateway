@@ -414,6 +414,85 @@ async fn list_keeps_native_field_errors_and_input_bearing_diagnostics_until_last
     Ok(())
 }
 
+/// The durable spellings and error order are independent of the model's generated list.
+#[test]
+fn list_state_diagnostics_admit_utf8_before_retaining_the_exact_receipt() -> TestResult {
+    let labels = [
+        "registered",
+        "dispatching",
+        "selected",
+        "releasePending",
+        "releasePendingLate",
+        "awaitingTermination",
+        "serviceAccepted",
+        "partialServiceAccepted",
+        "partialProtocolCompleted",
+        "protocolSucceeded",
+        "protocolRejected",
+        "failedBeforeDispatch",
+        "cancelled",
+        "expired",
+        "indeterminate",
+        "resolvedByOperator",
+    ];
+    let alternatives = labels.map(|name| format!("`{name}`")).join(", ");
+    assert!(ControlOperationState::ALL
+        .iter()
+        .map(|v| v.as_str())
+        .eq(labels));
+    let original = ByteBudget::try_new(2 * 1024 * 1024)?;
+    let initial = original.used_bytes();
+    for bad in [
+        String::new(),
+        "exposed`\n値".to_owned(),
+        "状态💡".repeat(4096),
+    ] {
+        let receiving = Shared::try_new(&original, || {
+            DataLease::from(ByteLease::new(original.clone()))
+        })?;
+        let held = receiving.clone();
+        let receiver = PageReceiving {
+            credit: ByteLease::new(original.clone()),
+            receiving: &receiving,
+        };
+        for (expected, label) in ControlOperationState::ALL.iter().zip(labels) {
+            assert_eq!(receiver.state(label)?, *expected);
+            assert_eq!(receiving.bytes(), 0);
+        }
+        let message = format!("unknown variant `{bad}`, expected one of {alternatives}");
+        let native = bad
+            .parse::<ControlOperationState>()
+            .expect_err("Unknown state");
+        assert_eq!(native.to_string(), message);
+        let available = original.limit() - original.used_bytes();
+        // Retain room for the native allocation peak and one exact receiving copy.
+        let exact = 4 * message.len();
+        let competing = original
+            .reserve(available - exact)
+            .ok_or("Competing admission")?;
+        let last = original.reserve(1).ok_or("Missing boundary byte")?;
+        assert!(matches!(
+            receiver.state(&bad),
+            Err(ControlError::ReceivingCapacity)
+        ));
+        assert_eq!(receiving.bytes(), 0);
+        drop(last);
+        let Err(ControlError::Database(DbErr::Type(text))) = receiver.state(&bad) else {
+            return Err("Incorrect persisted-state error".into());
+        };
+        assert_eq!(text, message);
+        assert_eq!(receiving.bytes(), message.len());
+        drop(text);
+        drop(competing);
+        drop(receiver);
+        drop(receiving);
+        assert!(original.used_bytes() >= initial + message.len());
+        drop(held);
+        assert_eq!(original.used_bytes(), initial);
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn list_refuses_before_allocating_recovers_and_keeps_success_after_pool_close() -> TestResult
 {

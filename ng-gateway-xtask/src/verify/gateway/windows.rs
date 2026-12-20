@@ -151,10 +151,10 @@ pub(super) fn capture_sample(
     let expected_coordinate = size(key)?;
     let monitor = matches!(key, Coordinate::Host(Host::Monitor(_)));
     ensure!(
-        report["role"] == role.name()
+        Role::deserialize(&report["role"])? == role
             && expected_role == role
             && TerminalState::read_command(&outcome)? == TerminalState::Passed
-            && report["state"] == "PASSED"
+            && TerminalState::deserialize(&report["state"])? == TerminalState::Passed
             && schedule["source_sha256"] == report["source_sha256"]
             && valid_hash(&schedule["source_sha256"])
             && report["points"] == schedule["points"]
@@ -162,7 +162,7 @@ pub(super) fn capture_sample(
             && outcome["argv"][3] == json!(output),
         "Source, schedule or process identity mismatch for {metric}/{role:?}"
     );
-    terminal::measurement_end(&json!({"terminal":outcome}))?;
+    terminal::MeasurementEnd::read(&outcome, None)?;
     let coordinate = if monitor {
         &schedule["monitor"]["subscribers"]
     } else {
@@ -187,7 +187,7 @@ pub(super) fn capture_sample(
         traces.insert(name, digest(&file)?);
     }
     ensure!(
-        sample["state"] == "PASSED"
+        TerminalState::deserialize(&sample["state"])? == TerminalState::Passed
             && sample["exit_code"] == outcome["exit_code"]
             && sample["resources"] == read_json::<Value>(&output.join("process-resources.json"))?,
         "Mismatched process sample"
@@ -322,7 +322,7 @@ impl Windows {
             for (i, pair) in pairs.iter().enumerate() {
                 let order = Role::order(i + 1);
                 ensure!(
-                    pair["pair"] == i + 1 && pair["order"] == json!(order),
+                    pair["pair"] == i + 1 && <[Role; 2]>::deserialize(&pair["order"])? == order,
                     "{} pair {} reordered windows",
                     coordinate,
                     i + 1
@@ -371,7 +371,7 @@ impl Windows {
         let size = size(key)?;
         let metric = key.workload();
         ensure!(
-            sample["state"] == "PASSED"
+            TerminalState::deserialize(&sample["state"])? == TerminalState::Passed
                 && sample["exit_code"] == 0
                 && sample["window_ns"] == super::MEASUREMENT_NS,
             "Missing successful 20-second measurement"
@@ -437,7 +437,7 @@ impl Windows {
         ensure!(
             proof["workload"] == metric
                 && proof["coordinate"] == size
-                && proof["role"] == role.name()
+                && Role::deserialize(&proof["role"])? == role
                 && proof["exit_code"] == 0
                 && valid_hash(&proof["source_sha256"])
                 && proof["source_sha256"] == sample["source_sha256"]

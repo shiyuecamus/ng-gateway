@@ -1,5 +1,5 @@
 //! Release acceptance uses its own pinned original rather than a generated version expectation.
-use super::{checked_manifest, version_output, Target};
+use super::{version_output, Manifest, Target};
 use anyhow::{Context, Result as AnyhowResult};
 use serde_json::{json, Value};
 
@@ -15,6 +15,38 @@ pub(crate) fn approved_validator(target: &str, binary: &str) -> Value {
         "toolchain_sha256":null,"actual_native_version_output":text,"target_execution_required":false})
 }
 
+/// Portable records have the same byte ceiling and closed shape as installed manifests.
+#[test]
+fn an_embedded_manifest_cannot_smuggle_a_second_generation() -> AnyhowResult<()> {
+    let target = Target::LinuxArm;
+    let raw = approved_validator(target.triple(), &"1".repeat(64)).to_string();
+    let prefix = raw.strip_prefix('{').context("No JSON object")?;
+    for invalid in [
+        format!(r#"{{"versi\u006fn":"2.15.4",{prefix}"#),
+        format!(r#"{{"extra":true,{prefix}"#),
+        format!(r#"{{"$serde_json::private::RawValue":"{{}}",{prefix}"#),
+        format!(r#"{{"nested":{{"id":1,"\u0069d":2}},{prefix}"#),
+        raw.replace(r#""version":"2.15.4""#, r#""version":1e999"#),
+        raw.replace(
+            r#""target_execution_required":false"#,
+            r#""target_execution_required":null"#,
+        ),
+        format!("{raw}{{}}"),
+        raw[..raw.len() - 1].to_owned(),
+    ] {
+        assert!(Manifest::packaged(invalid.as_bytes(), target).is_err());
+    }
+    let mut padded = raw.into_bytes();
+    padded.resize(65_536, b' ');
+    Manifest::packaged(&padded, target)?;
+    padded.push(b' ');
+    assert!(
+        Manifest::packaged(&padded, target).is_err(),
+        "Oversized embedded XSD"
+    );
+    Ok(())
+}
+
 #[test]
 fn compiler_source_and_native_version_are_separate_requirements() -> AnyhowResult<()> {
     let target = Target::LinuxArm;
@@ -22,7 +54,7 @@ fn compiler_source_and_native_version_are_separate_requirements() -> AnyhowResul
     let text = good["actual_native_version_output"]
         .as_str()
         .context("Missing native output")?;
-    let accepted = |value: &Value| checked_manifest(value.to_string().as_bytes(), target).is_ok();
+    let accepted = |value: &Value| Manifest::packaged(value.to_string().as_bytes(), target).is_ok();
     assert!(accepted(&good));
     for field in ["license_sha256", "source_sha256", "source_url", "target"] {
         let mut row = good.clone();
@@ -65,7 +97,8 @@ fn compiler_source_and_native_version_are_separate_requirements() -> AnyhowResul
 fn the_compiler_remaps_only_the_selected_private_source_root() -> AnyhowResult<()> {
     let target = Target::LinuxArm;
     let good = approved_validator("aarch64-unknown-linux-gnu", &"3".repeat(64));
-    let accepts = |record: &Value| checked_manifest(record.to_string().as_bytes(), target).is_ok();
+    let accepts =
+        |record: &Value| Manifest::packaged(record.to_string().as_bytes(), target).is_ok();
     let mut unmapped = good.clone();
     unmapped["cmake_options"]
         .as_array_mut()

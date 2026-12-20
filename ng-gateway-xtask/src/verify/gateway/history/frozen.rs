@@ -1,9 +1,9 @@
 //! Replay only the two approved historical sampling manifests. No archived binary or script is started.
-use super::{successful, Archive, File, Role};
+use super::{Archive, Command, File, Pinned, Product, Role, TerminalState};
 use crate::verify::{
     abi::digest,
     cargo,
-    evidence::{decode, read_json, records},
+    evidence::{decode, read_json, records, Fingerprint},
     execution::RunContext,
     gateway::{
         admission::{self, Counters},
@@ -35,7 +35,6 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env::consts,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     str,
 };
@@ -257,6 +256,7 @@ impl FrozenRun<'_> {
             .context("Unknown historical host feature")?
             .1;
         let mut profiles = BTreeMap::new();
+        let mut seen = BTreeSet::new();
         for role in [Role::Baseline, Role::Candidate] {
             let candidate = role == Role::Candidate;
             let label = if candidate || dirty {
@@ -282,7 +282,8 @@ impl FrozenRun<'_> {
                 self.archive.root,
                 &dir.join("terminal.json"),
             )?)?;
-            successful(&metadata)?;
+            let execution = Command::read(&metadata, TerminalState::Passed)?;
+            let selection = Pinned::deserialize(&metadata)?;
             let mut argv = vec![
                 "cargo",
                 "build",
@@ -302,34 +303,41 @@ impl FrozenRun<'_> {
                 "--message-format=json-render-diagnostics",
             ]);
             let log = self.archive.file(&metadata["log"])?;
-            self.archive.file(&metadata["stderr"])?;
+            ensure!(
+                self.archive.file(&metadata["stderr"])? == dir.join("cargo.stderr"),
+                "Wrong archived compiler diagnostics"
+            );
             let mut products = vec![
-                ("host", "ng-gateway-bin", "ng-gateway-bin"),
-                ("image", "ng-gateway-southward/modbus", "ng_driver_modbus"),
+                (Product::Host, "host", "ng-gateway-bin", "ng-gateway-bin"),
+                (
+                    Product::Modbus,
+                    "image",
+                    "ng-gateway-southward/modbus",
+                    "ng_driver_modbus",
+                ),
             ];
             if dirty {
                 products.push((
+                    Product::Thingsboard,
                     "thingsboard",
                     "ng-gateway-northward/thingsboard",
                     "ng_plugin_thingsboard",
                 ));
             }
             ensure!(
-                metadata["cwd"] == json!(root)
-                    && metadata["target"] == json!(target)
-                    && metadata["argv"] == json!(argv)
+                execution.cwd == root
+                    && execution.target == target
+                    && execution.argv == argv
                     && log == dir.join("cargo.jsonl")
                     && (dirty || index["cargo_events_sha256"][label] == digest(&log)?)
                     && artifacts
                         .as_object()
                         .is_some_and(|m| m.len() == products.len())
-                    && metadata["selected_products"]
-                        .as_object()
-                        .is_some_and(|m| m.len() == products.len()),
+                    && selection.selected_products.len() == products.len(),
                 "Changed historical compiler inputs"
             );
             let events = cargo::events(&log)?;
-            for (item, owner, name) in products {
+            for (product, item, owner, name) in products {
                 let mut rows = events.iter().filter(|r| {
                     r["reason"] == "compiler-artifact"
                         && r["target"]["name"] == name
@@ -337,7 +345,7 @@ impl FrozenRun<'_> {
                 });
                 let row = rows.next().context("Missing historical product")?;
                 let pinned = self.archive.file(&artifacts[item])?;
-                let actual = if item == "host" {
+                let actual = if product == Product::Host {
                     PathBuf::deserialize(&row["executable"])?
                 } else {
                     let libs = Vec::<PathBuf>::deserialize(&row["filenames"])?
@@ -357,8 +365,7 @@ impl FrozenRun<'_> {
                     );
                     libs.into_iter().next().context("No image")?
                 };
-                let file = pinned.metadata()?;
-                let expected = if item == "host" {
+                let expected = if product == Product::Host {
                     json!([host_feature])
                 } else {
                     json!([])
@@ -371,11 +378,18 @@ impl FrozenRun<'_> {
                         && row["features"] == expected
                         && actual.starts_with(target.join("release"))
                         && pinned == dir.join(actual.file_name().context("Missing image name")?)
-                        && metadata["selected_products"][item]
-                            == json!({"path":pinned,"sha256":artifacts[item]["sha256"],"cargo_path":actual,
-                        "device":file.dev(),"inode":file.ino()}),
+                        && actual
+                            .components()
+                            .all(|part| !matches!(part, std::path::Component::ParentDir)),
                     "Unrelated historical product or Cargo unit"
                 );
+                selection.verify(
+                    product,
+                    &pinned,
+                    &actual,
+                    Fingerprint::try_from(&artifacts[item]["sha256"])?,
+                    &mut seen,
+                )?;
                 if let Some(old) = profiles.insert(item, row["profile"].clone()) {
                     ensure!(
                         old == row["profile"],
@@ -399,35 +413,22 @@ impl FrozenRun<'_> {
         let plan: Value = read_json(&path)?;
         let out = folder.join(role.name());
         let terminal: Value = read_json(&folder.join(format!("{}-terminal.json", role.name())))?;
-        ensure!(
-            terminal["cwd"] == json!(self.archive.root)
-                && terminal["target"] == json!(self.archive.root.join("target"))
-                && terminal["argv"] == json!(["node", self.actor, path, out]),
-            "Unexpected archived host invocation"
-        );
-        if failed {
-            ensure!(
-                role == Role::Baseline
-                    && terminal["state"] == "FAILED"
-                    && terminal["exit_code"].as_i64().is_some_and(|n| n != 0)
-                    && [
-                        "environment_stop",
-                        "external_signal",
-                        "runner_error",
-                        "cleanup_error"
-                    ]
-                    .iter()
-                    .all(|&k| terminal.get(k) == Some(&Value::Null))
-                    && terminal["unretired_group_members_after_leader_exit"] == json!([]),
-                "Not the original failed baseline"
-            );
+        let expected = if failed {
+            ensure!(role == Role::Baseline, "Not the original failed baseline");
+            TerminalState::Failed
         } else {
-            successful(&terminal)?;
-        }
-        self.archive.file(&terminal["stderr"])?;
+            TerminalState::Passed
+        };
+        let execution = Command::read(&terminal, expected)?;
         ensure!(
-            self.archive.file(&terminal["log"])? == folder.join(format!("{}.stdout", role.name())),
-            "Wrong original actor output"
+            execution.cwd == self.archive.root
+                && execution.target == self.archive.root.join("target")
+                && matches!(execution.argv.as_slice(),["node",actor,input,destination] if Path::new(actor)==self.actor && Path::new(input)==path && Path::new(destination)==out)
+                && self.archive.file(&terminal["stderr"])?
+                    == folder.join(format!("{}.stderr", role.name()))
+                && self.archive.file(&terminal["log"])?
+                    == folder.join(format!("{}.stdout", role.name())),
+            "Unexpected archived host invocation or streams"
         );
         let label = if change.is_none() && role == Role::Baseline {
             "baseline-repaired"
@@ -530,9 +531,9 @@ impl FrozenRun<'_> {
             "zero_rule_observation"
         };
         ensure!(
-            report["role"] == role.name()
+            Role::deserialize(&report["role"])? == role
                 && report["scope"] == name
-                && report["state"] == "PASSED"
+                && TerminalState::deserialize(&report["state"])? == TerminalState::Passed
                 && report["source_sha256"] == plan["source_sha256"]
                 && report["points"] == plan["points"]
                 && report["artifacts"] == json!(artifacts)
@@ -676,14 +677,14 @@ impl FrozenRun<'_> {
         );
         let mut seen = BTreeSet::new();
         let mut rows = Vec::new();
-        let mut end = Value::Null;
+        let mut end = None;
         for n in 1..=PAIRS {
             let order = Role::order(n);
             let mut roles = json!({});
             let dir = base.join("points-100000").join(format!("pair-{n}"));
             for role in order {
                 let (plan, command) = self.original(&dir, role, None, false)?;
-                end = terminal::measurement_end(&json!({"previous":end,"terminal":command}))?;
+                end = Some(terminal::MeasurementEnd::read(&command, end)?);
                 roles[role.name()] = self.read(&dir, role, &plan, None, &mut seen)?;
             }
             rows.push(json!({"pair":n,"order":order,"measured":roles}));
@@ -706,12 +707,15 @@ impl FrozenRun<'_> {
         shape: Shape,
         role: Role,
         earlier: Option<&Value>,
-        clock: &mut Value,
+        clock: &mut Option<terminal::MeasurementEnd>,
         seen: &mut BTreeSet<String>,
     ) -> AnyhowResult<Value> {
-        let failed = earlier.is_some_and(|record| record["state"] == "FAILED");
+        let prior = earlier
+            .map(|record| TerminalState::deserialize(&record["state"]))
+            .transpose()?;
+        let failed = prior == Some(TerminalState::Failed);
         let (plan, command) = self.original(path, role, Some(shape), failed)?;
-        *clock = terminal::measurement_end(&json!({"terminal":command,"previous":clock}))?;
+        *clock = Some(terminal::MeasurementEnd::read(&command, *clock)?);
         if failed {
             let exit: Value = read_json(&path.join("baseline/process-retirement.json"))?;
             ensure!(
@@ -796,7 +800,7 @@ impl FrozenRun<'_> {
             "Wrong fixed sample inventory"
         );
         let mut seen = BTreeSet::new();
-        let mut clock = Value::Null;
+        let mut clock = None;
         let mut pending = Vec::new();
         for (shape, old) in selected.into_iter().zip(measured) {
             ensure!(
@@ -815,7 +819,7 @@ impl FrozenRun<'_> {
                 let order = Role::order(number);
                 ensure!(
                     pair["pair"] == number
-                        && pair["order"] == json!(order)
+                        && <[Role; 2]>::deserialize(&pair["order"])? == order
                         && pair["results"].as_object().is_some_and(|v| v.len() == 2),
                     "Incorrect original fixed-change order"
                 );
@@ -827,13 +831,13 @@ impl FrozenRun<'_> {
                         self.archived_change(&dir, shape, role, Some(old), &mut clock, &mut seen)?;
                     if role == Role::Candidate {
                         ensure!(
-                            item["state"] == "PASSED",
+                            TerminalState::deserialize(&item["state"])? == TerminalState::Passed,
                             "Candidate failure is not eligible for resampling"
                         );
                         candidates.push(
                             json!({"round":number,"order":[role],"results":{"candidate":item}}),
                         );
-                    } else if item["state"] == "FAILED" {
+                    } else if TerminalState::deserialize(&item["state"])? == TerminalState::Failed {
                         ensure!(item["detail"].is_string(), "No original failure diagnostic");
                         failures.push(json!({"pair":number,"detail":item["detail"]}));
                     }
@@ -871,6 +875,7 @@ impl FrozenRun<'_> {
             if let Some(limit) = approval {
                 ensure!(
                     failures.len() == 1
+                        && failures[0]["pair"] == candidates.len()
                         && replay["thermally_matched_pairs"] == limit["original_valid_pairs"]
                         && ["throughput_ratio", "confirmed_throughput_ratio"]
                             .iter()

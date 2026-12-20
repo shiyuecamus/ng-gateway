@@ -1,5 +1,5 @@
 //! Different test IDs with the same role and mode cannot cover a missing independent journey.
-use super::{mc, meters, mms, opcua, required, Audience, Child, Reference};
+use super::{mc, meters, mms, opcua, required, Audience, Child, Freshness, Probe, Reference};
 use anyhow::{Context, Result as AnyhowResult};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -16,7 +16,7 @@ fn missing_or_substituted_registered_service_is_not_a_complete_role_set() -> Any
     };
     let expected = select(&windows)?;
     assert_eq!(expected.len(), 2);
-    assert!(expected.contains(&("one".into(), Reference::OpcuaServer, "service".into())));
+    assert!(expected.contains(&("one".into(), Reference::OpcuaServer, Probe::Service)));
     windows["two"] = windows["one"].clone();
     assert!(select(&windows).is_err_and(|e| e.to_string().contains("Repeated registered")));
     let delivery = json!({"clock":{"file":"time-semantics.spec.ts","title":"native modbus keeps collection, source, state and disconnect times distinct through Core/WebSocket/UI"}});
@@ -24,8 +24,8 @@ fn missing_or_substituted_registered_service_is_not_a_complete_role_set() -> Any
     let probes = required(Audience::Delivery, rows)?;
     assert_eq!(probes.len(), 6);
     for role in [Reference::Kafka, Reference::Pulsar, Reference::OpcuaTime] {
-        for phase in ["current", "stale"] {
-            assert!(probes.contains(&("clock".into(), role, phase.into())));
+        for phase in [Freshness::Current, Freshness::Stale] {
+            assert!(probes.contains(&("clock".into(), role, Probe::Time(phase))));
         }
     }
     let mut swapped = delivery;

@@ -1,7 +1,7 @@
 //! Wire roots are derived from registered Rust cases, never an independent list of UI files.
 use super::{
     abi::digest,
-    cases::{self, Case, Suite},
+    cases::{self, Case, CaseState, Suite},
     compiler::{self, Stage},
     contract_codegen,
     evidence::read_json,
@@ -373,7 +373,7 @@ pub(crate) fn outputs(facts: &Value) -> AnyhowResult<Value> {
             actual.next().is_none()
                 && selected["package"] == "ng-gateway-contracts"
                 && selected["target"] == "lib"
-                && selected["state"] == "PASSED"
+                && CaseState::deserialize(&selected["state"])? == CaseState::Passed
                 && selected["name"] == source
                 && selected["artifact"] == file
                 && selected["artifact_sha256"] == sha,

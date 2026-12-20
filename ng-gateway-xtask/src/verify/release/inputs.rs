@@ -32,6 +32,7 @@ pub(crate) const REQUIRED: &[&str] = &[
     "ng-gateway-xtask/verification/fixture-cases.json",
     "ng-gateway-xtask/verification/browser-cases.json",
     ".github/workflows/check-build.yml",
+    "scripts/seal-engineering.sh",
     ".github/workflows/release-publish.yml",
     "ng-gateway-xtask/verification/performance/workloads.json",
     ".cargo/config.toml",
@@ -180,7 +181,7 @@ impl Inputs {
         let head = checkout::git(&ui, &["rev-parse", "--verify", "HEAD"])?;
         let status = checkout::git(&ui, &["status", "--porcelain=v1", "--untracked-files=all"])?;
         let identity = json!({"verifier_sha256":digest(&env::current_exe()?.canonicalize()?)?,"source_sha256":source_hash(&hashes)?,"toolchain":version.trim(),
-            "source_bindings_sha256":bindings::verify(root)?["sha256"],
+            "source_bindings_sha256":bindings::verify(root)?.source_bindings_sha256,
             "verification_inputs_sha256":verification_hash(&material)?,
             "materialized_sha256":hex::encode(Sha256::digest(serde_json::to_vec(&material)?)),
             "workspace_head":checkout::git(root,&["rev-parse","--verify","HEAD"])?.trim(),

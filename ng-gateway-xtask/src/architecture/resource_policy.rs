@@ -3,6 +3,7 @@
 use super::{
     semantic_receipt::{Assembly, Callee, Receipt, Span},
     workspace::Workspace,
+    Severity,
 };
 use crate::{
     architecture::dependency_graph::Report as DependencyGraphReport,
@@ -171,7 +172,7 @@ struct DeclaredSite {
 #[derive(Serialize)]
 struct Finding {
     rule_id: &'static str,
-    severity: &'static str,
+    severity: Severity,
     file: PathBuf,
     span: Span,
     callee: String,
@@ -179,6 +180,11 @@ struct Finding {
 }
 
 impl Report {
+    /// Only active diagnostics contribute to the independent family inventory.
+    pub(super) fn diagnostics(&self) -> impl Iterator<Item = (&'static str, Severity)> + '_ {
+        self.findings.iter().map(|row| (row.rule_id, row.severity))
+    }
+
     /// Validate declared owners against exact compiled sites and current source.
     pub(super) fn read(
         root: &Path,
@@ -309,7 +315,7 @@ impl Report {
                 };
                 result.findings.push(Finding {
                     rule_id: RULE,
-                    severity: "hard",
+                    severity: Severity::Hard,
                     file: file.file.clone(),
                     span,
                     callee: definition.to_owned(),

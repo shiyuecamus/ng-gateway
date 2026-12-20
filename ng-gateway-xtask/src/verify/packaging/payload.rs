@@ -1,7 +1,7 @@
 //! Audit the package consumer's bytes, independent of tar, nFPM and OCI metadata.
 use super::Artifact;
 use crate::{
-    build_artifacts::{checksum, BuildManifest},
+    build_artifacts::{checksum, is_sha256, BuildManifest},
     package::{
         native::{ImageKind, Target},
         stage::Kind,
@@ -11,13 +11,12 @@ use crate::{
     sdk::contract::Contract,
     verify::{
         abi::digest,
-        evidence::{decode, valid_hash},
+        evidence::{bounded_bytes, decode},
         execution::RunContext,
     },
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -50,7 +49,43 @@ pub(super) struct Payload {
     pub(super) files: BTreeMap<String, Member>,
     pub(super) build_manifest: String,
     validator_manifest: String,
-    xsd: Value,
+    xsd: ValidatorRun,
+}
+
+/// The target probe is independent of the build machine's native or deferred check.
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct ValidatorRun {
+    target: Target,
+    sha256: String,
+    version: String,
+    valid: String,
+    refused: String,
+}
+
+impl ValidatorRun {
+    fn verify(&self, manifest: &xsd::Manifest, target: Target) -> AnyhowResult<()> {
+        ensure!(
+            manifest.version == "2.15.4"
+                && manifest.target == target
+                && manifest.source_sha256
+                    == "98087fd181d9070724f3fbc65c7377db03038eb92bd882374daff44940138821"
+                && manifest.license_sha256 == LICENSE,
+            "Unapproved validator release, target, source or license"
+        );
+        ensure!(
+            self.target == target
+                && is_sha256(&self.sha256)
+                && self.sha256 == manifest.binary_sha256
+                && xsd::version_output(&self.version)
+                && self.valid.trim() == "- validates"
+                && self.refused.lines().last() == Some("- fails to validate")
+                && self.refused.contains("unsignedShort"),
+            "Missing or mismatched validator execution on {}",
+            target.triple()
+        );
+        Ok(())
+    }
 }
 
 /// The byte source for each installed auxiliary file is fixed, not discovered in the archive.
@@ -221,14 +256,11 @@ impl Payload {
         run: &RunContext,
     ) -> AnyhowResult<Self> {
         let files = collect(base, kind)?;
-        for name in [BUILD, XSD_MANIFEST] {
-            ensure!(
-                files.get(name).is_some_and(|file| file.bytes <= 65536),
-                "Missing or oversized manifest {name}"
-            );
-        }
-        let build_manifest = fs::read_to_string(base.join(BUILD))?;
-        let validator_manifest = fs::read_to_string(base.join(XSD_MANIFEST))?;
+        let build_manifest = String::from_utf8(bounded_bytes(&base.join(BUILD), 65536)?)?;
+        let validator_manifest = String::from_utf8(bounded_bytes(
+            &base.join(XSD_MANIFEST),
+            xsd::MANIFEST_LIMIT,
+        )?)?;
         let build: BuildManifest = decode(build_manifest.as_bytes())?;
         let paths = Kind::Full.files(&build, target)?;
         for item in &build.artifacts {
@@ -259,9 +291,13 @@ impl Payload {
         ensure!(target.native(), "Validator must execute on its target");
         fs::create_dir(work)?;
         let version = xsd::probe(run, work, &base.join(VALIDATOR))?;
-        let xsd = json!({"target":target.triple(),"sha256":digest(&base.join(VALIDATOR))?,
-            "version":version.trim(),"valid":fs::read_to_string(work.join("valid.stderr"))?,
-            "refused":fs::read_to_string(work.join("refused.stderr"))?});
+        let xsd = ValidatorRun {
+            target,
+            sha256: digest(&base.join(VALIDATOR))?,
+            version: version.trim().to_owned(),
+            valid: fs::read_to_string(work.join("valid.stderr"))?,
+            refused: fs::read_to_string(work.join("refused.stderr"))?,
+        };
         ensure!(
             files == collect(base, kind)?,
             "Payload changed during inspection"
@@ -316,11 +352,12 @@ impl Payload {
         for (name, (original, mode)) in auxiliary(kind) {
             expected.insert(name, (digest(&root.join(original))?, mode));
         }
-        let contract: Value = decode(self.validator_manifest.as_bytes())?;
-        let binary = xsd::checked_manifest(self.validator_manifest.as_bytes(), target)?;
+        let validator = xsd::Manifest::packaged(self.validator_manifest.as_bytes(), target)?;
+        self.xsd.verify(&validator, target)?;
+        let binary = validator.binary_sha256;
         let metadata = hash(self.validator_manifest.as_bytes());
         let control=format!("{binary}  xmllint\n{LICENSE}  libxml2-Copyright\n{metadata}  xsd-validator-manifest.json\n");
-        expected.insert(VALIDATOR.into(), (binary.to_owned(), 0o755));
+        expected.insert(VALIDATOR.into(), (binary, 0o755));
         expected.insert(COPYRIGHT.into(), (LICENSE.to_owned(), 0o644));
         expected.insert(XSD_MANIFEST.into(), (metadata, 0o644));
         expected.insert(XSD_CHECKS.into(), (hash(control.as_bytes()), 0o644));
@@ -336,14 +373,57 @@ impl Payload {
                 "Missing or changed package file {name}"
             );
         }
-        ensure!(contract["version"]=="2.15.4" && contract["target"]==target.triple() &&
-            contract["source_sha256"]=="98087fd181d9070724f3fbc65c7377db03038eb92bd882374daff44940138821" &&
-            valid_hash(&contract["binary_sha256"]) && contract["license_sha256"]==LICENSE &&
-            self.xsd["sha256"]==binary && self.xsd["target"]==target.triple() &&
-            self.xsd["version"].as_str().is_some_and(xsd::version_output) &&
-            self.xsd["valid"].as_str().is_some_and(|s|s.contains("validates")) &&
-            self.xsd["refused"].as_str().is_some_and(|s|s.contains("fails to validate") && s.contains("unsignedShort")),
-            "Unverified validator or missing target execution");
+        ensure!(
+            self.files
+                .get(XSD_MANIFEST)
+                .is_some_and(|file| file.bytes == self.validator_manifest.len() as u64)
+                && self
+                    .files
+                    .get(BUILD)
+                    .is_some_and(|file| file.bytes == self.build_manifest.len() as u64),
+            "Incorrect packaged manifest size"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{xsd, Target, ValidatorRun};
+    use anyhow::Result as AnyhowResult;
+    use serde_json::json;
+
+    /// Even a build-side approval error must not rewrite the packaging policy.
+    #[test]
+    fn matching_build_and_probe_cannot_approve_another_source() -> AnyhowResult<()> {
+        let target = Target::LinuxArm;
+        let hash = "a".repeat(64);
+        let original = xsd::tests::approved_validator(target.triple(), &hash);
+        let mut run = ValidatorRun {
+            target,
+            sha256: hash,
+            version:
+                "/installed/xmllint: using libxml version 21504\n   compiled with: Threads Schemas"
+                    .into(),
+            valid: "- validates\n".into(),
+            refused: "Element 'sample': invalid xs:unsignedShort\n- fails to validate\n".into(),
+        };
+        let manifest = xsd::Manifest::packaged(&serde_json::to_vec(&original)?, target)?;
+        run.verify(&manifest, target)?;
+        for (key, value) in [
+            ("version", json!("2.15.5")),
+            ("source_sha256", json!("b".repeat(64))),
+            ("license_sha256", json!("c".repeat(64))),
+            ("binary_sha256", json!("d".repeat(64))),
+            ("target", json!(Target::LinuxIntel)),
+        ] {
+            let mut changed = original.clone();
+            changed[key] = value;
+            let wrong: xsd::Manifest = serde_json::from_value(changed)?;
+            assert!(run.verify(&wrong, target).is_err(), "{key}");
+        }
+        run.valid = "- never validates".into();
+        assert!(run.verify(&manifest, target).is_err());
         Ok(())
     }
 }

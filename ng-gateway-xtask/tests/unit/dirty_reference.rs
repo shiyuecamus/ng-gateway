@@ -1,7 +1,10 @@
 //! The 100k repair is a different historical image from the three-file native-wait correction.
-use super::{DirtyBaseline, DirtyMethod, COLLECTION_REPAIR_SHA, OBSERVED, ORIGINAL, REVISION};
+use super::{
+    DirtyBaseline, DirtyMethod, Shape, COLLECTION_REPAIR_SHA, OBSERVED, ORIGINAL, REVISION,
+};
 use crate::verify::{gateway::staging::catalog, Comparison};
 use anyhow::{Context, Result as AnyhowResult};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -37,12 +40,15 @@ fn only_the_measured_two_file_collection_overlay_can_supply_100k() -> AnyhowResu
     for changed in [1, 100] {
         let row = json!({"scope":"fixed_dirty","points":100000,"changed":changed,"baseline_variant":key,
             "pairs":[{"results":{"baseline":baseline}}]});
-        let selected = DirtyBaseline::select("collection", &row)?;
+        let shape = Shape::deserialize(&row)?;
+        let selected = DirtyBaseline::for_shape(Comparison::Collection, shape)?
+            .context("Missing corrected role")?;
         assert_eq!(selected, DirtyBaseline::CollectionRepair);
         selected.verify(root, &data, &row)?;
-        for domain in ["foundation", "lifecycle", "delivery"] {
-            assert!(DirtyBaseline::select(domain, &row).is_err());
+        for domain in [Comparison::Foundation, Comparison::Lifecycle] {
+            assert!(DirtyBaseline::for_shape(domain, shape)?.is_none());
         }
+        assert!(DirtyBaseline::for_shape(Comparison::Delivery, shape).is_err());
         let mut wrong = data.clone();
         let mut forged = row.clone();
         wrong["baseline_variants"][key]["effective_source_sha256"] = json!("e".repeat(64));
@@ -66,7 +72,7 @@ fn only_the_measured_two_file_collection_overlay_can_supply_100k() -> AnyhowResu
         assert!(selected.verify(root, &wrong, &row).is_err());
         let mut wrong = row.clone();
         wrong["changed"] = json!(true);
-        assert!(DirtyBaseline::select("collection", &wrong).is_err());
+        assert!(Shape::deserialize(&wrong).is_err());
     }
     Ok(())
 }

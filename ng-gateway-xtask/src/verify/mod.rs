@@ -28,6 +28,7 @@ use crate::{
 };
 use anyhow::{ensure, Result as AnyhowResult};
 use clap::{Subcommand, ValueEnum};
+use serde::{Deserialize, Serialize};
 use std::{io, path::PathBuf, slice};
 
 pub(crate) mod abi;
@@ -111,12 +112,19 @@ pub(super) enum Performance {
     All,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Deserialize)]
+#[serde(variant_identifier, rename_all = "lowercase")]
 pub(super) enum Comparison {
     Foundation,
     Lifecycle,
     Collection,
     Delivery,
+}
+
+impl Serialize for Comparison {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
 }
 
 #[derive(Subcommand)]
@@ -278,14 +286,8 @@ impl Check {
             Self::Browser => browser::run(),
             Self::Isolation(options) => options.run(),
             Self::Bindings => {
-                bindings::verify(&workspace_root()?.canonicalize()?)?;
-                println!(
-                    "Verified {} sources, {} rules and {} invariants",
-                    bindings::source_ids().len(),
-                    bindings::rules().len(),
-                    bindings::invariants().len()
-                );
-                Ok(())
+                let registry = bindings::verify(&workspace_root()?.canonicalize()?)?;
+                registry.write(io::stdout().lock())
             }
             Self::Foundation { recheck } => qualification::run(Scope::Foundation, recheck),
             Self::Engineering => qualification::run(Scope::Engineering, false),
@@ -307,12 +309,9 @@ impl Check {
                 } else {
                     Inspection::Architecture { json }
                 };
-                authored::check(
-                    &workspace_root()?,
-                    inspection,
-                    &Evidence::default(),
-                    io::stdout().lock(),
-                )
+                authored::check(&workspace_root()?, &Evidence::default(), |observed| {
+                    observed.assess(inspection, io::stdout().lock())
+                })?
             }
             Self::Contracts => cases::standalone(Gate::Contracts),
             Self::Config => cases::standalone(Gate::Config),

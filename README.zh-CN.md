@@ -122,8 +122,8 @@ pnpm dev:antd
 - `NG_TEST_NATIVE_ARTIFACT_DIR`：同批主程序、驱动和插件的发布目录。`pnpm test:e2e` 自动传入本次构建的目录。直接运行 Playwright 时，从项目根目录用 `cargo xtask cohort-dir --profile release` 解析已发布目录并设置该变量。
 - `NG_TIME_OPCUA_PYTHON`：安装了固定版本 `asyncua==1.1.5` 的 Python 可执行文件绝对路径，供独立 OPC UA 参考客户端使用。
 - `NG_MODBUS_REFERENCE_PEER`、`NG_IEC104_REFERENCE_PEER_BIN`：从仓库对应测试夹具及固定参考库构建的独立对端程序；缺少对端或 Python 环境时，这两条原生旅程明确跳过。
-- Kafka/Pulsar 真实链路使用 `e2e/fixtures/time-brokers.compose.yaml`：在项目根目录执行 `docker compose -f ng-gateway-ui/apps/web-antd/e2e/fixtures/time-brokers.compose.yaml up -d --wait`，测试结束执行相同命令的 `down`。实例只绑定本机回环地址，测试会停止并重启带专属标签的实例；请勿复用业务 broker。
-- `NG_TIME_BROKER_PYTHON`：安装 `e2e/fixtures/broker-time-requirements.txt` 中固定依赖的独立 Python 环境，包含 Kafka 默认 LZ4 压缩的解码器。配合 `NG_TIME_KAFKA_BOOTSTRAP=127.0.0.1:39092`、`NG_TIME_KAFKA_CONTAINER=ng-time-broker-kafka-1`、`NG_TIME_PULSAR_URL=pulsar://127.0.0.1:36650`、`NG_TIME_PULSAR_CONTAINER=ng-time-broker-pulsar-1`，扩展同一旅程，验证四种消息格式和 broker 离线期间的状态变化在恢复后仍保留原始时间。五项必须一起设置；全部未设置时仅运行原有 MQTT/OPC UA 旅程。
+- Kafka/Pulsar 真实链路使用 `tests/e2e/fixtures/time-brokers.compose.yaml`：在项目根目录执行 `docker compose -f ng-gateway-ui/apps/web-antd/tests/e2e/fixtures/time-brokers.compose.yaml up -d --wait`，测试结束执行相同命令的 `down`。实例只绑定本机回环地址，测试会停止并重启带专属标签的实例；请勿复用业务 broker。
+- `NG_TIME_BROKER_PYTHON`：安装 `tests/e2e/fixtures/broker-time-requirements.txt` 中固定依赖的独立 Python 环境，包含 Kafka 默认 LZ4 压缩的解码器。配合 `NG_TIME_KAFKA_BOOTSTRAP=127.0.0.1:39092`、`NG_TIME_KAFKA_CONTAINER=ng-time-broker-kafka-1`、`NG_TIME_PULSAR_URL=pulsar://127.0.0.1:36650`、`NG_TIME_PULSAR_CONTAINER=ng-time-broker-pulsar-1`，扩展同一旅程，验证四种消息格式和 broker 离线期间的状态变化在恢复后仍保留原始时间。五项必须一起设置；全部未设置时仅运行原有 MQTT/OPC UA 旅程。
 - broker 重启旅程固定南向首次断连后的状态，并为 Pulsar 配置 60 秒总关闭预算，以容纳测试机上的真实 JVM 重启。原生关闭仍必须收到 broker 确认；无 ACK 或超出预算时严格失败，不将断开连接当成确认成功。
 
 ## API JSON 入口

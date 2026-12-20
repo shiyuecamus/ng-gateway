@@ -11,8 +11,9 @@ use super::{
 };
 use crate::verify::{abi::digest, evidence::read_json, terminal};
 use anyhow::{ensure, Context, Result as AnyhowResult};
+use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{collections::BTreeSet, path::Path, slice};
+use std::{collections::BTreeSet, path::Path};
 
 #[derive(Default)]
 pub(super) struct Replay {
@@ -22,6 +23,13 @@ pub(super) struct Replay {
 }
 
 impl Replay {
+    pub(super) fn from_start(time: u64) -> Self {
+        Self {
+            time,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn end(&self) -> u64 {
         self.time
     }
@@ -42,12 +50,18 @@ impl Replay {
         let digest = execution["terminal_sha256"]
             .as_str()
             .context("Missing process digest")?;
-        let end = terminal::measurement_end(&json!({"terminal":record,"previous":self.time}))?;
+        let terminal::MeasurementEnd::Monotonic(end) = terminal::MeasurementEnd::read(
+            &record,
+            Some(terminal::MeasurementEnd::Monotonic(self.time)),
+        )?
+        else {
+            anyhow::bail!("A retained worker needs the outer monotonic clock")
+        };
         ensure!(
             self.terminals.insert(digest.to_owned()),
             "Duplicate process in retained measurement"
         );
-        self.time = trials::count(&end)?;
+        self.time = end;
         let actual = match coordinate {
             Coordinate::Host(workload) => AcquisitionRound {
                 physical,
@@ -129,7 +143,7 @@ impl Replay {
                 ensure!(
                     (1..=PAIRS + 1).contains(&final_attempt)
                         && pair["pair"] == i + 1
-                        && pair["order"] == json!(order),
+                        && <[Role; 2]>::deserialize(&pair["order"])? == order,
                     "Changed original attempt roster"
                 );
                 for attempt in 1..=final_attempt {
@@ -146,7 +160,7 @@ impl Replay {
                             ensure!(
                                 entry["pair"] == i + 1
                                     && entry["attempt"] == attempt
-                                    && entry["order"] == json!(order),
+                                    && <[Role; 2]>::deserialize(&entry["order"])? == order,
                                 "Omitted earlier attempt"
                             );
                             &entry[role.name()]
@@ -206,20 +220,7 @@ impl Replay {
                     .all(|(name, value)| previous[name] == *value)),
                 "Recorded comparison roles do not match the original products"
             );
-            let recorded = if let Some(key) = group.name() {
-                previous[key]
-                    .as_array()
-                    .context("Missing original scales")?
-                    .as_slice()
-            } else {
-                slice::from_ref(&previous)
-            };
-            let expected = exp.matrix.coordinates(group)?;
-            ensure!(
-                recorded.len() == expected.len(),
-                "Missing original workload coordinates"
-            );
-            for (coordinate, record) in expected.into_iter().zip(recorded) {
+            for (coordinate, record) in exp.matrix.rows(group, &previous)? {
                 ensure!(
                     record.get("rejected_reference_shutdown").is_none(),
                     "Lifecycle cannot borrow a foundation replacement"

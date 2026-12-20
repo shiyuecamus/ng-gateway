@@ -3,7 +3,7 @@ pub(super) mod round;
 
 use super::{
     assembly::{Assembly, Graph, Product},
-    distribution, number, total, ReferenceProtocol,
+    distribution, number, total, ReferenceProtocol, Role,
 };
 use crate::verify::{
     abi::digest,
@@ -14,7 +14,9 @@ use crate::verify::{
     terminal,
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
+use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -127,10 +129,11 @@ pub(in crate::verify) fn allocator_witness(
     let process = test.run(run, &work.join("image-allocator"), &[])?;
     process.require_success()?;
     assembled.verify()?;
-    let log = process.log.context("No allocator witness")?;
+    let (log, _) = process.original_logs(&work.join("image-allocator"))?;
     let text = terminal::log(&log.path)?;
     ensure!(
-        cases::passed(&text, COLLECTOR) && digest(&log.path)? == log.sha256,
+        cases::passed(&text, COLLECTOR)
+            && hex::encode(Sha256::digest(text.as_bytes())) == log.sha256,
         "Missing original measured collector"
     );
     let rows = image(&output)?;
@@ -154,7 +157,8 @@ pub(in crate::verify) fn allocator_witness(
     Ok(
         json!({"case":COLLECTOR,"image_sha256":selected.sha256,"trace_sha256":digest(&output)?,
         "sdk_build_id":image_sdk,"output_sha256":log.sha256,"callbacks":rows.len(),"allocations":counters[0],
-        "allocated_bytes":counters[1],"process":process.facts,"build":assembled.proof()?}),
+        "allocated_bytes":counters[1],"samples":rows.into_values().collect::<Vec<_>>(),
+        "process":process,"executable_sha256":digest(executable)?,"build":assembled.proof()?}),
     )
 }
 
@@ -335,8 +339,8 @@ fn summary(rows: &[&Event]) -> AnyhowResult<Value> {
 }
 
 pub(in crate::verify) fn measure(facts: &Value) -> AnyhowResult<Value> {
-    let role = facts["role"].as_str().context("Missing preparation role")?;
-    let candidate = role == "candidate";
+    let role = Role::deserialize(&facts["role"])?;
+    let candidate = role == Role::Candidate;
     let persistent = facts["persistent"]
         .as_bool()
         .context("Missing lifetime policy")?;
@@ -348,8 +352,7 @@ pub(in crate::verify) fn measure(facts: &Value) -> AnyhowResult<Value> {
         .map(|s| image(Path::new(s)))
         .transpose()?;
     ensure!(
-        (candidate || role == "baseline" && allocations.is_none())
-            && (!full || !candidate || allocations.is_some()),
+        (candidate || allocations.is_none()) && (!full || !candidate || allocations.is_some()),
         "Wrong preparation counters"
     );
     let plans = read(

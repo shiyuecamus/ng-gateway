@@ -70,11 +70,17 @@ pub(super) fn active(data: &Value) -> AnyhowResult<()> {
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(variant_identifier, rename_all = "snake_case")]
 pub(super) enum Scope {
     SparseDirty,
     FixedDirty,
+}
+
+impl serde::Serialize for Scope {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
 }
 
 impl Scope {
@@ -185,18 +191,24 @@ impl DirtyMethod {
         ensure!(self.shapes.contains(shape), "Unregistered dirty coordinate");
         DirtyBaseline::for_shape(self.suite, *shape)
     }
+    fn version(&self) -> u8 {
+        if self.collection.is_some() {
+            3
+        } else {
+            2
+        }
+    }
     pub(super) fn header(&self) -> AnyhowResult<Value> {
-        let mut data = json!({"schema_version":if self.collection.is_some(){3}else{2},"suite":self.suite.name()});
+        let mut data = json!({"schema_version":self.version(),"suite":self.suite});
         if let Some(method) = &self.collection {
             data["baseline_method"] = method.clone();
         }
         Ok(data)
     }
     pub(super) fn check(&self, data: &Value) -> AnyhowResult<()> {
-        let verified = self.header()?;
         ensure!(
-            data["suite"] == verified["suite"]
-                && data["schema_version"] == verified["schema_version"]
+            Comparison::deserialize(&data["suite"])? == self.suite
+                && u8::deserialize(&data["schema_version"])? == self.version()
                 && data.get("baseline_method") == self.collection.as_ref(),
             "Dirty receipt substituted a baseline method or assigned it to another coordinate"
         );
@@ -205,21 +217,19 @@ impl DirtyMethod {
 }
 
 /// Distinguish the single original observation from the two disjoint corrections.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Ord, PartialOrd)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Ord, PartialOrd, Deserialize, Serialize)]
 pub(super) enum DirtyBaseline {
+    #[serde(rename = "baseline")]
     Original,
+    #[serde(rename = "baseline-native-wait")]
     NativeWait,
+    #[serde(rename = "baseline-repaired")]
     CollectionRepair,
 }
 
 impl DirtyBaseline {
     /// A local wait changes no sampling schedule, release threshold or retry policy.
-    pub(super) fn select(suite: &str, row: &Value) -> AnyhowResult<Self> {
-        Self::for_shape(Comparison::try_from(suite)?, Shape::deserialize(row)?)?
-            .context("Candidate-only dirty coordinate")
-    }
-
-    fn for_shape(suite: Comparison, shape: Shape) -> AnyhowResult<Option<Self>> {
+    pub(super) fn for_shape(suite: Comparison, shape: Shape) -> AnyhowResult<Option<Self>> {
         ensure!(
             suite != Comparison::Delivery,
             "No dirty baseline for this suite"
@@ -253,7 +263,7 @@ impl DirtyBaseline {
     pub(super) fn verify(self, root: &Path, dirty: &Value, row: &Value) -> AnyhowResult<()> {
         let name = self.name();
         ensure!(
-            row["baseline_variant"] == name,
+            DirtyBaseline::deserialize(&row["baseline_variant"])? == self,
             "Incorrect dirty baseline for {}/{}",
             row["points"],
             row["changed"]
@@ -337,10 +347,11 @@ impl DirtyBaseline {
 #[cfg(test)]
 mod tests {
     use super::{
-        DirtyBaseline, NATIVE_FILES, NATIVE_WAIT_SHA, NATIVE_WAIT_SOURCE, OBSERVED, ORIGINAL,
-        REVISION,
+        Comparison, DirtyBaseline, Shape, NATIVE_FILES, NATIVE_WAIT_SHA, NATIVE_WAIT_SOURCE,
+        OBSERVED, ORIGINAL, REVISION,
     };
     use anyhow::{Context, Result as AnyhowResult};
+    use serde::Deserialize;
     use serde_json::{json, Value};
     use std::path::Path;
 
@@ -348,24 +359,43 @@ mod tests {
     #[test]
     fn only_three_exact_10000_100_comparisons_use_native_wait() -> AnyhowResult<()> {
         let mut matched = Vec::new();
-        for suite in ["foundation", "lifecycle", "collection", "delivery"] {
+        for suite in [
+            Comparison::Foundation,
+            Comparison::Lifecycle,
+            Comparison::Collection,
+            Comparison::Delivery,
+        ] {
             for scope in ["fixed_dirty", "sparse_dirty", "zero_rules"] {
                 for points in [1000, 10000, 100000] {
                     for changed in [1, 100] {
                         let row = json!({"scope":scope,"points":points,"changed":changed});
-                        let selected = DirtyBaseline::select(suite, &row);
-                        if matches!(selected, Ok(DirtyBaseline::NativeWait)) {
+                        let Ok(shape) = Shape::deserialize(&row) else {
+                            assert_eq!(scope, "zero_rules");
+                            continue;
+                        };
+                        let selected = DirtyBaseline::for_shape(suite, shape);
+                        if matches!(selected, Ok(Some(DirtyBaseline::NativeWait))) {
                             assert_eq!((scope, points, changed), ("fixed_dirty", 10000, 100));
                             matched.push(suite);
                         }
-                        if suite == "collection" && scope == "fixed_dirty" && points == 100000 {
-                            assert_eq!(selected?, DirtyBaseline::CollectionRepair);
+                        if suite == Comparison::Collection
+                            && scope == "fixed_dirty"
+                            && points == 100000
+                        {
+                            assert_eq!(selected?, Some(DirtyBaseline::CollectionRepair));
                         }
                     }
                 }
             }
         }
-        assert_eq!(matched, ["foundation", "lifecycle", "collection"]);
+        assert_eq!(
+            matched,
+            [
+                Comparison::Foundation,
+                Comparison::Lifecycle,
+                Comparison::Collection
+            ]
+        );
         Ok(())
     }
 
@@ -386,8 +416,13 @@ mod tests {
         let baseline = json!({"source_sha256":NATIVE_WAIT_SOURCE,"products":artifacts,"cargo_events_sha256":events});
         let mut row = json!({"scope":"fixed_dirty","points":10000,"changed":100,"baseline_variant":key,
             "pairs":[{"results":{"baseline":baseline}}]});
-        for suite in ["foundation", "lifecycle", "collection"] {
-            let selected = DirtyBaseline::select(suite, &row)?;
+        for suite in [
+            Comparison::Foundation,
+            Comparison::Lifecycle,
+            Comparison::Collection,
+        ] {
+            let selected = DirtyBaseline::for_shape(suite, Shape::deserialize(&row)?)?
+                .context("No native wait role")?;
             selected.verify(root, &data, &row)?;
             for field in [
                 "cargo_events_sha256",

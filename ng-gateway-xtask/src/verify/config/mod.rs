@@ -1,7 +1,9 @@
 //! Check effective deployment settings before the Gateway startup parser consumes them.
 use super::{
     abi::digest,
-    bindings, cargo,
+    bindings::{self, Gate},
+    cargo,
+    cases::CaseState,
     evidence::decode,
     execution::{CommandSpec, RunContext},
     receipts,
@@ -170,7 +172,7 @@ pub(super) fn executables(facts: &Value) -> AnyhowResult<Value> {
     let mut selected = BTreeMap::new();
     for (name, kind, test, dir) in [
         ("ng-gateway-bin", "bin", false, "products"),
-        ("config_check", "test", true, "target"),
+        (INTEGRATION, "test", true, "target"),
     ] {
         let mut candidates = facts["events"]
             .as_array()
@@ -248,6 +250,10 @@ pub(super) fn cases(path: &Path) -> AnyhowResult<Value> {
 pub(super) fn verify(facts: &Value) -> AnyhowResult<Value> {
     let report = &facts["report"];
     let paths = executables(facts)?;
+    ensure!(
+        report["test_executable"] == paths[INTEGRATION],
+        "Changed configuration test owner"
+    );
     for (key, value) in paths
         .as_object()
         .context("Missing configuration executables")?
@@ -543,27 +549,27 @@ pub(super) fn measure(
         );
         tools.insert(key, version.trim().to_owned());
     }
-    let passed = tests
-        .as_array()
-        .context("No deployment tests")?
-        .iter()
-        .map(|v| {
-            Ok((
-                v.as_str().context("Unnamed configuration test")?,
-                json!({"state":"PASSED","artifact":test,"artifact_sha256":hashes[test]}),
-            ))
+    let tested = BTreeSet::<&str>::deserialize(&tests)?;
+    let sha256 = hashes
+        .get(test)
+        .context("No configuration executable hash")?;
+    let claims = bindings::observations(Gate::Config, |name| {
+        tested.contains(name).then_some(bindings::Observation {
+            state: CaseState::Passed,
+            artifact: test,
+            sha256,
+            case: None,
         })
-        .collect::<AnyhowResult<BTreeMap<_, _>>>()?;
-    let claims = bindings::observations(root, &json!({"gate":"config","observed":passed}))?;
+    })?;
     ensure!(
-        claims[1] == json!([]),
+        claims.missing.is_empty(),
         "Missing configuration source observations"
     );
     release.verify(&hashes)?;
     let report = json!({"suite":"foundation","scope":"deployed_configuration","coverage":"complete","remaining":[],
-        "tests":tests,"compose":compose,"helm":modes,"tools":tools,"executables_sha256":hashes,
+        "tests":tests,"compose":compose,"helm":modes,"tools":tools,"executables_sha256":hashes,"test_executable":test,
         "source_scope":"workspace_rust_and_cargo","inputs_sha256":release.manifest["inputs_sha256"],"build":release.identity,
-        "source_items":claims[0],"missing_source_scenarios":claims[1]});
+        "source_items":claims.items,"missing_source_scenarios":claims.missing});
     facts["report"] = report;
     verify(&facts)?;
     budget.check_active()?;

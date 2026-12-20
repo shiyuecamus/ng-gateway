@@ -314,7 +314,7 @@ pub(super) fn verify(records: &Value, toolchain: &str) -> AnyhowResult<()> {
     for (name, command) in commands() {
         let entry = &records[name];
         ensure!(
-            entry["command"] == json!(command)
+            Vec::<&str>::deserialize(&entry["command"])? == command
                 && valid_hash(&entry["stdout_sha256"])
                 && valid_hash(&entry["stderr_sha256"]),
             "Unbound benchmark command {name}"
@@ -330,7 +330,7 @@ pub(super) fn verify(records: &Value, toolchain: &str) -> AnyhowResult<()> {
         if legal(name) {
             ensure!(
                 entry["exit_code"] == 0
-                    && entry["state"] == "PASSED"
+                    && TerminalState::deserialize(&entry["state"])? == TerminalState::Passed
                     && entry["tests"]["passed"].as_u64().is_some_and(|n| n > 0)
                     && entry["tests"]["failed"] == 0
                     && valid_hash(&entry["cargo_events_sha256"])
@@ -352,7 +352,7 @@ pub(super) fn verify(records: &Value, toolchain: &str) -> AnyhowResult<()> {
         } else {
             ensure!(
                 entry["exit_code"] == 101
-                    && entry["state"] == "FAILED"
+                    && TerminalState::deserialize(&entry["state"])? == TerminalState::Failed
                     && entry["rejection"] == REJECTION,
                 "Missing invalid {name} graph rejection"
             );

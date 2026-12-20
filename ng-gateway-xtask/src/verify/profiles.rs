@@ -389,12 +389,9 @@ pub(super) fn capture(
         } else {
             None
         };
-        let row = registered(root, build, &path, "cargo", &command, driver, run)?;
-        ensure!(
-            row["state"] == "PASSED",
-            "Strict Cargo profile {label} failed: {}",
-            row["error"]
-        );
+        registered(root, build, &path, "cargo", &command, driver, run)?
+            .require_success()
+            .with_context(|| format!("Strict Cargo profile {label} failed"))?;
         if let Some(driver) = driver {
             recorded = Some(driver.reconcile(
                 Audit {

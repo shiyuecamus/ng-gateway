@@ -29,13 +29,19 @@ use std::{
 
 mod traffic;
 
-#[derive(Clone, Copy, Debug, Serialize, Eq, PartialEq, Ord, PartialOrd)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Ord, PartialOrd)]
+#[serde(variant_identifier, rename_all = "kebab-case")]
 pub(in crate::verify) enum Purpose {
     Modbus,
     Iec104,
     DeviceRpc,
     GatewayRpc,
+}
+
+impl serde::Serialize for Purpose {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
 }
 
 impl From<Purpose> for Subject {
@@ -260,14 +266,11 @@ where
         let logs = session.logs(run)?;
         let facts = review_logs(role, &logs)?;
         let observed=root.join("mqtt-observations").join(format!("{}.json",role.name()));
-        let payloads=traffic::review(role,&logs,&subscriber.log.as_ref().context("No audit stream")?.path,
-            &ui.log.as_ref().context("No UI stream")?.path,&observed,&after.id)?;
         let controls=if role==Purpose::GatewayRpc {
-            let path=root.join("mqtt-observations/control-effects.json");
-            let raw=evidence::read_json::<Value>(&path)?;
-            traffic::controls(&payloads["routes"],&raw)?;
-            raw
+            evidence::read_json::<Value>(&root.join("mqtt-observations/control-effects.json"))?
         } else {Value::Null};
+        let payloads=traffic::review(role,&logs,&subscriber.log.as_ref().context("No audit stream")?.path,
+            &ui.log.as_ref().context("No UI stream")?.path,&observed,&after.id,&controls)?;
         terminals.insert(
             role,
             json!({"image":NATIVE_BROKER,"identity":after,"traffic":facts,"subscriber":subscriber,"browser_subscriber":ui,"observations":payloads,"control":controls}),
@@ -568,12 +571,14 @@ pub(in crate::verify) fn verify(data: &Value, audience: Audience) -> AnyhowResul
                 "Incomplete MQTT observer terminal"
             );
         }
-        traffic::verify(role, &observations["routes"], &proof["traffic"])?;
-        if role == Purpose::GatewayRpc {
-            traffic::controls(&observations["routes"], &proof["control"])?;
-        } else {
-            ensure!(proof["control"].is_null(), "Unrelated control response");
-        }
+        traffic::verify(
+            role,
+            &observations["routes"],
+            &proof["traffic"],
+            proof
+                .get("control")
+                .context("Missing broker control projection")?,
+        )?;
     }
     Ok(())
 }

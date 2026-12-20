@@ -6,7 +6,7 @@ use super::{
     cases, checkout,
     command::GateReceipt,
     compiled, coordinates,
-    evidence::{read_json, valid_hash},
+    evidence::{read_json, valid_hash, Transcript},
     execution::{storage::Scratch, Interrupted, RunContext},
     gateway::driver,
     native_cases::Catalogue,
@@ -18,7 +18,7 @@ use super::{
         inputs::Inputs,
     },
     retired::Libraries,
-    terminal::{self, ExitPolicy, ProcessFacts, TerminalState},
+    terminal::{self, TerminalState},
     Comparison, Performance,
 };
 use crate::architecture::{
@@ -63,6 +63,7 @@ fn captured<T>(result: AnyhowResult<T>, destination: &mut Value) -> Option<T> {
 struct ReportWriter {
     file: BufWriter<File>,
     remaining: u64,
+    digest: Transcript,
 }
 
 impl Write for ReportWriter {
@@ -71,6 +72,7 @@ impl Write for ReportWriter {
             return Err(IoError::other("Oversized architecture report"));
         }
         let n = self.file.write(buf)?;
+        self.digest.write_all(&buf[..n])?;
         self.remaining -= n as u64;
         Ok(n)
     }
@@ -87,43 +89,48 @@ struct Batch<'a> {
     inputs: &'a Inputs,
     release: &'a ReleaseSet,
     verifier: &'a str,
+    // A single-use independent terminal. No source or mutable report survives the observation.
+    audit: Option<AnyhowResult<String>>,
 }
 
 impl Batch<'_> {
-    fn architecture(
-        &self,
-        dir: &Path,
-        strict: bool,
-        evidence: &Evidence<'_>,
-    ) -> AnyhowResult<Value> {
-        let path = dir.join("report.json");
-        let mut writer = ReportWriter {
-            file: BufWriter::new(File::create_new(&path)?),
-            remaining: 64 * 1024 * 1024,
-        };
-        let inspection = if strict {
-            Inspection::FunctionAudit {
-                json: true,
-                require_reviewed: true,
-            }
-        } else {
-            Inspection::Architecture { json: true }
-        };
-        let checked = authored::check(self.root, inspection, evidence, &mut writer);
-        writer.flush()?;
-        drop(writer);
-        if let Err(error) = checked {
-            if let Ok(report) = read_json::<Value>(&path) {
-                return Err(error).context(format!(
-                    "Architecture obligations: {}",
-                    qualification::unresolved(&report)
-                ));
-            }
-            return Err(error);
+    fn architecture(&mut self, gate: Gate, evidence: &Evidence<'_>) -> AnyhowResult<String> {
+        if gate == Gate::Audit {
+            return self.audit.take().context("No current strict observation")?;
         }
-        let report: Value = read_json(&path)?;
-        qualification::architecture(&report, strict)?;
-        Ok(report)
+        ensure!(
+            gate == Gate::Architecture && self.audit.is_none(),
+            "Repeated architecture observation"
+        );
+        let (normal, strict) = authored::check(self.root, evidence, |observed| {
+            let write = |role: Gate, inspection| -> AnyhowResult<String> {
+                self.run.check_active()?;
+                let directory = self.base.join(role.name());
+                fs::create_dir(&directory)?;
+                let path = directory.join("report.json");
+                let mut writer = ReportWriter {
+                    file: BufWriter::new(File::create_new(&path)?),
+                    remaining: 64 * 1024 * 1024,
+                    digest: Transcript::default(),
+                };
+                let result = observed.assess(inspection, &mut writer);
+                writer.flush()?;
+                result?;
+                Ok(writer.digest.finish())
+            };
+            (
+                write(Gate::Architecture, Inspection::Architecture { json: true }),
+                write(
+                    Gate::Audit,
+                    Inspection::FunctionAudit {
+                        json: true,
+                        require_reviewed: true,
+                    },
+                ),
+            )
+        })?;
+        self.audit = Some(strict);
+        normal
     }
 
     fn performance(&self, dir: &Path) -> AnyhowResult<Value> {
@@ -146,54 +153,76 @@ impl Batch<'_> {
             "Unbound or incomplete foundation comparison"
         );
         driver::inspect(self.root, Comparison::Foundation, &report)?;
-        let mut claims =
-            bindings::observations(self.root, &json!({"gate":"performance","observed":{}}))?;
-        ensure!(claims[1] == json!([]), "Missing performance observations");
-        report["source_items"] = claims[0].take();
+        let claims = bindings::observations(Gate::Performance, |_| None)?;
+        ensure!(
+            claims.missing.is_empty(),
+            "Missing performance observations"
+        );
+        report["source_items"] = Value::Array(claims.items);
         report["scope"] = json!("paired_dynamic_host");
         receipts::terminal(&dir.join("report.json"), &report)?;
         Ok(report)
     }
 
-    fn measure(&self, gate: Gate, evidence: &Evidence<'_>) -> AnyhowResult<Value> {
+    fn measure(&mut self, gate: Gate, evidence: &Evidence<'_>) -> AnyhowResult<Value> {
         self.run.check_active()?;
         let directory = self.base.join(gate.name());
-        fs::create_dir(&directory)?;
         let before = Inputs::capture(self.root, self.run)?;
         ensure!(
             &before == self.inputs,
             "Different inputs before {}",
             gate.name()
         );
-        let mut report = match gate {
+        let path = directory.join("report.json");
+        let (mut report, sha) = match gate {
             Gate::Architecture | Gate::Audit => {
-                self.architecture(&directory, gate == Gate::Audit, evidence)?
-            }
-            Gate::Performance => self.performance(&directory)?,
-            Gate::Config | Gate::Contracts | Gate::System | Gate::Schema => {
-                let budget = self.run.bounded(Duration::from_secs(2400))?;
-                let report = cases::gate(gate, self.root, &directory, self.release, &budget)?;
-                receipts::terminal(&directory.join("report.json"), &report)?;
+                let checked = self.architecture(gate, evidence);
+                let original = read_json::<Value>(&path);
+                let expected = checked.map_err(|error| match &original {
+                    Ok(raw) => error.context(format!(
+                        "Architecture obligations: {}",
+                        qualification::unresolved(raw)
+                    )),
+                    Err(_) => error,
+                })?;
+                let report = original?;
                 ensure!(
-                    report["build"] == self.release.identity
-                        && report["inputs_sha256"] == self.inputs.hashes
-                        && report["missing_source_scenarios"] == json!([])
-                        && report["remaining"] == json!([]),
-                    "Gate {} has stale inputs or open obligations: {}",
-                    gate.name(),
-                    qualification::unresolved(&report)
+                    digest(&path)? == expected,
+                    "Replaced {} observation",
+                    gate.name()
                 );
-                report
+                qualification::architecture(&report, gate == Gate::Audit)?;
+                (report, expected)
+            }
+            Gate::Config | Gate::Contracts | Gate::System | Gate::Schema | Gate::Performance => {
+                fs::create_dir(&directory)?;
+                let report = if gate == Gate::Performance {
+                    self.performance(&directory)?
+                } else {
+                    let budget = self.run.bounded(Duration::from_secs(2400))?;
+                    let report = cases::gate(gate, self.root, &directory, self.release, &budget)?;
+                    receipts::terminal(&path, &report)?;
+                    ensure!(
+                        report["build"] == self.release.identity
+                            && report["inputs_sha256"] == self.inputs.hashes
+                            && report["missing_source_scenarios"] == json!([])
+                            && report["remaining"] == json!([]),
+                        "Gate {} has stale inputs or open obligations: {}",
+                        gate.name(),
+                        qualification::unresolved(&report)
+                    );
+                    report
+                };
+                let sha = digest(&path)?;
+                ensure!(
+                    Coverage::deserialize(&report["coverage"])? == Coverage::Complete
+                        && read_json::<Value>(&path)? == report,
+                    "Changed or incomplete {} report",
+                    gate.name()
+                );
+                (report, sha)
             }
         };
-        let path = directory.join("report.json");
-        let sha = digest(&path)?;
-        ensure!(
-            Coverage::deserialize(&report["coverage"])? == Coverage::Complete
-                && read_json::<Value>(&path)? == report,
-            "Changed or incomplete {} report",
-            gate.name()
-        );
         let claims = qualification::claims(gate, &report)?;
         let mut summary = json!({"command":gate.command(),"state":TerminalState::Passed,"exit_code":0,
             "owner":gate,"coverage":Coverage::Complete,"scope":report["scope"],"report_sha256":sha,
@@ -204,6 +233,17 @@ impl Batch<'_> {
         }
         match gate {
             Gate::Architecture | Gate::Audit => {
+                for (mode, key) in [
+                    ("default", "source_bindings"),
+                    ("tests", "test_source_bindings"),
+                ] {
+                    let proof = &mut report["module_layout"][key];
+                    summary["source_bindings"][mode] = if gate == Gate::Architecture {
+                        proof.take()
+                    } else {
+                        proof["receipt_sha256"].take()
+                    };
+                }
                 for (family, rule) in [("FD", "FD004"), ("FD", "FD005"), ("RS", "RS007")] {
                     let mut observation = report["family_reports"][family]["rules"][rule].take();
                     ensure!(observation.is_object(), "No rule review for {rule}");
@@ -260,11 +300,8 @@ impl WorkspaceCommand {
     fn read(dir: &Path, source: &Value) -> AnyhowResult<Self> {
         ensure!(valid_hash(source), "Missing workspace source identity");
         let producer: Value = read_json(&dir.join("cargo-terminal.json"))?;
-        let state = ProcessFacts::deserialize(&producer)?.verdict(ExitPolicy::Command)?;
-        ensure!(
-            producer["state"] == serde_json::to_value(state)?,
-            "Release terminal contradicts the compiler process"
-        );
+        let state = TerminalState::read_command(&producer)
+            .context("Validate the Release process and declared terminal state")?;
         let tests = (state != TerminalState::Passed).then(|| {
             Self::failed_tests(dir, source, &producer).unwrap_or_else(|error| failure(&error))
         });
@@ -462,13 +499,14 @@ fn record(
         catalogue: catalogue.as_ref().map(|v| v.path.as_path()),
         contracts: None,
     };
-    let batch = Batch {
+    let mut batch = Batch {
         root,
         run,
         base,
         inputs,
         release: &release,
         verifier: &verifier,
+        audit: None,
     };
     let contracts = base.join(Gate::Contracts.name());
     let mut originals = BTreeMap::new();

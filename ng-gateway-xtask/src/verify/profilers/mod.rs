@@ -2,11 +2,12 @@
 use super::{
     abi::digest,
     cargo, cases,
-    evidence::{decode, valid_hash},
-    execution::{self, storage::CargoRoots, CommandSpec, RunContext},
-    gateway::preparation,
+    evidence::{decode, valid_hash, Fingerprint, Transcript},
+    execution::{self, storage::CargoRoots, CommandSpec, ProcessOutcome, RunContext},
+    gateway::{preparation, Role},
     native_build, native_cases,
     performance::{self, runner, Domain, Input, TRIALS},
+    qualification::Coverage,
     receipts,
     release::capture::{self as release_capture, build_command},
     terminal::{self, ExitPolicy, ProcessFacts, TerminalState},
@@ -18,22 +19,30 @@ use crate::{
 use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env::{self, consts},
     fs::{self, File},
+    io::Write,
     path::{Path, PathBuf},
     time::Duration,
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Profiler {
+const VERSION: u8 = 3;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Deserialize)]
+#[serde(variant_identifier, rename_all = "lowercase")]
+pub(super) enum Profiler {
     State,
-    Northward,
     Codec,
+    Northward,
     Ws,
+}
+
+impl serde::Serialize for Profiler {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
 }
 
 const ALL: [Profiler; 4] = [
@@ -51,7 +60,7 @@ impl Domain {
         }
     }
 
-    fn profiles(self) -> &'static [Profiler] {
+    pub(super) fn profiles(self) -> &'static [Profiler] {
         match self {
             Self::Collection => &[Profiler::State],
             Self::Delivery => &[Profiler::Northward, Profiler::Codec, Profiler::Ws],
@@ -67,7 +76,7 @@ impl Domain {
 }
 
 impl Profiler {
-    fn domain(self) -> Domain {
+    pub(super) fn domain(self) -> Domain {
         match self {
             Self::State => Domain::Collection,
             Self::Northward | Self::Codec | Self::Ws => Domain::Delivery,
@@ -118,7 +127,7 @@ impl Profiler {
         }
     }
 
-    fn coordinates(self) -> usize {
+    pub(super) fn coordinates(self) -> usize {
         match self {
             Self::State => 14,
             Self::Northward => 8,
@@ -139,11 +148,20 @@ impl Profiler {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(variant_identifier, rename_all = "lowercase")]
 enum Timer {
     Darwin,
     Linux,
+}
+
+impl serde::Serialize for Timer {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(match self {
+            Self::Darwin => "darwin",
+            Self::Linux => "linux",
+        })
+    }
 }
 
 impl Timer {
@@ -255,16 +273,7 @@ fn profile_rows(log: &str, owner: Profiler, trial: usize) -> AnyhowResult<Vec<Va
             .as_str()
             .filter(|s| !s.is_empty())
             .context("No component workload")?;
-        let axes = if owner == Profiler::State {
-            [
-                row["devices"].as_u64(),
-                row["points_per_device"].as_u64(),
-                row["dirty_points"].as_u64(),
-                row["payload_bytes"].as_u64(),
-            ]
-        } else {
-            [None; 4]
-        };
+        let axes = performance::axes(&row)?;
         ensure!(
             active
                 && row["run"] == trial
@@ -274,7 +283,7 @@ fn profile_rows(log: &str, owner: Profiler, trial: usize) -> AnyhowResult<Vec<Va
             "Invalid or repeated component coordinate"
         );
         if owner.domain() == Domain::Delivery {
-            row["_suite"] = json!(owner.name());
+            row["_suite"] = json!(owner);
         }
         observed.push(row);
     }
@@ -461,7 +470,9 @@ impl Build {
 }
 
 fn hash(value: &impl Serialize) -> AnyhowResult<String> {
-    Ok(hex::encode(Sha256::digest(serde_json::to_vec(value)?)))
+    let mut sink = Transcript::default();
+    serde_json::to_writer(&mut sink, value)?;
+    Ok(sink.finish())
 }
 
 struct Trial {
@@ -504,7 +515,8 @@ fn trial(
     program.verify()?;
     let process = command.run(run, &work.join(&name), &[])?;
     let path = work.join(&name).with_extension("json");
-    receipts::terminal(&path, &json!(process))?;
+    let original = json!(process);
+    receipts::terminal(&path, &original)?;
     process.require_success()?;
     program.verify()?;
     ensure!(
@@ -513,15 +525,12 @@ fn trial(
     );
     let raw = fs::read_to_string(&usage)?;
     let usage = measure_usage(timer, number, &raw)?;
-    let stream = process.log.context("Missing profiling stdout")?;
+    let (stream, _) = process.original_logs(&work.join(&name))?;
     let rows = profile_rows(&terminal::log(&stream.path)?, profiler, number)?;
-    ensure!(
-        digest(&stream.path)? == stream.sha256,
-        "Replaced profiler log"
-    );
-    let receipt = json!({"profiler":profiler,"run":number,"timer":timer,"time_output":raw,
+    let mut receipt = json!({"profiler":profiler,"run":number,"timer":timer,"time_output":raw,
         "case":profiler.case(),"executable_sha256":program.sha256,"rows_sha256":hash(&rows)?,
-        "stdout_sha256":stream.sha256,"terminal_sha256":digest(&path)?,"process":process.facts});
+        "terminal_sha256":digest(&path)?});
+    receipt["process"] = original;
     Ok(Trial {
         rows,
         usage,
@@ -566,10 +575,10 @@ fn capture(
         }
         program.verify()?;
         profiles[owner.name()] = json!({"unit":owner.identity(root)?,"executable":program.name()?,"sha256":program.sha256});
-        trials.processes.insert(owner.name().to_owned(), processes);
+        trials.processes.insert(owner, processes);
     }
     let result = performance::summarize(&trials)?;
-    let mut record = json!({"schema_version":2,"suite":"components","domain":domain,"profile":"measurement",
+    let mut record = json!({"schema_version":VERSION,"suite":"components","domain":domain,"profile":"measurement",
         "runs_per_coordinate":TRIALS,"cargo_events_sha256":build.events,"metadata_sha256":build.metadata,
         "sdk_build_id":build.sdk,"compiler":build.terminal,"profilers":profiles,"executions":records,
         "measurements":result["summary"],"process_cpu_and_rss":result["usage"],
@@ -588,14 +597,6 @@ fn capture(
     Ok(record)
 }
 
-fn successful(row: &Value) -> AnyhowResult<()> {
-    ensure!(
-        ProcessFacts::deserialize(row)?.verdict(ExitPolicy::Command)? == TerminalState::Passed,
-        "Profiler did not terminate normally"
-    );
-    Ok(())
-}
-
 fn program(record: &Value, owner: Profiler, root: &Path) -> AnyhowResult<()> {
     let program = &record["profilers"][owner.name()];
     let name = program["executable"]
@@ -612,43 +613,207 @@ fn program(record: &Value, owner: Profiler, root: &Path) -> AnyhowResult<()> {
     Ok(())
 }
 
-fn check_allocator(data: &Value) -> AnyhowResult<()> {
-    let proof = &data["allocator_witness"];
-    let build = &proof["build"];
-    let counts = proof["callbacks"]
-        .as_u64()
-        .zip(proof["allocations"].as_u64())
-        .zip(proof["allocated_bytes"].as_u64());
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CollectorImages<'a> {
+    #[serde(borrow)]
+    image: Fingerprint<'a>,
+    host: Fingerprint<'a>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CollectorBuild<'a> {
+    role: Role,
+    #[serde(borrow)]
+    products: CollectorImages<'a>,
+    #[serde(rename = "events_sha256")]
+    _events: Fingerprint<'a>,
+    #[serde(rename = "terminal_sha256")]
+    _terminal: Fingerprint<'a>,
+    #[serde(rename = "metadata_sha256")]
+    _metadata: Fingerprint<'a>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Allocator<'a> {
+    case: &'a str,
+    #[serde(borrow)]
+    sdk_build_id: Fingerprint<'a>,
+    executable_sha256: Fingerprint<'a>,
+    image_sha256: Fingerprint<'a>,
+    trace_sha256: Fingerprint<'a>,
+    output_sha256: Fingerprint<'a>,
+    build: CollectorBuild<'a>,
+    process: ProcessOutcome,
+    callbacks: usize,
+    allocations: u64,
+    allocated_bytes: u64,
+    samples: Vec<[u64; 2]>,
+}
+
+/// Reconstruct the SDK's ordered callback stream from the compact observations.
+/// The trace digest and actual command are collected before the measurement lab is retired.
+fn check_allocator(data: &Value) -> AnyhowResult<ProcessOutcome> {
+    let raw = &data["allocator_witness"];
     ensure!(
-        proof["case"] == native_cases::COLLECTOR
-            && valid_hash(&proof["sdk_build_id"])
-            && proof["sdk_build_id"] == data["sdk_build_id"]
-            && ["image_sha256", "output_sha256", "trace_sha256"]
-                .iter()
-                .all(|&k| valid_hash(&proof[k]))
-            && counts.is_some_and(|((n, charges), bytes)| n > 0
-                && n <= preparation::MAX as u64
-                && charges >= n
-                && bytes >= charges)
-            && build["role"] == "candidate"
-            && build["products"]["image"] == proof["image_sha256"]
-            && valid_hash(&build["products"]["host"])
-            && build["products"]["host"] != proof["image_sha256"]
-            && ["events_sha256", "terminal_sha256", "metadata_sha256"]
-                .iter()
-                .all(|&k| valid_hash(&build[k])),
+        raw["samples"]
+            .as_array()
+            .is_some_and(|rows| (1..=preparation::MAX).contains(&rows.len())),
+        "Invalid number of image callbacks"
+    );
+    let proof = Allocator::deserialize(raw)?;
+    let core = &data["profilers"][Profiler::State.name()];
+    let program = core["executable"]
+        .as_str()
+        .context("No selected Core profiler")?;
+    let process = &proof.process;
+    process.confirmed_exit(Path::new("image-allocator"), ExitPolicy::Command)?;
+    let output = process.log.as_ref().context("Missing collector output")?;
+    let root = process
+        .cwd
+        .parent()
+        .context("Missing allocator workspace")?;
+    let executable = root.join("target/measurement/deps").join(program);
+    let mut args = process.argv.iter().map(String::as_str);
+    ensure!(
+        proof.case == native_cases::COLLECTOR
+            && proof.sdk_build_id == Fingerprint::try_from(&data["sdk_build_id"])?
+            && proof.executable_sha256 == Fingerprint::try_from(&core["sha256"])?
+            && proof.build.role == Role::Candidate
+            && proof.build.products.image == proof.image_sha256
+            && proof.build.products.host != proof.image_sha256
+            && proof.callbacks == proof.samples.len()
+            && output.bytes > 0
+            && output.sha256 == <&str>::from(proof.output_sha256)
+            && process.cwd == root.join("ng-gateway-core")
+            && args
+                .next()
+                .is_some_and(|value| executable.as_os_str() == value)
+            && args.eq([
+                native_cases::COLLECTOR,
+                "--ignored",
+                "--exact",
+                "--show-output",
+                "--test-threads=1"
+            ]),
         "Invalid instrumented Modbus allocator witness"
     );
-    successful(&proof["process"])
+    let mut trace = Transcript::default();
+    trace.write_all(
+        b"ng-gateway.foundation.collection-image.v1\nordinal\tallocations\tallocated_bytes\n",
+    )?;
+    let mut allocations = 0u64;
+    let mut bytes = 0u64;
+    for (i, [n, size]) in proof.samples.into_iter().enumerate() {
+        ensure!(
+            n > 0 && size >= n,
+            "Invalid allocation at callback {}",
+            i + 1
+        );
+        allocations = allocations
+            .checked_add(n)
+            .context("Allocation count overflow")?;
+        bytes = bytes
+            .checked_add(size)
+            .context("Allocated bytes overflow")?;
+        writeln!(trace, "{}\t{n}\t{size}", i + 1)?;
+    }
+    ensure!(
+        allocations == proof.allocations
+            && bytes == proof.allocated_bytes
+            && trace.finish() == <&str>::from(proof.trace_sha256),
+        "Changed native allocator observations"
+    );
+    Ok(proof.process)
+}
+
+/// The compact receipt keeps the actual timed command. Equal metrics are independent
+/// only when the ordinal, libtest, streams and non-overlapping process all agree.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Execution<'a> {
+    profiler: Profiler,
+    run: usize,
+    case: &'a str,
+    #[serde(borrow)]
+    executable_sha256: Fingerprint<'a>,
+    timer: Timer,
+    time_output: &'a str,
+    #[serde(borrow)]
+    terminal_sha256: Fingerprint<'a>,
+    #[serde(borrow)]
+    rows_sha256: Fingerprint<'a>,
+    process: ProcessOutcome,
+}
+
+#[derive(Default)]
+struct Trials<'a> {
+    last: u64,
+    streams: BTreeSet<&'a str>,
+    directory: Option<PathBuf>,
+}
+
+impl<'a> Trials<'a> {
+    fn observe(
+        &mut self,
+        trial: &Execution<'a>,
+        terminal: &'a Value,
+        executable: &str,
+    ) -> AnyhowResult<()> {
+        let process = &trial.process;
+        let stem = format!("{}-run-{}", trial.profiler.name(), trial.run);
+        process.confirmed_exit(Path::new(&stem), ExitPolicy::Command)?;
+        let stream = process.log.as_ref().context("No profiler output")?;
+        let work = stream.path.parent().context("No profiler capture")?;
+        let target = process.cwd.join("target");
+        let program = target.join("measurement/deps").join(executable);
+        let usage = work.join(&stem).with_extension("usage");
+        let mut argv = process.argv.iter().map(String::as_str);
+        ensure!(
+            work.starts_with(&target)
+                && work
+                    .components()
+                    .all(|part| !matches!(part, std::path::Component::ParentDir))
+                && self.directory.get_or_insert_with(|| work.to_owned()) == work
+                && argv.next() == Some("/usr/bin/time")
+                && trial
+                    .timer
+                    .args()
+                    .iter()
+                    .all(|&arg| argv.next() == Some(arg))
+                && argv.next() == Some("-o")
+                && argv.next().is_some_and(|arg| usage.as_os_str() == arg)
+                && argv.next().is_some_and(|arg| program.as_os_str() == arg)
+                && argv.eq([
+                    "--exact",
+                    trial.profiler.case(),
+                    "--ignored",
+                    "--nocapture",
+                    "--test-threads=1"
+                ])
+                && stream.bytes > 0
+                && process.monotonic_ns.start >= self.last
+                && hash(terminal)? == <&str>::from(trial.terminal_sha256)
+                && self.streams.insert(trial.terminal_sha256.into())
+                && self
+                    .streams
+                    .insert(Fingerprint::try_from(&terminal["log"]["sha256"])?.into()),
+            "Repeated, overlapping or substituted profiling invocation"
+        );
+        self.last = process.monotonic_ns.end;
+        Ok(())
+    }
 }
 
 /// Each execution must have its own terminal and original child output. Workload rows
 /// are grouped by the registered source and run, never by their reported totals.
-fn inspect_domain(
+fn inspect_domain<'a>(
     root: &Path,
-    record: &Value,
+    record: &'a Value,
     domain: Domain,
-    seen: &mut BTreeSet<String>,
+    seen: &mut Trials<'a>,
 ) -> AnyhowResult<()> {
     let compile = &record["compiler"];
     let jobs = compile["jobs"]
@@ -656,12 +821,13 @@ fn inspect_domain(
         .filter(|j| matches!(*j, "1" | "2"))
         .context("Invalid profiler build parallelism")?;
     ensure!(
-        record["state"] == "PASSED"
-            && record["coverage"] == "complete"
+        TerminalState::deserialize(&record["state"])? == TerminalState::Passed
+            && record.get("error").is_none()
+            && Coverage::deserialize(&record["coverage"])? == Coverage::Complete
             && record["remaining"] == json!([])
-            && record["schema_version"] == 2
+            && record["schema_version"] == VERSION
             && record["suite"] == "components"
-            && record["domain"] == domain.name()
+            && Domain::deserialize(&record["domain"])? == domain
             && record["profile"] == "measurement"
             && record["runs_per_coordinate"] == TRIALS
             && valid_hash(&record["cargo_events_sha256"])
@@ -671,9 +837,24 @@ fn inspect_domain(
             && valid_hash(&compile["sha256"]),
         "Missing or substituted component build"
     );
-    successful(&compile["process"])?;
+    ensure!(
+        ProcessFacts::projection(&compile["process"])?.verdict(ExitPolicy::Command)?
+            == TerminalState::Passed,
+        "Profiler compiler did not terminate normally"
+    );
     if domain == Domain::Collection {
-        check_allocator(record)?;
+        let allocator = check_allocator(record)?;
+        let work = allocator
+            .log
+            .as_ref()
+            .and_then(|stream| stream.path.parent())
+            .context("No allocation witness stream")?;
+        ensure!(
+            seen.directory.is_none() && allocator.monotonic_ns.start >= seen.last,
+            "Duplicate or overlapping allocator witness"
+        );
+        seen.directory = Some(work.to_path_buf());
+        seen.last = allocator.monotonic_ns.end;
     } else {
         ensure!(
             record.get("allocator_witness").is_none(),
@@ -695,22 +876,21 @@ fn inspect_domain(
     );
     let mut pending = entries.iter();
     let mut remaining = input.rows.as_slice();
-    let target = record["toolchain"]
-        .as_str()
-        .and_then(|s| s.lines().find_map(|line| line.strip_prefix("host: ")))
-        .context("No profiler target")?;
-    let expected_timer = if target.ends_with("-apple-darwin") {
-        Timer::Darwin
-    } else if target.ends_with("-unknown-linux-gnu") {
+    let target = Target::compiler_host(
+        record["toolchain"]
+            .as_str()
+            .context("Missing profiler toolchain")?,
+    )?;
+    let expected_timer = if target.linux() {
         Timer::Linux
     } else {
-        anyhow::bail!("Unregistered profiler target")
+        Timer::Darwin
     };
     for &owner in roles {
         program(record, owner, root)?;
         let usage = input
             .processes
-            .get(owner.name())
+            .get(&owner)
             .context("Missing profiling usage")?;
         ensure!(
             usage.len() == TRIALS,
@@ -723,38 +903,31 @@ fn inspect_domain(
                 .split_at_checked(owner.coordinates())
                 .context("Incomplete component messages")?;
             remaining = rest;
-            let timer = Timer::deserialize(&proof["timer"])?;
-            let raw = proof["time_output"]
-                .as_str()
-                .context("No raw process measurement")?;
+            let observation = Execution::deserialize(proof)?;
+            let program = &record["profilers"][owner.name()];
             ensure!(
-                timer == expected_timer
-                    && proof["profiler"] == owner.name()
-                    && proof["run"] == n
-                    && proof["case"] == owner.case()
-                    && proof["executable_sha256"] == record["profilers"][owner.name()]["sha256"]
-                    && measure_usage(timer, n, raw)? == *process
-                    && proof["rows_sha256"] == hash(&rows)?
+                observation.timer == expected_timer
+                    && observation.profiler == owner
+                    && observation.run == n
+                    && observation.case == owner.case()
+                    && observation.executable_sha256 == Fingerprint::try_from(&program["sha256"])?
+                    && measure_usage(expected_timer, n, observation.time_output)? == *process
+                    && <&str>::from(observation.rows_sha256) == hash(&rows)?
                     && rows.iter().all(|r| r["run"] == n
                         && match domain {
                             Domain::Collection => r.get("_suite").is_none(),
-                            Domain::Delivery => r["_suite"] == owner.name(),
+                            Domain::Delivery =>
+                                Profiler::deserialize(&r["_suite"]).is_ok_and(|p| p == owner),
                         }),
                 "Substituted profiler case, timing or sample coordinate"
             );
-            for key in ["terminal_sha256", "stdout_sha256"] {
-                ensure!(
-                    valid_hash(&proof[key])
-                        && seen.insert(
-                            proof[key]
-                                .as_str()
-                                .context("Missing execution digest")?
-                                .to_owned()
-                        ),
-                    "Repeated or unbound profiler execution"
-                );
-            }
-            successful(&proof["process"])?;
+            seen.observe(
+                &observation,
+                &proof["process"],
+                program["executable"]
+                    .as_str()
+                    .context("Missing profiler filename")?,
+            )?;
         }
     }
     ensure!(
@@ -776,7 +949,7 @@ pub(super) fn inspect(root: &Path, data: &Value) -> AnyhowResult<()> {
         data.as_object().is_some_and(|v| v.len() == 2),
         "Changed component report set"
     );
-    let mut unique = BTreeSet::new();
+    let mut unique = Trials::default();
     for domain in [Domain::Collection, Domain::Delivery] {
         inspect_domain(root, &data[domain.name()], domain, &mut unique)?;
     }

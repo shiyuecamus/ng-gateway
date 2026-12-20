@@ -223,30 +223,64 @@ fn an_untracked_program_cannot_borrow_an_upstream_directory() -> AnyhowResult<()
 fn workflow_reference_setup_cannot_escape_the_two_declared_audiences() -> AnyhowResult<()> {
     let file = ".github/workflows/check-build.yml";
     let source = fs::read_to_string(crate::workspace_root()?.join(file))?;
-    let setup = "      - uses: actions/setup-python@v7";
-    let selector = r#"            NG_GATEWAY_REFERENCE_PYTHON="$(command -v python3.13)""#;
+    let setup = "      - id: reference-runtime";
+    let selector =
+        r#"            echo "NG_GATEWAY_REFERENCE_PYTHON=${NG_GATEWAY_REFERENCE_PYTHON:?}""#;
     let probe =
         "trace_lane probe /usr/bin/env python3 --version >/data/probe/version 2>&1 || probe=$?";
     check(file, source.as_bytes(), false)?;
+    let before="        if: matrix.suite != 'lifecycle'\n        with:\n          python-version: '3.13.13'";
+    let reordered = source.replace(
+        before,
+        "        with: {python-version: '3.13.13'}\n        if: matrix.suite != 'lifecycle'",
+    );
+    assert_ne!(source, reordered);
+    check(file, reordered.as_bytes(), false)?;
     for changed in [
         source.replace(setup, &format!("{setup}\n{setup}")),
         source.replace("if: matrix.suite != 'lifecycle'", "if: always()"),
         source.replace(
-            r#"if [[ "$audience" != lifecycle ]]; then"#,
-            "if true; then",
+            "        id: reference-clients\n        if: matrix.suite != 'lifecycle'",
+            "        id: reference-clients\n        if: always()",
         ),
+        source.replace(
+            "steps.reference-runtime.outputs.python-path",
+            "steps.other.outputs.python-path",
+        ),
+        source.replace("python-version: '3.13.13'", "python-version: '3.13'"),
+        source.replace("actions/setup-python@", "foreign/setup-python@"),
         source.replace(
             selector,
             &format!("{selector}\n            \"$NG_GATEWAY_REFERENCE_PYTHON\" --version"),
         ),
-        source.replace(selector, &format!("          else\n{selector}")),
-        source.replace("audience=lifecycle", "audience=browser"),
-        source.replace("  system-qualification:\n", "  unregistered:\n"),
-        source.replace("  isolation:\n", "  substitute:\n"),
-        source.replace(probe, "trace_lane core /usr/bin/env python3 --version"),
         source.replace(
             selector,
             "            echo \"NG_GATEWAY_REFERENCE_PYTHON=$(command -v python3.13)\"",
+        ),
+        source.replace(
+            "          - suite: lifecycle",
+            "          - suite: lifecycle\n            audience: browser",
+        ),
+        source.replace(
+            "          - suite: delivery",
+            "          - suite: unknown\n          - suite: delivery",
+        ),
+        source.replace(
+            "            audience: browser",
+            "            audience: delivery",
+        ),
+        source.replace("  system-qualification:\n", "  unregistered:\n"),
+        source.replace("  isolation:\n", "  substitute:\n"),
+        source.replace(probe, "trace_lane core /usr/bin/env python3 --version"),
+        source.replacen(
+            "    steps:\n",
+            "    steps:\n      - run: \"py\\u0074hon3 --version\"\n",
+            1,
+        ),
+        source.replacen(
+            "    steps:\n",
+            "    steps:\n      - run: |\n          from os import environ\n",
+            1,
         ),
     ] {
         assert_ne!(changed, source);

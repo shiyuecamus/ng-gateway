@@ -34,7 +34,7 @@ fn sample() -> Value {
     json!({
         "managed_mib":64,"old_role":"driver","next_role":"plugin","old_image":old,"next_image":new,
         "sizes":{"driver":100,"plugin":200},"pending_upload_bytes":{"driver":1,"plugin":10},
-        "registered":{"id":1,"sha256":new,"path":"./plugins/custom/sample.so"},
+        "registered":{"id":1,"sha256":new,"path":format!("./plugins/custom/{}.so",Uuid::new_v4())},
         "initial":phase(false,0,0,0,"0"),"retained":phase(false,1,100,0,"0"),
         "overlap":phase(false,1,100,2,"0"),"blocked":phase(false,2,300,0,"1"),
         "capacity_refusal":{"status":503,"body":{"error":"Service Unavailable",
@@ -55,6 +55,7 @@ fn quota_and_restart_must_match_the_same_retained_installation() -> AnyhowResult
     let prior = &original["initial"]["lifecycle"]["run_id"];
     let next = &original["after_restart"]["lifecycle"]["run_id"];
     for (pointer, value) in [
+        ("/registered/path", json!("./drivers/custom/image.so")),
         ("/retained/lifecycle/run_id", next.clone()),
         ("/after_restart/lifecycle/run_id", prior.clone()),
         ("/after_restart/lifecycle/previous_run/run_id", next.clone()),

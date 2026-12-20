@@ -3,9 +3,9 @@ use super::{acquisition, cohort::Native, compiler::compilation, delivery, inputs
 use crate::{
     verify::{
         abi::digest,
-        cases::{self, Suite},
+        cases::{self, CaseState, Suite},
         evidence::read_json,
-        execution::{storage::Scratch, Interrupted, ProcessOutcome, RunContext},
+        execution::{storage::Scratch, ProcessOutcome, RunContext},
         lifecycle::{self, manager::Manager},
         peer::Peer,
         peers::{prepare::References, Audience},
@@ -19,6 +19,7 @@ use crate::{
     workspace_root,
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::{
     fs,
@@ -91,7 +92,8 @@ fn components(report: &mut Value, work: &Path) -> AnyhowResult<()> {
         let id = case["id"].as_str().context("No case ID")?;
         let mut item = case.clone();
         let path = work.join(format!("case-{id}")).with_extension("json");
-        if case["state"] != "PASSED" {
+        let state = CaseState::deserialize(&case["state"])?;
+        if state != CaseState::Passed {
             failures.insert(id.to_owned(), case["state"].clone());
         }
         if path.try_exists()? {
@@ -99,7 +101,7 @@ fn components(report: &mut Value, work: &Path) -> AnyhowResult<()> {
             let executable = case["artifact"].as_str().context("No test program")?;
             let test = case["name"].as_str().context("Missing case name")?;
             let (stdout, _) = command.original_logs(&work.join(format!("case-{id}")))?;
-            if case["state"] == "PASSED" {
+            if state == CaseState::Passed {
                 command.successful_case(executable, id, test)?;
                 ensure!(
                     cases::passed(&terminal::log(&stdout.path)?, test),
@@ -109,13 +111,18 @@ fn components(report: &mut Value, work: &Path) -> AnyhowResult<()> {
                 ensure!(
                     command.argv == [executable, test, "--exact", "--test-threads=1"]
                         && command.state == command.facts.verdict(ExitPolicy::Command)?
-                        && (command.state != TerminalState::Passed || case["state"] == "NO_PASS"),
+                        && if command.state == TerminalState::Passed {
+                            state == CaseState::NoPass
+                                && !cases::passed(&terminal::log(&stdout.path)?, test)
+                        } else {
+                            state == CaseState::from(command.state)
+                        },
                     "Unbound system process {id}"
                 );
             }
             item["process"] = serde_json::to_value(command)?;
         } else {
-            ensure!(case["state"] == "MISSING", "Lost system process {id}");
+            ensure!(state == CaseState::Missing, "Lost system process {id}");
         }
         ensure!(
             observed.insert(id.into(), item).is_none(),
@@ -173,7 +180,6 @@ fn exercise(
     components(&mut report, &dir)?;
     compilation(root, suite, &report, &inputs.source.identity)?;
     case_owner.check_active()?;
-    super::registered(suite, &report)?;
     let peer = Peer::build(root, &work, run)?;
     let job = SystemRun {
         root,
@@ -209,17 +215,12 @@ fn exercise(
     report["build_id"] = json!(job.host.build_id);
     report["external"] =
         json!({"cohort":job.host.files,"native_manifest":job.host.proof,"verified":verified});
-    super::registered(suite, &report)?;
-    let result = super::evaluate(suite, &report, manager)?;
-    ensure!(
-        result["coverage"] == "complete" && result["remaining"] == json!([]),
-        "Incomplete {name}: {}",
-        result["remaining"]
-    );
+    let remaining = super::evaluate(suite, &report, manager)?;
+    ensure!(remaining.is_empty(), "Incomplete {name}: {remaining:?}");
     report["coverage"] = json!("complete");
     report["remaining"] = json!([]);
     report["schema_version"] = json!(2);
-    report["state"] = json!("PASSED");
+    report["state"] = json!(TerminalState::Passed);
     let fields = report.as_object_mut().context("Invalid system result")?;
     fields.remove("cases");
     fields.remove("inputs_sha256");
@@ -242,15 +243,8 @@ pub(in crate::verify) fn run(suite: Suite, manager: Option<Manager<'_>>) -> Anyh
     let report = match result {
         Ok(data) => data,
         Err(error) => {
-            let signal = error.downcast_ref::<Interrupted>().map(|s| s.0);
+            let (state, signal) = TerminalState::failure(&error);
             let reason = format!("{error:#}");
-            let state = if signal.is_some() {
-                "INTERRUPTED"
-            } else if reason.contains("ENVIRONMENT_DECLARED_OPERATION_TIMEOUT") {
-                "ENVIRONMENT_STOP"
-            } else {
-                "FAILED"
-            };
             let data = json!({"schema_version":2,"suite":name,"state":state,"coverage":"incomplete","remaining":[name],
                 "external_signal":signal,"diagnostic":reason,"error":reason});
             return match receipts::terminal(&path, &data) {
@@ -265,8 +259,6 @@ pub(in crate::verify) fn run(suite: Suite, manager: Option<Manager<'_>>) -> Anyh
     let raw = read_json::<Value>(&path)?;
     ensure!(raw == report, "Replaced system result");
     let (observed, _) = Inputs::provenance(&root, &run)?;
-    compilation(&root, suite, &raw, &observed)?;
-    super::registered(suite, &raw)?;
-    super::external(&root, suite, &raw, manager)?;
+    super::review(&root, suite, &raw, &observed, manager)?;
     run.check_active()
 }

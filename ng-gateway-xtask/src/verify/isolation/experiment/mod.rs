@@ -8,7 +8,8 @@ use super::{
 };
 use crate::{
     architecture::{
-        compiler_audit::qualification as compiler_qualification, semantic_fixtures::contexts,
+        compiler_audit::{qualification as compiler_qualification, EXECUTABLE_NAME},
+        semantic_fixtures::contexts,
     },
     build_artifacts::is_sha256,
     package::{
@@ -38,7 +39,7 @@ use rustix::process as unix_process;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     env, fs,
     path::Path,
     time::{Duration, Instant},
@@ -328,13 +329,23 @@ impl Task {
                 let directory = Path::new(SCHEMA)
                     .parent()
                     .context("Missing validator directory")?;
-                xsd::validate(directory, Target::host()?)?;
                 return Ok(Behavior::Validator {
-                    manifest: Box::new(Manifest::read(directory)?),
+                    manifest: Box::new(xsd::validate(directory, Target::host()?)?),
                     stdout,
                 });
             }
-            Self::Sources | Self::CompilerAudit | Self::Config | Self::Schema | Self::Contracts => {
+            Self::CompilerAudit => {
+                ensure!(stderr.is_empty(), "Unexpected RS006 diagnostic");
+                return Ok(Behavior::CompilerAudit(decode(stdout.as_bytes())?));
+            }
+            Self::Sources => {
+                ensure!(
+                    stderr.is_empty(),
+                    "Unexpected source registration diagnostic"
+                );
+                return Ok(Behavior::Sources(decode(stdout.as_bytes())?));
+            }
+            Self::Config | Self::Schema | Self::Contracts => {
                 ensure!(
                     stderr.trim().is_empty(),
                     "Unexpected diagnostic from {self:?}"
@@ -384,6 +395,18 @@ impl Task {
                 );
                 return Ok(hash(stdout));
             }
+            Behavior::CompilerAudit(report) if self == Self::CompilerAudit => {
+                return report.review(root);
+            }
+            Behavior::Sources(registry) if self == Self::Sources => {
+                ensure!(
+                    *registry == bindings::verify(root)?,
+                    "Incomplete source registration"
+                );
+                let mut transcript = Vec::new();
+                registry.write(&mut transcript)?;
+                return Ok(hash(transcript));
+            }
             Behavior::Facts(entries) => entries,
             _ => anyhow::bail!("Wrong result kind for {self:?}"),
         };
@@ -415,25 +438,6 @@ impl Task {
                 facts.len() == FORMATTER_MODULES.len() && facts.iter().all(|d| is_sha256(d)),
                 "Incomplete UI formatter build"
             ),
-            Self::Sources => exact(format!(
-                "Verified {} sources, {} rules and {} invariants",
-                bindings::source_ids().len(),
-                bindings::rules().len(),
-                bindings::invariants().len()
-            ))?,
-            Self::CompilerAudit => {
-                let cases = compiler_qualification::expected_invocations(root)?;
-                let expected = cases
-                    .into_iter()
-                    .map(|(name, n)| format!("RS006 {name} matched {n} actual invocation(s)"))
-                    .collect::<BTreeSet<_>>();
-                ensure!(
-                    facts.len() == expected.len()
-                        && facts.iter().all(|s| expected.contains(s))
-                        && facts.iter().collect::<BTreeSet<_>>().len() == facts.len(),
-                    "Incomplete or repeated RS006 compiler scenario"
-                );
-            }
             Self::Compiler => {
                 let total = contexts::expected_queries(root)?;
                 exact(format!("Verified {total} semantic results, two shared source contexts, one feature activation and eight refusals"))?;
@@ -450,6 +454,8 @@ impl Task {
                 "Different Node observer inventory"
             ),
             Self::Regressions
+            | Self::CompilerAudit
+            | Self::Sources
             | Self::BenchModbus
             | Self::BenchOpcua
             | Self::LabelTests
@@ -470,6 +476,8 @@ impl Task {
     deny_unknown_fields
 )]
 enum Behavior {
+    Sources(bindings::Registration),
+    CompilerAudit(compiler_qualification::Report),
     Tests(Runs),
     Wire(Report),
     Ui {
@@ -622,7 +630,6 @@ pub(super) fn exercise(root: &Path) -> AnyhowResult<()> {
         batch.channels(input)?;
     }
     let mapping = sdk_mapping::capture(root, &root.join("target"), &dir.join("mapping"), &run)?;
-    xsd::validate(&data.join("validator"), target)?;
     let selected = commands
         .get(&Task::Validator)
         .context("No original validator build")?;
@@ -630,7 +637,7 @@ pub(super) fn exercise(root: &Path) -> AnyhowResult<()> {
         anyhow::bail!("No executed validator manifest")
     };
     ensure!(
-        Manifest::read(&data.join("validator"))? == **manifest,
+        xsd::validate(&data.join("validator"), target)? == **manifest,
         "Validator changed during isolated tests"
     );
     ensure!(
@@ -691,14 +698,16 @@ impl Task {
     /// executable transcripts and build streams are checked before retirement.
     fn streams(self, observation: &Observation, behavior: &str) -> AnyhowResult<()> {
         let (stdout, stderr) = match self {
-            Self::VerifyUi | Self::Validator => (behavior.to_owned(), hash([])),
-            Self::Sources
-            | Self::CompilerAudit
-            | Self::Config
-            | Self::Compiler
-            | Self::Contracts
-            | Self::Schema
-            | Self::Sdk => {
+            Self::VerifyUi | Self::Validator | Self::Sources => (behavior.to_owned(), hash([])),
+            Self::CompilerAudit => {
+                let Behavior::CompilerAudit(report) = &observation.behavior else {
+                    anyhow::bail!("Missing RS006 command evidence");
+                };
+                let mut transcript = serde_json::to_vec(report)?;
+                transcript.push(b'\n');
+                (hash(transcript), hash([]))
+            }
+            Self::Config | Self::Compiler | Self::Contracts | Self::Schema | Self::Sdk => {
                 let Behavior::Facts(lines) = &observation.behavior else {
                     anyhow::bail!("Missing {self:?} output")
                 };
@@ -798,6 +807,8 @@ fn confirm(
                 "ng-gateway-xtask",
                 "cargo",
                 "rustc",
+                EXECUTABLE_NAME,
+                "clippy-driver",
                 "node",
                 "xmllint",
                 "cmake",

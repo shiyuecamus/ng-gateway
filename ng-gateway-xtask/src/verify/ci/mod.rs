@@ -1,6 +1,6 @@
 //! Reconcile terminal CI results from one immutable checkout and one workflow attempt.
 use self::{
-    inputs::Selected,
+    inputs::{Artifact, RunIdentity, Selected},
     upstream::{Original, Outputs, Producer},
 };
 use super::{
@@ -18,10 +18,10 @@ use super::{
     packaging,
     peers::runtime,
     profilers,
-    qualification::{self, Scope},
+    qualification::{self, Coverage, Scope},
     receipts,
     release::inputs::Inputs,
-    system::{self, cohort, compiler, live},
+    system::{self, cohort},
     terminal::TerminalState,
     Comparison,
 };
@@ -36,7 +36,6 @@ use clap::ValueEnum;
 use semver::Version;
 use serde::{de::IgnoredAny, Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     env, fs,
@@ -49,43 +48,17 @@ mod inputs;
 mod upstream;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(variant_identifier, rename_all = "snake_case")]
 enum VerifierSource {
     Engineering,
     Local,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct RunIdentity {
-    run: u64,
-    attempt: u64,
-}
-
-impl RunIdentity {
-    fn hosted(current: &Value) -> AnyhowResult<Self> {
-        let nonce = |field: &str| -> AnyhowResult<u64> {
-            let part = current[field]
-                .as_str()
-                .context("Missing workflow identity")?;
-            part.parse::<u64>()
-                .ok()
-                .filter(|n| *n != 0 && n.to_string() == part)
-                .with_context(|| format!("Invalid workflow {field}"))
-        };
-        Ok(Self {
-            run: nonce("run")?,
-            attempt: nonce("attempt")?,
-        })
-    }
-
-    fn artifact_prefix(self) -> String {
-        format!("qualification-{}-{}", self.run, self.attempt)
-    }
-}
+const DISTRIBUTED_VERIFIER: &str = "target/qualification-tool/ng-gateway-xtask";
 
 /// Only the declared top-level jobs are admitted. Their child commands are exhaustive.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, ValueEnum, Deserialize, Serialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, ValueEnum, Deserialize)]
+#[serde(variant_identifier, rename_all = "kebab-case")]
 pub(crate) enum Job {
     Engineering,
     SystemLifecycle,
@@ -99,6 +72,15 @@ pub(crate) enum Job {
     GatewayDelivery,
     Sdk,
     Packaging,
+}
+
+impl Serialize for Job {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let selected = self
+            .to_possible_value()
+            .ok_or_else(|| serde::ser::Error::custom("Unregistered qualification job"))?;
+        serializer.serialize_str(selected.get_name())
+    }
 }
 
 enum Workload {
@@ -120,6 +102,51 @@ impl Job {
                 anyhow::bail!("No workload on {self:?}")
             }
         })
+    }
+
+    /// Only the engineering worker emits compiler diagnostics for this channel.
+    /// Keep its bounded tail while the streams are still owned, before scratch retirement.
+    fn diagnostic(self, process: &ProcessOutcome) -> Option<String> {
+        if process.state == TerminalState::Passed {
+            return None;
+        }
+        if self == Job::Engineering {
+            if let Err(cause) = process.require_success() {
+                let message = format!("{cause:#}");
+                return Some(format!("Engineering worker: {message:?}"));
+            }
+        }
+        let facts = &process.facts;
+        Some(format!("Job {self:?} {} (exit {:?}, external signal {:?}, runner {:?}, cleanup {:?}, remaining {:?})",
+            process.state,facts.exit_code,facts.external_signal,facts.runner_error,facts.cleanup_error,
+            facts.unretired_group_members_after_leader_exit))
+    }
+
+    /// Command-level coverage is authoritative even when Engineering exits during final readback.
+    fn owns_failure(self, selected: &Value, data: &Value) -> bool {
+        match self {
+            Self::Engineering => {
+                matches!(Scope::deserialize(&data["suite"]), Ok(Scope::Engineering))
+                    && data["schema_version"] == qualification::VERSION
+                    && selected["engineering"].as_object().is_some_and(|inputs| {
+                        !inputs.is_empty()
+                            && inputs
+                                .iter()
+                                .all(|(key, value)| data.get(key) == Some(value))
+                    })
+            }
+            Self::Components => ["collection", "delivery"].iter().any(|domain| {
+                matches!(
+                    Coverage::deserialize(&data[*domain]["coverage"]),
+                    Ok(Coverage::Incomplete)
+                )
+            }),
+            Self::Sdk | Self::Packaging => false,
+            _ => matches!(
+                Coverage::deserialize(&data["coverage"]),
+                Ok(Coverage::Incomplete)
+            ),
+        }
     }
 
     fn budget(self) -> Duration {
@@ -291,26 +318,25 @@ pub(super) fn identity(root: &Path) -> AnyhowResult<Value> {
             dir.display()
         );
     }
-    let attempt = env::var("GITHUB_RUN_ATTEMPT").unwrap_or_else(|_| "local".to_string());
-    let run = env::var("GITHUB_RUN_ID")
-        .or_else(|_| env::var("NG_GATEWAY_QUALIFICATION_RUN"))
-        .context("Missing qualification run identity")?;
+    let hosted = env::var_os("GITHUB_ACTIONS").is_some();
+    let run = match env::var("GITHUB_RUN_ID") {
+        Err(env::VarError::NotPresent) if !hosted => env::var("NG_GATEWAY_QUALIFICATION_RUN")?,
+        value => value.context("Missing or invalid qualification run identity")?,
+    };
+    let attempt = match env::var("GITHUB_RUN_ATTEMPT") {
+        Err(env::VarError::NotPresent) if !hosted => "local".to_owned(),
+        value => value.context("Missing or invalid qualification attempt")?,
+    };
     ensure!(
         !run.trim().is_empty() && !attempt.trim().is_empty(),
         "Missing qualification batch"
     );
-    if env::var_os("GITHUB_ACTIONS").is_some() {
-        ensure!(
-            env::var("GITHUB_RUN_ID").is_ok() && env::var("GITHUB_RUN_ATTEMPT").is_ok(),
-            "Incomplete hosted run identity"
-        );
-    }
-    if let Ok(sha) = env::var("GITHUB_SHA") {
-        ensure!(sha == head, "Wrong checkout for this job");
+    if let Some(sha) = env::var_os("GITHUB_SHA") {
+        ensure!(sha.to_str() == Some(&head), "Wrong checkout for this job");
     }
     let mut selected = json!({"head":head,"gitlink":link,"checkout":checkout::current(root)?,"tree":rev(root,"HEAD^{tree}")?,"ui_tree":rev(&ui,"HEAD^{tree}")?,
         "rustc":output(root,"rustc",&["-vV"])?,"cargo":output(root,"cargo",&["-V"])?,"run":run,"attempt":attempt});
-    if env::var_os("GITHUB_ACTIONS").is_some() {
+    if hosted {
         RunIdentity::hosted(&selected)?;
     }
     for (key, path) in inputs::FILES {
@@ -351,26 +377,31 @@ fn qualification_identity(root: &Path, producer: bool) -> AnyhowResult<Value> {
         Target::LinuxIntel.native(),
         "Top-level CI receipts require the shared Linux x86_64 verifier"
     );
-    let directory = root.join("target/qualification-tool");
+    let tool = root.join(DISTRIBUTED_VERIFIER);
+    let directory = tool.parent().context("Missing verifier directory")?;
     let manifest = directory.join("manifest.json");
-    let name = "ng-gateway-xtask";
+    let name = env!("CARGO_PKG_NAME");
     ensure!(
-        executable == directory.join(name)
-            && hash == env::var("NG_GATEWAY_QUALIFICATION_TOOL_SHA256")?,
+        executable == tool && hash == env::var("NG_GATEWAY_QUALIFICATION_TOOL_SHA256")?,
         "This verifier differs from the engineering output"
     );
     let (target, toolchain) = Toolchain::read(&current)?;
     let commit = toolchain.commit;
     let authority = RunIdentity::hosted(&current)?;
-    let mut expected = json!({"schema_version":1,"producer":"engineering","run":authority.run.to_string(),"attempt":authority.attempt.to_string(),
+    let expected = json!({"schema_version":1,"producer":"engineering","run":authority.run.to_string(),"attempt":authority.attempt.to_string(),
         "head":current["head"],"tree":current["tree"],"checkout":current["checkout"],"gitlink":current["gitlink"],
         "cargo_lock":current["cargo_lock"],"semantic_lock":current["semantic_lock"],"ui_lock":current["ui_lock"],
         "workflow":current["workflow"],"release_workflow":current["release_workflow"],"rustc_commit":commit,
         "cargo":current["cargo"],"target":target.triple(),
         "command":["cargo","build","--locked","-p",name,"--message-format=json-render-diagnostics"],
         "sha256":hash});
-    if producer {
+    let emitted = if producer {
+        ensure!(
+            env::var("GITHUB_JOB").as_deref() == Ok("engineering"),
+            "Wrong verifier producer"
+        );
         let path = root.join("target/qualification-compiler.stdout");
+        let observed = digest(&path)?;
         let messages = cargo::events(&path)?;
         let mut candidates = messages
             .iter()
@@ -386,35 +417,67 @@ fn qualification_identity(root: &Path, producer: bool) -> AnyhowResult<Value> {
                 && row["executable"] == json!(binary)
                 && row["filenames"] == json!([binary])
                 && binary.canonicalize()? == binary
-                && digest(&binary)? == hash,
+                && digest(&binary)? == hash
+                && digest(&path)? == observed,
             "Wrong verifier compiler output"
         );
-        expected["events_sha256"] = json!(digest(&path)?);
-        receipts::terminal(&manifest, &expected)?;
-    }
-    let actual: Value = read_json(&manifest)?;
-    expected["events_sha256"] = actual["events_sha256"].clone();
-    ensure!(
-        actual == expected
-            && valid_hash(&actual["events_sha256"])
-            && directory.read_dir()?.count() == 2,
-        "Changed qualification tool inputs or additional distributed files"
-    );
-    let fingerprint = digest(&manifest)?;
-    if let Some(supplied) = env::var_os("NG_GATEWAY_QUALIFICATION_MANIFEST_SHA256") {
-        ensure!(
-            supplied.to_str() == Some(&fingerprint),
-            "Distributed verifier manifest differs from engineering"
-        );
+        Some(observed)
     } else {
-        ensure!(
-            producer || env::var("GITHUB_JOB").as_deref() == Ok("engineering"),
-            "Missing distributed tool manifest authority"
-        );
-    }
+        None
+    };
+    let supplied = match env::var("NG_GATEWAY_QUALIFICATION_MANIFEST_SHA256") {
+        Err(env::VarError::NotPresent)
+            if env::var("GITHUB_JOB").as_deref() == Ok("engineering") =>
+        {
+            None
+        }
+        value => Some(value.context("Missing distributed tool manifest authority")?),
+    };
+    let fingerprint = verifier_manifest(&manifest, expected, emitted, supplied)?;
+    ensure!(
+        directory.read_dir()?.count() == 2,
+        "Additional files in verifier directory"
+    );
     current["verifier_source"] = json!("engineering");
     current["verifier_manifest_sha256"] = json!(fingerprint);
     Ok(current)
+}
+
+/// The producer owns the original Cargo stream. Consumers receive its sealed manifest.
+fn verifier_manifest(
+    path: &Path,
+    mut expected: Value,
+    emitted: Option<String>,
+    supplied: Option<String>,
+) -> AnyhowResult<String> {
+    let authority = if let Some(events) = emitted {
+        expected["events_sha256"] = json!(events);
+        let seal = fingerprint(&expected)?;
+        if let Some(distributed) = supplied {
+            ensure!(
+                distributed == seal,
+                "Conflicting verifier manifest authority"
+            );
+        }
+        receipts::terminal(path, &expected)?;
+        seal
+    } else if let Some(distributed) = supplied {
+        distributed
+    } else {
+        // Only the post-run check in the publishing job has no external output yet.
+        // Its full identity, including this digest, must equal the pre-run selection.
+        digest(path)?
+    };
+    let mut actual = read_sealed_summary(path, &authority)?;
+    Fingerprint::try_from(&actual["events_sha256"])?;
+    if expected.get("events_sha256").is_none() {
+        actual
+            .as_object_mut()
+            .context("Expected a tool manifest")?
+            .remove("events_sha256");
+    }
+    ensure!(actual == expected, "Changed qualification tool inputs");
+    Ok(authority)
 }
 
 impl TryFrom<&str> for Job {
@@ -458,10 +521,7 @@ fn inspect(
         Job::Browser => {
             selected.product(data)?;
             ensure!(
-                data["scope"] == "gateway_browser"
-                    && data["exit_code"] == 0
-                    && valid_hash(&data["report_sha256"])
-                    && valid_hash(&data["ui_tree"]),
+                data["scope"] == "gateway_browser" && valid_hash(&data["ui_tree"]),
                 "Incomplete Playwright suite"
             );
             system::journeys_receipt(root, data)?;
@@ -495,29 +555,16 @@ fn inspect(
         | Job::GatewayCollection
         | Job::GatewayLifecycle
         | Job::GatewayDelivery => {
-            completed(data)?;
             match job.workload()? {
                 Workload::System(suite) => {
                     selected.product(data)?;
-                    let (name, _) = live::owner(suite)?;
-                    ensure!(
-                        data["state"] == "PASSED"
-                            && data["schema_version"] == 2
-                            && data["error"].is_null()
-                            && valid_hash(&data["ui_tree"])
-                            && valid_hash(&data["build_id"])
-                            && data["suite"] == name
-                            && valid_hash(&data["cargo_events_sha256"]),
-                        "Failed or interrupted system job {name}"
-                    );
-                    compiler::compilation(root, suite, data, selected.engineering)?;
-                    system::registered(suite, data)?;
                     let manager = matches!(suite, Suite::Lifecycle)
                         .then(|| Manager::for_job(args))
                         .transpose()?;
-                    system::external(root, suite, data, manager)?;
+                    system::review(root, suite, data, selected.engineering, manager)?;
                 }
                 Workload::Gateway(suite) => {
+                    completed(data)?;
                     selected.measurement(data)?;
                     ensure!(data["git_head"] == selected.head, "Wrong gateway commit");
                     driver::inspect(root, suite, data)?;
@@ -528,43 +575,10 @@ fn inspect(
     }
 }
 
-fn artifact(root: &Path, job: Job, args: &[String]) -> AnyhowResult<Value> {
-    let perf = |name: &str, mode: &str| {
-        root.join(format!(
-            "target/{name}-performance/{mode}/current-summary.json"
-        ))
-    };
-    let path = match job {
-        Job::Browser => {
-            root.join("ng-gateway-xtask/verification/results/browser/current-results.json")
-        }
-        Job::Engineering => root.join("target/engineering/current-results.json"),
-        Job::Components => {
-            return Ok(
-                json!({"collection":read_json::<Value>(&perf("collection","components"))?,"delivery":read_json::<Value>(&perf("delivery","components"))?}),
-            )
-        }
-        Job::Sdk => return record::artifact(&Verification::local(args)?),
-        Job::Packaging => anyhow::bail!("Packaging has no child report"),
-        Job::GatewayFoundation
-        | Job::GatewayCollection
-        | Job::GatewayLifecycle
-        | Job::GatewayDelivery
-        | Job::SystemLifecycle
-        | Job::SystemCollection
-        | Job::SystemDelivery => match job.workload()? {
-            Workload::Gateway(suite) => perf(suite.name(), "gateway"),
-            Workload::System(suite) => root.join(format!(
-                "ng-gateway-xtask/verification/results/{}-system/current-results.json",
-                live::owner(suite)?.0
-            )),
-        },
-    };
-    read_json(&path)
-}
-
 fn fingerprint(value: &Value) -> AnyhowResult<String> {
-    Ok(hex::encode(Sha256::digest(serde_json::to_vec(value)?)))
+    let mut transcript = evidence::Transcript::default();
+    serde_json::to_writer(&mut transcript, value)?;
+    Ok(transcript.finish())
 }
 
 fn accepted_args(job: Job, args: &[String]) -> bool {
@@ -674,9 +688,12 @@ pub(super) fn run(selected: Job, args: &[String]) -> AnyhowResult<()> {
     if selected == Job::Packaging {
         return record_platforms(&root, &path, &before, args);
     }
+    let request = (selected == Job::Sdk)
+        .then(|| Verification::local(args))
+        .transpose()?;
+    let artifact = Artifact::select(&root, selected, request.as_ref())?;
     let normalized;
-    let args = if selected == Job::Sdk {
-        let request = Verification::local(args)?;
+    let args = if let Some(request) = &request {
         ensure!(
             before["head"] == request.commit && before["gitlink"] == request.ui_commit,
             "Mismatched SDK checkout"
@@ -744,10 +761,8 @@ pub(super) fn run(selected: Job, args: &[String]) -> AnyhowResult<()> {
     let mut problems = Vec::new();
     let process = match attempted {
         Ok(outcome) => {
-            if outcome.state != TerminalState::Passed {
-                problems.push(format!("Job {job} {} (exit {:?}, external signal {:?}, runner {:?}, cleanup {:?}, remaining {:?})",
-                    outcome.state,outcome.facts.exit_code,outcome.facts.external_signal,outcome.facts.runner_error,outcome.facts.cleanup_error,
-                    outcome.facts.unretired_group_members_after_leader_exit));
+            if let Some(error) = selected.diagnostic(&outcome) {
+                problems.push(error);
             }
             Some(outcome)
         }
@@ -766,18 +781,17 @@ pub(super) fn run(selected: Job, args: &[String]) -> AnyhowResult<()> {
     if let Err(e) = after {
         problems.push(format!("{e:#}"));
     }
-    let data = match artifact(&root, selected, args) {
+    let data = match artifact.read() {
         Ok(data) if problems.is_empty() => {
             if let Err(e) = inspect(&root, &before, selected, &data, args) {
                 problems.push(format!("{e:#}"));
             }
             data
         }
-        Ok(data) if data["coverage"] == "incomplete" => {
-            problems.push(format!(
-                "Incomplete {job} report: {} {}",
-                data["diagnostic"], data["remaining"]
-            ));
+        Ok(data) if selected.owns_failure(&before, &data) => {
+            if let Some(reason) = data.get("diagnostic").and_then(Value::as_str) {
+                problems.push(format!("Incomplete {job} report: {reason}"));
+            }
             data
         }
         Ok(_) => {
@@ -850,7 +864,7 @@ struct Envelope<'a> {
 }
 
 impl Envelope<'_> {
-    fn check_process(&self, raw: &Value) -> AnyhowResult<()> {
+    fn check_process(&self, raw: &Value, source: VerifierSource) -> AnyhowResult<()> {
         let job = self.job;
         ensure!(
             self.schema_version == 3 && self.elapsed_ms > 0,
@@ -883,10 +897,18 @@ impl Envelope<'_> {
                     raw.get("aggregation").is_none(),
                     "Conflicting terminal owner for {job:?}"
                 );
-                self.process
-                    .as_ref()
-                    .context("Missing original process")?
-                    .successful_command(job.invocation(), &self.arguments)?
+                let process = self.process.as_ref().context("Missing original process")?;
+                if source == VerifierSource::Engineering {
+                    let verifier = process.cwd.join(DISTRIBUTED_VERIFIER);
+                    ensure!(
+                        process
+                            .argv
+                            .first()
+                            .is_some_and(|arg| verifier.as_os_str() == arg.as_str()),
+                        "Unbound distributed verifier executable"
+                    );
+                }
+                process.successful_command(job.invocation(), &self.arguments)?
             }
         };
         let elapsed = Duration::from_millis(self.elapsed_ms);
@@ -903,6 +925,27 @@ struct Sealed<'a> {
     job: Job,
     arguments: Vec<String>,
     report: &'a Value,
+    report_sha256: Fingerprint<'a>,
+}
+
+impl Sealed<'_> {
+    /// The browser consumes the installed collection's original compact JSON on the same runner.
+    fn collection_parent(&self, collection: &Self) -> AnyhowResult<()> {
+        let browser = self.report;
+        let parent = collection.report;
+        ensure!(
+            self.job == Job::Browser
+                && collection.job == Job::SystemCollection
+                && Fingerprint::try_from(&browser["collection_sha256"])?
+                    == collection.report_sha256
+                && browser["cohort"] == parent["external"]["cohort"]
+                && browser["native_manifest"] == parent["external"]["native_manifest"]
+                && browser["references"] == parent["references"]
+                && browser["build_id"] == parent["build_id"],
+            "Browser and collection used different originals or native products"
+        );
+        Ok(())
+    }
 }
 
 /// Inspect exactly the bytes selected by the terminal. This consumes no independent records.
@@ -913,7 +956,10 @@ fn sealed<'a>(row: &'a Value, current: &Value) -> AnyhowResult<Sealed<'a>> {
         accepted_args(job, &original.arguments),
         "Unbound job inputs: {job:?}"
     );
-    original.check_process(row)?;
+    original.check_process(
+        row,
+        VerifierSource::deserialize(&current["verifier_source"])?,
+    )?;
     let report = row.get("report").context("Missing original report")?;
     ensure!(
         row.get("identity") == Some(current)
@@ -927,6 +973,7 @@ fn sealed<'a>(row: &'a Value, current: &Value) -> AnyhowResult<Sealed<'a>> {
         job,
         arguments: original.arguments,
         report,
+        report_sha256: original.report_sha256,
     })
 }
 
@@ -939,14 +986,12 @@ fn received<'a>(root: &Path, current: &Value, row: &'a Value) -> AnyhowResult<Se
 
 fn inventory<'a>(
     entries: impl IntoIterator<Item = AnyhowResult<Sealed<'a>>>,
-) -> AnyhowResult<BTreeMap<Job, &'a Value>> {
+) -> AnyhowResult<BTreeMap<Job, Sealed<'a>>> {
     let mut reports = BTreeMap::new();
     for entry in entries {
-        let Sealed { job, report, .. } = entry?;
-        ensure!(
-            reports.insert(job, report).is_none(),
-            "Repeated job {job:?}"
-        );
+        let entry = entry?;
+        let job = entry.job;
+        ensure!(reports.insert(job, entry).is_none(), "Repeated job {job:?}");
     }
     for required in Job::value_variants() {
         ensure!(
@@ -1019,7 +1064,7 @@ fn terminals(
             read_json(&path)?
         };
         ensure!(
-            row["job"].as_str() == path.file_stem().and_then(|n| n.to_str()),
+            Job::deserialize(&row["job"])? == job,
             "Mislabeled qualification result"
         );
         rows.push(row);
@@ -1050,18 +1095,10 @@ pub(super) fn signoff(directory: PathBuf) -> AnyhowResult<()> {
     let report = |job: Job| {
         reports
             .get(&job)
-            .copied()
+            .map(|row| row.report)
             .with_context(|| format!("Missing qualified job {job:?}"))
     };
-    let browser = report(Job::Browser)?;
-    let collection = report(Job::SystemCollection)?;
-    ensure!(
-        browser["cohort"] == collection["external"]["cohort"]
-            && browser["native_manifest"] == collection["external"]["native_manifest"]
-            && browser["references"] == collection["references"]
-            && browser["build_id"] == collection["build_id"],
-        "Browser and collection used different native products"
-    );
+    reports[&Job::Browser].collection_parent(&reports[&Job::SystemCollection])?;
     let ui = &report(Job::Engineering)?["release"]["ui_tree"];
     for job in Job::value_variants() {
         match job {
@@ -1141,7 +1178,7 @@ mod tests {
         },
         workspace_root,
     };
-    use anyhow::Result as AnyhowResult;
+    use anyhow::{Context, Result as AnyhowResult};
     use serde_json::{json, Value};
     use std::{collections::BTreeMap, fs, path::Path};
 
@@ -1181,6 +1218,129 @@ mod tests {
         fs::remove_file(bundle.join("other.json"))?;
         fs::rename(&bundle, root.join("qualification-77-1-packaging"))?;
         assert!(super::terminals(&root, &current, Some(&seals)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_previous_engineering_generation_cannot_supply_a_failed_worker() -> AnyhowResult<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let output = root.join("target/engineering");
+        fs::create_dir_all(&output)?;
+        let file = output.join("current-results.json");
+        let previous =
+            json!({"suite":"engineering","commands":[{"state":"PASSED","coverage":"complete"}]});
+        super::receipts::terminal(&file, &previous)?;
+        let select = || super::Artifact::select(&root, Job::Engineering, None);
+        assert!(
+            select()?.read().is_err(),
+            "A stale result was selected without a new publication"
+        );
+        let replaced = select()?;
+        super::receipts::terminal(&file, &previous)?;
+        assert_eq!(replaced.read()?, previous);
+        let new = select()?;
+        let failed = json!({"schema_version":super::qualification::VERSION,"suite":"engineering","source_sha256":"a".repeat(64),
+            "commands":[{"coverage":"incomplete","state":"UNVERIFIED","exit_code":null,"detail":"diagnostic"}]});
+        super::receipts::terminal(&file, &failed)?;
+        let retained = new.read()?;
+        assert_eq!(retained, failed);
+        let owner = json!({"engineering":{"source_sha256":"a".repeat(64)}});
+        assert!(Job::Engineering.owns_failure(&owner, &retained));
+        assert!(!Job::Engineering.owns_failure(
+            &json!({"engineering":{"source_sha256":"b".repeat(64)}}),
+            &retained
+        ));
+        let scratch = tempfile::tempdir_in(&root)?;
+        let mut worker = super::CommandSpec::new(
+            &fs::canonicalize("/bin/sh")?,
+            &root,
+            super::Duration::from_secs(5),
+        )?;
+        worker.command().args([
+            "-c",
+            "echo release-failed >&2; echo ::test-control:: >&2; exit 1",
+        ]);
+        let outcome = worker.run(
+            &super::RunContext::install()?,
+            &scratch.path().join("command"),
+            &[],
+        )?;
+        let reason = Job::Engineering
+            .diagnostic(&outcome)
+            .context("Missing worker failure")?;
+        scratch.close()?;
+        assert!(
+            reason.contains("release-failed")
+                && reason.contains("Some(1)")
+                && !reason.contains('\n')
+        );
+        assert!(!Job::Browser
+            .diagnostic(&outcome)
+            .context("No terminal")?
+            .contains("release-failed"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_distributed_manifest_requires_the_original_cargo_stream_and_independent_seal(
+    ) -> AnyhowResult<()> {
+        let temp = tempfile::tempdir()?;
+        let file = temp.path().canonicalize()?.join("manifest.json");
+        let expected = json!({"producer":"engineering","run":"18","attempt":"2"});
+        let seal = super::verifier_manifest(&file, expected.clone(), Some("a".repeat(64)), None)?;
+        assert_eq!(
+            super::verifier_manifest(&file, expected.clone(), None, Some(seal.clone()))?,
+            seal
+        );
+        let mut changed = expected.clone();
+        changed["events_sha256"] = json!("b".repeat(64));
+        fs::write(&file, serde_json::to_vec(&changed)?)?;
+        assert!(super::verifier_manifest(&file, expected.clone(), None, Some(seal)).is_err());
+        for (field, value) in [
+            ("events_sha256", json!("")),
+            ("attempt", json!("3")),
+            ("producer", json!("packaging")),
+        ] {
+            let mut wrong = changed.clone();
+            wrong[field] = value;
+            fs::write(&file, serde_json::to_vec(&wrong)?)?;
+            assert!(super::verifier_manifest(
+                &file,
+                expected.clone(),
+                None,
+                Some(fingerprint(&wrong)?)
+            )
+            .is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_matching_cohort_cannot_replace_the_browser_parent() -> AnyhowResult<()> {
+        let identity = json!({"verifier_sha256":"b".repeat(64),"verifier_source":"engineering","run":"7","attempt":"3"});
+        let command = |job: Job, report: Value| -> AnyhowResult<Value> {
+            let mut row = json!({"job":job,"identity":identity,"command":job.invocation(),
+                "verifier_sha256":identity["verifier_sha256"],"exit_code":0,"error":null,"arguments":[],
+                "elapsed_ms":10,"report":report,"report_sha256":fingerprint(&report)?});
+            bind_process(&mut row)?;
+            Ok(row)
+        };
+        let mut parent = command(
+            Job::SystemCollection,
+            json!({"build_id":"abc","references":{},"external":{"cohort":[],"native_manifest":{}},"generation":1}),
+        )?;
+        let browser = command(
+            Job::Browser,
+            json!({"build_id":"abc","references":{},"cohort":[],"native_manifest":{},"collection_sha256":parent["report_sha256"]}),
+        )?;
+        let child = sealed(&browser, &identity)?;
+        child.collection_parent(&sealed(&parent, &identity)?)?;
+        parent["report"]["generation"] = json!(2);
+        parent["report_sha256"] = json!(fingerprint(&parent["report"])?);
+        assert!(child
+            .collection_parent(&sealed(&parent, &identity)?)
+            .is_err());
         Ok(())
     }
 
@@ -1250,7 +1410,7 @@ mod tests {
     #[test]
     fn job_owner_rejects_a_second_terminal_and_mismatched_observation_intervals() -> AnyhowResult<()>
     {
-        let identity = json!({"verifier_sha256":"b".repeat(64)});
+        let identity = json!({"verifier_sha256":"b".repeat(64),"verifier_source":"engineering","run":"7","attempt":"3"});
         let mut job = json!({"job":"engineering","identity":identity,"command":Job::Engineering.invocation(),
             "verifier_sha256":identity["verifier_sha256"],"exit_code":0,"error":null,"arguments":[],
             "elapsed_ms":10,"report":{},"report_sha256":fingerprint(&json!({}))?});
@@ -1262,6 +1422,10 @@ mod tests {
             "top-level failure",
             "process error",
             "foreign executable",
+            "different verifier directory",
+            "absent error",
+            "empty error",
+            "null aggregation",
             "too long",
             "short outer",
             "same stream",
@@ -1273,6 +1437,14 @@ mod tests {
                 "top-level failure" => invalid["state"] = json!("FAILED"),
                 "process error" => invalid["process"]["error"] = json!("unobserved worker"),
                 "foreign executable" => invalid["process"]["argv"][0] = json!("/worker/unrelated"),
+                "different verifier directory" => {
+                    invalid["process"]["argv"][0] = json!("/worker/debug/ng-gateway-xtask")
+                }
+                "absent error" => {
+                    invalid.as_object_mut().context("terminal")?.remove("error");
+                }
+                "empty error" => invalid["error"] = json!(""),
+                "null aggregation" => invalid["aggregation"] = Value::Null,
                 "too long" => {
                     invalid["process"]["monotonic_ns"]["end"] = json!(19_000_000_000_001u64);
                     invalid["process"]["elapsed_seconds"] = json!(19_000.0);
@@ -1358,7 +1530,7 @@ mod tests {
     }
     #[test]
     fn incomplete_attempt_or_other_version_cannot_qualify() -> AnyhowResult<()> {
-        let identity = json!({"attempt":"1","head":"candidate","verifier_sha256":"c".repeat(64)});
+        let identity = json!({"attempt":"1","run":"8","verifier_source":"engineering","head":"candidate","verifier_sha256":"c".repeat(64)});
         let report = json!({"fact":123});
         let hash = fingerprint(&report)?;
         let mut rows = Vec::new();

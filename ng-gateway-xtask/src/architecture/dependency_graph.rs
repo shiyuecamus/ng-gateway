@@ -1,5 +1,6 @@
 //! Check Cargo-resolved runtime dependencies against each package's role.
 
+use super::Severity;
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -52,7 +53,7 @@ const RUNTIME_TYPE_PACKAGES: &[&str] = &[
     "tokio",
     "tokio-util",
 ];
-const CRATES_IO_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
+pub(super) const CRATES_IO_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
 const RUNTIME_DEPENDENCIES: &[&str] = &[
     "actix-http",
     "actix-web",
@@ -152,8 +153,8 @@ type ExternRoots = BTreeMap<PathBuf, BTreeMap<String, BTreeSet<PathBuf>>>;
 #[derive(Serialize)]
 pub(super) struct Report {
     host_platform: String,
-    missing_public_layers: Vec<&'static str>,
-    layers_not_enabled_for_crates_io: Vec<String>,
+    pub(super) missing_public_layers: Vec<&'static str>,
+    pub(super) layers_not_enabled_for_crates_io: Vec<String>,
     platforms: Vec<PlatformReport>,
     storage_type_owners: BTreeMap<PathBuf, String>,
     runtime_type_owners: BTreeMap<PathBuf, String>,
@@ -183,7 +184,7 @@ struct PlatformReport {
 #[derive(Serialize)]
 struct Finding {
     rule_id: &'static str,
-    severity: &'static str,
+    severity: Severity,
     package: String,
     forbidden_dependency: String,
     dependency_path: Vec<Step>,
@@ -697,7 +698,7 @@ impl Graph {
                 dependency_path.reverse();
                 findings.push(Finding {
                     rule_id,
-                    severity: "hard",
+                    severity: Severity::Hard,
                     package: (*layer).to_owned(),
                     forbidden_dependency: package.name.clone(),
                     dependency_path,
@@ -717,6 +718,23 @@ impl Package {
 }
 
 impl Report {
+    /// Only active diagnostics contribute to the independent family inventory.
+    pub(super) fn diagnostics(&self) -> impl Iterator<Item = (&'static str, Severity)> + '_ {
+        self.platforms
+            .iter()
+            .flat_map(|p| {
+                [
+                    &p.target_runtime,
+                    &p.publication_build,
+                    &p.web_transport,
+                    &p.static_tooling,
+                ]
+                .into_iter()
+                .flatten()
+            })
+            .map(|row| (row.rule_id, row.severity))
+    }
+
     pub(super) fn is_direct_normal_extern(
         &self,
         manifest: &Path,
@@ -776,7 +794,9 @@ impl Report {
 
 #[cfg(test)]
 mod tests {
-    use super::{host_platform, inspect, Closure, Graph, PLATFORMS, WEB_INTERNAL_DEPENDENCIES};
+    use super::{
+        host_platform, inspect, Closure, Graph, Severity, PLATFORMS, WEB_INTERNAL_DEPENDENCIES,
+    };
     use anyhow::{ensure, Context, Result as AnyhowResult};
     use serde_json::{json, Value};
     use std::{fs, path::Path, process::Command};
@@ -864,7 +884,7 @@ mod tests {
             };
             assert_eq!(
                 (row.rule_id, row.severity, row.forbidden_dependency.as_str()),
-                ("AR003", "hard", "sea-orm")
+                ("AR003", Severity::Hard, "sea-orm")
             );
             assert!(row
                 .dependency_path
@@ -1058,7 +1078,10 @@ mod tests {
                     denied.len()
                 )
             };
-            assert_eq!((finding.rule_id, finding.severity), ("AR001", "hard"));
+            assert_eq!(
+                (finding.rule_id, finding.severity),
+                ("AR001", Severity::Hard)
+            );
             assert_eq!(finding.package, case[1]);
             assert_eq!(finding.forbidden_dependency, case[2]);
             let route: Vec<_> = finding

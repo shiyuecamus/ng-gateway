@@ -4,6 +4,7 @@ use super::{
     authored::FORWARDING_IMPORT,
     semantic_receipt::{standard_library_source, Assembly, Receipt, Span},
     workspace::Workspace,
+    Severity,
 };
 use crate::architecture::dependency_graph::Report as DependencyGraphReport;
 use anyhow::{ensure, Context, Result as AnyhowResult};
@@ -75,7 +76,7 @@ pub(super) struct Report {
 #[derive(Serialize)]
 struct ForwardingFinding {
     rule_id: &'static str,
-    severity: &'static str,
+    severity: Severity,
     #[serde(flatten)]
     occurrence: Forwarding,
 }
@@ -95,7 +96,7 @@ struct Forwarding {
 #[derive(Serialize)]
 struct Finding {
     rule_id: &'static str,
-    severity: &'static str,
+    severity: Severity,
     #[serde(flatten)]
     occurrence: Occurrence,
     dependency_crate_root: PathBuf,
@@ -112,6 +113,18 @@ struct Occurrence {
 }
 
 impl Report {
+    /// Only active diagnostics contribute to the independent family inventory.
+    pub(super) fn diagnostics(&self) -> impl Iterator<Item = (&'static str, Severity)> + '_ {
+        self.findings
+            .iter()
+            .map(|row| (row.rule_id, row.severity))
+            .chain(
+                self.forwarding_findings
+                    .iter()
+                    .map(|row| (row.rule_id, row.severity)),
+            )
+    }
+
     /// Apply direct Cargo dependency requirements to the selected real macro outputs.
     pub(super) fn read(
         root: &Path,
@@ -175,7 +188,7 @@ impl Report {
                         if occurrence.has_authored_definition(root, workspace, assembly)? {
                             result.forwarding_findings.push(ForwardingFinding {
                                 rule_id: FORWARDING_IMPORT,
-                                severity: "hard",
+                                severity: Severity::Hard,
                                 occurrence,
                             });
                         } else {
@@ -220,7 +233,7 @@ impl Report {
                         {
                             result.findings.push(Finding {
                                 rule_id: RULE,
-                                severity: "hard",
+                                severity: Severity::Hard,
                                 occurrence,
                                 dependency_crate_root: owner.crate_root,
                             });

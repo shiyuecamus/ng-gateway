@@ -1,25 +1,123 @@
 //! The workflow declaration itself supplies the inputs. Empty, renamed and cross-run
 //! artifacts must fail even when every claimed result and inner report looks successful.
 use super::{check_platforms, Outputs, GROUPS};
-use crate::{verify::ci::Job, workspace_root};
+use crate::{
+    verify::{
+        abi::digest,
+        ci::Job,
+        execution::{CommandSpec, RunContext},
+        terminal::TerminalState,
+    },
+    workspace_root,
+};
 use anyhow::{Context, Result as AnyhowResult};
+use serde::Deserialize;
 use serde_json::{json, Value};
-use std::fs;
+use serde_saphyr::{from_slice_with_options, options, MergeKeyPolicy};
+use std::{collections::BTreeMap, fs, time::Duration};
+
+#[derive(Deserialize)]
+struct Workflow {
+    jobs: BTreeMap<String, Declaration>,
+}
+
+#[derive(Deserialize)]
+struct Declaration {
+    #[serde(default)]
+    outputs: BTreeMap<String, String>,
+    #[serde(default)]
+    needs: Value,
+    steps: Vec<Step>,
+}
+
+#[derive(Deserialize)]
+struct Step {
+    id: Option<String>,
+    run: Option<String>,
+}
+
+/// Run the workflow's independent hash producer on original bytes outside the repository.
+#[test]
+fn engineering_exports_bind_each_original_before_any_output_is_appended() -> AnyhowResult<()> {
+    let script = workspace_root()?.join("scripts/seal-engineering.sh");
+    let owner = tempfile::tempdir()?;
+    let root = owner.path().canonicalize()?;
+    let tools = root.join("target/qualification-tool");
+    let records = root.join("target/qualification");
+    fs::create_dir_all(&tools)?;
+    fs::create_dir_all(&records)?;
+    let tool = tools.join("ng-gateway-xtask");
+    let manifest = tools.join("manifest.json");
+    let terminal = records.join("engineering.json");
+    let outputs = root.join("outputs");
+    fs::write(&tool, b"verifier")?;
+    fs::write(&manifest, b"{\"source\":1}\n")?;
+    fs::write(&terminal, b"{\"job\":\"engineering\"}\n")?;
+    let expected = digest(&tool)?;
+    let run = RunContext::install()?;
+    let seal = |name: &str| -> AnyhowResult<_> {
+        let mut command = CommandSpec::tool("bash", &root, Duration::from_secs(15))?;
+        command
+            .command()
+            .arg(&script)
+            .env("GITHUB_RUN_ID", "67")
+            .env("GITHUB_RUN_ATTEMPT", "3")
+            .env("NG_GATEWAY_QUALIFICATION_TOOL_SHA256", &expected)
+            .env("GITHUB_OUTPUT", &outputs);
+        command.run(&run, &root.join(name), &[])
+    };
+    seal("positive")?.require_success()?;
+    let lines = fs::read_to_string(&outputs)?;
+    let expected_lines = format!(
+        "engineering-terminal=67/3/engineering/{}\nsha256={expected}\nmanifest={}\n",
+        digest(&terminal)?,
+        digest(&manifest)?
+    );
+    assert_eq!(lines, expected_lines);
+    for (name, path) in [
+        ("terminal", &terminal),
+        ("manifest", &manifest),
+        ("verifier", &tool),
+    ] {
+        let original = fs::read(path)?;
+        if path == &tool {
+            fs::write(path, b"foreign")?;
+        } else {
+            fs::remove_file(path)?;
+        }
+        assert_eq!(seal(name)?.state, TerminalState::Failed);
+        assert_eq!(fs::read_to_string(&outputs)?, lines);
+        fs::write(path, original)?;
+    }
+    owner.close()?;
+    Ok(())
+}
 
 /// Follow the declared step, matrix label and original file to the actual output.
-fn producer(block: &str, workflow: &str, role: &str, expression: &str) -> AnyhowResult<()> {
+fn producer(block: &Declaration, workflow: &str, role: &str, expression: &str) -> AnyhowResult<()> {
     let step = expression
         .strip_prefix("${{ steps.")
         .and_then(|s| s.split_once(".outputs."))
         .context("Missing producer step")?
         .0;
-    let owner = format!("        id: {step}");
-    let mut body = block
-        .lines()
-        .take_while(|line| !line.starts_with("  ") || line.starts_with("    "))
-        .skip_while(|line| *line != owner)
-        .skip(1)
-        .take_while(|line| !line.starts_with("      - "));
+    let mut producers = block
+        .steps
+        .iter()
+        .filter(|entry| entry.id.as_deref() == Some(step));
+    let script = producers
+        .next()
+        .and_then(|entry| entry.run.as_deref())
+        .context("Missing terminal producer")?;
+    assert!(producers.next().is_none(), "Duplicate producer {step}");
+    if workflow == "engineering" {
+        assert_eq!(step, "verifier");
+        assert_eq!(role, "engineering");
+        assert!(script
+            .split_ascii_whitespace()
+            .eq(["bash", "scripts/seal-engineering.sh"]));
+        return Ok(());
+    }
+    let body = script.lines();
     let label = match workflow {
         "gateway" => "gateway-$SUITE",
         "system-qualification" if role != "browser" => "system-$SUITE",
@@ -37,7 +135,7 @@ fn producer(block: &str, workflow: &str, role: &str, expression: &str) -> Anyhow
     let line = format!(
         r#"echo "{label}-terminal=$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/{label}/$digest" >> "$GITHUB_OUTPUT""#
     );
-    for entry in &mut body {
+    for entry in body {
         let entry = entry.trim();
         checked |= entry == "set -euo pipefail";
         if entry == line {
@@ -66,39 +164,37 @@ fn producer(block: &str, workflow: &str, role: &str, expression: &str) -> Anyhow
 
 #[test]
 fn every_required_upstream_and_original_terminal_has_a_distinct_owner() -> AnyhowResult<()> {
-    let text = fs::read_to_string(workspace_root()?.join(".github/workflows/check-build.yml"))?;
-    let (_, source) = text
-        .split_once("\n  full-qualification:\n")
+    let text = fs::read(workspace_root()?.join(".github/workflows/check-build.yml"))?;
+    let workflow: Workflow =
+        from_slice_with_options(&text, options! {merge_keys:MergeKeyPolicy::Error})?;
+    let source = workflow
+        .jobs
+        .get("full-qualification")
         .context("No signoff job")?;
-    let mut declared = source.lines().filter_map(|s| s.strip_prefix("    needs: "));
-    let names: Vec<String> =
-        serde_json::from_str(declared.next().context("No direct prerequisites")?)?;
-    assert!(declared.next().is_none());
+    let names = Vec::<String>::deserialize(&source.needs)?;
     let mut expected = GROUPS.to_vec();
     expected.sort_unstable();
     let mut ordered = names.clone();
     ordered.sort_unstable();
     assert_eq!(ordered, expected);
-    assert!(source.contains(&format!(
+    let approval = format!(
         "keys == {} and all(.[]; .result == \"success\")",
         serde_json::to_string(&expected)?
-    )));
+    );
+    assert!(source
+        .steps
+        .iter()
+        .filter_map(|s| s.run.as_ref())
+        .any(|script| script.contains(&approval)));
     let mut needs = json!({});
     let mut ordinal = 0;
     for key in names {
-        let (_, block) = text
-            .split_once(&format!("\n  {key}:\n"))
+        let block = workflow
+            .jobs
+            .get(&key)
             .with_context(|| format!("Missing job {key}"))?;
         let mut outputs = json!({});
-        for line in block
-            .lines()
-            .take_while(|line| !line.starts_with("  ") || line.starts_with("    "))
-        {
-            let Some((name, variable)) =
-                line.strip_prefix("      ").and_then(|l| l.split_once(": "))
-            else {
-                continue;
-            };
+        for (name, variable) in &block.outputs {
             if let Some(role) = name.strip_suffix("-terminal") {
                 assert!(
                     variable.starts_with("${{ steps.")

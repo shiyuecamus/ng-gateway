@@ -9,7 +9,7 @@ use crate::{
     },
     verify::{
         abi::digest,
-        evidence::decode,
+        evidence::bounded_bytes,
         execution::{CommandSpec, RunContext},
         terminal::TerminalState,
     },
@@ -82,6 +82,15 @@ impl XsdRelease {
     }
 }
 
+/// Match the isolated download and the installed validator to the same GNOME release.
+pub(crate) fn verify_source(url: &str, digest: &str) -> AnyhowResult<()> {
+    ensure!(
+        url == RELEASE.url() && digest == SOURCE_SHA256,
+        "Incorrect XSD release source URL or SHA-256"
+    );
+    Ok(())
+}
+
 pub(crate) fn version_output(raw: &str) -> bool {
     RELEASE.probed_program(raw).is_some()
 }
@@ -89,6 +98,8 @@ pub(crate) fn version_output(raw: &str) -> bool {
 const BINARY: &str = "xmllint";
 const COPYRIGHT: &str = "libxml2-Copyright";
 const RECEIPT: &str = "xsd-validator-manifest.json";
+/// Installed and archived validators have the same manifest byte limit.
+pub(crate) const MANIFEST_LIMIT: u64 = 64 * 1024;
 const CHECKSUMS: &str = "xsd-validator-payload.sha256";
 const FILES: [&str; 4] = [BINARY, COPYRIGHT, CHECKSUMS, RECEIPT];
 const FLAGS: [&str; 6] = [
@@ -142,12 +153,12 @@ pub(crate) struct Options {
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Manifest {
-    version: String,
-    target: String,
+    pub(crate) version: String,
+    pub(crate) target: Target,
     source_url: String,
-    source_sha256: String,
-    binary_sha256: String,
-    license_sha256: String,
+    pub(crate) source_sha256: String,
+    pub(crate) binary_sha256: String,
+    pub(crate) license_sha256: String,
     cmake_options: Vec<String>,
     #[serde(deserialize_with = "Option::deserialize")]
     toolchain_sha256: Option<String>,
@@ -157,13 +168,30 @@ pub(crate) struct Manifest {
 }
 
 impl Manifest {
-    pub(crate) fn read(path: &Path) -> AnyhowResult<Self> {
-        let file = regular(&path.join(RECEIPT))?;
+    /// Closed fields and scalar-only options let Serde reject duplicates without an intermediate map.
+    fn decode(bytes: &[u8]) -> AnyhowResult<Self> {
         ensure!(
-            file.metadata()?.len() <= 65536,
+            bytes.len() as u64 <= MANIFEST_LIMIT,
             "Oversized validator manifest"
         );
-        decode(file.take(65537))
+        ensure!(
+            bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{'),
+            "Expected a named XSD validator manifest"
+        );
+        serde_json::from_slice(bytes).context("Decode XSD validator manifest")
+    }
+
+    pub(crate) fn read(path: &Path) -> AnyhowResult<Self> {
+        let file = path.join(RECEIPT);
+        Self::decode(&bounded_bytes(&file, MANIFEST_LIMIT)?)
+            .with_context(|| format!("Read {}", file.display()))
+    }
+
+    /// Return the authenticated build facts for independent package approval and execution checks.
+    pub(crate) fn packaged(bytes: &[u8], target: Target) -> AnyhowResult<Self> {
+        let manifest = Self::decode(bytes)?;
+        manifest.authenticate(target)?;
+        Ok(manifest)
     }
 
     /// Performance measurements execute on the target and cannot use a pending cross build.
@@ -217,11 +245,10 @@ impl Manifest {
 
     fn authenticate(&self, target: Target) -> AnyhowResult<Option<&Path>> {
         let (work, toolchain) = self.options()?;
+        verify_source(&self.source_url, &self.source_sha256)?;
         ensure!(
             self.version == RELEASE.to_string()
-                && self.target == target.triple()
-                && self.source_url == RELEASE.url()
-                && self.source_sha256 == SOURCE_SHA256
+                && self.target == target
                 && self.license_sha256 == COPYRIGHT_SHA256
                 && is_sha256(&self.binary_sha256),
             "Incorrect XSD release, source, license or build target"
@@ -249,13 +276,6 @@ impl Manifest {
         }
         Ok(toolchain)
     }
-}
-
-/// Portable package readback additionally checks the target process and independent release pins.
-pub(crate) fn checked_manifest(bytes: &[u8], target: Target) -> AnyhowResult<String> {
-    let manifest: Manifest = decode(bytes)?;
-    manifest.authenticate(target)?;
-    Ok(manifest.binary_sha256)
 }
 
 impl Options {
@@ -365,7 +385,7 @@ impl Options {
         );
         let manifest = Manifest {
             version: RELEASE.to_string(),
-            target: target.triple().into(),
+            target,
             source_url: RELEASE.url(),
             source_sha256: SOURCE_SHA256.into(),
             binary_sha256,
@@ -381,7 +401,8 @@ impl Options {
         let checks = checksums(prepared)?;
         write_file(&prepared.join(CHECKSUMS), checks.as_bytes(), 0o644)?;
         File::open(prepared)?.sync_all()?;
-        validate(prepared, target)
+        validate(prepared, target)?;
+        Ok(())
     }
 }
 
@@ -396,7 +417,7 @@ fn checksums(path: &Path) -> AnyhowResult<String> {
 }
 
 /// Read a completely assembled generation independently of the manifest producer.
-pub(crate) fn validate(path: &Path, target: Target) -> AnyhowResult<()> {
+pub(crate) fn validate(path: &Path, target: Target) -> AnyhowResult<Manifest> {
     let manifest = Manifest::read(path)?;
     let selected_toolchain = manifest.authenticate(target)?;
     if manifest.target_execution_required {
@@ -428,7 +449,7 @@ pub(crate) fn validate(path: &Path, target: Target) -> AnyhowResult<()> {
             && control == checksums(path)?,
         "Invalid XSD validator generation"
     );
-    Ok(())
+    Ok(manifest)
 }
 
 /// Demonstrate local schema resolution and a specific validation refusal on the same binary.

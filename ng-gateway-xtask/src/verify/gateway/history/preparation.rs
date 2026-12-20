@@ -1,9 +1,9 @@
 //! Revalidate the source manifest, real Cargo pins, and physical preparation phases of a read-only receipt.
-use super::{super::attempts, successful, tree, Archive, Role};
+use super::{super::attempts, tree, Archive, Command, Pinned, Product, Role};
 use crate::verify::{
     abi::digest,
     cargo,
-    evidence::{read_json, valid_hash},
+    evidence::{read_json, valid_hash, Fingerprint},
     gateway::{
         pairs::{self, Metric},
         preparation::round,
@@ -12,13 +12,14 @@ use crate::verify::{
         staging::Overlay,
     },
     release::source_hash,
+    terminal::{MeasurementEnd, TerminalState},
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env::consts,
-    os::unix::fs::MetadataExt,
     path::Path,
 };
 
@@ -42,15 +43,45 @@ fn object(value: &Value) -> AnyhowResult<&Map<String, Value>> {
         .context("Expected archived preparation map")
 }
 
+#[derive(Deserialize, PartialEq, Eq)]
+enum Interface {
+    #[serde(rename = "native_c_v3")]
+    Native,
+    #[serde(rename = "rust_dynamic")]
+    Dynamic,
+}
+
+#[derive(Deserialize)]
+struct Build<'a> {
+    checkout: &'a Path,
+    interface: Interface,
+    #[serde(borrow)]
+    origin_source_sha256: Fingerprint<'a>,
+    #[serde(borrow)]
+    instrumented_source_sha256: Fingerprint<'a>,
+}
+
+#[derive(Default)]
+struct Trials {
+    previous: Option<MeasurementEnd>,
+    traces: BTreeSet<String>,
+}
+
 impl Archive<'_> {
-    fn products(&self, build: &Value, role: Role) -> AnyhowResult<()> {
+    fn products(
+        &self,
+        build: &Value,
+        role: Role,
+        seen: &mut BTreeSet<(u64, u64)>,
+    ) -> AnyhowResult<()> {
         let candidate = role == Role::Candidate;
-        let root = Path::new(build["checkout"].as_str().context("No archived sources")?);
+        let original = Build::deserialize(build)?;
+        let root = original.checkout;
         let profile = if candidate { "measurement" } else { "release" };
         let target = if candidate {
             ensure!(
                 root == self.root
-                    && build["interface"] == "native_c_v3"
+                    && original.interface == Interface::Native
                     && build["gateway_contract"] == "installed-v2",
                 "Wrong preparation candidate"
             );
@@ -58,7 +89,7 @@ impl Archive<'_> {
         } else {
             ensure!(
                 super::location(self.root, root)? == root
-                    && build["interface"] == "rust_dynamic"
+                    && original.interface == Interface::Dynamic
                     && build.get("gateway_contract").is_none()
                     && build["baseline_commit"] == REVISION,
                 "Unrelated historical product"
@@ -67,13 +98,13 @@ impl Archive<'_> {
                 .context("No historical root")?
                 .join("baseline-target")
         };
-        let original: Value = read_json(&self.file(&build["authored_source_inputs"])?)?;
+        let authored: Value = read_json(&self.file(&build["authored_source_inputs"])?)?;
         let overlay: Value = read_json(&self.file(&build["overlay_source_inputs"])?)?;
-        let before = &original["inputs_sha256"];
+        let before = &authored["inputs_sha256"];
         let after = &overlay["inputs_sha256"];
         ensure!(
-            source_hash(before)? == build["origin_source_sha256"]
-                && source_hash(after)? == build["instrumented_source_sha256"]
+            source_hash(before)? == <&str>::from(original.origin_source_sha256)
+                && source_hash(after)? == <&str>::from(original.instrumented_source_sha256)
                 && overlay["origin_source_sha256"] == build["origin_source_sha256"],
             "Substituted preparation identity"
         );
@@ -120,7 +151,8 @@ impl Archive<'_> {
         let terminal = self.file(&build["build_terminal"])?;
         let dir = terminal.parent().context("No original build storage")?;
         let execution: Value = read_json(&terminal)?;
-        successful(&execution)?;
+        let compiler = Command::read(&execution, TerminalState::Passed)?;
+        let pinned = Pinned::deserialize(&execution)?;
         let log = self.file(&build["cargo_events"])?;
         let mut expected = vec!["cargo", "build", "--locked"];
         if candidate {
@@ -149,17 +181,27 @@ impl Archive<'_> {
             terminal == dir.join("terminal.json")
                 && log == dir.join("cargo.jsonl")
                 && self.file(&execution["log"])? == log
-                && execution["cwd"] == json!(root)
-                && execution["target"] == json!(target)
-                && execution["argv"] == json!(expected)
-                && object(&execution["selected_products"])?.len() == 2,
+                && compiler.cwd == root
+                && compiler.target == target
+                && compiler.argv == expected
+                && pinned.selected_products.len() == 2,
             "Changed preparation build command or target"
         );
-        self.file(&execution["stderr"])?;
+        ensure!(
+            self.file(&execution["stderr"])? == dir.join("cargo.stderr"),
+            "Wrong preparation compiler diagnostics"
+        );
         let rows = cargo::events(&log)?;
-        for (key, artifact, package, program) in [
-            ("host", "host", "ng-gateway-bin", "ng-gateway-bin"),
+        for (product, key, artifact, package, program) in [
             (
+                Product::Host,
+                "host",
+                "host",
+                "ng-gateway-bin",
+                "ng-gateway-bin",
+            ),
+            (
+                Product::Modbus,
                 "image",
                 "driver",
                 "ng-gateway-southward/modbus",
@@ -167,8 +209,7 @@ impl Archive<'_> {
             ),
         ] {
             let path = self.file(&build[artifact])?;
-            let stat = path.metadata()?;
-            let name = if key == "host" {
+            let name = if product == Product::Host {
                 program.to_owned()
             } else {
                 format!("lib{program}.{}", consts::DLL_EXTENSION)
@@ -197,7 +238,7 @@ impl Archive<'_> {
                         .filter(|v| **v == json!(original))
                         .count()
                         == 1)
-                    && if key == "host" {
+                    && if product == Product::Host {
                         event["executable"] == json!(original)
                     } else {
                         event["target"]["crate_types"]
@@ -206,12 +247,13 @@ impl Archive<'_> {
                     },
                 "Foreign observed preparation target"
             );
-            ensure!(
-                execution["selected_products"][key]
-                    == json!({"path":path,"sha256":build[artifact]["sha256"],
-                "cargo_path":original,"device":stat.dev(),"inode":stat.ino()}),
-                "Replaced private preparation pin"
-            );
+            pinned.verify(
+                product,
+                &path,
+                &original,
+                Fingerprint::try_from(&build[artifact]["sha256"])?,
+                seen,
+            )?;
         }
         Ok(())
     }
@@ -222,7 +264,7 @@ impl Archive<'_> {
         role: Role,
         manifest: &Value,
         recipe: &Value,
-        seen: &mut BTreeSet<String>,
+        trials: &mut Trials,
     ) -> AnyhowResult<Value> {
         let candidate = role == Role::Candidate;
         let trace = self.file(&entry["events"])?;
@@ -231,7 +273,7 @@ impl Archive<'_> {
             .context("Missing archived preparation output")?;
         ensure!(
             object(entry)?.len() == FILES.len() + 2 + usize::from(candidate)
-                && seen.insert(digest(&trace)?),
+                && trials.traces.insert(digest(&trace)?),
             "Missing preparation files or reused observation"
         );
         for (field, name) in FILES {
@@ -251,18 +293,19 @@ impl Archive<'_> {
         let actor = self.file(&entry["terminal"])?;
         let command: Value = read_json(&actor)?;
         let home = out.parent().context("Missing original case directory")?;
-        successful(&command)?;
+        let process = Command::read(&command, TerminalState::Passed)?;
+        trials.previous = Some(MeasurementEnd::read(&command, trials.previous)?);
+        let harness = self.file(&recipe["harness"])?;
         ensure!(
             schedule == home.join("schedule.json")
                 && actor == home.join("terminal.json")
-                && command["cwd"] == json!(self.root)
-                && command["argv"]
-                    == json!(["node", self.file(&recipe["harness"])?, schedule, out]),
-            "Original preparation did not use the registered actor"
+                && process.cwd == self.root
+                && process.target == self.root.join("target")
+                && matches!(process.argv.as_slice(),["node",tool,plan,directory] if Path::new(tool)==harness && Path::new(plan)==schedule && Path::new(directory)==out)
+                && self.file(&command["log"])? == home.join("command.log")
+                && self.file(&command["stderr"])? == home.join("command.stderr"),
+            "Original preparation did not use the registered actor and streams"
         );
-        for field in ["log", "stderr"] {
-            self.file(&command[field])?;
-        }
         let mut observation = recipe["observation"].clone();
         if candidate {
             observation["image_allocations"] = json!(true);
@@ -270,7 +313,7 @@ impl Archive<'_> {
         }
         let input = &planned["channels"][0];
         ensure!(
-            planned["role"] == role.name()
+            Role::deserialize(&planned["role"])? == role
                 && planned["source_sha256"] == manifest["origin_source_sha256"]
                 && planned.get("gateway_contract") == manifest.get("gateway_contract")
                 && planned["host"] == manifest["host"]
@@ -293,8 +336,8 @@ impl Archive<'_> {
         let retirement: Value = read_json(&out.join("process-retirement.json"))?;
         ensure!(
             report["source_sha256"] == planned["source_sha256"]
-                && report["role"] == role.name()
-                && report["state"] == "PASSED"
+                && Role::deserialize(&report["role"])? == role
+                && TerminalState::deserialize(&report["state"])? == TerminalState::Passed
                 && report["points"] == planned["points"]
                 && report["channels"].as_array().is_some_and(|a| a.len() == 1)
                 && report["artifacts"]
@@ -373,6 +416,7 @@ impl Archive<'_> {
         self.executable(&schedule["peer"], "modbus_peer")?;
         self.executable(&schedule["validator"], "validator")?;
         let mut manifests = BTreeMap::new();
+        let mut products = BTreeSet::new();
         for role in [Role::Baseline, Role::Candidate] {
             let data: Value = read_json(&self.file(&doc["roles"][role.name()])?)?;
             ensure!(
@@ -388,7 +432,7 @@ impl Archive<'_> {
                 .all(|&key| data.get(key).is_some() && data[key] == schedule[key]),
                 "Incomparable archived preparation build"
             );
-            self.products(&data, role)?;
+            self.products(&data, role, &mut products)?;
             manifests.insert(role, data);
         }
         ensure!(
@@ -397,7 +441,7 @@ impl Archive<'_> {
             "Preparation source and baseline coincide"
         );
         let mut data = Vec::new();
-        let mut seen = BTreeSet::new();
+        let mut trials = Trials::default();
         for (i, pair) in doc["pairs"]
             .as_array()
             .context("Missing preparation pair")?
@@ -406,7 +450,7 @@ impl Archive<'_> {
         {
             let order = Role::order(i + 1);
             ensure!(
-                pair["order"] == json!(order)
+                <[Role; 2]>::deserialize(&pair["order"])? == order
                     && pair["pair"] == i + 1
                     && object(&pair["runs"])?.len() == 2,
                 "Invalid recorded preparation run order"
@@ -418,7 +462,7 @@ impl Archive<'_> {
                     role,
                     &manifests[&role],
                     &schedule,
-                    &mut seen,
+                    &mut trials,
                 )?;
             }
             data.push(json!({"pair":i+1,"order":order,"results":results}));

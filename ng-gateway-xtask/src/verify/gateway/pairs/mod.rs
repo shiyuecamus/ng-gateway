@@ -2,14 +2,16 @@
 use super::{
     acquisition::Workload as Host,
     attempts::PAIRS,
-    matrix::Coordinate,
+    matrix::{Coordinate, Matrix},
     method,
     mqtt::Workload as Broker,
+    observation::State,
     reference::{Scope, Shape},
     Role, SECOND,
 };
 use crate::verify::{evidence::read_json, Comparison};
-use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
+use anyhow::{ensure, Context, Result as AnyhowResult};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{cmp::Ordering, fs, path::Path};
 use toml_edit::DocumentMut;
@@ -69,9 +71,30 @@ pub(super) struct Decision {
     pub(super) summary: Value,
     metric: Metric,
     thermal: Vec<Option<bool>>,
+    pub(super) complete: bool,
+    candidate_rate: Option<Rate>,
 }
 
 impl Decision {
+    /// Select additional guards from the registered coordinate, never a reported result.
+    pub(super) fn selected(
+        root: &Path,
+        matrix: &Matrix,
+        key: Coordinate,
+        pairs: &[Value],
+    ) -> AnyhowResult<Self> {
+        let mut decision = compare(root, key.into(), &matrix.policy["comparison"], pairs)?;
+        if let Coordinate::Host(Host::Zero(points)) = key {
+            if let Some(method) = matrix.zero.guard(u64::from(points)) {
+                let guard = lifecycle(method, decision.candidate_rate)?;
+                decision.complete &= guard.meets_minimum == Some(true);
+                decision.summary["original_rate_guard"] = json!(guard);
+            }
+            decision.summary["complete"] = json!(decision.complete);
+        }
+        Ok(decision)
+    }
+
     pub(super) fn publish(mut self, mut trials: Value) -> AnyhowResult<Value> {
         let rows = trials
             .as_array_mut()
@@ -101,6 +124,21 @@ impl Decision {
                     .all(|(pair, value)| value.is_some_and(|v| pair[self.metric.marker()] == v)),
             "Different or failed thermal match"
         );
+        for field in [
+            "slow_throughput_ratio",
+            "confirmed_throughput_ratio",
+            "mqtt_confirmation_policy",
+            "meets_minimum_confirmed_throughput",
+            "latency_deviation",
+            "original_rate_guard",
+            "zero_rules",
+        ] {
+            ensure!(
+                row.get(field).is_some() == self.summary.get(field).is_some(),
+                "Unexpected or missing {:?} metric {field}",
+                self.metric
+            );
+        }
         for (field, observed) in self.summary.as_object().context("Missing comparison")? {
             ensure!(
                 row.get(field) == Some(observed),
@@ -118,28 +156,45 @@ const OPTIMIZATION_PERCENT: u64 = 110;
 const HISTORICAL_MAXIMUM_PERCENT: u64 = 105;
 
 #[derive(Clone, Copy)]
-struct Rate {
+pub(super) struct Rate {
     amount: u128,
     duration: u128,
 }
 
 impl Rate {
+    fn whole(amount: u64) -> Self {
+        Self {
+            amount: amount.into(),
+            duration: 1,
+        }
+    }
+
+    pub(super) fn new(amount: u64, duration: u64) -> AnyhowResult<Self> {
+        ensure!(duration > 0, "Invalid observed duration");
+        Ok(Self {
+            amount: amount.into(),
+            duration: duration.into(),
+        })
+    }
+
     fn sample(count: &Value, duration: &Value) -> AnyhowResult<Self> {
-        let amount = count.as_u64().context("Invalid observation count")?.into();
-        let duration = duration
-            .as_u64()
-            .filter(|d| *d > 0)
-            .context("Invalid observed duration")?
-            .into();
-        Ok(Self { amount, duration })
+        Self::new(
+            u64::deserialize(count).context("Invalid observation count")?,
+            u64::deserialize(duration).context("Invalid observed duration")?,
+        )
     }
 
     fn midpoint(self, other: Self) -> AnyhowResult<Self> {
-        let amount = (self.amount * other.duration)
-            .checked_add(other.amount * self.duration)
+        let amount = self
+            .amount
+            .checked_mul(other.duration)
+            .zip(other.amount.checked_mul(self.duration))
+            .and_then(|(a, b)| a.checked_add(b))
             .context("Rate numerator overflow")?;
-        let duration = (self.duration * other.duration)
-            .checked_mul(2)
+        let duration = self
+            .duration
+            .checked_mul(other.duration)
+            .and_then(|denominator| denominator.checked_mul(2))
             .context("Rate denominator overflow")?;
         Ok(Self { amount, duration })
     }
@@ -192,14 +247,9 @@ impl Rate {
 }
 
 fn temperature(row: &Value, zero: bool) -> Option<&str> {
-    if zero {
-        if row["state"] != "OBSERVED" {
-            return None;
-        }
-    } else if row["state"] != "PASSED" {
-        return None;
-    }
-    if row.get("exit_code").is_some_and(|v| v != 0) {
+    let state = State::deserialize(&row["state"]).ok()?;
+    let expected = if zero { State::Observed } else { State::Passed };
+    if state != expected || row.get("exit_code").is_some_and(|v| v != 0) {
         return None;
     }
     let edges = &row[if zero { "process" } else { "resources" }];
@@ -210,8 +260,11 @@ fn temperature(row: &Value, zero: bool) -> Option<&str> {
 }
 
 pub(crate) fn validate_policy(policy: &Value, zero: bool) -> AnyhowResult<()> {
-    ensure!(policy["minimum_pairs"]==5&&policy["throughput_retained_percent_minimum"]==95&&(!zero||(policy["historical_zero_rules_ingress_p99_ratio_percent_maximum"]==105&&policy["zero_rules_ingress_p99_optimization_target_percent"]==110)),
-        "Zero-rule policy differs from the approved 5 pairs, 95% throughput, and 105%/110% latency limits");
+    ensure!(policy["minimum_pairs"] == PAIRS
+        && policy["throughput_retained_percent_minimum"] == MINIMUM_PERCENT
+        && (!zero || (policy["historical_zero_rules_ingress_p99_ratio_percent_maximum"] == HISTORICAL_MAXIMUM_PERCENT
+            && policy["zero_rules_ingress_p99_optimization_target_percent"]== OPTIMIZATION_PERCENT)),
+        "Zero-rule policy differs from the approved {PAIRS} pairs, {MINIMUM_PERCENT}% throughput, and {HISTORICAL_MAXIMUM_PERCENT}%/{OPTIMIZATION_PERCENT}% latency limits");
     Ok(())
 }
 
@@ -297,115 +350,152 @@ fn samples(rows: &[&Value], counter: Counter) -> AnyhowResult<Vec<[Rate; 2]>> {
         .collect()
 }
 
-fn zero_rates(frames: &Value) -> AnyhowResult<([Rate; 2], [Rate; 2])> {
-    let role = |key: &str| {
-        let data = frames[key]
-            .as_array()
-            .context("Missing ingress measurements")?;
-        let rates = data
-            .iter()
-            .map(|row| Rate::sample(&row["accepted"], &row["duration_ns"]))
-            .collect::<AnyhowResult<Vec<_>>>()?;
-        let latency = data
-            .iter()
-            .map(|row| Rate::sample(&row["p99_ns"], &json!(1)))
-            .collect::<AnyhowResult<Vec<_>>>()?;
-        Ok::<_, AnyhowError>((Rate::median(rates)?, Rate::median(latency)?))
-    };
-    let (a, b) = role("baseline")?;
-    let (c, d) = role("candidate")?;
-    ensure!(
-        [a, b, c, d].iter().all(|s| s.amount > 0),
-        "Zero-rule observations have no measurable throughput or ingress p99"
-    );
-    Ok(([a, c], [b, d]))
+#[derive(Deserialize)]
+struct IngressSample {
+    accepted: u64,
+    duration_ns: u64,
+    p99_ns: u64,
 }
 
-pub(super) fn decision(frames: &Value, policy: &Value, report: &Value) -> AnyhowResult<()> {
-    let result = zero(&json!({"frames":frames,"policy":policy}))?;
-    ensure!(
-        result[0] == *report,
-        "Final zero-rule decision differs from its verified raw observations"
-    );
-    Ok(())
+/// The exact centers are shared by the current projection and the historical comparison.
+/// Only presentation converts the rational rates and median latencies to floating point.
+pub(super) struct IngressScore {
+    rates: [Rate; 2],
+    p99: [Rate; 2],
+    minimum: bool,
+    target: bool,
 }
 
-pub(in crate::verify) fn zero(facts: &Value) -> AnyhowResult<Value> {
-    validate_policy(&facts["policy"], true)?;
-    let frames = &facts["frames"];
-    ensure!(
-        frames["baseline"]
-            .as_array()
-            .zip(frames["candidate"].as_array())
-            .is_some_and(|(a, b)| a.len() == b.len() && a.len() >= PAIRS),
-        "Too few independent zero-rule comparison pairs"
-    );
-    let (rates, p99) = zero_rates(frames)?;
-    ensure!(
-        retained(rates[0], rates[1], MINIMUM_PERCENT)?,
-        "Zero-rule measured throughput is below its hard minimum"
-    );
-    let meets = p99[1]
-        .times(100)?
-        .compare(p99[0].times(OPTIMIZATION_PERCENT)?)
-        != Ordering::Greater;
-    let report = json!({"state":"pair_evidence_verified","throughput_ratio":ratio(&rates)?,"ingress_p99":{
-        "baseline_ns":p99[0].value(),"candidate_ns":p99[1].value(),"absolute_delta_ns":(p99[1].value()-p99[0].value()).abs(),"ratio":ratio(&p99)?,
-        "optimization_target_percent":OPTIMIZATION_PERCENT,"target_status":if meets{"target_met"}else{"target_exceeded"},
-        "tracking_status":if meets{"not_required"}else{"deviation_recorded"}}});
+impl IngressScore {
+    fn measure<'a>(pairs: impl ExactSizeIterator<Item = [&'a Value; 2]>) -> AnyhowResult<Self> {
+        let mut rates = Vec::with_capacity(pairs.len());
+        let mut latencies = Vec::with_capacity(pairs.len());
+        for [base, current] in pairs {
+            let sides = [
+                IngressSample::deserialize(base)?,
+                IngressSample::deserialize(current)?,
+            ];
+            let [a, b] = sides;
+            rates.push([
+                Rate::new(a.accepted, a.duration_ns)?,
+                Rate::new(b.accepted, b.duration_ns)?,
+            ]);
+            latencies.push([Rate::whole(a.p99_ns), Rate::whole(b.p99_ns)]);
+        }
+        let rates = medians(&rates)?;
+        let p99 = medians(&latencies)?;
+        ensure!(
+            rates.iter().chain(&p99).all(|value| value.amount > 0),
+            "Zero-rule observations have no measurable throughput or ingress p99"
+        );
+        Ok(Self {
+            rates,
+            p99,
+            minimum: retained(rates[0], rates[1], MINIMUM_PERCENT)?,
+            target: p99[1]
+                .times(100)?
+                .compare(p99[0].times(OPTIMIZATION_PERCENT)?)
+                != Ordering::Greater,
+        })
+    }
 
-    let baseline = rates[0].times(SECOND)?.value();
-    let candidate = rates[1].times(SECOND)?.value();
-    if let Some(observed) = facts.get("historical") {
-        let state = if p99[1]
+    pub(super) fn original(
+        baseline: &[Value],
+        candidate: &[Value],
+        policy: &Value,
+    ) -> AnyhowResult<Self> {
+        validate_policy(policy, true)?;
+        ensure!(
+            baseline.len() == candidate.len() && baseline.len() >= PAIRS,
+            "Too few independent zero-rule comparison pairs"
+        );
+        let score = Self::measure(baseline.iter().zip(candidate).map(|(a, b)| [a, b]))?;
+        ensure!(
+            score.minimum,
+            "Zero-rule measured throughput is below its hard minimum"
+        );
+        Ok(score)
+    }
+
+    pub(super) fn proof(&self) -> AnyhowResult<Value> {
+        let [base, current] = self.p99;
+        Ok(
+            json!({"state":"pair_evidence_verified","throughput_ratio":ratio(&self.rates)?,"ingress_p99":{
+            "baseline_ns":base.value(),"candidate_ns":current.value(),"absolute_delta_ns":(current.value()-base.value()).abs(),"ratio":ratio(&self.p99)?,
+            "optimization_target_percent":OPTIMIZATION_PERCENT,"target_status":if self.target{"target_met"}else{"target_exceeded"},
+            "tracking_status":if self.target{"not_required"}else{"deviation_recorded"}}}),
+        )
+    }
+
+    pub(super) fn historical(&self, observed: &Value) -> AnyhowResult<Value> {
+        let terminal = if self.p99[1]
             .times(100)?
-            .compare(p99[0].times(HISTORICAL_MAXIMUM_PERCENT)?)
+            .compare(self.p99[0].times(HISTORICAL_MAXIMUM_PERCENT)?)
             == Ordering::Greater
         {
-            "THRESHOLD_FAILED"
+            Historical::ThresholdFailed
         } else {
-            "PASSED"
+            Historical::Passed
         };
+        let report = self.proof()?;
         ensure!(
-            observed["terminal"] == state
+            Historical::deserialize(&observed["terminal"]).context("Historical Modbus terminal")?
+                == terminal
                 && observed["throughput_ratio"] == report["throughput_ratio"]
                 && observed["ingress_p99_ratio"] == report["ingress_p99"]["ratio"]
                 && observed["baseline_medians"]
-                    == json!({"points_per_second":baseline,"ingress_p99_ns":p99[0].value()})
+                    == json!({"points_per_second":self.rates[0].times(SECOND)?.value(),"ingress_p99_ns":self.p99[0].value()})
                 && observed["candidate_medians"]
-                    == json!({"points_per_second":candidate,"ingress_p99_ns":p99[1].value()}),
+                    == json!({"points_per_second":self.rates[1].times(SECOND)?.value(),"ingress_p99_ns":self.p99[1].value()}),
             "Historical Modbus terminal or summary differs from the original paired observations"
         );
-        return Ok(json!({"terminal":state,"summary":report}));
+        Ok(json!({"terminal":terminal,"summary":report}))
     }
-    Ok(
-        json!([report,{"baseline":baseline,"candidate":candidate},{"baseline":p99[0].value(),"candidate":p99[1].value()}]),
-    )
 }
 
-fn zero_summary(rows: &[&Value], observed: usize, policy: &Value) -> AnyhowResult<Value> {
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum Historical {
+    Passed,
+    ThresholdFailed,
+}
+
+fn zero_summary(rows: &[&Value], observed: usize) -> AnyhowResult<(Value, bool, Option<Rate>)> {
     let mut report = json!({"observed_pairs":observed,"thermally_matched_pairs":rows.len(),"pair_medians":{},"comparison":{}});
     if rows.is_empty() {
-        return Ok(report);
+        return Ok((report, false, None));
     }
-    let mut frames = json!({});
-    for role in ROLES {
-        frames[role.name()] = json!(rows
-            .iter()
-            .map(|row| &row["measured"][role.name()]["ingress"])
-            .collect::<Vec<_>>());
-    }
-    let (rates, p99) = zero_rates(&frames)?;
+    let scores = IngressScore::measure(
+        rows.iter()
+            .map(|row| ROLES.map(|role| &row["measured"][role.name()]["ingress"])),
+    )?;
+    let enough = rows.len() >= PAIRS;
+    let complete = enough && scores.minimum;
     for (index, role) in ROLES.iter().enumerate() {
-        report["pair_medians"][role.name()] = json!({"median_points_per_second":rates[index].times(SECOND)?.value(),"median_ingress_p99_ns":p99[index].value()});
+        report["pair_medians"][role.name()] = json!({"median_points_per_second":scores.rates[index].times(SECOND)?.value(),"median_ingress_p99_ns":scores.p99[index].value()});
     }
-    report["comparison"] = json!({"throughput_ratio":ratio(&rates)?,"ingress_p99_ratio":ratio(&p99)?,"ingress_p99_delta_ns":p99[1].value()-p99[0].value(),
-        "meets_minimum_throughput":(rows.len()>=PAIRS).then_some(retained(rates[0],rates[1],MINIMUM_PERCENT)?),
-        "meets_ingress_p99_target":(rows.len()>=PAIRS).then_some(p99[1].times(100)?.compare(p99[0].times(OPTIMIZATION_PERCENT)?)!=Ordering::Greater)});
-    if report["comparison"]["meets_minimum_throughput"] == true {
-        report["zero_rules"] = zero(&json!({"frames":frames,"policy":policy}))?[0].take();
+    let latency = ratio(&scores.p99)?;
+    let delta = scores.p99[1].value() - scores.p99[0].value();
+    report["comparison"] = json!({"throughput_ratio":ratio(&scores.rates)?,"ingress_p99_ratio":latency,"ingress_p99_delta_ns":delta,
+        "meets_minimum_throughput":enough.then_some(scores.minimum),
+        "meets_ingress_p99_target":enough.then_some(scores.target)});
+    if complete {
+        report["zero_rules"] = scores.proof()?;
     }
-    Ok(report)
+    if enough && !scores.target {
+        report["latency_deviation"] = json!({"target_percent":OPTIMIZATION_PERCENT,"observed_ratio":latency,"delta_ns":delta,"status":"target_exceeded"});
+    }
+    Ok((report, complete, enough.then_some(scores.rates[1])))
+}
+
+#[derive(Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Confirmation {
+    TargetMet,
+    WithinReleaseTolerance,
+    BelowMinimum,
+    InsufficientPairSupport,
+    InsufficientEvidence,
 }
 
 pub(super) fn compare(
@@ -427,7 +517,7 @@ pub(super) fn compare(
         let order = Role::order(i + 1);
         ensure!(
             row["pair"] == i + 1
-                && row["order"] == json!(order)
+                && <[Role; 2]>::deserialize(&row["order"])? == order
                 && row[group]
                     .as_object()
                     .is_some_and(|s| s.len() == ROLES.len()
@@ -438,17 +528,20 @@ pub(super) fn compare(
         let states = ROLES.map(|side| temperature(&row[group][side.name()], zero));
         let qualified = states[0].is_some() && states[0] == states[1];
         let present = !zero
-            || ROLES
-                .iter()
-                .all(|side| row[group][side.name()]["state"] == "OBSERVED");
+            || ROLES.iter().all(|side| {
+                matches!(
+                    State::deserialize(&row[group][side.name()]["state"]),
+                    Ok(State::Observed)
+                )
+            });
         observed += usize::from(present);
         thermal.push(present.then_some(qualified));
         if qualified {
             matched.push(row);
         }
     }
-    let summary = if zero {
-        zero_summary(&matched, observed, policy)?
+    let (summary, complete, candidate_rate) = if zero {
+        zero_summary(&matched, observed)?
     } else {
         let enough = matched.len() >= PAIRS;
         let rates = samples(&matched, Counter::Accepted)?;
@@ -484,28 +577,33 @@ pub(super) fn compare(
                 let verdict = match rate {
                     Some([a, b]) if enough && a.amount > 0 => {
                         if retained(a, b, MINIMUM_PERCENT)? {
-                            "target_met"
+                            Confirmation::TargetMet
                         } else if !retained(a, b, floor)? {
-                            "below_minimum"
+                            Confirmation::BelowMinimum
                         } else if supported * 2 <= rates.len() {
-                            "insufficient_pair_support"
+                            Confirmation::InsufficientPairSupport
                         } else {
-                            "within_release_tolerance"
+                            Confirmation::WithinReleaseTolerance
                         }
                     }
-                    _ => "insufficient_evidence",
+                    _ => Confirmation::InsufficientEvidence,
                 };
-                let ok = matches!(verdict, "target_met" | "within_release_tolerance");
+                let ok = matches!(
+                    verdict,
+                    Confirmation::TargetMet | Confirmation::WithinReleaseTolerance
+                );
                 value["mqtt_confirmation_policy"] = json!({"target_percent":MINIMUM_PERCENT,"minimum_percent":floor,"matched_pairs":rates.len(),"pairs_at_minimum":supported,"verdict":verdict});
                 value["meets_minimum_confirmed_throughput"] = json!(ok);
                 complete &= ok;
             }
         }
         value["complete"] = json!(complete);
-        value
+        (value, complete, None)
     };
     Ok(Decision {
         summary,
+        complete,
+        candidate_rate,
         metric,
         thermal,
     })
@@ -519,14 +617,21 @@ fn preparation(rows: &[Value]) -> AnyhowResult<Decision> {
     for (i, row) in rows.iter().enumerate() {
         let order = Role::order(i + 1);
         ensure!(
-            row["pair"] == i + 1 && row["order"] == json!(order),
+            row["pair"] == i + 1
+                && <[Role; 2]>::deserialize(&row["order"])? == order
+                && row["results"]
+                    .as_object()
+                    .is_some_and(|items| items.len() == ROLES.len()),
             "Invalid preparation order"
         );
         let mut samples = Vec::new();
         let mut temperatures = Vec::new();
         for role in ROLES {
             let record = &row["results"][role.name()];
-            ensure!(record["role"] == role.name(), "Wrong preparation role");
+            ensure!(
+                Role::deserialize(&record["role"])? == role,
+                "Wrong preparation role"
+            );
             let edges = record["thermal_observations"]
                 .as_array()
                 .context("Missing preparation temperature")?;
@@ -558,19 +663,29 @@ fn preparation(rows: &[Value]) -> AnyhowResult<Decision> {
     } else {
         false
     };
+    let complete = enough && passes && no_failed_plans && allocations;
     Ok(Decision {
+        complete,
+        candidate_rate: None,
         metric: Metric::Preparation,
         thermal,
         summary: json!({"minimum_pairs_met":enough,"thermally_matched_pairs":rates.len(),
         "throughput_ratio":centers.as_ref().map(ratio).transpose()?.flatten(),"meets_minimum_throughput":passes,
         "zero_failed_phases":no_failed_plans,"allocator_counters_complete":allocations,
-        "complete":enough&&passes&&no_failed_plans&&allocations}),
+        "complete":complete}),
     })
 }
 
-pub(in crate::verify) fn lifecycle(facts: &Value) -> AnyhowResult<Value> {
-    method::verify_guard(&facts["method"])?;
-    validate_policy(&facts["policy"], true)?;
+#[derive(Serialize)]
+struct Guard {
+    original_cohort_medians_points_per_second: Value,
+    reference_points_per_second: f64,
+    minimum_candidate_points_per_second: f64,
+    meets_minimum: Option<bool>,
+}
+
+fn lifecycle(method: &Value, candidate: Option<Rate>) -> AnyhowResult<Guard> {
+    method::verify_guard(method)?;
     let mut centers = json!({});
     let mut reference = Rate {
         amount: 0,
@@ -580,13 +695,13 @@ pub(in crate::verify) fn lifecycle(facts: &Value) -> AnyhowResult<Value> {
         ("foundation-cancellation-evaluation", 5),
         ("lifecycle-registered-preflight", 4),
     ] {
-        let rows = facts["method"]["original_cohorts"][cohort]["original_points_per_second"]
+        let rows = method["original_cohorts"][cohort]["original_points_per_second"]
             .as_array()
             .context("Missing historical windows")?;
         ensure!(rows.len() == windows, "Wrong original cohort");
         let center = Rate::median(
             rows.iter()
-                .map(|r| Rate::sample(r, &json!(1)))
+                .map(|r| Ok(Rate::whole(u64::deserialize(r)?)))
                 .collect::<AnyhowResult<Vec<_>>>()?,
         )?;
         ensure!(center.amount > 0, "No historical reference");
@@ -595,31 +710,15 @@ pub(in crate::verify) fn lifecycle(facts: &Value) -> AnyhowResult<Value> {
             reference = center;
         }
     }
-    let mut samples = Vec::new();
-    for pair in facts["scale"]["pairs"]
-        .as_array()
-        .context("No lifecycle measurement")?
-    {
-        if pair["matching_thermal_observations"] != true {
-            continue;
-        }
-        let ingress = &pair["measured"]["candidate"]["ingress"];
-        samples.push(Rate::sample(&ingress["accepted"], &ingress["duration_ns"])?.times(SECOND)?);
-    }
-    let meets = if samples.len() >= PAIRS {
-        Some(retained(
-            reference,
-            Rate::median(samples)?,
-            MINIMUM_PERCENT,
-        )?)
-    } else {
-        None
-    };
-    let combined =
-        meets.map(|ok| ok && facts["scale"]["comparison"]["meets_minimum_throughput"] == true);
-    Ok(
-        json!({"combined":combined,"original_rate_guard":{"original_cohort_medians_points_per_second":centers,"reference_points_per_second":reference.value(),"minimum_candidate_points_per_second":reference.times(MINIMUM_PERCENT)?.value()/100.0,"meets_minimum":meets}}),
-    )
+    let meets_minimum = candidate
+        .map(|rate| retained(reference, rate.times(SECOND)?, MINIMUM_PERCENT))
+        .transpose()?;
+    Ok(Guard {
+        original_cohort_medians_points_per_second: centers,
+        reference_points_per_second: reference.value(),
+        minimum_candidate_points_per_second: reference.times(MINIMUM_PERCENT)?.value() / 100.0,
+        meets_minimum,
+    })
 }
 
 pub(super) fn limited(
@@ -716,6 +815,26 @@ mod tests {
     use anyhow::{Context, Result as AnyhowResult};
     use serde_json::{json, Value};
     use std::path::Path;
+    #[test]
+    fn a_preparation_pair_cannot_hide_a_third_result() -> AnyhowResult<()> {
+        let policy = json!({"minimum_pairs":5,"throughput_retained_percent_minimum":95});
+        let side = |role| {
+            json!({"role":role,"thermal_observations":["nominal","nominal"],
+            "failures":{},"allocation_complete":true,"throughput":{"accepted_samples":405,"window_ns":20_000_000_000u64}})
+        };
+        let mut rows = (1..=5)
+            .map(|pair| {
+                json!({"pair":pair,"order":super::Role::order(pair),
+            "results":{"baseline":side("baseline"),"candidate":side("candidate")}})
+            })
+            .collect::<Vec<_>>();
+        let selected = |rows: &[Value]| compare(Path::new("."), Metric::Preparation, &policy, rows);
+        assert_eq!(selected(&rows)?.summary["complete"], true);
+        rows[2]["results"]["third"] = side("other");
+        assert!(selected(&rows).is_err());
+        Ok(())
+    }
+
     #[test]
     fn identical_windows_preserve_boundary_decisions() -> AnyhowResult<()> {
         let measure = |amount| Rate {

@@ -1,6 +1,6 @@
 //! Check authored native tokens through expression and test attribute expansion.
 use super::{
-    cases, conversion::crate_root, function, one, rows, text, token, Expected, Fixture, Query,
+    cases, conversion::crate_root, one, rows, text, token, Expected, Fixture, Functions, Query,
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde_json::{json, Value};
@@ -151,7 +151,11 @@ fn attributed(f: &Fixture<'_>) -> AnyhowResult<()> {
     let file = "src/attributed.rs";
     let source = f.source(file)?;
     let macro_root = crate_root(&f.metadata()?, "tokio-macros", None, "proc-macro")?;
-    let span = &function(&source, "forwarded_macro_preserves_source", false)?["span"];
+    let span = &Functions::read(&source)?.query(
+        "forwarded_macro_preserves_source",
+        false,
+        Query::InspectFunctionBody,
+    )?["span"];
     ensure!(
         text(&source, span)?.starts_with("#[tokio::test]"),
         "Wrong attribute item span"

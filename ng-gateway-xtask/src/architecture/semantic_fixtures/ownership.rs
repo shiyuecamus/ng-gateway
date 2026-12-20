@@ -1,6 +1,11 @@
 //! Independent checks for function ownership, coercions and repository boundaries.
-use super::{cases, function, rows, text, token, Fixture, Query};
+use super::{cases, rows, token, Fixture, Functions, Query};
+use crate::architecture::{
+    function_policy::{self, Association, Body, Construction, MultipleInputs, UnaryUse},
+    semantic_receipt::{Callee, Span},
+};
 use anyhow::{ensure, Context, Result as AnyhowResult};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeSet,
@@ -19,67 +24,76 @@ pub(super) enum FunctionRule {
     Conversion,
 }
 
-fn owner(work: &Path, core: &Path, label: &Value) -> AnyhowResult<PathBuf> {
-    match label.as_str() {
-        Some("factory-owner" | "unary-owner") => Ok(work.join(FILE)),
-        Some("foreign-owner") => Ok(work.join("foreign/src/lib.rs")),
-        Some("core") => Ok(core.to_owned()),
-        _ => anyhow::bail!("Unknown fixture crate"),
+fn owner(work: &Path, core: &Path, label: &str, role: FunctionRule) -> AnyhowResult<PathBuf> {
+    match (label, role) {
+        ("factory-owner", FunctionRule::Factory) | ("unary-owner", FunctionRule::Unary) => {
+            Ok(work.join(FILE))
+        }
+        ("foreign-owner", _) => Ok(work.join("foreign/src/lib.rs")),
+        ("core", _) => Ok(core.to_owned()),
+        _ => anyhow::bail!("Unknown fixture crate {label}"),
     }
 }
 
-/// Cross-check every reported mutation against its original assignment or borrow site.
-fn mutations(work: &Path, source: &str, row: &Value, expected: &Value) -> AnyhowResult<()> {
-    let fact = &row["multiple_inputs"];
+#[derive(Deserialize)]
+struct Mutations<'a> {
+    #[serde(borrow)]
+    mutation: Vec<(usize, &'a str, usize, usize, usize)>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    constructed: Option<&'a str>,
+}
+
+/// Validate the authored span and actual assignment, method or exclusive argument.
+fn mutations(
+    file: &Path,
+    source: &str,
+    span: Span,
+    facts: &MultipleInputs,
+    expected: Mutations<'_>,
+) -> AnyhowResult<()> {
+    facts.verify(span, source)?;
     ensure!(
-        fact["parameter_count"].as_u64().is_some_and(|n| n >= 2),
-        "Expected multiple operands"
+        expected.mutation.len() == facts.mutations.len(),
+        "Wrong mutation count"
     );
-    let mut writes = Vec::new();
-    for entry in rows(fact, "mutations")? {
-        let operand = &entry["operand"];
+    for (entry, (index, name, assignments, calls, arguments)) in
+        facts.mutations.iter().zip(expected.mutation)
+    {
         ensure!(
-            operand["crate_root"] == json!(work.join(FILE)),
-            "Mutated a foreign operand"
+            entry.index == index
+                && entry.operand.crate_root == file
+                && entry.operand.definition == name,
+            "Wrong ordered mutation owners"
         );
-        let mut summary = vec![entry["index"].clone(), operand["definition"].clone()];
-        for (field, fragment) in [
-            ("assignments", "committed = next"),
-            ("exclusive_calls", ".commit("),
-            ("exclusive_arguments", "journal"),
+        for (spans, count, fragment) in [
+            (&entry.assignments, assignments, "committed = next"),
+            (&entry.exclusive_calls, calls, ".commit("),
+            (&entry.exclusive_arguments, arguments, "journal"),
         ] {
-            let spans = rows(entry, field)?;
-            for span in spans {
-                ensure!(
-                    text(source, span)?.contains(fragment),
-                    "Wrong {field} operand location"
-                );
-            }
-            summary.push(json!(spans.len()));
+            ensure!(
+                spans.len() == count
+                    && spans.iter().all(|site| source
+                        .get(site.start..site.end)
+                        .is_some_and(|text| text.contains(fragment))),
+                "Wrong operand mutation site"
+            );
         }
-        writes.push(summary);
     }
-    ensure!(
-        json!(writes) == expected["mutation"],
-        "Wrong ordered mutation owners"
-    );
-    let constructed = if expected["constructed"].is_null() {
-        Value::Null
-    } else {
-        json!({"definition":expected["constructed"],"crate_root":work.join(FILE)})
-    };
-    ensure!(fact["constructed"] == constructed, "Wrong constructed type");
-    if expected["function"] == "read_state" {
-        let callee = &row["body"]["callee"];
-        ensure!(
-            callee["definition"] == "bool::then_some"
-                && callee["crate_root"]
-                    .as_str()
-                    .is_some_and(|p| p.ends_with("/core/src/lib.rs")),
-            "Wrong standard conversion method"
-        );
+    match (&facts.constructed, expected.constructed) {
+        (None, None) => Ok(()),
+        (Some(item), Some(name)) if item.definition == name && item.crate_root == file => Ok(()),
+        _ => anyhow::bail!("Wrong constructed type"),
     }
-    Ok(())
+}
+
+#[derive(Deserialize)]
+struct Conversion<'a> {
+    builtin: bool,
+    #[serde(default)]
+    required_trait_member: bool,
+    positional: bool,
+    adjusted_return: bool,
+    callee: &'a str,
 }
 
 pub(super) fn functions(f: &Fixture<'_>, rule: FunctionRule) -> AnyhowResult<()> {
@@ -92,23 +106,27 @@ pub(super) fn functions(f: &Fixture<'_>, rule: FunctionRule) -> AnyhowResult<()>
     f.behavior(behavior)?;
     let expected: Vec<Value> = serde_json::from_value(f.expected()?)?;
     let source = f.source(FILE)?;
-    let association = if matches!(rule, FunctionRule::Factory) {
+    let syntax = Functions::read(&source)?;
+    let field = if matches!(rule, FunctionRule::Factory) {
         "owner"
     } else {
         "association"
     };
-    let mut queries = expected
-        .iter()
-        .map(|case| {
-            function(
-                &source,
-                case["function"]
-                    .as_str()
-                    .context("Missing fixture function")?,
-                matches!(case[association].as_str(), Some("trait" | "inherent")),
-            )
-        })
-        .collect::<AnyhowResult<Vec<_>>>()?;
+    let mut queries = Vec::with_capacity(expected.len());
+    let mut selectors = Vec::with_capacity(expected.len());
+    let mut names = BTreeSet::new();
+    for case in &expected {
+        let name = <&str>::deserialize(&case["function"])?;
+        let association = Association::deserialize(&case[field])?;
+        ensure!(names.insert(name), "Repeated fixture function {name}");
+        queries.push(syntax.query(
+            name,
+            association != Association::Free,
+            Query::InspectFunctionBody,
+        )?);
+        selectors.push((name, association, case));
+    }
+    ensure!(!selectors.is_empty(), "Empty ownership fixture");
     if matches!(rule, FunctionRule::Factory) {
         let (authored, _) = source
             .split_once("#[cfg(test)]")
@@ -121,74 +139,115 @@ pub(super) fn functions(f: &Fixture<'_>, rule: FunctionRule) -> AnyhowResult<()>
     let core = PathBuf::from(f.command("rustc", &["--print", "sysroot"], 30)?.trim())
         .canonicalize()?
         .join("lib/rustlib/src/rust/library/core/src/lib.rs");
-    for (row, case) in results.iter().zip(&expected) {
-        let leaf = row["definition"]
-            .as_str()
-            .and_then(|s| s.rsplit("::").next())
-            .context("No function definition")?;
+    let file = f.workspace.join(FILE);
+    let (answers, constructors) = results
+        .split_at_checked(selectors.len())
+        .context("Incomplete owner queries")?;
+    for (row, (name, kind, case)) in answers.iter().zip(selectors) {
+        let function_policy::Query::FunctionBody {
+            span,
+            crate_root,
+            definition,
+            association,
+            body_crate_root,
+            required_trait_member,
+            factory,
+            unary,
+            multiple_inputs,
+            body,
+            ..
+        } = function_policy::Query::deserialize(row)?;
         ensure!(
-            case["function"] == leaf && row["association"] == case[association],
-            "Wrong function context for {leaf}"
+            definition.rsplit("::").next() == Some(name)
+                && association == kind
+                && crate_root == file
+                && body_crate_root.as_ref().is_none_or(|path| path == &file),
+            "Wrong function context for {name}"
         );
         match rule {
             FunctionRule::Factory => {
-                let fact = &row["factory"];
+                let fact = factory.context("Missing factory observation")?;
                 ensure!(
-                    fact["construction"] == case["body"],
-                    "Factory body differs for {leaf}"
+                    fact.construction == Construction::deserialize(&case["body"])?,
+                    "Factory body differs for {name}"
                 );
-                if case["return"].is_null() {
-                    ensure!(
-                        fact.get("returns") == Some(&Value::Null),
+                let returns = case
+                    .get("return")
+                    .context("Missing factory return expectation")?;
+                let expected_owner = case.get("crate").context("Missing factory owner")?;
+                match fact.returns {
+                    None => ensure!(
+                        returns.is_null() && expected_owner.is_null(),
                         "Unexpected factory return type"
-                    );
-                } else {
-                    let file = owner(&f.workspace, &core, &case["crate"])?;
-                    ensure!(
-                        fact["returns"]["definition"] == case["return"]
-                            && fact["returns"]["crate_root"] == json!(file),
-                        "Wrong factory return owner: {leaf}"
-                    );
+                    ),
+                    Some(ty) => ensure!(
+                        ty.definition == <&str>::deserialize(returns)?
+                            && ty.crate_root
+                                == owner(
+                                    &f.workspace,
+                                    &core,
+                                    <&str>::deserialize(expected_owner)?,
+                                    rule
+                                )?,
+                        "Wrong factory return owner: {name}"
+                    ),
                 }
             }
             FunctionRule::Unary => {
-                let fact = &row["unary"];
-                let file = owner(&f.workspace, &core, &case["crate"])?;
+                let fact = unary.context("Missing unary observation")?;
                 ensure!(
-                    fact["usage"] == case["usage"]
-                        && fact["operand"]["definition"] == case["operand"]
-                        && fact["operand"]["crate_root"] == json!(file),
-                    "Wrong unary operand: {leaf}"
+                    fact.usage == UnaryUse::deserialize(&case["usage"])?
+                        && fact.operand.definition == <&str>::deserialize(&case["operand"])?
+                        && fact.operand.crate_root
+                            == owner(
+                                &f.workspace,
+                                &core,
+                                <&str>::deserialize(&case["crate"])?,
+                                rule
+                            )?,
+                    "Wrong unary operand: {name}"
                 );
             }
-            FunctionRule::Multiple => mutations(&f.workspace, &source, row, case)?,
+            FunctionRule::Multiple => {
+                mutations(
+                    &file,
+                    &source,
+                    span,
+                    &multiple_inputs.context("Missing multiple-input observations")?,
+                    Mutations::deserialize(case)?,
+                )?;
+                if name == "read_state" {
+                    ensure!(
+                        matches!(body,Body::SingleTailCall{callee:Callee::Function{crate_root,definition},..}
+                        if definition=="bool::then_some" && crate_root==core),
+                        "Wrong standard conversion method"
+                    );
+                }
+            }
             FunctionRule::Conversion => {
-                let body = &row["body"];
-                let file = if case["builtin"] == true {
-                    core.clone()
-                } else {
-                    f.workspace.join(FILE)
-                };
+                let contract = Conversion::deserialize(case)?;
+                let origin = if contract.builtin { &core } else { &file };
                 ensure!(
-                    row["required_trait_member"]
-                        == case["required_trait_member"].as_bool().unwrap_or(false)
-                        && body["kind"] == "single_tail_call"
-                        && body["positional_parameters"] == case["positional"]
-                        && body["return_adjusted"] == case["adjusted_return"]
-                        && body["callee"]["definition"] == case["callee"]
-                        && body["callee"]["crate_root"] == json!(file),
-                    "Wrong conversion or result coercion: {leaf}"
+                    required_trait_member == contract.required_trait_member
+                        && matches!(body,Body::SingleTailCall{callee:Callee::Function{crate_root,definition},
+                        positional_parameters,return_adjusted,..} if positional_parameters==contract.positional
+                            && return_adjusted==contract.adjusted_return && definition==contract.callee && &crate_root==origin),
+                    "Wrong conversion or result coercion: {name}"
                 );
             }
         }
     }
     if matches!(rule, FunctionRule::Factory) {
-        let end = expected.len();
+        let [variant, tuple] = constructors else {
+            anyhow::bail!("Incomplete constructor observations")
+        };
         ensure!(
-            results[end]["callee"]["kind"] == "tuple_enum_variant"
-                && results[end + 1]["callee"]["kind"] == "tuple_constructor",
+            matches!(Callee::deserialize(&variant["callee"])?,Callee::TupleEnumVariant{_owner,..} if _owner==file)
+                && matches!(Callee::deserialize(&tuple["callee"])?,Callee::TupleConstructor{crate_root,..} if crate_root==file),
             "Wrong constructor classification"
         );
+    } else {
+        ensure!(constructors.is_empty(), "Unselected ownership response");
     }
     Ok(())
 }

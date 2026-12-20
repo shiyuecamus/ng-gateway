@@ -84,16 +84,17 @@ fn cohort(begin: u64, failed: bool) -> Value {
                 }
                 raw["terminal.json"] = stamp["terminal_sha256"].clone();
                 json!({"state":"FAILED","exit_code":0,"detail":COLLECTOR_FAILURE,"execution":stamp,
+                    "ingress_sha256":raw["ingress.tsv"], "broker_sha256":hash(3),"dirty_sha256":hash(4),
                     "source_sha256":"079e2026862408a500e9764b23f5524ee31be86fed53627731fd6c3226681975",
                     "collectors":{"success":8,"failed":1,"timeout":0,"scrapes_sha256":{"start":hash(6),"end":hash(7)}},
                     "real_modbus_reads":[{"reads":99,"trace_sha256":hash(8)}],"raw_sha256":raw})
             } else {
-                json!({"state":"PASSED","exit_code":0,"execution":stamp,"ingress_sha256":hash(2),"broker_sha256":hash(3)})
+                json!({"state":"PASSED","exit_code":0,"execution":stamp,"ingress_sha256":hash(2),"broker_sha256":hash(3),"dirty_sha256":hash(4)})
             };
             results[role.name()] = content;
             now += 30;
         }
-        pairs.push(json!({"pair":i,"attempt":1,"order":order,"results":results}));
+        pairs.push(json!({"pair":i,"attempt":1,"order":order,"thermal_match":!failed||i!=2,"results":results}));
     }
     json!({"scope":"fixed_dirty","points":1000,"changed":100,"pairs":pairs,"baseline_variant":"baseline","complete":!failed,"thermally_matched_pairs":if failed{1}else{5}})
 }
@@ -104,7 +105,7 @@ fn only_an_isolated_baseline_fault_allows_a_new_complete_lifecycle_cohort() -> A
     let row = json!({"complete":false,"observations":[prior,{"complete":true}]});
     let fresh = cohort(500, false);
     let rejected = failed_coordinate(&row)?;
-    disjoint(rejected, &fresh, 200)?;
+    disjoint(&rejected, &fresh, 200)?;
     let rejects =
         |item: Value| failed_coordinate(&json!({"complete":false,"observations":[item]})).is_err();
     for (key, value) in [
@@ -127,20 +128,33 @@ fn only_an_isolated_baseline_fault_allows_a_new_complete_lifecycle_cohort() -> A
         let mut borrowed = fresh.clone();
         borrowed["pairs"][4]["results"][key]["ingress_sha256"] =
             prior["pairs"][0]["results"][key]["ingress_sha256"].clone();
-        assert!(disjoint(&prior, &borrowed, 200).is_err());
+        assert!(disjoint(&rejected, &borrowed, 200).is_err());
         let mut missing = fresh.clone();
         missing["pairs"][1]["results"][key].take();
-        assert!(disjoint(&prior, &missing, 200).is_err());
+        assert!(disjoint(&rejected, &missing, 200).is_err());
     }
     let mut wrong = prior.clone();
     wrong["pairs"][1]["results"]["baseline"]["collectors"]["failed"] = json!(0);
     assert!(rejects(wrong));
+    let mut borrowed = fresh.clone();
+    borrowed["pairs"][1]["results"]["third"] = borrowed["pairs"][1]["results"]["candidate"].clone();
+    assert!(
+        disjoint(&rejected, &borrowed, 200).is_err(),
+        "A new role escaped the recovery roster"
+    );
+    let mut wrong = prior.clone();
+    wrong["pairs"][0]["results"]["baseline"]["ingress_sha256"] =
+        wrong["pairs"][0]["results"]["candidate"]["broker_sha256"].clone();
+    assert!(rejects(wrong), "Reused traces reached the recovery path");
+    let mut extra = prior.clone();
+    extra["resumption"] = json!(null);
+    assert!(rejects(extra));
     let mut partial = fresh.clone();
     partial["pairs"]
         .as_array_mut()
         .expect("Original five trials")
         .pop();
-    assert!(disjoint(&prior, &partial, 200).is_err());
-    assert!(disjoint(&prior, &fresh, 501).is_err());
+    assert!(disjoint(&rejected, &partial, 200).is_err());
+    assert!(disjoint(&rejected, &fresh, 501).is_err());
     Ok(())
 }

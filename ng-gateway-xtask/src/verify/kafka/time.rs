@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const FORMATS: [&str; 4] = ["envelope_json", "kv", "mapped_json", "timeseries_rows"];
 
 pub(in crate::verify) struct Reading {
+    pub(in crate::verify) freshness: Freshness,
     pub(in crate::verify) journey: String,
     pub(in crate::verify) role: Reference,
     pub(in crate::verify) args: Vec<String>,
@@ -206,7 +207,7 @@ impl Message {
 
 /// Inspect every original transport coordinate. Preserve a full witnessed message per topic.
 pub(in crate::verify) fn compact(raw: Value, args: &[String]) -> AnyhowResult<Value> {
-    let freshness = args.get(2).context("Missing consumer state")?;
+    let freshness = Freshness::try_from(args.get(2).context("Missing consumer state")?.as_str())?;
     let mut data: Observation = serde_json::from_value(raw)?;
     ensure!(
         (1..=512).contains(&data.records.len())
@@ -231,7 +232,7 @@ pub(in crate::verify) fn compact(raw: Value, args: &[String]) -> AnyhowResult<Va
         );
         let body = sample(&message.body)?;
         if body["pointKey"] == "steady-value"
-            && body["freshness"] == *freshness
+            && Freshness::deserialize(&body["freshness"]).is_ok_and(|seen| seen == freshness)
             && witnessed.insert(message.topic.clone())
         {
             selected.push(message);
@@ -264,43 +265,198 @@ fn field_time(sample: &Value, name: &str) -> AnyhowResult<i64> {
     )
 }
 
+/// These are the two independently selected time journeys, not general protocol defaults.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(in crate::verify) enum ClockSource {
+    Modbus,
+    Iec104,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Ord, PartialOrd)]
+#[serde(try_from = "&str")]
+pub(in crate::verify) enum Freshness {
+    Current,
+    Stale,
+}
+
+impl TryFrom<&str> for Freshness {
+    type Error = anyhow::Error;
+
+    fn try_from(raw: &str) -> AnyhowResult<Self> {
+        match raw {
+            "current" => Ok(Self::Current),
+            "stale" => Ok(Self::Stale),
+            _ => anyhow::bail!("Unknown observed sample phase"),
+        }
+    }
+}
+
+#[derive(Deserialize, Eq, PartialEq)]
+#[serde(variant_identifier, rename_all = "camelCase")]
+enum Availability {
+    NotProvided,
+    Provided,
+}
+
+#[derive(Deserialize, Eq, PartialEq)]
+#[serde(variant_identifier, rename_all = "camelCase")]
+enum Origin {
+    Source,
+    GatewayReceived,
+    GatewayStateChanged,
+}
+
+#[derive(Deserialize, Eq, PartialEq)]
+#[serde(variant_identifier, rename_all = "camelCase")]
+enum Update {
+    Observation,
+    Freshness,
+}
+
+#[derive(Deserialize, Eq, PartialEq)]
+#[serde(variant_identifier, rename_all = "camelCase")]
+enum Validity {
+    Unknown,
+    Good,
+}
+
+#[derive(Deserialize)]
+struct Quality {
+    validity: Validity,
+}
+
+#[derive(Deserialize, Eq, PartialEq)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+enum Fallback {
+    Unavailable { status: Availability },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Stamp<'a> {
+    origin: Origin,
+    time: &'a str,
+    #[serde(deserialize_with = "Option::deserialize")]
+    fallback: Option<Fallback>,
+}
+
+/// The broker and the UA metadata property expose the same clock evidence.
+/// Transport-specific fields are checked only at their respective boundaries.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(in crate::verify) struct Sample<'a> {
+    pub(in crate::verify) freshness: Freshness,
+    source_quality: Quality,
+    source_time_status: Availability,
+    #[serde(borrow, deserialize_with = "Option::deserialize")]
+    source_time: Option<&'a str>,
+    received_time: &'a str,
+    state_changed_at: &'a str,
+    update_kind: Update,
+    #[serde(borrow)]
+    data_time: Stamp<'a>,
+}
+
+impl<'a> Sample<'a> {
+    fn read(raw: &'a Value, source: ClockSource) -> AnyhowResult<Self> {
+        let sample = Self::deserialize(raw)?;
+        match source {
+            ClockSource::Modbus => ensure!(
+                sample.source_time.is_none()
+                    && sample.source_time_status == Availability::NotProvided
+                    && sample.source_quality.validity == Validity::Unknown,
+                "Modbus sample invented a source clock or quality"
+            ),
+            ClockSource::Iec104 => ensure!(
+                sample.source_time == Some("2026-06-05T03:18:01.234Z")
+                    && sample.source_time_status == Availability::Provided
+                    && sample.source_quality.validity == Validity::Good,
+                "Changed IEC 104 source time or quality"
+            ),
+        }
+        let received = DateTime::parse_from_rfc3339(sample.received_time)?;
+        let changed = DateTime::parse_from_rfc3339(sample.state_changed_at)?;
+        let (origin, time, fallback) = match (sample.freshness, source) {
+            (Freshness::Stale, _) => {
+                ensure!(
+                    sample.update_kind == Update::Freshness && changed > received,
+                    "Unrelated stale time transition"
+                );
+                (Origin::GatewayStateChanged, changed, None)
+            }
+            (Freshness::Current, clock) => {
+                ensure!(
+                    sample.update_kind == Update::Observation && changed <= received,
+                    "Wrong current update"
+                );
+                match clock {
+                    ClockSource::Iec104 => (
+                        Origin::Source,
+                        DateTime::parse_from_rfc3339(
+                            sample.source_time.context("Missing IEC source time")?,
+                        )?,
+                        None,
+                    ),
+                    ClockSource::Modbus => (
+                        Origin::GatewayReceived,
+                        received,
+                        Some(Fallback::Unavailable {
+                            status: Availability::NotProvided,
+                        }),
+                    ),
+                }
+            }
+        };
+        let data = &sample.data_time;
+        ensure!(
+            data.origin == origin
+                && DateTime::parse_from_rfc3339(data.time)? == time
+                && data.fallback == fallback,
+            "Clock origin, fallback or timestamp mismatch"
+        );
+        Ok(sample)
+    }
+
+    pub(in crate::verify) fn publication(
+        raw: &'a Value,
+        source: ClockSource,
+    ) -> AnyhowResult<Self> {
+        ensure!(
+            raw["pointId"].as_u64().is_some_and(|n| n > 0)
+                && raw["pointKey"] == "steady-value"
+                && match source {
+                    ClockSource::Modbus => raw["value"].as_u64() == Some(10),
+                    ClockSource::Iec104 => raw["value"].as_bool() == Some(true),
+                },
+            "Wrong telemetry point or steady value"
+        );
+        Self::read(raw, source)
+    }
+
+    fn observed(&self, phase: Freshness, recovery: &Recovery) -> AnyhowResult<()> {
+        ensure!(
+            self.freshness == phase
+                && (phase != Freshness::Stale
+                    || self.state_changed_at == recovery.state_changed_at),
+            "Clock observation belongs to a different recovery"
+        );
+        Ok(())
+    }
+
+    pub(in crate::verify) fn timestamp_ms(&self) -> AnyhowResult<i64> {
+        instant(self.data_time.time)
+    }
+}
+
 fn check_data_time(
     sample: &Value,
-    state: &str,
+    state: Freshness,
     recovery: &Recovery,
-    protocol: &str,
-) -> AnyhowResult<()> {
-    let supplied = protocol == "iec104";
-    ensure!(
-        sample["pointId"].as_u64().is_some_and(|x| x > 0)
-            && sample["pointKey"] == "steady-value"
-            && sample["freshness"] == state
-            && sample["sourceTimeStatus"].is_string()
-            && sample.get("sourceTime").is_some_and(|s| if supplied {
-                s.is_string()
-            } else {
-                s.is_null()
-            }),
-        "Wrong telemetry clock owner"
-    );
-    let (origin, time) = match (state, supplied) {
-        ("stale", _) => {
-            ensure!(
-                sample["stateChangedAt"] == recovery.state_changed_at,
-                "Unrelated stale broker publication"
-            );
-            ("gatewayStateChanged", field_time(sample, "stateChangedAt")?)
-        }
-        ("current", true) => ("source", field_time(sample, "sourceTime")?),
-        ("current", false) => ("gatewayReceived", field_time(sample, "receivedTime")?),
-        _ => anyhow::bail!("Unknown time scenario"),
-    };
-    let data = &sample["dataTime"];
-    ensure!(
-        data["origin"] == origin && field_time(data, "time")? == time,
-        "Clock origin or timestamp mismatch"
-    );
-    Ok(())
+    source: ClockSource,
+) -> AnyhowResult<i64> {
+    let metadata = Sample::publication(sample, source)?;
+    metadata.observed(state, recovery)?;
+    metadata.timestamp_ms()
 }
 
 fn check_messages(
@@ -308,7 +464,7 @@ fn check_messages(
     broker: Broker,
     lease: &Lifecycle,
     recovery: &Recovery,
-    protocol: &str,
+    protocol: ClockSource,
 ) -> AnyhowResult<Vec<(String, String)>> {
     let data = Observation::deserialize(&read.payload)?;
     let name = match broker {
@@ -321,7 +477,7 @@ fn check_messages(
         arguments.len() == 3 + expected.len()
             && arguments[0] == name
             && arguments[1] == broker.endpoint(lease.identity.host_port)
-            && matches!(arguments[2].as_str(), "current" | "stale")
+            && Freshness::try_from(arguments[2].as_str())? == read.freshness
             && arguments[3..]
                 .iter()
                 .collect::<BTreeSet<_>>()
@@ -343,9 +499,8 @@ fn check_messages(
             "Unexpected or repeated topic witness"
         );
         let sample = sample(&message.body)?;
-        let state = &arguments[2];
-        check_data_time(sample, state, recovery, protocol)?;
-        if state == "stale" {
+        let time = check_data_time(sample, read.freshness, recovery, protocol)?;
+        if read.freshness == Freshness::Stale {
             ensure!(
                 message.observed_at_ms >= recovery.resumed_at,
                 "Stale sample predates recovery"
@@ -355,18 +510,15 @@ fn check_messages(
                 message.observed_at_ms < recovery.resumed_at,
                 "Current sample after recovery"
             );
-            if protocol == "iec104" {
+            if protocol == ClockSource::Iec104 {
                 ensure!(
-                    message.broker_time_ms > field_time(sample, "sourceTime")?,
+                    message.broker_time_ms > time,
                     "Producer substituted source time"
                 );
             }
         }
         if message.topic.ends_with("-timeseries_rows") {
-            ensure!(
-                sample["ts_ms"] == field_time(&sample["dataTime"], "time")?,
-                "Wrong time-series row"
-            );
+            ensure!(sample["ts_ms"] == time, "Wrong time-series row");
         } else if message.topic.ends_with("-mapped_json") {
             ensure!(
                 message.body["mapped"]["sourceTime"] == "1999-01-01T00:00:00Z"
@@ -387,7 +539,7 @@ fn check_messages(
     Ok(identities)
 }
 
-fn check_opcua(read: &Reading, recovery: &Recovery, protocol: &str) -> AnyhowResult<()> {
+fn check_opcua(read: &Reading, recovery: &Recovery, protocol: ClockSource) -> AnyhowResult<()> {
     let [endpoint, namespace, path, state] = read.args.as_slice() else {
         anyhow::bail!("OPC UA probe arguments")
     };
@@ -397,36 +549,33 @@ fn check_opcua(read: &Reading, recovery: &Recovery, protocol: &str) -> AnyhowRes
             .and_then(|v| v.strip_suffix('/'))
             .is_some_and(|p| p.parse::<u16>().is_ok_and(|n| n > 0))
             && namespace == "urn:ng:time:points"
-            && path == "time-semantics-native/Clock provenance oracle/steady-value",
+            && path == "time-semantics-native/Clock provenance oracle/steady-value"
+            && Freshness::try_from(state.as_str())? == read.freshness,
         "Wrong OPC UA time peer"
     );
     let ua = &read.payload;
-    let data = &ua["metadata"];
-    let stale = state == "stale";
-    ensure!(
-        data["freshness"] == *state && (state == "current" || stale) && ua["status"].is_u64(),
-        "Wrong independent OPC UA sample"
-    );
-    let server = if stale {
-        instant(&recovery.state_changed_at)?
-    } else {
-        field_time(data, "receivedTime")?
+    let measured = Sample::read(&ua["metadata"], protocol)?;
+    measured.observed(read.freshness, recovery)?;
+    // OPC UA Part 6 status values are independent of the JSON freshness indicator.
+    let (server, status) = match (read.freshness, protocol) {
+        (Freshness::Stale, _) => (measured.state_changed_at, 0x8031_0000u32), // BadNoCommunication
+        (Freshness::Current, ClockSource::Modbus) => (measured.received_time, 0x4000_0000), // Uncertain
+        (Freshness::Current, ClockSource::Iec104) => (measured.received_time, 0),           // Good
     };
     ensure!(
-        field_time(ua, "serverTimestamp")? == server,
-        "OPC UA server timestamp mismatch"
+        u32::deserialize(&ua["status"])? == status
+            && field_time(ua, "serverTimestamp")? == instant(server)?,
+        "OPC UA status or server timestamp mismatch"
     );
-    if protocol == "iec104" {
-        ensure!(
-            field_time(ua, "sourceTimestamp")? == field_time(data, "sourceTime")?,
+    match measured.source_time {
+        Some(time) => ensure!(
+            field_time(ua, "sourceTimestamp")? == instant(time)?,
             "OPC UA source timestamp mismatch"
-        );
-    } else {
-        ensure!(
-            ua.get("sourceTimestamp").is_some_and(Value::is_null)
-                && data.get("sourceTime").is_some_and(Value::is_null),
+        ),
+        None => ensure!(
+            ua.get("sourceTimestamp").is_some_and(Value::is_null),
             "Unexpected Modbus source clock"
-        );
+        ),
     }
     Ok(())
 }
@@ -456,14 +605,14 @@ pub(in crate::verify) fn review(
     leases.pulsar.check(Broker::Pulsar, &restarts)?;
     let mut by_journey = BTreeMap::new();
     for (id, recovery) in &restarts {
-        let protocol = if id == &leases.modbus {
-            "modbus"
+        let (protocol, title) = if id == &leases.modbus {
+            (ClockSource::Modbus, "native modbus ")
         } else {
             ensure!(
                 leases.iec104.as_ref() == Some(id),
                 "Unallocated reference topic"
             );
-            "iec104"
+            (ClockSource::Iec104, "native iec104 ")
         };
         let journey = &report["journeys"][&recovery.journey];
         ensure!(
@@ -474,7 +623,7 @@ pub(in crate::verify) fn review(
                 && instant(&recovery.state_changed_at)? < recovery.resumed_at
                 && journey["title"]
                     .as_str()
-                    .is_some_and(|t| t.starts_with(&format!("native {protocol} ")))
+                    .is_some_and(|t| t.starts_with(title))
                 && by_journey
                     .insert(&recovery.journey, (recovery, protocol))
                     .is_none(),
@@ -503,4 +652,100 @@ pub(in crate::verify) fn review(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        check_data_time, check_opcua, ClockSource, Freshness, Reading, Recovery, Reference,
+    };
+    use anyhow::{Context, Result as AnyhowResult};
+    use serde::Deserialize;
+    use serde_json::{json, Value};
+
+    #[test]
+    fn missing_source_time_cannot_impersonate_a_provided_or_stale_clock() -> AnyhowResult<()> {
+        let received = "2026-06-05T03:18:02.100Z";
+        let changed = "2026-06-05T03:19:05Z";
+        let recovery = Recovery::deserialize(
+            &json!({"run":"test","owner":"owner","journey":"clock","resumedAt":1800000000000i64,"stateChangedAt":changed,"phases":{}}),
+        )?;
+        let row = json!({"pointId":1,"pointKey":"steady-value","value":10,"freshness":"current","updateKind":"observation",
+            "sourceTime":null,"sourceTimeStatus":"notProvided","receivedTime":received,"stateChangedAt":received,
+            "sourceQuality":{"validity":"unknown"},"dataTime":{"origin":"gatewayReceived","time":received,
+            "fallback":{"kind":"unavailable","status":"notProvided"}}});
+        check_data_time(&row, Freshness::Current, &recovery, ClockSource::Modbus)?;
+        let mut accepted = Vec::new();
+        for (field, value) in [
+            ("/sourceTimeStatus", json!("provided")),
+            ("/sourceTimeStatus", json!("unregistered")),
+            ("/sourceQuality/validity", json!("good")),
+            ("/dataTime/fallback", Value::Null),
+            ("/dataTime/fallback/status", json!("notBound")),
+            ("/value", json!(0)),
+            ("/updateKind", json!("freshness")),
+        ] {
+            let mut altered = row.clone();
+            *altered.pointer_mut(field).context("No clock field")? = value;
+            if check_data_time(&altered, Freshness::Current, &recovery, ClockSource::Modbus).is_ok()
+            {
+                accepted.push(field);
+            }
+        }
+        let mut ua = Reading {
+            freshness: Freshness::Current,
+            journey: "clock".into(),
+            role: Reference::OpcuaTime,
+            version: Value::Null,
+            args: [
+                "opc.tcp://127.0.0.1:9000/",
+                "urn:ng:time:points",
+                "time-semantics-native/Clock provenance oracle/steady-value",
+                "current",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            payload: json!({"metadata":row,"status":0x4000_0000,"serverTimestamp":received,"sourceTimestamp":null}),
+        };
+        check_opcua(&ua, &recovery, ClockSource::Modbus)?;
+        ua.payload["status"] = json!(0);
+        if check_opcua(&ua, &recovery, ClockSource::Modbus).is_ok() {
+            accepted.push("status");
+        }
+        let source = "2026-06-05T03:18:01.234Z";
+        let mut timed = row.clone();
+        timed["value"] = json!(true);
+        timed["sourceTime"] = json!(source);
+        timed["sourceTimeStatus"] = json!("provided");
+        timed["sourceQuality"]["validity"] = json!("good");
+        timed["dataTime"] = json!({"origin":"source","time":source,"fallback":null});
+        check_data_time(&timed, Freshness::Current, &recovery, ClockSource::Iec104)?;
+        ua.payload["metadata"] = timed.clone();
+        ua.payload["sourceTimestamp"] = json!(source);
+        check_opcua(&ua, &recovery, ClockSource::Iec104)?;
+        for (clock, mut stale) in [(ClockSource::Iec104, timed), (ClockSource::Modbus, row)] {
+            stale["freshness"] = json!("stale");
+            stale["updateKind"] = json!("freshness");
+            stale["stateChangedAt"] = json!(changed);
+            stale["dataTime"] =
+                json!({"time":changed,"origin":"gatewayStateChanged","fallback":null});
+            check_data_time(&stale, Freshness::Stale, &recovery, clock)?;
+            ua.args[3] = "stale".to_owned();
+            ua.freshness = Freshness::Stale;
+            ua.payload = json!({"metadata":stale,"status":0x8031_0000u32,"serverTimestamp":changed,"sourceTimestamp":stale["sourceTime"]});
+            check_opcua(&ua, &recovery, clock)?;
+            ua.payload["serverTimestamp"] = json!(received);
+            assert!(check_opcua(&ua, &recovery, clock).is_err());
+            stale["dataTime"]
+                .as_object_mut()
+                .context("No stamp")?
+                .remove("fallback");
+            assert!(check_data_time(&stale, Freshness::Stale, &recovery, clock).is_err());
+        }
+        assert!(
+            accepted.is_empty(),
+            "Accepted contradictory clocks: {accepted:?}"
+        );
+        Ok(())
+    }
 }

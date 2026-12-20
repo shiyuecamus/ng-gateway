@@ -60,11 +60,17 @@ const MEASUREMENT_NS: u64 = 20 * SECOND;
 /// Function code 03 can return at most 125 holding registers in one response.
 const HOLDING_REGISTERS_PER_READ: u32 = 125;
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Ord, PartialOrd)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Ord, PartialOrd)]
+#[serde(variant_identifier, rename_all = "snake_case")]
 pub(super) enum Role {
     Baseline,
     Candidate,
+}
+
+impl serde::Serialize for Role {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
 }
 
 impl Role {

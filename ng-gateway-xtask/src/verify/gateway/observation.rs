@@ -13,10 +13,11 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 #[derive(Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-enum State {
+#[serde(variant_identifier, rename_all = "SCREAMING_SNAKE_CASE")]
+pub(super) enum State {
     Passed,
     Observed,
+    Failed,
 }
 
 /// Every workload has its own remaining protocol. Only this envelope is shared.

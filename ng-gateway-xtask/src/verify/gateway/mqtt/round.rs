@@ -15,6 +15,7 @@ use crate::verify::{
         trials::{self, Physical},
         windows, Role, Window,
     },
+    system::Revision,
     terminal::{ProcessFacts, TerminalState},
     Comparison,
 };
@@ -58,7 +59,7 @@ impl Round<'_> {
         );
         let plan = self.schedule(dir, &ready)?;
         let server = &original["mqtt"]["server"];
-        let terminal = trials::read_terminal(self.physical.root, dir, &plan)?;
+        let (_, terminal) = trials::read_terminal(self.physical.root, dir, &plan)?;
         let relay = read_json(&dir.join("relay-terminal.json"))?;
         let subscriber = read_json(&dir.join("subscriber-terminal.json"))?;
         let observed = inspect(
@@ -87,8 +88,8 @@ impl Round<'_> {
         broker: Value,
         seen: &mut TraceSet,
     ) -> AnyhowResult<Value> {
-        let terminal = trials::read_terminal(self.physical.root, dir, plan)?;
-        let mut sample = if terminal["state"] == "PASSED" {
+        let (state, terminal) = trials::read_terminal(self.physical.root, dir, plan)?;
+        let mut sample = if state == TerminalState::Passed {
             let report = Physical::read_output(&dir.join("output"), plan)?;
             self.workload
                 .sample(dir, suite, plan, &report, self.physical.window, seen)?
@@ -106,7 +107,7 @@ impl Round<'_> {
         sample["execution"] = trials::interval(dir, &terminal)?;
         sample["actor"] = json!(ProcessFacts::deserialize(&terminal)?);
         sample["mqtt"] = broker;
-        if sample["state"] == "PASSED" {
+        if TerminalState::deserialize(&sample["state"])? == TerminalState::Passed {
             self.workload.check_traffic(&sample)?;
         }
         windows::reduce(&mut sample)?;
@@ -116,7 +117,7 @@ impl Round<'_> {
 
 fn silence(dir: &Path, suite: Comparison, shape: Shape, plan: &Value) -> AnyhowResult<Value> {
     ensure!(
-        plan["role"] == "baseline"
+        Role::deserialize(&plan["role"])? == Role::Baseline
             && plan["source_sha256"] == NATIVE_WAIT_SOURCE
             && Admission::for_shape(suite, shape) == Some(Admission::Silence)
             && plan["channels"].as_array().is_some_and(|r| r.len() == 1)
@@ -137,16 +138,14 @@ fn silence(dir: &Path, suite: Comparison, shape: Shape, plan: &Value) -> AnyhowR
         .iter()
         .map(|d| d["id"].as_u64().context("No device"))
         .collect::<AnyhowResult<BTreeSet<_>>>()?;
+    Revision::channel(&channel["current"])?;
     ensure!(
         roster.len() == 10
             && devices.len() == 10
             && actual.len() == 10
             && !actual.contains(&0)
             && actual == devices.into_iter().collect()
-            && channel["workbook_sha256"] == plan["channels"][0]["sha256"]
-            && channel["current"]["state"] == "active"
-            && trials::count(&channel["current"]["appliedRevision"])? > 0
-            && channel["current"]["appliedRevision"] == channel["current"]["desiredRevision"],
+            && channel["workbook_sha256"] == plan["channels"][0]["sha256"],
         "Baseline stall lost the installed workload"
     );
     admission::collect(&output, &BTreeSet::from([id]), Counters::Silence)

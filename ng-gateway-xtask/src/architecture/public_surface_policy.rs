@@ -3,6 +3,7 @@
 use super::{
     semantic_receipt::{Assembly, Receipt},
     workspace::Workspace,
+    Severity,
 };
 use crate::architecture::dependency_graph::Report as DependencyGraphReport;
 use anyhow::{ensure, Context, Result as AnyhowResult};
@@ -87,7 +88,7 @@ enum Role {
 #[derive(Serialize)]
 struct Finding {
     rule_id: &'static str,
-    severity: &'static str,
+    severity: Severity,
     package: &'static str,
     item: String,
     slot: String,
@@ -97,6 +98,11 @@ struct Finding {
 }
 
 impl Report {
+    /// Only active diagnostics contribute to the independent family inventory.
+    pub(super) fn diagnostics(&self) -> impl Iterator<Item = (&'static str, Severity)> + '_ {
+        self.findings.iter().map(|row| (row.rule_id, row.severity))
+    }
+
     /// Bind prepared semantic inputs to the live source and Cargo role before use.
     pub(super) fn read(
         root: &Path,
@@ -183,7 +189,7 @@ impl Report {
             {
                 self.findings.push(Finding {
                     rule_id: "AR002",
-                    severity: "hard",
+                    severity: Severity::Hard,
                     package: role.package(),
                     item: slot.definition.clone(),
                     slot: "public_item".to_owned(),
@@ -207,7 +213,7 @@ impl Report {
                 };
                 self.findings.push(Finding {
                     rule_id: rule,
-                    severity: "hard",
+                    severity: Severity::Hard,
                     package: role.package(),
                     item: slot.definition.clone(),
                     slot: slot.slot.clone(),

@@ -162,11 +162,11 @@ pub(crate) fn decode<T: DeserializeOwned>(stream: impl Read) -> AnyhowResult<T> 
     Ok(serde_json::from_value(value)?)
 }
 
-const MAX_BYTES: u64 = 64 * 1024 * 1024;
+pub(super) const MAX_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ROW: u64 = 1024 * 1024;
 
 /// Pin a bounded regular file. Never block on a substituted FIFO or follow a link.
-fn open_input(path: &Path, limit: u64) -> AnyhowResult<(File, Metadata)> {
+pub(crate) fn open_input(path: &Path, limit: u64) -> AnyhowResult<(File, Metadata)> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -182,7 +182,7 @@ fn open_input(path: &Path, limit: u64) -> AnyhowResult<(File, Metadata)> {
 }
 
 /// Reject a same-length replacement as well as an in-place write during streaming.
-fn unchanged(path: &Path, before: &Metadata) -> AnyhowResult<()> {
+pub(crate) fn unchanged(path: &Path, before: &Metadata) -> AnyhowResult<()> {
     let after = path.symlink_metadata()?;
     let identity = |m: &Metadata| {
         (
@@ -201,6 +201,29 @@ fn unchanged(path: &Path, before: &Metadata) -> AnyhowResult<()> {
         path.display()
     );
     Ok(())
+}
+
+/// Pin a regular file and hash exactly the bytes present at open, even during replay.
+pub(super) fn regular_digest(path: &Path, limit: u64) -> AnyhowResult<String> {
+    let (file, metadata) = open_input(path, limit)?;
+    let mut hash = Transcript::default();
+    let count = std::io::copy(&mut file.take(metadata.len()), &mut hash)?;
+    unchanged(path, &metadata)?;
+    ensure!(
+        count == metadata.len(),
+        "Truncated original {}",
+        path.display()
+    );
+    Ok(hash.finish())
+}
+
+/// Snapshot a small original once when approval and decoding must see the same bytes.
+pub(crate) fn bounded_bytes(path: &Path, limit: u64) -> AnyhowResult<Vec<u8>> {
+    let (mut file, metadata) = open_input(path, limit)?;
+    let mut bytes = vec![0; usize::try_from(metadata.len())?];
+    file.read_exact(&mut bytes)?;
+    unchanged(path, &metadata)?;
+    Ok(bytes)
 }
 
 /// Original manifest lines bind the portable file inventory to the externally selected UI.

@@ -1,10 +1,13 @@
 //! Match newly compiled first-party Cargo units to unique compiler invocations.
 use super::{Artifact, EXECUTABLE_NAME, RECEIPTS_ENV, REGISTRY_ENV, ROOT_ENV};
-use crate::verify::{
-    abi::digest,
-    cargo,
-    evidence::read_json,
-    execution::{CommandSpec, RunContext},
+use crate::{
+    architecture::lint_inputs::Suppression,
+    verify::{
+        abi::digest,
+        cargo,
+        evidence::{open_input, read_json, unchanged, Transcript},
+        execution::{CommandSpec, RunContext},
+    },
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::Deserialize;
@@ -12,8 +15,10 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env, fs,
-    os::unix::fs::MetadataExt,
+    env,
+    fs::{self, File, Metadata, OpenOptions},
+    io::{self, Read},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -38,8 +43,8 @@ pub(super) struct Receipt {
     pub(super) package_directory: PathBuf,
     pub(super) compiler: PathBuf,
     pub(super) crate_name: String,
-    crate_root: PathBuf,
-    crate_root_sha256: String,
+    pub(super) crate_root: PathBuf,
+    pub(super) crate_root_sha256: String,
     edition: String,
     crate_types: Vec<String>,
     target: Option<String>,
@@ -54,8 +59,8 @@ pub(super) struct Receipt {
     artifacts: Vec<Artifact>,
     lint_registry_sha256: String,
     pub(super) argument_file_sha256: Vec<String>,
-    pub(super) suppressions: Vec<Value>,
-    pub(super) clippy_suppressions: Vec<Value>,
+    pub(super) suppressions: Vec<Suppression>,
+    pub(super) clippy_suppressions: Vec<Suppression>,
     pub(super) findings: Vec<String>,
 }
 
@@ -370,34 +375,79 @@ impl Receipt {
     }
 }
 
+/// A private compiler input is bound to its original file as well as its contents.
+/// An identical copy at another path can have different adjacent configuration.
+pub(super) struct Witness {
+    pub(super) path: PathBuf,
+    pub(super) sha256: String,
+    original: Metadata,
+}
+
+impl Witness {
+    fn capture(path: PathBuf, sha256: String) -> AnyhowResult<Self> {
+        let original = path.symlink_metadata()?;
+        let input = Self {
+            path,
+            sha256,
+            original,
+        };
+        input.verify()?;
+        Ok(input)
+    }
+
+    fn verify(&self) -> AnyhowResult<()> {
+        let check = || -> AnyhowResult<()> {
+            ensure!(self.path.canonicalize()? == self.path, "Redirected input");
+            let (file, current) = open_input(&self.path, self.original.len())?;
+            ensure!(
+                current.dev() == self.original.dev() && current.ino() == self.original.ino(),
+                "Replaced input"
+            );
+            let mut stream = Transcript::default();
+            let size = io::copy(&mut file.take(current.len()), &mut stream)?;
+            unchanged(&self.path, &self.original)?;
+            ensure!(
+                size == self.original.len() && stream.finish() == self.sha256,
+                "Changed input bytes"
+            );
+            Ok(())
+        };
+        check().with_context(|| format!("Compiler witness changed: {}", self.path.display()))
+    }
+}
+
 /// The same immutable compiler wrapper is shared by the host, native libraries and Clippy.
 pub(crate) struct Driver {
-    executable: PathBuf,
-    wrapper_hash: String,
-    registry: PathBuf,
-    registry_hash: String,
+    executable: Witness,
+    pub(super) registry: Witness,
 }
 
 impl Driver {
     pub(crate) fn prepare(root: &Path, dir: &Path, run: &RunContext) -> AnyhowResult<Self> {
+        ensure!(dir.canonicalize()? == dir, "Redirected compiler directory");
         let source = env::current_exe()?;
         let executable = dir.join(EXECUTABLE_NAME);
-        ensure!(!executable.try_exists()?, "Compiler witness already exists");
-        fs::copy(&source, &executable)?;
+        {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o700)
+                .open(&executable)
+                .context("Create private compiler witness")?;
+            io::copy(&mut File::open(&source)?, &mut file)?;
+        }
+        let executable = Witness::capture(executable, digest(&source)?)?;
         let mut lint = CommandSpec::tool("rustc", root, Duration::from_secs(30))?;
         lint.inherit(&["HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"]);
         lint.command().args(["-W", "help", "--color=never"]);
         let result = lint.run(run, &dir.join("lint-registry"), &[])?;
         result.require_success()?;
         let log = result.log.context("Missing rustc lint registry")?;
-        let driver = Self {
+        let registry = Witness::capture(log.path, log.sha256)?;
+        Ok(Self {
             executable,
-            wrapper_hash: digest(&source)?,
-            registry: log.path,
-            registry_hash: log.sha256,
-        };
-        driver.verify()?;
-        Ok(driver)
+            registry,
+        })
     }
 
     pub(crate) fn attach(
@@ -409,20 +459,16 @@ impl Driver {
         self.verify()?;
         fs::create_dir(dir)?;
         spec.command()
-            .env("RUSTC_WRAPPER", &self.executable)
+            .env("RUSTC_WRAPPER", &self.executable.path)
             .env(ROOT_ENV, root)
             .env(RECEIPTS_ENV, dir)
-            .env(REGISTRY_ENV, &self.registry);
+            .env(REGISTRY_ENV, &self.registry.path);
         Ok(())
     }
 
-    fn verify(&self) -> AnyhowResult<()> {
-        ensure!(
-            digest(&self.executable)? == self.wrapper_hash
-                && digest(&self.registry)? == self.registry_hash,
-            "Compiler witness or lint table changed"
-        );
-        Ok(())
+    pub(crate) fn verify(&self) -> AnyhowResult<()> {
+        self.executable.verify()?;
+        self.registry.verify()
     }
 
     pub(crate) fn reconcile(
@@ -432,20 +478,32 @@ impl Driver {
         receipts: &Path,
     ) -> AnyhowResult<Value> {
         self.verify()?;
-        let report = audit.verify(events, receipts, &self.registry)?;
+        let report = audit.verify(events, receipts, &self.registry.path)?;
         self.verify()?;
-        Ok(report)
+        Ok(
+            json!({"compiler":audit.compiler,"events_sha256":report.events_sha256,
+            "lint_registry_sha256":self.registry.sha256,"matched":report.receipts.len(),
+            "fresh_without_current_invocation":report.fresh,"matches_sha256":report.matches_sha256}),
+        )
     }
+}
+
+/// Matched receipts remain available to the fixture until its private directory retires.
+pub(super) struct Verified {
+    pub(super) receipts: BTreeMap<PathBuf, (String, Receipt)>,
+    pub(super) fresh: u64,
+    events_sha256: String,
+    matches_sha256: String,
 }
 
 impl Audit<'_> {
     /// A fresh Cargo artifact has no new invocation. It may not consume a retained compiler proof.
-    pub(crate) fn verify(
+    pub(super) fn verify(
         &self,
         events: &Path,
         directory: &Path,
         registry: &Path,
-    ) -> AnyhowResult<Value> {
+    ) -> AnyhowResult<Verified> {
         let raw_digest = digest(events)?;
         let lint_digest = digest(registry)?;
         let receipts = records(directory, &lint_digest)?;
@@ -554,10 +612,85 @@ impl Audit<'_> {
         for (path, (hash, _)) in &receipts {
             ensure!(digest(path)? == *hash, "Compiler receipt changed");
         }
-        Ok(
-            json!({"compiler":self.compiler,"events_sha256":raw_digest,"lint_registry_sha256":lint_digest,
-            "matched":matched.len(),"fresh_without_current_invocation":fresh,
-            "matches_sha256":hex::encode(Sha256::digest(serde_json::to_vec(&facts)?))}),
-        )
+        let matches_sha256 = hex::encode(Sha256::digest(serde_json::to_vec(&facts)?));
+        Ok(Verified {
+            receipts,
+            fresh,
+            events_sha256: raw_digest,
+            matches_sha256,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Audit, CommandSpec, Driver, RunContext, EXECUTABLE_NAME};
+    use anyhow::{ensure, Context, Result as AnyhowResult};
+    use std::{fs, os::unix::fs::symlink, time::Duration};
+
+    /// A command can use the captured pair again, but not interchangeable copies or links.
+    #[test]
+    fn compiler_and_lints_remain_the_original_pair_through_readback() -> AnyhowResult<()> {
+        let run = RunContext::install()?;
+        let mut accepted = Vec::new();
+        for input in [EXECUTABLE_NAME, "lint-registry.stdout"] {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path().canonicalize()?;
+            let driver = Driver::prepare(&root, &root, &run)?;
+            let path = root.join(input);
+            let mut command = CommandSpec::cargo(&root, Duration::from_secs(30))?;
+            driver.attach(&root, &root.join("issued"), &mut command)?;
+            driver.verify()?;
+            let saved = root.join("saved");
+            fs::rename(&path, &saved)?;
+            for fault in ["same contents", "different contents", "symlink"] {
+                match fault {
+                    "same contents" => {
+                        fs::copy(&saved, &path)?;
+                    }
+                    "different contents" => fs::write(&path, b"substituted")?,
+                    _ => symlink(&saved, &path)?,
+                }
+                let child = root.join(fault);
+                let mut spec = CommandSpec::cargo(&root, Duration::from_secs(30))?;
+                if driver.attach(&root, &child, &mut spec).is_ok() || child.try_exists()? {
+                    accepted.push((input, fault, "attach"));
+                }
+                let audit = Audit {
+                    workspace: &root,
+                    products: &root,
+                    intermediates: &root,
+                    compiler: "rustc",
+                };
+                let error = driver
+                    .reconcile(audit, &root.join("unopened"), &root.join("issued"))
+                    .err()
+                    .context("A substituted tool reached the event reader")?;
+                if !format!("{error:#}").contains("Compiler witness") {
+                    accepted.push((input, fault, "reconcile"));
+                }
+                fs::remove_file(&path)?;
+            }
+            temp.close()?;
+        }
+        ensure!(accepted.is_empty(), "Unbound audit inputs: {accepted:?}");
+        Ok(())
+    }
+
+    /// Exclusive creation must not follow a dangling link into another owner's path.
+    #[test]
+    fn compiler_preparation_never_writes_through_a_dangling_link() -> AnyhowResult<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let output = root.join("must-stay-absent");
+        symlink(&output, root.join(EXECUTABLE_NAME))?;
+        let run = RunContext::install()?;
+        let prepared = Driver::prepare(&root, &root, &run);
+        ensure!(
+            !output.try_exists()? && prepared.is_err(),
+            "Compiler witness escaped exclusive creation"
+        );
+        temp.close()?;
+        Ok(())
     }
 }

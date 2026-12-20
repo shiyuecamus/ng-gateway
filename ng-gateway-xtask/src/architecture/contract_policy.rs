@@ -6,6 +6,7 @@ use crate::verify::{
     compiler::{self, Stage},
     contracts,
     evidence::read_json,
+    terminal::TerminalState,
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
@@ -54,8 +55,9 @@ impl Report {
         let generated = codegen.join("report.json");
         let raw: Value = read_json(&generated)?;
         ensure!(
-            result["schema_codegen"]["state"] == "PASSED"
-                && raw["state"] == "PASSED"
+            TerminalState::deserialize(&result["schema_codegen"]["state"])?
+                == TerminalState::Passed
+                && TerminalState::deserialize(&raw["state"])? == TerminalState::Passed
                 && result["schema_codegen"]["roots"] == raw["roots"]
                 && result["schema_codegen"]["report_sha256"] == digest(&generated)?
                 && raw["inputs_sha256"]

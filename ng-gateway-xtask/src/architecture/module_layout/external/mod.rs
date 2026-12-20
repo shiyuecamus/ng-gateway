@@ -3,7 +3,7 @@ use super::{NonModuleSource, NonModuleState};
 use crate::{
     architecture::{
         authored::{
-            native_review::{self, CargoCase},
+            native_review::{CargoCase, Witnesses},
             Evidence,
         },
         semantic_receipt::checked_path,
@@ -48,7 +48,11 @@ fn inputs(
     Ok(verified)
 }
 
-fn identity(root: &Path, evidence: &Evidence<'_>) -> AnyhowResult<NonModuleSource> {
+fn identity(
+    root: &Path,
+    evidence: &Evidence<'_>,
+    witnesses: &Witnesses,
+) -> AnyhowResult<NonModuleSource> {
     let mut report = NonModuleSource {
         source: TEMPLATE.into(),
         kind: "runtime_rustc_template".into(),
@@ -71,9 +75,9 @@ fn identity(root: &Path, evidence: &Evidence<'_>) -> AnyhowResult<NonModuleSourc
         source: TEST.into(),
         case: CASE.into(),
     };
-    let mut tests = native_review::current_tests(root, Some(path))?;
-    let witness = tests
-        .remove(&key)
+    let witness = witnesses
+        .tests
+        .get(&key)
         .context("Missing both-role identity test")?;
     let executable = witness.executable.verified_path(root)?;
     let receipt = witness.terminal.verified_path(root)?;
@@ -124,14 +128,18 @@ fn identity(root: &Path, evidence: &Evidence<'_>) -> AnyhowResult<NonModuleSourc
         .iter()
         .map(|(file, hash)| (file.as_path(), hash.as_str()))
         .collect();
-    witness.verify(root, &native_review::current_compiler(root)?, &originals)?;
+    witness.verify(root, &witnesses.compiler, &originals)?;
     report.state = NonModuleState::CompilerEvidenceConfirmed;
     report.detail = "The selected native test loaded both roles and retired the fixture.".into();
     Ok(report)
 }
 
-pub(super) fn sources(root: &Path, evidence: &Evidence<'_>) -> AnyhowResult<Vec<NonModuleSource>> {
-    let mut classified = vec![identity(root, evidence)?];
+pub(super) fn sources(
+    root: &Path,
+    evidence: &Evidence<'_>,
+    witnesses: &Witnesses,
+) -> AnyhowResult<Vec<NonModuleSource>> {
+    let mut classified = vec![identity(root, evidence, witnesses)?];
     let checked = if let (Some(release), Some(directory)) = (evidence.release, evidence.contracts) {
         ensure!(
             directory.parent() == release.directory.parent()

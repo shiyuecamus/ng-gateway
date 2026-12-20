@@ -1,8 +1,9 @@
 //! Synthetic substitutions differ from genuine anonymous registry consumption.
-use super::{Archives, Consumer, Role, EXTERNAL, PACKAGES};
+use super::{Archives, Consumer, Role, Target, Unit, EXTERNAL, PACKAGES};
 use crate::verify::abi::digest;
 use anyhow::Result as AnyhowResult;
-use std::{collections::BTreeMap, fs, os::unix::fs::symlink};
+use serde_json::json;
+use std::{collections::BTreeMap, fs, os::unix::fs::symlink, path::Path};
 
 const INDEX: &str = "sparse+http://127.0.0.1:29167/";
 
@@ -112,6 +113,55 @@ ng-gateway-sdk = "=0.5.0"
         format!("{manifest}other={{path=\"../private\"}}\n"),
     ] {
         assert!(Role::Budget.manifest(&input, "0.5.0", true).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn cargo_consumer_must_be_a_fresh_local_release_library() -> AnyhowResult<()> {
+    for role in Role::ALL {
+        let root = Path::new("/source");
+        let package = role.package();
+        let id = format!("path+file:///source#{package}@0.1.0");
+        let graph = json!({"workspace_root":root,"target_directory":"/source/target","workspace_members":[id],
+            "packages":[{"id":id,"name":package,"version":"0.1.0","manifest_path":"/source/Cargo.toml","source":null}]});
+        let missing =
+            |graph: &serde_json::Value| Unit::select(role, root, Target::LinuxArm, graph).is_err();
+        let mut altered = graph.clone();
+        altered["packages"][0]["source"] = json!(EXTERNAL);
+        assert!(missing(&altered));
+        altered["packages"][0]
+            .as_object_mut()
+            .expect("package")
+            .remove("source");
+        assert!(missing(&altered));
+        for (target, extension) in [
+            (Target::LinuxArm, "so"),
+            (Target::LinuxIntel, "so"),
+            (Target::MacArm, "dylib"),
+        ] {
+            let unit = Unit::select(role, root, target, &graph)?;
+            let name = package.replace('-', "_");
+            let path = format!("/source/target/release/lib{name}.{extension}");
+            let event = json!({"reason":"compiler-artifact","package_id":id,"manifest_path":"/source/Cargo.toml","fresh":false,
+                "target":{"name":name,"kind":["cdylib"],"crate_types":["cdylib"],"src_path":"/source/src/lib.rs"},
+                "profile":{"test":false,"debug_assertions":false},"filenames":[path],"compiler_extension":true});
+            let (original, _) = unit.product(std::slice::from_ref(&event))?;
+            assert_eq!(original, Path::new(&path));
+            assert!(unit.product(&[event.clone(), event.clone()]).is_err());
+            for (field, other) in [
+                ("/fresh", json!(true)),
+                ("/profile/test", json!(true)),
+                ("/profile/debug_assertions", json!(true)),
+                ("/target/src_path", json!("/source/src/other.rs")),
+                ("/filenames", json!(["/other/library"])),
+                ("/package_id", json!("different")),
+            ] {
+                let mut forged = event.clone();
+                *forged.pointer_mut(field).expect("original input") = other;
+                assert!(unit.product(&[forged]).is_err(), "{field}");
+            }
+        }
     }
     Ok(())
 }

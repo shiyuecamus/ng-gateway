@@ -1,7 +1,10 @@
 //! Bind a prepared default-production semantic report to its live inputs.
 
 use super::{semantic_fixtures, workspace::git_paths};
-use crate::verify::evidence::{decode, read_json, valid_hash};
+use crate::verify::{
+    evidence::{decode, read_json, valid_hash},
+    terminal::TerminalState,
+};
 use anyhow::{bail, ensure, Context, Error as AnyhowError, Result as AnyhowResult};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
@@ -106,7 +109,7 @@ pub(super) struct Receipt<Query> {
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct Identity {
-    compiler_run_sha256: String,
+    pub(super) compiler_run_sha256: String,
     semantic_executable_sha256: String,
     source_manifest_sha256: String,
 }
@@ -120,7 +123,7 @@ struct QualificationTerminal {
     cwd: PathBuf,
     release: PathBuf,
     release_sha256: String,
-    state: String,
+    state: TerminalState,
     qualifications_sha256: String,
     sdk_use_sites_sha256: String,
 }
@@ -516,7 +519,7 @@ impl Assembly {
                 && terminal.owner == "architecture::semantic_fixtures::qualify"
                 && terminal.identity == run.identity
                 && terminal.cwd == root
-                && terminal.state == "PASSED"
+                && terminal.state == TerminalState::Passed
                 && [
                     QUALIFIER,
                     "ng-gateway-xtask/src/architecture/semantic_capture/mod.rs",

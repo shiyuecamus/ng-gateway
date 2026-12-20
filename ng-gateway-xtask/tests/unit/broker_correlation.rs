@@ -1,7 +1,13 @@
 //! The two real Mosquitto directions use independent packet identifier spaces.
-use super::{check_order, correlate, link, Event, Purpose};
-use crate::verify::broker::routing::{self, GATEWAY};
+use super::{application, check_order, correlate, link, Event, Purpose, Route};
+use crate::{
+    package::version::GatewayVersion,
+    verify::broker::routing::{self, GATEWAY},
+    workspace_root,
+};
 use anyhow::Result as AnyhowResult;
+use serde_json::{json, Value};
+use uuid::Uuid;
 
 const CONNECT:&str="1: New client connected from 127.0.0.1:31001 as ng-audit (p2, c1, k60).\n2: New client connected from 127.0.0.1:31002 as tb-iec-e2e (p2, c1, k60).\n";
 const FIRST:&str="3: Received PUBLISH from tb-iec-e2e (d0, q1, r0, m23, 'v1/gateway/rpc', ... (21 bytes))\n4: Sending PUBLISH to ng-audit (d0, q1, r0, m1, 'v1/gateway/rpc', ... (21 bytes))\n5: Sending PUBACK to tb-iec-e2e (m23, rc0)\n6: Received PUBACK from ng-audit (Mid: 1, RC:0)\n";
@@ -145,5 +151,141 @@ fn external_sdk_confirmations_cannot_be_reused_across_clients() -> AnyhowResult<
     ] {
         assert!(run(&bad).is_err(), "{bad}");
     }
+    Ok(())
+}
+
+fn observation(n: usize, client: String, topic: String, body: &Value) -> AnyhowResult<Route> {
+    let mut event = publication(n as u16, 0);
+    event.topic = topic;
+    event.payload = serde_json::to_string(body)?;
+    event.payloadlen = event.payload.len();
+    Ok(Route {
+        client,
+        generation: 1,
+        publisher_mid: n as u16,
+        start: n * 10,
+        routed: n * 10 + 1,
+        broker_ack: n * 10 + 2,
+        subscriber_ack: n * 10 + 3,
+        readback_sha256: Some(event.hash()),
+        event,
+    })
+}
+
+#[test]
+fn device_status_is_bound_to_the_selected_gateway_version() -> AnyhowResult<()> {
+    let version = GatewayVersion::declared(&workspace_root()?)?;
+    let changed = if version == "2.7.0".parse::<GatewayVersion>()? {
+        "2.7.1"
+    } else {
+        "2.7.0"
+    };
+    let check = |reply: Value| -> AnyhowResult<()> {
+        let mut rows = Vec::new();
+        for (id, method, result) in [
+            (61, "get_status", reply),
+            (
+                62,
+                "status_not_registered",
+                json!({"success":false,"error":"Command not found"}),
+            ),
+        ] {
+            rows.push(observation(
+                rows.len() + 1,
+                format!("ng-request-{id}"),
+                format!("{}{id}", routing::DEVICE_REQUEST),
+                &json!({"method":method,"params":{}}),
+            )?);
+            rows.push(observation(
+                rows.len() + 1,
+                "app-trust".into(),
+                format!("{}{id}", routing::DEVICE_RESPONSE),
+                &result,
+            )?);
+        }
+        application(Purpose::DeviceRpc, &rows, &Value::Null)
+    };
+    let status = json!({"version":version,"metrics":{"totalChannels":0},"state":"Running"});
+    check(status.clone())?;
+    let mut wrong = status;
+    wrong["version"] = json!(changed);
+    assert!(check(wrong).is_err_and(|e| e.to_string().contains("Wrong status response")));
+    Ok(())
+}
+
+#[test]
+fn gateway_acceptance_cannot_replace_completion_or_smuggle_a_second_operation() -> AnyhowResult<()>
+{
+    let op = Uuid::from_u128(301);
+    let rejected = Uuid::from_u128(302);
+    let opc = Uuid::from_u128(303);
+    let control = json!({"rpcOperation":op,"replayOperation":op,"rejectedOperation":rejected,"opcuaOperation":opc,
+        "effects":["SPCSO4 applied 1 1","SPCSO4 rejected 0 1","SPCSO4 applied 1 1"],
+        "operations":[{"id":opc,"state":"protocolSucceeded"},{"id":op,"state":"protocolSucceeded"},
+        {"id":rejected,"state":"protocolRejected"}]});
+    let build = |change: &str| -> AnyhowResult<Vec<Route>> {
+        let mut rows = Vec::new();
+        for id in 11u32..=15 {
+            let device = if id == 15 {
+                "Unknown IED"
+            } else {
+                "TB IEC IED"
+            };
+            let key = Uuid::from_u128(if id <= 13 { 11 } else { id.into() });
+            let request = json!({"device":device,"data":{"method":"ng.point.write","id":id,
+                "params":{"pointKey":"trip","value":matches!(id,11|12|15),"idempotencyKey":key}}});
+            let mut data = match id {
+                11 | 12 | 14 => {
+                    json!({"accepted":true,"operation":{"operationId":if id==14 {rejected} else {op},
+                    "state":if id==12{"protocolSucceeded"}else{"registered"}}})
+                }
+                _ => json!({"accepted":false,"error":"rejected"}),
+            };
+            match (id, change) {
+                (11, "wrong initial") => data["operation"]["state"] = json!("failedBeforeDispatch"),
+                (11, "missing state") => data["operation"]["state"] = Value::Null,
+                (12, "error on success") => data["error"] = json!("conflicting outcome"),
+                (13, "rejection has operation") => {
+                    data["operation"] = json!({"operationId":op,"state":"registered"})
+                }
+                (14, "repeated identity") => data["operation"]["operationId"] = json!(op),
+                (15, "missing reason") => data = json!({"accepted":false}),
+                _ => {}
+            }
+            let reply = json!({"id":id,"device":device,"data":data});
+            for (client, body) in [
+                (format!("ng-request-{id}"), request),
+                ("tb-iec-e2e".into(), reply),
+            ] {
+                rows.push(observation(rows.len() + 1, client, GATEWAY.into(), &body)?);
+            }
+        }
+        Ok(rows)
+    };
+    let verify = |rows: &[Route], trace: &Value| -> AnyhowResult<()> {
+        application(Purpose::GatewayRpc, rows, trace)
+    };
+    let original = build("")?;
+    verify(&original, &control)?;
+    let mut accepted = Vec::new();
+    for issue in [
+        "wrong initial",
+        "missing state",
+        "error on success",
+        "rejection has operation",
+        "repeated identity",
+        "missing reason",
+    ] {
+        if verify(&build(issue)?, &control).is_ok() {
+            accepted.push(issue);
+        }
+    }
+    let mut wrong = control.clone();
+    wrong["operations"][0]["state"] = json!("protocolRejected");
+    assert!(verify(&original, &wrong).is_err());
+    assert!(
+        accepted.is_empty(),
+        "Contradictory RPC decisions: {accepted:?}"
+    );
     Ok(())
 }

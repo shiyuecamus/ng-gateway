@@ -263,7 +263,7 @@ impl Scope {
         ensure!(
             terminal.cwd == root
                 && terminal.argv == [tool.to_str().context("Invalid analysis executable")?]
-                && terminal.state == "PASSED"
+                && terminal.state == TerminalState::Passed
                 && terminal.facts.verdict(ExitPolicy::Command)? == TerminalState::Passed
                 && terminal.request_sha256.as_ref() == Some(&input.request.sha256)
                 && terminal.log.path == raw_path

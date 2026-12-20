@@ -1,5 +1,5 @@
 //! A failing Playwright command must execute inside one private directory and retire it.
-use super::{system, Browser, Selection};
+use super::{catalog, Browser, Selection};
 use crate::verify::{
     abi::digest,
     execution::{CommandSpec, RunContext},
@@ -22,6 +22,7 @@ fn matching_playwright_totals_do_not_authorize_a_substitution() -> AnyhowResult<
         "suites":[{"specs":[case,second]}]});
     fs::write(&path, serde_json::to_vec(&original)?)?;
     let mut discovered = original.clone();
+    discovered["stats"] = json!({"expected":0,"unexpected":0,"skipped":2,"flaky":0});
     for spec in discovered["suites"][0]["specs"]
         .as_array_mut()
         .context("Missing specs")?
@@ -30,12 +31,49 @@ fn matching_playwright_totals_do_not_authorize_a_substitution() -> AnyhowResult<
         spec["tests"][0]["results"] = json!([]);
     }
     fs::write(&inventory, serde_json::to_vec(&discovered)?)?;
-    assert_eq!(system::browser(&path, 2, &inventory)?["executed"], 2);
+    assert_eq!(catalog::observe(&path, 2, &inventory)?["executed"], 2);
+    let mut invalid = Vec::new();
+    for (field, value) in [
+        ("error", json!({"message":"a real assertion failed"})),
+        ("error", json!(null)),
+        (
+            "errorLocation",
+            json!({"file":"one.spec.ts","line":5,"column":1}),
+        ),
+    ] {
+        let mut changed = original.clone();
+        changed["suites"][0]["specs"][0]["tests"][0]["results"][0][field] = value;
+        fs::write(&path, serde_json::to_vec(&changed)?)?;
+        if catalog::observe(&path, 2, &inventory).is_ok() {
+            invalid.push(field);
+        }
+    }
+    let mut changed = original.clone();
+    changed["suites"][0]["specs"]
+        .as_array_mut()
+        .context("No tests")?
+        .push(json!({"id":"silent","ok":true,"tests":[]}));
+    fs::write(&path, serde_json::to_vec(&changed)?)?;
+    if catalog::observe(&path, 2, &inventory).is_ok() {
+        invalid.push("empty spec");
+    }
+    fs::write(&path, serde_json::to_vec(&original)?)?;
+    let mut changed = discovered.clone();
+    changed["suites"][0]["specs"][0]["tests"][0]["status"] = json!("unexpected");
+    fs::write(&inventory, serde_json::to_vec(&changed)?)?;
+    if catalog::observe(&path, 2, &inventory).is_ok() {
+        invalid.push("failed discovery");
+    }
+    assert!(
+        invalid.is_empty(),
+        "Accepted contradictory Playwright outcomes {invalid:?}"
+    );
+    fs::write(&inventory, serde_json::to_vec(&discovered)?)?;
     for key in ["file", "title", "id"] {
         let mut changed = original.clone();
         changed["suites"][0]["specs"][1][key] = json!("substitute");
         fs::write(&path, serde_json::to_vec(&changed)?)?;
-        let e = system::browser(&path, 2, &inventory).expect_err("Substituted scoped discovery");
+        let e = catalog::observe(&path, 2, &inventory).expect_err("Substituted scoped discovery");
         assert!(
             e.to_string().contains("substituted journey")
                 || e.to_string().contains("Missing Playwright journey"),
@@ -51,7 +89,7 @@ fn matching_playwright_totals_do_not_authorize_a_substitution() -> AnyhowResult<
             .pointer_mut(field)
             .context("Missing browser branch")? = value;
         fs::write(&path, serde_json::to_vec(&changed)?)?;
-        let reason = system::browser(&path, 2, &inventory).expect_err("Invalid journey counted");
+        let reason = catalog::observe(&path, 2, &inventory).expect_err("Invalid journey counted");
         assert!(
             reason
                 .to_string()
@@ -149,7 +187,7 @@ fn discovery_and_execution_cannot_jointly_invent_a_monitor_journey() -> AnyhowRe
     let root = crate::workspace_root()?;
     let app = root.join(super::APP);
     let hash = "a".repeat(64);
-    let mut shell = json!({"browser":super::SHELL,"package":"1.58.0","manager":"pnpm@10.28.2",
+    let mut shell = json!({"browser":super::SHELL,"revision":"1","version":"1.0.0.0","package":"1.58.0","manager":"pnpm@10.28.2",
         "config_sha256":digest(&app.join("playwright.config.ts"))?,"lock_sha256":digest(&root.join("ng-gateway-ui/pnpm-lock.yaml"))?});
     for key in [
         "executable_sha256",
@@ -171,7 +209,7 @@ fn discovery_and_execution_cannot_jointly_invent_a_monitor_journey() -> AnyhowRe
         selected.declarations(&root, &shell)?;
     }
     let chosen = Selection::Monitor;
-    let mut listing = json!(chosen.declarations(&root, &shell)?);
+    let mut listing = json!(chosen.declarations(&root, &shell)?.journeys);
     let mut rows = listing.clone();
     let data = rows.as_object_mut().context("No Monitor journeys")?;
     let key = data.keys().next().context("Missing monitor")?.clone();

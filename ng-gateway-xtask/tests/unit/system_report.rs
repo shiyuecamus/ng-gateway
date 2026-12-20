@@ -6,6 +6,7 @@ use crate::{
         cases::{self, Suite},
         receipts,
         release::source_hash,
+        system::Completion,
     },
     workspace_root,
 };
@@ -91,8 +92,19 @@ fn system_aggregate_replays_its_actual_compiler_and_source_facts() -> AnyhowResu
         programs[&unit] = json!({"program":program,"sha256":sha,"kind":target.kind,"name":target.name,
             "features":features,"source":target.src_path.strip_prefix(&root)?,"manifest":member.manifest_path.strip_prefix(&root)?});
         products[&program] = json!(sha);
+        let stem = format!("/run/case-{}", case.id);
+        let process = json!({"argv":[program, case.name, "--exact","--test-threads=1"],
+            "cwd":"/run","at_utc":"2026-12-17T00:00:00Z",
+            "monotonic_ns":{"start":100,"end":1000000100},"elapsed_seconds":1.0,
+            "state":"PASSED","exit_code":0,"termination_signal":null,"external_signal":null,
+            "environment_stop":null,"runner_error":null,"cleanup_error":null,
+            "unretired_group_members_after_leader_exit":[],"term_sent":false,"kill_sent":false,
+            "free_bytes_at_start":null,"minimum_free_bytes":null,
+            "log":{"path":format!("{stem}.stdout"),"sha256":hash,"bytes":400},
+            "stderr":{"path":format!("{stem}.stderr"),"sha256":hash,"bytes":0}});
         observed[&case.id] = json!({"artifact":program,"artifact_sha256":sha,"id":case.id,
-            "package":case.package,"target":case.target,"name":case.name});
+            "package":case.package,"target":case.target,"name":case.name,"source":case.source,
+            "state":"PASSED","process":process});
     }
     let mut argv =
         "cargo test --locked --release -j 2 --no-run --message-format=json-render-diagnostics"
@@ -149,8 +161,66 @@ fn system_aggregate_replays_its_actual_compiler_and_source_facts() -> AnyhowResu
     let mut positive = json!({"build":build,"compiler_receipt":receipt,"cargo_lock_sha256":hash,"cargo_events_sha256":hash,"compilation":terminal,
         "toolchain":"compiler","selected_profile":"release","feature_selection":"default","suite":"lifecycle","source_scope":"workspace_rust_and_cargo",
         "component_cases":observed,"ui_tree":hash,"modbus_peer_sha256":hash,"xsd_validator_sha256":hash});
-    let check = |row: &Value| compilation(&root, suite, row, &inputs);
+    let n = observed.as_object().context("Missing observations")?.len();
+    positive["passed"] = json!(n);
+    positive["component_passed"] = json!(n);
+    positive["failed_cases"] = json!({});
+    positive["missing_source_scenarios"] = json!([]);
+    positive["state"] = json!("PASSED");
+    positive["schema_version"] = json!(2);
+    positive["coverage"] = json!("complete");
+    positive["remaining"] = json!([]);
+    positive["build_id"] = json!(hash);
+    let check = |row: &Value| -> AnyhowResult<()> {
+        Completion::verify(row)?;
+        compilation(&root, suite, row, &inputs)
+    };
     check(&positive)?;
+    let mut serial = positive.clone();
+    serial["compilation"]["argv"][5] = json!("1");
+    serial["compiler_receipt"]["command"][5] = json!("1");
+    serial["build"]["receipt_sha256"] = fingerprint(&serial["compiler_receipt"])?;
+    check(&serial)?;
+    for value in [Value::Null, json!(""), json!("stale")] {
+        let mut outer = positive.clone();
+        outer["error"] = value.clone();
+        assert!(check(&outer).is_err(), "Successful aggregate with error");
+        let mut inner = positive.clone();
+        inner["compilation"]["error"] = value;
+        assert!(check(&inner).is_err(), "Successful compiler with error");
+    }
+    for (path, value) in [
+        ("/process/argv/1", json!("other")),
+        ("/process/cleanup_error", json!("unreaped")),
+        ("/source", json!("wrong.rs")),
+        ("/artifact_sha256", json!("f".repeat(64))),
+        ("/state", json!("SKIPPED")),
+    ] {
+        let mut bad = positive.clone();
+        let case = bad["component_cases"]
+            .as_object_mut()
+            .and_then(|o| o.values_mut().next())
+            .context("Missing case")?;
+        *case.pointer_mut(path).context("Bad fixture pointer")? = value;
+        assert!(check(&bad).is_err(), "{path}");
+    }
+    for (field, replacement) in [
+        ("schema_version", json!(1)),
+        ("state", json!("UNVERIFIED")),
+        ("remaining", Value::Null),
+        ("remaining", json!(["not run"])),
+        ("coverage", json!("incomplete")),
+        ("component_passed", json!(0)),
+        ("failed_cases", json!({"case":"FAILED"})),
+        ("missing_source_scenarios", json!(["missing"])),
+        ("build_id", json!("not a fingerprint")),
+        ("external_signal", json!(15)),
+        ("diagnostic", json!("failure")),
+    ] {
+        let mut bad = positive.clone();
+        bad[field] = replacement;
+        assert!(check(&bad).is_err(), "{field}");
+    }
     let mut unregistered = positive.clone();
     unregistered["component_cases"]["unknown_owner"] =
         json!({"artifact":"/foreign","artifact_sha256":hash});

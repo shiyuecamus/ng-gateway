@@ -1,13 +1,10 @@
 //! Report coverage and active findings from the current architecture producers.
 
 use super::{
-    native_review::{current_compiler, current_tests, CargoCase},
-    Report, SourceCheck, SourceFinding, NATIVE_SAFETY,
+    native_review::{CargoCase, Witnesses},
+    Report, Severity, SourceCheck, SourceFinding, NATIVE_SAFETY,
 };
-use crate::architecture::{
-    authored::ProtocolBoundaries,
-    semantic_receipt::{checked_path, Span},
-};
+use crate::architecture::{authored::ProtocolBoundaries, semantic_receipt::checked_path};
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -16,48 +13,15 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{Result as StdResult, Write},
-    mem,
+    iter, mem,
     path::{Path, PathBuf},
     process::Command,
-    slice,
 };
 
 const FIXTURES: &str = "ng-gateway-xtask/verification/fixture-cases.json";
 
 // The stable foundation rule ranges in V2. These are identities, not coverage claims.
 const FAMILIES: [(&str, usize); 4] = [("AR", 9), ("RS", 8), ("FD", 7), ("CT", 8)];
-
-const SELECTED_PRODUCERS: &[(&str, &[&str])] = &[
-    ("compiled_public_surface", &["findings"]),
-    ("compiled_ambient_calls", &["findings"]),
-    (
-        "compiled_function_bodies",
-        &[
-            "factory_findings",
-            "unary_findings",
-            "multiple_input_reviews",
-            "conversion_findings",
-            "reviews",
-        ],
-    ),
-    (
-        "compiled_macro_dependencies",
-        &["findings", "forwarding_findings"],
-    ),
-    ("compiled_resources", &["findings"]),
-    ("compiled_imports", &["findings"]),
-    ("compiled_fallible_methods", &["reviews"]),
-    ("compiled_error_conversions", &["findings"]),
-    ("compiled_serde_flows", &["findings"]),
-    ("lint_inputs", &["findings"]),
-];
-
-const GRAPH_DIAGNOSTICS: &[&str] = &[
-    "target_runtime",
-    "publication_build",
-    "web_transport",
-    "static_tooling",
-];
 
 /// Raw active diagnostic rows, with no inference that the selected search is exhaustive.
 #[derive(Default, Serialize)]
@@ -67,11 +31,11 @@ struct Rows {
 }
 
 impl Rows {
-    fn observe(&mut self, severity: &str) -> AnyhowResult<()> {
+    fn observe(&mut self, severity: Severity) -> AnyhowResult<()> {
         match severity {
-            "hard" => self.hard += 1,
-            "review" => self.review += 1,
-            _ => anyhow::bail!("Unexpected active diagnostic severity: {severity}"),
+            Severity::Hard => self.hard += 1,
+            Severity::Review => self.review += 1,
+            Severity::Verified => anyhow::bail!("Verified site included in active diagnostics"),
         }
         Ok(())
     }
@@ -220,7 +184,7 @@ fn qualify_rules(
     root: &Path,
     rules: &BTreeMap<String, RuleObservation>,
     mut qualified: BTreeSet<String>,
-    catalogue: Option<&Path>,
+    observations: &Witnesses,
 ) -> AnyhowResult<(BTreeSet<String>, BTreeMap<String, String>)> {
     let registry_path = Path::new(FIXTURES);
     let raw = fs::read(checked_path(root, registry_path)?)?;
@@ -230,8 +194,7 @@ fn qualify_rules(
         "Missing architecture qualification case declarations"
     );
     let registry_sha256 = hex::encode(Sha256::digest(raw));
-    let witnesses = current_tests(root, catalogue)?;
-    let compiler = current_compiler(root)?;
+
     let mut unfinished = BTreeSet::new();
     let mut failures = BTreeMap::new();
     let mut cases = BTreeSet::new();
@@ -244,7 +207,7 @@ fn qualify_rules(
             "Invalid or repeated architecture qualification case: {}",
             row.case.case
         );
-        let Some(witness) = witnesses.get(&row.case) else {
+        let Some(witness) = observations.tests.get(&row.case) else {
             failures.insert(
                 row.case.case,
                 "Exact current Release test did not pass".to_owned(),
@@ -268,7 +231,7 @@ fn qualify_rules(
             .iter()
             .map(|(&path, sha)| (path, sha.as_str()))
             .collect();
-        match witness.verify(root, &compiler, &inputs) {
+        match witness.verify(root, &observations.compiler, &inputs) {
             Ok(()) => qualified.extend(row.rules),
             Err(error) => {
                 failures.insert(row.case.case, format!("{error:#}"));
@@ -286,7 +249,7 @@ pub(super) fn split_verified<'source>(
 ) -> AnyhowResult<Vec<SourceFinding<'source>>> {
     let (verified, active): (Vec<_>, Vec<_>) = mem::take(findings)
         .into_iter()
-        .partition(|entry| entry.finding.severity == "verified");
+        .partition(|entry| entry.finding.severity == Severity::Verified);
     ensure!(
         verified
             .iter()
@@ -298,24 +261,11 @@ pub(super) fn split_verified<'source>(
     Ok(verified)
 }
 
-fn rows<'a>(object: &'a Value, key: &str) -> AnyhowResult<&'a [Value]> {
-    object[key]
-        .as_array()
-        .map(Vec::as_slice)
-        .with_context(|| format!("Selected diagnostic producer omits array {key}"))
-}
-
 fn collect_other(
-    values: &[Value],
+    values: impl Iterator<Item = (&'static str, Severity)>,
     rules: &mut BTreeMap<String, RuleObservation>,
 ) -> AnyhowResult<()> {
-    for value in values {
-        let rule = value["rule_id"]
-            .as_str()
-            .context("Selected diagnostic omits rule ID")?;
-        let severity = value["severity"]
-            .as_str()
-            .context("Selected diagnostic omits severity")?;
+    for (rule, severity) in values {
         rules
             .get_mut(rule)
             .with_context(|| format!("Unexpected selected diagnostic rule {rule}"))?
@@ -325,15 +275,8 @@ fn collect_other(
     Ok(())
 }
 
-#[derive(Deserialize)]
-struct NativeReceiptRow {
-    file: PathBuf,
-    item: Span,
-    sites: usize,
-}
-
 /// Pair every separated observation with the native review producer's accepted item.
-fn verify_native_observations(report: &Report<'_>, native: &Value) -> AnyhowResult<()> {
+fn verify_native_observations(report: &Report<'_>) -> AnyhowResult<()> {
     let mut observed = BTreeMap::new();
     for entry in &report.verified_observations {
         let item = entry
@@ -344,13 +287,11 @@ fn verify_native_observations(report: &Report<'_>, native: &Value) -> AnyhowResu
             .entry((entry.file.as_path(), item.byte_start, item.byte_end))
             .or_insert(0) += 1;
     }
-    let accepted: Vec<NativeReceiptRow> = serde_json::from_value(native["accepted"].clone())?;
-    for item in &accepted {
-        let key = (item.file.as_path(), item.item.start, item.item.end);
+    for (file, start, end, sites) in report.native_reviews.accepted_sites() {
         ensure!(
-            item.sites > 0 && observed.remove(&key) == Some(item.sites),
+            sites > 0 && observed.remove(&(file, start, end)) == Some(sites),
             "Accepted native item differs from separated observations: {}",
-            item.file.display(),
+            file.display()
         );
     }
     ensure!(observed.is_empty(), "Unbound verified native observation");
@@ -362,7 +303,7 @@ impl SelectedReadback {
         root: &Path,
         report: &Report<'_>,
         compiler_rules: BTreeSet<String>,
-        catalogue: Option<&Path>,
+        observations: &Witnesses,
     ) -> AnyhowResult<Self> {
         let mut rules: BTreeMap<_, _> = FAMILIES
             .into_iter()
@@ -392,31 +333,46 @@ impl SelectedReadback {
             .context("Missing RS007 rule identity")?
             .verified_native_sites = report.verified_observations.len();
 
-        // Keep producer fields explicit. Mutable cases and receipt registries are not diagnostics.
-        let raw = serde_json::to_value(report)?;
-        verify_native_observations(report, &raw["native_reviews"])?;
-        for (producer, fields) in SELECTED_PRODUCERS {
-            let selected = &raw[*producer];
-            if !selected.is_null() {
-                for field in *fields {
-                    collect_other(rows(selected, field)?, &mut rules)?;
-                }
-            }
+        // Each policy exposes its actual findings, never its approval or provenance records.
+        verify_native_observations(report)?;
+        if let Some(policy) = &report.compiled_public_surface {
+            collect_other(policy.diagnostics(), &mut rules)?;
         }
-        for platform in rows(&raw["dependency_graph"], "platforms")? {
-            for name in GRAPH_DIAGNOSTICS {
-                collect_other(rows(platform, name)?, &mut rules)?;
-            }
+        if let Some(policy) = &report.compiled_ambient_calls {
+            collect_other(policy.diagnostics(), &mut rules)?;
         }
-        if matches!(
-            &report.protocol_boundaries,
-            ProtocolBoundaries::Violation { .. }
-        ) {
-            collect_other(slice::from_ref(&raw["protocol_boundaries"]), &mut rules)?;
+        if let Some(policy) = &report.compiled_function_bodies {
+            collect_other(policy.diagnostics(), &mut rules)?;
+        }
+        if let Some(policy) = &report.compiled_macro_dependencies {
+            collect_other(policy.diagnostics(), &mut rules)?;
+        }
+        if let Some(policy) = &report.compiled_resources {
+            collect_other(policy.diagnostics(), &mut rules)?;
+        }
+        if let Some(policy) = &report.compiled_imports {
+            collect_other(policy.diagnostics(), &mut rules)?;
+        }
+        if let Some(policy) = &report.compiled_fallible_methods {
+            collect_other(policy.diagnostics(), &mut rules)?;
+        }
+        if let Some(policy) = &report.compiled_error_conversions {
+            collect_other(policy.diagnostics(), &mut rules)?;
+        }
+        if let Some(policy) = &report.compiled_serde_flows {
+            collect_other(policy.diagnostics(), &mut rules)?;
+        }
+        collect_other(report.lint_inputs.diagnostics(), &mut rules)?;
+        collect_other(report.dependency_graph.diagnostics(), &mut rules)?;
+        if let ProtocolBoundaries::Violation {
+            rule_id, severity, ..
+        } = &report.protocol_boundaries
+        {
+            collect_other(iter::once((*rule_id, *severity)), &mut rules)?;
         }
 
         let (qualified_rule_ids, rule_qualification_failures) =
-            qualify_rules(root, &rules, compiler_rules, catalogue)?;
+            qualify_rules(root, &rules, compiler_rules, observations)?;
         let unqualified_rule_ids: Vec<_> = rules
             .iter()
             .filter(|(id, rule)| !rule.selected_inspection || !qualified_rule_ids.contains(*id))
@@ -450,8 +406,10 @@ impl SelectedReadback {
             (
                 "complete_diagnostic_and_review_reconciliation",
                 !report.native_reviews.rejected.is_empty()
-                    || !rows(&raw["dependency_graph"], "missing_public_layers")?.is_empty()
-                    || !rows(&raw["dependency_graph"], "layers_not_enabled_for_crates_io")?
+                    || !report.dependency_graph.missing_public_layers.is_empty()
+                    || !report
+                        .dependency_graph
+                        .layers_not_enabled_for_crates_io
                         .is_empty()
                     || !matches!(report.public_paths, SourceCheck::Checked { .. })
                     || !matches!(report.test_layout, SourceCheck::Checked { .. }),

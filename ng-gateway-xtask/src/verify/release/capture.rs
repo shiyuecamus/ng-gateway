@@ -240,7 +240,7 @@ pub(in crate::verify) fn registered(
     command: &[&str],
     audit: Option<&Driver>,
     run: &RunContext,
-) -> AnyhowResult<Value> {
+) -> AnyhowResult<ProcessOutcome> {
     ensure!(
         command.first() == Some(&"cargo") && target.canonicalize()? == target,
         "Unregistered compiler invocation"
@@ -256,7 +256,7 @@ pub(in crate::verify) fn registered(
     }
     let process = spec.run(run, &directory.join(log_name), &[])?;
     let mut row = serde_json::to_value(&process)?;
-    let program = Path::new(row["argv"][0].as_str().context("No compiler program")?);
+    let program = Path::new(process.argv.first().context("No compiler program")?);
     ensure!(
         program.is_absolute() && program.file_name().is_some_and(|name| name == "cargo"),
         "Different Cargo program"
@@ -264,13 +264,16 @@ pub(in crate::verify) fn registered(
     row["program"] = json!(program);
     row["argv"][0] = json!("cargo");
     row["target"] = json!(target);
-    ensure!(row["argv"] == json!(command), "Compiler invocation changed");
+    ensure!(
+        process.argv[1..] == command[1..],
+        "Compiler invocation changed"
+    );
     if let Err(error) = process.require_success() {
         row["error"] = json!(format!("{error:#}"));
     }
     receipts::terminal(&directory.join("terminal.json"), &row)?;
     run.check_active()?;
-    Ok(row)
+    Ok(process)
 }
 
 impl ReleaseSet {

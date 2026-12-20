@@ -1,6 +1,7 @@
 //! Independent Cargo consumers run inside the exact compiler images selected by the Dockerfile.
 use super::{
     archive::Archives,
+    compilation::Unit,
     consumers::{Consumer, Role, ADMISSION, EXTERNAL},
     contract::Contract,
     oci::{
@@ -485,17 +486,7 @@ impl Site<'_> {
             "--format-version",
             "1",
         ])?)?;
-        let package = &meta["packages"][0];
-        ensure!(
-            meta["workspace_root"] == "/source"
-                && meta["target_directory"] == "/source/target"
-                && meta["workspace_members"] == json!([package["id"]])
-                && meta["packages"].as_array().is_some_and(|v| v.len() == 1)
-                && package["name"] == role.package()
-                && package["source"].is_null()
-                && package["manifest_path"] == "/source/Cargo.toml",
-            "Foreign SDK consumer Cargo workspace"
-        );
+        let unit = Unit::select(role, Path::new("/source"), compiler.target, &meta)?;
         let cargo = guest.execute(&[
             "cargo",
             "build",
@@ -505,26 +496,12 @@ impl Site<'_> {
             "--message-format=json-render-diagnostics",
         ])?;
         let events = cargo::events(&cargo)?;
-        let mut artifacts = events
-            .iter()
-            .filter(|e| e["reason"] == "compiler-artifact" && e["package_id"] == package["id"]);
-        let event = artifacts.next().context("No SDK consumer library event")?;
-        let stem = role.package().replace('-', "_");
-        let name = format!("lib{stem}.so");
-        ensure!(
-            artifacts.next().is_none()
-                && event["target"]["name"] == stem
-                && event["manifest_path"] == "/source/Cargo.toml"
-                && event["target"]["src_path"] == "/source/src/lib.rs"
-                && event["target"]["kind"] == json!(["cdylib"])
-                && event["target"]["crate_types"] == json!(["cdylib"])
-                && event["profile"]["test"] == false
-                && event["profile"]["debug_assertions"] == false
-                && event["fresh"] == false
-                && event["filenames"] == json!([format!("/source/target/release/{name}")]),
-            "Wrong or reused external SDK product"
-        );
-        let image = source.work.join("target/release").join(&name);
+        let (guest_image, event) = unit.product(&events)?;
+        let name = guest_image
+            .file_name()
+            .and_then(|file| file.to_str())
+            .context("Missing external library filename")?;
+        let image = source.work.join("target/release").join(name);
         ensure!(
             image.canonicalize()? == image && image.is_file(),
             "Foreign SDK module path"
@@ -603,7 +580,7 @@ impl Site<'_> {
         }
         proof["commands"] = json!(guest.commands);
         source.recheck()?;
-        let copy = base.join(&name);
+        let copy = base.join(name);
         fs::copy(&image, &copy)?;
         ensure!(
             digest(&image)? == hash && digest(&copy)? == hash,

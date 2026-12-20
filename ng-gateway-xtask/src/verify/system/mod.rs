@@ -2,10 +2,9 @@
 use super::{
     abi::digest,
     broker,
-    browser::{catalog::Case as BrowserCase, namespaces, Selection},
-    cases::{self, Suite},
-    evidence::{read_json, valid_hash},
-    execution::ProcessOutcome,
+    browser::{namespaces, Selection},
+    cases::{self, CaseState, Suite},
+    evidence::valid_hash,
     foundation,
     gateway::mapping::round,
     lifecycle::{
@@ -13,7 +12,8 @@ use super::{
         manager::{self, Installation, Manager},
     },
     peers::{prepare::inspect_report, runtime::observed, Audience},
-    terminal::{ExitPolicy, ProcessFacts, TerminalState},
+    qualification::Coverage,
+    terminal::TerminalState,
 };
 use crate::sdk::qualification::Delivery;
 use anyhow::{ensure, Context, Result as AnyhowResult};
@@ -46,6 +46,64 @@ pub(crate) const DRIVERS: [&str; 10] = [
 ];
 pub(crate) const PLUGINS: [&str; 4] = ["kafka", "opcua_server", "pulsar", "thingsboard"];
 
+/// Management revisions are positive SQLite integers transmitted as canonical decimal strings.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(try_from = "&str")]
+pub(crate) struct Revision(i64);
+
+impl TryFrom<&str> for Revision {
+    type Error = anyhow::Error;
+    fn try_from(raw: &str) -> AnyhowResult<Self> {
+        ensure!(
+            !raw.starts_with('0') && raw.bytes().all(|b| b.is_ascii_digit()),
+            "Noncanonical configuration revision"
+        );
+        Ok(Self(
+            raw.parse()
+                .context("Configuration revision outside SQLite range")?,
+        ))
+    }
+}
+
+#[derive(Deserialize, Eq, PartialEq)]
+#[serde(variant_identifier, rename_all = "lowercase")]
+enum ConfigurationState {
+    Pending,
+    Activating,
+    Active,
+    Disabled,
+    Failed,
+}
+
+impl Revision {
+    pub(crate) fn active(state: &Value, desired: &Value, applied: &Value) -> AnyhowResult<Self> {
+        let requested = Self::deserialize(desired)?;
+        ensure!(
+            ConfigurationState::deserialize(state)? == ConfigurationState::Active
+                && Self::deserialize(applied)? == requested,
+            "The desired revision is not active"
+        );
+        Ok(requested)
+    }
+
+    /// The physical workload actor publishes the same channel projection for both host roles.
+    pub(super) fn channel(record: &Value) -> AnyhowResult<Self> {
+        ensure!(
+            record.get("lastError").is_none_or(Value::is_null),
+            "Active channel contains an activation failure"
+        );
+        Self::active(
+            &record["state"],
+            &record["desiredRevision"],
+            &record["appliedRevision"],
+        )
+    }
+
+    pub(super) fn immediately_precedes(self, next: Self) -> bool {
+        self.0.checked_add(1) == Some(next.0)
+    }
+}
+
 fn count(value: &Value) -> AnyhowResult<u64> {
     value
         .as_u64()
@@ -62,121 +120,6 @@ fn hashes(value: &Value, keys: &[&str]) -> AnyhowResult<()> {
 
 pub(super) const BROWSER_CASES: u64 = 90;
 pub(super) const BROWSER_FILES: usize = 37;
-
-/// Compare the actual Playwright result stream with independent live discovery.
-pub(super) fn browser(path: &Path, expected: u64, declared: &Path) -> AnyhowResult<Value> {
-    ensure!(expected > 0, "Missing expected journeys");
-    let original = digest(path)?;
-    let report: Value = read_json(path)?;
-    let stats = &report["stats"];
-    let mut pending = vec![&report];
-    let mut actual = 0;
-    let mut executed = BTreeMap::new();
-    while let Some(suite) = pending.pop() {
-        if let Some(groups) = suite.get("suites") {
-            pending.extend(groups.as_array().context("Invalid Playwright group")?);
-        }
-        if let Some(specs) = suite.get("specs") {
-            for spec in specs.as_array().context("Invalid Playwright spec")? {
-                ensure!(spec["ok"] == true, "Failed browser spec: {}", spec["title"]);
-                for test in spec["tests"].as_array().context("Missing browser tests")? {
-                    let outcomes = test["results"]
-                        .as_array()
-                        .context("Missing browser outcomes")?;
-                    ensure!(
-                        test["status"] == "expected"
-                            && test["expectedStatus"] == "passed"
-                            && outcomes.len() == 1
-                            && outcomes[0]["status"] == "passed"
-                            && outcomes[0]["errors"] == json!([]),
-                        "Skipped, failed or retried journey: {}",
-                        spec["title"]
-                    );
-                    let id = spec["id"].as_str().context("No Playwright test ID")?;
-                    let mut proof = serde_json::to_value(BrowserCase::observed(spec, test)?)?;
-                    proof["status"] = outcomes[0]["status"].clone();
-                    proof["retry"] = outcomes[0]["retry"].clone();
-                    ensure!(
-                        !id.is_empty()
-                            && outcomes[0]["retry"] == 0
-                            && executed.insert(id, proof).is_none(),
-                        "Repeated or retried Playwright journey {id}"
-                    );
-                    actual += 1;
-                }
-            }
-        }
-    }
-    ensure!(
-        actual == expected
-            && stats["expected"] == actual
-            && ["unexpected", "skipped", "flaky"]
-                .iter()
-                .all(|&k| stats[k] == 0)
-            && report["errors"] == json!([]),
-        "Incomplete browser journey inventory"
-    );
-
-    ensure!(
-        digest(path)? == original,
-        "Playwright output changed during review"
-    );
-    {
-        ensure!(
-            declared != path
-                && declared.canonicalize()? == declared
-                && path.canonicalize()? == path,
-            "Substituted Playwright discovery"
-        );
-        let listing_sha = digest(declared)?;
-        let listing: Value = read_json(declared)?;
-        ensure!(
-            listing["errors"] == json!([]),
-            "Failed Playwright discovery"
-        );
-        let mut pending = vec![&listing];
-        let mut seen = BTreeMap::new();
-        while let Some(suite) = pending.pop() {
-            if let Some(groups) = suite.get("suites") {
-                pending.extend(groups.as_array().context("Invalid discovered group")?);
-            }
-            if let Some(specs) = suite.get("specs") {
-                for spec in specs.as_array().context("Invalid discovered tests")? {
-                    let id = spec["id"].as_str().context("Missing discovered ID")?;
-                    let row = executed
-                        .get(id)
-                        .with_context(|| format!("Missing Playwright journey {id}"))?;
-                    let [test] = spec["tests"]
-                        .as_array()
-                        .context("Missing discovered test")?
-                        .as_slice()
-                    else {
-                        anyhow::bail!("Multiple projects for {id}")
-                    };
-                    let selected = BrowserCase::observed(spec, test)?;
-                    ensure!(
-                        test["expectedStatus"] == "passed"
-                            && test["results"] == json!([])
-                            && row["project_id"] == test["projectId"]
-                            && row["project_name"] == test["projectName"]
-                            && seen.insert(id, selected).is_none()
-                            && ["file", "line", "column", "title"]
-                                .iter()
-                                .all(|&k| row[k] == spec[k]),
-                        "Repeated or substituted journey: {id}"
-                    );
-                }
-            }
-        }
-        ensure!(
-            seen.len() == executed.len() && digest(declared)? == listing_sha,
-            "Extra journeys not in the current checkout"
-        );
-        Ok(
-            json!({"executed":actual,"stats":stats,"report_sha256":original,"journeys":executed,"inventory_sha256":listing_sha,"discovery":{"cases":seen,"report_sha256":listing_sha}}),
-        )
-    }
-}
 
 fn collection(root: &Path, verified: &Value, files: &Value) -> AnyhowResult<()> {
     Selection::Installation.review(root, &verified["native_host_installation"])?;
@@ -252,81 +195,47 @@ fn delivery(root: &Path, verified: &Value) -> AnyhowResult<()> {
     Ok(())
 }
 
-pub(super) fn installation(row: &Value) -> AnyhowResult<Value> {
-    let auth = &row["authorization_storage"];
-    ensure!(
-        auth["case"] == "installed-authorization-storage-recovers"
-            && ["before_http", "identity_during_fault_http", "restored_http"]
-                .iter()
-                .all(|&k| auth[k] == 200)
-            && auth["failure_http"] == 503
-            && auth["sqlite_error"] == "invalid_policy_text"
-            && auth["same_catalogue"] == true
-            && count(&auth["restored_policy_revision"])? > count(&auth["policy_revision"])?
-            && count(&auth["policy_revision"])? > 0
-            && count(&auth["database_inode"])? > 0,
-        "Missing authorization recovery"
-    );
-    let registrations = &row["registrations"];
-    ensure!(
-        registrations.as_object().is_some_and(|o| o.len() == 2)
-            && ["driver", "plugin"]
-                .iter()
-                .all(|&k| registrations[k]["duplicate_http"] == 409
-                    && registrations[k]["reopened_and_removed"] == true),
-        "Unretired native installation"
-    );
-    let fault = &registrations["driver"]["interrupted_submission"];
-    ensure!(
-        fault["phase"] == "submitting"
-            && fault["exit_signal"] == "SIGKILL"
-            && fault["retained_after_restart"] == true
-            && fault["reissued"] == false,
-        "Unconfirmed operation was replayed or lost"
-    );
-    Ok(auth.clone())
+/// A system terminal is published only after the compiler and live observations have closed.
+#[derive(Deserialize)]
+struct Completion {
+    schema_version: u8,
+    state: TerminalState,
+    coverage: Coverage,
+    remaining: Vec<String>,
 }
 
-fn lifecycle(verified: &Value) -> AnyhowResult<()> {
-    let native = &verified["native_installation"];
-    lifecycle_installation::verify(native)?;
-    hashes(native, &["sha256"])?;
-    hashes(&native["products"], &["host", "image", "thingsboard"])?;
-    let profiles = native["profiles"]
-        .as_array()
-        .context("Missing memory profiles")?;
-    ensure!(
-        profiles.len() == 2
-            && profiles
-                .iter()
-                .zip([64, 512])
-                .all(|(p, mib)| p["managed_mib"] == mib && valid_hash(&p["sha256"])),
-        "Missing memory profile"
-    );
-    let recovery = &verified["abort_recovery"];
-    abort::verify(
-        recovery,
-        native["products"]["host"]
-            .as_str()
-            .context("Missing normal host")?,
-    )?;
-    hashes(recovery, &["validator_sha256"])?;
-    let runs = &recovery["processes"];
-    ensure!(
-        count(&recovery["db_inode"])? > 0
-            && runs["original"]["exit"] == 0
-            && runs["recovered"]["exit"] == 0
-            && runs["aborted"]["exit"] == -6
-            && runs["original"]["executable_sha256"] == native["products"]["host"]
-            && runs["recovered"]["executable_sha256"] == native["products"]["host"]
-            && valid_hash(&runs["aborted"]["executable_sha256"])
-            && runs["aborted"]["executable_sha256"] != native["products"]["host"],
-        "Invalid SIGABRT or SQLite recovery"
-    );
-    Ok(())
+impl Completion {
+    fn verify(report: &Value) -> AnyhowResult<()> {
+        let result = Self::deserialize(report).context("Missing system terminal")?;
+        ensure!(
+            result.schema_version == 2
+                && result.state == TerminalState::Passed
+                && result.coverage == Coverage::Complete
+                && result.remaining.is_empty()
+                && valid_hash(&report["build_id"])
+                && ["external_signal", "diagnostic", "cleanup_error", "failure"]
+                    .iter()
+                    .all(|key| report.get(*key).is_none()),
+            "Failed or incomplete system terminal"
+        );
+        Ok(())
+    }
 }
 
-pub(super) fn external(
+/// The producer, CI and browser check the same on-disk contract against their own inputs.
+pub(super) fn review(
+    root: &Path,
+    suite: Suite,
+    report: &Value,
+    inputs: &Value,
+    manager: Option<Manager<'_>>,
+) -> AnyhowResult<()> {
+    Completion::verify(report)?;
+    compiler::compilation(root, suite, report, inputs)?;
+    external(root, suite, report, manager)
+}
+
+fn external(
     root: &Path,
     suite: Suite,
     report: &Value,
@@ -396,7 +305,7 @@ pub(super) fn external(
             )?;
         }
         Suite::Lifecycle => {
-            lifecycle(verified)?;
+            lifecycle_installation::verify(&verified["native_installation"])?;
             let products = &verified["native_installation"]["products"];
             let members = &raw["cohort"];
             ensure!(
@@ -426,6 +335,7 @@ pub(super) fn external(
                     .filter(|_| valid_hash(&report["verification_peer_sha256"]))
                     .context("Missing lifecycle peer")?,
             };
+            abort::verify(&verified["abort_recovery"], installation.host)?;
             ensure!(
                 verified["abort_recovery"]["validator_sha256"] == installation.validator,
                 "Abort recovery used a different validator"
@@ -435,49 +345,6 @@ pub(super) fn external(
         Suite::Contracts | Suite::Schema | Suite::Foundation => {
             anyhow::bail!("Expected external system suite")
         }
-    }
-    Ok(())
-}
-
-pub(super) fn registered(suite: Suite, report: &Value) -> AnyhowResult<()> {
-    let (name, _) = live::owner(suite)?;
-    ensure!(report["suite"] == name, "Wrong system report for {name}");
-    let expected = cases::checked(suite)?;
-    let actual = report["component_cases"]
-        .as_object()
-        .context("Missing system coordinates")?;
-    ensure!(
-        actual.len() == expected.len()
-            && !actual.is_empty()
-            && report["passed"] == actual.len()
-            && report["component_passed"] == actual.len()
-            && report["failed_cases"] == json!({})
-            && report["missing_source_scenarios"] == json!([]),
-        "Incomplete {name} cases"
-    );
-    let mut images = BTreeMap::new();
-    for case in expected {
-        let row = actual
-            .get(&case.id)
-            .with_context(|| format!("Missing {name} case {}", case.id))?;
-        let image = &row["artifact_sha256"];
-        let process = ProcessOutcome::deserialize(&row["process"])
-            .with_context(|| format!("Unrecorded process for {}", case.id))?;
-        let program = row["artifact"].as_str().context("Missing system program")?;
-        process.successful_case(program, &case.id, case.name)?;
-        ensure!(
-            row["state"] == "PASSED"
-                && valid_hash(image)
-                && row["package"] == case.package
-                && row["target"] == case.target
-                && row["name"] == case.name
-                && row["source"] == case.source
-                && images
-                    .insert((case.package, case.target), image)
-                    .is_none_or(|previous| previous == image),
-            "Wrong or unsuccessful {name} coordinate or product: {}",
-            case.id
-        );
     }
     Ok(())
 }
@@ -497,36 +364,13 @@ pub(super) fn journeys_receipt(root: &Path, data: &Value) -> AnyhowResult<()> {
             files.insert(name);
         }
     }
-    let receipts = data["journeys"]
-        .as_object()
-        .context("Missing browser journey identities")?;
     ensure!(
-        valid_hash(&data["inventory_sha256"])
-            && receipts.len() as u64 == BROWSER_CASES
-            && data["executed"] == receipts.len()
-            && data["stats"]["expected"] == receipts.len()
-            && files.len() == BROWSER_FILES
-            && data["files"] == json!(files)
-            && data["stats"]["flaky"] == 0
-            && data["stats"]["skipped"] == 0
-            && data["stats"]["unexpected"] == 0,
+        files.len() == BROWSER_FILES
+            && Vec::<String>::deserialize(&data["files"])?
+                .into_iter()
+                .eq(files),
         "Incomplete Playwright inventory"
     );
-    let mut seen = BTreeSet::new();
-    for (id, row) in receipts {
-        let file = row["file"].as_str().context("No journey owner")?;
-        ensure!(
-            !id.is_empty()
-                && files.contains(file)
-                && row["status"] == "passed"
-                && row["retry"] == 0
-                && row["line"].as_u64().is_some_and(|n| n > 0)
-                && row["title"].as_str().is_some_and(|t| !t.is_empty()),
-            "Unbound, skipped or retried Playwright journey {id}"
-        );
-        seen.insert(file.to_owned());
-    }
-    ensure!(files == seen, "Missing browser spec");
     inspect_report(
         root,
         Audience::Browser,
@@ -540,10 +384,7 @@ pub(super) fn journeys_receipt(root: &Path, data: &Value) -> AnyhowResult<()> {
             && valid_hash(&data["workbook_peer_sha256"])
             && valid_hash(&data["collection_sha256"])
             && valid_hash(&data["logix"]["manifest_sha256"])
-            && valid_hash(&data["iec_tls"]["openssl_sha256"])
-            && TerminalState::deserialize(&data["state"])? == TerminalState::Passed
-            && ProcessFacts::deserialize(&data["process"])?.verdict(ExitPolicy::Command)?
-                == TerminalState::Passed,
+            && valid_hash(&data["iec_tls"]["openssl_sha256"]),
         "Missing browser, namespace or independent programme evidence"
     );
     observed::verify(root, Audience::Browser, data, false)
@@ -553,8 +394,10 @@ pub(super) fn evaluate(
     suite: Suite,
     report: &Value,
     manager: Option<Manager<'_>>,
-) -> AnyhowResult<Value> {
-    let expected = cases::checked(suite)?;
+) -> AnyhowResult<Vec<Value>> {
+    // The local producer already checked the Rust declarations before invocation.
+    // Replay the registered coordinates here without parsing the same sources again.
+    let expected = cases::registered(suite);
     let observed = report["cases"].as_array().context("No measured cases")?;
     let mut remaining = match report.get("remaining") {
         Some(items) => items
@@ -591,7 +434,7 @@ pub(super) fn evaluate(
             "Replaced libtest executable {}",
             case.id
         );
-        if row["state"] != "PASSED" {
+        if CaseState::deserialize(&row["state"])? != CaseState::Passed {
             remaining.push(json!(case.id));
         }
     }
@@ -618,9 +461,13 @@ pub(super) fn evaluate(
             }
         }
         Suite::Contracts => {
-            if report["schema_codegen"]["state"] != "PASSED"
-                || report["opcua_macro_compile"]["state"] != "PASSED"
-                || report["sort_ownership"]["cargo_events_sha256"] != report["cargo_events_sha256"]
+            if !matches!(
+                TerminalState::deserialize(&report["schema_codegen"]["state"]),
+                Ok(TerminalState::Passed)
+            ) || !matches!(
+                TerminalState::deserialize(&report["opcua_macro_compile"]["state"]),
+                Ok(TerminalState::Passed)
+            ) || report["sort_ownership"]["cargo_events_sha256"] != report["cargo_events_sha256"]
             {
                 remaining.push(json!("Missing directional, sorting or OPC UA evidence"));
             }
@@ -632,7 +479,5 @@ pub(super) fn evaluate(
             }
         }
     }
-    Ok(
-        json!({"remaining":remaining,"coverage":if remaining.is_empty(){"complete"}else{"incomplete"}}),
-    )
+    Ok(remaining)
 }

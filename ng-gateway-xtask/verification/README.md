@@ -44,6 +44,7 @@ export NG_GATEWAY_VERIFICATION_PEER_SHA256
 
 ```bash
 cargo fmt --all -- --check
+cargo clippy --locked -j 2 -p ng-gateway-xtask --all-targets -- -D warnings
 cargo test --locked -j 2 -p ng-gateway-xtask -p ng-gateway-verification-peer
 node --test ng-gateway-xtask/tests/*.mjs
 cargo xtask verify contracts
@@ -98,9 +99,13 @@ MC 3E、4E 的解析、读写、随机访问与响应使用 VirtualMelsecR 0.1.0
 
 实际 Mosquitto 负责 MQTT 会话。独立订阅者与浏览器各自复核业务正文，两个连接的 Packet ID 分开核对。Broker 发出 PUBACK 和生产者收到 PUBACK 分别取证。该组验证 MQTT 互操作与消息内容，ThingsBoard 平台特性需要平台实例。系统投递还会暂停本次私有 Kafka，独立确认期间至少十二次完整物理扫描，恢复后逐路复核编码、分片、最后物理输入与全部寄存器的实际消费结果。
 
+浏览器先使用同一个 Headless Shell 发现用例，再核对每个用例的文件、位置、项目、标题和 ID。发现阶段没有执行结果，执行阶段只接受一次成功。注册清单、实际目录、Playwright 结果和子进程分别核验。时间用例同时检查采样值、数据时钟、状态变化和源质量。控制回放须指向原操作，不能用一次接受请求代替最终执行证据。
+
 ### 性能验证
 
 `cargo xtask verify performance --suite components` 通过 Cargo 的 `measurement` 测试制品运行 Core 内两个 profiler、编码器和 Web 监控各一个 profiler。每个 profiler 每轮使用独立进程。检查 14 个采集坐标和 23 个投递坐标，每项五轮。Core 与 Modbus 动态库必须有相同的 SDK 构建身份。macOS 的 `/usr/bin/time -l` 以字节记录峰值 RSS，Linux 使用 `/usr/bin/time` 的 `%M` 并将 KiB 换算为字节。
+
+组件回执 v3 保留每次运行的程序、命令、时钟、计时器原文和流摘要。采集额外保存有序的原生回调分配样本，回读时重建 SDK 的 TSV 字节并与原件摘要核对。旧汇总缺少这些观测，不能补入当前批次。整机回执独立核对宿主与外部确认吞吐，原始故障和批准修复各自保留坐标及适用范围。
 
 `cargo xtask verify performance --suite gateway --comparison foundation` 仅运行指定套件。其余套件可选 `lifecycle`、`collection` 或 `delivery`。按 24、24、13、14 个坐标分别检查。每个可比坐标至少五对 AB、BA 交替的热匹配观测。采用 5 秒预热和 20 秒测量窗口，宿主和适用的外部确认吞吐保留率各不低于 95%。零规则入口 p99 比值 1.10 是优化目标，超出时记录偏差。只有基础和生命周期各三处获准的固定变化坐标按五次独立候选观测记录，不计算跨版本比值。两套件另在独立 Release 图中运行 960 次 SDK 映射迭代，复核三个阶段共 45 组分布。
 
@@ -147,7 +152,9 @@ cargo xtask verify foundation --recheck
 
 ## 解释器隔离
 
-先运行 `cargo xtask verify bindings` 和 `cargo xtask verify isolation`。前者检查源码义务，后者核对 Git 索引、实际文件、已退役入口和独立对端声明。静态检查通过后，还需要同次工作流的 `isolation` 作业提供执行证据。
+先运行 `cargo xtask verify bindings` 和 `cargo xtask verify isolation`。`bindings` 的 `source_registration_only` 只证明登记、路径、声明和可静态验证的职责。工程回执 v3 还要求默认和测试两份编译上下文、独立用例与宏展开结果。普通架构与严格函数审核只共用同批观察，各自给出终态。缺少编译证据时，单独执行静态入口不会产生工程资格。
+
+`isolation` 核对 Git 索引、实际文件、已退役入口和独立对端声明。工作流从矩阵选择客户端范围。采集使用浏览器所需的完整集合，投递只使用对应对端，生命周期不安装参考解释器。静态检查通过后，还需要同次工作流的 `isolation` 作业提供执行证据。
 
 该作业使用[同一构建配方](isolation.Dockerfile)和相同源码、三锁、UI、XSD 原件准备两套环境。两边都从空构建目录开始，不挂载个人环境、凭据或 Docker 套接字。对照环境仅额外提供固定解释器。断网后先验证解释器探测结果，再跟踪编译和核心验证的进程树，包括启动失败的尝试。设备标签在独立的临时工位文件系统中运行。保留的协议对端按任务单独准备，不参与这两套核心环境。
 
@@ -162,6 +169,8 @@ cargo xtask verify foundation --recheck
 签收作业先验证隔离回执与上游投递前的摘要一致，再复核上述事实。仅看本地文件不能证明上传来源。一个环境失败时，另一边的成功不能补足缺项。
 
 ## 分工与签收
+
+主仓工作流把直接使用的外部动作固定到原仓提交，并在同一文件内复用 YAML 别名。更新时核实原仓 tag 或分支实际指向的提交、动作入口及输入输出。工程作业成功后由 [seal-engineering.sh](../../scripts/seal-engineering.sh) 对验证程序、清单和工程终态原件分别计算摘要。下游只接受同一 run 和 attempt 对应的上游输出。成功时，System v2 及其编译回执不带 `error` 字段，CI v3 信封必须带值为 `null` 的 `error`，工程顶层允许省略或为 `null`。失败诊断保留原进程和清理结果。
 
 12 个顶层任务和打包矩阵中的 4 个平台分别在上传前计算原始终态文件的 SHA-256。每项工作流输出都有自己的作业或目标名和批次身份。远端签收从工作流传递的 `NG_GATEWAY_QUALIFICATION_NEEDS` 逐名核实上游状态和独立摘要，读取下载件前后均要匹配。SDK 还要结合本次命令、锁定工具链的 OCI 原始描述、六份冷消费锁和实际命令复算分项结果。只有本地摘要时，检查范围是源码、工具链、登记集合和各层观测的一致性。同时改写本地全部证据及其摘要超出单份文件的信任边界。
 

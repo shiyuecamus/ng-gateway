@@ -22,7 +22,11 @@ fn identity_checkout() -> AnyhowResult<TempDir> {
 fn correct_and_changed_wiring_both_wait_for_live_materialization() -> AnyhowResult<()> {
     let owner = identity_checkout()?;
     let root = owner.path().canonicalize()?;
-    let first = identity(&root, &Evidence::default())?;
+    let first = identity(
+        &root,
+        &Evidence::default(),
+        &native_review::current_tests(&root, None)?,
+    )?;
     assert!(matches!(first.state, NonModuleState::Deferred));
     let current = root.join(IDENTITY);
     let raw = fs::read_to_string(&current)?;
@@ -33,7 +37,11 @@ fn correct_and_changed_wiring_both_wait_for_live_materialization() -> AnyhowResu
     );
     assert_ne!(raw, changed);
     fs::write(&current, changed)?;
-    let report = identity(&root, &Evidence::default())?;
+    let report = identity(
+        &root,
+        &Evidence::default(),
+        &native_review::current_tests(&root, None)?,
+    )?;
     assert_ne!(report.inputs_sha256, first.inputs_sha256);
     assert!(matches!(report.state, NonModuleState::Deferred));
     owner.close()?;
@@ -52,7 +60,12 @@ fn empty_catalogue_cannot_discharge_both_role_obligations() -> AnyhowResult<()> 
         ..Evidence::default()
     };
     assert!(matches!(
-        identity(&root, &evidence)?.state,
+        identity(
+            &root,
+            &evidence,
+            &native_review::current_tests(&root, None)?
+        )?
+        .state,
         NonModuleState::Deferred
     ));
     let Err(missing) = native_review::current_tests(&root, Some(&file)) else {
@@ -98,7 +111,11 @@ fn opcua_requires_current_contract_outputs_and_both_consumers() -> AnyhowResult<
             contracts,
             ..Evidence::default()
         };
-        let registered = sources(&root, &evidence)?;
+        let registered = sources(
+            &root,
+            &evidence,
+            &native_review::current_tests(&root, None)?,
+        )?;
         let rows = registered
             .iter()
             .filter(|entry| entry.package == "ng-driver-opcua")

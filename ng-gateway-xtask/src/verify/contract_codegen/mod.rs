@@ -7,11 +7,12 @@ use super::{
     execution::{CommandSpec, RunContext},
     receipts,
     release::capture::ReleaseSet,
-    terminal,
+    terminal::{self, TerminalState},
     wire_fixtures::{self, FIXTURE},
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use semver::Version;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -247,7 +248,7 @@ impl<'a> Generator<'a> {
         ensure!(
             case["package"] == "ng-gateway-contracts"
                 && case["target"] == "lib"
-                && case["state"] == "PASSED"
+                && cases::CaseState::deserialize(&case["state"])? == cases::CaseState::Passed
                 && case["name"] == name
                 && case["source"] == rule.source
                 && case["id"] == rule.id
@@ -337,7 +338,7 @@ pub(super) fn qualify(
         ensure!(bound.insert(id, row).is_none(), "Duplicate Rust case {id}");
     }
     let generator = Generator::install(root, dir, run)?;
-    let mut report = json!({"state":"FAILED","profile":"release","inputs_sha256":hashes,"cases":[],"roots":[],
+    let mut report = json!({"state":TerminalState::Failed,"profile":"release","inputs_sha256":hashes,"cases":[],"roots":[],
         "outputs_sha256":{}});
     let process = (|| -> AnyhowResult<()> {
         for (resource, rule) in roots {
@@ -366,7 +367,7 @@ pub(super) fn qualify(
         );
         report["outputs_sha256"] =
             contracts::outputs(&json!({"directory":dir,"report":report,"cases":cases}))?;
-        report["state"] = json!("PASSED");
+        report["state"] = json!(TerminalState::Passed);
         Ok(())
     })();
     if let Err(error) = &process {

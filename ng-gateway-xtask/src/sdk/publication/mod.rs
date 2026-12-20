@@ -14,7 +14,7 @@ use crate::verify::{
     execution::{build_jobs, CommandSpec, ProcessOutcome, RunContext},
     peer::Peer,
     receipts,
-    terminal::{ExitPolicy, TerminalState},
+    terminal::{EnvironmentStop, ExitPolicy, TerminalState},
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
@@ -285,8 +285,7 @@ fn transfer_outcome(object: Object, outcome: &ProcessOutcome) -> AnyhowResult<Tr
         }
         (TerminalState::Failed, Some(1)) if object == Object::Image => Ok(Transfer::Uncertain),
         (TerminalState::EnvironmentStop, _)
-            if facts.environment_stop.as_deref()
-                == Some("ENVIRONMENT_DECLARED_OPERATION_TIMEOUT") =>
+            if facts.environment_stop == Some(EnvironmentStop::Deadline) =>
         {
             Ok(Transfer::Uncertain)
         }

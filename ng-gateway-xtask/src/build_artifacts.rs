@@ -2,8 +2,9 @@
 
 use crate::{
     build_inputs::BuildInputs, package::version::GatewayVersion, sdk::contract::SdkVersion,
+    verify::evidence::decode,
 };
-use anyhow::{bail, Context, Error as AnyhowError, Result as AnyhowResult};
+use anyhow::{bail, ensure, Context, Error as AnyhowError, Result as AnyhowResult};
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 #[cfg(unix)]
 use cap_std::fs::OpenOptionsExt;
@@ -300,9 +301,16 @@ impl BuildOutput {
                     break;
                 }
             };
-            let Ok(message) = serde_json::from_str::<Value>(&line) else {
+            if !line.trim_start().starts_with('{') {
                 println!("{line}");
                 continue;
+            }
+            let message: Value = match decode(line.as_bytes()) {
+                Ok(message) => message,
+                Err(error) => {
+                    first_error.get_or_insert(error.context("Malformed Cargo build event"));
+                    continue;
+                }
             };
             if let Err(error) = events.observe(&message, &expected) {
                 // A receipt error must not close Cross stdout while native compilation is alive.
@@ -328,10 +336,38 @@ impl BuildOutput {
     }
 }
 
+/// An unrelated build script may not substitute an SDK identity, even with the same bytes.
+pub(crate) fn sdk_build_id(script: &Value) -> AnyhowResult<Option<&str>> {
+    let mut selected = None;
+    for entry in script["env"]
+        .as_array()
+        .context("Missing SDK build environment")?
+    {
+        let [name, value] = entry
+            .as_array()
+            .context("Invalid Cargo environment pair")?
+            .as_slice()
+        else {
+            bail!("Invalid Cargo environment pair")
+        };
+        if name == "NG_SDK_BUILD_ID" {
+            let value = value
+                .as_str()
+                .filter(|s| is_sha256(s))
+                .context("Invalid SDK build identity output")?;
+            ensure!(
+                selected.replace(value).is_none(),
+                "Repeated SDK build identity"
+            );
+        }
+    }
+    Ok(selected)
+}
+
 /// Parsed event state retains provenance only; payload reads happen after the real exit.
 #[derive(Default)]
 struct BuildEvents {
-    build_ids: BTreeSet<String>,
+    sdk: Option<(String, String)>,
     paths: BTreeMap<String, PathBuf>,
     finished: Option<bool>,
     embedded_ui: bool,
@@ -340,19 +376,34 @@ struct BuildEvents {
 impl BuildEvents {
     /// Bind host and cdylib events to the exact selected Cargo package identities.
     fn observe(&mut self, message: &Value, expected: &BTreeMap<String, bool>) -> AnyhowResult<()> {
-        match message["reason"].as_str() {
+        let reason = message["reason"].as_str();
+        // Cargo may hand stdout to libtest or a program after its build prefix.
+        // Such output cannot contribute more build evidence.
+        if self.finished.is_some() {
+            ensure!(
+                !matches!(
+                    reason,
+                    Some(
+                        "build-finished"
+                            | "compiler-artifact"
+                            | "compiler-message"
+                            | "build-script-executed"
+                    )
+                ),
+                "Cargo evidence after build-finished"
+            );
+            return Ok(());
+        }
+        match reason {
             Some("build-script-executed") => {
-                if let Some(environment) = message["env"].as_array() {
-                    for entry in environment {
-                        if entry[0].as_str() == Some("NG_SDK_BUILD_ID") {
-                            self.build_ids.insert(
-                                entry[1]
-                                    .as_str()
-                                    .context("Invalid SDK build identity output")?
-                                    .to_owned(),
-                            );
-                        }
-                    }
+                if let Some(id) = sdk_build_id(message)? {
+                    let package = message["package_id"]
+                        .as_str()
+                        .context("Missing SDK build script owner")?;
+                    ensure!(
+                        self.sdk.replace((package.into(), id.into())).is_none(),
+                        "Repeated SDK build script"
+                    );
                 }
             }
             Some("compiler-artifact") => {
@@ -419,9 +470,7 @@ impl BuildEvents {
                 let success = message["success"]
                     .as_bool()
                     .context("Invalid Cargo build-finished event")?;
-                if self.finished.replace(success).is_some() {
-                    bail!("Cargo reported multiple build-finished events");
-                }
+                self.finished = Some(success);
             }
             _ => {}
         }
@@ -438,12 +487,11 @@ impl BuildEvents {
         if self.finished != Some(true) {
             bail!("Cargo omitted a successful build-finished event");
         }
-        if self.build_ids.len() != 1 {
-            bail!(
-                "Shared build must produce exactly one SDK identity, observed {}",
-                self.build_ids.len()
-            );
-        }
+        let (script, build_id) = self.sdk.context("Missing SDK build identity")?;
+        ensure!(
+            inputs.package_ids.get("ng-gateway-sdk") == Some(&script),
+            "Wrong SDK build script owner"
+        );
         if !self.paths.keys().eq(expected.keys()) {
             bail!("Cargo did not report every selected host/module image");
         }
@@ -478,11 +526,7 @@ impl BuildEvents {
         let (artifacts, images) = artifacts.into_values().unzip();
         let manifest = BuildManifest {
             package: None,
-            build_id: self
-                .build_ids
-                .into_iter()
-                .next()
-                .context("Missing SDK build identity")?,
+            build_id,
             artifacts,
         };
         manifest.validate()?;
@@ -593,6 +637,7 @@ mod tests {
                     package_ids: BTreeMap::from([
                         ("ng-gateway-bin".to_owned(), "host-id".to_owned()),
                         ("ng-driver-test".to_owned(), "module-id".to_owned()),
+                        ("ng-gateway-sdk".to_owned(), "sdk-id".to_owned()),
                     ]),
                 },
                 expected: BTreeMap::from([
@@ -629,7 +674,7 @@ mod tests {
                 self.directory()
             };
             vec![
-                serde_json::json!({"reason":"build-script-executed","env":[["NG_SDK_BUILD_ID","a".repeat(64)]]}),
+                serde_json::json!({"reason":"build-script-executed","package_id":"sdk-id","env":[["NG_SDK_BUILD_ID","a".repeat(64)]]}),
                 serde_json::json!({"reason":"compiler-artifact","package_id":"host-id",
                     "target":{"name":"ng-gateway-bin","crate_types":["bin"]},
                     "executable":directory.join("ng-gateway-bin"),"filenames":[]}),
@@ -755,6 +800,42 @@ mod tests {
             fs::read(second.directory.join("ng-gateway-bin"))?,
             b"changed"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn sdk_identity_requires_the_selected_build_script_without_duplicate_keys() -> AnyhowResult<()>
+    {
+        let fixture = Fixture::create()?;
+        fixture.write_images()?;
+        let original = fixture.messages(false);
+        let verify = |events: &[Value]| {
+            fixture
+                .events(events)?
+                .complete(&fixture.inputs, &fixture.expected, false)
+        };
+        verify(&original)?;
+        let mut tested = original.clone();
+        tested.push(serde_json::json!({"type":"test","event":"ok","name":"real"}));
+        verify(&tested)?;
+        let mut wrong = original.clone();
+        wrong[0]["package_id"] = Value::String("module-id".into());
+        let mut repeated = original.clone();
+        let id = &original[0]["env"][0];
+        repeated[0]["env"] = serde_json::json!([id, id]);
+        let mut late = original.clone();
+        late.swap(0, 3);
+        let mut accepted = Vec::new();
+        for (case, input) in [
+            ("wrong producer", wrong),
+            ("duplicate identity", repeated),
+            ("late evidence", late),
+        ] {
+            if verify(&input).is_ok() {
+                accepted.push(case);
+            }
+        }
+        assert!(accepted.is_empty(), "Invalid SDK provenance: {accepted:?}");
         Ok(())
     }
 
@@ -886,10 +967,10 @@ mod tests {
             .complete(&fixture.inputs, &fixture.expected, true)
             .is_err());
         let mut mixed = original.clone();
-        mixed.insert(1, serde_json::json!({"reason":"build-script-executed","env":[["NG_SDK_BUILD_ID","b".repeat(64)]]}));
+        mixed.insert(1, serde_json::json!({"reason":"build-script-executed","package_id":"sdk-id","env":[["NG_SDK_BUILD_ID","b".repeat(64)]]}));
         assert!(fixture
-            .events(&mixed)?
-            .complete(&fixture.inputs, &fixture.expected, true)
+            .events(&mixed)
+            .and_then(|events| events.complete(&fixture.inputs, &fixture.expected, true))
             .is_err());
         let mut conflicting = original.clone();
         let mut other = original[2].clone();

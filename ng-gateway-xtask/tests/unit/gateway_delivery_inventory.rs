@@ -4,7 +4,10 @@ use crate::{
     package::xsd::tests as xsd_tests,
     verify::{
         evidence,
-        gateway::{driver, windows::binding, workbook::tests as workbook_tests},
+        gateway::{
+            driver, mapping::round::verify_revisions, windows::binding,
+            workbook::tests as workbook_tests,
+        },
         Comparison,
     },
 };
@@ -34,7 +37,7 @@ fn process(term: bool) -> Value {
 pub(super) fn identity() -> Value {
     let head = "1".repeat(40);
     let link = "2".repeat(40);
-    json!({"attempt":"1","head":head,"gitlink":link,"cargo_lock":hash(8),"rustc":COMPILER,
+    json!({"attempt":"1","run":"8","verifier_source":"engineering","head":head,"gitlink":link,"cargo_lock":hash(8),"rustc":COMPILER,
         "verifier_sha256":hash(10),"checkout":{"host":{"head":head,"source_sha256":hash(6)},"ui":{"head":link,"source_sha256":hash(7)}},
         "engineering":{"workspace_head":head,"materialized_sha256":hash(6),"toolchain":COMPILER,"verifier_sha256":hash(10),
             "ui_checkout":{"clean":true,"gitlink":link,"head":link,"source_sha256":hash(7)},
@@ -53,6 +56,37 @@ fn product(n: u64, plugin: Option<&str>, source: Option<&str>) -> Value {
     value
 }
 
+#[test]
+fn installed_revisions_require_canonical_decimal_text_and_the_next_sqlite_version(
+) -> AnyhowResult<()> {
+    let row =
+        |r: Value| json!({"configurationState":"active","desiredRevision":r,"appliedRevision":r});
+    let check = |a, b| verify_revisions(&json!([row(a), row(b)]));
+    check(json!("9007199254740992"), json!("9007199254740993"))?;
+    check(json!("9223372036854775806"), json!("9223372036854775807"))?;
+    let mut object = row(json!("1"));
+    object["configurationState"] = json!({"active":null});
+    assert!(verify_revisions(&json!([object, row(json!("2"))])).is_err());
+    let mut accepted = Vec::new();
+    for (first, next) in [
+        (json!(1), json!(2)),
+        (json!("0"), json!("1")),
+        (json!("+1"), json!("2")),
+        (json!("01"), json!("02")),
+        (json!("1"), json!("3")),
+        (json!("9223372036854775807"), json!("9223372036854775808")),
+    ] {
+        if check(first.clone(), next).is_ok() {
+            accepted.push(first);
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "Unbound revision transition {accepted:?}"
+    );
+    Ok(())
+}
+
 fn mapping(row: &mut Value, points: u64, stamp: u64, candidate: bool) -> AnyhowResult<()> {
     let key = format!("00000000000040008000{stamp:012x}");
     let image = format!("sha256:{}", hash(950));
@@ -61,8 +95,8 @@ fn mapping(row: &mut Value, points: u64, stamp: u64, candidate: bool) -> AnyhowR
        "image_id":image,"container":hash(960),"host_port":39092,"owner":key,"name":format!("ng-reference-{key}")}});
     row["broker_image"] = json!(image);
     row["offsets"] = json!([101, 102]);
-    row["revisions"] = json!([{"configurationState":"active","desiredRevision":1,"appliedRevision":1},
-        {"configurationState":"active","desiredRevision":2,"appliedRevision":2}]);
+    row["revisions"] = json!([{"configurationState":"active","desiredRevision":"1","appliedRevision":"1"},
+        {"configurationState":"active","desiredRevision":"2","appliedRevision":"2"}]);
     row["observed_revisions_sha256"] = json!(hash(stamp + 119));
     let requests = points.div_ceil(125);
     row["physical_coverage"] =
@@ -411,6 +445,8 @@ fn rewriting_a_receipt_and_its_outer_digest_does_not_hide_an_unowned_delivery() 
         "empty paired thermal",
         "no thermal command",
         "invented thermal state",
+        "null worker error",
+        "null window error",
         "failure on success",
         "different ui",
         "different validator",
@@ -453,6 +489,10 @@ fn rewriting_a_receipt_and_its_outer_digest_does_not_hide_an_unowned_delivery() 
             }
             "no thermal command" => changed["thermal"]["command"] = json!(["echo", "none"]),
             "invented thermal state" => changed["thermal"]["state"] = json!("not measured"),
+            "null worker error" => changed["error"] = Value::Null,
+            "null window error" => {
+                changed["host_measurements"]["zero_rules"]["scales"][0]["error"] = Value::Null
+            }
             "failure on success" => changed["error"] = json!("still failed"),
             "different ui" => changed["ui_tree"] = json!(hash(890)),
             "different validator" => changed["xsd_validator_sha256"] = json!(hash(891)),

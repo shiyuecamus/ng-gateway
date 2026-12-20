@@ -3,6 +3,7 @@
 use super::{
     semantic_receipt::{Assembly, Receipt, Span},
     workspace::Workspace,
+    Severity,
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
@@ -48,7 +49,7 @@ pub(super) struct Report {
 #[derive(Serialize)]
 struct Finding {
     rule_id: &'static str,
-    severity: &'static str,
+    severity: Severity,
     package: String,
     file: PathBuf,
     crate_root: PathBuf,
@@ -57,6 +58,11 @@ struct Finding {
 }
 
 impl Report {
+    /// Only active diagnostics contribute to the independent family inventory.
+    pub(super) fn diagnostics(&self) -> impl Iterator<Item = (&'static str, Severity)> + '_ {
+        self.findings.iter().map(|row| (row.rule_id, row.severity))
+    }
+
     /// Attribute each authored star independently of which other targets reuse its file.
     pub(super) fn read(
         root: &Path,
@@ -124,7 +130,7 @@ impl Report {
                                 .collect();
                             result.findings.push(Finding {
                                 rule_id: RULE,
-                                severity: "hard",
+                                severity: Severity::Hard,
                                 package: package.name.clone(),
                                 file: file.file.clone(),
                                 crate_root: context.crate_root.clone(),

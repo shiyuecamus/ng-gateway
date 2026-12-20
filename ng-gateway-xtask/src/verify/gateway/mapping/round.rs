@@ -16,7 +16,7 @@ use crate::verify::{
         Role, HOLDING_REGISTERS_PER_READ,
     },
     kafka::partitions::{self, Topics},
-    system::live::SystemRun,
+    system::{live::SystemRun, Revision},
     terminal::{ExitPolicy, ProcessFacts, TerminalState},
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
@@ -171,9 +171,9 @@ impl Round<'_> {
         let broker = &expected["broker"];
         let offsets = partitions::verify(broker, &expected["broker_image"], &expected["offsets"])?;
         let plan = self.schedule(partitions::recorded_schedule(broker)?)?;
-        let terminal = trials::read_terminal(self.physical.root, dir, &plan)?;
+        let (state, terminal) = trials::read_terminal(self.physical.root, dir, &plan)?;
         ensure!(
-            terminal["state"] == "PASSED" && expected.get("pause").is_none(),
+            state == TerminalState::Passed && expected.get("pause").is_none(),
             "Different mapping mode"
         );
         let report = Physical::read_output(&dir.join("output"), &plan)?;
@@ -287,13 +287,22 @@ impl Round<'_> {
 }
 
 pub(in crate::verify) fn verify_revisions(revisions: &Value) -> AnyhowResult<()> {
-    let rows = revisions.as_array().context("Missing mapping revisions")?;
+    let [before, after] = revisions
+        .as_array()
+        .context("Missing mapping revisions")?
+        .as_slice()
+    else {
+        anyhow::bail!("Expected the installed mapping before and after the route switch")
+    };
+    let applied = |row: &Value| {
+        Revision::active(
+            &row["configurationState"],
+            &row["desiredRevision"],
+            &row["appliedRevision"],
+        )
+    };
     ensure!(
-        rows.len() == 2
-            && rows.iter().all(|row| row["configurationState"] == "active"
-                && row["desiredRevision"] == row["appliedRevision"])
-            && count(&rows[0]["desiredRevision"])?.checked_add(1)
-                == Some(count(&rows[1]["desiredRevision"])?),
+        applied(before)?.immediately_precedes(applied(after)?),
         "The installed Kafka application did not apply the exact next durable revision"
     );
     Ok(())

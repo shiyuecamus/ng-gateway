@@ -21,7 +21,9 @@ fn sdk_mapping_requires_every_real_stage_and_iteration() -> AnyhowResult<()> {
     }
     let read = |rows: &[String]| {
         fs::write(&output, format!("{header}\n{}\n", rows.join("\n")))?;
-        sdk_mapping::summary(&output)
+        sdk_mapping::Matrix::read(&output)?
+            .inspect()
+            .map(|(summary, _)| summary)
     };
     let result = read(&lines)?;
     assert_eq!(result["iterations"], 960);
@@ -157,7 +159,7 @@ fn mapping_summary_recomputes_all_stages_from_the_measured_coordinates() -> Anyh
         ));
     }
     fs::write(&path, raw)?;
-    let mut result = sdk_mapping::summary(&path)?;
+    let (mut result, _) = sdk_mapping::Matrix::read(&path)?.inspect()?;
     for (key, value) in [
         ("program", json!("sdk_mapping_profile")),
         ("feature", json!("modbus")),
@@ -175,6 +177,12 @@ fn mapping_summary_recomputes_all_stages_from_the_measured_coordinates() -> Anyh
         result[key] = value;
     }
     sdk_mapping::verify(&result)?;
+    let mut contradictory = result.clone();
+    contradictory["process"]["state"] = json!("FAILED");
+    assert!(
+        sdk_mapping::verify(&contradictory).is_err(),
+        "A fact projection accepted a second verdict"
+    );
     for (pointer, value) in [
         ("/profile", json!("measurement")),
         ("/feature", json!("opcua")),

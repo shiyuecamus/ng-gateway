@@ -3,6 +3,7 @@
 use super::{
     semantic_receipt::{standard_library_source, Assembly, Callee, Receipt, Span},
     workspace::Workspace,
+    Severity,
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -22,7 +23,7 @@ const REPORT_FILE: &str = "function-bodies.json";
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-enum Query {
+pub(super) enum Query {
     FunctionBody {
         span: Span,
         crate_root: PathBuf,
@@ -82,36 +83,38 @@ pub(super) enum Binding {
 }
 
 #[derive(Deserialize)]
-struct Factory {
-    returns: Option<Nominal>,
-    construction: Construction,
+pub(super) struct Factory {
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub(super) returns: Option<Nominal>,
+    pub(super) construction: Construction,
 }
 
 #[derive(Deserialize)]
-struct Unary {
-    operand: Nominal,
-    usage: UnaryUse,
+pub(super) struct Unary {
+    pub(super) operand: Nominal,
+    pub(super) usage: UnaryUse,
 }
 
 #[derive(Deserialize)]
-struct MultipleInputs {
-    parameter_count: usize,
-    mutations: Vec<Mutation>,
-    constructed: Option<Nominal>,
+pub(super) struct MultipleInputs {
+    pub(super) parameter_count: usize,
+    pub(super) mutations: Vec<Mutation>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub(super) constructed: Option<Nominal>,
 }
 
 #[derive(Deserialize, Serialize)]
-struct Mutation {
-    index: usize,
-    operand: Nominal,
-    assignments: Vec<Span>,
-    exclusive_calls: Vec<Span>,
-    exclusive_arguments: Vec<Span>,
+pub(super) struct Mutation {
+    pub(super) index: usize,
+    pub(super) operand: Nominal,
+    pub(super) assignments: Vec<Span>,
+    pub(super) exclusive_calls: Vec<Span>,
+    pub(super) exclusive_arguments: Vec<Span>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum UnaryUse {
+pub(super) enum UnaryUse {
     DirectField,
     IndirectField,
     MatchedOperand,
@@ -128,14 +131,14 @@ pub(super) enum Association {
 }
 
 #[derive(Deserialize, Serialize)]
-struct Nominal {
-    crate_root: PathBuf,
-    definition: String,
+pub(super) struct Nominal {
+    pub(super) crate_root: PathBuf,
+    pub(super) definition: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum Construction {
+pub(super) enum Construction {
     Record,
     TupleStruct,
     TupleVariant,
@@ -162,7 +165,7 @@ pub(super) struct Report {
 #[derive(Serialize)]
 struct ConversionFinding {
     rule_id: &'static str,
-    severity: &'static str,
+    severity: Severity,
     package: String,
     file: PathBuf,
     span: Span,
@@ -176,7 +179,7 @@ struct ConversionFinding {
 #[derive(Serialize)]
 struct MultipleInputReview {
     rule_id: &'static str,
-    severity: &'static str,
+    severity: Severity,
     package: String,
     file: PathBuf,
     span: Span,
@@ -189,7 +192,7 @@ struct MultipleInputReview {
 #[derive(Serialize)]
 struct UnaryFinding {
     rule_id: &'static str,
-    severity: &'static str,
+    severity: Severity,
     package: String,
     file: PathBuf,
     span: Span,
@@ -202,7 +205,7 @@ struct UnaryFinding {
 #[derive(Serialize)]
 struct FactoryFinding {
     rule_id: &'static str,
-    severity: &'static str,
+    severity: Severity,
     package: String,
     file: PathBuf,
     span: Span,
@@ -215,7 +218,7 @@ struct FactoryFinding {
 #[derive(Serialize)]
 struct Review {
     rule_id: &'static str,
-    severity: &'static str,
+    severity: Severity,
     package: String,
     file: PathBuf,
     span: Span,
@@ -232,6 +235,29 @@ struct Review {
 }
 
 impl Report {
+    /// Only active diagnostics contribute to the independent family inventory.
+    pub(super) fn diagnostics(&self) -> impl Iterator<Item = (&'static str, Severity)> + '_ {
+        self.factory_findings
+            .iter()
+            .map(|row| (row.rule_id, row.severity))
+            .chain(
+                self.unary_findings
+                    .iter()
+                    .map(|row| (row.rule_id, row.severity)),
+            )
+            .chain(
+                self.multiple_input_reviews
+                    .iter()
+                    .map(|row| (row.rule_id, row.severity)),
+            )
+            .chain(
+                self.conversion_findings
+                    .iter()
+                    .map(|row| (row.rule_id, row.severity)),
+            )
+            .chain(self.reviews.iter().map(|row| (row.rule_id, row.severity)))
+    }
+
     /// Inspect selected compiled functions without assuming their public contracts.
     pub(super) fn read(
         root: &Path,
@@ -361,7 +387,7 @@ impl Report {
                     {
                         result.multiple_input_reviews.push(MultipleInputReview {
                             rule_id: MULTIPLE_RULE,
-                            severity: "review",
+                            severity: Severity::Review,
                             package: owner.name.clone(),
                             file: file.file.clone(),
                             span,
@@ -438,7 +464,7 @@ impl Report {
                 }
                 result.reviews.push(Review {
                     rule_id: RULE,
-                    severity: "review",
+                    severity: Severity::Review,
                     package: owner.name.clone(),
                     file: file.file.clone(),
                     span,
@@ -566,25 +592,25 @@ fn conversion_disposition(
     positional: bool,
     required_trait_member: bool,
     contextual: bool,
-) -> Option<(&'static str, &'static str)> {
+) -> Option<(Severity, &'static str)> {
     if !standard || !positional || required_trait_member {
         return None;
     }
     Some(if contextual {
         (
-            "review",
+            Severity::Review,
             "Verify the conversion's type adjustment or execution contract",
         )
     } else {
         (
-            "hard",
+            Severity::Hard,
             "Use the existing standard conversion at its callers",
         )
     })
 }
 
 impl MultipleInputs {
-    fn verify(&self, span: Span, source: &str) -> AnyhowResult<()> {
+    pub(super) fn verify(&self, span: Span, source: &str) -> AnyhowResult<()> {
         ensure!(
             self.parameter_count > 1,
             "Invalid multiple-input parameter count"
@@ -623,27 +649,36 @@ impl MultipleInputs {
 }
 
 impl UnaryUse {
-    fn disposition(&self, requires_context: bool) -> (&'static str, &'static str) {
+    fn disposition(&self, requires_context: bool) -> (Severity, &'static str) {
         if matches!(self, Self::DirectField) && !requires_context {
-            ("hard", "Move the direct state read to the defining type")
+            (
+                Severity::Hard,
+                "Move the direct state read to the defining type",
+            )
         } else {
-            ("review", "Verify the operand's effects and semantic owner")
+            (
+                Severity::Review,
+                "Verify the operand's effects and semantic owner",
+            )
         }
     }
 }
 
 impl Construction {
-    fn disposition(&self, requires_context: bool) -> (&'static str, &'static str) {
+    fn disposition(&self, requires_context: bool) -> (Severity, &'static str) {
         if requires_context || matches!(self, Self::Other) {
-            return ("review", "Verify the construction context and owner");
+            return (
+                Severity::Review,
+                "Verify the construction context and owner",
+            );
         }
         match self {
             Self::Default => (
-                "hard",
+                Severity::Hard,
                 "Use the defining type's existing Default implementation",
             ),
             _ => (
-                "hard",
+                Severity::Hard,
                 "Move context-free construction to the defining type",
             ),
         }
@@ -652,7 +687,7 @@ impl Construction {
 
 #[cfg(test)]
 mod tests {
-    use super::{conversion_disposition, is_standard_conversion, Association};
+    use super::{conversion_disposition, is_standard_conversion, Association, Severity};
     use anyhow::Result as AnyhowResult;
     use serde::Deserialize;
     use std::path::Path;
@@ -667,7 +702,7 @@ mod tests {
         builtin: bool,
         positional: bool,
         adjusted_return: bool,
-        severity: Option<String>,
+        severity: Option<Severity>,
     }
 
     #[test]
@@ -688,7 +723,7 @@ mod tests {
                 case.adjusted_return || matches!(case.association, Association::Trait),
             )
             .map(|(severity, _)| severity);
-            assert_eq!(result, case.severity.as_deref(), "{}", case.function);
+            assert_eq!(result, case.severity, "{}", case.function);
         }
         assert!(!is_standard_conversion(
             user_crate,

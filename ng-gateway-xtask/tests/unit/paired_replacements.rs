@@ -25,7 +25,7 @@ fn failed(cause: Admission) -> Value {
         Admission::Silence => json!({"state":"FAILED","exit_code":1,"detail":admission::SILENCE,
             "successful_collector_cycles_at_start":2,"successful_collector_cycles_at_end":2,"real_modbus_reads":8,"raw_sha256":hashes}),
         Admission::Collector => {
-            json!({"state":"FAILED","exit_code":0,"collectors":{"success":8,"failed":1,"timeout":0,
+            json!({"state":"FAILED","exit_code":0,"detail":"Original frozen reference had a measured collector failure","collectors":{"success":8,"failed":1,"timeout":0,
             "scrapes_sha256":{"start":"1".repeat(64),"end":"2".repeat(64)}},"real_modbus_reads":[{"reads":8,"trace_sha256":"4".repeat(64)}],"raw_sha256":hashes})
         }
     }
@@ -180,10 +180,40 @@ fn failed_candidate_and_unrelated_failure_never_trigger_a_retry() -> AnyhowResul
     Ok(())
 }
 
+#[test]
+fn a_candidate_with_a_contradictory_exit_may_not_consume_a_replacement() {
+    let mut budget = Budget::default();
+    let mut calls = 0;
+    let rejected = collect(
+        Comparison::Lifecycle,
+        shape(10_000),
+        &mut budget,
+        None,
+        |trial| {
+            calls += 1;
+            if trial.role == Role::Baseline {
+                return Ok(failed(Admission::Silence));
+            }
+            let mut row = passed(calls);
+            row["exit_code"] = json!(7);
+            Ok(row)
+        },
+    );
+    assert_eq!(calls, 2, "An unsuccessful candidate was retried");
+    assert_eq!(budget.used, 0);
+    assert!(rejected.is_err());
+}
+
 /// R061. The collector exception is a different fixed input and is never valid for lifecycle.
 #[test]
 fn collector_fault_replacement_belongs_to_its_exact_attempt_and_suite() -> AnyhowResult<()> {
     let rejected = failed(Admission::Collector);
+    let mut wrong_reason = rejected.clone();
+    wrong_reason["detail"] = json!("Lost subscriber");
+    assert!(
+        !Admission::Collector.admitted(&wrong_reason),
+        "Foreign failure released an extra pair"
+    );
     let mut order = Vec::new();
     let mut outcomes = BTreeMap::<Attempt, Value>::new();
     let report = collect(

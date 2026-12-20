@@ -23,6 +23,8 @@ env:
   COLLECTION_MQTT_IMAGE: eclipse-mosquitto@sha256:fa12172a051310efe5bcb7a6a11b77bd5faacb82cbacd7742aa758bf024fd8e4
   KAFKA_IMAGE: apache/kafka@sha256:9916d60eca5d599550e2c320230808fda342124ba550bb4ac4ea8591803262a0
   PULSAR_IMAGE: apachepulsar/pulsar@sha256:c30ad1646e00b2a7c9e89de949a91b6506afc5f1bd3f402a23eefc46990def88
+  XSD_SOURCE_URL: https://download.gnome.org/sources/libxml2/2.15/libxml2-2.15.4.tar.xz
+  XSD_SOURCE_SHA256: 98087fd181d9070724f3fbc65c7377db03038eb92bd882374daff44940138821
 
 jobs:
   quick:
@@ -30,14 +32,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: &actions-checkout actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
       - name: Check out the recorded UI commit
         run: git submodule update --init --checkout ng-gateway-ui
       - name: Select the job Cargo target
         run: printf 'CARGO_TARGET_DIR=%s/ng-gateway-semantic\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: &actions-rust-lang-setup-rust-toolchain actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
         with:
           components: clippy, rustfmt, rust-src
           cache: false
@@ -71,10 +73,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: *actions-checkout
         with:
           fetch-depth: 0
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: *actions-rust-lang-setup-rust-toolchain
         with:
           components: clippy, rustfmt, rust-src
           cache: false
@@ -95,21 +97,21 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: *actions-checkout
         with:
           fetch-depth: 0
       - name: Check out the recorded UI commit
         run: git submodule update --init --checkout ng-gateway-ui
       - name: Select the job Cargo target
         run: printf 'CARGO_TARGET_DIR=%s/ng-gateway-wire-contract-build\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: *actions-rust-lang-setup-rust-toolchain
         with:
           components: clippy, rustfmt
           cache: false
-      - uses: actions/setup-node@v4
+      - uses: &actions-setup-node actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22.21.1'
-      - uses: pnpm/action-setup@v4
+      - uses: &pnpm-action-setup pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           version: '10.28.2'
           run_install: false
@@ -136,7 +138,7 @@ jobs:
       RUST_LIB_BACKTRACE: 0
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: *actions-checkout
         with:
           fetch-depth: 0
       - name: Check out the recorded UI commit
@@ -148,13 +150,13 @@ jobs:
       # Disable the action's built-in cache because we manage it explicitly below
       # (cirruslabs/cache for ~/.cargo/registry + ~/.cargo/git).
       - name: Install Rust toolchain (from rust-toolchain.toml)
-        uses: actions-rust-lang/setup-rust-toolchain@v1
+        uses: *actions-rust-lang-setup-rust-toolchain
         with:
           components: clippy, rustfmt, rust-src
           cache: false
 
       - name: Install protoc (protobuf compiler)
-        uses: arduino/setup-protoc@v3
+        uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
@@ -164,7 +166,7 @@ jobs:
           sudo apt-get install -y pkg-config libpcap-dev libsasl2-dev jq cmake ruby
 
       - name: Cache cargo registry
-        uses: cirruslabs/cache@v4
+        uses: cirruslabs/cache@780759927a53ab79c386c824fb096a932dc8d2a7 # v4
         with:
           path: |
             ~/.cargo/registry
@@ -221,10 +223,10 @@ jobs:
           target/qualification-tool/ng-gateway-xtask verify prepare-peers --peer modbus --output "$peers"
           printf 'NG_GATEWAY_MODBUS_REFERENCE_PEER=%s\n' "$peers/libmodbus-3.2.0-peer" >> "$GITHUB_ENV"
 
-      - uses: actions/setup-node@v4
+      - uses: *actions-setup-node
         with:
           node-version: '22.21.1'
-      - uses: pnpm/action-setup@v4
+      - uses: *pnpm-action-setup
         with:
           version: '10.28.2'
           run_install: false
@@ -253,7 +255,7 @@ jobs:
           digest="$(sha256sum "$RUNNER_TEMP/gateway-ui.tar" | cut -d' ' -f1)"
           echo "tree=$tree" >> "$GITHUB_OUTPUT"
           echo "archive=$digest" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v4
+      - uses: &actions-upload-artifact actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: github.event_name == 'workflow_dispatch'
         with:
           name: gateway-ui-${{ github.run_id }}-${{ github.run_attempt }}
@@ -268,16 +270,8 @@ jobs:
         run: target/qualification-tool/ng-gateway-xtask verify job engineering
       - name: Verify and seal the original engineering tool
         id: verifier
-        run: |
-          set -euo pipefail
-          digest="$(shasum -a 256 target/qualification/engineering.json | cut -c1-64)"
-          echo "engineering-terminal=$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/engineering/$digest" >> "$GITHUB_OUTPUT"
-          cd target/qualification-tool
-          printf '%s  ng-gateway-xtask\n' "$NG_GATEWAY_QUALIFICATION_TOOL_SHA256" | sha256sum -c -
-          echo "sha256=$NG_GATEWAY_QUALIFICATION_TOOL_SHA256" >> "$GITHUB_OUTPUT"
-          digest="$(sha256sum manifest.json | cut -c1-64)"
-          echo "manifest=$digest" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v4
+        run: bash scripts/seal-engineering.sh
+      - uses: *actions-upload-artifact
         if: github.event_name == 'workflow_dispatch'
         with:
           name: gateway-verifier-${{ github.run_id }}-${{ github.run_attempt }}
@@ -286,7 +280,7 @@ jobs:
           retention-days: ${{ fromJSON(github.retention_days) < 7 && github.retention_days || 7 }}
       - name: Upload the terminal and measured scope
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: *actions-upload-artifact
         with:
           name: qualification-${{ github.run_id }}-${{ github.run_attempt }}-engineering
           path: target/qualification/engineering.json
@@ -303,20 +297,25 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [collection, delivery, lifecycle]
+        include:
+          - suite: collection
+            audience: browser
+          - suite: delivery
+            audience: delivery
+          - suite: lifecycle
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     needs: engineering
     timeout-minutes: 360
     steps:
-      - uses: actions/checkout@v4
+      - uses: *actions-checkout
         with:
           fetch-depth: 0
       - name: Check out the recorded UI commit
         run: git submodule update --init --checkout ng-gateway-ui
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: *actions-rust-lang-setup-rust-toolchain
       - &download_verifier
-        uses: actions/download-artifact@v4
+        uses: &actions-download-artifact actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: gateway-verifier-${{ github.run_id }}-${{ github.run_attempt }}
           path: target/qualification-tool
@@ -334,17 +333,18 @@ jobs:
           printf '%s  ng-gateway-xtask\n%s  manifest.json\n' "$TOOL" "$MANIFEST" | sha256sum -c -
           chmod 0755 ng-gateway-xtask
           printf 'NG_GATEWAY_QUALIFICATION_TOOL_SHA256=%s\nNG_GATEWAY_QUALIFICATION_MANIFEST_SHA256=%s\n' "$TOOL" "$MANIFEST" >> "$GITHUB_ENV"
-      - uses: actions/setup-python@v7
+      - id: reference-runtime
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         if: matrix.suite != 'lifecycle'
         with:
           python-version: '3.13.13'
-      - uses: actions/setup-node@v4
+      - uses: *actions-setup-node
         with:
           node-version: '22.21.1'
-      - uses: pnpm/action-setup@v4
+      - uses: *pnpm-action-setup
         with:
           version: '10.28.2'
-      - uses: actions/download-artifact@v4
+      - uses: *actions-download-artifact
         with:
           name: gateway-ui-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/gateway-ui
@@ -361,7 +361,7 @@ jobs:
           tar -xf "$archive" -C target/e2e-ui
           test "$(cat target/e2e-ui/CURRENT)" = "$EXPECTED_TREE"
           target/qualification-tool/ng-gateway-xtask verify-ui --dir target/e2e-ui
-      - name: Prepare live protocol peers and browser
+      - name: Prepare live native protocol peers
         run: |
           set -euo pipefail
           sudo apt-get update
@@ -370,36 +370,15 @@ jobs:
           pnpm --dir ng-gateway-ui run postinstall
           tool=target/qualification-tool/ng-gateway-xtask
           case "${{ matrix.suite }}" in
-            collection)
-              selected=()
-              audience=browser
-              ;;
-            delivery)
-              selected=(--peer modbus --peer iec104)
-              audience=delivery
-              ;;
-            lifecycle)
-              selected=(--peer modbus)
-              audience=lifecycle
-              ;;
+            collection) selected=() ;;
+            delivery) selected=(--peer modbus --peer iec104) ;;
+            lifecycle) selected=(--peer modbus) ;;
             *) exit 1 ;;
           esac
           receipt="$RUNNER_TEMP/reference-programs.json"
           "$tool" verify prepare-peers "${selected[@]}" --output target/reference-peers > "$receipt"
           digest="$(sha256sum "$receipt" | cut -d ' ' -f1)"
           echo "NG_GATEWAY_REFERENCE_BUILD_SHA256=$digest" >> "$GITHUB_ENV"
-          if [[ "$audience" != lifecycle ]]; then
-            pnpm --dir ng-gateway-ui/apps/web-antd exec playwright install --with-deps --only-shell chromium
-            wheels="$RUNNER_TEMP/reference-wheels"
-            "$tool" verify prepare-wheels --audience "$audience" --output "$wheels"
-            NG_GATEWAY_REFERENCE_PYTHON="$(command -v python3.13)"
-            openssl="$(command -v openssl)"
-            {
-              echo "NG_GATEWAY_REFERENCE_WHEELS=$wheels"
-              echo "NG_GATEWAY_REFERENCE_PYTHON=$NG_GATEWAY_REFERENCE_PYTHON"
-              echo "NG_IEC61850_OPENSSL=$openssl"
-            } >> "$GITHUB_ENV"
-          fi
           host="$(rustc -vV | sed -n 's/^host: //p')"
           target/qualification-tool/ng-gateway-xtask package xsd --target "$host" --output "target/xsd-validator/$host"
           tree="$(cat target/e2e-ui/CURRENT)"
@@ -408,6 +387,23 @@ jobs:
             echo "NG_GATEWAY_MODBUS_REFERENCE_PEER=$PWD/target/reference-peers/libmodbus-3.2.0-peer"
             echo "NG_UI_ARTIFACT_STORE=$PWD/target/e2e-ui"
             echo "NG_UI_ARTIFACT_TREE=$tree"
+          } >> "$GITHUB_ENV"
+      - name: Prepare the independent clients and bundled browser
+        id: reference-clients
+        if: matrix.suite != 'lifecycle'
+        env:
+          AUDIENCE: ${{ matrix.audience }}
+          NG_GATEWAY_REFERENCE_PYTHON: ${{ steps.reference-runtime.outputs.python-path }}
+        run: |
+          set -euo pipefail
+          pnpm --dir ng-gateway-ui/apps/web-antd exec playwright install --with-deps --only-shell chromium
+          wheels="$RUNNER_TEMP/reference-wheels"
+          target/qualification-tool/ng-gateway-xtask verify prepare-wheels --audience "$AUDIENCE" --output "$wheels"
+          openssl="$(command -v openssl)"
+          {
+            echo "NG_GATEWAY_REFERENCE_WHEELS=$wheels"
+            echo "NG_GATEWAY_REFERENCE_PYTHON=${NG_GATEWAY_REFERENCE_PYTHON:?}"
+            echo "NG_IEC61850_OPENSSL=$openssl"
           } >> "$GITHUB_ENV"
       - name: Require a functioning user service manager
         if: matrix.suite == 'lifecycle'
@@ -441,7 +437,7 @@ jobs:
           fi
       - name: Upload full browser results
         if: always() && matrix.suite == 'collection'
-        uses: actions/upload-artifact@v4
+        uses: *actions-upload-artifact
         with:
           name: qualification-${{ github.run_id }}-${{ github.run_attempt }}-browser
           path: target/qualification/browser.json
@@ -449,7 +445,7 @@ jobs:
           retention-days: 7
       - name: Upload the terminal and measured scope
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: *actions-upload-artifact
         with:
           name: qualification-${{ github.run_id }}-${{ github.run_attempt }}-system-${{ matrix.suite }}
           path: target/qualification/system-${{ matrix.suite }}.json
@@ -465,7 +461,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 180
     steps:
-      - uses: actions/checkout@v4
+      - uses: *actions-checkout
         with:
           fetch-depth: 0
       - name: Check out and verify the frozen comparison sources
@@ -475,16 +471,16 @@ jobs:
           git -C ng-gateway-ui cat-file -e 'e8791646^{commit}'
           for reference in 4a60f565 f96e681e 51944fdf; do git cat-file -e "$reference^{commit}"; done
           docker info > /dev/null
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: *actions-rust-lang-setup-rust-toolchain
       - *download_verifier
       - *authenticate_verifier
-      - uses: actions/setup-node@v4
+      - uses: *actions-setup-node
         with:
           node-version: '22.21.1'
-      - uses: pnpm/action-setup@v4
+      - uses: *pnpm-action-setup
         with:
           version: '10.28.2'
-      - uses: actions/download-artifact@v4
+      - uses: *actions-download-artifact
         with:
           name: gateway-ui-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/gateway-ui
@@ -526,7 +522,7 @@ jobs:
           echo "components-terminal=$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/components/$digest" >> "$GITHUB_OUTPUT"
       - name: Upload the terminal and measured scope
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: *actions-upload-artifact
         with:
           name: qualification-${{ github.run_id }}-${{ github.run_attempt }}-components
           path: target/qualification/components.json
@@ -555,7 +551,7 @@ jobs:
       contents: read
     timeout-minutes: 360
     steps:
-      - uses: actions/checkout@v4
+      - uses: *actions-checkout
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -567,18 +563,18 @@ jobs:
           git -C ng-gateway-ui cat-file -e 'e8791646^{commit}'
           for reference in 4a60f565 f96e681e 51944fdf; do git cat-file -e "$reference^{commit}"; done
           docker info > /dev/null
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: *actions-rust-lang-setup-rust-toolchain
         with:
           cache: false
       - *download_verifier
       - *authenticate_verifier
-      - uses: actions/setup-node@v4
+      - uses: *actions-setup-node
         with:
           node-version: '22.21.1'
-      - uses: pnpm/action-setup@v4
+      - uses: *pnpm-action-setup
         with:
           version: '10.28.2'
-      - uses: actions/download-artifact@v4
+      - uses: *actions-download-artifact
         with:
           name: gateway-ui-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/gateway-ui
@@ -634,7 +630,7 @@ jobs:
           echo "gateway-$SUITE-terminal=$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/gateway-$SUITE/$digest" >> "$GITHUB_OUTPUT"
       - name: Upload the terminal and measured scope
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: *actions-upload-artifact
         with:
           name: qualification-${{ github.run_id }}-${{ github.run_attempt }}-gateway-${{ matrix.comparison }}
           path: target/qualification/gateway-${{ matrix.comparison }}.json
@@ -652,20 +648,20 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: *actions-checkout
         with:
           fetch-depth: 0
           persist-credentials: false
       - name: Check out the recorded UI commit
         run: git submodule update --init --checkout ng-gateway-ui
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: *actions-rust-lang-setup-rust-toolchain
       - *download_verifier
       - *authenticate_verifier
-      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
         with:
           platforms: arm64
-      - uses: docker/setup-buildx-action@v3
-      - uses: actions/download-artifact@v4
+      - uses: &docker-setup-buildx-action docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: *actions-download-artifact
         with:
           name: gateway-ui-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/gateway-ui
@@ -722,7 +718,7 @@ jobs:
           echo "sdk-terminal=$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/sdk/$digest" >> "$GITHUB_OUTPUT"
       - name: Upload the terminal and measured scope
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: *actions-upload-artifact
         with:
           name: qualification-${{ github.run_id }}-${{ github.run_attempt }}-sdk
           path: target/qualification/sdk.json
@@ -751,14 +747,14 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 360
     steps:
-      - uses: actions/checkout@v4
+      - uses: *actions-checkout
         with:
           fetch-depth: 0
       - run: git submodule update --init --checkout ng-gateway-ui
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: *actions-rust-lang-setup-rust-toolchain
         with:
           cache: false
-      - uses: actions/download-artifact@v4
+      - uses: *actions-download-artifact
         with:
           name: gateway-ui-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/gateway-ui
@@ -797,7 +793,7 @@ jobs:
           cargo xtask verify package-target --target "$TARGET" --output "$output"
           digest="$(shasum -a 256 "$output/result.json" | cut -c1-64)"
           echo "$TARGET-terminal=$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/$TARGET/$digest" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v4
+      - uses: *actions-upload-artifact
         with:
           name: platform-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.target }}
           path: ${{ runner.temp }}/package-inputs/${{ matrix.target }}/result.json
@@ -815,16 +811,16 @@ jobs:
       contents: read
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: *actions-checkout
         with:
           fetch-depth: 0
       - run: git submodule update --init --checkout ng-gateway-ui
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: *actions-rust-lang-setup-rust-toolchain
         with:
           cache: false
       - *download_verifier
       - *authenticate_verifier
-      - uses: actions/download-artifact@v4
+      - uses: *actions-download-artifact
         with:
           pattern: platform-${{ github.run_id }}-${{ github.run_attempt }}-*
           path: target/package-downloads
@@ -850,7 +846,7 @@ jobs:
           set -euo pipefail
           digest="$(shasum -a 256 target/qualification/packaging.json | cut -c1-64)"
           echo "packaging-terminal=$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/packaging/$digest" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v4
+      - uses: *actions-upload-artifact
         if: always()
         with:
           name: qualification-${{ github.run_id }}-${{ github.run_attempt }}-packaging
@@ -869,21 +865,21 @@ jobs:
     outputs:
       isolation-terminal: ${{ steps.seal.outputs.isolation-terminal }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: *actions-checkout
         with:
           fetch-depth: 0
           persist-credentials: false
       - run: git submodule update --init --checkout ng-gateway-ui
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: *actions-rust-lang-setup-rust-toolchain
         with:
           cache: false
       - *download_verifier
       - *authenticate_verifier
-      - uses: actions/download-artifact@v4
+      - uses: *actions-download-artifact
         with:
           name: gateway-ui-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/gateway-ui
-      - uses: docker/setup-buildx-action@v3
+      - uses: *docker-setup-buildx-action
       - name: Provide the selected checkouts and original release inputs
         env:
           TREE: ${{ needs.engineering.outputs.ui-tree }}
@@ -900,9 +896,10 @@ jobs:
           printf '%s  %s\n' "$UI_ARCHIVE" "$base/ui.tar" | sha256sum --check
           test "$(tar -xOf "$base/ui.tar" CURRENT)" = "$TREE"
           curl -q -fLsS --proto '=https' --proto-redir '=https' --max-time 90 --max-filesize 8388608 \
-            https://download.gnome.org/sources/libxml2/2.15/libxml2-2.15.4.tar.xz -o "$base/libxml2.tar.xz"
-          printf '%s  %s\n' 98087fd181d9070724f3fbc65c7377db03038eb92bd882374daff44940138821 "$base/libxml2.tar.xz" | sha256sum --check
+            "$XSD_SOURCE_URL" -o "$base/libxml2.tar.xz"
+          printf '%s  %s\n' "$XSD_SOURCE_SHA256" "$base/libxml2.tar.xz" | sha256sum --check
       - name: Execute both independent cold environments and inspect their process trees
+        id: compare-interpreters
         run: |
           set -euo pipefail
           base="$RUNNER_TEMP/verification-build"
@@ -1010,7 +1007,7 @@ jobs:
           target/qualification-tool/ng-gateway-xtask verify isolation --pair "$RUNNER_TEMP/observations" > "$RUNNER_TEMP/receipt.json"
           digest="$(sha256sum "$RUNNER_TEMP/receipt.json" | cut -c1-64)"
           echo "isolation-terminal=$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/isolation/$digest" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v4
+      - uses: *actions-upload-artifact
         with:
           name: gateway-isolation-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/receipt.json
@@ -1029,21 +1026,21 @@ jobs:
           PREREQUISITES: ${{ toJSON(needs) }}
         run: |
           jq -e 'keys == ["compiler-contexts","components","engineering","gateway","isolation","package-matrix","packaging-qualification","quick","sdk-qualification","system-qualification","wire-contract-fixture"] and all(.[]; .result == "success")' <<< "$PREREQUISITES"
-      - uses: actions/checkout@v4
+      - uses: *actions-checkout
         with:
           fetch-depth: 0
       - run: git submodule update --init --checkout ng-gateway-ui
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: *actions-rust-lang-setup-rust-toolchain
         with:
           cache: false
       - *download_verifier
       - *authenticate_verifier
-      - uses: actions/download-artifact@v4
+      - uses: *actions-download-artifact
         with:
           pattern: qualification-${{ github.run_id }}-${{ github.run_attempt }}-*
           path: target/qualification
           merge-multiple: false
-      - uses: actions/download-artifact@v4
+      - uses: *actions-download-artifact
         with:
           name: gateway-isolation-${{ github.run_id }}-${{ github.run_attempt }}
           path: target/verification-isolation

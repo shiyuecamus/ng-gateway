@@ -9,12 +9,14 @@ use super::{
     execution::{storage::Scratch, CommandSpec, RunContext},
     foundation as foundation_gate,
     peer::Peer,
+    qualification::Coverage,
     receipts,
     release::{
         capture::{ReleaseSet, Selection},
         inputs::Inputs,
     },
-    system, terminal,
+    system,
+    terminal::{self, TerminalState},
 };
 use crate::workspace_root;
 use anyhow::{ensure, Context, Result as AnyhowResult};
@@ -39,7 +41,7 @@ mod lifecycle;
 mod schema;
 
 #[derive(Clone, Copy, ValueEnum, Debug, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "lowercase")]
+#[serde(variant_identifier, rename_all = "lowercase")]
 pub(crate) enum Suite {
     Contracts,
     Schema,
@@ -91,13 +93,52 @@ impl Case {
     }
 }
 
+/// The process may exit successfully without one exact passing libtest assertion.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Deserialize)]
+#[serde(variant_identifier, rename_all = "SCREAMING_SNAKE_CASE")]
+pub(super) enum CaseState {
+    Passed,
+    Failed,
+    RunnerError,
+    Interrupted,
+    Timeout,
+    NoPass,
+    Missing,
+}
+
+impl serde::Serialize for CaseState {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(match self {
+            Self::Passed => "PASSED",
+            Self::Failed => "FAILED",
+            Self::RunnerError => "RUNNER_ERROR",
+            Self::Interrupted => "INTERRUPTED",
+            Self::Timeout => "TIMEOUT",
+            Self::NoPass => "NO_PASS",
+            Self::Missing => "MISSING",
+        })
+    }
+}
+
+impl From<TerminalState> for CaseState {
+    fn from(value: TerminalState) -> Self {
+        match value {
+            TerminalState::Passed => Self::Passed,
+            TerminalState::Failed => Self::Failed,
+            TerminalState::RunnerError => Self::RunnerError,
+            TerminalState::Interrupted => Self::Interrupted,
+            TerminalState::EnvironmentStop => Self::Timeout,
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct Outcome {
     #[serde(flatten)]
     case: Case,
     artifact: PathBuf,
     artifact_sha256: String,
-    state: &'static str,
+    state: CaseState,
 }
 
 /// Effective source of each registered foundation behavior after module moves.
@@ -208,7 +249,7 @@ fn obligations(suite: Suite, cases: &[Case]) -> AnyhowResult<()> {
         }
         Suite::Foundation => {
             let observed: BTreeSet<_> = cases.iter().filter_map(|c| c.invariant).collect();
-            let expected: BTreeSet<_> = (1..=15).map(|n| format!("INV{n:02}")).collect();
+            let expected = bindings::invariants();
             ensure!(
                 observed == expected.iter().map(String::as_str).collect(),
                 "Incomplete system invariants"
@@ -312,7 +353,7 @@ fn invoke(
     executable: &Path,
     args: &[&str],
     out: &Path,
-) -> AnyhowResult<(&'static str, String)> {
+) -> AnyhowResult<(TerminalState, String)> {
     let mut spec = CommandSpec::libtest(
         executable,
         target.manifest.parent().context("No package directory")?,
@@ -329,14 +370,24 @@ fn invoke(
         command.env(format!("CARGO_BIN_EXE_{name}"), path);
     }
     let result = spec.run(run, out, &[])?;
-    let state = match <&str>::from(result.state) {
-        "ENVIRONMENT_STOP" => "TIMEOUT",
-        other => other,
-    };
-    let log = result.log.as_ref().context("Missing libtest stdout")?;
-    receipts::terminal(&out.with_extension("json"), &serde_json::to_value(&result)?)?;
+    let written = receipts::terminal(&out.with_extension("json"), &serde_json::to_value(&result)?);
+    if matches!(
+        result.state,
+        TerminalState::EnvironmentStop | TerminalState::Interrupted
+    ) {
+        if let Err(cause) = result.require_success() {
+            return match written {
+                Ok(()) => Err(cause),
+                Err(error) => {
+                    Err(cause).context(format!("Cannot publish libtest terminal: {error:#}"))
+                }
+            };
+        }
+    }
+    written?;
     run.check_active()?;
-    Ok((state, terminal::log(&log.path)?))
+    let log = result.log.as_ref().context("Missing libtest stdout")?;
+    Ok((result.state, terminal::log(&log.path)?))
 }
 
 fn single_pass(line: &str) -> bool {
@@ -470,7 +521,7 @@ impl ReleaseSet {
                 ensure!(names.insert(name.to_string()), "Repeated libtest name");
             }
             ensure!(
-                state == "PASSED" && !names.is_empty(),
+                state == TerminalState::Passed && !names.is_empty(),
                 "Missing test inventory"
             );
             inventory.insert(key, (t, sha, names));
@@ -492,13 +543,13 @@ impl ReleaseSet {
                     &[case.name, "--exact", "--test-threads=1"],
                     &directory.join(format!("case-{}", case.id)),
                 )?;
-                if result == "PASSED" && !passed(&log, case.name) {
-                    "NO_PASS"
+                if result == TerminalState::Passed && !passed(&log, case.name) {
+                    CaseState::NoPass
                 } else {
-                    result
+                    CaseState::from(result)
                 }
             } else {
-                "MISSING"
+                CaseState::Missing
             };
             outcomes.push(Outcome {
                 case,
@@ -522,12 +573,11 @@ pub(super) fn measure(
     release: &ReleaseSet,
     run: &RunContext,
 ) -> AnyhowResult<Value> {
-    let root = workspace_root()?;
     let cases = checked(suite)?;
     let gate = match suite {
-        Suite::Schema => "schema",
-        Suite::Contracts => "contracts",
-        _ => "system",
+        Suite::Schema => Gate::Schema,
+        Suite::Contracts => Gate::Contracts,
+        _ => Gate::System,
     };
     let suite_name = match suite {
         Suite::Schema | Suite::Contracts | Suite::Foundation => "foundation",
@@ -536,28 +586,29 @@ pub(super) fn measure(
         Suite::Delivery => "delivery",
     };
     let rows = release.execute_cases(cases, dir, run)?;
-    let passed = rows.iter().filter(|r| r.state == "PASSED").count();
-    let observed = rows
-        .iter()
-        .map(|r| {
-            (
-                &r.case.id,
-                json!({"state":r.state,"package":r.case.package,"target":r.case.target,
-        "name":r.case.name,"artifact":r.artifact,"artifact_sha256":r.artifact_sha256}),
-            )
-        })
-        .collect::<BTreeMap<_, _>>();
+    let passed = rows.iter().filter(|r| r.state == CaseState::Passed).count();
     let claims = if matches!(suite, Suite::Contracts | Suite::Schema | Suite::Foundation) {
-        bindings::observations(&root, &json!({"gate":gate,"observed":observed}))?
+        let observed = rows
+            .iter()
+            .map(|r| (r.case.id.as_str(), r))
+            .collect::<BTreeMap<_, _>>();
+        bindings::observations(gate, |name| {
+            observed.get(name).map(|row| bindings::Observation {
+                state: row.state,
+                artifact: &row.artifact,
+                sha256: &row.artifact_sha256,
+                case: Some(&row.case),
+            })
+        })?
     } else {
-        json!([[], []])
+        bindings::Observations::default()
     };
     Ok(
-        json!({"suite":suite_name,"selected_profile":"release","scope":bindings::inventory()["scopes"][gate],
+        json!({"suite":suite_name,"selected_profile":"release","scope":gate.scope(),
         "feature_selection":release.identity["feature_selection"],"build":release.identity,
         "cargo_events_sha256":release.identity["cargo_events_sha256"],"source_scope":"workspace_rust_and_cargo",
         "inputs_sha256":release.manifest["inputs_sha256"],"cases":rows,"passed":passed,
-        "source_items":claims[0],"missing_source_scenarios":claims[1]}),
+        "source_items":claims.items,"missing_source_scenarios":claims.missing}),
     )
 }
 
@@ -582,9 +633,13 @@ pub(super) fn gate(
         ),
         _ => anyhow::bail!("Unknown registered case owner"),
     };
-    let mut observation = system::evaluate(suite, &report, None)?;
-    report["coverage"] = observation["coverage"].take();
-    report["remaining"] = observation["remaining"].take();
+    let remaining = system::evaluate(suite, &report, None)?;
+    report["coverage"] = json!(if remaining.is_empty() {
+        Coverage::Complete
+    } else {
+        Coverage::Incomplete
+    });
+    report["remaining"] = Value::Array(remaining);
     Ok(report)
 }
 
@@ -620,7 +675,8 @@ pub(super) fn standalone(selected: Gate) -> AnyhowResult<()> {
             "Registered case inputs changed"
         );
         ensure!(
-            report["coverage"] == "complete" && report["remaining"] == json!([]),
+            Coverage::deserialize(&report["coverage"])? == Coverage::Complete
+                && report["remaining"] == json!([]),
             "Incomplete {} execution: {}",
             selected.name(),
             report["remaining"]
@@ -660,7 +716,9 @@ pub(super) fn standalone(selected: Gate) -> AnyhowResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{checked, invoke, passed, test_declarations, RunContext, Suite, Target};
+    use super::{
+        checked, invoke, passed, test_declarations, RunContext, Suite, Target, TerminalState,
+    };
     use anyhow::{ensure, Result as AnyhowResult};
     use serde_json::json;
     use std::{
@@ -736,7 +794,7 @@ mod tests {
             lock.lock()?;
         }
         let (state, _) = outcome?;
-        assert_eq!(state, "RUNNER_ERROR");
+        assert_eq!(state, TerminalState::RunnerError);
         assert!(retired, "Compiler outlived its invocation");
         assert!(fs::read_to_string(root.join("case.stderr"))?.contains("compiler still running"));
         storage.close()?;

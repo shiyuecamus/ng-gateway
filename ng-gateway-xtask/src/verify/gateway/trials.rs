@@ -10,12 +10,13 @@ use crate::{
     verify::{
         abi::digest,
         evidence::{read_json, valid_hash},
-        execution::{CommandSpec, ProcessOutcome, RunContext},
+        execution::{streams::Log, CommandSpec, ProcessOutcome, RunContext},
         receipts,
         terminal::{self, TerminalState},
     },
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
@@ -162,11 +163,11 @@ impl<'a> Physical<'a> {
         observed: &ProcessOutcome,
     ) -> AnyhowResult<Value> {
         let out = dir.join("output");
-        let terminal = read_terminal(self.root, dir, schedule)?;
+        let (state, terminal) = read_terminal(self.root, dir, schedule)?;
         let mut expected = serde_json::to_value(observed)?;
         expected["target"] = json!(self.root.join("target"));
         ensure!(
-            terminal == expected && terminal["state"] == "PASSED",
+            terminal == expected && state == TerminalState::Passed,
             "Failed or replaced workload process"
         );
         Self::read_output(&out, schedule)
@@ -175,9 +176,9 @@ impl<'a> Physical<'a> {
     pub(super) fn read_output(out: &Path, schedule: &Value) -> AnyhowResult<Value> {
         let report: Value = read_json(&out.join("report.json"))?;
         ensure!(
-            report["state"] == "PASSED"
+            TerminalState::deserialize(&report["state"])? == TerminalState::Passed
                 && report["source_sha256"] == schedule["source_sha256"]
-                && report["role"] == schedule["role"]
+                && Role::deserialize(&report["role"])? == Role::deserialize(&schedule["role"])?
                 && report["points"] == schedule["points"]
                 && report["configuration_sha256"] == digest(&out.join("gateway.toml"))?
                 && valid_hash(&report["source_sha256"]),
@@ -212,16 +213,19 @@ impl<'a> Physical<'a> {
     }
 }
 
-pub(super) fn read_terminal(root: &Path, dir: &Path, schedule: &Value) -> AnyhowResult<Value> {
+pub(super) fn read_terminal(
+    root: &Path,
+    dir: &Path,
+    schedule: &Value,
+) -> AnyhowResult<(TerminalState, Value)> {
     let input = dir.join("schedule.json");
     let out = dir.join("output");
     let terminal: Value = read_json(&dir.join("terminal.json"))?;
-    TerminalState::read_command(&terminal)?;
-    let args = serde_json::from_value::<Vec<String>>(terminal["argv"].clone())?;
+    let state = TerminalState::read_command(&terminal)?;
+    let args = <[&str; 4]>::deserialize(&terminal["argv"])?;
     ensure!(
         terminal["target"] == json!(root.join("target"))
             && terminal["cwd"] == json!(root)
-            && args.len() == 4
             && Path::new(&args[0]).is_absolute()
             && Path::new(&args[0]).file_name().is_some_and(|p| p == "node")
             && Path::new(&args[1]) == root.join(DIRECTORY).join("admit-workbooks.mjs")
@@ -230,24 +234,16 @@ pub(super) fn read_terminal(root: &Path, dir: &Path, schedule: &Value) -> Anyhow
             && read_json::<Value>(&input)? == *schedule,
         "Scheduled inputs or Gateway terminal changed"
     );
-    for stream in ["log", "stderr"] {
-        let log = &terminal[stream];
-        let path =
-            dir.join("actor")
-                .with_extension(if stream == "log" { "stdout" } else { "stderr" });
+    for (field, file) in [("log", "actor.stdout"), ("stderr", "actor.stderr")] {
+        let path = dir.join(file);
         ensure!(
-            path.canonicalize()? == path
-                && path.is_file()
-                && log["path"] == json!(path)
-                && digest(&path)? == log["sha256"]
-                && path.metadata()?.len()
-                    == log["bytes"].as_u64().context("No command output length")?,
-            "Changed workload process stream"
+            path.canonicalize()? == path,
+            "Redirected workload process stream"
         );
+        Log::deserialize(&terminal[field])?.verify(&path)?;
     }
-
-    terminal::measurement_end(&json!({"terminal":terminal}))?;
-    Ok(terminal)
+    terminal::MeasurementEnd::read(&terminal, None)?;
+    Ok((state, terminal))
 }
 
 pub(super) fn interval(dir: &Path, terminal: &Value) -> AnyhowResult<Value> {

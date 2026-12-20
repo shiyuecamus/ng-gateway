@@ -18,6 +18,7 @@ fn outcome(i: u64, successful: bool) -> Value {
         json!({"execution":{"start_ns":i*100,"end_ns":i*100+80,"terminal_sha256":hash(200+i)}});
     if successful {
         data["state"] = json!("OBSERVED");
+        data["exit_code"] = json!(0);
         data["ingress_sha256"] = json!(hash(500 + i));
     } else {
         data["state"] = json!("FAILED");
@@ -49,6 +50,18 @@ fn original_and_replacement_are_disjoint_complete_ordered_cohorts() -> AnyhowRes
     let mut actual = json!({"points":10000,"workbook_sha256":workbooks,
         "pairs":(1..=PAIRS).map(|n|pair(n,3+2*n as u64,true)).collect::<Vec<_>>()});
     let origin = review(Comparison::Collection, &reject, &actual)?;
+    let mut failed_candidate = reject.clone();
+    failed_candidate["pairs"][0]["measured"]["candidate"]["exit_code"] = json!(7);
+    assert!(
+        !super::eligible(Comparison::Collection, &failed_candidate),
+        "Candidate failure released a new shutdown cohort"
+    );
+    let mut prior = reject.clone();
+    prior["pairs"] = json!([pair(1, 1, false), pair(2, 4, false)]);
+    assert!(
+        !super::eligible(Comparison::Collection, &prior),
+        "Multiple faults released a new shutdown cohort"
+    );
     assert_eq!(origin["failed_pair"], 1);
     assert_eq!(
         origin["pairs"][0]["measured"]["baseline"],

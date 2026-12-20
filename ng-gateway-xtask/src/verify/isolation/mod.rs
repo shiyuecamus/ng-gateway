@@ -445,6 +445,7 @@ fn inspect_tree(
 pub(super) fn inspect(root: &Path) -> AnyhowResult<Value> {
     let registered = declared()?;
     let retired = Retired::original(root, &registered)?;
+    source::projections(root)?;
     let main = inspect_tree(root, false, &registered, &retired)?;
     let ui = inspect_tree(&root.join(UI), true, &registered, &retired)?;
     let mut protocols = Vec::new();

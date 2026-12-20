@@ -2,6 +2,7 @@
 use super::{
     benchmarks,
     bindings::{self, Gate},
+    cases::CaseState,
     command::GateReceipt,
     compiled, coordinates, engineering,
     evidence::{read_json, valid_hash, Fingerprint},
@@ -26,15 +27,22 @@ use std::{
 mod status;
 use status::{Disposition, Inventory};
 
-pub(super) const VERSION: u64 = 2;
+/// Version three requires both compiled source responsibility records and the audit bindings.
+pub(super) const VERSION: u64 = 3;
 
 /// Select full named obligation sets. A display-order change cannot silently drop a gate.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
+#[serde(variant_identifier, rename_all = "lowercase")]
 pub(super) enum Scope {
     Architecture,
     Engineering,
     Foundation,
+}
+
+impl Serialize for Scope {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
 }
 
 impl Scope {
@@ -74,11 +82,20 @@ impl TryFrom<&str> for Scope {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(variant_identifier, rename_all = "snake_case")]
 pub(super) enum Coverage {
     Complete,
     Incomplete,
+}
+
+impl Serialize for Coverage {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(match self {
+            Self::Complete => "complete",
+            Self::Incomplete => "incomplete",
+        })
+    }
 }
 
 #[cfg(test)]
@@ -145,7 +162,12 @@ pub(super) fn unresolved(report: &Value) -> Value {
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|item| item["state"] != "PASSED")
+        .filter(|item| {
+            !matches!(
+                CaseState::deserialize(&item["state"]),
+                Ok(CaseState::Passed)
+            )
+        })
         .map(|item| json!({"id":item["id"],"state":item["state"]}))
         .collect();
     if !failures.is_empty() {
@@ -408,6 +430,20 @@ pub(super) fn architecture(report: &Value, strict: bool) -> AnyhowResult<()> {
             && default_sites.receipt_sha256 != test_sites.receipt_sha256,
         "Open or substituted use-site evidence"
     );
+    let normal = &layout["source_bindings"];
+    let tests = &layout["test_source_bindings"];
+    ensure!(
+        [normal, tests]
+            .iter()
+            .all(|proof| valid_hash(&proof["receipt_sha256"])
+                && valid_hash(&proof["inference_sha256"])
+                && proof["resolved"]
+                    .as_object()
+                    .is_some_and(|files| !files.is_empty()))
+            && normal["receipt_sha256"] != tests["receipt_sha256"]
+            && normal["inference_sha256"] != tests["inference_sha256"],
+        "Missing or repeated compiled source context"
+    );
     let macros = MacroBoundary::deserialize(&report["compiled_native_macros"])
         .context("Missing or invalid native macro evidence")?;
     ensure!(macros.complete(), "Unresolved native macro evidence");
@@ -481,31 +517,7 @@ pub(super) fn architecture(report: &Value, strict: bool) -> AnyhowResult<()> {
 }
 
 pub(super) fn claims(selected: Gate, report: &Value) -> AnyhowResult<Value> {
-    let gate = selected.owner();
-    let expected = bindings::claims(gate);
-    if !matches!(selected, Gate::Architecture | Gate::Audit) {
-        let sources = rows(report, "source_items")?;
-        exact(
-            &json!(sources.iter().map(|r| &r["id"]).collect::<Vec<_>>()),
-            expected.keys(),
-            "source items",
-        )?;
-        for row in sources {
-            let id = row["id"].as_str().context("Missing source ID")?;
-            let cases = rows(row, "scenarios")?;
-            let required = expected.get(id).context("Unknown source ID")?;
-            ensure!(
-                cases.len() == required.len()
-                    && cases
-                        .iter()
-                        .zip(*required)
-                        .all(|(run, &scenario)| run["scenario"] == scenario
-                            && run["state"] == "PASSED"
-                            && valid_hash(&run["artifact_sha256"])),
-                "{gate} source {id} lacks its current cases"
-            );
-        }
-    }
+    let sources = bindings::confirm(selected, report)?;
     let mut rules = Vec::new();
     if selected == Gate::Audit {
         for family in report["family_reports"]
@@ -526,12 +538,11 @@ pub(super) fn claims(selected: Gate, report: &Value) -> AnyhowResult<Value> {
     if selected == Gate::System {
         for case in rows(report, "cases")? {
             if let Some(invariant) = case.get("invariant") {
-                ensure!(case["state"] == "PASSED", "Unverified invariant");
                 invariants.insert(invariant.as_str().context("Missing invariant")?);
             }
         }
     }
-    Ok(json!({"sources":expected.keys().collect::<Vec<_>>(),"rules":rules,"invariants":invariants}))
+    Ok(json!({"sources":sources,"rules":rules,"invariants":invariants}))
 }
 
 #[derive(Deserialize)]
@@ -576,7 +587,7 @@ fn structure<'a>(result: &'a Value, current: &Value, scope: Scope) -> AnyhowResu
         let claims = &row["claims"];
         exact(
             &claims["sources"],
-            bindings::claims(gate.owner()).keys(),
+            bindings::claims(gate).keys(),
             "verified source items",
         )?;
         exact(
@@ -832,26 +843,40 @@ fn finish(root: &Path, result: &Value, scope: Scope, inventory: Inventory<'_>) -
         &result["native_tests"]["test_macros"],
         &release["cargo_events_sha256"],
     )?;
-    let native = &result["native_tests"];
-    let macros = &native["test_macros"];
     let layout = &semantic["test_layout"];
-    ensure!(
-        macros["state"] == "PASSED"
-            && positive(&macros["behavior_cases"])
-            && positive(&macros["macro_calls"])
-            && positive(&macros["files"])
-            && valid_hash(&macros["evidence_sha256"]),
-        "Missing native behavior qualification"
-    );
     ensure!(
         semantic["exit_code"] == 0
             && valid_hash(&semantic["inference_sha256"])
             && valid_hash(&semantic["cargo_events_sha256"])
-            && layout["state"] == "PASSED"
+            && TerminalState::deserialize(&layout["state"])? == TerminalState::Passed
             && layout["exit_code"] == 0
             && valid_hash(&layout["inference_sha256"]),
         "Missing test layout or compiler evidence"
     );
+    let selected = bindings::selection(root)?;
+    let proof = &inventory
+        .calls
+        .get(&Gate::Architecture)
+        .context("Missing architecture gate")?
+        .1["source_bindings"];
+    let audit = &inventory
+        .calls
+        .get(&Gate::Audit)
+        .context("Missing function audit")?
+        .1["source_bindings"];
+    ensure!(
+        semantic["inference_sha256"] != layout["inference_sha256"]
+            && audit["default"] != audit["tests"],
+        "Repeated compiler run or source receipt"
+    );
+    for (mode, compiler) in [("default", semantic), ("tests", layout)] {
+        let inference = Fingerprint::try_from(&compiler["inference_sha256"])?;
+        selected.confirm(&proof[mode], inference.into())?;
+        ensure!(
+            audit[mode] == proof[mode]["receipt_sha256"],
+            "The function audit used another {mode} source receipt"
+        );
+    }
     if scope != Scope::Architecture {
         let ui = &result["ui_checkout"];
         let head = ui["head"].as_str().context("Missing recorded UI head")?;

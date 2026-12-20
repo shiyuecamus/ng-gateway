@@ -3,7 +3,7 @@
 use super::{bounded, decode, Artifact, Envelope};
 use crate::{
     architecture::authored::native_macro_test::upstream_pin::Units,
-    verify::terminal::{ExitPolicy, ProcessFacts},
+    verify::terminal::{ExitPolicy, ProcessFacts, TerminalState},
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::Deserialize;
@@ -38,14 +38,14 @@ pub(super) struct WorkspaceTests {
     pub(super) source_sha256: String,
     pub(super) cargo_terminal_sha256: String,
     pub(super) build_finished_success: bool,
-    pub(super) command_state: String,
+    pub(super) command_state: TerminalState,
     pub(super) command_exit_code: i32,
     pub(super) test_stdout_start_bytes: u64,
 }
 
 #[derive(Deserialize)]
 pub(super) struct Terminal {
-    pub(super) state: String,
+    pub(super) state: TerminalState,
     #[serde(flatten)]
     pub(super) facts: ProcessFacts,
     pub(super) cwd: PathBuf,
@@ -132,8 +132,11 @@ pub(super) fn units(root: &Path, envelope: &Envelope, build: &Build) -> AnyhowRe
                     .verified_path(root)?
                     .with_file_name("artifacts")
             && terminal.argv == build.command
-            && terminal.state == <&str>::from(terminal.facts.verdict(ExitPolicy::Command)?)
-            && matches!(terminal.state.as_str(), "PASSED" | "FAILED")
+            && terminal.state == terminal.facts.verdict(ExitPolicy::Command)?
+            && matches!(
+                terminal.state,
+                TerminalState::Passed | TerminalState::Failed
+            )
             && terminal.facts.exit_code.is_some_and(|n| n >= 0)
             && workspace.schema_version == 1
             && workspace.source_sha256 == build.source_sha256

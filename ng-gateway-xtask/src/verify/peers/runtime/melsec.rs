@@ -8,7 +8,7 @@ use crate::{
         evidence::valid_hash,
         execution::CommandSpec,
         peers::source::{extract, verify_file},
-        terminal::{ExitPolicy, ProcessFacts, TerminalState},
+        terminal::TerminalState,
     },
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
@@ -343,9 +343,7 @@ impl Proof {
             for (step, task) in [(translation, "cython"), (build, "extension")] {
                 ensure!(
                     step["name"] == task
-                        && step["state"] == "PASSED"
-                        && ProcessFacts::deserialize(step)?.verdict(ExitPolicy::Command)?
-                            == TerminalState::Passed
+                        && TerminalState::read_command(step)? == TerminalState::Passed
                         && step["cwd"] == json!(dir)
                         && valid_hash(&step["log"]["sha256"])
                         && valid_hash(&step["stderr"]["sha256"]),

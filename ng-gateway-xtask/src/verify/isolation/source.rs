@@ -1,9 +1,22 @@
 //! Inspect the bytes that can enter an executable tree, including renamed or generated programs.
-use crate::verify::peers::{self, Audience, Reference};
+use super::UI;
+use crate::{
+    package::xsd,
+    sdk::staging::COLLECTION_BROKER,
+    verify::{
+        cases::Suite,
+        checkout::git,
+        kafka::Broker,
+        peers::{self, Audience, Reference, NATIVE_BROKER},
+    },
+};
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
+use serde::Deserialize;
+use serde_json::Value;
+use serde_saphyr::{from_slice_with_options, options, MergeKeyPolicy};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs::File,
     io::{Cursor, Read},
     path::Path,
@@ -324,94 +337,299 @@ fn forbidden(line: &str) -> bool {
             .any(|token| script_name(Path::new(token)))
 }
 
-/// Grant only the setup, path handoff and negative probe of the selected jobs.
-/// The observed shell cases and interpreter locations must agree independently.
-fn workflow_roles(text: &str) -> AnyhowResult<BTreeSet<usize>> {
-    const SYSTEM: &str = "system-qualification";
-    const SETUP: &str = "- uses: actions/setup-python@v7";
-    const PROBE: &str =
-        "trace_lane probe /usr/bin/env python3 --version >/data/probe/version 2>&1 || probe=$?";
-    const SELECT: &str = r#"NG_GATEWAY_REFERENCE_PYTHON="$(command -v python3.13)""#;
-    const HANDOFF: &str = r#"echo "NG_GATEWAY_REFERENCE_PYTHON=$NG_GATEWAY_REFERENCE_PYTHON""#;
-    let mut required = [
-        (SYSTEM, false, SETUP),
-        (SYSTEM, false, "python-version: '3.13.13'"),
-        (SYSTEM, true, SELECT),
-        (SYSTEM, true, HANDOFF),
-        ("isolation", false, PROBE),
-    ]
-    .into_iter();
-    let mut audiences = BTreeMap::from([
-        ("collection)", "browser"),
-        ("delivery)", "delivery"),
-        ("lifecycle)", "lifecycle"),
-    ]);
-    let mut job = "";
-    let mut branch = "";
-    let mut clients = false;
-    let mut allowed = BTreeSet::new();
-    let mut lines = text.lines().enumerate().peekable();
-    while let Some((index, raw)) = lines.next() {
-        if let Some(name) = raw
-            .strip_prefix("  ")
-            .and_then(|s| s.strip_suffix(':'))
-            .filter(|s| !s.is_empty() && !s.contains(char::is_whitespace))
-        {
-            job = name;
-        }
-        let line = raw.trim();
-        if raw.starts_with("      - ") || matches!(line, "fi" | "else") || line.starts_with("elif ")
-        {
-            clients = false;
-            branch = "";
-        }
-        if job == SYSTEM {
-            if audiences.contains_key(line) {
-                branch = line;
-            } else if let Some(requested) = line.strip_prefix("audience=") {
-                ensure!(
-                    audiences.remove(branch) == Some(requested),
-                    "Unregistered reference audience for {branch}"
-                );
-                branch = "";
-            } else if line == r#"if [[ "$audience" != lifecycle ]]; then"# {
-                ensure!(audiences.is_empty(), "Missing system references");
-                clients = true;
+/// Matrix entries select the only two independent client audiences. Unknown
+/// axes could grant the interpreter to additional jobs and are not allowed.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReferenceMatrix {
+    include: Vec<Lane>,
+}
+
+#[derive(Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Lane {
+    suite: Suite,
+    audience: Option<Audience>,
+}
+
+#[derive(Deserialize)]
+struct Pipeline {
+    jobs: BTreeMap<String, Job>,
+    #[serde(flatten)]
+    settings: BTreeMap<String, Value>,
+}
+
+#[derive(Deserialize)]
+struct Job {
+    steps: Vec<Value>,
+    #[serde(flatten)]
+    settings: BTreeMap<String, Value>,
+}
+
+/// Review YAML scalars after decoding escapes and expanding aliases. The raw
+/// execution trace remains the authority on which processes actually ran.
+fn restricted(value: &Value) -> AnyhowResult<()> {
+    match value {
+        Value::Object(fields) => {
+            for (name, child) in fields {
+                ensure!(!forbidden(name), "Unexpected workflow interpreter field");
+                restricted(child)?;
             }
         }
-        if line.starts_with("# ") || !forbidden(line) {
-            continue;
+        Value::Array(items) => {
+            for item in items {
+                restricted(item)?;
+            }
+        }
+        Value::String(text) => executable_text("workflow-scalar", text, true)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Grant<'a> {
+    id: &'a str,
+    name: Option<&'a str>,
+    #[serde(rename = "if")]
+    condition: Option<&'a str>,
+    run: Option<&'a str>,
+    uses: Option<&'a str>,
+    #[serde(default)]
+    with: BTreeMap<&'a str, &'a str>,
+    #[serde(default)]
+    env: BTreeMap<&'a str, &'a str>,
+}
+
+impl Grant<'_> {
+    /// This is a narrow exception for one command in one step, not a shell evaluator.
+    fn command(&self, approved: &str) -> AnyhowResult<()> {
+        ensure!(
+            self.uses.is_none() && self.with.is_empty(),
+            "Expected a workflow command"
+        );
+        let mut found = false;
+        for line in self.run.context("Missing interpreter command")?.lines() {
+            if line.trim() == approved && !found {
+                found = true;
+            } else {
+                executable_text("workflow-command", line, true)?;
+            }
         }
         ensure!(
-            required.next() == Some((job, clients, line)),
-            "Unauthorized interpreter step at {job} line {}",
-            index + 1
+            found,
+            "Missing approved interpreter operation in {}",
+            self.id
         );
-        if line == SETUP {
-            ensure!(
-                lines
-                    .peek()
-                    .is_some_and(|(_, next)| *next == "        if: matrix.suite != 'lifecycle'"),
-                "Reference interpreter setup escaped its suite"
-            );
+        Ok(())
+    }
+}
+
+fn workflow_roles(text: &str) -> AnyhowResult<()> {
+    const SETUP: &str = "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0";
+    const CLIENTS: &str = "matrix.suite != 'lifecycle'";
+    const PROBE: &str =
+        "trace_lane probe /usr/bin/env python3 --version >/data/probe/version 2>&1 || probe=$?";
+    let pipeline: Pipeline =
+        from_slice_with_options(text.as_bytes(), options! {merge_keys:MergeKeyPolicy::Error})?;
+    let mut setup = false;
+    let mut clients = false;
+    let mut probe = false;
+    for (key, value) in &pipeline.settings {
+        ensure!(!forbidden(key), "Unregistered workflow field");
+        restricted(value)?;
+    }
+    for (name, job) in pipeline.jobs {
+        ensure!(!forbidden(&name), "Unregistered workflow job");
+        for (key, value) in &job.settings {
+            ensure!(!forbidden(key), "Unregistered job field");
+            restricted(value)?;
         }
-        allowed.insert(index);
+        let system = name == "system-qualification";
+        if system {
+            let strategy = job
+                .settings
+                .get("strategy")
+                .context("Missing live suite strategy")?;
+            let mut lanes = ReferenceMatrix::deserialize(&strategy["matrix"])?.include;
+            for (suite, audience) in [
+                (Suite::Collection, Some(Audience::Browser)),
+                (Suite::Delivery, Some(Audience::Delivery)),
+                (Suite::Lifecycle, None),
+            ] {
+                let index = lanes
+                    .iter()
+                    .position(|entry| *entry == Lane { suite, audience })
+                    .context("Missing reference audience")?;
+                lanes.swap_remove(index);
+            }
+            ensure!(lanes.is_empty(), "Unexpected system audience");
+        }
+        for step in job.steps {
+            let id = step.get("id").and_then(Value::as_str);
+            if !matches!(
+                id,
+                Some("reference-runtime" | "reference-clients" | "compare-interpreters")
+            ) {
+                restricted(&step)?;
+                continue;
+            }
+            let item = Grant::deserialize(&step)?;
+            ensure!(
+                item.name.is_none_or(|n| !forbidden(n)),
+                "Unregistered step name"
+            );
+            match item.id {
+                "reference-runtime" if system && !setup => {
+                    ensure!(
+                        item.condition == Some(CLIENTS)
+                            && item.uses == Some(SETUP)
+                            && item.with
+                                == BTreeMap::from([("python-version", peers::runtime::PYTHON)])
+                            && item.run.is_none()
+                            && item.env.is_empty(),
+                        "Reference interpreter setup escaped its suite"
+                    );
+                    setup = true;
+                }
+                "reference-clients" if system && setup && !clients => {
+                    ensure!(
+                        item.condition == Some(CLIENTS)
+                            && item.env
+                                == BTreeMap::from([
+                                    ("AUDIENCE", "${{ matrix.audience }}"),
+                                    (
+                                        "NG_GATEWAY_REFERENCE_PYTHON",
+                                        "${{ steps.reference-runtime.outputs.python-path }}"
+                                    )
+                                ]),
+                        "Wrong client interpreter or audience"
+                    );
+                    item.command(
+                        r#"echo "NG_GATEWAY_REFERENCE_PYTHON=${NG_GATEWAY_REFERENCE_PYTHON:?}""#,
+                    )?;
+                    clients = true;
+                }
+                "compare-interpreters" if name == "isolation" && !probe => {
+                    ensure!(
+                        item.condition.is_none() && item.env.is_empty(),
+                        "Conditional interpreter probe"
+                    );
+                    item.command(PROBE)?;
+                    probe = true;
+                }
+                _ => anyhow::bail!("Duplicate, out-of-order or misplaced reference step"),
+            }
+        }
     }
     ensure!(
-        required.len() == 0 && audiences.is_empty(),
+        setup && clients && probe,
         "Missing registered reference interpreter steps"
     );
-    Ok(allowed)
+    Ok(())
 }
 
 const CHECK_WORKFLOW: &str = ".github/workflows/check-build.yml";
 
+const TIME_BROKERS: &str = "apps/web-antd/tests/e2e/fixtures/time-brokers.compose.yaml";
+
+/// GitHub and the stand-alone UI fixture must remain usable without invoking one another.
+#[derive(Deserialize)]
+struct Workflow {
+    env: Inputs,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+struct Inputs {
+    mqtt_image: String,
+    collection_mqtt_image: String,
+    kafka_image: String,
+    pulsar_image: String,
+    xsd_source_url: String,
+    xsd_source_sha256: String,
+}
+
+#[derive(Deserialize)]
+struct Compose {
+    services: BTreeMap<Broker, Service>,
+}
+
+#[derive(Deserialize)]
+struct Service {
+    image: String,
+}
+
+impl Inputs {
+    fn check(&self, compose: &Compose) -> AnyhowResult<()> {
+        xsd::verify_source(&self.xsd_source_url, &self.xsd_source_sha256)?;
+        ensure!(
+            self.mqtt_image == NATIVE_BROKER,
+            "Unexpected MQTT_IMAGE broker"
+        );
+        ensure!(
+            self.collection_mqtt_image == COLLECTION_BROKER,
+            "Unexpected COLLECTION_MQTT_IMAGE broker"
+        );
+        for (broker, pull) in [
+            (Broker::Kafka, &self.kafka_image),
+            (Broker::Pulsar, &self.pulsar_image),
+        ] {
+            let pin = broker.image();
+            ensure!(pin == pull, "Wrong CI prefetch for {broker:?}");
+            let (repository, hash) = pin
+                .split_once('@')
+                .context("Missing approved image digest")?;
+            let service = compose
+                .services
+                .get(&broker)
+                .with_context(|| format!("Missing {broker:?} time fixture"))?;
+            ensure!(
+                service.image == format!("{repository}:{}@{hash}", broker.release()),
+                "Wrong UI time fixture repository, release or digest for {broker:?}"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Use the selected submodule commit, rather than trusting a local copy of its deployment file.
+pub(super) fn projections(root: &Path) -> AnyhowResult<()> {
+    let link = git(root, &["rev-parse", "--verify", "HEAD:ng-gateway-ui"])?;
+    let ui = root.join(UI);
+    let head = git(&ui, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    ensure!(
+        head == link,
+        "Time fixture belongs to a different UI gitlink"
+    );
+    let selected = git(
+        &ui,
+        &[
+            "cat-file",
+            "blob",
+            &format!("{}:{TIME_BROKERS}", link.trim()),
+        ],
+    )?;
+    ensure!(
+        reference(&ui.join(TIME_BROKERS))? == selected.as_bytes(),
+        "Modified UI time fixture"
+    );
+    let inputs: Workflow = from_slice_with_options(
+        &reference(&root.join(CHECK_WORKFLOW))?,
+        options! {merge_keys:MergeKeyPolicy::Error},
+    )?;
+    let compose: Compose = from_slice_with_options(
+        selected.as_bytes(),
+        options! {merge_keys:MergeKeyPolicy::Error},
+    )?;
+    inputs.env.check(&compose)
+}
+
 fn executable_text(name: &str, text: &str, exec: bool) -> AnyhowResult<()> {
-    let workflow = if name == CHECK_WORKFLOW {
-        workflow_roles(text)?
-    } else {
-        BTreeSet::new()
-    };
+    if name == CHECK_WORKFLOW {
+        return workflow_roles(text);
+    }
     let file = Path::new(name);
     let rust = name.ends_with(".rs");
     let owner = name.starts_with("ng-gateway-xtask/src/")
@@ -555,7 +773,6 @@ fn executable_text(name: &str, text: &str, exec: bool) -> AnyhowResult<()> {
             "ng-gateway-ui/pnpm-lock.yaml"=>matches!(line,"'@cspell/dict-python@4.2.25':"|"'@cspell/dict-python': 4.2.25"),
             "ng-gateway-ui/turbo.json"=>Audience::Browser.roles().iter()
                 .any(|role|line.trim_end_matches(',')==format!("\"{}\"",role.interpreter())),
-            CHECK_WORKFLOW => workflow.contains(&i),
             "ng-gateway-xtask/src/package/xsd/mod.rs"|"ng-gateway-xtask/tests/unit/validator_identity.rs" =>!forbidden(&line.replace("-DLIBXML2_WITH_PYTHON=OFF","")),
             "ng-gateway-southward/ethernet-ip/tests/fixtures/native-vectors/rockwell-template.json"=>line==r#""scope": "Published STRUCT_B example passed through the unmodified Python parser; no controller or network metadata claim","#,
             "ng-gateway-xtask/src/verify/gateway/history/frozen.rs" => {
@@ -609,5 +826,56 @@ fn source_bytes(name: &str, bytes: &[u8], exec: bool) -> AnyhowResult<()> {
         Ok(text) => executable_text(name, text, exec),
         Err(_) if !exec => Ok(()),
         Err(e) => Err(e).context("Non-UTF-8 executable"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        projections, reference, Broker, Compose, Workflow, CHECK_WORKFLOW, TIME_BROKERS, UI,
+    };
+    use crate::workspace_root;
+    use anyhow::{Context, Result as AnyhowResult};
+    use serde_saphyr::from_slice;
+    use std::mem;
+
+    #[test]
+    fn prefetch_and_time_brokers_reject_sibling_images_and_tag_drift() -> AnyhowResult<()> {
+        let root = workspace_root()?;
+        projections(&root)?;
+        let mut workflow: Workflow = from_slice(&reference(&root.join(CHECK_WORKFLOW))?)?;
+        let mut compose: Compose = from_slice(&reference(&root.join(UI).join(TIME_BROKERS))?)?;
+        let env = &mut workflow.env;
+        env.check(&compose)?;
+        mem::swap(&mut env.collection_mqtt_image, &mut env.mqtt_image);
+        assert!(env.check(&compose).is_err());
+        mem::swap(&mut env.collection_mqtt_image, &mut env.mqtt_image);
+        mem::swap(&mut env.kafka_image, &mut env.pulsar_image);
+        assert!(env.check(&compose).is_err());
+        mem::swap(&mut env.kafka_image, &mut env.pulsar_image);
+        for broker in [Broker::Kafka, Broker::Pulsar] {
+            let original = compose.services[&broker].image.clone();
+            for value in [
+                original.replace(broker.release(), "0.0.1"),
+                original.replace("@sha256:", "@sha256:1"),
+                format!("unapproved/{original}"),
+            ] {
+                compose
+                    .services
+                    .get_mut(&broker)
+                    .context("Missing broker")?
+                    .image = value;
+                assert!(env.check(&compose).is_err());
+            }
+            compose
+                .services
+                .get_mut(&broker)
+                .context("Missing broker")?
+                .image = original;
+        }
+        env.check(&compose)?;
+        env.xsd_source_sha256 = "b".repeat(64);
+        assert!(env.check(&compose).is_err());
+        Ok(())
     }
 }

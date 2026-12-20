@@ -8,9 +8,11 @@ use crate::{
     verify::{
         broker::{Session, SDK_SAMPLE},
         evidence::read_json,
+        system::Revision,
     },
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -21,6 +23,35 @@ use std::{
 };
 use uuid::Uuid;
 
+/// The single Modbus write is registered before dispatch. A different terminal
+/// cannot turn into a service acknowledgement by waiting longer.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(variant_identifier, rename_all = "camelCase")]
+enum WriteState {
+    Registered,
+    Dispatching,
+    ServiceAccepted,
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq)]
+pub(super) struct Operation {
+    pub(super) operation_id: Uuid,
+    idempotency_key: Uuid,
+    channel_id: i64,
+    device_id: i64,
+    configuration_revision: Revision,
+}
+
+impl Operation {
+    fn observe(&self, row: &Value) -> AnyhowResult<WriteState> {
+        ensure!(
+            Self::deserialize(row)? == *self && !self.operation_id.is_nil(),
+            "The SDK write belongs to a different operation, route or configuration"
+        );
+        WriteState::deserialize(&row["state"]).context("Missing or failed SDK write state")
+    }
+}
+
 /// Identities established before the first host exits.
 pub(super) struct Installed {
     pub(super) device: u64,
@@ -30,7 +61,7 @@ pub(super) struct Installed {
     channel: Value,
     plugin: Value,
     write: Value,
-    pub(super) operation: Value,
+    pub(super) operation: Operation,
     driver: Value,
     initial: Delivery,
     changed: Delivery,
@@ -256,11 +287,15 @@ impl Api<'_> {
         );
         let detail = self.get(&format!("/channel/detail/{channel_id}"))?;
         let active = &detail["configuration"];
+        let configuration_revision = Revision::active(
+            &active["state"],
+            &active["desired_revision"],
+            &active["applied_revision"],
+        )?;
         ensure!(
-            !active["applied_revision"].is_null()
-                && active["desired_revision"] == active["applied_revision"]
-                && active["state"] == "active",
-            "The installed channel is not active"
+            active["channel_id"] == channel_id
+                && active.get("last_error").is_some_and(Value::is_null),
+            "Activation does not belong to the installed SDK channel"
         );
         let authority = Uuid::new_v4();
         let coords = json!({"host":proxy,"port":port,"unitId":1});
@@ -276,14 +311,29 @@ impl Api<'_> {
             "channelId":channel,"expectedRevision":null,"reason":"Attach the typed native route","routeSnapshot":coords}))?;
         self.call("POST",&format!("/control/routes/{device_id}/verify"),json!({"expectedRevision":route["revision"],
             "reason":"Verify the local unit and holding register","evidence":{"unitId":1,"register":11}}))?;
+        let idempotency_key = Uuid::new_v4();
         let write = json!({"expectedChannelId":channel,"expectedDeviceId":device,"expectedConfigurationRevision":active["applied_revision"],
-            "pointId":point["id"],"value":542,"timeoutMs":8000,"idempotencyKey":Uuid::new_v4()});
-        let operation = self.call("POST", "/point/write", write.clone())?["operation_id"].clone();
-        let operation_id = Uuid::parse_str(operation.as_str().context("No operation identity")?)?;
+            "pointId":point["id"],"value":542,"timeoutMs":8000,"idempotencyKey":idempotency_key});
+        let submitted = self.call("POST", "/point/write", write.clone())?;
+        let operation_id = Uuid::deserialize(&submitted["operation_id"])?;
+        let operation = Operation {
+            operation_id,
+            idempotency_key,
+            channel_id,
+            device_id,
+            configuration_revision,
+        };
+        ensure!(
+            operation.observe(&submitted)? == WriteState::Registered,
+            "The fresh SDK write skipped registration"
+        );
         let start = Instant::now();
-        while self.get(&format!("/control/operations/{operation_id}"))?["operation"]["state"]
-            != "serviceAccepted"
-        {
+        let route = format!("/control/operations/{operation_id}");
+        loop {
+            let detail = self.get(&route)?;
+            if operation.observe(&detail["operation"])? == WriteState::ServiceAccepted {
+                break;
+            }
             ensure!(
                 start.elapsed() < Duration::from_secs(25),
                 "No physical write echo"
@@ -342,23 +392,20 @@ impl Api<'_> {
         );
         let app = number(&one(&self.get("/northward-app/list")?)?["id"])?;
         let recovered = self.receive(broker, app, 542)?;
+        let replay = self.call("POST", "/point/write", installed.write.clone())?;
         ensure!(
-            self.call("POST", "/point/write", installed.write.clone())?["operation_id"]
-                == installed.operation,
-            "Replayed write created a new operation"
+            installed.operation.observe(&replay)? == WriteState::ServiceAccepted,
+            "Replayed write lost its terminal"
         );
         self.call(
             "PUT",
             "/channel/change-status",
             json!({"id":installed.channel,"status":1}),
         )?;
-        let id = installed
-            .operation
-            .as_str()
-            .context("Missing operation ID")?;
+        let id = installed.operation.operation_id;
+        let detail = self.get(&format!("/control/operations/{id}"))?;
         ensure!(
-            self.get(&format!("/control/operations/{id}"))?["operation"]["state"]
-                == "serviceAccepted",
+            installed.operation.observe(&detail["operation"])? == WriteState::ServiceAccepted,
             "The original physical operation did not survive restart"
         );
         let readback = [
@@ -422,5 +469,47 @@ impl Api<'_> {
             }
         }
         Ok(received)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Operation, Revision, WriteState};
+    use anyhow::Result as AnyhowResult;
+    use serde_json::{json, Value};
+    use uuid::Uuid;
+
+    #[test]
+    fn a_terminal_cannot_move_between_installed_writes_or_revisions() -> AnyhowResult<()> {
+        let write = Operation {
+            operation_id: Uuid::new_v4(),
+            idempotency_key: Uuid::new_v4(),
+            channel_id: 7,
+            device_id: 9,
+            configuration_revision: Revision::try_from("9007199254740993")?,
+        };
+        let mut report = json!({"operation_id":write.operation_id,"idempotency_key":write.idempotency_key,
+            "channel_id":7,"device_id":9,"configuration_revision":"9007199254740993","state":"registered",
+            "client_request":{"external":"untouched"}});
+        assert_eq!(write.observe(&report)?, WriteState::Registered);
+        report["state"] = json!("dispatching");
+        assert_eq!(write.observe(&report)?, WriteState::Dispatching);
+        report["state"] = json!("serviceAccepted");
+        assert_eq!(write.observe(&report)?, WriteState::ServiceAccepted);
+        for (key, value) in [
+            ("operation_id", json!(Uuid::new_v4())),
+            ("idempotency_key", json!(Uuid::new_v4())),
+            ("channel_id", json!(8)),
+            ("device_id", json!(4)),
+            ("state", json!("protocolRejected")),
+            ("configuration_revision", json!("9007199254740992")),
+            ("configuration_revision", Value::Null),
+            ("configuration_revision", json!(9007199254740993u64)),
+        ] {
+            let mut changed = report.clone();
+            changed[key] = value;
+            assert!(write.observe(&changed).is_err(), "{key}");
+        }
+        Ok(())
     }
 }

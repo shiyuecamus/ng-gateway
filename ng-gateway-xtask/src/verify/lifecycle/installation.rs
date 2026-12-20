@@ -7,7 +7,6 @@ use crate::{
         evidence::read_json,
         execution::{CommandSpec, ProcessOutcome, RunContext, ServiceExit},
         peer::Peer,
-        system,
         terminal::ExitPolicy,
     },
 };
@@ -348,7 +347,11 @@ impl<'a> Lab<'a> {
         let pending = self.interrupt()?;
         let last = self.exercise(Step::Reconcile)?;
         ensure!(
-            pending == last["intent"] && last["present_in_catalogue"] == false,
+            pending == last["intent"]
+                && last["present_in_catalogue"] == false
+                && Intent::deserialize(&pending)?.role == Role::Driver
+                && pending["installation"]
+                    == installed["registrations"]["driver"]["intent"]["installation"],
             "Interrupted registration changed"
         );
         installed["registrations"]["driver"]["interrupted_submission"] = json!({
@@ -377,13 +380,6 @@ impl<'a> Lab<'a> {
         retention::verify(&result)?;
         Ok(result)
     }
-}
-
-fn number(value: &Value) -> AnyhowResult<u64> {
-    value
-        .as_u64()
-        .or_else(|| value.as_str()?.parse().ok())
-        .context("Invalid admission counter")
 }
 
 #[derive(Deserialize)]
@@ -430,6 +426,8 @@ impl Terminal {
                 && self.processes.len() == expected.len(),
             "Missing registration terminal"
         );
+        let mut previous = None;
+        let mut origin = None;
         for &step in expected {
             let pair = self
                 .processes
@@ -447,15 +445,191 @@ impl Terminal {
             pair.observer
                 .confirmed_exit(Path::new(step.name()), ExitPolicy::Command)
                 .with_context(|| format!("Invalid {step:?} observer retirement"))?;
+            // Only the interrupted upload holds SQLite from the observer while the host is killed.
+            let (outer, inner) = if step == Step::Interrupt {
+                (&pair.observer.monotonic_ns, &pair.host.monotonic_ns)
+            } else {
+                (&pair.host.monotonic_ns, &pair.observer.monotonic_ns)
+            };
             ensure!(
-                matches!(pair.host.argv.as_slice(), [exe, option, file]
+                outer.start <= inner.start
+                    && inner.end <= outer.end
+                    && previous.is_none_or(|end| end <= outer.start),
+                "Unrelated installation interval at {step:?}"
+            );
+            previous = Some(outer.end);
+            let dir = &pair.host.cwd;
+            let scope = (dir, &pair.host.argv, &pair.observer.argv);
+            ensure!(
+                origin.is_none_or(|identity| identity == scope)
+                    && pair.observer.cwd == *dir
+                    && [&pair.host, &pair.observer].into_iter().all(|p| p
+                        .log
+                        .as_ref()
+                        .is_some_and(|log| log.path.parent() == Some(dir.as_path())))
+                    && matches!(pair.host.argv.as_slice(), [exe, option, file]
                 if Path::new(exe).ends_with("ng-gateway-bin") && option == "--config"
-                    && Path::new(file).ends_with("gateway.toml"))
+                    && Path::new(file) == dir.join("gateway.toml"))
                     && matches!(pair.observer.argv.as_slice(), [exe, role]
                     if Path::new(exe).ends_with("ng-gateway-verification-peer") && role == "native-installation"),
                 "Different native installation command at {step:?}"
             );
+            origin = Some(scope);
         }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq)]
+#[serde(variant_identifier, rename_all = "lowercase")]
+pub(super) enum Role {
+    Driver,
+    Plugin,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Installed<'a> {
+    id: i64,
+    path: &'a str,
+    sha256: &'a str,
+}
+
+impl<'a> Installed<'a> {
+    /// The persisted custom path is relative to the installation, even during replay.
+    pub(super) fn verify(&self, role: Role, digest: &str) -> AnyhowResult<(&'a str, Uuid)> {
+        let folder = match role {
+            Role::Driver => "./drivers/custom/",
+            Role::Plugin => "./plugins/custom/",
+        };
+        let name = self
+            .path
+            .strip_prefix(folder)
+            .context("Wrong installation directory")?;
+        let (stem, extension) = name
+            .rsplit_once('.')
+            .context("Missing native image suffix")?;
+        let id = Uuid::parse_str(stem)?;
+        ensure!(
+            self.id > 0
+                && self.sha256 == digest
+                && matches!(extension, "dylib" | "so" | "dll")
+                && id.get_version_num() == 4
+                && id.hyphenated().encode_lower(&mut Uuid::encode_buffer()) == stem,
+            "Unrelated native registration"
+        );
+        Ok((name, id))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Authorization<'a> {
+    case: &'a str,
+    before_http: u16,
+    identity_during_fault_http: u16,
+    failure_http: u16,
+    restored_http: u16,
+    sqlite_error: &'a str,
+    same_catalogue: bool,
+    original_policy_revision: i64,
+    policy_revision: i64,
+    restored_policy_revision: i64,
+    database_device: u64,
+    database_inode: u64,
+}
+
+impl Authorization<'_> {
+    fn verify(&self, terminal: &Terminal) -> AnyhowResult<()> {
+        ensure!(
+            self.case == "installed-authorization-storage-recovers"
+                && self.before_http == 200
+                && self.identity_during_fault_http == 200
+                && self.failure_http == 503
+                && self.restored_http == 200
+                && self.sqlite_error == "invalid_policy_text"
+                && self.same_catalogue
+                && self.database_device == terminal.database_device
+                && self.database_inode == terminal.database_inode
+                && self.original_policy_revision >= 0
+                && self.original_policy_revision < self.policy_revision
+                && self.policy_revision < self.restored_policy_revision,
+            "Missing authorization recovery on the installed database"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Deserialize, Eq, PartialEq)]
+#[serde(variant_identifier, rename_all = "snake_case")]
+enum Phase {
+    Prepared,
+    Submitting,
+    RolledBack,
+    Unconfirmed,
+}
+
+/// Only the projection checked against the independent SQLite row participates in acceptance.
+#[derive(Deserialize)]
+struct Intent<'a> {
+    format: u8,
+    installation: Uuid,
+    operation: Uuid,
+    role: Role,
+    target: &'a str,
+    digest: &'a str,
+    bytes: u64,
+    phase: Phase,
+    #[serde(deserialize_with = "Option::deserialize")]
+    writer_operation: Option<Uuid>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Registration<'a> {
+    #[serde(borrow)]
+    row: Installed<'a>,
+    duplicate_http: u16,
+    disconnected: bool,
+    committed_slots: u8,
+    reopened_and_removed: bool,
+    #[serde(borrow)]
+    intent: Intent<'a>,
+    #[serde(borrow)]
+    interrupted_submission: Option<Interruption<'a>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Interruption<'a> {
+    operation: Uuid,
+    phase: Phase,
+    digest: &'a str,
+    exit_signal: &'a str,
+    retained_after_restart: bool,
+    reissued: bool,
+}
+
+impl Registration<'_> {
+    fn verify(&self, role: Role, sha: &str, slots: u8) -> AnyhowResult<()> {
+        let (file, operation) = self.row.verify(role, sha)?;
+        let journal = &self.intent;
+        ensure!(
+            self.duplicate_http == 409
+                && self.reopened_and_removed
+                && self.disconnected
+                && self.committed_slots == slots
+                && journal.role == role
+                && journal.phase == Phase::Submitting
+                && journal.digest == sha
+                && journal.format == 1
+                && journal.bytes > 0
+                && journal.target == file
+                && journal.operation == operation
+                && !journal.installation.is_nil()
+                && journal.writer_operation.is_none(),
+            "Missing native registration activation"
+        );
         Ok(())
     }
 }
@@ -468,33 +642,39 @@ fn verify_registration(report: &Value) -> AnyhowResult<()> {
         Step::Interrupt,
         Step::Reconcile,
     ])?;
-    let auth = system::installation(report)?;
     ensure!(
-        terminal.managed_mib.is_none()
-            && auth["database_device"] == terminal.database_device
-            && auth["database_inode"] == terminal.database_inode
-            && number(&auth["original_policy_revision"])? < number(&auth["policy_revision"])?,
-        "Unrelated policy storage or revision"
+        terminal.managed_mib.is_none(),
+        "Unexpected registration profile"
     );
-    for (role, sha, slots) in [
-        ("driver", &terminal.products.image, 1),
-        ("plugin", &terminal.products.thingsboard, 2),
-    ] {
-        let evidence = &report["registrations"][role];
-        ensure!(
-            evidence["row"]["sha256"] == *sha
-                && evidence["row"]["id"].is_i64()
-                && evidence["disconnected"] == true
-                && evidence["committed_slots"] == slots
-                && evidence["intent"]["phase"] == "submitting"
-                && evidence["intent"]["digest"] == *sha,
-            "Missing native registration activation"
-        );
-    }
+    Authorization::deserialize(&report["authorization_storage"])?.verify(&terminal)?;
+    let rows = report["registrations"]
+        .as_object()
+        .context("Missing native registrations")?;
+    ensure!(rows.len() == 2, "Unexpected registration role");
+    let driver = Registration::deserialize(rows.get("driver").context("Missing driver")?)?;
+    let plugin = rows.get("plugin").context("Missing plugin")?;
     ensure!(
-        report["registrations"]["driver"]["interrupted_submission"]["digest"]
-            == terminal.products.image,
-        "Interrupted native product changed"
+        plugin.get("interrupted_submission").is_none(),
+        "Unexpected plugin interruption"
+    );
+    let plugin = Registration::deserialize(plugin)?;
+    driver.verify(Role::Driver, &terminal.products.image, 1)?;
+    plugin.verify(Role::Plugin, &terminal.products.thingsboard, 2)?;
+    let fault = driver
+        .interrupted_submission
+        .context("Missing interrupted registration")?;
+    ensure!(
+        driver.intent.installation == plugin.intent.installation
+            && driver.intent.operation != plugin.intent.operation
+            && fault.operation.get_version_num() == 4
+            && fault.operation != driver.intent.operation
+            && fault.operation != plugin.intent.operation
+            && fault.digest == terminal.products.image
+            && fault.phase == Phase::Submitting
+            && fault.exit_signal == "SIGKILL"
+            && fault.retained_after_restart
+            && !fault.reissued,
+        "Unconfirmed operation was replayed, substituted or lost"
     );
     Ok(())
 }
@@ -548,4 +728,132 @@ pub(in crate::verify) fn verify(proof: &Value) -> AnyhowResult<()> {
         retention::verify(observation)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    //! Bind the two committed images and the interrupted operation to the same installation.
+    use super::verify_registration;
+    use anyhow::{Context, Result as AnyhowResult};
+    use serde_json::{json, Value};
+    use uuid::Uuid;
+
+    fn report() -> Value {
+        let sha = "a".repeat(64);
+        let mut processes = json!({});
+        for (index, step) in ["register", "remove", "interrupt", "reconcile"]
+            .into_iter()
+            .enumerate()
+        {
+            let interrupted = step == "interrupt";
+            for (role, host) in [("host", true), ("observer", false)] {
+                let killed = host && interrupted;
+                let stem = if host {
+                    format!("host-{step}")
+                } else {
+                    step.to_owned()
+                };
+                let log = |extension| json!({"path":format!("/lab/{stem}.{extension}"),"sha256":sha,"bytes":100});
+                let nested = host == interrupted;
+                let start = 10 * index as u64 + u64::from(nested);
+                let duration = if nested { 1 } else { 3 };
+                let args = if host {
+                    json!(["/bin/ng-gateway-bin", "--config", "/lab/gateway.toml"])
+                } else {
+                    json!(["/bin/ng-gateway-verification-peer", "native-installation"])
+                };
+                processes[step][role] = json!({
+                    "cwd":"/lab","argv":args,"state":if killed {"FAILED"} else {"PASSED"},
+                    "at_utc":"2026-12-17T12:22:00Z","free_bytes_at_start":null,"minimum_free_bytes":null,
+                    "monotonic_ns":{"start":start*1_000_000_000,"end":(start+duration)*1_000_000_000},
+                    "elapsed_seconds":duration,"exit_code":if killed {-libc::SIGKILL} else {0},
+                    "termination_signal":killed.then_some(libc::SIGKILL),"external_signal":null,"term_sent":host&&!killed,
+                    "kill_sent":killed,"environment_stop":null,"cleanup_error":null,"runner_error":null,
+                    "unretired_group_members_after_leader_exit":[],"log":log("stdout"),"stderr":log("stderr")
+                });
+            }
+        }
+        let site = Uuid::new_v4();
+        let mut registrations = json!({});
+        let driver = "b".repeat(64);
+        let plugin = "c".repeat(64);
+        for (role, digest, slots) in [("driver", &driver, 1), ("plugin", &plugin, 2)] {
+            let operation = Uuid::new_v4();
+            let target = format!("{operation}.so");
+            registrations[role] = json!({
+            "row":{"id":1,"sha256":digest,"path":format!("./{role}s/custom/{target}")},
+            "duplicate_http":409,"disconnected":true,"committed_slots":slots,"reopened_and_removed":true,
+            "intent":{"format":1,"installation":site,"operation":operation,"phase":"submitting","role":role,
+                "target":target,"digest":digest,"bytes":200,"temporary":format!("ng-{role}-abc.so"),
+                "file":{"device":1,"inode":slots+100},"parent":{"device":1,"inode":slots+200},"writer_operation":null}});
+        }
+        registrations["driver"]["interrupted_submission"] = json!({"operation":Uuid::new_v4(),"phase":"submitting",
+        "digest":driver,"exit_signal":"SIGKILL","retained_after_restart":true,"reissued":false});
+        json!({"terminal":{"products":{"host":sha,"image":driver,"thingsboard":plugin},"processes":processes,
+        "database_device":1,"database_inode":9,"configuration_sha256":sha,"peer_sha256":sha,"managed_mib":null},
+        "authorization_storage":{"case":"installed-authorization-storage-recovers","original_policy_revision":3,
+            "policy_revision":4,"restored_policy_revision":5,"same_catalogue":true,"before_http":200,
+            "identity_during_fault_http":200,"failure_http":503,"restored_http":200,
+            "database_device":1,"database_inode":9,"sqlite_error":"invalid_policy_text"},
+        "registrations":registrations})
+    }
+
+    #[test]
+    fn release_and_reconciliation_must_refer_to_the_observed_installation() -> AnyhowResult<()> {
+        let original = report();
+        verify_registration(&original)?;
+        let mut changed = original.clone();
+        changed["registrations"]["plugin"]["interrupted_submission"] = json!(null);
+        assert!(verify_registration(&changed).is_err());
+        let mut accepted = Vec::new();
+        for (key, value) in [
+            ("/registrations/driver/row/id", json!(-1)),
+            (
+                "/registrations/driver/row/path",
+                original["registrations"]["plugin"]["row"]["path"].clone(),
+            ),
+            ("/registrations/driver/intent/role", json!("plugin")),
+            (
+                "/registrations/plugin/intent/installation",
+                json!(Uuid::new_v4()),
+            ),
+            (
+                "/registrations/driver/interrupted_submission/operation",
+                original["registrations"]["driver"]["intent"]["operation"].clone(),
+            ),
+            (
+                "/authorization_storage/restored_policy_revision",
+                json!("5"),
+            ),
+            (
+                "/authorization_storage/identity_during_fault_http",
+                json!(503),
+            ),
+            (
+                "/terminal/processes/remove/observer/cwd",
+                json!("/other-lab"),
+            ),
+            (
+                "/terminal/processes/remove/observer/monotonic_ns",
+                json!({"start":5_000_000_000u64,"end":6_000_000_000u64}),
+            ),
+            (
+                "/terminal/processes/interrupt/observer",
+                original["terminal"]["processes"]["register"]["observer"].clone(),
+            ),
+        ] {
+            let mut altered = original.clone();
+            *altered
+                .pointer_mut(key)
+                .context("Missing registration field")? = value;
+            if verify_registration(&altered).is_ok() {
+                accepted.push(key);
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "Accepted foreign installation evidence {accepted:?}"
+        );
+        Ok(())
+    }
 }

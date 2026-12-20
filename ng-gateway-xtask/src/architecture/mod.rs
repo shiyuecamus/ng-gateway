@@ -1,5 +1,27 @@
 //! Architecture checks for the Gateway workspace.
 
+use serde::{Deserialize, Serialize};
+use std::fmt::{Display, Formatter, Result as FmtResult};
+
+/// Only a current native witness can move an authored site out of active diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Severity {
+    Hard,
+    Review,
+    Verified,
+}
+
+impl Display for Severity {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        f.write_str(match self {
+            Self::Hard => "hard",
+            Self::Review => "review",
+            Self::Verified => "verified",
+        })
+    }
+}
+
 /// Semantic diagnosis of process-global application access.
 mod ambient_policy;
 
@@ -54,6 +76,9 @@ pub(crate) mod semantic_fixtures;
 mod semantic_layout;
 mod semantic_queries;
 mod semantic_receipt;
+
+/// Source responsibilities checked against authored syntax and both compilation contexts.
+pub(crate) mod source_bindings;
 
 /// Internal Serde round trips with compiled data-flow evidence.
 mod serde_flow_policy;

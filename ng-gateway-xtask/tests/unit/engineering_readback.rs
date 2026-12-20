@@ -8,6 +8,7 @@ use super::{
 use crate::{
     architecture::{
         authored::{coverage, native_macro_test::capture, native_review},
+        source_bindings::tests::resolved_sites,
         workspace::Workspace,
     },
     package::native::Target,
@@ -87,7 +88,7 @@ fn sample(root: &Path) -> AnyhowResult<(Value, Value)> {
     let expected = json!({"verifier_sha256":sha,"workspace_head":head,"source_sha256":"4".repeat(64),"source_bindings_sha256":"5".repeat(64),
         "verification_inputs_sha256":"6".repeat(64),"materialized_sha256":"7".repeat(64),"toolchain":compiler,
         "ui_checkout":{"clean":true,"gitlink":link,"head":link,"source_sha256":"8".repeat(64)}});
-    let identity = json!({"verifier_sha256":sha,"head":head,"gitlink":link,"rustc":compiler,"engineering":expected,
+    let identity = json!({"verifier_source":"engineering","run":"8","attempt":"1","verifier_sha256":sha,"head":head,"gitlink":link,"rustc":compiler,"engineering":expected,
         "cargo_lock":"b".repeat(64),"checkout":{"host":{"head":head,"source_sha256":expected["materialized_sha256"]},"ui":{"head":link,"source_sha256":expected["ui_checkout"]["source_sha256"]}}});
     let mut report = expected.clone();
     report["suite"] = json!("engineering");
@@ -131,6 +132,15 @@ fn sample(root: &Path) -> AnyhowResult<(Value, Value)> {
                 "libraries_sha256":[sdk_hash,sdk_hash]
             });
             row["retired_paths"] = consumers.clone();
+        }
+        if gate == Gate::Architecture {
+            let sites = resolved_sites(root)?;
+            row["source_bindings"] = json!({
+                "default":{"receipt_sha256":"a".repeat(64),"inference_sha256":sha,"resolved":sites},
+                "tests":{"receipt_sha256":"b".repeat(64),"inference_sha256":"d".repeat(64),"resolved":sites}
+            });
+        } else if gate == Gate::Audit {
+            row["source_bindings"] = json!({"default":"a".repeat(64),"tests":"b".repeat(64)});
         }
         commands.push(row);
     }
@@ -209,7 +219,7 @@ fn sample(root: &Path) -> AnyhowResult<(Value, Value)> {
          "build_finished_success":true, "test_stdout_start_bytes":16,"command_state":"PASSED","command_exit_code":0
     }))?);
     report["semantic_scopes"] = json!({"state":"PASSED","exit_code":0,"fixture_qualification_exit":0,"inference_sha256":sha,"cargo_events_sha256":sha,
-        "test_layout":{"state":"PASSED","exit_code":0,"inference_sha256":sha}});
+        "test_layout":{"state":"PASSED","exit_code":0,"inference_sha256":"d".repeat(64)}});
     report["cargo_profiles"] = json!({"state":"PASSED","profiles":{}});
     let selected = report["release"]["units"]
         .as_object()
@@ -427,6 +437,24 @@ fn recomputed_wrapper_cannot_certify_a_different_engineering_inventory() -> Anyh
         Ok(())
     };
     check(&report, true, "Complete current engineering report")?;
+    for (case, path, replacement) in [
+        ("foreign binding", "/commands/0/source_bindings/default/resolved/ng-gateway-sdk~1src~1southward~1codec.rs/1/root",json!("other/src/lib.rs")),
+        ("missing call", "/commands/0/source_bindings/tests/resolved/ng-gateway-xtask~1src~1verify~1mod.rs",json!([])),
+        ("replaced dispatch", "/commands/0/source_bindings/tests/resolved/ng-gateway-xtask~1src~1verify~1mod.rs/2/symbol",json!("verify::different::run")),
+        ("replaced span", "/commands/0/source_bindings/default/resolved/ng-gateway-sdk~1src~1southward~1codec.rs/1/span/start",json!(1)),
+        ("reused input", "/commands/0/source_bindings/tests/inference_sha256", report["semantic_scopes"]["inference_sha256"].clone()),
+        ("test facts used as default", "/commands/1/source_bindings/default", report["commands"][1]["source_bindings"]["tests"].clone()),
+    ] {
+        let mut altered = report.clone();
+        *altered.pointer_mut(path).context("Missing source fixture")?=replacement;
+        for index in [0,1] {
+            let row=&altered["commands"][index];
+            let owner=row["owner"].as_str().context("Missing test gate")?.to_owned();
+            let commitment=fingerprint(&json!([owner,256,row["report_sha256"],fingerprint(row)?]))?;
+            altered["gate_originals"][owner]["commitment"]=json!(commitment);
+        }
+        check(&altered,false,case)?;
+    }
     for pointer in [
         "/release",
         "/semantic_scopes",

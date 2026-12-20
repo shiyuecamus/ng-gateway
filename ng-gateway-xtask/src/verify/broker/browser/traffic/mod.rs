@@ -1,22 +1,29 @@
 //! Compare the independent subscriber stream with browser readback and actual business effects.
 use super::Purpose;
-use crate::verify::{
-    broker::routing::{check_order, link, Event, Route, Subject, DEVICE_REQUEST, DEVICE_RESPONSE},
-    evidence::{decode, read_json, records},
+use crate::{
+    package::version::GatewayVersion,
+    verify::{
+        broker::routing::{
+            check_order, link, Event, Route, Subject, DEVICE_REQUEST, DEVICE_RESPONSE,
+        },
+        evidence::{decode, read_json, records},
+        kafka::time::{ClockSource, Freshness, Sample},
+    },
+    workspace_root,
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
-use chrono::DateTime;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
+use uuid::Uuid;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Readback {
-    purpose: String,
+    purpose: Purpose,
     container: String,
     journey: String,
     events: Vec<Event>,
@@ -56,7 +63,145 @@ fn correlate(role: Purpose, traces: &mut [Route], consumer: &[Event]) -> AnyhowR
     Ok(())
 }
 
-fn application(role: Purpose, events: &[Route]) -> AnyhowResult<()> {
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PointWrite {
+    idempotency_key: Uuid,
+    point_key: String,
+    value: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GatewayRequest {
+    device: String,
+    data: Intent,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Intent {
+    id: u32,
+    method: String,
+    params: PointWrite,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GatewayReply<T> {
+    device: String,
+    id: u32,
+    data: T,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Registered {
+    accepted: bool,
+    operation: Operation,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Refused {
+    accepted: bool,
+    error: String,
+}
+
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq)]
+#[serde(variant_identifier, rename_all = "camelCase")]
+enum ControlState {
+    Registered,
+    ProtocolSucceeded,
+    ProtocolRejected,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Operation {
+    operation_id: Uuid,
+    state: ControlState,
+}
+
+/// These are the effects read by the independent management client after the three commands.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Effects<'a> {
+    #[serde(borrow)]
+    effects: [&'a str; 3],
+    rpc_operation: Uuid,
+    replay_operation: Uuid,
+    rejected_operation: Uuid,
+    opcua_operation: Uuid,
+    operations: [Completion; 3],
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Completion {
+    id: Uuid,
+    state: ControlState,
+}
+
+impl Effects<'_> {
+    fn confirm(&self, rpc: Uuid, rejected: Uuid) -> AnyhowResult<()> {
+        let opcua = self.opcua_operation;
+        ensure!(
+            self.effects
+                == [
+                    "SPCSO4 applied 1 1",
+                    "SPCSO4 rejected 0 1",
+                    "SPCSO4 applied 1 1"
+                ]
+                && self.rpc_operation == rpc
+                && self.replay_operation == rpc
+                && self.rejected_operation == rejected
+                && !opcua.is_nil()
+                && rpc != opcua
+                && rejected != opcua
+                && rpc != rejected,
+            "Duplicate or unrelated control application"
+        );
+        let mut required = BTreeMap::from([
+            (rpc, ControlState::ProtocolSucceeded),
+            (rejected, ControlState::ProtocolRejected),
+            (opcua, ControlState::ProtocolSucceeded),
+        ]);
+        for item in &self.operations {
+            ensure!(
+                required.remove(&item.id) == Some(item.state),
+                "Missing, repeated or contradictory control completion"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Only the running, unconfigured Gateway is observed by the independent status client.
+#[derive(Deserialize)]
+#[serde(variant_identifier)]
+enum GatewayState {
+    Running,
+}
+
+#[derive(Deserialize)]
+struct Status {
+    state: GatewayState,
+    version: GatewayVersion,
+    metrics: Metrics,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Metrics {
+    total_channels: u64,
+}
+
+fn application(role: Purpose, events: &[Route], controls: &Value) -> AnyhowResult<()> {
+    ensure!(
+        controls.is_null() == (role != Purpose::GatewayRpc),
+        "Unexpected or missing control evidence"
+    );
     check_order(events)?;
     let mut complete = true;
     for row in events {
@@ -79,7 +224,12 @@ fn application(role: Purpose, events: &[Route]) -> AnyhowResult<()> {
             }
         }
     }
-    if matches!(role, Purpose::Modbus | Purpose::Iec104) {
+    let clock_source = match role {
+        Purpose::Modbus => Some(ClockSource::Modbus),
+        Purpose::Iec104 => Some(ClockSource::Iec104),
+        Purpose::DeviceRpc | Purpose::GatewayRpc => None,
+    };
+    if let Some(source) = clock_source {
         let mut current = false;
         let mut stale = false;
         for event in events {
@@ -92,39 +242,17 @@ fn application(role: Purpose, events: &[Route]) -> AnyhowResult<()> {
             }
             let body: BTreeMap<String, Vec<Value>> = decode(event.event.payload.as_bytes())?;
             for group in body.values().flatten() {
-                let sample = &group["values"]["steady-value"];
-                if sample.is_null() {
+                let Some(value) = group["values"].get("steady-value") else {
                     continue;
-                }
-                let clock = &sample["dataTime"];
-                let time = clock["time"]
-                    .as_str()
-                    .context("Missing telemetry timestamp")?;
+                };
+                let sample = Sample::publication(value, source)?;
                 ensure!(
-                    group["ts"] == DateTime::parse_from_rfc3339(time)?.timestamp_millis(),
+                    i64::deserialize(&group["ts"])? == sample.timestamp_ms()?,
                     "Broker telemetry clock mismatch"
                 );
-                match sample["freshness"].as_str() {
-                    Some("current") if !stale => {
-                        ensure!(
-                            clock["origin"]
-                                == if role == Purpose::Iec104 {
-                                    "source"
-                                } else {
-                                    "gatewayReceived"
-                                },
-                            "Incorrect monitored source clock"
-                        );
-                        current = true;
-                    }
-                    Some("stale") if current => {
-                        ensure!(
-                            clock["origin"] == "gatewayStateChanged"
-                                && clock["time"] == sample["stateChangedAt"],
-                            "Incorrect monitored stale clock"
-                        );
-                        stale = true;
-                    }
+                match sample.freshness {
+                    Freshness::Current if !stale => current = true,
+                    Freshness::Stale if current => stale = true,
                     _ => anyhow::bail!("Out-of-order MQTT freshness"),
                 }
             }
@@ -140,6 +268,7 @@ fn application(role: Purpose, events: &[Route]) -> AnyhowResult<()> {
     ensure!(events.len() == ids.len() * 2, "RPC count mismatch");
     let mut replay_key = None;
     let mut operation = None;
+    let mut rejected = None;
     let mut distinct = BTreeSet::new();
     let (pairs, unpaired) = events.as_chunks::<2>();
     ensure!(unpaired.is_empty(), "Unpaired MQTT response");
@@ -149,9 +278,9 @@ fn application(role: Purpose, events: &[Route]) -> AnyhowResult<()> {
                 && response.event.payload != request.event.payload,
             "Ambiguous MQTT RPC direction"
         );
-        let sent: Value = decode(request.event.payload.as_bytes())?;
-        let reply: Value = decode(response.event.payload.as_bytes())?;
         if role == Purpose::DeviceRpc {
+            let sent: Value = decode(request.event.payload.as_bytes())?;
+            let reply: Value = decode(response.event.payload.as_bytes())?;
             let method = if id == 61 {
                 "get_status"
             } else {
@@ -165,10 +294,11 @@ fn application(role: Purpose, events: &[Route]) -> AnyhowResult<()> {
                 "Unrelated device RPC"
             );
             if id == 61 {
+                let status = Status::deserialize(&reply)?;
                 ensure!(
-                    reply["state"] == "Running"
-                        && reply["metrics"]["totalChannels"] == 0
-                        && reply["version"].is_string(),
+                    matches!(status.state, GatewayState::Running)
+                        && status.metrics.total_channels == 0
+                        && status.version == GatewayVersion::declared(&workspace_root()?)?,
                     "Wrong status response"
                 );
             } else {
@@ -184,58 +314,69 @@ fn application(role: Purpose, events: &[Route]) -> AnyhowResult<()> {
         } else {
             "TB IEC IED"
         };
-        let params = &sent["data"]["params"];
-        let key = params["idempotencyKey"]
-            .as_str()
-            .context("Gateway request without business identity")?;
+        let command: GatewayRequest = decode(request.event.payload.as_bytes())?;
+        let params = command.data.params;
+        let key = params.idempotency_key;
         ensure!(
-            sent["device"] == device
-                && sent["data"]["id"] == id
-                && sent.get("id").is_none()
-                && sent["data"]["method"] == "ng.point.write"
-                && params["pointKey"] == "trip"
-                && params["value"] == matches!(id, 11 | 12 | 15)
-                && !key.is_empty()
-                && response.client == "tb-iec-e2e"
-                && reply["device"] == device
-                && reply["id"] == id
-                && reply["data"].get("method").is_none()
-                && reply["data"].get("params").is_none()
-                && reply["data"]["accepted"] == matches!(id, 11 | 12 | 14),
-            "Wrong device, direction or control result"
+            command.device == device
+                && command.data.id == id
+                && command.data.method == "ng.point.write"
+                && params.point_key == "trip"
+                && params.value == matches!(id, 11 | 12 | 15)
+                && !key.is_nil()
+                && response.client == "tb-iec-e2e",
+            "Wrong device, direction or control request"
         );
         if matches!(id, 12 | 13) {
-            ensure!(
-                replay_key.as_deref() == Some(key),
-                "Changed replay identity"
-            );
+            ensure!(replay_key == Some(key), "Changed replay identity");
         } else {
-            ensure!(
-                distinct.insert(key.to_owned()),
-                "Reused distinct operation identity"
-            );
+            ensure!(distinct.insert(key), "Reused distinct operation identity");
             if id == 11 {
-                replay_key = Some(key.to_owned());
+                replay_key = Some(key);
             }
         }
-        if matches!(id, 11 | 12 | 14) {
-            let observed = reply["data"]["operation"]["operationId"]
-                .as_str()
-                .context("Missing control identity")?;
-            ensure!(!observed.is_empty(), "Empty coordinated control");
-            match id {
-                11 => operation = Some(observed.to_owned()),
-                12 => ensure!(
-                    operation.as_deref() == Some(observed)
-                        && reply["data"]["operation"]["state"] == "protocolSucceeded",
-                    "Replay did not recover the original operation"
-                ),
-                _ => ensure!(
-                    operation.as_deref() != Some(observed),
-                    "Different control used the same operation"
-                ),
-            }
+        // Acceptance is the committed registration. Only request 12 is a replay of a completed write.
+        if matches!(id, 13 | 15) {
+            let denial: GatewayReply<Refused> = decode(response.event.payload.as_bytes())?;
+            ensure!(
+                denial.device == device
+                    && denial.id == id
+                    && !denial.data.accepted
+                    && !denial.data.error.trim().is_empty(),
+                "Wrong control refusal"
+            );
+            continue;
         }
+        let reply: GatewayReply<Registered> = decode(response.event.payload.as_bytes())?;
+        let observed = reply.data.operation;
+        ensure!(
+            reply.device == device
+                && reply.id == id
+                && reply.data.accepted
+                && !observed.operation_id.is_nil()
+                && observed.state
+                    == if id == 12 {
+                        ControlState::ProtocolSucceeded
+                    } else {
+                        ControlState::Registered
+                    },
+            "Wrong control registration or replay"
+        );
+        match id {
+            11 => operation = Some(observed.operation_id),
+            12 => ensure!(
+                operation == Some(observed.operation_id),
+                "Replay did not recover the original operation"
+            ),
+            14 => rejected = Some(observed.operation_id),
+            _ => anyhow::bail!("Unexpected accepted RPC"),
+        }
+    }
+    if role == Purpose::GatewayRpc {
+        Effects::deserialize(controls)?.confirm(
+            operation.context("Missing original RPC")?,
+            rejected.context("Missing protocol rejection")?,
+        )?;
     }
     Ok(())
 }
@@ -247,6 +388,7 @@ pub(super) fn review(
     ui_stream: &Path,
     observed: &Path,
     id: &str,
+    controls: &Value,
 ) -> AnyhowResult<Value> {
     let mut events = Vec::new();
     records(output, |_, line| {
@@ -257,7 +399,7 @@ pub(super) fn review(
     let mut linked = link(role.into(), logs, events)?;
     let actual: Readback = read_json(observed)?;
     ensure!(
-        actual.purpose == role.name() && actual.container == id && !actual.journey.is_empty(),
+        actual.purpose == role && actual.container == id && !actual.journey.is_empty(),
         "Unrelated browser MQTT observer"
     );
     let mut ui = Vec::new();
@@ -282,13 +424,18 @@ pub(super) fn review(
         "Discordant independent MQTT streams"
     );
     correlate(role, &mut linked, &actual.events)?;
-    application(role, &linked)?;
+    application(role, &linked, controls)?;
     Ok(json!({"journey":actual.journey,"routes":linked}))
 }
 
-pub(super) fn verify(role: Purpose, value: &Value, traffic: &Value) -> AnyhowResult<()> {
+pub(super) fn verify(
+    role: Purpose,
+    value: &Value,
+    traffic: &Value,
+    controls: &Value,
+) -> AnyhowResult<()> {
     let routes = Vec::<Route>::deserialize(value)?;
-    application(role, &routes)?;
+    application(role, &routes, controls)?;
     let client = match role {
         Purpose::Modbus | Purpose::Iec104 => "time-output",
         Purpose::GatewayRpc => "tb-iec-e2e",
@@ -331,66 +478,6 @@ pub(super) fn verify(role: Purpose, value: &Value, traffic: &Value) -> AnyhowRes
                 .map(|item| item.event.payloadlen)),
         "Inconsistent application acknowledgements or observer streams"
     );
-    Ok(())
-}
-
-/// Match the actual peer applications to the Gateway control records, including the single OPC UA writer.
-pub(super) fn controls(routes: &Value, trace: &Value) -> AnyhowResult<()> {
-    let entries = routes.as_array().context("Missing control requests")?;
-    let operation = |i: usize| -> AnyhowResult<String> {
-        let body: Value = decode(
-            entries
-                .get(i)
-                .and_then(|e| e["event"]["payload"].as_str())
-                .context("Missing RPC result")?
-                .as_bytes(),
-        )?;
-        Ok(body["data"]["operation"]["operationId"]
-            .as_str()
-            .context("No RPC operation")?
-            .to_owned())
-    };
-    let rpc = operation(1)?;
-    let replay = operation(3)?;
-    let rejected = operation(7)?;
-    let opcua = trace["opcuaOperation"]
-        .as_str()
-        .context("Missing independent OPC UA operation")?;
-    ensure!(
-        trace["effects"]
-            == json!([
-                "SPCSO4 applied 1 1",
-                "SPCSO4 rejected 0 1",
-                "SPCSO4 applied 1 1"
-            ])
-            && rpc == replay
-            && trace["rpcOperation"] == rpc
-            && trace["replayOperation"] == replay
-            && trace["rejectedOperation"] == rejected
-            && !opcua.is_empty()
-            && rpc != opcua
-            && rejected != opcua
-            && rpc != rejected,
-        "Duplicate or unrelated control application"
-    );
-    let mut operations = BTreeMap::from([
-        (rpc.as_str(), "protocolSucceeded"),
-        (rejected.as_str(), "protocolRejected"),
-        (opcua, "protocolSucceeded"),
-    ]);
-    for row in trace["operations"]
-        .as_array()
-        .context("Missing control operations")?
-    {
-        ensure!(
-            row["state"]
-                == operations
-                    .remove(row["id"].as_str().context("No control ID")?)
-                    .context("Unexpected operation")?,
-            "Wrong completion state"
-        );
-    }
-    ensure!(operations.is_empty(), "Incomplete operations");
     Ok(())
 }
 

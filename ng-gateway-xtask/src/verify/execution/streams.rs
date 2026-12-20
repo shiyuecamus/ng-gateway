@@ -1,6 +1,9 @@
 //! Multiplex the three pipes without blocking on any one producer or consumer.
 use super::LOG_BYTES;
-use crate::verify::{abi::digest, kafka};
+use crate::verify::{
+    evidence::{regular_digest, unchanged},
+    kafka,
+};
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use rustix::{
     event::{poll, PollFd, PollFlags},
@@ -15,7 +18,10 @@ use std::{
     io::{
         pipe, ErrorKind as StdErrorKind, PipeReader, PipeWriter, Read, Result as StdResult, Write,
     },
-    os::{fd::AsFd, unix::fs::OpenOptionsExt},
+    os::{
+        fd::AsFd,
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::Duration,
@@ -48,6 +54,24 @@ pub(crate) struct Log {
     pub(crate) path: PathBuf,
     pub(crate) sha256: String,
     pub(crate) bytes: u64,
+}
+
+impl Log {
+    /// The owner selects the stream path. Authenticating a supplied path alone cannot bind its role.
+    pub(in crate::verify) fn verify(&self, expected: &Path) -> AnyhowResult<()> {
+        let meta = expected.symlink_metadata()?;
+        ensure!(
+            self.path == expected
+                && meta.is_file()
+                && meta.nlink() == 1
+                && meta.len() == self.bytes
+                && self.bytes <= LOG_BYTES
+                && regular_digest(expected, self.bytes)? == self.sha256,
+            "Changed original command stream {}",
+            expected.display()
+        );
+        unchanged(expected, &meta)
+    }
 }
 
 /// Only the parent's ends are nonblocking. The child retains normal buffering.
@@ -138,7 +162,9 @@ impl Sink {
         let sha256 = hex::encode(self.hash.finalize());
         let metadata = self.path.symlink_metadata()?;
         ensure!(
-            metadata.is_file() && metadata.len() == self.bytes && digest(&self.path)? == sha256,
+            metadata.is_file()
+                && metadata.len() == self.bytes
+                && regular_digest(&self.path, self.bytes)? == sha256,
             "Output changed during capture at {}",
             self.path.display()
         );

@@ -539,7 +539,7 @@ impl Assembly {
             TerminalState::read_command(&status)? == TerminalState::Passed
                 && status["cwd"] == json!(root)
                 && status["target"] == json!(products)
-                && status["role"] == role.name()
+                && Role::deserialize(&status["role"])? == role
                 && status["profile"] == recipe.profile
                 && status["feature"] == json!(feature)
                 && status["argv"] == json!([&["cargo"][..], recipe.args.as_slice()].concat())

@@ -1,6 +1,6 @@
 //! Validate declared global inputs before Cargo can reuse a cached build script.
 
-use crate::build_environment::EnvironmentNames;
+use crate::{build_environment::EnvironmentNames, verify::evidence::decode};
 use anyhow::{bail, Context, Result as AnyhowResult};
 use env::VarError;
 use serde_json::Value;
@@ -17,6 +17,15 @@ pub(super) struct BuildInputs {
     pub(super) target_directory: PathBuf,
     /// Package names mapped to the exact identities emitted in Cargo build events.
     pub(super) package_ids: BTreeMap<String, String>,
+}
+
+/// Cargo emits an explicit null source for local packages.
+fn local(package: &Value) -> AnyhowResult<bool> {
+    match package.get("source") {
+        Some(Value::Null) => Ok(true),
+        Some(Value::String(source)) if !source.is_empty() => Ok(false),
+        _ => bail!("Missing or invalid Cargo package source"),
+    }
 }
 
 impl BuildInputs {
@@ -70,7 +79,7 @@ impl BuildInputs {
         if !output.status.success() {
             bail!("Cannot inspect locked native build input declarations");
         }
-        let metadata: Value = serde_json::from_slice(&output.stdout)?;
+        let metadata: Value = decode(output.stdout.as_slice())?;
         validate_metadata(&metadata, &mut |name| match env::var(name) {
             Ok(_) | Err(VarError::NotPresent) => Ok(()),
             Err(VarError::NotUnicode(_)) => {
@@ -107,9 +116,7 @@ impl BuildInputs {
                 .as_str()
                 .context("Cargo omitted package identity")?;
             // Workspace package names are unambiguous even when dependencies have multiple versions.
-            if package["source"].is_null()
-                && package_ids.insert(name.to_owned(), id.to_owned()).is_some()
-            {
+            if local(package)? && package_ids.insert(name.to_owned(), id.to_owned()).is_some() {
                 bail!("Ambiguous local build package {name}");
             }
         }
@@ -184,7 +191,7 @@ fn validate_metadata(
         .as_array()
         .context("Cargo omitted packages")?;
     for package in packages {
-        if package["source"].is_null() {
+        if local(package)? {
             if let Some(declaration) = package["metadata"].get("ng-plugin-build") {
                 names.extend(EnvironmentNames::try_from(&declaration["env"])?);
             }

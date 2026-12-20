@@ -1,13 +1,13 @@
 //! Select the independent verification program by its actual Cargo identity.
 use super::{
-    abi::digest,
     cargo,
-    evidence::read_json,
+    evidence::{read_json, regular_digest},
     execution::{CommandSpec, RunContext},
 };
 use crate::package::native::{ImageKind, Target};
 use anyhow::{ensure, Context, Result as AnyhowResult};
-use serde_json::{json, Value};
+use serde::Deserialize;
+use serde_json::Value;
 use std::{
     fs::{self, File, Permissions},
     io::{self, Seek},
@@ -19,6 +19,102 @@ use std::{
 
 const NAME: &str = "ng-gateway-verification-peer";
 
+/// Cargo IDs are opaque. Resolve the selected package from metadata before
+/// consuming a compiler event, for both a new build and a retained worker.
+struct Declaration {
+    package: String,
+    manifest: PathBuf,
+    source: PathBuf,
+    executable: PathBuf,
+}
+
+#[derive(Deserialize)]
+struct Binary {
+    name: String,
+    src_path: PathBuf,
+    kind: [String; 1],
+    crate_types: [String; 1],
+}
+
+impl Declaration {
+    fn read(root: &Path, path: &Path) -> AnyhowResult<Self> {
+        let data: Value = read_json(path)?;
+        let manifest = root.join("ng-gateway-xtask/peers/Cargo.toml");
+        let source = manifest.with_file_name("src").join("main.rs");
+        let mut owners = data["packages"]
+            .as_array()
+            .context("No Cargo packages")?
+            .iter()
+            .filter(|row| row["name"] == NAME);
+        let owner = owners.next().context("No verification peer")?;
+        let id = owner["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .context("Missing peer package ID")?;
+        let mut targets = owner["targets"]
+            .as_array()
+            .context("Missing peer targets")?
+            .iter()
+            .filter(|row| row["name"] == NAME);
+        let bin = Binary::deserialize(targets.next().context("Missing Cargo peer target")?)?;
+        let directory = PathBuf::deserialize(&data["target_directory"])?;
+        ensure!(
+            owners.next().is_none()
+                && targets.next().is_none()
+                && data["version"] == 1
+                && PathBuf::deserialize(&data["workspace_root"])? == root
+                && owner.get("source") == Some(&Value::Null)
+                && PathBuf::deserialize(&owner["manifest_path"])? == manifest
+                && manifest.canonicalize()? == manifest
+                && source.canonicalize()? == source
+                && bin.src_path == source
+                && bin.kind == ["bin"]
+                && bin.crate_types == ["bin"]
+                && directory.is_absolute()
+                && data["workspace_members"].as_array().is_some_and(|ids| ids
+                    .iter()
+                    .filter(|v| **v == id)
+                    .count()
+                    == 1),
+            "Invalid peer package ownership"
+        );
+        Ok(Self {
+            package: id.to_owned(),
+            manifest,
+            source,
+            executable: directory.join("debug").join(NAME),
+        })
+    }
+
+    fn select(self, log: &Path) -> AnyhowResult<PathBuf> {
+        let events = cargo::events(log)?;
+        let mut matching = events.iter().filter(|event| {
+            event["reason"] == "compiler-artifact" && event["target"]["name"] == NAME
+        });
+        let row = matching.next().context("No verification program built")?;
+        let bin = Binary::deserialize(&row["target"])?;
+        ensure!(
+            matching.next().is_none()
+                && row["package_id"] == self.package
+                && PathBuf::deserialize(&row["manifest_path"])? == self.manifest
+                && bin.name == NAME
+                && bin.src_path == self.source
+                && bin.kind == ["bin"]
+                && bin.crate_types == ["bin"]
+                && row["profile"]["test"] == false
+                && row["profile"]["debug_assertions"] == true
+                && row["profile"]["opt_level"] == "0"
+                && row["features"].as_array().is_some_and(Vec::is_empty)
+                && PathBuf::deserialize(&row["executable"])? == self.executable
+                && <[PathBuf; 1]>::deserialize(&row["filenames"])?[0] == self.executable
+                && self.executable.canonicalize()? == self.executable
+                && self.executable.is_file(),
+            "Unrelated verification program in Cargo output"
+        );
+        Ok(self.executable)
+    }
+}
+
 /// The peer is a binary product of this exact workspace. Never use a PATH fallback.
 pub(crate) struct Peer {
     path: PathBuf,
@@ -28,40 +124,14 @@ pub(crate) struct Peer {
 impl Peer {
     /// Resolve the declared native target before reading any build output.
     pub(crate) fn build(root: &Path, capture: &Path, run: &RunContext) -> AnyhowResult<Self> {
-        let manifest = root.join("ng-gateway-xtask/peers/Cargo.toml");
-        let source = manifest.with_file_name("src").join("main.rs");
         let mut metadata = CommandSpec::cargo(root, Duration::from_secs(60))?;
         metadata
             .command()
             .args(["metadata", "--locked", "--no-deps", "--format-version=1"]);
         let result = metadata.run(run, &capture.join("peer-metadata"), &[])?;
         result.require_success()?;
-        let data: Value = read_json(&result.log.context("Missing peer metadata")?.path)?;
-        let mut matching = data["packages"]
-            .as_array()
-            .context("No Cargo packages")?
-            .iter()
-            .filter(|row| row["name"] == NAME);
-        let package = matching
-            .next()
-            .context("The selected peer package does not exist")?;
-        ensure!(
-            matching.next().is_none()
-                && data["workspace_root"] == json!(root)
-                && package["manifest_path"] == json!(manifest)
-                && package["source"].is_null()
-                && package["id"].is_string()
-                && data["workspace_members"]
-                    .as_array()
-                    .is_some_and(|ids| ids.contains(&package["id"])),
-            "Invalid peer package ownership"
-        );
-        let target = Path::new(
-            data["target_directory"]
-                .as_str()
-                .context("No Cargo target directory")?,
-        );
-        let executable = target.join("debug").join(NAME);
+        let declaration =
+            Declaration::read(root, &result.log.context("Missing peer metadata")?.path)?;
         let mut build = CommandSpec::cargo(root, Duration::from_secs(600))?;
         build.command().args([
             "build",
@@ -76,25 +146,8 @@ impl Peer {
         ]);
         let output = build.run(run, &capture.join("peer-build"), &[])?;
         output.require_success()?;
-        let records = cargo::events(&output.log.context("No peer events")?.path)?;
-        let mut selected = records.iter().filter(|event| {
-            event["reason"] == "compiler-artifact" && event["target"]["name"] == NAME
-        });
-        let row = selected.next().context("No verification program built")?;
-        ensure!(
-            selected.next().is_none()
-                && row["package_id"] == package["id"]
-                && row["manifest_path"] == json!(manifest)
-                && row["target"]["src_path"] == json!(source)
-                && row["target"]["kind"] == json!(["bin"])
-                && row["target"]["crate_types"] == json!(["bin"])
-                && row["profile"]["test"] == false
-                && row["executable"] == json!(executable)
-                && row["filenames"] == json!([executable])
-                && executable.canonicalize()? == executable,
-            "Unrelated verification program in Cargo output"
-        );
-        let sha256 = digest(&executable)?;
+        let executable = declaration.select(&output.log.context("No peer events")?.path)?;
+        let sha256 = regular_digest(&executable, u64::MAX)?;
         let path = capture.join(NAME);
         let mut file = File::create_new(&path)?;
         let mut built = File::open(&executable)?;
@@ -104,7 +157,8 @@ impl Peer {
         file.set_permissions(Permissions::from_mode(0o500))?;
         file.sync_all()?;
         ensure!(
-            digest(&executable)? == sha256 && digest(&path)? == sha256,
+            regular_digest(&executable, u64::MAX)? == sha256
+                && regular_digest(&path, u64::MAX)? == sha256,
             "Peer changed during capture"
         );
         Ok(Self { path, sha256 })
@@ -130,24 +184,19 @@ impl Peer {
     }
 
     /// Only an owned worker's exact registered peer may be opened for a retained comparison.
-    pub(super) fn retained(capture: &Path, expected: &str) -> AnyhowResult<Self> {
+    pub(super) fn retained(root: &Path, capture: &Path, expected: &str) -> AnyhowResult<Self> {
         let peer = Self {
             path: capture.join(NAME),
             sha256: expected.into(),
         };
         let program = peer.verified()?;
         Target::host()?.verify(&mut File::open(program)?, ImageKind::Program)?;
-        let records = cargo::events(&capture.join("peer-build.stdout"))?;
+        let product = Declaration::read(root, &capture.join("peer-metadata.stdout"))?
+            .select(&capture.join("peer-build.stdout"))?;
         ensure!(
-            records
-                .iter()
-                .filter(|event| event["reason"] == "compiler-artifact"
-                    && event["target"]["name"] == NAME
-                    && event["profile"]["test"] == false
-                    && event["executable"].is_string())
-                .count()
-                == 1,
-            "Missing retained verification peer compiler event"
+            product == root.join("target/debug").join(NAME)
+                && regular_digest(&product, u64::MAX)? == expected,
+            "Different retained verification peer compiler product"
         );
         Ok(peer)
     }
@@ -155,7 +204,8 @@ impl Peer {
     /// Recheck the private snapshot immediately before spawning each role.
     pub(crate) fn verified(&self) -> AnyhowResult<&Path> {
         ensure!(
-            self.path.canonicalize()? == self.path && digest(&self.path)? == self.sha256,
+            self.path.canonicalize()? == self.path
+                && regular_digest(&self.path, u64::MAX)? == self.sha256,
             "Changed peer image"
         );
         Ok(&self.path)

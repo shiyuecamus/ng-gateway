@@ -2,7 +2,7 @@
 use super::{
     abi::digest,
     bindings::Gate,
-    cases::{self, Suite},
+    cases::{self, CaseState, Suite},
     evidence::{read_json, Fingerprint},
     foundation,
     terminal::{self, TerminalState},
@@ -12,6 +12,7 @@ use crate::architecture::authored::{
     native_review::{self, CargoCase},
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -105,7 +106,7 @@ impl<'a> Readback<'a> {
                     .to_owned()
             };
             ensure!(
-                item["state"] == "PASSED"
+                CaseState::deserialize(&item["state"])? == CaseState::Passed
                     && item.as_object().is_some_and(|o| o.len() == 4)
                     && expected.remove(&id).as_ref() == Some(declaration)
                     && Fingerprint::try_from(&item["artifact_sha256"])?
@@ -203,7 +204,7 @@ pub(super) fn summarize(gate: Gate, dir: &Path, report: &Value) -> AnyhowResult<
         let raw = &record["log"];
         let path = Path::new(raw["path"].as_str().context("Missing exact test log")?);
         ensure!(
-            row["state"] == "PASSED"
+            CaseState::deserialize(&row["state"])? == CaseState::Passed
                 && declaration
                     .as_object()
                     .context("Invalid test coordinate")?

@@ -1,17 +1,17 @@
 //! Review declarations, independent Playwright discovery and final journeys by the same full identity.
-use super::{Selection, APP};
+use super::{Selection, APP, SHELL};
 use crate::verify::{
     abi::digest,
-    evidence::{decode, valid_hash},
+    evidence::{bounded_bytes, decode, valid_hash, Fingerprint, MAX_BYTES},
     system::{BROWSER_CASES, BROWSER_FILES},
     terminal::{ExitPolicy, ProcessFacts, TerminalState},
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
     path::Path,
 };
 
@@ -20,7 +20,7 @@ const ORIGINAL: &[u8] = include_bytes!("../../../verification/browser-cases.json
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(in crate::verify) struct Case {
+pub(super) struct Case {
     file: String,
     line: usize,
     column: usize,
@@ -31,18 +31,18 @@ pub(in crate::verify) struct Case {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Registration {
+pub(super) struct Registration {
     version: u32,
     playwright: String,
     manager: String,
     lock_sha256: String,
     config_sha256: String,
     files: BTreeMap<String, String>,
-    journeys: BTreeMap<String, Case>,
+    pub(super) journeys: BTreeMap<String, Case>,
 }
 
 impl Case {
-    pub(in crate::verify) fn observed(spec: &Value, test: &Value) -> AnyhowResult<Self> {
+    fn observed(spec: &Value, test: &Value) -> AnyhowResult<Self> {
         let case = Self {
             file: String::deserialize(&spec["file"])?,
             line: usize::deserialize(&spec["line"])?,
@@ -59,12 +59,186 @@ impl Case {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize, PartialEq)]
+#[serde(variant_identifier, rename_all = "camelCase")]
+enum Status {
+    Passed,
+    Skipped,
+    Failed,
+    TimedOut,
+    Interrupted,
+}
+
+impl serde::Serialize for Status {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(match self {
+            Self::Passed => "passed",
+            Self::Skipped => "skipped",
+            Self::Failed => "failed",
+            Self::TimedOut => "timedOut",
+            Self::Interrupted => "interrupted",
+        })
+    }
+}
+
+#[derive(Deserialize, PartialEq)]
+#[serde(variant_identifier, rename_all = "lowercase")]
+enum Outcome {
+    Expected,
+    Skipped,
+    Unexpected,
+    Flaky,
+}
+
+#[derive(Deserialize, Serialize)]
 struct ResultRow {
     #[serde(flatten)]
     case: Case,
-    status: String,
+    status: Status,
     retry: u32,
+}
+
+#[derive(Deserialize)]
+struct Totals {
+    expected: u64,
+    unexpected: u64,
+    skipped: u64,
+    flaky: u64,
+}
+
+impl Totals {
+    fn verify(&self, passed: u64, listed: u64) -> AnyhowResult<()> {
+        ensure!(
+            self.expected == passed
+                && self.skipped == listed
+                && self.unexpected == 0
+                && self.flaky == 0,
+            "Incomplete browser journey inventory"
+        );
+        Ok(())
+    }
+}
+
+/// Authenticate and parse one bounded snapshot. Playwright's other reporter fields
+/// (attachments, timings and output) have no authority over the verdict.
+fn read(path: &Path) -> AnyhowResult<(Value, String)> {
+    ensure!(path.canonicalize()? == path, "Redirected Playwright report");
+    let bytes = bounded_bytes(path, MAX_BYTES)?;
+    let report: Value = decode(bytes.as_slice())?;
+    ensure!(
+        report["errors"].as_array().is_some_and(Vec::is_empty),
+        "Failed Playwright report"
+    );
+    Ok((report, hex::encode(Sha256::digest(&bytes))))
+}
+
+fn journeys<'a>(
+    report: &'a Value,
+    mut visit: impl FnMut(&'a str, Case, Outcome, &'a [Value]) -> AnyhowResult<()>,
+) -> AnyhowResult<()> {
+    let mut pending = vec![report];
+    while let Some(suite) = pending.pop() {
+        if let Some(groups) = suite.get("suites") {
+            pending.extend(groups.as_array().context("Invalid Playwright group")?);
+        }
+        let Some(specs) = suite.get("specs") else {
+            continue;
+        };
+        for spec in specs.as_array().context("Invalid Playwright specs")? {
+            let id = spec["id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .context("Missing Playwright ID")?;
+            let [test] = spec["tests"]
+                .as_array()
+                .context("Missing Playwright test")?
+                .as_slice()
+            else {
+                anyhow::bail!("Expected one project for {id}");
+            };
+            ensure!(
+                spec["ok"] == true
+                    && Status::deserialize(&test["expectedStatus"])? == Status::Passed,
+                "Failed or disabled Playwright spec {id}"
+            );
+            visit(
+                id,
+                Case::observed(spec, test)?,
+                Outcome::deserialize(&test["status"])?,
+                test["results"]
+                    .as_array()
+                    .context("Missing Playwright results")?,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Compare independent live discovery with the actual result stream before retiring the files.
+pub(super) fn observe(path: &Path, expected: u64, declared: &Path) -> AnyhowResult<Value> {
+    ensure!(
+        expected > 0 && path != declared,
+        "Invalid Playwright inputs"
+    );
+    let (report, original) = read(path)?;
+    let mut executed = BTreeMap::new();
+    journeys(&report, |id, case, outcome, results| {
+        let [result] = results else {
+            anyhow::bail!("Missing or retried Playwright journey {id}")
+        };
+        let status = Status::deserialize(&result["status"])?;
+        let retry = u32::deserialize(&result["retry"])?;
+        ensure!(
+            outcome == Outcome::Expected
+                && status == Status::Passed
+                && result.get("error").is_none()
+                && result.get("errorLocation").is_none()
+                && result["errors"].as_array().is_some_and(Vec::is_empty),
+            "Failed or skipped Playwright journey {id}"
+        );
+        ensure!(
+            retry == 0
+                && executed
+                    .insert(
+                        id,
+                        ResultRow {
+                            case,
+                            status,
+                            retry
+                        }
+                    )
+                    .is_none(),
+            "Repeated or retried Playwright journey {id}"
+        );
+        Ok(())
+    })?;
+    let actual = executed.len() as u64;
+    ensure!(actual == expected, "Incomplete browser journey inventory");
+    Totals::deserialize(&report["stats"])?.verify(actual, 0)?;
+    let (listing, listing_sha) = read(declared)?;
+    Totals::deserialize(&listing["stats"])?.verify(0, actual)?;
+    let mut seen = BTreeMap::new();
+    journeys(&listing, |id, case, outcome, results| {
+        let row = executed
+            .get(id)
+            .with_context(|| format!("Missing Playwright journey {id}"))?;
+        ensure!(
+            outcome == Outcome::Skipped
+                && results.is_empty()
+                && case == row.case
+                && seen.insert(id, case).is_none(),
+            "Repeated or substituted journey: {id}"
+        );
+        Ok(())
+    })?;
+    ensure!(
+        seen.len() == executed.len() && original != listing_sha,
+        "Extra journeys not in the current checkout"
+    );
+    Ok(
+        json!({"executed":actual,"stats":report["stats"],"report_sha256":original,"journeys":executed,
+        "inventory_sha256":listing_sha,"discovery":{"cases":seen,"report_sha256":listing_sha}}),
+    )
 }
 
 impl Selection {
@@ -75,21 +249,33 @@ impl Selection {
 
     /// Selection is derived from the registered source on the checking machine.
     /// It never depends on the number, order or names supplied by the tested shell.
-    pub(super) fn declarations(
-        self,
-        root: &Path,
-        shell: &Value,
-    ) -> AnyhowResult<BTreeMap<String, Case>> {
+    pub(super) fn declarations(self, root: &Path, shell: &Value) -> AnyhowResult<Registration> {
         let file = root.join(FILE);
         ensure!(
-            file.canonicalize()? == file && fs::read(&file)? == ORIGINAL,
+            file.canonicalize()? == file
+                && bounded_bytes(&file, ORIGINAL.len() as u64)? == ORIGINAL,
             "Changed browser declarations"
         );
-        let source: Registration = decode(ORIGINAL)?;
+        let mut source: Registration = decode(ORIGINAL)?;
         ensure!(
             source.version == 1
                 && source.files.len() == BROWSER_FILES
                 && source.journeys.len() == BROWSER_CASES as usize
+                && shell["browser"] == SHELL
+                && shell["revision"]
+                    .as_str()
+                    .is_some_and(|v| v.parse::<u32>().is_ok_and(|n| n > 0))
+                && shell["version"].as_str().is_some_and(|v| !v.is_empty())
+                && [
+                    "executable_sha256",
+                    "registry_sha256",
+                    "launcher_sha256",
+                    "cli_sha256",
+                    "node_sha256",
+                    "pnpm_sha256"
+                ]
+                .iter()
+                .all(|&key| valid_hash(&shell[key]))
                 && source.playwright == shell["package"]
                 && source.manager == shell["manager"]
                 && source.lock_sha256 == shell["lock_sha256"]
@@ -98,11 +284,8 @@ impl Selection {
                 && digest(&root.join(APP).join("playwright.config.ts"))? == source.config_sha256,
             "Unbound Playwright version, source or selection policy"
         );
-        let selected = source
-            .journeys
-            .into_iter()
-            .filter(|(_, item)| self.includes(item))
-            .collect::<BTreeMap<_, _>>();
+        source.journeys.retain(|_, item| self.includes(item));
+        let selected = &source.journeys;
         let files = selected
             .values()
             .map(|case| case.file.as_str())
@@ -117,11 +300,15 @@ impl Selection {
             ensure!(
                 name.ends_with(".spec.ts")
                     && !name.contains(['/', '\\'])
-                    && path.canonicalize()? == path
-                    && Some(&digest(&path)?) == source.files.get(name),
+                    && path.canonicalize()? == path,
                 "Changed Playwright source {name}"
             );
-            let text = fs::read_to_string(&path)?;
+            let bytes = bounded_bytes(&path, MAX_BYTES)?;
+            ensure!(
+                Some(&hex::encode(Sha256::digest(&bytes))) == source.files.get(name),
+                "Changed Playwright source {name}"
+            );
+            let text = std::str::from_utf8(&bytes)?;
             let lines = text.lines().collect::<Vec<_>>();
             for (id, case) in selected.iter().filter(|(_, v)| v.file == name) {
                 ensure!(
@@ -136,44 +323,94 @@ impl Selection {
                 );
             }
         }
-        Ok(selected)
+        Ok(source)
     }
 
-    pub(super) fn confirm(self, root: &Path, report: &Value) -> AnyhowResult<()> {
-        let expected = self.declarations(root, &report["shell"])?;
+    pub(in crate::verify) fn review(self, root: &Path, report: &Value) -> AnyhowResult<()> {
+        let registry = self.declarations(root, &report["shell"])?;
+        let expected = registry.journeys;
         let discovery = &report["discovery"];
-        let listed = BTreeMap::<String, Case>::deserialize(&discovery["cases"])?;
-        let actual = BTreeMap::<String, ResultRow>::deserialize(&report["journeys"])?;
-        let mut argv = Vec::<String>::deserialize(&report["command"])?;
-        let result = Path::new(argv.get(6).context("No browser output directory")?);
+        let listed = BTreeMap::<&str, Case>::deserialize(&discovery["cases"])?;
+        let actual = BTreeMap::<&str, ResultRow>::deserialize(&report["journeys"])?;
+        let argv = Vec::<&str>::deserialize(&report["command"])?;
+        let [program, "exec", "playwright", "test", "--reporter=list,json", "--output", output, selection @ ..] =
+            argv.as_slice()
+        else {
+            anyhow::bail!("Invalid Playwright invocation");
+        };
+        let program = Path::new(program);
+        let result = Path::new(output);
+        ensure!(
+            program.is_absolute()
+                && program.file_name().is_some_and(|name| name == "pnpm")
+                && result.is_absolute()
+                && result.ends_with("results"),
+            "Unbound Playwright paths"
+        );
+        match self.file() {
+            Some(file) => {
+                let filter: &[&str] = if self == Self::BrokerTime {
+                    &["--grep", "native modbus"]
+                } else {
+                    &[]
+                };
+                ensure!(
+                    selection.split_first().is_some_and(|(name, tail)| *name
+                        == format!("tests/e2e/{file}")
+                        && tail == filter)
+                        && registry
+                            .files
+                            .get(file)
+                            .is_some_and(|sha| report["fixture_sha256"] == *sha),
+                    "Unbound Playwright fixture for {self:?}"
+                );
+            }
+            None => ensure!(
+                selection.is_empty() && report.get("fixture_sha256").is_none(),
+                "Unexpected Playwright filter"
+            ),
+        }
         let dir = result
             .parent()
             .context("Missing browser result parent")?
             .join("discovery/results");
-        argv[6] = dir
-            .to_str()
-            .context("Invalid discovery directory")?
-            .to_owned();
-        argv.push("--list".into());
-        let process = ProcessFacts::deserialize(&discovery["process"])?;
+        let mut invocation = argv;
+        invocation[6] = dir.to_str().context("Invalid discovery directory")?;
+        invocation.push("--list");
+        let inventory = Fingerprint::try_from(&report["inventory_sha256"])?;
         ensure!(
-            process.verdict(ExitPolicy::Command)? == TerminalState::Passed
-                && discovery["argv"] == serde_json::json!(argv)
+            ProcessFacts::projection(&discovery["process"])?.verdict(ExitPolicy::Command)?
+                == TerminalState::Passed
+                && Vec::<&str>::deserialize(&discovery["argv"])? == invocation
                 && valid_hash(&discovery["stdout_sha256"])
                 && valid_hash(&discovery["stderr_sha256"])
-                && valid_hash(&report["inventory_sha256"])
-                && report["inventory_sha256"] == discovery["report_sha256"]
-                && report["inventory_sha256"] != report["report_sha256"]
-                && listed == expected
-                && actual.len() == expected.len(),
+                && inventory == Fingerprint::try_from(&discovery["report_sha256"])?
+                && inventory != Fingerprint::try_from(&report["report_sha256"])?
+                && listed.len() == expected.len(),
             "Missing or substituted Playwright discovery"
+        );
+        let wanted = expected.len() as u64;
+        Totals::deserialize(&report["stats"])?.verify(wanted, 0)?;
+        ensure!(
+            u64::deserialize(&report["executed"])? == wanted
+                && actual.len() == expected.len()
+                && valid_hash(&report["stdout_sha256"])
+                && valid_hash(&report["stderr_sha256"])
+                && TerminalState::deserialize(&report["state"])? == TerminalState::Passed
+                && i32::deserialize(&report["exit_code"])? == 0
+                && ProcessFacts::projection(&report["process"])?.verdict(ExitPolicy::Command)?
+                    == TerminalState::Passed,
+            "Unbound Playwright execution for {self:?}"
         );
         for (id, item) in expected {
             let observed = actual
-                .get(&id)
+                .get(id.as_str())
                 .context("Missing registered browser result")?;
             ensure!(
-                observed.status == "passed" && observed.retry == 0 && observed.case == item,
+                listed.get(id.as_str()) == Some(&item)
+                    && observed.status == Status::Passed
+                    && observed.retry == 0
+                    && observed.case == item,
                 "Missing or substituted Playwright result {id}"
             );
         }

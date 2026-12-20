@@ -117,7 +117,7 @@ fn formatted_peak(length: usize) -> StdResult<usize> {
     add(length, multiply(length, 2)?.max(8))
 }
 
-// serde_core 1.0.229 de::OneOf's exact textual punctuation, without allocating it.
+// The locked serde_core de::OneOf implementation's exact textual punctuation, without allocating it.
 fn one_of_length(names: &[&str]) -> StdResult<usize> {
     let payload = sum_lengths(names)?;
     match names.len() {

@@ -108,8 +108,17 @@ fn task_facts_are_selected_independently_of_both_cold_runs() -> AnyhowResult<()>
             "RS006 {scenario} matched {count} actual invocation(s)"
         ));
     }
+    let mut swapped = audit.clone();
+    swapped.swap(0, 1);
+    for lines in [swapped, audit] {
+        assert!(
+            Task::CompilerAudit
+                .review(&root, Target::host()?, "", &Behavior::Facts(lines))
+                .is_err(),
+            "Counting lines cannot prove either compiler process"
+        );
+    }
     for (task,mut raw) in [
-        (Task::CompilerAudit,audit),
         (Task::Config,vec!["Verified 5 configuration tests and 3 Compose / 2 Helm deployments".into()]),
         (Task::Schema,vec!["Verified 9 of 9 registered schema cases".into()]),
         (Task::Contracts,vec!["Verified 107 of 107 registered contracts cases".into()]),

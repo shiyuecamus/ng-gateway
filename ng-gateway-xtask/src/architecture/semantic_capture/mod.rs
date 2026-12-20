@@ -4,11 +4,12 @@ use super::{
     semantic_layout::Layout,
     semantic_queries::{self, Queries, REGISTRY, TOOL},
     semantic_receipt::{SourceManifest, Span},
+    source_bindings::Selection,
     workspace::Workspace,
 };
 use crate::verify::{
     abi::digest,
-    cargo, discovery,
+    bindings, cargo, discovery,
     evidence::read_json,
     execution::{build_jobs, CommandSpec, RunContext},
     receipts,
@@ -390,6 +391,7 @@ pub(crate) struct Capture {
     pub(super) directory: PathBuf,
     pub(super) tests: PathBuf,
     pub(super) layout: Layout,
+    pub(super) source_bindings: Selection,
     pub(crate) summary: Value,
     pub(crate) products: Value,
 }
@@ -530,6 +532,12 @@ impl Capture {
         let tools = Workspace::capture(&root.join(TOOL), run, &base.join("tool-members"))?;
         let work = Material { root, release };
         let mut configuration = discovery::registered(root, &root.join(REGISTRY))?;
+        let source_bindings = bindings::selection(root)?;
+        ensure!(
+            configuration["scopes"].get("source-bindings").is_none(),
+            "Reserved source scope"
+        );
+        configuration["scopes"]["source-bindings"] = source_bindings.scope();
         semantic_queries::extend(root, &mut configuration, &workspace, &tools, None)?;
         let primary = analyzer.capture(
             &work,
@@ -541,6 +549,7 @@ impl Capture {
         let (_, calls) = counts(&directory, "function-callers.json", 0)?;
         let layout = Layout::select(root, &workspace, release)?;
         let mut cases = layout.configuration.clone();
+        cases["scopes"]["source-bindings"] = source_bindings.scope();
         semantic_queries::extend(
             root,
             &mut cases,
@@ -569,6 +578,7 @@ impl Capture {
             directory,
             tests,
             layout,
+            source_bindings,
             summary,
             products,
         })

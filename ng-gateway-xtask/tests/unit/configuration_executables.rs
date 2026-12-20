@@ -43,7 +43,7 @@ fn configuration_checks_use_the_current_production_binary_and_test_profile() -> 
     text.push_str("test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured\n");
     fs::write(&log, text)?;
     let mut facts = json!({"package_id":id,"target":target,"products":products,"events":events,"log":log,
-        "report":{"tests":inventory,"compose":COMPOSE.map(|file|json!({"file":file})),
+        "report":{"test_executable":check,"tests":inventory,"compose":COMPOSE.map(|file|json!({"file":file})),
             "helm":[{"runtime_overrides":false},{"runtime_overrides":true}],"executables_sha256":{}}});
     for file in [&host, &check] {
         facts["report"]["executables_sha256"][file.to_str().context("Invalid file")?] =
@@ -54,6 +54,9 @@ fn configuration_checks_use_the_current_production_binary_and_test_profile() -> 
         json!({"ng-gateway-bin":host,"config_check":check})
     );
     verify(&facts)?;
+    facts["report"]["test_executable"] = json!(host);
+    assert!(verify(&facts).is_err());
+    facts["report"]["test_executable"] = json!(check);
     let mut more = events.clone();
     more.push(artifact(&duplicate, "ng-gateway-bin", "bin", false));
     for invalid in [vec![events[0].clone(), events[2].clone()], more] {

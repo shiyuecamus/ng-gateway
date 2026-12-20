@@ -5,6 +5,7 @@ use crate::verify::{
     evidence::{decode, read_json, records},
     gateway::{samples, trials::count, Role},
     peers::modbus::VERSION,
+    system::Revision,
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::Deserialize;
@@ -110,13 +111,10 @@ fn verify_phases(out: &Path, channel: u64, persistent: bool) -> AnyhowResult<()>
     let mut revisions = Vec::new();
     for (row, stage) in phases.iter().zip(STAGES) {
         let current = &row.configuration;
-        let revision = count(&current["desiredRevision"])?;
+        let revision = Revision::channel(current)?;
         ensure!(
             row.phase == stage
-                && current["state"] == "active"
                 && current["channelId"] == channel
-                && current["appliedRevision"] == current["desiredRevision"]
-                && revision > 0
                 && end < row.first_peer_read
                 && row.first_peer_read <= row.last_peer_read
                 && row.retired_peer_read.is_some() == (stage == "reconnect"),

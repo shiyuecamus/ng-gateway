@@ -3,6 +3,7 @@
 use super::{
     semantic_receipt::{standard_library_source, Assembly, Receipt, Span},
     workspace::Workspace,
+    Severity,
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
@@ -17,14 +18,14 @@ pub(super) const RULE: &str = "CT005";
 const REPORT_FILE: &str = "error-conversions.json";
 
 #[derive(Deserialize)]
-struct Definition {
-    crate_root: PathBuf,
-    definition: String,
+pub(super) struct Definition {
+    pub(super) crate_root: PathBuf,
+    pub(super) definition: String,
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-enum Query {
+pub(super) enum Query {
     ErrorConversion {
         span: Span,
         implementation_crate_root: PathBuf,
@@ -48,7 +49,7 @@ pub(super) struct Report {
 #[derive(Serialize)]
 struct Finding {
     rule_id: &'static str,
-    severity: &'static str,
+    severity: Severity,
     package: String,
     file: PathBuf,
     span: Span,
@@ -64,6 +65,11 @@ enum Erasure {
 }
 
 impl Report {
+    /// Only active diagnostics contribute to the independent family inventory.
+    pub(super) fn diagnostics(&self) -> impl Iterator<Item = (&'static str, Severity)> + '_ {
+        self.findings.iter().map(|row| (row.rule_id, row.severity))
+    }
+
     /// Verify resolved From implementations before diagnosing discarded error values.
     pub(super) fn read(
         root: &Path,
@@ -131,7 +137,7 @@ impl Report {
                 if let Some(erasure) = erasure {
                     report.findings.push(Finding {
                         rule_id: RULE,
-                        severity: "hard",
+                        severity: Severity::Hard,
                         package: member.name.clone(),
                         file: file.file.clone(),
                         span,

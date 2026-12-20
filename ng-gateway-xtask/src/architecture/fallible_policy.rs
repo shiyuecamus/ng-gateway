@@ -3,6 +3,7 @@
 use super::{
     semantic_receipt::{standard_library_source, Assembly, Receipt, Span},
     workspace::Workspace,
+    Severity,
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
@@ -47,7 +48,7 @@ pub(super) struct Report {
 #[derive(Serialize)]
 struct Review {
     rule_id: &'static str,
-    severity: &'static str,
+    severity: Severity,
     package: String,
     file: PathBuf,
     span: Span,
@@ -58,6 +59,11 @@ struct Review {
 }
 
 impl Report {
+    /// Only active diagnostics contribute to the independent family inventory.
+    pub(super) fn diagnostics(&self) -> impl Iterator<Item = (&'static str, Severity)> + '_ {
+        self.reviews.iter().map(|row| (row.rule_id, row.severity))
+    }
+
     /// Identify panic-capable methods and retain their authored and expanded coordinates.
     pub(super) fn read(
         root: &Path,
@@ -109,7 +115,7 @@ impl Report {
                     // reachability, the input causing failure, and the appropriate typed error.
                     report.reviews.push(Review {
                         rule_id: RULE,
-                        severity: "review",
+                        severity: Severity::Review,
                         package: package.name.clone(),
                         file: file.file.clone(),
                         span,

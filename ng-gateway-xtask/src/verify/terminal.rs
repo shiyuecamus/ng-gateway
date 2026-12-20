@@ -1,22 +1,22 @@
 //! A worker's exit code cannot overrule interruption, leaked children or cleanup failures.
-use super::execution;
-use anyhow::{ensure, Context, Result as AnyhowResult};
-use chrono::{DateTime, TimeDelta};
-use serde::{Deserialize, Deserializer, Serialize};
+use super::{evidence::bounded_bytes, execution};
+use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
+use chrono::{DateTime, FixedOffset, TimeDelta};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use std::{
     collections::BTreeSet,
     fmt::{Display, Formatter, Result as FmtResult},
-    fs::{self, File},
+    fs::File,
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::Path,
 };
 
 /// Only these states may be emitted by a process observer.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
+#[serde(variant_identifier, rename_all = "SCREAMING_SNAKE_CASE")]
 pub(crate) enum TerminalState {
     Passed,
     Failed,
@@ -37,6 +37,12 @@ impl From<TerminalState> for &'static str {
     }
 }
 
+impl Serialize for TerminalState {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str((*self).into())
+    }
+}
+
 impl Display for TerminalState {
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         f.write_str(<&str>::from(*self))
@@ -53,6 +59,47 @@ pub(crate) enum ExitPolicy {
     InterruptedSubmission,
 }
 
+/// Only the observer's deadline authorizes the specific uncertain-transfer policy.
+/// Preserve other recorded environment stops without granting that privilege.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(try_from = "String")]
+pub(crate) enum EnvironmentStop {
+    Deadline,
+    External(String),
+}
+
+impl EnvironmentStop {
+    const DEADLINE: &'static str = "ENVIRONMENT_DECLARED_OPERATION_TIMEOUT";
+}
+
+impl TryFrom<String> for EnvironmentStop {
+    type Error = AnyhowError;
+
+    fn try_from(reason: String) -> AnyhowResult<Self> {
+        ensure!(!reason.trim().is_empty(), "Empty environment stop");
+        Ok(if reason == Self::DEADLINE {
+            Self::Deadline
+        } else {
+            Self::External(reason)
+        })
+    }
+}
+
+impl Display for EnvironmentStop {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        f.write_str(match self {
+            Self::Deadline => Self::DEADLINE,
+            Self::External(reason) => reason,
+        })
+    }
+}
+
+impl Serialize for EnvironmentStop {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
 /// Absence is a malformed record. An explicitly recorded null means the observer saw no event.
 fn recorded<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     input: D,
@@ -60,7 +107,7 @@ fn recorded<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     Option::<T>::deserialize(input)
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct ProcessFacts {
     #[serde(deserialize_with = "recorded")]
     pub(crate) exit_code: Option<i32>,
@@ -69,7 +116,7 @@ pub(crate) struct ProcessFacts {
     #[serde(deserialize_with = "recorded")]
     pub(crate) external_signal: Option<i32>,
     #[serde(deserialize_with = "recorded")]
-    pub(crate) environment_stop: Option<String>,
+    pub(crate) environment_stop: Option<EnvironmentStop>,
     #[serde(deserialize_with = "recorded")]
     pub(crate) runner_error: Option<String>,
     #[serde(deserialize_with = "recorded")]
@@ -80,6 +127,30 @@ pub(crate) struct ProcessFacts {
 }
 
 impl ProcessFacts {
+    /// A fact-only object is closed. A full command has additional fields,
+    /// including its separately checked verdict and role-specific arguments.
+    pub(super) fn projection(record: &Value) -> AnyhowResult<Self> {
+        let fields = record
+            .as_object()
+            .context("Missing process fact projection")?;
+        ensure!(
+            fields.keys().all(|key| matches!(
+                key.as_str(),
+                "exit_code"
+                    | "termination_signal"
+                    | "external_signal"
+                    | "environment_stop"
+                    | "runner_error"
+                    | "cleanup_error"
+                    | "unretired_group_members_after_leader_exit"
+                    | "term_sent"
+                    | "kill_sent"
+            )),
+            "Unexpected field in a process fact projection"
+        );
+        Ok(Self::deserialize(record)?)
+    }
+
     /// Live executions and all replays share failure precedence and Unix wait semantics.
     pub(crate) fn verdict(&self, policy: ExitPolicy) -> AnyhowResult<TerminalState> {
         let leaked = &self.unretired_group_members_after_leader_exit;
@@ -93,13 +164,9 @@ impl ProcessFacts {
                 && self.exit_code.filter(|n| *n < 0) == self.termination_signal.map(|n| -n)
                 && leaked.iter().all(|pid| *pid > 0)
                 && leaked.iter().collect::<BTreeSet<_>>().len() == leaked.len()
-                && [
-                    &self.environment_stop,
-                    &self.runner_error,
-                    &self.cleanup_error
-                ]
-                .into_iter()
-                .all(|item| item.as_ref().is_none_or(|text| !text.trim().is_empty())),
+                && [&self.runner_error, &self.cleanup_error]
+                    .into_iter()
+                    .all(|item| item.as_ref().is_none_or(|text| !text.trim().is_empty())),
             "Invalid process termination facts"
         );
         if self.external_signal.is_some() {
@@ -128,86 +195,103 @@ impl ProcessFacts {
     }
 }
 
+/// Keep both facts without allocating a diagnostic until it is actually displayed.
+#[derive(Debug)]
+struct InconsistentExit {
+    declared: TerminalState,
+    actual: TerminalState,
+}
+
+impl Display for InconsistentExit {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        write!(
+            f,
+            "Command reports {} but the observer recorded {}",
+            self.declared, self.actual
+        )
+    }
+}
+
+impl std::error::Error for InconsistentExit {}
+
 impl TerminalState {
+    /// Project a failed system or performance invocation without interpreting its diagnostics.
+    pub(super) fn failure(error: &AnyhowError) -> (Self, Option<i32>) {
+        if let Some(execution::Interrupted(signal)) = error.downcast_ref() {
+            (Self::Interrupted, Some(*signal))
+        } else if error.is::<EnvironmentStop>() {
+            (Self::EnvironmentStop, None)
+        } else {
+            (Self::Failed, None)
+        }
+    }
+
     /// A complete command receipt must carry the verdict of its own wait facts.
     /// Fact-only projections have no state field and are checked by their caller.
     pub(crate) fn read_command(record: &Value) -> AnyhowResult<Self> {
         let declared = Self::deserialize(&record["state"])?;
         let actual = ProcessFacts::deserialize(record)?.verdict(ExitPolicy::Command)?;
-        ensure!(
-            actual == declared,
-            "Command reports {declared} but the observer recorded {actual}"
-        );
+        if actual != declared {
+            return Err(InconsistentExit { declared, actual }.into());
+        }
         Ok(actual)
     }
 }
 
 pub(super) fn log(path: &Path) -> AnyhowResult<String> {
-    let meta = path.symlink_metadata()?;
-    ensure!(
-        meta.is_file() && meta.len() <= execution::LOG_BYTES,
-        "Oversized or redirected case log"
-    );
-    let text = fs::read_to_string(path)?;
-    ensure!(
-        text.len() as u64 == meta.len(),
-        "Case log changed during read"
-    );
-    Ok(text)
+    Ok(String::from_utf8(bounded_bytes(
+        path,
+        execution::LOG_BYTES,
+    )?)?)
 }
 
-pub(super) fn measurement_end(facts: &Value) -> AnyhowResult<Value> {
-    let terminal = &facts["terminal"];
-    let elapsed = terminal["elapsed_seconds"]
-        .as_f64()
-        .filter(|s| s.is_finite() && *s > 0.0)
-        .context("Invalid performance run duration")?;
-    let previous = &facts["previous"];
-    if let Some(interval) = terminal.get("monotonic_ns") {
-        ensure!(
+/// A historical wall clock must never be compared to an elapsed monotonic value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MeasurementEnd {
+    Monotonic(u64),
+    Wall(DateTime<FixedOffset>),
+}
+
+impl MeasurementEnd {
+    pub(super) fn read(terminal: &Value, previous: Option<Self>) -> AnyhowResult<Self> {
+        let elapsed = terminal["elapsed_seconds"]
+            .as_f64()
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .context("Invalid performance run duration")?;
+        if let Some(value) = terminal.get("monotonic_ns") {
+            let interval = execution::Interval::deserialize(value)
+                .context("Invalid monotonic performance run interval")?;
             interval
-                .as_object()
-                .is_some_and(|o| o.len() == 2 && o.contains_key("start") && o.contains_key("end")),
-            "Invalid monotonic performance run interval"
-        );
-        let start = interval["start"]
-            .as_u64()
-            .context("Invalid monotonic performance run bounds or duration")?;
-        let end = interval["end"]
-            .as_u64()
-            .context("Invalid monotonic performance run bounds or duration")?;
+                .duration(elapsed)
+                .context("Invalid monotonic performance run bounds or duration")?;
+            ensure!(
+                previous.is_none_or(
+                    |prior| matches!(prior,Self::Monotonic(end) if end<=interval.start)
+                ),
+                "Performance runs overlap or use different recorded clocks"
+            );
+            return Ok(Self::Monotonic(interval.end));
+        }
+        let start = DateTime::parse_from_rfc3339(
+            terminal["at_utc"]
+                .as_str()
+                .context("Missing original start time")?,
+        )?;
         ensure!(
-            end > start && (end - start) as f64 / 1_000_000_000.0 == elapsed,
-            "Invalid monotonic performance run bounds or duration"
-        );
-        ensure!(
-            previous.is_null() || previous.as_u64().is_some_and(|n| n <= start),
+            previous.is_none_or(|prior| matches!(prior,Self::Wall(end) if end<=start)),
             "Performance runs overlap or use different recorded clocks"
         );
-        return Ok(json!(end));
+        let micros = (elapsed * 1_000_000.0).round_ties_even();
+        ensure!(
+            (1.0..i64::MAX as f64).contains(&micros),
+            "Invalid performance run duration"
+        );
+        Ok(Self::Wall(
+            start
+                .checked_add_signed(TimeDelta::microseconds(micros as i64))
+                .context("Invalid endpoint")?,
+        ))
     }
-    let start = DateTime::parse_from_rfc3339(
-        terminal["at_utc"]
-            .as_str()
-            .context("Missing original start time")?,
-    )?;
-    if !previous.is_null() {
-        let before = DateTime::parse_from_rfc3339(
-            previous
-                .as_str()
-                .context("Performance runs overlap or use different recorded clocks")?,
-        )?;
-        ensure!(before <= start, "Performance runs overlap");
-    }
-    let micros = (elapsed * 1_000_000.0).round_ties_even();
-    ensure!(
-        (1.0..i64::MAX as f64).contains(&micros),
-        "Invalid performance run duration"
-    );
-    Ok(json!(start
-        .checked_add_signed(TimeDelta::microseconds(micros as i64))
-        .context("Invalid endpoint")?
-        .to_rfc3339()))
 }
 
 pub(super) fn read_tests(path: &Path, offset: u64) -> AnyhowResult<(Value, Vec<Value>)> {
@@ -361,8 +445,9 @@ pub(super) fn checked_unit_tests(unit: &Value) -> AnyhowResult<(u64, u64)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{measurement_end, ExitPolicy, ProcessFacts, TerminalState};
+    use super::{ExitPolicy, MeasurementEnd, ProcessFacts, TerminalState};
     use anyhow::Result as AnyhowResult;
+    use chrono::DateTime;
     use serde::Deserialize;
     use serde_json::{json, Value};
     #[test]
@@ -398,7 +483,13 @@ mod tests {
             TerminalState::read_command(&command).is_err(),
             "A command must record its state"
         );
-        for state in [json!(null), json!("UNKNOWN"), json!("FAILED"), json!(0)] {
+        for state in [
+            json!(null),
+            json!("UNKNOWN"),
+            json!("FAILED"),
+            json!(0),
+            json!({"PASSED":null}),
+        ] {
             command["state"] = state;
             assert!(TerminalState::read_command(&command).is_err(), "{command}");
         }
@@ -476,7 +567,7 @@ mod tests {
     #[test]
     fn replay_rejects_overlapping_or_inconsistent_measurements() -> AnyhowResult<()> {
         let initial = json!({"monotonic_ns":{"start":0,"end":10},"elapsed_seconds":1e-8});
-        let previous = measurement_end(&json!({"terminal":initial,"previous":null}))?;
+        let previous = MeasurementEnd::read(&initial, None)?;
         for (terminal, reason) in [
             (
                 json!({"monotonic_ns":{"start":9,"end":19},"elapsed_seconds":1e-8}),
@@ -499,8 +590,7 @@ mod tests {
                 "bounds or duration",
             ),
         ] {
-            let error =
-                measurement_end(&json!({"terminal":terminal,"previous":previous})).unwrap_err();
+            let error = MeasurementEnd::read(&terminal, Some(previous)).unwrap_err();
             assert!(error.to_string().contains(reason), "{error}");
         }
         Ok(())
@@ -510,19 +600,17 @@ mod tests {
     #[test]
     fn original_wall_clock_evidence_cannot_overlap() -> AnyhowResult<()> {
         let first = json!({"at_utc":"2026-12-04T00:00:00+00:00","elapsed_seconds":2});
-        let previous = measurement_end(&json!({"terminal":first,"previous":null}))?;
+        let previous = MeasurementEnd::read(&first, None)?;
         let second = json!({"at_utc":"2026-12-04T00:00:02+00:00","elapsed_seconds":1});
         assert_eq!(
-            measurement_end(&json!({"terminal":second,"previous":previous}))?,
-            "2026-12-04T00:00:03+00:00"
+            MeasurementEnd::read(&second, Some(previous))?,
+            MeasurementEnd::Wall(DateTime::parse_from_rfc3339("2026-12-04T00:00:03+00:00")?)
         );
         let overlap = json!({"at_utc":"2026-12-04T00:00:01+00:00","elapsed_seconds":1});
-        assert!(
-            measurement_end(&json!({"terminal":overlap,"previous":previous}))
-                .unwrap_err()
-                .to_string()
-                .contains("runs overlap")
-        );
+        assert!(MeasurementEnd::read(&overlap, Some(previous))
+            .unwrap_err()
+            .to_string()
+            .contains("runs overlap"));
         Ok(())
     }
 }

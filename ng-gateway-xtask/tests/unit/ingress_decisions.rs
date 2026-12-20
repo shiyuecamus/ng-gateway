@@ -10,7 +10,7 @@ use crate::{
     verify::{gateway::coverage, Comparison},
     workspace_root,
 };
-use anyhow::{Context, Result as AnyhowResult};
+use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde_json::{json, Value};
 use std::{fs, path::Path};
 
@@ -67,7 +67,24 @@ fn read(dir: &Path, raw: &Value, report: &Value) -> AnyhowResult<()> {
         }
         frames[role.name()] = json!(data);
     }
-    pairs::decision(&frames, &policy["comparison"], report)
+    let measured = score(&frames, &policy["comparison"])?;
+    ensure!(
+        measured.proof()? == *report,
+        "Final zero-rule decision differs from its verified raw observations"
+    );
+    Ok(())
+}
+
+fn score(frames: &Value, policy: &Value) -> AnyhowResult<pairs::IngressScore> {
+    pairs::IngressScore::original(
+        frames["baseline"]
+            .as_array()
+            .context("No original baseline")?,
+        frames["candidate"]
+            .as_array()
+            .context("No original candidate")?,
+        policy,
+    )
 }
 
 /// R029. Six p99 boundaries, a low throughput pair, a mislabelled decision, and an incomplete roster.
@@ -136,24 +153,29 @@ fn historical_terminal_cannot_inherit_the_current_optimization_target() -> Anyho
     ] {
         let mut bad = input.clone();
         bad["policy"][key] = json!(replacement);
-        assert!(pairs::zero(&bad).is_err_and(|e| e.to_string().contains("policy differs")));
+        assert!(score(&bad["frames"], &bad["policy"])
+            .is_err_and(|e| e.to_string().contains("policy differs")));
     }
-    assert_eq!(pairs::zero(&input)?[0], result(95, 106));
+    let measured = score(&input["frames"], &input["policy"])?;
+    assert_eq!(measured.proof()?, result(95, 106));
     input["historical"] = json!({"baseline_medians":{"points_per_second":100.0,"ingress_p99_ns":100.0},
         "candidate_medians":{"points_per_second":95.0,"ingress_p99_ns":106.0},
         "throughput_ratio":0.95,"ingress_p99_ratio":1.06,"terminal":"THRESHOLD_FAILED"});
-    assert_eq!(pairs::zero(&input)?["terminal"], "THRESHOLD_FAILED");
+    assert_eq!(
+        measured.historical(&input["historical"])?["terminal"],
+        "THRESHOLD_FAILED"
+    );
     for state in ["PASSED", "FAILED", "INTERRUPTED"] {
         let mut bad = input.clone();
         bad["historical"]["terminal"] = json!(state);
-        assert!(
-            pairs::zero(&bad).is_err_and(|e| e.to_string().contains("Historical Modbus terminal"))
-        );
+        assert!(measured
+            .historical(&bad["historical"])
+            .is_err_and(|e| e.to_string().contains("Historical Modbus terminal")));
     }
     input["historical"]["ingress_p99_ratio"] = json!(1.05);
-    assert!(
-        pairs::zero(&input).is_err_and(|e| e.to_string().contains("Historical Modbus terminal"))
-    );
+    assert!(measured
+        .historical(&input["historical"])
+        .is_err_and(|e| e.to_string().contains("Historical Modbus terminal")));
     Ok(())
 }
 

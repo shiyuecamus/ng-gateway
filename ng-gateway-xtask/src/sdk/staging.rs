@@ -31,6 +31,10 @@ use std::{
 };
 use tempfile::Builder as TempBuilder;
 
+/// The collection installation exercises its own approved broker release.
+pub(crate) const COLLECTION_BROKER: &str =
+    "eclipse-mosquitto@sha256:fa12172a051310efe5bcb7a6a11b77bd5faacb82cbacd7742aa758bf024fd8e4";
+
 /// Check the native loader and execution permission before creating resources.
 pub(super) struct Program {
     pub(super) path: PathBuf,
@@ -398,13 +402,12 @@ impl Published {
         validator: &Path,
         run: &RunContext,
     ) -> AnyhowResult<Value> {
-        const IMAGE:&str="eclipse-mosquitto@sha256:fa12172a051310efe5bcb7a6a11b77bd5faacb82cbacd7742aa758bf024fd8e4";
         let storage = TempBuilder::new()
             .prefix("ng-external-install-")
             .tempdir()?;
         let base = storage.path().canonicalize()?;
         let result = (|| -> AnyhowResult<Value> {
-            let broker = Broker::inspect(&base.join("broker"), IMAGE, run)?;
+            let broker = Broker::inspect(&base.join("broker"), COLLECTION_BROKER, run)?;
             let select =
                 |p: &Path| Program::open(p.to_str().context("Invalid external application input")?);
             let installation = ExternalInstall {
@@ -413,7 +416,7 @@ impl Published {
                 archives: &self.archives,
                 peer: &self.peer,
                 broker: &broker,
-                broker_image: IMAGE,
+                broker_image: COLLECTION_BROKER,
                 host: select(host)?,
                 modbus: select(modbus)?,
                 validator: select(validator)?,

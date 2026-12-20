@@ -2,7 +2,6 @@
 use super::{
     abi::digest,
     cargo,
-    evidence::valid_hash,
     execution::{storage::CargoRoots, RunContext},
     receipts,
     release::capture::{build_command, terminal_record},
@@ -26,25 +25,17 @@ use std::{
 use toml_edit::{DocumentMut, Item};
 
 pub(super) fn sdk_identity(rows: &[Value], package: &str) -> AnyhowResult<String> {
-    let scripts: Vec<_> = rows
+    let mut scripts = rows
         .iter()
-        .filter(|row| row["reason"] == "build-script-executed" && row["package_id"] == package)
-        .collect();
-    let [script] = scripts.as_slice() else {
-        anyhow::bail!("Expected exactly one SDK build script")
-    };
-    let vars = script["env"]
-        .as_array()
-        .context("Missing SDK build environment")?;
-    let ids: Vec<_> = vars
-        .iter()
-        .filter(|pair| pair[0] == "NG_SDK_BUILD_ID")
-        .collect();
-    let [id] = ids.as_slice() else {
-        anyhow::bail!("Missing or repeated SDK build identity")
-    };
-    ensure!(valid_hash(&id[1]), "Invalid SDK build identity");
-    Ok(id[1].as_str().context("Missing SDK identity")?.to_owned())
+        .filter(|row| row["reason"] == "build-script-executed" && row["package_id"] == package);
+    let script = scripts.next().context("Missing SDK build script")?;
+    ensure!(
+        scripts.next().is_none(),
+        "Expected exactly one SDK build script"
+    );
+    Ok(build_artifacts::sdk_build_id(script)?
+        .context("Missing SDK identity")?
+        .to_owned())
 }
 
 /// Loaders must see the same SDK identity even when test and product units have different hashes.
@@ -258,6 +249,7 @@ pub(super) fn products(
     let terminal = terminal_record(&process, roots)?;
     receipts::terminal(&directory.join("native-cargo-terminal.json"), &terminal)?;
     process.require_success()?;
+    driver.verify()?;
     let raw = process.log.context("Missing native compiler output")?;
     let rows = cargo::events(&raw.path)?;
     let selected: Vec<usize> =

@@ -19,6 +19,7 @@ use crate::verify::{
     Comparison,
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, fs, path::Path, time::Duration};
 
@@ -171,11 +172,14 @@ impl Round<'_> {
 
     pub(super) fn replay(&self, dir: &Path, seen: &mut TraceSet) -> AnyhowResult<Value> {
         let plan = self.schedule()?;
-        let terminal = trials::read_terminal(self.physical.root, dir, &plan)?;
-        ensure!(terminal["state"] == "PASSED", "Unverified host measurement");
+        let (state, terminal) = trials::read_terminal(self.physical.root, dir, &plan)?;
+        ensure!(
+            state == TerminalState::Passed,
+            "Unverified host measurement"
+        );
         let verified = Physical::read_output(&dir.join("output"), &plan)?;
         let mut value = self.read(dir, &plan, &verified, seen)?;
-        let actor: ProcessFacts = serde_json::from_value(terminal.clone())?;
+        let actor = ProcessFacts::deserialize(&terminal)?;
         value["actor"] = json!(actor);
         value["execution"] = trials::interval(dir, &terminal)?;
         value["products"] = self.assembly.hashes()?;

@@ -1,5 +1,5 @@
 //! Each external consumer owns its source tree, registry cache, lock and compiler output.
-use super::{archive::Archives, contract::PACKAGES};
+use super::{archive::Archives, compilation::Unit, contract::PACKAGES};
 use crate::{
     build_artifacts::is_sha256,
     package::native::{ImageKind, Target},
@@ -14,7 +14,7 @@ use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env::{self, consts},
+    env,
     fs::{self, File},
     io::Write,
     path::{Path, PathBuf},
@@ -27,14 +27,18 @@ pub(super) const ADMISSION: &str =
     "admission::one_plan_owns_one_exact_charge_until_the_last_reference";
 pub(super) const EXTERNAL: &str = "registry+https://github.com/rust-lang/crates.io-index";
 
-#[derive(
-    Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize,
-)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Deserialize)]
+#[serde(variant_identifier, rename_all = "lowercase")]
 pub(super) enum Role {
     Southward,
     Northward,
     Budget,
+}
+
+impl serde::Serialize for Role {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
 }
 
 impl Role {
@@ -104,7 +108,13 @@ impl Role {
                 selected.insert("registry", "foundation".into());
                 *dep = Item::Value(selected.into());
             } else {
-                let actual = dep.get("package").and_then(Item::as_str).unwrap_or(key);
+                let actual = match dep.get("package") {
+                    None => key,
+                    Some(field) => field
+                        .as_str()
+                        .filter(|name| !name.is_empty())
+                        .context("Invalid external dependency package")?,
+                };
                 ensure!(
                     !PACKAGES.contains(&actual)
                         && !PACKAGES.contains(&key)
@@ -427,22 +437,7 @@ impl Consumer {
         let description = metadata.run(run, &self.work.join("metadata"), &[])?;
         description.require_success()?;
         let graph: Value = read_json(&description.log.context("Missing consumer metadata")?.path)?;
-        let manifest = self.work.join("Cargo.toml");
-        let package = &graph["packages"][0];
-        let target = self.work.join("target");
-        ensure!(
-            graph["workspace_root"] == json!(self.work)
-                && graph["target_directory"] == json!(target)
-                && graph["packages"]
-                    .as_array()
-                    .is_some_and(|items| items.len() == 1)
-                && package["name"] == self.role.package()
-                && package["id"].is_string()
-                && package["manifest_path"] == json!(manifest)
-                && package["source"].is_null()
-                && graph["workspace_members"] == json!([package["id"]]),
-            "Unexpected SDK consumer graph"
-        );
+        let unit = Unit::select(self.role, &self.work, Target::host()?, &graph)?;
         let mut builder = self.tool("cargo", Duration::from_secs(600))?;
         builder.command().args([
             "build",
@@ -454,31 +449,15 @@ impl Consumer {
         built.require_success()?;
         let log = built.log.context("Missing consumer build log")?;
         let events = cargo::events(&log.path)?;
-        let mut matching = events.iter().filter(|event| {
-            event["reason"] == "compiler-artifact" && event["package_id"] == package["id"]
-        });
-        let row = matching.next().context("Missing consumer library event")?;
-        let name = self.role.package().replace('-', "_");
-        let image = target
-            .join("release")
-            .join(format!("lib{name}{}", consts::DLL_SUFFIX));
+        let (image, _) = unit.product(&events)?;
         ensure!(
-            matching.next().is_none()
-                && row["target"]["name"] == name
-                && row["target"]["src_path"] == json!(self.work.join("src/lib.rs"))
-                && row["manifest_path"] == json!(manifest)
-                && row["target"]["crate_types"] == json!(["cdylib"])
-                && row["target"]["kind"] == json!(["cdylib"])
-                && row["profile"]["test"] == false
-                && row["fresh"] == false
-                && row["filenames"] == json!([image])
-                && image.canonicalize()? == image,
-            "Unrelated SDK consumer artifact"
+            image.canonicalize()? == image && image.is_file(),
+            "Redirected SDK consumer artifact"
         );
         Target::host()?.verify(&mut File::open(&image)?, ImageKind::Library)?;
         let sha256 = digest(&image)?;
         let mut proof = json!({"inputs_sha256":self.inputs,"image_sha256":sha256,"lock_sha256":self.lock_sha256,
-            "build_log_sha256":log.sha256,"package_id":package["id"]});
+            "build_log_sha256":log.sha256,"package_id":unit.id});
         if self.role == Role::Southward {
             let mut test = self.tool("cargo", Duration::from_secs(600))?;
             test.command().args([

@@ -3,6 +3,7 @@
 use super::{
     semantic_receipt::{Assembly, Callee, Receipt, Span},
     workspace::Workspace,
+    Severity,
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
@@ -48,7 +49,7 @@ pub(super) struct Report {
 #[derive(Serialize)]
 struct Finding {
     rule_id: &'static str,
-    severity: &'static str,
+    severity: Severity,
     package: String,
     file: PathBuf,
     span: Span,
@@ -93,6 +94,11 @@ impl<'workspace> Locator<'workspace> {
 }
 
 impl Report {
+    /// Only active diagnostics contribute to the independent family inventory.
+    pub(super) fn diagnostics(&self) -> impl Iterator<Item = (&'static str, Severity)> + '_ {
+        self.findings.iter().map(|row| (row.rule_id, row.severity))
+    }
+
     /// Check every bound call against the owning Cargo library and its canonical definition.
     pub(super) fn read(
         root: &Path,
@@ -174,7 +180,7 @@ impl Report {
                     {
                         result.findings.push(Finding {
                             rule_id: RULE,
-                            severity: "hard",
+                            severity: Severity::Hard,
                             package: owner.name.clone(),
                             file: file.file.clone(),
                             span,

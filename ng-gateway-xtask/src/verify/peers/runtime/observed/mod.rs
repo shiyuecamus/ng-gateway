@@ -7,8 +7,8 @@ use crate::{
         abi::digest,
         broker::browser,
         evidence::{decode, read_json, valid_hash},
-        kafka::time::{self, Reading},
-        terminal::{ExitPolicy, ProcessFacts, TerminalState},
+        kafka::time::{self, Freshness, Reading},
+        terminal::TerminalState,
     },
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
@@ -140,12 +140,10 @@ impl Provisioned {
             let step = commands
                 .next()
                 .context("Missing interpreter preparation terminal")?;
-            let process = ProcessFacts::deserialize(step)?;
             let argv = Vec::<String>::deserialize(&step["argv"])?;
             ensure!(
                 step["name"] == name
-                    && step["state"] == "PASSED"
-                    && process.verdict(ExitPolicy::Command)? == TerminalState::Passed
+                    && TerminalState::read_command(step)? == TerminalState::Passed
                     && valid_hash(&step["log"]["sha256"])
                     && valid_hash(&step["stderr"]["sha256"])
                     && argv.len() >= 4
@@ -434,11 +432,26 @@ fn check_service(
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Ord, PartialOrd)]
+#[serde(variant_identifier, rename_all = "lowercase")]
+enum Access {
+    Write,
+    Absent,
+    Present,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+enum Probe {
+    Service,
+    Control(Access),
+    Time(Freshness),
+}
+
 /// Expand the independently registered scenarios before consuming any child rows.
 fn required(
     audience: Audience,
     journeys: &Map<String, Value>,
-) -> AnyhowResult<BTreeSet<(String, Reference, String)>> {
+) -> AnyhowResult<BTreeSet<(String, Reference, Probe)>> {
     let mut required = BTreeSet::new();
     let mut select = |file: &str, prefix: &str, roles: &[Reference]| -> AnyhowResult<()> {
         let mut matches = journeys.iter().filter(|(_, row)| {
@@ -455,16 +468,21 @@ fn required(
             "Repeated registered journey {file} {prefix}"
         );
         for &role in roles {
-            let modes: &[&str] = match role {
-                Reference::OpcuaControl => &["write", "absent", "present"],
-                Reference::Kafka | Reference::Pulsar | Reference::OpcuaTime => {
-                    &["current", "stale"]
-                }
-                _ => &["service"],
+            let modes: &[Probe] = match role {
+                Reference::OpcuaControl => &[
+                    Probe::Control(Access::Write),
+                    Probe::Control(Access::Absent),
+                    Probe::Control(Access::Present),
+                ],
+                Reference::Kafka | Reference::Pulsar | Reference::OpcuaTime => &[
+                    Probe::Time(Freshness::Current),
+                    Probe::Time(Freshness::Stale),
+                ],
+                _ => &[Probe::Service],
             };
             for &mode in modes {
                 ensure!(
-                    required.insert((id.clone(), role, mode.to_owned())),
+                    required.insert((id.clone(), role, mode)),
                     "Repeated reference obligation"
                 );
             }
@@ -587,30 +605,36 @@ pub(in crate::verify) fn verify(
             "Failed or duplicate reference child"
         );
         let version = runtime.loaded(child.role, &child.reports[0], local)?;
-        let fresh = match child.role {
-            Reference::OpcuaTime | Reference::OpcuaControl => child
-                .args
-                .last()
-                .map(String::as_str)
-                .context("Missing OPC UA time state")?,
-            Reference::Kafka | Reference::Pulsar => child
-                .args
-                .get(2)
-                .map(String::as_str)
-                .context("Missing broker time state")?,
+        let probe = match child.role {
+            Reference::OpcuaTime => Probe::Time(Freshness::try_from(
+                child.args.last().context("Missing UA freshness")?.as_str(),
+            )?),
+            Reference::Kafka | Reference::Pulsar => Probe::Time(Freshness::try_from(
+                child
+                    .args
+                    .get(2)
+                    .context("Missing broker freshness")?
+                    .as_str(),
+            )?),
+            Reference::OpcuaControl => {
+                let mode = child.args.last().context("Missing UA control mode")?;
+                Probe::Control(Access::deserialize(serde::de::value::StrDeserializer::<
+                    serde_json::Error,
+                >::new(mode))?)
+            }
             _ => {
                 check_service(&child, file, title, &row.payload, &version)?;
-                "service"
+                Probe::Service
             }
         };
         ensure!(
-            required.remove(&(id.to_owned(), child.role, fresh.to_owned())),
+            required.remove(&(id.to_owned(), child.role, probe)),
             "Repeated or undeclared peer scenario"
         );
-        if child.role == Reference::OpcuaControl {
+        if let Probe::Control(access) = probe {
             const BAD_NODE_ID_UNKNOWN: u64 = 0x8034_0000;
             const BAD_USER_ACCESS_DENIED: u64 = 0x801f_0000;
-            let [endpoint, namespace, path, mode] = child.args.as_slice() else {
+            let [endpoint, namespace, path, _] = child.args.as_slice() else {
                 anyhow::bail!("Unexpected OPC UA arguments")
             };
             let result = &row.payload;
@@ -622,7 +646,7 @@ pub(in crate::verify) fn verify(
                     && namespace == "urn:ng:iec:points"
                     && path == "tb-iec-loopback/TB IEC IED/trip"
                     && result["node"] == *path
-                    && result["mode"] == *mode
+                    && Access::deserialize(&result["mode"])? == access
                     && result["namespace"] == *namespace
                     && result["index"]
                         .as_u64()
@@ -630,39 +654,40 @@ pub(in crate::verify) fn verify(
                     && control_endpoint.get_or_insert_with(|| endpoint.clone()) == endpoint,
                 "Misdirected OPC UA control or visibility check"
             );
-            let (code, steps) = if mode == "absent" {
+            let (code, steps) = if access == Access::Absent {
                 (BAD_NODE_ID_UNKNOWN, 3)
             } else {
                 (BAD_USER_ACCESS_DENIED, 4)
             };
             let browse = ["NG-Gateway", "tb-iec-loopback", "TB IEC IED", "trip"];
             ensure!(
-                result["statuses"] == serde_json::to_value([code; 4])?
-                    && result["browse"] == json!(&browse[..steps]),
+                <[u64; 4]>::deserialize(&result["statuses"])? == [code; 4]
+                    && Vec::<&str>::deserialize(&result["browse"])? == browse[..steps],
                 "Control visibility or Read rejection changed"
             );
             ensure!(
                 result
                     .get("valueMask")
-                    .is_some_and(|mask| if mode == "write" {
+                    .is_some_and(|mask| if access == Access::Write {
                         mask == 1
                     } else {
                         mask.is_null()
                     })
-                    && result["writeResults"]
-                        == if mode == "write" {
-                            json!([0])
+                    && Vec::<u32>::deserialize(&result["writeResults"])?.as_slice()
+                        == if access == Access::Write {
+                            &[0][..]
                         } else {
-                            json!([])
+                            &[][..]
                         },
                 "Repeated, rejected or missing control write"
             );
-        } else if fresh != "service" {
+        } else if let Probe::Time(freshness) = probe {
             ensure!(
                 file == "time-semantics.spec.ts",
                 "Time probe outside selected spec"
             );
             times.push(Reading {
+                freshness,
                 journey: child.journey,
                 role: child.role,
                 args: child.args,

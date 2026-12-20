@@ -10,7 +10,9 @@ use crate::{
         evidence::{read_json, valid_hash, UiManifest},
         peer::Peer,
         performance::runner::{self, Invocation},
+        qualification::Coverage,
         system::inputs::ContextInputs,
+        terminal::TerminalState,
         Comparison,
     },
     workspace_root,
@@ -26,7 +28,7 @@ const MODE: &str = "gateway";
 /// Keep the verified, path-independent originals needed to review an off-host measurement.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct External {
+pub(super) struct External {
     ui_manifest: UiManifest,
     validator: Manifest,
     modbus_peer_sha256: String,
@@ -46,7 +48,7 @@ impl External {
         })
     }
 
-    fn verify(&self, report: &Value, target: Target) -> AnyhowResult<()> {
+    pub(super) fn verify(&self, report: &Value, target: Target) -> AnyhowResult<()> {
         self.ui_manifest
             .verify(UiTreeId::deserialize(&report["ui_tree"])?)?;
         ensure!(
@@ -72,7 +74,7 @@ fn execute(job: &Invocation<'_>, suite: Comparison) -> AnyhowResult<Value> {
         resources.source == *job.inputs,
         "Changed host build or external input"
     );
-    let mut report = json!({"schema_version":3,"domain":suite.name(),"suite":MODE,"profile":"release",
+    let mut report = json!({"schema_version":3,"domain":suite,"suite":MODE,"profile":"release",
         "coverage":"incomplete","remaining":[suite.name()],"thermal":thermal::capture(job.root,&work,job.run)?});
     resources.identify(&mut report)?;
     job.identify(&mut report)?;
@@ -165,11 +167,19 @@ pub(in crate::verify) fn inspect(
         report["suite"] == MODE
             && report["schema_version"] == 3
             && report["profile"] == "release"
-            && report["domain"] == suite.name()
-            && report["state"] == "PASSED"
-            && report["error"].is_null()
-            && report["coverage"] == "complete"
+            && Comparison::deserialize(&report["domain"])? == suite
+            && TerminalState::deserialize(&report["state"])? == TerminalState::Passed
+            && report.get("error").is_none()
+            && Coverage::deserialize(&report["coverage"])? == Coverage::Complete
             && report["remaining"] == json!([])
+            && [
+                "resumption",
+                "retained_fixed",
+                "retained_100000",
+                "formal_acceptance"
+            ]
+            .iter()
+            .all(|field| report.get(*field).is_none())
             && [
                 "source_sha256",
                 "verification_inputs_sha256",

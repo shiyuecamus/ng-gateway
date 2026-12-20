@@ -31,22 +31,31 @@ const MEMORY_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
 const LOOPBACK: &str = "127.0.0.1";
 const TIME_LABEL: &str = "timestamp-semantics";
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(variant_identifier, rename_all = "lowercase")]
 pub(super) enum Broker {
     Kafka,
     Pulsar,
 }
 
+impl serde::Serialize for Broker {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(match self {
+            Self::Kafka => "kafka",
+            Self::Pulsar => "pulsar",
+        })
+    }
+}
+
 impl Broker {
-    fn release(self) -> &'static str {
+    pub(super) fn release(self) -> &'static str {
         match self {
             Self::Kafka => "4.2.1",
             Self::Pulsar => "4.0.6",
         }
     }
 
-    fn image(self) -> &'static str {
+    pub(super) fn image(self) -> &'static str {
         match self {
             Self::Kafka => KAFKA,
             Self::Pulsar => PULSAR,

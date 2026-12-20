@@ -20,7 +20,7 @@ use crate::{
     },
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
-use semver::Version;
+use semver::{BuildMetadata, Version};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -105,19 +105,26 @@ struct CrateEntry {
 }
 
 fn indexed(data: &str, name: &str, version: &str, expected: &str) -> AnyhowResult<bool> {
+    let selected = Version::parse(version)?;
+    ensure!(
+        selected.build.is_empty() && is_sha256(expected),
+        "Invalid selected SDK identity"
+    );
     let mut versions = BTreeSet::new();
     let mut found = false;
     for line in data.lines() {
         let row: CrateEntry = decode(line.as_bytes())?;
+        // Cargo requires version uniqueness even when build metadata differs.
+        let mut release = Version::parse(&row.vers)?;
+        release.build = BuildMetadata::EMPTY;
+        let same = release == selected;
         ensure!(
-            row.name == name
-                && is_sha256(&row.cksum)
-                && versions.insert(Version::parse(&row.vers)?),
+            row.name == name && is_sha256(&row.cksum) && versions.insert(release),
             "Ambiguous Cargo registry entry for {name}"
         );
-        if row.vers == version {
+        if same {
             ensure!(
-                row.cksum == expected && !row.yanked,
+                row.vers == version && row.cksum == expected && !row.yanked,
                 "Existing {name} {version} has another checksum or is yanked"
             );
             found = true;
@@ -380,6 +387,9 @@ mod tests {
             row.replace(name, "ng-gateway-models"),
             format!("{row}\n{row}"),
             row.replace("0.5.0", "bad"),
+            row.replace("0.5.0", "0.5.0+other-build"),
+            row.replace("0.5.0", "0.4.0+alpha") + "\n" + &row.replace("0.5.0", "0.4.0+beta"),
+            format!("{row}\n{}", row.replace("0.5.0", "0.5.0+alternate")),
             row.replace("0.5.0", "0.4.0").replace(&hash, "not-a-digest"),
         ] {
             assert!(selected(&invalid).is_err());

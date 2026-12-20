@@ -6,9 +6,9 @@ use crate::{
     verify::{
         abi::digest,
         cargo::Target as CargoTarget,
-        cases::{self, Suite},
+        cases::{self, CaseState, Suite},
         evidence::Fingerprint,
-        execution::{Interval, LOG_BYTES},
+        execution::{Interval, ProcessOutcome, LOG_BYTES},
         release::source_hash,
         terminal::TerminalState,
     },
@@ -218,8 +218,10 @@ struct CaseResult<'a> {
     name: &'a str,
     package: &'a str,
     target: &'a str,
-    #[serde(borrow)]
-    artifact: &'a Path,
+    source: &'a str,
+    state: CaseState,
+    process: ProcessOutcome,
+    artifact: &'a str,
     #[serde(borrow)]
     artifact_sha256: Fingerprint<'a>,
 }
@@ -227,6 +229,10 @@ struct CaseResult<'a> {
 #[derive(Deserialize)]
 struct Summary<'a> {
     suite: Suite,
+    passed: usize,
+    component_passed: usize,
+    failed_cases: BTreeMap<&'a str, IgnoredAny>,
+    missing_source_scenarios: Vec<&'a str>,
     selected_profile: &'a str,
     feature_selection: &'a str,
     source_scope: &'a str,
@@ -289,7 +295,7 @@ impl Receipt<'_> {
     ) -> AnyhowResult<()> {
         let cases = cases::checked(suite)?;
         ensure!(
-            results.len() == cases.len(),
+            !cases.is_empty() && results.len() == cases.len(),
             "Unexpected system observation count"
         );
         let mut packages = BTreeSet::new();
@@ -311,11 +317,16 @@ impl Receipt<'_> {
                     && result.name == case.name
                     && result.package == case.package
                     && result.target == case.target
-                    && result.artifact == unit.program
+                    && result.source == case.source
+                    && result.state == CaseState::Passed
+                    && unit.program.as_os_str() == result.artifact
                     && <&str>::from(result.artifact_sha256) == unit.sha256,
-                "System case {} used another executable",
+                "Unsuccessful system case or substituted executable for {}",
                 case.id
             );
+            result
+                .process
+                .successful_case(result.artifact, &case.id, case.name)?;
             if !keys.insert(key) {
                 continue;
             }
@@ -378,7 +389,8 @@ impl Receipt<'_> {
     }
 }
 
-pub(in crate::verify) fn compilation(
+/// Join every exact process with its compiler unit before admitting live work or a replay.
+pub(super) fn compilation(
     root: &Path,
     suite: Suite,
     report: &Value,
@@ -387,6 +399,14 @@ pub(in crate::verify) fn compilation(
     let (name, _) = owner(suite)?;
     let data =
         Summary::deserialize(report).with_context(|| format!("Invalid {name} compiler receipt"))?;
+    ensure!(
+        data.suite == suite
+            && data.passed == data.component_cases.len()
+            && data.component_passed == data.passed
+            && data.failed_cases.is_empty()
+            && data.missing_source_scenarios.is_empty(),
+        "Incomplete {name} cases"
+    );
     let expected = Selected::deserialize(inputs).context("Missing trusted system inputs")?;
     let raw = &report["compiler_receipt"];
     let terminal = &report["compilation"];
@@ -420,7 +440,6 @@ pub(in crate::verify) fn compilation(
     let manifest = &raw["inputs_sha256"];
     ensure!(
         receipt.system_suite == suite
-            && data.suite == suite
             && build.scope == "gate_release_build"
             && receipt.schema_version == 1
             && receipt.source_scope == "workspace_rust_and_cargo"

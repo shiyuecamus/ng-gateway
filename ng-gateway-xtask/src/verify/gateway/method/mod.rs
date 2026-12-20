@@ -7,7 +7,8 @@ use crate::{
     build_artifacts,
     verify::{abi::digest, evidence::decode, Comparison},
 };
-use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
+use anyhow::{ensure, Context, Result as AnyhowResult};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, path::Path};
 
@@ -28,30 +29,17 @@ impl Comparison {
     }
 }
 
-impl TryFrom<&str> for Comparison {
-    type Error = AnyhowError;
-    fn try_from(value: &str) -> AnyhowResult<Self> {
-        [
-            Self::Foundation,
-            Self::Lifecycle,
-            Self::Collection,
-            Self::Delivery,
-        ]
-        .into_iter()
-        .find(|suite| suite.name() == value)
-        .context("Unregistered Gateway comparison")
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum InputMode {
     Current,
     Historical,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum ZeroRole {
+    #[serde(rename = "baseline")]
     Original,
+    #[serde(rename = "baseline-repaired")]
     Repaired,
 }
 
@@ -147,14 +135,14 @@ impl Method {
         files
     }
 
-    pub(super) fn guarded(&self, points: u64) -> bool {
-        self.lifecycle.is_some() && points == 10_000
+    pub(super) fn guard(&self, points: u64) -> Option<&Value> {
+        self.lifecycle.as_ref().filter(|_| points == 10_000)
     }
 
     pub(super) fn select(&self, points: u64) -> AnyhowResult<ZeroRole> {
         match points {
             100000 => Ok(ZeroRole::Repaired),
-            10000 if self.guarded(points) => Ok(ZeroRole::Repaired),
+            10000 if self.guard(points).is_some() => Ok(ZeroRole::Repaired),
             1000 | 10000 => Ok(ZeroRole::Original),
             _ => anyhow::bail!("Unknown zero-rule scale"),
         }
@@ -191,9 +179,9 @@ impl Method {
         let points = scale["points"].as_u64().context("Missing physical scale")?;
         let role = self.select(points)?;
         ensure!(
-            scale["baseline_role"] == role.name()
+            ZeroRole::deserialize(&scale["baseline_role"])? == role
                 && scale["baseline_observed_source_sha256"] == role.overlay().hash()
-                && scale.get("original_rate_guard").is_some() == self.guarded(points),
+                && scale.get("original_rate_guard").is_some() == self.guard(points).is_some(),
             "Wrong zero-rule role, observation source or lifecycle guard at {points}"
         );
         Ok(())

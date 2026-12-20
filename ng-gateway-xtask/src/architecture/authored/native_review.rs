@@ -1,10 +1,11 @@
 //! Bind authored native boundaries to current ABI, manual review and test evidence.
 
-use super::{SourceFinding, NATIVE_SAFETY};
+use super::{Severity, SourceFinding, NATIVE_SAFETY};
 use crate::{
     architecture::{dependency_graph, semantic_receipt::Span as SemanticSpan},
     verify::{
         cases::passed,
+        evidence::{bounded_bytes, decode},
         terminal::{ExitPolicy, ProcessFacts, TerminalState},
     },
 };
@@ -230,7 +231,7 @@ pub(in crate::architecture) struct TestWitness {
 
 #[derive(Deserialize)]
 struct Terminal {
-    state: String,
+    state: TerminalState,
     #[serde(flatten)]
     facts: ProcessFacts,
     cwd: PathBuf,
@@ -265,6 +266,20 @@ pub(super) struct Summary {
     unreviewed_sites: usize,
 }
 
+impl Summary {
+    /// Compare only the exact positions and attributed sites with the authored inventory.
+    pub(super) fn accepted_sites(&self) -> impl Iterator<Item = (&Path, usize, usize, usize)> {
+        self.accepted.iter().map(|item| {
+            (
+                item.file.as_path(),
+                item.item.start,
+                item.item.end,
+                item.sites,
+            )
+        })
+    }
+}
+
 #[derive(Serialize)]
 struct Accepted {
     file: PathBuf,
@@ -281,11 +296,30 @@ pub(super) struct Rejected {
     reason: String,
 }
 
+/// Share only the authenticated build catalogue. Each approval still checks its own
+/// program, process, terminal, input files and required behaviors.
+pub(in crate::architecture) struct Witnesses {
+    pub(in crate::architecture) tests: BTreeMap<CargoCase, TestWitness>,
+    pub(in crate::architecture) compiler: String,
+    originals: Option<(Artifact, Artifact)>,
+}
+
+impl Witnesses {
+    /// No witness may cross a replacement of the catalogue or its original event stream.
+    pub(super) fn verify_current(&self, root: &Path) -> AnyhowResult<()> {
+        if let Some((catalogue, events)) = &self.originals {
+            catalogue.verified_path(root)?;
+            events.verified_path(root)?;
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn apply(
     root: &Path,
     findings: &mut [SourceFinding<'_>],
     pending_macro_items: &BTreeSet<(&Path, SemanticSpan)>,
-    catalogue: Option<&Path>,
+    observations: &Witnesses,
 ) -> AnyhowResult<Summary> {
     let mut summary = Summary {
         unreviewed_sites: findings
@@ -304,8 +338,6 @@ pub(super) fn apply(
         Err(error) => return Err(error).context("Read native review registry metadata"),
     }
     let contracts = boundaries(root)?;
-    let witnesses = current_tests(root, catalogue)?;
-    let compiler = current_compiler(root)?;
     let mut items: BTreeMap<(&Path, Span), Vec<usize>> = BTreeMap::new();
     for (index, finding) in findings.iter().enumerate() {
         if let Some(item) = finding.finding.native_item {
@@ -356,7 +388,8 @@ pub(super) fn apply(
                 reason: format!("Missing or changed native owners: {unresolved:?}"),
             });
         }
-        let verification = contract.verify(root, &compiler, &source, &witnesses);
+        let verification =
+            contract.verify(root, &observations.compiler, &source, &observations.tests);
         for (item, indices, name) in selected {
             let check = (|| {
                 ensure!(
@@ -405,7 +438,7 @@ pub(super) fn apply(
     }
     summary.unreviewed_sites -= verified.len();
     for index in verified {
-        findings[index].finding.severity = "verified";
+        findings[index].finding.severity = Severity::Verified;
         findings[index].finding.reason =
             "Current native boundary, ABI inputs and exact test receipts";
     }
@@ -415,9 +448,13 @@ pub(super) fn apply(
 pub(in crate::architecture) fn current_tests(
     root: &Path,
     catalogue: Option<&Path>,
-) -> AnyhowResult<BTreeMap<CargoCase, TestWitness>> {
+) -> AnyhowResult<Witnesses> {
     let Some(path) = catalogue else {
-        return Ok(BTreeMap::new());
+        return Ok(Witnesses {
+            tests: BTreeMap::new(),
+            compiler: String::new(),
+            originals: None,
+        });
     };
     let relative = path
         .strip_prefix(root)
@@ -428,7 +465,14 @@ pub(in crate::architecture) fn current_tests(
         }
         result => result.context("Read the current native test catalogue")?,
     };
-    let run: CurrentTests = checked_json(&checked_path(root, relative)?)?;
+    let bytes = bounded_bytes(&checked_path(root, relative)?, MAXIMUM_INPUT)?;
+    let original = Artifact {
+        path: relative.into(),
+        sha256: hex::encode(Sha256::digest(&bytes)),
+        bytes: Some(bytes.len() as u64),
+    };
+    let run: CurrentTests =
+        serde_json::from_slice(&bytes).context("Decode native review or witness")?;
     ensure!(
         run.schema_version == 1,
         "Unsupported current native test catalogue version"
@@ -449,12 +493,17 @@ pub(in crate::architecture) fn current_tests(
                 .is_some_and(|lto| { lto.as_bool() == Some(true) || lto.as_str() == Some("fat") }),
         "Current native tests use a different workspace Release configuration"
     );
-    let raw = checked_bytes(&run.cargo_events.verified_path(root)?)?;
+    let raw = bounded_bytes(&checked_path(root, &run.cargo_events.path)?, MAXIMUM_INPUT)?;
+    ensure!(
+        run.cargo_events.bytes.is_none_or(|n| n == raw.len() as u64),
+        "Changed compiler events length"
+    );
+    expect_digest(&raw, &run.cargo_events.sha256)?;
     let mut products = BTreeMap::new();
     let mut finished = false;
     for line in std_str::from_utf8(&raw)?.lines() {
         ensure!(!finished, "Unexpected output after Cargo build completion");
-        let event: Value = serde_json::from_str(line)?;
+        let event: Value = decode(line.as_bytes())?;
         if event["reason"] == "build-finished" {
             ensure!(event["success"] == true, "The current Cargo build failed");
             finished = true;
@@ -515,7 +564,11 @@ pub(in crate::architecture) fn current_tests(
             "The current native case appears twice"
         );
     }
-    Ok(verified)
+    Ok(Witnesses {
+        tests: verified,
+        compiler: current_compiler(root)?,
+        originals: Some((original, run.cargo_events)),
+    })
 }
 
 pub(in crate::architecture) fn current_compiler(root: &Path) -> AnyhowResult<String> {
@@ -590,7 +643,7 @@ impl TestWitness {
         let terminal_path = self.terminal.verified_path(root)?;
         let terminal: Terminal = checked_json(&terminal_path)?;
         ensure!(
-            terminal.state == "PASSED"
+            terminal.state == TerminalState::Passed
                 && terminal.facts.verdict(ExitPolicy::Command)? == TerminalState::Passed
                 && terminal.cwd == root,
             "Witness did not complete successfully in this workspace"
@@ -760,7 +813,7 @@ fn expect_digest(bytes: &[u8], digest: &str) -> AnyhowResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply, current_compiler, passed, REGISTRY};
+    use super::{apply, current_compiler, current_tests, passed, REGISTRY};
     use crate::architecture::{
         authored::{inspect_imports, SourceFinding},
         semantic_receipt::Span as SemanticSpan,
@@ -949,14 +1002,15 @@ tests = ["observe"]
                 end: item.byte_end,
             },
         )]);
-        let waiting = apply(&root, &mut findings, &pending, None)?;
+        let empty = current_tests(&root, None)?;
+        let waiting = apply(&root, &mut findings, &pending, &empty)?;
         assert!(waiting.accepted.is_empty());
         assert_eq!(waiting.unreviewed_sites, 3);
         assert!(waiting.rejected[0]
             .reason
             .contains("unresolved native macro"));
 
-        let missing = apply(&root, &mut observations()?, &BTreeSet::new(), None)?;
+        let missing = apply(&root, &mut observations()?, &BTreeSet::new(), &empty)?;
         assert!(missing.accepted.is_empty());
         assert!(missing.rejected[0].reason.contains("Current exact test"));
         let current = root.join("target/foundation/current");
@@ -974,12 +1028,9 @@ tests = ["observe"]
                 }}],
             }))?,
         )?;
-        let verified = apply(
-            &root,
-            &mut findings,
-            &BTreeSet::new(),
-            Some(&current.join("native-tests.json")),
-        )?;
+        let catalogue = current.join("native-tests.json");
+        let selected = current_tests(&root, Some(&catalogue))?;
+        let verified = apply(&root, &mut findings, &BTreeSet::new(), &selected)?;
         assert_eq!(
             verified.accepted.len(),
             1,
@@ -997,12 +1048,7 @@ tests = ["observe"]
             root.join("Cargo.lock"),
             "version = 4\n# Changed after compilation\n",
         )?;
-        let stale_build = apply(
-            &root,
-            &mut observations()?,
-            &BTreeSet::new(),
-            Some(&current.join("native-tests.json")),
-        )?;
+        let stale_build = apply(&root, &mut observations()?, &BTreeSet::new(), &selected)?;
         assert!(stale_build.accepted.is_empty());
         assert!(stale_build.rejected[0]
             .reason
@@ -1010,16 +1056,17 @@ tests = ["observe"]
         fs::write(root.join("Cargo.lock"), "version = 4\n")?;
 
         fs::write(abi, "unsigned long observe(const unsigned char *);\n")?;
-        let stale = apply(
-            &root,
-            &mut observations()?,
-            &BTreeSet::new(),
-            Some(&current.join("native-tests.json")),
-        )?;
+        let stale = apply(&root, &mut observations()?, &BTreeSet::new(), &selected)?;
         assert!(stale.accepted.is_empty());
         assert_eq!(stale.rejected.len(), 1);
         assert_eq!(stale.unreviewed_sites, 3);
         assert!(stale.rejected[0].reason.contains("ABI evidence changed"));
+        selected.verify_current(&root)?;
+        fs::write(catalogue, b"{}")?;
+        assert!(
+            selected.verify_current(&root).is_err(),
+            "Substituted current catalogue"
+        );
         Ok(())
     }
 }

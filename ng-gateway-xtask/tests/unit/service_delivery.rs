@@ -1,5 +1,5 @@
 //! Guest selection and registration are independent of the historical performance observer.
-use super::{inspect, Installation, Manager, Scenario, Target, HOST, UNIT, XML};
+use super::{observation::Observation, Installation, Manager, Scenario, Target, HOST, UNIT, XML};
 use crate::{
     verify::cases::{self, Suite},
     workspace_root, Cli,
@@ -63,7 +63,8 @@ fn service_selection_keeps_all_cases_and_the_original_guest_identity() -> Anyhow
         let recovery = format!("ng-lifecycle-recovery-{id}.service");
         let policy = json!({"Description":name,"Type":"notify","NotifyAccess":"main","KillMode":"mixed","WatchdogUSec":"30s",
             "TimeoutStartUSec":"1min 30s","TimeoutStopUSec":"1min 30s","ActiveState":"active","SubState":"running",
-            "Restart":"on-failure","MainPID":"500","NRestarts":"0","WatchdogTimestampMonotonic":"10"});
+            "Restart":"on-failure","MainPID":"500","NRestarts":"0","WatchdogTimestampMonotonic":"10",
+            "ExecMainStatus":"0","ExecMainCode":"0","Result":"success"});
         let prior = Uuid::new_v4().to_string();
         let active = Uuid::new_v4().to_string();
         let mut record = json!({"case":case,"manager":"systemd 255 (255)","uid":10,"service":name,"invocation":id,
@@ -71,8 +72,7 @@ fn service_selection_keeps_all_cases_and_the_original_guest_identity() -> Anyhow
             "unit_sha256":selected[UNIT],"validator_sha256":selected[XML],"runner_sha256":selected["runner"],
             "properties":{"Type":"notify","NotifyAccess":"main","KillMode":"mixed","Restart":"on-failure","RestartSec":"2",
             "TimeoutStartSec":"90s","TimeoutStopSec":"90s","WatchdogSec":"30s"},
-            "database_device":7,"database_inode":42,"original_rows":[[0,prior,null]],
-            "process":{"memory":{"VmRSS":"1 kB","VmSize":"5 kB","VmHWM":"2 kB","VmStk":"1 kB"},"threads":{"main":1}}});
+            "database_device":7,"database_inode":42,"original_rows":[[0,prior,null]]});
         if case != Scenario::StartupDeadline {
             record["rows"] = json!([[0, active, null], [1, prior, null]]);
             let exit = json!({"run_id":active,"outcome":"clean","deliveries":{"captured":0,"broker_acknowledged":0,"transport_flushed":0,
@@ -85,12 +85,14 @@ fn service_selection_keeps_all_cases_and_the_original_guest_identity() -> Anyhow
             }
         }
         if matches!(case, Scenario::Lifecycle | Scenario::Watchdog) {
+            record["process"] = json!({"memory":{"VmRSS":"1 kB","VmSize":"5 kB","VmHWM":"2 kB","VmStk":"1 kB"},"threads":{"main":1}});
             record["first"] = policy.clone();
             record["subsequent_pulse"] = policy.clone();
             record["subsequent_pulse"]["WatchdogTimestampMonotonic"] = json!("11");
             record["restarted"] = policy.clone();
             record["restarted"]["NRestarts"] = json!("1");
             record["restarted"]["MainPID"] = json!("501");
+            record["restarted"]["WatchdogTimestampMonotonic"] = json!("14");
             if case == Scenario::Watchdog {
                 record["interruption"] = json!("SIGSTOP");
                 record["watchdog_failure"] = policy;
@@ -102,26 +104,38 @@ fn service_selection_keeps_all_cases_and_the_original_guest_identity() -> Anyhow
         } else {
             record["owner"] = policy.clone();
             record["deadline"] = policy.clone();
+            record["owner"]["Restart"] = json!("no");
             record["deadline"]["ActiveState"] = json!("failed");
+            record["deadline"]["SubState"] = json!("failed");
+            record["deadline"]["MainPID"] = json!("0");
+            record["deadline"]["WatchdogTimestampMonotonic"] = json!("0");
             record["deadline"]["Restart"] = json!("no");
             record["deadline"]["Result"] = json!("timeout");
-            record["deadline"]["ExecMainStatus"] = json!("9");
+
             record["seconds"] = json!(90.1);
             if case == Scenario::StartupDeadline {
                 record["owner"]["ActiveState"] = json!("activating");
+                record["owner"]["SubState"] = json!("start");
+                record["owner"]["WatchdogTimestampMonotonic"] = json!("0");
+                record["deadline"]["ExecMainStatus"] = json!("0");
+                record["deadline"]["ExecMainCode"] = json!("1");
+                record["original_rows"][0][2] = json!(0);
                 record["unforwarded_notifications"] = json!(["READY=1", "WATCHDOG=1"]);
             } else {
+                record["deadline"]["ExecMainStatus"] = json!("9");
+                record["deadline"]["ExecMainCode"] = json!("2");
                 record["replacement"] = policy;
+                record["replacement"]["Restart"] = json!("no");
                 record["replacement"]["Description"] = json!(recovery);
                 record["replacement"]["MainPID"] = json!("501");
                 record["ignored_signals"] = json!("1000");
             }
         }
-        inspect(case, &record, &selected, 10, "255")?;
+        Observation::read(case, &record, &selected, 10, "255")?;
         cases.insert(case.name(), service_process(case, &record)?);
         let reject = |modified: &Value| {
             assert!(
-                inspect(case, modified, &selected, 10, "255").is_err(),
+                Observation::read(case, modified, &selected, 10, "255").is_err(),
                 "Accepted {} {modified}",
                 case.name()
             );
@@ -175,9 +189,30 @@ fn service_selection_keeps_all_cases_and_the_original_guest_identity() -> Anyhow
                 .context("Missing record")?
                 .remove("watchdog_failure");
             reject(&missing);
+            let mut object = record.clone();
+            object["first"]["ActiveState"] = json!({"active":null});
+            reject(&object);
             let mut mistyped = record.clone();
             mistyped["restarted"]["NRestarts"] = json!(1);
             reject(&mistyped);
+        }
+        if matches!(case, Scenario::StartupDeadline | Scenario::ShutdownDeadline) {
+            for duration in [89.0, 105.0] {
+                let mut accepted = record.clone();
+                accepted["seconds"] = json!(duration);
+                Observation::read(case, &accepted, &selected, 10, "255")?;
+            }
+            for duration in [0.0, 88.999, 105.001] {
+                let mut rejected = record.clone();
+                rejected["seconds"] = json!(duration);
+                reject(&rejected);
+            }
+            let mut extra = record.clone();
+            extra["deadline"]["UnrelatedProperty"] = json!("future systemd");
+            Observation::read(case, &extra, &selected, 10, "255")?;
+            let mut wrong = record.clone();
+            wrong["rows"] = Value::Null;
+            reject(&wrong);
         }
         let mut unowned = record.clone();
         unowned["database_inode"] = json!("42");
@@ -193,12 +228,12 @@ fn service_selection_keeps_all_cases_and_the_original_guest_identity() -> Anyhow
             }
             record["host_sha256"] = json!("0".repeat(64));
             assert!(
-                inspect(case, &record, &selected, 10, "255").is_err_and(|e| e
+                Observation::read(case, &record, &selected, 10, "255").is_err_and(|e| e
                     .to_string()
                     .contains("Unbound systemd result for shutdown-deadline"))
             );
         }
-        assert!(inspect(case, &record, &selected, 11, "255")
+        assert!(Observation::read(case, &record, &selected, 11, "255")
             .is_err_and(|e| e.to_string().contains("different platform")));
     }
     assert_eq!(visits, 4);
@@ -213,6 +248,79 @@ fn service_selection_keeps_all_cases_and_the_original_guest_identity() -> Anyhow
     };
     let verify = |record: &Value| super::verify(&root, record, installation);
     verify(&group)?;
+    // Rewrite both the process stream seal and the outer digest after substituting a phase.
+    for (case, field, value) in [
+        (
+            Scenario::StartupDeadline,
+            "/unforwarded_notifications",
+            json!(["READY=1"]),
+        ),
+        (
+            Scenario::StartupDeadline,
+            "/unforwarded_notifications",
+            json!(["WATCHDOG=1", "READY=1"]),
+        ),
+        (
+            Scenario::StartupDeadline,
+            "/deadline/ExecMainStatus",
+            json!("9"),
+        ),
+        (
+            Scenario::ShutdownDeadline,
+            "/deadline/ExecMainCode",
+            json!("1"),
+        ),
+        (
+            Scenario::ShutdownDeadline,
+            "/owner/Restart",
+            json!("on-failure"),
+        ),
+        (
+            Scenario::ShutdownDeadline,
+            "/replacement/MainPID",
+            json!("500"),
+        ),
+        (Scenario::Lifecycle, "/restarted/MainPID", json!("500")),
+        (
+            Scenario::Lifecycle,
+            "/subsequent_pulse/MainPID",
+            json!("502"),
+        ),
+        (Scenario::Lifecycle, "/restarted/NRestarts", json!("2")),
+        (
+            Scenario::Lifecycle,
+            "/properties/WatchdogSec",
+            json!("30000"),
+        ),
+        (Scenario::Watchdog, "/case", json!("lifecycle")),
+        (Scenario::Watchdog, "/uid", json!(0)),
+        (
+            Scenario::ShutdownDeadline,
+            "/replacement/ActiveState",
+            json!("failed"),
+        ),
+        (
+            Scenario::Watchdog,
+            "/watchdog_failure/Result",
+            json!("timeout"),
+        ),
+        (
+            Scenario::Lifecycle,
+            "/subsequent_pulse/WatchdogTimestampMonotonic",
+            json!("10"),
+        ),
+        (
+            Scenario::Lifecycle,
+            "/process/memory/VmRSS",
+            json!("18446744073709551615 kB"),
+        ),
+    ] {
+        let mut changed = group.clone();
+        let mut record = changed["cases"][case.name()]["observed"].clone();
+        *record.pointer_mut(field).context("No phase evidence")? = value;
+        changed["cases"][case.name()] = service_process(case, &record)?;
+        assert!(verify(&changed).is_err(), "Accepted {case:?} {field}");
+    }
     let guest = Installation {
         owner: Manager::select(Target::MacArm, Some("private-guest"))?,
         ..installation
@@ -264,6 +372,11 @@ fn service_selection_keeps_all_cases_and_the_original_guest_identity() -> Anyhow
         ("/execution", json!("linux-guest")),
         ("/manager", json!("55")),
         ("/cases/watchdog/command/argv/1", json!("different")),
+        ("/cases/watchdog/command/cwd", json!("/foreign")),
+        (
+            "/cases/watchdog/command/monotonic_ns",
+            group["cases"]["lifecycle"]["command"]["monotonic_ns"].clone(),
+        ),
         (
             "/cases/shutdown-deadline/command/log/path",
             json!("/work/lifecycle.stdout"),
@@ -346,6 +459,12 @@ fn service_process(case: Scenario, record: &Value) -> AnyhowResult<Value> {
     raw.push(b'\n');
     let sha = hex::encode(Sha256::digest(&raw));
     let prefix = format!("/work/{}", case.name());
+    let start = match case {
+        Scenario::Lifecycle => 1,
+        Scenario::Watchdog => 100_000_000_001_u64,
+        Scenario::StartupDeadline => 200_000_000_001,
+        Scenario::ShutdownDeadline => 300_000_000_001,
+    };
     Ok(
         json!({"manager":record["manager"], "observed":record, "sha256":sha, "command":{
             "state":"PASSED","exit_code":0, "external_signal":null,"environment_stop":null,
@@ -353,7 +472,7 @@ fn service_process(case: Scenario, record: &Value) -> AnyhowResult<Value> {
             "kill_sent":false,"unretired_group_members_after_leader_exit":[],
             "cwd":"/work", "argv":["/work/ng-gateway-verification-peer", "systemd"],
             "at_utc":"2026-12-16T00:00:00Z","free_bytes_at_start":null,"minimum_free_bytes":null,
-            "monotonic_ns":{"start":1,"end":93000000001_u64},"elapsed_seconds":93.0,
+            "monotonic_ns":{"start":start,"end":start+93_000_000_000_u64},"elapsed_seconds":93.0,
             "log":{"bytes":raw.len(),"path":format!("{prefix}.stdout"),"sha256":sha},
             "stderr":{"bytes":0,"path":format!("{prefix}.stderr"),"sha256":hex::encode(Sha256::digest([]))}
         }}),

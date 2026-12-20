@@ -5,7 +5,7 @@ use super::{
     cases::Suite,
     checkout,
     ethernet_ip::logix,
-    evidence::{read_json, valid_hash},
+    evidence::read_json,
     execution::{storage::Scratch, CommandSpec, ProcessOutcome, RunContext},
     iec61850::BrowserReference,
     kafka,
@@ -16,13 +16,12 @@ use super::{
         Audience,
     },
     receipts,
-    system::{self, cohort::Native, compiler, inputs::ContextInputs, live, BROWSER_CASES},
-    terminal::{ExitPolicy, ProcessFacts, TerminalState},
+    system::{self, cohort::Native, inputs::ContextInputs, live, BROWSER_CASES},
+    terminal::TerminalState,
 };
 use crate::{package::native::Target, workspace_root};
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use chrono::Utc;
-use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeSet,
@@ -34,7 +33,7 @@ use std::{
 };
 use tempfile::Builder as TempBuilder;
 
-pub(super) mod catalog;
+mod catalog;
 pub(super) mod namespaces;
 
 const APP: &str = "ng-gateway-ui/apps/web-antd";
@@ -68,91 +67,6 @@ impl Selection {
             Self::BrokerTime => "time-semantics.spec.ts",
         })
     }
-    pub(super) fn review(self, root: &Path, report: &Value) -> AnyhowResult<()> {
-        self.confirm(root, report)?;
-        let args = report["command"]
-            .as_array()
-            .context("Missing Playwright invocation")?;
-        let test = report["journeys"]
-            .as_object()
-            .context("Missing Playwright selections")?;
-        let shell = &report["shell"];
-        let stats = &report["stats"];
-        let wanted = self.expected();
-        let selected = match self.file() {
-            Some(file) => {
-                args.get(7) == Some(&json!(format!("tests/e2e/{file}")))
-                    && report["fixture_sha256"]
-                        == digest(&root.join(APP).join("tests/e2e").join(file))?
-                    && test.values().all(|row| row["file"] == file)
-                    && if self == Self::BrokerTime {
-                        args.len() == 10 && args[8..] == ["--grep", "native modbus"]
-                    } else {
-                        args.len() == 8
-                    }
-            }
-            None => args.len() == 7,
-        };
-        ensure!(
-            selected
-                && args
-                    .first()
-                    .and_then(Value::as_str)
-                    .is_some_and(|name| Path::new(name).is_absolute()
-                        && Path::new(name).file_name().is_some_and(|p| p == "pnpm"))
-                && args[1..6]
-                    == [
-                        "exec",
-                        "playwright",
-                        "test",
-                        "--reporter=list,json",
-                        "--output"
-                    ]
-                && args[6]
-                    .as_str()
-                    .is_some_and(|name| Path::new(name).is_absolute()
-                        && Path::new(name).ends_with("results"))
-                && report["executed"] == wanted
-                && test.len() as u64 == wanted
-                && stats["expected"] == wanted
-                && ["unexpected", "skipped", "flaky"]
-                    .iter()
-                    .all(|&key| stats[key] == 0)
-                && test.iter().all(|(id, row)| !id.is_empty()
-                    && row["retry"] == 0
-                    && row["status"] == "passed"
-                    && row["line"].as_u64().is_some_and(|n| n > 0)
-                    && row["title"].as_str().is_some_and(|name| !name.is_empty()))
-                && [
-                    "report_sha256",
-                    "inventory_sha256",
-                    "stdout_sha256",
-                    "stderr_sha256"
-                ]
-                .iter()
-                .all(|&key| valid_hash(&report[key]))
-                && TerminalState::deserialize(&report["state"])? == TerminalState::Passed
-                && report["exit_code"] == 0
-                && ProcessFacts::deserialize(&report["process"])?.verdict(ExitPolicy::Command)?
-                    == TerminalState::Passed
-                && shell["browser"] == SHELL
-                && shell["config_sha256"] == digest(&root.join(APP).join("playwright.config.ts"))?
-                && shell["lock_sha256"] == digest(&root.join("ng-gateway-ui/pnpm-lock.yaml"))?
-                && [
-                    "executable_sha256",
-                    "registry_sha256",
-                    "launcher_sha256",
-                    "cli_sha256",
-                    "node_sha256",
-                    "pnpm_sha256"
-                ]
-                .iter()
-                .all(|&key| valid_hash(&shell[key])),
-            "Unbound Playwright program, discovery or execution for {self:?}"
-        );
-        Ok(())
-    }
-
     fn expected(self) -> u64 {
         match self {
             Self::Full => BROWSER_CASES,
@@ -423,9 +337,9 @@ impl Browser {
                 .facts
                 .exit_code
                 .map_or_else(|| "unavailable".to_owned(), |n| n.to_string());
-            anyhow::bail!("Playwright {} (exit {code}) stop {:?} cleanup {:?} signal {:?} remaining {:?}, {diagnostics}",
+            return Err(outcome.failure_context(anyhow::anyhow!("Playwright {} (exit {code}) stop {:?} cleanup {:?} signal {:?} remaining {:?}, {diagnostics}",
                 outcome.state,outcome.facts.environment_stop,outcome.facts.cleanup_error,outcome.facts.termination_signal,
-                outcome.facts.unretired_group_members_after_leader_exit);
+                outcome.facts.unretired_group_members_after_leader_exit)));
         }
         Ok(outcome)
     }
@@ -495,7 +409,7 @@ impl Browser {
             fs::create_dir(&discovery)?;
             let listing = self.invoke(run, &discovery, selection, true, &bind)?;
             let terminal = self.invoke(run, &dir, selection, false, &bind)?;
-            let mut record = system::browser(
+            let mut record = catalog::observe(
                 &dir.join("report.json"),
                 selection.expected(),
                 &discovery.join("report.json"),
@@ -590,27 +504,26 @@ fn exercise(root: &Path, work: &Path, run: &RunContext) -> AnyhowResult<Value> {
     let collection =
         root.join("ng-gateway-xtask/verification/results/collection-system/current-results.json");
     let sha = digest(&collection)?;
-    let parent: Value = read_json(&collection)?;
+    let parent = super::evidence::read_sealed_summary(&collection, &sha)?;
     ensure!(
-        parent["suite"] == "collection"
-            && parent["state"] == "PASSED"
-            && parent["coverage"] == "complete"
-            && parent["remaining"] == json!([])
-            && parent["checkout"] == proof["checkout"]
+        parent["checkout"] == proof["checkout"]
             && parent["ui_tree"] == inputs.ui_tree
             && parent["external"]["cohort"] == proof["cohort"]
             && parent["external"]["native_manifest"] == proof["native_manifest"]
             && parent["references"] == proof["references"]
             && parent["verifier_sha256"] == proof["verifier_sha256"]
             && parent["build_id"] == native.build_id
-            && parent["schema_version"] == 2
             && parent["cargo_lock_sha256"] == proof["cargo_lock_sha256"]
             && parent["toolchain"] == proof["toolchain"],
         "Browser requires this collection's successful installed cohort"
     );
-    compiler::compilation(root, Suite::Collection, &parent, &inputs.source.identity)?;
-    system::registered(Suite::Collection, &parent)?;
-    system::external(root, Suite::Collection, &parent, None)?;
+    system::review(
+        root,
+        Suite::Collection,
+        &parent,
+        &inputs.source.identity,
+        None,
+    )?;
     proof["collection_sha256"] = json!(sha);
     let client = Browser::open(root, work, run)?;
     let peer = Peer::build(root, work, run)?;

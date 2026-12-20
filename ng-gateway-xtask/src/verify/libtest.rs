@@ -24,11 +24,20 @@ fn hash(bytes: impl AsRef<[u8]>) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
+#[serde(variant_identifier, rename_all = "snake_case")]
 enum ResultKind {
     Passed,
     Ignored,
+}
+
+impl serde::Serialize for ResultKind {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(match self {
+            Self::Passed => "passed",
+            Self::Ignored => "ignored",
+        })
+    }
 }
 
 /// Keep case identities and dispositions. Do not retain test output, messages or paths.

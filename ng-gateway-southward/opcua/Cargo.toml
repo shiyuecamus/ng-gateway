@@ -15,7 +15,7 @@ ng-gateway-plugin-runtime = { workspace = true }
 ng-gateway-sdk = "=0.5.0"
 bytes = { version = "=1.12.1" }
 tokio = { version = "1.53.3", features = ["full", "tracing"] }
-serde = { version = "1.0.229", features = ["derive"] }
+serde.workspace = true
 serde_repr = { version = "0.1.21" }
 serde_json = { version = "1.0.154" }
 async-trait = { version = "0.1.92" }

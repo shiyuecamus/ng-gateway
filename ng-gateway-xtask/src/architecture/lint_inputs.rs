@@ -1,8 +1,8 @@
 //! Inspect project-owned Cargo lint declarations and compiler flag settings.
 
-use super::workspace::Workspace;
+use super::{workspace::Workspace, Severity};
 use anyhow::{ensure, Context, Result as AnyhowResult};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -26,7 +26,7 @@ pub(super) struct Report {
 struct Finding {
     file: PathBuf,
     rule_id: &'static str,
-    severity: &'static str,
+    severity: Severity,
     scope: String,
     line: usize,
     column: usize,
@@ -55,13 +55,19 @@ enum Level {
     Cap,
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Suppression {
     pub(super) index: usize,
     pub(super) setting: String,
 }
 
 impl Report {
+    /// Only active diagnostics contribute to the independent family inventory.
+    pub(super) fn diagnostics(&self) -> impl Iterator<Item = (&'static str, Severity)> + '_ {
+        self.findings.iter().map(|row| (row.rule_id, row.severity))
+    }
+
     /// Read each project workspace's authored manifests and applicable local Cargo config files.
     pub(super) fn inspect(
         root: &Path,
@@ -306,7 +312,7 @@ impl Input {
         Ok(Finding {
             file: self.path.clone(),
             rule_id: RULE,
-            severity: "hard",
+            severity: Severity::Hard,
             scope: scope.to_owned(),
             line,
             column,
@@ -483,7 +489,7 @@ mod tests {
         let mut actual = Vec::new();
         for finding in &report.findings {
             assert_eq!(finding.rule_id, RULE);
-            assert_eq!(finding.severity, "hard");
+            assert_eq!(finding.severity, Severity::Hard);
             let source = fs::read_to_string(root.join(&finding.file))?;
             let excerpt = &source[finding.byte_start..finding.byte_end];
             actual.push((

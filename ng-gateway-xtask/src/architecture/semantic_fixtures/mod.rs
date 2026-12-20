@@ -21,7 +21,7 @@ use proc_macro2::Span;
 use serde_json::{json, Value};
 use std::{
     cell::Cell,
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env, fs,
     path::{Path, PathBuf},
     time::Duration,
@@ -144,8 +144,12 @@ impl<'a> Fixture<'a> {
     }
 
     fn results(&self, file: &str, queries: Vec<Value>) -> AnyhowResult<Vec<Value>> {
-        let report = self.query(json!({"files":[{"file":file,"queries":queries}]}), None)?;
-        Ok(rows(one(&report, "files")?, "results")?.to_owned())
+        let mut report = self.query(json!({"files":[{"file":file,"queries":queries}]}), None)?;
+        // verify_exchange already matched the one requested file and every answer position.
+        let Value::Array(results) = report["files"][0]["results"].take() else {
+            anyhow::bail!("Missing semantic results")
+        };
+        Ok(results)
     }
 
     /// An unrelated compile failure is never sufficient evidence for a negative fixture.
@@ -234,43 +238,54 @@ fn token(source: &str, needle: &str, kind: Query) -> AnyhowResult<Value> {
     Ok(json!({"kind":kind,"span":{"start":start,"end":start+needle.len()}}))
 }
 
-struct Functions<'a> {
-    name: &'a str,
-    associated: bool,
-    spans: Vec<Span>,
+/// Collect each authored function once per immutable fixture source. The existing
+/// exchange still binds every query to a file, an ordered response and its exact span.
+#[derive(Default)]
+struct Functions {
+    free: BTreeMap<String, Vec<Span>>,
+    associated: BTreeMap<String, Vec<Span>>,
 }
 
-impl<'ast> Visit<'ast> for Functions<'_> {
+impl<'ast> Visit<'ast> for Functions {
     fn visit_item_fn(&mut self, item: &'ast ItemFn) {
-        if !self.associated && item.sig.ident == self.name {
-            self.spans.push(item.span());
-        }
+        self.free
+            .entry(item.sig.ident.to_string())
+            .or_default()
+            .push(item.span());
     }
+
     fn visit_impl_item_fn(&mut self, item: &'ast ImplItemFn) {
-        if self.associated && item.sig.ident == self.name {
-            self.spans.push(item.span());
-        }
+        self.associated
+            .entry(item.sig.ident.to_string())
+            .or_default()
+            .push(item.span());
     }
 }
 
-fn function(source: &str, name: &str, associated: bool) -> AnyhowResult<Value> {
-    let mut finder = Functions {
-        name,
-        associated,
-        spans: Vec::new(),
-    };
-    finder.visit_file(&syn::parse_file(source)?);
-    let [span] = finder.spans.as_slice() else {
-        anyhow::bail!("Missing or ambiguous fixture function {name}")
-    };
-    let range = span.byte_range();
-    ensure!(
-        source
-            .get(range.clone())
-            .is_some_and(|text| text.contains(&format!("fn {name}"))),
-        "Invalid fixture syntax boundary for {name}"
-    );
-    Ok(json!({"kind":Query::InspectFunctionBody,"span":{"start":range.start,"end":range.end}}))
+impl Functions {
+    fn read(source: &str) -> AnyhowResult<Self> {
+        let mut functions = Self::default();
+        functions.visit_file(&syn::parse_file(source)?);
+        Ok(functions)
+    }
+
+    fn query(&self, name: &str, associated: bool, kind: Query) -> AnyhowResult<Value> {
+        let items = if associated {
+            &self.associated
+        } else {
+            &self.free
+        };
+        let [span] = items
+            .get(name)
+            .with_context(|| format!("Missing fixture function {name}"))?
+            .as_slice()
+        else {
+            anyhow::bail!("Ambiguous fixture function {name}")
+        };
+        let range = span.byte_range();
+        ensure!(!range.is_empty(), "Empty fixture function {name}");
+        Ok(json!({"kind":kind,"span":{"start":range.start,"end":range.end}}))
+    }
 }
 
 fn rows<'a>(container: &'a Value, field: &str) -> AnyhowResult<&'a [Value]> {
@@ -285,23 +300,6 @@ fn one<'a>(container: &'a Value, field: &str) -> AnyhowResult<&'a Value> {
         anyhow::bail!("Ambiguous semantic field {field}")
     };
     Ok(only)
-}
-
-fn definitions(group: &Value, field: &str, expected: &[&str]) -> AnyhowResult<()> {
-    let entries = rows(group, field)?;
-    let selected = entries
-        .iter()
-        .map(|entry| {
-            entry["definition"]
-                .as_str()
-                .context("No resolved definition")
-        })
-        .collect::<AnyhowResult<BTreeSet<_>>>()?;
-    ensure!(
-        selected.len() == entries.len() && selected == expected.iter().copied().collect(),
-        "Wrong {field}: {selected:?}"
-    );
-    Ok(())
 }
 
 const POLICY: &str = "ng-gateway-xtask/tests/fixtures/policy";

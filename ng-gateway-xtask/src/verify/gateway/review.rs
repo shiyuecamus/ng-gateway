@@ -6,7 +6,7 @@ use super::{
     ingress,
     matrix::{Coordinate, Group, Matrix},
     mqtt::Workload,
-    observation::{Clock, Identity, Ingress, Mqtt, Preparation, Resources, Span},
+    observation::{Clock, Identity, Ingress, Mqtt, Preparation, Resources, Span, State},
     reference,
     samples::PhysicalChannel,
     snapshot,
@@ -22,6 +22,7 @@ use crate::{
     verify::{
         evidence::Fingerprint,
         terminal::{ExitPolicy, ProcessFacts, TerminalState},
+        Comparison,
     },
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
@@ -411,7 +412,7 @@ impl Raw {
             {
                 for role in Role::order(usize::try_from(count(&pair["pair"])?)?) {
                     let sample = &pair["measured"][role.name()];
-                    if sample["state"] == "FAILED" {
+                    if State::deserialize(&sample["state"])? == State::Failed {
                         self.clock(Clock::deserialize(&sample["execution"])?, Span::Interrupted)?;
                     } else {
                         self.review(matrix, sources, key, role, sample)?;
@@ -520,7 +521,7 @@ pub(super) fn inputs(matrix: &Matrix, report: &Value) -> AnyhowResult<()> {
         let data = &groups[group.key()];
         ensure!(
             data["source_sha256"] == report["source_sha256"]
-                && data["suite"] == matrix.suite.name()
+                && Comparison::deserialize(&data["suite"])? == matrix.suite
                 && data["scope"] == group.key()
                 && data["complete"] == true
                 && data["profile"] == matrix.policy["host_profile"]

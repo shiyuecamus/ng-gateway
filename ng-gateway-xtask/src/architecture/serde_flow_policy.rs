@@ -3,6 +3,7 @@
 use super::{
     semantic_receipt::{Assembly, Receipt, Span},
     workspace::Workspace,
+    Severity,
 };
 use crate::architecture::dependency_graph::Report as DependencyGraphReport;
 use anyhow::{ensure, Context, Result as AnyhowResult};
@@ -18,14 +19,14 @@ pub(super) const RULE: &str = "CT004";
 const REPORT_FILE: &str = "serde-flows.json";
 
 #[derive(Deserialize, Serialize)]
-struct Definition {
-    crate_root: PathBuf,
-    definition: String,
+pub(super) struct Definition {
+    pub(super) crate_root: PathBuf,
+    pub(super) definition: String,
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-enum Query {
+pub(super) enum Query {
     SerdeFlow {
         span: Span,
         crate_root: PathBuf,
@@ -35,44 +36,44 @@ enum Query {
 }
 
 #[derive(Deserialize, Serialize)]
-struct Flow {
-    representation: Representation,
-    data_flow: DataFlow,
-    encoder: Definition,
-    decoder: Definition,
-    encoder_span: Span,
-    decoder_span: Span,
-    source_type: String,
-    output_type: String,
-    same_type: bool,
-    other_uses: usize,
-    opaque_macros: bool,
-    encoder_helpers: Vec<Definition>,
-    decoder_helpers: Vec<Definition>,
-    source_record: Record,
-    output_record: Record,
+pub(super) struct Flow {
+    pub(super) representation: Representation,
+    pub(super) data_flow: DataFlow,
+    pub(super) encoder: Definition,
+    pub(super) decoder: Definition,
+    pub(super) encoder_span: Span,
+    pub(super) decoder_span: Span,
+    pub(super) source_type: String,
+    pub(super) output_type: String,
+    pub(super) same_type: bool,
+    pub(super) other_uses: usize,
+    pub(super) opaque_macros: bool,
+    pub(super) encoder_helpers: Vec<Definition>,
+    pub(super) decoder_helpers: Vec<Definition>,
+    pub(super) source_record: Record,
+    pub(super) output_record: Record,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum Representation {
+pub(super) enum Representation {
     Value,
     Bytes,
     Text,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum DataFlow {
+pub(super) enum DataFlow {
     Direct,
     Binding,
 }
 
 #[derive(Deserialize, Serialize)]
-struct Record {
-    type_has_serde_attributes: bool,
-    scalar_fields: BTreeMap<String, String>,
-    derives: Vec<Definition>,
+pub(super) struct Record {
+    pub(super) type_has_serde_attributes: bool,
+    pub(super) scalar_fields: BTreeMap<String, String>,
+    pub(super) derives: Vec<Definition>,
 }
 
 #[derive(Serialize)]
@@ -86,7 +87,7 @@ pub(super) struct Report {
 #[derive(Serialize)]
 struct Finding {
     rule_id: &'static str,
-    severity: &'static str,
+    severity: Severity,
     reason: &'static str,
     package: String,
     file: PathBuf,
@@ -95,6 +96,11 @@ struct Finding {
 }
 
 impl Report {
+    /// Only active diagnostics contribute to the independent family inventory.
+    pub(super) fn diagnostics(&self) -> impl Iterator<Item = (&'static str, Severity)> + '_ {
+        self.findings.iter().map(|row| (row.rule_id, row.severity))
+    }
+
     /// Load the same default Cargo inference run as the other compiled rules.
     pub(super) fn read(
         root: &Path,
@@ -233,17 +239,23 @@ impl Flow {
                 .all(|helper| helper.crate_root == root && !helper.definition.is_empty())
     }
 
-    fn disposition(&self, derives: &BTreeSet<PathBuf>) -> (&'static str, &'static str) {
+    fn disposition(&self, derives: &BTreeSet<PathBuf>) -> (Severity, &'static str) {
         if self.opaque_macros {
-            return ("review", "macro expansion may consume the encoded value");
+            return (
+                Severity::Review,
+                "macro expansion may consume the encoded value",
+            );
         }
         if self.other_uses != 0 {
-            return ("review", "encoded value also reaches another consumer");
+            return (
+                Severity::Review,
+                "encoded value also reaches another consumer",
+            );
         }
         if self.source_record.type_has_serde_attributes
             || self.output_record.type_has_serde_attributes
         {
-            return ("review", "Serde attributes can change the contract");
+            return (Severity::Review, "Serde attributes can change the contract");
         }
         if !self.source_record.scalar_fields.is_empty()
             && self.source_record.scalar_fields == self.output_record.scalar_fields
@@ -251,12 +263,12 @@ impl Flow {
             && self.output_record.has_derive("Deserialize", derives)
         {
             return (
-                "hard",
+                Severity::Hard,
                 "internal JSON round trip between equivalent scalar records",
             );
         }
         (
-            "review",
+            Severity::Review,
             "record equivalence or the wire boundary needs verification",
         )
     }
@@ -272,9 +284,10 @@ impl Record {
 
 #[cfg(test)]
 mod tests {
-    use super::Flow;
+    use super::{Flow, Severity};
     use crate::architecture::semantic_receipt::Span;
     use anyhow::{Context, Result as AnyhowResult};
+    use serde::Deserialize;
     use serde_json::{json, Value};
     use std::{
         collections::BTreeSet,
@@ -336,8 +349,7 @@ mod tests {
                 Path::new("/src/lib.rs"),
                 &BTreeSet::new()
             ));
-            let expected = row["severity"]
-                .as_str()
+            let expected = Severity::deserialize(&row["severity"])
                 .context("Fixture lacks expected severity")?;
             assert_eq!(
                 flow.disposition(&derives).0,
@@ -345,7 +357,7 @@ mod tests {
                 "{}",
                 row["function"]
             );
-            assert_eq!(flow.disposition(&BTreeSet::new()).0, "review");
+            assert_eq!(flow.disposition(&BTreeSet::new()).0, Severity::Review);
         }
         Ok(())
     }

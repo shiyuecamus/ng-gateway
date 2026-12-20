@@ -1,22 +1,36 @@
 //! Compile the stable source responsibilities next to the commands that exercise them.
-use super::{evidence::valid_hash, iec_assets};
-use crate::architecture::resource_policy;
+use super::{
+    cases::{Case, CaseState},
+    config, coordinates,
+    evidence::Fingerprint,
+    iec_assets,
+};
+use crate::{
+    architecture::{
+        resource_policy,
+        source_bindings::{Anchor, Selection, Site},
+    },
+    build_artifacts::is_sha256,
+};
 use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    io::Write,
     path::Path,
 };
 
-#[derive(Serialize)]
-struct Site {
-    path: &'static str,
-    fragment: &'static str,
+/// Release-only responsibilities do not create an extra executable qualification gate.
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Assignment {
+    Gate(Gate),
+    Release,
 }
 
+#[derive(Serialize)]
 struct Obligation {
     id: &'static str,
     owner: &'static str,
@@ -24,21 +38,20 @@ struct Obligation {
     caller: Site,
     migrated: bool,
     retired: &'static [&'static str],
-    gates: &'static [(&'static str, &'static [&'static str])],
+    gates: &'static [(Assignment, &'static [&'static str])],
 }
 
-const OBLIGATIONS: [Obligation; 20] = [
+const OBLIGATIONS: &[Obligation] = &[
     Obligation {
         id: "T03",
         owner: "persistence",
         definition: Site {
             path: "ng-gateway-models/src/value/mod.rs",
-            fragment: "pub enum NGValue {",
+            anchor: Anchor::PublicEnum("NGValue"),
         },
         caller: Site {
             path: "ng-gateway-sdk/src/southward/codec.rs",
-            fragment:
-                "value::{binary::BinaryValue, data_type::DataType, NGValue, NGValueCastError}",
+            anchor: Anchor::ValueCodec,
         },
         migrated: true,
         retired: &[
@@ -51,7 +64,7 @@ const OBLIGATIONS: [Obligation; 20] = [
             "ng-gateway-utils/src/net.rs",
         ],
         gates: &[(
-            "contracts",
+            Assignment::Gate(Gate::Contracts),
             &["typed-sample-wide-integers", "wide-integer-driver-codec"],
         )],
     },
@@ -60,16 +73,20 @@ const OBLIGATIONS: [Obligation; 20] = [
         owner: "control",
         definition: Site {
             path: "ng-gateway-models/src/control/runtime.rs",
-            fragment: "impl<P> Drop for ActiveControl<P>",
+            anchor: Anchor::ControlDrop,
         },
         caller: Site {
             path: "ng-gateway-core/src/control_runtime/mod.rs",
-            fragment: "pub(crate) async fn submit(",
+            anchor: Anchor::Method {
+                within: "ControlRuntime::submit",
+                root: "ng-gateway-core/src/lib.rs",
+                symbol: "control_runtime::ControlRuntime::submit_resolved",
+            },
         },
         migrated: false,
         retired: &[],
         gates: &[(
-            "system",
+            Assignment::Gate(Gate::System),
             &[
                 "control-cancellation-race",
                 "control-late-completion",
@@ -85,16 +102,16 @@ const OBLIGATIONS: [Obligation; 20] = [
         owner: "contracts",
         definition: Site {
             path: "ng-gateway-contracts/src/management/control/mod.rs",
-            fragment: "pub struct ControlDetailView",
+            anchor: Anchor::PublicStruct("ControlDetailView"),
         },
         caller: Site {
             path: "ng-gateway-web/src/api/boot/control/mod.rs",
-            fragment: "pub(super) fn submit_response(",
+            anchor: Anchor::SubmitResponse,
         },
         migrated: false,
         retired: &[],
         gates: &[(
-            "contracts",
+            Assignment::Gate(Gate::Contracts),
             &[
                 "control-null-and-optional-fields",
                 "control-operation-response",
@@ -109,11 +126,15 @@ const OBLIGATIONS: [Obligation; 20] = [
         owner: "persistence",
         definition: Site {
             path: "ng-gateway-repository/src/persistence/installation/mod.rs",
-            fragment: "pub(crate) async fn initialize(",
+            anchor: Anchor::AsyncFunction("initialize"),
         },
         caller: Site {
             path: "ng-gateway-repository/src/installation.rs",
-            fragment: "initialize(connection, access)",
+            anchor: Anchor::Call {
+                within: "SqliteRepository::install",
+                root: "ng-gateway-repository/src/lib.rs",
+                symbol: "persistence::installation::initialize",
+            },
         },
         migrated: true,
         retired: &[
@@ -132,18 +153,21 @@ const OBLIGATIONS: [Obligation; 20] = [
         ],
         gates: &[
             (
-                "schema",
+                Assignment::Gate(Gate::Schema),
                 &["file-integrity-and-reopen", "unresolved-fixed-query-plan"],
             ),
             (
-                "contracts",
+                Assignment::Gate(Gate::Contracts),
                 &[
                     "app-delete-rollback-cause",
                     "app-delete-rollback-wire",
                     "app-delete-actual-gateway",
                 ],
             ),
-            ("system", &["physical-claim-transaction"]),
+            (
+                Assignment::Gate(Gate::System),
+                &["physical-claim-transaction"],
+            ),
         ],
     },
     Obligation {
@@ -151,33 +175,43 @@ const OBLIGATIONS: [Obligation; 20] = [
         owner: "application",
         definition: Site {
             path: "ng-gateway-web/src/lib.rs",
-            fragment: "pub struct NGWebServer",
+            anchor: Anchor::PublicStruct("NGWebServer"),
         },
         caller: Site {
             path: "ng-gateway-app/src/build.rs",
-            fragment: "let server = NGWebServer::new(",
+            anchor: Anchor::Call {
+                within: "ServiceState::initialize",
+                root: "ng-gateway-web/src/lib.rs",
+                symbol: "NGWebServer::new",
+            },
         },
         migrated: false,
         retired: &[],
-        gates: &[("contracts", &["control-operation-response"])],
+        gates: &[(
+            Assignment::Gate(Gate::Contracts),
+            &["control-operation-response"],
+        )],
     },
     Obligation {
         id: "T08",
         owner: "contracts",
         definition: Site {
             path: "ng-gateway-models/src/query.rs",
-            fragment: "pub struct PageWindow {",
+            anchor: Anchor::PublicStruct("PageWindow"),
         },
         caller: Site {
             path: "ng-gateway-web/src/extractors/query/mod.rs",
-            fragment: "impl Parameters for RolePageRequest",
+            anchor: Anchor::RolePage,
         },
         migrated: false,
         retired: &[],
         gates: &[
-            ("schema", &["history-cursor-and-owner-scope"]),
             (
-                "contracts",
+                Assignment::Gate(Gate::Schema),
+                &["history-cursor-and-owner-scope"],
+            ),
+            (
+                Assignment::Gate(Gate::Contracts),
                 &[
                     "point-sort-order",
                     "action-sort-order",
@@ -221,33 +255,44 @@ const OBLIGATIONS: [Obligation; 20] = [
         owner: "architecture",
         definition: Site {
             path: "ng-gateway-xtask/src/architecture/authored/mod.rs",
-            fragment: "pub(crate) fn check(",
+            anchor: Anchor::Function("check"),
         },
         caller: Site {
             path: "ng-gateway-xtask/src/verify/mod.rs",
-            fragment: "authored::check(",
+            anchor: Anchor::Call {
+                within: "Check::run",
+                root: "ng-gateway-xtask/src/main.rs",
+                symbol: "architecture::authored::check",
+            },
         },
         migrated: false,
         retired: &[],
-        gates: &[("architecture", &[])],
+        gates: &[(Assignment::Gate(Gate::Architecture), &[])],
     },
     Obligation {
         id: "T10",
         owner: "application",
         definition: Site {
             path: "ng-gateway-app/src/application/mod.rs",
-            fragment: "pub async fn start(",
+            anchor: Anchor::AsyncFunction("Application::start"),
         },
         caller: Site {
             path: "ng-gateway-bin/src/main.rs",
-            fragment: "let application = Application::start(",
+            anchor: Anchor::Call {
+                within: "serve",
+                root: "ng-gateway-app/src/lib.rs",
+                symbol: "application::Application::start",
+            },
         },
         migrated: true,
         retired: &[],
         gates: &[
-            ("config", &["deployed_templates_use_the_startup_loader"]),
             (
-                "system",
+                Assignment::Gate(Gate::Config),
+                &["deployed_templates_use_the_startup_loader"],
+            ),
+            (
+                Assignment::Gate(Gate::System),
                 &[
                     "startup-constructor-retirement",
                     "startup-partial-activation-rollback",
@@ -261,16 +306,20 @@ const OBLIGATIONS: [Obligation; 20] = [
         owner: "application",
         definition: Site {
             path: "ng-gateway-app/src/build.rs",
-            fragment: "pub(super) async fn initialize(",
+            anchor: Anchor::AsyncFunction("ServiceState::initialize"),
         },
         caller: Site {
             path: "ng-gateway-app/src/application/process/mod.rs",
-            fragment: "context.initialize(self, host_build)",
+            anchor: Anchor::Method {
+                within: "AppProcess::supervise",
+                root: "ng-gateway-app/src/lib.rs",
+                symbol: "build::ServiceState::initialize",
+            },
         },
         migrated: true,
         retired: &[],
         gates: &[(
-            "system",
+            Assignment::Gate(Gate::System),
             &[
                 "startup-constructor-retirement",
                 "startup-partial-activation-rollback",
@@ -282,16 +331,20 @@ const OBLIGATIONS: [Obligation; 20] = [
         owner: "application",
         definition: Site {
             path: "ng-gateway-app/src/application/process/mod.rs",
-            fragment: "pub(crate) struct AppProcess",
+            anchor: Anchor::CrateStruct("AppProcess"),
         },
         caller: Site {
             path: "ng-gateway-app/src/application/process/mod.rs",
-            fragment: "supervisor.supervise(signals, host_build)",
+            anchor: Anchor::Method {
+                within: "AppProcess::activate",
+                root: "ng-gateway-app/src/lib.rs",
+                symbol: "application::process::AppProcess::supervise",
+            },
         },
         migrated: true,
         retired: &[],
         gates: &[(
-            "system",
+            Assignment::Gate(Gate::System),
             &[
                 "native-thread-retirement",
                 "startup-constructor-retirement",
@@ -305,21 +358,25 @@ const OBLIGATIONS: [Obligation; 20] = [
         owner: "application",
         definition: Site {
             path: "ng-gateway-runtime/src/admission/mod.rs",
-            fragment: "pub struct ByteBudget {",
+            anchor: Anchor::PublicStruct("ByteBudget"),
         },
         caller: Site {
             path: "ng-gateway-bin/src/main.rs",
-            fragment: "let memory = ProcessMemory::with_limits(",
+            anchor: Anchor::Call {
+                within: "build_runtime",
+                root: "ng-gateway-runtime/src/lib.rs",
+                symbol: "execution::ProcessMemory::with_limits",
+            },
         },
         migrated: false,
         retired: &[],
         gates: &[
             (
-                "config",
+                Assignment::Gate(Gate::Config),
                 &["environment_overrides_use_the_same_value_limits"],
             ),
             (
-                "system",
+                Assignment::Gate(Gate::System),
                 &[
                     "native-sql-argument-retirement",
                     "shutdown-original-deadline",
@@ -332,21 +389,21 @@ const OBLIGATIONS: [Obligation; 20] = [
         owner: "persistence",
         definition: Site {
             path: "ng-gateway-domain/src/lifecycle/host_build.rs",
-            fragment: "pub struct HostBuildFingerprint",
+            anchor: Anchor::PublicStruct("HostBuildFingerprint"),
         },
         caller: Site {
             path: "ng-gateway-bin/src/main.rs",
-            fragment: ".parse::<HostBuildFingerprint>()",
+            anchor: Anchor::HostBuild,
         },
         migrated: true,
         retired: &[],
         gates: &[
             (
-                "schema",
+                Assignment::Gate(Gate::Schema),
                 &["compatible-build-reopen", "catalog-drift-rejected"],
             ),
             (
-                "system",
+                Assignment::Gate(Gate::System),
                 &["retired-delivery-ack", "late-configuration-completion"],
             ),
         ],
@@ -356,17 +413,23 @@ const OBLIGATIONS: [Obligation; 20] = [
         owner: "contracts",
         definition: Site {
             path: "ng-gateway-web/src/lib.rs",
-            fragment: "pub struct ManagementServices",
+            anchor: Anchor::PublicStruct("ManagementServices"),
         },
         caller: Site {
             path: "ng-gateway-web/src/api/boot/control/mod.rs",
-            fragment: "async fn details(",
+            anchor: Anchor::Details,
         },
         migrated: false,
         retired: &[],
         gates: &[
-            ("contracts", &["control-retained-decimal-response"]),
-            ("system", &["batch-snapshot-atomicity"]),
+            (
+                Assignment::Gate(Gate::Contracts),
+                &["control-retained-decimal-response"],
+            ),
+            (
+                Assignment::Gate(Gate::System),
+                &["batch-snapshot-atomicity"],
+            ),
         ],
     },
     Obligation {
@@ -374,18 +437,25 @@ const OBLIGATIONS: [Obligation; 20] = [
         owner: "control",
         definition: Site {
             path: "ng-gateway-repository/src/control_operation/recovery.rs",
-            fragment: "impl ControlRecoveryStore for SqliteControlRecovery {",
+            anchor: Anchor::RecoveryStore,
         },
         caller: Site {
             path: "ng-gateway-core/src/control/mod.rs",
-            fragment: ".recover_after_restart(Utc::now(), receiving)",
+            anchor: Anchor::Method {
+                within: "ControlCoordinator::recover",
+                root: "ng-gateway-domain/src/lib.rs",
+                symbol: "ports::control_recovery::ControlRecoveryStore::recover_after_restart",
+            },
         },
         migrated: true,
         retired: &[],
         gates: &[
-            ("schema", &["history-cursor-and-owner-scope"]),
             (
-                "system",
+                Assignment::Gate(Gate::Schema),
+                &["history-cursor-and-owner-scope"],
+            ),
+            (
+                Assignment::Gate(Gate::System),
                 &[
                     "physical-claim-transaction",
                     "control-cancellation-race",
@@ -403,16 +473,20 @@ const OBLIGATIONS: [Obligation; 20] = [
         owner: "contracts",
         definition: Site {
             path: "ng-gateway-contracts/src/management/control/mod.rs",
-            fragment: "pub struct ControlDetailView",
+            anchor: Anchor::PublicStruct("ControlDetailView"),
         },
         caller: Site {
             path: "ng-gateway-xtask/src/verify/contract_codegen/mod.rs",
-            fragment: "pub(super) fn qualify(",
+            anchor: Anchor::Method {
+                within: "qualify",
+                root: "ng-gateway-xtask/src/main.rs",
+                symbol: "verify::contract_codegen::Generator::generate",
+            },
         },
         migrated: false,
         retired: &[],
         gates: &[(
-            "contracts",
+            Assignment::Gate(Gate::Contracts),
             &[
                 "control-retained-decimal-response",
                 "control-detail-directional-roots",
@@ -424,25 +498,24 @@ const OBLIGATIONS: [Obligation; 20] = [
         owner: "verification",
         definition: Site {
             path: "ng-gateway-xtask/src/verify/qualification/mod.rs",
-            fragment: "pub(super) fn run(scope: Scope, recheck: bool)",
+            anchor: Anchor::Function("run"),
         },
         caller: Site {
             path: "ng-gateway-xtask/src/verify/mod.rs",
-            fragment:
-                "Self::Foundation { recheck } => qualification::run(Scope::Foundation, recheck)",
+            anchor: Anchor::FoundationDispatch,
         },
         migrated: false,
         retired: &[],
         gates: &[
             (
-                "config",
+                Assignment::Gate(Gate::Config),
                 &["rejects_missing_malformed_and_unknown_configuration"],
             ),
-            ("schema", &["fresh-installation"]),
-            ("contracts", &["http-error-wire"]),
-            ("system", &["batch-rejection"]),
-            ("architecture", &[]),
-            ("performance", &[]),
+            (Assignment::Gate(Gate::Schema), &["fresh-installation"]),
+            (Assignment::Gate(Gate::Contracts), &["http-error-wire"]),
+            (Assignment::Gate(Gate::System), &["batch-rejection"]),
+            (Assignment::Gate(Gate::Architecture), &[]),
+            (Assignment::Gate(Gate::Performance), &[]),
         ],
     },
     Obligation {
@@ -450,37 +523,44 @@ const OBLIGATIONS: [Obligation; 20] = [
         owner: "architecture",
         definition: Site {
             path: "ng-gateway-xtask/semantic/src/main.rs",
-            fragment: "enum Query {",
+            anchor: Anchor::AnalyzerQuery,
         },
         caller: Site {
             path: "ng-gateway-xtask/src/architecture/semantic_capture/mod.rs",
-            fragment: "fn capture(",
+            anchor: Anchor::Call {
+                within: "Analyzer::capture",
+                root: "ng-gateway-xtask/src/main.rs",
+                symbol: "architecture::semantic_queries::Queries::select",
+            },
         },
         migrated: false,
         retired: &[],
-        gates: &[("architecture", &[])],
+        gates: &[(Assignment::Gate(Gate::Architecture), &[])],
     },
     Obligation {
         id: "T59",
         owner: "release",
         definition: Site {
             path: "ng-gateway-xtask/src/verify/profiles.rs",
-            fragment: "const SELECTIONS:",
+            anchor: Anchor::Profiles,
         },
         caller: Site {
             path: ".github/workflows/check-build.yml",
-            fragment: "target/qualification-tool/ng-gateway-xtask verify job engineering",
+            anchor: Anchor::Workflow,
         },
         migrated: false,
         retired: &[],
         gates: &[
             (
-                "config",
+                Assignment::Gate(Gate::Config),
                 &["homebrew_checks_the_formula_rendered_configuration"],
             ),
-            ("system", &["repeated-observation-time"]),
-            ("performance", &[]),
-            ("release", &[]),
+            (
+                Assignment::Gate(Gate::System),
+                &["repeated-observation-time"],
+            ),
+            (Assignment::Gate(Gate::Performance), &[]),
+            (Assignment::Release, &[]),
         ],
     },
     Obligation {
@@ -488,18 +568,21 @@ const OBLIGATIONS: [Obligation; 20] = [
         owner: "release",
         definition: Site {
             path: "ng-gateway-xtask/src/verify/foundation.rs",
-            fragment: "pub(super) fn measure(",
+            anchor: Anchor::Function("measure"),
         },
         caller: Site {
             path: "ng-gateway-xtask/src/verify/cases/mod.rs",
-            fragment: "foundation_gate::measure(",
+            anchor: Anchor::SystemDispatch,
         },
         migrated: false,
         retired: &[],
         gates: &[
-            ("schema", &["durability-physical-pool"]),
             (
-                "system",
+                Assignment::Gate(Gate::Schema),
+                &["durability-physical-pool"],
+            ),
+            (
+                Assignment::Gate(Gate::System),
                 &[
                     "queued-and-started-sql-retirement",
                     "alarm-transaction-retry",
@@ -507,7 +590,7 @@ const OBLIGATIONS: [Obligation; 20] = [
                     "native-cancelled-supervisor-keeps-join",
                 ],
             ),
-            ("release", &[]),
+            (Assignment::Release, &[]),
         ],
     },
     Obligation {
@@ -515,11 +598,15 @@ const OBLIGATIONS: [Obligation; 20] = [
         owner: "wire",
         definition: Site {
             path: "ng-gateway-models/src/lib.rs",
-            fragment: "pub mod value;",
+            anchor: Anchor::Module("value"),
         },
         caller: Site {
             path: "ng-gateway-core/src/control_runtime/mod.rs",
-            fragment: "JsonScalar::new(meta.logical_data_type(), value)",
+            anchor: Anchor::Call {
+                within: "ControlRuntime::resolve_point_invocation",
+                root: "ng-gateway-sdk/src/lib.rs",
+                symbol: "ingress::scalar::JsonScalar::new",
+            },
         },
         migrated: true,
         retired: &[
@@ -528,22 +615,20 @@ const OBLIGATIONS: [Obligation; 20] = [
         ],
         gates: &[
             (
-                "contracts",
+                Assignment::Gate(Gate::Contracts),
                 &[
                     "delivery-policy-rejects-retired-input",
                     "original-scalar-budget",
                 ],
             ),
-            ("architecture", &[]),
+            (Assignment::Gate(Gate::Architecture), &[]),
         ],
     },
 ];
 
 /// The display order is independent of the obligations assigned to each scope.
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
-)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize)]
+#[serde(variant_identifier, rename_all = "lowercase")]
 pub(super) enum Gate {
     Architecture,
     Audit,
@@ -552,6 +637,12 @@ pub(super) enum Gate {
     Schema,
     System,
     Performance,
+}
+
+impl serde::Serialize for Gate {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
 }
 
 impl Gate {
@@ -603,11 +694,11 @@ impl Gate {
         }
     }
 
-    pub(super) fn owner(self) -> &'static str {
+    pub(super) fn owner(self) -> Self {
         if self == Self::Audit {
-            Self::Architecture.name()
+            Self::Architecture
         } else {
-            self.name()
+            self
         }
     }
 }
@@ -637,53 +728,71 @@ pub(super) fn source_ids() -> BTreeSet<&'static str> {
     OBLIGATIONS.iter().map(|row| row.id).collect()
 }
 
-pub(super) fn claims(name: &str) -> BTreeMap<&'static str, &'static [&'static str]> {
-    OBLIGATIONS
-        .iter()
-        .filter_map(|o| {
-            o.gates
-                .iter()
-                .find(|(gate, _)| *gate == name)
-                .map(|(_, items)| (o.id, *items))
-        })
+fn assigned(gate: Gate) -> impl Iterator<Item = (&'static Obligation, &'static [&'static str])> {
+    OBLIGATIONS.iter().filter_map(move |item| {
+        item.gates
+            .iter()
+            .find(|(owner, _)| *owner == Assignment::Gate(gate))
+            .map(|(_, scenarios)| (item, *scenarios))
+    })
+}
+
+pub(super) fn claims(gate: Gate) -> BTreeMap<&'static str, &'static [&'static str]> {
+    assigned(gate.owner())
+        .map(|(item, cases)| (item.id, cases))
         .collect()
 }
 
-pub(super) fn inventory() -> Value {
-    let commands = Gate::ALL.map(|gate| (gate.name(), gate.command()));
-    let groups = Gate::ALL
-        .into_iter()
-        .map(Gate::name)
-        .chain(["release"])
-        .map(|k| (k, claims(k)))
-        .collect::<BTreeMap<_, _>>();
-    let scopes = [Gate::Config, Gate::Schema, Gate::Contracts, Gate::System]
-        .into_iter()
-        .map(|gate| (gate.name(), gate.scope()))
-        .collect::<BTreeMap<_, _>>();
-    json!({"commands":commands,"rules":rules(),"invariants":invariants(),"sources":groups,"source_ids":source_ids(),"scopes":scopes})
+/// Registration is deliberately distinct from the compiler observations and scenario results.
+#[derive(Serialize, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Registration {
+    schema_version: u8,
+    scope: String,
+    pub(crate) source_bindings_sha256: String,
+    sources: BTreeSet<String>,
+    rules: BTreeSet<String>,
+    invariants: BTreeSet<String>,
+    iec_assets: usize,
 }
 
-impl Site {
-    fn verify(&self, root: &Path, id: &str) -> AnyhowResult<()> {
-        let path = root.join(self.path);
-        ensure!(
-            path.starts_with(root)
-                && path.is_file()
-                && path.canonicalize()? == path
-                && fs::read_to_string(&path)?.matches(self.fragment).count() == 1,
-            "Missing, redirected or ambiguous {id} binding {}",
-            self.path
-        );
+impl Registration {
+    pub(super) fn write(&self, mut writer: impl Write) -> AnyhowResult<()> {
+        serde_json::to_writer(&mut writer, self)?;
+        writer.write_all(b"\n")?;
         Ok(())
     }
 }
 
-fn members(root: &Path) -> AnyhowResult<BTreeMap<&'static str, Value>> {
-    let mut by_id = BTreeMap::new();
-    for item in &OBLIGATIONS {
-        item.definition.verify(root, item.id)?;
-        item.caller.verify(root, item.id)?;
+/// Derive the HIR request independently of any compiler output.
+pub(crate) fn selection(root: &Path) -> AnyhowResult<Selection> {
+    Selection::read(
+        root,
+        OBLIGATIONS
+            .iter()
+            .flat_map(|row| [(row.id, row.definition), (row.id, row.caller)]),
+    )
+}
+
+/// The standalone gate can check registration and syntax before a Release exists.
+pub(crate) fn verify(root: &Path) -> AnyhowResult<Registration> {
+    let sources = source_ids();
+    ensure!(
+        sources.len() == OBLIGATIONS.len(),
+        "Duplicate source responsibility"
+    );
+    for item in OBLIGATIONS {
+        let mut gates = BTreeSet::new();
+        ensure!(
+            !item.id.is_empty()
+                && !item.owner.is_empty()
+                && !item.gates.is_empty()
+                && item.gates.iter().all(|(gate, cases)| gates.insert(gate)
+                    && cases.iter().all(|id| !id.is_empty())
+                    && cases.iter().collect::<BTreeSet<_>>().len() == cases.len()),
+            "Duplicate source, gate or scenario in {}",
+            item.id
+        );
         for prior in item.retired {
             let path = root.join(prior);
             ensure!(
@@ -691,84 +800,200 @@ fn members(root: &Path) -> AnyhowResult<BTreeMap<&'static str, Value>> {
                 "Retired source remains: {prior}"
             );
         }
-        let mut callers = Vec::new();
-        if item.migrated {
-            callers.push(&item.caller);
-        }
-        let gates: BTreeMap<_, _> = item.gates.iter().copied().collect();
-        ensure!(
-            gates.len() == item.gates.len() && !gates.is_empty(),
-            "Invalid verification ownership {}",
-            item.id
-        );
-        ensure!(by_id.insert(item.id,json!({"owner":item.owner,"definition":item.definition,
-            "caller":item.caller,"gates":gates,"retired_paths":item.retired,"migrated_callers":callers})).is_none(),"Repeated source obligation {}",item.id);
     }
-    Ok(by_id)
-}
-
-pub(crate) fn verify(root: &Path) -> AnyhowResult<Value> {
-    let items = members(root)?;
-    let assets = iec_assets::verify(root)?.len();
+    selection(root)?;
+    let iec_assets = iec_assets::verify(root)?.len();
     resource_policy::verify_inputs(root)?;
-    let hash = hex::encode(Sha256::digest(serde_json::to_vec(&items)?));
-    Ok(json!({"items":items,"sha256":hash,"iec_assets":assets}))
+    let source_bindings_sha256 = hex::encode(Sha256::digest(serde_json::to_vec(OBLIGATIONS)?));
+    Ok(Registration {
+        schema_version: 1,
+        scope: "source_registration_only".to_owned(),
+        source_bindings_sha256,
+        sources: sources.into_iter().map(str::to_owned).collect(),
+        rules: rules(),
+        invariants: invariants(),
+        iec_assets,
+    })
 }
 
-pub(super) fn observations(root: &Path, request: &Value) -> AnyhowResult<Value> {
-    let gate = request["gate"].as_str().context("Missing source gate")?;
-    let observed = request["observed"]
-        .as_object()
-        .context("Missing observations")?;
-    let mut items = members(root)?;
-    let mut rows = Vec::new();
-    let mut missing = Vec::new();
-    for (id, required) in claims(gate) {
-        let mut row = items.remove(id).context("Missing source entry")?;
-        let fields = row.as_object_mut().context("Missing source fields")?;
-        fields.remove("gates");
-        let mut cases = Vec::new();
-        for name in required {
-            let mut run = observed
-                .get(*name)
-                .cloned()
-                .unwrap_or_else(|| json!({"state":"MISSING"}));
-            if run["state"] != "PASSED" || !valid_hash(&run["artifact_sha256"]) {
-                missing.push(format!("{id}/{name}"));
+/// Borrow the exact test's executable and outcome until the report boundary.
+pub(super) struct Observation<'a> {
+    pub(super) state: CaseState,
+    pub(super) artifact: &'a Path,
+    pub(super) sha256: &'a str,
+    pub(super) case: Option<&'a Case>,
+}
+
+#[derive(Default)]
+pub(super) struct Observations {
+    pub(super) items: Vec<Value>,
+    pub(super) missing: Vec<String>,
+}
+
+pub(super) fn observations<'a>(
+    gate: Gate,
+    observed: impl Fn(&str) -> Option<Observation<'a>>,
+) -> AnyhowResult<Observations> {
+    let mut result = Observations::default();
+    for (item, required) in assigned(gate) {
+        let mut scenarios = Vec::with_capacity(required.len());
+        for &name in required {
+            let run = observed(name);
+            if !run
+                .as_ref()
+                .is_some_and(|v| v.state == CaseState::Passed && is_sha256(v.sha256))
+            {
+                result.missing.push(format!("{}/{name}", item.id));
             }
-            ensure!(run.is_object(), "Missing scenario record");
-            run["scenario"] = json!(name);
-            cases.push(run);
+            scenarios.push(match run {
+                Some(Observation{state,artifact,sha256,case:Some(case)})=>{
+                    ensure!(case.id==name, "Different selected source scenario {name}");
+                    json!({"scenario":name,"state":state,"artifact":artifact,"artifact_sha256":sha256,
+                    "package":case.package,"target":case.target,"name":case.name})
+                }
+                Some(Observation{state,artifact,sha256,case:None})=>{
+                    ensure!(gate==Gate::Config,"Missing exact executable declaration for {name}");
+                    json!({"scenario":name,"state":state,"artifact":artifact,"artifact_sha256":sha256})
+                }
+                None=>json!({"scenario":name,"state":CaseState::Missing}),
+            });
         }
-        row["id"] = json!(id);
-        row["scenarios"] = json!(cases);
-        rows.push(row);
+        let migrated = item.migrated.then_some(item.caller);
+        result.items.push(json!({"id":item.id,"owner":item.owner,"definition":item.definition,
+            "caller":item.caller,"retired_paths":item.retired,"migrated_callers":migrated.as_slice(),
+            "scenarios":scenarios}));
     }
-    ensure!(!rows.is_empty(), "No source items assigned to {gate}");
-    Ok(json!([rows, missing]))
+    ensure!(
+        !result.items.is_empty(),
+        "No source items assigned to {}",
+        gate.name()
+    );
+    Ok(result)
+}
+
+/// The closed scenario projection must retain the identity of the measured unit.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Scenario<'a> {
+    scenario: &'a str,
+    state: CaseState,
+    artifact: &'a str,
+    #[serde(borrow)]
+    artifact_sha256: Fingerprint<'a>,
+    package: Option<&'a str>,
+    target: Option<&'a str>,
+    name: Option<&'a str>,
+}
+
+/// Reconcile the source rows against actual cases before shortening a local report.
+pub(super) fn confirm(gate: Gate, report: &Value) -> AnyhowResult<BTreeSet<&'static str>> {
+    if matches!(gate, Gate::Architecture | Gate::Audit) {
+        // The semantic receipts for these two gates are verified against Selection.
+        return Ok(assigned(gate.owner()).map(|(item, _)| item.id).collect());
+    }
+    let mut programs = BTreeMap::new();
+    if let Some(suite) = coordinates::suite(gate) {
+        let cases = super::cases::registered(suite);
+        let rows = report["cases"]
+            .as_array()
+            .context("No measured source cases")?;
+        ensure!(
+            cases.len() == rows.len(),
+            "Wrong number of measured source cases"
+        );
+        for (case, row) in cases.into_iter().zip(rows) {
+            ensure!(
+                row["id"] == case.id
+                    && row["package"] == case.package
+                    && row["target"] == case.target
+                    && row["name"] == case.name
+                    && CaseState::deserialize(&row["state"])? == CaseState::Passed,
+                "Unverified selected test {}",
+                case.id
+            );
+            let unit = (case.package, case.target, case.name);
+            ensure!(
+                programs.insert(case.id, (unit, row)).is_none(),
+                "Repeated source case"
+            );
+        }
+    }
+    let rows = report["source_items"]
+        .as_array()
+        .context("Missing source responsibilities")?;
+    let mut expected = assigned(gate)
+        .map(|(item, required)| (item.id, (item, required)))
+        .collect::<BTreeMap<_, _>>();
+    let mut verified = BTreeSet::new();
+    for row in rows {
+        let id = row["id"].as_str().context("Missing source ID")?;
+        let (item, required) = expected
+            .remove(id)
+            .context("Repeated or foreign source ID")?;
+        let scenarios = row["scenarios"]
+            .as_array()
+            .context("Missing source observations")?;
+        ensure!(
+            row["owner"] == item.owner
+                && row["definition"] == json!(item.definition)
+                && row["caller"] == json!(item.caller)
+                && row["retired_paths"] == json!(item.retired)
+                && row["migrated_callers"]
+                    == json!(item.migrated.then_some(item.caller).as_slice())
+                && scenarios.len() == required.len(),
+            "Substituted source responsibility {id}"
+        );
+        for (raw, &test) in scenarios.iter().zip(required) {
+            let observed = Scenario::deserialize(raw)?;
+            ensure!(
+                observed.state == CaseState::Passed && observed.scenario == test,
+                "Missing or failed {id} scenario {test}"
+            );
+            let owner = (observed.package, observed.target, observed.name);
+            if gate == Gate::Config {
+                ensure!(
+                    owner == (None, None, None)
+                        && config::TESTS.contains(&test)
+                        && report["test_executable"] == observed.artifact
+                        && report["tests"]
+                            .as_array()
+                            .is_some_and(|tests| tests.iter().any(|t| t == test))
+                        && Fingerprint::try_from(&report["executables_sha256"][observed.artifact])?
+                            == observed.artifact_sha256,
+                    "Wrong configuration test for {id}/{test}"
+                );
+            } else {
+                let &((package, target, name), result) =
+                    programs.get(test).context("No selected test")?;
+                ensure!(
+                    owner == (Some(package), Some(target), Some(name))
+                        && result["artifact"] == observed.artifact
+                        && Fingerprint::try_from(&result["artifact_sha256"])?
+                            == observed.artifact_sha256,
+                    "Different executable or libtest for {id}/{test}"
+                );
+            }
+        }
+        verified.insert(item.id);
+    }
+    ensure!(
+        expected.is_empty() && !verified.is_empty(),
+        "Unobserved source responsibilities"
+    );
+    Ok(verified)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{claims, invariants, rules, source_ids};
+    use super::{claims, source_ids, Gate};
     use std::collections::BTreeSet;
+
     #[test]
     fn delivery_claims_cover_the_registered_inventory() {
-        let all: BTreeSet<_> = [
-            "architecture",
-            "contracts",
-            "config",
-            "schema",
-            "system",
-            "performance",
-        ]
-        .into_iter()
-        .flat_map(|k| claims(k).into_keys())
-        .collect();
+        let all = Gate::ALL
+            .into_iter()
+            .flat_map(|gate| claims(gate).into_keys())
+            .collect::<BTreeSet<_>>();
         assert_eq!(source_ids(), all);
-        assert_eq!(
-            (source_ids().len(), rules().len(), invariants().len()),
-            (20, 31, 15)
-        );
     }
 }

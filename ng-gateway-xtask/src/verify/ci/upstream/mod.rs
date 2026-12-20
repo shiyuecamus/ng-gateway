@@ -43,7 +43,7 @@ impl Job {
 type Exports<'a> = BTreeMap<&'a str, &'a str>;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
+#[serde(variant_identifier, rename_all = "lowercase")]
 enum Conclusion {
     Success,
     Cancelled,

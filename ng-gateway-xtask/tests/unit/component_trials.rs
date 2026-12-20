@@ -1,5 +1,5 @@
 //! Independent collection axes and adversarial delivery trial coordinates.
-use super::{summarize, Domain, Input};
+use super::{summarize, Domain, Input, Profiler};
 use anyhow::{Context, Result as AnyhowResult};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -57,7 +57,7 @@ fn state() -> Input {
     Input {
         domain: Domain::Collection,
         rows,
-        processes: BTreeMap::from([("state".into(), runs)]),
+        processes: BTreeMap::from([(Profiler::State, runs)]),
     }
 }
 
@@ -79,6 +79,24 @@ fn all_state_windows_and_leak_observations_are_kept() -> AnyhowResult<()> {
             .iter()
             .any(|f| f.as_str().is_some_and(|s| s.contains("retained memory")))));
     Ok(())
+}
+
+#[test]
+fn counters_and_throughput_require_real_work_in_every_trial() {
+    let mut accepted = Vec::new();
+    for (index, key) in [
+        (13, "concurrent_reads"),
+        (13, "reloads"),
+        (0, "iterations"),
+        (0, "ops_per_sec"),
+    ] {
+        let mut data = state();
+        data.rows[index][key] = json!(0);
+        if summarize(&data).is_ok_and(|value| value["failures"] == json!([])) {
+            accepted.push(key);
+        }
+    }
+    assert!(accepted.is_empty(), "Zero-work sample passed: {accepted:?}");
 }
 
 /// R070. Equal total cardinality cannot promote a foreign workload.

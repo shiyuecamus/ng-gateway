@@ -1,7 +1,8 @@
 //! Compile both sides of alias removal and validate exact import origins in every context.
 use super::{one, rows, token, Fixture, Query};
-use crate::verify::evidence::decode;
+use crate::{architecture::semantic_receipt::Span, verify::evidence::decode};
 use anyhow::{ensure, Context, Result as AnyhowResult};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
@@ -14,6 +15,14 @@ fn relative<'a>(fixture: &Fixture<'_>, value: &'a Value) -> AnyhowResult<&'a str
         .strip_prefix(&fixture.workspace)?
         .to_str()
         .context("Invalid crate path")
+}
+
+#[derive(Deserialize)]
+struct ContextOptions<'a> {
+    #[serde(borrow)]
+    cfg_flags: Vec<&'a str>,
+    #[serde(borrow)]
+    cfg_values: BTreeMap<&'a str, Vec<&'a str>>,
 }
 
 pub(super) fn origins(fixture: &Fixture<'_>) -> AnyhowResult<()> {
@@ -65,6 +74,7 @@ pub(super) fn origins(fixture: &Fixture<'_>) -> AnyhowResult<()> {
             report["test_cfg"] == test && report["features"] == features,
             "Wrong Cargo cfg for {mode}"
         );
+        let selected = Vec::<&str>::deserialize(&features)?;
         let mut observed = json!({});
         for response in rows(&report, "files")? {
             let name = response["file"].as_str().context("No glob source")?;
@@ -81,22 +91,19 @@ pub(super) fn origins(fixture: &Fixture<'_>) -> AnyhowResult<()> {
                 if !test && **kind == json!(["test"]) {
                     continue;
                 }
+                let options = ContextOptions::deserialize(context)?;
+                let configured = options
+                    .cfg_values
+                    .get("feature")
+                    .map_or(&[][..], Vec::as_slice);
                 ensure!(
-                    rows(context, "cfg_flags")?.contains(&json!("test")) == test
-                        && context["cfg_values"]
-                            .get("feature")
-                            .cloned()
-                            .unwrap_or_else(|| json!([]))
-                            == features,
+                    options.cfg_flags.contains(&"test") == test && configured == selected,
                     "Wrong feature or test mode for import {owner}"
                 );
                 for glob in rows(context, "globs")? {
-                    let span = &glob["span"];
-                    let start =
-                        usize::try_from(span["start"].as_u64().context("Missing glob start")?)?;
-                    let end = usize::try_from(span["end"].as_u64().context("Missing glob end")?)?;
+                    let span = Span::deserialize(&glob["span"])?;
                     ensure!(
-                        source.get(start..end) == Some("*"),
+                        source.get(span.start..span.end) == Some("*"),
                         "Wrong star position in {name}"
                     );
                 }

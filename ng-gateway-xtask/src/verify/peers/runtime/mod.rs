@@ -32,7 +32,7 @@ mod melsec;
 pub(in crate::verify) mod observed;
 
 pub(in crate::verify) const INTERPRETER: &str = "NG_GATEWAY_REFERENCE_PYTHON";
-const PYTHON: &str = "3.13.13";
+pub(in crate::verify) const PYTHON: &str = "3.13.13";
 const ABI: &str = "cp313";
 const REQUIREMENTS: &str = "ng-gateway-xtask/verification/system/requirements.txt";
 const UI_REQUIREMENTS: &str =

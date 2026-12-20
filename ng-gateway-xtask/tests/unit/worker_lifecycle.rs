@@ -3,7 +3,8 @@ use super::{CommandSpec, Output, ProcessOutcome, RunContext, ServiceExit};
 use crate::verify::{
     cases,
     evidence::decode,
-    terminal::{self, ExitPolicy, ProcessFacts, TerminalState},
+    performance::runner,
+    terminal::{self, EnvironmentStop, ExitPolicy, ProcessFacts, TerminalState},
 };
 use anyhow::{bail, ensure, Context, Result as AnyhowResult};
 use rustix::process::{kill_process, Pid, Signal};
@@ -36,8 +37,8 @@ fn real_process_intervals_survive_backward_wall_time() -> AnyhowResult<()> {
     let storage = tempfile::tempdir()?;
     let root = storage.path().canonicalize()?;
     let run = RunContext::install()?;
-    let mut end = Value::Null;
-    let mut legacy = Value::Null;
+    let mut end = None;
+    let mut legacy = None;
     for (ordinal, at) in ["2026-12-04T12:00:00+00:00", "2026-12-04T11:59:59+00:00"]
         .iter()
         .enumerate()
@@ -47,15 +48,20 @@ fn real_process_intervals_survive_backward_wall_time() -> AnyhowResult<()> {
         assert_eq!(response.state, TerminalState::Passed);
         let mut record = serde_json::to_value(&response)?;
         record["at_utc"] = json!(at);
-        end = terminal::measurement_end(&json!({"terminal":record,"previous":end}))?;
-        assert_eq!(end, record["monotonic_ns"]["end"]);
+        end = Some(terminal::MeasurementEnd::read(&record, end)?);
+        assert_eq!(
+            end,
+            Some(terminal::MeasurementEnd::Monotonic(
+                response.monotonic_ns.end
+            ))
+        );
         record
             .as_object_mut()
             .context("Invalid terminal")?
             .remove("monotonic_ns");
-        let wall = terminal::measurement_end(&json!({"terminal":record,"previous":legacy}));
+        let wall = terminal::MeasurementEnd::read(&record, legacy);
         if ordinal == 0 {
-            legacy = wall?;
+            legacy = Some(wall?);
         } else {
             assert!(wall.unwrap_err().to_string().contains("runs overlap"));
         }
@@ -179,6 +185,10 @@ fn child_role(role: &str) -> AnyhowResult<()> {
             eprintln!("configured fixture failed");
             process::exit(7);
         }
+        "diagnostic" => {
+            eprintln!("an input named ENVIRONMENT_DECLARED_OPERATION_TIMEOUT was rejected");
+            process::exit(7);
+        }
         "space" | "quota" => {
             let number = if role == "space" {
                 libc::ENOSPC
@@ -190,6 +200,40 @@ fn child_role(role: &str) -> AnyhowResult<()> {
         }
         other => bail!("Unrecognized fixture: {other}"),
     }
+    Ok(())
+}
+
+/// A diagnostic token must not turn an ordinary child failure into an environment stop.
+#[test]
+fn deadline_classification_uses_the_observed_cause() -> AnyhowResult<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let run = RunContext::install()?;
+    let failure = worker(&root, "diagnostic")?.run(&run, &root.join("failed"), &[])?;
+    assert_eq!(failure.facts.exit_code, Some(7));
+    let ordinary = failure.require_success().expect_err("Exit seven");
+    assert!(format!("{ordinary:#}").contains("ENVIRONMENT_DECLARED_OPERATION_TIMEOUT"));
+    let mut slow = worker(&root, "blocking")?;
+    slow.timeout = Duration::from_millis(200);
+    let timed = slow.run(&run, &root.join("slow"), &[])?;
+    assert_eq!(timed.state, TerminalState::EnvironmentStop);
+    let stopped = timed.require_success().expect_err("Worker deadline");
+    let expired = run
+        .bounded(Duration::ZERO)?
+        .check_active()
+        .expect_err("Admission deadline");
+    for (cause, state) in [
+        (ordinary, "FAILED"),
+        (stopped.context("retiring a worker"), "ENVIRONMENT_STOP"),
+        (expired.context("preparing inputs"), "ENVIRONMENT_STOP"),
+    ] {
+        let path = root.join("current-results.json");
+        runner::failure(&path, "collection", "components", &cause)?;
+        let report: Value = decode(fs::read(&path)?.as_slice())?;
+        assert_eq!(report["state"], state, "{cause:#}");
+        assert_eq!(report["error"], format!("{cause:#}"));
+    }
+    temp.close()?;
     Ok(())
 }
 
@@ -374,16 +418,16 @@ fn nested_fixture_deadlines_retire_workers_and_prevent_readmission() -> AnyhowRe
     let child = batch.bounded(Duration::from_secs(45))?;
     let stopped = worker(&root, "blocking")?.run(&child, &root.join("fixture"), &[])?;
     assert_eq!(
-        stopped.facts.environment_stop.as_deref(),
-        Some("ENVIRONMENT_DECLARED_OPERATION_TIMEOUT")
+        stopped.facts.environment_stop,
+        Some(EnvironmentStop::Deadline)
     );
     assert_eq!(stopped.facts.termination_signal, Some(libc::SIGTERM));
     File::open(root.join("owner"))?.try_lock()?;
     assert!(batch.check_active().is_err());
     let denied = worker(&root, "must-not-launch")?.run(&batch, &root.join("after"), &[])?;
     assert_eq!(
-        denied.facts.environment_stop.as_deref(),
-        stopped.facts.environment_stop.as_deref()
+        denied.facts.environment_stop,
+        stopped.facts.environment_stop
     );
     assert!(!root.join("admitted").exists());
     run.check_active()?;
@@ -409,8 +453,8 @@ fn timeout_escalation_is_group_local_and_keeps_both_logs() -> AnyhowResult<()> {
         let outcome = spec.run(&run, &cwd.join("cargo-artifacts"), &[])?;
         assert_eq!(outcome.state, TerminalState::EnvironmentStop, "{outcome:?}");
         assert_eq!(
-            outcome.facts.environment_stop.as_deref(),
-            Some("ENVIRONMENT_DECLARED_OPERATION_TIMEOUT")
+            serde_json::to_value(&outcome)?["environment_stop"],
+            "ENVIRONMENT_DECLARED_OPERATION_TIMEOUT"
         );
         assert_eq!(outcome.facts.exit_code, Some(-signal));
         assert_eq!(outcome.facts.termination_signal, Some(signal));

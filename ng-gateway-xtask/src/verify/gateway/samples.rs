@@ -4,12 +4,13 @@ use super::{
     ingress::{Trace, TraceSet},
     trials::count,
     workbook::{Input, Originals},
-    Window, MEASUREMENT_NS,
+    Role, Window, MEASUREMENT_NS,
 };
 use crate::verify::{
     abi::digest,
     evidence::{bounded_records, decode, read_json},
     peers::modbus::VERSION,
+    system::Revision,
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
@@ -294,7 +295,7 @@ impl Inventory {
                 .remove(&channel)
                 .context("Missing persisted channel")?;
             let devices = Vec::<u64>::deserialize(&applied["actual_devices"])?;
-            let revision = &applied["current"];
+            Revision::channel(&applied["current"])?;
             let requested = count(&input["point_rows"])?;
             let expected = if plan.get("snapshot").is_some() {
                 2
@@ -311,9 +312,6 @@ impl Inventory {
                     && applied["workbook_sha256"] == input["sha256"]
                     && devices.len() as u64 == expected
                     && devices.iter().all(|id| *id > 0 && ids.insert(*id))
-                    && revision["state"] == "active"
-                    && count(&revision["appliedRevision"])? > 0
-                    && revision["appliedRevision"] == revision["desiredRevision"]
                     && row.points == requested
                     && row.devices == expected
                     && read_json::<Value>(&out.join(format!("channel-{sequence}-applied.json")))?
@@ -472,7 +470,7 @@ impl Resources {
 
 pub(super) fn verify_host(out: &Path, report: &Value) -> AnyhowResult<()> {
     let marker = out.join("host-observation.status");
-    if report["role"] == "candidate" {
+    if Role::deserialize(&report["role"])? == Role::Candidate {
         ensure!(
             marker.canonicalize()? == marker
                 && marker.metadata()?.len() == 9

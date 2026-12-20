@@ -1,6 +1,6 @@
 //! Decode the outcome of each intended gate before checking its domain evidence.
 use super::{Coverage, Fingerprint, Gate, Scope, TerminalState};
-use anyhow::{ensure, Context, Result as AnyhowResult};
+use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
 use serde::{
     de::{value::BorrowedStrDeserializer, IgnoredAny},
     Deserialize, Deserializer,
@@ -34,6 +34,49 @@ pub(super) struct Call<'a> {
     pub(super) coverage: Coverage,
     #[serde(deserialize_with = "Option::deserialize")]
     pub(super) exit_code: Option<i32>,
+    detail: Option<&'a str>,
+}
+
+impl Call<'_> {
+    /// The row position is the published inventory order, independent of the execution order.
+    fn validate(&self, expected: Gate) -> AnyhowResult<()> {
+        ensure!(self.command == expected.command(),
+            "Duplicate, misplaced or foreign gate in current command result set, expected {expected:?}");
+        let valid = match self.state {
+            Disposition::NotRun => {
+                self.coverage == Coverage::Incomplete
+                    && self.exit_code.is_none()
+                    && self.detail.is_none()
+            }
+            Disposition::Unverified => {
+                self.coverage == Coverage::Incomplete
+                    && self.exit_code.is_none()
+                    && self.detail.is_some_and(|s| !s.trim().is_empty())
+            }
+            Disposition::Observed(TerminalState::Passed) => {
+                self.coverage == Coverage::Complete && self.exit_code == Some(0)
+            }
+            Disposition::Observed(TerminalState::Failed) => {
+                self.coverage == Coverage::Incomplete
+                    && matches!(self.exit_code, Some(-127..=-1 | 1..=255))
+            }
+            Disposition::Observed(
+                TerminalState::Interrupted
+                | TerminalState::RunnerError
+                | TerminalState::EnvironmentStop,
+            ) => {
+                self.coverage == Coverage::Incomplete
+                    && self
+                        .exit_code
+                        .is_none_or(|code| (-127..=255).contains(&code))
+            }
+        };
+        ensure!(
+            valid,
+            "Contradictory coverage, state or exit for {expected:?}"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -82,37 +125,52 @@ impl<'a> Inventory<'a> {
         );
         let mut calls = BTreeMap::new();
         let intended = scope.gates();
-        for row in super::rows(result, "commands")? {
-            let call = Call::deserialize(row).context("Malformed gate result")?;
-            let gate = Gate::try_from(call.command)
-                .context("Unknown command in current command result set")?;
-            ensure!(
-                intended.contains(&gate) && calls.insert(gate, (call, row)).is_none(),
-                "Duplicate or foreign gate {gate:?} in current command result set"
-            );
-        }
+        let rows = super::rows(result, "commands")?;
         ensure!(
-            calls.len() == intended.len(),
+            rows.len() == intended.len(),
             "Mismatched current command result set / complete command inventory"
         );
-        let release =
-            Release::deserialize(&result["release"]).context("Missing shared Release outcome")?;
+        for (&gate, row) in intended.iter().zip(rows) {
+            let call = Call::deserialize(row).context("Malformed gate result")?;
+            call.validate(gate)?;
+            ensure!(
+                calls.insert(gate, (call, row)).is_none(),
+                "Duplicate gate {gate:?} in the selected inventory"
+            );
+        }
+        let raw = &result["release"];
+        let release = Release::deserialize(raw).context("Missing shared Release outcome")?;
+        let producer = raw
+            .get("producer")
+            .map(|process| {
+                let state = TerminalState::read_command(process)?;
+                let exit = Option::<i32>::deserialize(&process["exit_code"])?;
+                ensure!(
+                    raw.get("exit_code").is_some() && release.exit_code == exit,
+                    "Release exit differs from its original process"
+                );
+                Ok::<_, AnyhowError>(state)
+            })
+            .transpose()?;
         match release.state {
             Disposition::Unverified => {
                 ensure!(
                     release.cargo_events_sha256.is_none()
                         && release.detail.is_some_and(|s| !s.trim().is_empty())
-                        && calls.values().all(|(c, _)| c.state == Disposition::NotRun
-                            && c.coverage == Coverage::Incomplete
-                            && c.exit_code.is_none()),
+                        && match producer {
+                            Some(state) => state == TerminalState::Passed,
+                            None => raw.get("exit_code").is_none(),
+                        }
+                        && calls.values().all(|(c, _)| c.state == Disposition::NotRun),
                     "Unverified workspace Release cannot support verified command results"
                 );
             }
             Disposition::Observed(status) => {
                 ensure!(
                     matches!(
-                        (status, release.exit_code),
-                        (TerminalState::Passed, Some(0)) | (TerminalState::Failed, Some(1..=255))
+                        (status, release.exit_code, producer),
+                        (TerminalState::Passed, Some(0), None)
+                            | (TerminalState::Failed, Some(-127..=-1 | 1..=255), Some(TerminalState::Failed))
                     ) && release.cargo_events_sha256.is_some(),
                     "Missing shared Release outcome"
                 );

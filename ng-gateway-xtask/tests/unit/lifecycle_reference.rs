@@ -1,7 +1,11 @@
 //! Exercise the separate historical cohorts, not a pooled or maximum observed sample.
 use super::{original, Comparison, InputMode, Method, ZeroRole};
 use crate::{
-    verify::gateway::{pairs, staging::catalog},
+    verify::gateway::{
+        acquisition::Workload,
+        matrix::{Coordinate, Matrix},
+        pairs, Role,
+    },
     workspace_root,
 };
 use anyhow::Result as AnyhowResult;
@@ -48,10 +52,10 @@ fn only_lifecycle_borrows_the_zero_rule_repair_at_ten_thousand() -> AnyhowResult
             assert_eq!(selected, replay.select(points)?);
             let mut observed = json!({"points":points,"baseline_role":selected.name(),"baseline_observed_source_sha256":selected.overlay().hash()});
             assert_eq!(
-                replay.guarded(points),
+                replay.guard(points).is_some(),
                 suite == Comparison::Lifecycle && points == 10000
             );
-            if replay.guarded(points) {
+            if replay.guard(points).is_some() {
                 observed["original_rate_guard"] = json!({});
             }
             replay.selection(&observed)?;
@@ -149,17 +153,34 @@ fn historical_windows_are_not_chosen_by_the_receipt() -> AnyhowResult<()> {
 fn the_higher_cohort_median_is_an_additional_exact_guard() -> AnyhowResult<()> {
     let root = workspace_root()?;
     let method = method(Comparison::Lifecycle)?.header()?["baseline_method"].clone();
-    let policy = catalog::policy(&root)?["comparison"].clone();
+    let matrix = Matrix::read(&root, Comparison::Lifecycle)?;
     let check = |amount: u64,
                  seconds: u64,
                  n: usize,
                  relative: Option<bool>,
                  thermal: bool|
      -> AnyhowResult<Value> {
-        let pair = json!({"matching_thermal_observations":thermal,"measured":{"candidate":{"ingress":{
-            "accepted":amount,"duration_ns":seconds*1_000_000_000u64}}}});
-        let facts = json!({"method":method,"policy":policy,"scale":{"pairs":vec![pair;n],"comparison":{"meets_minimum_throughput":relative}}});
-        pairs::lifecycle(&facts)
+        let side = |points, temp: &str| {
+            json!({"state":"OBSERVED","process":{"start":{"thermal_state":temp},"end":{"thermal_state":temp}},
+            "exit_code":0,"ingress":{"accepted":points,"duration_ns":seconds*1_000_000_000u64,"p99_ns":1}})
+        };
+        let base = if relative == Some(false) {
+            amount * 2
+        } else {
+            amount
+        };
+        let observations=(1..=n).map(|pair|json!({"pair":pair,"order":Role::order(pair),"measured":{
+            "baseline":side(base,"nominal"),"candidate":side(amount, if thermal {"nominal"} else {"hot"})}})).collect::<Vec<_>>();
+        let decision = pairs::Decision::selected(
+            &root,
+            &matrix,
+            Coordinate::Host(Workload::Zero(10000)),
+            &observations,
+        )?;
+        let guard = &decision.summary["original_rate_guard"];
+        Ok(
+            json!({"original_rate_guard":guard,"combined":guard["meets_minimum"].as_bool().map(|_|decision.complete)}),
+        )
     };
     let initial = check(0, 1, 0, None, false)?;
     assert_eq!(
@@ -188,7 +209,8 @@ fn the_higher_cohort_median_is_an_additional_exact_guard() -> AnyhowResult<()> {
     let mut forged = method;
     forged["original_cohorts"]["lifecycle-registered-preflight"]["original_points_per_second"][1] =
         json!(1);
-    let bad = json!({"method":forged,"scale":{"pairs":[]},"policy":policy});
-    assert!(pairs::lifecycle(&bad).is_err_and(|error| error.to_string().contains("lifecycle")));
+    assert!(
+        super::verify_guard(&forged).is_err_and(|error| error.to_string().contains("lifecycle"))
+    );
     Ok(())
 }

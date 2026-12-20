@@ -21,9 +21,10 @@ mod qualification;
 mod target_guards;
 
 use super::{
-    authored::Evidence,
+    authored::{native_review::Witnesses, Evidence},
     semantic_capture::Capture,
     semantic_receipt::{standard_library_source, Assembly},
+    source_bindings::Proof,
     workspace::Workspace,
 };
 use anyhow::{ensure, Result as AnyhowResult};
@@ -43,6 +44,10 @@ use syn::{
 #[derive(Default, Serialize)]
 pub(super) struct Report {
     pub(super) coverage: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) source_bindings: Option<Proof>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) test_source_bindings: Option<Proof>,
     pub(super) target_roots: usize,
     pub(super) source_files: usize,
     pub(super) named_contexts: usize,
@@ -112,8 +117,9 @@ impl Report {
         &mut self,
         root: &Path,
         evidence: &Evidence<'_>,
+        witnesses: &Witnesses,
     ) -> AnyhowResult<()> {
-        let reports = external::sources(root, evidence)?;
+        let reports = external::sources(root, evidence, witnesses)?;
         let mut seen = BTreeSet::new();
         for source in reports {
             ensure!(
@@ -174,6 +180,7 @@ impl Report {
         self.compiled = CompiledReport::read(root, workspace, assembly, None)?;
         self.compiled_macros = MacrosReport::read(root, workspace, assembly, &self.deferred)?;
         if let Some(capture) = evidence.semantic {
+            self.source_bindings = capture.source_bindings.review(root, assembly)?;
             self.bind_test_layout(root, workspace, tool_workspace, capture)?;
         }
         self.cargo_profiles = evidence
@@ -238,6 +245,7 @@ impl Report {
         capture.analyzer.current()?;
         proof.verify(root, &capture.tests)?;
         let mut assembly = Assembly::for_test_layout(root, &capture.tests, proof.features.clone())?;
+        self.test_source_bindings = capture.source_bindings.review(root, &mut assembly)?;
         self.compiled_tests =
             CompiledReport::read(root, workspace, &mut assembly, Some(&proof.unit_features))?;
         self.compiled_test_use_sites = UseSitePolicyReport::read(

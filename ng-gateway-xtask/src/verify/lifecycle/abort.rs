@@ -1,10 +1,12 @@
 //! Compare two ordinary Release sessions around one isolated, observed SIGABRT.
+use super::{Retirement, Slot};
 use crate::{
+    build_artifacts::is_sha256,
     package::native::{ImageKind, Target},
     verify::{
         abi::digest,
         cargo,
-        evidence::{self, read_json},
+        evidence::{self, read_json, Fingerprint},
         execution::{build_jobs, storage::CargoRoots, CommandSpec, RunContext, ServiceExit},
         peer::Peer,
         terminal::{ExitPolicy, ProcessFacts, TerminalState},
@@ -20,7 +22,6 @@ use std::{
     thread,
     time::Duration,
 };
-use uuid::Uuid;
 
 const TRIGGER: &str = "allow-abort";
 const PANIC: &str = "controlled Release panic after readiness";
@@ -178,7 +179,7 @@ impl Experiment<'_> {
                     if read_json::<bool>(&state.log.context("No health response")?.path)? {
                         let rows = self.runs(&ready, stage)?;
                         ensure!(
-                            rows[0][0] == 0 && rows[0][1].is_string() && rows[0][2].is_null(),
+                            matches!(Slot::deserialize(&rows[0])?, Slot(0, _, None)),
                             "Unconfirmed live installation"
                         );
                         return Ok((pid, rows));
@@ -210,79 +211,92 @@ impl Experiment<'_> {
     }
 }
 
-fn readback(slot: &Value, expected: u64) -> AnyhowResult<Uuid> {
-    ensure!(
-        slot.as_array().is_some_and(|r| r.len() == 3) && slot[0] == expected,
-        "Missing process slot"
-    );
-    Ok(Uuid::parse_str(
-        slot[1].as_str().context("No run identity")?,
-    )?)
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Process<'a> {
+    pid: i32,
+    readback: Vec<Slot>,
+    #[serde(borrow)]
+    executable_sha256: Fingerprint<'a>,
+    #[serde(rename = "stdout_sha256")]
+    _stdout: Fingerprint<'a>,
+    #[serde(rename = "stderr_sha256")]
+    _stderr: Fingerprint<'a>,
+    exit: i32,
+    process: ProcessFacts,
+    state: TerminalState,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Sessions<'a> {
+    #[serde(borrow)]
+    original: Process<'a>,
+    aborted: Process<'a>,
+    recovered: Process<'a>,
 }
 
 /// Only the original binary may recover the unconfirmed run. A normal exit 6 is not a signal.
 pub(in crate::verify) fn verify(record: &Value, host: &str) -> AnyhowResult<()> {
-    let rows = &record["processes"];
-    for stage in [Stage::Original, Stage::Aborted, Stage::Recovered] {
-        let item = &rows[stage.name()];
-        let process = ProcessFacts::deserialize(&item["process"])?;
+    u64::deserialize(&record["db_device"])?;
+    ensure!(
+        u64::deserialize(&record["db_inode"])? > 0
+            && is_sha256(host)
+            && ["config_sha256", "validator_sha256", "cargo_events_sha256"]
+                .iter()
+                .all(|&k| evidence::valid_hash(&record[k])),
+        "Missing lifecycle inputs"
+    );
+    let rows = Sessions::deserialize(&record["processes"])?;
+    for (stage, item) in [
+        (Stage::Original, &rows.original),
+        (Stage::Aborted, &rows.aborted),
+        (Stage::Recovered, &rows.recovered),
+    ] {
+        let executable = <&str>::from(item.executable_sha256);
         let (policy, state, code) = if stage == Stage::Aborted {
             ensure!(
-                item["executable_sha256"] != host
-                    && evidence::valid_hash(&item["executable_sha256"])
-                    && process.termination_signal == Some(libc::SIGABRT),
+                executable != host && item.process.termination_signal == Some(libc::SIGABRT),
                 "Missing real SIGABRT"
             );
             (ExitPolicy::Command, TerminalState::Failed, -libc::SIGABRT)
         } else {
-            ensure!(
-                item["executable_sha256"] == host,
-                "Ordinary host was substituted"
-            );
+            ensure!(executable == host, "Ordinary host was substituted");
             (ExitPolicy::Service, TerminalState::Passed, 0)
         };
         ensure!(
-            item["exit"] == code
-                && process.exit_code == Some(code)
-                && process.verdict(policy)? == state
-                && item["state"] == json!(state)
-                && item["pid"].as_u64().is_some_and(|p| p > 1)
-                && evidence::valid_hash(&item["stdout_sha256"])
-                && evidence::valid_hash(&item["stderr_sha256"]),
+            item.exit == code
+                && item.process.exit_code == Some(code)
+                && item.process.verdict(policy)? == state
+                && item.state == state
+                && item.pid > 1,
             "Wrong termination during {}",
             stage.name()
         );
     }
-    let original = &rows["original"]["readback"];
-    let fault = &rows["aborted"]["readback"];
-    let after = &rows["recovered"]["readback"];
-    let first = readback(&original[0], 0)?;
-    let aborted = readback(&fault[0], 0)?;
-    let recovered = readback(&after[0], 0)?;
+    // A zero publication count is sealed. An interrupted predecessor has no watermark.
+    let (
+        [Slot(0, first, None)],
+        [Slot(0, fault, None), Slot(1, prior, Some(_))],
+        [Slot(0, recovered, None), Slot(1, unconfirmed, None)],
+    ) = (
+        rows.original.readback.as_slice(),
+        rows.aborted.readback.as_slice(),
+        rows.recovered.readback.as_slice(),
+    )
+    else {
+        anyhow::bail!("Unexpected lifecycle journal rotation")
+    };
     ensure!(
-        original.as_array().is_some_and(|v| v.len() == 1)
-            && fault.as_array().is_some_and(|v| v.len() == 2)
-            && after.as_array().is_some_and(|v| v.len() == 2)
-            && original[0][2].is_null()
-            && fault[0][2].is_null()
-            && after[0][2].is_null()
-            && readback(&fault[1], 1)? == first
-            && fault[1][2].is_u64()
-            && readback(&after[1], 1)? == aborted
-            && after[1][2].is_null()
-            && first != aborted
+        first == prior
+            && fault == unconfirmed
+            && first != fault
             && first != recovered
-            && aborted != recovered
-            && record["db_inode"].as_u64().is_some_and(|n| n > 0)
-            && record["original_exit"]["outcome"] == "clean"
-            && record["original_exit"]["run_id"] == first.to_string()
-            && record["final_exit"]["outcome"] == "clean"
-            && record["final_exit"]["run_id"] == recovered.to_string()
-            && evidence::valid_hash(&record["validator_sha256"])
-            && evidence::valid_hash(&record["cargo_events_sha256"]),
+            && fault != recovered,
         "Unconfirmed process run lost or incorrectly sealed"
     );
-    Ok(())
+    Retirement::deserialize(&record["original_exit"])?.verify(*first)?;
+    Retirement::deserialize(&record["final_exit"])?.verify(*recovered)
 }
 
 pub(super) fn exercise(
@@ -329,10 +343,8 @@ pub(super) fn exercise(
     let path = dir.join(CLEAN_EXIT);
     let original = experiment.observe(&budget, Stage::Original, host)?;
     let exit: Value = read_json(&path)?;
-    ensure!(
-        exit["outcome"] == "clean" && exit["run_id"] == original["readback"][0][1],
-        "Original host did not seal the right run"
-    );
+    let Slot(_, first, _) = Slot::deserialize(&original["readback"][0])?;
+    Retirement::deserialize(&exit)?.verify(first)?;
     let sha = digest(&path)?;
     let aborted = experiment.observe(&budget, Stage::Aborted, &fault.path)?;
     ensure!(
@@ -356,4 +368,65 @@ pub(super) fn exercise(
     verify(&report, &host_sha)?;
     budget.check_active()?;
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::verify;
+    use anyhow::{Context, Result as AnyhowResult};
+    use serde_json::json;
+    use uuid::Uuid;
+
+    #[test]
+    fn a_signal_cannot_seal_an_aborted_run_or_supply_another_retirement() -> AnyhowResult<()> {
+        let host = "a".repeat(64);
+        let hash = "b".repeat(64);
+        let [first, fault, last] = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+        let command = |pid: u32, abort: bool, readback| {
+            let code = if abort { -libc::SIGABRT } else { 0 };
+            json!({"pid":pid,"readback":readback,"executable_sha256":if abort { &hash } else { &host },
+                "exit":code,"stdout_sha256":hash,"stderr_sha256":hash,"state":if abort {"FAILED"} else {"PASSED"},
+                "process":{"exit_code":code,"term_sent":!abort,"kill_sent":false,"runner_error":null,
+                    "cleanup_error":null,"environment_stop":null,"termination_signal":abort.then_some(libc::SIGABRT),
+                    "external_signal":null,"unretired_group_members_after_leader_exit":[]}})
+        };
+        let record = json!({"db_inode":9,"db_device":8,"config_sha256":hash,"validator_sha256":hash,
+            "cargo_events_sha256":hash,
+            "original_exit":{"run_id":first,"outcome":"clean","deliveries":null},
+            "final_exit":{"run_id":last,"outcome":"clean","deliveries":{"captured":1,
+                "applied_locally":1,"broker_acknowledged":0,"transport_flushed":0,
+                "not_applicable":0,"rejected":0,"unconfirmed":0}},
+            "processes":{
+                "original":command(101,false,json!([[0,first,null]])),
+                "aborted":command(102,true,json!([[0,fault,null],[1,first,0]])),
+                "recovered":command(103,false,json!([[0,last,null],[1,fault,null]]))}});
+        verify(&record, &host)?;
+        let mut accepted = Vec::new();
+        for (field, value) in [
+            ("/final_exit/run_id", json!(fault)),
+            ("/final_exit/deliveries/unconfirmed", json!(1)),
+            ("/original_exit/deliveries", json!([])),
+            ("/processes/aborted/exit", json!(6)),
+            ("/processes/aborted/readback/1/2", json!(null)),
+            ("/processes/recovered/readback/1/2", json!(0)),
+            (
+                "/processes/recovered/readback/1/1",
+                json!(fault.simple().to_string()),
+            ),
+            ("/processes/original/pid", json!(u64::MAX)),
+            ("/db_device", json!(null)),
+            ("/config_sha256", json!(null)),
+        ] {
+            let mut changed = record.clone();
+            *changed.pointer_mut(field).context("No abort field")? = value;
+            if verify(&changed, &host).is_ok() {
+                accepted.push(field);
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "Accepted unrelated process facts: {accepted:?}"
+        );
+        Ok(())
+    }
 }

@@ -1,11 +1,13 @@
 //! A single owned loopback Mosquitto instance on the local Docker engine.
 use super::{
     evidence::decode,
-    execution::{CommandSpec, RunContext},
+    execution::{CommandSpec, ProcessOutcome, RunContext},
+    terminal::{ExitPolicy, TerminalState},
 };
 use crate::build_artifacts::is_sha256;
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     cell::Cell,
     collections::BTreeSet,
@@ -99,12 +101,13 @@ impl Broker {
         Ok(local)
     }
 
-    fn command(
+    /// Retain the two observed streams until the caller selects its exit policy.
+    fn invoke(
         &self,
         run: &RunContext,
         args: &[&str],
         seconds: u64,
-    ) -> AnyhowResult<(String, String)> {
+    ) -> AnyhowResult<ProcessOutcome> {
         let next = self
             .sequence
             .get()
@@ -116,7 +119,16 @@ impl Broker {
             .env("HOME", &self.work)
             .args(["--host", &self.endpoint])
             .args(args);
-        let raw = spec.run(run, &self.work.join(format!("container-{next}")), &[])?;
+        spec.run(run, &self.work.join(format!("container-{next}")), &[])
+    }
+
+    fn command(
+        &self,
+        run: &RunContext,
+        args: &[&str],
+        seconds: u64,
+    ) -> AnyhowResult<(String, String)> {
+        let raw = self.invoke(run, args, seconds)?;
         raw.require_success()?;
         Ok((
             fs::read_to_string(raw.log.context("Missing broker response")?.path)?,
@@ -279,7 +291,7 @@ impl Session<'_> {
         let budget = run.bounded(Duration::from_secs(5))?;
         loop {
             budget.check_active()?;
-            let result = self.owner.command(
+            let result = self.owner.invoke(
                 &budget,
                 &[
                     "exec",
@@ -294,14 +306,11 @@ impl Session<'_> {
                     "-n",
                 ],
                 5,
-            );
-            match result {
-                Ok(_) => return Ok(()),
-                Err(error) if error.to_string().contains("Connection refused") => {
-                    thread::sleep(Duration::from_millis(100))
-                }
-                Err(error) => return Err(error),
+            )?;
+            if !publish_refused(&result)? {
+                return result.require_success();
             }
+            thread::sleep(Duration::from_millis(100));
         }
     }
 
@@ -348,6 +357,22 @@ impl Session<'_> {
     }
 }
 
+/// mosquitto_pub reports a refused loopback connection on stderr without a protocol code.
+/// Match the entire sealed stream, never a substring in the Docker client's diagnostics.
+fn publish_refused(result: &ProcessOutcome) -> AnyhowResult<bool> {
+    const REFUSAL: &[u8] = b"Error: Connection refused\n";
+    ensure!(
+        result.facts.verdict(ExitPolicy::Command)? == result.state,
+        "Inconsistent broker readiness terminal"
+    );
+    Ok(result.state == TerminalState::Failed
+        && result.facts.exit_code == Some(1)
+        && result.log.as_ref().is_some_and(|log| log.bytes == 0)
+        && result.stderr.as_ref().is_some_and(|log| {
+            log.bytes == REFUSAL.len() as u64 && log.sha256 == hex::encode(Sha256::digest(REFUSAL))
+        }))
+}
+
 /// Both pinned Mosquitto clients print stable scalar fields, even though their JSON
 /// format encodes the retain flag differently. The payload remains lossless hex.
 fn sdk_packets(raw: &str, topic: &str) -> AnyhowResult<Vec<Value>> {
@@ -387,8 +412,38 @@ fn sdk_packets(raw: &str, topic: &str) -> AnyhowResult<Vec<Value>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{sdk_packets, SDK_SAMPLE};
+    use super::{publish_refused, sdk_packets, CommandSpec, RunContext, SDK_SAMPLE};
     use anyhow::Result as AnyhowResult;
+    use std::time::Duration;
+
+    #[test]
+    fn only_the_exact_mosquitto_refusal_may_retry() -> AnyhowResult<()> {
+        let dir = tempfile::tempdir()?;
+        let cwd = dir.path().canonicalize()?;
+        let run = RunContext::install()?;
+        for (index, (script, retry)) in [
+            ("echo 'Error: Connection refused' >&2; exit 1", true),
+            ("echo 'Error: Bad file descriptor' >&2; exit 1", false),
+            ("echo 'Error: Connection refused' >&2; exit 125", false),
+            ("echo 'Error: Connection refused'; exit 1", false),
+            ("echo 'docker: Connection refused' >&2; exit 1", false),
+            (
+                "echo 'Error: Connection refused' >&2; echo data; exit 1",
+                false,
+            ),
+            ("exit 0", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut cmd = CommandSpec::tool("sh", &cwd, Duration::from_secs(5))?;
+            cmd.command().args(["-c", script]);
+            let result = cmd.run(&run, &cwd.join(format!("client-{index}")), &[])?;
+            assert_eq!(publish_refused(&result)?, retry, "{script}");
+        }
+        dir.close()?;
+        Ok(())
+    }
 
     #[test]
     fn supported_client_fields_require_fresh_qos_one_packets() -> AnyhowResult<()> {

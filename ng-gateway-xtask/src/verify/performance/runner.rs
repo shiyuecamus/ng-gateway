@@ -3,9 +3,10 @@ use crate::{
     verify::{
         checkout,
         evidence::read_json,
-        execution::{storage::Scratch, Interrupted, RunContext},
+        execution::{storage::Scratch, RunContext},
         receipts,
         release::inputs::Inputs,
+        terminal::TerminalState,
     },
     workspace_root,
 };
@@ -110,15 +111,8 @@ pub(in crate::verify) fn failure(
     mode: &str,
     error: &AnyhowError,
 ) -> AnyhowResult<()> {
-    let signal = error.downcast_ref::<Interrupted>().map(|s| s.0);
+    let (state, signal) = TerminalState::failure(error);
     let reason = format!("{error:#}");
-    let state = if signal.is_some() {
-        "INTERRUPTED"
-    } else if reason.contains("ENVIRONMENT_DECLARED_OPERATION_TIMEOUT") {
-        "ENVIRONMENT_STOP"
-    } else {
-        "FAILED"
-    };
     publish(
         path,
         &json!({"schema_version":2,"state":state,"domain":domain,"suite":mode,"coverage":"incomplete",

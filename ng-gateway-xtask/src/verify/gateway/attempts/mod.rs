@@ -3,8 +3,9 @@ use super::{
     reference::{Scope, Shape},
     Role,
 };
-use crate::verify::{evidence::valid_hash, Comparison};
+use crate::verify::{evidence::Fingerprint, terminal::TerminalState, Comparison};
 use anyhow::{ensure, Context, Result as AnyhowResult};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
@@ -83,13 +84,8 @@ impl Budget {
     fn check(&mut self, value: &Value) -> AnyhowResult<()> {
         for field in ["dirty_sha256", "broker_sha256", "ingress_sha256"] {
             ensure!(
-                valid_hash(&value[field])
-                    && self.digests.insert(
-                        value[field]
-                            .as_str()
-                            .context("Missing raw trace")?
-                            .to_owned()
-                    ),
+                self.digests
+                    .insert(<&str>::from(Fingerprint::try_from(&value[field])?).to_owned()),
                 "Reused original dirty observation: {field}"
             );
         }
@@ -122,6 +118,8 @@ pub(super) fn collect(
         let mut attempt = 1;
         loop {
             let mut results = json!({});
+            let mut passed = true;
+            let mut candidate_ok = false;
             for role in order {
                 let ticket = Attempt {
                     shape,
@@ -130,17 +128,24 @@ pub(super) fn collect(
                     role,
                 };
                 let value = read(ticket).with_context(|| format!("Observe {}", ticket.name()))?;
-                if value["state"] == "PASSED" {
+                let success = TerminalState::deserialize(&value["state"])? == TerminalState::Passed;
+                if success {
+                    ensure!(
+                        i32::deserialize(&value["exit_code"])? == 0,
+                        "Contradictory dirty observation for {role:?}"
+                    );
                     budget.check(&value)?;
                 }
+                if role == Role::Candidate {
+                    candidate_ok = success;
+                }
+                passed &= success;
                 results[role.name()] = value;
             }
             let original = &results["baseline"];
             let candidate = &results["candidate"];
             if let Some(allowed) = cause.filter(|condition| {
-                condition.admitted(original)
-                    && candidate["state"] == "PASSED"
-                    && budget.used < PAIRS
+                condition.admitted(original) && candidate_ok && budget.used < PAIRS
             }) {
                 let entry = json!({"pair":pair,"attempt":attempt,"order":order,"baseline":original,"candidate":candidate});
                 if let Some(previous) = recorded {
@@ -154,7 +159,6 @@ pub(super) fn collect(
                 attempt += 1;
                 continue;
             }
-            let passed = order.iter().all(|r| results[r.name()]["state"] == "PASSED");
             pairs.push(json!({"pair":pair,"order":order,"attempt":attempt,"results":results}));
             if !passed {
                 break 'pairs;

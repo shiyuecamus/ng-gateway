@@ -1,9 +1,10 @@
 //! Build an isolated Linux service lab and authenticate each actual systemd user manager result.
+use self::observation::Observation;
 use super::super::{
     abi::digest,
     checkout,
     docker::Engine,
-    evidence::{read_json, valid_hash},
+    evidence::read_json,
     execution::{build_jobs, CommandSpec, ProcessOutcome, RunContext},
     machine,
     peer::Peer,
@@ -27,19 +28,27 @@ use std::{
 };
 use uuid::Uuid;
 
+mod observation;
+
 const HOST: &str = "ng-gateway-bin";
 const XML: &str = "xmllint";
 const UNIT: &str = "ng-gateway.service";
 const PROBE: &str = "ng-gateway-verification-peer";
 const SERVICE_FILE: &str = "deploy/linux/systemd/ng-gateway.service";
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Ord, PartialOrd)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Ord, PartialOrd)]
+#[serde(variant_identifier, rename_all = "kebab-case")]
 pub(in crate::verify) enum Scenario {
     Lifecycle,
     Watchdog,
     StartupDeadline,
     ShutdownDeadline,
+}
+
+impl serde::Serialize for Scenario {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
 }
 impl Scenario {
     pub(in crate::verify) const ALL: [Self; 4] = [
@@ -270,165 +279,6 @@ fn prepare_guest(
     Ok(output)
 }
 
-/// systemctl show emits unsigned decimal strings, including zero for inactive units.
-fn status_number(item: &Value, field: &str) -> AnyhowResult<u64> {
-    let raw = item[field]
-        .as_str()
-        .with_context(|| format!("Missing systemd property {field}"))?;
-    ensure!(
-        !raw.is_empty()
-            && (raw == "0" || !raw.starts_with('0'))
-            && raw.bytes().all(|b| b.is_ascii_digit()),
-        "Invalid systemd property {field}"
-    );
-    Ok(raw.parse()?)
-}
-
-fn check_properties(item: &Value, name: &str) -> AnyhowResult<()> {
-    ensure!(
-        item["Type"] == "notify"
-            && item["NotifyAccess"] == "main"
-            && item["Description"] == name
-            && item["WatchdogUSec"] == "30s"
-            && item["TimeoutStartUSec"] == "1min 30s"
-            && item["TimeoutStopUSec"] == "1min 30s"
-            && item["KillMode"] == "mixed",
-        "Wrong effective service policy"
-    );
-    Ok(())
-}
-
-/// Actual SQLite lifecycle records are triples. A UUID is always present even
-/// when an interrupted publisher never sealed its forwarding watermark.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
-#[serde(try_from = "String")]
-pub(super) struct RunId(Uuid);
-
-impl TryFrom<String> for RunId {
-    type Error = AnyhowError;
-    fn try_from(value: String) -> AnyhowResult<Self> {
-        let id = Uuid::parse_str(&value)?;
-        ensure!(
-            id.get_version_num() == 4 && id.to_string() == value,
-            "Invalid canonical service run identity"
-        );
-        Ok(Self(id))
-    }
-}
-
-#[derive(Deserialize)]
-struct Slot(u8, RunId, Option<u64>);
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Drain {
-    captured: u64,
-    broker_acknowledged: u64,
-    transport_flushed: u64,
-    applied_locally: u64,
-    not_applicable: u64,
-    rejected: u64,
-    unconfirmed: u64,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Exit {
-    Clean,
-    Failed,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Retirement {
-    run_id: RunId,
-    outcome: Exit,
-    #[serde(deserialize_with = "Option::deserialize")]
-    deliveries: Option<Drain>,
-}
-
-impl Retirement {
-    fn verify(&self, run: RunId) -> AnyhowResult<()> {
-        ensure!(
-            matches!(self.outcome, Exit::Clean) && self.run_id == run,
-            "Missing clean retirement of the recovered process"
-        );
-        if let Some(ledger) = &self.deliveries {
-            let accounted = [
-                ledger.broker_acknowledged,
-                ledger.transport_flushed,
-                ledger.applied_locally,
-                ledger.not_applicable,
-            ]
-            .into_iter()
-            .try_fold(0u64, u64::checked_add)
-            .context("Delivery count overflow")?;
-            ensure!(
-                ledger.captured == accounted && ledger.unconfirmed == 0 && ledger.rejected == 0,
-                "Service delivery drain was incomplete"
-            );
-        }
-        Ok(())
-    }
-}
-
-impl Scenario {
-    fn runs(self, record: &Value) -> AnyhowResult<(RunId, Option<RunId>)> {
-        let [Slot(0, first, wakes)] = <[Slot; 1]>::deserialize(&record["original_rows"])? else {
-            anyhow::bail!("Wrong original SQLite service slot")
-        };
-        ensure!(
-            record["database_inode"].as_u64().is_some_and(|n| n > 0)
-                && record["database_device"].is_u64(),
-            "Missing service device or inode"
-        );
-        if self == Self::StartupDeadline {
-            ensure!(
-                [
-                    "rows",
-                    "exit_receipt",
-                    "retirement",
-                    "replacement",
-                    "prior_run"
-                ]
-                .iter()
-                .all(|k| record.get(*k).is_none()),
-                "Startup timeout cannot claim a replacement or clean retirement"
-            );
-            return Ok((first, None));
-        }
-        let [Slot(0, active, None), Slot(1, previous, None)] =
-            <[Slot; 2]>::deserialize(&record["rows"])?
-        else {
-            anyhow::bail!("Expected exactly two unsealed SQLite service slots")
-        };
-        ensure!(
-            wakes.is_none() && first == previous && active != previous,
-            "Wrong service run rotation"
-        );
-        let receipt = match self {
-            Self::Lifecycle | Self::Watchdog => {
-                ensure!(
-                    record.get("retirement").is_none()
-                        && RunId::deserialize(&record["prior_run"])? == first,
-                    "Unbound prior run or unexpected recovery record"
-                );
-                &record["exit_receipt"]
-            }
-            Self::ShutdownDeadline => {
-                ensure!(
-                    record.get("exit_receipt").is_none() && record.get("prior_run").is_none(),
-                    "Conflicting shutdown retirement"
-                );
-                &record["retirement"]
-            }
-            Self::StartupDeadline => anyhow::bail!("Unexpected recovery for startup deadline"),
-        };
-        Retirement::deserialize(receipt)?.verify(active)?;
-        Ok((first, Some(active)))
-    }
-}
-
 /// The user manager returns a version. The CLI may wrap that exact package
 /// version in parentheses after a shorter release identifier.
 fn manager_version(line: &str, manager: &str) -> bool {
@@ -446,159 +296,6 @@ fn manager_version(line: &str, manager: &str) -> bool {
         && manager
             .strip_prefix(release)
             .is_some_and(|suffix| !suffix.starts_with(|c: char| c.is_ascii_digit()))
-}
-
-fn inspect(
-    scenario: Scenario,
-    record: &Value,
-    files: &BTreeMap<String, String>,
-    user: u32,
-    manager: &str,
-) -> AnyhowResult<(RunId, Option<RunId>)> {
-    let key = record["invocation"]
-        .as_str()
-        .context("Missing service identity")?;
-    let id = Uuid::parse_str(key)?;
-    let name = format!("ng-lifecycle-{key}.service");
-    let recovery = format!("ng-lifecycle-recovery-{key}.service");
-    ensure!(
-        id.get_version_num() == 4
-            && id.simple().to_string() == key
-            && record["case"] == scenario.name()
-            && record["uid"] == user
-            && user > 0
-            && record["service"] == name
-            && record["retired"] == json!([name, recovery])
-            && record["manager"]
-                .as_str()
-                .is_some_and(|line| manager_version(line, manager)),
-        "Service executed on a different platform, user or unit"
-    );
-    for (name, claim) in [
-        (HOST, "host_sha256"),
-        (XML, "validator_sha256"),
-        (UNIT, "unit_sha256"),
-        ("runner", "runner_sha256"),
-    ] {
-        ensure!(
-            valid_hash(&record[claim]) && files.get(name).is_some_and(|sha| record[claim] == *sha),
-            "Unbound systemd result for {}",
-            scenario.name()
-        );
-    }
-    let generations = scenario.runs(record)?;
-    let current = |item: &Value| -> AnyhowResult<u32> {
-        let pid = u32::try_from(status_number(item, "MainPID")?)?;
-        ensure!(pid > 1, "No actual service owner");
-        Ok(pid)
-    };
-    let props = &record["properties"];
-    ensure!(
-        props["Type"] == "notify"
-            && props["NotifyAccess"] == "main"
-            && props["Restart"] == "on-failure"
-            && props["WatchdogSec"] == "30s"
-            && props["TimeoutStartSec"] == "90s"
-            && props["TimeoutStopSec"] == "90s"
-            && props["KillMode"] == "mixed"
-            && props["RestartSec"] == "2",
-        "Unexpected original unit"
-    );
-    match scenario {
-        Scenario::Lifecycle | Scenario::Watchdog => {
-            let first = &record["first"];
-            let pulse = &record["subsequent_pulse"];
-            let restarted = &record["restarted"];
-            let tick = |state: &Value| status_number(state, "WatchdogTimestampMonotonic");
-            ensure!(
-                restarted["NRestarts"] == "1" && tick(pulse)? > tick(first)?,
-                "Missing watchdog pulse or clean restart"
-            );
-            for item in [first, pulse, restarted] {
-                check_properties(item, &name)?;
-                ensure!(
-                    item["ActiveState"] == "active"
-                        && item["SubState"] == "running"
-                        && item["Restart"] == "on-failure",
-                    "Incorrect installed service"
-                );
-            }
-            ensure!(
-                current(first)? == current(pulse)?
-                    && current(first)? != current(restarted)?
-                    && first["NRestarts"] == "0"
-                    && pulse["NRestarts"] == "0"
-                    && ["VmRSS", "VmSize", "VmStk", "VmHWM"]
-                        .iter()
-                        .all(|&kind| record["process"]["memory"][kind]
-                            .as_str()
-                            .and_then(|s| s.strip_suffix(" kB"))
-                            .is_some_and(|v| v.parse::<u64>().is_ok_and(|n| n > 0)))
-                    && record["process"]["threads"]
-                        .as_object()
-                        .is_some_and(|r| !r.is_empty()
-                            && r.iter().all(|(name, n)| !name.trim().is_empty()
-                                && n.as_u64().is_some_and(|v| v > 0))),
-                "Reused or unobserved service process"
-            );
-            if scenario == Scenario::Watchdog {
-                check_properties(&record["watchdog_failure"], &name)?;
-                ensure!(
-                    record["interruption"] == "SIGSTOP"
-                        && record["watchdog_failure"]["Result"] == "watchdog",
-                    "Missing watchdog expiry"
-                );
-            } else {
-                ensure!(
-                    record["interruption"] == "SIGKILL"
-                        && record.get("watchdog_failure") == Some(&Value::Null),
-                    "Unexpected service interruption"
-                );
-            }
-        }
-        Scenario::StartupDeadline | Scenario::ShutdownDeadline => {
-            check_properties(&record["owner"], &name)?;
-            check_properties(&record["deadline"], &name)?;
-            let pid = current(&record["owner"])?;
-            ensure!(
-                record["deadline"]["ActiveState"] == "failed"
-                    && record["deadline"]["Restart"] == "no"
-                    && record["deadline"]["Result"] == "timeout"
-                    && record["seconds"]
-                        .as_f64()
-                        .is_some_and(|n| (89.0..=105.0).contains(&n)),
-                "Different termination policy"
-            );
-            if scenario == Scenario::StartupDeadline {
-                ensure!(
-                    record["owner"]["ActiveState"] == "activating"
-                        && record["unforwarded_notifications"]
-                            .as_array()
-                            .is_some_and(|events| events.iter().any(|event| event
-                                .as_str()
-                                .is_some_and(|s| s.lines().any(|l| l == "READY=1")))),
-                    "No isolated READY notification"
-                );
-            } else {
-                let ignored = u64::from_str_radix(
-                    record["ignored_signals"]
-                        .as_str()
-                        .context("No signal mask")?,
-                    16,
-                )?;
-                check_properties(&record["replacement"], &recovery)?;
-                ensure!(
-                    record["owner"]["ActiveState"] == "active"
-                        && status_number(&record["deadline"], "ExecMainStatus")?
-                            == u64::try_from(libc::SIGKILL)?
-                        && current(&record["replacement"])? != pid
-                        && ignored & (1 << (libc::SIGPIPE - 1)) != 0,
-                    "No interrupted shutdown"
-                );
-            }
-        }
-    }
-    Ok(generations)
 }
 
 /// The workstation's binaries are the service inputs only for a local Linux run.
@@ -620,11 +317,18 @@ struct ServiceCase {
     sha256: String,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum Execution {
+    Local,
+    LinuxGuest,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Report {
-    execution: String,
-    target: String,
+    execution: Execution,
+    target: Target,
     uid: u32,
     manager: String,
     files: BTreeMap<String, String>,
@@ -637,10 +341,8 @@ struct Report {
 impl Report {
     fn selection(&self, root: &Path, installation: Installation<'_>) -> AnyhowResult<()> {
         let files = &self.files;
-        let target = Target::LINUX
-            .into_iter()
-            .find(|t| self.target == t.triple())
-            .context("Unsupported systemd target")?;
+        let target = self.target;
+        ensure!(target.linux(), "Unsupported systemd target");
         ensure!(
             files.len() == 4
                 && files.get(HOST) == Some(&self.host_sha256)
@@ -670,18 +372,18 @@ impl Report {
 }
 
 impl Manager<'_> {
-    fn mode(self) -> &'static str {
+    fn mode(self) -> Execution {
         match self {
-            Self::Local(_) => "local",
-            Self::Guest(_) => "linux-guest",
+            Self::Local(_) => Execution::Local,
+            Self::Guest(_) => Execution::LinuxGuest,
         }
     }
-    fn invocation(self, argv: &[String]) -> AnyhowResult<()> {
+    fn invocation(self, command: &ProcessOutcome) -> AnyhowResult<()> {
         let executable = |path: &str, expected: &str| {
             let path = Path::new(path);
             path.is_absolute() && path.file_name().is_some_and(|name| name == expected)
         };
-        let (runner, action) = match (self, argv) {
+        let (runner, action) = match (self, command.argv.as_slice()) {
             (Self::Local(_), [runner, action]) => (runner, action),
             (Self::Guest(selected), [tool, launch, selector, guest, runner, action])
                 if executable(tool, "orbctl")
@@ -692,12 +394,14 @@ impl Manager<'_> {
                 (runner, action)
             }
             _ => anyhow::bail!(
-                "Wrong service command or selected machine for {}",
+                "Wrong service command or selected machine for {:?}",
                 self.mode()
             ),
         };
         ensure!(
-            executable(runner, PROBE) && action == "systemd",
+            executable(runner, PROBE)
+                && Path::new(runner) == command.cwd.join(PROBE)
+                && action == "systemd",
             "Wrong systemd runner"
         );
         Ok(())
@@ -714,6 +418,7 @@ pub(in crate::verify) fn verify(
     let mut seen = BTreeSet::new();
     let mut runs = BTreeSet::new();
     let mut invocation = None;
+    let mut previous_end = 0;
     for scenario in Scenario::ALL {
         let item = report
             .cases
@@ -721,8 +426,13 @@ pub(in crate::verify) fn verify(
             .context("Missing systemd case")?;
         let details = &item.observed;
         let command = &item.command;
-        command.confirmed_exit(Path::new(scenario.name()), ExitPolicy::Command)?;
-        installation.owner.invocation(&command.argv)?;
+        let duration = command.confirmed_exit(Path::new(scenario.name()), ExitPolicy::Command)?;
+        ensure!(
+            command.monotonic_ns.start >= previous_end,
+            "Reused or overlapping systemd processes"
+        );
+        previous_end = command.monotonic_ns.end;
+        installation.owner.invocation(command)?;
         ensure!(
             invocation
                 .replace(command.argv.as_slice())
@@ -740,17 +450,7 @@ pub(in crate::verify) fn verify(
             "Systemd readback differs from the original {} process bytes",
             scenario.name()
         );
-        ensure!(
-            details["manager"] == item.manager
-                && seen.insert(
-                    details["invocation"]
-                        .as_str()
-                        .context("No observed manager invocation")?
-                ),
-            "Repeated or unrelated systemd terminal for {}",
-            scenario.name()
-        );
-        let (original, resumed) = inspect(
+        let observed = Observation::read(
             scenario,
             details,
             &report.files,
@@ -758,7 +458,14 @@ pub(in crate::verify) fn verify(
             &report.manager,
         )?;
         ensure!(
-            runs.insert(original) && resumed.is_none_or(|run| runs.insert(run)),
+            observed.manager == item.manager
+                && seen.insert(observed.invocation)
+                && observed.deadline.is_none_or(|elapsed| elapsed <= duration),
+            "Repeated or unrelated systemd terminal for {}",
+            scenario.name()
+        );
+        ensure!(
+            runs.insert(observed.first) && observed.resumed.is_none_or(|run| runs.insert(run)),
             "Reused service generation"
         );
     }
@@ -831,7 +538,7 @@ fn measure(
     let files = identities()?;
     let mut cases = BTreeMap::new();
     for scenario in Scenario::ALL {
-        let id = Uuid::new_v4().simple().to_string();
+        let id = Uuid::new_v4();
         let selected = dir.join(PROBE);
         let mut spec = match owner {
             Manager::Local(_) => CommandSpec::new(&selected, dir, Duration::from_secs(420))?,
@@ -840,7 +547,8 @@ fn measure(
             }
         };
         spec.command().arg("systemd");
-        let request = json!({"id":id,"case":scenario,"uid":user,"files":files});
+        let request =
+            json!({"id":id.simple().to_string(),"case":scenario,"uid":user,"files":files});
         let outcome = spec.run(
             run,
             &work.join(scenario.name()),
@@ -849,20 +557,18 @@ fn measure(
         outcome.require_success()?;
         let stem = work.join(scenario.name());
         outcome.confirmed_exit(Path::new(scenario.name()), ExitPolicy::Command)?;
-        owner.invocation(&outcome.argv)?;
+        owner.invocation(&outcome)?;
         let (log, _) = outcome.original_logs(&stem)?;
         let record: Value = read_json(&log.path)?;
+        let observed = Observation::read(scenario, &record, &files, user, version)?;
         ensure!(
-            record["invocation"] == id
-                && digest(&log.path)? == log.sha256
-                && identities()? == files,
+            observed.invocation == id && digest(&log.path)? == log.sha256 && identities()? == files,
             "Replaced service case"
         );
-        inspect(scenario, &record, &files, user, version)?;
-        cases.insert(scenario.name(),json!({"observed":record,"manager":record["manager"],"command":outcome,"sha256":log.sha256}));
+        cases.insert(scenario,json!({"observed":record,"manager":observed.manager,"command":outcome,"sha256":log.sha256}));
     }
     Ok(
-        json!({"execution":owner.mode(),"cases":cases,"target":target.triple(),"uid":user,"manager":version,
+        json!({"execution":owner.mode(),"cases":cases,"target":target,"uid":user,"manager":version,
         "host_sha256":files[HOST],"unit_sha256":files[UNIT],"validator_sha256":files[XML],"files":files}),
     )
 }

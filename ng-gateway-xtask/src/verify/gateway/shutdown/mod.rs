@@ -2,15 +2,19 @@
 use super::{
     admission::{self, Counters},
     attempts::PAIRS,
+    observation::{Clock, State},
     samples, trials, Role,
 };
 use crate::verify::{
     abi::digest,
-    evidence::{decode, read_json, records, valid_hash},
+    evidence::{decode, read_json, records, valid_hash, Fingerprint},
     peers::modbus::VERSION,
-    terminal, Comparison,
+    system::Revision,
+    terminal::{self, TerminalState},
+    Comparison,
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -30,7 +34,7 @@ const FILES: [&str; 6] = [
 /// The input must have made actual progress before the specific teardown failure.
 pub(super) fn authenticate(root: &Path, dir: &Path, plan: &Value) -> AnyhowResult<Value> {
     ensure!(
-        plan["role"] == "baseline"
+        Role::deserialize(&plan["role"])? == Role::Baseline
             && plan["points"] == 10000
             && plan["channels"]
                 .as_array()
@@ -49,10 +53,10 @@ pub(super) fn authenticate(root: &Path, dir: &Path, plan: &Value) -> AnyhowResul
             .all(|&key| plan.get(key).is_none()),
         "The reference shutdown decision belongs to the registered zero-rule scale"
     );
-    let data = trials::read_terminal(root, dir, plan)
+    let (state, data) = trials::read_terminal(root, dir, plan)
         .context("The failed original role did not run the pinned physical input")?;
     ensure!(
-        data["state"] == "FAILED" && data["exit_code"] == 1,
+        state == TerminalState::Failed && data["exit_code"] == 1,
         "The failed original role did not run the pinned physical input"
     );
     let output = dir.join("output");
@@ -76,7 +80,7 @@ pub(super) fn authenticate(root: &Path, dir: &Path, plan: &Value) -> AnyhowResul
         .as_u64()
         .filter(|n| *n > 0)
         .context("Missing channel")?;
-    let active = &applied["current"];
+    Revision::channel(&applied["current"])?;
     ensure!(
         installed.len() == 10
             && installed
@@ -86,9 +90,6 @@ pub(super) fn authenticate(root: &Path, dir: &Path, plan: &Value) -> AnyhowResul
                 .collect::<BTreeSet<_>>()
                 .len()
                 == 10
-            && active["state"] == "active"
-            && trials::count(&active["appliedRevision"])? > 0
-            && active["appliedRevision"] == active["desiredRevision"]
             && valid_hash(&applied["workbook_sha256"])
             && applied["workbook_sha256"] == plan["channels"][0]["sha256"],
         "The failed original role did not admit the registered topology"
@@ -135,7 +136,7 @@ pub(super) fn authenticate(root: &Path, dir: &Path, plan: &Value) -> AnyhowResul
 fn failure(row: &Value) -> bool {
     let evidence = &row["observations_sha256"];
     let cycles = &row["collectors"];
-    row["state"] == "FAILED"
+    matches!(State::deserialize(&row["state"]), Ok(State::Failed))
         && row["exit_code"] == 1
         && row["detail"] == FAILURE
         && cycles["success"].as_u64().is_some_and(|n| n > 0)
@@ -152,21 +153,75 @@ fn failure(row: &Value) -> bool {
         && evidence["terminal.json"] == row["execution"]["terminal_sha256"]
 }
 
-pub(super) fn eligible(suite: Comparison, points: u32, old: &Value) -> bool {
-    if suite == Comparison::Lifecycle || points != 10_000 {
-        return false;
-    }
-    old["pairs"]
-        .as_array()
-        .and_then(|pairs| pairs.last())
-        .is_some_and(|row| {
-            let last = &row["measured"];
-            failure(&last["baseline"]) && last["candidate"]["state"] == "OBSERVED"
-        })
+#[derive(Default)]
+struct Windows<'a> {
+    end: u64,
+    terminals: BTreeSet<Fingerprint<'a>>,
+    traces: BTreeSet<Fingerprint<'a>>,
 }
 
-/// Authorize the restart from the original raw attempts, then verify its sealed projection on replay.
+impl<'a> Windows<'a> {
+    fn observe(&mut self, rows: &'a [Value], failure_at: Option<usize>) -> AnyhowResult<()> {
+        for (index, row) in rows.iter().enumerate() {
+            let roles = Role::order(index + 1);
+            ensure!(
+                row["pair"] == index + 1
+                    && <[Role; 2]>::deserialize(&row["order"])? == roles
+                    && row["measured"]
+                        .as_object()
+                        .is_some_and(|m| m.len() == roles.len()),
+                "Switched a role in the original shutdown remeasurement"
+            );
+            for role in roles {
+                let sample = &row["measured"][role.name()];
+                let stamp = Clock::deserialize(&sample["execution"])?;
+                ensure!(
+                    stamp.start_ns >= self.end
+                        && stamp.end_ns > stamp.start_ns
+                        && self.terminals.insert(stamp.terminal_sha256),
+                    "Overlapping or repeated shutdown attempt"
+                );
+                self.end = stamp.end_ns;
+                if failure_at == Some(index + 1) && role == Role::Baseline {
+                    ensure!(failure(sample), "Missing original failed role");
+                } else {
+                    ensure!(
+                        State::deserialize(&sample["state"])? == State::Observed
+                            && i32::deserialize(&sample["exit_code"])? == 0
+                            && self
+                                .traces
+                                .insert(Fingerprint::try_from(&sample["ingress_sha256"])?),
+                        "Unsuccessful or repeated zero-rule ingress trace"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn original(suite: Comparison, old: &'a Value) -> AnyhowResult<Self> {
+        let pairs = old["pairs"].as_array().context("Missing failed cohort")?;
+        ensure!(
+            suite != Comparison::Lifecycle
+                && old["points"] == 10_000
+                && (1..=PAIRS).contains(&pairs.len())
+                && old.get("rejected_reference_shutdown").is_none()
+                && <[Fingerprint<'_>; 1]>::deserialize(&old["workbook_sha256"]).is_ok(),
+            "Unregistered shutdown remeasurement"
+        );
+        let mut original = Self::default();
+        original.observe(pairs, Some(pairs.len()))?;
+        Ok(original)
+    }
+}
+
+pub(super) fn eligible(suite: Comparison, old: &Value) -> bool {
+    Windows::original(suite, old).is_ok()
+}
+
+/// Re-establish the original roster and the time boundary when the replacement has finished.
 pub(super) fn review(suite: Comparison, rejected: &Value, fresh: &Value) -> AnyhowResult<Value> {
+    let mut windows = Windows::original(suite, rejected)?;
     let old = rejected["pairs"]
         .as_array()
         .context("Missing failed cohort")?;
@@ -175,65 +230,10 @@ pub(super) fn review(suite: Comparison, rejected: &Value, fresh: &Value) -> Anyh
         .context("Missing replacement cohort")?;
     let books = &rejected["workbook_sha256"];
     ensure!(
-        eligible(suite, 10000, rejected)
-            && rejected["points"] == 10000
-            && fresh["points"] == 10000
-            && (1..=PAIRS).contains(&old.len())
-            && new.len() == PAIRS
-            && books == &fresh["workbook_sha256"]
-            && books
-                .as_array()
-                .is_some_and(|items| items.len() == 1 && valid_hash(&items[0])),
+        fresh["points"] == 10000 && new.len() == PAIRS && books == &fresh["workbook_sha256"],
         "The zero-rule receipt substituted or exceeded the original shutdown remeasurement"
     );
-    let mut prior = 0u64;
-    let mut terminals = BTreeSet::new();
-    let mut traces = BTreeSet::new();
-    for (first, cohort) in [(true, old), (false, new)] {
-        for (index, row) in cohort.iter().enumerate() {
-            let roles = Role::order(index + 1);
-            ensure!(
-                row["pair"] == index + 1
-                    && row["order"] == json!(roles)
-                    && row["measured"].as_object().is_some_and(|m| m.len() == 2),
-                "Switched a role in the original shutdown remeasurement"
-            );
-            for role in roles {
-                let sample = &row["measured"][role.name()];
-                let stamp = &sample["execution"];
-                let start = stamp["start_ns"]
-                    .as_u64()
-                    .context("Missing attempt start")?;
-                let end = stamp["end_ns"].as_u64().context("Missing attempt end")?;
-                ensure!(
-                    start >= prior
-                        && end > start
-                        && valid_hash(&stamp["terminal_sha256"])
-                        && terminals.insert(
-                            stamp["terminal_sha256"]
-                                .as_str()
-                                .context("Missing process digest")?
-                        ),
-                    "Overlapping or repeated shutdown attempt"
-                );
-                prior = end;
-                if first && index + 1 == old.len() && role == Role::Baseline {
-                    ensure!(failure(sample), "Missing original failed role");
-                } else {
-                    ensure!(
-                        sample["state"] == "OBSERVED"
-                            && valid_hash(&sample["ingress_sha256"])
-                            && traces.insert(
-                                sample["ingress_sha256"]
-                                    .as_str()
-                                    .context("Missing ingress trace")?
-                            ),
-                        "Unsuccessful or repeated zero-rule ingress trace"
-                    );
-                }
-            }
-        }
-    }
+    windows.observe(new, None)?;
     let result = json!({"schema_version":3,"failed_pair":old.len(),"points":10000,"workbook_sha256":books,
         "observed_pairs":rejected["observed_pairs"],"pair_medians":rejected["pair_medians"],"pairs":old});
     ensure!(

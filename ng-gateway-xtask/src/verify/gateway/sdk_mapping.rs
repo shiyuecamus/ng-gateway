@@ -21,10 +21,16 @@ const STAGES: [&str; 3] = ["compile_ns", "materialize_input_ns", "apply_ns"];
 const HEADER: &str = "points,trial,iteration,compile_ns,materialize_input_ns,apply_ns";
 const COUNT: usize = POINTS.len() * TRIALS as usize * ITERATIONS as usize;
 
-struct Matrix(Vec<[u64; 3]>);
+#[derive(Eq, PartialEq)]
+pub(super) struct Matrix(Vec<[u64; 3]>);
+
+pub(in crate::verify) struct Measurement {
+    pub(super) samples: Matrix,
+    pub(super) process: ProcessFacts,
+}
 
 impl Matrix {
-    fn read(path: &Path) -> AnyhowResult<Self> {
+    pub(super) fn read(path: &Path) -> AnyhowResult<Self> {
         let mut values = BTreeMap::new();
         records(path, |line, text| {
             if line == 1 {
@@ -53,7 +59,7 @@ impl Matrix {
         Ok(Self(values.into_values().collect()))
     }
 
-    fn inspect(&self) -> AnyhowResult<(Value, String)> {
+    pub(super) fn inspect(&self) -> AnyhowResult<(Value, String)> {
         ensure!(self.0.len() == COUNT, "Missing mapping iterations");
         let mut input = self.0.iter();
         let mut sha = Sha256::new();
@@ -93,12 +99,6 @@ impl Matrix {
     }
 }
 
-/// Historical input diagnostics retain only the original distribution projection.
-pub(super) fn summary(path: &Path) -> AnyhowResult<Value> {
-    let data = Matrix::read(path)?;
-    Ok(data.inspect()?.0)
-}
-
 pub(in crate::verify) fn capture(
     root: &Path,
     target: &Path,
@@ -136,7 +136,8 @@ pub(in crate::verify) fn capture(
     Ok(result)
 }
 
-pub(in crate::verify) fn verify(record: &Value) -> AnyhowResult<()> {
+pub(in crate::verify) fn verify(record: &Value) -> AnyhowResult<Measurement> {
+    let process = ProcessFacts::projection(&record["process"])?;
     ensure!(
         record["profile"] == "release"
             && record["program"] == BenchProgram::SdkMapping.name()
@@ -144,8 +145,7 @@ pub(in crate::verify) fn verify(record: &Value) -> AnyhowResult<()> {
             && ["artifact_sha256", "cargo_events_sha256", "terminal_sha256"]
                 .iter()
                 .all(|&key| valid_hash(&record[key]))
-            && ProcessFacts::deserialize(&record["process"])?.verdict(ExitPolicy::Command)?
-                == TerminalState::Passed,
+            && process.verdict(ExitPolicy::Command)? == TerminalState::Passed,
         "Unbound SDK mapping executable"
     );
     let samples = Matrix(Vec::<[u64; 3]>::deserialize(&record["stage_samples_ns"])?);
@@ -156,5 +156,5 @@ pub(in crate::verify) fn verify(record: &Value) -> AnyhowResult<()> {
             && record["trials"] == observed["trials"],
         "SDK mapping receipt does not match its iterations"
     );
-    Ok(())
+    Ok(Measurement { samples, process })
 }

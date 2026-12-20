@@ -1,8 +1,14 @@
 //! Regression matrix for command boundaries, complete coverage and the actual UI compiler output.
-use super::{architecture, bindings, quality, structure, verify, Gate, Scope, SELECTIONS};
+use super::{
+    architecture, bindings, quality, structure, verify, Coverage, Gate, Scope, SELECTIONS,
+};
 use crate::{
     verify::{
-        abi, engineering, evidence,
+        abi,
+        cases::{self, CaseState, Suite},
+        ci::Job,
+        engineering, evidence,
+        gateway::Role,
         quality_checks::{self, tests as quality_tests},
         receipts,
         terminal::TerminalState,
@@ -10,8 +16,110 @@ use crate::{
     workspace_root,
 };
 use anyhow::{Context, Result as AnyhowResult};
+use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
-use std::{collections::BTreeSet, fs};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Debug,
+    fs,
+    path::Path,
+};
+
+/// A successful unit variant has one JSON representation in these receipts.
+#[test]
+fn wire_identifiers_cannot_be_replaced_by_objects_or_numeric_discriminants() -> AnyhowResult<()> {
+    fn check<T: DeserializeOwned + Serialize + Debug + Eq>(
+        value: T,
+        label: &str,
+    ) -> AnyhowResult<()> {
+        let encoded = json!(label);
+        assert_eq!(serde_json::to_value(&value)?, encoded);
+        assert_eq!(T::deserialize(&encoded)?, value);
+        assert_eq!(serde_json::from_value::<T>(encoded)?, value);
+        for bad in [
+            json!({(label):null}),
+            json!([label]),
+            json!(0),
+            json!(true),
+            Value::Null,
+        ] {
+            assert!(T::deserialize(&bad).is_err(), "{label} from {bad}");
+            assert!(serde_json::from_value::<T>(bad).is_err());
+        }
+        Ok(())
+    }
+    check(CaseState::Passed, "PASSED")?;
+    check(CaseState::NoPass, "NO_PASS")?;
+    check(TerminalState::EnvironmentStop, "ENVIRONMENT_STOP")?;
+    check(Gate::Architecture, "architecture")?;
+    check(Coverage::Complete, "complete")?;
+    check(Scope::Architecture, "architecture")?;
+    check(Job::SystemLifecycle, "system-lifecycle")?;
+    check(Role::Candidate, "candidate")?;
+    Ok(())
+}
+
+#[test]
+fn a_scenario_must_refer_to_the_selected_libtest_and_owner() -> AnyhowResult<()> {
+    let cases = cases::registered(Suite::Contracts);
+    let selected = cases
+        .iter()
+        .map(|case| (case.id.as_str(), case))
+        .collect::<BTreeMap<_, _>>();
+    let program = Path::new("/original/test");
+    let digest = "a".repeat(64);
+    let observations = bindings::observations(Gate::Contracts, |name| {
+        selected.get(name).map(|case| bindings::Observation {
+            state: CaseState::Passed,
+            artifact: program,
+            sha256: &digest,
+            case: Some(case),
+        })
+    })?;
+    assert!(observations.missing.is_empty());
+    let actual = cases
+        .iter()
+        .map(|case| {
+            let mut row = json!(case);
+            row["state"] = json!("PASSED");
+            row["artifact"] = json!(program);
+            row["artifact_sha256"] = json!(digest);
+            row
+        })
+        .collect::<Vec<_>>();
+    let mut report =
+        json!({"source_items":observations.items,"cases":actual,"missing_source_scenarios":[]});
+    super::claims(Gate::Contracts, &report)?;
+    let mut accepted = Vec::new();
+    for (field, replacement) in [
+        ("owner", json!("other")),
+        ("target", json!("other-target")),
+        ("name", json!("wrong::name")),
+        ("package", json!("other-package")),
+        ("artifact", json!("/other/test")),
+        ("artifact_sha256", json!("b".repeat(64))),
+        ("state", json!("FAILED")),
+    ] {
+        let source = &mut report["source_items"][0];
+        let entry = if field == "owner" {
+            &mut source[field]
+        } else {
+            &mut source["scenarios"][0][field]
+        };
+        let original = std::mem::replace(entry, replacement);
+        if super::claims(Gate::Contracts, &report).is_ok() {
+            accepted.push(field);
+        }
+        let source = &mut report["source_items"][0];
+        if field == "owner" {
+            source[field] = original;
+        } else {
+            source["scenarios"][0][field] = original;
+        }
+    }
+    assert!(accepted.is_empty(), "Unbound claims: {accepted:?}");
+    Ok(())
+}
 
 /// R016/R017. An internal worker, the wrong gate, a failed step and an unrelated snapshot are distinct failures.
 #[test]
@@ -100,9 +208,8 @@ fn result(complete: bool) -> Value {
         if !complete{return json!({"command":command,"state":"FAILED","exit_code":1,"coverage":"incomplete"});}
         let rules=if gate=="audit"{json!(bindings::rules())}else{json!([])};
         let invariants=if gate=="system"{json!(bindings::invariants())}else{json!([])};
-        let name=if gate=="audit"{"architecture"}else{gate};
         json!({"command":command,"state":"PASSED","exit_code":0,"owner":gate,"scope":selected.scope(),"verifier_sha256":"3".repeat(64),"release_sha256":"4".repeat(64),"source_sha256":"a".repeat(64),"coverage":"complete",
-            "report_sha256":"c".repeat(64),"claims":{"sources":bindings::claims(name).keys().collect::<Vec<_>>(),"rules":rules,"invariants":invariants}})
+            "report_sha256":"c".repeat(64),"claims":{"sources":bindings::claims(*selected).keys().collect::<Vec<_>>(),"rules":rules,"invariants":invariants}})
     }).collect());
     report
 }
@@ -157,6 +264,78 @@ fn incomplete_commands_and_partial_results_cannot_supply_the_full_suite() -> Any
         .unwrap_err()
         .to_string()
         .contains("command inventory"));
+    Ok(())
+}
+
+/// A missing Release launch, an incomplete assembly, and a completed command have different records.
+#[test]
+fn gate_positions_and_nullable_exits_keep_their_original_roles() -> AnyhowResult<()> {
+    let current = identity();
+    let check = |report: &Value| structure(report, &current, Scope::Foundation).map(drop);
+    let mut success = result(true);
+    check(&success)?;
+    success["error"] = Value::Null;
+    check(&success)?;
+    let mut swapped = success.clone();
+    swapped["commands"]
+        .as_array_mut()
+        .context("No gate rows")?
+        .swap(0, 1);
+    assert!(check(&swapped).is_err(), "A gate changed position");
+    for field in ["cleanup_error", "failure", "interruption"] {
+        let mut mixed = success.clone();
+        mixed[field] = Value::Null;
+        assert!(check(&mixed).is_err(), "{field}");
+    }
+    let mut wrong = success.clone();
+    wrong["input_changes"] = json!(["changed executable"]);
+    assert!(check(&wrong).is_err());
+    let mut absent = success.clone();
+    absent["release"] = json!({"state":"UNVERIFIED","source_sha256":current["source_sha256"],
+        "cargo_events_sha256":null,"detail":"compiler did not launch"});
+    for row in absent["commands"].as_array_mut().context("No gates")? {
+        *row = json!({"command":row["command"],"state":"NOT_RUN","coverage":"incomplete","exit_code":null});
+    }
+    check(&absent)?;
+    for exit in [Value::Null, json!(0), json!(1)] {
+        let mut fabricated = absent.clone();
+        fabricated["release"]["exit_code"] = exit;
+        assert!(check(&fabricated).is_err(), "No Release process");
+    }
+    let mut missing = absent.clone();
+    missing["commands"][0]
+        .as_object_mut()
+        .context("No gate")?
+        .remove("exit_code");
+    assert!(check(&missing).is_err());
+    let mut assembled = absent;
+    assembled["release"]["exit_code"] = json!(0);
+    assembled["release"]["producer"] = json!({"state":"PASSED","exit_code":0,"termination_signal":null,
+        "external_signal":null,"runner_error":null,"cleanup_error":null,"environment_stop":null,
+        "term_sent":false,"kill_sent":false,"unretired_group_members_after_leader_exit":[]});
+    check(&assembled)?;
+    assembled["release"]["producer"]["cleanup_error"] = json!("unreaped");
+    assert!(check(&assembled).is_err());
+    let mut forged = success.clone();
+    forged["release"]["producer"] = assembled["release"]["producer"].clone();
+    assert!(
+        check(&forged).is_err(),
+        "Success retained a contradictory producer"
+    );
+    for (state, coverage, exit) in [
+        ("NOT_RUN", "incomplete", json!(0)),
+        ("UNVERIFIED", "incomplete", json!(1)),
+        ("PASSED", "incomplete", json!(0)),
+        ("FAILED", "incomplete", json!(0)),
+        ("PASSED", "complete", Value::Null),
+    ] {
+        let mut bad = success.clone();
+        let call = &mut bad["commands"][0];
+        call["state"] = json!(state);
+        call["coverage"] = json!(coverage);
+        call["exit_code"] = exit;
+        assert!(check(&bad).is_err(), "{state} {coverage}");
+    }
     Ok(())
 }
 
@@ -260,15 +439,16 @@ fn each_required_source_rule_and_invariant_has_one_owner() -> AnyhowResult<()> {
     let actual = bindings::verify(&root)?;
     let assignments = Gate::ALL
         .iter()
-        .flat_map(|gate| bindings::claims(gate.name()).into_keys())
+        .flat_map(|gate| bindings::claims(*gate).into_keys())
         .collect::<BTreeSet<_>>();
-    assert_eq!(
-        actual["items"].as_object().context("Missing items")?.len(),
-        20
-    );
+    assert!(crate::build_artifacts::is_sha256(
+        &actual.source_bindings_sha256
+    ));
     assert_eq!(assignments, bindings::source_ids());
-    let error =
-        bindings::observations(&root, &json!({"gate":"unassigned","observed":{}})).unwrap_err();
+    assert!(Gate::try_from("unassigned").is_err());
+    let Err(error) = bindings::observations(Gate::Audit, |_| None) else {
+        anyhow::bail!("An unassigned scenario gate was accepted");
+    };
     assert!(error.to_string().contains("No source items"));
     let report = result(true);
     structure(&report, &identity(), Scope::Foundation)?;
@@ -319,6 +499,10 @@ fn strict_audit_rejects_each_incomplete_family_or_pending_review() -> AnyhowResu
     report["compiled_use_sites"] = use_sites.clone();
     report["module_layout"]["compiled_test_use_sites"] = use_sites;
     report["module_layout"]["compiled_test_use_sites"]["receipt_sha256"] = json!("2".repeat(64));
+    report["module_layout"]["source_bindings"] = json!({"inference_sha256":"3".repeat(64),
+        "receipt_sha256":"4".repeat(64),"resolved":{"lib.rs":[]}});
+    report["module_layout"]["test_source_bindings"] = json!({"inference_sha256":"5".repeat(64),
+        "receipt_sha256":"6".repeat(64),"resolved":{"lib.rs":[]}});
     let assertion = |start: usize| {
         json!({"file":"tests/native.rs","item":{"start":1,"end":250},
         "callee":{"start":start,"end":start+9},"test_selector":"native_bytes",
@@ -341,6 +525,16 @@ fn strict_audit_rejects_each_incomplete_family_or_pending_review() -> AnyhowResu
             "Incomplete command report",
         ),
         ("/module_layout", None, "module layout report"),
+        (
+            "/module_layout/source_bindings",
+            None,
+            "compiled source context",
+        ),
+        (
+            "/module_layout/test_source_bindings",
+            Some(report["module_layout"]["source_bindings"].clone()),
+            "compiled source context",
+        ),
         (
             "/compiled_use_sites/findings",
             Some(json!([{"rule":"qualified_type"}])),

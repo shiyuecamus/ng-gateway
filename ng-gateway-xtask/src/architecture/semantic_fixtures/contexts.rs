@@ -2,7 +2,7 @@
 use super::{
     cases,
     findings::{definitions, Answer, Module, Namespace, Owner, Scope},
-    function, rows, token, Fixture, Query,
+    rows, token, Fixture, Functions, Query,
 };
 use crate::architecture::{
     function_policy::{Association, Binding, Body, Receiver},
@@ -116,6 +116,9 @@ pub(crate) fn expected_queries(root: &Path) -> AnyhowResult<usize> {
 }
 
 fn request(source: &str) -> AnyhowResult<(Vec<Subject>, Value)> {
+    let syntax = Functions::read(source)?;
+    let function =
+        |name: &str, associated| syntax.query(name, associated, Query::InspectFunctionBody);
     let mut plan = vec![
         (
             Subject::ForeignAnchor,
@@ -266,29 +269,20 @@ fn request(source: &str) -> AnyhowResult<(Vec<Subject>, Value)> {
             Subject::Constructor,
             token(source, "Marker(crate::shadow::Anchor)", Query::ResolveCall)?,
         ),
-        (Subject::Direct, function(source, "direct_forward", false)?),
-        (
-            Subject::Reordered,
-            function(source, "reordered_forward", false)?,
-        ),
-        (Subject::Await, function(source, "tail_await", false)?),
-        (
-            Subject::Adjusted,
-            function(source, "adjusted_forward", false)?,
-        ),
-        (Subject::Owner, function(source, "with_owner", false)?),
+        (Subject::Direct, function("direct_forward", false)?),
+        (Subject::Reordered, function("reordered_forward", false)?),
+        (Subject::Await, function("tail_await", false)?),
+        (Subject::Adjusted, function("adjusted_forward", false)?),
+        (Subject::Owner, function("with_owner", false)?),
         (
             Subject::ExpandedMethod,
             token(source, "value.unwrap_or(17)", Query::ResolveMethod)?,
         ),
-        (Subject::ViaSelf, function(source, "via_self", true)?),
-        (
-            Subject::ViaParameter,
-            function(source, "via_parameter", false)?,
-        ),
+        (Subject::ViaSelf, function("via_self", true)?),
+        (Subject::ViaParameter, function("via_parameter", false)?),
     ];
     for (subject, name, _, _, _) in REBORROWS {
-        plan.push((subject, function(source, name, false)?));
+        plan.push((subject, function(name, false)?));
     }
     let (subjects, probes): (Vec<_>, Vec<_>) = plan.into_iter().unzip();
     Ok((

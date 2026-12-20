@@ -509,39 +509,27 @@ impl<'a> PageReceiving<'a> {
             .map_err(Self::native_error)?
             .ok_or_else(|| self.null(column))
     }
-    fn state(&self, value: &str) -> Result<ControlOperationState, ControlError> {
-        // serde_core 1.0.229 unknown_variant streams the literal variant and
-        // this closed derived enum's OneOf list into value::Error's Box<str>.
-        const VARIANTS: [&str; 16] = [
-            "registered",
-            "dispatching",
-            "selected",
-            "releasePending",
-            "releasePendingLate",
-            "awaitingTermination",
-            "serviceAccepted",
-            "partialServiceAccepted",
-            "partialProtocolCompleted",
-            "protocolSucceeded",
-            "protocolRejected",
-            "failedBeforeDispatch",
-            "cancelled",
-            "expired",
-            "indeterminate",
-            "resolvedByOperator",
-        ];
-        let mut length = "unknown variant `"
-            .len()
-            .checked_add("`, expected one of ".len())
-            .and_then(|n| n.checked_add(value.len()))
-            .ok_or(ControlError::ReceivingCapacity)?;
-        for (index, variant) in VARIANTS.iter().enumerate() {
-            length = length
-                .checked_add(variant.len())
-                .and_then(|n| n.checked_add(2))
-                .and_then(|n| n.checked_add(if index == 0 { 0 } else { 2 }))
-                .ok_or(ControlError::ReceivingCapacity)?;
+    // The locked serde_core OneOf formatter uses backticks, comma separators and literal UTF-8.
+    // Compute the invariant part once from the exact state owner; parsing remains with FromStr.
+    const STATE_ERROR_BYTES: usize = {
+        let states = ControlOperationState::ALL;
+        let mut length = "unknown variant ``, expected one of ".len();
+        let mut index = 0;
+        while index < states.len() {
+            length += states[index].as_str().len() + 2;
+            if index > 0 {
+                length += ", ".len();
+            }
+            index += 1;
         }
+        length
+    };
+
+    fn state(&self, value: &str) -> Result<ControlOperationState, ControlError> {
+        let length = Self::STATE_ERROR_BYTES
+            .checked_add(value.len())
+            .ok_or(ControlError::ReceivingCapacity)?;
+        // Admit String growth and shrink-to-box before serde formats an unknown variant.
         let peak = length
             .checked_add(
                 length

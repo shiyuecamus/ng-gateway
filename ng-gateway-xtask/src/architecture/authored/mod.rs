@@ -14,6 +14,7 @@ use super::{
     glob_policy, macro_policy, module_layout, resource_policy, serde_flow_policy,
     vendor_provenance,
     workspace::{git_paths, Workspace},
+    Severity,
 };
 use crate::{
     architecture::{
@@ -84,7 +85,7 @@ pub(crate) enum Inspection {
 #[derive(Debug, Eq, PartialEq, Serialize)]
 pub(crate) struct Finding {
     pub(crate) rule_id: &'static str,
-    severity: &'static str,
+    severity: Severity,
     line: usize,
     column: usize,
     byte_start: usize,
@@ -238,7 +239,7 @@ enum ProtocolBoundaries {
     },
     Violation {
         rule_id: &'static str,
-        severity: &'static str,
+        severity: Severity,
         reason: String,
     },
 }
@@ -302,7 +303,7 @@ impl Rules<'_> {
         reason: &'static str,
         related: Option<Span>,
     ) {
-        self.record_finding(rule_id, token, reason, related, "hard");
+        self.record_finding(rule_id, token, reason, related, Severity::Hard);
     }
 
     fn record_finding(
@@ -311,7 +312,7 @@ impl Rules<'_> {
         token: Span,
         reason: &'static str,
         related: Option<Span>,
-        severity: &'static str,
+        severity: Severity,
     ) {
         let position = self.position(token);
         let related = related.map(|span| self.position(span));
@@ -467,7 +468,7 @@ impl Rules<'_> {
                     mode.span(),
                     "Review the purpose and compiled lifetime of disabled inlining",
                     None,
-                    "review",
+                    Severity::Review,
                 );
             } else {
                 return Err(SynError::new(mode.span(), "Unsupported Rust inlining mode"));
@@ -740,13 +741,18 @@ pub(crate) struct Evidence<'a> {
     pub(crate) release: Option<&'a ReleaseSet>,
 }
 
-/// Read all current first-party Cargo sources, including edited and untracked files.
-pub(crate) fn check(
+/// One immutable observation, borrowed only while this input set is pinned.
+pub(crate) struct Observation<'a> {
+    report: Report<'a>,
+    selected: SelectedReadback,
+}
+
+/// Read authored sources and compiled evidence once for the requested inspections.
+pub(crate) fn check<T>(
     root: &Path,
-    inspection: Inspection,
     evidence: &Evidence<'_>,
-    output: impl Write,
-) -> AnyhowResult<()> {
+    inspect_snapshot: impl FnOnce(&Observation<'_>) -> T,
+) -> AnyhowResult<T> {
     let root = root.canonicalize().context("Resolve architecture root")?;
     bindings::verify(&root)?;
     let product = Workspace::load(&root)?;
@@ -854,7 +860,7 @@ pub(crate) fn check(
             Ok(overview) => ProtocolBoundaries::Checked { overview },
             Err(error) => ProtocolBoundaries::Violation {
                 rule_id: "AR009",
-                severity: "hard",
+                severity: Severity::Hard,
                 reason: format!("{error:#}"),
             },
         },
@@ -969,9 +975,10 @@ pub(crate) fn check(
             }),
         }
     }
+    let witnesses = native_review::current_tests(&root, evidence.catalogue)?;
     report
         .module_layout
-        .classify_non_module_sources(&root, evidence)?;
+        .classify_non_module_sources(&root, evidence, &witnesses)?;
     report.module_layout.finish();
     report.authored_source_sha256 = hex::encode(source_digest.finalize());
     let mut test_macros = Scope::discover(&root, &product, evidence.macros)?;
@@ -986,20 +993,16 @@ pub(crate) fn check(
         &root,
         &mut report.findings,
         &native_macros.pending_items(),
-        evidence.catalogue,
+        &witnesses,
     )?;
     report.compiled_native_macros = Some(native_macros);
     report.semantic_identity = assembly.identity();
     report.verified_observations = coverage::split_verified(&mut report.findings)?;
-    assembly.verify_current(&root)?;
-    if let Some(scope) = &test_macros {
-        scope.verify_current(&root, report.semantic_identity.as_ref())?;
-    }
     let mut qualified_rules = assembly.qualified_fixture_rules(&root)?;
     if let Some(contracts) = &report.verified_contract_rules {
         qualified_rules.extend(contracts.rules().map(str::to_owned));
     }
-    let selected = SelectedReadback::new(&root, &report, qualified_rules, evidence.catalogue)?;
+    let selected = SelectedReadback::new(&root, &report, qualified_rules, &witnesses)?;
     report.required_coverage = selected.missing_full_coverage_proofs.clone();
     if report.compiled_use_sites.is_none() {
         report.required_coverage.push("rust-use-sites-default");
@@ -1007,56 +1010,77 @@ pub(crate) fn check(
     if report.module_layout.compiled_test_use_sites.is_none() {
         report.required_coverage.push("rust-use-sites-tests");
     }
+    if report.module_layout.source_bindings.is_none() {
+        report.required_coverage.push("source-bindings-default");
+    }
+    if report.module_layout.test_source_bindings.is_none() {
+        report.required_coverage.push("source-bindings-tests");
+    }
     if report.required_coverage.is_empty() {
         report.coverage = "complete";
     }
-    let strict = matches!(
-        inspection,
-        Inspection::FunctionAudit {
-            require_reviewed: true,
-            ..
-        }
-    );
-    match inspection {
-        Inspection::Architecture { json } => {
-            report.write(output, json, &selected)?;
-        }
-        Inspection::FunctionAudit {
-            json,
-            require_reviewed,
-        } => {
-            report.write_review(output, json, require_reviewed, &selected)?;
-        }
+    let observation = Observation { report, selected };
+    let result = inspect_snapshot(&observation);
+    witnesses.verify_current(&root)?;
+    assembly.verify_current(&root)?;
+    if let Some(scope) = &test_macros {
+        scope.verify_current(&root, observation.report.semantic_identity.as_ref())?;
     }
-    ensure!(
-        report.function_body_test_configuration.is_empty(),
-        "First-party Rust contains {} test configuration sites inside executable bodies",
-        report.function_body_test_configuration.len()
-    );
-    let use_site_findings = report
-        .compiled_use_sites
-        .iter()
-        .chain(&report.module_layout.compiled_test_use_sites)
-        .map(UseSitePolicyReport::findings_count)
-        .sum::<usize>();
-    ensure!(
-        use_site_findings == 0,
-        "Rust use-site inspection has {use_site_findings} unresolved findings"
-    );
-    ensure!(
-        report.required_coverage.is_empty(),
-        "foundation architecture coverage incomplete: {}",
-        report.required_coverage.join(", ")
-    );
-    ensure!(
-        !selected.has_hard_findings() && report.module_layout.findings.is_empty(),
-        "foundation architecture has unresolved Hard findings"
-    );
-    ensure!(
-        !strict || !selected.has_reviews(),
-        "foundation has unresolved or expired rule reviews"
-    );
-    Ok(())
+    Ok(result)
+}
+
+impl Observation<'_> {
+    /// Each view owns its output and verdict. Only the strict review rejects pending reviews.
+    pub(crate) fn assess(&self, inspection: Inspection, output: impl Write) -> AnyhowResult<()> {
+        let Self { report, selected } = self;
+        let strict = matches!(
+            inspection,
+            Inspection::FunctionAudit {
+                require_reviewed: true,
+                ..
+            }
+        );
+        match inspection {
+            Inspection::Architecture { json } => {
+                report.write(output, json, selected)?;
+            }
+            Inspection::FunctionAudit {
+                json,
+                require_reviewed,
+            } => {
+                report.write_review(output, json, require_reviewed, selected)?;
+            }
+        }
+        ensure!(
+            report.function_body_test_configuration.is_empty(),
+            "First-party Rust contains {} test configuration sites inside executable bodies",
+            report.function_body_test_configuration.len()
+        );
+        let use_site_findings = report
+            .compiled_use_sites
+            .iter()
+            .chain(&report.module_layout.compiled_test_use_sites)
+            .map(UseSitePolicyReport::findings_count)
+            .sum::<usize>();
+        ensure!(
+            use_site_findings == 0,
+            "Rust use-site inspection has {use_site_findings} unresolved findings"
+        );
+        ensure!(
+            report.required_coverage.is_empty(),
+            "foundation architecture coverage incomplete: {}",
+            report.required_coverage.join(", ")
+        );
+        ensure!(
+            !selected.has_hard_findings() && report.module_layout.findings.is_empty(),
+            "foundation architecture has unresolved Hard findings"
+        );
+        ensure!(
+            !strict || !selected.has_reviews(),
+            "foundation has unresolved or expired rule reviews"
+        );
+        Ok(())
+    }
 }
 
 /// Resolve Rust's actual unused lint group from the pinned workspace compiler.
@@ -1148,7 +1172,7 @@ impl Report<'_> {
             authored_reviews: self
                 .findings
                 .iter()
-                .filter(|entry| entry.finding.severity == "review")
+                .filter(|entry| entry.finding.severity == Severity::Review)
                 .collect(),
             compiled_function_bodies: self.compiled_function_bodies.as_ref(),
             compiled_macro_dependencies: self.compiled_macro_dependencies.as_ref(),

@@ -2,7 +2,7 @@
 
 use super::{
     super::semantic_receipt::{standard_library_source, Assembly, Receipt, Span},
-    Finding, Position, SourceFinding, SourceNativeMacroCandidate, NATIVE_SAFETY,
+    Finding, Position, Severity, SourceFinding, SourceNativeMacroCandidate, NATIVE_SAFETY,
 };
 use crate::architecture::authored::native_macro_test::{Report as NativeMacroTestReport, Scope};
 use anyhow::{ensure, Context, Result as AnyhowResult};
@@ -202,7 +202,7 @@ impl Report {
                     file: row.file.clone(),
                     finding: Finding {
                         rule_id: NATIVE_SAFETY,
-                        severity: "hard",
+                        severity: Severity::Hard,
                         line: position.line,
                         column: position.column,
                         byte_start: position.byte_start,

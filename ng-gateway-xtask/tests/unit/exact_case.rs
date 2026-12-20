@@ -1,5 +1,5 @@
 //! Real libtest output and adverse Cargo target selections.
-use super::{invoke, passed, RunContext, Target};
+use super::{invoke, passed, RunContext, Target, TerminalState};
 use crate::verify::{cargo, execution::CommandSpec};
 use anyhow::{Context, Result as AnyhowResult};
 use serde_json::json;
@@ -41,6 +41,41 @@ fn native_output_may_precede_one_complete_libtest_result() {
     }
 }
 
+#[test]
+fn a_timed_out_case_survives_a_failed_terminal_write() -> AnyhowResult<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let target: Target = serde_json::from_value(json!({
+        "manifest":root.join("Cargo.toml"),"package":"case-owner","target":"case",
+        "source":root.join("src/lib.rs"),"package_id":"local",
+        "programs":{},"features":[],"declaration":{}
+    }))?;
+    let run = RunContext::install()?;
+    let path = root.join("case");
+    let terminal = path.with_extension("json");
+    fs::write(&terminal, "original terminal")?;
+    let failure = invoke(
+        &run.bounded(Duration::from_millis(350))?,
+        &target,
+        None,
+        &fs::canonicalize("/bin/sh")?,
+        &["-c", "echo started; exec sleep 15"],
+        &path,
+    )
+    .expect_err("The observed deadline must abort case execution");
+    assert_eq!(
+        TerminalState::failure(&failure),
+        (TerminalState::EnvironmentStop, None)
+    );
+    let reason = format!("{failure:#}");
+    assert!(
+        reason.contains("Cannot publish libtest terminal") && reason.contains("started"),
+        "{reason}"
+    );
+    assert_eq!(fs::read_to_string(terminal)?, "original terminal");
+    Ok(())
+}
+
 /// R013. Only the supplied Cargo program reaches the child, even if its basename was used before.
 #[test]
 fn the_child_reads_the_selected_program_and_reports_its_real_coordinate() -> AnyhowResult<()> {
@@ -72,7 +107,7 @@ fn the_child_reads_the_selected_program_and_reports_its_real_coordinate() -> Any
         &[EXACT, "--exact", "--test-threads=1", "--nocapture"],
         &root.join("exact"),
     )?;
-    assert_eq!(state, "PASSED");
+    assert_eq!(state, TerminalState::Passed);
     assert!(
         text.contains("native callback worker retired") && passed(&text, EXACT),
         "{text}"
@@ -85,7 +120,7 @@ fn the_child_reads_the_selected_program_and_reports_its_real_coordinate() -> Any
         &["not_a_registered_test", "--exact"],
         &root.join("zero"),
     )?;
-    assert_eq!(state, "PASSED");
+    assert_eq!(state, TerminalState::Passed);
     assert!(!passed(&empty, EXACT));
     Ok(())
 }

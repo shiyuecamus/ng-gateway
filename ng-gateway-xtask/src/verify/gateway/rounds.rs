@@ -7,6 +7,7 @@ use super::{
     mapping::round::Round as MappingRound,
     matrix::{Coordinate, Group, Matrix},
     mqtt::{Round as MqttRound, Workload as Broker},
+    observation::State,
     pairs,
     reference::Shape,
     resume, shutdown,
@@ -21,6 +22,7 @@ use crate::verify::{
     receipts,
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{fs, path::Path};
 
@@ -120,7 +122,8 @@ impl Experiment<'_> {
                     .sample(kind, role, &folder, broker, unique)
                     .with_context(|| format!("{} pair {pair}", kind.label()))?;
             }
-            let failed = zero && records["baseline"]["state"] == "FAILED";
+            let failed =
+                zero && State::deserialize(&records["baseline"]["state"])? == State::Failed;
             let mut row = json!({"pair":pair,"order":order});
             row[if zero { "measured" } else { "results" }] = records;
             rows.push(row);
@@ -136,18 +139,6 @@ impl Experiment<'_> {
                 json!(books.iter().map(|b| &b["sha256"]).collect::<Vec<_>>());
             result["baseline_role"] = json!(control.name());
             result["baseline_observed_source_sha256"] = json!(control.overlay().hash());
-            result["complete"] = json!(result["comparison"]["meets_minimum_throughput"] == true);
-            if self.matrix.zero.guarded(u64::from(points)) {
-                let decision = pairs::lifecycle(
-                    &json!({"scale":result,"method":self.matrix.zero.header()?["baseline_method"],"policy":self.matrix.policy["comparison"]}),
-                )?;
-                result["complete"] = json!(decision["combined"] == true);
-                result["original_rate_guard"] = decision["original_rate_guard"].clone();
-            }
-            if result["comparison"]["meets_ingress_p99_target"] == false {
-                result["latency_deviation"] = json!({"target_percent":110,"observed_ratio":result["comparison"]["ingress_p99_ratio"],
-                    "delta_ns":result["comparison"]["ingress_p99_delta_ns"],"status":"target_exceeded"});
-            }
         }
         Ok(result)
     }
@@ -156,12 +147,7 @@ impl Experiment<'_> {
         let rows = observations
             .as_array()
             .context("No measurements for comparison")?;
-        let verdict = pairs::compare(
-            self.physical.root,
-            kind.into(),
-            &self.matrix.policy["comparison"],
-            rows,
-        )?;
+        let verdict = pairs::Decision::selected(self.physical.root, self.matrix, kind, rows)?;
         let mut row = verdict.publish(observations)?;
         add(&mut row, kind.describe())?;
         Ok(row)
@@ -217,7 +203,7 @@ impl Experiment<'_> {
                 )
             })?;
         let mut summary = self.compare(item, result["pairs"].take())?;
-        summary["baseline_variant"] = json!(variant.name());
+        summary["baseline_variant"] = json!(variant);
         for condition in [Admission::Collector, Admission::Silence] {
             if let Some(value) = result.get_mut(condition.field()) {
                 summary[condition.field()] = value.take();
@@ -245,7 +231,7 @@ impl Experiment<'_> {
                 _ => {
                     let mut selected = self.paired(&dir, kind, broker, &mut sequence.sources)?;
                     if matches!(kind, Coordinate::Host(Host::Zero(10_000)))
-                        && shutdown::eligible(self.matrix.suite, 10_000, &selected)
+                        && shutdown::eligible(self.matrix.suite, &selected)
                     {
                         let fresh = dir.join("replacement");
                         fs::create_dir(&fresh)?;
@@ -267,7 +253,9 @@ impl Experiment<'_> {
             rows.push(row);
         }
         if let Some(key) = group.name() {
-            report["complete"] = json!(rows.iter().all(|r| r["complete"] == true));
+            report["complete"] = json!(rows
+                .iter()
+                .all(|r| matches!(bool::deserialize(&r["complete"]), Ok(true))));
             report[key] = Value::Array(rows);
         } else {
             ensure!(rows.len() == 1, "Unexpected single-workload summary");

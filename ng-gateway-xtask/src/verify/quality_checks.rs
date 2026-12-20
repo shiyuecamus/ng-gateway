@@ -297,10 +297,12 @@ pub(super) fn capture(
 
 /// Preserve a failed collection or execution, including its primary command diagnostics.
 fn reconcile(root: &Path, checks: &mut Value) {
-    if [Check::Discovery, Check::Unit]
-        .iter()
-        .all(|check| checks[check.name()]["state"] == "PASSED")
-    {
+    if [Check::Discovery, Check::Unit].iter().all(|check| {
+        matches!(
+            TerminalState::deserialize(&checks[check.name()]["state"]),
+            Ok(TerminalState::Passed)
+        )
+    }) {
         if let Err(error) = ui_assertions::verify(root, checks) {
             let record = &mut checks[Check::Unit.name()];
             record["state"] = json!("UNVERIFIED");

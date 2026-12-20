@@ -1,5 +1,6 @@
 //! A read-only historical index can describe a previous experiment. It cannot provide a live window.
 use super::{
+    assembly::Product,
     attempts,
     ingress::TraceSet,
     pairs,
@@ -9,7 +10,7 @@ use super::{
 };
 use crate::verify::{
     abi::digest,
-    evidence::{decode, read_json, records, valid_hash},
+    evidence::{decode, read_json, records, valid_hash, Fingerprint},
     execution::RunContext,
     peers::modbus::VERSION,
     release::{inputs::Inputs, source_hash},
@@ -20,7 +21,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -151,28 +152,108 @@ impl Archive<'_> {
     }
 }
 
-/// This is the closed historical process format. A partial modern terminal cannot fall back to it.
-fn successful(terminal: &Value) -> AnyhowResult<()> {
-    if ["termination_signal", "term_sent", "kill_sent"]
-        .iter()
-        .any(|k| terminal.get(*k).is_some())
-    {
+/// The original observer predates termination signals and the two shutdown flags.
+/// A command exposing any modern shutdown fact must satisfy the complete modern contract.
+#[derive(Deserialize)]
+struct Command<'a> {
+    #[serde(borrow)]
+    argv: Vec<&'a str>,
+    cwd: &'a Path,
+    target: &'a Path,
+    state: TerminalState,
+    exit_code: i32,
+    #[serde(rename = "external_signal")]
+    _no_external_signal: (),
+    #[serde(rename = "environment_stop")]
+    _no_environment_stop: (),
+    #[serde(rename = "runner_error")]
+    _no_runner_error: (),
+    cleanup_error: Option<serde::de::IgnoredAny>,
+    unretired_group_members_after_leader_exit: Vec<i32>,
+}
+
+impl<'a> Command<'a> {
+    fn read(raw: &'a Value, expected: TerminalState) -> AnyhowResult<Self> {
+        let observed = Self::deserialize(raw)?;
+        if ["termination_signal", "term_sent", "kill_sent"]
+            .iter()
+            .any(|k| raw.get(*k).is_some())
+        {
+            ensure!(
+                TerminalState::read_command(raw)? == expected,
+                "Incomplete or failed current process"
+            );
+        }
         ensure!(
-            TerminalState::read_command(terminal)? == TerminalState::Passed,
-            "Incomplete or failed current process"
+            observed.state == expected
+                && observed.cleanup_error.is_none()
+                && observed
+                    .unretired_group_members_after_leader_exit
+                    .is_empty()
+                && match expected {
+                    TerminalState::Passed => observed.exit_code == 0,
+                    TerminalState::Failed =>
+                        raw.get("cleanup_error").is_some()
+                            && (1..=255).contains(&observed.exit_code),
+                    _ => false,
+                },
+            "Inconsistent original measurement terminal"
         );
+        Ok(observed)
     }
-    ensure!(
-        terminal["state"] == "PASSED"
-            && terminal["exit_code"] == 0
-            && ["external_signal", "environment_stop", "runner_error"]
-                .iter()
-                .all(|&k| terminal.get(k) == Some(&Value::Null))
-            && terminal.get("cleanup_error").is_none_or(Value::is_null)
-            && terminal["unretired_group_members_after_leader_exit"] == json!([]),
-        "Original measurement did not terminate normally"
-    );
-    Ok(())
+}
+
+/// Private hard links were pinned by the original build. Cargo aliases are mutable.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pin<'a> {
+    path: &'a Path,
+    cargo_path: &'a Path,
+    #[serde(borrow)]
+    sha256: Fingerprint<'a>,
+    device: u64,
+    inode: u64,
+}
+
+#[derive(Deserialize)]
+struct Pinned<'a> {
+    #[serde(borrow)]
+    selected_products: BTreeMap<Product, Pin<'a>>,
+}
+
+impl Pinned<'_> {
+    fn verify(
+        &self,
+        product: Product,
+        file: &Path,
+        original: &Path,
+        digest: Fingerprint<'_>,
+        seen: &mut BTreeSet<(u64, u64)>,
+    ) -> AnyhowResult<()> {
+        let recorded = self
+            .selected_products
+            .get(&product)
+            .context("Missing private product")?;
+        let stat = file.symlink_metadata()?;
+        let physical = (stat.dev(), stat.ino());
+        ensure!(
+            recorded.path == file
+                && recorded.cargo_path == original
+                && recorded.sha256 == digest
+                && stat.is_file()
+                && (recorded.device, recorded.inode) == physical
+                && seen.insert(physical),
+            "Replaced or reused private Cargo product {product:?}"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+struct Artifact<'a> {
+    filename: &'a str,
+    #[serde(borrow)]
+    sha256: Fingerprint<'a>,
 }
 
 fn artifact_set(archive: &Archive<'_>, manifest: &Value) -> AnyhowResult<BTreeMap<String, String>> {
@@ -184,25 +265,25 @@ fn artifact_set(archive: &Archive<'_>, manifest: &Value) -> AnyhowResult<BTreeMa
                 .context("No archived build root")?,
         ),
     )?;
+    let rows = <[Artifact<'_>; 2]>::deserialize(&manifest["artifacts"])?;
     let mut entries = BTreeMap::new();
-    for row in manifest["artifacts"]
-        .as_array()
-        .context("Missing Modbus artifacts")?
-    {
-        let name = row["filename"]
-            .as_str()
-            .context("Unnamed Modbus artifact")?;
+    let mut contents = BTreeSet::new();
+    for artifact in rows {
+        let name = artifact.filename;
         ensure!(
             matches!(name, "ng-gateway-bin" | "libng_driver_modbus.dylib"),
             "Unrecognized Modbus artifact"
         );
-        let sha = digest(&location(archive.root, &base.join(name))?)?;
+        let path = location(archive.root, &base.join(name))?;
+        let sha = digest(&path)?;
         ensure!(
-            row["sha256"] == sha && entries.insert(name.to_owned(), sha).is_none(),
+            path.is_file()
+                && <&str>::from(artifact.sha256) == sha
+                && contents.insert(artifact.sha256)
+                && entries.insert(name.to_owned(), sha).is_none(),
             "Substituted or repeated Modbus artifact"
         );
     }
-    ensure!(entries.len() == 2, "Incomplete Modbus host cohort");
     Ok(entries)
 }
 
@@ -240,6 +321,13 @@ impl Archive<'_> {
         let source: Value = read_json(&self.file(&files["source"])?)?;
         let report: Value = read_json(&report_path)?;
         let workload: Value = read_json(&self.file(&files["workload"])?)?;
+        let builds = BTreeMap::<Role, Fingerprint<'_>>::deserialize(&report["build_sha256"])?;
+        ensure!(
+            baseline != candidate
+                && builds.len() == 2
+                && builds.get(&Role::Baseline) != builds.get(&Role::Candidate),
+            "Historical Modbus roles must have independent manifests"
+        );
         let feature = catalog::feature()?;
         let mut roles = BTreeMap::new();
         for (role, entry) in [(Role::Baseline, &baseline), (Role::Candidate, &candidate)] {
@@ -249,7 +337,9 @@ impl Archive<'_> {
                     && manifest["profile"] == "release"
                     && manifest["observer_sha256"] == report["observer_sha256"]
                     && valid_hash(&manifest["frozen_source_sha256"])
-                    && report["build_sha256"][role.name()] == digest(entry)?,
+                    && builds
+                        .get(&role)
+                        .is_some_and(|sha| <&str>::from(*sha) == files[role.name()]["sha256"]),
                 "Different benchmark cohort"
             );
             let artifacts = artifact_set(self, &manifest)?;
@@ -317,6 +407,7 @@ impl Archive<'_> {
         let mut seen = BTreeSet::new();
         let mut physical = None;
         let mut previous = None;
+        let mut clock = None;
         for (index, pair) in trials.iter().enumerate() {
             let order = <[Role; 2]>::deserialize(&pair["order"])?;
             ensure!(
@@ -331,7 +422,7 @@ impl Archive<'_> {
                 let row = &pair["results"][role.name()];
                 let name = format!("foundation-{}-{}", index + 1, role.name());
                 let (measured, binding) =
-                    self.invocation(row, &name, &roles[&role], window, topology)?;
+                    self.invocation(row, &name, &roles[&role], window, topology, &mut clock)?;
                 let shared = (&binding["peer"], &binding["workbook"]);
                 ensure!(
                     physical
@@ -349,9 +440,16 @@ impl Archive<'_> {
                 raw.push(binding);
             }
         }
-        let result = pairs::zero(
-            &json!({"frames":frames,"policy":self.policy["comparison"],"historical":report}),
-        )?;
+        let result = pairs::IngressScore::original(
+            frames
+                .get(&Role::Baseline)
+                .context("Missing original baseline")?,
+            frames
+                .get(&Role::Candidate)
+                .context("Missing original candidate")?,
+            &self.policy["comparison"],
+        )?
+        .historical(&report)?;
         for file in files
             .as_object()
             .context("Missing archived members")?
@@ -373,6 +471,7 @@ impl Archive<'_> {
         build: &Original<'_>,
         window: Window,
         topology: &Value,
+        clock: &mut Option<terminal::MeasurementEnd>,
     ) -> AnyhowResult<(Value, Value)> {
         let trace = location(
             self.root,
@@ -409,19 +508,20 @@ impl Archive<'_> {
             );
         }
         let command: Value = read_json(&case.join("terminal.json"))?;
-        successful(&command)?;
+        let execution = Command::read(&command, TerminalState::Passed)?;
+        *clock = Some(terminal::MeasurementEnd::read(&command, *clock)?);
         let harness = location(self.root, &case.join("collect.mjs"))?;
         ensure!(
-            command["cwd"] == json!(self.root)
-                && command["argv"]
-                    == json!([
+            execution.cwd == self.root
+                && execution.argv
+                    == [
                         "node",
-                        harness,
+                        harness.to_str().context("Invalid archived harness")?,
                         "1",
-                        window.warmup_seconds.to_string(),
-                        window.measurement_seconds.to_string(),
+                        &window.warmup_seconds.to_string(),
+                        &window.measurement_seconds.to_string(),
                         label
-                    ]),
+                    ],
             "Wrong original Modbus invocation"
         );
         let log = self.file(&command["log"])?;
@@ -485,6 +585,12 @@ impl Archive<'_> {
             "Unrelated Modbus process or management readback"
         );
         let mut closed = false;
+        #[derive(Deserialize)]
+        struct PeerReadback {
+            active: u64,
+            writes: u64,
+            reads: u64,
+        }
         records(&trace.with_file_name("peer.jsonl"), |line, text| {
             let data: Value = decode(text.as_bytes())?;
             if line == 1 {
@@ -494,9 +600,9 @@ impl Archive<'_> {
                 );
             }
             closed = line > 1
-                && data["active"] == 0
-                && data["writes"] == 0
-                && data["reads"].as_u64().is_some_and(|n| n > 0);
+                && PeerReadback::deserialize(&data).is_ok_and(|snapshot| {
+                    snapshot.active == 0 && snapshot.writes == 0 && snapshot.reads > 0
+                });
             Ok(())
         })?;
         let cycles = observed["cycles"]
@@ -539,5 +645,77 @@ impl Archive<'_> {
             json!({"order":label,"script":digest(&harness)?,"result":digest(&result_file)?,
             "observed_inputs":digest(&inputs)?,"command_log":digest(&log)?,"peer":binding["peer_sha256"],"workbook":inventory["workbook_sha256"]}),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{artifact_set, digest, Archive, Command, Inputs, RunContext, TerminalState};
+    use anyhow::Result as AnyhowResult;
+    use serde_json::{json, Value};
+    use std::fs;
+
+    #[test]
+    fn historical_commands_cannot_shed_modern_wait_facts_after_a_failure() -> AnyhowResult<()> {
+        let mut raw = json!({"state":"PASSED","argv":["cargo"],"cwd":"/root","target":"/root/target","exit_code":0,
+            "environment_stop":null,"external_signal":null,"runner_error":null,"unretired_group_members_after_leader_exit":[]});
+        Command::read(&raw, TerminalState::Passed)?;
+        for (key, value) in [
+            ("term_sent", json!(false)),
+            ("kill_sent", json!(false)),
+            ("termination_signal", Value::Null),
+            ("external_signal", json!(15)),
+            ("cleanup_error", json!("unretired")),
+            ("exit_code", json!(1)),
+        ] {
+            let mut changed = raw.clone();
+            changed[key] = value;
+            assert!(
+                Command::read(&changed, TerminalState::Passed).is_err(),
+                "{key}"
+            );
+        }
+        raw["state"] = json!("FAILED");
+        raw["exit_code"] = json!(1);
+        raw["cleanup_error"] = Value::Null;
+        Command::read(&raw, TerminalState::Failed)?;
+        raw["termination_signal"] = json!(15);
+        assert!(Command::read(&raw, TerminalState::Failed).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn the_archived_host_cannot_supply_the_driver_even_with_a_new_manifest() -> AnyhowResult<()> {
+        let storage = tempfile::tempdir()?;
+        let root = storage.path().canonicalize()?;
+        let cohort = root.join("cohort");
+        fs::create_dir(&cohort)?;
+        let inputs = Inputs {
+            identity: Value::Null,
+            hashes: Value::Null,
+            external: Value::Null,
+        };
+        let run = RunContext::install()?;
+        let archive = Archive {
+            root: &root,
+            inputs: &inputs,
+            policy: Value::Null,
+            run: &run,
+        };
+        let host = cohort.join("ng-gateway-bin");
+        let image = cohort.join("libng_driver_modbus.dylib");
+        fs::write(&host, "host")?;
+        fs::write(&image, "image")?;
+        let read = || -> AnyhowResult<_> {
+            let object = json!({"cohort":cohort,"artifacts":[
+                {"filename":"ng-gateway-bin","sha256":digest(&host)?},
+                {"filename":"libng_driver_modbus.dylib","sha256":digest(&image)?}]});
+            artifact_set(&archive, &object)
+        };
+        read()?;
+        fs::remove_file(&image)?;
+        fs::hard_link(&host, &image)?;
+        assert!(read().is_err(), "One original filled two product roles");
+        Ok(())
     }
 }

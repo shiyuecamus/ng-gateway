@@ -20,11 +20,12 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Deserializer};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 pub(super) fn checksum(bytes: impl AsRef<[u8]>) -> String {
@@ -143,6 +144,100 @@ fn commands(target: Target, role: Role) -> Vec<Vec<&'static str>> {
     rows
 }
 
+#[derive(Deserialize)]
+struct PathPackage<'a> {
+    id: &'a str,
+    name: &'a str,
+    version: &'a str,
+    manifest_path: &'a Path,
+    // A local package has an explicit null source. The field is mandatory.
+    #[serde(rename = "source")]
+    _local: (),
+}
+
+#[derive(Deserialize)]
+struct Workspace<'a> {
+    workspace_root: &'a Path,
+    target_directory: &'a Path,
+    #[serde(borrow)]
+    workspace_members: [&'a str; 1],
+    #[serde(borrow)]
+    packages: [PathPackage<'a>; 1],
+}
+
+/// Cargo metadata owns the package ID. Run-specific paths are supplied by the host or guest.
+pub(super) struct Unit<'a> {
+    root: &'a Path,
+    role: Role,
+    target: Target,
+    pub(super) id: &'a str,
+}
+
+impl<'a> Unit<'a> {
+    pub(super) fn select(
+        role: Role,
+        root: &'a Path,
+        target: Target,
+        metadata: &'a Value,
+    ) -> AnyhowResult<Self> {
+        let graph = Workspace::deserialize(metadata)?;
+        let [package] = graph.packages;
+        ensure!(
+            root.is_absolute()
+                && graph.workspace_root == root
+                && graph.target_directory == root.join("target")
+                && graph.workspace_members == [package.id]
+                && !package.id.trim().is_empty()
+                && package.name == role.package()
+                && package.version == "0.1.0"
+                && package.manifest_path == root.join("Cargo.toml"),
+            "Unexpected SDK consumer workspace, role or source"
+        );
+        Ok(Self {
+            root,
+            role,
+            target,
+            id: package.id,
+        })
+    }
+
+    pub(super) fn product<'e>(&self, events: &'e [Value]) -> AnyhowResult<(PathBuf, &'e Value)> {
+        let mut matches = events
+            .iter()
+            .filter(|row| row["reason"] == "compiler-artifact" && row["package_id"] == self.id);
+        let original = matches.next().context("Missing consumer library event")?;
+        ensure!(matches.next().is_none(), "Repeated consumer library event");
+        let image = Artifact::deserialize(original)?.verify(self)?;
+        Ok((image, original))
+    }
+}
+
+impl Artifact {
+    fn verify(&self, unit: &Unit<'_>) -> AnyhowResult<PathBuf> {
+        let name = unit.role.package().replace('-', "_");
+        let library = if unit.target.linux() { "so" } else { "dylib" };
+        let image = unit
+            .root
+            .join("target/release")
+            .join(format!("lib{name}.{library}"));
+        ensure!(
+            self.reason == "compiler-artifact"
+                && self.package_id == unit.id
+                && Path::new(&self.manifest_path) == unit.root.join("Cargo.toml")
+                && self.target.name == name
+                && Path::new(&self.target.src_path) == unit.root.join("src/lib.rs")
+                && self.target.kind == ["cdylib"]
+                && self.target.crate_types == ["cdylib"]
+                && !self.profile.test
+                && !self.profile.debug_assertions
+                && !self.fresh
+                && matches!(self.filenames.as_slice(),[output] if image.as_os_str()==output.as_str()),
+            "Unexpected external consumer artifact"
+        );
+        Ok(image)
+    }
+}
+
 // Cargo artifact objects include target- and compiler-specific extensions.
 #[derive(Deserialize)]
 struct Artifact {
@@ -238,28 +333,6 @@ impl Build {
                 && (role == Role::Budget) == self.budget.is_some()
                 && (role == Role::Budget) == self.callback.is_some(),
             "Cross-role SDK receipt"
-        );
-        Ok(())
-    }
-
-    fn artifact(&self, role: Role) -> AnyhowResult<()> {
-        let package = role.package();
-        let name = package.replace('-', "_");
-        let event = &self.artifact;
-        ensure!(
-            event.reason == "compiler-artifact"
-                && event.package_id == format!("path+file:///source#{package}@0.1.0")
-                && event.manifest_path == "/source/Cargo.toml"
-                && event.target.name == name
-                && event.target.src_path == "/source/src/lib.rs"
-                && event.target.kind == ["cdylib"]
-                && event.target.crate_types == ["cdylib"]
-                && !event.profile.test
-                && !event.profile.debug_assertions
-                && !event.fresh
-                && event.filenames == [format!("/source/target/release/lib{name}.so")]
-                && is_sha256(&self.module_sha256),
-            "Unexpected external consumer artifact"
         );
         Ok(())
     }
@@ -413,7 +486,13 @@ impl Sources<'_> {
                     );
                     engine = Some((original.0.clone(), original.1.clone()));
                 }
-                build.artifact(role)?;
+                build.artifact.verify(&Unit {
+                    root: Path::new("/source"),
+                    role,
+                    target,
+                    id: &format!("path+file:///source#{}@0.1.0", role.package()),
+                })?;
+                ensure!(is_sha256(&build.module_sha256), "Invalid SDK module hash");
                 build.commands(target, role, connected, &mut used)?;
                 ensure!(
                     build.staged == staged

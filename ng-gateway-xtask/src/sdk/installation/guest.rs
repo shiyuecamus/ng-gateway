@@ -653,7 +653,7 @@ impl Runtime<'_> {
                 "host_sha256":source,"host_run_id":host.id,"init_run_id":init,"prior_database_sha256":database,
                 "installation_sha256":identity,"installed":{"southward":hashes[0],"northward":hashes[1]},
                 "driver_duplicate_refused":true,"driver_reference_observed":true,"samples":samples,"deliveries":deliveries,
-                "broker_acknowledged":true,"same_sqlite":true,"operation_id":installed.operation,"same_operation_on_replay":true});
+                "broker_acknowledged":true,"same_sqlite":true,"operation_id":installed.operation.operation_id,"same_operation_on_replay":true});
             Ok((observed,identity,source))
         })?;
         ensure!(

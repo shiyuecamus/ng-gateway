@@ -1,19 +1,12 @@
 //! Verify a retained native runtime across a refused upload and one clean restart.
 use super::{
-    installation::{Step, Terminal},
-    manager::RunId,
+    installation::{Installed, Role, Step, Terminal},
+    Exit, RunId,
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{de::Error as _, Deserialize, Deserializer};
 use serde_json::Value;
 use uuid::Uuid;
-
-#[derive(Clone, Copy, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "lowercase")]
-enum Role {
-    Driver,
-    Plugin,
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -63,13 +56,13 @@ impl Usage {
 
 // The HTTP responses are projections of extensible public APIs.
 #[derive(Deserialize)]
-struct Previous<'a> {
+struct Previous {
     run_id: RunId,
-    outcome: &'a str,
+    outcome: Exit,
 }
 
 #[derive(Deserialize)]
-struct Lifecycle<'a> {
+struct Lifecycle {
     live: bool,
     management_ready: bool,
     persistence_ready: bool,
@@ -82,8 +75,8 @@ struct Lifecycle<'a> {
     #[serde(deserialize_with = "amount")]
     runtime_bytes_limit: u64,
     run_id: RunId,
-    #[serde(borrow, deserialize_with = "Option::deserialize")]
-    previous_run: Option<Previous<'a>>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    previous_run: Option<Previous>,
 }
 
 #[derive(Deserialize)]
@@ -115,16 +108,15 @@ struct Rss {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Sample<'a> {
-    #[serde(borrow)]
-    lifecycle: Lifecycle<'a>,
+struct Sample {
+    lifecycle: Lifecycle,
     native: Native,
     http: Http,
     #[serde(deserialize_with = "Option::deserialize")]
     rss: Option<Rss>,
 }
 
-impl Sample<'_> {
+impl Sample {
     fn verify(&self, capacity: u64, phase: &str) -> AnyhowResult<()> {
         let life = &self.lifecycle;
         let native = &self.native;
@@ -149,14 +141,6 @@ impl Sample<'_> {
         );
         Ok(())
     }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Installed<'a> {
-    id: i64,
-    path: &'a str,
-    sha256: &'a str,
 }
 
 #[derive(Deserialize)]
@@ -186,18 +170,13 @@ struct Observation<'a> {
     pending_upload_bytes: Sizes,
     #[serde(borrow)]
     registered: Installed<'a>,
-    #[serde(borrow)]
-    initial: Sample<'a>,
-    #[serde(borrow)]
-    retained: Sample<'a>,
-    #[serde(borrow)]
-    overlap: Sample<'a>,
-    #[serde(borrow)]
-    blocked: Sample<'a>,
+    initial: Sample,
+    retained: Sample,
+    overlap: Sample,
+    blocked: Sample,
     #[serde(borrow)]
     capacity_refusal: Refusal<'a>,
-    #[serde(borrow)]
-    after_restart: Sample<'a>,
+    after_restart: Sample,
 }
 
 impl Observation<'_> {
@@ -210,15 +189,12 @@ impl Observation<'_> {
             512 => (Role::Plugin, Role::Driver, plugin, driver),
             _ => anyhow::bail!("Unknown managed memory profile"),
         };
-        let registered = &self.registered;
+        self.registered.verify(next, new)?;
         ensure!(
             terminal.managed_mib == Some(self.managed_mib)
                 && (self.old_role, self.next_role) == (old, next)
                 && self.old_image == prior
-                && self.next_image == new
-                && registered.sha256 == new
-                && registered.id > 0
-                && !registered.path.is_empty(),
+                && self.next_image == new,
             "Wrong runtime profile or image order"
         );
         let capacity = u64::from(self.managed_mib) * 1024 * 1024;
@@ -277,7 +253,7 @@ impl Observation<'_> {
                     .previous_run
                     .as_ref()
                     .is_some_and(|previous| previous.run_id == first.lifecycle.run_id
-                        && previous.outcome == "clean")
+                        && matches!(previous.outcome, Exit::Clean))
                 && after.native.owner_id != first.native.owner_id
                 && after.http.owner_id != first.http.owner_id
                 && after.native.runtimes.used == 1

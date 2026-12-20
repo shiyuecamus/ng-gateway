@@ -1,12 +1,80 @@
 //! Differential controls for production and test artifacts reported by Cargo.
 use super::{build_prefix, events, libraries, programs, BenchProgram};
 use crate::{
-    verify::{abi::digest, native_build::select},
+    verify::{abi::digest, native_build::select, peer::Peer},
     workspace_root,
 };
 use anyhow::{Context, Result as AnyhowResult};
 use serde_json::{json, Value};
 use std::{env, fs, path::Path};
+
+/// Retained workers use the same Cargo owner contract as live builds, even if renamed.
+#[test]
+fn a_peer_basename_does_not_prove_the_owners_package_or_executable() -> AnyhowResult<()> {
+    let work = tempfile::tempdir()?;
+    let root = work.path().canonicalize()?;
+    let package = root.join("ng-gateway-xtask/peers");
+    let manifest = package.join("Cargo.toml");
+    let source = package.join("src/main.rs");
+    let target = root.join("target");
+    let capture = target.join("lifecycle-performance");
+    let name = "ng-gateway-verification-peer";
+    let program = target.join("debug").join(name);
+    let copy = capture.join(name);
+    fs::create_dir_all(package.join("src"))?;
+    fs::create_dir_all(target.join("debug"))?;
+    fs::create_dir(&capture)?;
+    fs::write(
+        &manifest,
+        format!("[package]\nname='{name}'\nversion='0.1.0'\n"),
+    )?;
+    fs::write(&source, "fn main() {}")?;
+    fs::copy(env::current_exe()?, &program)?;
+    fs::copy(&program, &copy)?;
+    let sha = digest(&copy)?;
+    let id = format!("path+file://{}#{name}@0.1.0", package.display());
+    let declaration =
+        json!({"name":name,"test":true,"src_path":source,"kind":["bin"],"crate_types":["bin"]});
+    let meta = json!({"version":1,"workspace_root":root,"target_directory":target,"workspace_members":[id],
+        "packages":[{"id":id,"name":name,"manifest_path":manifest,"source":null,"targets":[declaration],"features":{}}]});
+    let metadata = capture.join("peer-metadata.stdout");
+    fs::write(&metadata, serde_json::to_vec(&meta)?)?;
+    let message = json!({"reason":"compiler-artifact","package_id":id,"target":declaration,"manifest_path":manifest,
+        "features":[],"profile":{"test":false,"opt_level":"0","debug_assertions":true},
+        "executable":program,"filenames":[program]});
+    let events = capture.join("peer-build.stdout");
+    let write = |value: &Value| {
+        fs::write(
+            &events,
+            format!(
+                "{value}\n{}\n",
+                json!({"reason":"build-finished","success":true})
+            ),
+        )
+    };
+    write(&message)?;
+    Peer::retained(&root, &capture, &sha)?;
+    let mut changed = message.clone();
+    changed["package_id"] = json!("other");
+    write(&changed)?;
+    assert!(
+        Peer::retained(&root, &capture, &sha).is_err(),
+        "Unrelated program selected by basename"
+    );
+    changed = message.clone();
+    changed["target"]["src_path"] = json!(package.join("src/lib.rs"));
+    write(&changed)?;
+    assert!(Peer::retained(&root, &capture, &sha).is_err());
+    write(&message)?;
+    let mut other = meta;
+    other["packages"][0]
+        .as_object_mut()
+        .context("Missing peer package")?
+        .remove("source");
+    fs::write(&metadata, serde_json::to_vec(&other)?)?;
+    assert!(Peer::retained(&root, &capture, &sha).is_err());
+    Ok(())
+}
 
 /// R012. A live library path doesn't attest to the bytes emitted earlier.
 #[test]
@@ -176,7 +244,7 @@ fn the_unique_build_terminal_precedes_all_raw_test_output() -> AnyhowResult<()> 
         "{\"reason\":\"compiler-message\"}\n{\"reason\":\"build-finished\",\"success\":true}\n";
     fs::write(
         &log,
-        format!("{build}\nrunning 1 test\ntest real ... FAILED\n"),
+        format!("{build}\nrunning 1 test\n{{\"type\":\"test\",\"event\":\"started\",\"name\":\"real\"}}\ntest real ... FAILED\n"),
     )?;
     assert_eq!(build_prefix(&log, &prefix)?, (build.len() as u64, true));
     assert_eq!(fs::read_to_string(&prefix)?, build);
@@ -184,6 +252,7 @@ fn the_unique_build_terminal_precedes_all_raw_test_output() -> AnyhowResult<()> 
     for (idx, bad) in [
         "{\"reason\":\"compiler-artifact\"}\n".to_owned(),
         format!("{build}{build}"),
+        format!("{build}{{\"reason\":\"build-script-executed\",\"package_id\":\"late\"}}\n"),
         build.trim_end().to_owned(),
         build.replace("true", "1"),
     ]

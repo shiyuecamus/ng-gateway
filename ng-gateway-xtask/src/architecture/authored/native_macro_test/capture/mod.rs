@@ -18,9 +18,11 @@ use crate::{
         native_cases::reference,
         receipts,
         release::capture::ReleaseSet,
+        terminal::TerminalState,
     },
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -268,7 +270,7 @@ pub(crate) fn collect(
         "semantic_terminal":reference(root,&dir.join("macro.terminal.json"))?,"raw":reference(root,&dir.join("macro.stdout"))?,
         "source_manifest":source,"behavior":behavior});
     receipts::terminal(&index, &envelope)?;
-    let report = json!({"state":"PASSED","files":selected.inputs.len(),"macro_calls":selected.calls,
+    let report = json!({"state":TerminalState::Passed,"files":selected.inputs.len(),"macro_calls":selected.calls,
         "behavior_cases":behavior.len(),"evidence_sha256":digest(&index)?,
         "source_queries":selected.inputs,"behavior":selected.required,"request_sha256":envelope["request"]["sha256"],
         "output_sha256":envelope["raw"]["sha256"],"cargo_events_sha256":events["sha256"]});
@@ -279,7 +281,11 @@ pub(crate) fn collect(
 pub(crate) fn verify(root: &Path, proof: &Value, events: &Value) -> AnyhowResult<()> {
     let selected = select(root)?;
     ensure!(
-        proof["files"] == selected.inputs.len()
+        TerminalState::deserialize(&proof["state"])? == TerminalState::Passed
+            && !selected.inputs.is_empty()
+            && !selected.required.is_empty()
+            && selected.calls > 0
+            && proof["files"] == selected.inputs.len()
             && proof["source_queries"] == json!(selected.inputs)
             && proof["macro_calls"] == selected.calls
             && proof["behavior_cases"] == selected.required.len()

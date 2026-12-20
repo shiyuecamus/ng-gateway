@@ -62,7 +62,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         Arc,
     },
-    task::Poll,
+    task::{Context as TaskContext, Poll, Waker},
     thread,
     time::{Duration, Instant},
 };
@@ -557,11 +557,14 @@ async fn content_type_and_native_parse_errors_have_fixed_secret_free_codes(
     Ok(())
 }
 
-fn original_request(policy: JsonPolicy) -> Result<HttpRequest, Box<dyn StdError>> {
-    let request = TestRequest::post()
+fn original_request(policy: JsonPolicy, gzip: bool) -> Result<HttpRequest, Box<dyn StdError>> {
+    let mut request = TestRequest::post()
         .app_data(policy)
-        .insert_header((header::CONTENT_TYPE, "application/json"))
-        .to_http_request();
+        .insert_header((header::CONTENT_TYPE, "application/json"));
+    if gzip {
+        request = request.insert_header((header::CONTENT_ENCODING, "gzip"));
+    }
+    let request = request.to_http_request();
     let received_at = Instant::now();
     let origin = Owner::arrive(&test_owner()?, received_at)?;
     let business = Origin::business(&origin)?;
@@ -617,7 +620,7 @@ async fn original_j07_typed_vec_refuses_zero_remaining_quota_and_recovers(
 #[actix_web::rt::test(system = "OwnedSystem")]
 async fn unknown_length_chunks_reject_growth_before_deserialize() -> Result<(), Box<dyn StdError>> {
     let bytes = encoded_body(32769)?;
-    let request = original_request(policies("")?.management)?;
+    let request = original_request(policies("")?.management, false)?;
     assert!(!request.headers().contains_key(header::CONTENT_LENGTH));
     let chunks = bytes
         .chunks(4096)
@@ -638,7 +641,10 @@ async fn unknown_length_chunks_reject_growth_before_deserialize() -> Result<(), 
 #[actix_web::rt::test(system = "OwnedSystem")]
 async fn pending_body_is_cancelled_by_its_original_read_deadline() -> Result<(), Box<dyn StdError>>
 {
-    let request = original_request(policies("[web]\njson_body_timeout_ms=15\n")?.management)?;
+    let request = original_request(
+        policies("[web]\njson_body_timeout_ms=15\n")?.management,
+        false,
+    )?;
     let stream: Pin<Box<dyn Stream<Item = Result<Bytes, PayloadError>>>> =
         Box::pin(futures_util_stream::pending());
     let mut payload = Payload::from(stream);
@@ -700,7 +706,7 @@ async fn completed_native_parse_cannot_publish_after_original_deadline(
 #[actix_web::rt::test(system = "OwnedSystem")]
 async fn engineering_count_is_acquired_before_read_and_follows_decoded_owner(
 ) -> Result<(), Box<dyn StdError>> {
-    let request = original_request(policies("")?.engineering_small)?;
+    let request = original_request(policies("")?.engineering_small, false)?;
     let pool = Arc::new(Semaphore::new(1));
     let data = encoded_body(64)?;
     let stream: Pin<Box<dyn Stream<Item = Result<Bytes, PayloadError>>>> =
@@ -723,6 +729,85 @@ async fn engineering_count_is_acquired_before_read_and_follows_decoded_owner(
     assert_eq!(pool.available_permits(), 0);
     drop(decoded);
     assert_eq!(pool.available_permits(), 1);
+    Ok(())
+}
+
+/// Cancelling a projected read must retire both its partial backing and its count permit.
+#[actix_web::rt::test(system = "OwnedSystem")]
+async fn engineering_body_retires_partial_failed_and_completed_reads_once(
+) -> Result<(), Box<dyn StdError>> {
+    let pool = Arc::new(Semaphore::new(1));
+    let budget = TEST_EXECUTION.with(|execution| execution.allocation_budget().clone());
+    let baseline = budget.used_bytes();
+    let policy = policies("")?.engineering_small;
+    {
+        let request = original_request(policy, false)?;
+        let mut first = Some(Bytes::from_static(b"{\"padding\":"));
+        let stream: Pin<Box<dyn Stream<Item = Result<Bytes, PayloadError>>>> =
+            Box::pin(futures_util_stream::poll_fn(move |_| match first.take() {
+                Some(bytes) => Poll::Ready(Some(Ok(bytes))),
+                None => Poll::Pending,
+            }));
+        let mut payload = Payload::from(stream);
+        let mut read = Box::pin(EngineeringRead::<ManagementBody>::new(
+            &request,
+            &mut payload,
+            &pool,
+        )?);
+        let held = budget.used_bytes();
+        assert!(read
+            .as_mut()
+            .poll(&mut TaskContext::from_waker(Waker::noop()))
+            .is_pending());
+        assert!(budget.used_bytes() > held);
+        assert_eq!(pool.available_permits(), 0);
+        drop(read);
+        assert_eq!(pool.available_permits(), 1);
+    }
+    assert_eq!(budget.used_bytes(), baseline);
+    for (gzip, bytes, refusal) in [
+        (false, b"{".to_vec(), Some(StatusCode::BAD_REQUEST)),
+        (
+            true,
+            b"invalid compressed bytes".to_vec(),
+            Some(StatusCode::BAD_REQUEST),
+        ),
+        (
+            false,
+            encoded_body(32 * 1024 + 1)?,
+            Some(StatusCode::PAYLOAD_TOO_LARGE),
+        ),
+        (false, encoded_body(32 * 1024)?, None),
+    ] {
+        let request = original_request(policy, gzip)?;
+        let stream: Pin<Box<dyn Stream<Item = Result<Bytes, PayloadError>>>> =
+            Box::pin(futures_util_stream::iter([Ok(Bytes::from(bytes))]));
+        let mut payload = Payload::from(stream);
+        let mut read = Box::pin(EngineeringRead::<ManagementBody>::new(
+            &request,
+            &mut payload,
+            &pool,
+        )?);
+        let outcome = read.as_mut().await;
+        match (refusal, outcome) {
+            (Some(status), Err(error)) => {
+                assert_eq!(error.as_response_error().status_code(), status)
+            }
+            (None, Ok(decoded)) => {
+                assert_eq!(pool.available_permits(), 0);
+                assert!(
+                    read.as_mut().await.is_err(),
+                    "A completed read published twice"
+                );
+                drop(decoded);
+                assert_eq!(pool.available_permits(), 1);
+            }
+            _ => return Err("Wrong engineering body outcome".into()),
+        }
+        drop(read);
+        assert_eq!(pool.available_permits(), 1);
+    }
+    assert_eq!(budget.used_bytes(), baseline);
     Ok(())
 }
 

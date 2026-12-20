@@ -9,17 +9,18 @@ use super::{
     history::Archive,
     matrix::{Coordinate, Matrix},
     mqtt::Workload,
+    observation::Clock,
     reference::{self, DirtyBaseline, Scope, Shape},
     retained::Replay,
     rounds::Experiment,
     staging::catalog,
-    trials::{count, Physical},
+    trials::Physical,
     workbook::Batch,
     Role,
 };
 use crate::verify::{
-    evidence::valid_hash, execution::RunContext, peer::Peer, release::inputs::Inputs,
-    system::inputs::ContextInputs, Comparison, Performance,
+    evidence::Fingerprint, execution::RunContext, release::inputs::Inputs,
+    system::inputs::ContextInputs, terminal::TerminalState, Comparison, Performance,
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::Deserialize;
@@ -134,143 +135,177 @@ pub(super) fn lifecycle_fault(suite: Comparison, shape: Shape) -> bool {
     suite == Comparison::Lifecycle && shape == FAILED
 }
 
-pub(super) fn failed_coordinate(data: &Value) -> AnyhowResult<&Value> {
+/// A retained failure can release exactly one slot. The trace identities remain borrowed
+/// from that original until the new cohort has been checked and the failure republished.
+pub(super) struct Rejected<'a> {
+    pub(super) row: &'a Value,
+    index: usize,
+    observed: Series<'a>,
+}
+
+#[derive(Deserialize)]
+struct Trial<'a> {
+    state: TerminalState,
+    exit_code: i32,
+    #[serde(borrow)]
+    execution: Clock<'a>,
+    #[serde(borrow)]
+    ingress_sha256: Fingerprint<'a>,
+    #[serde(borrow)]
+    dirty_sha256: Fingerprint<'a>,
+    #[serde(borrow)]
+    broker_sha256: Fingerprint<'a>,
+}
+
+#[derive(Deserialize)]
+struct Pair {
+    pair: usize,
+    attempt: usize,
+    order: [Role; 2],
+    thermal_match: bool,
+}
+
+struct Series<'a> {
+    traces: BTreeSet<Fingerprint<'a>>,
+    start: u64,
+    end: u64,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Phase {
+    Rejected,
+    Replacement,
+}
+
+impl<'a> Series<'a> {
+    fn read(row: &'a Value, phase: Phase) -> AnyhowResult<Self> {
+        let replacement = phase == Phase::Replacement;
+        let pairs = row["pairs"].as_array().context("Missing lifecycle pairs")?;
+        let matched = if replacement {
+            PAIRS
+        } else {
+            pairs.len().saturating_sub(1)
+        };
+        ensure!(
+            Shape::deserialize(row)? == FAILED
+                && DirtyBaseline::deserialize(&row["baseline_variant"])? == DirtyBaseline::Original
+                && bool::deserialize(&row["complete"])? == replacement
+                && usize::deserialize(&row["thermally_matched_pairs"])? == matched
+                && (1..=PAIRS).contains(&pairs.len())
+                && (!replacement || pairs.len() == PAIRS)
+                && [
+                    "candidate_rounds",
+                    "baseline_status",
+                    "resumption",
+                    "retained_fixed",
+                    Admission::Collector.field(),
+                    Admission::Silence.field()
+                ]
+                .iter()
+                .all(|key| row.get(*key).is_none()),
+            "Only the original fixed dirty lifecycle cohort can be recovered"
+        );
+        let mut traces = BTreeSet::new();
+        let mut start = None;
+        let mut end = 0;
+        for (i, raw) in pairs.iter().enumerate() {
+            let pair = Pair::deserialize(raw)?;
+            let results = raw["results"]
+                .as_object()
+                .context("Missing lifecycle roles")?;
+            let failure = !replacement && i + 1 == pairs.len();
+            ensure!(
+                pair.pair == i + 1
+                    && pair.order == Role::order(i + 1)
+                    && pair.attempt == 1
+                    && pair.thermal_match != failure
+                    && results.len() == 2,
+                "Wrong lifecycle pair order, temperature or roster"
+            );
+            for role in pair.order {
+                let side = results.get(role.name()).context("Missing measured role")?;
+                let trial = Trial::deserialize(side)?;
+                let clock = trial.execution;
+                ensure!(
+                    clock.start_ns >= end
+                        && clock.end_ns > clock.start_ns
+                        && trial.exit_code == 0
+                        && [
+                            clock.terminal_sha256,
+                            trial.ingress_sha256,
+                            trial.dirty_sha256,
+                            trial.broker_sha256
+                        ]
+                        .into_iter()
+                        .all(|sha| traces.insert(sha)),
+                    "Failed process or overlapping, missing or reused lifecycle evidence"
+                );
+                start.get_or_insert(clock.start_ns);
+                end = clock.end_ns;
+                if failure && role == Role::Baseline {
+                    let raw = &side["raw_sha256"];
+                    ensure!(
+                        trial.state == TerminalState::Failed
+                            && Admission::Collector.admitted(side)
+                            && side["source_sha256"] == reference::OBSERVED
+                            && Fingerprint::try_from(&raw["terminal.json"])?
+                                == clock.terminal_sha256
+                            && Fingerprint::try_from(&raw["ingress.tsv"])? == trial.ingress_sha256
+                            && traces.insert(Fingerprint::try_from(&raw["relay-terminal.json"])?),
+                        "Not an original measured collector failure"
+                    );
+                } else {
+                    ensure!(
+                        trial.state == TerminalState::Passed,
+                        "Failed candidate or unrelated lifecycle fault"
+                    );
+                }
+            }
+        }
+        Ok(Self {
+            traces,
+            start: start.context("No original cohort")?,
+            end,
+        })
+    }
+}
+
+pub(super) fn failed_coordinate(data: &Value) -> AnyhowResult<Rejected<'_>> {
+    ensure!(
+        !bool::deserialize(&data["complete"])?,
+        "Cannot replay a completed comparison"
+    );
     let rows = data["observations"]
         .as_array()
         .context("No original change windows")?;
-    let mut missing = rows.iter().filter(|row| row["complete"] != true);
-    let lost = missing.next().context("No rejected lifecycle window")?;
-    ensure!(
-        data["complete"] == false
-            && missing.next().is_none()
-            && lost["complete"] == false
-            && Shape::deserialize(lost)? == FAILED
-            && lost["baseline_variant"] == "baseline"
-            && lost.get("candidate_rounds").is_none()
-            && lost.get("baseline_status").is_none()
-            && [Admission::Collector, Admission::Silence]
-                .iter()
-                .all(|reason| lost.get(reason.field()).is_none()),
-        "Only the rejected original 1000/100 lifecycle cohort may be continued"
-    );
-    let pairs = lost["pairs"]
-        .as_array()
-        .context("No rejected original cohort")?;
-    ensure!(
-        (1..=PAIRS).contains(&pairs.len()),
-        "Unexpected failed cohort size"
-    );
-    let mut last = 0;
-    let mut observed = BTreeSet::new();
-    for (i, pair) in pairs.iter().enumerate() {
-        let order = Role::order(i + 1);
-        ensure!(
-            pair["pair"] == i + 1
-                && pair["order"] == json!(order)
-                && pair["attempt"] == 1
-                && pair["results"].as_object().is_some_and(|s| s.len() == 2),
-            "Altered failed cohort order"
-        );
-        for role in order {
-            let side = &pair["results"][role.name()];
-            let terminal = &side["execution"];
-            let start = count(&terminal["start_ns"])?;
-            let end = count(&terminal["end_ns"])?;
+    let mut rejected = None;
+    for (index, row) in rows.iter().enumerate() {
+        if !bool::deserialize(&row["complete"])? {
             ensure!(
-                start >= last
-                    && end > start
-                    && valid_hash(&terminal["terminal_sha256"])
-                    && observed.insert(
-                        terminal["terminal_sha256"]
-                            .as_str()
-                            .context("No original process digest")?
-                    ),
-                "Overlapping, repeated or missing original lifecycle window"
+                rejected.is_none(),
+                "Multiple rejected lifecycle coordinates"
             );
-            last = end;
-            if role == Role::Baseline && i + 1 == pairs.len() {
-                ensure!(
-                    Admission::Collector.admitted(side)
-                        && side["detail"] == COLLECTOR_FAILURE
-                        && side["source_sha256"] == reference::OBSERVED
-                        && side["raw_sha256"]["terminal.json"] == terminal["terminal_sha256"],
-                    "Not an original measured collector failure"
-                );
-            } else {
-                ensure!(
-                    side["state"] == "PASSED" && side["exit_code"] == 0,
-                    "Original lifecycle cohort failed on another side"
-                );
-            }
+            rejected = Some(Rejected {
+                row,
+                index,
+                observed: Series::read(row, Phase::Rejected)?,
+            });
         }
     }
-    Ok(lost)
+    rejected.context("No rejected lifecycle window")
 }
 
 pub(super) const COLLECTOR_FAILURE: &str =
     "Original frozen reference had a measured collector failure";
 
-fn disjoint(original: &Value, fresh: &Value, outer_end: u64) -> AnyhowResult<()> {
+fn disjoint(original: &Rejected<'_>, fresh: &Value, outer_end: u64) -> AnyhowResult<()> {
+    let next = Series::read(fresh, Phase::Replacement)?;
     ensure!(
-        Shape::deserialize(fresh)? == FAILED
-            && fresh["complete"] == true
-            && fresh["baseline_variant"] == "baseline"
-            && fresh["thermally_matched_pairs"] == PAIRS,
-        "Missing full new cohort"
+        original.observed.end <= outer_end
+            && outer_end <= next.start
+            && original.observed.traces.is_disjoint(&next.traces),
+        "The continuation overlaps or reuses an earlier observation"
     );
-    let mut unique = BTreeSet::new();
-    let mut end = 0;
-    for (new, part) in [(false, original), (true, fresh)] {
-        let rows = part["pairs"]
-            .as_array()
-            .context("No recorded observations")?;
-        if new {
-            ensure!(
-                rows.len() == PAIRS && end <= outer_end,
-                "Original receipt overlaps continuation"
-            );
-            end = outer_end;
-        }
-        for (i, row) in rows.iter().enumerate() {
-            let order = Role::order(i + 1);
-            ensure!(
-                row["pair"] == i + 1 && row["order"] == json!(order) && row["attempt"] == 1,
-                "Changed resumed pair order"
-            );
-            for role in order {
-                let side = &row["results"][role.name()];
-                let term = &side["execution"];
-                let start = count(&term["start_ns"])?;
-                ensure!(
-                    start >= end
-                        && count(&term["end_ns"])? > start
-                        && (!new || side["state"] == "PASSED" && side["exit_code"] == 0),
-                    "Unsuccessful, missing or overlapping new observation"
-                );
-                end = count(&term["end_ns"])?;
-                let traces = if side["state"] == "FAILED" {
-                    [
-                        &term["terminal_sha256"],
-                        &side["raw_sha256"]["ingress.tsv"],
-                        &side["raw_sha256"]["relay-terminal.json"],
-                    ]
-                } else {
-                    [
-                        &term["terminal_sha256"],
-                        &side["ingress_sha256"],
-                        &side["broker_sha256"],
-                    ]
-                };
-                for sha in traces {
-                    ensure!(
-                        valid_hash(sha)
-                            && unique.insert(sha.as_str().context("Missing original digest")?),
-                        "The continuation borrowed an existing observation"
-                    );
-                }
-            }
-        }
-    }
     Ok(())
 }
 
@@ -291,9 +326,20 @@ fn held(root: &Path, original: &Path, fresh: &Path, scope: &RunContext) -> Anyho
     );
     let matrix = Matrix::read(root, Comparison::Lifecycle)?;
     let runtime = ContextInputs::capture(root, scope)?;
-    let original = Original::read(root, original, &matrix, &runtime, scope)?;
-    let report = &original.report;
+    let mut original = Original::read(root, original, &runtime, scope)?;
+    ensure!(
+        !fresh.starts_with(&original.worker) && !original.worker.starts_with(fresh),
+        "Overlapping retained worker"
+    );
+    // Move the decoded report after authentication. The held input files remain read-only.
+    let mut report = original.report.take();
     let held = &original.worker;
+    let prior = coverage::unaffected(root, &matrix, &report["host_measurements"])?;
+    ensure!(
+        original.interval.start <= prior.observed.start
+            && prior.observed.end <= original.interval.end,
+        "Rejected measurements escaped the worker"
+    );
     let input = Batch::retained(
         &held.join("workbooks/workbooks"),
         &matrix.inputs,
@@ -303,71 +349,60 @@ fn held(root: &Path, original: &Path, fresh: &Path, scope: &RunContext) -> Anyho
             .context("No retained toolchain")?,
     )?;
     let cohort = Cohort::retained(root, &held.join("assembly"), &matrix, &report["assembly"])?;
-    let peer = Peer::retained(
-        held,
-        report["observer_sha256"]
-            .as_str()
-            .context("No retained relay")?,
-    )?;
     let fixed = Physical::open(root, &input, scope, &runtime.modbus, &runtime.validator)?;
     let controller = Experiment {
         physical: &fixed,
-        peer: &peer,
+        peer: &original.peer,
         matrix: &matrix,
         cohort: &cohort,
     };
-    let mut replay = Replay::default();
-    let verified = replay.all(&controller, &held.join("measurements"), report)?;
+    let mut replay = Replay::from_start(original.interval.start);
+    let verified = replay.all(&controller, &held.join("measurements"), &report)?;
     ensure!(
-        replay.end() <= original.end,
+        replay.end() <= original.interval.end,
         "Prior role survived the original outer process"
     );
-    let prior = failed_coordinate(&report["host_measurements"]["dirty"])?;
     original.verify()?;
     runtime.verify(root, scope)?;
     scope.check_active()?;
     let directory = TempBuilder::new()
         .prefix("lifecycle-performance-")
         .tempdir_in(fresh)?;
-    let result = (|| {
+    let result = (|| -> AnyhowResult<Value> {
         let area = directory.path().join(FAILED.label());
         let new = controller.complete_replacement(&area, FAILED)?;
-        disjoint(prior, &new, original.end)?;
+        disjoint(&prior, &new, original.end)?;
         let coordinate = Coordinate::Broker(Workload::Dirty(FAILED));
         replay.coordinate(&controller, &area, coordinate, &new)?;
-        let assignment = DirtyBaseline::select("lifecycle", &new)?;
-        assignment.verify(root, &report["host_measurements"]["dirty"], &new)?;
-        let mut summary = report["host_measurements"].clone();
-        let rows = summary["dirty"]["observations"]
-            .as_array_mut()
-            .context("Missing original changes")?;
-        let selected = rows
-            .iter_mut()
-            .find(|r| Shape::deserialize(&**r).is_ok_and(|s| s == FAILED))
-            .context("Lost lifecycle coordinate")?;
-        *selected = new.clone();
-        summary["dirty"]["complete"] = json!(true);
-        coverage::verify(root, &matrix, &summary)?;
-        runtime.verify(root, scope)?;
-        ensure!(
-            cohort.proof()? == report["assembly"],
-            "Changed historical artifacts after recovery"
-        );
-        peer.verified()?;
-        let evidence = original.verify()?;
-        Ok(
-            json!({"mode":"lifecycle_recovery","formal_acceptance":false,"original":evidence,
-            "replayed_original_groups":verified,"rejected":prior,"replacement":new}),
-        )
+        Ok(new)
     })();
-    match (result, directory.close()) {
-        (Ok(value), Ok(())) => Ok(value),
+    let new = match (result, directory.close()) {
+        (Ok(value), Ok(())) => value,
         (Err(primary), Err(close)) => {
-            Err(primary).context(format!("Cannot release continuation: {close}"))
+            return Err(primary).context(format!("Cannot release continuation: {close}"))
         }
-        (Err(e), _) => Err(e),
-        (_, Err(e)) => Err(e.into()),
-    }
+        (Err(e), _) => return Err(e),
+        (_, Err(e)) => return Err(e.into()),
+    };
+    let index = prior.index;
+    runtime.verify(root, scope)?;
+    ensure!(
+        cohort.proof()? == report["assembly"],
+        "Changed historical artifacts after recovery"
+    );
+    let summary = &mut report["host_measurements"];
+    let slot = summary["dirty"]["observations"]
+        .as_array_mut()
+        .and_then(|rows| rows.get_mut(index))
+        .context("Lost lifecycle coordinate")?;
+    let rejected = std::mem::replace(slot, new);
+    summary["dirty"]["complete"] = json!(true);
+    coverage::verify(root, &matrix, summary)?;
+    let mut diagnostic = json!({"mode":"lifecycle_recovery","formal_acceptance":false,"original":original.verify()?});
+    diagnostic["replayed_original_groups"] = verified;
+    diagnostic["rejected"] = rejected;
+    diagnostic["replacement"] = summary["dirty"]["observations"][index].take();
+    Ok(diagnostic)
 }
 
 impl Request {

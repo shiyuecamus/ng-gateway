@@ -3,11 +3,12 @@ use super::{
     attempts::{Admission, PAIRS},
     number,
     reference::Shape,
+    resume::COLLECTOR_FAILURE,
     total,
 };
 use crate::verify::{
     abi::digest,
-    evidence::{decode, read_json, records, valid_hash},
+    evidence::{decode, read_json, records, valid_hash, Fingerprint},
     terminal::{self, TerminalState},
     Comparison,
 };
@@ -16,6 +17,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    num::NonZeroU64,
     path::Path,
 };
 
@@ -168,6 +170,57 @@ pub(super) fn collect(dir: &Path, channels: &BTreeSet<u64>, mode: Counters) -> A
 pub(super) const SILENCE: &str =
     "Error: Timed out waiting for an actual held-register response from the original peer";
 
+#[derive(Deserialize)]
+struct Rejection<'a> {
+    state: TerminalState,
+    exit_code: i32,
+    detail: &'a str,
+    #[serde(borrow)]
+    raw_sha256: BTreeMap<&'a str, Fingerprint<'a>>,
+}
+
+#[derive(Deserialize)]
+struct Silence {
+    #[serde(rename = "real_modbus_reads")]
+    _physical_reads: NonZeroU64,
+    successful_collector_cycles_at_start: NonZeroU64,
+    successful_collector_cycles_at_end: NonZeroU64,
+}
+
+#[derive(Deserialize)]
+struct CollectorFailure<'a> {
+    #[serde(borrow)]
+    collectors: CountersAtFailure<'a>,
+    #[serde(borrow)]
+    real_modbus_reads: Vec<Read<'a>>,
+}
+
+#[derive(Deserialize)]
+struct CountersAtFailure<'a> {
+    #[serde(rename = "success")]
+    _successful: NonZeroU64,
+    failed: u64,
+    timeout: u64,
+    #[serde(borrow)]
+    scrapes_sha256: Scrapes<'a>,
+}
+
+#[derive(Deserialize)]
+struct Scrapes<'a> {
+    #[serde(borrow)]
+    start: Fingerprint<'a>,
+    #[serde(borrow)]
+    end: Fingerprint<'a>,
+}
+
+#[derive(Deserialize)]
+struct Read<'a> {
+    #[serde(rename = "reads")]
+    _physical: NonZeroU64,
+    #[serde(rename = "trace_sha256", borrow)]
+    _trace: Fingerprint<'a>,
+}
+
 impl Admission {
     pub(super) fn required(self) -> &'static [&'static str] {
         match self {
@@ -193,46 +246,38 @@ impl Admission {
     }
 
     pub(super) fn admitted(self, baseline: &Value) -> bool {
-        let raw = &baseline["raw_sha256"];
+        let Ok(failure) = Rejection::deserialize(baseline) else {
+            return false;
+        };
         let required = self.required();
-        if baseline["state"] != "FAILED"
-            || !raw
-                .as_object()
-                .is_some_and(|rows| rows.len() == required.len())
-            || !required.iter().all(|&key| valid_hash(&raw[key]))
+        if failure.state != TerminalState::Failed
+            || failure.raw_sha256.len() != required.len()
+            || !required
+                .iter()
+                .all(|name| failure.raw_sha256.contains_key(name))
         {
             return false;
         }
-        if self == Self::Silence {
-            return baseline["exit_code"] == 1
-                && baseline["real_modbus_reads"]
-                    .as_u64()
-                    .is_some_and(|v| v > 0)
-                && baseline["detail"] == SILENCE
-                && baseline["successful_collector_cycles_at_start"]
-                    .as_u64()
-                    .is_some_and(|count| {
-                        count > 0 && baseline["successful_collector_cycles_at_end"] == count
-                    });
+        match self {
+            Self::Silence => {
+                failure.exit_code == 1
+                    && failure.detail == SILENCE
+                    && Silence::deserialize(baseline).is_ok_and(|sample| {
+                        sample.successful_collector_cycles_at_start
+                            == sample.successful_collector_cycles_at_end
+                    })
+            }
+            Self::Collector => {
+                failure.exit_code == 0
+                    && failure.detail == COLLECTOR_FAILURE
+                    && CollectorFailure::deserialize(baseline).is_ok_and(|sample| {
+                        let counts = sample.collectors;
+                        !sample.real_modbus_reads.is_empty()
+                            && (counts.failed > 0 || counts.timeout > 0)
+                            && counts.scrapes_sha256.start != counts.scrapes_sha256.end
+                    })
+            }
         }
-        let collectors = &baseline["collectors"];
-        let scrapes = &collectors["scrapes_sha256"];
-        baseline["exit_code"] == 0
-            && collectors["success"].as_u64().is_some_and(|n| n > 0)
-            && collectors["failed"].is_u64()
-            && collectors["timeout"].is_u64()
-            && (collectors["failed"] != 0 || collectors["timeout"] != 0)
-            && valid_hash(&scrapes["start"])
-            && valid_hash(&scrapes["end"])
-            && baseline["real_modbus_reads"]
-                .as_array()
-                .is_some_and(|reads| {
-                    !reads.is_empty()
-                        && reads.iter().all(|row| {
-                            row["reads"].as_u64().is_some_and(|n| n > 0)
-                                && valid_hash(&row["trace_sha256"])
-                        })
-                })
     }
 }
 
@@ -271,7 +316,9 @@ pub(super) fn discarded(rows: &[Value], suite: Comparison) -> AnyhowResult<()> {
                         && pair >= previous
                         && attempt == if pair == previous { last + 1 } else { 1 }
                         && item["order"] == row["pairs"][pair as usize - 1]["order"]
-                        && candidate["state"] == "PASSED"
+                        && TerminalState::deserialize(&candidate["state"])?
+                            == TerminalState::Passed
+                        && i32::deserialize(&candidate["exit_code"])? == 0
                         && seen.insert(
                             failed["raw_sha256"]["terminal.json"]
                                 .as_str()
