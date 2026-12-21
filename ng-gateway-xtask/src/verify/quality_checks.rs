@@ -22,12 +22,12 @@ struct SelectedUi<'a> {
 
 /// Resolve each registered tool and the selected UI before entering the workspace build.
 /// The commands are consumed once, under the original run budget.
-pub(super) struct Selection<'a> {
+pub(super) struct QualitySelection<'a> {
     ui: SelectedUi<'a>,
     commands: Vec<CommandSpec>,
 }
 
-impl<'a> Selection<'a> {
+impl<'a> QualitySelection<'a> {
     pub(super) fn prepare(root: &Path, inputs: &'a Inputs) -> AnyhowResult<Self> {
         let tree = inputs.external["ui_tree"]
             .as_str()
@@ -247,7 +247,7 @@ pub(super) fn capture(
     root: &Path,
     directory: &Path,
     target: &Path,
-    selected: Selection<'_>,
+    selected: QualitySelection<'_>,
     run: &RunContext,
 ) -> AnyhowResult<Value> {
     fs::create_dir(directory)?;

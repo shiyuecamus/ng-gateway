@@ -12,7 +12,8 @@ use super::{
     native_cases::Catalogue,
     profiles,
     qualification::{self, architecture::REVIEWS, Coverage, Scope},
-    quality_checks, receipts,
+    quality_checks::{self, QualitySelection},
+    receipts,
     release::{
         capture::{ReleaseSet, Selection},
         inputs::Inputs,
@@ -418,7 +419,7 @@ fn record(
     run.check_active()?;
     let dir = base.join("release");
     fs::create_dir(&dir)?;
-    let prepared = quality_checks::Selection::prepare(root, inputs).and_then(|selected| {
+    let prepared = QualitySelection::prepare(root, inputs).and_then(|selected| {
         let release = ReleaseSet::capture(root, &dir, target, run, inputs, Selection::Workspace)?;
         Ok((selected, release))
     });

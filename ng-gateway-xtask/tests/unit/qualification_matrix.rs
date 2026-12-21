@@ -10,7 +10,8 @@ use crate::{
         cases::{self, CaseState, Suite},
         ci::Job,
         command::GateReceipt,
-        engineering, evidence,
+        engineering,
+        evidence::{self, ObservedInput},
         gateway::{coverage::tests::fixed_observations, Role},
         quality_checks::{self, tests as quality_tests},
         receipts,
@@ -1087,7 +1088,7 @@ fn foundation_replays_the_authorized_windows_after_resealing() -> AnyhowResult<(
             )?;
             row["report_sha256"] = json!(abi::digest(&path)?);
             receipts::terminal(&directory.join("gate.json"), row)?;
-            let (raw, observed) = evidence::ObservedInput::json(&path, gate.report_limit())?;
+            let (raw, observed) = ObservedInput::json(&path, gate.report_limit())?;
             assert_eq!(raw["gate"], json!(gate));
             let original = GateReceipt::capture(&base, gate, row, &observed)?;
             envelope["gate_originals"][gate.name()] = serde_json::to_value(original)?;
