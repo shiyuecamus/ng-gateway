@@ -6,7 +6,7 @@ use super::{
     method::Method,
     mqtt::Workload as Mqtt,
     pairs,
-    reference::{DirtyBaseline, DirtyMethod, Scope, Shape},
+    reference::{DirtyBaseline, DirtyMethod, Shape},
     staging::{catalog, Overlay},
     workbook::Input,
 };
@@ -323,21 +323,6 @@ impl Matrix {
             Coordinate::Broker(_) => Overlay::Fanout,
         }))
     }
-
-    pub(super) fn limited(&self, shape: Shape) -> AnyhowResult<&Value> {
-        ensure!(
-            shape.scope == Scope::FixedDirty && self.changes()?.role(&shape)?.is_none(),
-            "Unexpected historical limit"
-        );
-        let mut matches = self.policy["fixed_dirty_baseline_limits"]["coordinates"]
-            .as_array()
-            .context("Missing retained coordinates")?
-            .iter()
-            .filter(|r| r["points"] == shape.points && r["changed"] == shape.changed);
-        let item = matches.next().context("Missing historical limitation")?;
-        ensure!(matches.next().is_none(), "Ambiguous historical limitation");
-        Ok(item)
-    }
 }
 
 #[cfg(test)]
@@ -379,10 +364,10 @@ mod tests {
                         }
                     } else if let Coordinate::Broker(Mqtt::Dirty(shape)) = key {
                         assert!(suite.sdk_profile());
-                        let item = matrix.limited(shape)?;
+                        let item = matrix.changes()?.limited(shape)?;
                         assert!(limited.insert((suite.name(), shape.points, shape.changed)));
                         assert_eq!(
-                            item["original_valid_pairs"],
+                            item.original_valid_pairs,
                             match (shape.points, shape.changed) {
                                 (10000, 1) => 3,
                                 (100000, 1) => 1,

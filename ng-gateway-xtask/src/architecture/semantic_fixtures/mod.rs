@@ -352,7 +352,11 @@ pub(super) fn qualify(
         .sdk
         .as_ref()
         .context("Compiler qualification needs the shared SDK")?;
-    let mut proof = sdk.use_sites(&scope, inputs, |ctx, source| {
+    let peer = release
+        .peer
+        .as_ref()
+        .context("No Release peer for staged SDK consumers")?;
+    let mut proof = sdk.use_sites(peer, &scope, inputs, |ctx, source| {
         staged::inspect(analyzer, ctx, source)
     })?;
     ensure!(

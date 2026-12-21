@@ -1,25 +1,29 @@
 //! Revalidate the source manifest, real Cargo pins, and physical preparation phases of a read-only receipt.
-use super::{super::attempts, tree, Archive, Command, Pinned, Product, Role};
-use crate::verify::{
-    abi::digest,
-    cargo,
-    evidence::{read_json, valid_hash, Fingerprint},
-    gateway::{
-        pairs::{self, Metric},
-        preparation::round,
-        reference::{ORIGINAL, REVISION},
-        samples::Resources,
-        staging::Overlay,
+use super::{
+    super::attempts, tree, Archive, Command, CompilerProfile, Pair, Pinned, Product, Role, Run,
+};
+use crate::{
+    package::native::Target,
+    verify::{
+        abi::digest,
+        cargo,
+        evidence::{read_json, valid_hash, Fingerprint},
+        gateway::{
+            pairs::{self, Metric},
+            preparation::round,
+            reference::{ORIGINAL, REVISION},
+            samples::Resources,
+            staging::Overlay,
+        },
+        release::source_hash,
+        terminal::{MeasurementEnd, TerminalState},
     },
-    release::source_hash,
-    terminal::{MeasurementEnd, TerminalState},
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env::consts,
     path::Path,
 };
 
@@ -43,7 +47,91 @@ fn object(value: &Value) -> AnyhowResult<&Map<String, Value>> {
         .context("Expected archived preparation map")
 }
 
+/// Every overwritten entry must be declared on both sides. The remaining
+/// entries of the two sorted JSON maps must match without cloning either map.
+fn verify_overlay(
+    before: &Map<String, Value>,
+    after: &Map<String, Value>,
+    old: &Map<String, Value>,
+    new: &Map<String, Value>,
+) -> AnyhowResult<()> {
+    ensure!(
+        !old.is_empty()
+            && old
+                .iter()
+                .all(|(name, value)| before.get(name) == Some(value) && new.contains_key(name))
+            && new
+                .iter()
+                .all(|(name, value)| after.get(name) == Some(value))
+            && before
+                .iter()
+                .filter(|(name, _)| !old.contains_key(*name))
+                .eq(after.iter().filter(|(name, _)| !new.contains_key(*name))),
+        "Unapproved preparation source change"
+    );
+    Ok(())
+}
+
+/// The schema-v4 actor recorded every role and both products, even for an empty feature list.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Configuration<'a> {
+    #[serde(rename = "features")]
+    _features: [String; 0],
+    #[serde(borrow)]
+    profile: CompilerProfile<'a>,
+}
+
+#[derive(Deserialize)]
+struct Recipe<'a> {
+    toolchain: &'a str,
+    target: &'a str,
+    #[serde(borrow)]
+    observer: BTreeMap<&'a str, Fingerprint<'a>>,
+    #[serde(borrow)]
+    feature_selection: BTreeMap<Role, BTreeMap<Product, Configuration<'a>>>,
+}
+
+impl Recipe<'_> {
+    fn verify(raw: &Value, compiler: &str) -> AnyhowResult<()> {
+        let selected = Recipe::deserialize(raw)?;
+        let target = Target::compiler_host(compiler)?;
+        let machine = &raw["machine"];
+        ensure!(
+            selected.toolchain.trim_end() == compiler
+                && selected.target == target.triple()
+                && machine["architecture"] == target.machine()
+                && machine["system"] == if target.linux() { "Linux" } else { "Darwin" }
+                && machine["release"].as_str().is_some_and(|v| !v.is_empty())
+                && !selected.observer.is_empty()
+                && selected.observer.keys().all(|path| tree::safe(path)),
+            "Unbound preparation toolchain, observer or machine"
+        );
+        let selection = &raw["feature_selection"];
+        for role in [Role::Baseline, Role::Candidate] {
+            let units = selected
+                .feature_selection
+                .get(&role)
+                .context("Missing preparation role")?;
+            ensure!(
+                units.keys().copied().eq([Product::Host, Product::Modbus])
+                    && units.values().all(|unit| unit.profile.release()),
+                "Invalid preparation product selection for {role:?}"
+            );
+        }
+        for name in ["host", "image"] {
+            let profile = &selection["baseline"][name]["profile"];
+            ensure!(
+                profile.is_object() && *profile == selection["candidate"][name]["profile"],
+                "Missing or different preparation profile for {name}"
+            );
+        }
+        Ok(())
+    }
+}
+
 #[derive(Deserialize, PartialEq, Eq)]
+#[serde(variant_identifier)]
 enum Interface {
     #[serde(rename = "native_c_v3")]
     Native,
@@ -98,8 +186,8 @@ impl Archive<'_> {
                 .context("No historical root")?
                 .join("baseline-target")
         };
-        let authored: Value = read_json(&self.file(&build["authored_source_inputs"])?)?;
-        let overlay: Value = read_json(&self.file(&build["overlay_source_inputs"])?)?;
+        let (_, authored) = self.document(&build["authored_source_inputs"])?;
+        let (_, overlay) = self.document(&build["overlay_source_inputs"])?;
         let before = &authored["inputs_sha256"];
         let after = &overlay["inputs_sha256"];
         ensure!(
@@ -119,27 +207,12 @@ impl Archive<'_> {
         } else {
             ensure!(
                 build["origin_source_sha256"] == ORIGINAL
-                    && build["instrumented_source_sha256"] == Overlay::Preparation.hash()
-                    && !old.is_empty()
-                    && old
-                        .iter()
-                        .all(|(name, value)| before.get(name) == Some(value)
-                            && new.contains_key(name)),
+                    && build["instrumented_source_sha256"] == Overlay::Preparation.hash(),
                 "Wrong original preparation overlay"
             );
-            let mut restored = object(after)?.clone();
-            for (name, value) in new {
-                ensure!(
-                    restored.remove(name).as_ref() == Some(value),
-                    "Replaced observer file"
-                );
-            }
-            restored.extend(old.clone());
-            ensure!(
-                object(before)? == &restored,
-                "Unapproved preparation source change"
-            );
-            for (name, sha) in object(after)? {
+            let after = object(after)?;
+            verify_overlay(object(before)?, after, old, new)?;
+            for (name, sha) in after {
                 ensure!(
                     valid_hash(sha)
                         && tree::safe(name)
@@ -148,9 +221,8 @@ impl Archive<'_> {
                 );
             }
         }
-        let terminal = self.file(&build["build_terminal"])?;
+        let (terminal, execution) = self.document(&build["build_terminal"])?;
         let dir = terminal.parent().context("No original build storage")?;
-        let execution: Value = read_json(&terminal)?;
         let compiler = Command::read(&execution, TerminalState::Passed)?;
         let pinned = Pinned::deserialize(&execution)?;
         let log = self.file(&build["cargo_events"])?;
@@ -192,65 +264,25 @@ impl Archive<'_> {
             "Wrong preparation compiler diagnostics"
         );
         let rows = cargo::events(&log)?;
-        for (product, key, artifact, package, program) in [
-            (
-                Product::Host,
-                "host",
-                "host",
-                "ng-gateway-bin",
-                "ng-gateway-bin",
-            ),
-            (
-                Product::Modbus,
-                "image",
-                "driver",
-                "ng-gateway-southward/modbus",
-                "ng_driver_modbus",
-            ),
+        for (product, key, artifact) in [
+            (Product::Host, "host", "host"),
+            (Product::Modbus, "image", "driver"),
         ] {
             let path = self.file(&build[artifact])?;
-            let name = if product == Product::Host {
-                program.to_owned()
-            } else {
-                format!("lib{program}.{}", consts::DLL_EXTENSION)
-            };
-            let original = target.join(profile).join(&name);
-            let mut events = rows.iter().filter(|event| {
-                event["reason"] == "compiler-artifact"
-                    && event["target"]["name"] == program
-                    && event["profile"]["test"] == false
-            });
-            let event = events
-                .next()
-                .context("Missing preparation compiler event")?;
-            let compiler = &event["profile"];
+            let (original, compiler) = product.archived(root, &rows, &[])?;
+            let name = original
+                .file_name()
+                .context("Missing archived product name")?;
             ensure!(
-                events.next().is_none()
-                    && path == dir.join(name)
-                    && event["manifest_path"] == json!(root.join(package).join("Cargo.toml"))
-                    && compiler["opt_level"] == "s"
-                    && compiler["debug_assertions"] == false
-                    && event["features"] == json!([])
-                    && build["feature_selection"][role.name()][key]
-                        == json!({"features":[],"profile":compiler})
-                    && event["filenames"].as_array().is_some_and(|files| files
-                        .iter()
-                        .filter(|v| **v == json!(original))
-                        .count()
-                        == 1)
-                    && if product == Product::Host {
-                        event["executable"] == json!(original)
-                    } else {
-                        event["target"]["crate_types"]
-                            .as_array()
-                            .is_some_and(|types| types.contains(&json!("cdylib")))
-                    },
-                "Foreign observed preparation target"
+                path == dir.join(name)
+                    && original == target.join(profile).join(name)
+                    && build["feature_selection"][role.name()][key]["profile"] == *compiler,
+                "Foreign observed preparation target {key}"
             );
             pinned.verify(
                 product,
                 &path,
-                &original,
+                original,
                 Fingerprint::try_from(&build[artifact]["sha256"])?,
                 seen,
             )?;
@@ -288,10 +320,8 @@ impl Archive<'_> {
                 "Foreign callback evidence"
             );
         }
-        let schedule = self.file(&entry["schedule"])?;
-        let planned: Value = read_json(&schedule)?;
-        let actor = self.file(&entry["terminal"])?;
-        let command: Value = read_json(&actor)?;
+        let (schedule, planned) = self.document(&entry["schedule"])?;
+        let (actor, command) = self.document(&entry["terminal"])?;
         let home = out.parent().context("Missing original case directory")?;
         let process = Command::read(&command, TerminalState::Passed)?;
         trials.previous = Some(MeasurementEnd::read(&command, trials.previous)?);
@@ -332,13 +362,11 @@ impl Archive<'_> {
             "Changed archived physical plan"
         );
         let report: Value = read_json(&out.join("report.json"))?;
+        let observed = Run::verify(&planned, &report, role)?;
         let database: Value = read_json(&out.join("sqlite-readback.json"))?;
         let retirement: Value = read_json(&out.join("process-retirement.json"))?;
         ensure!(
-            report["source_sha256"] == planned["source_sha256"]
-                && Role::deserialize(&report["role"])? == role
-                && TerminalState::deserialize(&report["state"])? == TerminalState::Passed
-                && report["points"] == planned["points"]
+            observed.points.get() == 1000
                 && report["channels"].as_array().is_some_and(|a| a.len() == 1)
                 && report["artifacts"]
                     == json!([
@@ -358,10 +386,12 @@ impl Archive<'_> {
         round::read(out, &report, role, &resources.process, true)
     }
 
-    pub(super) fn preparation(&self, receipt: &Path) -> AnyhowResult<Value> {
-        let doc: Value = read_json(receipt)?;
-        let schedule: Value = read_json(&self.file(&doc["recipe"])?)?;
-        let selection = &schedule["feature_selection"];
+    pub(super) fn preparation(&self, doc: &Value) -> AnyhowResult<Value> {
+        let (_, schedule) = self.document(&doc["recipe"])?;
+        let compiler = self.inputs.identity["toolchain"]
+            .as_str()
+            .context("No selected compiler")?;
+        Recipe::verify(&schedule, compiler)?;
         let window = &self.policy["observation"];
         ensure!(
             doc["schema_version"] == 4
@@ -372,13 +402,7 @@ impl Archive<'_> {
                 && schedule["topology"]
                     == self.policy["workloads"]["zero_rules"]["baseline_topology"]
                 && schedule["observation"]
-                    == json!({"warmup_seconds":window["warmup_seconds"],"measurement_seconds":window["measurement_seconds"]})
-                && schedule["toolchain"].as_str().map(str::trim_end)
-                    == self.inputs.identity["toolchain"].as_str()
-                && ["host", "image"]
-                    .iter()
-                    .all(|&part| selection["baseline"][part]["profile"]
-                        == selection["candidate"][part]["profile"]),
+                    == json!({"warmup_seconds":window["warmup_seconds"],"measurement_seconds":window["measurement_seconds"]}),
             "Changed preparation contract or feature selection"
         );
         let harness = self.root.join("ng-gateway-xtask/verification/performance");
@@ -418,7 +442,7 @@ impl Archive<'_> {
         let mut manifests = BTreeMap::new();
         let mut products = BTreeSet::new();
         for role in [Role::Baseline, Role::Candidate] {
-            let data: Value = read_json(&self.file(&doc["roles"][role.name()])?)?;
+            let (_, data) = self.document(&doc["roles"][role.name()])?;
             ensure!(
                 [
                     "machine",
@@ -450,9 +474,7 @@ impl Archive<'_> {
         {
             let order = Role::order(i + 1);
             ensure!(
-                <[Role; 2]>::deserialize(&pair["order"])? == order
-                    && pair["pair"] == i + 1
-                    && object(&pair["runs"])?.len() == 2,
+                Pair::read(pair, i + 1)? == order && object(&pair["runs"])?.len() == 2,
                 "Invalid recorded preparation run order"
             );
             let mut results = json!({});
@@ -478,5 +500,100 @@ impl Archive<'_> {
         result["scope"] = json!("collection_prepare");
         result["source_sha256"] = manifests[&Role::Candidate]["origin_source_sha256"].clone();
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{object, verify_overlay, Recipe};
+    use anyhow::{Context, Result as AnyhowResult};
+    use serde_json::{json, Value};
+
+    #[test]
+    fn inverse_overlay_accounts_for_every_replaced_added_and_unchanged_path() -> AnyhowResult<()> {
+        let before = json!({"a":"old","b":"unchanged","z":"last"});
+        let after = json!({"z":"last","c":"added","a":"new","b":"unchanged"});
+        let old = json!({"a":"old"});
+        let new = json!({"a":"new","c":"added"});
+        let check = |result: &Value, removed: &Value, added: &Value| {
+            verify_overlay(
+                object(&before)?,
+                object(result)?,
+                object(removed)?,
+                object(added)?,
+            )
+        };
+        check(&after, &old, &new)?;
+        for changed in [
+            json!({"a":"new","c":"added","z":"last"}),
+            json!({"a":"new","b":"other","c":"added","z":"last"}),
+            json!({"a":"new","b":"unchanged","c":"added","d":"extra","z":"last"}),
+            json!({"a":"new","b":"unchanged","c":"substitution","z":"last"}),
+        ] {
+            assert!(check(&changed, &old, &new).is_err());
+        }
+        assert!(check(&after, &json!({"a":"other"}), &new).is_err());
+        assert!(check(
+            &after,
+            &old,
+            &json!({"a":"new","b":"unchanged","c":"added"})
+        )
+        .is_err());
+        assert!(check(&after, &old, &json!({"c":"added"})).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn both_roles_need_explicit_empty_features_and_the_same_real_profiles() -> AnyhowResult<()> {
+        let compiler = "rustc archived\nhost: aarch64-apple-darwin";
+        let unit = json!({"features":[],"profile":{"opt_level":"s","debug_assertions":false,"test":false,"strip":"symbols"}});
+        let pair = json!({"host":unit,"image":unit});
+        let valid = json!({"machine":{"system":"Darwin","architecture":"arm64","release":"25"},
+            "target":"aarch64-apple-darwin","toolchain":compiler,"observer":{"source.rs":"1".repeat(64)},
+            "feature_selection":{"baseline":pair,"candidate":pair}});
+        Recipe::verify(&valid, compiler)?;
+        for side in ["baseline", "candidate"] {
+            for product in ["host", "image"] {
+                for field in ["features", "profile"] {
+                    let mut absent = valid.clone();
+                    absent["feature_selection"][side][product]
+                        .as_object_mut()
+                        .context("Missing product")?
+                        .remove(field);
+                    assert!(
+                        Recipe::verify(&absent, compiler).is_err(),
+                        "{side} {product} {field}"
+                    );
+                }
+            }
+        }
+        let mut missing = valid.clone();
+        for side in ["baseline", "candidate"] {
+            missing["feature_selection"][side]
+                .as_object_mut()
+                .context("Missing side")?
+                .remove("image");
+        }
+        assert!(Recipe::verify(&missing, compiler).is_err());
+        for (path, replacement) in [
+            (
+                "/feature_selection/candidate/image/features",
+                json!(["extra"]),
+            ),
+            (
+                "/feature_selection/candidate/host/profile/strip",
+                json!("none"),
+            ),
+            ("/feature_selection/baseline", Value::Null),
+            ("/target", json!("x86_64-unknown-linux-gnu")),
+            ("/toolchain", json!("other")),
+            ("/machine/architecture", json!("x86_64")),
+            ("/observer", json!({})),
+        ] {
+            let mut bad = valid.clone();
+            *bad.pointer_mut(path).context("Missing recipe field")? = replacement;
+            assert!(Recipe::verify(&bad, compiler).is_err(), "{path}");
+        }
+        Ok(())
     }
 }

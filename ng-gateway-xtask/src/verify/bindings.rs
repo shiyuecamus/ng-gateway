@@ -12,7 +12,7 @@ use crate::{
     },
     build_artifacts::is_sha256,
 };
-use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
+use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -703,22 +703,14 @@ impl Gate {
     }
 }
 
-impl TryFrom<&str> for Gate {
-    type Error = AnyhowError;
-    fn try_from(command: &str) -> AnyhowResult<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|g| g.command() == command)
-            .context("Unknown public gate command")
-    }
-}
-
-pub(super) fn rules() -> BTreeSet<String> {
-    [("AR", 1..=9), ("CT", 1..=8), ("FD", 2..=7), ("RS", 1..=8)]
-        .into_iter()
-        .flat_map(|(family, range)| range.map(move |index| format!("{family}{index:03}")))
-        .collect()
-}
+/// Ordered rule identities authorized for fixture qualification. The authored
+/// audit independently determines which of them it actually inspected.
+pub(super) const RULES: &[&str] = &[
+    "AR001", "AR002", "AR003", "AR004", "AR005", "AR006", "AR007", "AR008", "AR009", "CT001",
+    "CT002", "CT003", "CT004", "CT005", "CT006", "CT007", "CT008", "FD002", "FD003", "FD004",
+    "FD005", "FD006", "FD007", "RS001", "RS002", "RS003", "RS004", "RS005", "RS006", "RS007",
+    "RS008",
+];
 
 pub(super) fn invariants() -> BTreeSet<String> {
     (1..=15).map(|i| format!("INV{i:02}")).collect()
@@ -810,7 +802,7 @@ pub(crate) fn verify(root: &Path) -> AnyhowResult<Registration> {
         scope: "source_registration_only".to_owned(),
         source_bindings_sha256,
         sources: sources.into_iter().map(str::to_owned).collect(),
-        rules: rules(),
+        rules: RULES.iter().copied().map(str::to_owned).collect(),
         invariants: invariants(),
         iec_assets,
     })
@@ -886,10 +878,14 @@ struct Scenario<'a> {
 }
 
 /// Reconcile the source rows against actual cases before shortening a local report.
-pub(super) fn confirm(gate: Gate, report: &Value) -> AnyhowResult<BTreeSet<&'static str>> {
+pub(super) fn confirm(gate: Gate, report: &Value) -> AnyhowResult<Vec<&'static str>> {
     if matches!(gate, Gate::Architecture | Gate::Audit) {
         // The semantic receipts for these two gates are verified against Selection.
-        return Ok(assigned(gate.owner()).map(|(item, _)| item.id).collect());
+        let mut ids = assigned(gate.owner())
+            .map(|(item, _)| item.id)
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        return Ok(ids);
     }
     let mut programs = BTreeMap::new();
     if let Some(suite) = coordinates::suite(gate) {
@@ -924,7 +920,7 @@ pub(super) fn confirm(gate: Gate, report: &Value) -> AnyhowResult<BTreeSet<&'sta
     let mut expected = assigned(gate)
         .map(|(item, required)| (item.id, (item, required)))
         .collect::<BTreeMap<_, _>>();
-    let mut verified = BTreeSet::new();
+    let mut verified = Vec::with_capacity(expected.len());
     for row in rows {
         let id = row["id"].as_str().context("Missing source ID")?;
         let (item, required) = expected
@@ -974,12 +970,13 @@ pub(super) fn confirm(gate: Gate, report: &Value) -> AnyhowResult<BTreeSet<&'sta
                 );
             }
         }
-        verified.insert(item.id);
+        verified.push(item.id);
     }
     ensure!(
         expected.is_empty() && !verified.is_empty(),
         "Unobserved source responsibilities"
     );
+    verified.sort_unstable();
     Ok(verified)
 }
 

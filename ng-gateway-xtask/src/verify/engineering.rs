@@ -6,12 +6,12 @@ use super::{
     cases, checkout,
     command::GateReceipt,
     compiled, coordinates,
-    evidence::{read_json, valid_hash, Transcript},
+    evidence::{read_json, regular_digest, valid_hash, ObservedInput, Original, Transcript},
     execution::{storage::Scratch, Interrupted, RunContext},
     gateway::driver,
     native_cases::Catalogue,
     profiles,
-    qualification::{self, Coverage, Scope},
+    qualification::{self, architecture::REVIEWS, Coverage, Scope},
     quality_checks, receipts,
     release::{
         capture::{ReleaseSet, Selection},
@@ -110,7 +110,7 @@ impl Batch<'_> {
                 let path = directory.join("report.json");
                 let mut writer = ReportWriter {
                     file: BufWriter::new(File::create_new(&path)?),
-                    remaining: 64 * 1024 * 1024,
+                    remaining: role.report_limit(),
                     digest: Transcript::default(),
                 };
                 let result = observed.assess(inspection, &mut writer);
@@ -139,12 +139,15 @@ impl Batch<'_> {
             .roots
             .intermediates
             .join("foundation-performance/gateway/current-summary.json");
-        let initial = path.try_exists()?.then(|| digest(&path)).transpose()?;
+        let initial = path
+            .try_exists()?
+            .then(|| regular_digest(&path, receipts::SUMMARY_LIMIT))
+            .transpose()?;
         Performance::Gateway.run(Some(Comparison::Foundation))?;
         self.run.check_active()?;
-        let mut report: Value = read_json(&path)?;
+        let (mut report, observed) = ObservedInput::json(&path, receipts::SUMMARY_LIMIT)?;
         ensure!(
-            initial.as_ref() != Some(&digest(&path)?)
+            initial.as_ref() != Some(&observed.sha256)
                 && report["checkout"] == checkout::current(self.root)?
                 && report["toolchain"] == self.inputs.identity["toolchain"]
                 && report["cargo_lock_sha256"] == self.inputs.hashes["Cargo.lock"]
@@ -153,6 +156,7 @@ impl Batch<'_> {
             "Unbound or incomplete foundation comparison"
         );
         driver::inspect(self.root, Comparison::Foundation, &report)?;
+        observed.recheck(&path)?;
         let claims = bindings::observations(Gate::Performance, |_| None)?;
         ensure!(
             claims.missing.is_empty(),
@@ -164,35 +168,33 @@ impl Batch<'_> {
         Ok(report)
     }
 
-    fn measure(&mut self, gate: Gate, evidence: &Evidence<'_>) -> AnyhowResult<Value> {
+    fn measure(&mut self, gate: Gate, evidence: &Evidence<'_>) -> AnyhowResult<(Value, Original)> {
         self.run.check_active()?;
         let directory = self.base.join(gate.name());
-        let before = Inputs::capture(self.root, self.run)?;
         ensure!(
-            &before == self.inputs,
+            Inputs::capture(self.root, self.run)? == *self.inputs,
             "Different inputs before {}",
             gate.name()
         );
         let path = directory.join("report.json");
-        let (mut report, sha) = match gate {
+        let (mut report, original) = match gate {
             Gate::Architecture | Gate::Audit => {
                 let checked = self.architecture(gate, evidence);
-                let original = read_json::<Value>(&path);
+                let original = ObservedInput::json(&path, gate.report_limit());
                 let expected = checked.map_err(|error| match &original {
-                    Ok(raw) => error.context(format!(
+                    Ok((raw, _)) => error.context(format!(
                         "Architecture obligations: {}",
                         qualification::unresolved(raw)
                     )),
                     Err(_) => error,
                 })?;
-                let report = original?;
+                let (report, observed) = original?;
                 ensure!(
-                    digest(&path)? == expected,
+                    observed.sha256 == expected,
                     "Replaced {} observation",
                     gate.name()
                 );
-                qualification::architecture(&report, gate == Gate::Audit)?;
-                (report, expected)
+                (report, observed)
             }
             Gate::Config | Gate::Contracts | Gate::System | Gate::Schema | Gate::Performance => {
                 fs::create_dir(&directory)?;
@@ -213,20 +215,20 @@ impl Batch<'_> {
                     );
                     report
                 };
-                let sha = digest(&path)?;
+                let (raw, observed) = ObservedInput::json(&path, gate.report_limit())?;
                 ensure!(
                     Coverage::deserialize(&report["coverage"])? == Coverage::Complete
-                        && read_json::<Value>(&path)? == report,
+                        && raw == report,
                     "Changed or incomplete {} report",
                     gate.name()
                 );
-                (report, sha)
+                (report, observed)
             }
         };
         let claims = qualification::claims(gate, &report)?;
         let mut summary = json!({"command":gate.command(),"state":TerminalState::Passed,"exit_code":0,
-            "owner":gate,"coverage":Coverage::Complete,"scope":report["scope"],"report_sha256":sha,
-            "source_sha256":before.identity["source_sha256"],"release_sha256":self.release.identity["receipt_sha256"],
+            "owner":gate,"coverage":Coverage::Complete,"scope":report["scope"],"report_sha256":original.sha256,
+            "source_sha256":self.inputs.identity["source_sha256"],"release_sha256":self.release.identity["receipt_sha256"],
             "verifier_sha256":self.verifier,"claims":claims});
         if coordinates::suite(gate).is_some() {
             summary["cases"] = coordinates::summarize(gate, &directory, &report)?;
@@ -244,12 +246,10 @@ impl Batch<'_> {
                         proof["receipt_sha256"].take()
                     };
                 }
-                for (family, rule) in [("FD", "FD004"), ("FD", "FD005"), ("RS", "RS007")] {
+                for (family, rule) in REVIEWS {
                     let mut observation = report["family_reports"][family]["rules"][rule].take();
-                    ensure!(observation.is_object(), "No rule review for {rule}");
-                    observation["cases_qualified"] = json!(report["qualified_rule_ids"]
-                        .as_array()
-                        .is_some_and(|rules| rules.iter().any(|r| r == rule)));
+                    // All three entries and their independent qualification were verified by claims.
+                    observation["cases_qualified"] = json!(true);
                     summary["rule_reviews"][rule] = observation;
                 }
             }
@@ -263,28 +263,25 @@ impl Batch<'_> {
                 }
             }
             Gate::Performance => {
-                summary["dirty"] = report["host_measurements"]["dirty"].clone();
-                summary["dirty"]["scales"] = summary["dirty"]["observations"].take();
                 summary["host_measurements"] = report["host_measurements"].take();
             }
             Gate::Config => {
-                summary["deployments"] = json!({"tests":report["tests"],"compose":report["compose"],"helm":report["helm"],"tools":report["tools"]});
+                for field in ["tests", "compose", "helm", "tools"] {
+                    summary["deployments"][field] = report[field].take();
+                }
             }
             Gate::Contracts => summary["schema_codegen"] = report["schema_codegen"].take(),
             Gate::Schema => {}
         }
         self.release.verify(&BTreeMap::new())?;
+        original.recheck(&path)?;
         ensure!(
-            digest(&path)? == sha && before == Inputs::capture(self.root, self.run)?,
+            *self.inputs == Inputs::capture(self.root, self.run)?,
             "Changed inputs during {}",
             gate.name()
         );
         receipts::terminal(&directory.join("gate.json"), &summary)?;
-        ensure!(
-            read_json::<Value>(&directory.join("gate.json"))? == summary,
-            "Replaced public gate result"
-        );
-        Ok(summary)
+        Ok((summary, original))
     }
 }
 
@@ -299,11 +296,13 @@ struct WorkspaceCommand {
 impl WorkspaceCommand {
     fn read(dir: &Path, source: &Value) -> AnyhowResult<Self> {
         ensure!(valid_hash(source), "Missing workspace source identity");
-        let producer: Value = read_json(&dir.join("cargo-terminal.json"))?;
+        let (producer, terminal) =
+            ObservedInput::json(&dir.join("cargo-terminal.json"), receipts::SUMMARY_LIMIT)?;
         let state = TerminalState::read_command(&producer)
             .context("Validate the Release process and declared terminal state")?;
         let tests = (state != TerminalState::Passed).then(|| {
-            Self::failed_tests(dir, source, &producer).unwrap_or_else(|error| failure(&error))
+            Self::failed_tests(dir, source, &producer, &terminal.sha256)
+                .unwrap_or_else(|error| failure(&error))
         });
         Ok(Self {
             state,
@@ -312,13 +311,18 @@ impl WorkspaceCommand {
         })
     }
 
-    fn failed_tests(dir: &Path, source: &Value, producer: &Value) -> AnyhowResult<Value> {
+    fn failed_tests(
+        dir: &Path,
+        source: &Value,
+        producer: &Value,
+        terminal: &str,
+    ) -> AnyhowResult<Value> {
         let original: Value = read_json(&dir.join("workspace-tests.json"))?;
         let offset = original["test_stdout_start_bytes"]
             .as_u64()
             .context("Missing workspace output boundary")?;
         ensure!(
-            original["cargo_terminal_sha256"] == digest(&dir.join("cargo-terminal.json"))?
+            original["cargo_terminal_sha256"] == terminal
                 && original["source_sha256"] == *source
                 && original["command_exit_code"] == producer["exit_code"]
                 && original["command_state"] == producer["state"]
@@ -408,24 +412,17 @@ fn record(
     report: &mut Value,
 ) -> AnyhowResult<()> {
     let tool = env::current_exe()?.canonicalize()?;
-    let verifier = digest(&tool)?;
-    report["verifier_sha256"] = json!(verifier);
-    if scope != Scope::Architecture {
-        report["benchmark_profiles"] = benchmarks::capture(
-            root,
-            target,
-            &base.join("benchmarks"),
-            inputs.identity["toolchain"]
-                .as_str()
-                .context("Missing compiler identity")?,
-            run,
-        )
-        .unwrap_or_else(|err| failure(&err));
-    }
+    let verifier = inputs.identity["verifier_sha256"]
+        .as_str()
+        .context("Missing selected verifier")?;
     run.check_active()?;
     let dir = base.join("release");
     fs::create_dir(&dir)?;
-    let release = match ReleaseSet::capture(root, &dir, target, run, inputs, Selection::Workspace) {
+    let prepared = quality_checks::Selection::prepare(root, inputs).and_then(|selected| {
+        let release = ReleaseSet::capture(root, &dir, target, run, inputs, Selection::Workspace)?;
+        Ok((selected, release))
+    });
+    let (selected, release) = match prepared {
         Ok(value) => value,
         Err(error) => {
             return Err(assembly_failure(
@@ -443,6 +440,19 @@ fn record(
         &release.manifest["compiler_audit"],
     )?;
     report["release"] = workspace;
+    if scope != Scope::Architecture {
+        report["benchmark_profiles"] = benchmarks::capture(
+            root,
+            target,
+            &base.join("benchmarks"),
+            inputs.identity["toolchain"]
+                .as_str()
+                .context("Missing compiler identity")?,
+            run,
+        )
+        .unwrap_or_else(|err| failure(&err));
+    }
+    run.check_active()?;
     if state == TerminalState::Passed {
         let mut build = compiled::capture(root, &release, run)?;
         report["release"]["tests"] = build["totals"].take();
@@ -457,24 +467,25 @@ fn record(
     let catalogue = captured(
         Catalogue::capture(root, &release, &native, run),
         &mut report["native_tests"],
-    );
-    if let Some(catalogue) = &catalogue {
-        report["native_tests"] = catalogue.summary.clone();
-    }
+    )
+    .map(|catalogue| {
+        report["native_tests"] = catalogue.summary;
+        catalogue.path
+    });
     run.check_active()?;
-    let semantic = captured(
+    let mut semantic = captured(
         Capture::collect(root, run, &release, base),
         &mut report["semantic_scopes"],
     );
-    if let Some(proof) = &semantic {
-        report["semantic_scopes"] = proof.summary.clone();
-        report["release"]["units"] = proof.products.clone();
+    if let Some(proof) = &mut semantic {
+        report["semantic_scopes"] = proof.summary.take();
+        report["release"]["units"] = proof.products.take();
     }
     let mut macro_path = None;
     if let (Some(catalogue), Some(capture)) = (&catalogue, &semantic) {
         let folder = base.join("native-macros");
         fs::create_dir(&folder)?;
-        match test_macros::collect(root, &release, run, capture, &catalogue.path, &folder) {
+        match test_macros::collect(root, &release, run, capture, catalogue, &folder) {
             Ok((path, summary)) => {
                 macro_path = Some(path);
                 report["native_tests"]["test_macros"] = summary;
@@ -488,7 +499,7 @@ fn record(
     let profiles = profile_proof.is_ok().then_some(profile_dir.as_path());
     report["cargo_profiles"] = profile_proof.unwrap_or_else(|err| failure(&err));
     report["quality_checks"] =
-        quality_checks::capture(root, &base.join("quality-checks"), target, inputs, run)
+        quality_checks::capture(root, &base.join("quality-checks"), target, selected, run)
             .unwrap_or_else(|err| failure(&err));
     run.check_active()?;
     let mut evidence = Evidence {
@@ -496,7 +507,7 @@ fn record(
         release: Some(&release),
         profiles,
         macros: macro_path.as_deref(),
-        catalogue: catalogue.as_ref().map(|v| v.path.as_path()),
+        catalogue: catalogue.as_deref(),
         contracts: None,
     };
     let mut batch = Batch {
@@ -505,14 +516,14 @@ fn record(
         base,
         inputs,
         release: &release,
-        verifier: &verifier,
+        verifier,
         audit: None,
     };
     let contracts = base.join(Gate::Contracts.name());
     let mut originals = BTreeMap::new();
     report["commands"] = qualification::collect(scope, |gate| {
-        let status = batch.measure(gate, &evidence).and_then(|row| {
-            let receipt = GateReceipt::capture(base, gate, &row)?;
+        let status = batch.measure(gate, &evidence).and_then(|(row, original)| {
+            let receipt = GateReceipt::capture(base, gate, &row, &original)?;
             ensure!(
                 originals.insert(gate.name(), receipt).is_none(),
                 "Duplicate original gate"
@@ -548,9 +559,13 @@ pub(super) fn capture(root: &Path, target: &Path, scope: Scope, path: &Path) -> 
     let run = RunContext::install()?;
     let scratch = Scratch::new(target)?;
     let base = scratch.capture("qualification")?;
-    let inputs = Inputs::capture(root, &run)?;
-    let mut report = inputs.identity.clone();
-    report["schema_version"] = json!(qualification::VERSION);
+    fs::create_dir_all(path.parent().context("Missing summary directory")?)?;
+    receipts::check_destination(path)?;
+    let inputs = Inputs::capture(root, &run).context("Capture qualification inputs");
+    let mut report = inputs
+        .as_ref()
+        .map_or_else(|_| json!({}), |inputs| inputs.identity.clone());
+    report["schema_version"] = json!(scope.version());
     report["suite"] = json!(scope);
     report["at_utc"] = json!(Utc::now().to_rfc3339());
     report["commands"] = json!(scope
@@ -559,7 +574,10 @@ pub(super) fn capture(root: &Path, target: &Path, scope: Scope, path: &Path) -> 
         .map(|gate| json!({"command":gate.command(),
         "state":"NOT_RUN","coverage":"incomplete","exit_code":null}))
         .collect::<Vec<_>>());
-    let result = record(&base, root, &run, target, &inputs, scope, &mut report);
+    let result = inputs.and_then(|inputs| {
+        record(&base, root, &run, target, &inputs, scope, &mut report)?;
+        Ok(inputs.identity)
+    });
     if let Err(error) = &result {
         report["failure"] = failure(error);
     }
@@ -572,16 +590,16 @@ pub(super) fn capture(root: &Path, target: &Path, scope: Scope, path: &Path) -> 
         report["interruption"] = failure(error);
     }
     let publication = (|| -> AnyhowResult<()> {
-        fs::create_dir_all(path.parent().context("Missing summary directory")?)?;
         receipts::terminal(path, &report)?;
-        let raw: Value = read_json(path)?;
+        let (raw, published) = ObservedInput::json(path, receipts::SUMMARY_LIMIT)?;
         ensure!(raw == report, "Published summary changed");
-        if result.is_ok() && cleanup.is_ok() && interruption.is_ok() {
-            qualification::verify(root, &raw, &inputs.identity, scope)?;
+        if let (Ok(identity), Ok(()), Ok(())) = (&result, &cleanup, &interruption) {
+            qualification::verify(root, &raw, identity, scope)?;
+            published.recheck(path)?;
         }
         Ok(())
     })();
-    let mut primary = interruption.and(result);
+    let mut primary = interruption.and(result.map(drop));
     for result in [cleanup, publication] {
         if let Err(error) = result {
             primary = match primary {

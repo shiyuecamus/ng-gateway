@@ -83,11 +83,14 @@ pub(super) struct RangeCut {
 
 impl RangeCut {
     pub(super) fn both(facts: &Value) -> AnyhowResult<BTreeMap<String, Self>> {
-        let cuts = BTreeMap::<String, Self>::deserialize(facts)?;
         ensure!(
-            cuts.keys().map(String::as_str).eq(ROUTES),
+            facts
+                .as_object()
+                .is_some_and(|map| map.len() == ROUTES.len()
+                    && ROUTES.iter().all(|&route| facts[route].is_object())),
             "Missing one of the two physical input cutoffs"
         );
+        let cuts = BTreeMap::<String, Self>::deserialize(facts)?;
         let mut last = 0;
         for (route, cut) in &cuts {
             ensure!(
@@ -312,6 +315,16 @@ pub(in crate::verify) struct Witness {
 }
 
 impl Witness {
+    /// The observed stall precedes the final route-A cutoff and cannot consume route B.
+    pub(super) fn verify_switch(&self, offset: usize, cut: &RangeCut) -> AnyhowResult<()> {
+        self.verify()?;
+        ensure!(
+            self.initial_broker_offset <= offset && self.last_read < cut.first_read,
+            "Kafka pause crossed the independent switch boundary"
+        );
+        Ok(())
+    }
+
     pub(in crate::verify) fn verify(&self) -> AnyhowResult<()> {
         ensure!(
             self.initial_broker_offset > 0

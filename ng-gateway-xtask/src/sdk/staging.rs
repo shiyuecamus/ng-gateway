@@ -6,7 +6,7 @@ use super::{
     contract::{self, Contract},
     installation::Installation,
     qualification::Trace,
-    registry::{Client, Receipt},
+    registry::{Client, Receipt, Staged},
 };
 use crate::{
     package::native::{ImageKind, Target},
@@ -151,17 +151,23 @@ impl Product {
 pub(crate) struct Published {
     root: PathBuf,
     contract: Contract,
-    archives: Archives,
-    pub(crate) peer: Peer,
+    staged: Staged,
     commit: String,
 }
 
 impl Published {
     /// Package only current sources in a new, run-owned Cargo directory.
-    pub(crate) fn prepare(root: &Path, directory: &Path, run: &RunContext) -> AnyhowResult<Self> {
+    pub(crate) fn prepare(
+        root: &Path,
+        directory: &Path,
+        commit: &str,
+        run: &RunContext,
+    ) -> AnyhowResult<Self> {
+        run.check_active()?;
         fs::create_dir(directory)?;
-        let commit = super::revision(root, run, &directory.join("revision"))?;
-        let (contract, graph) = contract::check(root, run)?;
+        let (contract, graph) = contract::check(root, run, true).context(
+            "Check offline SDK contract and cargo metadata --locked --all-features --offline",
+        )?;
         let mut cargo = CommandSpec::cargo(root, Duration::from_secs(1800))?;
         cargo
             .command()
@@ -179,18 +185,22 @@ impl Published {
         for name in contract::PACKAGES {
             cargo.command().args(["-p", name]);
         }
-        cargo
-            .run(run, &directory.join("packaging"), &[])?
-            .require_success()?;
-        let archives =
-            Archives::open(root, &directory.join("package"), &commit, &contract, &graph)?;
-        let peer = Peer::build(root, directory, run)?;
+        let packaging = cargo
+            .run(run, &directory.join("packaging"), &[])
+            .context("Start offline SDK packaging")?;
+        packaging
+            .require_success()
+            .with_context(|| format!("SDK packaging {:?}", packaging.argv))?;
+        let archives = Archives::open(root, &directory.join("package"), commit, &contract, &graph)
+            .context("Verify offline SDK packages against the selected checkout")?;
+        run.check_active()?;
         Ok(Self {
             root: root.to_owned(),
             contract,
-            archives,
-            peer,
-            commit,
+            staged: archives
+                .stage()
+                .context("Verify packaged SDK tmp-registry")?,
+            commit: commit.to_owned(),
         })
     }
 
@@ -210,21 +220,22 @@ impl Published {
             );
         }
         consumer.recheck()?;
-        self.archives.recheck()
+        self.staged.archives.recheck()
     }
 
     /// Keep only the selected dynamic library and evidence in the release directory.
     pub(crate) fn budget(
         &self,
+        peer: &Peer,
         run: &RunContext,
         release: &Path,
         inputs: &Value,
     ) -> AnyhowResult<Value> {
         let owner = TempBuilder::new().prefix("ng-portable-budget-").tempdir()?;
         let base = owner.path().canonicalize()?;
-        let (mut result, registry) = self.archives.serve(
+        let (mut result, registry) = self.staged.serve(
             run,
-            &self.peer,
+            peer,
             &base.join("registry"),
             1,
             Client::Local,
@@ -234,7 +245,7 @@ impl Published {
                     &base,
                     Role::Budget,
                     index,
-                    &self.archives,
+                    &self.staged.archives,
                     scope,
                 )?;
                 self.sources(&source, inputs)?;
@@ -253,7 +264,7 @@ impl Published {
                 );
                 product.proof["image"] = json!(image);
                 product.proof["commit"] = json!(self.commit);
-                product.proof["archives_sha256"] = json!(self.archives.checksums);
+                product.proof["archives_sha256"] = json!(self.staged.archives.checksums);
                 Ok(product.proof)
             },
         )?;
@@ -265,16 +276,17 @@ impl Published {
     /// Check the actual external workspace, then lend its original Cargo environment to HIR.
     pub(crate) fn use_sites(
         &self,
+        peer: &Peer,
         run: &RunContext,
         inputs: &Value,
         mut inspect: impl FnMut(&RunContext, &Consumer) -> AnyhowResult<Value>,
     ) -> AnyhowResult<Value> {
         let owner = TempBuilder::new().prefix("ng-sdk-use-sites-").tempdir()?;
         let base = owner.path().canonicalize()?;
-        let (observed,registry)=self.archives.serve(run,&self.peer,&base.join("registry"),3,Client::Local,|scope,index|{
+        let (observed,registry)=self.staged.serve(run,peer,&base.join("registry"),3,Client::Local,|scope,index|{
             let mut cases=BTreeMap::new();
             for role in [Role::Budget,Role::Northward,Role::Southward] {
-                let source=Consumer::resolve(&self.root,&base,role,index,&self.archives,scope)?;
+                let source=Consumer::resolve(&self.root,&base,role,index,&self.staged.archives,scope)?;
                 self.sources(&source,inputs)?;
                 let mut command=source.tool("cargo",Duration::from_secs(420))?;
                 command.command().args(["check","--locked","--all-targets"]);
@@ -291,7 +303,7 @@ impl Published {
         })?;
         owner.close()?;
         Ok(
-            json!({"archives_sha256":self.archives.checksums,"registry":registry,"consumers":observed}),
+            json!({"archives_sha256":self.staged.archives.checksums,"registry":registry,"consumers":observed}),
         )
     }
 }
@@ -301,7 +313,7 @@ impl Published {
 struct ExternalInstall<'a> {
     root: &'a Path,
     base: &'a Path,
-    archives: &'a Archives,
+    staged: &'a Staged,
     peer: &'a Peer,
     broker: &'a Broker,
     broker_image: &'a str,
@@ -315,7 +327,7 @@ impl ExternalInstall<'_> {
         let Self {
             root,
             base,
-            archives,
+            staged,
             peer,
             broker,
             broker_image,
@@ -328,7 +340,8 @@ impl ExternalInstall<'_> {
         } else {
             &Role::INSTALLED
         };
-        let (mut built, registry) = archives.serve(
+        let archives = &staged.archives;
+        let (mut built, registry) = staged.serve(
             run,
             peer,
             &base.join("registry"),
@@ -397,6 +410,7 @@ impl ExternalInstall<'_> {
 impl Published {
     pub(crate) fn collection(
         &self,
+        peer: &Peer,
         host: &Path,
         modbus: &Path,
         validator: &Path,
@@ -413,8 +427,8 @@ impl Published {
             let installation = ExternalInstall {
                 root: &self.root,
                 base: &base,
-                archives: &self.archives,
-                peer: &self.peer,
+                staged: &self.staged,
+                peer,
                 broker: &broker,
                 broker_image: COLLECTION_BROKER,
                 host: select(host)?,
@@ -505,7 +519,7 @@ impl Stage {
     pub(super) fn run(
         self,
         root: &Path,
-        archives: &Archives,
+        staged: &Staged,
         contract: &Contract,
         run: &RunContext,
     ) -> AnyhowResult<()> {
@@ -526,7 +540,7 @@ impl Stage {
             ExternalInstall {
                 root,
                 base: &base,
-                archives,
+                staged,
                 peer: &peer,
                 broker: &broker,
                 broker_image: &self.broker_image,

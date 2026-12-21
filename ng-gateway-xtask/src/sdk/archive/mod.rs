@@ -1,6 +1,9 @@
 //! Authenticate the four Cargo archives before registry startup or consumer compilation.
 use super::contract::{Contract, Graph, SdkVersion, PACKAGES};
-use crate::verify::{abi::digest, evidence::decode};
+use crate::verify::{
+    abi::digest,
+    evidence::{decode, regular_digest},
+};
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use flate2::bufread::GzDecoder;
 use graph::Edge;
@@ -21,7 +24,7 @@ pub(super) mod graph;
 #[path = "../../../tests/unit/public_archives.rs"]
 mod tests;
 
-const MAX_BYTES: u64 = 64 * 1024 * 1024;
+pub(super) const MAX_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_MEMBERS: usize = 16_000;
 const MAX_METADATA: u64 = 2 * 1024 * 1024;
 
@@ -288,6 +291,7 @@ impl Archives {
             "Invalid release commit"
         );
         let directory = directory.canonicalize()?;
+        ensure!(directory.is_dir(), "Missing SDK package directory");
         let mut checksums = BTreeMap::new();
         let mut dependencies = BTreeMap::new();
         for name in PACKAGES {
@@ -304,7 +308,8 @@ impl Archives {
             let edges = graph::normalized(&data.manifest, package, contract.version.as_str())?;
             graph::lock(&data.lock, name, contract.version.as_str(), &checksums)?;
             ensure!(
-                digest(&file)? == data.sha256 && sources(root, name, contract)? == expected,
+                regular_digest(&file, MAX_BYTES)? == data.sha256
+                    && sources(root, name, contract)? == expected,
                 "Package input changed: {name}"
             );
             checksums.insert(name.to_owned(), data.sha256);
@@ -325,8 +330,8 @@ impl Archives {
                 .directory
                 .join(format!("{name}-{}.crate", self.version));
             ensure!(
-                file.symlink_metadata()?.is_file()
-                    && self.checksums.get(name) == Some(&digest(&file)?)
+                file.canonicalize()? == file
+                    && self.checksums.get(name) == Some(&regular_digest(&file, MAX_BYTES)?)
                     && self.dependencies.contains_key(name),
                 "Staged archive changed: {name}"
             );

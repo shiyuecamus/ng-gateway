@@ -1,11 +1,9 @@
 //! Bind each in-process gate to its public invocation, shared build and source snapshot.
 use super::{
-    abi::digest,
     bindings::Gate,
-    evidence::{read_json, Fingerprint},
-    qualification::Coverage,
+    evidence::{Fingerprint, ObservedInput, Original, Transcript, MAX_BYTES},
+    qualification::status::Inventory,
     receipts::SUMMARY_LIMIT,
-    terminal::TerminalState,
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
@@ -29,56 +27,54 @@ fn seal(owner: &str, bytes: u64, original: &str, projection: &str) -> AnyhowResu
 }
 
 impl GateReceipt {
-    pub(super) fn capture(base: &Path, gate: Gate, summary: &Value) -> AnyhowResult<Self> {
+    pub(super) fn capture(
+        base: &Path,
+        gate: Gate,
+        summary: &Value,
+        original: &Original,
+    ) -> AnyhowResult<Self> {
         let directory = base.join(gate.name());
-        let body = directory.join("report.json");
-        let row = directory.join("gate.json");
-        let bytes = body.symlink_metadata()?;
-        let hash = digest(&body)?;
+        original.recheck(&directory.join("report.json"))?;
+        let (gate_row, projection) =
+            ObservedInput::json(&directory.join("gate.json"), SUMMARY_LIMIT)?;
+        let bytes = original.metadata.len();
         ensure!(
-            bytes.is_file()
-                && bytes.len() > 0
-                && row.symlink_metadata()?.is_file()
-                && read_json::<Value>(&row)? == *summary
-                && summary["report_sha256"] == hash,
+            (1..=gate.report_limit()).contains(&bytes)
+                && gate_row == *summary
+                && summary["report_sha256"] == original.sha256,
             "Original {} report changed before retirement",
             gate.name()
         );
-        let commitment = seal(gate.name(), bytes.len(), &hash, &digest(&row)?)?;
+        let commitment = seal(gate.name(), bytes, &original.sha256, &projection.sha256)?;
         Ok(Self {
-            report_bytes: bytes.len(),
+            report_bytes: bytes,
             commitment,
         })
     }
 
-    pub(super) fn verify(report: &Value, gates: &[Gate]) -> AnyhowResult<()> {
-        let mut originals = BTreeMap::<String, Self>::deserialize(&report["gate_originals"])?;
-        let rows = report["commands"]
-            .as_array()
-            .context("Missing gate terminal")?;
+    pub(super) fn verify(report: &Value, inventory: &Inventory<'_>) -> AnyhowResult<()> {
+        let raw = &report["gate_originals"];
         ensure!(
-            rows.len() == gates.len() && originals.len() == gates.len(),
+            raw.as_object()
+                .is_some_and(|m| m.values().all(Value::is_object)),
+            "Invalid named gate originals"
+        );
+        let mut originals = BTreeMap::<Gate, Self>::deserialize(raw)?;
+        ensure!(
+            originals.len() == inventory.calls.len(),
             "Wrong original gate count"
         );
-        for row in rows {
-            let gate = Gate::try_from(row["command"].as_str().context("Unnamed command")?)?;
+        for (&gate, call) in &inventory.calls {
             let receipt = originals
-                .remove(gate.name())
+                .remove(&gate)
                 .context("Missing or repeated original gate")?;
-            let raw = row["report_sha256"]
-                .as_str()
-                .context("Missing report digest")?;
-            let projection = hex::encode(Sha256::digest(serde_json::to_vec(row)?));
-            let maximum = if matches!(gate, Gate::Architecture | Gate::Audit) {
-                64 * 1024 * 1024
-            } else {
-                SUMMARY_LIMIT
-            };
+            let raw = call.original.context("Missing report digest")?;
+            let projection = Transcript::compact(call.row)?;
+            let maximum = gate.report_limit();
             ensure!(
-                gates.contains(&gate)
-                    && (1..=maximum).contains(&receipt.report_bytes)
+                (1..=maximum).contains(&receipt.report_bytes)
                     && receipt.commitment
-                        == seal(gate.name(), receipt.report_bytes, raw, &projection)?,
+                        == seal(gate.name(), receipt.report_bytes, raw.into(), &projection)?,
                 "Substituted original {} report or gate projection",
                 gate.name()
             );
@@ -91,11 +87,8 @@ impl GateReceipt {
 struct Completed<'a> {
     owner: Gate,
     scope: &'a str,
-    coverage: Coverage,
-    state: TerminalState,
-    exit_code: i32,
-    #[serde(borrow, rename = "report_sha256")]
-    _report: Fingerprint<'a>,
+    #[serde(borrow)]
+    report_sha256: Fingerprint<'a>,
     #[serde(borrow)]
     source_sha256: Fingerprint<'a>,
     #[serde(borrow)]
@@ -105,24 +98,34 @@ struct Completed<'a> {
 }
 
 impl Gate {
+    /// Only the two temporary architecture originals use the larger evidence budget.
+    pub(super) fn report_limit(self) -> u64 {
+        match self {
+            Self::Architecture | Self::Audit => MAX_BYTES,
+            _ => SUMMARY_LIMIT,
+        }
+    }
+
     /// A child worker or caller-supplied argv cannot stand in for an observed gate.
-    pub(super) fn inspect(self, row: &Value, current: &Value, release: &Value) -> AnyhowResult<()> {
+    pub(super) fn inspect<'a>(
+        self,
+        row: &'a Value,
+        source: Fingerprint<'_>,
+        verifier: Fingerprint<'_>,
+        release: Fingerprint<'_>,
+    ) -> AnyhowResult<Fingerprint<'a>> {
         let command = self.command();
         ensure!(
-            row["command"] == command
-                && ["worker_exit", "argv", "terminal"]
-                    .iter()
-                    .all(|&key| row.get(key).is_none()),
+            ["worker_exit", "argv", "terminal"]
+                .iter()
+                .all(|&key| row.get(key).is_none()),
             "Gate record is not the normal CLI for {command}"
         );
         let outcome = Completed::deserialize(row).with_context(|| {
             format!("{command} lacks a verified successful result or same-run source snapshot")
         })?;
         ensure!(
-            outcome.state == TerminalState::Passed
-                && outcome.exit_code == 0
-                && outcome.coverage == Coverage::Complete
-                && row.get("error").is_none_or(Value::is_null)
+            row.get("error").is_none_or(Value::is_null)
                 && [
                     "report_error",
                     "detail",
@@ -142,12 +145,11 @@ impl Gate {
             "Wrong gate owner or scope for {command}"
         );
         ensure!(
-            outcome.source_sha256 == Fingerprint::try_from(&current["source_sha256"])?
-                && outcome.verifier_sha256 == Fingerprint::try_from(&current["verifier_sha256"])?
-                && outcome.release_sha256 == Fingerprint::try_from(&release["receipt_sha256"])?
-                && outcome.source_sha256 == Fingerprint::try_from(&release["source_sha256"])?,
+            outcome.source_sha256 == source
+                && outcome.verifier_sha256 == verifier
+                && outcome.release_sha256 == release,
             "Missing or changed same-run source snapshot for {command}"
         );
-        Ok(())
+        Ok(outcome.report_sha256)
     }
 }

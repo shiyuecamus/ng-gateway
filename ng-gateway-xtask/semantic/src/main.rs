@@ -6,8 +6,8 @@ use crate::{
     serde_flow::Facts as SerdeFlowFacts,
 };
 use ast::{
-    Attr, CallExpr, Expr, Fn, Item, MacroCall, MethodCallExpr, NameRef, Path as AstPath, PathType,
-    RetType, Type as AstType, TypeBound,
+    Attr, CallExpr, Expr, Fn, IdentPat, Item, MacroCall, MethodCallExpr, NameRef, Path as AstPath,
+    PathType, RetType, Type as AstType, TypeBound,
 };
 mod body_test_macros;
 mod error_conversions;
@@ -121,6 +121,8 @@ enum Query {
     },
     /// Resolve the byte range of a path in one Rust namespace.
     ResolvePath { span: Span },
+    /// Compare one authored pattern with the local actually read by the selected expression.
+    ResolveLocal { span: Span, binding: Span },
     /// Inspect the lowered type at the complete type annotation's byte range.
     ResolveType { span: Span },
     /// Resolve the method selected for the complete call expression at this range.
@@ -213,6 +215,12 @@ enum Finding {
         span: Span,
         #[serde(flatten)]
         definition: Definition,
+    },
+    ResolvedLocal {
+        span: Span,
+        binding: Span,
+        crate_root: String,
+        name: String,
     },
     ResolvedType {
         span: Span,
@@ -634,6 +642,9 @@ fn inspect_file<DB: HirDatabase>(
             Query::ResolvePath { span } => {
                 wanted_paths.insert(*span);
             }
+            Query::ResolveLocal { span, binding } => {
+                wanted_paths.extend([*span, *binding]);
+            }
             Query::ResolveType { span } => {
                 wanted_types.insert(*span);
             }
@@ -658,6 +669,7 @@ fn inspect_file<DB: HirDatabase>(
         }
     }
     let mut paths = HashMap::with_capacity(wanted_paths.len());
+    let mut patterns = HashMap::new();
     let mut types = HashMap::with_capacity(wanted_types.len());
     let mut methods = HashMap::with_capacity(wanted_methods.len());
     let mut calls = HashMap::with_capacity(wanted_calls.len());
@@ -719,8 +731,10 @@ fn inspect_file<DB: HirDatabase>(
             }
         }
         if wanted_paths.contains(&span) {
-            if let Some(path) = AstPath::cast(node) {
+            if let Some(path) = AstPath::cast(node.clone()) {
                 paths.insert(span, path);
+            } else if let Some(pattern) = IdentPat::cast(node) {
+                patterns.insert(span, pattern);
             }
         }
     }
@@ -806,15 +820,41 @@ fn inspect_file<DB: HirDatabase>(
                 }
             }
             Query::ResolvePath { span } => {
-                let path = paths
-                    .get(&span)
-                    .context("Expected a Rust path at the requested byte offsets")?;
-                let Some(PathResolution::Def(definition)) = semantic.resolve_path(path) else {
-                    bail!("No item definition at bytes {}..{}", span.start, span.end);
-                };
+                let definition = if let Some(path) = paths.get(&span) {
+                    match semantic.resolve_path(path) {
+                        Some(PathResolution::Def(item)) => Some(item),
+                        _ => None,
+                    }
+                } else {
+                    // A bare unit variant is an IdentPat in the parsed tree.
+                    patterns
+                        .get(&span)
+                        .and_then(|pat| semantic.resolve_bind_pat_to_const(pat))
+                }
+                .with_context(|| {
+                    format!("No item definition at bytes {}..{}", span.start, span.end)
+                })?;
                 Finding::ResolvedPath {
                     span,
                     definition: Definition::resolve(definition, database, vfs)?,
+                }
+            }
+            Query::ResolveLocal { span, binding } => {
+                let path = paths.get(&span).context("Missing authored local use")?;
+                let pattern = patterns.get(&binding).context("Missing authored binding")?;
+                let local = semantic
+                    .to_def(pattern)
+                    .context("Pattern does not introduce a local")?;
+                ensure!(
+                    matches!(semantic.resolve_path(path), Some(PathResolution::Local(actual)) if actual == local),
+                    "Argument does not read the selected local binding"
+                );
+                let krate = module.krate(database);
+                Finding::ResolvedLocal {
+                    span: path.syntax().text_range().into(),
+                    binding: pattern.syntax().text_range().into(),
+                    crate_root: vfs.file_path(krate.root_file(database)).to_string(),
+                    name: path.syntax().text().to_string(),
                 }
             }
             Query::ResolveType { span } => {

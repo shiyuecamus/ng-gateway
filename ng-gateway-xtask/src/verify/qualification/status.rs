@@ -28,20 +28,20 @@ impl<'de> Deserialize<'de> for Disposition {
 }
 
 #[derive(Debug, Deserialize)]
-pub(super) struct Call<'a> {
-    pub(super) command: &'a str,
-    pub(super) state: Disposition,
-    pub(super) coverage: Coverage,
+struct Invocation<'a> {
+    command: &'a str,
+    state: Disposition,
+    coverage: Coverage,
     #[serde(deserialize_with = "Option::deserialize")]
-    pub(super) exit_code: Option<i32>,
+    exit_code: Option<i32>,
     detail: Option<&'a str>,
 }
 
-impl Call<'_> {
+impl Invocation<'_> {
     /// The row position is the published inventory order, independent of the execution order.
     fn validate(&self, expected: Gate) -> AnyhowResult<()> {
         ensure!(self.command == expected.command(),
-            "Duplicate, misplaced or foreign gate in current command result set, expected {expected:?}");
+            "Duplicate, misplaced or foreign gate in current command result set, not the normal CLI for {expected:?}");
         let valid = match self.state {
             Disposition::NotRun => {
                 self.coverage == Coverage::Incomplete
@@ -73,10 +73,19 @@ impl Call<'_> {
         };
         ensure!(
             valid,
-            "Contradictory coverage, state or exit for {expected:?}"
+            "Contradictory coverage, state or exit for {expected:?}: did not finish successfully"
         );
         Ok(())
     }
+}
+
+/// The original row and its successful report identity cannot be paired by command text later.
+#[derive(Debug)]
+pub(in crate::verify) struct Call<'a> {
+    pub(in crate::verify) row: &'a Value,
+    pub(in crate::verify) original: Option<Fingerprint<'a>>,
+    pub(super) state: Disposition,
+    pub(super) exit_code: Option<i32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -87,14 +96,16 @@ pub(super) struct Release<'a> {
     cargo_events_sha256: Option<Fingerprint<'a>>,
     #[serde(borrow)]
     pub(super) source_sha256: Fingerprint<'a>,
+    #[serde(borrow)]
+    pub(super) receipt_sha256: Option<Fingerprint<'a>>,
     detail: Option<&'a str>,
     error: Option<IgnoredAny>,
     assembly_failure: Option<IgnoredAny>,
 }
 
 #[derive(Debug)]
-pub(super) struct Inventory<'a> {
-    pub(super) calls: BTreeMap<Gate, (Call<'a>, &'a Value)>,
+pub(in crate::verify) struct Inventory<'a> {
+    pub(in crate::verify) calls: BTreeMap<Gate, Call<'a>>,
     pub(super) release: Release<'a>,
 }
 
@@ -131,14 +142,22 @@ impl<'a> Inventory<'a> {
             "Mismatched current command result set / complete command inventory"
         );
         for (&gate, row) in intended.iter().zip(rows) {
-            let call = Call::deserialize(row).context("Malformed gate result")?;
-            call.validate(gate)?;
+            ensure!(row.is_object(), "Expected a named gate result for {gate:?}");
+            let invocation = Invocation::deserialize(row).context("Malformed gate result")?;
+            invocation.validate(gate)?;
+            let call = Call {
+                row,
+                original: None,
+                state: invocation.state,
+                exit_code: invocation.exit_code,
+            };
             ensure!(
-                calls.insert(gate, (call, row)).is_none(),
+                calls.insert(gate, call).is_none(),
                 "Duplicate gate {gate:?} in the selected inventory"
             );
         }
         let raw = &result["release"];
+        ensure!(raw.is_object(), "Missing shared Release outcome");
         let release = Release::deserialize(raw).context("Missing shared Release outcome")?;
         let producer = raw
             .get("producer")
@@ -161,7 +180,7 @@ impl<'a> Inventory<'a> {
                             Some(state) => state == TerminalState::Passed,
                             None => raw.get("exit_code").is_none(),
                         }
-                        && calls.values().all(|(c, _)| c.state == Disposition::NotRun),
+                        && calls.values().all(|call| call.state == Disposition::NotRun),
                     "Unverified workspace Release cannot support verified command results"
                 );
             }

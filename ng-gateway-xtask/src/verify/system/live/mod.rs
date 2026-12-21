@@ -1,12 +1,16 @@
 //! One short-lived owner of the selected case assembly and each live system observation.
 use super::{acquisition, cohort::Native, compiler::compilation, delivery, inputs::ContextInputs};
 use crate::{
+    sdk::staging::Published,
     verify::{
         abi::digest,
         cases::{self, CaseState, Suite},
         evidence::read_json,
         execution::{storage::Scratch, ProcessOutcome, RunContext},
-        lifecycle::{self, manager::Manager},
+        lifecycle::{
+            self,
+            manager::{Manager, Resolved},
+        },
         peer::Peer,
         peers::{prepare::References, Audience},
         receipts,
@@ -55,7 +59,9 @@ pub(in crate::verify) fn publication(root: &Path, owner: &str) -> AnyhowResult<P
             "Redirected system report directory"
         );
     }
-    Ok(dir.join("current-results.json"))
+    let path = dir.join("current-results.json");
+    receipts::check_destination(&path)?;
+    Ok(path)
 }
 
 const CASE_TIMEOUT: Duration = Duration::from_secs(2400);
@@ -135,6 +141,13 @@ fn components(report: &mut Value, work: &Path) -> AnyhowResult<()> {
     Ok(())
 }
 
+/// The selected suite owns only the resources its live checks will consume.
+enum PreparedSuite<'a> {
+    Collection(Published),
+    Lifecycle(Resolved<'a>),
+    Delivery,
+}
+
 fn exercise(
     root: &Path,
     run: &RunContext,
@@ -149,6 +162,19 @@ fn exercise(
         .map(|audience| References::open(root, audience))
         .transpose()?;
     let cases = cases::checked(suite)?;
+    let prepared = match (suite, manager) {
+        (Suite::Collection, None) => {
+            let commit = inputs.source.identity["workspace_head"]
+                .as_str()
+                .context("No collection revision")?;
+            PreparedSuite::Collection(Published::prepare(root, &work.join("sdk"), commit, run)?)
+        }
+        (Suite::Lifecycle, Some(owner)) => {
+            PreparedSuite::Lifecycle(owner.resolve(&work.join("manager"), run)?)
+        }
+        (Suite::Delivery, None) => PreparedSuite::Delivery,
+        _ => anyhow::bail!("Wrong service selection for {name}"),
+    };
     let host = Native::build(
         root,
         &root.join("target"),
@@ -191,11 +217,10 @@ fn exercise(
         release,
         references,
     };
-    let verified = match (suite, manager) {
-        (Suite::Lifecycle, Some(owner)) => lifecycle::exercise(&job, owner)?,
-        (Suite::Collection, None) => acquisition::exercise(&job)?,
-        (Suite::Delivery, None) => delivery::exercise(&job)?,
-        _ => anyhow::bail!("Wrong service selection for {name}"),
+    let verified = match prepared {
+        PreparedSuite::Lifecycle(owner) => lifecycle::exercise(&job, owner)?,
+        PreparedSuite::Collection(sdk) => acquisition::exercise(&job, &sdk)?,
+        PreparedSuite::Delivery => delivery::exercise(&job)?,
     };
     job.host.verify()?;
     job.inputs.verify(root, run)?;

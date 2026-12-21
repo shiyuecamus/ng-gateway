@@ -2,7 +2,7 @@
 
 use crate::architecture::workspace::{Dependency, Member, Workspace};
 use anyhow::{ensure, Context, Result as AnyhowResult};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{fs, io::Write, path::Path};
 use syn::{
     punctuated::Punctuated,
@@ -20,7 +20,8 @@ const REQUIRED_EXTRACTIONS: [(&str, &str); 6] = [
 ];
 
 /// The protocol boundaries actually checked in this Cargo declaration scope.
-#[derive(Default, Serialize)]
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Overview {
     kernels: Vec<String>,
     extracted_drivers: Vec<String>,
@@ -29,6 +30,23 @@ pub(crate) struct Overview {
 }
 
 impl Overview {
+    /// Require the actual kernel and driver names selected by the boundary contract.
+    pub(crate) fn complete(&self) -> bool {
+        [
+            &self.kernels,
+            &self.extracted_drivers,
+            &self.engineering_adapters,
+            &self.generation_tools,
+        ]
+        .iter()
+        .all(|names| {
+            names.iter().all(|name| !name.is_empty()) && names.windows(2).all(|p| p[0] < p[1])
+        }) && REQUIRED_EXTRACTIONS.iter().all(|&(kernel, driver)| {
+            self.kernels.iter().any(|n| n == kernel)
+                && self.extracted_drivers.iter().any(|n| n == driver)
+        })
+    }
+
     pub(crate) fn write_text(&self, mut output: impl Write) -> AnyhowResult<()> {
         for (label, names) in [
             ("Protocol boundary verified", &self.kernels),

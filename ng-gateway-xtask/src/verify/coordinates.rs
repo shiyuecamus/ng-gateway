@@ -5,6 +5,7 @@ use super::{
     cases::{self, CaseState, Suite},
     evidence::{read_json, Fingerprint},
     foundation,
+    qualification::status::Inventory,
     terminal::{self, TerminalState},
 };
 use crate::architecture::authored::{
@@ -123,7 +124,7 @@ impl<'a> Readback<'a> {
 }
 
 /// Reconstruct obligations from source registries, not a submitted count or case list.
-pub(super) fn verify(root: &Path, result: &Value) -> AnyhowResult<()> {
+pub(super) fn verify(root: &Path, result: &Value, inventory: &Inventory<'_>) -> AnyhowResult<()> {
     let units = &result["release"]["units"];
     ensure!(
         units.as_object().is_some_and(|values| !values.is_empty()
@@ -134,8 +135,8 @@ pub(super) fn verify(root: &Path, result: &Value) -> AnyhowResult<()> {
         units,
         terminals: BTreeSet::new(),
     };
-    for command in result["commands"].as_array().context("Missing gates")? {
-        let gate = Gate::try_from(command["command"].as_str().context("Unnamed gate")?)?;
+    for (&gate, call) in &inventory.calls {
+        let command = call.row;
         if gate == Gate::System {
             let release = &result["release"];
             foundation::inspect(

@@ -1,4 +1,5 @@
 //! Validate SDK identity and the package graph independently of registry operations.
+use super::consumers::{Role, FIXTURES};
 use crate::verify::{
     evidence::read_json,
     execution::{CommandSpec, RunContext},
@@ -288,27 +289,35 @@ impl Contract {
                 && guide.contains(&format!("sdk_version={}", self.version)),
             "The SDK documentation and CLI refer to different versions or entry points"
         );
-        for role in ["southward", "northward", "budget"] {
-            let fixture = root
-                .join("ng-gateway-xtask/tests/fixtures/policy/AR005/sdk_installation")
-                .join(role);
-            let manifest =
-                fs::read_to_string(fixture.join("Cargo.toml"))?.parse::<DocumentMut>()?;
+        for role in Role::ALL {
+            let fixture = root.join(FIXTURES).join(role.name());
+            let manifest = fixture.join("Cargo.toml");
+            let source = fixture.join("src/lib.rs");
             ensure!(
-                manifest
-                    .get("dependencies")
-                    .and_then(|d| d.get("ng-gateway-sdk"))
-                    .and_then(|d| d.as_str())
-                    == Some(format!("={}", self.version).as_str()),
-                "Stale {role} consumer manifest"
+                manifest.canonicalize()? == manifest
+                    && manifest.is_file()
+                    && source.canonicalize()? == source
+                    && source.is_file(),
+                "Missing or redirected {role:?} consumer"
             );
+            role.manifest(
+                &fs::read_to_string(&manifest)?,
+                self.version.as_str(),
+                false,
+            )
+            .with_context(|| format!("Invalid {role:?} consumer manifest"))?;
         }
         Ok(())
     }
 }
 
-pub(super) fn check(root: &Path, run: &RunContext) -> AnyhowResult<(Contract, Graph)> {
+pub(super) fn check(
+    root: &Path,
+    run: &RunContext,
+    offline: bool,
+) -> AnyhowResult<(Contract, Graph)> {
     let contract = Contract::read(root)?;
+    contract.documentation(root)?;
     let scratch = tempfile::tempdir()?;
     let mut spec = CommandSpec::cargo(root, Duration::from_secs(90))?;
     spec.command().args([
@@ -318,6 +327,9 @@ pub(super) fn check(root: &Path, run: &RunContext) -> AnyhowResult<(Contract, Gr
         "--format-version",
         "1",
     ]);
+    if offline {
+        spec.command().arg("--offline");
+    }
     let outcome = spec.run(run, &scratch.path().join("metadata"), &[])?;
     outcome
         .require_success()
@@ -325,7 +337,6 @@ pub(super) fn check(root: &Path, run: &RunContext) -> AnyhowResult<(Contract, Gr
     let graph = read_json(&outcome.log.context("No SDK metadata")?.path)?;
     scratch.close()?;
     contract.graph(root, &graph)?;
-    contract.documentation(root)?;
     eprintln!(
         "SDK {} / ABI v{}: four packages, three consumers and release documentation verified",
         contract.version, contract.major

@@ -16,10 +16,10 @@ use std::{
     borrow::Cow,
     fmt::{Formatter, Result as FmtResult},
     fs::{File, Metadata, OpenOptions},
-    io::{copy, BufRead, BufReader, Read, Result as StdResult, Write},
+    io::{copy, BufRead, BufReader, BufWriter, Read, Result as StdResult, Take, Write},
     iter,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::Path,
+    path::{Component, Path},
     str::from_utf8,
 };
 
@@ -38,6 +38,17 @@ impl Write for Transcript {
 }
 
 impl Transcript {
+    /// Digest the established compact JSON projection without buffering a second serialized tree.
+    pub(super) fn compact(value: &impl Serialize) -> AnyhowResult<String> {
+        let mut hash = Self::default();
+        {
+            let mut writer = BufWriter::new(&mut hash);
+            serde_json::to_writer(&mut writer, value)?;
+            writer.flush()?;
+        }
+        Ok(hash.finish())
+    }
+
     pub(crate) fn finish(self) -> String {
         hex::encode(self.0.finalize())
     }
@@ -157,19 +168,49 @@ pub(crate) fn valid_hash(value: &Value) -> bool {
     value.as_str().is_some_and(build_artifacts::is_sha256)
 }
 
-pub(crate) fn decode<T: DeserializeOwned>(stream: impl Read) -> AnyhowResult<T> {
+/// Retain the unique-key visitor's own tree when the consumer needs a JSON document.
+pub(super) fn decode_value(stream: impl Read) -> AnyhowResult<Value> {
     let Unique(value) = serde_json::from_reader(stream)?;
-    Ok(serde_json::from_value(value)?)
+    Ok(value)
+}
+
+pub(crate) fn decode<T: DeserializeOwned>(stream: impl Read) -> AnyhowResult<T> {
+    Ok(serde_json::from_value(decode_value(stream)?)?)
 }
 
 pub(super) const MAX_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ROW: u64 = 1024 * 1024;
 
-/// Pin a bounded regular file. Never block on a substituted FIFO or follow a link.
+/// Open a canonical artifact without traversing redirected parents. Darwin
+/// can enforce the entire path in the same syscall as the descriptor pin.
 pub(crate) fn open_input(path: &Path, limit: u64) -> AnyhowResult<(File, Metadata)> {
+    ensure!(
+        path.is_absolute()
+            && !path
+                .components()
+                .any(|part| matches!(part, Component::ParentDir)),
+        "Noncanonical artifact {}",
+        path.display()
+    );
+    #[cfg(target_os = "macos")]
+    let links = libc::O_NOFOLLOW_ANY;
+    #[cfg(not(target_os = "macos"))]
+    let links = {
+        ensure!(
+            path.canonicalize()? == path,
+            "Redirected input {}",
+            path.display()
+        );
+        libc::O_NOFOLLOW
+    };
+    open_regular(path, limit, links)
+}
+
+/// Ordinary local files may live below a system temporary-directory alias.
+fn open_regular(path: &Path, limit: u64, links: i32) -> AnyhowResult<(File, Metadata)> {
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .custom_flags(links | libc::O_NONBLOCK)
         .open(path)
         .with_context(|| format!("Open evidence {}", path.display()))?;
     let metadata = file.metadata()?;
@@ -203,9 +244,82 @@ pub(crate) fn unchanged(path: &Path, before: &Metadata) -> AnyhowResult<()> {
     Ok(())
 }
 
+/// A single bounded descriptor supplies both the decoder (or archive copy)
+/// and the digest. Read-ahead is hashed in blocks, outside the JSON visitor.
+pub(crate) struct ObservedInput<'a> {
+    path: &'a Path,
+    file: Take<File>,
+    before: Metadata,
+    hash: Transcript,
+}
+
+/// The file observed during local assembly. A downstream signer must still
+/// reopen it and check both the content and physical identity.
+pub(crate) struct Original {
+    pub(crate) sha256: String,
+    pub(crate) metadata: Metadata,
+}
+
+impl<'a> ObservedInput<'a> {
+    pub(crate) fn open(path: &'a Path, limit: u64) -> AnyhowResult<Self> {
+        let (file, before) = open_input(path, limit)?;
+        let bound = before
+            .len()
+            .checked_add(1)
+            .context("Unbounded input length")?;
+        Ok(Self {
+            path,
+            file: file.take(bound),
+            before,
+            hash: Transcript::default(),
+        })
+    }
+
+    pub(crate) fn finish(self) -> AnyhowResult<Original> {
+        ensure!(
+            self.file.limit() == 1,
+            "Short or extended input {}",
+            self.path.display()
+        );
+        unchanged(self.path, &self.before)?;
+        Ok(Original {
+            sha256: self.hash.finish(),
+            metadata: self.before,
+        })
+    }
+
+    /// Reader decoding enforces EOF, the original byte limit and nested key uniqueness.
+    pub(crate) fn json(path: &'a Path, limit: u64) -> AnyhowResult<(Value, Original)> {
+        let mut stream = Self::open(path, limit)?;
+        let data = decode_value(BufReader::new(&mut stream))
+            .with_context(|| format!("Decode {}", path.display()))?;
+        Ok((data, stream.finish()?))
+    }
+}
+
+impl Read for ObservedInput<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> StdResult<usize> {
+        let read = self.file.read(buf)?;
+        self.hash.write_all(&buf[..read])?;
+        Ok(read)
+    }
+}
+
+impl Original {
+    pub(super) fn recheck(&self, path: &Path) -> AnyhowResult<()> {
+        ensure!(
+            path.canonicalize()? == path
+                && regular_digest(path, self.metadata.len())? == self.sha256,
+            "Changed original {}",
+            path.display()
+        );
+        unchanged(path, &self.metadata)
+    }
+}
+
 /// Pin a regular file and hash exactly the bytes present at open, even during replay.
-pub(super) fn regular_digest(path: &Path, limit: u64) -> AnyhowResult<String> {
-    let (file, metadata) = open_input(path, limit)?;
+pub(crate) fn regular_digest(path: &Path, limit: u64) -> AnyhowResult<String> {
+    let (file, metadata) = open_regular(path, limit, libc::O_NOFOLLOW)?;
     let mut hash = Transcript::default();
     let count = copy(&mut file.take(metadata.len()), &mut hash)?;
     unchanged(path, &metadata)?;
@@ -219,7 +333,7 @@ pub(super) fn regular_digest(path: &Path, limit: u64) -> AnyhowResult<String> {
 
 /// Snapshot a small original once when approval and decoding must see the same bytes.
 pub(crate) fn bounded_bytes(path: &Path, limit: u64) -> AnyhowResult<Vec<u8>> {
-    let (mut file, metadata) = open_input(path, limit)?;
+    let (mut file, metadata) = open_regular(path, limit, libc::O_NOFOLLOW)?;
     let mut bytes = vec![0; usize::try_from(metadata.len())?];
     file.read_exact(&mut bytes)?;
     unchanged(path, &metadata)?;
@@ -288,14 +402,14 @@ pub(super) fn read_sealed_summary(path: &Path, expected: &str) -> AnyhowResult<V
         "{} differs from its workflow output",
         path.display()
     );
-    let record = decode(original.as_slice())
+    let record = decode_value(original.as_slice())
         .with_context(|| format!("Decode authenticated artifact {}", path.display()))?;
     unchanged(path, &metadata)?;
     Ok(record)
 }
 
 pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> AnyhowResult<T> {
-    let (stream, metadata) = open_input(path, MAX_BYTES)?;
+    let (stream, metadata) = open_regular(path, MAX_BYTES, libc::O_NOFOLLOW)?;
     let result = decode(BufReader::new(stream.take(metadata.len() + 1)))
         .with_context(|| format!("Decode {}", path.display()))?;
     unchanged(path, &metadata)?;
@@ -316,7 +430,7 @@ pub(super) fn bounded_records(
     row_limit: u64,
     mut visit: impl FnMut(usize, &str) -> AnyhowResult<()>,
 ) -> AnyhowResult<()> {
-    let (file, metadata) = open_input(path, byte_limit)?;
+    let (file, metadata) = open_regular(path, byte_limit, libc::O_NOFOLLOW)?;
     let mut stream = BufReader::new(file);
     let mut row = Vec::new();
     let (mut line, mut bytes) = (0, 0u64);
@@ -347,10 +461,16 @@ pub(super) fn bounded_records(
 
 #[cfg(test)]
 mod tests {
-    use super::{bounded_records, decode, read_json};
+    use super::{bounded_records, decode, read_json, ObservedInput, Transcript, MAX_BYTES};
     use anyhow::Result as AnyhowResult;
     use serde_json::Value;
-    use std::{fs, os::unix::fs::symlink};
+    use sha2::{Digest, Sha256};
+    use std::{
+        fs::{self, OpenOptions},
+        io::{self, Read, Write},
+        os::unix::fs::symlink,
+        process::Command,
+    };
 
     /// Feature unification must not turn durations into maps or allow a record
     /// to impersonate a scalar through a serializer's internal representation.
@@ -378,6 +498,87 @@ mod tests {
                 "Accepted {invalid}"
             );
         }
+        Ok(())
+    }
+
+    /// Raw originals may differ in spacing and key order. Only compact Gate
+    /// projections are signed in the local serializer's canonical order.
+    #[test]
+    fn the_decoder_and_signature_observe_the_same_complete_bytes() -> AnyhowResult<()> {
+        let owner = tempfile::tempdir()?;
+        let root = owner.path().canonicalize()?;
+        let file = root.join("report.json");
+        let raw = br#" { "z":18446744073709551615, "a":"\u0061", "n":0.125, "b":[0,null] } "#;
+        fs::write(&file, raw)?;
+        let (row, original) = ObservedInput::json(&file, raw.len() as u64)?;
+        assert_eq!(original.metadata.len(), raw.len() as u64);
+        assert_eq!(original.sha256, hex::encode(Sha256::digest(raw)));
+        let compact = serde_json::to_vec(&row)?;
+        assert_ne!(compact, raw);
+        assert_eq!(
+            Transcript::compact(&row)?,
+            hex::encode(Sha256::digest(compact))
+        );
+        let fixed = br#"{"coverage":"complete","detail":null,"values":[0,18446744073709551615]}"#;
+        let reference: Value = decode(fixed.as_slice())?;
+        assert_eq!(
+            Transcript::compact(&reference)?,
+            hex::encode(Sha256::digest(fixed))
+        );
+        original.recheck(&file)?;
+        assert!(ObservedInput::json(&file, raw.len() as u64 - 1).is_err());
+        let other = root.join("other");
+        fs::write(&other, raw)?;
+        fs::rename(&other, &file)?;
+        assert!(
+            original.recheck(&file).is_err(),
+            "Identical bytes in a different file"
+        );
+        let (_, observed) = ObservedInput::json(&file, MAX_BYTES)?;
+        let mut replaced = *raw;
+        let key = replaced
+            .iter_mut()
+            .find(|byte| **byte == b'z')
+            .expect("Fixture key z");
+        *key = b'x';
+        fs::write(&file, replaced)?;
+        assert!(observed.recheck(&file).is_err());
+        let (_, observed) = ObservedInput::json(&file, MAX_BYTES)?;
+        OpenOptions::new()
+            .append(true)
+            .open(&file)?
+            .write_all(b" ")?;
+        assert!(observed.recheck(&file).is_err());
+        let mut input = ObservedInput::open(&file, MAX_BYTES)?;
+        let mut prefix = [0; 3];
+        input.read_exact(&mut prefix)?;
+        assert!(
+            input.finish().is_err(),
+            "A valid prefix is not a complete observation"
+        );
+        let mut input = ObservedInput::open(&file, MAX_BYTES)?;
+        OpenOptions::new().write(true).open(&file)?.set_len(2)?;
+        io::copy(&mut input, &mut io::sink())?;
+        assert!(input.finish().is_err());
+        for invalid in [
+            "{}[]",
+            "null true",
+            "{",
+            "",
+            r#"{"child":[{"a":1,"\u0061":2}]}"#,
+            r#"{"$serde_json::private::RawValue":"[]"}"#,
+        ] {
+            fs::write(&file, invalid)?;
+            assert!(ObservedInput::json(&file, MAX_BYTES).is_err(), "{invalid}");
+        }
+        let alias = root.join("redirect");
+        symlink(&root, &alias)?;
+        fs::write(&file, b"{}")?;
+        assert!(ObservedInput::json(&alias.join("report.json"), MAX_BYTES).is_err());
+        let fifo = root.join("pipe");
+        assert!(Command::new("mkfifo").arg(&fifo).status()?.success());
+        assert!(ObservedInput::json(&fifo, MAX_BYTES).is_err());
+        owner.close()?;
         Ok(())
     }
 

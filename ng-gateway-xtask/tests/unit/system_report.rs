@@ -31,6 +31,13 @@ fn first_system_publication_is_private_and_does_not_follow_parent_links() -> Any
         r#"{"state":"FAILED"}"#
     );
     assert!(publication(&root, "../../foreign").is_err());
+    let retired = file.with_file_name("previous-results.json");
+    fs::remove_file(&retired)?;
+    symlink(&file, &retired)?;
+    assert!(publication(&root, "collection-system").is_err());
+    fs::remove_file(&retired)?;
+    fs::create_dir(&retired)?;
+    assert!(publication(&root, "collection-system").is_err());
     let foreign = root.join("foreign");
     fs::create_dir(&foreign)?;
     symlink(&foreign, base.join("results/browser"))?;

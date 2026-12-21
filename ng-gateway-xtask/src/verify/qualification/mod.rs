@@ -5,10 +5,12 @@ use super::{
     cases::CaseState,
     command::GateReceipt,
     compiled, coordinates, engineering,
-    evidence::{read_json, valid_hash, Fingerprint},
+    evidence::{valid_hash, Fingerprint, ObservedInput},
     execution::RunContext,
+    gateway::coverage,
     profiles::SELECTIONS,
     quality_checks::{self, Check},
+    receipts::SUMMARY_LIMIT,
     release::inputs::Inputs,
     terminal::TerminalState,
     ui_assertions,
@@ -20,15 +22,12 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
-    ops::Range,
     path::Path,
 };
 
-mod status;
+pub(super) mod architecture;
+pub(super) mod status;
 use status::{Disposition, Inventory};
-
-/// Version three requires both compiled source responsibility records and the audit bindings.
-pub(super) const VERSION: u64 = 3;
 
 /// Select full named obligation sets. A display-order change cannot silently drop a gate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
@@ -46,6 +45,14 @@ impl Serialize for Scope {
 }
 
 impl Scope {
+    /// Only the Foundation summary carries host windows. V4 removes the duplicate dirty projection.
+    pub(super) const fn version(self) -> u64 {
+        match self {
+            Self::Architecture | Self::Engineering => 3,
+            Self::Foundation => 4,
+        }
+    }
+
     pub(super) fn gates(self) -> &'static [Gate] {
         match self {
             Self::Architecture => &[Gate::Architecture, Gate::Audit, Gate::Contracts],
@@ -231,7 +238,7 @@ pub(super) fn unresolved(report: &Value) -> Value {
 pub(super) fn run(scope: Scope, recheck: bool) -> AnyhowResult<()> {
     let suite = scope.name();
     let root = workspace_root()?.canonicalize()?;
-    bindings::verify(&root)?;
+    // Both capture paths verify the complete registration as part of Inputs.
     let target = env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), Into::into);
     let path = target.join(suite).join("current-results.json");
     if recheck {
@@ -241,8 +248,9 @@ pub(super) fn run(scope: Scope, recheck: bool) -> AnyhowResult<()> {
         );
         let run = RunContext::install()?;
         let current = Inputs::capture(&root, &run)?;
-        let result: Value = read_json(&path)?;
+        let (result, original) = ObservedInput::json(&path, SUMMARY_LIMIT)?;
         verify(&root, &result, &current.identity, scope)?;
+        original.recheck(&path)?;
         println!(
             "{suite} verified: {} commands, {}",
             scope.gates().len(),
@@ -266,274 +274,74 @@ fn rows<'a>(input: &'a Value, name: &str) -> AnyhowResult<&'a [Value]> {
         .with_context(|| format!("Missing {name}"))
 }
 
-fn exact(
-    actual: &Value,
-    expected: impl IntoIterator<Item = impl AsRef<str>>,
+/// Sorting borrowed IDs preserves multiplicity without allocating duplicate owned sets.
+fn exact<'a>(
+    actual: &mut [&str],
+    expected: impl Iterator<Item = &'a str> + Clone,
     scope: &str,
 ) -> AnyhowResult<()> {
-    let expected: BTreeSet<_> = expected
-        .into_iter()
-        .map(|s| s.as_ref().to_owned())
-        .collect();
-    let values = actual
-        .as_array()
-        .with_context(|| format!("Missing {scope}"))?;
-    let observed: BTreeSet<_> = values
-        .iter()
-        .filter_map(Value::as_str)
-        .map(str::to_owned)
-        .collect();
+    actual.sort_unstable();
     ensure!(
-        values.len() == observed.len() && expected == observed,
-        "Duplicate or mismatched {scope}: {:?}",
-        expected.symmetric_difference(&observed).collect::<Vec<_>>()
+        actual.iter().copied().eq(expected.clone()),
+        "Duplicate or mismatched {scope}: expected {:?}, observed {actual:?}",
+        expected.collect::<Vec<_>>()
     );
     Ok(())
 }
 
-fn positive(value: &Value) -> bool {
-    value.as_u64().is_some_and(|n| n != 0)
-}
-
-/// Keep the compiled obligations for both Cargo modes separate. Source
-/// membership and the full expansions are checked while the originals live.
-#[derive(Deserialize)]
+/// The same compact contract is independently decoded on the receiving side.
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct UseSites<'a> {
+pub(super) struct Claims<'a> {
     #[serde(borrow)]
-    receipt_sha256: Fingerprint<'a>,
-    target_roots: usize,
-    physical_modules: usize,
-    inspected_paths: usize,
-    findings: Vec<IgnoredAny>,
-}
-
-impl UseSites<'_> {
-    fn complete(&self) -> bool {
-        self.target_roots != 0
-            && self.physical_modules != 0
-            && self.inspected_paths != 0
-            && self.findings.is_empty()
-    }
-}
-
-#[derive(Deserialize)]
-struct MacroBoundary<'a> {
-    pending: Vec<IgnoredAny>,
+    sources: Vec<&'a str>,
     #[serde(borrow)]
-    test: TestExpansions<'a>,
-}
-
-#[derive(Deserialize)]
-struct TestExpansions<'a> {
-    unresolved: Vec<IgnoredAny>,
-    behavior_bound_items: usize,
+    rules: Vec<&'a str>,
     #[serde(borrow)]
-    confirmed: Vec<TestExpansion<'a>>,
+    invariants: Vec<&'a str>,
 }
 
-#[derive(Deserialize)]
-struct TestExpansion<'a> {
-    file: &'a str,
-    item: Range<usize>,
-    callee: Range<usize>,
-    test_selector: &'a str,
-    #[serde(borrow)]
-    exact_behavior_terminal_sha256: Fingerprint<'a>,
-}
-
-impl MacroBoundary<'_> {
-    fn complete(&self) -> bool {
-        if !self.pending.is_empty()
-            || !self.test.unresolved.is_empty()
-            || self.test.confirmed.is_empty()
-        {
-            return false;
-        }
-        // Multiple assertions in one test share its terminal but not its call site.
-        let mut calls = BTreeSet::new();
-        let mut owners = BTreeMap::new();
-        for fact in &self.test.confirmed {
-            let item = (fact.file, fact.item.start, fact.item.end);
-            let behavior = (fact.test_selector, fact.exact_behavior_terminal_sha256);
-            if fact.file.is_empty()
-                || fact.test_selector.is_empty()
-                || fact.callee.is_empty()
-                || fact.callee.start < fact.item.start
-                || fact.callee.end > fact.item.end
-                || !calls.insert((fact.file, fact.callee.start, fact.callee.end))
-                || owners
-                    .insert(item, behavior)
-                    .is_some_and(|old| old != behavior)
-            {
-                return false;
-            }
-        }
-        owners.len() == self.test.behavior_bound_items
-    }
-}
-
-pub(super) fn architecture(report: &Value, strict: bool) -> AnyhowResult<()> {
-    let scope = if strict {
-        "function_review_audit"
-    } else {
-        "first_party_architecture"
-    };
-    ensure!(
-        report["suite"] == "foundation"
-            && report["scope"] == scope
-            && report["coverage"] == "complete",
-        "Incomplete command report: {scope}"
-    );
-    ensure!(
-        valid_hash(&report["authored_source_sha256"])
-            && [
-                "source_failures",
-                "missing_semantic_scopes",
-                "missing_full_coverage_proofs",
-                "unqualified_rule_ids"
-            ]
-            .iter()
-            .all(|&k| report[k] == json!([]))
-            && report["rule_qualification_failures"] == json!({}),
-        "Architecture report has failed or missing checks: {scope}"
-    );
-    let rules = bindings::rules();
-    exact(
-        &report["qualified_rule_ids"],
-        &rules,
-        "qualified rule fixtures",
-    )?;
-    let layout = &report["module_layout"];
-    ensure!(
-        layout["coverage"] == "complete"
-            && ["findings", "deferred", "unreached_sources"]
-                .iter()
-                .all(|&k| layout[k] == json!([]))
-            && [
-                "target_roots",
-                "source_files",
-                "named_contexts",
-                "declarations_resolved"
-            ]
-            .iter()
-            .all(|&k| positive(&layout[k])),
-        "Incomplete or noncompliant module layout report"
-    );
-    let default_sites = UseSites::deserialize(&report["compiled_use_sites"])
-        .context("Missing default use-site evidence")?;
-    let test_sites = UseSites::deserialize(&layout["compiled_test_use_sites"])
-        .context("Missing test use-site evidence")?;
-    ensure!(
-        default_sites.complete()
-            && test_sites.complete()
-            && default_sites.receipt_sha256 != test_sites.receipt_sha256,
-        "Open or substituted use-site evidence"
-    );
-    let normal = &layout["source_bindings"];
-    let tests = &layout["test_source_bindings"];
-    ensure!(
-        [normal, tests]
-            .iter()
-            .all(|proof| valid_hash(&proof["receipt_sha256"])
-                && valid_hash(&proof["inference_sha256"])
-                && proof["resolved"]
-                    .as_object()
-                    .is_some_and(|files| !files.is_empty()))
-            && normal["receipt_sha256"] != tests["receipt_sha256"]
-            && normal["inference_sha256"] != tests["inference_sha256"],
-        "Missing or repeated compiled source context"
-    );
-    let macros = MacroBoundary::deserialize(&report["compiled_native_macros"])
-        .context("Missing or invalid native macro evidence")?;
-    ensure!(macros.complete(), "Unresolved native macro evidence");
-    let protocols = &report["protocol_boundaries"];
-    ensure!(
-        protocols["status"] == "checked" && protocols["overview"].is_object(),
-        "Missing or failed protocol boundary check"
-    );
-    for (name, minimum) in [("public_paths", 1), ("test_layout", 0)] {
-        let check = &report[name];
-        ensure!(
-            check["status"] == "checked" && check["count"].as_u64().is_some_and(|n| n >= minimum),
-            "Missing or failed {name} check"
-        );
-    }
-    if strict {
-        ensure!(
-            report["require_reviewed"] == true
-                && report["authored_reviews"] == json!([])
-                && report["findings"] == json!([]),
-            "Strict audit has pending or expired reviews"
-        );
-    } else {
-        let checked = rows(report, "rules_inspected")?;
-        let actual: BTreeSet<_> = checked.iter().filter_map(Value::as_str).collect();
-        ensure!(
-            actual.len() == checked.len()
-                && actual.iter().all(|k| rules.contains(*k))
-                && rules
-                    .iter()
-                    .filter(
-                        |key| !key.starts_with("CT") || matches!(key.as_str(), "CT004" | "CT005")
-                    )
-                    .all(|key| actual.contains(key.as_str()))
-                && positive(&report["files_scanned"])
-                && report["required_coverage"] == json!([])
-                && report["vendor_sources_pending"] == 0
-                && rows(report, "findings")?
-                    .iter()
-                    .all(|r| r["severity"] == "review"),
-            "Architecture report omits rules or contains unresolved failures"
-        );
-    }
-    let families = report["family_reports"]
-        .as_object()
-        .context("Missing family reports")?;
-    ensure!(
-        families.len() == 4
-            && ["AR", "CT", "FD", "RS"]
-                .iter()
-                .all(|&f| families.contains_key(f)),
-        "Incomplete {scope} family reports"
-    );
-    for (family, item) in families {
-        ensure!(
-            item["coverage"] == "complete"
-                && ["authored_rows", "other_producer_rows"]
-                    .iter()
-                    .all(|&p| item[p]["hard"] == 0 && (!strict || item[p]["review"] == 0)),
-            "{scope} lacks a complete {family} report"
-        );
-        if strict {
+impl Claims<'_> {
+    fn verify(&mut self, gate: Gate) -> AnyhowResult<()> {
+        exact(
+            &mut self.sources,
+            bindings::claims(gate).keys().copied(),
+            "verified source items",
+        )?;
+        if gate == Gate::Audit {
             exact(
-                &item["rules_inspected"],
-                rules.iter().filter(|rule| rule.starts_with(family)),
-                &format!("strict audit {family} rules"),
+                &mut self.rules,
+                bindings::RULES.iter().copied(),
+                "verified rules",
             )?;
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn claims(selected: Gate, report: &Value) -> AnyhowResult<Value> {
-    let sources = bindings::confirm(selected, report)?;
-    let mut rules = Vec::new();
-    if selected == Gate::Audit {
-        for family in report["family_reports"]
-            .as_object()
-            .context("No audited families")?
-            .values()
-        {
-            rules.extend(
-                rows(family, "rules_inspected")?
-                    .iter()
-                    .map(|r| r.as_str().context("Invalid rule"))
-                    .collect::<AnyhowResult<Vec<_>>>()?,
+        } else {
+            ensure!(
+                self.rules.is_empty(),
+                "Unexpected verified rules for {gate:?}"
             );
         }
-        rules.sort_unstable();
+        if gate == Gate::System {
+            exact(
+                &mut self.invariants,
+                bindings::invariants().iter().map(String::as_str),
+                "verified invariants",
+            )?;
+        } else {
+            ensure!(
+                self.invariants.is_empty(),
+                "Unexpected verified invariants for {gate:?}"
+            );
+        }
+        Ok(())
     }
+}
+
+pub(super) fn claims(selected: Gate, report: &Value) -> AnyhowResult<Claims<'_>> {
+    let rules = match selected {
+        Gate::Architecture | Gate::Audit => architecture::review(report, selected)?,
+        _ => Vec::new(),
+    };
+    let sources = bindings::confirm(selected, report)?;
     let mut invariants = BTreeSet::new();
     if selected == Gate::System {
         for case in rows(report, "cases")? {
@@ -542,7 +350,11 @@ pub(super) fn claims(selected: Gate, report: &Value) -> AnyhowResult<Value> {
             }
         }
     }
-    Ok(json!({"sources":sources,"rules":rules,"invariants":invariants}))
+    Ok(Claims {
+        sources,
+        rules,
+        invariants: invariants.into_iter().collect(),
+    })
 }
 
 #[derive(Deserialize)]
@@ -555,18 +367,23 @@ struct SourceIdentity<'a> {
     _methods: Fingerprint<'a>,
     #[serde(borrow, rename = "materialized_sha256")]
     _materialized: Fingerprint<'a>,
-    #[serde(borrow, rename = "verifier_sha256")]
-    _verifier: Fingerprint<'a>,
+    #[serde(borrow)]
+    verifier_sha256: Fingerprint<'a>,
     toolchain: &'a str,
 }
 
 fn structure<'a>(result: &'a Value, current: &Value, scope: Scope) -> AnyhowResult<Inventory<'a>> {
-    let inventory = Inventory::read(result, scope)?;
+    // Reject an incomplete invocation roster before decoding any success-only payload.
+    let mut inventory = Inventory::read(result, scope)?;
     let selected = SourceIdentity::deserialize(current).context("Missing current identity")?;
+    ensure!(
+        inventory.release.source_sha256 == selected.source_sha256,
+        "Current shared Release uses different source inputs"
+    );
     // The caller supplies the authority. Include all additional fields from
     // the selected checkout so an unknown identity field cannot be dropped.
     ensure!(
-        result["schema_version"] == VERSION
+        result["schema_version"] == scope.version()
             && !selected.toolchain.trim().is_empty()
             && current
                 .as_object()
@@ -575,33 +392,38 @@ fn structure<'a>(result: &'a Value, current: &Value, scope: Scope) -> AnyhowResu
                 .all(|(key, value)| result.get(key) == Some(value)),
         "Current result summary is from different source or toolchain inputs"
     );
-    ensure!(
-        inventory.release.source_sha256 == selected.source_sha256,
-        "Current shared Release uses different source inputs"
-    );
-    for (&gate, (call, row)) in &inventory.calls {
-        if call.coverage == Coverage::Incomplete {
-            continue;
+    let mut native = None;
+    for (&gate, call) in &mut inventory.calls {
+        if call.state == Disposition::Observed(TerminalState::Passed) {
+            call.original = Some(
+                gate.inspect(
+                    call.row,
+                    selected.source_sha256,
+                    selected.verifier_sha256,
+                    inventory
+                        .release
+                        .receipt_sha256
+                        .context("Missing original Release receipt")?,
+                )?,
+            );
+            let raw = &call.row["claims"];
+            ensure!(raw.is_object(), "Missing verified claims for {gate:?}");
+            let mut claims = Claims::deserialize(raw)?;
+            claims.verify(gate)?;
+            if gate.owner() == Gate::Architecture {
+                let sites =
+                    architecture::verify_reviews(gate, &call.row["rule_reviews"], &claims.rules)?;
+                ensure!(
+                    native.replace(sites).is_none_or(|prior| prior == sites),
+                    "Architecture and audit selected different native observations"
+                );
+            } else {
+                ensure!(
+                    call.row.get("rule_reviews").is_none(),
+                    "Unexpected rule reviews for {gate:?}"
+                );
+            }
         }
-        gate.inspect(row, current, &result["release"])?;
-        let claims = &row["claims"];
-        exact(
-            &claims["sources"],
-            bindings::claims(gate).keys(),
-            "verified source items",
-        )?;
-        exact(
-            &claims["rules"],
-            bindings::rules().iter().filter(|_| gate == Gate::Audit),
-            "verified rules",
-        )?;
-        exact(
-            &claims["invariants"],
-            bindings::invariants()
-                .iter()
-                .filter(|_| gate == Gate::System),
-            "verified invariants",
-        )?;
     }
     Ok(inventory)
 }
@@ -712,57 +534,21 @@ fn quality(result: &Value) -> AnyhowResult<()> {
     Ok(())
 }
 
-fn limits(root: &Path, result: &Value) -> AnyhowResult<()> {
-    let performance = rows(result, "commands")?
-        .iter()
-        .find(|r| r["command"] == Gate::Performance.command())
-        .context("No scoped performance run")?;
-    let measured = performance["dirty"]["scales"]
-        .as_array()
-        .context("The performance result lacks actual fixed-change outcomes")?;
-    let limited: Vec<_> = measured
-        .iter()
-        .filter(|r| r["baseline_status"] == "limited")
-        .collect();
-    let policy: Value =
-        read_json(&root.join("ng-gateway-xtask/verification/performance/workloads.json"))?;
-    let approved = rows(&policy["fixed_dirty_baseline_limits"], "coordinates")?;
+fn limits(root: &Path, inventory: &Inventory<'_>) -> AnyhowResult<()> {
+    let performance = inventory
+        .calls
+        .get(&Gate::Performance)
+        .context("No scoped performance run")?
+        .row;
+    let dirty = &performance["host_measurements"]["dirty"];
     ensure!(
-        limited.len() == 3 && approved.len() == 3,
-        "Missing or repeated historical limitations"
+        performance.get("dirty").is_none()
+            && dirty.get("scales").is_none()
+            && dirty["observations"].is_array()
+            && dirty["source_sha256"] == performance["source_sha256"],
+        "The performance result lacks actual fixed-change outcomes or has duplicate views"
     );
-    for (points, changed, pairs) in [(10000, 1, 3), (100000, 1, 1), (100000, 100, 0)] {
-        let limit = approved
-            .iter()
-            .find(|r| r["points"] == points && r["changed"] == changed)
-            .context("Missing historical limitation")?;
-        let row = limited
-            .iter()
-            .find(|r| r["points"] == points && r["changed"] == changed)
-            .context("Missing limited coordinate")?;
-        let mut subset = limit["original_pair_subset"].clone();
-        ensure!(subset.is_object(), "Missing original subset");
-        subset["valid_pairs"] = json!(pairs);
-        ensure!(
-            limit["original_valid_pairs"] == pairs
-                && row["scope"] == "fixed_dirty"
-                && row["complete"] == true
-                && row["successful_candidate_rounds"]
-                    .as_u64()
-                    .is_some_and(|n| n >= 5)
-                && row["candidate_medians"]
-                    .as_object()
-                    .is_some_and(|m| !m.is_empty())
-                && row["original_valid_pairs"] == pairs
-                && row["thermally_matched_pairs"] == pairs
-                && row["original_failure"] == limit["original_failure"]
-                && row["original_pair_subset"] == subset
-                && row.get("throughput_ratio") == Some(&Value::Null)
-                && row.get("confirmed_throughput_ratio") == Some(&Value::Null),
-            "Incomplete approved fixed-change exception ({points}/{changed})"
-        );
-    }
-    Ok(())
+    coverage::foundation_limits(root, dirty)
 }
 
 /// All public readback paths validate both source identity and full business coverage.
@@ -809,13 +595,16 @@ fn finish(root: &Path, result: &Value, scope: Scope, inventory: Inventory<'_>) -
     );
     let remaining = inventory
         .calls
-        .values()
-        .filter(|(call, _)| {
-            call.coverage != Coverage::Complete
-                || call.state != Disposition::Observed(TerminalState::Passed)
-                || call.exit_code != Some(0)
+        .iter()
+        .filter(|(_, call)| call.state != Disposition::Observed(TerminalState::Passed))
+        .map(|(gate, call)| {
+            format!(
+                "{} ({:?}, exit {:?})",
+                gate.command(),
+                call.state,
+                call.exit_code
+            )
         })
-        .map(|(call, _)| format!("{} (exit {:?})", call.command, call.exit_code))
         .collect::<Vec<_>>();
     ensure!(
         remaining.is_empty(),
@@ -823,7 +612,7 @@ fn finish(root: &Path, result: &Value, scope: Scope, inventory: Inventory<'_>) -
         remaining.join(", ")
     );
     if scope == Scope::Foundation {
-        limits(root, result)?;
+        limits(root, &inventory)?;
     }
     if scope != Scope::Architecture {
         benchmarks::verify(
@@ -834,8 +623,8 @@ fn finish(root: &Path, result: &Value, scope: Scope, inventory: Inventory<'_>) -
         )?;
     }
     quality(result)?;
-    coordinates::verify(root, result)?;
-    GateReceipt::verify(result, scope.gates())?;
+    coordinates::verify(root, result, &inventory)?;
+    GateReceipt::verify(result, &inventory)?;
     ui_assertions::verify(root, &result["quality_checks"])?;
     compiled::verify(root, result)?;
     capture::verify(
@@ -858,12 +647,12 @@ fn finish(root: &Path, result: &Value, scope: Scope, inventory: Inventory<'_>) -
         .calls
         .get(&Gate::Architecture)
         .context("Missing architecture gate")?
-        .1["source_bindings"];
+        .row["source_bindings"];
     let audit = &inventory
         .calls
         .get(&Gate::Audit)
         .context("Missing function audit")?
-        .1["source_bindings"];
+        .row["source_bindings"];
     ensure!(
         semantic["inference_sha256"] != layout["inference_sha256"]
             && audit["default"] != audit["tests"],

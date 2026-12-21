@@ -347,11 +347,10 @@ impl<'a> Session<'a> {
         let release = self.images.release;
         let observed = match name {
             ACK_DRIVER | ACK_CORE => {
-                let peer = &release
-                    .sdk
+                let peer = release
+                    .peer
                     .as_ref()
-                    .context("No shared verification peer")?
-                    .peer;
+                    .context("No shared verification peer")?;
                 peers::held_puback(peer, dir, run, spec)?
             }
             SIGNED => peers::signed_material(self.root, dir, run, &self.material, spec)?,

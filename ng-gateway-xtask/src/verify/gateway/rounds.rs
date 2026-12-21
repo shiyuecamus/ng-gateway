@@ -8,7 +8,7 @@ use super::{
     matrix::{Coordinate, Group, Matrix},
     mqtt::{Round as MqttRound, Workload as Broker},
     observation::State,
-    pairs::{self, Decision},
+    pairs::Decision,
     reference::Shape,
     resume, shutdown,
     staging::Overlay,
@@ -184,7 +184,8 @@ impl Experiment<'_> {
                     json!({"round":n,"order":[Role::Candidate],"results":{"candidate":record}}),
                 );
             }
-            let mut row = pairs::limited(suite, shape, &samples, self.matrix.limited(shape)?)?;
+            let mut row =
+                serde_json::to_value(self.matrix.changes()?.limited(shape)?.measure(&samples)?)?;
             row["candidate_rounds"] = Value::Array(samples);
             add(&mut row, item.describe())?;
             return Ok(row);

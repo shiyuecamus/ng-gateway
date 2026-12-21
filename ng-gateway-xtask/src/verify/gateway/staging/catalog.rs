@@ -2,7 +2,7 @@
 use super::tree::{safe, Blob, Git};
 use crate::verify::{
     abi::digest,
-    evidence::{self, decode},
+    evidence::{self, decode, decode_value, MAX_BYTES},
     gateway::reference::{
         COLLECTION_REPAIR_PATCH, COLLECTION_REPAIR_SHA, NATIVE_WAIT_PATCH, NATIVE_WAIT_SHA,
         REVISION,
@@ -362,10 +362,13 @@ impl Contract {
 pub(in crate::verify::gateway) fn policy(root: &Path) -> AnyhowResult<Value> {
     let file = root.join(REGISTRY);
     ensure!(
-        file.is_file()
-            && file.canonicalize()? == file
-            && digest(&file)? == "e291012cd84ec3d3f56ad80d6440344023ebc74a047fb86ad418c12f10986f0f",
+        file.canonicalize()? == file,
+        "Redirected registered workload policy"
+    );
+    let bytes = evidence::bounded_bytes(&file, MAX_BYTES)?;
+    ensure!(
+        hash(&bytes) == "e291012cd84ec3d3f56ad80d6440344023ebc74a047fb86ad418c12f10986f0f",
         "Changed registered workload policy"
     );
-    evidence::read_json(&file)
+    decode_value(bytes.as_slice())
 }

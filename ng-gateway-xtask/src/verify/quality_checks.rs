@@ -20,6 +20,33 @@ struct SelectedUi<'a> {
     tree: UiTreeId,
 }
 
+/// Resolve each registered tool and the selected UI before entering the workspace build.
+/// The commands are consumed once, under the original run budget.
+pub(super) struct Selection<'a> {
+    ui: SelectedUi<'a>,
+    commands: Vec<CommandSpec>,
+}
+
+impl<'a> Selection<'a> {
+    pub(super) fn prepare(root: &Path, inputs: &'a Inputs) -> AnyhowResult<Self> {
+        let tree = inputs.external["ui_tree"]
+            .as_str()
+            .context("No expected public UI")?;
+        let store = inputs.external["ui_store"]
+            .as_str()
+            .context("Quality checks require an embedded UI store")?;
+        let ui = SelectedUi {
+            store: Path::new(store),
+            tree: tree.parse()?,
+        };
+        let commands = COMMANDS
+            .iter()
+            .map(|(_, args)| CommandSpec::tool(args[0], root, Duration::from_secs(1800)))
+            .collect::<AnyhowResult<_>>()?;
+        Ok(Self { ui, commands })
+    }
+}
+
 /// Keep the portable manifest, not a dependency on the original runner's store path.
 pub(super) fn verify_artifact(selected: &Value, record: &Value) -> AnyhowResult<()> {
     let tree = UiTreeId::deserialize(selected)?;
@@ -220,30 +247,19 @@ pub(super) fn capture(
     root: &Path,
     directory: &Path,
     target: &Path,
-    inputs: &Inputs,
+    selected: Selection<'_>,
     run: &RunContext,
 ) -> AnyhowResult<Value> {
     fs::create_dir(directory)?;
     let ui = root.join("ng-gateway-ui");
     let app = ui.join("apps/web-antd");
-    let tree = inputs.external["ui_tree"]
-        .as_str()
-        .context("No expected public UI")?;
-    let store = inputs.external["ui_store"]
-        .as_str()
-        .context("Quality checks require an embedded UI store")?;
-    let selected = SelectedUi {
-        store: Path::new(store),
-        tree: tree.parse()?,
-    };
     let mut facts = BTreeMap::new();
-    for (check, args) in COMMANDS {
+    for ((check, args), mut spec) in COMMANDS.into_iter().zip(selected.commands) {
         let key = check.name();
         run.check_active()?;
         let work = directory.join(key);
         fs::create_dir(&work)?;
         let out = work.join("out");
-        let mut spec = CommandSpec::tool(args[0], root, Duration::from_secs(1800))?;
         spec.inherit(&[
             "HOME",
             "CARGO_HOME",
@@ -263,7 +279,7 @@ pub(super) fn capture(
             match *word {
                 "{ui}" => spec.command().arg(&ui),
                 "{app}" => spec.command().arg(&app),
-                "{store}" => spec.command().arg(store),
+                "{store}" => spec.command().arg(selected.ui.store),
                 "{out}" => spec.command().arg(&out),
                 literal => spec.command().arg(literal),
             };
@@ -272,7 +288,7 @@ pub(super) fn capture(
         let result = spec.run(run, &stem, &[])?;
         let row = serde_json::to_value(&result)?;
         receipts::terminal(&work.join("terminal.json"), &row)?;
-        let mut observation = match check.observe(root, &stem, &selected, &result) {
+        let mut observation = match check.observe(root, &stem, &selected.ui, &result) {
             Ok(outcome) => outcome,
             Err(error) => {
                 json!({"state":"UNVERIFIED","exit_code":row["exit_code"],"stdout_sha256":row["log"]["sha256"],

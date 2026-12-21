@@ -4,7 +4,7 @@ pub(super) mod installation;
 pub(super) mod manager;
 mod retention;
 
-use self::{abort::Fault, installation::Products, manager::Manager};
+use self::{abort::Fault, installation::Products, manager::Resolved};
 use super::system::live::SystemRun;
 use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
 use serde::Deserialize;
@@ -86,7 +86,7 @@ impl Retirement {
     }
 }
 
-pub(super) fn exercise(job: &SystemRun<'_>, selected: Manager<'_>) -> AnyhowResult<Value> {
+pub(super) fn exercise(job: &SystemRun<'_>, selected: Resolved<'_>) -> AnyhowResult<Value> {
     let inputs = &job.inputs;
     let work = &job.work;
     let products = Products::open(&job.host.directory)?;

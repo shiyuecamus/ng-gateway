@@ -108,7 +108,9 @@ fn mapping(row: &mut Value, points: u64, stamp: u64, candidate: bool) -> AnyhowR
             "first_request_ms":ms,"next_scan_ms":ms+10,"confirmed_timestamp_ms":ms+5,"acknowledged_operations":"100"});
         if candidate {
             row["delivery_coverage"]["broker_fragments"] = json!(203);
-            row["delivery_coverage"]["routes"][key] = json!({"physical_publications":100,"complete_publications":90,"final_points":points,
+            row["delivery_coverage"]["routes"][key] = json!({"physical_publications":100,"complete_publications":100,"final_points":points,
+                "published_points":100*points,"broker_physical_points":100*points,"broker_retained_points":0,
+                "superseded_at_source":0,"superseded_in_ledger":0,"final_source_version":100,
                 "final_source_timestamp_ms":ms+5,"final_readback_sha256":hash(stamp+200+n as u64),"replacement_sha256":hash(stamp+355+n as u64)});
         }
     }
@@ -367,12 +369,41 @@ fn rewriting_a_receipt_and_its_outer_digest_does_not_hide_an_unowned_delivery() 
         Ok(())
     };
     check(&original, true, "complete")?;
+    // A source version may skip ahead. One partial batch can deliver p-1
+    // physical points while the remaining point is retained or replaced.
+    let mut partial = original.clone();
+    let candidate = &mut partial["host_measurements"]["mapped_json"]["scales"][2]["pairs"][0]
+        ["results"]["candidate"];
+    let route = &mut candidate["delivery_coverage"]["routes"]["b"];
+    route["final_source_version"] = json!(137);
+    route["complete_publications"] = json!(99);
+    route["broker_physical_points"] = json!(99_999);
+    route["broker_retained_points"] = json!(1);
+    candidate["window_sha256"] = json!(binding(&candidate["window_proof"], candidate)?);
+    check(
+        &partial,
+        true,
+        "legitimate version gap and partial delivery",
+    )?;
     let mut weak = Vec::new();
+    let positional = |row: &mut Value, names: &[&str]| {
+        *row = Value::Array(names.iter().map(|name| row[*name].take()).collect());
+    };
     for case in [
+        "positional physical coverage",
+        "positional delivery",
+        "positional route",
+        "positional cutoff",
         "read capacity",
         "wrong broker",
         "earlier switch",
         "repeated topic",
+        "completed and superseded",
+        "omitted confirmations",
+        "inconsistent published total",
+        "zero physical version",
+        "undercounted complete publications",
+        "regressed version",
     ] {
         let mut altered = original.clone();
         let sides =
@@ -380,10 +411,67 @@ fn rewriting_a_receipt_and_its_outer_digest_does_not_hide_an_unowned_delivery() 
         let topic = sides["baseline"]["broker"]["topic"].clone();
         let sample = &mut sides["candidate"];
         match case {
+            "positional physical coverage" => positional(
+                &mut sample["physical_coverage"],
+                &["complete_scans", "reads", "physical_observations"],
+            ),
+            "positional delivery" => positional(
+                &mut sample["delivery_coverage"],
+                &["broker_fragments", "routes"],
+            ),
+            "positional route" => positional(
+                &mut sample["delivery_coverage"]["routes"]["b"],
+                &[
+                    "published_points",
+                    "broker_physical_points",
+                    "broker_retained_points",
+                    "superseded_at_source",
+                    "superseded_in_ledger",
+                    "physical_publications",
+                    "complete_publications",
+                    "final_points",
+                    "final_source_version",
+                    "final_source_timestamp_ms",
+                    "final_readback_sha256",
+                    "replacement_sha256",
+                ],
+            ),
+            "positional cutoff" => positional(
+                &mut sample["input_fences"]["b"],
+                &[
+                    "first_read",
+                    "last_read",
+                    "first_request_ms",
+                    "next_scan_ms",
+                    "confirmed_timestamp_ms",
+                    "acknowledged_operations",
+                ],
+            ),
             "read capacity" => sample["physical_coverage"]["complete_scans"] = json!(201),
             "wrong broker" => sample["broker"]["identity"]["broker"] = json!("pulsar"),
             "earlier switch" => sample["input_fences"]["b"]["confirmed_timestamp_ms"] = json!(1036),
             "repeated topic" => sample["broker"]["topic"] = topic,
+            "completed and superseded" => {
+                sample["delivery_coverage"]["routes"]["a"]["superseded_in_ledger"] = json!(1)
+            }
+            "omitted confirmations" => {
+                sample["delivery_coverage"]["routes"]["b"]
+                    .as_object_mut()
+                    .context("Missing route b")?
+                    .remove("broker_retained_points");
+            }
+            "inconsistent published total" => {
+                sample["delivery_coverage"]["routes"]["b"]["published_points"] = json!(1)
+            }
+            "undercounted complete publications" => {
+                sample["delivery_coverage"]["routes"]["b"]["complete_publications"] = json!(1)
+            }
+            "regressed version" => {
+                sample["delivery_coverage"]["routes"]["b"]["final_source_version"] = json!(1)
+            }
+            "zero physical version" => {
+                sample["delivery_coverage"]["routes"]["b"]["final_source_version"] = json!(0)
+            }
             _ => anyhow::bail!("Unknown mapping case"),
         }
         sample["window_sha256"] = json!(binding(&sample["window_proof"], sample)?);

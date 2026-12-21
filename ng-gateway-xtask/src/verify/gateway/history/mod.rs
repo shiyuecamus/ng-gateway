@@ -10,7 +10,7 @@ use super::{
 };
 use crate::verify::{
     abi::digest,
-    evidence::{decode, read_json, records, valid_hash, Fingerprint},
+    evidence::{decode, read_json, records, valid_hash, Fingerprint, ObservedInput, MAX_BYTES},
     execution::RunContext,
     peers::modbus::VERSION,
     release::{inputs::Inputs, source_hash},
@@ -21,8 +21,9 @@ use serde::{de::IgnoredAny, Deserialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    num::NonZeroU64,
     os::unix::fs::{MetadataExt, PermissionsExt},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 pub(in crate::verify) mod frozen;
@@ -69,6 +70,19 @@ impl Archive<'_> {
             path.display()
         );
         Ok(path)
+    }
+
+    /// The reference pins the same bytes as this local historical projection.
+    fn document(&self, item: &Value) -> AnyhowResult<(PathBuf, Value)> {
+        let reference = File::deserialize(item)?;
+        let path = location(self.root, &reference.path)?;
+        let (value, original) = ObservedInput::json(&path, MAX_BYTES)?;
+        ensure!(
+            reference.sha256 == original.sha256,
+            "Historical document changed: {}",
+            path.display()
+        );
+        Ok((path, value))
     }
 
     fn executable(&self, item: &Value, key: &str) -> AnyhowResult<PathBuf> {
@@ -136,18 +150,15 @@ impl Archive<'_> {
     pub(super) fn diagnostic(&self, file: &Path, method: Receipt) -> AnyhowResult<Value> {
         self.run.check_active()?;
         let selected = location(self.root, file)?;
-        let hash = digest(&selected)?;
+        let (index, original) = ObservedInput::json(&selected, MAX_BYTES)?;
         let report = match method {
-            Receipt::Modbus => self.paired(&selected)?,
-            Receipt::Preparation => self.preparation(&selected)?,
+            Receipt::Modbus => self.paired(&index)?,
+            Receipt::Preparation => self.preparation(&index)?,
         };
-        ensure!(
-            hash == digest(&selected)?,
-            "Historical receipt changed during replay"
-        );
+        original.recheck(&selected)?;
         self.run.check_active()?;
         Ok(
-            json!({"formal_acceptance":false,"mode":"read_only_replay","index_sha256":hash,"result":report}),
+            json!({"formal_acceptance":false,"mode":"read_only_replay","index_sha256":original.sha256,"result":report}),
         )
     }
 }
@@ -185,7 +196,10 @@ impl<'a> Command<'a> {
             );
         }
         ensure!(
-            observed.state == expected
+            !observed.argv.is_empty()
+                && observed.cwd.is_absolute()
+                && observed.target.is_absolute()
+                && observed.state == expected
                 && observed.cleanup_error.is_none()
                 && observed
                     .unretired_group_members_after_leader_exit
@@ -200,6 +214,123 @@ impl<'a> Command<'a> {
             "Inconsistent original measurement terminal"
         );
         Ok(observed)
+    }
+}
+
+/// Borrow only the inspected Cargo fields. The complete external profile is
+/// also compared verbatim across roles, including fields not interpreted here.
+#[derive(Deserialize)]
+struct CompilerProfile<'a> {
+    opt_level: &'a str,
+    debug_assertions: bool,
+    test: bool,
+}
+
+impl CompilerProfile<'_> {
+    fn release(&self) -> bool {
+        self.opt_level == "s" && !self.test && !self.debug_assertions
+    }
+}
+
+#[derive(Deserialize)]
+struct CargoUnit<'a> {
+    #[serde(borrow)]
+    kind: Vec<&'a str>,
+    #[serde(borrow)]
+    crate_types: Vec<&'a str>,
+    src_path: &'a Path,
+}
+
+#[derive(Deserialize)]
+struct ArtifactEvent<'a> {
+    manifest_path: &'a Path,
+    #[serde(borrow)]
+    target: CargoUnit<'a>,
+    #[serde(borrow)]
+    features: Vec<&'a str>,
+    #[serde(borrow)]
+    filenames: Vec<&'a Path>,
+    #[serde(borrow, deserialize_with = "Option::deserialize")]
+    executable: Option<&'a Path>,
+    #[serde(borrow)]
+    profile: CompilerProfile<'a>,
+}
+
+impl Product {
+    /// Select a unique non-test artifact from the original Cargo stream.
+    /// The mutable Cargo output may be gone. Its hard-link pin is verified separately.
+    fn archived<'a>(
+        self,
+        root: &Path,
+        events: &'a [Value],
+        features: &[&str],
+    ) -> AnyhowResult<(&'a Path, &'a Value)> {
+        let (package, name) = match self {
+            Self::Host => ("ng-gateway-bin", "ng-gateway-bin"),
+            Self::Modbus => ("ng-gateway-southward/modbus", "ng_driver_modbus"),
+            Self::Thingsboard => ("ng-gateway-northward/thingsboard", "ng_plugin_thingsboard"),
+            Self::Kafka => anyhow::bail!("No frozen Kafka build"),
+        };
+        let mut matches = events.iter().filter(|row| {
+            row["reason"] == "compiler-artifact"
+                && row["target"]["name"] == name
+                && row["profile"]["test"] == false
+        });
+        let raw = matches
+            .next()
+            .with_context(|| format!("Missing historical {name} product"))?;
+        let event = ArtifactEvent::deserialize(raw)?;
+        let package = root.join(package);
+        let (source, kind) = if self == Self::Host {
+            ("src/main.rs", "bin")
+        } else {
+            ("src/lib.rs", "cdylib")
+        };
+        ensure!(
+            matches.next().is_none()
+                && event.manifest_path == package.join("Cargo.toml")
+                && event.target.src_path == package.join(source)
+                && event.target.kind.contains(&kind)
+                && event.target.crate_types.contains(&kind)
+                && event.profile.release()
+                && event.features == features,
+            "Foreign historical Cargo unit {name}"
+        );
+        let path = if self == Self::Host {
+            let path = event
+                .executable
+                .context("Missing historical host executable")?;
+            ensure!(
+                path.file_name().is_some_and(|n| n == name),
+                "Unexpected host filename"
+            );
+            path
+        } else {
+            let mut images = event.filenames.iter().copied().filter(|p| {
+                p.extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| matches!(s, "dylib" | "so"))
+            });
+            let image = images.next().context("Missing historical image")?;
+            ensure!(
+                event.executable.is_none()
+                    && images.next().is_none()
+                    && image
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .and_then(|s| s.strip_prefix("lib"))
+                        == Some(name),
+                "Wrong historical image for {name}"
+            );
+            image
+        };
+        ensure!(
+            path.is_absolute()
+                && !path.components().any(|p| matches!(p, Component::ParentDir))
+                && event.filenames.iter().filter(|file| **file == path).count() == 1,
+            "Ambiguous historical path for {name}"
+        );
+        Ok((path, &raw["profile"]))
     }
 }
 
@@ -301,6 +432,87 @@ fn literal(
     location(archive.root, &decode::<PathBuf>(selected.as_bytes())?)
 }
 
+/// The actor must echo the selected source, role and registered point count.
+#[derive(Deserialize, PartialEq, Eq)]
+struct Run<'a> {
+    role: Role,
+    #[serde(borrow)]
+    source_sha256: Fingerprint<'a>,
+    points: NonZeroU64,
+}
+
+impl<'a> Run<'a> {
+    fn verify(plan: &Value, report: &'a Value, role: Role) -> AnyhowResult<Self> {
+        let observed = Self::deserialize(report)?;
+        ensure!(
+            observed == Run::deserialize(plan)?
+                && observed.role == role
+                && TerminalState::deserialize(&report["state"])? == TerminalState::Passed,
+            "Wrong historical {role:?} measurement or plan"
+        );
+        Ok(observed)
+    }
+}
+
+/// Original pair order is data. Some older Modbus records begin with the candidate.
+#[derive(Deserialize)]
+struct Pair {
+    pair: usize,
+    order: [Role; 2],
+}
+
+impl Pair {
+    fn read(raw: &Value, number: usize) -> AnyhowResult<[Role; 2]> {
+        let pair = Self::deserialize(raw)?;
+        ensure!(
+            raw.is_object() && pair.pair == number && pair.order[0] != pair.order[1],
+            "Invalid historical pair {number}"
+        );
+        Ok(pair.order)
+    }
+}
+
+#[derive(Deserialize)]
+struct PeerReadback {
+    active: u64,
+    writes: u64,
+    reads: u64,
+}
+
+/// Intermediate records describe individual reads. Only the final state proves retirement.
+fn retired_peer(path: &Path) -> AnyhowResult<()> {
+    let mut closed = false;
+    records(path, |line, text| {
+        let data: Value = decode(text.as_bytes())?;
+        if line == 1 {
+            ensure!(
+                data["mode"] == "tcp" && data["library"] == VERSION,
+                "Different historical libmodbus peer"
+            );
+        }
+        closed = line > 1
+            && data.is_object()
+            && PeerReadback::deserialize(&data)
+                .is_ok_and(|row| row.active == 0 && row.writes == 0 && row.reads > 0);
+        Ok(())
+    })?;
+    ensure!(
+        closed,
+        "No independent physical reads or unretired Modbus peer"
+    );
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct ModbusResult<'a> {
+    gateway_exit: i32,
+    failed: u64,
+    peer_version: &'a str,
+    source_scope: &'a str,
+    cycles: NonZeroU64,
+    samples: NonZeroU64,
+}
+
 struct Original<'a> {
     entry: &'a Path,
     manifest: Value,
@@ -308,19 +520,17 @@ struct Original<'a> {
 }
 
 impl Archive<'_> {
-    fn paired(&self, path: &Path) -> AnyhowResult<Value> {
-        let index: Value = read_json(path)?;
+    fn paired(&self, index: &Value) -> AnyhowResult<Value> {
         let files = &index["files"];
         ensure!(
             index["schema_version"] == 1 && files.as_object().is_some_and(|s| s.len() == 5),
             "Invalid Modbus receipt index"
         );
-        let baseline = self.file(&files["baseline"])?;
-        let candidate = self.file(&files["candidate"])?;
-        let report_path = self.file(&files["measurements"])?;
-        let source: Value = read_json(&self.file(&files["source"])?)?;
-        let report: Value = read_json(&report_path)?;
-        let workload: Value = read_json(&self.file(&files["workload"])?)?;
+        let (baseline, baseline_manifest) = self.document(&files["baseline"])?;
+        let (candidate, candidate_manifest) = self.document(&files["candidate"])?;
+        let (report_path, report) = self.document(&files["measurements"])?;
+        let (_, source) = self.document(&files["source"])?;
+        let (_, workload) = self.document(&files["workload"])?;
         let builds = BTreeMap::<Role, Fingerprint<'_>>::deserialize(&report["build_sha256"])?;
         ensure!(
             baseline != candidate
@@ -330,8 +540,10 @@ impl Archive<'_> {
         );
         let feature = catalog::feature()?;
         let mut roles = BTreeMap::new();
-        for (role, entry) in [(Role::Baseline, &baseline), (Role::Candidate, &candidate)] {
-            let manifest: Value = read_json(entry)?;
+        for (role, entry, manifest) in [
+            (Role::Baseline, &baseline, baseline_manifest),
+            (Role::Candidate, &candidate, candidate_manifest),
+        ] {
             ensure!(
                 manifest["features"] == json!([feature])
                     && manifest["profile"] == "release"
@@ -409,11 +621,9 @@ impl Archive<'_> {
         let mut previous = None;
         let mut clock = None;
         for (index, pair) in trials.iter().enumerate() {
-            let order = <[Role; 2]>::deserialize(&pair["order"])?;
+            let order = Pair::read(pair, index + 1)?;
             ensure!(
-                pair["pair"] == index + 1
-                    && order[0] != order[1]
-                    && previous != Some(order)
+                previous != Some(order)
                     && pair["results"].as_object().is_some_and(|o| o.len() == 2),
                 "Wrong Modbus role order"
             );
@@ -542,7 +752,7 @@ impl Archive<'_> {
             &evidence.join("performance/workbooks/host-modbus-device-points.xlsx"),
         )?;
         let inputs = location(self.root, &result.join("inputs.json"))?;
-        let binding: Value = read_json(&inputs)?;
+        let (binding, original_inputs) = ObservedInput::json(&inputs, MAX_BYTES)?;
         ensure!(
             binding["host_sha256"] == build.artifacts["ng-gateway-bin"]
                 && binding["driver_sha256"] == build.artifacts["libng_driver_modbus.dylib"]
@@ -555,19 +765,19 @@ impl Archive<'_> {
             "Original host, driver or observation interval changed"
         );
         let result_file = location(self.root, &trace.with_file_name("result.json"))?;
-        let observed: Value = read_json(&result_file)?;
+        let (observed, original_result) = ObservedInput::json(&result_file, MAX_BYTES)?;
         let inventory: Value = read_json(&location(
             self.root,
             &trace.with_file_name("topology.json"),
         )?)?;
         let [sample]: [Value; 1] = read_json(&location(self.root, &result.join("samples.json"))?)?;
+        let terminal = ModbusResult::deserialize(&observed)?;
         ensure!(
             observed == sample
-                && observed["gateway_exit"] == 0
-                && observed["failed"] == 0
-                && observed["peer_version"] == VERSION
-                && observed["source_scope"] == build.manifest["status"]
-                && observed["source_scope"].is_string()
+                && terminal.gateway_exit == 0
+                && terminal.failed == 0
+                && terminal.peer_version == VERSION
+                && build.manifest["status"] == terminal.source_scope
                 && observed["topology"] == inventory
                 && inventory["points"] == topology["points"]
                 && inventory["devices"] == topology["devices"]
@@ -584,36 +794,11 @@ impl Archive<'_> {
                     .all(|&key| m.get(key) == observed.get(key) && m.contains_key(key))),
             "Unrelated Modbus process or management readback"
         );
-        let mut closed = false;
-        #[derive(Deserialize)]
-        struct PeerReadback {
-            active: u64,
-            writes: u64,
-            reads: u64,
-        }
-        records(&trace.with_file_name("peer.jsonl"), |line, text| {
-            let data: Value = decode(text.as_bytes())?;
-            if line == 1 {
-                ensure!(
-                    data["mode"] == "tcp" && data["library"] == VERSION,
-                    "Different libmodbus peer"
-                );
-            }
-            closed = line > 1
-                && PeerReadback::deserialize(&data).is_ok_and(|snapshot| {
-                    snapshot.active == 0 && snapshot.writes == 0 && snapshot.reads > 0
-                });
-            Ok(())
-        })?;
-        let cycles = observed["cycles"]
-            .as_u64()
-            .context("Missing original cycle count")?;
-        let samples = observed["samples"]
-            .as_u64()
-            .context("Missing original point count")?;
+        retired_peer(&trace.with_file_name("peer.jsonl"))?;
+        let cycles = terminal.cycles;
+        let samples = terminal.samples;
         ensure!(
-            closed
-                && log == case.join("command.log")
+            log == case.join("command.log")
                 && diagnostics == case.join("command.stderr")
                 && terminal::log(&log)?.contains(&format!(
                     "trial 1: {cycles} complete batches, {samples} accepted samples,"
@@ -640,20 +825,96 @@ impl Archive<'_> {
                 && evidence.sha256 == row["sha256"]["ingress.tsv"],
             "Replayed counters differ from original ingress"
         );
+        original_inputs.recheck(&inputs)?;
+        original_result.recheck(&result_file)?;
         Ok((
             measured,
-            json!({"order":label,"script":digest(&harness)?,"result":digest(&result_file)?,
-            "observed_inputs":digest(&inputs)?,"command_log":digest(&log)?,"peer":binding["peer_sha256"],"workbook":inventory["workbook_sha256"]}),
+            json!({"order":label,"script":digest(&harness)?,"result":original_result.sha256,
+            "observed_inputs":original_inputs.sha256,"command_log":digest(&log)?,"peer":binding["peer_sha256"],"workbook":inventory["workbook_sha256"]}),
         ))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{artifact_set, digest, Archive, Command, Inputs, RunContext, TerminalState};
-    use anyhow::Result as AnyhowResult;
+    use super::{artifact_set, retired_peer, Archive, Command, Pair, Pinned, Run};
+    use crate::verify::{
+        abi::digest,
+        evidence::Fingerprint,
+        execution::RunContext,
+        gateway::{assembly::Product, Role},
+        release::inputs::Inputs,
+        terminal::TerminalState,
+    };
+    use anyhow::{Context, Result as AnyhowResult};
+    use serde::Deserialize;
     use serde_json::{json, Value};
-    use std::fs;
+    use std::{collections::BTreeSet, fs, os::unix::fs::MetadataExt, path::Path, slice};
+
+    #[test]
+    fn independent_equal_bytes_still_need_distinct_pins_and_roles() -> AnyhowResult<()> {
+        let storage = tempfile::tempdir()?;
+        let root = storage.path().canonicalize()?;
+        let mut seen = BTreeSet::new();
+        for name in ["candidate", "baseline"] {
+            let actual = root.join(name);
+            fs::write(&actual, b"same data")?;
+            let cargo = root.join(format!("cargo-{name}"));
+            let stat = actual.metadata()?;
+            let sha = json!(digest(&actual)?);
+            let metadata = json!({"selected_products":{"host":{"path":actual,"cargo_path":cargo,
+                "sha256":sha,"device":stat.dev(),"inode":stat.ino()}}});
+            let pin = Pinned::deserialize(&metadata)?;
+            let hash = Fingerprint::try_from(&sha)?;
+            pin.verify(Product::Host, &actual, &cargo, hash, &mut seen)?;
+            assert!(pin
+                .verify(Product::Host, &actual, &cargo, hash, &mut seen)
+                .is_err());
+            assert!(pin
+                .verify(Product::Modbus, &actual, &cargo, hash, &mut seen)
+                .is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn original_pair_role_window_and_physical_terminal_are_independent() -> AnyhowResult<()> {
+        let ordered = json!({"pair":2,"order":["candidate","baseline"]});
+        assert_eq!(Pair::read(&ordered, 2)?, [Role::Candidate, Role::Baseline]);
+        assert!(Pair::read(&ordered, 1).is_err());
+        assert!(Pair::read(&json!({"pair":1,"order":["baseline","baseline"]}), 1).is_err());
+        let plan = json!({"source_sha256":"1".repeat(64),"points":1000,"role":"candidate"});
+        let mut report = plan.clone();
+        report["state"] = json!("PASSED");
+        Run::verify(&plan, &report, Role::Candidate)?;
+        assert!(Run::verify(&plan, &report, Role::Baseline).is_err());
+        for (field, value) in [
+            ("points", json!(0)),
+            ("state", json!("FAILED")),
+            ("source_sha256", json!("2".repeat(64))),
+            ("role", json!("baseline")),
+        ] {
+            let mut bad = report.clone();
+            bad[field] = value;
+            assert!(
+                Run::verify(&plan, &bad, Role::Candidate).is_err(),
+                "{field}"
+            );
+        }
+        let dir = tempfile::tempdir()?;
+        let log = dir.path().join("peer.jsonl");
+        let hello = json!({"mode":"tcp","library":"3.2.0"});
+        let settled = json!({"reads":2,"active":0,"writes":0});
+        fs::write(&log, format!("{hello}\n{settled}\n"))?;
+        retired_peer(&log)?;
+        for field in ["reads", "active", "writes"] {
+            let mut bad = settled.clone();
+            bad[field] = json!(if field == "reads" { 0 } else { 1 });
+            fs::write(&log, format!("{hello}\n{settled}\n{bad}\n"))?;
+            assert!(retired_peer(&log).is_err(), "{field}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn historical_commands_cannot_shed_modern_wait_facts_after_a_failure() -> AnyhowResult<()> {
@@ -681,6 +942,52 @@ mod tests {
         Command::read(&raw, TerminalState::Failed)?;
         raw["termination_signal"] = json!(15);
         assert!(Command::read(&raw, TerminalState::Failed).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn each_legacy_product_must_own_its_source_profile_and_output() -> AnyhowResult<()> {
+        let root = Path::new("/workspace");
+        let path = "/target/release/ng-gateway-bin";
+        let event = json!({"reason":"compiler-artifact","manifest_path":"/workspace/ng-gateway-bin/Cargo.toml",
+            "target":{"name":"ng-gateway-bin","kind":["bin"],"crate_types":["bin"],"src_path":"/workspace/ng-gateway-bin/src/main.rs"},
+            "profile":{"opt_level":"s","debug_assertions":false,"test":false},"features":[],
+            "filenames":[path],"executable":path});
+        let select = |events: &[Value]| {
+            Product::Host
+                .archived(root, events, &[])
+                .map(|(p, _)| p.to_owned())
+        };
+        assert_eq!(select(slice::from_ref(&event))?, Path::new(path));
+        assert!(select(&[event.clone(), event.clone()]).is_err());
+        for (field, value) in [
+            ("/manifest_path", json!("/other/ng-gateway-bin/Cargo.toml")),
+            (
+                "/target/src_path",
+                json!("/workspace/ng-gateway-bin/tests/main.rs"),
+            ),
+            ("/target/kind", json!(["test"])),
+            ("/target/crate_types", json!(["cdylib"])),
+            ("/features", json!(["observer"])),
+            ("/profile/opt_level", json!("3")),
+            ("/profile/debug_assertions", json!(true)),
+            ("/profile/test", json!(true)),
+            ("/filenames", json!([])),
+            ("/executable", Value::Null),
+        ] {
+            let mut changed = event.clone();
+            *changed
+                .pointer_mut(field)
+                .context("Missing compiler field")? = value;
+            assert!(select(&[changed]).is_err(), "{field}");
+        }
+        let driver = "/target/release/libng_driver_modbus.dylib";
+        let dynamic = json!({"reason":"compiler-artifact","manifest_path":"/workspace/ng-gateway-southward/modbus/Cargo.toml",
+            "target":{"name":"ng_driver_modbus","kind":["cdylib","rlib"],"crate_types":["cdylib","rlib"],
+                "src_path":"/workspace/ng-gateway-southward/modbus/src/lib.rs"},
+            "profile":event["profile"],"features":[],"filenames":[driver,"/target/release/libng_driver_modbus.rlib"],"executable":null});
+        Product::Modbus.archived(root, slice::from_ref(&dynamic), &[])?;
+        assert!(Product::Host.archived(root, &[dynamic], &[]).is_err());
         Ok(())
     }
 

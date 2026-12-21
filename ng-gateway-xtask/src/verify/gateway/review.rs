@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Build<'a> {
+pub(super) struct Build<'a> {
     role: Role,
     #[serde(borrow)]
     products: BTreeMap<Product, Fingerprint<'a>>,
@@ -47,7 +47,7 @@ struct Build<'a> {
 }
 
 impl Build<'_> {
-    fn check(
+    pub(super) fn check(
         &self,
         graph: Graph,
         role: Role,
@@ -191,17 +191,16 @@ impl<'a> Sources<'a> {
     }
 }
 
-struct Raw {
-    thermal: History,
-    books: Originals,
+/// Command clocks share one ordered domain across coordinates. Resource
+/// snapshots are checked by duration only, never against this time origin.
+#[derive(Default)]
+pub(super) struct Timeline {
     latest: u64,
     terminals: BTreeSet<String>,
-    observations: BTreeSet<String>,
-    brokers: BTreeSet<String>,
 }
 
-impl Raw {
-    fn clock(&mut self, stamp: Clock<'_>, span: Span) -> AnyhowResult<()> {
+impl Timeline {
+    pub(super) fn clock(&mut self, stamp: Clock<'_>, span: Span) -> AnyhowResult<()> {
         ensure!(
             span.covers(stamp.start_ns, stamp.end_ns)
                 && stamp.start_ns >= self.latest
@@ -213,7 +212,17 @@ impl Raw {
         self.latest = stamp.end_ns;
         Ok(())
     }
+}
 
+struct Raw {
+    thermal: History,
+    books: Originals,
+    timeline: Timeline,
+    observations: BTreeSet<String>,
+    brokers: BTreeSet<String>,
+}
+
+impl Raw {
     fn unique(&mut self, field: Fingerprint<'_>) -> AnyhowResult<()> {
         ensure!(
             self.observations.insert(<&str>::from(field).to_owned()),
@@ -321,7 +330,7 @@ impl Raw {
                     traffic.client_terminal_sha256,
                 ] {
                     ensure!(
-                        self.terminals.insert(<&str>::from(id).to_owned()),
+                        self.timeline.terminals.insert(<&str>::from(id).to_owned()),
                         "Reused broker terminal"
                     );
                 }
@@ -354,7 +363,7 @@ impl Raw {
             Coordinate::Mapping(_) => u64::deserialize(&sample["window_ns"])?,
         };
         let span = Span::measured(key, duration)?;
-        self.clock(interval, span)?;
+        self.timeline.clock(interval, span)?;
         resources.review(&mut self.thermal, span)
     }
 }
@@ -413,7 +422,8 @@ impl Raw {
                 for role in Role::order(usize::try_from(count(&pair["pair"])?)?) {
                     let sample = &pair["measured"][role.name()];
                     if State::deserialize(&sample["state"])? == State::Failed {
-                        self.clock(Clock::deserialize(&sample["execution"])?, Span::Interrupted)?;
+                        self.timeline
+                            .clock(Clock::deserialize(&sample["execution"])?, Span::Interrupted)?;
                     } else {
                         self.review(matrix, sources, key, role, sample)?;
                     }
@@ -467,7 +477,8 @@ impl Raw {
                                 } else {
                                     Span::Interrupted
                                 };
-                                self.clock(Clock::deserialize(&sample["execution"])?, span)?;
+                                self.timeline
+                                    .clock(Clock::deserialize(&sample["execution"])?, span)?;
                             } else {
                                 self.review(matrix, sources, key, role, sample)?;
                             }
@@ -504,8 +515,10 @@ pub(super) fn inputs(matrix: &Matrix, report: &Value) -> AnyhowResult<()> {
     let groups = &report["host_measurements"];
     let sources = Sources::deserialize(report).context("Missing compiled measurement origins")?;
     let mut seen = Raw {
-        latest: 0,
-        terminals: sources.check(matrix, report)?,
+        timeline: Timeline {
+            latest: 0,
+            terminals: sources.check(matrix, report)?,
+        },
         observations: BTreeSet::new(),
         brokers: BTreeSet::new(),
         books: workbook::verify_record(&report["workbooks"], &matrix.inputs, toolchain)?,

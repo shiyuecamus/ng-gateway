@@ -163,6 +163,8 @@ cargo xtask verify foundation --recheck
 
 完整流程先取得同源 Release、正式 Native 测试、编译上下文和 HIR 结果，再运行 `cargo xtask verify architecture --format json` 与 `cargo xtask verify architecture --format json --require-reviewed` 等入口。独立运行架构命令时，缺少本次证明会返回非零。`bindings` 只检查源码对应关系。`engineering` 执行六项共享检查，`foundation` 包含这六项和基础整机对照。两者择一执行。`foundation --recheck` 要求当次源码、工具链和嵌入 UI 与实测一致。
 
+Foundation 汇总 v4 只在 Performance 门禁的 `host_measurements.dirty.observations` 保存固定变化观测。复核按批准坐标区分可比配对和候选单侧窗口，重算有效轮数、吞吐与资源中位数，并核对历史失败及原始有效对。单侧坐标的两个当前比值都必须存在且为 null。原 v3 Foundation 汇总和带旧 `dirty.scales` 投影的记录不能用于当前签收。Engineering 和 Architecture 汇总仍为 v3，整机及历史回放保留各自合同。
+
 完整基础验收、四套系统、真实整机性能及 SDK 双平台验装分别签收。公开发布需单独授权。对照缺失、未执行的测试和跳过的任务不能生成通过结论。
 
 ## 解释器隔离

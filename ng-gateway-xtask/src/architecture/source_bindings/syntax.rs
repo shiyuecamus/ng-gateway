@@ -1,5 +1,5 @@
 //! Select named, active Rust items and the exact authored spans for their HIR queries.
-use super::{Anchor, Fact, Kind, Span};
+use super::{Anchor, Fact, Kind, Request, Span};
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use proc_macro2::{Ident, Span as TokenSpan};
 use std::{collections::BTreeMap, path::PathBuf};
@@ -7,9 +7,11 @@ use syn::{
     punctuated::Punctuated,
     spanned::Spanned,
     visit::{self, Visit},
-    Attribute, Block, Expr, ExprCall, ExprMatch, ExprMethodCall, File, FnArg, ImplItem, Item,
-    ItemImpl, Member, Meta, Pat, Path, Signature, Stmt, Token, Type, UseTree, Visibility,
+    Arm, Attribute, Block, Expr, ExprCall, ExprMethodCall, File, FnArg, ImplItem, Item, ItemImpl,
+    Local, Member, Meta, Pat, Path, Signature, Stmt, Token, Type, UseTree, Visibility,
 };
+
+const TOOL: &str = "ng-gateway-xtask/src/main.rs";
 
 /// The role is always a top-level function or an inherent method. A nested item cannot stand in.
 struct Routine<'a> {
@@ -21,7 +23,6 @@ struct Routine<'a> {
 struct Uses<'a> {
     calls: Vec<&'a ExprCall>,
     methods: Vec<&'a ExprMethodCall>,
-    matches: Vec<&'a ExprMatch>,
     paths: Vec<&'a Path>,
 }
 
@@ -39,13 +40,6 @@ impl<'a> Visit<'a> for Uses<'a> {
         if unconditional(&call.attrs) {
             self.methods.push(call);
             visit::visit_expr_method_call(self, call);
-        }
-    }
-
-    fn visit_expr_match(&mut self, expression: &'a ExprMatch) {
-        if unconditional(&expression.attrs) {
-            self.matches.push(expression);
-            visit::visit_expr_match(self, expression);
         }
     }
 
@@ -83,6 +77,94 @@ fn leaf(path: &Path) -> Option<&Ident> {
     path.segments.last().map(|part| &part.ident)
 }
 
+/// Ignore expression grouping only when it cannot hide a statement or alter control flow.
+fn plain(mut value: &Expr) -> &Expr {
+    loop {
+        value = match value {
+            Expr::Paren(p) if unconditional(&p.attrs) => &p.expr,
+            Expr::Group(g) if unconditional(&g.attrs) => &g.expr,
+            Expr::Block(b) if b.label.is_none() && unconditional(&b.attrs) => {
+                let [Stmt::Expr(tail, None)] = b.block.stmts.as_slice() else {
+                    return value;
+                };
+                tail
+            }
+            _ => return value,
+        };
+    }
+}
+
+fn path(value: &Expr) -> AnyhowResult<&Path> {
+    match plain(value) {
+        Expr::Path(p) if p.qself.is_none() && unconditional(&p.attrs) => Ok(&p.path),
+        _ => anyhow::bail!("Expected an unconditional path"),
+    }
+}
+
+/// Only the actual result of the selected arm may furnish a compiler query.
+/// A sole immutable binding can forward that result, never an arbitrary expression.
+fn outcome(value: &Expr) -> AnyhowResult<(Option<&Local>, &Expr)> {
+    let value = plain(value);
+    let Expr::Block(b) = value else {
+        return Ok((None, value));
+    };
+    ensure!(
+        b.label.is_none() && unconditional(&b.attrs),
+        "Conditional or labelled branch"
+    );
+    let (stmt, prefix) = b.block.stmts.split_last().context("Empty branch")?;
+    let local = match prefix {
+        [] => None,
+        [Stmt::Local(local)] if unconditional(&local.attrs) => Some(local),
+        _ => anyhow::bail!("Ambiguous branch result"),
+    };
+    match stmt {
+        Stmt::Expr(tail, None) | Stmt::Expr(tail @ Expr::Return(_), Some(_)) => {
+            Ok((local, plain(tail)))
+        }
+        _ => anyhow::bail!("Discarded branch result"),
+    }
+}
+
+fn forwarded<'a>(local: Option<&'a Local>, value: &'a Expr) -> AnyhowResult<&'a Expr> {
+    let Some(local) = local else {
+        return Ok(plain(value));
+    };
+    let Pat::Ident(name) = &local.pat else {
+        anyhow::bail!("Unbound branch result")
+    };
+    let init = local.init.as_ref().context("Uninitialized result")?;
+    ensure!(
+        name.mutability.is_none()
+            && name.by_ref.is_none()
+            && name.subpat.is_none()
+            && init.diverge.is_none()
+            && path(value)?.is_ident(&name.ident),
+        "Branch must preserve its original result"
+    );
+    Ok(plain(&init.expr))
+}
+
+/// Match the routine's actual output, including an explicit return.
+fn returned(block: &Block) -> AnyhowResult<&Expr> {
+    match block.stmts.as_slice() {
+        [Stmt::Expr(Expr::Return(r), _)] if unconditional(&r.attrs) => {
+            r.expr.as_deref().context("Empty return")
+        }
+        [Stmt::Expr(value, None)] => Ok(value),
+        _ => anyhow::bail!("Unverified control flow before dispatch"),
+    }
+}
+
+fn parameter(input: &FnArg) -> AnyhowResult<&Ident> {
+    if let FnArg::Typed(arg) = input {
+        if let Pat::Ident(name) = arg.pat.as_ref() {
+            return Ok(&name.ident);
+        }
+    }
+    anyhow::bail!("Unbound gate input")
+}
+
 fn self_type(item: &ItemImpl) -> Option<&Ident> {
     let Type::Path(ty) = item.self_ty.as_ref() else {
         return None;
@@ -105,6 +187,22 @@ fn aliases(tree: &UseTree, names: &mut BTreeMap<String, String>) {
     }
 }
 
+/// Only a named module import can make a bare arm a variant candidate.
+/// Its actual definition is independently resolved by the compiler.
+fn imports<'a>(tree: &'a UseTree, ident: &Ident, found: &mut Vec<&'a Ident>) {
+    match tree {
+        UseTree::Path(p) => imports(&p.tree, ident, found),
+        UseTree::Group(g) => {
+            for item in &g.items {
+                imports(item, ident, found);
+            }
+        }
+        UseTree::Name(n) if n.ident == *ident => found.push(&n.ident),
+        UseTree::Rename(r) if r.rename == *ident => found.push(&r.ident),
+        _ => {}
+    }
+}
+
 struct Source<'a> {
     syntax: &'a File,
     prefix: usize,
@@ -119,6 +217,79 @@ impl<'a> Source<'a> {
                 .aliases
                 .get(&ident.to_string())
                 .is_some_and(|original| original == name)
+    }
+
+    /// Inspect only the outer dispatch. Nested closures and dead branches are not candidates.
+    fn arm(&mut self, expression: &'a Expr, input: &str, variant: &str) -> AnyhowResult<&'a Arm> {
+        let Expr::Match(m) = plain(expression) else {
+            anyhow::bail!("Missing {variant} dispatch")
+        };
+        ensure!(
+            unconditional(&m.attrs) && path(&m.expr)?.is_ident(input),
+            "Wrong {variant} selector"
+        );
+        let mut selected = None;
+        for arm in &m.arms {
+            let owner = match &arm.pat {
+                Pat::Path(p) => leaf(&p.path),
+                Pat::Struct(p) => leaf(&p.path),
+                Pat::TupleStruct(p) => leaf(&p.path),
+                Pat::Ident(p)
+                    if variant == "System"
+                        && p.by_ref.is_none()
+                        && p.mutability.is_none()
+                        && p.subpat.is_none()
+                        && (selected.is_none() || self.named(&p.ident, variant)) =>
+                {
+                    let mut names = Vec::new();
+                    for item in &self.syntax.items {
+                        if let Item::Use(u) = item {
+                            if unconditional(&u.attrs) {
+                                imports(&u.tree, &p.ident, &mut names);
+                            }
+                        }
+                    }
+                    let original = unique(names.into_iter(), "Gate variant import")?;
+                    if original != variant {
+                        // A preceding bare name could otherwise bind every input, or
+                        // name a constant equal to System. Require its own HIR proof.
+                        ensure!(
+                            p.ident != variant && unconditional(&arm.attrs),
+                            "Ambiguous Gate variant {original}"
+                        );
+                        self.at(
+                            Kind::Path,
+                            p.ident.span(),
+                            TOOL,
+                            &format!("verify::bindings::Gate::{original}"),
+                        );
+                        continue;
+                    }
+                    Some(original)
+                }
+                _ if selected.is_some() => continue,
+                _ => anyhow::bail!("Potentially shadowed {variant} dispatch"),
+            };
+            if owner.is_some_and(|s| self.named(s, variant)) {
+                ensure!(
+                    unconditional(&arm.attrs) && selected.replace(arm).is_none(),
+                    "Conditional or repeated {variant} dispatch"
+                );
+            }
+        }
+        selected.with_context(|| format!("Missing {variant} arm"))
+    }
+
+    fn selected_call(&self, value: &'a Expr, symbol: &str) -> AnyhowResult<&'a ExprCall> {
+        let Expr::Call(call) = plain(value) else {
+            anyhow::bail!("Missing {symbol} call")
+        };
+        ensure!(
+            unconditional(&call.attrs)
+                && leaf(path(&call.func)?).is_some_and(|id| self.named(id, symbol)),
+            "Wrong or inactive {symbol} call"
+        );
+        Ok(call)
     }
 
     fn routine(&self, name: &str) -> AnyhowResult<Routine<'a>> {
@@ -177,19 +348,25 @@ impl<'a> Source<'a> {
             root: module.root.clone(),
             symbol,
             span: None,
+            binding: None,
         });
     }
 
-    fn at(&mut self, kind: Kind, token: TokenSpan, root: &str, symbol: &str) {
+    fn range(&self, token: TokenSpan) -> Span {
         let range = token.byte_range();
+        Span {
+            start: self.prefix + range.start,
+            end: self.prefix + range.end,
+        }
+    }
+
+    fn at(&mut self, kind: Kind, token: TokenSpan, root: &str, symbol: &str) {
         self.facts.push(Fact {
             kind,
             root: PathBuf::from(root),
             symbol: symbol.to_owned(),
-            span: Some(Span {
-                start: self.prefix + range.start,
-                end: self.prefix + range.end,
-            }),
+            span: Some(self.range(token)),
+            binding: None,
         });
     }
 
@@ -246,7 +423,6 @@ impl<'a> Source<'a> {
     fn select(&mut self, anchor: Anchor) -> AnyhowResult<()> {
         const WEB: &str = "ng-gateway-web/src/lib.rs";
         const DOMAIN: &str = "ng-gateway-domain/src/lib.rs";
-        const TOOL: &str = "ng-gateway-xtask/src/main.rs";
         let items = &self.syntax.items;
         match anchor {
             Anchor::PublicEnum(name) => {
@@ -433,99 +609,119 @@ impl<'a> Source<'a> {
                 );
             }
             Anchor::SystemDispatch => {
-                let arm = unique(
-                    self.uses("gate")?
-                        .matches
-                        .into_iter()
-                        .filter(
-                            |m| matches!(m.expr.as_ref(),Expr::Path(p) if p.path.is_ident("gate")),
-                        )
-                        .flat_map(|m| &m.arms)
-                        .filter(|arm| {
-                            unconditional(&arm.attrs)
-                                && matches!(&arm.pat,
-                            Pat::Path(p) if leaf(&p.path).is_some_and(|s|s=="System"))
-                        }),
-                    "System gate dispatch",
-                )?;
-                let Expr::Tuple(pair) = arm.body.as_ref() else {
-                    anyhow::bail!("Missing system gate suite and measurement")
+                let gate = self.routine("gate")?;
+                let completion = self.selected_call(returned(gate.body)?, "complete_cases")?;
+                let selection = unique(completion.args.iter(), "case selection")?;
+                let mut inputs = gate.signature.inputs.iter();
+                let key = parameter(inputs.next().context("No gate argument")?)?;
+                let arm = self.arm(selection, &key.to_string(), "System")?;
+                let (local, value) = outcome(&arm.body)?;
+                let (local, value) = if matches!(value, Expr::Path(_)) {
+                    (None, forwarded(local, value)?)
+                } else {
+                    (local, value)
                 };
+                let Expr::Tuple(pair) = value else {
+                    anyhow::bail!("Expected a suite and report")
+                };
+                ensure!(unconditional(&pair.attrs), "Conditional System result");
                 let mut fields = pair.elems.iter();
-                let (Some(Expr::Path(suite)), Some(Expr::Try(result)), None) =
+                let (Some(suite), Some(result), None) =
                     (fields.next(), fields.next(), fields.next())
                 else {
-                    anyhow::bail!("Expected a fallible foundation measurement")
+                    anyhow::bail!("Incomplete System result")
                 };
-                let Expr::Call(call) = result.expr.as_ref() else {
-                    anyhow::bail!("Missing foundation measurement call")
+                let suite = path(suite)?;
+                let measured = match plain(result) {
+                    Expr::Try(checked) if unconditional(&checked.attrs) => {
+                        forwarded(local, &checked.expr)?
+                    }
+                    other => {
+                        let Expr::Try(checked) = forwarded(local, other)? else {
+                            anyhow::bail!("Unpropagated measurement failure")
+                        };
+                        ensure!(unconditional(&checked.attrs), "Conditional measurement");
+                        &checked.expr
+                    }
                 };
+                let call = self.selected_call(measured, "measure")?;
                 ensure!(
-                    leaf(&suite.path).is_some_and(|s| self.named(s, "Foundation"))
-                        && matches!(call.func.as_ref(),Expr::Path(p) if leaf(&p.path).is_some_and(|s|self.named(s,"measure"))),
-                    "Wrong system gate dispatch"
+                    leaf(suite).is_some_and(|s| self.named(s, "Foundation"))
+                        && inputs.len() == 4
+                        && call.args.len() == inputs.len(),
+                    "Wrong System suite or measurement arguments"
                 );
+                for (input, actual) in inputs.zip(&call.args) {
+                    let expected = parameter(input)?;
+                    ensure!(
+                        path(actual)?.is_ident(expected),
+                        "Replaced System argument {expected}"
+                    );
+                }
                 self.at(
                     Kind::Path,
-                    suite.path.span(),
+                    suite.span(),
                     TOOL,
                     "verify::cases::Suite::Foundation",
                 );
                 self.at(Kind::Call, call.span(), TOOL, "verify::foundation::measure");
+                self.at(
+                    Kind::Call,
+                    completion.span(),
+                    TOOL,
+                    "verify::system::complete_cases",
+                );
+                self.at(
+                    Kind::Path,
+                    arm.pat.span(),
+                    TOOL,
+                    "verify::bindings::Gate::System",
+                );
             }
             Anchor::FoundationDispatch => {
-                let arm = unique(
-                    self.uses("Check::run")?
-                        .matches
-                        .into_iter()
-                        .filter(
-                            |m| matches!(m.expr.as_ref(),Expr::Path(p) if p.path.is_ident("self")),
-                        )
-                        .flat_map(|m| &m.arms)
-                        .filter(|arm| {
-                            unconditional(&arm.attrs)
-                                && matches!(&arm.pat,
-                        Pat::Struct(p) if leaf(&p.path).is_some_and(|s|s=="Foundation"))
-                        }),
-                    "Foundation dispatch",
-                )?;
+                let routine = self.routine("Check::run")?;
+                let arm = self.arm(returned(routine.body)?, "self", "Foundation")?;
                 let Pat::Struct(branch) = &arm.pat else {
                     anyhow::bail!("Missing Foundation pattern")
                 };
-                let Some(field) = branch.fields.first() else {
-                    anyhow::bail!("Missing recheck binding")
-                };
+                let field = branch.fields.first().context("Missing recheck binding")?;
                 let Pat::Ident(binding) = field.pat.as_ref() else {
                     anyhow::bail!("Unbound recheck argument")
                 };
-                let mut body = arm.body.as_ref();
-                if let Expr::Block(block) = body {
-                    let [Stmt::Expr(value, None)] = block.block.stmts.as_slice() else {
-                        anyhow::bail!("Expected Foundation result")
-                    };
-                    body = value;
-                }
-                let Expr::Call(call) = body else {
-                    anyhow::bail!("Missing Foundation invocation")
+                ensure!(!items.iter().any(|item|matches!(item,Item::Const(value) if value.ident == binding.ident && unconditional(&value.attrs))),
+                    "Foundation pattern names a constant, not the caller's recheck value");
+                let (local, result) = outcome(&arm.body)?;
+                let value = match result {
+                    Expr::Return(r) if unconditional(&r.attrs) => {
+                        r.expr.as_deref().context("Missing returned value")?
+                    }
+                    _ => result,
                 };
+                let call = self.selected_call(forwarded(local, value)?, "run")?;
+                let scope = path(call.args.first().context("Missing Foundation scope")?)?;
                 ensure!(
-                    matches!(&field.member,Member::Named(id) if id=="recheck")
+                    branch.fields.len() == 1
+                        && binding.subpat.is_none()
+                        && matches!(&field.member,Member::Named(id) if id=="recheck")
+                        && leaf(scope).is_some_and(|id| self.named(id, "Foundation"))
                         && call.args.len() == 2
-                        && matches!(call.func.as_ref(),Expr::Path(p) if leaf(&p.path).is_some_and(|i|self.named(i,"run")))
-                        && matches!(call.args.first(),Some(Expr::Path(p)) if leaf(&p.path).is_some_and(|i|self.named(i,"Foundation")))
-                        && matches!(call.args.last(),Some(Expr::Path(p)) if p.path.is_ident(&binding.ident)),
+                        && path(&call.args[1])?.is_ident(&binding.ident),
                     "Foundation must forward its selected scope and recheck argument"
                 );
                 self.at(Kind::Call, call.span(), TOOL, "verify::qualification::run");
                 self.at(
                     Kind::Path,
-                    call.args
-                        .first()
-                        .context("Missing Foundation scope")?
-                        .span(),
+                    scope.span(),
                     TOOL,
                     "verify::qualification::Scope::Foundation",
                 );
+                self.facts.push(Fact {
+                    kind: Kind::Local,
+                    root: PathBuf::from(TOOL),
+                    symbol: binding.ident.to_string(),
+                    span: Some(self.range(path(&call.args[1])?.span())),
+                    binding: Some(self.range(binding.ident.span())),
+                });
             }
             Anchor::AnalyzerQuery => {
                 let definition = unique(
@@ -539,6 +735,7 @@ impl<'a> Source<'a> {
                     "ResolveModuleBinding",
                     "ModuleContexts",
                     "ResolvePath",
+                    "ResolveLocal",
                     "ResolveMethod",
                     "ResolveCall",
                     "InspectFunctionBody",
@@ -579,8 +776,8 @@ impl<'a> Source<'a> {
 pub(super) fn select(
     file: &str,
     text: &str,
-    anchors: &[(&str, Anchor)],
-) -> AnyhowResult<Vec<Fact>> {
+    anchors: &[(&'static str, Anchor)],
+) -> AnyhowResult<Vec<Request>> {
     let syntax = syn::parse_file(text)?;
     let mut names = BTreeMap::new();
     for item in &syntax.items {
@@ -614,12 +811,17 @@ pub(super) fn select(
             root: PathBuf::from(package).join("src").join(root),
             symbol: module,
             span: None,
+            binding: None,
         }],
     };
+    let mut requests = Vec::with_capacity(1 + anchors.len());
     for &(id, anchor) in anchors {
         parsed
             .select(anchor)
             .with_context(|| format!("Unverified {id}"))?;
+        for fact in parsed.facts.drain(1..) {
+            fact.register(id, &mut requests)?;
+        }
     }
     // The additional analyzer workspace only admits crate-use-site requests. Its real
     // executable must also answer every selected query from the product workspace.
@@ -630,5 +832,13 @@ pub(super) fn select(
         );
         return Ok(Vec::new());
     }
-    Ok(parsed.facts)
+    let module = parsed.facts.pop().context("Missing source module")?;
+    requests.insert(
+        0,
+        Request {
+            expected: module,
+            roles: anchors.iter().map(|(id, _)| *id).collect(),
+        },
+    );
+    Ok(requests)
 }

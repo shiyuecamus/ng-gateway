@@ -455,7 +455,7 @@ impl Publish {
         ensure!(lock.metadata()?.is_file(), "Invalid publication lock");
         lock.try_lock().context("Another SDK publisher is active")?;
         let (staged, original) = preflight(root, &receipt)?;
-        let (contract, graph) = contract::check(root, run)?;
+        let (contract, graph) = contract::check(root, run, false)?;
         let archive = path::absolute(&self.oci_archive)?;
         let archives = Archives::open(
             root,

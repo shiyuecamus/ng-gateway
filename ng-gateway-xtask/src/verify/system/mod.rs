@@ -104,13 +104,6 @@ impl Revision {
     }
 }
 
-fn count(value: &Value) -> AnyhowResult<u64> {
-    value
-        .as_u64()
-        .or_else(|| value.as_str()?.parse::<u64>().ok())
-        .context("Missing runtime counter")
-}
-
 fn hashes(value: &Value, keys: &[&str]) -> AnyhowResult<()> {
     for &name in keys {
         ensure!(valid_hash(&value[name]), "Missing identity for {name}");
@@ -165,34 +158,7 @@ fn delivery(root: &Path, verified: &Value) -> AnyhowResult<()> {
     let brokers = &verified["kafka_pulsar_opcua_peer_readbacks"];
     Selection::BrokerTime.review(root, brokers)?;
     hashes(brokers, &["modbus_peer_sha256"])?;
-    let mapped = &verified["mapped_latest_recovery"];
-    hashes(mapped, &["source_sha256"])?;
-    hashes(&mapped["products"], &["kafka", "image", "host"])?;
-    let pause = &mapped["pause"];
-    ensure!(
-        count(&pause["initial_broker_offset"])? > 0
-            && count(&pause["physical_scan_boundaries"])? >= 12
-            && count(&pause["last_read"])? > count(&pause["first_read"])?
-            && count(&pause["pause_ns"])? > 0,
-        "No physical scan progress during Kafka pause"
-    );
-    let routes = &mapped["delivery_coverage"]["routes"];
-    for key in ["a", "b"] {
-        let route = &routes[key];
-        let replaced = u128::from(count(&route["superseded_at_source"])?)
-            + u128::from(count(&route["superseded_in_ledger"])?);
-        let confirmed = u128::from(count(&route["broker_physical_points"])?)
-            + u128::from(count(&route["broker_retained_points"])?);
-        ensure!(
-            route["final_points"] == round::RECOVERY_POINTS
-                && count(&route["complete_publications"])? > 0
-                && (key != "a" || replaced > 0)
-                && confirmed > 0
-                && replaced + confirmed == u128::from(count(&route["published_points"])?),
-            "Incomplete mapped broker recovery on {key}"
-        );
-    }
-    Ok(())
+    round::verify_recovery(&verified["mapped_latest_recovery"])
 }
 
 /// A system terminal is published only after the compiler and live observations have closed.
@@ -390,7 +356,19 @@ pub(super) fn journeys_receipt(root: &Path, data: &Value) -> AnyhowResult<()> {
     observed::verify(root, Audience::Browser, data, false)
 }
 
-pub(super) fn evaluate(
+/// Derive coverage from the selected gate's measured report and independent case inventory.
+pub(super) fn complete_cases((suite, mut report): (Suite, Value)) -> AnyhowResult<Value> {
+    let remaining = evaluate(suite, &report, None)?;
+    report["coverage"] = json!(if remaining.is_empty() {
+        Coverage::Complete
+    } else {
+        Coverage::Incomplete
+    });
+    report["remaining"] = Value::Array(remaining);
+    Ok(report)
+}
+
+fn evaluate(
     suite: Suite,
     report: &Value,
     manager: Option<Manager<'_>>,

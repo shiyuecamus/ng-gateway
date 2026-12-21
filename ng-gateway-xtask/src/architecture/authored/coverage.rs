@@ -24,10 +24,11 @@ const FIXTURES: &str = "ng-gateway-xtask/verification/fixture-cases.json";
 const FAMILIES: [(&str, usize); 4] = [("AR", 9), ("RS", 8), ("FD", 7), ("CT", 8)];
 
 /// Raw active diagnostic rows, with no inference that the selected search is exhaustive.
-#[derive(Default, Serialize)]
-struct Rows {
-    hard: usize,
-    review: usize,
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Rows {
+    pub(crate) hard: usize,
+    pub(crate) review: usize,
 }
 
 impl Rows {
@@ -46,12 +47,14 @@ impl Rows {
     }
 }
 
-#[derive(Default, Serialize)]
-struct RuleObservation {
-    selected_inspection: bool,
-    authored_rows: Rows,
-    other_producer_rows: Rows,
-    verified_native_sites: usize,
+/// The complete observation for one named rule, shared by the writer and independent reader.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RuleObservation {
+    pub(crate) selected_inspection: bool,
+    pub(crate) authored_rows: Rows,
+    pub(crate) other_producer_rows: Rows,
+    pub(crate) verified_native_sites: usize,
 }
 
 #[derive(Serialize)]

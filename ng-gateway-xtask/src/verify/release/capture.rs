@@ -33,7 +33,7 @@ pub(crate) struct ReleaseSet {
     pub(crate) manifest: Value,
     pub(crate) identity: Value,
     pub(crate) sdk: Option<Published>,
-    pub(in crate::verify) peer: Option<Peer>,
+    pub(crate) peer: Option<Peer>,
     pub(in crate::verify) audit: Option<Driver>,
 }
 
@@ -331,6 +331,20 @@ impl ReleaseSet {
             .require_success()?;
         let args = selection.command(root, &dir.join("cargo-metadata.stdout"))?;
         let workspace = selection.workspace();
+        // Authorize the actual packages once, before compiling unrelated targets.
+        let sdk = if workspace {
+            let commit = inputs.identity["workspace_head"]
+                .as_str()
+                .context("No workspace revision")?;
+            Some(Published::prepare(
+                root,
+                &dir.join("staged-sdk"),
+                commit,
+                run,
+            )?)
+        } else {
+            None
+        };
         let peer = matches!(
             selection,
             Selection::Workspace | Selection::Cases(Suite::Contracts, _, _)
@@ -424,8 +438,7 @@ impl ReleaseSet {
             manifest["verification_peer_sha256"] = json!(selected.sha256);
         }
         verify_sources(&manifest, &inputs.hashes)?;
-        let mut sdk = None;
-        if workspace {
+        if let Some(compiler) = &sdk {
             manifest["workspace_tests_sha256"] = json!(digest(&dir.join("workspace-tests.json"))?);
             super::terminal_proof(dir, &manifest, &path)?;
             let driver = audit
@@ -442,15 +455,18 @@ impl ReleaseSet {
                 &dir.join("compiler"),
             )?;
             let mut native = native_build::products(root, &events, &roots, dir, run, driver)?;
-            let compiler = Published::prepare(root, &dir.join("staged-sdk"), run)?;
-            let budget = compiler.budget(run, &roots.products.join("release"), &inputs.hashes)?;
+            let budget = compiler.budget(
+                peer.as_ref().context("Missing Release verification peer")?,
+                run,
+                &roots.products.join("release"),
+                &inputs.hashes,
+            )?;
             let image = budget["image"].as_str().context("No budget image")?;
             native["native_images_sha256"][image] = budget["image_sha256"].clone();
             manifest["portable_budget"] = budget;
             manifest["native_images_sha256"] = native["native_images_sha256"].take();
             manifest["native_cargo_events_sha256"] = native["native_cargo_events_sha256"].take();
             manifest["native_sdk"] = native["native_sdk"].take();
-            sdk = Some(compiler);
         }
         ensure!(
             Inputs::capture(root, run)? == *inputs,

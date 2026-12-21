@@ -110,20 +110,20 @@ pub(super) struct Clock<'a> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Resource<'a> {
+pub(super) struct Resource<'a> {
     monotonic_ns: &'a str,
     cpu_time_ns: u64,
-    threads: u64,
-    rss_bytes: u64,
-    open_file_descriptors: u64,
+    pub(super) threads: u64,
+    pub(super) rss_bytes: u64,
+    pub(super) open_file_descriptors: u64,
     thermal_state: &'a str,
 }
 
 impl Resource<'_> {
-    fn observe(&self, history: &mut History) -> AnyhowResult<u64> {
-        history.observe(self.thermal_state)?;
+    fn clock(&self) -> AnyhowResult<u64> {
         ensure!(
-            self.threads > 0
+            !self.thermal_state.trim().is_empty()
+                && self.threads > 0
                 && self.rss_bytes > 0
                 && self.open_file_descriptors > 0
                 && self.monotonic_ns.bytes().all(|b| b.is_ascii_digit()),
@@ -141,13 +141,21 @@ pub(super) struct Resources<'a> {
     #[serde(borrow)]
     start: Resource<'a>,
     #[serde(borrow)]
-    end: Resource<'a>,
+    pub(super) end: Resource<'a>,
 }
 
 impl<'a> Resources<'a> {
     pub(super) fn review(&self, history: &mut History, span: Span) -> AnyhowResult<()> {
-        let start = self.start.observe(history)?;
-        let end = self.end.observe(history)?;
+        for state in self.thermal() {
+            history.observe(state)?;
+        }
+        self.verify_span(span)
+    }
+
+    /// Raw resource samples and published windows share the same clock contract.
+    pub(super) fn verify_span(&self, span: Span) -> AnyhowResult<()> {
+        let start = self.start.clock()?;
+        let end = self.end.clock()?;
         ensure!(
             span.covers(start, end) && self.start.cpu_time_ns <= self.end.cpu_time_ns,
             "Short or reversed process samples"
@@ -157,6 +165,45 @@ impl<'a> Resources<'a> {
 
     pub(super) fn thermal(&self) -> [&'a str; 2] {
         [self.start.thermal_state, self.end.thermal_state]
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct ChangeWindow<'a> {
+    configured_points: u32,
+    exit_code: i32,
+    pub(super) window_ns: u64,
+    pub(super) accepted_points: u64,
+    changed_points: u64,
+    pub(super) confirmed_dirty_points: u64,
+    pub(super) replacement_count: u64,
+    #[serde(borrow)]
+    pub(super) resources: Resources<'a>,
+}
+
+impl<'a> ChangeWindow<'a> {
+    /// Each scored change is either confirmed or superseded, never both.
+    pub(super) fn read(row: &'a Value, points: u32, changed: u32) -> AnyhowResult<Self> {
+        let sample = Self::deserialize(row).context("Missing fixed-change window measurements")?;
+        sample
+            .resources
+            .verify_span(Span::Measured(MEASUREMENT_NS))?;
+        ensure!(
+            sample.exit_code == 0
+                && row.get("error").is_none()
+                && row.get("superseded_ids").is_none()
+                && sample.window_ns == MEASUREMENT_NS
+                && sample.configured_points == points
+                && sample.accepted_points >= sample.changed_points
+                && sample.confirmed_dirty_points > 0
+                && sample.changed_points.is_multiple_of(u64::from(changed))
+                && sample
+                    .confirmed_dirty_points
+                    .checked_add(sample.replacement_count)
+                    == Some(sample.changed_points),
+            "Inconsistent change window {points}/{changed}"
+        );
+        Ok(sample)
     }
 }
 

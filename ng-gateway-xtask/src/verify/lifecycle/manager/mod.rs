@@ -73,6 +73,14 @@ pub(in crate::verify) enum Manager<'a> {
     Guest(&'a str),
 }
 
+/// Live manager facts for this suite, checked again by the independent service observations.
+pub(in crate::verify) struct Resolved<'a> {
+    owner: Manager<'a>,
+    target: Target,
+    user: u32,
+    version: String,
+}
+
 impl<'a> Manager<'a> {
     /// Terminal framing is portable. The selected command must also match the
     /// host that actually executes and reviews the workload.
@@ -139,7 +147,13 @@ impl<'a> Manager<'a> {
                 .to_owned(),
         )
     }
-    fn resolve(self, dir: &Path, run: &RunContext) -> AnyhowResult<(Target, u32, String)> {
+    /// Refuse a missing guest, root or inactive user manager before Native compilation.
+    pub(in crate::verify) fn resolve(
+        self,
+        dir: &Path,
+        run: &RunContext,
+    ) -> AnyhowResult<Resolved<'a>> {
+        fs::create_dir(dir)?;
         let target = match self.read(dir, "platform", "uname", &["-sm"], run)?.as_str() {
             "Linux aarch64" => Target::LinuxArm,
             "Linux x86_64" => Target::LinuxIntel,
@@ -158,7 +172,12 @@ impl<'a> Manager<'a> {
             !version.trim().is_empty(),
             "Missing active systemd user manager"
         );
-        Ok((target, uid, version))
+        Ok(Resolved {
+            owner: self,
+            target,
+            user: uid,
+            version,
+        })
     }
 }
 
@@ -479,10 +498,14 @@ pub(super) fn exercise(
     inputs: &ContextInputs,
     peer: &Peer,
     run: &RunContext,
-    owner: Manager<'_>,
+    selected: Resolved<'_>,
 ) -> AnyhowResult<Value> {
-    fs::create_dir(work)?;
-    let (target, user, version) = owner.resolve(work, run)?;
+    let Resolved {
+        owner,
+        target,
+        user,
+        version,
+    } = selected;
     let dir = match owner {
         Manager::Local(_) => {
             let dir = work.join("service-inputs");

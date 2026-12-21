@@ -1,5 +1,5 @@
 //! Serialize immutable terminals and two-generation display summaries on the same volume.
-use super::evidence::{decode, read_json};
+use super::evidence::{decode_value, read_json, unchanged};
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use rustix::{
     fs::{openat, renameat, renameat_with, unlinkat, AtFlags, Mode, OFlags, RenameFlags},
@@ -10,7 +10,7 @@ use serde_json::Value;
 use std::{
     ffi::OsStr,
     fs::{File, OpenOptions},
-    io::{self, BufWriter, Error as IoError, Read, Result as StdResult, Seek, Write},
+    io::{self, BufReader, BufWriter, Error as IoError, Read, Result as StdResult, Seek, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
 };
@@ -56,6 +56,21 @@ impl<W: Write> Write for Summary<W> {
     }
 }
 
+/// Both preflight and publication require exactly one complete document.
+fn validate(file: &File, bytes: u64) -> AnyhowResult<()> {
+    ensure!(
+        (1..=SUMMARY_LIMIT).contains(&bytes),
+        "Empty or oversized result"
+    );
+    let mut stream = file.take(bytes + 1);
+    decode_value(BufReader::new(&mut stream))?;
+    ensure!(
+        stream.limit() == 1 && file.metadata()?.len() == bytes,
+        "Staged record changed"
+    );
+    Ok(())
+}
+
 impl<'a> Staging<'a> {
     /// Retain a directory descriptor for staging, validation and publication.
     fn create(directory: &'a File) -> AnyhowResult<Self> {
@@ -78,12 +93,7 @@ impl<'a> Staging<'a> {
         self.file.flush()?;
         self.file.sink.sync_all()?;
         self.file.sink.rewind()?;
-        let _: Value = decode((&mut self.file.sink).take(SUMMARY_LIMIT + 1))?;
-        ensure!(
-            self.file.sink.metadata()?.len() == SUMMARY_LIMIT - self.file.remaining,
-            "Staged record changed"
-        );
-        Ok(())
+        validate(&self.file.sink, SUMMARY_LIMIT - self.file.remaining)
     }
 
     /// Each rename is atomic. Failure after publishing the backup leaves a
@@ -156,6 +166,45 @@ fn locked<T>(directory: File, write: impl FnOnce(&File) -> AnyhowResult<T>) -> A
             Err(original).context(format!("Could not release result directory lock: {unlock}"))
         }
     }
+}
+
+/// Refuse a blocked or redirected rolling destination before starting expensive work.
+/// Publication still acquires its own lock and validates the actual files.
+pub(super) fn check_destination(path: &Path) -> AnyhowResult<()> {
+    ensure!(
+        path.file_name() == Some(OsStr::new("current-results.json")),
+        "Unexpected result path"
+    );
+    let dir = path.parent().context("No result directory")?;
+    locked(open_directory(dir)?, |directory| {
+        for name in ["current-results.json", "previous-results.json"] {
+            match openat(
+                directory,
+                name,
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW,
+                Mode::empty(),
+            ) {
+                Ok(fd) => {
+                    let file = File::from(fd);
+                    let metadata = file.metadata()?;
+                    ensure!(
+                        metadata.is_file() && metadata.len() <= SUMMARY_LIMIT,
+                        "Invalid result destination {name}"
+                    );
+                    if name == "current-results.json" {
+                        validate(&file, metadata.len())
+                            .context("The current result cannot be rotated")?;
+                        unchanged(path, &metadata)?;
+                    }
+                }
+                Err(Errno::NOENT) => {}
+                Err(error) => {
+                    return Err(error).with_context(|| format!("Check result destination {name}"))
+                }
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Only the two existing rolling names allow replacement.
@@ -284,7 +333,7 @@ pub(crate) fn terminal(path: &Path, row: &Value) -> AnyhowResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{line, locked, publish_locked, terminal};
+    use super::{check_destination, line, locked, publish_locked, terminal};
     use crate::verify::{abi::digest, evidence::read_sealed_summary};
     use anyhow::Result as AnyhowResult;
     use serde_json::json;
@@ -293,6 +342,45 @@ mod tests {
         fs::{self, File},
         os::unix::fs::{symlink, PermissionsExt},
     };
+
+    #[test]
+    fn destination_checks_only_the_generation_that_will_be_rotated() -> AnyhowResult<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let current = root.join("current-results.json");
+        let previous = root.join("previous-results.json");
+        fs::write(&previous, b"not a current input")?;
+        check_destination(&current)?;
+        let valid = b"{\"run\":17}\n";
+        fs::write(&current, valid)?;
+        check_destination(&current)?;
+        let mut admitted = Vec::new();
+        for bad in [
+            "",
+            "{",
+            "{}{}",
+            r#"{"n":{"k":1,"\u006b":2}}"#,
+            r#"{"$serde_json::private::Number":"1"}"#,
+        ] {
+            fs::write(&current, bad)?;
+            if check_destination(&current).is_ok() {
+                admitted.push(bad);
+            }
+            assert!(terminal(&current, &json!({"run":18})).is_err());
+            assert_eq!(fs::read_to_string(&current)?, bad);
+            assert_eq!(fs::read(&previous)?, b"not a current input");
+        }
+        fs::write(&current, valid)?;
+        check_destination(&current)?;
+        terminal(&current, &json!({"run":18}))?;
+        assert_eq!(fs::read(&previous)?, valid);
+        assert_eq!(root.read_dir()?.count(), 2);
+        assert!(
+            admitted.is_empty(),
+            "Accepted unrotatable records {admitted:?}"
+        );
+        Ok(())
+    }
 
     /// Each lane fits on its own. The combined original must fit too, including the newline.
     #[test]

@@ -9,7 +9,7 @@ use super::{
         descriptor::{Index, Manifest},
     },
     qualification::Trace,
-    registry::Client,
+    registry::{Client, Staged},
 };
 use crate::{
     build_artifacts::is_sha256,
@@ -596,7 +596,7 @@ impl Site<'_> {
         &self,
         base: &Path,
         compiler: &Compiler,
-        staged: bool,
+        staged: Option<&Staged>,
     ) -> AnyhowResult<(Value, Option<Value>)> {
         fs::create_dir(base)?;
         let builds = |run: &RunContext, source: Option<&str>| -> AnyhowResult<Value> {
@@ -611,8 +611,8 @@ impl Site<'_> {
             }
             Ok(records)
         };
-        if staged {
-            let (built, receipt) = self.archives.serve(
+        if let Some(registry) = staged {
+            let (built, receipt) = registry.serve(
                 self.run,
                 self.peer,
                 &base.join("registry"),

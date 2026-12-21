@@ -3,13 +3,12 @@ use super::source_hash;
 use crate::verify::{
     abi::digest,
     bindings, checkout, contract_codegen, contracts,
-    evidence::valid_hash,
+    evidence::{valid_hash, Transcript},
     execution::{CommandSpec, RunContext},
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use ng_gateway_ui_artifact::{UiArtifactStore, UiBuildLimits};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     env, fs,
@@ -95,7 +94,7 @@ fn verification_hash(entries: &BTreeMap<String, Value>) -> AnyhowResult<String> 
         .filter(|(name, _)| verification_file(name))
         .collect::<BTreeMap<_, _>>();
     ensure!(!selected.is_empty(), "No verified method inputs");
-    Ok(hex::encode(Sha256::digest(serde_json::to_vec(&selected)?)))
+    Transcript::compact(&selected)
 }
 
 fn executable(variable: &str) -> AnyhowResult<Value> {
@@ -123,17 +122,19 @@ impl Inputs {
         let material = checkout::inputs(root, false)?;
         let ui = root.join("ng-gateway-ui");
         let ui_files = checkout::inputs(&ui, true)?;
+        let methods = verification_hash(&material)?;
+        let materialized = Transcript::compact(&material)?;
         let mut files = BTreeMap::new();
-        for (key, record) in &material {
+        for (key, mut record) in material {
             if record.get("link").is_some() {
                 ensure!(
-                    !verification_file(key) && !key.ends_with(".rs"),
+                    !verification_file(&key) && !key.ends_with(".rs"),
                     "Redirected tool source: {key}"
                 );
                 continue;
             }
             ensure!(valid_hash(&record["sha256"]), "Missing input hash {key}");
-            files.insert(key.clone(), record["sha256"].clone());
+            files.insert(key, record["sha256"].take());
         }
         for item in [
             "pnpm-lock.yaml",
@@ -162,7 +163,7 @@ impl Inputs {
                 );
             }
         }
-        let hashes = serde_json::to_value(&files)?;
+        let hashes = Value::Object(files.into_iter().collect());
         for &key in REQUIRED {
             ensure!(
                 valid_hash(&hashes[key]),
@@ -182,11 +183,11 @@ impl Inputs {
         let status = checkout::git(&ui, &["status", "--porcelain=v1", "--untracked-files=all"])?;
         let identity = json!({"verifier_sha256":digest(&env::current_exe()?.canonicalize()?)?,"source_sha256":source_hash(&hashes)?,"toolchain":version.trim(),
             "source_bindings_sha256":bindings::verify(root)?.source_bindings_sha256,
-            "verification_inputs_sha256":verification_hash(&material)?,
-            "materialized_sha256":hex::encode(Sha256::digest(serde_json::to_vec(&material)?)),
+            "verification_inputs_sha256":methods,
+            "materialized_sha256":materialized,
             "workspace_head":checkout::git(root,&["rev-parse","--verify","HEAD"])?.trim(),
             "ui_checkout":{"gitlink":gitlink.trim(),"head":head.trim(),"clean":status.is_empty(),
-                "source_sha256":hex::encode(Sha256::digest(serde_json::to_vec(&ui_files)?))}});
+                "source_sha256":Transcript::compact(&ui_files)?}});
         run.check_active()?;
         Ok((identity, hashes))
     }

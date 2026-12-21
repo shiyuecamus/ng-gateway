@@ -21,7 +21,7 @@ use serde::{de::IgnoredAny, Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    fs,
+    fs, mem,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -229,6 +229,7 @@ pub(super) enum Query {
     AuthoredImportGlobs,
     ResolveModuleBinding,
     ResolvePath,
+    ResolveLocal,
     ResolveType,
     ResolveMethod,
     ResolveCall,
@@ -264,6 +265,15 @@ impl Query {
                     _ => anyhow::bail!("Invalid binding expectation"),
                 }
             }
+            Self::ResolveLocal => {
+                let binding = Span::deserialize(&request["binding"])?;
+                ensure!(
+                    binding.start < binding.end
+                        && binding == Span::deserialize(&answer["binding"])?,
+                    "Replaced HIR local binding"
+                );
+                "resolved_local"
+            }
             Self::ResolvePath => "resolved_path",
             Self::ResolveType => "resolved_type",
             Self::ResolveMethod => "resolved_method",
@@ -288,6 +298,7 @@ impl Query {
                 );
             }
             Self::ResolvePath
+            | Self::ResolveLocal
             | Self::ResolveType
             | Self::ResolveMethod
             | Self::ResolveCall
@@ -547,8 +558,8 @@ impl Capture {
             json!({}),
         )?;
         let (_, calls) = counts(&directory, "function-callers.json", 0)?;
-        let layout = Layout::select(root, &workspace, release)?;
-        let mut cases = layout.configuration.clone();
+        let mut layout = Layout::select(root, &workspace, release)?;
+        let mut cases = layout.configuration.take();
         cases["scopes"]["source-bindings"] = source_bindings.scope();
         semantic_queries::extend(
             root,
@@ -572,7 +583,12 @@ impl Capture {
             "test_layout":{"state":"PASSED","exit_code":0,"files":files,"cargo_test_roots":layout.unit_features.len(),
                 "macro_sites":sites,"inference_sha256":compiled["compiler_run_sha256"]}});
         run.check_active()?;
-        let products = json!(layout.products);
+        let products = Value::Object(
+            mem::take(&mut layout.products)
+                .into_iter()
+                .map(|(unit, hash)| (unit, Value::String(hash)))
+                .collect(),
+        );
         Ok(Self {
             analyzer,
             directory,

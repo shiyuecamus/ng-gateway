@@ -300,7 +300,7 @@ impl DriverRun<'_> {
     }
 }
 
-pub(in crate::verify) fn exercise(job: &SystemRun<'_>) -> AnyhowResult<Value> {
+pub(in crate::verify) fn exercise(job: &SystemRun<'_>, sdk: &Published) -> AnyhowResult<Value> {
     let refs = job
         .references
         .as_ref()
@@ -352,8 +352,8 @@ pub(in crate::verify) fn exercise(job: &SystemRun<'_>) -> AnyhowResult<Value> {
         job.scope,
     )?;
     live.insert("iec61850", report);
-    let sdk = Published::prepare(job.root, &job.work.join("sdk"), job.scope)?;
     let attributes = sdk.collection(
+        &job.peer,
         &job.host.directory.join("ng-gateway-bin"),
         &job.inputs.modbus,
         &job.inputs.validator,

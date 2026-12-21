@@ -1,4 +1,5 @@
 //! Bind each dirty comparison to its approved frozen program before scoring.
+use super::staging::catalog::PRODUCT;
 use crate::verify::{
     abi::digest,
     evidence::{read_json, valid_hash},
@@ -6,7 +7,7 @@ use crate::verify::{
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize, Serializer};
-use serde_json::{json, Value};
+use serde_json::{json, Number, Value};
 use std::{collections::BTreeMap, path::Path};
 
 pub(super) const REVISION: &str = "4a60f5659dea89761e947d323e8a271a7924fef1";
@@ -105,7 +106,72 @@ impl Shape {
     }
 }
 
+/// Original comparisons are frozen observations, not current throughput targets.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Approvals {
+    original_baseline_commit: String,
+    frozen_candidate_commit: String,
+    coordinates: Vec<Limit>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Limit {
+    pub(super) points: u32,
+    pub(super) changed: u32,
+    pub(super) original_valid_pairs: usize,
+    pub(super) original_pair_subset: Rates,
+    pub(super) original_failure: String,
+}
+
+#[derive(Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Rates {
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub(super) throughput_ratio: Option<Number>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub(super) confirmed_throughput_ratio: Option<Number>,
+}
+
+impl Approvals {
+    fn verify(self) -> AnyhowResult<BTreeMap<Shape, Limit>> {
+        ensure!(
+            self.original_baseline_commit == REVISION && self.frozen_candidate_commit == PRODUCT,
+            "Foreign historical fixed-change sources"
+        );
+        let mut limits = BTreeMap::new();
+        for item in self.coordinates {
+            let shape = Shape {
+                scope: Scope::FixedDirty,
+                points: item.points,
+                changed: item.changed,
+            };
+            let rates = &item.original_pair_subset;
+            let supported = item.original_valid_pairs != 0;
+            ensure!(
+                !item.original_failure.trim().is_empty()
+                    && rates.throughput_ratio.is_some() == supported
+                    && rates.confirmed_throughput_ratio.is_some() == supported
+                    && limits.insert(shape, item).is_none(),
+                "Missing or duplicate original limitation for {}",
+                shape.label()
+            );
+        }
+        let expected = [(10000, 1, 3), (100000, 1, 1), (100000, 100, 0)];
+        ensure!(
+            limits
+                .values()
+                .map(|row| (row.points, row.changed, row.original_valid_pairs))
+                .eq(expected),
+            "Unexpected historical fixed-change subset"
+        );
+        Ok(limits)
+    }
+}
+
 pub(super) struct DirtyMethod {
+    limits: BTreeMap<Shape, Limit>,
     suite: Comparison,
     shapes: Vec<Shape>,
     collection: Option<Value>,
@@ -178,7 +244,13 @@ impl DirtyMethod {
         } else {
             None
         };
+        let limits = if suite.sdk_profile() {
+            Approvals::deserialize(&registry["fixed_dirty_baseline_limits"])?.verify()?
+        } else {
+            BTreeMap::new()
+        };
         Ok(Self {
+            limits,
             suite,
             shapes,
             collection,
@@ -191,6 +263,14 @@ impl DirtyMethod {
         ensure!(self.shapes.contains(shape), "Unregistered dirty coordinate");
         DirtyBaseline::for_shape(self.suite, *shape)
     }
+    /// A paired or foreign shape may never use the candidate-only calculation.
+    pub(super) fn limited(&self, shape: Shape) -> AnyhowResult<&Limit> {
+        ensure!(self.role(&shape)?.is_none(), "Unexpected historical limit");
+        self.limits
+            .get(&shape)
+            .context("Missing approved historical limitation")
+    }
+
     fn version(&self) -> u8 {
         if self.collection.is_some() {
             3

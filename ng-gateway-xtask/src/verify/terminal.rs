@@ -258,11 +258,25 @@ pub(super) enum MeasurementEnd {
 
 impl MeasurementEnd {
     pub(super) fn read(terminal: &Value, previous: Option<Self>) -> AnyhowResult<Self> {
+        // A misspelled modern unit cannot fall through to the legacy wall clock.
+        ensure!(
+            terminal
+                .as_object()
+                .is_some_and(|record| record.keys().all(|key| {
+                    !(key.starts_with("monotonic_") || key.starts_with("elapsed_"))
+                        || matches!(key.as_str(), "monotonic_ns" | "elapsed_seconds")
+                })),
+            "Unknown measurement clock or duration unit"
+        );
         let elapsed = terminal["elapsed_seconds"]
             .as_f64()
             .filter(|s| s.is_finite() && *s > 0.0)
             .context("Invalid performance run duration")?;
         if let Some(value) = terminal.get("monotonic_ns") {
+            ensure!(
+                value.is_object(),
+                "Invalid monotonic performance run interval"
+            );
             let interval = Interval::deserialize(value)
                 .context("Invalid monotonic performance run interval")?;
             interval
@@ -605,6 +619,14 @@ mod tests {
     fn original_wall_clock_evidence_cannot_overlap() -> AnyhowResult<()> {
         let first = json!({"at_utc":"2026-12-04T00:00:00+00:00","elapsed_seconds":2});
         let previous = MeasurementEnd::read(&first, None)?;
+        for unit in ["monotonic_ms", "monotonic_us", "elapsed_millis"] {
+            let mut foreign = first.clone();
+            foreign[unit] = json!({"start":1,"end":2});
+            assert!(
+                MeasurementEnd::read(&foreign, None).is_err(),
+                "Unknown time unit {unit}"
+            );
+        }
         let second = json!({"at_utc":"2026-12-04T00:00:02+00:00","elapsed_seconds":1});
         assert_eq!(
             MeasurementEnd::read(&second, Some(previous))?,

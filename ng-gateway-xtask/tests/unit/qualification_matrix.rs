@@ -1,6 +1,6 @@
 //! Regression matrix for command boundaries, complete coverage and the actual UI compiler output.
 use super::{
-    architecture, bindings, quality, structure, verify, Coverage, Gate, Scope, SELECTIONS,
+    architecture::review, bindings, quality, structure, verify, Coverage, Gate, Scope, SELECTIONS,
 };
 use crate::{
     build_artifacts::is_sha256,
@@ -9,8 +9,9 @@ use crate::{
         bindings::Observation,
         cases::{self, CaseState, Suite},
         ci::Job,
+        command::GateReceipt,
         engineering, evidence,
-        gateway::Role,
+        gateway::{coverage::tests::fixed_observations, Role},
         quality_checks::{self, tests as quality_tests},
         receipts,
         terminal::TerminalState,
@@ -136,7 +137,17 @@ fn every_public_result_needs_the_original_invocation_and_its_own_snapshot() -> A
         .iter()
         .find(|row| row["command"] == gate.command())
         .context("No contracts gate")?;
-    gate.inspect(verified, &current, &data["release"])?;
+    let inspect = |selected: Gate, row: &Value| -> AnyhowResult<()> {
+        let mut candidate = data.clone();
+        let position = Scope::Foundation
+            .gates()
+            .iter()
+            .position(|gate| *gate == selected)
+            .context("Unregistered gate")?;
+        candidate["commands"][position] = row.clone();
+        structure(&candidate, &current, Scope::Foundation).map(drop)
+    };
+    inspect(gate, verified)?;
     for (args, code, reason) in [
         (
             &[
@@ -163,19 +174,8 @@ fn every_public_result_needs_the_original_invocation_and_its_own_snapshot() -> A
         let mut row = verified.clone();
         row["command"] = json!(args.join(" "));
         row["exit_code"] = json!(code);
-        let error = gate
-            .inspect(&row, &current, &data["release"])
-            .expect_err("Wrong command or nonzero terminal");
+        let error = inspect(gate, &row).expect_err("Wrong command or nonzero terminal");
         assert!(error.to_string().contains(reason), "{error}");
-        let mut report = data.clone();
-        let commands = report["commands"]
-            .as_array_mut()
-            .context("Missing commands")?;
-        *commands
-            .iter_mut()
-            .find(|v| v["command"] == gate.command())
-            .context("Contracts not found")? = row;
-        assert!(structure(&report, &current, Scope::Foundation).is_err());
     }
     let config = data["commands"]
         .as_array()
@@ -186,9 +186,7 @@ fn every_public_result_needs_the_original_invocation_and_its_own_snapshot() -> A
     for field in ["source_sha256", "release_sha256", "verifier_sha256"] {
         let mut row = config.clone();
         row[field] = json!("8".repeat(64));
-        let error = Gate::Config
-            .inspect(&row, &current, &data["release"])
-            .expect_err("Borrowed snapshot");
+        let error = inspect(Gate::Config, &row).expect_err("Borrowed snapshot");
         assert!(
             error.to_string().contains("same-run source snapshot"),
             "{error}"
@@ -204,15 +202,23 @@ fn identity() -> Value {
 fn result(complete: bool) -> Value {
     let mut report = identity();
     report["suite"] = json!("foundation");
-    report["schema_version"] = json!(super::VERSION);
+    report["schema_version"] = json!(Scope::Foundation.version());
     report["release"] = json!({"receipt_sha256":"4".repeat(64),"state":"PASSED","exit_code":0,"source_sha256":report["source_sha256"],"cargo_events_sha256":"d".repeat(64)});
     report["commands"]=Value::Array(Gate::ALL.iter().map(|selected|{
         let gate=selected.name();let command=selected.command();
         if !complete{return json!({"command":command,"state":"FAILED","exit_code":1,"coverage":"incomplete"});}
-        let rules=if gate=="audit"{json!(bindings::rules())}else{json!([])};
+        let rules=if gate=="audit"{json!(bindings::RULES)}else{json!([])};
         let invariants=if gate=="system"{json!(bindings::invariants())}else{json!([])};
-        json!({"command":command,"state":"PASSED","exit_code":0,"owner":gate,"scope":selected.scope(),"verifier_sha256":"3".repeat(64),"release_sha256":"4".repeat(64),"source_sha256":"a".repeat(64),"coverage":"complete",
-            "report_sha256":"c".repeat(64),"claims":{"sources":bindings::claims(*selected).keys().collect::<Vec<_>>(),"rules":rules,"invariants":invariants}})
+        let mut row = json!({"command":command,"state":"PASSED","exit_code":0,"owner":gate,"scope":selected.scope(),"verifier_sha256":"3".repeat(64),"release_sha256":"4".repeat(64),"source_sha256":"a".repeat(64),"coverage":"complete",
+            "report_sha256":"c".repeat(64),"claims":{"sources":bindings::claims(*selected).keys().collect::<Vec<_>>(),"rules":rules,"invariants":invariants}});
+        if matches!(selected,Gate::Architecture | Gate::Audit) {
+            for name in ["FD004","FD005","RS007"] {
+                row["rule_reviews"][name] = json!({"selected_inspection":true,"cases_qualified":true,
+                    "authored_rows":{"hard":0,"review":0},"other_producer_rows":{"hard":0,"review":0},
+                    "verified_native_sites":if name=="RS007"{2}else{0}});
+            }
+        }
+        row
     }).collect());
     report
 }
@@ -279,6 +285,26 @@ fn gate_positions_and_nullable_exits_keep_their_original_roles() -> AnyhowResult
     check(&success)?;
     success["error"] = Value::Null;
     check(&success)?;
+    for substitution in [
+        json!([
+            "cargo xtask verify architecture --format json",
+            "PASSED",
+            "complete",
+            0,
+            null
+        ]),
+        json!({"command": Gate::Architecture.command(), "state":{"PASSED":null},"coverage":"complete","exit_code":0}),
+        json!({"command": Gate::Architecture.command(), "state":0,"coverage":"complete","exit_code":0}),
+    ] {
+        let mut malformed = success.clone();
+        malformed["commands"][0] = substitution;
+        assert!(check(&malformed).is_err());
+    }
+    let mut pending = success.clone();
+    pending["commands"][0]["rule_reviews"]["FD004"]["authored_rows"]["review"] = json!(1);
+    check(&pending)?;
+    pending["commands"][1]["rule_reviews"]["FD004"]["authored_rows"]["review"] = json!(1);
+    assert!(check(&pending).is_err());
     let mut swapped = success.clone();
     swapped["commands"]
         .as_array_mut()
@@ -446,7 +472,9 @@ fn each_required_source_rule_and_invariant_has_one_owner() -> AnyhowResult<()> {
         .collect::<BTreeSet<_>>();
     assert!(is_sha256(&actual.source_bindings_sha256));
     assert_eq!(assignments, bindings::source_ids());
-    assert!(Gate::try_from("unassigned").is_err());
+    let mut unassigned = result(true);
+    unassigned["commands"][0]["command"] = json!("unassigned");
+    assert!(structure(&unassigned, &identity(), Scope::Foundation).is_err());
     let Err(error) = bindings::observations(Gate::Audit, |_| None) else {
         anyhow::bail!("An unassigned scenario gate was accepted");
     };
@@ -479,21 +507,37 @@ fn each_required_source_rule_and_invariant_has_one_owner() -> AnyhowResult<()> {
     Ok(())
 }
 
-/// R028. Each corruption has a specific, independently observable diagnostic.
-#[test]
-fn strict_audit_rejects_each_incomplete_family_or_pending_review() -> AnyhowResult<()> {
+/// Independent fixture for the two different architecture decisions.
+fn architecture_sample() -> Value {
     let counts = json!({"hard":0,"review":0});
     let mut report = json!({"suite":"foundation","scope":"function_review_audit","coverage":"complete",
-        "authored_source_sha256":"a".repeat(64),"protocol_boundaries":{"status":"checked","overview":{}},
+        "authored_source_sha256":"a".repeat(64),
+        "selection_scope":"authored_and_selected_producer_diagnostic_rows",
+        "semantic_identity":{"compiler_run_sha256":"3".repeat(64),"semantic_executable_sha256":"b".repeat(64),"source_manifest_sha256":"c".repeat(64)},
+        "required_family_reports":["AR","RS","FD","CT"],"rules_inspected":bindings::RULES,
+        "protocol_boundaries":{"status":"checked","overview":{
+            "kernels":["ng-proto-cjt188","ng-proto-dlt645","ng-proto-iec104","ng-proto-iec61850","ng-proto-mc","ng-proto-s7"],
+            "extracted_drivers":["ng-driver-cjt188","ng-driver-dlt645","ng-driver-iec104","ng-driver-iec61850","ng-driver-mc","ng-driver-s7"],
+            "engineering_adapters":["engineering"],"generation_tools":["generator"]}},
         "public_paths":{"status":"checked","count":12},"test_layout":{"status":"checked","count":3},
         "source_failures":[],"missing_semantic_scopes":[],"missing_full_coverage_proofs":[],
-        "qualified_rule_ids":bindings::rules(),"unqualified_rule_ids":[],"rule_qualification_failures":{},
+        "qualified_rule_ids":bindings::RULES,"unqualified_rule_ids":[],"rule_qualification_failures":{},
         "require_reviewed":true,"authored_reviews":[],"findings":[],
         "module_layout":{"coverage":"complete","target_roots":2,"source_files":3,"named_contexts":2,
             "declarations_resolved":2,"findings":[],"deferred":[],"unreached_sources":[]},"family_reports":{}});
     for family in ["AR", "RS", "FD", "CT"] {
+        let inspected = bindings::RULES
+            .iter()
+            .copied()
+            .filter(|s| s.starts_with(family))
+            .collect::<Vec<_>>();
+        let mut rows = json!({});
+        for rule in &inspected {
+            rows[rule] = json!({"selected_inspection":true, "authored_rows":counts,
+                "other_producer_rows":counts, "verified_native_sites":0});
+        }
         report["family_reports"][family] = json!({"coverage":"complete","authored_rows":counts,"other_producer_rows":counts,
-            "rules_inspected":bindings::rules().into_iter().filter(|s|s.starts_with(family)).collect::<Vec<_>>()});
+            "verified_native_sites":0,"rules":rows,"rules_inspected":inspected});
     }
     let use_sites = json!({"receipt_sha256":"1".repeat(64),"target_roots":2,
         "physical_modules":3,"inspected_paths":12,"findings":[]});
@@ -501,25 +545,178 @@ fn strict_audit_rejects_each_incomplete_family_or_pending_review() -> AnyhowResu
     report["module_layout"]["compiled_test_use_sites"] = use_sites;
     report["module_layout"]["compiled_test_use_sites"]["receipt_sha256"] = json!("2".repeat(64));
     report["module_layout"]["source_bindings"] = json!({"inference_sha256":"3".repeat(64),
-        "receipt_sha256":"4".repeat(64),"resolved":{"lib.rs":[]}});
+        "receipt_sha256":"4".repeat(64),"resolved":{"lib.rs":[{"root":"lib.rs","kind":"module","symbol":"","span":null}]}});
     report["module_layout"]["test_source_bindings"] = json!({"inference_sha256":"5".repeat(64),
-        "receipt_sha256":"6".repeat(64),"resolved":{"lib.rs":[]}});
+        "receipt_sha256":"6".repeat(64),"resolved":{"lib.rs":[{"root":"lib.rs","kind":"module","symbol":"","span":null}]}});
     let assertion = |start: usize| {
         json!({"file":"tests/native.rs","item":{"start":1,"end":250},
         "callee":{"start":start,"end":start+9},"test_selector":"native_bytes",
         "exact_behavior_terminal_sha256":"3".repeat(64)})
     };
-    report["compiled_native_macros"] = json!({"pending":[],"test":{"unresolved":[],
+    report["compiled_native_macros"] = json!({"scope":"selected_default_production_native_macro",
+        "receipt_sha256":"8".repeat(64),"pending":[],"test":{"scope":"selected_test_cfg_native_macro_coordinates",
+        "evidence_sha256":"9".repeat(64),"cargo_source_sha256":"a".repeat(64),"unresolved":[],
         "behavior_bound_items":1,"confirmed":[assertion(50),assertion(100)]}});
-    architecture(&report, true)?;
+    report
+}
+
+#[test]
+fn a_review_is_legal_only_for_the_normal_architecture_gate() -> AnyhowResult<()> {
+    let mut normal = architecture_sample();
+    normal["scope"] = json!("first_party_architecture");
+    normal["schema_version"] = json!(1);
+    normal["files_scanned"] = json!(1);
+    normal["required_coverage"] = json!([]);
+    normal["vendor_sources_pending"] = json!(0);
+    normal["findings"] =
+        json!([{"rule_id":"FD004","severity":"review","file":"sample.rs","reason":"Needs review"}]);
+    let family = &mut normal["family_reports"]["FD"];
+    family["authored_rows"]["review"] = json!(1);
+    family["rules"]["FD004"]["authored_rows"]["review"] = json!(1);
+    assert!(review(&normal, Gate::Architecture)?.is_empty());
+    assert!(review(&normal, Gate::Audit).is_err());
+    assert!(review(&normal, Gate::System).is_err());
+    let mut strict = normal.clone();
+    strict["scope"] = json!("function_review_audit");
+    assert!(review(&strict, Gate::Audit).is_err());
+
+    // Ordinary inspections can omit optional CT rules. Strict family qualification cannot.
+    normal["rules_inspected"]
+        .as_array_mut()
+        .context("rules")?
+        .retain(|id| id != "CT001");
+    let contracts = &mut normal["family_reports"]["CT"];
+    contracts["rules_inspected"]
+        .as_array_mut()
+        .context("contracts")?
+        .retain(|id| id != "CT001");
+    contracts["rules"]["CT001"]["selected_inspection"] = json!(false);
+    review(&normal, Gate::Architecture)?;
+    for path in [
+        "/qualified_rule_ids",
+        "/rules_inspected",
+        "/family_reports/CT/rules_inspected",
+    ] {
+        normal
+            .pointer_mut(path)
+            .and_then(Value::as_array_mut)
+            .context("Missing rule list")?
+            .reverse();
+    }
+    review(&normal, Gate::Architecture)?;
+    // Neither a missing mandatory rule nor an extra inspection can be
+    // legitimized by editing the aggregate and its family in lockstep.
+    for id in ["CT004", "CT005"] {
+        let mut omitted = normal.clone();
+        for path in ["/rules_inspected", "/family_reports/CT/rules_inspected"] {
+            omitted
+                .pointer_mut(path)
+                .and_then(Value::as_array_mut)
+                .context("Missing inspected rules")?
+                .retain(|s| s != id);
+        }
+        omitted["family_reports"]["CT"]["rules"][id]["selected_inspection"] = json!(false);
+        assert!(review(&omitted, Gate::Architecture).is_err());
+    }
+    for id in ["CT002", "CT999"] {
+        let mut extended = normal.clone();
+        for path in ["/rules_inspected", "/family_reports/CT/rules_inspected"] {
+            extended
+                .pointer_mut(path)
+                .and_then(Value::as_array_mut)
+                .context("Missing inspected rules")?
+                .push(json!(id));
+        }
+        assert!(review(&extended, Gate::Architecture).is_err());
+    }
+    let mut accepted = Vec::new();
+    for (path, change) in [
+        ("/findings/0", json!(["FD004", "review"])),
+        ("/findings/0/severity", json!("hard")),
+        ("/findings/0/severity", json!({"review":null})),
+        ("/findings/0/rule_id", json!("XX001")),
+        ("/family_reports/FD/rules/FD004", json!({})),
+        (
+            "/family_reports/FD/rules/FD004/selected_inspection",
+            json!(false),
+        ),
+        ("/family_reports/FD/authored_rows/review", json!(0)),
+        (
+            "/family_reports/FD/rules/FD004/other_producer_rows/hard",
+            json!(1),
+        ),
+        ("/family_reports/CT/rules_inspected/0", json!("AR001")),
+        ("/protocol_boundaries/overview", json!({})),
+        ("/public_paths", json!(["checked", 12])),
+        (
+            "/family_reports/FD/rules/FD004",
+            json!([true,{"hard":0,"review":1},{"hard":0,"review":0},0]),
+        ),
+        (
+            "/family_reports/FD/rules/FD004/other_producer_rows",
+            json!([0, 0]),
+        ),
+        ("/family_reports/FD/authored_rows", json!([0, 1])),
+        ("/module_layout/source_bindings/resolved/lib.rs", json!([])),
+        (
+            "/semantic_identity/compiler_run_sha256",
+            json!("5".repeat(64)),
+        ),
+        (
+            "/compiled_native_macros/test/scope",
+            json!("selected_default_production_native_macro"),
+        ),
+    ] {
+        let mut bad = normal.clone();
+        *bad.pointer_mut(path)
+            .context("Missing normal fixture member")? = change;
+        if review(&bad, Gate::Architecture).is_ok() {
+            accepted.push(path);
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "Admitted architecture substitutions: {accepted:?}"
+    );
+    Ok(())
+}
+
+/// R028. Each corruption has a specific, independently observable diagnostic.
+#[test]
+fn strict_audit_rejects_each_incomplete_family_or_pending_review() -> AnyhowResult<()> {
+    let report = architecture_sample();
+    let assertion = |start: usize| {
+        let mut row = report["compiled_native_macros"]["test"]["confirmed"][0].clone();
+        row["callee"] = json!({"start":start,"end":start+9});
+        row
+    };
+    assert_eq!(review(&report, Gate::Audit)?, bindings::RULES);
     let mut strict_ct = report["family_reports"]["CT"]["rules_inspected"].clone();
     strict_ct.as_array_mut().context("CT inventory")?.pop();
-    let missing = bindings::rules()
-        .into_iter()
-        .filter(|s| s != "RS001")
+    let missing = bindings::RULES
+        .iter()
+        .copied()
+        .filter(|s| *s != "RS001")
         .collect::<Vec<_>>();
     let mut accepted = Vec::new();
     for (path, replacement, reason) in [
+        (
+            "/compiled_native_macros/test/confirmed/0",
+            Some(
+                json!(["tests/native.rs",{"start":1,"end":250},{"start":50,"end":59},"native_bytes","3".repeat(64)]),
+            ),
+            "native macro evidence",
+        ),
+        (
+            "/compiled_native_macros/test/confirmed/0/item",
+            Some(json!([1, 250])),
+            "native macro evidence",
+        ),
+        (
+            "/compiled_native_macros/test/confirmed/0/callee",
+            Some(json!([50, 59])),
+            "native macro evidence",
+        ),
         (
             "/coverage",
             Some(json!("incomplete")),
@@ -682,8 +879,8 @@ fn strict_audit_rejects_each_incomplete_family_or_pending_review() -> AnyhowResu
                 .remove(key)
                 .context("No field to remove")?;
         }
-        match architecture(&changed, true) {
-            Ok(()) => accepted.push(path),
+        match review(&changed, Gate::Audit) {
+            Ok(_) => accepted.push(path),
             Err(error) => assert!(error.to_string().contains(reason), "{path}: {error}"),
         }
     }
@@ -813,4 +1010,241 @@ fn diagnostics_separate_default_and_test_contexts() {
     assert_eq!(details["default"]["locations"][0]["line"], 9);
     assert_eq!(details["test"]["locations"][0]["line"], 30);
     assert!(details["default"]["locations"][0].get("raw").is_none());
+}
+
+/// A successful-looking historical projection must not overrule the candidate windows.
+#[test]
+fn candidate_claims_need_their_real_windows() -> AnyhowResult<()> {
+    let root = workspace_root()?;
+    let policy: Value = evidence::read_json(
+        &root.join("ng-gateway-xtask/verification/performance/workloads.json"),
+    )?;
+    let mut report = result(true);
+    let mut limited = Vec::new();
+    for entry in policy["fixed_dirty_baseline_limits"]["coordinates"]
+        .as_array()
+        .context("No approved coordinates")?
+    {
+        let mut row = entry.clone();
+        row["scope"] = json!("fixed_dirty");
+        row["baseline_status"] = json!("limited");
+        row["complete"] = json!(true);
+        row["thermally_matched_pairs"] = entry["original_valid_pairs"].clone();
+        row["original_pair_subset"]["valid_pairs"] = entry["original_valid_pairs"].clone();
+        row["confirmed_throughput_ratio"] = Value::Null;
+        row["throughput_ratio"] = Value::Null;
+        row["successful_candidate_rounds"] = json!(99);
+        row["candidate_rounds"] = json!([]);
+        row["candidate_medians"] = json!({"unrelated":1});
+        limited.push(row);
+    }
+    let gate = report["commands"]
+        .as_array_mut()
+        .context("No gates")?
+        .last_mut()
+        .context("Missing performance gate")?;
+    assert_eq!(gate["command"], Gate::Performance.command());
+    gate["dirty"] = json!({"scales":limited});
+    gate["host_measurements"] = json!({"dirty":{"observations":[]}});
+    let inventory = structure(&report, &identity(), Scope::Foundation)?;
+    assert!(
+        super::limits(&root, &inventory).is_err(),
+        "Disjoint empty windows and invented counts were accepted"
+    );
+    Ok(())
+}
+
+/// The limits check runs only on Foundation. Rebuilding the outer commitment
+/// must not legitimize a forged measurement, missing null or replacement role.
+#[test]
+fn foundation_replays_the_authorized_windows_after_resealing() -> AnyhowResult<()> {
+    let root = workspace_root()?;
+    let mut data = result(true);
+    let position = Scope::Foundation
+        .gates()
+        .iter()
+        .position(|gate| *gate == Gate::Performance)
+        .context("No Performance gate")?;
+    data["commands"][position]["host_measurements"] = json!({"dirty":fixed_observations(&root)?});
+    assert_eq!(data["schema_version"], 4);
+    assert_eq!(Scope::Architecture.version(), 3);
+    assert_eq!(Scope::Engineering.version(), 3);
+    let mut old = data.clone();
+    old["schema_version"] = json!(3);
+    assert!(structure(&old, &identity(), Scope::Foundation).is_err());
+    let check = |candidate: &Value| -> AnyhowResult<()> {
+        let work = tempfile::tempdir()?;
+        let base = work.path().canonicalize()?;
+        let mut envelope = candidate.clone();
+        for (index, &gate) in Scope::Foundation.gates().iter().enumerate() {
+            let directory = base.join(gate.name());
+            fs::create_dir(&directory)?;
+            let row = &mut envelope["commands"][index];
+            let path = directory.join("report.json");
+            receipts::terminal(
+                &path,
+                &json!({"gate":gate,"measurement":row.get("host_measurements")}),
+            )?;
+            row["report_sha256"] = json!(abi::digest(&path)?);
+            receipts::terminal(&directory.join("gate.json"), row)?;
+            let (raw, observed) = evidence::ObservedInput::json(&path, gate.report_limit())?;
+            assert_eq!(raw["gate"], json!(gate));
+            let original = GateReceipt::capture(&base, gate, row, &observed)?;
+            envelope["gate_originals"][gate.name()] = serde_json::to_value(original)?;
+        }
+        let path = base.join("current-results.json");
+        receipts::terminal(&path, &envelope)?;
+        let observed: Value = evidence::read_json(&path)?;
+        let inventory = structure(&observed, &identity(), Scope::Foundation)?;
+        GateReceipt::verify(&observed, &inventory)?;
+        work.close()?;
+        super::limits(&root, &inventory).context("Foundation limits")
+    };
+    check(&data)?;
+    let mut paired_admissions = Vec::new();
+    for side in ["baseline", "candidate"] {
+        for (path, change) in [
+            ("/actor/exit_code", json!(9)),
+            ("/ingress/failed", json!(7)),
+            ("/ingress/accepted", json!(0)),
+            ("/resources/end/monotonic_ns", json!("1")),
+            ("/configured_points", json!(50)),
+            ("/source_sha256", json!("f".repeat(64))),
+            ("/replacement_count", json!(1000)),
+            ("/exit_code", json!(1)),
+        ] {
+            let mut changed = data.clone();
+            let sample = &mut changed["commands"][position]["host_measurements"]["dirty"]
+                ["observations"][2]["pairs"][0]["results"][side];
+            *sample
+                .pointer_mut(path)
+                .context("Missing paired measurement")? = change;
+            match check(&changed) {
+                Ok(()) => paired_admissions.push((side, path)),
+                Err(error) => assert_eq!(
+                    error.to_string(),
+                    "Foundation limits",
+                    "{side} {path}: {error:#}"
+                ),
+            }
+        }
+    }
+    assert!(
+        paired_admissions.is_empty(),
+        "Uncorroborated paired dirty windows: {paired_admissions:?}"
+    );
+    let mut accepted = Vec::new();
+    for (field, replacement) in [
+        ("execution", None),
+        ("execution/terminal_sha256", None),
+        ("dirty_sha256", None),
+        ("resources/end/monotonic_ns", Some(json!("1"))),
+        ("ingress/failed", Some(json!(7))),
+        ("ingress/coverage_dispositions", Some(json!(1))),
+    ] {
+        let mut changed = data.clone();
+        let rows = &mut changed["commands"][position]["host_measurements"]["dirty"]["observations"];
+        let pointer = format!("/candidate_rounds/0/results/candidate/{field}");
+        let previous = rows[3]
+            .pointer(&pointer)
+            .context("Missing prior coordinate")?
+            .clone();
+        *rows[5]
+            .pointer_mut(&pointer)
+            .context("Missing later coordinate")? = replacement.unwrap_or(previous);
+        match check(&changed) {
+            Ok(()) => accepted.push(field),
+            Err(error) => assert_eq!(error.to_string(), "Foundation limits", "{field}: {error:#}"),
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "Accepted repeated or incomplete candidate windows: {accepted:?}"
+    );
+    let mut duplicate = data.clone();
+    duplicate["commands"][position]["dirty"] = json!({"scales":[]});
+    assert!(check(&duplicate).is_err_and(|e| e.to_string() == "Foundation limits"));
+    for (field, value) in [
+        ("suite", Some(json!("collection"))),
+        (
+            "observations/3/successful_candidate_rounds",
+            Some(json!(99)),
+        ),
+        ("observations/3/candidate_medians", Some(json!({"other":1}))),
+        (
+            "observations/3/candidate_medians/ending_threads",
+            Some(json!(5)),
+        ),
+        ("observations/3/original_valid_pairs", Some(json!(5))),
+        ("observations/3/original_failure", Some(json!("ok"))),
+        (
+            "observations/3/original_pair_subset/throughput_ratio",
+            Some(Value::Null),
+        ),
+        ("observations/6/original_pair_subset/throughput_ratio", None),
+        ("observations/3/confirmed_throughput_ratio", None),
+        ("observations/3/throughput_ratio", None),
+        ("observations/3/throughput_ratio", Some(json!(1.0))),
+        ("observations/5/candidate_rounds/1/round", Some(json!(1))),
+        (
+            "observations/5/candidate_rounds/1/order",
+            Some(json!(["baseline"])),
+        ),
+        (
+            "observations/5/candidate_rounds/1/results/candidate/window_ns",
+            Some(json!(0)),
+        ),
+        (
+            "observations/5/candidate_rounds/1/results/candidate/exit_code",
+            None,
+        ),
+        (
+            "observations/5/candidate_rounds/1/results/candidate/state",
+            Some(json!("FAILED")),
+        ),
+        (
+            "observations/5/candidate_rounds/1/results/candidate/resources/start/thermal_state",
+            Some(json!("hot")),
+        ),
+        (
+            "observations/5/candidate_rounds/1/results/candidate/confirmed_dirty_points",
+            Some(json!(1000)),
+        ),
+        (
+            "observations/5/candidate_rounds/1/results/candidate/ingress/accepted",
+            None,
+        ),
+        (
+            "observations/5/candidate_rounds/1/results/candidate/source_sha256",
+            Some(json!("f".repeat(64))),
+        ),
+        (
+            "observations/5/candidate_rounds/1/results/candidate/actor/termination_signal",
+            Some(json!(9)),
+        ),
+        (
+            "observations/5/candidate_rounds/1/results/candidate/execution/end_ns",
+            Some(json!(1)),
+        ),
+        ("observations/6/candidate_rounds", Some(json!([]))),
+        ("observations/4/baseline_variant", Some(json!("baseline"))),
+    ] {
+        let mut bad = data.clone();
+        let dirty = &mut bad["commands"][position]["host_measurements"]["dirty"];
+        if let Some(changed) = value {
+            *dirty
+                .pointer_mut(&format!("/{field}"))
+                .context("Missing reference field")? = changed;
+        } else {
+            let (parent, key) = field.rsplit_once('/').context("Missing parent")?;
+            dirty
+                .pointer_mut(&format!("/{parent}"))
+                .and_then(Value::as_object_mut)
+                .and_then(|map| map.remove(key))
+                .context("Missing required field")?;
+        }
+        let error = check(&bad).expect_err(field);
+        assert_eq!(error.to_string(), "Foundation limits", "{field}: {error:#}");
+    }
+    Ok(())
 }

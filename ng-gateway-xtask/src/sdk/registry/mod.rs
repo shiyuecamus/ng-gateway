@@ -1,6 +1,6 @@
 //! Convert Cargo's staging index to an anonymous, read-only four-package source.
 use super::{
-    archive::{graph::Edge, Archives},
+    archive::{graph::Edge, Archives, MAX_BYTES},
     consumers::Role,
     contract::{SdkVersion, PACKAGES},
 };
@@ -8,7 +8,7 @@ use crate::{
     build_artifacts::is_sha256,
     verify::{
         abi::digest,
-        evidence::{decode, read_json},
+        evidence::{bounded_bytes, decode, read_json, regular_digest, ObservedInput},
         execution::{RunContext, ServiceExit},
         peer::Peer,
         terminal::{ExitPolicy, ProcessFacts, TerminalState},
@@ -20,9 +20,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File, OpenOptions},
-    io::{Read, Write},
-    os::unix::fs::OpenOptionsExt,
+    fs::{self, File},
+    io::{self, Write},
     path::Path,
     str, thread,
     time::{Duration, Instant},
@@ -149,28 +148,36 @@ impl Receipt {
     }
 }
 
-fn read_member(file: &Path, limit: u64) -> AnyhowResult<Vec<u8>> {
+const INDEX_LIMIT: u64 = 1024 * 1024;
+
+/// Retain only the authenticated sparse responses, never an archive in memory.
+pub(super) struct Staged {
+    pub(super) archives: Archives,
+    indexes: BTreeMap<&'static str, Index>,
+}
+
+/// The original Cargo entry and the relocated anonymous response have different bytes.
+struct Index {
+    original: String,
+    response: Vec<u8>,
+}
+
+/// Hash the exact bytes handed to the server, including the independent stage-end check.
+fn transfer(path: &Path, checksum: &str, copy: Option<File>) -> AnyhowResult<()> {
+    let mut input = ObservedInput::open(path, MAX_BYTES)?;
+    if let Some(mut output) = copy {
+        io::copy(&mut input, &mut output)?;
+        output.sync_all()?;
+    } else {
+        io::copy(&mut input, &mut io::sink())?;
+    }
+    let original = input.finish()?;
     ensure!(
-        file.canonicalize()? == file,
-        "Redirected registry input {}",
-        file.display()
+        original.metadata.len() > 0 && original.sha256 == checksum,
+        "Changed staged archive {}",
+        path.display()
     );
-    let input = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(file)?;
-    let metadata = input.metadata()?;
-    ensure!(
-        metadata.is_file() && (1..=limit).contains(&metadata.len()),
-        "Invalid registry input"
-    );
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    input.take(limit + 1).read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 == metadata.len(),
-        "Registry member changed during read"
-    );
-    Ok(bytes)
+    Ok(())
 }
 
 /// Cargo emits these nullable fields explicitly in the pinned staging format.
@@ -265,25 +272,23 @@ struct Registry<'a> {
 }
 
 impl Archives {
-    /// Recreate a bounded snapshot from the original files, never a path supplied by a request.
-    fn snapshot(&self, directory: Option<&Path>, client: Client) -> AnyhowResult<Registry<'_>> {
-        self.recheck()?;
+    /// Authenticate the Cargo source independently of the later client address.
+    pub(super) fn stage(self) -> AnyhowResult<Staged> {
         let staged = self.directory.join("tmp-registry");
-        let mut packages = Vec::new();
+        let mut indexes = BTreeMap::new();
         for name in PACKAGES {
             let checksum = self
                 .checksums
                 .get(name)
                 .context("Missing public checksum")?;
-            let archive = read_member(
-                &staged.join(format!("{name}-{}.crate", self.version)),
-                64 * 1024 * 1024,
-            )?;
+            let path = staged.join("index/ng/-g").join(name);
             ensure!(
-                hex::encode(Sha256::digest(&archive)) == *checksum,
-                "The registry staged another {name} archive"
+                path.canonicalize()
+                    .with_context(|| format!("Missing index {}", path.display()))?
+                    == path,
+                "Redirected staging index for {name}"
             );
-            let raw = read_member(&staged.join("index/ng/-g").join(name), 1024 * 1024)?;
+            let raw = bounded_bytes(&path, INDEX_LIMIT)?;
             let mut selected = None;
             for line in str::from_utf8(&raw)?.lines() {
                 let row: StagedPackage = decode(line.as_bytes())
@@ -296,7 +301,8 @@ impl Archives {
                     );
                 }
             }
-            let mut row = selected.context("Missing staged version")?;
+            let mut row =
+                selected.with_context(|| format!("Missing staged {name} {}", self.version))?;
             ensure!(
                 row.cksum == *checksum
                     && row.features.is_empty()
@@ -317,21 +323,68 @@ impl Archives {
             // Preserve the sorted-key sparse wire encoding, including the final newline.
             let mut index = serde_json::to_vec(&json!(&row))?;
             index.push(b'\n');
+            ensure!(
+                index.len() as u64 <= INDEX_LIMIT,
+                "Oversized staged response for {name}"
+            );
+            indexes.insert(
+                name,
+                Index {
+                    original: hex::encode(Sha256::digest(&raw)),
+                    response: index,
+                },
+            );
+            let crate_path = staged.join(format!("{name}-{}.crate", self.version));
+            transfer(&crate_path, checksum, None)
+                .with_context(|| format!("Verify {}", crate_path.display()))?;
+        }
+        Ok(Staged {
+            archives: self,
+            indexes,
+        })
+    }
+}
+
+impl Staged {
+    /// Reopen writable inputs at the actual handoff and again after retirement.
+    fn snapshot(&self, directory: Option<&Path>, client: Client) -> AnyhowResult<Registry<'_>> {
+        self.archives.recheck()?;
+        let staged = self.archives.directory.join("tmp-registry");
+        let mut packages = Vec::with_capacity(PACKAGES.len());
+        for name in PACKAGES {
+            let checksum = self
+                .archives
+                .checksums
+                .get(name)
+                .context("Missing public checksum")?;
+            let index = self
+                .indexes
+                .get(name)
+                .context("Missing authenticated index")?;
+            let path = staged.join("index/ng/-g").join(name);
+            ensure!(
+                path.canonicalize()? == path
+                    && regular_digest(&path, INDEX_LIMIT)? == index.original,
+                "Staging index changed for {name}"
+            );
+            let archive = staged.join(format!("{name}-{}.crate", self.archives.version));
+            let copy = directory
+                .map(|work| File::create_new(work.join(format!("{name}.crate"))))
+                .transpose()?;
+            transfer(&archive, checksum, copy)?;
+            if let Some(work) = directory {
+                let mut out = File::create_new(work.join(format!("{name}.index")))?;
+                out.write_all(&index.response)?;
+                out.sync_all()?;
+            }
             packages.push(PackageEntry {
                 name: name.to_owned(),
-                index: hex::encode(Sha256::digest(&index)),
+                index: hex::encode(Sha256::digest(&index.response)),
                 archive: checksum.clone(),
             });
-            if let Some(work) = directory {
-                for (suffix, bytes) in [("index", &index), ("crate", &archive)] {
-                    let mut out = File::create_new(work.join(format!("{name}.{suffix}")))?;
-                    out.write_all(bytes)?;
-                    out.sync_all()?;
-                }
-            }
         }
         Ok(Registry {
-            version: &self.version,
+            version: &self.archives.version,
             host: client.address(),
             packages,
         })
@@ -393,7 +446,7 @@ impl Archives {
         terminal.confirmed_exit(Path::new("service"), ExitPolicy::Service)?;
         let (log, _) = terminal.original_logs(&work.join("service"))?;
         let report: Transfers = read_json(&log.path)?;
-        report.check(self.version.as_str(), count)?;
+        report.check(self.archives.version.as_str(), count)?;
         ensure!(
             report.pid == ready.pid
                 && report.port == ready.port

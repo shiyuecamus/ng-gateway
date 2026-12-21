@@ -92,7 +92,7 @@ fn sample(root: &Path) -> AnyhowResult<(Value, Value)> {
         "cargo_lock":"b".repeat(64),"checkout":{"host":{"head":head,"source_sha256":expected["materialized_sha256"]},"ui":{"head":link,"source_sha256":expected["ui_checkout"]["source_sha256"]}}});
     let mut report = expected.clone();
     report["suite"] = json!("engineering");
-    report["schema_version"] = json!(qualification::VERSION);
+    report["schema_version"] = json!(Scope::Engineering.version());
     let mut units = json!({});
     let mut count = 0usize;
     let mut commands = Vec::new();
@@ -108,8 +108,15 @@ fn sample(root: &Path) -> AnyhowResult<(Value, Value)> {
     ] {
         let mut row = json!({"command":gate.command(),"state":"PASSED","exit_code":0,"owner":gate.name(),"scope":gate.scope(),"source_sha256":expected["source_sha256"],"release_sha256":"9".repeat(64),"verifier_sha256":sha,"coverage":"complete",
             "report_sha256":fingerprint(&json!(gate.command()))?,"claims":{"sources":bindings::claims(gate.owner()).keys().collect::<Vec<_>>(),
-            "rules":if gate==Gate::Audit {json!(bindings::rules())}else{json!([])},
+            "rules":if gate==Gate::Audit {json!(bindings::RULES)}else{json!([])},
             "invariants":if gate==Gate::System{json!(bindings::invariants())}else{json!([])}}});
+        if matches!(gate, Gate::Architecture | Gate::Audit) {
+            for id in ["FD004", "FD005", "RS007"] {
+                row["rule_reviews"][id] = json!({"selected_inspection":true,"cases_qualified":true,
+                    "authored_rows":{"hard":0,"review":0},"other_producer_rows":{"hard":0,"review":0},
+                    "verified_native_sites":if id=="RS007"{7}else{0}});
+            }
+        }
         if let Some(suite) = suite {
             let mut observations = Vec::new();
             for case in cases::registered(suite) {
@@ -437,9 +444,88 @@ fn recomputed_wrapper_cannot_certify_a_different_engineering_inventory() -> Anyh
         Ok(())
     };
     check(&report, true, "Complete current engineering report")?;
+    let mut admitted = Vec::new();
+    for (field, replacement) in [
+        ("/1/rule_reviews/RS007/authored_rows/hard", Some(json!(1))),
+        ("/1/rule_reviews/RS007/cases_qualified", Some(json!(false))),
+        (
+            "/1/rule_reviews/FD005/selected_inspection",
+            Some(json!(false)),
+        ),
+        (
+            "/1/rule_reviews/FD005/other_producer_rows/review",
+            Some(json!(1)),
+        ),
+        (
+            "/1/rule_reviews/RS007/verified_native_sites",
+            Some(json!(8)),
+        ),
+        (
+            "/0/rule_reviews/FD004/verified_native_sites",
+            Some(json!(1)),
+        ),
+        ("/1/rule_reviews/FD004", None),
+        ("/1/rule_reviews", None),
+        (
+            "/0/rule_reviews/RS007/other_producer_rows",
+            Some(json!([0, 0])),
+        ),
+        ("/0/rule_reviews/RS007/cases_qualified", None),
+        (
+            "/0/rule_reviews/FD005/selected_inspection",
+            Some(json!(null)),
+        ),
+    ] {
+        let mut altered = report.clone();
+        let commands = &mut altered["commands"];
+        if let Some(value) = replacement {
+            *commands.pointer_mut(field).context("Unknown rule review")? = value;
+        } else {
+            let (path, name) = field.rsplit_once('/').context("Missing review field")?;
+            commands
+                .pointer_mut(path)
+                .and_then(Value::as_object_mut)
+                .and_then(|m| m.remove(name))
+                .context("No review to remove")?;
+        }
+        for index in [0, 1] {
+            let row = &altered["commands"][index];
+            let owner = row["owner"]
+                .as_str()
+                .context("Missing review owner")?
+                .to_owned();
+            let commitment = fingerprint(&json!([
+                owner,
+                256,
+                row["report_sha256"],
+                fingerprint(row)?
+            ]))?;
+            altered["gate_originals"][owner]["commitment"] = json!(commitment);
+        }
+        if qualification::verify(
+            &root,
+            &altered,
+            &identity["engineering"],
+            Scope::Engineering,
+        )
+        .is_ok()
+        {
+            admitted.push(field);
+        } else {
+            check(&altered, false, field)?;
+        }
+    }
+    assert!(
+        admitted.is_empty(),
+        "Accepted resealed rule reviews: {admitted:?}"
+    );
     for (case, path, replacement) in [
         ("foreign binding", "/commands/0/source_bindings/default/resolved/ng-gateway-sdk~1src~1southward~1codec.rs/1/root",json!("other/src/lib.rs")),
         ("missing call", "/commands/0/source_bindings/tests/resolved/ng-gateway-xtask~1src~1verify~1mod.rs",json!([])),
+        ("foreign system completion", "/commands/0/source_bindings/default/resolved/ng-gateway-xtask~1src~1verify~1cases~1mod.rs/3/root",json!("same-name/src/lib.rs")),
+        ("reused measurement", "/commands/0/source_bindings/tests/resolved/ng-gateway-xtask~1src~1verify~1cases~1mod.rs/3",report["commands"][0]["source_bindings"]["tests"]["resolved"]["ng-gateway-xtask/src/verify/cases/mod.rs"][2].clone()),
+        ("replaced check binding", "/commands/0/source_bindings/default/resolved/ng-gateway-xtask~1src~1verify~1mod.rs/4/binding/start",json!(1)),
+        ("substituted System", "/commands/0/source_bindings/default/resolved/ng-gateway-xtask~1src~1verify~1cases~1mod.rs/4/symbol",json!("another::Gate::System")),
         ("replaced dispatch", "/commands/0/source_bindings/tests/resolved/ng-gateway-xtask~1src~1verify~1mod.rs/2/symbol",json!("verify::different::run")),
         ("replaced span", "/commands/0/source_bindings/default/resolved/ng-gateway-sdk~1src~1southward~1codec.rs/1/span/start",json!(1)),
         ("reused input", "/commands/0/source_bindings/tests/inference_sha256", report["semantic_scopes"]["inference_sha256"].clone()),

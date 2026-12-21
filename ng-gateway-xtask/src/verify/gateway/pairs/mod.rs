@@ -9,12 +9,14 @@ use super::{
     reference::{Scope, Shape},
     Role, SECOND,
 };
-use crate::verify::{evidence::read_json, Comparison};
+use crate::verify::evidence::read_json;
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{cmp::Ordering, fs, path::Path};
 use toml_edit::DocumentMut;
+
+mod limited;
 
 /// The approved coordinate selects the counters. Current fixed input always
 /// requires real confirmations. Only the frozen read-only importer can supply
@@ -719,94 +721,6 @@ fn lifecycle(method: &Value, candidate: Option<Rate>) -> AnyhowResult<Guard> {
         minimum_candidate_points_per_second: reference.times(MINIMUM_PERCENT)?.value() / 100.0,
         meets_minimum,
     })
-}
-
-pub(super) fn limited(
-    suite: Comparison,
-    shape: Shape,
-    rounds: &[Value],
-    limit: &Value,
-) -> AnyhowResult<Value> {
-    let expected = match (shape.points, shape.changed) {
-        (10000, 1) => 3,
-        (100000, 1) => 1,
-        (100000, 100) => 0,
-        _ => anyhow::bail!("Unapproved candidate-only coordinate"),
-    };
-    ensure!(
-        matches!(suite, Comparison::Foundation | Comparison::Lifecycle)
-            && shape.scope == Scope::FixedDirty
-            && rounds.len() == PAIRS
-            && limit["original_valid_pairs"] == expected
-            && limit["points"] == shape.points
-            && limit["changed"] == shape.changed,
-        "Historical limitation is not applicable"
-    );
-    let mut valid = Vec::new();
-    for (i, round) in rounds.iter().enumerate() {
-        ensure!(
-            round["round"] == i + 1
-                && round["order"] == json!(["candidate"])
-                && round["results"]
-                    .as_object()
-                    .is_some_and(|items| items.len() == 1 && items.contains_key("candidate")),
-            "Unexpected candidate-only ordering"
-        );
-        let actual = &round["results"]["candidate"];
-        if temperature(actual, false).is_some() {
-            valid.push(actual);
-        }
-    }
-    let mut summary = Value::Null;
-    if !valid.is_empty() {
-        summary = json!({});
-        for (key, field) in [
-            ("committed_points_per_second", "accepted_points"),
-            ("mqtt_confirmed_points_per_second", "confirmed_dirty_points"),
-            ("subsequent_value_replacements", "superseded_ids"),
-            ("ending_rss_bytes", "rss_bytes"),
-            ("ending_threads", "threads"),
-            ("ending_file_descriptors", "open_file_descriptors"),
-        ] {
-            let mut values = Vec::new();
-            for row in &valid {
-                let value = match field {
-                    "accepted_points" | "confirmed_dirty_points" => {
-                        Rate::sample(&row[field], &row["window_ns"])?
-                    }
-                    "superseded_ids" => {
-                        let n = if let Some(rows) = row[field].as_array() {
-                            rows.len() as u64
-                        } else {
-                            row["replacement_count"]
-                                .as_u64()
-                                .context("No replacement count")?
-                        };
-                        Rate::sample(&json!(n), &json!(1))?
-                    }
-                    _ => Rate::sample(&row["resources"]["end"][field], &json!(1))?,
-                };
-                values.push(value);
-            }
-            let center = Rate::median(values)?;
-            summary[key] = if field.ends_with("points") {
-                json!(center.times(SECOND)?.value())
-            } else if center.amount.is_multiple_of(center.duration) {
-                json!(center.amount / center.duration)
-            } else {
-                json!(center.value())
-            };
-        }
-    }
-    let mut subset = limit["original_pair_subset"].clone();
-    ensure!(subset.is_object(), "No historical subset");
-    subset["valid_pairs"] = json!(expected);
-    Ok(
-        json!({"baseline_status":"limited","original_valid_pairs":expected,"thermally_matched_pairs":expected,
-        "original_failure":limit["original_failure"],"original_pair_subset":subset,"throughput_ratio":null,
-        "confirmed_throughput_ratio":null,"successful_candidate_rounds":valid.len(),
-        "candidate_medians":summary,"complete":valid.len()==rounds.len()&&valid.len()>=PAIRS}),
-    )
 }
 
 #[cfg(test)]

@@ -62,6 +62,7 @@ enum Kind {
     Type,
     Value,
     Path,
+    Local,
     Call,
     Method,
 }
@@ -74,14 +75,57 @@ struct Fact {
     symbol: String,
     #[serde(deserialize_with = "Option::deserialize")]
     span: Option<Span>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    binding: Option<Span>,
+}
+
+/// A physical HIR query and the independent obligations that require its answer.
+/// Only the query is sent to the analyzer, never the approved destination.
+struct Request {
+    expected: Fact,
+    roles: Vec<&'static str>,
 }
 
 impl Fact {
+    /// A source file and compilation mode already delimit this small, ordered batch.
+    fn register(self, role: &'static str, requests: &mut Vec<Request>) -> AnyhowResult<()> {
+        let existing = requests.iter_mut().find(|request| {
+            let other = &request.expected;
+            self.kind == other.kind
+                && match self.kind {
+                    Kind::Module => true,
+                    Kind::Type | Kind::Value => {
+                        self.symbol.rsplit("::").next() == other.symbol.rsplit("::").next()
+                    }
+                    Kind::Path | Kind::Local | Kind::Call | Kind::Method => self.span == other.span,
+                }
+        });
+        if let Some(request) = existing {
+            ensure!(
+                request.expected == self,
+                "Conflicting targets for {role} and {:?}: {} vs {}",
+                request.roles,
+                self.symbol,
+                request.expected.symbol
+            );
+            if !request.roles.contains(&role) {
+                request.roles.push(role);
+            }
+        } else {
+            requests.push(Request {
+                expected: self,
+                roles: vec![role],
+            });
+        }
+        Ok(())
+    }
+
     fn request(&self) -> Value {
         match self.kind {
             Kind::Module => json!({"kind":"module_contexts"}),
             Kind::Type | Kind::Value => json!({"kind":"resolve_module_binding",
                 "name": self.symbol.rsplit("::").next()}),
+            Kind::Local => json!({"kind":"resolve_local","span":self.span,"binding":self.binding}),
             Kind::Path => json!({"kind":"resolve_path","span":self.span}),
             Kind::Call => json!({"kind":"resolve_call","span":self.span}),
             Kind::Method => json!({"kind":"resolve_method","span":self.span}),
@@ -92,7 +136,7 @@ impl Fact {
 /// The approved roles and current source positions are fixed before observing any response.
 #[derive(Default)]
 pub(crate) struct Selection {
-    files: BTreeMap<&'static str, Vec<Fact>>,
+    files: BTreeMap<&'static str, Vec<Request>>,
 }
 
 impl Selection {
@@ -118,11 +162,9 @@ impl Selection {
                 continue;
             }
             let source = str::from_utf8(&bytes)?;
-            let mut facts = syntax::select(file, source, &anchors)
+            let facts = syntax::select(file, source, &anchors)
                 .with_context(|| format!("Select source responsibilities in {file}"))?;
             if !facts.is_empty() {
-                // T05 and T54 deliberately share a single declaration.
-                facts.dedup();
                 plan.files.insert(file, facts);
             }
         }
@@ -139,7 +181,10 @@ impl Selection {
             .files
             .iter()
             .map(|(file, checks)| {
-                let queries = checks.iter().map(Fact::request).collect::<Vec<_>>();
+                let queries = checks
+                    .iter()
+                    .map(|query| query.expected.request())
+                    .collect::<Vec<_>>();
                 json!({"file":file,"queries":queries})
             })
             .collect::<Vec<_>>();
@@ -158,37 +203,31 @@ impl Selection {
         receipt.require_source(Path::new("ng-gateway-xtask/src/verify/bindings.rs"))?;
         let core = standard_library_source(root)?.join("core/src/lib.rs");
         let mut resolved = BTreeMap::new();
-        for file in receipt.files {
-            let name = file.file.to_str().context("Invalid source file")?;
-            let expected = self
-                .files
-                .get(name)
-                .with_context(|| format!("Unexpected source {name}"))?;
+        ensure!(
+            receipt.files.len() == self.files.len(),
+            "Missing or extra compiled source responsibilities"
+        );
+        for ((&name, expected), file) in self.files.iter().zip(receipt.files) {
             ensure!(
-                expected.len() == file.results.len(),
-                "Missing or extra source queries in {name}"
+                file.file == Path::new(name) && expected.len() == file.results.len(),
+                "Misplaced file or wrong number of source queries for {name}"
             );
             let mut observations = Vec::with_capacity(expected.len());
-            for (result, wanted) in file.results.into_iter().zip(expected) {
-                let found = result
-                    .observe(root, &core, wanted.kind)
-                    .with_context(|| format!("Resolve {} in {name}", wanted.symbol))?;
+            for (result, query) in file.results.into_iter().zip(expected) {
+                let wanted = &query.expected;
+                let found = result.observe(root, &core, wanted.kind).with_context(|| {
+                    format!("Resolve {} in {name} for {:?}", wanted.symbol, query.roles)
+                })?;
                 ensure!(
                     &found == wanted,
-                    "Wrong definition, owner or span for {} in {name}",
-                    wanted.symbol
+                    "Wrong definition, owner or span for {} in {name} for {:?}",
+                    wanted.symbol,
+                    query.roles
                 );
                 observations.push(found);
             }
-            ensure!(
-                resolved.insert(name.to_owned(), observations).is_none(),
-                "Duplicate source report"
-            );
+            resolved.insert(name.to_owned(), observations);
         }
-        ensure!(
-            resolved.len() == self.files.len(),
-            "Missing compiled source responsibilities"
-        );
         let identity = assembly.identity().context("Unbound source inference")?;
         Ok(Some(Proof {
             receipt_sha256: receipt.sha256,
@@ -209,10 +248,21 @@ impl Selection {
             "Wrong inference or source inventory"
         );
         for (file, expected) in &self.files {
+            let answers = proof
+                .resolved
+                .get(*file)
+                .with_context(|| format!("Missing compiled source {file}"))?;
             ensure!(
-                proof.resolved.get(*file) == Some(expected),
-                "Incorrect compiled source responsibility for {file}"
+                answers.len() == expected.len(),
+                "Wrong compiled query count for {file}"
             );
+            for (answer, request) in answers.iter().zip(expected) {
+                ensure!(
+                    *answer == request.expected,
+                    "Incorrect compiled source responsibility for {file} {:?}",
+                    request.roles
+                );
+            }
         }
         Ok(())
     }
@@ -257,6 +307,12 @@ enum Resolution {
         name: String,
         contexts: [Module; 1],
     },
+    ResolvedLocal {
+        span: Span,
+        binding: Span,
+        crate_root: PathBuf,
+        name: String,
+    },
     ResolvedPath {
         span: Span,
         crate_root: PathBuf,
@@ -276,7 +332,17 @@ enum Resolution {
 
 impl Resolution {
     fn observe(self, root: &Path, core: &Path, expected: Kind) -> AnyhowResult<Fact> {
+        let mut binding = None;
         let (kind, owner, symbol, span) = match self {
+            Self::ResolvedLocal {
+                span,
+                binding: origin,
+                crate_root,
+                name,
+            } => {
+                binding = Some(origin);
+                (Kind::Local, crate_root, name, Some(span))
+            }
             Self::ModuleContexts {
                 contexts: [context],
             } => (
@@ -345,6 +411,7 @@ impl Resolution {
             root: relative.to_owned(),
             symbol,
             span,
+            binding,
         })
     }
 }

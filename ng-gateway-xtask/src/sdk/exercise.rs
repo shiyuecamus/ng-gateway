@@ -27,17 +27,26 @@ impl Verification {
     pub(super) fn qualify(
         &self,
         root: &Path,
-        archives: &Archives,
+        archives: Archives,
         contract: &Contract,
         run: &RunContext,
     ) -> AnyhowResult<()> {
-        self.archives(archives)?;
+        self.archives(&archives)?;
         let output = path::absolute(&self.output)?;
         ensure!(!output.try_exists()?, "An SDK result already exists");
         let selected = self.selection();
-        let staged = self.local_archive.is_some();
+        let local;
+        let (archives, source) = if self.local_archive.is_some() {
+            local = archives
+                .stage()
+                .context("Verify Cargo tmp-registry for local SDK consumption")?;
+            (&local.archives, Some(&local))
+        } else {
+            (&archives, None)
+        };
+        let staged = source.is_some();
         let identity = checkout::current(root)?;
-        let modbus = Program::open(&self.modbus_peer)?;
+        let modbus = Program::open(&self.modbus_peer).context("Inspect SDK Modbus peer")?;
         let scratch = TempBuilder::new().prefix("ng-sdk-consumption-").tempdir()?;
         let work = scratch.path().canonicalize()?;
         ensure!(
@@ -84,7 +93,7 @@ impl Verification {
                     first.raw_index == compiler.raw_index && builds.get(arch).is_none(),
                     "Replaced or repeated compiler descriptor"
                 );
-                let (results, registry) = site.consume(&work.join(arch), compiler, staged)?;
+                let (results, registry) = site.consume(&work.join(arch), compiler, source)?;
                 builds[arch] = results;
                 if let Some(data) = registry {
                     registries[arch] = data;

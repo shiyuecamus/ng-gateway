@@ -2,8 +2,9 @@
 use super::{
     abi::digest,
     cargo,
-    evidence::{read_json, valid_hash},
+    evidence::{valid_hash, ObservedInput, Transcript},
     execution,
+    receipts::SUMMARY_LIMIT,
     terminal::TerminalState,
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
@@ -30,7 +31,7 @@ pub(super) fn source_hash(observed: &Value) -> AnyhowResult<String> {
             present.insert(name, hash);
         }
     }
-    Ok(hex::encode(Sha256::digest(serde_json::to_vec(&present)?)))
+    Transcript::compact(&present)
 }
 
 fn verify_sources(manifest: &Value, observed: &Value) -> AnyhowResult<()> {
@@ -60,15 +61,15 @@ fn terminal_proof(directory: &Path, manifest: &Value, events: &Path) -> AnyhowRe
     let state_path = directory.join("cargo-terminal.json");
     let stdout = directory.join("cargo-test.stdout");
     let stderr = directory.join("cargo-test.stderr");
-    let record: Value = read_json(&record_path)?;
-    let state: Value = read_json(&state_path)?;
+    let (record, test_original) = ObservedInput::json(&record_path, SUMMARY_LIMIT)?;
+    let (state, command_original) = ObservedInput::json(&state_path, SUMMARY_LIMIT)?;
     let products = directory.join("artifacts");
     ensure!(
-        manifest["workspace_tests_sha256"] == digest(&record_path)?
+        manifest["workspace_tests_sha256"] == test_original.sha256
             && record["schema_version"] == 1
             && record["source_sha256"] == manifest["source_sha256"]
             && record["build_finished_success"] == true
-            && record["cargo_terminal_sha256"] == digest(&state_path)?
+            && record["cargo_terminal_sha256"] == command_original.sha256
             && record["command_state"] == state["state"]
             && record["command_exit_code"] == state["exit_code"],
         "Workspace test run record changed"

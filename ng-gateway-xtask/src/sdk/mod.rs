@@ -66,7 +66,7 @@ impl Action {
             return request.run(&root, &run);
         }
         let root = workspace_root()?;
-        let (contract, graph) = contract::check(&root, &run)?;
+        let (contract, graph) = contract::check(&root, &run, false)?;
         if matches!(self, Self::Check) {
             return Ok(());
         }
@@ -93,8 +93,8 @@ impl Action {
         let archives = Archives::open(&root, &packages, &revision, &contract, &graph)?;
         scratch.close()?;
         match self {
-            Self::Stage(stage) => stage.run(&root, &archives, &contract, &run),
-            Self::Verify(verify) => verify.qualify(&root, &archives, &contract, &run),
+            Self::Stage(stage) => stage.run(&root, &archives.stage()?, &contract, &run),
+            Self::Verify(verify) => verify.qualify(&root, archives, &contract, &run),
             Self::Check | Self::Publish(_) => {
                 anyhow::bail!("No SDK archive action")
             }

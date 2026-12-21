@@ -128,7 +128,7 @@ impl Job {
         match self {
             Self::Engineering => {
                 matches!(Scope::deserialize(&data["suite"]), Ok(Scope::Engineering))
-                    && data["schema_version"] == qualification::VERSION
+                    && data["schema_version"] == Scope::Engineering.version()
                     && selected["engineering"].as_object().is_some_and(|inputs| {
                         !inputs.is_empty()
                             && inputs
@@ -1174,7 +1174,8 @@ mod tests {
         verify::{
             execution::{CommandSpec, RunContext},
             gateway::{driver, windows::binding},
-            qualification, receipts, Comparison,
+            qualification::Scope,
+            receipts, Comparison,
         },
         workspace_root,
     };
@@ -1240,7 +1241,7 @@ mod tests {
         receipts::terminal(&file, &previous)?;
         assert_eq!(replaced.read()?, previous);
         let new = select()?;
-        let failed = json!({"schema_version":qualification::VERSION,"suite":"engineering","source_sha256":"a".repeat(64),
+        let failed = json!({"schema_version":Scope::Engineering.version(),"suite":"engineering","source_sha256":"a".repeat(64),
             "commands":[{"coverage":"incomplete","state":"UNVERIFIED","exit_code":null,"detail":"diagnostic"}]});
         receipts::terminal(&file, &failed)?;
         let retained = new.read()?;

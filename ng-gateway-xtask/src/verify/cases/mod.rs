@@ -620,7 +620,7 @@ pub(super) fn gate(
     release: &ReleaseSet,
     run: &RunContext,
 ) -> AnyhowResult<Value> {
-    let (suite, mut report) = match gate {
+    system::complete_cases(match gate {
         Gate::Config => return config::measure(root, dir, release, run),
         Gate::Contracts => (
             Suite::Contracts,
@@ -632,15 +632,7 @@ pub(super) fn gate(
             foundation_gate::measure(root, dir, release, run)?,
         ),
         _ => anyhow::bail!("Unknown registered case owner"),
-    };
-    let remaining = system::evaluate(suite, &report, None)?;
-    report["coverage"] = json!(if remaining.is_empty() {
-        Coverage::Complete
-    } else {
-        Coverage::Incomplete
-    });
-    report["remaining"] = Value::Array(remaining);
-    Ok(report)
+    })
 }
 
 /// Select only the required programs for a standalone gate.

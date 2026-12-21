@@ -6,14 +6,16 @@ use super::{
 };
 use crate::verify::{
     abi::digest,
-    evidence::{read_json, valid_hash},
+    evidence::{read_json, valid_hash, Fingerprint},
     gateway::{
         assembly::{Assembly, Graph, Product},
         matrix::Coordinate,
+        observation::{Resources, Span},
+        review::Build,
         trials::{self, count, Physical},
         windows::{self, Windows},
         workbook::{Batch, Input},
-        Role, HOLDING_REGISTERS_PER_READ,
+        Role, HOLDING_REGISTERS_PER_READ, MEASUREMENT_NS,
     },
     kafka::partitions::{self, Topics},
     system::{live::SystemRun, Revision},
@@ -25,6 +27,7 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    num::NonZeroU64,
     path::Path,
     thread,
     time::Duration,
@@ -259,7 +262,7 @@ impl Round<'_> {
         );
         let resources = read("process-resources.json")?;
         verify_resources(&resources, &read("resident-owners.json")?)?;
-        let publications = publications(role, &sample)?;
+        let publications = publications(role, &sample, self.points, &cuts, offsets, pause)?;
         sample["physical_coverage"] = scans.coverage(publications)?;
         sample["state"] = json!("PASSED");
         sample["exit_code"] = json!(0);
@@ -295,6 +298,10 @@ pub(in crate::verify) fn verify_revisions(revisions: &Value) -> AnyhowResult<()>
         anyhow::bail!("Expected the installed mapping before and after the route switch")
     };
     let applied = |row: &Value| {
+        ensure!(
+            row.as_object().is_some_and(|fields| fields.len() == 3),
+            "Unexpected application revision record"
+        );
         Revision::active(
             &row["configurationState"],
             &row["desiredRevision"],
@@ -309,20 +316,8 @@ pub(in crate::verify) fn verify_revisions(revisions: &Value) -> AnyhowResult<()>
 }
 
 fn verify_resources(resources: &Value, residency: &Value) -> AnyhowResult<()> {
-    let start = &resources["start"];
-    let end = &resources["end"];
-    ensure!(
-        count(&start["monotonic_ns"])? < count(&end["monotonic_ns"])?
-            && start["cpu_time_ns"]
-                .as_u64()
-                .zip(end["cpu_time_ns"].as_u64())
-                .is_some_and(|(a, b)| a <= b),
-        "Missing actual Gateway process samples"
-    );
+    Resources::deserialize(resources)?.verify_span(Span::Measured(MEASUREMENT_NS))?;
     for side in ["start", "end"] {
-        for key in ["rss_bytes", "threads", "open_file_descriptors"] {
-            positive(&resources[side], key)?;
-        }
         let row = &residency[side];
         ensure!(
             count(&row["native"]["images"]["used"])? >= 2
@@ -334,8 +329,129 @@ fn verify_resources(resources: &Value, residency: &Value) -> AnyhowResult<()> {
     Ok(())
 }
 
-/// Review the independent cutoffs and broker acknowledgements for both steady
-/// and interrupted mapping. A boundary belongs to only one physical route.
+/// A compact receipt still has to account for every physical publication once.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PhysicalCoverage {
+    complete_scans: NonZeroU64,
+    reads: NonZeroU64,
+    physical_observations: NonZeroU64,
+}
+
+/// Only the measured counters and trace identities are scored. The optional
+/// replacement examples are diagnostics, never a substitute for an ACK.
+#[derive(Deserialize)]
+struct Route<'a> {
+    published_points: u64,
+    broker_physical_points: u64,
+    broker_retained_points: u64,
+    superseded_at_source: u64,
+    superseded_in_ledger: u64,
+    physical_publications: NonZeroU64,
+    complete_publications: NonZeroU64,
+    final_points: u32,
+    final_source_version: NonZeroU64,
+    final_source_timestamp_ms: u64,
+    #[serde(borrow, rename = "final_readback_sha256")]
+    _terminal: Fingerprint<'a>,
+    #[serde(borrow, rename = "replacement_sha256")]
+    _replacements: Fingerprint<'a>,
+}
+
+impl Route<'_> {
+    fn verify(&self, points: u32, cut: &RangeCut, stalled: bool) -> AnyhowResult<u64> {
+        let published = self.physical_publications.get();
+        let complete = self.complete_publications.get();
+        // Every publish in a route has the same source owner. Its positive versions
+        // strictly increase, but may skip. A partial publication misses at least one point.
+        ensure!(
+            points > 0 && complete <= published && self.final_source_version.get() >= published,
+            "Impossible publication count or source version"
+        );
+        let width = u128::from(points);
+        let minimum = u128::from(complete) * width;
+        let maximum = minimum + u128::from(published - complete) * (width - 1);
+        let replaced =
+            u128::from(self.superseded_at_source) + u128::from(self.superseded_in_ledger);
+        let delivered =
+            u128::from(self.broker_physical_points) + u128::from(self.broker_retained_points);
+        ensure!(
+            self.final_points == points
+                && self.final_source_timestamp_ms == cut.confirmed_timestamp_ms
+                && u128::from(published) * width == u128::from(self.published_points)
+                && (minimum..=maximum).contains(&u128::from(self.broker_physical_points))
+                && (!stalled || replaced > 0)
+                && delivered > 0
+                && delivered + replaced == u128::from(self.published_points),
+            "Incomplete or duplicated physical delivery accounting"
+        );
+        Ok(published)
+    }
+}
+
+fn publications(
+    role: Role,
+    sample: &Value,
+    points: u32,
+    cuts: &BTreeMap<String, RangeCut>,
+    offsets: [usize; 2],
+    pause: Option<&Witness>,
+) -> AnyhowResult<u64> {
+    match role {
+        Role::Baseline => {
+            ensure!(
+                sample["compilation_source"] == "encoder"
+                    && sample.get("delivery_coverage").is_none()
+                    && pause.is_none(),
+                "Unexpected activation or recovery on the reference encoder"
+            );
+            let records = BTreeMap::<&str, NonZeroU64>::deserialize(&sample["physical_records"])?;
+            ensure!(
+                records.keys().copied().eq(ROUTES),
+                "Unexpected encoder route"
+            );
+            records
+                .values()
+                .try_fold(count(&sample["newer_retained_observations"])?, |sum, n| {
+                    sum.checked_add(n.get())
+                        .context("Too many physical publications")
+                })
+        }
+        Role::Candidate => {
+            let delivery = &sample["delivery_coverage"];
+            let routes = delivery["routes"]
+                .as_object()
+                .context("Missing named delivery routes")?;
+            let fragments = usize::deserialize(&delivery["broker_fragments"])?;
+            ensure!(
+                sample["compilation_source"] == "activation"
+                    && offsets[0].checked_add(offsets[1]) == Some(fragments)
+                    && routes.len() == cuts.len(),
+                "Invalid activation or broker offsets"
+            );
+            if let Some(witness) = pause {
+                witness.verify_switch(offsets[0], &cuts["a"])?;
+            }
+            let mut total = 0u64;
+            // The independently verified physical cuts fix the exact route inventory.
+            for (route, cut) in cuts {
+                let raw = routes
+                    .get(route)
+                    .filter(|v| v.is_object())
+                    .with_context(|| format!("Missing delivery record on {route}"))?;
+                let n = Route::deserialize(raw)?
+                    .verify(points, cut, pause.is_some() && route == "a")
+                    .with_context(|| format!("Unmatched final physical observation on {route}"))?;
+                total = total
+                    .checked_add(n)
+                    .context("Too many physical publications")?;
+            }
+            Ok(total)
+        }
+    }
+}
+
+/// Review independent cutoffs and broker acknowledgements for steady and interrupted mapping.
 pub(in crate::verify::gateway) fn verify_window(
     sample: &Value,
     points: u32,
@@ -346,122 +462,61 @@ pub(in crate::verify::gateway) fn verify_window(
         &sample["broker_image"],
         &sample["offsets"],
     )?;
-    let coverage = &sample["physical_coverage"];
-    let expected = match role {
-        Role::Baseline => "encoder",
-        Role::Candidate => "activation",
-    };
     ensure!(
-        sample["compilation_source"] == expected,
-        "Wrong mapping compilation owner"
+        sample["physical_coverage"].is_object() && sample.get("pause").is_none_or(Value::is_object),
+        "Expected named physical coverage and pause records"
     );
-    let observed = publications(role, sample)?;
+    let coverage = PhysicalCoverage::deserialize(&sample["physical_coverage"])?;
     let cuts = RangeCut::both(&sample["input_fences"])?;
+    let pause = sample.get("pause").map(Witness::deserialize).transpose()?;
+    let observed = publications(role, sample, points, &cuts, offsets, pause.as_ref())?;
     verify_revisions(&sample["revisions"])?;
-    let complete = positive(coverage, "complete_scans")?;
     let requests = u64::from(points.div_ceil(HOLDING_REGISTERS_PER_READ));
-    let reads = positive(coverage, "reads")?;
+    let reads = coverage.reads.get();
     ensure!(
         valid_hash(&sample["observed_revisions_sha256"])
             && requests > 0
-            && observed > 0
-            && complete >= observed
-            && complete
+            && coverage.complete_scans.get() >= observed
+            && coverage
+                .complete_scans
+                .get()
                 .checked_mul(requests)
                 .is_some_and(|minimum| minimum <= reads)
-            && coverage["physical_observations"] == observed
+            && coverage.physical_observations.get() == observed
             && cuts["b"].last_read as u64 == reads,
         "Insufficient physical support for mapped publications"
     );
-    for (name, cut) in &cuts {
+    for (name, cut) in cuts {
         let reserved = cut.last_read - cut.first_read + 1;
         ensure!(
             (requests..=u64::from(points)).contains(&(reserved as u64)),
             "Invalid final FC03 scan for {name}"
         );
     }
-    match role {
-        Role::Baseline => {
-            ensure!(
-                sample.get("delivery_coverage").is_none(),
-                "Unrelated baseline mapping lineage"
-            );
-        }
-        Role::Candidate => {
-            let delivery = &sample["delivery_coverage"];
-            ensure!(
-                delivery["broker_fragments"] == offsets.iter().sum::<usize>()
-                    && delivery["routes"]
-                        .as_object()
-                        .is_some_and(|routes| routes.len() == cuts.len()),
-                "Invalid activation or broker offset"
-            );
-            for (name, cut) in &cuts {
-                let route = &delivery["routes"][name];
-                ensure!(
-                    route["final_source_timestamp_ms"] == cut.confirmed_timestamp_ms
-                        && route["final_points"] == points
-                        && positive(route, "complete_publications")?
-                            <= positive(route, "physical_publications")?,
-                    "Unmatched final physical observation"
-                );
-            }
-        }
-    }
     Ok(())
 }
 
 pub(in crate::verify) fn verify_recovery(sample: &Value) -> AnyhowResult<()> {
-    let proof = &sample["window_proof"];
+    ensure!(
+        sample["pause"].is_object(),
+        "Missing interrupted mapping evidence"
+    );
     Windows::default().sample(
         Coordinate::Mapping(RECOVERY_POINTS),
         Role::Candidate,
         sample,
     )?;
+    let proof = &sample["window_proof"];
+    let terminal = Fingerprint::try_from(&proof["terminal_sha256"])?;
+    let mut terminals = BTreeSet::from([<&str>::from(terminal).to_owned()]);
     let build = &sample["build"];
-    let operator = &sample["pause"];
-    Witness::deserialize(operator)?.verify()?;
+    Build::deserialize(build)?.check(Graph::Mapping, Role::Candidate, &mut terminals)?;
     ensure!(
-        ProcessFacts::deserialize(&sample["process"])?.verdict(ExitPolicy::Command)?
+        ProcessFacts::projection(&sample["process"])?.verdict(ExitPolicy::Command)?
             == TerminalState::Passed
-            && build["role"] == Role::Candidate.name()
-            && valid_hash(&build["events_sha256"])
-            && valid_hash(&build["metadata_sha256"])
-            && valid_hash(&build["terminal_sha256"])
-            && build["terminal_sha256"] != proof["terminal_sha256"]
             && build["products"] == proof["products"]
-            && sample["products"] == proof["products"]
-            && ["host", "image", "kafka"]
-                .iter()
-                .all(|&key| valid_hash(&proof["products"][key]))
-            && count(&operator["initial_broker_offset"])? <= count(&sample["offsets"][0])?
-            && count(&operator["last_read"])? < count(&sample["input_fences"]["a"]["first_read"])?,
+            && sample["products"] == proof["products"],
         "Unmatched broker recovery, observation or program"
     );
     Ok(())
-}
-
-fn publications(role: Role, sample: &Value) -> AnyhowResult<u64> {
-    let mut total = match role {
-        Role::Baseline => count(&sample["newer_retained_observations"])?,
-        Role::Candidate => 0,
-    };
-    for key in ROUTES {
-        let n = match role {
-            Role::Candidate => {
-                let route = &sample["delivery_coverage"]["routes"][key];
-                ensure!(
-                    valid_hash(&route["final_readback_sha256"])
-                        && valid_hash(&route["replacement_sha256"]),
-                    "Missing point recovery digests"
-                );
-                positive(route, "physical_publications")?
-            }
-            Role::Baseline => positive(&sample["physical_records"], key)?,
-        };
-        total = total
-            .checked_add(n)
-            .context("Too many physical publications")?;
-    }
-    Ok(total)
 }
