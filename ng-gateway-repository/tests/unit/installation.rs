@@ -78,11 +78,12 @@ async fn fresh_boot_creates_final_schema_and_initial_data() -> Result<(), DbErr>
     let user = db
         .query_one_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
-            "SELECT u.username,s.generation,s.bootstrap_required FROM user u JOIN auth_user_state s ON s.user_id=u.id WHERE u.id=1",
+            "SELECT u.username,u.avatar,s.generation,s.bootstrap_required FROM user u JOIN auth_user_state s ON s.user_id=u.id WHERE u.id=1",
         ))
         .await?
         .ok_or_else(|| DbErr::RecordNotFound("boot administrator".into()))?;
     assert_eq!(user.try_get::<String>("", "username")?, "system_admin");
+    assert_eq!(user.try_get::<Option<String>>("", "avatar")?, None);
     assert_eq!(user.try_get::<i64>("", "generation")?, 1);
     assert_eq!(user.try_get::<i64>("", "bootstrap_required")?, 1);
     let capacity = db

@@ -2,7 +2,7 @@
   "version": 1,
   "playwright": "1.58.0",
   "manager": "pnpm@10.28.2",
-  "lock_sha256": "05e8de684815b59ddbdabd9317e6b1afc00aa5ab8f17cd61b98801cd5c911f69",
+  "lock_sha256": "fe45004da4618620e84ec750673d8ecadfacd8bf48bede5e6b4cb5c5ccb017c3",
   "config_sha256": "d558494d6678a6f1f33e458ad33f721d8eb55768cbe19f40e79cc9d5a4524a78",
   "files": {
     "authentication.spec.ts": "eb5e6086ee186eee5e353e1310a5177f075672532067aaa7c43e09c496fda662",
@@ -31,6 +31,7 @@
     "monitor-delta-recovery.spec.ts": "48ae776de4e18ea642cad16b3cad6a9e1e0e2dbe59f7b28bd00da13eb588db8b",
     "native-cohort-installation.spec.ts": "377eb3b07c4d07f58a54644b87a5971abdd0714fb3d8ab0b2a64302a94653fdf",
     "network-readback.spec.ts": "ed2f311f6280c4cf02371d56f262d53851bf8f8fdf40542c378fcf5af7db389a",
+    "offline-console.spec.ts": "c9ebf88c4c4a35fe4c903d7647be231ce74220ab27c1c728c7909461afd301f9",
     "opcua-certificates.spec.ts": "1f8893baac97d370c3cb159ed7f00caf1dae885258cf15b5e9eb263eedea9c98",
     "opcua-read-window.spec.ts": "d4bdba1bfcc85e7c0026227abfde897cd687da4b5e7d8f8a582db0dad063a9ff",
     "opcua-subscription.spec.ts": "33b6220836ae269660aa5a6521fe30178685b1beed6b0efc5216b0a8dfdaaaba",
@@ -133,6 +134,12 @@
     "f95ad733850e391db3ab-073aeb3dd507b6dcaf6c": {"file":"iec104-interrogation.spec.ts","line":281,"column":3,"title":"IEC104 background interrogation keeps source and authority semantics","project_id":"","project_name":""},
     "f95ad733850e391db3ab-1fbed297d1bc0c8f8346": {"file":"iec104-interrogation.spec.ts","line":281,"column":3,"title":"IEC104 silent interrogation keeps source and authority semantics","project_id":"","project_name":""},
     "f95ad733850e391db3ab-4b69d5781f642536abe9": {"file":"iec104-interrogation.spec.ts","line":281,"column":3,"title":"IEC104 operator interrogation keeps source and authority semantics","project_id":"","project_name":""},
+    "fa6110ed9ff0780968a1-08ff7a93f8110e1f7369": {"file":"offline-console.spec.ts","line":243,"column":3,"title":"broken local account picture falls back once and survives a missing default","project_id":"","project_name":""},
+    "fa6110ed9ff0780968a1-2031b5b2e78d386f3de1": {"file":"offline-console.spec.ts","line":138,"column":3,"title":"cold browser renders assigned icons and the default avatar using only the gateway","project_id":"","project_name":""},
+    "fa6110ed9ff0780968a1-76772f603774ff48f988": {"file":"offline-console.spec.ts","line":310,"column":1,"title":"upgrade keeps storage and restores authorized menus without loading stale URLs","project_id":"","project_name":""},
+    "fa6110ed9ff0780968a1-a08f60a4455e87022c44": {"file":"offline-console.spec.ts","line":485,"column":1,"title":"an unconfigured installation serves the original packaged branding and revalidates it","project_id":"","project_name":""},
+    "fa6110ed9ff0780968a1-de9a728b5d62b7f9ebe4": {"file":"offline-console.spec.ts","line":440,"column":1,"title":"clearing stale preferences and logging in again preserves a valid local account image","project_id":"","project_name":""},
+    "fa6110ed9ff0780968a1-eed9bb8923660133cc5c": {"file":"offline-console.spec.ts","line":291,"column":3,"title":"an off-origin runtime API configuration is refused before login or connection","project_id":"","project_name":""},
     "fd97840484f823d1ff5b-b5476cd9e400d24160de": {"file":"network-readback.spec.ts","line":10,"column":1,"title":"operator reads native interfaces and details in the network page","project_id":"","project_name":""}
   }
 }

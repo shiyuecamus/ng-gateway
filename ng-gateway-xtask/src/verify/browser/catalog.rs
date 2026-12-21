@@ -3,7 +3,6 @@ use super::{Selection, APP, SHELL};
 use crate::verify::{
     abi::digest,
     evidence::{bounded_bytes, decode, valid_hash, Fingerprint, MAX_BYTES},
-    system::{BROWSER_CASES, BROWSER_FILES},
     terminal::{ExitPolicy, ProcessFacts, TerminalState},
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
@@ -248,6 +247,42 @@ impl Selection {
             && (self != Self::BrokerTime || item.title.contains("native modbus"))
     }
 
+    /// Only the compiled, reviewed inventory can supply expected case identities.
+    pub(super) fn registered(self) -> AnyhowResult<Registration> {
+        let mut source: Registration = decode(ORIGINAL)?;
+        ensure!(
+            source.version == 1
+                && !source.files.is_empty()
+                && source
+                    .journeys
+                    .values()
+                    .map(|case| &case.file)
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .eq(source.files.keys()),
+            "Playwright file and journey declarations disagree"
+        );
+        source.journeys.retain(|_, item| self.includes(item));
+        if let Some(file) = self.file() {
+            source.files.retain(|name, _| name == file);
+        }
+        let selected = &source.journeys;
+        let files = selected
+            .values()
+            .map(|case| case.file.as_str())
+            .collect::<BTreeSet<_>>();
+        ensure!(
+            !selected.is_empty()
+                && self.subset_size().is_none_or(|size| selected.len() == size)
+                && files
+                    .iter()
+                    .copied()
+                    .eq(source.files.keys().map(String::as_str)),
+            "Missing registered Playwright coordinates"
+        );
+        Ok(source)
+    }
+
     /// Selection is derived from the registered source on the checking machine.
     /// It never depends on the number, order or names supplied by the tested shell.
     pub(super) fn declarations(self, root: &Path, shell: &Value) -> AnyhowResult<Registration> {
@@ -257,12 +292,9 @@ impl Selection {
                 && bounded_bytes(&file, ORIGINAL.len() as u64)? == ORIGINAL,
             "Changed browser declarations"
         );
-        let mut source: Registration = decode(ORIGINAL)?;
+        let source = self.registered()?;
         ensure!(
-            source.version == 1
-                && source.files.len() == BROWSER_FILES
-                && source.journeys.len() == BROWSER_CASES as usize
-                && shell["browser"] == SHELL
+            shell["browser"] == SHELL
                 && shell["revision"]
                     .as_str()
                     .is_some_and(|v| v.parse::<u32>().is_ok_and(|n| n > 0))
@@ -285,17 +317,8 @@ impl Selection {
                 && digest(&root.join(APP).join("playwright.config.ts"))? == source.config_sha256,
             "Unbound Playwright version, source or selection policy"
         );
-        source.journeys.retain(|_, item| self.includes(item));
         let selected = &source.journeys;
-        let files = selected
-            .values()
-            .map(|case| case.file.as_str())
-            .collect::<BTreeSet<_>>();
-        ensure!(
-            selected.len() == self.expected() as usize
-                && files.len() == if self == Self::Full { BROWSER_FILES } else { 1 },
-            "Missing registered Playwright coordinates"
-        );
+        let files = source.files.keys().map(String::as_str);
         for name in files {
             let path = root.join(APP).join("tests/e2e").join(name);
             ensure!(
@@ -327,7 +350,11 @@ impl Selection {
         Ok(source)
     }
 
-    pub(in crate::verify) fn review(self, root: &Path, report: &Value) -> AnyhowResult<()> {
+    pub(in crate::verify) fn review(
+        self,
+        root: &Path,
+        report: &Value,
+    ) -> AnyhowResult<BTreeSet<String>> {
         let registry = self.declarations(root, &report["shell"])?;
         let expected = registry.journeys;
         let discovery = &report["discovery"];
@@ -415,6 +442,6 @@ impl Selection {
                 "Missing or substituted Playwright result {id}"
             );
         }
-        Ok(())
+        Ok(registry.files.into_keys().collect())
     }
 }

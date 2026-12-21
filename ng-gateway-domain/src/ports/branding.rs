@@ -12,6 +12,24 @@ pub enum BrandingAssetKind {
     Favicon,
 }
 
+impl BrandingAssetKind {
+    /// Exact unconfigured values in existing SQLite installations. The icon
+    /// directory points to the same transparent PNG used by the logo. Never
+    /// infer a placeholder from a customer's image dimensions or length.
+    pub fn installation_placeholder(self) -> &'static [u8] {
+        const ICON: &[u8] = &[
+            0, 0, 1, 0, 1, 0, 1, 1, 0, 0, 1, 0, 32, 0, 67, 0, 0, 0, 22, 0, 0, 0, 137, 80, 78, 71,
+            13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31,
+            21, 196, 137, 0, 0, 0, 10, 73, 68, 65, 84, 120, 156, 99, 0, 1, 0, 0, 5, 0, 1, 13, 10,
+            45, 180, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        ];
+        match self {
+            Self::Logo => &ICON[22..],
+            Self::Favicon => ICON,
+        }
+    }
+}
+
 /// Metadata borrowed for the duration of its receiving callback.
 pub struct BrandingMetadataView<'a> {
     /// Title stored in the branding singleton.

@@ -20,6 +20,7 @@ use header::{
     ContentEncoding, Encoding, HeaderName, IfMatch, IfModifiedSince, IfNoneMatch, IfRange,
     IfUnmodifiedSince, Preference, Quality, QualityItem, Range,
 };
+use ng_gateway_domain::ports::branding::BrandingAssetKind;
 use ng_gateway_runtime::admission::ByteLease;
 use ng_gateway_ui_manifest::UiManifestLimits;
 use std::{
@@ -56,8 +57,30 @@ impl MessageBody for MultipartBody {
     }
 }
 
+// The installed UI and its workers share the gateway origin. Vue and the chart
+// widgets set inline styles, and local fonts and image previews use data/blob.
+// Do not relax script or connection sources for missing UI assets.
+const CONSOLE_POLICY: &str = concat!(
+    "default-src 'none'; base-uri 'self'; object-src 'none'; form-action 'self'; ",
+    "script-src 'self'; style-src 'self' 'unsafe-inline'; ",
+    "img-src 'self' data: blob:; font-src 'self' data:; ",
+    "connect-src 'self'; worker-src 'self'; manifest-src 'self'; frame-src 'none'",
+);
+
 fn base(asset: &Asset, representation: &Representation, status: StatusCode) -> HttpResponseBuilder {
     let mut response = HttpResponse::build(status);
+    response.insert_header((
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(CONSOLE_POLICY),
+    ));
+    response.insert_header((
+        header::X_DNS_PREFETCH_CONTROL,
+        HeaderValue::from_static("off"),
+    ));
+    response.insert_header((
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    ));
     response.insert_header((header::ETAG, representation.etag.clone()));
     response.insert_header((header::CACHE_CONTROL, HeaderValue::from_static("no-cache")));
     response.insert_header((
@@ -260,13 +283,36 @@ fn multipart(
 }
 
 pub(super) fn serve(req: &HttpRequest, service: &UiService) -> HttpResponse {
+    serve_path(req, service, req.path())
+}
+
+impl UiService {
+    /// Serve an unconfigured brand through the same admission, cache and
+    /// compression pipeline as every other file in this verified UI tree.
+    pub(crate) fn default_branding(
+        &self,
+        req: &HttpRequest,
+        kind: BrandingAssetKind,
+    ) -> Option<HttpResponse> {
+        let path = match kind {
+            BrandingAssetKind::Logo => "/static/logo.png",
+            BrandingAssetKind::Favicon => "/favicon.ico",
+        };
+        self.index
+            .files
+            .contains_key(&path.as_bytes()[1..])
+            .then(|| serve_path(req, self, path))
+    }
+}
+
+fn serve_path(req: &HttpRequest, service: &UiService, path: &str) -> HttpResponse {
     let policy = service.control.limits();
     let started = Instant::now();
     let Some(deadline) = started.checked_add(Duration::from_millis(policy.request_timeout_ms))
     else {
         return HttpResponse::ServiceUnavailable().finish();
     };
-    serve_before(req, service, deadline)
+    serve_before(req, service, deadline, path)
 }
 
 /// Keep one original request deadline through every status and conditional result.
@@ -274,12 +320,13 @@ pub(super) fn serve_before(
     req: &HttpRequest,
     service: &UiService,
     deadline: Instant,
+    path: &str,
 ) -> HttpResponse {
     if !can_publish(service, deadline) {
         return HttpResponse::ServiceUnavailable().finish();
     }
     let started = Instant::now();
-    let response = prepared_response(req, service, deadline);
+    let response = prepared_response(req, service, deadline, path);
     service.control.quota.response.observe(
         ResponseDimension::Deadline,
         u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -313,7 +360,12 @@ fn can_publish(service: &UiService, deadline: Instant) -> bool {
     true
 }
 
-fn prepared_response(req: &HttpRequest, service: &UiService, deadline: Instant) -> HttpResponse {
+fn prepared_response(
+    req: &HttpRequest,
+    service: &UiService,
+    deadline: Instant,
+    path: &str,
+) -> HttpResponse {
     let policy = service.control.limits();
     if req.path().len() > policy.max_request_path_bytes {
         service
@@ -384,7 +436,7 @@ fn prepared_response(req: &HttpRequest, service: &UiService, deadline: Instant) 
         .control
         .quota
         .observe_retained(service.control.budget.used_bytes());
-    let decoded = match percent_encoding::percent_decode_str(req.path()).decode_utf8() {
+    let decoded = match percent_encoding::percent_decode_str(path).decode_utf8() {
         Ok(path) => path,
         Err(_) => return HttpResponse::BadRequest().finish(),
     };

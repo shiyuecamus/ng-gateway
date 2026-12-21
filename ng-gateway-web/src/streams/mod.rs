@@ -6,7 +6,10 @@ use url::Url;
 pub(crate) mod traffic;
 
 use crate::{response::error::WebError, streams::traffic::StreamTraffic};
-use actix_web::{http::header, HttpRequest};
+use actix_web::{
+    http::{header, uri::Authority, Version},
+    HttpRequest,
+};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use ng_gateway_contracts::management::identity::{AuthTicketEndpoint, AuthTicketView};
 use ng_gateway_domain::{
@@ -165,11 +168,14 @@ impl Streams {
     }
 
     pub fn origin(&self, request: &HttpRequest) -> Result<String, WebError> {
-        let origin = request
-            .headers()
-            .get(header::ORIGIN)
+        let mut origins = request.headers().get_all(header::ORIGIN);
+        let origin = origins
+            .next()
             .and_then(|value| value.to_str().ok())
             .ok_or_else(|| WebError::Forbidden("An allowed Origin is required".into()))?;
+        if origins.next().is_some() {
+            return Err(WebError::Forbidden("Ambiguous Origin".into()));
+        }
         if origin.len() > 512 {
             return Err(WebError::BadRequest("Origin is too long".into()));
         }
@@ -185,14 +191,44 @@ impl Streams {
         } else {
             "http"
         };
-        let host = request
-            .headers()
-            .get(header::HOST)
-            .and_then(|value| value.to_str().ok())
-            .ok_or_else(|| WebError::Forbidden("Host is required".into()))?;
-        let same_origin = Url::parse(&format!("{scheme}://{host}"))
-            .ok()
-            .is_some_and(|server| server.origin() == url.origin());
+        // RFC 9113 §8.3.1: Actix carries HTTP/2 :authority in the URI.
+        // The HTTPS ticket request and the HTTP/1.1 upgrade must agree even
+        // when only the latter carries a Host field.
+        let parse_authority = |value: &str| {
+            if value.len() > 512 || value.contains('@') || value.parse::<Authority>().is_err() {
+                return Err(WebError::Forbidden("Invalid request authority".into()));
+            }
+            Url::parse(&format!("{scheme}://{value}"))
+                .map(|server| server.origin())
+                .map_err(|_| WebError::Forbidden("Invalid request authority".into()))
+        };
+        let mut hosts = request.headers().get_all(header::HOST);
+        let host = hosts
+            .next()
+            .map(|value| {
+                parse_authority(
+                    value
+                        .to_str()
+                        .map_err(|_| WebError::Forbidden("Invalid Host".into()))?,
+                )
+            })
+            .transpose()?;
+        if hosts.next().is_some() {
+            return Err(WebError::Forbidden("Ambiguous Host".into()));
+        }
+        let target = match (request.version(), request.uri().authority()) {
+            (Version::HTTP_2, Some(authority)) => {
+                let target = parse_authority(authority.as_str())?;
+                if host.is_some_and(|value| value != target) {
+                    return Err(WebError::Forbidden(
+                        "Conflicting request authorities".into(),
+                    ));
+                }
+                target
+            }
+            _ => host.ok_or_else(|| WebError::Forbidden("Host is required".into()))?,
+        };
+        let same_origin = target == url.origin();
         if !same_origin
             && !self
                 .limits
@@ -500,3 +536,7 @@ impl WebSocketQuotaSource for Streams {
 fn unavailable() -> AuthError {
     AuthError::Unavailable("stream registry is unavailable".into())
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/websocket_origin.rs"]
+mod origin_tests;

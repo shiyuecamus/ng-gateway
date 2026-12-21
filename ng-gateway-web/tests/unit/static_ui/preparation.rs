@@ -17,7 +17,10 @@ use actix_web::{
     test,
 };
 use ng_gateway_compression::EncodingError;
-use ng_gateway_domain::lifecycle::{tasks::ProcessTasks, StartupContext};
+use ng_gateway_domain::{
+    lifecycle::{tasks::ProcessTasks, StartupContext},
+    ports::branding::BrandingAssetKind,
+};
 use ng_gateway_models::lifecycle::TaskExit;
 use ng_gateway_runtime::{
     admission::ByteBudget, execution::ProcessMemory, supervision::TaskFailure,
@@ -686,6 +689,129 @@ async fn response_quota_recovers_and_last_header_alias_retires_real_data(
 }
 
 #[tokio::test]
+async fn unconfigured_branding_reads_the_admitted_snapshot_including_revalidation(
+) -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new(b"test")?;
+    fs::create_dir(fixture.source.join("static"))?;
+    fs::write(fixture.source.join("static/logo.png"), b"original logo")?;
+    fs::write(fixture.source.join("favicon.ico"), b"original favicon")?;
+    fixture.store.publish(&fixture.source)?;
+    let service = fixture.owner.prepare().await?;
+    fs::write(fixture.source.join("static/logo.png"), b"unverified logo")?;
+    for (kind, route, expected) in [
+        (BrandingAssetKind::Logo, "/branding/logo", "original logo"),
+        (
+            BrandingAssetKind::Favicon,
+            "/branding/favicon.ico",
+            "original favicon",
+        ),
+        (
+            BrandingAssetKind::Favicon,
+            "/favicon.ico",
+            "original favicon",
+        ),
+    ] {
+        let req = TestRequest::get().uri(route).to_http_request();
+        let response = service
+            .default_branding(&req, kind)
+            .ok_or("missing bundled image")?;
+        let tag = response
+            .headers()
+            .get(header::ETAG)
+            .ok_or("missing ETag")?
+            .clone();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            &to_bytes(response.into_body()).await?[..],
+            expected.as_bytes()
+        );
+        let cached = TestRequest::get()
+            .uri(route)
+            .insert_header((header::IF_NONE_MATCH, tag))
+            .to_http_request();
+        assert_eq!(
+            service
+                .default_branding(&cached, kind)
+                .ok_or("missing image")?
+                .status(),
+            StatusCode::NOT_MODIFIED
+        );
+    }
+    drop(service);
+    fixture.owner.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn navigation_and_revalidation_restrict_the_console_to_local_assets(
+) -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new(b"offline")?;
+    let service = fixture.owner.prepare().await?;
+    let initial = TestRequest::get().uri("/").to_http_request();
+    let page = static_ui_response::serve(&initial, &service);
+    let tag = page
+        .headers()
+        .get(header::ETAG)
+        .ok_or("missing entity tag")?;
+    for (request, expected) in [
+        (initial, StatusCode::OK),
+        (
+            TestRequest::default()
+                .method(Method::HEAD)
+                .uri("/index.html")
+                .to_http_request(),
+            StatusCode::OK,
+        ),
+        (
+            TestRequest::get()
+                .uri("/system/user")
+                .insert_header((header::ACCEPT_ENCODING, "br"))
+                .to_http_request(),
+            StatusCode::OK,
+        ),
+        (
+            TestRequest::get()
+                .uri("/")
+                .insert_header((header::IF_NONE_MATCH, tag.clone()))
+                .to_http_request(),
+            StatusCode::NOT_MODIFIED,
+        ),
+    ] {
+        let response = static_ui_response::serve(&request, &service);
+        assert_eq!(response.status(), expected);
+        let headers = response.headers();
+        assert_eq!(
+            headers.get("x-dns-prefetch-control").ok_or("DNS policy")?,
+            "off"
+        );
+        assert_eq!(
+            headers.get("referrer-policy").ok_or("referrer policy")?,
+            "no-referrer"
+        );
+        let policy = headers
+            .get("content-security-policy")
+            .ok_or("missing CSP")?
+            .to_str()?;
+        for source in [
+            "default-src 'none'",
+            "script-src 'self'",
+            "connect-src 'self'",
+            "img-src 'self' data: blob:",
+            "font-src 'self' data:",
+            "manifest-src 'self'",
+            "frame-src 'none'",
+            "form-action 'self'",
+        ] {
+            assert!(policy.split(';').any(|s| s.trim() == source), "{source}");
+        }
+    }
+    drop(page);
+    drop(service);
+    fixture.owner.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn common_identity_ranges_match_independent_actix_files_reference(
 ) -> Result<(), Box<dyn Error>> {
     let bytes = b"0123456789abcdefghij";
@@ -1296,6 +1422,7 @@ async fn original_http_deadline_fences_body_and_conditional_results() -> Result<
             &request,
             &service,
             Instant::now() - Duration::from_millis(1),
+            request.path(),
         );
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(to_bytes(response.into_body()).await?.is_empty());

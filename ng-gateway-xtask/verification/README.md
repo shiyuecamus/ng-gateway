@@ -68,6 +68,8 @@ pnpm --dir ng-gateway-ui/apps/web-antd exec playwright install --only-shell chro
 
 浏览器程序可复用 Playwright 的版本缓存。每次正式运行单独创建临时目录，隔离用户资料、下载和测试输出。每条用例使用新的非持久化 BrowserContext，不连接已有调试端口，不导入个人登录状态。通过、失败、超时或取消时只回收本次进程和临时目录。保留正式摘要，禁止按名称关闭浏览器或批量删除其他会话的文件。
 
+局域网验收使用 `tests/e2e/offline-console.spec.ts`。夹具默认以 `filesystem` 模式启动。验证嵌入式交付时，使用同一 UI 树构建带 `ng-gateway-bin/ui-embedded` 的 Release 制品，并设置本次命令的 `NG_TEST_UI_MODE=embedded`。两个模式都核对网关实际加载的 `sourceMode` 和 `treeId`。冷启动时禁止 Service Worker 并检查外连尝试，升级用例保留真实 HTTP 缓存。
+
 仅在明确需要系统 Chrome 兼容性验证时，使用单次命令设置 `NG_PLAYWRIGHT_CHANNEL=chrome`。下例需要已构建的 Release 制品和上文的 UI、XSD 环境。兼容性结果单独报告，不替代正式验收。不要把该变量写入 shell 配置或 CI。
 
 ```bash
@@ -191,7 +193,7 @@ Foundation 汇总 v4 只在 Performance 门禁的 `host_measurements.dirty.obser
 
 12 个顶层任务和打包矩阵中的 4 个平台分别在上传前计算原始终态文件的 SHA-256。每项工作流输出都有自己的作业或目标名和批次身份。远端签收从工作流传递的 `NG_GATEWAY_QUALIFICATION_NEEDS` 逐名核实上游状态和独立摘要，读取下载件前后均要匹配。SDK 还要结合本次命令、锁定工具链的 OCI 原始描述、六份冷消费锁和实际命令复算分项结果。只有本地摘要时，检查范围是源码、工具链、登记集合和各层观测的一致性。同时改写本地全部证据及其摘要超出单份文件的信任边界。
 
-运行 `cargo xtask verify browser` 前先完成当前检出的 `system --suite collection`，保留同一份 Native 制品。独立 OPC UA 客户端通过 asyncua 验证浏览、读取拒绝和唯一一次写入，同源 Rust 写入回归单独验证。浏览器程序独立构建 Logix、MMS 和 TLS 对端，核对 IEC 命名空间来源。启动前用实际解释器核对 `system/requirements.txt` 和命名类型代理。在线别名代理只使用 pyasn1 0.6.5 和本地独立协议定义。历史关联向量的 0.6.1 与命名类型向量的 0.6.4 分别留在离线生成环境。在线运行必须用本次独立虚拟环境的绝对入口与 `-I -B`。Playwright 先发现完整的 37 个文件、90 个旅程，再逐项核对 ID、源码、标题与唯一执行结果。缺项、重复、跳过、意外通过或重试均失败。
+运行 `cargo xtask verify browser` 前先完成当前检出的 `system --suite collection`，保留同一份 Native 制品。独立 OPC UA 客户端通过 asyncua 验证浏览、读取拒绝和唯一一次写入，同源 Rust 写入回归单独验证。浏览器程序独立构建 Logix、MMS 和 TLS 对端，核对 IEC 命名空间来源。启动前用实际解释器核对 `system/requirements.txt` 和命名类型代理。在线别名代理只使用 pyasn1 0.6.5 和本地独立协议定义。历史关联向量的 0.6.1 与命名类型向量的 0.6.4 分别留在离线生成环境。在线运行必须用本次独立虚拟环境的绝对入口与 `-I -B`。Playwright 按 [受审用例清单](browser-cases.json) 逐项核对完整文件集合、ID、源码、标题与唯一执行结果。缺项、重复、跳过、意外通过或重试均失败。
 
 在干净检出上使用 `cargo xtask verify job <名称>` 记录本次命令、退出码、耗时、源码树、UI gitlink、锁文件、工具链、验证器和分项结果。Actions 自动提供运行标识与尝试次数。本地按批运行时，通过 `NG_GATEWAY_QUALIFICATION_RUN` 为整次执行设置唯一标识。各任务的制品清单和摘要必须来自同一次执行。
 

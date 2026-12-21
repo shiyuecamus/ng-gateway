@@ -17,7 +17,7 @@ use crate::{
         error::{self, WebError},
         WebResult,
     },
-    BrandingReads,
+    BrandingReads, UiService,
 };
 use actix_web::{
     http::header::{self, HeaderValue},
@@ -126,6 +126,15 @@ async fn serve_asset(
     branding
         .repository()?
         .asset(kind, &mut |view| {
+            if view.bytes == kind.installation_placeholder() {
+                if let Some(response) = req
+                    .app_data::<Data<UiService>>()
+                    .and_then(|ui| ui.default_branding(req, kind))
+                {
+                    result = Some(Ok(response));
+                    return;
+                }
+            }
             result = Some(asset_response(req, view, cache_control))
         })
         .await?;

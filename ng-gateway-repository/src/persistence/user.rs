@@ -40,7 +40,8 @@ impl From<NewUser> for ActiveModel {
             username: Set(user.username),
             password: Set(user.password),
             nickname: Set(user.nickname),
-            avatar: user.avatar.into_active_value().into(),
+            // Omission on insert would activate the legacy external URL in SQLite.
+            avatar: Set(user.avatar),
             phone: user.phone.into_active_value().into(),
             email: user.email.into_active_value().into(),
             additional_info: user.additional_info.into_active_value().into(),

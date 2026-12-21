@@ -11,8 +11,8 @@ use crate::persistence::{
 use ng_gateway_domain::authentication;
 use ng_gateway_macros::SeedableInitializer;
 use sea_orm::{
-    prelude::Json, sea_query::*, DatabaseBackend, DbErr, DeriveIden, DeriveIntoActiveModel,
-    IntoActiveModel,
+    prelude::Json, sea_query::*, ActiveValue::Set, DatabaseBackend, DbErr, DeriveIden,
+    DeriveIntoActiveModel, IntoActiveModel,
 };
 
 #[derive(DeriveIden, SeedableInitializer)]
@@ -104,7 +104,6 @@ async fn get_user_seed_data(_: &mut InitContext) -> Result<Option<Vec<UserSeed>>
         username: "system_admin".into(),
         password: authentication::UNINITIALIZED_PASSWORD.into(),
         nickname: "System Administrator".into(),
-        avatar: None,
         phone: None,
         email: None,
         ..Default::default()
@@ -117,7 +116,6 @@ pub(in crate::persistence::installation) struct UserSeed {
     pub username: String,
     pub password: String,
     pub nickname: String,
-    pub avatar: Option<String>,
     pub phone: Option<String>,
     pub email: Option<String>,
     pub additional_info: Option<Json>,
@@ -128,7 +126,12 @@ impl SeedableTrait for UserSeed {
     type Entity = UserEntity;
 
     fn get_active_model(&self) -> Result<Self::ActiveModel, DbErr> {
-        Ok(self.clone().into_active_model())
+        // SQLite format 2 includes a legacy URL default. Explicit NULL lets the UI
+        // own the default picture without changing the installed schema.
+        Ok(ActiveModel {
+            avatar: Set(None),
+            ..self.clone().into_active_model()
+        })
     }
 
     fn retain_seed(rows: Vec<Self>, context: &mut InitContext) {

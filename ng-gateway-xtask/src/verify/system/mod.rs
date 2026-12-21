@@ -111,9 +111,6 @@ fn hashes(value: &Value, keys: &[&str]) -> AnyhowResult<()> {
     Ok(())
 }
 
-pub(super) const BROWSER_CASES: u64 = 90;
-pub(super) const BROWSER_FILES: usize = 37;
-
 fn collection(root: &Path, verified: &Value, files: &Value) -> AnyhowResult<()> {
     Selection::Installation.review(root, &verified["native_host_installation"])?;
     Selection::OpcuaWindow.review(root, &verified["opcua_read_window"])?;
@@ -316,7 +313,7 @@ fn external(
 }
 
 pub(super) fn journeys_receipt(root: &Path, data: &Value) -> AnyhowResult<()> {
-    Selection::Full.review(root, data)?;
+    let registered_files = Selection::Full.review(root, data)?;
     let path = root.join("ng-gateway-ui/apps/web-antd/tests/e2e");
     let mut files = BTreeSet::new();
     for item in fs::read_dir(path)? {
@@ -331,7 +328,7 @@ pub(super) fn journeys_receipt(root: &Path, data: &Value) -> AnyhowResult<()> {
         }
     }
     ensure!(
-        files.len() == BROWSER_FILES
+        files == registered_files
             && Vec::<String>::deserialize(&data["files"])?
                 .into_iter()
                 .eq(files),

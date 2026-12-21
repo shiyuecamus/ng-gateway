@@ -16,7 +16,7 @@ use super::{
         Audience,
     },
     receipts,
-    system::{self, cohort::Native, inputs::ContextInputs, live, BROWSER_CASES},
+    system::{self, cohort::Native, inputs::ContextInputs, live},
     terminal::TerminalState,
 };
 use crate::{package::native::Target, workspace_root};
@@ -38,7 +38,8 @@ pub(super) mod namespaces;
 
 const APP: &str = "ng-gateway-ui/apps/web-antd";
 const SHELL: &str = "chromium-headless-shell";
-const EXCLUDED: [&str; 7] = [
+const EXCLUDED: [&str; 8] = [
+    "NG_TEST_UI_MODE",
     "NG_PLAYWRIGHT_CHANNEL",
     "PWDEBUG",
     "PW_TEST_CONNECT_WS_ENDPOINT",
@@ -67,13 +68,13 @@ impl Selection {
             Self::BrokerTime => "time-semantics.spec.ts",
         })
     }
-    fn expected(self) -> u64 {
-        match self {
-            Self::Full => BROWSER_CASES,
+    fn subset_size(self) -> Option<usize> {
+        Some(match self {
+            Self::Full => return None,
             Self::Installation | Self::BrokerTime => 1,
             Self::OpcuaWindow => 2,
             Self::Monitor => 3,
-        }
+        })
     }
 }
 
@@ -405,13 +406,16 @@ impl Browser {
         let scratch = TempBuilder::new().prefix("ng-pw-").tempdir()?;
         let dir = scratch.path().canonicalize()?;
         let result = (|| -> AnyhowResult<Value> {
+            // Bind the reviewed selection before discovery. Neither Playwright
+            // invocation supplies the expected inventory.
+            let expected = selection.registered()?.journeys.len();
             let discovery = dir.join("discovery");
             fs::create_dir(&discovery)?;
             let listing = self.invoke(run, &discovery, selection, true, &bind)?;
             let terminal = self.invoke(run, &dir, selection, false, &bind)?;
             let mut record = catalog::observe(
                 &dir.join("report.json"),
-                selection.expected(),
+                u64::try_from(expected)?,
                 &discovery.join("report.json"),
             )?;
             record["discovery"]["argv"] = json!(listing.argv);
