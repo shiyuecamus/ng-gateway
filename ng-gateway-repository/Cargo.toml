@@ -13,10 +13,18 @@ workspace = true
 [dependencies.ng-gateway-domain]
 workspace = true
 [dependencies.ng-gateway-sdk]
-version = "=0.5.0"
+version = "=0.6.0"
 
 [dependencies.ng-gateway-runtime]
 workspace = true
+
+[dependencies.ng-gateway-compression]
+workspace = true
+
+# Exact single-frame archive decoding uses the workspace codec's locked Zstd release.
+[dependencies.zstd]
+version = "=0.14.3"
+default-features = false
 
 [dependencies.futures-util]
 workspace = true
@@ -24,6 +32,7 @@ workspace = true
 # ORM
 [dependencies.sea-orm]
 workspace = true
+features = ["stream"]
 
 # Date And Time
 [dependencies.chrono]

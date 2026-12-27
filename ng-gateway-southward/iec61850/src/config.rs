@@ -502,10 +502,6 @@ pub struct Limits {
     pub max_pending_controls: usize,
     /// Total retained bytes charged across admitted control intents.
     pub max_control_queue_bytes: usize,
-    /// Observational jobs retained through active and retired MMS requests.
-    pub max_pending_queries: usize,
-    /// Aggregate retained observation input; each admission reserves its complete boundary.
-    pub max_query_queue_bytes: usize,
     pub max_queued_points: usize,
     /// Shared output charge, retained through pending reply delivery.
     pub max_batch_bytes: usize,
@@ -543,8 +539,6 @@ impl Default for Limits {
             max_pending_jobs: 4,
             max_pending_controls: 4,
             max_control_queue_bytes: 1024 * 1024,
-            max_pending_queries: 2,
-            max_query_queue_bytes: 64 * 1024,
             max_queued_points: 8192,
             max_batch_bytes: 16 * 1024 * 1024,
             max_interleaved_events: 4096,
@@ -658,8 +652,6 @@ impl MmsConfig {
             || l.max_pending_controls > 64
             || l.max_control_queue_bytes == 0
             || l.max_control_queue_bytes > 64 * 1024 * 1024
-            || !(1..=64).contains(&l.max_pending_queries)
-            || !(32 * 1024..=16 * 1024 * 1024).contains(&l.max_query_queue_bytes)
             || l.max_queued_points < l.max_points
             || l.max_queued_points > 1_000_000
             || l.max_batch_bytes == 0
@@ -746,6 +738,11 @@ impl From<&Limits> for ModelLimits {
 )]
 pub enum PointConfig {
     Read(ReadPointConfig),
+    /// One logical signal with independently confirmed observation and parameter addresses.
+    ReadWrite {
+        read: ReadPointConfig,
+        write: ParameterWritePointConfig,
+    },
     ParameterWrite(ParameterWritePointConfig),
     Control(ControlPointConfig),
     /// Ordered GOOSE member projection; this purpose is always read-only.
@@ -827,6 +824,9 @@ impl ReadPointConfig {
         }
         for part in &parts {
             identifier(part)?;
+            if matches!(*part, "SBO" | "SBOw") {
+                return Err(config_error("selection references are not data"));
+            }
         }
         for path in [
             Some(&self.value_path),
@@ -842,6 +842,9 @@ impl ReadPointConfig {
             for step in path {
                 if let PathStep::Component(name) = step {
                     identifier(name)?;
+                    if matches!(name.as_str(), "SBO" | "SBOw") {
+                        return Err(config_error("selection paths are not data"));
+                    }
                 }
             }
         }
@@ -895,19 +898,7 @@ impl ParameterWritePointConfig {
             identifier(part)?;
         }
         if parts.iter().skip(2).any(|component| {
-            matches!(
-                *component,
-                "stVal"
-                    | "ctlVal"
-                    | "SBO"
-                    | "SBOw"
-                    | "Oper"
-                    | "Cancel"
-                    | "ctlModel"
-                    | "sboClass"
-                    | "sboTimeout"
-                    | "operTimeout"
-            )
+            !ng_proto_iec61850::engineering::selection::parameter_component(component)
         }) {
             return Err(config_error(
                 "parameter Write path traverses a control or status attribute",

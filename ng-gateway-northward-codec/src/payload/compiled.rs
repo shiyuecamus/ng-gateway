@@ -17,6 +17,7 @@ use crate::{
 };
 use ng_gateway_sdk::{
     admission::{ByteBudget, ByteLease},
+    delivery::output::Format,
     delivery_view::DeliveryView,
     error::{NorthwardError, NorthwardResult},
     northward::runtime_api::NorthwardRuntimeApi,
@@ -76,6 +77,16 @@ impl CompiledUplinkPayload {
                     compiled: Arc::new(compiled),
                 })
             }
+        }
+    }
+
+    /// Report the actual encoding contract for a registered private delivery observer.
+    pub fn format(&self) -> Format {
+        match self {
+            Self::EnvelopeJson => Format::Envelope,
+            Self::Kv { .. } => Format::KeyValue,
+            Self::TimeseriesRows { .. } => Format::Rows,
+            Self::MappedJson { .. } => Format::Mapped,
         }
     }
 

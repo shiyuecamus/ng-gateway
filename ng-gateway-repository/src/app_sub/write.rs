@@ -7,7 +7,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use ng_gateway_domain::{
-    domain::app_sub::{AppSubInfo, SubscriptionChange},
+    domain::app_sub::{AppSubInfo, AppSubUpdate, SubscriptionChange},
     error::{storage::StorageError, NGError, NGResult},
 };
 use ng_gateway_models::change::{NullablePatch, Patch};
@@ -110,10 +110,12 @@ pub(super) struct Change {
     change: SubscriptionChange,
     receiving: Shared<DataLease>,
     _backing: ByteLease,
+    grants: usize,
 }
 
 impl Change {
     pub(super) async fn submit(
+        db: &DatabaseConnection,
         writer: &SqliteWriter,
         change: SubscriptionChange,
         receiving: Shared<DataLease>,
@@ -148,10 +150,23 @@ impl Change {
             .checked_add(encoded)
             .and_then(|n| n.checked_add(size_of::<Self>()))
             .ok_or(NGError::DataAdmission)?;
+        // The only grant lookup is the indexed application scope. Bound both the scan
+        // and a possible deletion for every row in that scope. A racing grant is checked
+        // again in the transaction, before changing the subscription.
+        let grants = match &change {
+            SubscriptionChange::Create { .. } => 0,
+            SubscriptionChange::Update { patch, .. } => {
+                grant_count(db, patch.id, writer.application_work_limit()).await?
+            }
+            SubscriptionChange::Delete { id } => {
+                grant_count(db, *id, writer.application_work_limit()).await?
+            }
+        };
         let work = previous
             .map_or(0, Vec::len)
             .checked_add(output.map_or(0, Vec::len))
             .and_then(|n| n.checked_add(5))
+            .and_then(|n| n.checked_add(grants.saturating_mul(3)))
             .ok_or(NGError::DataAdmission)?;
         let additional = transferred
             .saturating_sub(receiving.bytes())
@@ -170,6 +185,7 @@ impl Change {
                         change,
                         receiving,
                         _backing: writer.retain_input(additional)?,
+                        grants,
                     })
                 },
             )
@@ -180,7 +196,20 @@ impl Change {
         change: SubscriptionChange,
         receiving: &DataLease,
         tx: &DatabaseTransaction,
+        grants: usize,
     ) -> NGResult<i32> {
+        if let SubscriptionChange::Update {
+            patch: AppSubUpdate { id, .. },
+            ..
+        }
+        | SubscriptionChange::Delete { id } = &change
+        {
+            if grant_count(tx, *id, grants).await? > grants {
+                return Err(NGError::ConfigurationConflict(
+                    "control grants changed before subscription update".into(),
+                ));
+            }
+        }
         match change {
             SubscriptionChange::Create { input, expected } => {
                 if AppSubRepository::app_state(tx, input.app_id).await? != expected {
@@ -241,6 +270,14 @@ impl Change {
                     .await
                     .map_err(StorageError::database)?;
                 one(result.rows_affected())?;
+                if !all && grants != 0 {
+                    // Keep grants for devices that remained subscribed only. Re-adding
+                    // a removed device later cannot restore an earlier control grant.
+                    tx.execute_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
+                        "DELETE FROM control_exposure WHERE application_id=? AND device_id NOT IN (
+                            SELECT x.value FROM app_sub s CROSS JOIN json_each(s.device_ids) x WHERE s.id=? AND x.type='integer')",
+                        [current.app_id.into(),patch.id.into()])).await.map_err(StorageError::database)?;
+                }
                 Ok(current.app_id)
             }
             SubscriptionChange::Delete { id } => {
@@ -255,9 +292,18 @@ impl Change {
                     .ok_or_else(|| {
                         StorageError::EntityNotFound(format!("northward subscription {id}"))
                     })?;
-                let app_id = owner
+                let app_id: i32 = owner
                     .try_get("", "app_id")
                     .map_err(StorageError::database)?;
+                if grants != 0 {
+                    tx.execute_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Sqlite,
+                        "DELETE FROM control_exposure WHERE application_id=?",
+                        [app_id.into()],
+                    ))
+                    .await
+                    .map_err(StorageError::database)?;
+                }
                 let result = Entity::delete_by_id(id)
                     .exec(tx)
                     .await
@@ -267,6 +313,23 @@ impl Change {
             }
         }
     }
+}
+
+async fn grant_count(db: &impl ConnectionTrait, id: i32, limit: usize) -> NGResult<usize> {
+    let row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "SELECT count(*) AS total FROM (SELECT 1 FROM app_sub s CROSS JOIN control_exposure g
+         ON g.application_id=s.app_id WHERE s.id=? LIMIT ?)",
+            [id.into(), i64::try_from(limit.saturating_add(1))?.into()],
+        ))
+        .await
+        .map_err(StorageError::database)?
+        .ok_or(NGError::ServiceUnavailable)?;
+    Ok(usize::try_from(
+        row.try_get::<i64>("", "total")
+            .map_err(StorageError::database)?,
+    )?)
 }
 
 fn selection_bytes(count: usize) -> NGResult<usize> {
@@ -315,8 +378,9 @@ impl WriteCommand for Change {
             change,
             receiving,
             _backing,
+            grants,
         } = self;
-        let result = Self::apply(change, &receiving, &tx).await;
+        let result = Self::apply(change, &receiving, &tx, grants).await;
         commit.conclude(tx, result).await
     }
 }

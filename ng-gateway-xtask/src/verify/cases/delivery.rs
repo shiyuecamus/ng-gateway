@@ -106,7 +106,11 @@ pub(super) fn cases() -> Vec<Case> {
         &["d2-borrowed-view-and-codec"],
     ));
     cases.push(Case::new(target, "", "ffi::northward_binary::tests::d2_borrowed_view_vs_owned_materialization_1000_samples_evidence", None, &["d2-borrowed-view-and-codec"]));
-    let target = ("ng-gateway-sdk", "lib", "ng-gateway-sdk/src/delivery.rs");
+    let target = (
+        "ng-gateway-sdk",
+        "lib",
+        "ng-gateway-sdk/src/delivery/mod.rs",
+    );
     cases.push(Case::new(
         target,
         "",

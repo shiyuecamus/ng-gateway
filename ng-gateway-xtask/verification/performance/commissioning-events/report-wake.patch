@@ -1,0 +1,64 @@
+--- a/reports.c
++++ b/reports.c
+@@ -6,6 +6,9 @@
+ #include "iec61850_cdc.h"
+ #include "hal_time.h"
+ #include <errno.h>
++#include <fcntl.h>
++#include <signal.h>
++#include <sys/stat.h>
+ #include <inttypes.h>
+ #include <poll.h>
+ #include <stdint.h>
+@@ -16,6 +19,23 @@
+ #include <unistd.h>
+ 
+ enum { MAX_SIGNALS = 4000, PER_SET = 250, PER_OBJECT = 4, MAX_BLOCKS = MAX_SIGNALS / PER_SET };
++/* The supervisor owns the write end. A notification is only a wakeup;
++ * the private pipe is the sole source of commands, including at shutdown. */
++static volatile sig_atomic_t command_ready;
++static void wake_command(int signal) {
++    (void)signal;
++    command_ready = 1;
++}
++static bool watch_commands(void) {
++    struct stat info;
++    struct sigaction on_command = {0};
++    on_command.sa_handler = wake_command;
++    int flags = fcntl(STDIN_FILENO, F_GETFL);
++    return flags >= 0 && fstat(STDIN_FILENO, &info) == 0 && S_ISFIFO(info.st_mode) &&
++           sigemptyset(&on_command.sa_mask) == 0 && sigaction(SIGIO, &on_command, NULL) == 0 &&
++           fcntl(STDIN_FILENO, F_SETOWN, getpid()) == 0 &&
++           fcntl(STDIN_FILENO, F_SETFL, flags | O_ASYNC) == 0;
++}
+ static unsigned client_reads;
+ static unsigned changes, connections, disconnects, active, errors, refreshed, requests;
+ static unsigned enabled, disabled, created, gi, overflows, lane, edition, population;
+@@ -255,7 +275,7 @@
+     return 0;
+ }
+ int main(int argc, char **argv) {
+-    if (argc != 5)
++    if (argc != 5 || !watch_commands())
+         return 2;
+     unsigned port = number(argv[1], 1025, 65535);
+     population = number(argv[2], 1000, MAX_SIGNALS);
+@@ -295,11 +315,14 @@
+         /* In the pinned threadless stack processIncomingData runs the
+          * connection tick before its own socket wait. Flush queued reports
+          * first. An idle iteration keeps the original optional wait. */
+-        if (!reports_pending)
++        if (!reports_pending && !command_ready)
+             IedServer_waitReady(server, 1);
+-        reports_pending = false;
+-        IedServer_processIncomingData(server);
+-        IedServer_performPeriodicTasks(server);
++        if (reports_pending || !command_ready) {
++            reports_pending = false;
++            IedServer_processIncomingData(server);
++            IedServer_performPeriodicTasks(server);
++        }
++        command_ready = 0;
+         struct pollfd input = {.fd = 0, .events = POLLIN};
+         int pending = poll(&input, 1, 0);
+         if (pending < 0 && errno == EINTR)

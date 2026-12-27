@@ -2,7 +2,10 @@
 //! and fanned out to 1/4/16 subscribed sinks without per-sink sample cloning or
 //! per-sink JSON sizing.
 
-use crate::southward::state::snapshot::{DefaultStateVersion, SlotView};
+use crate::{
+    commissioning::verification::{capture::valid, output::Stamp},
+    southward::state::snapshot::{DefaultStateVersion, SlotView},
+};
 use chrono::{DateTime, Utc};
 use ng_gateway_models::{
     key::{DeviceKey, PointKey, SnapshotScope},
@@ -73,6 +76,8 @@ impl RevisionToken {
 /// by `Arc::clone` across every subscribed sink.
 #[derive(Debug)]
 pub(crate) struct CanonicalPointEntry {
+    /// Actual observation identity, independent of the Change-mode deduplication token.
+    pub(crate) witness: Option<Stamp>,
     /// Owning device database identifier.
     pub(crate) device_id: i32,
     /// Authoritative generational device handle.
@@ -241,6 +246,7 @@ impl CanonicalSampleBatch {
         let mut has_attributes = false;
         let mut total_sample_bytes = 0usize;
 
+        let output = version.topology.output.load();
         let mut push_view = |view: SlotView<'_>| {
             let scope = view.slot.flags.scope();
             let rev = view.revision_for(report_type);
@@ -277,6 +283,17 @@ impl CanonicalSampleBatch {
                 measure_json_bytes(&sample, MAX_CANONICAL_MEASURE_BYTES).unwrap_or(usize::MAX);
             total_sample_bytes = total_sample_bytes.saturating_add(sample_bytes);
             entries.push(Arc::new(CanonicalPointEntry {
+                witness: output
+                    .as_ref()
+                    .filter(|_| valid(view.slot))
+                    .and_then(|route| {
+                        route.sample(
+                            version.topology.activation_generation,
+                            view.meta.point_id,
+                            view.slot.last_channel_version,
+                            view.slot.revisions.observation,
+                        )
+                    }),
                 device_id: dev.device_id,
                 device_key: dev.key,
                 point_key: view.meta.key,
@@ -376,6 +393,7 @@ impl CanonicalSampleBatch {
                 .map_err(|_| "failed to measure sample")?;
             total_sample_bytes = total_sample_bytes.saturating_add(sample_bytes);
             entries.push(Arc::new(CanonicalPointEntry {
+                witness: None,
                 device_id,
                 device_key: DeviceKey::new(
                     u32::try_from(device_id).map_err(|_| "invalid device")?,

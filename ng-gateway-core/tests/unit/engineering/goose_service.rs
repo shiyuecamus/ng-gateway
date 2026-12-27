@@ -100,6 +100,7 @@ use ng_gateway_sdk::{
     },
     error::DriverError,
     ffi::{budget::HostBudget, engineering_model::NativeEngineeringModelInputs},
+    installation::InstallationRoot,
     revocation,
     southward::preparation::{Context, Prepared},
     transform::Transform,
@@ -632,7 +633,8 @@ fn captured_source_applicability_keeps_recorded_domain_conflicts_and_rejects_sub
                     desired_revision: "3".into(),
                     base_revision: Some("2".into()),
                     source_digest: declared_info.digest,
-                    preview_digest: AssetDigest::from([2; 32]),
+                    preview_digest:
+                        ng_gateway_domain::domain::commissioning::publication::ReviewDigest([2; 32]),
                     published_by: "user:1".into(),
                     created_at: Utc::now(),
                 },
@@ -1524,7 +1526,9 @@ async fn native_source_retains_complete_captured_declarations_and_reverifies_ori
                 desired_revision: "3".into(),
                 base_revision: Some("2".into()),
                 source_digest: declaration.digest,
-                preview_digest: AssetDigest::from([7; 32]),
+                preview_digest: ng_gateway_domain::domain::commissioning::publication::ReviewDigest(
+                    [7; 32],
+                ),
                 published_by: "user:1".into(),
                 created_at: Utc::now(),
             },
@@ -1969,7 +1973,9 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
                 desired_revision: "3".into(),
                 base_revision: Some("2".into()),
                 source_digest: declaration.digest,
-                preview_digest: AssetDigest::from([3; 32]),
+                preview_digest: ng_gateway_domain::domain::commissioning::publication::ReviewDigest(
+                    [3; 32],
+                ),
                 published_by: "user:1".into(),
                 created_at: Utc::now(),
             },
@@ -2359,6 +2365,10 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
         polling.period = Some(1000);
         assert!(factory.convert_runtime_channel(polling).is_err());
         let context = Context {
+            installation_root: InstallationRoot::new(
+                directory.path(),
+                &HostBudgetProvider::retained_sdk(&auth.original_runtime)?,
+            )?,
             channel: Arc::clone(&channel),
             originals: Arc::clone(&service) as Arc<dyn Originals>,
             revocations: Arc::new(revocation::Unavailable),
@@ -2547,7 +2557,7 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
         );
         let preview_digest = preview.page.preview_digest;
         drop(preview);
-        let mut proposal = service
+        let proposal = service
             .prepare_publication_fixture(
                 declaration.digest,
                 request.clone(),
@@ -2562,7 +2572,7 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
                 &Permission::AnyRole(vec![rbac::SYSTEM_ADMIN_ROLE_CODE.into()]),
             )
             .await?;
-        proposal.authorize(preview_digest, principal.clone(), decision)?;
+        let proposal = proposal.reviewed_fixture(preview_digest, principal.clone(), decision)?;
         auth.db.execute_raw(Statement::from_string(DatabaseBackend::Sqlite,"CREATE TRIGGER injected_dependency_failure BEFORE INSERT ON engineering_publication_dependency BEGIN SELECT RAISE(ABORT,'injected source dependency failure'); END")).await?;
         assert!(coordinator.publish_fixture(proposal).await.is_err());
         let absent = auth
@@ -2584,14 +2594,14 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
                 "DROP TRIGGER injected_dependency_failure",
             ))
             .await?;
-        let mut proposal = service
+        let proposal = service
             .prepare_publication_fixture(
                 declaration.digest,
                 request.clone(),
                 Arc::clone(&coordinator),
             )
             .await?;
-        proposal.authorize(preview_digest, principal.clone(), decision)?;
+        let proposal = proposal.reviewed_fixture(preview_digest, principal.clone(), decision)?;
         let receipt = coordinator.publish_fixture(proposal).await?;
         assert!(receipt.contract.is_none());
         let published_channel = receipt.publication.channel_id;
@@ -2644,7 +2654,7 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
                     .await?
                     .ok_or("published desired revision")?;
                 let mut enabled = request.clone();
-                enabled.target = PublicationTarget::Replace {
+                enabled.target = PublicationTarget::Extend {
                     channel_id: published_channel,
                     base_revision: state.desired_revision_value()?.to_string().parse()?,
                 };
@@ -2659,14 +2669,15 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
                     .preview();
                 let expected = reviewed.page.preview_digest;
                 drop(reviewed);
-                let mut candidate = service
+                let candidate = service
                     .prepare_publication_fixture(
                         declaration.digest,
                         enabled,
                         Arc::clone(&coordinator),
                     )
                     .await?;
-                candidate.authorize(expected, principal.clone(), decision)?;
+                let candidate =
+                    candidate.reviewed_fixture(expected, principal.clone(), decision)?;
                 let peer = env::var("NG_IEC61850_PREPARED_PEER")?;
                 let peer_interface = env::var("NG_IEC61850_PREPARED_PEER_INTERFACE")?;
                 let (committed, observed) = tokio::join!(

@@ -18,7 +18,11 @@
 
 ## 首次数据库安装
 
-普通启动要求已有格式 `ng-gateway.sqlite.2` 并核对完整 DDL。首装只对空目标执行一次 `--init-empty`，更换相同格式的程序或重启时直接启动。已有配置应移除 `db.sqlite.auto_create` 与 `NG__DB__SQLITE__AUTO_CREATE`。旧配置的 `db.sqlite.max_connections` 与 `NG__DB__SQLITE__MAX_CONNECTIONS` 应迁为 `max_read_connections` 与 `NG__DB__SQLITE__MAX_READ_CONNECTIONS`。候选软件配置含 4 个物理读连接，另有 1 个专用写连接。初始化完成即产生私有数据库及安装 UUID，首次正常运行在允许业务请求前生成一次性管理员凭据。管理员从数据库旁受保护身份目录的 `bootstrap-admin.json` 领取。恢复安装时配对保留数据库与身份目录。
+普通启动要求已有格式 `ng-gateway.sqlite.3` 并核对完整 DDL。仅对独立空目标执行一次 `--init-empty`，更换相同格式的程序或重启时直接启动。旧格式会被拒绝，不提供迁移、兼容读取或自动重置。保留旧软件、原库和身份目录，回退只恢复匹配的软件和停稳后的一致快照。切换安装前应核对原有未决操作与现场状态，确保旧实例已停止控制。已有配置应移除 `db.sqlite.auto_create` 与 `NG__DB__SQLITE__AUTO_CREATE`。旧配置的 `db.sqlite.max_connections` 与 `NG__DB__SQLITE__MAX_CONNECTIONS` 应迁为 `max_read_connections` 与 `NG__DB__SQLITE__MAX_READ_CONNECTIONS`。候选软件配置含 4 个物理读连接，另有 1 个专用写连接。初始化完成即产生私有数据库及安装 UUID，首次正常运行在允许业务请求前生成一次性管理员凭据。管理员从数据库旁受保护身份目录的 `bootstrap-admin.json` 领取。恢复安装时配对保留数据库与身份目录。
+
+设备接入首页的发布余量包含接入和快捷编辑各自的预留。查看预览中的新增历史、预计发布后占用和差额。暂时不足时，先在原窗口取消不需要的预览或放弃未完成接入，等回收完成后再预览。已提交版本、原件、核验记录和未决控制均受保护，正常使用会产生长期存储增长。
+
+需要调整限额时，先核对挂载卷可用空间和实际增长量。停稳服务并保全完整的同格式数据库、安装身份、受管原件、配置和匹配的软件集合，在隔离位置核实文件清单、数据库完整性及外键。确认容量后再分别调整 `general.commissioning.max_source_bytes`、`general.commissioning.max_evidence_bytes` 或 `general.engineering` 下相应的原件限额。重新启动后核对历史回执、控制占用与最新发布余量。不要删除历史、手改目录摘要或用运行中的数据库主文件代替快照。
 
 Compose 使用同一份服务配置和同一个命名数据卷。以下命令适用于空的 single 部署，其他 Compose 栈替换为实际使用的 Compose 文件。
 

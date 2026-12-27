@@ -29,6 +29,8 @@ impl ObservationRun {
         let enabled = [
             "NG_GATEWAY_OBSERVATION_STATUS",
             "NG_MEASURE_INGRESS_SAMPLES",
+            "NG_MEASURE_COMMISSIONING_SAMPLES",
+            "NG_MEASURE_COMMISSIONING_HANDOFF",
             "NG_MEASURE_COLLECTION_PREPARE_TSV",
             "NG_MEASURE_NATIVE_ABI_TRACE",
             "NG_MEASURE_FANOUT_ACTOR_TRACE",
@@ -80,6 +82,16 @@ impl ObservationRun {
         if gateway_succeeded {
             for (stage, result) in [
                 ("ingress", performance_observer::write_samples()),
+                #[cfg(unix)]
+                (
+                    "commissioning",
+                    ng_gateway_core::southward::commissioning_observation::write(),
+                ),
+                #[cfg(unix)]
+                (
+                    "commissioning output",
+                    ng_gateway_core::northward::commissioning_observation::write(),
+                ),
                 ("collection", collector::write_observations()),
                 ("mapped delivery", mapped_delivery_observation::write()),
                 ("fan-out", fanout_trace::write()),

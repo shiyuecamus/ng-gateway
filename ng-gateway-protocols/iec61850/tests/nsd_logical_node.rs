@@ -1,5 +1,8 @@
 //! Complete actual LN input joins namespace pins, original members and CDC trees without subsets.
 
+#[path = "unit/nsd_original.rs"]
+mod nsd_original;
+
 use ng_proto_iec61850::{
     engineering::{
         directory::{Page, Stream},
@@ -1479,12 +1482,7 @@ fn original_b6_ln_member_closes_parameterized_ens_without_claiming_presence_prof
         let bytes = fs::read(root.join(format!(
             "IEC_61850-{part}.NSD.2007B6.Light/IEC_61850-{part}_2007B6.nsd"
         )))?;
-        docs.push(Document::parse(
-            &bytes,
-            Role::Data,
-            Limits::default(),
-            &mut || Ok(()),
-        )?);
+        docs.push(nsd_original::data(part, &bytes)?);
     }
     let service = Document::parse(
         &fs::read(root.join("IEC_61850-8-1.NSD.2003A4.Light/IEC_61850-8-1_2003A4.snsd"))?,

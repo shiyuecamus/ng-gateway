@@ -28,7 +28,7 @@ pub(crate) struct DeliveryQuote {
 }
 
 impl DeliveryQuote {
-    /// Bound the ABI v3 plugin receiving working peak and final retained footprint.
+    /// Bound the ABI v4 plugin receiving working peak and final retained footprint.
     ///
     /// Hot-path frames (`Telemetry`, `Attributes`, `DeviceConnected`, `DeviceDisconnected`)
     /// are validated in-place with zero allocations and copied once into one exact-sized

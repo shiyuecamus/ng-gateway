@@ -1,43 +1,13 @@
-//! Registered read-only interrogation and one canonical native request conversion.
+//! One canonical request conversion for scheduled acquisition and explicit isolated queries.
 
-use crate::handle::Iec104Handle;
-use bytes::Bytes;
-use ng_gateway_models::artifact_platform::BinaryOsType;
-use ng_gateway_sdk::{
-    capability::{Context, Definition, Reply, ResourcePermission},
-    error::{DriverError, DriverResult},
-};
+use ng_gateway_sdk::error::{DriverError, DriverResult};
 use ng_proto_iec104::{
     asdu::{Address, Asdu, Cause, Identifier, Transmission, TypeId, VariableStructure},
     command::{CounterQualifier, Freeze, InterrogationQualifier, Message, Object, Request, Value},
-    interrogation::{Conclusion, Kind, Target as NativeTarget, Transaction},
+    interrogation::{Kind, Target as NativeTarget, Transaction},
 };
 use serde::Deserialize;
-use serde_json::json;
-
-pub(crate) const INTERROGATE: &str = "ng:southward:iec104:interrogation:boot";
-
-pub(crate) const DEFINITIONS: &[Definition] = &[Definition {
-    id: INTERROGATE,
-    permission_scope: "channel:read",
-    resource_permission: Some(ResourcePermission {
-        resource: "CHANNEL",
-        operation: "READ",
-    }),
-    platforms: &[
-        BinaryOsType::Linux,
-        BinaryOsType::Mac,
-        BinaryOsType::Windows,
-    ],
-    request_schema: r#"{"oneOf":[{"type":"object","additionalProperties":false,"required":["kind","ca","qualifier"],"properties":{"kind":{"const":"general"},"ca":{"type":"integer","minimum":1,"maximum":65534},"qualifier":{"type":"integer","minimum":20,"maximum":36}}},{"type":"object","additionalProperties":false,"required":["kind","ca","qualifier"],"properties":{"kind":{"const":"counter"},"ca":{"type":"integer","minimum":1,"maximum":65534},"qualifier":{"type":"integer","minimum":1,"maximum":5}}}]}"#,
-    response_schema: r#"{"type":"object","additionalProperties":false,"required":["config_epoch","session_epoch","request","result","local_write","acceptance","termination","association_dropped_asdus"],"properties":{"config_epoch":{"type":"string","pattern":"^[0-9]+$"},"session_epoch":{"type":"string","pattern":"^[0-9]+$"},"request":{"type":"object","additionalProperties":false,"required":["kind","ca","qualifier"],"properties":{"kind":{"enum":["general","counter"]},"ca":{"type":"integer","minimum":1,"maximum":65534},"qualifier":{"type":"integer","minimum":1,"maximum":36}}},"result":{"enum":["completed","rejected"]},"local_write":{"type":"object","additionalProperties":false,"required":["send_sequence","transmission_ordinal","wire_bytes"],"properties":{"send_sequence":{"type":"integer","minimum":0,"maximum":32767},"transmission_ordinal":{"type":"string","pattern":"^[0-9]+$"},"wire_bytes":{"type":"integer","minimum":1,"maximum":255}}},"acceptance":{"oneOf":[{"type":"null"},{"type":"array","items":{"type":"integer","minimum":0,"maximum":32767},"minItems":3,"maxItems":3}]},"termination":{"type":"array","items":{"type":"integer","minimum":0,"maximum":32767},"minItems":3,"maxItems":3},"association_dropped_asdus":{"type":"string","pattern":"^[0-9]+$"}}}"#,
-    max_request_bytes: 512,
-    max_response_bytes: 2048,
-    timeout_ms: 15_000,
-    requires_ready: true,
-}];
-
-/// Target selection is shared by configured acquisition and the operator capability.
+/// Target selection is shared by configured acquisition and isolated commissioning.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Target {
     General {
@@ -107,7 +77,7 @@ impl TryFrom<Target> for Asdu {
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
-enum Input {
+pub(crate) enum Input {
     General { ca: u16, qualifier: u8 },
     Counter { ca: u16, qualifier: u8 },
 }
@@ -138,55 +108,10 @@ impl TryFrom<Input> for Target {
     }
 }
 
-impl Iec104Handle {
-    /// Observe one configured source without granting a protocol write or control stage.
-    pub(crate) async fn query(
-        &self,
-        id: &str,
-        payload: Bytes,
-        context: Context,
-    ) -> DriverResult<Reply> {
-        if id != INTERROGATE {
-            return Err(DriverError::CapabilityNotSupported {
-                capability_id: id.into(),
-            });
-        }
-        context.check()?;
-        if payload.len() > DEFINITIONS[0].max_request_bytes {
-            return Err(DriverError::ConfigurationError(
-                "Interrogation request exceeds its registered byte limit".into(),
-            ));
-        }
-        let input: Input = serde_json::from_slice(&payload)
-            .map_err(|error| DriverError::ConfigurationError(error.to_string()))?;
-        let target = Target::try_from(input)?;
-        let key = NativeTarget::from(target);
-        self.validate_interrogation_source(key.common_address)?;
-        let live = self.live_session().await?;
-        let reply = live
-            .protocol
-            .interrogate(
-                Asdu::try_from(target)?,
-                context.deadline(),
-                context.cancellation().clone(),
-            )
-            .await
-            .map_err(DriverError::from)?;
-        context.respond(&json!({
-            "config_epoch":live.generation.config_epoch.to_string(),
-            "session_epoch":live.generation.session_epoch.to_string(),
-            "request":{"kind":match key.kind {Kind::General=>"general",Kind::Counter=>"counter"},"ca":key.common_address,"qualifier":reply.qualifier},
-            "result":match reply.result {Conclusion::Completed=>"completed",Conclusion::Rejected(_)=>"rejected"},
-            "local_write":{"send_sequence":reply.written.send_sequence,"transmission_ordinal":reply.transmission_ordinal.to_string(),"wire_bytes":reply.written.wire_bytes},
-            "acceptance":reply.acceptance,"termination":reply.terminal,
-            "association_dropped_asdus":live.protocol.dropped_asdus().to_string(),
-        })).map_err(DriverError::from)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::error::Error as StdError;
 
     /// Observational authority cannot carry a hidden write, an arbitrary station,

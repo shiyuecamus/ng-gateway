@@ -6,6 +6,8 @@ pub mod auth_session;
 pub mod branding;
 pub mod capability;
 pub mod channel;
+/// Reviewed device commissioning independent of live runtime objects.
+pub mod commissioning;
 pub mod common;
 pub mod configuration;
 pub mod control;

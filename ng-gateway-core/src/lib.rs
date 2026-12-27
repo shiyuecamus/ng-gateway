@@ -4,6 +4,7 @@ pub(crate) mod auth;
 pub(crate) mod capability;
 pub(crate) mod collection;
 pub mod collector;
+mod commissioning;
 pub(crate) mod configuration;
 pub(crate) mod control;
 pub(crate) mod control_runtime;

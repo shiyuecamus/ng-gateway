@@ -9,7 +9,10 @@ use crate::{
     },
 };
 use chrono::{Duration, Utc};
-use ng_gateway_domain::{domain::control::ControlRouteProposal, error::NGError};
+use ng_gateway_domain::{
+    domain::control::{feedback::Dispatch, ControlRouteProposal},
+    error::NGError,
+};
 use ng_gateway_models::control::{
     binding::PhysicalAuthorityId, phase::ControlSendPhase as Phase,
     state::ControlOperationState as State,
@@ -191,7 +194,7 @@ async fn unknown_on_one_route_freezes_engineering_changes_through_every_alias(
             State::Registered,
             None,
             Phase::Operate,
-            None,
+            Dispatch::default(),
             &receiving,
         )
         .await?;

@@ -10,6 +10,7 @@
 //! `String` round-trips on the per-update / per-node hot path.
 
 use super::{
+    config::OpcuaServerPluginConfig,
     handle::OpcuaServerHandle,
     node_cache::NodeCache,
     protocol::make_node_id,
@@ -21,7 +22,7 @@ use crate::node_cache::NodeBinding;
 use async_trait::async_trait;
 use mpsc::Receiver;
 use ng_gateway_sdk::{
-    delivery::{DeliveryConfirmation, DeliveryError},
+    delivery::{output::Output, DeliveryConfirmation, DeliveryError},
     error::NorthwardError,
     log::fields as log_fields,
     northward::{
@@ -32,7 +33,7 @@ use ng_gateway_sdk::{
 };
 use opcua_types::{
     admission::{shared::SharedDecoded, DecodeScope},
-    StatusCode,
+    Identifier, StatusCode,
 };
 use std::{collections::HashSet, sync::Arc, time::Instant};
 use tokio::{
@@ -290,6 +291,7 @@ impl OpcuaServerSession {
         shutdown: CancellationToken,
         server: OpcuaServerRuntime,
         namespace_index: u16,
+        config: Arc<OpcuaServerPluginConfig>,
     ) {
         loop {
             tokio::select! {
@@ -302,7 +304,7 @@ impl OpcuaServerSession {
                     let result = if Instant::now() >= batch.deadline {
                         Err(DeliveryError::TimedOut)
                     } else {
-                        apply_batch(&runtime, &node_cache, &server, namespace_index, &batch).await
+                        apply_batch(&runtime, &node_cache, &server, namespace_index, &batch,&config.namespace_uri).await
                             .map(|()| DeliveryConfirmation::AppliedLocally)
                     };
                     batch.completion.complete(result);
@@ -318,6 +320,7 @@ async fn apply_batch(
     server: &OpcuaServerRuntime,
     namespace_index: u16,
     batch: &UpdateBatch,
+    namespace: &str,
 ) -> Result<(), DeliveryError> {
     for pv in batch.samples() {
         if Instant::now() >= batch.deadline {
@@ -333,12 +336,26 @@ async fn apply_batch(
                 pv.point_id
             )));
         };
-        match node_cache.with_binding(server.incarnation(), pv.point_id, |binding| {
+        let apply = |binding: &NodeBinding| {
             if &binding.meta != meta.as_ref() {
                 return Err(StatusCode::BadInvalidState);
             }
-            server.set_sample(binding.node_id.as_ref(), &pv)
-        }) {
+            let node = binding.node_id.as_ref();
+            server.set_sample(node, &pv)?;
+            if let Some(observer) = &batch.completion.observer {
+                if let Identifier::String(name) = &node.identifier {
+                    observer.retain(Output::AddressSpace {
+                        point_id: pv.point_id,
+                        namespace: namespace.into(),
+                        node: name.as_ref().into(),
+                    });
+                } else {
+                    observer.mark_gap();
+                }
+            }
+            Ok(())
+        };
+        match node_cache.with_binding(server.incarnation(), pv.point_id, apply) {
             Some(Ok(())) => continue,
             Some(Err(error))
                 if !matches!(
@@ -359,12 +376,7 @@ async fn apply_batch(
         )
         .map_err(|error| DeliveryError::Transient(error.to_string()))?;
         node_cache
-            .with_binding(server.incarnation(), pv.point_id, |binding| {
-                if &binding.meta != meta.as_ref() {
-                    return Err(StatusCode::BadInvalidState);
-                }
-                server.set_sample(binding.node_id.as_ref(), &pv)
-            })
+            .with_binding(server.incarnation(), pv.point_id, apply)
             .ok_or_else(|| DeliveryError::Transient("OPC UA point model was retired".into()))?
             .map_err(|error| DeliveryError::Transient(error.to_string()))?;
     }
@@ -470,6 +482,7 @@ impl Session for OpcuaServerSession {
         let update_rx = Arc::clone(&self.update_rx);
         let shutdown = self.cancellation.child_token();
         let server_for_applier = self.server.clone();
+        let config = Arc::clone(&self.handle.config);
         self.tasks.spawn(
             async move {
                 Self::run_applier(
@@ -479,6 +492,7 @@ impl Session for OpcuaServerSession {
                     shutdown,
                     server_for_applier,
                     namespace_index,
+                    config,
                 )
                 .await
             }

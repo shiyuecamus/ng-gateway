@@ -169,14 +169,14 @@ mod tests {
                 max_image_bytes: 32 * 1024 * 1024,
                 max_concurrent_loads: 1,
             },
-            &native_budget::original(),
+            &ng_gateway_runtime::execution::ProcessMemory::from(native_budget::original()),
             Default::default(),
             &RuntimePaths::capture(".").expect("absolute test installation root"),
         )?;
         assert!(matches!(
             images.with_image(&image, None, |_| Ok(())).await,
             Err(NativeImageError::Identity(message))
-                if message.contains("Missing native export ng_gateway_plugin_v3")
+                if message.contains("Missing native export ng_gateway_plugin_v4")
         ));
         Ok(())
     }

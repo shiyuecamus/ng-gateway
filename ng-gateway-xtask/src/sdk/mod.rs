@@ -1,6 +1,6 @@
 //! Keep SDK publication separate from product release packaging.
 use self::{
-    archive::Archives,
+    archive::{Archives, Worktree},
     arguments::{Publish, Stage, Verification},
 };
 use crate::{
@@ -66,6 +66,28 @@ impl Action {
             return request.run(&root, &run);
         }
         let root = workspace_root()?;
+        if let Self::Stage(request) = &self {
+            if request.worktree {
+                ensure!(
+                    request.packages.is_none(),
+                    "Workspace trial cannot use external archives"
+                );
+                let initial = Worktree::capture(&root)?;
+                let (contract, graph) = contract::check(&root, &run, true)?;
+                let scratch = tempfile::tempdir()?;
+                let result = initial.exercise(
+                    &root,
+                    &scratch.path().canonicalize()?,
+                    &contract,
+                    &graph,
+                    &run,
+                    request,
+                );
+                scratch.close()?;
+                println!("{}", serde_json::to_string(&result?)?);
+                return run.check_active();
+            }
+        }
         let (contract, graph) = contract::check(&root, &run, false)?;
         if matches!(self, Self::Check) {
             return Ok(());
@@ -93,7 +115,11 @@ impl Action {
         let archives = Archives::open(&root, &packages, &revision, &contract, &graph)?;
         scratch.close()?;
         match self {
-            Self::Stage(stage) => stage.run(&root, &archives.stage()?, &contract, &run),
+            Self::Stage(stage) => {
+                let receipt = stage.exercise(&root, &archives.stage()?, &contract, &run)?;
+                println!("{}", serde_json::to_string(&receipt)?);
+                Ok(())
+            }
             Self::Verify(verify) => verify.qualify(&root, archives, &contract, &run),
             Self::Check | Self::Publish(_) => {
                 anyhow::bail!("No SDK archive action")

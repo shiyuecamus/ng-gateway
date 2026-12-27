@@ -382,13 +382,12 @@ async fn bad_publication(fixture: &Fixture, channel_id: i32) -> TestResult {
     let db = &fixture.seed_db;
     let source_digest = AssetDigest::from([2; 32]);
     fixture.seed_reference(source_digest).await?;
-    let request_json = "{}";
     let contract_json = "null";
     let published_by = "user:1";
-    let charged = request_json
+    let charged = "{}"
         .len()
         .checked_add(contract_json.len())
-        .and_then(|bytes| bytes.checked_add(published_by.len()))
+        .and_then(|size| size.checked_add(published_by.len()))
         .and_then(|bytes| bytes.checked_add(512))
         .and_then(|bytes| i64::try_from(bytes).ok())
         .ok_or_else(|| IoError::other("publication fixture charge overflow"))?;
@@ -396,6 +395,10 @@ async fn bad_publication(fixture: &Fixture, channel_id: i32) -> TestResult {
     let maximum_bytes = i64::try_from(settings.max_publication_bytes)?;
     let maximum_count = i64::try_from(settings.max_publications)?;
     let transaction = db.begin().await?;
+    let worksheet =
+        ng_gateway_test_support::sqlite_rows::seal_worksheet(&transaction, source_digest, "{}")
+            .await?
+            .to_string();
     let capacity = transaction.execute_raw(Statement::from_sql_and_values(
         DatabaseBackend::Sqlite,
         "UPDATE engineering_publication_capacity SET used_count=used_count+1,used_bytes=used_bytes+? WHERE singleton=1 AND used_count<? AND used_bytes<=?-?",
@@ -408,9 +411,9 @@ async fn bad_publication(fixture: &Fixture, channel_id: i32) -> TestResult {
     );
     let inserted = transaction.execute_raw(Statement::from_sql_and_values(
         DatabaseBackend::Sqlite,
-        "INSERT INTO engineering_publication(channel_id,desired_revision,base_revision,source_digest,preview_digest,published_by,request_json,contract_json,charged_bytes,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO engineering_publication(channel_id,desired_revision,base_revision,source_digest,preview_digest,published_by,worksheet_id,contract_json,charged_bytes,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
         vec![channel_id.into(), 1_i64.into(), Option::<i64>::None.into(), source_digest.to_string().into(),
-             AssetDigest::from([4; 32]).to_string().into(), published_by.into(), request_json.into(),
+             AssetDigest::from([4; 32]).to_string().into(), published_by.into(), worksheet.into(),
              contract_json.into(), charged.into(), "2451544.5".into()],
     )).await?;
     assert_eq!(inserted.rows_affected(), 1);

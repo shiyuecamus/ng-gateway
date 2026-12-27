@@ -27,6 +27,8 @@ use super::{
 use ng_gateway_sdk::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::{BackingOwner, Shared},
+    capability::{Context, Definition, Reply},
+    delivery::readback::{Request, Sink},
     error::{NorthwardError, NorthwardResult},
     installation::InstallationRoot,
     mqtt::router::{MessageContext, MessageRouter},
@@ -329,6 +331,28 @@ impl Connector for ThingsBoardConnector {
     type InitContext = NorthwardInitContext;
     type Handle = ThingsBoardHandle;
     type Session = ThingsBoardSession;
+
+    fn plugin_capabilities() -> &'static [Definition] {
+        const REGISTRY: &[Definition] = &[Sink::ThingsBoard.definition()];
+        REGISTRY
+    }
+
+    async fn invoke_capability(
+        &self,
+        id: &str,
+        body: bytes::Bytes,
+        context: Context,
+    ) -> NorthwardResult<Reply> {
+        if id != Sink::ThingsBoard.id() {
+            return Err(NorthwardError::CapabilityNotSupported {
+                capability_id: id.to_string(),
+            });
+        }
+        context.check()?;
+        let request = Request::decode(&body, Sink::ThingsBoard, self.app_id)?;
+        let observed = crate::readback::read(request, &context).await?;
+        context.respond(&observed).map_err(Into::into)
+    }
 
     async fn new(ctx: Self::InitContext) -> Result<Self, <Self::Session as Session>::Error>
     where

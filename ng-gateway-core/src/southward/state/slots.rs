@@ -8,7 +8,8 @@
 //! delivery acknowledgements, and future alarm frames.
 
 use super::ChannelStateStore;
-use arc_swap::{ArcSwap, Guard};
+use crate::commissioning::verification::output::Routes;
+use arc_swap::{ArcSwap, ArcSwapOption, Guard};
 use ng_gateway_models::{
     generation::ActivationGeneration,
     key::{DeviceKey, PointKey, SnapshotScope},
@@ -120,6 +121,8 @@ impl DeviceSlotMeta {
 /// Immutable per-channel topology and dense slot layout bound to one `ActivationGeneration`.
 #[derive(Debug)]
 pub(crate) struct ChannelTopologySnapshot {
+    /// Registered only during the finite active proof window in this incarnation.
+    pub(crate) output: ArcSwapOption<Routes>,
     /// Owning channel identifier.
     pub(crate) channel_id: i32,
     /// Strictly monotonic activation generation authorizing this topology.
@@ -197,6 +200,7 @@ impl ChannelTopologySnapshot {
             .map(|pt| (pt.point_id, pt.local_slot))
             .collect();
         Self {
+            output: ArcSwapOption::empty(),
             channel_id,
             activation_generation,
             report_type,
@@ -649,6 +653,7 @@ impl SlotAllocator {
             .insert(input.channel_id, owned_point_slots);
 
         Ok(Arc::new(ChannelTopologySnapshot {
+            output: ArcSwapOption::empty(),
             channel_id: input.channel_id,
             activation_generation,
             report_type: input.report_type,
@@ -814,6 +819,45 @@ impl SlotDirectory {
             retired_devices,
             device_slot_capacity,
         })
+    }
+
+    /// Replace one read-only projection on an existing association. The caller
+    /// holds its producer fence. All allocation and validation precedes transfer.
+    pub(crate) fn extend_reads<E>(
+        &self,
+        input: ChannelActivationInput<'_>,
+        old: &Arc<ChannelStateStore>,
+        build: impl FnOnce(Arc<ChannelTopologySnapshot>) -> Result<Arc<ChannelStateStore>, E>,
+    ) -> Result<Arc<ChannelStateStore>, E>
+    where
+        E: From<SlotError>,
+    {
+        let id = input.channel_id;
+        let mut allocator = self.allocator.lock();
+        let mut candidate = allocator.clone();
+        let mut retired = Vec::new();
+        candidate.retire_channel_inner(id, &mut retired);
+        let topology = candidate.activate_channel_on(input, &mut retired)?;
+        let next = build(Arc::clone(&topology))?;
+        let mut stores = self.snapshot.load().stores.clone();
+        stores.insert(id, Arc::clone(&next));
+        let root = candidate.build_snapshot(stores);
+        let capacity = candidate.device_slots.len();
+        let before = old.load();
+        {
+            let _publication = self.publication.write();
+            old.dirty_queue
+                .extend_reads(&before.topology, &topology, &retired, capacity);
+            let charge = old
+                .logical_bytes
+                .swap(0, std::sync::atomic::Ordering::AcqRel);
+            next.logical_bytes
+                .store(charge, std::sync::atomic::Ordering::Release);
+            *allocator = candidate;
+            self.snapshot.store(root);
+        }
+        old.retire_observations();
+        Ok(next)
     }
 
     /// Retire all device and point slots belonging to the specified channels.

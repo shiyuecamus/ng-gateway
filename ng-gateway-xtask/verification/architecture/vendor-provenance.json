@@ -130,7 +130,67 @@
       ],
       "current_changes": [],
       "source_sha256": "818f1ba8cf607dbbae16601f5bfa32dfafa1f20c7bfcaeb82df5b3bb4fe04073",
-      "manifest_sha256": "9908fc411f4714232503042dc8352f95b33f2dff38256ff3a61f8b9cb5d1b5a8"
+      "manifest_sha256": "9908fc411f4714232503042dc8352f95b33f2dff38256ff3a61f8b9cb5d1b5a8",
+      "reviewed_update": {
+        "manifest_blob": "641405248de84ca70b01dadca853759e26956508",
+        "manifest_sha256": "a8e155da9746f840987f946d83cd615215919fb01059c04b0598a6c16439e8e5",
+        "replacements": {
+          "src/browser/mod.rs": {
+            "baseline_blob": "e3d88c3ba6ac500db635d8ca2810d523d19c2563",
+            "previous_sha256": "a55024abdabde5033d8157ab1058dd86715de0b9caa67b8cd4056955e26ef891",
+            "sha256": "a6cae4bd6ec4bfb7d05b156f2ed7f68c8a299acfa0a5c37154ebd5dae1ae9f09"
+          },
+          "src/identity_token.rs": {
+            "baseline_blob": "905046eb37b11207359e180be737b39478567b66",
+            "previous_sha256": "5a82383d1d21e185295fb2aceac436df8487a38b03ebecb677bfb3ee68ec0c33",
+            "sha256": "b6799c7e6f3954556472dc079dd09830bd73c9b7c904b9a285a8fc7939491803"
+          },
+          "src/lib.rs": {
+            "baseline_blob": "24a91d9ee6113a55fa118f65ae0e842b1c2395ae",
+            "previous_sha256": "7e6557d8700bc64d4f0b6c2d2971175f3ebb3fa906ef1974067e51b606dae083",
+            "sha256": "3f6bed709fcae7a1ebd083312dc99f9f10f2f85ee19e01b59cb5e8b70a39cf5f"
+          },
+          "src/session/mod.rs": {
+            "baseline_blob": "0cd739f0cb63df820a3b258a385955e71147f0e2",
+            "previous_sha256": "d71722b885824d9d2978a8d94d61d2a79f6a727a288db8df7682fe1da2921780",
+            "sha256": "0eb38ca5ecd0c6e7e4e2c40407ea8f951b2b1a41b96aada1709bc458a937a7d4"
+          },
+          "src/session/services/method.rs": {
+            "baseline_blob": "fe99f081025417a11bb191ed9859c8d85f96c99e",
+            "previous_sha256": "940b1391efa135abfb4961c1e53b68706a28a080b816664522603b6d4099fa11",
+            "sha256": "c968dd3de76c65d382eaaa3c68ac1154d39ed4f70b5b493825788571521c4999"
+          },
+          "src/session/services/subscriptions/acknowledgements.rs": {
+            "baseline_blob": "3f78fb94314e513ffcdaac9361a7e41cc3add1b4",
+            "previous_sha256": "b505388bc68bd8fd951c1036f883d2069ee1966b1d51944f75b96d8743b69966",
+            "sha256": "59e1a8bdab81a331c9c59951ea610aa675cf6f3f4781aa409439c0270b817b58"
+          },
+          "src/session/services/subscriptions/service.rs": {
+            "baseline_blob": "52885f702d4f6eabef6e03608b26662bfefada34",
+            "previous_sha256": "1b28cdc5f4c1af002f3dd7750dc44781916e39c1d1890a1aed6300dcba78080b",
+            "sha256": "e8c74069d9c8cecea02f57e518cf92453ff805eaacecaa289d9ea4c0f49651e8"
+          },
+          "src/transport/channel.rs": {
+            "baseline_blob": "526682d0401febc3315d44d1f29daff54d2eea6e",
+            "previous_sha256": "1ffabb68e0985eec5fd66fb609a4f6138feb79b164689dca1b78e53153f55065",
+            "sha256": "2090e59521b58f9f0b0d684218ab1127cfbb412509923dbe0f11f5149d8a421d"
+          },
+          "src/transport/item_result_peer_tests.rs": {
+            "baseline_blob": "56da975d02956c809cd06bc9780c575b0ad91fbd",
+            "previous_sha256": "53093bc95995dd9299a0aab255c8ea2a031ca55d5608659916a9d5142648259d",
+            "sha256": "3932a64fb569c10808be464c4c792b15f70b9693fae77c556563efa578e75d87"
+          },
+          "src/transport/state.rs": {
+            "baseline_blob": "de0e02d239ecae2359b548968dc3644bfae75e5d",
+            "previous_sha256": "019206f30f1482d753246c47d83eca1454d161ba22cfd912fd22cf85a88cb6fb",
+            "sha256": "bca97f6d50b37342a899928e790a4d9cb9b7982204e4e2dca5d3ee50924ce7fe"
+          }
+        },
+        "additions": {
+          "src/services/method.rs": "a1d56e8a56d9f1a7067f9e3fc253d28f53f26f86946ff998170e7de63ba9f2ae"
+        },
+        "source_sha256": "736d7f50aa72818b71481894024a4cf08623f4fe75a95b4b8ba7ca3720198441"
+      }
     },
     {
       "root": "async-opcua-codegen",

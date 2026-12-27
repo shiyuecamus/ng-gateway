@@ -7,7 +7,7 @@ pub enum ScenarioKind {
     CollectAndDownlink,
     /// Pure API write-point latency test (no local driver/channel setup).
     ///
-    /// The bench acts as a plain HTTP client issuing `POST /api/point/write`
+    /// The bench acts as a plain HTTP client issuing `POST /api/control/operations`
     /// requests against a running gateway instance.  Collection metrics are
     /// **not** recorded because they belong to the gateway process.
     ApiWritePoint,

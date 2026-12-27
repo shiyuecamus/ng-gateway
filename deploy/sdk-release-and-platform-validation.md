@@ -8,7 +8,7 @@
 | Gateway 产品版本及升级 | 本次登记版本设计和实现验收项，实际整机发版沿产品发布计划 | 标签、宿主版本和各渠道包内元数据一致，稳定版可从已支持的前一版本升级 |
 | 四平台完整矩阵及专用 CI | 后续由维护者手动安排 | 按平台分别保存最终制品、真实运行、失败恢复和重启结果 |
 
-本次使用 SDK `0.5.0` 和原生入口 `ng_gateway_plugin_v3`。插件项目更新直接依赖、重新生成 `Cargo.lock`，再用新 SDK 重编南向或北向镜像。工厂初始化接收每镜像 worker 和 blocking 线程额度。[ABI v3 头文件](../ng-gateway-sdk/abi/ng_gateway_plugin_v3.h) 与 Rust 定义应通过 `cargo xtask verify abi` 实测。
+本次使用 SDK `0.6.0` 和原生入口 `ng_gateway_plugin_v4`。插件项目更新直接依赖、重新生成 `Cargo.lock`，再用新 SDK 重编南向或北向镜像。工厂初始化接收每镜像 worker 和 blocking 线程额度。[ABI v4 头文件](../ng-gateway-sdk/abi/ng_gateway_plugin_v4.h) 与 Rust 定义应通过 `cargo xtask verify abi` 实测。
 
 ## 产品版本如何升级
 
@@ -19,10 +19,10 @@
 ### 标签、版本和制品的对应关系
 
 1. **产品线沿用 `v<产品版本>`。** 从标签解引用得到提交，在该提交对 `cargo metadata --locked --no-deps --format-version 1` 的结果精确选取 `ng-gateway-bin`。用 SemVer 解析标签去掉一个前导 `v` 后的字符串，并和包版本逐字核对。产品打包脚本、本地入口和 CI 消费同一解析结果。单独传入版本仅可用于核对。宿主 `--version` 可独立回读该值。[宿主版本入口](../ng-gateway-bin/src/main.rs) · [Cargo metadata](https://doc.rust-lang.org/cargo/commands/cargo-metadata.html)
-2. **SDK 有独立发布入口。** 从冻结提交读取四个 manifest，核对 SDK 版本 `0.5.0`。参考宿主发布到 `docker.io/shiyuecamus/ng-gateway:sdk-0.5.0`，交付使用 `@sha256:…`。`boot` 标识运行协议，`ng_gateway_plugin_v3` 标识原生 ABI。[协议标识](../ng-gateway-sdk/boot-contract) · [0.5.0 ABI 头文件](../ng-gateway-sdk/abi/ng_gateway_plugin_v3.h)
+2. **SDK 有独立发布入口。** 从冻结提交读取四个 manifest，核对 SDK 版本 `0.6.0`。参考宿主发布到 `docker.io/shiyuecamus/ng-gateway:sdk-0.6.0`，交付使用 `@sha256:…`。`boot` 标识运行协议，`ng_gateway_plugin_v4` 标识原生 ABI。[协议标识](../ng-gateway-sdk/boot-contract) · [0.6.0 ABI 头文件](../ng-gateway-sdk/abi/ng_gateway_plugin_v4.h)
 3. **正式分发的版本使用可跨渠道表示的 SemVer 稳定号或预发布号。** 预发布只接受 `alpha.N`、`beta.N`、`rc.N`，其中 N 是单独的十进制整数分量。`rc10` 与 `rc2` 在 SemVer 和 Linux 包管理器中的排序相反，因此必须写成 `rc.10`、`rc.2`。Git SHA、UI gitlink、锁文件摘要和 OCI revision 记录构建来源。若提交以 `+build` 区分候选，仅元数据不同的两个构建在 SemVer 中优先级相同，发布入口要在远端写入前提示选择独立分发版本。对无法无损映射或会造成渠道版本排序冲突的标识，明确指出受影响渠道。[SemVer 2.0](https://semver.org/spec/v2.0.0.html) · [RPM 版本比较](https://rpm.org/docs/6.0.x/man/rpm-version.7) · [Debian 版本规则](https://www.debian.org/doc/debian-policy/ch-controlfields.html#version)
 
-在[根清单](../Cargo.toml)更新 `[workspace.package].version`，由 `ng-gateway-bin`、内置驱动、插件、bench 及内部运行时继承。内部运行时只用 path 依赖。四个公开 crate 独立采用精确同版依赖。SDK 使用三段无符号 16 位版本，拒绝预发布和构建后缀。仅升级 SDK 的版本常量时，仍要重建宿主和插件，并用[经审查的 ABI v3 基准](../ng-gateway-xtask/verification/architecture/native-abi-v3-lp64.json)检查接口。具体方法见[原生 ABI](../docs/architecture/native-abi.md)。
+在[根清单](../Cargo.toml)更新 `[workspace.package].version`，由 `ng-gateway-bin`、内置驱动、插件、bench 及内部运行时继承。内部运行时只用 path 依赖。四个公开 crate 独立采用精确同版依赖。SDK 使用三段无符号 16 位版本，拒绝预发布和构建后缀。仅升级 SDK 的版本常量时，仍要重建宿主和插件，并用[经审查的 ABI v4 基准](../ng-gateway-xtask/verification/architecture/native-abi-v4-lp64.json)检查接口。具体方法见[原生 ABI](../docs/architecture/native-abi.md)。
 
 产品修复通常提升补丁号，新的功能或 0.x 兼容性边界变化提升次版本。已经向外部分发的候选如果更改字节，必须选择下一个预发布序号或后继版本。单次开发构建用 Git 提交和制品摘要区分。禁止用时间戳、`latest`、`+build` 或额外的连字符编码渠道版本。更新 Cargo 锁后，检查所有依赖和特性差异，并逐一复核 [AR008 的锁与来源](../ng-gateway-xtask/verification/architecture/resource-contracts.json)。只有完成差异审查才可更新批准输入。
 
@@ -61,7 +61,7 @@ Linux 资格与产品发布都由同一个[打包入口](linux/scripts/packaging
 
 当前支持指定安装、数据格式和目录摘要匹配时换用同格式构建。`build_id` 记录建库时的构建身份。跨格式升级须另行登记源格式、目标格式和迁移事务，并验收中断重试及一致备份恢复。[数据库身份检查](../ng-gateway-repository/src/persistence/installation/mod.rs) · [SQLite 一致备份](https://www.sqlite.org/backup.html)
 
-## SDK 0.5.0 发版流程
+## SDK 0.6.0 发版流程
 
 ### Linux x64 的指令集兼容性
 
@@ -82,7 +82,7 @@ Docker Hub 使用对 `shiyuecamus/ng-gateway` 有推送权的身份。本机可�
 ```bash
 set -euo pipefail
 out=$(mktemp -d "${TMPDIR:-/tmp}/ng-sdk-release.XXXXXXXX")
-sdk_version=0.5.0
+sdk_version=0.6.0
 git submodule update --init --recursive
 test -z "$(git status --porcelain)"
 test "$(git rev-parse HEAD:ng-gateway-ui)" = "$(git -C ng-gateway-ui rev-parse HEAD)"
@@ -150,7 +150,7 @@ cargo xtask sdk publish \
 
 已发布时，给上述命令加 `--verify-only`，只回读四个 crate、OCI 索引和两份 Linux 清单，不上传或覆盖远端制品。验装仍按下面步骤独立执行。
 
-1. 按 `ng-gateway-error → ng-gateway-models → ng-gateway-plugin-wire → ng-gateway-sdk` 顺序执行，每次处理一个包。先查 `https://index.crates.io/ng/-g/<包名>` 中 `vers == "0.5.0"` 的记录。已存在时核对未撤回状态和冻结归档 checksum。404 或索引中无该版本可进入发布步骤。
+1. 按 `ng-gateway-error → ng-gateway-models → ng-gateway-plugin-wire → ng-gateway-sdk` 顺序执行，每次处理一个包。先查 `https://index.crates.io/ng/-g/<包名>` 中 `vers == "0.6.0"` 的记录。已存在时核对未撤回状态和冻结归档 checksum。404 或索引中无该版本可进入发布步骤。
 2. 对待发包，为 `publish_pkg` 设置本轮选定的一个包名，例如首轮 `publish_pkg=ng-gateway-error`。从同一冻结 checkout 做官方 registry 的 dry-run，用 `cargo package` 输出可独立比对的单包归档。与第 1 节冻结归档逐字节一致后，再执行正式发布。每次等待公共索引出现该包的目标版本及对应 `cksum`，再处理依赖它的下一包。公共版本一旦发布不能替换。[crates.io 发布与 yank](https://doc.rust-lang.org/cargo/reference/publishing.html)
 
    ```bash
@@ -161,7 +161,7 @@ cargo xtask sdk publish \
    cargo publish --locked --registry crates-io --target-dir "$out/check" -p "$publish_pkg"
    ```
 
-3. 在获得发行放行后，查看公共仓库 `sdk-0.5.0` 的现有摘要。标签缺失时复制本机归档，已存在时按上文的逐件恢复规则处理。复制需保留索引和两个平台摘要。[Skopeo 复制选项](https://github.com/containers/skopeo/blob/main/docs/skopeo-copy.1.md)
+3. 在获得发行放行后，查看公共仓库 `sdk-0.6.0` 的现有摘要。标签缺失时复制本机归档，已存在时按上文的逐件恢复规则处理。复制需保留索引和两个平台摘要。[Skopeo 复制选项](https://github.com/containers/skopeo/blob/main/docs/skopeo-copy.1.md)
 
    ```bash
    public_repo=docker.io/shiyuecamus/ng-gateway
@@ -170,7 +170,7 @@ cargo xtask sdk publish \
    docker buildx imagetools inspect "$public_repo:sdk-$sdk_version"
    ```
 
-4. 使用匿名 Docker 配置按 `docker.io/shiyuecamus/ng-gateway@sha256:…` 从公共仓库读回镜像。每种架构各准备两个仓外消费者，使用独立空 `CARGO_HOME`、target 目录、公共 crates.io 和自己的 `Cargo.lock`。依赖固定为 `ng-gateway-sdk = "=0.5.0"`。生成锁后执行 `cargo build --release --locked`，核对 registry 来源及 checksum。
+4. 使用匿名 Docker 配置按 `docker.io/shiyuecamus/ng-gateway@sha256:…` 从公共仓库读回镜像。每种架构各准备两个仓外消费者，使用独立空 `CARGO_HOME`、target 目录、公共 crates.io 和自己的 `Cargo.lock`。依赖固定为 `ng-gateway-sdk = "=0.6.0"`。生成锁后执行 `cargo build --release --locked`，核对 registry 来源及 checksum。
 5. 在隔离运行目录启动拉回的宿主。用有插件安装权限的测试账号，通过 Web 的驱动管理和插件管理分别探测、安装对应平台的 `.so` 或 `.dylib`。两个页面上传 multipart 字段 `file`，对应 `POST /api/driver/probe`、`/api/driver/install`、`/api/plugin/probe`、`/api/plugin/install`。公开镜像的插件为 Linux `.so`。在测试 Modbus 对端验证读取与获准写入，在独立 MQTT 对端核对发布和 PUBACK。重启同一宿主并重开同一份 SQLite，复核已安装项、数据和行为，比较安装前后的宿主摘要。[南向安装入口](../ng-gateway-web/src/api/boot/driver/mod.rs) · [北向安装入口](../ng-gateway-web/src/api/boot/plugin/mod.rs)
 
 在冻结 checkout 中执行公开 SDK 验证器。仓内独立对端使用 libmodbus 3.2.0 处理本机回环的保持寄存器读取和写入。[Modbus 对端源码](../ng-gateway-xtask/tests/fixtures/peers/modbus_tcp.c) · [libmodbus 3.2.0](https://github.com/stephane/libmodbus/releases/tag/v3.2.0)

@@ -118,7 +118,7 @@ fn identity(
             "tests/support/Cargo.toml",
             "tests/support/src/lib.rs",
             "ng-gateway-sdk/src/ffi/abi.rs",
-            "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h",
+            "ng-gateway-sdk/abi/ng_gateway_plugin_v4.h",
             "ng-gateway-sdk/build.rs",
             "ng-gateway-sdk/Cargo.toml",
         ],

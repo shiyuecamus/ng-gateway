@@ -5,7 +5,7 @@ use crate::{
     package::{
         directory,
         native::{ImageKind, Target},
-        regular, write_file,
+        regular, write_file, MacroPrefix,
     },
     verify::{
         abi::digest,
@@ -111,28 +111,6 @@ const FLAGS: [&str; 6] = [
     "-DLIBXML2_WITH_MODULES=OFF",
 ];
 
-// libxml2 records __FILE__ in XPath diagnostics. Keep the original relative
-// source name and prevent a random private directory from changing the ELF.
-const MAP_PREFIX: &str = "-DCMAKE_C_FLAGS_INIT=\"-fmacro-prefix-map=";
-const MAP_SUFFIX: &str = "=.\"";
-
-fn source_mapping(work: &Path) -> AnyhowResult<String> {
-    let path = work.to_str().context("Invalid XSD compilation path")?;
-    // This argument is a quoted compiler word in both CMake and the generated
-    // build files. It may contain spaces but cannot introduce expansions.
-    ensure!(
-        work.is_absolute()
-            && work.file_name().is_some()
-            && work
-                .components()
-                .all(|p| matches!(p, Component::RootDir | Component::Normal(_)))
-            && !path.chars().any(char::is_control)
-            && !path.contains(['"', '\\', '$', '`', '#', ';', '=']),
-        "Invalid XSD compiler prefix"
-    );
-    Ok(format!("{MAP_PREFIX}{path}{MAP_SUFFIX}"))
-}
-
 /// Shared source and cross-compiler inputs for the standalone and packaged builds.
 #[derive(Args)]
 pub(crate) struct Options {
@@ -213,12 +191,12 @@ impl Manifest {
             .split_first()
             .context("Missing XSD source mapping")?;
         let root = mapping
-            .strip_prefix(MAP_PREFIX)
-            .and_then(|s| s.strip_suffix(MAP_SUFFIX))
+            .strip_prefix("-DCMAKE_C_FLAGS_INIT=\"-fmacro-prefix-map=")
+            .and_then(|s| s.strip_suffix("=.\""))
             .map(Path::new)
             .context("Invalid XSD source mapping")?;
         ensure!(
-            *mapping == source_mapping(root)?,
+            *mapping == MacroPrefix::try_from(root)?.cmake(),
             "Changed XSD compiler prefix"
         );
         match (&self.toolchain_sha256, extra) {
@@ -333,7 +311,7 @@ impl Options {
         let source = self.source(run, work, cache)?;
         let build = work.join("cmake");
         let mut options = FLAGS.map(str::to_owned).to_vec();
-        options.push(source_mapping(work)?);
+        options.push(MacroPrefix::try_from(work)?.cmake());
         if let Some(path) = &toolchain {
             options.push(format!(
                 "-DCMAKE_TOOLCHAIN_FILE={}",

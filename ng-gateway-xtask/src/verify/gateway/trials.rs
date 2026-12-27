@@ -105,7 +105,7 @@ impl<'a> Physical<'a> {
             "host":assembly.get(Product::Host)?,"image":assembly.get(Product::Modbus)?,
             "peer":self.peer,"validator":self.validator,"channels":self.batch.channels(input)?});
         if assembly.role == Role::Candidate {
-            schedule["gateway_contract"] = json!("installed-v2");
+            schedule["gateway_contract"] = json!("installed-v3");
         }
         Ok(schedule)
     }

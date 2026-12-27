@@ -248,6 +248,27 @@ pub enum Provenance {
         /// Actual identity owner with its independent component/application coordinates.
         identity: NsdIdentity,
     },
+    /// An isolated association whose identity cannot be used as production evidence.
+    DraftMms {
+        /// Host-owned draft reference.
+        draft_id: Uuid,
+        /// Draft at the actual start of the acquisition operation.
+        draft_revision: u64,
+        /// Canonical literal address and port, independent of the device label.
+        endpoint: String,
+        /// Installed native driver bytes.
+        driver_sha256: [u8; 32],
+        /// Host-issued acquisition identity.
+        capture_id: Uuid,
+        /// Revision of the temporary connection proposal.
+        configuration_epoch: u64,
+        /// Actual scope of the original association.
+        association_epoch: u64,
+        /// Host start time.
+        started_at: DateTime<Utc>,
+        /// End of capture.
+        completed_at: DateTime<Utc>,
+    },
     /// A real captured association interval and the exact configuration fences it observed.
     Mms {
         /// Durable capture owner channel.
@@ -510,7 +531,8 @@ impl DeclarationSource {
             ) => Ok(()),
             (
                 Self::Unrecorded,
-                Provenance::Mms {
+                Provenance::DraftMms { .. }
+                | Provenance::Mms {
                     declarations: CapturedDeclarationProvenance::Unrecorded {},
                     ..
                 },

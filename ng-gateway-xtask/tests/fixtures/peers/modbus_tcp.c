@@ -3,6 +3,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <modbus.h>
 #include <modbus-tcp.h>
@@ -191,8 +192,292 @@ static int changed_registers(int argc, char *const argv[]) {
     return -1;
 }
 
+/* Registered cadence for the isolated polling and mixed fixtures. All
+ * peers and listeners are owned by this test. A channel has one connection.
+ * The independent per-block clock is never advanced to fill a missed slot. */
+enum { LANES = 10, UNITS = 10, WORDS = 1000, SPAN = 100, GROUPS = WORDS / SPAN };
+struct scanner {
+    unsigned lane;
+    modbus_t *protocol;
+    modbus_mapping_t *bank;
+    int listener;
+    int active;
+    unsigned connections;
+    uint64_t release[UNITS][GROUPS];
+    unsigned progress[UNITS][GROUPS];
+    unsigned before[UNITS][GROUPS];
+    uint64_t second[UNITS][GROUPS];
+    uint64_t last[UNITS][GROUPS];
+};
+
+static bool poll_clock(uint64_t *stamp) {
+    struct timespec at;
+    if (clock_gettime(CLOCK_MONOTONIC, &at) != 0)
+        return false;
+    *stamp = (uint64_t)at.tv_sec * UINT64_C(1000000000) + (uint64_t)at.tv_nsec;
+    return true;
+}
+
+static bool arm(uint64_t *start) {
+    FILE *stream = fopen("cadence-start", "r");
+    if (!stream)
+        return errno == ENOENT;
+    uint64_t now;
+    bool ok = fscanf(stream, "%" SCNu64, start) == 1 && poll_clock(&now) && *start > now;
+    return fclose(stream) == 0 && ok;
+}
+
+static bool serve_block(struct scanner *lane, FILE *capture, uint64_t start, uint64_t period,
+                        unsigned units, unsigned turns) {
+    uint8_t request[MODBUS_TCP_MAX_ADU_LENGTH];
+    int n = modbus_receive(lane->protocol, request);
+    uint64_t at;
+    if (n <= 0) {
+        if (n == 0 || errno == EINTR || errno == ETIMEDOUT)
+            return true;
+        modbus_close(lane->protocol);
+        lane->active = -1;
+        return true;
+    }
+    if (!poll_clock(&at) || n != 12 || request[2] != 0 || request[3] != 0 || request[4] != 0 ||
+        request[5] != 6 || request[6] < 1 || request[6] > units ||
+        request[7] != MODBUS_FC_READ_HOLDING_REGISTERS || request[10] != 0 || request[11] != SPAN) {
+        fprintf(stderr, "Unexpected polling request length or scope on lane %u\n", lane->lane);
+        return false;
+    }
+    unsigned unit = request[6] - 1;
+    unsigned offset = (unsigned)request[8] * 256 + request[9];
+    if (offset >= WORDS || offset % SPAN) {
+        fprintf(stderr, "Unregistered polling address %u on %u\n", offset, lane->lane);
+        return false;
+    }
+    unsigned piece = offset / SPAN;
+    uint64_t *origin = &lane->release[unit][piece];
+    unsigned *next = &lane->progress[unit][piece];
+    unsigned turn = 0;
+    if (start == 0 || at < start) {
+        if (++lane->before[unit][piece] == 2)
+            lane->second[unit][piece] = at;
+        lane->last[unit][piece] = at;
+    }
+    if (start != 0 && at >= start) {
+        if (!*origin) {
+            if (at >= start + period) {
+                fprintf(stderr,
+                        "No first scheduled request: lane %u unit %u block %u"
+                        " origin=%" PRIu64 " last=%" PRIu64 " now=%" PRIu64 " period=%" PRIu64 "\n",
+                        lane->lane, unit + 1, piece, start, lane->last[unit][piece], at, period);
+                return false;
+            }
+            *origin = at;
+        }
+        turn = (unsigned)((at - *origin + period / 2) / period);
+        if (turn < turns && turn != *next) {
+            fprintf(stderr, "Request sequence changed: lane %u unit %u block %u expected %u saw %u\n",
+                    lane->lane, unit + 1, piece, *next, turn);
+            return false;
+        }
+    }
+    bool measuring = *origin && turn < turns;
+    uint8_t record[8 + 1 + 12 + 2 + SPAN * 2];
+    for (unsigned i = 0; i < 8; ++i)
+        record[i] = (uint8_t)(at >> (i * 8));
+    record[8] = (uint8_t)lane->lane;
+    memcpy(record + 9, request, 12);
+    record[21] = measuring ? (uint8_t)turn : UINT8_MAX;
+    record[22] = measuring ? 1 : 0;
+    for (unsigned i = 0; i < SPAN; ++i) {
+        uint16_t value =
+            measuring ? (uint16_t)((10007 * lane->lane + unit * WORDS + offset + i + 127 * turn) % 32749)
+                      : UINT16_MAX;
+        lane->bank->tab_registers[offset + i] = value;
+        record[23 + 2 * i] = (uint8_t)(value >> 8);
+        record[24 + 2 * i] = (uint8_t)value;
+    }
+    int response = modbus_reply(lane->protocol, request, n, lane->bank);
+    if (response != 9 + SPAN * 2) {
+        int error = errno;
+        fprintf(stderr,
+                "Polling reply failure: lane %u unit %u block %u request=%u completed=%u/%u "
+                "turn=%u origin=%" PRIu64 " request_time=%" PRIu64 " reply=%d errno=%d\n",
+                lane->lane, unit + 1, piece, (unsigned)request[0] * 256 + request[1], *next, turns, turn,
+                start, at, response, error);
+        return false;
+    }
+    if (fwrite(record, 1, sizeof(record), capture) != sizeof(record)) {
+        fprintf(stderr, "Polling trace failure: lane %u errno=%d\n", lane->lane, errno);
+        return false;
+    }
+    if (measuring)
+        ++*next;
+    return true;
+}
+
+/* An immutable calibration from before the common warm-up. Neither the
+ * production polling schedule nor the delivery deadlines are adjusted. */
+static bool calibration(const struct scanner *lanes, unsigned count, unsigned units, bool *done) {
+    for (unsigned c = 0; c < count; ++c)
+        for (unsigned u = 0; u < units; ++u)
+            for (unsigned b = 0; b < GROUPS; ++b)
+                if (!lanes[c].second[u][b])
+                    return true;
+    FILE *output = fopen("poll-intent", "wx");
+    if (!output)
+        return false;
+    bool ok = true;
+    for (unsigned c = 0; c < count && ok; ++c)
+        for (unsigned u = 0; u < units && ok; ++u)
+            for (unsigned b = 0; b < GROUPS && ok; ++b)
+                ok = fprintf(output, "%" PRIu64 "\n", lanes[c].second[u][b]) > 0;
+    if (fclose(output) != 0 || !ok || rename("poll-intent", "poll-phases") != 0)
+        return false;
+    *done = true;
+    return true;
+}
+
+static int scheduled(int argc, char **argv) {
+    if (argc != 11 && argc != 6)
+        return EXIT_FAILURE;
+    unsigned count = (unsigned)(argc - 1);
+    unsigned ms = !strcmp(argv[0], "100") ? 100 : !strcmp(argv[0], "1000") ? 1000 : 0;
+    if (!ms)
+        return EXIT_FAILURE;
+    unsigned turns = 25000 / ms;
+    unsigned units = ms == 100 ? 1 : UNITS;
+    uint64_t period = (uint64_t)ms * UINT64_C(1000000);
+    struct scanner lanes[LANES] = {0};
+    for (unsigned i = 0; i < count; ++i)
+        lanes[i].active = lanes[i].listener = -1;
+    FILE *capture = fopen("poll.bin", "wbx");
+    if (!capture)
+        return EXIT_FAILURE;
+    bool ok = true;
+    for (unsigned i = 0; i < count; ++i) {
+        char *end;
+        long port = strtol(argv[1 + i], &end, 10);
+        if (end == argv[1 + i] || *end || port < 1 || port > 65535) {
+            ok = false;
+            break;
+        }
+        struct scanner *lane = &lanes[i];
+        lane->lane = LANES - count + i;
+        lane->protocol = modbus_new_tcp("127.0.0.1", (int)port);
+        lane->bank = modbus_mapping_new(0, 0, WORDS, 0);
+        if (!lane->protocol || !lane->bank || modbus_set_indication_timeout(lane->protocol, 0, 200000) ||
+            modbus_set_byte_timeout(lane->protocol, 0, 200000) ||
+            (lane->listener = modbus_tcp_listen(lane->protocol, 1)) < 0) {
+            ok = false;
+            break;
+        }
+    }
+    if (ok)
+        puts("ready");
+    uint64_t start = 0;
+    bool calibrated = false;
+    while (ok && !retiring_signal) {
+        if (!calibrated && !calibration(lanes, count, units, &calibrated)) {
+            fprintf(stderr, "Polling calibration failure: %d\n", errno);
+            ok = false;
+            break;
+        }
+        if (calibrated && !start && !arm(&start)) {
+            fprintf(stderr, "Invalid polling clock: %" PRIu64 "\n", start);
+            ok = false;
+            break;
+        }
+        /* Always observe the listener. An extra association is not hidden
+         * behind an existing session or mistaken for an orderly close. */
+        struct pollfd watch[2 * LANES] = {0};
+        for (unsigned i = 0; i < count; i++) {
+            watch[i].fd = lanes[i].listener;
+            watch[i].events = POLLIN;
+            watch[i + count].fd = lanes[i].active;
+            watch[i + count].events = POLLIN;
+        }
+        int n = poll(watch, count * 2, 5);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            fprintf(stderr, "Polling observer failed: %d\n", errno);
+            ok = false;
+            break;
+        }
+        for (unsigned i = 0; i < count && ok; i++) {
+            struct scanner *lane = &lanes[i];
+            if (watch[i].revents) {
+                if (!(watch[i].revents & POLLIN)) {
+                    fprintf(stderr, "Listener event on lane %u flags=%d\n", lane->lane,
+                            watch[i].revents);
+                    ok = false;
+                    break;
+                }
+                if (lane->connections) {
+                    int flags = fcntl(lane->listener, F_GETFL);
+                    if (flags < 0 || fcntl(lane->listener, F_SETFL, flags | O_NONBLOCK) < 0) {
+                        fprintf(stderr, "Cannot observe additional association on lane %u\n",
+                                lane->lane);
+                    } else {
+                        int extra = accept(lane->listener, NULL, NULL);
+                        if (extra < 0) {
+                            fprintf(stderr, "Unexpected listener event on lane %u errno=%d\n",
+                                    lane->lane, errno);
+                        } else {
+                            ++lane->connections;
+                            fprintf(stderr, "Second confirmed TCP association on lane %u\n", lane->lane);
+                            close(extra);
+                        }
+                    }
+                    ok = false;
+                    break;
+                }
+                lane->active = modbus_tcp_accept(lane->protocol, &lane->listener);
+                if (lane->active < 0) {
+                    fprintf(stderr, "Accept failed on %u flags=%d errno=%d\n", lane->lane,
+                            watch[i].revents, errno);
+                    ok = false;
+                    break;
+                }
+                ++lane->connections;
+            }
+            if (!watch[i + count].revents)
+                continue;
+            if (watch[i + count].revents & POLLIN) {
+                ok = serve_block(lane, capture, start, period, units, turns);
+            } else {
+                modbus_close(lane->protocol);
+                lane->active = -1;
+            }
+        }
+    }
+    for (unsigned i = 0; i < count; i++) {
+        struct scanner *lane = &lanes[i];
+        if (lane->connections != 1)
+            ok = false;
+        unsigned completed = 0;
+        for (unsigned unit = 0; unit < units; unit++)
+            for (unsigned j = 0; j < GROUPS; j++)
+                completed += lane->progress[unit][j] == turns;
+        if (completed != units * GROUPS) {
+            fprintf(stderr, "Incomplete polling lane %u completed=%u/%u blocks signal=%d\n", lane->lane,
+                    completed, units * GROUPS, (int)retiring_signal);
+            ok = false;
+        }
+        printf("channel %u %u\n", lane->lane, lane->connections);
+        if (lane->active >= 0)
+            modbus_close(lane->protocol);
+        if (lane->protocol)
+            modbus_free(lane->protocol);
+        if (lane->bank)
+            modbus_mapping_free(lane->bank);
+        if (lane->listener >= 0)
+            close(lane->listener);
+    }
+    return fclose(capture) == 0 && ok ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+
 int main(int argc, char *argv[]) {
-    int changes = changed_registers(argc, argv);
+    bool polling = argc > 3 && strcmp(argv[1], "--scheduled") == 0;
+    int changes = polling ? 0 : changed_registers(argc, argv);
     if (changes < 0) {
         fputs("Expected --changed-registers with 1 or 100 registers\n", stderr);
         return EXIT_FAILURE;
@@ -209,6 +494,7 @@ int main(int argc, char *argv[]) {
     if (sigaction(SIGTERM, &action, NULL) < 0 || sigaction(SIGINT, &action, NULL) < 0 ||
         sigaction(SIGUSR1, &hold, NULL) < 0 || signal(SIGPIPE, SIG_IGN) == SIG_ERR)
         return EXIT_FAILURE;
+    if (polling) return scheduled(argc - 2, argv + 2);
     uint16_t port;
     int listener = bind_loopback(&port);
     modbus_t *protocol = modbus_new_tcp("127.0.0.1", 1);

@@ -10,6 +10,9 @@ pub mod change;
 /// Pure collection plan descriptors and protocol capability keys.
 pub mod collection;
 
+/// Device commissioning, directory scope and source observations.
+pub mod commissioning;
+
 /// Shared control operation state and phase semantics.
 pub mod control;
 

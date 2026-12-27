@@ -3,7 +3,7 @@
 //! remains enabled, reserved and bound to the verified data set.
 
 use crate::{
-    association::{budget, error, Link, RequestDeadlines, WriteStep, Writer},
+    association::{budget, error, Link, RequestDeadlines, SessionPayload, WriteStep, Writer},
     co_owner::{self, CoWork},
     config::config_error,
     model::MmsChannel,
@@ -13,14 +13,11 @@ use bytes::Bytes;
 use chrono::Utc;
 use mms::{ObjectName, Pdu, Request, Response, VariableAccess};
 use ng_gateway_sdk::error::{DriverError, DriverResult};
-use ng_proto_iec61850::{
-    asn1::DecodeBudget,
-    mms::{
-        codec as mms,
-        data::AccessResult,
-        owner::{ReceiveOutcome, Ticket, WriteCompletion},
-        report::activation::Issue,
-    },
+use ng_proto_iec61850::mms::{
+    codec as mms,
+    data::AccessResult,
+    owner::{ReceiveOutcome, Ticket, WriteCompletion},
+    report::activation::Issue,
 };
 use std::{
     borrow::Cow,
@@ -30,7 +27,7 @@ use tokio::time;
 use tokio_util::sync::CancellationToken;
 
 enum Event {
-    Received(DriverResult<(Bytes, DecodeBudget)>),
+    Received(DriverResult<SessionPayload>),
     Written(DriverResult<WriteStep>),
     SegmentDeadline,
     CoDeadline,
@@ -174,7 +171,7 @@ impl Owner<'_, '_> {
                 _ = report_stream::wait_for_deadline(segment_due) => Event::SegmentDeadline,
                 _ = report_stream::wait_for_deadline(co_deadline) => Event::CoDeadline,
                 progress = co_owner::next_progress(self.co) => Event::CoProgress(progress.0, progress.1),
-                received = self.link.receive_mms() => Event::Received(received),
+                received = self.link.receive_payload() => Event::Received(received),
                 progress = self.writer.advance(&mut pending), if !written => Event::Written(progress),
             };
             if Instant::now() >= deadline {
@@ -199,10 +196,11 @@ impl Owner<'_, '_> {
                     }
                 }
                 Event::Received(received) => {
-                    let (raw, mut decode) = received?;
+                    let mut payload = received?;
                     let observed_at = Instant::now();
                     let received_at = Utc::now();
-                    match self.link.classify(&raw, &mut decode)? {
+                    let (raw, outcome) = self.link.classify(&mut payload)?;
+                    match outcome {
                         ReceiveOutcome::Matched {
                             ticket: actual,
                             pdu,

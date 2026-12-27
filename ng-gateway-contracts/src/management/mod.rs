@@ -1,5 +1,7 @@
 //! Management transport types.
 
+mod sample;
+
 /// Action management wire contracts.
 pub mod action;
 /// Northward application management wire contracts.
@@ -14,6 +16,8 @@ pub mod artifact;
 pub mod certificate;
 /// Channel management wire contracts.
 pub mod channel;
+/// Scoped device onboarding and publication.
+pub mod commissioning;
 /// Shared connection health and retry policy projections.
 pub mod connection;
 /// Control details and explicit operator mutation contracts.

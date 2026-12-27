@@ -1,6 +1,6 @@
 use ng_proto_iec104::{
     frame::Sequence,
-    window::{Error, Limits, Window},
+    window::{Error, Limits, ReceiveAck, Window},
 };
 use std::{error::Error as StdError, time::Duration};
 
@@ -133,12 +133,24 @@ fn receive_delay_threshold_and_piggyback_use_first_reception_time() -> Result<()
     let zero = Sequence::try_from(0)?;
     let mut window = Window::new(limits(), zero, zero, Duration::ZERO)?;
     window.received(zero, zero, Duration::from_millis(5))?;
-    assert!(!window.receive_acknowledgement_due(Duration::from_millis(14))?);
-    assert!(window.receive_acknowledgement_due(Duration::from_millis(15))?);
+    assert_eq!(
+        window.receive_acknowledgement(Duration::from_millis(14))?,
+        ReceiveAck::At(Duration::from_millis(15))
+    );
+    assert_eq!(
+        window.receive_acknowledgement(Duration::from_millis(15))?,
+        ReceiveAck::Due
+    );
     window.received(Sequence::try_from(1)?, zero, Duration::from_millis(6))?;
-    assert!(window.receive_acknowledgement_due(Duration::from_millis(6))?);
+    assert_eq!(
+        window.receive_acknowledgement(Duration::from_millis(6))?,
+        ReceiveAck::Due
+    );
     window.written(zero, 16, Duration::from_millis(7))?;
-    assert!(!window.receive_acknowledgement_due(Duration::from_millis(100))?);
+    assert_eq!(
+        window.receive_acknowledgement(Duration::from_millis(100))?,
+        ReceiveAck::Idle
+    );
     assert_eq!(
         window.received(Sequence::try_from(2)?, zero, Duration::from_millis(6)),
         Err(Error::Time)

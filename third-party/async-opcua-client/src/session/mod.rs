@@ -64,7 +64,6 @@ pub use retry::{DefaultRetryPolicy, RequestRetryPolicy};
 use services::subscriptions::state::SubscriptionState;
 pub use services::{
     attributes::{HistoryRead, HistoryReadAction, HistoryUpdate, HistoryUpdateAction, Read},
-    method::Call,
     node_management::{AddNodes, AddReferences, DeleteNodes, DeleteReferences},
     session::{ActivateSession, Cancel, CloseSession, CreateSession},
     subscriptions::{

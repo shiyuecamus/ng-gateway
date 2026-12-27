@@ -99,34 +99,6 @@ impl TryFrom<&AuthenticatedPrincipal> for SessionProof {
     }
 }
 
-/// Proof of one current authorization decision for the requested initial channel state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ChannelCreationGrant {
-    /// Durable session identity and generation checked before insertion.
-    pub session: SessionProof,
-    /// Authorization policy revision that granted the combined operation.
-    pub policy_revision: i64,
-}
-
-impl ChannelCreationGrant {
-    /// Keep only the fixed facts needed by the writer, never caller-supplied claims.
-    pub fn granted(
-        principal: &AuthenticatedPrincipal,
-        decision: AuthorizationDecision,
-    ) -> Result<Self, AuthError> {
-        if !decision.allowed
-            || principal.bootstrap_required
-            || decision.credential_generation != principal.credential_generation
-        {
-            return Err(AuthError::Forbidden);
-        }
-        Ok(Self {
-            session: SessionProof::try_from(principal)?,
-            policy_revision: decision.policy_revision,
-        })
-    }
-}
-
 /// Live transports retain the lease; the authority keeps only a weak reference.
 #[derive(Debug)]
 pub struct AuthenticatedSessionLease {

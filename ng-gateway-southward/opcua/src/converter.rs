@@ -10,6 +10,7 @@
 use super::types::{
     OpcUaAction, OpcUaChannel, OpcUaChannelConfig, OpcUaDevice, OpcUaParameter, OpcUaPoint,
 };
+use ng_gateway_models::control::method::ActionTarget;
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     southward::{
@@ -30,10 +31,10 @@ impl SouthwardModelConverter for OpcUaConverter {
         channel: ChannelModel,
     ) -> DriverResult<Arc<dyn RuntimeChannel>> {
         let config: OpcUaChannelConfig =
-            serde_json::from_value(channel.driver_config).map_err(|error| {
-                DriverError::ConfigurationError(format!(
-                    "Failed to deserialize OpcUaChannelConfig: {error}",
-                ))
+            serde_json::from_value(channel.driver_config).map_err(|_| {
+                DriverError::ConfigurationError(
+                    "Invalid OPC UA configuration or credential reference".into(),
+                )
             })?;
         config.validate()?;
         Ok(Arc::new(OpcUaChannel {
@@ -86,6 +87,14 @@ impl SouthwardModelConverter for OpcUaConverter {
     }
 
     fn convert_runtime_action(&self, action: ActionModel) -> DriverResult<Arc<dyn RuntimeAction>> {
+        if let ActionTarget::OpcuaMethod(binding) = &action.target {
+            if !action.inputs.is_empty() {
+                return Err(DriverError::ValidationError(
+                    "a Method cannot carry parameter write destinations".into(),
+                ));
+            }
+            crate::handle::method::validate(binding)?;
+        }
         let inputs = action
             .inputs
             .into_iter()
@@ -117,6 +126,7 @@ impl SouthwardModelConverter for OpcUaConverter {
             device_id: action.device_id,
             name: action.name,
             command: action.command,
+            target: action.target,
             input_parameters: inputs
                 .into_iter()
                 .map(|parameter| Arc::new(parameter) as Arc<dyn RuntimeParameter>)
@@ -128,11 +138,14 @@ impl SouthwardModelConverter for OpcUaConverter {
 #[cfg(test)]
 mod tests {
     use super::{ChannelModel, OpcUaChannel, OpcUaConverter, SouthwardModelConverter};
-    use crate::metadata::build_metadata;
+    use crate::{credential, metadata::build_metadata};
     use anyhow::Result as AnyhowResult;
+    use base64::{engine::general_purpose::STANDARD, Engine};
     use ng_gateway_runtime::admission::ByteBudget;
     use ng_gateway_sdk::{
+        admission::ByteBudget as SdkBudget,
         error::DriverError,
+        installation::InstallationRoot,
         southward::types::{CollectionType, ReportType, Status},
         ui_schema::Node,
     };
@@ -143,29 +156,48 @@ mod tests {
     };
     use opcua_types::admission::DecodeScope;
     use pem_rfc7468::{encode_string, LineEnding};
-    use serde_json::json;
-    use std::sync::Arc;
+    use serde_json::{json, Value};
+    use sha2::{Digest, Sha256};
+    #[cfg(unix)]
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::{fs, path::Path, sync::Arc};
     use zeroize::Zeroizing;
 
-    /// Use the same stored channel model and declared form fields that feed the connector.
-    fn certificate_channel(
-        certificate: &str,
-        private_key: &str,
-    ) -> AnyhowResult<Arc<OpcUaChannel>> {
+    fn write_profile(directory: &Path, certificate: &X509, user: Value) -> AnyhowResult<String> {
+        let path = directory.join("credentials/opcua");
+        fs::create_dir_all(&path)?;
+        let content = Zeroizing::new(serde_json::to_vec(&json!({
+            "nonce":"09".repeat(32),"serverUri":"urn:ng:server","applicationUri":"urn:ng:client",
+            "url":"opc.tcp://localhost:4840/","securityPolicy":5,
+            "serverCertificateSha256":hex::encode(Sha256::digest(certificate.as_der())),
+            "identity":user
+        }))?);
+        let id = hex::encode(Sha256::digest(content.as_slice()));
+        let file = path.join(format!("{id}.json"));
+        fs::write(&file, content.as_slice())?;
+        #[cfg(unix)]
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
+        Ok(id)
+    }
+
+    /// Exercise the exact stored shape used by both final publication and isolation.
+    fn credential_channel(server: &X509, auth: Value) -> AnyhowResult<Arc<OpcUaChannel>> {
         let channel = OpcUaConverter.convert_runtime_channel(ChannelModel {
             id: 1,
             driver_id: 1,
-            name: "Inline X.509 fixture".into(),
+            name: "Local X.509 fixture".into(),
             collection_type: CollectionType::Collection,
             period: Some(1000),
             report_type: ReportType::Change,
             status: Status::Enabled,
             connection_policy: Default::default(),
             driver_config: json!({
-                "applicationName": "Inline X.509 fixture",
-                "applicationUri": "urn:ng:inline-x509",
+                "applicationName": "Local X.509 fixture",
+                "applicationUri": "urn:ng:client",
                 "url": "opc.tcp://localhost:4840/",
-                "auth": {"kind": "certificate", "certificate": certificate, "private_key": private_key},
+                "auth":auth,
+                "serverUri":"urn:ng:server",
+                "trustedServerCerts":[STANDARD.encode(server.as_der())],
                 "securityPolicy": 5,
                 "securityMode": 3,
             }),
@@ -176,7 +208,8 @@ mod tests {
     }
 
     #[test]
-    fn inline_x509_channel_checks_pair_before_native_signing() -> AnyhowResult<()> {
+    fn restricted_profile_checks_destination_and_key_pair_before_native_signing() -> AnyhowResult<()>
+    {
         let metadata = build_metadata();
         let certificate_case = metadata
             .channel
@@ -192,19 +225,19 @@ mod tests {
         assert!(certificate_case
             .children
             .iter()
-            .any(|node| matches!(node, Node::Field(field) if field.path == "auth.private_key")));
+            .any(|node| matches!(node, Node::Field(field) if field.path == "auth.credentialRef")));
 
         let fixtures = ByteBudget::try_new(4 * 1024 * 1024)?;
         let fixture_scope = DecodeScope::new(&fixtures);
         let (cert, key) = X509::cert_and_pkey(
             &X509Data {
                 key_size: 2048,
-                common_name: "Inline X.509 fixture".into(),
+                common_name: "Local X.509 fixture".into(),
                 organization: "NG Gateway".into(),
                 organizational_unit: "Test".into(),
                 country: "US".into(),
                 state: "Test".into(),
-                alt_host_names: vec!["urn:ng:inline-x509".into(), "localhost".into()].into(),
+                alt_host_names: vec!["urn:ng:client".into(), "localhost".into()].into(),
                 certificate_duration_days: 1,
             },
             fixture_scope.child()?,
@@ -217,16 +250,51 @@ mod tests {
         let other_der = other_key.pkcs8_der(&fixture_scope)?;
         let other_pem = Zeroizing::new(encode_string("PRIVATE KEY", LineEnding::LF, &other_der)?);
 
-        let original = ByteBudget::try_new(4 * 1024 * 1024)?;
-        let baseline = original.used_bytes();
-        let channel = certificate_channel(&certificate_pem, &key_pem)?;
+        let (server, _server_key) = X509::cert_and_pkey(
+            &X509Data {
+                key_size: 2048,
+                common_name: "Local UA server".into(),
+                organization: "Test".into(),
+                organizational_unit: "Server".into(),
+                state: "Test".into(),
+                country: "US".into(),
+                alt_host_names: X509Data::alt_host_names(
+                    "urn:ng:server",
+                    Some(vec!["localhost".into()]),
+                    false,
+                    false,
+                    false,
+                ),
+                certificate_duration_days: 1,
+            },
+            fixture_scope.child()?,
+        )?;
+        server.validate_application_uri("urn:ng:server")?;
+        server.validate_hostname("localhost")?;
+        let original = ByteBudget::try_new(8 * 1024 * 1024)?;
+        let directory = tempfile::tempdir()?;
+        let root = InstallationRoot::new(directory.path(), &SdkBudget::try_new(4096)?)?;
+        let user = |key: &str| json!({"kind":"certificate","certificate":certificate_pem,"privateKey":key});
+        let reference = write_profile(directory.path(), &server, user(&key_pem))?;
+        let channel = credential_channel(
+            &server,
+            json!({"kind":"certificate","credentialRef":reference}),
+        )?;
         assert!(!format!("{:?}", channel.config.auth).contains("BEGIN PRIVATE KEY"));
-        let serialized = serde_json::to_value(&channel.config.auth)?;
-        assert!(serialized["private_key"].as_str() == Some(key_pem.as_str()));
-        let identity = channel
-            .config
-            .auth
-            .identity_token(DecodeScope::new(&original))?;
+        let serialized = serde_json::to_value(channel.config.auth)?;
+        assert_eq!(
+            serialized,
+            json!({"kind":"certificate","credentialRef":reference})
+        );
+        assert!(credential_channel(&server, user(&key_pem)).is_err());
+        assert!(credential_channel(
+            &server,
+            json!({"kind":"userPassword","credentialRef":reference,
+                    "password":"must-be-refused"})
+        )
+        .is_err());
+        let baseline = original.used_bytes();
+        let identity = credential::load(&root, &channel.config, &original)?;
         let IdentityToken::X509(certificate, private_key) = identity else {
             anyhow::bail!("the channel did not build a certificate identity");
         };
@@ -251,9 +319,37 @@ mod tests {
         drop((signature, certificate, private_key));
         assert_eq!(original.used_bytes(), baseline);
 
-        let channel = certificate_channel(&certificate_pem, &other_pem)?;
+        let mut moved = channel.config.clone();
+        moved.url = "opc.tcp://localhost:4841/".into();
+        assert!(credential::load(&root, &moved, &original).is_err());
+        moved = channel.config.clone();
+        moved.server_uri = Some("urn:ng:other".into());
+        assert!(credential::load(&root, &moved, &original).is_err());
+        moved = channel.config.clone();
+        moved.trusted_server_certs = vec![STANDARD.encode(cert.as_der())];
+        assert!(credential::load(&root, &moved, &original).is_err());
+        let path = directory
+            .path()
+            .join(format!("credentials/opcua/{reference}.json"));
+        let replacement = directory.path().join("outside");
+        fs::rename(&path, &replacement)?;
+        #[cfg(unix)]
+        {
+            symlink(&replacement, &path)?;
+            assert!(credential::load(&root, &channel.config, &original).is_err());
+            fs::remove_file(&path)?;
+            fs::set_permissions(&replacement, fs::Permissions::from_mode(0o644))?;
+            fs::rename(&replacement, &path)?;
+            assert!(credential::load(&root, &channel.config, &original).is_err());
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        }
+        fs::write(&path, b"{}")?;
+        assert!(credential::load(&root, &channel.config, &original).is_err());
+        let other = write_profile(directory.path(), &server, user(&other_pem))?;
+        let channel =
+            credential_channel(&server, json!({"kind":"certificate","credentialRef":other}))?;
         assert!(matches!(
-            channel.config.auth.identity_token(DecodeScope::new(&original)),
+            credential::load(&root,&channel.config,&original),
             Err(DriverError::ConfigurationError(reason))
                 if reason == "OPC UA user certificate and private key do not match"
         ));

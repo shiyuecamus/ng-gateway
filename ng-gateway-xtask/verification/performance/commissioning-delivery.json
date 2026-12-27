@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "name": "observation_during_mqtt_backpressure",
+  "base_sha256": "daa16d585f65a133ea460e18ebd7ac1982f8cf766b6da989e73f32d936cbf6db",
+  "source": "IEC104 lane 0, CA 100, every one of its 1000 points",
+  "topic": "v1/gateway/telemetry",
+  "acknowledgement": "QoS 1 with an independent Mosquitto subscriber",
+  "lanes": [
+    {"role":"normal","in_flight":16,"ack_delay_ms":0},
+    {"role":"slow","in_flight":2,"ack_delay_ms":500}
+  ],
+  "raw_subscriber_bytes": 536870912,
+  "relay_metadata_bytes_per_lane": 67108864,
+  "max_delivery_records_per_lane": 32768,
+  "baseline": "both subscribers installed, observation off",
+  "candidate": "same subscribers and delays, local passive observation on",
+  "minimum_confirmed_retained_percent": 95,
+  "boundaries": ["steady source", "verified application PUBLISH", "broker PUBACK", "acknowledgement forwarded", "independent payload"],
+  "coalescing": "report every missing latest-state coordinate separately from acquisition loss"
+}

@@ -234,10 +234,14 @@ async fn complete_outer_and_parameter_fields_preserve_internal_values_and_native
     assert_eq!(serde_json::to_value(data(&reply)?)?, expected);
     let body: Value = serde_json::from_slice(&wire(reply, StatusCode::OK)?)?;
     assert_eq!(body["data"], expected);
+    let outer = body["data"].as_object().ok_or("outer action object")?;
+    let mut keys = outer.keys().map(String::as_str).collect::<Vec<_>>();
+    keys.sort_unstable();
     assert_eq!(
-        body["data"].as_object().ok_or("outer action object")?.len(),
-        5
+        keys,
+        ["command", "device_id", "id", "inputs", "name", "target"]
     );
+    assert_eq!(body["data"]["target"], json!({"kind":"parameters"}));
     assert_eq!(
         body["data"]["inputs"][0]
             .as_object()

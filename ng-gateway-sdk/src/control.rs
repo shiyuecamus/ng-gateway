@@ -10,7 +10,7 @@ use crate::{
 use tokio::time::{self, Instant as TimeInstant};
 
 use ng_gateway_models::{
-    control::{binding::ControlBinding, phase::ControlSendPhase},
+    control::{binding::ControlBinding, method::MethodInput, phase::ControlSendPhase},
     value::NGValue,
 };
 use serde::{Deserialize, Serialize};
@@ -24,6 +24,12 @@ use uuid::Uuid;
 
 /// Pure resolution input: the same validated models and values that will be executed.
 pub enum ControlBindingRequest<'a> {
+    /// A method may have no inputs. The object and effect scope live on the action.
+    Method {
+        device: &'a dyn RuntimeDevice,
+        action: &'a dyn RuntimeAction,
+        arguments: &'a [MethodInput],
+    },
     Point {
         device: &'a dyn RuntimeDevice,
         point: &'a dyn RuntimePoint,

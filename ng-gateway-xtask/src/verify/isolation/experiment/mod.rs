@@ -425,7 +425,7 @@ impl Task {
                 } else {
                     (Suite::Contracts, "contracts")
                 };
-                let n = cases::registered(suite).len();
+                let n = cases::checked(suite)?.len();
                 exact(format!("Verified {n} of {n} registered {label} cases"))?;
             }
             Self::Sdk => {

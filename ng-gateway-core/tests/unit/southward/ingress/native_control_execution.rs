@@ -435,7 +435,7 @@ async fn actual_core_modbus_control_records_its_grant_before_the_write(
             max_image_bytes: size,
             max_concurrent_loads: 1,
         },
-        &original,
+        &ng_gateway_runtime::execution::ProcessMemory::from(original.clone()),
         Default::default(),
         &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;
@@ -562,7 +562,7 @@ async fn actual_core_modbus_control_records_its_grant_before_the_write(
     )).await?;
     transaction.commit().await?;
     let activation = auth.repository().channel_activation_store();
-    activation
+    let attempt = activation
         .update(1, 1, ActivationUpdate::Activating)
         .await?;
     let bus = Arc::new(SouthwardDataBus::default());
@@ -580,7 +580,9 @@ async fn actual_core_modbus_control_records_its_grant_before_the_write(
         [1]
     );
     manager.start_activated_channel(1, 6000).await?;
-    activation.update(1, 1, ActivationUpdate::Active).await?;
+    activation
+        .update(1, 1, ActivationUpdate::Active(attempt))
+        .await?;
     let (mut peer, _) = timeout(Duration::from_secs(5), listener.accept()).await??;
 
     let result: Result<(Uuid, [u8; 12]), Box<dyn Error>> = async {

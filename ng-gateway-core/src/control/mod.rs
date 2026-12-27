@@ -1,5 +1,6 @@
 //! Own control requests independently of HTTP lifetimes, with durable phase fencing.
 
+use crate::southward::state::ChannelStateStore;
 use chrono::Utc;
 use futures::FutureExt;
 use ng_gateway_common::settings::resource_quotas::{
@@ -9,8 +10,8 @@ use ng_gateway_domain::{
     authentication::{AuthenticatedPrincipal, AuthenticationAuthority, ControlAuthorizationLease},
     domain::{
         control::{
-            ControlCapacity, ControlOperation, ControlReconciliation, ControlRegistration,
-            ControlTransition,
+            feedback::Dispatch, ControlCapacity, ControlOperation, ControlReconciliation,
+            ControlRegistration, ControlTransition,
         },
         control_request::{CancelControlRequest, ControlServiceStatus},
         resource_quota::{
@@ -45,6 +46,7 @@ use ng_gateway_sdk::{
         ControlIdentity, ControlOutcome, ControlProgress, ControlTarget, ProtocolCompletion,
     },
     error::{DriverError, DriverResult},
+    ingress::IngressGeneration,
 };
 use serde_json::Value;
 use std::{
@@ -53,7 +55,7 @@ use std::{
     panic::AssertUnwindSafe,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex as StdMutex,
+        Arc, Mutex as StdMutex, Weak,
     },
     time::{Duration, Instant},
 };
@@ -68,6 +70,7 @@ use tracing::{error, warn};
 use uuid::Uuid;
 
 pub(crate) mod admission;
+pub(crate) mod feedback;
 
 use self::admission::{ControlAdmission, ControlAdmissionOwner, Refused, Stage};
 
@@ -94,6 +97,7 @@ impl ControlExecution {
 
 /// The coordinator retains the exact admitted execution through native completion.
 pub(crate) struct ControlLaunch {
+    pub feedback_store: Weak<ChannelStateStore>,
     pub execution: ControlExecution,
     pub registration: ControlRegistration,
     pub target: ControlTarget,
@@ -132,6 +136,7 @@ pub(crate) struct ControlCoordinator {
     capacity: ControlCapacity,
     admission: Arc<ControlAdmissionOwner>,
     tasks: Mutex<ControlTasks>,
+    feedback: Arc<feedback::Owner>,
     cancel: CancellationToken,
     ready: Arc<AtomicBool>,
     /// Prevent new registrations without revoking an accepted physical owner.
@@ -157,11 +162,18 @@ impl ControlCoordinator {
         let runtime = Handle::try_current()
             .map_err(|error| NGError::InitializationError(error.to_string()))?;
         let fault = Arc::new(ControlFault::new(&original)?);
+        let feedback = Arc::new(feedback::Owner::new(
+            Arc::clone(&store),
+            runtime.clone(),
+            &original,
+            &settings,
+        )?);
         Ok(Arc::new(Self {
             store,
             original,
             runtime,
             changed: Arc::new(Notify::new()),
+            feedback,
             capacity: ControlCapacity::from(&settings),
             admission: Arc::new(ControlAdmissionOwner::new(limits, task_capacity)),
             settings,
@@ -822,6 +834,7 @@ impl ControlCoordinator {
             let cancellation = launch.source_cancel.map(|source| source.child_token())
                 .unwrap_or_else(|| owner.cancel.child_token());
             let progress = Arc::new(OperationProgress {
+                feedback:Arc::clone(&owner.feedback), feedback_store:launch.feedback_store,generation:launch.target.generation,
                 store: Arc::clone(&owner.store), id: operation.operation_id, updates: Mutex::new(()), changed: Notify::new(), all_changed: Arc::clone(&owner.changed),
                 execution: execution_admission, check_authority: launch.check_authority, fault: Arc::clone(&owner.fault),
                 cancellation: cancellation.clone(), owner_cancel: owner.cancel.clone(), ready: Arc::clone(&owner.ready),
@@ -1142,6 +1155,8 @@ impl ControlCoordinator {
             }
         }
         tasks.close().map_err(|_| NGError::ServiceUnavailable)?;
+        drop(tasks);
+        self.feedback.shutdown().await?;
         match failure {
             Some(error) => Err(error),
             None => Ok(()),
@@ -1150,6 +1165,9 @@ impl ControlCoordinator {
 }
 
 struct OperationProgress {
+    feedback: Arc<feedback::Owner>,
+    feedback_store: Weak<ChannelStateStore>,
+    generation: IngressGeneration,
     execution: ControlExecution,
     store: Arc<SqliteControlOperations>,
     id: Uuid,
@@ -1683,6 +1701,16 @@ impl ControlProgress for OperationProgress {
             .load()
             .await
             .map_err(|error| error.into_received_driver_error(&self.receiving))?;
+        let (baselines, prepared) = self
+            .feedback
+            .prepare(
+                &operation,
+                phase,
+                &self.feedback_store,
+                self.generation,
+                &self.receiving,
+            )
+            .await?;
         if let Err(error) = self
             .store
             .record_dispatch(
@@ -1690,7 +1718,10 @@ impl ControlProgress for OperationProgress {
                 operation.state,
                 operation.phase,
                 phase,
-                authorization,
+                Dispatch {
+                    authorization,
+                    baselines,
+                },
                 &self.receiving,
             )
             .await
@@ -1709,6 +1740,9 @@ impl ControlProgress for OperationProgress {
             ));
         }
         (self.check_authority)()?;
+        if let Some(prepared) = prepared {
+            prepared.arm()?;
+        }
         self.changed.notify_one();
         self.all_changed.notify_waiters();
         drop(update_guard);

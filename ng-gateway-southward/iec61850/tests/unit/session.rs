@@ -198,7 +198,7 @@ async fn association(supported: bool) -> AnyhowResult<(Link, TcpStream, MmsConfi
         async {
             link.establish(
                 &config,
-                CollectionType::Collection,
+                crate::association::Purpose::Acquisition(CollectionType::Collection),
                 deadline,
                 &CancellationToken::new(),
             )

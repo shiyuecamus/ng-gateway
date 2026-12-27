@@ -119,7 +119,9 @@ mod tests {
                     desired_revision: "3".into(),
                     base_revision: Some("2".into()),
                     source_digest: AssetDigest::from([2; 32]),
-                    preview_digest: AssetDigest::from([3; 32]),
+                    preview_digest: crate::domain::commissioning::publication::ReviewDigest(
+                        [3; 32],
+                    ),
                     published_by: "user:1".into(),
                     created_at: Utc::now(),
                 },

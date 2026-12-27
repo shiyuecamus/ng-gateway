@@ -5,16 +5,17 @@
 //! - `Iec104Session`: implements SDK `Session` lifecycle (init/run) and publishes `Iec104Handle`.
 use super::{
     connection::{state::ConnectionConfig, Connection},
-    handle::Iec104Handle,
+    handle::{mapping::Mapping, Iec104Handle},
     session::Iec104Session,
     types::Iec104Channel,
 };
-use crate::query::{self, Target};
-use bytes::Bytes;
+use crate::{commissioning::Station, query::Target};
 use ng_gateway_sdk::{
-    capability::{Context, Definition, Reply},
     error::{DriverError, DriverResult},
-    southward::model::SouthwardInitContext,
+    southward::{
+        commissioning::{self, Features, IsolatedTarget},
+        model::SouthwardInitContext,
+    },
     supervision::{
         protocol::{Connector, Session, SessionContext},
         state::{FailureKind, FailurePhase},
@@ -43,11 +44,11 @@ impl Iec104Connector {
             .downcast_arc::<Iec104Channel>()
             .map_err(|_| DriverError::ConfigurationError("Invalid Iec104Channel".to_string()))?;
 
-        let ca_to_snapshot = Iec104Handle::build_mappings(&ctx);
+        let mapping = Mapping::build(&ctx.devices, &ctx.points_by_device, &ctx.model_budget)?;
         let handle = Arc::new(Iec104Handle::new(
             Arc::clone(&channel),
             Arc::clone(&ctx.ingress),
-            ca_to_snapshot,
+            mapping,
         ));
 
         let read_timeout = Duration::from_millis(channel.connection_policy.read_timeout_ms);
@@ -79,17 +80,18 @@ impl Connector for Iec104Connector {
     type Handle = Iec104Handle;
     type Session = Iec104Session;
 
-    fn driver_capabilities() -> &'static [Definition] {
-        query::DEFINITIONS
+    fn commissioning_features() -> Features {
+        Features::OBSERVE
+            .with(Features::CONNECT)
+            .with(Features::INTERROGATE)
+            .with(Features::EXTEND_READS)
     }
 
-    async fn invoke_driver_capability(
-        &self,
-        id: &str,
-        payload: Bytes,
-        context: Context,
-    ) -> DriverResult<Reply> {
-        self.handle.query(id, payload, context).await
+    fn prepare_isolated(
+        target: IsolatedTarget,
+        _: &commissioning::Context,
+    ) -> DriverResult<Arc<dyn commissioning::Session>> {
+        Station::prepare(target)
     }
 
     async fn new(ctx: Self::InitContext) -> Result<Self, <Self::Session as Session>::Error>

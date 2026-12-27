@@ -301,7 +301,9 @@ pub unsafe extern "C" fn start_operation(
     }
     if opcode == NG_NORTHWARD_WAIT_DELIVERY {
         // SAFETY: The original peer keeps its exact issued ticket alive through admission.
-        return unsafe { northward_delivery::wait(raw, request.request, output) };
+        return unsafe {
+            northward_delivery::wait(raw, request.request, request.record_output, output)
+        };
     }
     if raw.kind != NG_OBJECT_NORTHWARD_INSTANCE {
         return NG_STATUS_INVALID_BUFFER;

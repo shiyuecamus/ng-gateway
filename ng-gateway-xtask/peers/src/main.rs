@@ -4,13 +4,14 @@
 use self::{
     mqtt::Role,
     registry::upstream,
-    service::{installation, Health},
+    service::{commissioning, installation, Health},
 };
 use anyhow::{bail, Result as AnyhowResult};
 use std::{env, process::ExitCode};
 
 #[cfg(target_os = "linux")]
 mod ap;
+mod commissioning_sheet;
 mod exported_nodes;
 #[cfg(target_os = "linux")]
 mod hostapd;
@@ -40,6 +41,14 @@ fn main() -> AnyhowResult<ExitCode> {
             service::systemd::run()?;
             Ok(ExitCode::SUCCESS)
         }
+        Some("commissioning-sheet") => {
+            let scenario = arguments.next();
+            if arguments.next().is_some() {
+                bail!("Unexpected spreadsheet arguments");
+            }
+            commissioning_sheet::write(scenario.as_deref().and_then(|value| value.to_str()))?;
+            Ok(ExitCode::SUCCESS)
+        }
         Some("exported-nodes") if arguments.next().is_none() => {
             exported_nodes::run()?;
             Ok(ExitCode::SUCCESS)
@@ -62,6 +71,18 @@ fn main() -> AnyhowResult<ExitCode> {
                 bail!("Unexpected health arguments");
             }
             println!("{}", service::health(service::local_port()?, endpoint)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        Some("commissioning-events") if arguments.next().is_none() => {
+            commissioning::events::run()?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Some("commissioning-stability") if arguments.next().is_none() => {
+            commissioning::stability::run()?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Some("commissioning-load") if arguments.next().is_none() => {
+            commissioning::run()?;
             Ok(ExitCode::SUCCESS)
         }
         Some("native-installation") if arguments.next().is_none() => {

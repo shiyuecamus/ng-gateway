@@ -5,6 +5,9 @@ use ng_gateway_runtime::{
 };
 use tokio::runtime::Handle;
 pub mod bus;
+pub(crate) mod commissioning;
+#[cfg(all(ng_measurement, unix))]
+pub mod commissioning_observation;
 pub mod index;
 pub(crate) mod ingress;
 pub(crate) mod internal;
@@ -246,6 +249,8 @@ pub(crate) struct SouthwardRuntime {
 pub struct NGSouthwardManager {
     /// Exact process original retained for actual driver output construction.
     pub(crate) allocation_budget: ByteBudget,
+    /// Shared across staged, installed and retiring immutable driver models.
+    pub(crate) model_budget: ByteBudget,
     pub(super) host_runtime: Handle,
     /// Aggregated runtime state (index + slot directory + dirty queue + retained domains).
     pub(crate) runtime: Arc<SouthwardRuntime>,

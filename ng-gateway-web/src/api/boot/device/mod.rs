@@ -1,8 +1,6 @@
-use web::{Data, ServiceConfig};
 pub(super) mod receiver;
 
-use super::topology;
-
+use super::{commissioning::edits::Editor, topology};
 use crate::{
     api::boot::import::{
         self,
@@ -18,11 +16,15 @@ use crate::{
     DriverTemplateReads, ManagementServices,
 };
 use actix_multipart::Multipart;
-use actix_web::{http::Method, web};
+use actix_web::{
+    http::Method,
+    web::{self, Data, ServiceConfig},
+};
 use ng_gateway_contracts::management::{
+    commissioning::EditReviewView,
     device::{
-        DeviceCreateRequest, DeviceCreateView, DeviceDetailRequest, DeviceDetailView,
-        DevicePageRequest, DevicePageView, DeviceUpdateRequest, DeviceUpdateView,
+        DeviceCreateRequest, DeviceDetailRequest, DeviceDetailView, DevicePageRequest,
+        DevicePageView, DeviceUpdateRequest,
     },
     topology::{BatchDeleteRequest, ClearByChannelRequest},
 };
@@ -30,8 +32,9 @@ use ng_gateway_domain::{
     domain::{
         action::NewAction,
         common::PathId,
+        configuration::ConfigurationChange,
         device::{ChangeDeviceStatus, DevicePageQuery, NewDevice, UpdateDevice},
-        import::{CommitResult, ImportPreview, PreparedActionCommit, PreparedPointCommit},
+        import::ImportPreview,
         point::NewPoint,
     },
     enums::common::{EntityType, Operation},
@@ -88,16 +91,16 @@ pub(crate) fn configure_routes(cfg: &mut ServiceConfig) {
             web::post().to(handler::RetainedHandler(import_point_preview)),
         )
         .route(
-            "{id}/import-point-commit",
-            web::post().to(handler::RetainedHandler(import_point_commit)),
+            "{id}/import-point-review",
+            web::post().to(handler::RetainedHandler(import_point_review)),
         )
         .route(
             "{id}/import-action-preview",
             web::post().to(handler::RetainedHandler(import_action_preview)),
         )
         .route(
-            "{id}/import-action-commit",
-            web::post().to(handler::RetainedHandler(import_action_commit)),
+            "{id}/import-action-review",
+            web::post().to(handler::RetainedHandler(import_action_review)),
         );
 }
 
@@ -193,7 +196,7 @@ pub(crate) async fn init_rbac_rules(
         ),
         (
             Method::POST,
-            format!("{router_prefix}{ROUTER_PREFIX}/{{id}}/import-point-commit"),
+            format!("{router_prefix}{ROUTER_PREFIX}/{{id}}/import-point-review"),
             has_any_role(&[SYSTEM_ADMIN_ROLE_CODE])?
                 .or(has_resource_operation(
                     EntityType::Device,
@@ -210,7 +213,7 @@ pub(crate) async fn init_rbac_rules(
         ),
         (
             Method::POST,
-            format!("{router_prefix}{ROUTER_PREFIX}/{{id}}/import-action-commit"),
+            format!("{router_prefix}{ROUTER_PREFIX}/{{id}}/import-action-review"),
             has_any_role(&[SYSTEM_ADMIN_ROLE_CODE])?
                 .or(has_resource_operation(
                     EntityType::Device,
@@ -271,10 +274,12 @@ pub async fn get_by_id(
         .await)
 }
 
-pub async fn create(
+/// Validate and stage this resource change. Only an acknowledged review can install it.
+async fn create(
+    editor: Editor,
     device: ValidatedJson<DeviceCreateRequest>,
     state: Data<ManagementServices>,
-) -> RequestInput<WebResult<WebResponse<DeviceCreateView>>> {
+) -> RequestInput<WebResult<WebResponse<EditReviewView>>> {
     let input = device.into_inner();
     let validation = async {
         let checked = copy_for_validation(&input)?;
@@ -284,7 +289,7 @@ pub async fn create(
     if let Err(error) = validation {
         return input.map(|_| Err(error));
     }
-    let result = {
+    {
         let command = input.map(|request| NewDevice {
             channel_id: request.channel_id,
             device_name: request.device_name,
@@ -295,19 +300,18 @@ pub async fn create(
             Ok(input) => input,
             Err(error) => return error.map(|_| Err(WebError::TooManyRequests)),
         };
-        state.device_commands.create_devices(input).await
-    };
-    result.map(|result| {
-        result
-            .map(|()| WebResponse::ok(DeviceCreateView(true)))
-            .map_err(WebError::from)
-    })
+        editor
+            .propose(&state, input.map(ConfigurationChange::CreateDevices))
+            .await
+    }
 }
 
-pub async fn update(
+/// Validate and stage this resource change. Only an acknowledged review can install it.
+async fn update(
+    editor: Editor,
     device: ValidatedJson<DeviceUpdateRequest>,
     state: Data<ManagementServices>,
-) -> RequestInput<WebResult<WebResponse<DeviceUpdateView>>> {
+) -> RequestInput<WebResult<WebResponse<EditReviewView>>> {
     let input = device.into_inner();
     let validation = async {
         let checked = copy_for_validation(&input)?;
@@ -317,7 +321,7 @@ pub async fn update(
     if let Err(error) = validation {
         return input.map(|_| Err(error));
     }
-    let result = {
+    {
         let command = input.map(|request| UpdateDevice {
             id: request.id,
             channel_id: request.channel_id,
@@ -329,61 +333,51 @@ pub async fn update(
             Ok(input) => input,
             Err(error) => return error.map(|_| Err(WebError::TooManyRequests)),
         };
-        state.device_commands.update_devices(input).await
-    };
-    result.map(|result| {
-        result
-            .map(|()| WebResponse::ok(DeviceUpdateView(true)))
-            .map_err(WebError::from)
-    })
+        editor
+            .propose(&state, input.map(ConfigurationChange::UpdateDevices))
+            .await
+    }
 }
 
-pub async fn delete(
+/// Validate and stage this resource change. Only an acknowledged review can install it.
+async fn delete(
+    editor: Editor,
     params: ValidatedPath<PathId>,
     state: Data<ManagementServices>,
     arrival: RequestArrival,
-) -> WebResult<RequestInput<WebResult<WebResponse<bool>>>> {
+) -> WebResult<RequestInput<WebResult<WebResponse<EditReviewView>>>> {
     let input = match arrival.fixed(params.id)?.singleton().transpose() {
         Ok(input) => input,
         Err(error) => return Ok(error.map(|_| Err(WebError::TooManyRequests))),
     };
-    let result = state.device_commands.delete_devices(input).await;
-    Ok(result.map(|result| {
-        result
-            .map(|()| WebResponse::ok(true))
-            .map_err(WebError::from)
-    }))
+    Ok(editor
+        .propose(&state, input.map(ConfigurationChange::DeleteDevices))
+        .await)
 }
 
-/// Batch delete devices by IDs
-///
-/// # Endpoint
-/// `POST /api/device/batch-delete`
-///
-/// # Authorization
-/// Requires `system_admin` role or device delete permission
-///
-/// # Returns
-/// - `WebResult<WebResponse<bool>>`: `true` on success, `false` on failure
-pub async fn batch_delete(
+/// Validate and stage this resource change. Only an acknowledged review can install it.
+async fn batch_delete(
+    editor: Editor,
     payload: ValidatedJson<BatchDeleteRequest>,
     state: Data<ManagementServices>,
-) -> RequestInput<WebResult<WebResponse<bool>>> {
-    state
-        .device_commands
-        .delete_devices(payload.into_inner().map(|payload| payload.ids))
+) -> RequestInput<WebResult<WebResponse<EditReviewView>>> {
+    editor
+        .propose(
+            &state,
+            payload
+                .into_inner()
+                .map(|payload| payload.ids)
+                .map(ConfigurationChange::DeleteDevices),
+        )
         .await
-        .map(|result| {
-            result
-                .map(|()| WebResponse::ok(true))
-                .map_err(WebError::from)
-        })
 }
 
-pub async fn change_status(
+/// Validate and stage this resource change. Only an acknowledged review can install it.
+async fn change_status(
+    editor: Editor,
     req: ValidatedJson<ChangeDeviceStatus>,
     state: Data<ManagementServices>,
-) -> RequestInput<WebResult<WebResponse<bool>>> {
+) -> RequestInput<WebResult<WebResponse<EditReviewView>>> {
     let input = req.into_inner();
     let reader = match state.topology.reader() {
         Ok(reader) => reader,
@@ -394,31 +388,17 @@ pub async fn change_status(
         Ok(false) => return input.map(|_| Err(WebError::NotFound(EntityType::Device.to_string()))),
         Err(error) => return input.map(|_| Err(error.into())),
     }
-    state
-        .device_commands
-        .change_device_status(input)
+    editor
+        .propose(&state, input.map(ConfigurationChange::SetDeviceStatus))
         .await
-        .map(|result| {
-            result
-                .map(|()| WebResponse::ok(true))
-                .map_err(WebError::from)
-        })
 }
 
-/// Clear all devices for a given channel
-///
-/// # Endpoint
-/// `POST /api/device/clear`
-///
-/// # Authorization
-/// Requires `system_admin` role or device delete permission
-///
-/// # Returns
-/// - `WebResult<WebResponse<bool>>`: `true` on success, `false` on failure
-pub async fn clear(
+/// Validate and stage this resource change. Only an acknowledged review can install it.
+async fn clear(
+    editor: Editor,
     payload: ValidatedJson<ClearByChannelRequest>,
     state: Data<ManagementServices>,
-) -> RequestInput<WebResult<WebResponse<bool>>> {
+) -> RequestInput<WebResult<WebResponse<EditReviewView>>> {
     let input = payload.into_inner();
     let reader = match state.topology.reader() {
         Ok(reader) => reader,
@@ -432,12 +412,9 @@ pub async fn clear(
         Ok(ids) => ids,
         Err(error) => return parts.retention.wrap(Err(topology::failure(error))),
     };
-    let result = state.device_commands.delete_devices(ids).await;
-    result.map(|result| {
-        result
-            .map(|()| WebResponse::ok(true))
-            .map_err(WebError::from)
-    })
+    editor
+        .propose(&state, ids.map(ConfigurationChange::DeleteDevices))
+        .await
 }
 
 /// Import point template preview
@@ -512,31 +489,21 @@ pub async fn import_point_preview(
     Ok(prepared.map(|result| result.map(WebResponse::ok)))
 }
 
-/// Import point template and commit
-///
-/// # Endpoint
-/// `POST /api/device/{id}/import-point-commit`
-///
-/// # Authorization
-/// Requires `system_admin` role
-/// Device write permission on the Device resource type
-///
-/// # Returns
-/// - `WebResult<WebResponse<CommitResult>>`: Result of import and commit on success
-///   or appropriate error response
-pub async fn import_point_commit(
+/// Validate and stage this resource change. Only an acknowledged review can install it.
+async fn import_point_review(
+    editor: Editor,
     params: ValidatedPath<PathId>,
     mut multipart: Multipart,
     state: Data<ManagementServices>,
     templates: Data<DriverTemplateReads>,
     arrival: RequestArrival,
     imports: Data<Service>,
-) -> WebResult<RequestInput<WebResult<WebResponse<CommitResult>>>> {
+) -> WebResult<RequestInput<WebResult<WebResponse<EditReviewView>>>> {
     let driver = templates
         .repository()?
         .device_template(params.id)
         .await
-        .map_err(import::commit_template_error)?;
+        .map_err(import::review_template_error)?;
 
     let uploaded = imports.upload(&arrival, &mut multipart).await?;
     let entity_id = params.id;
@@ -549,7 +516,7 @@ pub async fn import_point_commit(
             driver.metadata,
             source_type,
             FlattenEntity::Point,
-            move |parsed, limits, check| -> WebResult<PreparedPointCommit> {
+            move |parsed, limits, check| -> WebResult<ConfigurationChange> {
                 let ParsedDriverTemplate {
                     metadata,
                     template,
@@ -558,10 +525,8 @@ pub async fn import_point_commit(
 
                 let locale = metadata.locale.clone();
 
-                let total_rows = rows.len();
-                let (valids, errors, warn_count) =
-                    import::validate_for_commit(&template, rows, &locale, limits, check)?;
-                let valid_count = valids.len();
+                let valids =
+                    import::validate_for_review(&template, rows, &locale, limits, check)?.rows;
 
                 let points: Vec<NewPoint> = template
                     .map_to_domain(
@@ -574,13 +539,7 @@ pub async fn import_point_commit(
                     )
                     .map_err(|e| WebError::UnprocessableEntity(e.to_string()))?;
 
-                Ok(PreparedPointCommit {
-                    total_rows,
-                    warn_count,
-                    valid_count,
-                    points,
-                    errors,
-                })
+                Ok(ConfigurationChange::CreatePoints(points))
             },
         )
         .await;
@@ -589,25 +548,7 @@ pub async fn import_point_commit(
         Err(error) => return Ok(error.map(Err)),
     };
 
-    let parts = prepared.into_parts();
-    let prepared = parts.value;
-    let num_points = prepared.points.len();
-    let input = parts.retention.wrap(prepared.points);
-    let result = state.point_commands.create_points(input).await;
-    Ok(result.map(|result| {
-        result
-            .map(|()| {
-                WebResponse::ok(CommitResult {
-                    total_rows: prepared.total_rows,
-                    valid: prepared.valid_count,
-                    invalid: prepared.total_rows.saturating_sub(prepared.valid_count),
-                    warn: prepared.warn_count,
-                    inserted: num_points,
-                    errors: prepared.errors,
-                })
-            })
-            .map_err(WebError::from)
-    }))
+    Ok(editor.propose(&state, prepared).await)
 }
 
 /// Import action template preview
@@ -677,31 +618,21 @@ pub async fn import_action_preview(
     Ok(prepared.map(|result| result.map(WebResponse::ok)))
 }
 
-/// Import action template and commit (aggregate parameters by action name/command)
-///
-/// # Endpoint
-/// `POST /api/device/{id}/import-action-commit`
-///
-/// # Authorization
-/// Requires `system_admin` role
-/// Device write permission on the Device resource type
-///
-/// # Returns
-/// - `WebResult<WebResponse<CommitResult>>`: Result of import and commit on success
-///   or appropriate error response
-pub async fn import_action_commit(
+/// Validate and stage this resource change. Only an acknowledged review can install it.
+async fn import_action_review(
+    editor: Editor,
     params: ValidatedPath<PathId>,
     mut multipart: Multipart,
     state: Data<ManagementServices>,
     templates: Data<DriverTemplateReads>,
     arrival: RequestArrival,
     imports: Data<Service>,
-) -> WebResult<RequestInput<WebResult<WebResponse<CommitResult>>>> {
+) -> WebResult<RequestInput<WebResult<WebResponse<EditReviewView>>>> {
     let driver = templates
         .repository()?
         .device_template(params.id)
         .await
-        .map_err(import::commit_template_error)?;
+        .map_err(import::review_template_error)?;
 
     let uploaded = imports.upload(&arrival, &mut multipart).await?;
     let entity_id = params.id;
@@ -714,7 +645,7 @@ pub async fn import_action_commit(
             driver.metadata,
             source_type,
             FlattenEntity::Action,
-            move |parsed, limits, check| -> WebResult<PreparedActionCommit> {
+            move |parsed, limits, check| -> WebResult<ConfigurationChange> {
                 let ParsedDriverTemplate {
                     metadata,
                     template,
@@ -723,10 +654,8 @@ pub async fn import_action_commit(
 
                 let locale = metadata.locale.clone();
 
-                let total_rows = rows.len();
-                let (valids, errors, warn_count) =
-                    import::validate_for_commit(&template, rows, &locale, limits, check)?;
-                let valid_count = valids.len();
+                let valids =
+                    import::validate_for_review(&template, rows, &locale, limits, check)?.rows;
 
                 // Map each row to NewAction (single parameter)
                 let per_row_actions: Vec<NewAction> = template
@@ -752,13 +681,7 @@ pub async fn import_action_commit(
                 }
                 let actions: Vec<NewAction> = grouped.into_values().collect();
 
-                Ok(PreparedActionCommit {
-                    total_rows,
-                    warn_count,
-                    valid_count,
-                    actions,
-                    errors,
-                })
+                Ok(ConfigurationChange::CreateActions(actions))
             },
         )
         .await;
@@ -767,25 +690,7 @@ pub async fn import_action_commit(
         Err(error) => return Ok(error.map(Err)),
     };
 
-    let parts = prepared.into_parts();
-    let prepared = parts.value;
-    let num_actions = prepared.actions.len();
-    let input = parts.retention.wrap(prepared.actions);
-    let result = state.action_commands.create_actions(input).await;
-    Ok(result.map(|result| {
-        result
-            .map(|()| {
-                WebResponse::ok(CommitResult {
-                    total_rows: prepared.total_rows,
-                    valid: prepared.valid_count,
-                    invalid: prepared.total_rows.saturating_sub(prepared.valid_count),
-                    warn: prepared.warn_count,
-                    inserted: num_actions,
-                    errors: prepared.errors,
-                })
-            })
-            .map_err(WebError::from)
-    }))
+    Ok(editor.propose(&state, prepared).await)
 }
 
 #[cfg(test)]

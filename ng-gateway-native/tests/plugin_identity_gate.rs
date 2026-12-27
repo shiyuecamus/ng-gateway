@@ -26,7 +26,7 @@ fn images() -> Result<Arc<NativeImageRegistry>, Box<dyn StdError>> {
             max_image_bytes: 128 * 1024 * 1024,
             max_concurrent_loads: 2,
         },
-        &native_budget::original(),
+        &ng_gateway_runtime::execution::ProcessMemory::from(native_budget::original()),
         Default::default(),
         &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?)

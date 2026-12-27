@@ -6,7 +6,10 @@ use crate::{
     handle::OutboundMessage,
 };
 use ng_gateway_sdk::{
-    delivery::DeliveryError,
+    delivery::{
+        output::{Output, Recorder},
+        DeliveryError,
+    },
     error::{NorthwardError, NorthwardResult},
 };
 use pulsar::{
@@ -85,6 +88,7 @@ impl<Exe: Executor> ProducerCache<Exe> {
         &mut self,
         topic: String,
         message: OutboundMessage,
+        observer: Option<&Recorder>,
     ) -> Result<SendFuture, DeliveryError> {
         if self.closing {
             return Err(DeliveryError::Disconnected);
@@ -147,6 +151,11 @@ impl<Exe: Executor> ProducerCache<Exe> {
                 .map_err(NativeFailure::from)?;
             self.topic_bytes += physical_bytes;
             self.producers.insert(physical_topic.clone(), producer);
+        }
+        if let Some(observer) = observer {
+            observer.retain(Output::PulsarTopic {
+                topic: std::borrow::Cow::Borrowed(&physical_topic),
+            });
         }
         let producer = self.producers.get_mut(&physical_topic).ok_or_else(|| {
             DeliveryError::ConfigurationRejected("native topic cache lost its producer".into())
@@ -281,22 +290,22 @@ mod tests {
             properties: HashMap::new(),
             event_time: None,
         };
-        let receipt = cache.send(topic.clone(), message()).await?;
+        let receipt = cache.send(topic.clone(), message(), None).await?;
         time::timeout(Duration::from_secs(10), receipt).await??;
         assert!(matches!(
-            cache.send(format!("{topic}-second"), message()).await,
+            cache.send(format!("{topic}-second"), message(), None).await,
             Err(DeliveryError::ConfigurationRejected(_))
         ));
         cache.close().await?;
         assert!(cache.producers.is_empty());
         assert!(matches!(
-            cache.send(topic.clone(), message()).await,
+            cache.send(topic.clone(), message(), None).await,
             Err(DeliveryError::Disconnected)
         ));
         let mut replacement = ProducerCache::new(client, config)?;
         time::timeout(
             Duration::from_secs(10),
-            replacement.send(topic, message()).await?,
+            replacement.send(topic, message(), None).await?,
         )
         .await??;
         replacement.close().await?;
@@ -309,7 +318,11 @@ mod tests {
         )?;
         assert!(matches!(
             bytes_limited
-                .send("persistent://public/default/too-long".into(), message())
+                .send(
+                    "persistent://public/default/too-long".into(),
+                    message(),
+                    None
+                )
                 .await,
             Err(DeliveryError::ConfigurationRejected(_))
         ));
@@ -438,7 +451,7 @@ mod tests {
         );
         time::timeout(
             Duration::from_secs(10),
-            cache.send(topic.clone(), message()).await?,
+            cache.send(topic.clone(), message(), None).await?,
         )
         .await??;
         let paused = PausedBroker::pause()?;
@@ -448,7 +461,7 @@ mod tests {
         ));
         assert_eq!(cache.producers.len(), 1);
         assert!(matches!(
-            cache.send(topic, message()).await,
+            cache.send(topic, message(), None).await,
             Err(DeliveryError::Disconnected)
         ));
         drop(paused);
@@ -502,7 +515,7 @@ mod tests {
         for _ in 0..3 {
             time::timeout(
                 Duration::from_secs(10),
-                cache.send(topic.clone(), message(&key)).await?,
+                cache.send(topic.clone(), message(&key), None).await?,
             )
             .await??;
         }
@@ -524,7 +537,7 @@ mod tests {
             .await?;
         assert_eq!(stats["publishers"].as_array().map(Vec::len), Some(1));
         assert!(matches!(
-            cache.send(topic.clone(), message(&second_key)).await,
+            cache.send(topic.clone(), message(&second_key), None).await,
             Err(DeliveryError::ConfigurationRejected(_))
         ));
         assert_eq!(cache.producers.len(), 1);
@@ -545,7 +558,7 @@ mod tests {
             .error_for_status()?;
         time::timeout(
             Duration::from_secs(10),
-            cache.send(topic.clone(), message(&key)).await?,
+            cache.send(topic.clone(), message(&key), None).await?,
         )
         .await??;
         assert_eq!(cache.routes.get(&topic), Some(&64));
@@ -554,7 +567,7 @@ mod tests {
         let mut replacement = ProducerCache::new(client.clone(), config)?;
         time::timeout(
             Duration::from_secs(10),
-            replacement.send(topic.clone(), message(&key)).await?,
+            replacement.send(topic.clone(), message(&key), None).await?,
         )
         .await??;
         let next = RoutingPolicy::compute_partition_index_for_key(&key, 128);
@@ -572,7 +585,7 @@ mod tests {
             },
         )?;
         assert!(matches!(
-            byte_limited.send(topic.clone(), message(&key)).await,
+            byte_limited.send(topic.clone(), message(&key), None).await,
             Err(DeliveryError::ConfigurationRejected(_))
         ));
         assert!(byte_limited.producers.is_empty());

@@ -163,6 +163,21 @@ struct Inputs {
     packages: BTreeMap<Stack, BTreeMap<String, Distribution>>,
 }
 
+impl Inputs {
+    /// Verify the original sources even when a submitted report recomputes every
+    /// outer digest. No package receipt grants authority to a substitute script.
+    fn verify_programs(audience: Audience, files: &BTreeMap<String, String>) -> AnyhowResult<()> {
+        for &role in audience.roles() {
+            ensure!(
+                files.get(role.script()).is_some_and(|s| s == role.source()),
+                "Changed independent peer source {}",
+                role.script()
+            );
+        }
+        Ok(())
+    }
+}
+
 struct Selection {
     inputs: Inputs,
     wheels: BTreeMap<String, Wheel>,
@@ -207,13 +222,7 @@ impl Selection {
             );
             files.insert(relative.to_owned(), digest(&name)?);
         }
-        for &role in audience.roles() {
-            ensure!(
-                files.get(role.script()).is_some_and(|s| s == role.source()),
-                "Changed independent peer source {}",
-                role.script()
-            );
-        }
+        Inputs::verify_programs(audience, &files)?;
         let selected = audience
             .roles()
             .iter()

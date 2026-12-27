@@ -62,7 +62,7 @@ async fn failed_initialization_keeps_callback_and_identity_fence_until_process_e
             max_image_bytes: 64 * 1024 * 1024,
             max_concurrent_loads: 1,
         },
-        &native_budget::original(),
+        &ng_gateway_runtime::execution::ProcessMemory::from(native_budget::original()),
         PluginRuntimeLimits {
             max_runtimes: 2,
             ..Default::default()

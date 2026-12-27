@@ -7,6 +7,7 @@ use super::projection::{Projection, Samples};
 use crate::{
     config::{config_error, PathStep},
     goose::catalog::SourceOwner,
+    observation::Signal,
 };
 use chrono::{DateTime, Utc};
 use ng_gateway_models::sample::{Freshness, SampleOrigin};
@@ -15,6 +16,7 @@ use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     ingress::{IngressGeneration, IngressWork, SampleIngress},
     southward::{
+        commissioning::observation::Tap,
         transport::ethernet::{EthernetCaptureRegistry, EthernetRuntimeLease},
         RuntimeDevice, RuntimePoint,
     },
@@ -230,6 +232,7 @@ pub enum Outcome {
 
 /// One capture-attempt/source owner, with complete source-local freshness delivery.
 pub struct Source {
+    pub(super) tap: Option<Arc<Tap<Signal>>>,
     guard: Guard,
     projection: Projection,
     context: Context,
@@ -278,6 +281,7 @@ impl Source {
             .open_work(context.generation, &context.pending_samples)
             .map_err(protocol_error)?;
         Ok(Self {
+            tap: None,
             guard,
             projection,
             context,
@@ -445,6 +449,11 @@ impl Source {
                             completed,
                         )
                         .map_err(protocol_error)?;
+                    if let (Some(tap), Some(samples)) = (&self.tap, &self.samples) {
+                        if tap.enabled() {
+                            self.projection.observe(tap, samples);
+                        }
+                    }
                     Ok(Outcome::Delivered(commit))
                 }
             }

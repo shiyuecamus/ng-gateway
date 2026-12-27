@@ -14,7 +14,10 @@ use serde::{
     Deserialize, Deserializer, Serialize,
 };
 use serde_json::Value;
-use std::fmt::{Formatter, Result as FmtResult};
+use std::{
+    fmt::{Formatter, Result as FmtResult},
+    net::SocketAddr,
+};
 use uuid::Uuid;
 
 /// Original XML encoding; canonical parsing does not change asset identity.
@@ -51,6 +54,18 @@ pub enum AssetSource {
         identity: NsdIdentity,
         encoding: XmlEncoding,
     },
+    /// Temporary, non-published association. It can never carry installed declarations.
+    DraftMms {
+        draft_id: Uuid,
+        draft_revision: u64,
+        endpoint: SocketAddr,
+        driver_sha256: AssetDigest,
+        capture_id: Uuid,
+        configuration_epoch: String,
+        association_epoch: String,
+        started_at: DateTime<Utc>,
+        completed_at: DateTime<Utc>,
+    },
     Mms {
         channel_id: i32,
         configuration_revision: ConfigurationRevision,
@@ -78,16 +93,43 @@ impl AssetSource {
                 identity,
                 encoding,
             } if *encoding == XmlEncoding::Utf8 && identity.validate(schema).is_ok() => Ok(()),
-            Self::Mms {
-                channel_id,
+            Self::DraftMms {
+                draft_id,
+                draft_revision,
+                endpoint,
+                driver_sha256,
+                configuration_epoch,
+                ..
+            } if draft_id.is_nil()
+                || *draft_revision == 0
+                || *draft_revision > i64::MAX as u64
+                || *configuration_epoch != draft_revision.to_string()
+                || *driver_sha256 == AssetDigest::from([0; 32])
+                || endpoint.port() == 0
+                || endpoint.ip().is_unspecified()
+                || endpoint.ip().is_multicast() =>
+            {
+                Err(EngineeringError::Integrity("invalid draft MMS identity"))
+            }
+            Self::Mms { channel_id, .. } if *channel_id <= 0 => {
+                Err(EngineeringError::Integrity("invalid MMS channel identity"))
+            }
+            Self::DraftMms {
                 capture_id,
                 configuration_epoch,
                 association_epoch,
                 started_at,
                 completed_at,
                 ..
-            } if *channel_id > 0
-                && !capture_id.is_nil()
+            }
+            | Self::Mms {
+                capture_id,
+                configuration_epoch,
+                association_epoch,
+                started_at,
+                completed_at,
+                ..
+            } if !capture_id.is_nil()
                 && completed_at >= started_at
                 && [configuration_epoch, association_epoch]
                     .into_iter()
@@ -823,6 +865,13 @@ pub enum MappingPurpose {
         quality: Option<FieldTarget>,
         source_time: Option<FieldTarget>,
     },
+    /// A scalar value and an explicit, independent setpoint on this same logical device.
+    ReadWrite {
+        value: FieldTarget,
+        quality: Option<FieldTarget>,
+        source_time: Option<FieldTarget>,
+        write: FieldTarget,
+    },
     /// Parameter Write is distinct from CO and requires an explicit SP/SV/CF target.
     ParameterWrite { target: FieldTarget },
     /// Dedicated control target and host policy; never a passive CO read.
@@ -973,12 +1022,4 @@ pub struct MappingPreview {
     pub points: Vec<MappedPoint>,
     /// Complete ordered report proposal.
     pub reports: Vec<MappedReport>,
-}
-
-/// Operator selects exact domains and the installed configuration before live capture.
-#[derive(Debug, Clone)]
-pub struct CaptureRequest {
-    pub channel_id: i32,
-    pub configuration_revision: ConfigurationRevision,
-    pub domains: Vec<String>,
 }

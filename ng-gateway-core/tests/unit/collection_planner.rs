@@ -500,10 +500,7 @@ impl Harness {
             });
             manager.runtime.index.point_entries_by_id.insert(
                 point.id(),
-                Arc::new(PointEntry {
-                    point: Arc::clone(point),
-                    meta,
-                }),
+                Arc::new(PointEntry::new(Arc::clone(point), meta)),
             );
         }
         manager.runtime.index.set_device_points(10, points.clone());

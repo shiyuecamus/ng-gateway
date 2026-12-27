@@ -148,16 +148,6 @@ pub struct PointCreateRequest {
     pub driver_config: Value,
 }
 
-/// Acknowledgment after point creation commits.
-#[derive(Serialize)]
-#[cfg_attr(
-    test,
-    derive(schemars::JsonSchema),
-    schemars(rename = "PointCreateView")
-)]
-#[serde(transparent)]
-pub struct PointCreateView(pub bool);
-
 /// The `data` payload of a successful point page response.
 #[derive(Debug, Serialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
@@ -229,24 +219,17 @@ pub struct PointUpdateRequest {
     pub driver_config: Value,
 }
 
-/// Acknowledgment after the point update commits.
-#[derive(Serialize)]
-#[cfg_attr(
-    test,
-    derive(schemars::JsonSchema),
-    schemars(rename = "PointUpdateView")
-)]
-#[serde(transparent)]
-pub struct PointUpdateView(pub bool);
-
 #[cfg(test)]
 mod tests {
     use super::{
-        DataType, NullablePatch, PointCreateRequest, PointCreateView, PointDetailRequest,
-        PointDetailView, PointListRequest, PointListView, PointPageRequest, PointPageView,
-        PointUpdateRequest, PointUpdateView, SortDirection,
+        DataType, NullablePatch, PointCreateRequest, PointDetailRequest, PointDetailView,
+        PointListRequest, PointListView, PointPageRequest, PointPageView, PointUpdateRequest,
+        SortDirection,
     };
-    use crate::management::schema;
+    use crate::management::{
+        commissioning::{wire::edit_review, EditReviewView},
+        schema,
+    };
     use serde_json::json;
     use std::{env, error::Error, path::Path};
     use validator::Validate;
@@ -283,7 +266,8 @@ mod tests {
         assert_eq!(input.min_value, sample_point().min_value);
         object["minValue"] = json!(13);
         assert!(serde_json::from_value::<PointCreateRequest>(object).is_err());
-        let (mut input, output) = schema::roots::<PointCreateRequest, PointCreateView>()?;
+        let (mut input, mut output) = schema::roots::<PointCreateRequest, EditReviewView>()?;
+        output["title"] = json!("PointCreateView");
         let fields = [
             "device_id",
             "name",
@@ -306,7 +290,7 @@ mod tests {
                 Path::new(&directory),
                 &input,
                 &output,
-                &serde_json::to_value(PointCreateView(true))?,
+                &serde_json::to_value(edit_review())?,
             )?;
         }
         Ok(())
@@ -362,7 +346,8 @@ mod tests {
         let mut obsolete = request;
         obsolete["unit_name"] = json!("C");
         assert!(serde_json::from_value::<PointUpdateRequest>(obsolete).is_err());
-        let (mut input, output) = schema::roots::<PointUpdateRequest, PointUpdateView>()?;
+        let (mut input, mut output) = schema::roots::<PointUpdateRequest, EditReviewView>()?;
+        output["title"] = json!("PointUpdateView");
         let fields = [
             "id",
             "device_id",
@@ -382,8 +367,11 @@ mod tests {
         ];
         schema::allow_positional(&mut input, &fields, fields.len())?;
         if let Some(directory) = env::var_os("NG_GATEWAY_POINT_UPDATE_SCHEMA_OUTPUT") {
-            let response = serde_json::to_value(PointUpdateView(true))?;
-            assert_eq!(response, json!(true));
+            let response = serde_json::to_value(edit_review())?;
+            assert_eq!(
+                response["channels"][0]["expected"],
+                json!("9007199254740993")
+            );
             schema::write(Path::new(&directory), &input, &output, &response)?;
         }
         Ok(())

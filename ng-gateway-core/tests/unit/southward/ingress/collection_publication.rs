@@ -1,8 +1,11 @@
 //! A polling attempt publishes its whole cross-device disposition atomically via `ArcSwap`.
 
 use super::*;
-use crate::southward::observations::ObservationEvent;
+use crate::{
+    commissioning::verification::fixture::Probe, southward::observations::ObservationEvent,
+};
 use futures::FutureExt;
+use ng_gateway_models::commissioning::EvidenceKind;
 use ng_gateway_sdk::collection::CollectionOutcome;
 use std::{
     io::ErrorKind as StdErrorKind,
@@ -137,6 +140,8 @@ fn queued_polling_publication_rechecks_its_deadline_and_cancellation() -> Result
     for cancel in [false, true] {
         let fixture = Fixture::new(DataType::Int32, Southward::default())?;
         fixture.register_second_device()?;
+        let store = fixture.ingress.require_state_store()?;
+        let mut probe = Probe::attach(&store, &ByteBudget::try_new(65536)?, 2, vec![7])?;
         let budget = if cancel {
             Duration::from_secs(10)
         } else {
@@ -178,6 +183,8 @@ fn queued_polling_publication_rechecks_its_deadline_and_cancellation() -> Result
         );
         assert!(fixture.manager.get_device_snapshot(10).is_none());
         assert!(fixture.manager.get_device_snapshot(11).is_none());
+        assert_eq!(probe.close(&store), 0);
+        assert!(probe.facts()?.is_empty());
     }
     Ok(())
 }
@@ -441,6 +448,139 @@ fn admitted_pair_can_finish_after_its_deadline_and_cancellation() -> Result<(), 
         assert_eq!(
             snapshot.telemetry_entries()[&point].sample.freshness,
             Freshness::Current
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn verification_retains_only_the_first_and_first_good_after_the_boundary(
+) -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new(DataType::Int32, Southward::default())?;
+    let store = fixture.ingress.require_state_store()?;
+    let mut current = sample(7, NGValue::Int32(7));
+    fixture.accept(vec![current.clone()])?;
+    let mut subscription = fixture.manager.subscribe_observations(1, 4, 64 * 1024)?;
+    let budget = ByteBudget::try_new(65536)?;
+    let start = budget.used_bytes();
+    let mut proof = Probe::attach(&store, &budget, 2, vec![7])?;
+    assert!(proof.facts()?.is_empty());
+    for (quality, test) in [
+        (QualityValidity::Invalid, false),
+        (QualityValidity::Good, true),
+        (QualityValidity::Good, false),
+        (QualityValidity::Good, false),
+    ] {
+        current.source_quality.validity = quality;
+        current.source_quality.test = Some(test);
+        fixture.accept(vec![current.clone()])?;
+        assert!(matches!(
+            subscription.recv().now_or_never(),
+            Some(Some(ObservationEvent::Batch(_)))
+        ));
+    }
+    assert_eq!(proof.close(&store), 0);
+    let facts = proof.facts()?;
+    let [first, qualified] = facts.as_slice() else {
+        return Err("expected two distinct observations".into());
+    };
+    assert_eq!(first.kind, EvidenceKind::First);
+    assert!(!first.qualified);
+    assert!(qualified.qualified);
+    assert_eq!(qualified.kind, EvidenceKind::Qualified);
+    assert_eq!(
+        serde_json::from_str::<Value>(first.fact.get())?["observation"],
+        "2"
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(qualified.fact.get())?["observation"],
+        "4"
+    );
+    assert!(
+        budget.used_bytes() > start,
+        "receiver must retain its mailbox"
+    );
+    drop(proof);
+    assert_eq!(budget.used_bytes(), start);
+    Ok(())
+}
+
+#[test]
+fn verification_packs_distinct_commits_and_detaches_sparse_pages_without_waiting(
+) -> Result<(), Box<dyn Error>> {
+    for sparse in [true, false] {
+        let fixture = Fixture::new(DataType::Int32, Southward::default())?;
+        let store = fixture.ingress.require_state_store()?;
+        let budget = ByteBudget::try_new(65536)?;
+        let before = budget.used_bytes();
+        let mut probe = Probe::attach(&store, &budget, 1, vec![7, 8])?;
+        let mut facts = Vec::new();
+        for id in [7, 8] {
+            let mut current = sample(id, NGValue::Int32(id * 10));
+            current.source_quality.validity = QualityValidity::Good;
+            fixture.accept(vec![current])?;
+            if sparse {
+                let page = probe.facts()?;
+                assert_eq!(page.len(), 1);
+                facts.extend(page);
+            }
+        }
+        // Without an intervening read, both registrations must occupy one permit.
+        assert_eq!(probe.close(&store), 0);
+        facts.extend(probe.facts()?);
+        let [a, b] = facts.as_slice() else {
+            return Err("expected both original notifications".into());
+        };
+        assert_eq!((a.point_id, b.point_id), (7, 8));
+        let first = serde_json::from_str::<Value>(a.fact.get())?;
+        let second = serde_json::from_str::<Value>(b.fact.get())?;
+        assert_ne!(first["version"], second["version"]);
+        assert_eq!(
+            (first["ordinal"].as_u64(), second["ordinal"].as_u64()),
+            (Some(0), Some(0))
+        );
+        assert!(a.qualified && b.qualified);
+        drop(probe);
+        assert_eq!(budget.used_bytes(), before);
+    }
+    Ok(())
+}
+
+#[test]
+fn verification_drops_a_full_tail_or_a_byte_refusal_without_refusing_production(
+) -> Result<(), Box<dyn Error>> {
+    for force_bytes in [false, true] {
+        let fixture = Fixture::new(DataType::Int32, Southward::default())?;
+        let store = fixture.ingress.require_state_store()?;
+        let budget = ByteBudget::try_new(65536)?;
+        let before = budget.used_bytes();
+        let mut proof = Probe::attach(&store, &budget, 1, vec![7])?;
+        let retained = if force_bytes {
+            Some(
+                budget
+                    .reserve(budget.limit() - budget.used_bytes())
+                    .ok_or("test credit")?,
+            )
+        } else {
+            None
+        };
+        fixture.accept(vec![sample(7, NGValue::Int32(19))])?;
+        let mut good = sample(7, NGValue::Int32(29));
+        good.source_quality.validity = QualityValidity::Good;
+        fixture.accept(vec![good])?;
+        assert_eq!(proof.close(&store), if force_bytes { 2 } else { 1 });
+        assert_eq!(proof.facts()?.len(), usize::from(!force_bytes));
+        drop(retained);
+        assert!(budget.used_bytes() > before);
+        drop(proof);
+        assert_eq!(budget.used_bytes(), before);
+        let snapshot = fixture
+            .manager
+            .get_device_snapshot(10)
+            .ok_or("no formal sample")?;
+        assert_eq!(
+            snapshot.telemetry_entries()[&7].sample.value,
+            Some(NGValue::Int32(29))
         );
     }
     Ok(())

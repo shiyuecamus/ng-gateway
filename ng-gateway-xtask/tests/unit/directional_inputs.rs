@@ -1,8 +1,24 @@
 //! Bind the actual Rust roots and their UI import programs.
 use super::{contracts, inputs};
-use crate::workspace_root;
+use crate::{
+    verify::cases::{COMMISSIONING_CASES, RETIRED_CONTRACTS},
+    workspace_root,
+};
 use anyhow::{Context, Result as AnyhowResult};
-use std::path::Path;
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeSet, path::Path};
+
+/// The 24 new and two retired producers each own a consumer and two declarations.
+fn ownership(id: &str) -> AnyhowResult<[String; 3]> {
+    let name = id
+        .strip_suffix("-directional-roots")
+        .context("Missing wire role")?;
+    Ok([
+        format!("ng-gateway-ui/apps/web-antd/tests/types/{name}.ts"),
+        format!("ng-gateway-ui/apps/web-antd/src/api/generated/{name}-request.d.ts"),
+        format!("ng-gateway-ui/apps/web-antd/src/api/generated/{name}-view.d.ts"),
+    ])
+}
 
 #[test]
 fn current_directional_sources_and_import_programs_are_complete() -> AnyhowResult<()> {
@@ -29,7 +45,46 @@ fn current_directional_sources_and_import_programs_are_complete() -> AnyhowResul
             "Unbound formatter input {config}"
         );
     }
-    assert_eq!(files.len(), EXISTING_INPUTS + formatter.len());
+    let mut original = files
+        .keys()
+        .map(|file| {
+            file.to_str()
+                .map(str::to_owned)
+                .context("Invalid input path")
+        })
+        .collect::<AnyhowResult<BTreeSet<_>>>()?;
+    for file in [
+        "ng-gateway-contracts/src/management/commissioning/mod.rs",
+        "ng-gateway-contracts/src/management/commissioning/wire.rs",
+    ] {
+        assert!(original.remove(file), "Missing new producer {file}");
+    }
+    for id in COMMISSIONING_CASES {
+        for file in ownership(id)? {
+            assert!(
+                original.remove(&file),
+                "Missing consumer or declaration {file}"
+            );
+        }
+    }
+    for (id, _) in RETIRED_CONTRACTS {
+        for file in ownership(id)? {
+            assert!(
+                original.insert(file),
+                "Retired consumer is still registered"
+            );
+        }
+    }
+    assert_eq!(original.len(), EXISTING_INPUTS + formatter.len());
+    // Independently enumerated from the old main and UI trees, including formatter inputs.
+    let inventory = original
+        .into_iter()
+        .map(|name| format!("{name}\n"))
+        .collect::<String>();
+    assert_eq!(
+        hex::encode(Sha256::digest(inventory)),
+        "2291980b3d81c2845366d90402ffe4e9bff7cc8186d81d0ae0b5d014b28383fc"
+    );
     assert!(files.contains_key(Path::new(
         "ng-gateway-ui/apps/web-antd/tests/types/control-detail.ts"
     )));

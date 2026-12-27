@@ -68,7 +68,7 @@ pub struct PublicationFields<'a> {
     /// Verified source digest.
     pub source_digest: AssetDigest,
     /// Verified preview digest.
-    pub preview_digest: AssetDigest,
+    pub preview_digest: crate::domain::commissioning::publication::ReviewDigest,
     /// Borrowed publishing principal.
     pub published_by: &'a str,
     /// Persisted publication time.

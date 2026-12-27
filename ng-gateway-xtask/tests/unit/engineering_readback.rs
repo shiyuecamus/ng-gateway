@@ -79,9 +79,6 @@ fn batch(index: usize, mut owner: Value) -> AnyhowResult<Value> {
 fn sample(root: &Path) -> AnyhowResult<(Value, Value)> {
     let target = Target::host()?.triple();
     let compiler = format!("pinned compiler\nhost: {target}");
-    let original = |path: &str| -> AnyhowResult<String> {
-        Ok(hex::encode(Sha256::digest(fs::read(root.join(path))?)))
-    };
     let sha = "c".repeat(64);
     let head = "1".repeat(40);
     let link = "2".repeat(40);
@@ -125,19 +122,11 @@ fn sample(root: &Path) -> AnyhowResult<(Value, Value)> {
             row["cases"] = json!({"passed":observations.len(),"registered":observations.len(),"observations":observations});
         }
         if gate == Gate::System {
-            // Independent v3 reference from the original public C header and
-            // the two native probe programs, never a call to the gate writer.
-            row["native_abi_layout"] = json!({
-                "structures":113,"field_offsets":588,"status_codes":36,"callback_fields":114,
-                "entry_signature":"NgPluginEntryV3","cargo_events_sha256":sha,
-                "target":target,
-                "header_sha256":original("ng-gateway-sdk/abi/ng_gateway_plugin_v3.h")?,
-                "rust_abi_sha256":original("ng-gateway-sdk/src/ffi/abi.rs")?,
-                "reference_sha256":original("ng-gateway-xtask/verification/architecture/native-abi-v3-lp64.json")?,
-                "declarations_sha256":"898c01d17114e3c6c85f0efaae489e48c5d0c98e7a4310d6b92507d4484ff511",
-                "layout_sha256":"b232f7c7f65cec0ca91d16097a862dfc4d3aba0c6ec1eb1a9fa80a79e2652c19",
-                "libraries_sha256":[sdk_hash,sdk_hash]
-            });
+            row["native_abi_layout"] = crate::verify::abi::public_abi::reviewed_receipt(
+                root,
+                &sha,
+                vec![sdk_hash.clone(), sdk_hash.clone()],
+            )?;
             row["retired_paths"] = consumers.clone();
         }
         if gate == Gate::Architecture {
@@ -421,7 +410,7 @@ fn recomputed_wrapper_cannot_certify_a_different_engineering_inventory() -> Anyh
                 | "missing structure count"
                 | "missing measured offsets" => "Missing or malformed native ABI evidence",
                 "same-count ABI substitution" | "extra callback" | "wrong entry point" => {
-                    "Changed ABI v3 declarations"
+                    "Changed ABI v4 declarations"
                 }
                 "other ABI definition" | "unobserved SDK variant" => {
                     "Native ABI sources or selected SDK libraries differ"
@@ -599,7 +588,12 @@ fn recomputed_wrapper_cannot_certify_a_different_engineering_inventory() -> Anyh
             "same-count ABI substitution" => {
                 system["native_abi_layout"]["declarations_sha256"] = json!("0".repeat(64))
             }
-            "extra callback" => system["native_abi_layout"]["callback_fields"] = json!(115),
+            "extra callback" => {
+                let total = system["native_abi_layout"]["callback_fields"]
+                    .as_u64()
+                    .context("Missing callback inventory")?;
+                system["native_abi_layout"]["callback_fields"] = json!(total + 1);
+            }
             "other ABI definition" => {
                 system["native_abi_layout"]["header_sha256"] = json!("1".repeat(64))
             }

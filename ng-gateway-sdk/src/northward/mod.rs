@@ -380,7 +380,7 @@ macro_rules! ng_plugin_factory {
                 ::serde_json::to_vec(&md).unwrap_or_else(|_| ::std::vec::Vec::new())
             });
 
-        $crate::ng_native_artifact_entry_v3!(
+        $crate::ng_native_artifact_entry_v4!(
             $crate::ffi::abi::NG_PLUGIN_NORTHWARD,
             $plugin_type,
             $name,
@@ -389,7 +389,7 @@ macro_rules! ng_plugin_factory {
             $crate::northward::log::set_log_sink,
             $crate::northward::log::set_max_level,
             $crate::northward::log::poll_log_retirement,
-            ng_gateway_create_factory_v3,
+            ng_gateway_create_factory_v4,
             $crate::ffi::factory::release::<
                 $crate::allocation::Shared<dyn $crate::northward::PluginFactory>,
             >,
@@ -413,7 +413,7 @@ macro_rules! ng_plugin_factory {
         pub static LIBRARY_RUNTIME: $crate::ffi::runtime::LibraryRuntime =
             $crate::ffi::runtime::LibraryRuntime::new();
 
-        unsafe extern "C" fn ng_gateway_create_factory_v3(
+        unsafe extern "C" fn ng_gateway_create_factory_v4(
             bootstrap: $crate::ffi::abi::NgFactoryBootstrap,
             output: *mut $crate::ffi::abi::NgFactoryResult,
         ) -> u32 {
@@ -456,7 +456,7 @@ impl_downcast!(sync PluginConfig);
 /// # Async runtime semantics
 ///
 /// `create_plugin` is asynchronous. When the host loads a `cdylib` plugin,
-/// the macro-generated entrypoint (`ng_gateway_plugin_v3`) wraps the
+/// the macro-generated entrypoint (`ng_gateway_plugin_v4`) wraps the
 /// concrete factory in [`crate::ffi::runtime_aware::RuntimeAwarePluginFactory`], which:
 ///
 /// - spawns the inner construction future onto the plugin's own

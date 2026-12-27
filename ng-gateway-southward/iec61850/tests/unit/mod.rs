@@ -656,6 +656,7 @@ fn point(id: i32, typ: DataType, quality: bool) -> AnyhowResult<Arc<Point>> {
     let root = config.validate()?;
     let source_id = config.source_id(&root)?;
     Ok(Arc::new(Point {
+        writer: None,
         id,
         device_id: 2,
         name: format!("p{id}"),
@@ -683,6 +684,7 @@ fn parameter_read_point() -> AnyhowResult<Arc<Point>> {
     let root = config.validate()?;
     let source_id = config.source_id(&root)?;
     Ok(Arc::new(Point {
+        writer: None,
         id: 30,
         device_id: 2,
         name: "Setpoint observation".into(),
@@ -841,9 +843,6 @@ async fn reference_peer_product_control_catalog_verifies_each_online_model() -> 
         receive_bound: 65536,
         tx: mpsc::channel(1).0,
         control_tx: mpsc::channel(1).0,
-        query_tx: mpsc::channel(1).0,
-        query_count: Arc::new(Semaphore::new(1)),
-        query_bytes: Arc::new(Semaphore::new(65536)),
         controls: Arc::clone(&verified.controls),
         control_bytes: Arc::new(Semaphore::new(1024)),
         control_count: Arc::new(Semaphore::new(1)),
@@ -3040,6 +3039,7 @@ fn control_report_context(port: u16, limits: Limits) -> AnyhowResult<ControlRepo
     let root = read_config.validate()?;
     let source_id = read_config.source_id(&root)?;
     let observation: Arc<dyn RuntimePoint> = Arc::new(Point {
+        writer: None,
         id: 3,
         device_id: 2,
         name: "control status".into(),
@@ -3633,9 +3633,6 @@ async fn parameter_queue_byte_budget_rejects_before_durable_dispatch() -> Anyhow
         receive_bound: 65536,
         tx: mpsc::channel(1).0,
         control_tx: mpsc::channel(1).0,
-        query_tx: mpsc::channel(1).0,
-        query_count: Arc::new(Semaphore::new(1)),
-        query_bytes: Arc::new(Semaphore::new(65536)),
         controls: Arc::new(BTreeMap::new()),
         control_bytes: Arc::new(Semaphore::new(0)),
         control_count: Arc::new(Semaphore::new(1)),
@@ -3686,9 +3683,6 @@ async fn control_count_budget_remains_charged_until_a_caller_ended_job_is_draine
         receive_bound: 65536,
         tx: mpsc::channel(1).0,
         control_tx,
-        query_tx: mpsc::channel(1).0,
-        query_count: Arc::new(Semaphore::new(1)),
-        query_bytes: Arc::new(Semaphore::new(65536)),
         controls: Arc::new(BTreeMap::new()),
         control_bytes: Arc::new(Semaphore::new(4096)),
         control_count: Arc::clone(&count),
@@ -3798,6 +3792,7 @@ fn fixture(
                     &allocation_budget,
                 )
                 .expect("admitted test installation root"),
+                model_budget: allocation_budget.clone(),
                 allocation_budget,
                 pending_ingress: {
                     let root = ByteBudget::control_bytes().expect("test root layout");
@@ -4002,6 +3997,43 @@ fn point_purpose_is_explicit_and_write_targets_have_separate_iec_semantics() -> 
             driver_config: serde_json::to_value(config)?,
         })
     };
+    let both = PointConfig::ReadWrite {
+        read: read.clone(),
+        write: parameter.clone(),
+    };
+    let converted =
+        Iec61850Converter.convert_runtime_point(runtime(both.clone(), AccessMode::ReadWrite)?)?;
+    assert_eq!(converted.access_mode(), AccessMode::ReadWrite);
+    let projected = converted
+        .downcast_ref::<Point>()
+        .context("combined reader")?;
+    assert_eq!(projected.root.item.as_ref(), "LLN0$ST$Mod");
+    assert_eq!(
+        projected
+            .writer
+            .as_ref()
+            .context("combined writer")?
+            .root
+            .item
+            .as_ref(),
+        "LLN0$SP$Mod$setVal"
+    );
+    for mode in [AccessMode::Read, AccessMode::Write] {
+        assert!(Iec61850Converter
+            .convert_runtime_point(runtime(both.clone(), mode)?)
+            .is_err());
+    }
+    let mut other = parameter.clone();
+    other.object_reference = "OtherDevice/LLN0.Mod.setVal".into();
+    assert!(Iec61850Converter
+        .convert_runtime_point(runtime(
+            PointConfig::ReadWrite {
+                read: read.clone(),
+                write: other
+            },
+            AccessMode::ReadWrite
+        )?)
+        .is_err());
     Iec61850Converter.convert_runtime_point(runtime(PointConfig::Read(read), AccessMode::Read)?)?;
     let writable = Iec61850Converter.convert_runtime_point(runtime(
         PointConfig::ParameterWrite(parameter.clone()),
@@ -4051,6 +4083,7 @@ fn operator_schema_separates_read_parameter_and_control_engineering() -> AnyhowR
             .collect::<Vec<_>>(),
         vec![
             serde_json::json!("read"),
+            serde_json::json!("readWrite"),
             serde_json::json!("parameterWrite"),
             serde_json::json!("control"),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -4376,9 +4409,6 @@ async fn full_admission_quota_returns_failure_without_bypassing_host_admission()
         receive_bound: 65536,
         tx,
         control_tx: mpsc::channel(1).0,
-        query_tx: mpsc::channel(1).0,
-        query_count: Arc::new(Semaphore::new(1)),
-        query_bytes: Arc::new(Semaphore::new(65536)),
         controls: Arc::new(BTreeMap::new()),
         control_bytes: Arc::new(Semaphore::new(1024)),
         control_count: Arc::new(Semaphore::new(1)),
@@ -4504,8 +4534,13 @@ async fn reference_peer_negotiated_window_holds_two_real_requests() -> AnyhowRes
     )?;
     let cancel = CancellationToken::new();
     let deadline = Instant::now() + Duration::from_secs(5);
-    link.establish(&config, CollectionType::Collection, deadline, &cancel)
-        .await?;
+    link.establish(
+        &config,
+        crate::association::Purpose::Acquisition(CollectionType::Collection),
+        deadline,
+        &cancel,
+    )
+    .await?;
     assert_eq!(link.calling_window()?, 2);
     reverse_next_pair.store(true, Ordering::SeqCst);
     let attributes = Request::GetVariableAccessAttributes(ObjectName::Domain {
@@ -4530,8 +4565,9 @@ async fn reference_peer_negotiated_window_holds_two_real_requests() -> AnyhowRes
     assert!(link.submit(&read, deadline, &cancel).await.is_err());
     assert!(!link.poisoned());
     for expected in [read_ticket, attributes_ticket] {
-        let (raw, mut budget) = timeout(Duration::from_secs(3), link.receive_mms()).await??;
-        match link.classify(&raw, &mut budget)? {
+        let mut payload = timeout(Duration::from_secs(3), link.receive_payload()).await??;
+        let (_, outcome) = link.classify(&mut payload)?;
+        match outcome {
             ReceiveOutcome::Matched {
                 ticket,
                 pdu:
@@ -4616,8 +4652,13 @@ async fn reference_peer_cancelled_partial_send_cannot_reuse_its_association() ->
     )?;
     let cancel = CancellationToken::new();
     let deadline = Instant::now() + Duration::from_secs(5);
-    link.establish(&config, CollectionType::Collection, deadline, &cancel)
-        .await?;
+    link.establish(
+        &config,
+        crate::association::Purpose::Acquisition(CollectionType::Collection),
+        deadline,
+        &cancel,
+    )
+    .await?;
     stop_after_first_segment.store(true, Ordering::SeqCst);
     let long_item = "X".repeat(180);
     let request = large_read_request(&long_item);
@@ -4699,8 +4740,13 @@ async fn reference_peer_reader_observes_close_while_writer_is_backpressured() ->
     )?;
     let cancel = CancellationToken::new();
     let deadline = Instant::now() + Duration::from_secs(5);
-    link.establish(&config, CollectionType::Collection, deadline, &cancel)
-        .await?;
+    link.establish(
+        &config,
+        crate::association::Purpose::Acquisition(CollectionType::Collection),
+        deadline,
+        &cancel,
+    )
+    .await?;
     let mut writer = link.activate()?;
     stop_after_first_segment.store(true, Ordering::SeqCst);
     let long_item = "X".repeat(180);
@@ -4730,7 +4776,7 @@ async fn reference_peer_reader_observes_close_while_writer_is_backpressured() ->
     let read = timeout(Duration::from_secs(2), async {
         tokio::select! {
             result = &mut writing => Err(anyhow!("writer completed before the close was read: {result:?}")),
-            received = link.receive_mms() => Ok(received),
+            received = link.receive_payload() => Ok(received),
         }
     })
     .await??;
@@ -5652,7 +5698,7 @@ async fn report_link(port: u16, handle: &MmsHandle) -> AnyhowResult<(Link, Insta
     let deadline = Instant::now() + Duration::from_secs(5);
     link.establish(
         &handle.channel.config,
-        handle.channel.collection_type,
+        crate::association::Purpose::Acquisition(handle.channel.collection_type),
         deadline,
         &cancel,
     )
@@ -6063,7 +6109,6 @@ async fn reference_peer_report_stream_applies_changes_after_gi_and_stops_on_canc
             parameters: &parameter_shapes,
             controls: &verified.controls,
         };
-        let (_query_sender, mut queries) = mpsc::channel(1);
         let mut running = Box::pin(report_stream::run(
             &mut link,
             &mut writer,
@@ -6072,7 +6117,6 @@ async fn reference_peer_report_stream_applies_changes_after_gi_and_stops_on_canc
             &policy,
             Incoming {
                 controls: &mut controls,
-                queries: &mut queries,
             },
             &stream_cancel,
         ));
@@ -6838,7 +6882,6 @@ async fn reference_peer_real_brcb_buffer_overflow_ends_the_current_source() -> A
     let (ready_sender, ready_receiver) = oneshot::channel();
     let mut readiness = Some(ready_sender);
     let mut controls = closed_control_queue();
-    let (_query_sender, mut queries) = mpsc::channel(1);
     let mut running = Box::pin(session::run_reporting(
         &mut link,
         &mut writer,
@@ -6846,7 +6889,6 @@ async fn reference_peer_real_brcb_buffer_overflow_ends_the_current_source() -> A
         &handle,
         &mut controls,
         ReportOwnerEpoch {
-            queries: &mut queries,
             generation: GENERATION,
             cancel: &cancel,
         },
@@ -7026,7 +7068,6 @@ async fn segmented_change_waits_for_final_network_fragment(
     let (ready_sender, ready_receiver) = oneshot::channel();
     let mut readiness = Some(ready_sender);
     let mut controls = closed_control_queue();
-    let (_query_sender, mut queries) = mpsc::channel(1);
     let mut running = Box::pin(session::run_reporting(
         &mut link,
         &mut writer,
@@ -7034,7 +7075,6 @@ async fn segmented_change_waits_for_final_network_fragment(
         &handle,
         &mut controls,
         ReportOwnerEpoch {
-            queries: &mut queries,
             generation: GENERATION,
             cancel: &cancel,
         },
@@ -7220,7 +7260,6 @@ async fn reference_peer_two_rcbs_keep_the_first_source_live_during_the_second_gi
         parameters: &parameter_shapes,
         controls: &verified.controls,
     };
-    let (_query_sender, mut queries) = mpsc::channel(1);
     let mut running = Box::pin(report_stream::run(
         &mut link,
         &mut writer,
@@ -7229,7 +7268,6 @@ async fn reference_peer_two_rcbs_keep_the_first_source_live_during_the_second_gi
         &policy,
         Incoming {
             controls: &mut controls,
-            queries: &mut queries,
         },
         &stream_cancel,
     ));
@@ -7276,7 +7314,6 @@ async fn reference_peer_full_report_owner_stays_live_after_both_gi_baselines() -
     let (ready_sender, ready_receiver) = oneshot::channel();
     let mut readiness = Some(ready_sender);
     let mut controls = closed_control_queue();
-    let (_query_sender, mut queries) = mpsc::channel(1);
     let mut running = Box::pin(session::run_reporting(
         &mut link,
         &mut writer,
@@ -7284,7 +7321,6 @@ async fn reference_peer_full_report_owner_stays_live_after_both_gi_baselines() -
         &handle,
         &mut controls,
         ReportOwnerEpoch {
-            queries: &mut queries,
             generation: GENERATION,
             cancel: &cancel,
         },
@@ -7922,7 +7958,6 @@ async fn mixed_edition_report_stream(
     let (ready_sender, ready_receiver) = oneshot::channel();
     let mut readiness = Some(ready_sender);
     let mut controls = closed_control_queue();
-    let (_query_sender, mut queries) = mpsc::channel(1);
     let mut running = Box::pin(session::run_reporting(
         &mut link,
         &mut writer,
@@ -7930,7 +7965,6 @@ async fn mixed_edition_report_stream(
         &handle,
         &mut controls,
         ReportOwnerEpoch {
-            queries: &mut queries,
             generation: GENERATION,
             cancel: &cancel,
         },
@@ -8036,6 +8070,100 @@ async fn reference_peer_association_discovery_types_poll_aliases_and_join() -> A
         .map_err(|_| anyhow!("poisoned"))?
         .is_empty());
     Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires fixed-commit external libIEC61850 parameter server"]
+async fn reference_peer_combined_parameter_one_business_point_controls_only_the_declared_writer(
+) -> AnyhowResult<()> {
+    let address: SocketAddr = env::var("NG_IEC61850_PARAMETER_PEER_ADDR")?.parse()?;
+    if !address.ip().is_loopback() {
+        return Err(anyhow!("non-local parameter peer"));
+    }
+    let configuration = PointConfig::ReadWrite {
+        read: parameter_read_point()?.config.clone(),
+        write: ParameterWritePointConfig {
+            object_reference: "SampleIEDDevice1/LLN0.Setpoint.setVal".into(),
+            functional_constraint: "SP".into(),
+        },
+    };
+    let point = Iec61850Converter.convert_runtime_point(PointModel {
+        id: 30,
+        device_id: 2,
+        name: "Setpoint".into(),
+        key: "setpoint".into(),
+        r#type: DataPointType::Telemetry,
+        data_type: DataType::Int32,
+        access_mode: AccessMode::ReadWrite,
+        unit: None,
+        min_value: None,
+        max_value: None,
+        transform: Transform::default(),
+        driver_config: serde_json::to_value(configuration)?,
+    })?;
+    let reader = Arc::clone(&point)
+        .downcast_arc::<Point>()
+        .map_err(|_| anyhow!("missing read target"))?;
+    let (mut context, items, _) = fixture(address.port(), vec![reader])?;
+    let device = Arc::clone(context.devices.first().context("logical device")?);
+    context
+        .points_by_device
+        .get_mut(&2)
+        .context("catalog")?
+        .push(parameter_write_point()?);
+    assert!(
+        MmsCatalog::new(
+            &context,
+            context
+                .runtime_channel
+                .downcast_ref::<MmsChannel>()
+                .context("MMS channel")?
+        )
+        .is_err(),
+        "a second writer alias cannot acquire this FCDA"
+    );
+    context
+        .points_by_device
+        .get_mut(&2)
+        .context("catalog")?
+        .truncate(1);
+    let (_, task, handle) = ready(context).await?;
+    let result = async {
+        let association = handle.live.load_full().context("live")?;
+        for (value, denied, expected) in [(51, false, 51), (98, true, 51), (-31, false, -31)] {
+            let progress = Arc::new(ParameterProgress::default());
+            progress.deny.store(denied, Ordering::Release);
+            let value = NGValue::Int32(value);
+            let authority =
+                parameter_context(&handle, &device, &point, &value, Arc::clone(&progress))?;
+            let outcome = handle
+                .write_point(Arc::clone(&device), Arc::clone(&point), &value, authority)
+                .await;
+            if denied {
+                assert!(outcome.is_err());
+            } else {
+                assert!(matches!(outcome?, ControlOutcome::ServiceAccepted { .. }));
+            }
+            assert_eq!(
+                progress.grants.load(Ordering::Acquire),
+                usize::from(!denied)
+            );
+            let batch = collect_compiled(&handle, &items, collection_context(&items)?).await?;
+            let batch = samples(&batch.data()[0]);
+            assert_eq!(batch.len(), 1);
+            assert_eq!(batch[0].point_id, point.id());
+            assert_eq!(batch[0].value, Some(NGValue::Int32(expected)));
+            assert!(handle
+                .live
+                .load()
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(active, &association)));
+        }
+        Ok::<(), AnyhowError>(())
+    }
+    .await;
+    task.stop().await?;
+    result
 }
 
 #[tokio::test]
@@ -8168,9 +8296,10 @@ async fn reference_peer_parameter_write_keeps_report_owner_and_host_ingress_live
         let ticket = observer
             .submit(&request, Instant::now() + Duration::from_secs(3), &cancel)
             .await?;
-        let (raw, mut decode) = timeout(Duration::from_secs(3), observer.receive_mms()).await??;
+        let mut payload = timeout(Duration::from_secs(3), observer.receive_payload()).await??;
+        let (raw, outcome) = observer.classify(&mut payload)?;
         assert!(matches!(
-            observer.classify(&raw, &mut decode)?,
+            outcome,
             ReceiveOutcome::Matched { ticket: actual, .. } if actual == ticket
         ));
         let Pdu::Response {
@@ -8359,9 +8488,6 @@ async fn queued_deadline_revokes_native_job_before_it_is_dequeued() -> AnyhowRes
         receive_bound: 65536,
         tx,
         control_tx: mpsc::channel(1).0,
-        query_tx: mpsc::channel(1).0,
-        query_count: Arc::new(Semaphore::new(1)),
-        query_bytes: Arc::new(Semaphore::new(65536)),
         controls: Arc::new(BTreeMap::new()),
         control_bytes: Arc::new(Semaphore::new(1024)),
         control_count: Arc::new(Semaphore::new(1)),
@@ -8991,8 +9117,9 @@ where
             let mut events = 0usize;
             let mut bytes = 0usize;
             loop {
-                let (raw, mut decode) = link.receive_mms().await?;
-                match link.classify(&raw, &mut decode)? {
+                let mut payload=link.receive_payload().await?;
+                let (raw,outcome)=link.classify(&mut payload)?;
+                match outcome {
                     ReceiveOutcome::Matched { ticket: actual, .. } if actual == ticket => return Ok(raw),
                     ReceiveOutcome::Unconfirmed(frame) => {
                         events = events.saturating_add(1);
@@ -9123,8 +9250,13 @@ async fn reference_peer_report_before_enable_response_keeps_write_correlated() -
     )?;
     let cancel = CancellationToken::new();
     let deadline = Instant::now() + Duration::from_secs(5);
-    link.establish(&config, CollectionType::Collection, deadline, &cancel)
-        .await?;
+    link.establish(
+        &config,
+        crate::association::Purpose::Acquisition(CollectionType::Collection),
+        deadline,
+        &cancel,
+    )
+    .await?;
     let report_block = "LLN0$BR$LLN0_Events_BuffRep01";
     let binding = Binding::new(
         "LLN0$RP$brcbEV1".into(),
@@ -9567,9 +9699,11 @@ async fn reference_peer_duplicate_and_array_members_activate_and_publish_a_preci
             }]),
         };
         let ticket = link.submit(&request, deadline, &cancel).await?;
-        let (raw, mut decode) = link.receive_mms().await?;
+        let mut payload = link.receive_payload().await?;
+        let (raw, outcome) = link.classify(&mut payload)?;
+        assert!(matches!(outcome,ReceiveOutcome::Matched {ticket:actual,..} if actual==ticket));
         assert!(
-            matches!(link.classify(&raw,&mut decode)?,ReceiveOutcome::Matched {ticket:actual,..} if actual==ticket)
+            matches!(link.classify(&mut payload), Err(DriverError::SessionError(message)) if message.contains("already processed"))
         );
         let Pdu::Response {
             service: Response::Read { results, .. },

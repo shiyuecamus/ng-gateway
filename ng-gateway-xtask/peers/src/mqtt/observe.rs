@@ -54,6 +54,8 @@ pub(super) struct Request {
 enum Workload {
     FanOut { destinations: usize },
     SlowSink,
+    Commissioning,
+    Stability,
     SparseDirty,
     FixedDirty { changed: usize },
 }
@@ -64,6 +66,8 @@ struct Limits {
     delay_ms: u64,
     records: usize,
     pending: usize,
+    digest_payload: bool,
+    initial_stall: bool,
 }
 
 impl Workload {
@@ -73,6 +77,7 @@ impl Workload {
                 destinations: count @ (1 | 4 | 16),
             } => (count, 0, BASE_RECORDS, BASE_PENDING),
             Self::SlowSink => (2, 500, BASE_RECORDS, BASE_PENDING),
+            Self::Commissioning | Self::Stability => (2, 500, SCALED_RECORDS, 64),
             Self::SparseDirty | Self::FixedDirty { changed: 1 } => {
                 (1, 0, BASE_RECORDS, SCALED_PENDING)
             }
@@ -84,6 +89,8 @@ impl Workload {
             delay_ms,
             records,
             pending,
+            digest_payload: matches!(self, Self::Commissioning | Self::Stability),
+            initial_stall: matches!(self, Self::Stability),
         })
     }
 }
@@ -131,6 +138,15 @@ impl Publication {
 }
 
 #[derive(Serialize)]
+#[serde(untagged)]
+enum Payload<'a> {
+    Original(&'a str),
+    // A second complete payload would duplicate the independent subscriber
+    // stream. Authenticate exact bytes on both sides of every broker route.
+    Identity { sha256: String, bytes: usize },
+}
+
+#[derive(Serialize)]
 struct Receipt<'a> {
     lane: usize,
     connection: u32,
@@ -140,7 +156,7 @@ struct Receipt<'a> {
     ack_ns: u64,
     prefix: &'a str,
     puback: String,
-    payload: &'a str,
+    payload: Payload<'a>,
 }
 
 struct Trace {
@@ -166,7 +182,14 @@ impl Lane {
 
     pub(super) async fn delay(&self) {
         if self.index == 1 && self.limits.delay_ms != 0 {
-            sleep(Duration::from_millis(self.limits.delay_ms)).await;
+            // Hold only the first telemetry PUBACK on the long-running fixture.
+            // Both real subscribers and the ordinary cadence profile are unaffected.
+            let delay = if self.limits.initial_stall && self.trace.borrow().records == 0 {
+                7_000
+            } else {
+                self.limits.delay_ms
+            };
+            sleep(Duration::from_millis(delay)).await;
         }
     }
 
@@ -187,7 +210,14 @@ impl Lane {
             ack_ns: now()?,
             prefix: &publication.prefix,
             puback: hex::encode(&ack.original),
-            payload: str::from_utf8(&publication.payload)?,
+            payload: if self.limits.digest_payload {
+                Payload::Identity {
+                    sha256: hex::encode(Sha256::digest(&publication.payload)),
+                    bytes: publication.payload.len(),
+                }
+            } else {
+                Payload::Original(str::from_utf8(&publication.payload)?)
+            },
         };
         let mut line = serde_json::to_vec(&record)?;
         line.push(b'\n');

@@ -2,7 +2,7 @@
 
 mod assets;
 mod browse;
-mod capture;
+pub(crate) mod capture;
 mod comparison;
 mod goose;
 mod goose_mapping;
@@ -14,7 +14,6 @@ mod input;
 mod mapping;
 mod namespace;
 mod observed;
-pub(crate) mod publication;
 mod quota_meter;
 pub mod service;
 mod validator;

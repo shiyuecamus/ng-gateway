@@ -55,7 +55,7 @@ pub unsafe extern "C" fn project(
         return NG_STATUS_INVALID_BUFFER;
     };
     catch_unwind(AssertUnwindSafe(|| {
-        let budget = factory.binding.budget();
+        let budget = &factory.model_budget;
         let encoded = match model {
             DriverModel::Channel(channel) => {
                 wire::bounded_json(budget, maximum, &Channel::from(channel.as_ref()))
@@ -288,12 +288,17 @@ impl<'a> From<&'a dyn RuntimeParameter> for Parameter<&'a str, &'a Value> {
 /// The effective command and all of its ordered typed parameters.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct Action<Text = String, Inputs = Vec<Parameter>> {
+pub struct Action<
+    Text = String,
+    Inputs = Vec<Parameter>,
+    Target = ng_gateway_models::control::method::ActionTarget,
+> {
     pub id: i32,
     pub device_id: i32,
     pub name: Text,
     pub command: Text,
     pub inputs: Inputs,
+    pub target: Target,
 }
 
 pub(super) struct BorrowedParameters<'a>(&'a [Arc<dyn RuntimeParameter>]);
@@ -308,7 +313,13 @@ impl Serialize for BorrowedParameters<'_> {
     }
 }
 
-impl<'a> From<&'a dyn RuntimeAction> for Action<&'a str, BorrowedParameters<'a>> {
+impl<'a> From<&'a dyn RuntimeAction>
+    for Action<
+        &'a str,
+        BorrowedParameters<'a>,
+        &'a ng_gateway_models::control::method::ActionTarget,
+    >
+{
     fn from(action: &'a dyn RuntimeAction) -> Self {
         Self {
             id: action.id(),
@@ -316,6 +327,7 @@ impl<'a> From<&'a dyn RuntimeAction> for Action<&'a str, BorrowedParameters<'a>>
             name: action.name(),
             command: action.command(),
             inputs: BorrowedParameters(action.input_parameters()),
+            target: action.target(),
         }
     }
 }

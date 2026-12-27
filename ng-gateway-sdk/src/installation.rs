@@ -52,6 +52,11 @@ impl InstallationRoot {
         })?))
     }
 
+    /// Factory allocation domain retained through local material verification.
+    pub fn allocation_budget(&self) -> &ByteBudget {
+        self.0._credit.budget()
+    }
+
     /// Borrow the actual installation root without observing a process-global directory.
     pub fn path(&self) -> &Path {
         &self.0.path

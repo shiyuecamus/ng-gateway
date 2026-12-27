@@ -166,7 +166,7 @@ async fn mapped_factory(
             max_image_bytes: size,
             max_concurrent_loads: 1,
         },
-        original,
+        &ng_gateway_runtime::execution::ProcessMemory::from(original.clone()),
         Default::default(),
         &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;
@@ -240,7 +240,7 @@ async fn installed(
     let router = Arc::new(SubscriptionRouter::new(original.clone()));
     let budget = HostBudgetProvider::retained_sdk(original)?;
     let scoped = Arc::new(CoreNorthwardRuntimeApi::new(
-        southward, router, app_id, budget,
+        southward, router, app_id, 1, budget,
     ));
     let metadata_scope = Arc::clone(&scoped);
     let io = AppIo::new(
@@ -590,7 +590,7 @@ async fn actual_core_northward_app_records_only_the_native_puback_and_joins_shut
             max_image_bytes: file_size,
             max_concurrent_loads: 1,
         },
-        original,
+        &ng_gateway_runtime::execution::ProcessMemory::from(original.clone()),
         Default::default(),
         &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;
@@ -818,7 +818,7 @@ async fn actual_v3_northward_real_delivery_lifecycle_telemetry_and_stale_session
             max_image_bytes: file_size,
             max_concurrent_loads: 1,
         },
-        original,
+        &ng_gateway_runtime::execution::ProcessMemory::from(original.clone()),
         Default::default(),
         &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;
@@ -1320,7 +1320,7 @@ async fn actual_step3_generation_switch_ingress_forwarder_native_peer_readback()
             max_image_bytes: file_size,
             max_concurrent_loads: 1,
         },
-        original,
+        &ng_gateway_runtime::execution::ProcessMemory::from(original.clone()),
         Default::default(),
         &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;
@@ -1435,10 +1435,7 @@ async fn actual_step3_generation_switch_ingress_forwarder_native_peer_readback()
         .insert(1, Arc::from([701]));
     southward.runtime.index.point_entries_by_id.insert(
         7001,
-        Arc::new(PointEntry {
-            point: Arc::clone(&point_cfg),
-            meta: point_meta,
-        }),
+        Arc::new(PointEntry::new(Arc::clone(&point_cfg), point_meta)),
     );
     southward
         .runtime
@@ -1716,7 +1713,7 @@ async fn actual_v3_thingsboard_qos2_waits_for_pubcomp() -> TestResult {
             max_image_bytes: file_size,
             max_concurrent_loads: 1,
         },
-        original,
+        &ng_gateway_runtime::execution::ProcessMemory::from(original.clone()),
         Default::default(),
         &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;
@@ -1899,7 +1896,7 @@ async fn actual_v3_kafka_real_broker_delivery_and_mapped_json() -> TestResult {
             max_image_bytes: file_size,
             max_concurrent_loads: 1,
         },
-        original,
+        &ng_gateway_runtime::execution::ProcessMemory::from(original.clone()),
         Default::default(),
         &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;
@@ -2118,7 +2115,7 @@ async fn actual_v3_pulsar_real_broker_delivery() -> TestResult {
             max_image_bytes: file_size,
             max_concurrent_loads: 1,
         },
-        original,
+        &ng_gateway_runtime::execution::ProcessMemory::from(original.clone()),
         Default::default(),
         &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;
@@ -2301,7 +2298,7 @@ async fn actual_v3_opcua_server_real_client_readback() -> TestResult {
             max_image_bytes: file_size,
             max_concurrent_loads: 1,
         },
-        original,
+        &ng_gateway_runtime::execution::ProcessMemory::from(original.clone()),
         Default::default(),
         &RuntimePaths::capture(install_dir.path().to_str().ok_or("non-utf8 temp dir")?)?,
     )?;

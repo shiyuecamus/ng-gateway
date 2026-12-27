@@ -8,6 +8,7 @@ use crate::{
     artifact_journal::PublicationAuthority,
     branding::SqliteBranding,
     channel_configuration::{read::SqliteChannelActivationReader, SqliteChannelConfiguration},
+    commissioning::SqliteCommissioning,
     configuration_conflicts::SqliteConfigurationConflicts,
     control_authority::SqliteControlBindings,
     control_operation::{
@@ -31,6 +32,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use ng_gateway_domain::{
+    domain::commissioning::limits::CommissioningSettings,
     error::{init::InitContextError, storage::StorageError, NGError, NGResult, StorageResult},
     lifecycle::installation::DatabaseOpen,
     ports::{
@@ -45,6 +47,7 @@ use ng_gateway_domain::{
         branding::{BrandingReader, BrandingWriter},
         channel_activation::ChannelActivationStore,
         channel_restoration::ChannelRestoration,
+        commissioning::CommissioningStore,
         configuration_conflicts::ConfigurationConflicts,
         configuration_write::ConfigurationWriter,
         control_binding::{ControlAuthorityStore, ControlBindingReader},
@@ -127,6 +130,18 @@ impl ScopedLogTargets for SqliteLogTargets {
 }
 
 impl SqliteRepository {
+    /// Bind commissioning to the authorized installation's single writer and read pool.
+    pub fn commissioning_store(
+        &self,
+        limits: Arc<CommissioningSettings>,
+    ) -> Arc<dyn CommissioningStore> {
+        Arc::new(SqliteCommissioning::new(
+            self.storage.connection().clone(),
+            Arc::clone(&self.writer),
+            limits,
+        ))
+    }
+
     /// Open the installation-bound run journal on this process' writer.
     pub fn run_journal(&self) -> NGResult<RunJournal> {
         Ok(RunJournal::new(

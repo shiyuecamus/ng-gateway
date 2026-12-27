@@ -34,7 +34,7 @@ async fn loaders_reject_incompatible_plugins_before_logging_and_runtime(
             max_image_bytes: 32 * 1024 * 1024,
             max_concurrent_loads: 1,
         },
-        &native_budget::original(),
+        &ng_gateway_runtime::execution::ProcessMemory::from(native_budget::original()),
         Default::default(),
         &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;

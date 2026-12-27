@@ -1,5 +1,8 @@
 //! Durable control identity, dispatch phases and protocol-evidence states.
 
+pub mod access;
+pub mod feedback;
+
 use crate::authentication::ControlRegistrationSession;
 use chrono::{DateTime, Utc};
 use ng_gateway_models::control::{

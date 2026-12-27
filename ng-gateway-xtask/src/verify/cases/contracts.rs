@@ -25,6 +25,346 @@ impl Case {
 pub(super) fn cases() -> Vec<Case> {
     let mut cases = Vec::new();
     let target = (
+        "ng-gateway-contracts",
+        "lib",
+        "ng-gateway-contracts/src/management/commissioning/wire.rs",
+    );
+    cases.push(
+        Case::new(
+            target,
+            "commissioning-workbook-directional-roots",
+            "management::commissioning::wire::workbook_matches_wire",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "commissioning-workbook",
+            "commissioning",
+            "NG_GATEWAY_COMMISSIONING_WORKBOOK_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "commissioning-comparison-directional-roots",
+            "management::commissioning::wire::comparison_matches_wire",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "commissioning-comparison",
+            "commissioning",
+            "NG_GATEWAY_COMMISSIONING_COMPARISON_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "commissioning-inventory-directional-roots",
+            "management::commissioning::wire::inventory_matches_wire",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "commissioning-inventory",
+            "commissioning",
+            "NG_GATEWAY_COMMISSIONING_INVENTORY_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "commissioning-versions-directional-roots",
+            "management::commissioning::wire::versions_match_wire",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "commissioning-versions",
+            "commissioning",
+            "NG_GATEWAY_COMMISSIONING_VERSIONS_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "commissioning-edit-directional-roots",
+            "management::commissioning::wire::edit_matches_wire",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "commissioning-edit",
+            "commissioning",
+            "NG_GATEWAY_COMMISSIONING_EDIT_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "commissioning-options-directional-roots",
+            "management::commissioning::wire::options_matches_wire",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "commissioning-options",
+            "commissioning",
+            "NG_GATEWAY_COMMISSIONING_OPTIONS_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "commissioning-create-directional-roots",
+            "management::commissioning::wire::create_matches_wire",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "commissioning-create",
+            "commissioning",
+            "NG_GATEWAY_COMMISSIONING_CREATE_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "commissioning-list-directional-roots",
+            "management::commissioning::wire::list_matches_wire",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "commissioning-list",
+            "commissioning",
+            "NG_GATEWAY_COMMISSIONING_LIST_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "commissioning-draft-directional-roots",
+            "management::commissioning::wire::draft_matches_wire",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "commissioning-draft",
+            "commissioning",
+            "NG_GATEWAY_COMMISSIONING_DRAFT_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "commissioning-update-directional-roots",
+            "management::commissioning::wire::update_matches_wire",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "commissioning-update",
+            "commissioning",
+            "NG_GATEWAY_COMMISSIONING_UPDATE_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "commissioning-source-directional-roots",
+            "management::commissioning::wire::source_matches_wire",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "commissioning-source",
+            "commissioning",
+            "NG_GATEWAY_COMMISSIONING_SOURCE_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "commissioning-entries-directional-roots",
+            "management::commissioning::wire::entries_matches_wire",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "commissioning-entries",
+            "commissioning",
+            "NG_GATEWAY_COMMISSIONING_ENTRIES_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "commissioning-select-directional-roots",
+            "management::commissioning::wire::select_matches_wire",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "commissioning-select",
+            "commissioning",
+            "NG_GATEWAY_COMMISSIONING_SELECT_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "commissioning-start-directional-roots",
+            "management::commissioning::wire::start_matches_wire",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "commissioning-start",
+            "commissioning",
+            "NG_GATEWAY_COMMISSIONING_START_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "commissioning-review-directional-roots",
+            "management::commissioning::wire::review_matches_wire",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "commissioning-review",
+            "commissioning",
+            "NG_GATEWAY_COMMISSIONING_REVIEW_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "commissioning-change-directional-roots",
+            "management::commissioning::wire::change_matches_wire",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "commissioning-change",
+            "commissioning",
+            "NG_GATEWAY_COMMISSIONING_CHANGE_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "commissioning-grant-directional-roots",
+            "management::commissioning::wire::grant_matches_wire",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "commissioning-grant",
+            "commissioning",
+            "NG_GATEWAY_COMMISSIONING_GRANT_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "commissioning-access-directional-roots",
+            "management::commissioning::wire::access_matches_wire",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "commissioning-access",
+            "commissioning",
+            "NG_GATEWAY_COMMISSIONING_ACCESS_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "commissioning-recheck-directional-roots",
+            "management::commissioning::wire::recheck_matches_wire",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "commissioning-recheck",
+            "commissioning",
+            "NG_GATEWAY_COMMISSIONING_RECHECK_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "commissioning-verification-directional-roots",
+            "management::commissioning::wire::verification_matches_wire",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "commissioning-verification",
+            "commissioning",
+            "NG_GATEWAY_COMMISSIONING_VERIFICATION_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    cases.push(
+        Case::new(
+            target,
+            "commissioning-inspect-directional-roots",
+            "management::commissioning::wire::inspect_matches_wire",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "commissioning-inspect",
+            "commissioning",
+            "NG_GATEWAY_COMMISSIONING_INSPECT_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    let target = (
+        "ng-gateway-contracts",
+        "lib",
+        "ng-gateway-contracts/src/management/control/wire.rs",
+    );
+    cases.push(
+        Case::new(
+            target,
+            "control-submit-directional-roots",
+            "management::control::wire::control_submit_schema_and_wire_match",
+            None,
+            &["CT007", "CT008"],
+        )
+        .wire(
+            "control-submit",
+            "control",
+            "NG_GATEWAY_CONTROL_SUBMIT_SCHEMA_OUTPUT",
+            Format::Application,
+        ),
+    );
+    let target = (
         "ng-gateway-domain",
         "lib",
         "ng-gateway-domain/src/ports/alarm_commit.rs",
@@ -419,15 +759,15 @@ pub(super) fn cases() -> Vec<Case> {
     cases.push(
         Case::new(
             target,
-            "engineering-publish-directional-roots",
-            "management::engineering::publication::tests::publish_matches_wire",
+            "engineering-worksheet-directional-roots",
+            "management::engineering::publication::tests::worksheet_matches_wire",
             None,
             &["CT007", "CT008"],
         )
         .wire(
-            "engineering-publish",
+            "engineering-worksheet",
             "engineering::publication",
-            "NG_GATEWAY_ENGINEERING_PUBLISH_SCHEMA_OUTPUT",
+            "NG_GATEWAY_ENGINEERING_WORKSHEET_SCHEMA_OUTPUT",
             Format::Application,
         ),
     );
@@ -494,15 +834,15 @@ pub(super) fn cases() -> Vec<Case> {
     cases.push(
         Case::new(
             target,
-            "engineering-capture-directional-roots",
+            "commissioning-operation-directional-roots",
             "management::engineering::source_wire::capture_matches_wire",
             None,
             &["CT007", "CT008"],
         )
         .wire(
-            "engineering-capture",
+            "commissioning-operation",
             "engineering",
-            "NG_GATEWAY_ENGINEERING_CAPTURE_SCHEMA_OUTPUT",
+            "NG_GATEWAY_COMMISSIONING_OPERATION_SCHEMA_OUTPUT",
             Format::Application,
         ),
     );

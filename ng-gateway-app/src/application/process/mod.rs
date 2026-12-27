@@ -137,6 +137,10 @@ impl ProcessInspectionSource for ProcessAdmission {
                 self.memory.runtime().used_bytes(),
                 self.memory.runtime().limit(),
             ),
+            driver_model_memory: (
+                self.memory.models().used_bytes(),
+                self.memory.models().limit(),
+            ),
             business,
             run_id: installed.map(|run| run.id),
             previous: installed.and_then(|run| run.previous),

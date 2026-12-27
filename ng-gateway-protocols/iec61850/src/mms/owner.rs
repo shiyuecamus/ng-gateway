@@ -16,7 +16,7 @@ use super::{
     initiate::Negotiated,
 };
 use crate::{
-    asn1::DecodeBudget,
+    asn1::{DecodeBudget, InboundValue},
     ber::EncodeLimits,
     error::ProtocolError,
     mms::{
@@ -573,9 +573,8 @@ impl RequestOwner {
     pub fn receive<'a>(
         &mut self,
         association: u64,
-        bytes: &'a [u8],
+        frame: InboundValue<'a, '_>,
         now_ms: u64,
-        validation: &mut DecodeBudget,
     ) -> Result<ReceiveOutcome<'a>, Error> {
         if association != self.association {
             return Ok(ReceiveOutcome::StaleAssociation);
@@ -589,6 +588,11 @@ impl RequestOwner {
                 ReceiveOutcome::IgnoredClosing
             });
         }
+        let InboundValue {
+            wire: bytes,
+            root,
+            budget: validation,
+        } = frame;
         if bytes.len() > self.negotiated.receive_pdu_bytes() {
             self.state = State::Closing;
             return Ok(ReceiveOutcome::CloseRequired {
@@ -598,7 +602,11 @@ impl RequestOwner {
                 },
             });
         }
-        let pdu = match codec::decode(bytes, self.codec_limits, validation) {
+        let decoded = match root {
+            Some(element) => codec::decode_element(element, self.codec_limits, validation),
+            None => codec::decode(bytes, self.codec_limits, validation),
+        };
+        let pdu = match decoded {
             Ok(pdu) => pdu,
             Err(reason) => {
                 self.state = State::Closing;

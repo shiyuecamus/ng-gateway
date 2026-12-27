@@ -9,7 +9,9 @@ use crate::{
     },
 };
 use ng_gateway_domain::{
-    domain::control::{ControlRouteProposal, ControlTransition, ControlVerificationState},
+    domain::control::{
+        feedback::Dispatch, ControlRouteProposal, ControlTransition, ControlVerificationState,
+    },
     error::NGError,
 };
 use ng_gateway_models::control::{
@@ -129,7 +131,7 @@ async fn artifact_mutation_freezes_through_an_unresolved_alias_on_another_driver
             State::Registered,
             None,
             Phase::Operate,
-            None,
+            Dispatch::default(),
             &receiving,
         )
         .await?;

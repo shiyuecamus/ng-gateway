@@ -593,6 +593,10 @@ pub struct Dl645Action {
 }
 
 impl RuntimeAction for Dl645Action {
+    fn target(&self) -> &ng_gateway_models::control::method::ActionTarget {
+        &ng_gateway_models::control::method::ActionTarget::Parameters
+    }
+
     fn id(&self) -> i32 {
         self.id
     }

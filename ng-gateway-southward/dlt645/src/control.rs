@@ -22,6 +22,11 @@ pub(crate) fn resolve(
     request: ControlBindingRequest<'_>,
 ) -> DriverResult<ControlBinding> {
     let footprints = match request {
+        ControlBindingRequest::Method { .. } => {
+            return Err(DriverError::CapabilityNotSupported {
+                capability_id: "control.method".into(),
+            })
+        }
         ControlBindingRequest::Point {
             device,
             point,

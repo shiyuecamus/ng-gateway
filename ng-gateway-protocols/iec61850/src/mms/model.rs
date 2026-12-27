@@ -36,7 +36,7 @@ fn invalid(reason: &'static str) -> ProtocolError {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 /// Owned supported type structure; provenance/edition qualification belongs to its caller.
 pub enum Shape {
     /// Fixed cardinality and one shared element type.

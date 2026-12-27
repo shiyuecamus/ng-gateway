@@ -1,5 +1,6 @@
 //! Reviewed engineering publication intent and durable configuration provenance.
 use super::{
+    commissioning::publication::ReviewDigest,
     configuration::{ConfigurationRevision, ConfigurationView},
     engineering::{MappedDevice, MappedPoint, MappedReport, MappingPreview, MappingRequest},
 };
@@ -23,7 +24,7 @@ use ng_gateway_sdk::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-/// Replace requires the exact desired revision reviewed by this operator.
+/// An extension requires the exact desired revision reviewed by this operator.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
@@ -34,8 +35,8 @@ use serde_json::{json, Value};
 pub enum PublicationTarget {
     /// Create a new complete channel; name conflicts are checked transactionally.
     Create,
-    /// Replace one complete desired topology, preserving matching device/point identities.
-    Replace {
+    /// Extend one channel while retaining unrelated entities and stable native identities.
+    Extend {
         channel_id: i32,
         /// Canonical positive decimal in the signed SQLite integer domain.
         base_revision: ConfigurationRevision,
@@ -172,14 +173,6 @@ impl From<Mapping> for PublicationMapping {
     }
 }
 
-/// A preview digest binds source, request, prior topology/revision and loaded artifact.
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct PublishRequest {
-    pub proposal: PublicationRequest,
-    pub preview_digest: AssetDigest,
-}
-
 /// Explicit removals must be reviewed before replacing the whole desired topology.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -194,7 +187,8 @@ pub struct RemovedEngineeringEntity {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PublicationPreview {
-    pub preview_digest: AssetDigest,
+    #[serde(with = "serde_with::As::<serde_with::DisplayFromStr>")]
+    pub preview_digest: ReviewDigest,
     pub current_configuration: Option<ConfigurationView>,
     pub mapping: PublicationMapping,
     /// Persisted IDs retained in proposal order, absent for new entities.
@@ -213,7 +207,8 @@ pub struct EngineeringPublicationRecord {
     pub desired_revision: String,
     pub base_revision: Option<String>,
     pub source_digest: AssetDigest,
-    pub preview_digest: AssetDigest,
+    #[serde(with = "serde_with::As::<serde_with::DisplayFromStr>")]
+    pub preview_digest: ReviewDigest,
     pub published_by: String,
     pub created_at: DateTime<Utc>,
 }

@@ -10,6 +10,7 @@ pub(super) mod admission;
 mod assembly;
 mod attempts;
 mod cohort;
+pub(super) mod commissioning;
 pub(super) mod coverage;
 pub(super) mod delivery;
 pub(super) mod dirty;

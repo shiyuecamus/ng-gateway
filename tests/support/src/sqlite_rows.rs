@@ -9,13 +9,66 @@ use ng_gateway_domain::{
     error::PolicyError,
 };
 use ng_gateway_models::value::data_type::DataType;
+use ng_gateway_sdk::engineering::AssetDigest;
 use sea_orm::{
-    entity::prelude::DateTimeUtc, ColIdx, ConnectionTrait, DatabaseBackend, DbErr, FromQueryResult,
-    QueryResult, Statement, TryGetError, TryGetable, Value,
+    entity::prelude::DateTimeUtc, raw_sql, ColIdx, ConnectionTrait, DatabaseBackend,
+    DatabaseTransaction, DbErr, FromQueryResult, QueryResult, Statement, TryGetError, TryGetable,
+    Value,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value as Json;
+use sha2::{Digest, Sha256};
 use std::{any, collections::BTreeSet};
+use uuid::Uuid;
+
+/// Pin the exact SCL proposal once. The publication row owns only its reference.
+pub async fn seal_worksheet(
+    tx: &DatabaseTransaction,
+    digest: AssetDigest,
+    proposal: &str,
+) -> Result<Uuid, DbErr> {
+    let draft = Uuid::new_v4().to_string();
+    let id = Uuid::new_v4();
+    let source = id.to_string();
+    let asset = digest.to_string();
+    let intent = Sha256::digest(proposal.as_bytes()).to_vec();
+    let request = Uuid::new_v4().to_string();
+    let origin: [u8; 32] = digest.into();
+    let origin = origin.to_vec();
+    for statement in [
+        raw_sql!(
+            Sqlite,
+            r#"
+            INSERT INTO commissioning_draft(
+                draft_id,installation_id,owner,request_id,request_digest,protocol,revision,state,target,created_ms,expires_ms)
+            SELECT {draft},installation_id,1,{request},zeroblob(32),'iec61850',1,'editing',json_object(),1,2
+              FROM gateway_boot
+        "#
+        ),
+        raw_sql!(
+            Sqlite,
+            r#"
+            INSERT INTO commissioning_source(
+                source_id,draft_id,draft_revision,sealed,kind,label,digest,asset_digest,scope,entries,charged_bytes,complete,gaps,created_ms)
+            VALUES({source},{draft},1,1,'scl','SCL',{origin},{asset},json_object(),0,261,1,0,1)
+        "#
+        ),
+        raw_sql!(
+            Sqlite,
+            r#"
+            INSERT INTO commissioning_iec61850(draft_id,source_id,intent,binding,proposal)
+            VALUES({draft},{source},{intent},zeroblob(32),{proposal})
+        "#
+        ),
+        raw_sql!(
+            Sqlite,
+            "UPDATE commissioning_draft SET state='published' WHERE draft_id={draft}"
+        ),
+    ] {
+        assert_eq!(tx.execute_raw(statement).await?.rows_affected(), 1);
+    }
+    Ok(id)
+}
 
 /// Build the fixture's real SQLite statement with bound parameters.
 pub fn statement(sql: &str, values: impl IntoIterator<Item = Value>) -> Statement {

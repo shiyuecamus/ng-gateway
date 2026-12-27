@@ -104,6 +104,7 @@ impl From<(TaskSpec, Option<TaskExit>)> for TaskView {
 }
 
 /// Capabilities and supervised instances from the running installation.
+/// Staged, active and retiring model charges share the managed aggregate with runtime storage.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
 pub struct LifecycleView {
@@ -116,6 +117,8 @@ pub struct LifecycleView {
     pub managed_bytes_limit: DecimalU64,
     pub runtime_bytes_used: DecimalU64,
     pub runtime_bytes_limit: DecimalU64,
+    pub driver_model_bytes_used: DecimalU64,
+    pub driver_model_bytes_limit: DecimalU64,
     pub control_ready: bool,
     pub configuration_ready: bool,
     pub channels: DecimalU64,
@@ -137,6 +140,8 @@ impl From<ProcessInspection> for LifecycleView {
             managed_bytes_limit: DecimalU64(status.managed_memory.1 as u64),
             runtime_bytes_used: DecimalU64(status.runtime_memory.0 as u64),
             runtime_bytes_limit: DecimalU64(status.runtime_memory.1 as u64),
+            driver_model_bytes_used: DecimalU64(status.driver_model_memory.0 as u64),
+            driver_model_bytes_limit: DecimalU64(status.driver_model_memory.1 as u64),
             control_ready: status.business.control,
             configuration_ready: status.business.configuration,
             channels: DecimalU64(status.business.channels as u64),
@@ -187,6 +192,7 @@ mod tests {
             persistence: true,
             managed_memory: (4096, 8192),
             runtime_memory: (512, 1024),
+            driver_model_memory: (3072, 7168),
             business: BusinessReadiness {
                 control: false,
                 configuration: true,
@@ -208,6 +214,10 @@ mod tests {
         });
         let value = serde_json::to_value(view)?;
         assert_eq!(value["previous_run"]["outcome"], "unconfirmed");
+        assert_eq!(value["driver_model_bytes_used"], "3072");
+        assert_eq!(value["driver_model_bytes_limit"], "7168");
+        assert_eq!(value["managed_bytes_used"], "4096");
+        assert_eq!(value["runtime_bytes_used"], "512");
         assert_eq!(value["previous_run"]["started_at_ms"], i64::MIN.to_string());
         assert_eq!(
             value["previous_run"]["forwarding"]["publication_wakes"],

@@ -174,6 +174,8 @@ pub(super) enum Check {
     Signoff { directory: PathBuf },
     /// Verify the full browser suite against the same installed collection cohort.
     Browser,
+    /// Check the local commissioning worktree and original protocol peers. Never issue a release receipt.
+    CommissioningConsole,
     /// Check the actual definitions, callers, retired paths and resource contracts.
     Bindings,
     /// Inspect both execution trees and the registered independent roles.
@@ -198,11 +200,23 @@ pub(super) enum Check {
         require_reviewed: bool,
     },
     /// Compare deployed templates against the actual startup parser.
-    Config,
+    Config {
+        /// Run the same cases against a working snapshot, including source deletions. No release credit.
+        #[arg(long)]
+        worktree: bool,
+    },
     /// Check wire shapes, caller ownership and generated UI declarations.
-    Contracts,
+    Contracts {
+        /// Run the same cases against a working snapshot, including source deletions. No release credit.
+        #[arg(long)]
+        worktree: bool,
+    },
     /// Check SQLite installation, catalogue integrity, durability and queries.
-    Schema,
+    Schema {
+        /// Run the same cases against a working snapshot, including source deletions. No release credit.
+        #[arg(long)]
+        worktree: bool,
+    },
     /// Compile and compare C and Rust ABI layouts.
     Abi,
     /// Execute exact compiled cases and mandatory independent peers.
@@ -219,6 +233,12 @@ pub(super) enum Check {
         scope: Historical,
         evidence: PathBuf,
     },
+    /// Measure registered workloads with isolated IEC 104 and Modbus stations.
+    Commissioning(gateway::commissioning::Options),
+    /// Verify independent OPC UA subscriptions or IEC 61850 reports on an isolated host.
+    CommissioningEvents(gateway::commissioning::events::Options),
+    /// Exercise one uninterrupted, isolated release against a changing Modbus source.
+    CommissioningStability(gateway::commissioning::stability::Options),
     /// Run release profilers, paired host trials, or both.
     Performance {
         #[arg(long, value_enum)]
@@ -284,6 +304,7 @@ impl Check {
             Self::Job { job, inputs } => ci::run(job, &inputs),
             Self::Signoff { directory } => ci::signoff(directory),
             Self::Browser => browser::run(),
+            Self::CommissioningConsole => browser::working::run(),
             Self::Isolation(options) => options.run(),
             Self::Bindings => {
                 let registry = bindings::verify(&workspace_root()?.canonicalize()?)?;
@@ -313,9 +334,9 @@ impl Check {
                     observed.assess(inspection, io::stdout().lock())
                 })?
             }
-            Self::Contracts => cases::standalone(Gate::Contracts),
-            Self::Config => cases::standalone(Gate::Config),
-            Self::Schema => cases::standalone(Gate::Schema),
+            Self::Contracts { worktree } => cases::standalone(Gate::Contracts, worktree),
+            Self::Config { worktree } => cases::standalone(Gate::Config, worktree),
+            Self::Schema { worktree } => cases::standalone(Gate::Schema, worktree),
             Self::Abi => abi::run(),
             Self::System {
                 suite,
@@ -328,6 +349,9 @@ impl Check {
                 suite.run(systemd_machine.as_deref())
             }
             Self::ReplayPerformance { scope, evidence } => scope.read(&evidence),
+            Self::Commissioning(options) => options.run(),
+            Self::CommissioningEvents(options) => options.run(),
+            Self::CommissioningStability(options) => options.run(),
             Self::Performance { suite, comparison } => suite.run(comparison),
         }
     }
@@ -336,7 +360,7 @@ impl Check {
 impl System {
     fn run(self, systemd_machine: Option<&str>) -> AnyhowResult<()> {
         match self {
-            Self::Foundation => cases::standalone(Gate::System),
+            Self::Foundation => cases::standalone(Gate::System, false),
             Self::Lifecycle => {
                 let owner = Manager::select(Target::host()?, systemd_machine)?;
                 live::run(Suite::Lifecycle, Some(owner))

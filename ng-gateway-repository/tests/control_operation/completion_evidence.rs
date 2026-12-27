@@ -1,4 +1,5 @@
 use super::*;
+use ng_gateway_domain::domain::control::feedback::Dispatch;
 use ng_gateway_test_support::sqlite;
 use serde_json::Value;
 
@@ -18,7 +19,14 @@ async fn unknown(
     )
     .operation_id;
     store
-        .record_dispatch(id, State::Registered, None, Phase::Operate, None, receiving)
+        .record_dispatch(
+            id,
+            State::Registered,
+            None,
+            Phase::Operate,
+            Dispatch::default(),
+            receiving,
+        )
         .await?;
     store
         .record_transition(

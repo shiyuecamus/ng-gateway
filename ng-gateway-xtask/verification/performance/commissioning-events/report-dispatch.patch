@@ -1,0 +1,30 @@
+--- a/reports.c
++++ b/reports.c
+@@ -290,11 +290,14 @@
+         return 14;
+     printf("READY %u %u %u %u %u\n", port, lane, edition, population, population / PER_SET);
+     fflush(stdout);
++    bool reports_pending = false;
+     while (rc == 0) {
+-        /* Let the stack wake the station immediately for a real MMS request.
+-         * A blocking 1ms stdin sleep after every handled frame injects a delay
+-         * into every service exchange. The periodic check still runs at idle. */
+-        IedServer_waitReady(server, 1);
++        /* In the pinned threadless stack processIncomingData runs the
++         * connection tick before its own socket wait. Flush queued reports
++         * first. An idle iteration keeps the original optional wait. */
++        if (!reports_pending)
++            IedServer_waitReady(server, 1);
++        reports_pending = false;
+         IedServer_processIncomingData(server);
+         IedServer_performPeriodicTasks(server);
+         struct pollfd input = {.fd = 0, .events = POLLIN};
+@@ -319,6 +322,8 @@
+                 int result = changeset(server, mode);
+                 if (result)
+                     rc = 21 + result;
++                else
++                    reports_pending = (mode == 'a' || lane == 0);
+             }
+         }
+     }

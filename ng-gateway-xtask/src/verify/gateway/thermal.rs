@@ -30,7 +30,7 @@ pub(super) struct Probe {
     #[serde(deserialize_with = "Option::deserialize")]
     online_after: Option<String>,
     output: String,
-    state: String,
+    pub(super) state: String,
     sha256: String,
     process: ProcessFacts,
 }
@@ -183,7 +183,7 @@ impl History {
         Self::open(&Probe::deserialize(raw)?, target)
     }
 
-    fn open(probe: &Probe, target: Target) -> AnyhowResult<Self> {
+    pub(super) fn open(probe: &Probe, target: Target) -> AnyhowResult<Self> {
         ensure!(
             probe.output.len() <= LIMIT
                 && probe.output.ends_with('\n')

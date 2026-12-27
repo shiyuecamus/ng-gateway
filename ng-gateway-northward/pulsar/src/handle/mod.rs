@@ -16,7 +16,10 @@ use ng_gateway_northward_codec::{
 use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
     cancellation::Cancellation,
-    delivery::{DeliveryCompletion, DeliveryConfirmation, DeliveryRequest, DeliveryTicket},
+    delivery::{
+        output::{Output, Transport},
+        DeliveryCompletion, DeliveryConfirmation, DeliveryRequest, DeliveryTicket,
+    },
     error::{NorthwardError, NorthwardResult},
     northward::{runtime_api::NorthwardRuntimeApi, supervised::NorthwardHandle},
 };
@@ -115,7 +118,7 @@ impl NorthwardHandle for PulsarHandle {
                 operation: "delivery admission".into(),
             });
         }
-        let (ticket, completion) = DeliveryTicket::pair(delivery_id);
+        let (ticket, completion) = DeliveryTicket::pair(delivery_id, data.observer().cloned());
         let view = data.view();
         let Some(route) = self.uplink.select(view) else {
             completion.complete(Ok(DeliveryConfirmation::NotApplicable));
@@ -178,6 +181,20 @@ impl NorthwardHandle for PulsarHandle {
         let (payload, data_owner): (Vec<u8>, Bytes) = payload.into();
 
         let ts = ctx.ts.timestamp_millis() as u64;
+        if let Some(observer) = &completion.observer {
+            observer.message(
+                Transport::Pulsar,
+                route.payload.format(),
+                0,
+                &topic,
+                key.as_deref(),
+                &payload,
+            );
+            observer.retain(Output::Properties {
+                event_ms: ctx.ts.timestamp_millis(),
+                properties: std::borrow::Cow::Borrowed(&properties),
+            });
+        }
         let msg = OutboundMessage {
             payload,
             partition_key: key,

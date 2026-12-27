@@ -1,7 +1,10 @@
 //! Physical text sharing, independent logical transforms and failed-group fencing.
 
 use super::*;
-use crate::association;
+use crate::{
+    association,
+    config::{Association, TlsConfig, TlsFile, TlsVersion},
+};
 use ::anyhow::Result as AnyhowResult;
 use data::AccessResult;
 use mms::Limits;
@@ -10,7 +13,119 @@ use report::{
     order::{Decision, Disposition},
     Limits as ReportLimits,
 };
-use std::alloc::Layout;
+use std::{alloc::Layout, path::PathBuf};
+
+#[test]
+fn channel_retains_nested_report_and_tls_capacity_without_conversion_scratch() {
+    // Deliberately distinct reserves catch charging lengths and missing nested buffers.
+    let field = |name: &str| {
+        let mut value = String::with_capacity(32);
+        value.push_str(name);
+        value
+    };
+    let reference = |item| MmsReference {
+        domain: field("IEDLD0"),
+        item: field(item),
+    };
+    let mut selection = Vec::with_capacity(11);
+    selection.extend([PathStep::Index(1), PathStep::Component(field("f"))]);
+    let mut members = Vec::with_capacity(9);
+    members.push(ReportMember {
+        variable: reference("MMXU1$MX$A"),
+        selection,
+    });
+    let mut points = Vec::with_capacity(7);
+    points.push(ReportPoint {
+        point_id: 1,
+        value_member: 0,
+        quality_member: None,
+        time_member: None,
+    });
+    let mut report_sources = Vec::with_capacity(5);
+    report_sources.push(ReportSource {
+        rcb: reference("LLN0$RP$Readings"),
+        kind: ReportKind::Unbuffered,
+        report_id: field("readings"),
+        data_set: reference("LLN0$Analog"),
+        conf_rev: 1,
+        reservation: ReservationPolicy::UrUnreserved,
+        members,
+        points,
+    });
+    let mut channel = MmsChannel {
+        id: 1,
+        name: field("report"),
+        driver_id: 1,
+        collection_type: CollectionType::Report,
+        report_type: ReportType::Change,
+        period: None,
+        status: Status::Enabled,
+        connection_policy: ConnectionPolicy::default(),
+        config: MmsConfig {
+            transport: Transport::Tcp {
+                host: field("127.0.0.1"),
+                port: 102,
+            },
+            association: Association {
+                calling_transport: Some(field("01")),
+                called_transport: Some(field("02")),
+                calling_session: Some(field("03")),
+                called_session: Some(field("04")),
+                calling_presentation: Some(field("05")),
+                called_presentation: Some(field("06")),
+                calling_ap_title: Some(field("1.2.3")),
+                called_ap_title: Some(field("1.2.4")),
+                ..Association::default()
+            },
+            report_sources,
+            limits: crate::config::Limits::default(),
+        },
+    };
+    // Name, host, 8 selectors/titles, 3 references, report ID and path component.
+    let base = 18 * 32
+        + 5 * size_of::<ReportSource>()
+        + 7 * size_of::<ReportPoint>()
+        + 9 * size_of::<ReportMember>()
+        + 11 * size_of::<PathStep>();
+    assert_eq!(channel.retained_backing_bytes(), Some(base));
+    let file = |name: &str| {
+        let mut path = PathBuf::with_capacity(128);
+        path.push(name);
+        TlsFile {
+            path,
+            sha256: "0".repeat(64),
+        }
+    };
+    let files = |size, name| {
+        let mut loaded = Vec::with_capacity(size);
+        loaded.push(file(name));
+        loaded
+    };
+    let mut versions = Vec::with_capacity(4);
+    versions.extend([TlsVersion::Tls12, TlsVersion::Tls13]);
+    channel.config.transport = Transport::Tls {
+        host: field("127.0.0.1"),
+        port: 3782,
+        security: Box::new(TlsConfig {
+            server_name: field("ied.test"),
+            client_certificate: file("/client"),
+            private_key: file("/key"),
+            trust_anchors: files(2, "/root"),
+            revocation_lists: files(3, "/crl"),
+            revocation_issuers: files(5, "/issuer"),
+            versions,
+            material_check_interval_ms: 1000,
+            material_timeout_ms: 5000,
+            limits: Default::default(),
+        }),
+    };
+    let security = size_of::<TlsConfig>()
+        + 32
+        + 5 * (128 + 64)
+        + 10 * size_of::<TlsFile>()
+        + 4 * size_of::<TlsVersion>();
+    assert_eq!(channel.retained_backing_bytes(), Some(base + security));
+}
 
 /// A real configured private VisibleString member supports both text and numeric views.
 fn text_projection(

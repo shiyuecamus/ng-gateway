@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "base": "iec104_spontaneous",
+  "base_sha256": "daa16d585f65a133ea460e18ebd7ac1982f8cf766b6da989e73f32d936cbf6db",
+  "variant": "governed_control_feedback",
+  "station": { "lane": 0, "ca": 100, "read": 1, "command": 65001, "type": 49, "select": false },
+  "source": "non-actuating loopback, independent continuous telemetry",
+  "baseline": "same route and point, no control request",
+  "schedule": "halfway through each steady round with a following steady sample",
+  "issued_value": "next scheduled value at lane zero, CA 100, IOA 1",
+  "confirmation_causes": [7, 10],
+  "required_feedback": "new_matching_production_observation",
+  "deadline": "terminal and feedback observed before the following command slot",
+  "roles": ["request", "ACT_CON", "ACT_TERM", "protocolSucceeded", "satisfied"],
+  "expected": { "100": 199, "1000": 19 }
+}

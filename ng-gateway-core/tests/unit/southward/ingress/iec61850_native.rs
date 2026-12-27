@@ -102,7 +102,9 @@ async fn native_iec_report_gi_changes_dispatch_and_disconnect_stale_are_host_own
             max_image_bytes: 128 * 1024 * 1024,
             max_concurrent_loads: 1,
         },
-        &fixture.manager.allocation_budget,
+        &ng_gateway_runtime::execution::ProcessMemory::from(
+            fixture.manager.allocation_budget.clone(),
+        ),
         Default::default(),
         &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;
@@ -399,7 +401,9 @@ async fn native_iec_buffer_overflow_stales_then_recovers_only_after_a_new_gi(
             max_image_bytes: 128 * 1024 * 1024,
             max_concurrent_loads: 1,
         },
-        &fixture.manager.allocation_budget,
+        &ng_gateway_runtime::execution::ProcessMemory::from(
+            fixture.manager.allocation_budget.clone(),
+        ),
         Default::default(),
         &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;

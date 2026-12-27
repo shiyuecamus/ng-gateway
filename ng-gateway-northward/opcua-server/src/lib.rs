@@ -11,6 +11,7 @@ mod pki;
 mod protocol;
 mod publication;
 mod queue;
+mod readback;
 mod sample_metadata;
 mod server;
 mod session;

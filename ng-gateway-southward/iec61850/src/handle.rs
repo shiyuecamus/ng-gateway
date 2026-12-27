@@ -3,7 +3,7 @@ use crate::{
     co_owner::CoIntent,
     config::{config_error, PathStep, ReportKind, ReportMember, ReportPoint, RootReference},
     model::{ControlPoint, Device, MmsChannel, ParameterPoint, Point},
-    query_owner::Job as QueryOwnerJob,
+    observation::Signal,
     session::VerifiedControl,
 };
 use arc_swap::ArcSwapOption;
@@ -24,8 +24,9 @@ use ng_gateway_sdk::{
     },
     control::{ControlBindingRequest, ControlContext, ControlOutcome},
     error::{DriverError, DriverResult},
-    ingress::{IngressGeneration, SampleIngress},
+    ingress::{IngressGeneration, PointPatch, SampleIngress},
     southward::{
+        commissioning::{observation::Tap, ObservationScope, Session as ObservationSession},
         concurrency::CollectorConcurrencyProfile,
         model::SouthwardInitContext,
         supervised::SouthwardHandle,
@@ -51,6 +52,9 @@ use tokio_util::sync::CancellationToken;
 
 /// Complete immutable point, root, control and RCB engineering for one MMS association.
 pub(crate) struct MmsCatalog {
+    pub tap: Arc<Tap<Signal>>,
+    /// Original host budget for temporary native model verification batches.
+    pub model_budget: ByteBudget,
     pub points: Vec<Arc<Point>>,
     pub parameters: BTreeMap<i32, Arc<ParameterPoint>>,
     pub controls: BTreeMap<i32, Arc<ControlPoint>>,
@@ -117,12 +121,12 @@ impl ReportFieldEngineering {
         Ok(Self { member_index, path })
     }
 
-    fn retained_bytes(&self) -> DriverResult<usize> {
+    /// The parent ReportPointEngineering already includes all inline field slots.
+    fn path_bytes(&self) -> DriverResult<usize> {
         let base = self
             .path
             .capacity()
             .checked_mul(mem::size_of::<PathStep>())
-            .and_then(|bytes| bytes.checked_add(mem::size_of::<Self>()))
             .ok_or_else(|| config_error("report field projection byte charge overflow"))?;
         self.path
             .iter()
@@ -201,165 +205,151 @@ impl MmsCatalog {
                 {
                     return Err(config_error("IEC point identity/key/ownership is invalid"));
                 }
-                match point.access_mode() {
-                    AccessMode::Read => {
-                        let point = Arc::clone(point)
-                            .downcast_arc::<Point>()
-                            .map_err(|_| config_error("Mismatched IEC read point runtime model"))?;
-                        if point.root.domain != device.logical_device {
-                            return Err(config_error(format!(
-                                "Point {} domain {} does not match Device {} logicalDevice {}",
-                                point.id, point.root.domain, device.id, device.logical_device
-                            )));
-                        }
-                        if device.status != Status::Enabled {
-                            continue;
-                        }
-                        if points.len() + parameters.len() + controls.len()
-                            >= channel.config.limits.max_points
-                        {
-                            return Err(config_error("Point catalog exceeds maxPoints"));
-                        }
-                        let path_bytes = [
-                            Some(&point.config.value_path),
-                            point.config.quality_path.as_ref(),
-                            point.config.time_path.as_ref(),
-                        ]
-                        .into_iter()
-                        .flatten()
-                        .flat_map(|path| path.iter())
-                        .map(|step| {
-                            mem::size_of::<PathStep>()
-                                + mem::size_of::<usize>()
-                                + match step {
-                                    PathStep::Component(name) => name.len(),
-                                    PathStep::Index(_) => 0,
-                                }
-                        })
-                        .sum::<usize>();
-                        charge(
-                            mem::size_of::<Point>()
-                                + point.name.len()
-                                + point.key.len()
-                                + point.unit.as_deref().map_or(0, str::len)
-                                + point.source_id.len()
-                                + point.config.object_reference.len()
-                                + point.config.functional_constraint.len()
-                                + point.root.domain.len()
-                                + point.root.item.len()
-                                + path_bytes
-                                + 256,
-                        )?;
-                        let root = match root_indices.get(&point.root) {
-                            Some(index) => *index,
-                            None => {
-                                if roots.len() + parameter_roots.len() + control_roots.len()
-                                    >= channel.config.limits.max_roots
-                                {
-                                    return Err(config_error("Root catalog exceeds maxRoots"));
-                                }
-                                let index = roots.len();
-                                roots.push(point.root.clone());
-                                root_indices.insert(point.root.clone(), index);
-                                index
-                            }
-                        };
-                        point_roots.push(root);
-                        by_id.insert(point.id, points.len());
-                        points.push(point);
+                if identities.len() > channel.config.limits.max_points {
+                    return Err(config_error("Point catalog exceeds maxPoints"));
+                }
+                let writer = if !matches!(point.access_mode(), AccessMode::Write) {
+                    let point = Arc::clone(point)
+                        .downcast_arc::<Point>()
+                        .map_err(|_| config_error("Mismatched IEC read point runtime model"))?;
+                    if point.root.domain != device.logical_device {
+                        return Err(config_error(format!(
+                            "Point {} domain {} does not match Device {} logicalDevice {}",
+                            point.id, point.root.domain, device.id, device.logical_device
+                        )));
                     }
-                    AccessMode::Write => {
-                        if let Ok(point) = Arc::clone(point).downcast_arc::<ParameterPoint>() {
-                            if point.root.domain != device.logical_device {
-                                return Err(config_error(format!(
-                                    "Parameter {} domain {} does not match Device {} logicalDevice {}",
-                                    point.id, point.root.domain, device.id, device.logical_device
-                                )));
-                            }
-                            if device.status != Status::Enabled {
-                                continue;
-                            }
-                            if points.len() + parameters.len() + controls.len()
-                                >= channel.config.limits.max_points
-                                || roots.len() + parameter_roots.len() + control_roots.len()
-                                    >= channel.config.limits.max_roots
-                            {
-                                return Err(config_error(
-                                    "Parameter catalog exceeds point or root quota",
-                                ));
-                            }
-                            if !parameter_roots.insert(point.root.clone()) {
-                                return Err(config_error(
-                                    "One MMS parameter FCDA is assigned more than once",
-                                ));
-                            }
-                            charge(
-                                mem::size_of::<ParameterPoint>()
-                                    + point.name.len()
-                                    + point.key.len()
-                                    + point.unit.as_deref().map_or(0, str::len)
-                                    + point.config.object_reference.len()
-                                    + point.config.functional_constraint.len()
-                                    + point.root.domain.len()
-                                    + point.root.item.len()
-                                    + 256,
-                            )?;
-                            parameters.insert(point.id, point);
-                        } else {
-                            let point =
-                                Arc::clone(point)
-                                    .downcast_arc::<ControlPoint>()
-                                    .map_err(|_| {
-                                        config_error("Mismatched IEC writable point runtime model")
-                                    })?;
-                            if point.config.validate()? != point.object
-                                || point.object.domain() != device.logical_device.as_ref()
-                                || !point.transform.is_identity_numeric()
-                                || point.transform.resolve_logical_datatype(point.data_type)
-                                    != point.data_type
-                            {
-                                return Err(config_error(
-                                    "IEC control object differs from its immutable engineering",
-                                ));
-                            }
-                            if device.status != Status::Enabled {
-                                continue;
-                            }
-                            if points.len() + parameters.len() + controls.len()
-                                >= channel.config.limits.max_points
-                                || roots.len() + parameter_roots.len() + control_roots.len()
-                                    >= channel.config.limits.max_roots
-                            {
-                                return Err(config_error(
-                                    "Control catalog exceeds point or root quota",
-                                ));
-                            }
-                            let object_key =
-                                format!("{}/{}", point.object.domain(), point.object.item());
-                            if !control_roots.insert(object_key) {
-                                return Err(config_error(
-                                    "One IEC control object is assigned more than once",
-                                ));
-                            }
-                            charge(
-                                mem::size_of::<ControlPoint>()
-                                    + point.name.len()
-                                    + point.key.len()
-                                    + point.unit.as_deref().map_or(0, str::len)
-                                    + point.config.object_reference.len()
-                                    + point.config.origin_identifier_hex.len()
-                                    + point.object.domain().len()
-                                    + point.object.item().len()
-                                    + 256,
-                            )?;
-                            controls.insert(point.id, point);
-                        }
+                    if device.status != Status::Enabled {
+                        continue;
                     }
-                    AccessMode::ReadWrite => {
+                    let path_bytes = [
+                        Some(&point.config.value_path),
+                        point.config.quality_path.as_ref(),
+                        point.config.time_path.as_ref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|path| path.iter())
+                    .map(|step| {
+                        mem::size_of::<PathStep>()
+                            + mem::size_of::<usize>()
+                            + match step {
+                                PathStep::Component(name) => name.len(),
+                                PathStep::Index(_) => 0,
+                            }
+                    })
+                    .sum::<usize>();
+                    charge(
+                        mem::size_of::<Point>()
+                            + point.name.len()
+                            + point.key.len()
+                            + point.unit.as_deref().map_or(0, str::len)
+                            + point.source_id.len()
+                            + point.config.object_reference.len()
+                            + point.config.functional_constraint.len()
+                            + point.root.domain.len()
+                            + point.root.item.len()
+                            + path_bytes
+                            + 256,
+                    )?;
+                    let root = match root_indices.get(&point.root) {
+                        Some(index) => *index,
+                        None => {
+                            if roots.len() + parameter_roots.len() + control_roots.len()
+                                >= channel.config.limits.max_roots
+                            {
+                                return Err(config_error("Root catalog exceeds maxRoots"));
+                            }
+                            let index = roots.len();
+                            roots.push(point.root.clone());
+                            root_indices.insert(point.root.clone(), index);
+                            index
+                        }
+                    };
+                    point_roots.push(root);
+                    by_id.insert(point.id, points.len());
+                    let writer = point.writer.as_ref().map(Arc::clone);
+                    points.push(point);
+                    let Some(writer) = writer else {
+                        continue;
+                    };
+                    Some(writer)
+                } else {
+                    Arc::clone(point).downcast_arc::<ParameterPoint>().ok()
+                };
+                if let Some(point) = writer {
+                    if point.root.domain != device.logical_device {
+                        return Err(config_error(format!(
+                            "Parameter {} domain {} does not match Device {} logicalDevice {}",
+                            point.id, point.root.domain, device.id, device.logical_device
+                        )));
+                    }
+                    if device.status != Status::Enabled {
+                        continue;
+                    }
+                    if roots.len() + parameter_roots.len() + control_roots.len()
+                        >= channel.config.limits.max_roots
+                    {
                         return Err(config_error(
-                            "IEC point purpose requires one exact access mode",
+                            "Parameter catalog exceeds point or root quota",
                         ));
                     }
+                    if !parameter_roots.insert(point.root.clone()) {
+                        return Err(config_error(
+                            "One MMS parameter FCDA is assigned more than once",
+                        ));
+                    }
+                    charge(
+                        mem::size_of::<ParameterPoint>()
+                            + point.name.len()
+                            + point.key.len()
+                            + point.unit.as_deref().map_or(0, str::len)
+                            + point.config.object_reference.len()
+                            + point.config.functional_constraint.len()
+                            + point.root.domain.len()
+                            + point.root.item.len()
+                            + 256,
+                    )?;
+                    parameters.insert(point.id, point);
+                } else {
+                    let point = Arc::clone(point)
+                        .downcast_arc::<ControlPoint>()
+                        .map_err(|_| config_error("Mismatched IEC writable point runtime model"))?;
+                    if point.config.validate()? != point.object
+                        || point.object.domain() != device.logical_device.as_ref()
+                        || !point.transform.is_identity_numeric()
+                        || point.transform.resolve_logical_datatype(point.data_type)
+                            != point.data_type
+                    {
+                        return Err(config_error(
+                            "IEC control object differs from its immutable engineering",
+                        ));
+                    }
+                    if device.status != Status::Enabled {
+                        continue;
+                    }
+                    if roots.len() + parameter_roots.len() + control_roots.len()
+                        >= channel.config.limits.max_roots
+                    {
+                        return Err(config_error("Control catalog exceeds point or root quota"));
+                    }
+                    let object_key = format!("{}/{}", point.object.domain(), point.object.item());
+                    if !control_roots.insert(object_key) {
+                        return Err(config_error(
+                            "One IEC control object is assigned more than once",
+                        ));
+                    }
+                    charge(
+                        mem::size_of::<ControlPoint>()
+                            + point.name.len()
+                            + point.key.len()
+                            + point.unit.as_deref().map_or(0, str::len)
+                            + point.config.object_reference.len()
+                            + point.config.origin_identifier_hex.len()
+                            + point.object.domain().len()
+                            + point.object.item().len()
+                            + 256,
+                    )?;
+                    controls.insert(point.id, point);
                 }
             }
         }
@@ -481,12 +471,12 @@ impl MmsCatalog {
                             )))
                         }
                     };
-                    charge(value.retained_bytes()?)?;
+                    charge(value.path_bytes()?)?;
                     if let Some(field) = &quality {
-                        charge(field.retained_bytes()?)?;
+                        charge(field.path_bytes()?)?;
                     }
                     if let Some(field) = &time {
-                        charge(field.retained_bytes()?)?;
+                        charge(field.path_bytes()?)?;
                     }
                     charge(mem::size_of::<ReportPointEngineering>())?;
                     point_bindings.push(ReportPointEngineering {
@@ -527,6 +517,8 @@ impl MmsCatalog {
             }
         }
         Ok(Self {
+            tap: Arc::new(Tap::default()),
+            model_budget: ctx.model_budget.clone(),
             points,
             parameters,
             controls,
@@ -537,6 +529,13 @@ impl MmsCatalog {
             by_id,
             metadata_bytes,
         })
+    }
+    pub(crate) fn observe_report(&self, patches: &[PointPatch]) {
+        Signal::reports(&self.tap, patches, |id| {
+            self.by_id
+                .get(&id)
+                .and_then(|&index| self.points.get(index))
+        });
     }
     fn poll_bindings(
         &self,
@@ -625,9 +624,6 @@ pub(crate) struct Live {
     pub receive_bound: usize,
     pub tx: MpscSender<Job>,
     pub control_tx: MpscSender<ControlJob>,
-    pub query_tx: MpscSender<QueryOwnerJob>,
-    pub query_count: Arc<Semaphore>,
-    pub query_bytes: Arc<Semaphore>,
     pub controls: Arc<BTreeMap<i32, VerifiedControl>>,
     pub control_bytes: Arc<Semaphore>,
     pub control_count: Arc<Semaphore>,
@@ -670,9 +666,25 @@ impl MmsHandle {
         let device = device
             .downcast_ref::<Device>()
             .ok_or_else(|| config_error("IEC parameter device has another runtime type"))?;
-        let point = point
-            .downcast_ref::<ParameterPoint>()
-            .ok_or_else(|| config_error("IEC parameter point has another runtime type"))?;
+        let point = if let Some(reader) = point.downcast_ref::<Point>() {
+            if self
+                .catalog
+                .by_id
+                .get(&reader.id)
+                .and_then(|index| self.catalog.points.get(*index))
+                .is_none_or(|known| !ptr::eq(known.as_ref(), reader))
+            {
+                return Err(config_error("foreign IEC read/write point"));
+            }
+            reader
+                .writer
+                .as_deref()
+                .ok_or_else(|| config_error("IEC point has no parameter target"))?
+        } else {
+            point
+                .downcast_ref::<ParameterPoint>()
+                .ok_or_else(|| config_error("IEC parameter point has another runtime type"))?
+        };
         let registered_device =
             self.catalog.devices.get(&device.id).ok_or_else(|| {
                 config_error("IEC parameter device is not in the channel catalog")
@@ -749,17 +761,46 @@ impl MmsHandle {
 }
 #[async_trait::async_trait]
 impl SouthwardHandle for MmsHandle {
+    fn prepare_observation(
+        &self,
+        scope: ObservationScope,
+    ) -> DriverResult<Arc<dyn ObservationSession>> {
+        let live = self.live.load();
+        if scope.channel_id != self.channel.id
+            || live.as_ref().is_none_or(|live| {
+                live.cancel.is_cancelled()
+                    || Some(live.generation) != self.ingress.generation().ok()
+            })
+            || scope.device.as_deref().is_some_and(|domain| {
+                !self
+                    .catalog
+                    .devices
+                    .values()
+                    .any(|device| device.logical_device.as_ref() == domain)
+            })
+        {
+            return Err(config_error("inactive MMS observation scope"));
+        }
+        self.catalog.tap.prepare(scope)
+    }
     fn resolve_control_binding(
         &self,
         authority_id: PhysicalAuthorityId,
         request: ControlBindingRequest<'_>,
     ) -> DriverResult<ControlBinding> {
         match request {
+            ControlBindingRequest::Method { .. } => Err(DriverError::CapabilityNotSupported {
+                capability_id: "control.method".into(),
+            }),
             ControlBindingRequest::Point {
                 device,
                 point,
                 value,
-            } if point.downcast_ref::<ParameterPoint>().is_some() => {
+            } if point.downcast_ref::<ParameterPoint>().is_some()
+                || point
+                    .downcast_ref::<Point>()
+                    .is_some_and(|p| p.writer.is_some()) =>
+            {
                 self.parameter_binding(authority_id, device, point, value)
             }
             ControlBindingRequest::Point {
@@ -984,6 +1025,15 @@ impl SouthwardHandle for MmsHandle {
         let deadline = context.deadline();
         let cancelled = context.cancellation().clone();
         let (reply, receive) = oneshot::channel();
+        let point: Arc<dyn RuntimePoint> = match point.downcast_ref::<Point>() {
+            Some(reader) => Arc::clone(
+                reader
+                    .writer
+                    .as_ref()
+                    .ok_or_else(|| config_error("read-only observation"))?,
+            ) as Arc<dyn RuntimePoint>,
+            None => point,
+        };
         let job = ControlJob {
             point,
             value: queued_value,

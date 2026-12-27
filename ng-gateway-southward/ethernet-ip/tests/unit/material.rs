@@ -4,7 +4,10 @@ use crate::{
 };
 use ::anyhow::Result as AnyhowResult;
 use ng_gateway_sdk::{
-    engineering, revocation,
+    admission::ByteBudget as SdkBudget,
+    engineering,
+    installation::InstallationRoot,
+    revocation,
     southward::{
         model::ConnectionPolicy,
         types::{CollectionType, ReportType, Status},
@@ -113,6 +116,10 @@ async fn compilation_binds_capacity_policy_without_network_or_business_identity(
         assert!(CatalogCapacity::check(&prepared, &changed).is_err());
     }
     let expired = Context {
+        installation_root: InstallationRoot::new(
+            &std::env::current_dir()?,
+            &SdkBudget::try_new(65536)?,
+        )?,
         channel: Arc::new(original),
         originals: Arc::new(engineering::Unavailable),
         revocations: Arc::new(revocation::Unavailable),

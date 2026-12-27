@@ -12,8 +12,8 @@ use super::super::{
     control::{ControlBindingRequest, ControlContext, ControlOutcome},
     error::{DriverError, DriverResult},
     southward::{
-        concurrency::CollectorConcurrencyProfile, CollectItem, CollectionGroupKey, Driver,
-        RuntimeAction, RuntimeDevice, RuntimeParameter, RuntimePoint,
+        commissioning, concurrency::CollectorConcurrencyProfile, CollectItem, CollectionGroupKey,
+        Driver, RuntimeAction, RuntimeDevice, RuntimeParameter, RuntimePoint,
     },
     supervision::{
         protocol::Connector,
@@ -34,7 +34,10 @@ use bytes::Bytes;
 use downcast_rs::{impl_downcast, DowncastSync};
 use ng_gateway_models::{
     collection::{CollectionPlanCacheKey, SessionCapabilities},
-    control::binding::{ControlBinding, PhysicalAuthorityId},
+    control::{
+        binding::{ControlBinding, PhysicalAuthorityId},
+        method::MethodInput,
+    },
     value::NGValue,
 };
 use std::{mem, sync::Arc};
@@ -47,6 +50,28 @@ use watch::Receiver;
 /// Implementations should keep methods efficient and avoid allocations where possible.
 #[async_trait]
 pub trait SouthwardHandle: DowncastSync + Send + Sync + 'static {
+    /// Append validated reads on the exact existing connection without a protocol request.
+    /// On success the driver must call publish once at the receive boundary. All other drivers refuse.
+    fn extend_reads(
+        &self,
+        _: commissioning::ReadExtension<'_>,
+        _: &mut dyn FnMut() -> DriverResult<()>,
+    ) -> DriverResult<()> {
+        Err(DriverError::CapabilityNotSupported {
+            capability_id: "commissioning.read_extension".into(),
+        })
+    }
+
+    /// Prepare an observation over the current native session. No data is collected until Open.
+    fn prepare_observation(
+        &self,
+        _: commissioning::ObservationScope,
+    ) -> DriverResult<Arc<dyn commissioning::Session>> {
+        Err(DriverError::CapabilityNotSupported {
+            capability_id: "commissioning.observe".into(),
+        })
+    }
+
     /// Resolve every physical claim in the exact validated write plan without I/O.
     fn resolve_control_binding(
         &self,
@@ -93,6 +118,19 @@ pub trait SouthwardHandle: DowncastSync + Send + Sync + 'static {
         plan: &Arc<dyn CompiledProtocolPlan>,
         context: CollectionContext,
     ) -> DriverResult<CollectionOutcome>;
+
+    /// Invoke an object-qualified, ordered method independent of scalar parameter writes.
+    async fn invoke_method(
+        &self,
+        _: Arc<dyn RuntimeDevice>,
+        _: Arc<dyn RuntimeAction>,
+        _: Vec<MethodInput>,
+        _: ControlContext,
+    ) -> DriverResult<ControlOutcome> {
+        Err(DriverError::CapabilityNotSupported {
+            capability_id: "control.method".into(),
+        })
+    }
 
     async fn execute_action(
         &self,
@@ -171,6 +209,21 @@ where
     C: Connector,
     C::Handle: SouthwardHandle,
 {
+    fn extend_reads(
+        &self,
+        input: commissioning::ReadExtension<'_>,
+        publish: &mut dyn FnMut() -> DriverResult<()>,
+    ) -> DriverResult<()> {
+        self.load_handle()?.extend_reads(input, publish)
+    }
+
+    fn prepare_observation(
+        &self,
+        scope: commissioning::ObservationScope,
+    ) -> DriverResult<Arc<dyn commissioning::Session>> {
+        self.load_handle()?.prepare_observation(scope)
+    }
+
     async fn invoke_capability(
         &self,
         capability_id: &str,
@@ -316,6 +369,23 @@ where
             })?;
         context.remaining()?;
         h.execute_action(device, action, parameters, context).await
+    }
+
+    async fn invoke_method(
+        &self,
+        device: Arc<dyn RuntimeDevice>,
+        action: Arc<dyn RuntimeAction>,
+        arguments: Vec<MethodInput>,
+        context: ControlContext,
+    ) -> DriverResult<ControlOutcome> {
+        let handle = self
+            .supervisor
+            .load_handle_at_generation(context.target().generation)
+            .ok_or(DriverError::ServiceUnavailable)?;
+        context.remaining()?;
+        handle
+            .invoke_method(device, action, arguments, context)
+            .await
     }
 
     async fn write_point(

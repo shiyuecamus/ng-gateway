@@ -3,7 +3,7 @@
 //! response correlation without an independent reader task.
 
 use crate::{
-    association::{budget, error, Link, WriteStep, Writer},
+    association::{budget, error, Link, SessionPayload, WriteStep, Writer},
     config::{config_error, MmsConfig},
     handle::MmsCatalog,
     mapping,
@@ -19,18 +19,15 @@ use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     ingress::{IngressGeneration, SampleIngress},
 };
-use ng_proto_iec61850::{
-    asn1::DecodeBudget,
-    mms::{
-        codec as mms,
-        data::Data,
-        owner::{ReceiveOutcome, Ticket, UnconfirmedFrame, WriteCompletion},
-        report::{
-            self,
-            activation::Phase,
-            baseline::{self, Observation},
-            order, segments,
-        },
+use ng_proto_iec61850::mms::{
+    codec as mms,
+    data::Data,
+    owner::{ReceiveOutcome, Ticket, UnconfirmedFrame, WriteCompletion},
+    report::{
+        self,
+        activation::Phase,
+        baseline::{self, Observation},
+        order, segments,
     },
 };
 use order::{Guard, Limits as OrderLimits, Outcome};
@@ -308,7 +305,7 @@ async fn wait_for_segment(deadline: Option<Instant>) {
 }
 
 enum GiEvent {
-    Received(DriverResult<(Bytes, DecodeBudget)>),
+    Received(DriverResult<SessionPayload>),
     Written(DriverResult<WriteStep>),
     SegmentDeadline,
 }
@@ -474,7 +471,7 @@ impl GiOwner<'_> {
                 _ = self.cancel.cancelled() => return Err(DriverError::ServiceUnavailable),
                 _ = tokio_time::sleep_until(deadline.into()) => return Err(error("GI request deadline elapsed")),
                 _ = wait_for_segment(segment_due) => GiEvent::SegmentDeadline,
-                received = self.link.receive_mms() => GiEvent::Received(received),
+                received = self.link.receive_payload() => GiEvent::Received(received),
                 progress = self.writer.advance(&mut pending), if !written => GiEvent::Written(progress),
             };
             let now_ms = elapsed_ms(start)?;
@@ -482,14 +479,15 @@ impl GiOwner<'_> {
             match event {
                 GiEvent::SegmentDeadline => continue,
                 GiEvent::Received(received) => {
-                    let (raw, mut decode) = received?;
+                    let mut payload = received?;
                     let received_at = Instant::now();
                     let received = Utc::now();
                     if pending.started() && !sent {
                         runtime.send_started(ticket, now_ms)?;
                         sent = true;
                     }
-                    match self.link.classify(&raw, &mut decode)? {
+                    let (raw, outcome) = self.link.classify(&mut payload)?;
+                    match outcome {
                         ReceiveOutcome::Matched { ticket: actual, .. } if actual == ticket => {
                             if response.is_some() || !pending.started() {
                                 return Err(error(

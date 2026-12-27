@@ -1,5 +1,6 @@
 use crate::{
     domain::{
+        commissioning::limits::CommissioningSettings,
         control::ControlCapacity,
         native_artifact::{NativeImageLimits, PluginRuntimeLimits},
         resource_quota::northward_queue::NorthwardEventQueueLimit,
@@ -158,6 +159,7 @@ impl Settings {
         inner.general.control.validate()?;
         inner.logging.file_writer.validate()?;
         inner.general.engineering.validate()?;
+        inner.general.commissioning.validate()?;
         inner.general.engineering.asset_dir = paths.resolve(&inner.general.engineering.asset_dir);
         inner.general.native_libraries.validate()?;
         inner.general.capabilities.validate()?;
@@ -395,6 +397,9 @@ pub struct General {
     /// Offline engineering admission, schema validation and immutable asset budgets.
     #[serde(default)]
     pub engineering: EngineeringSettings,
+    /// Startup-only engineering resource limits and trusted isolated routes.
+    #[serde(default)]
+    pub commissioning: CommissioningSettings,
     /// Startup-only registered observation admission.
     #[serde(default)]
     pub capabilities: CapabilitySettings,
@@ -465,6 +470,7 @@ impl Default for General {
             runtime: RuntimeSettings::default(),
             revocation: RevocationLimits::default(),
             engineering: EngineeringSettings::default(),
+            commissioning: CommissioningSettings::default(),
             capabilities: CapabilitySettings::default(),
             native_libraries: NativeLibrarySettings::default(),
             network_probe: NetworkProbeSettings::default(),

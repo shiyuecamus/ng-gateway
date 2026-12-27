@@ -447,35 +447,12 @@ fn our_osi_mms_client_reads_writes_and_verifies_the_independent_tcp_peer() -> Re
             return Err("expected Session data".into());
         };
         let mut nested_budget = budget()?;
-        let Ppdu::Data(data) = presentation::decode(
-            received_mms,
-            Service::Data { simple: false },
-            PresentationLimits::default(),
-            &mut nested_budget,
-        )?
-        else {
-            return Err("expected presentation data".into());
-        };
-        presentation.validate_user_data(&data, now(origin)?)?;
-        let UserData::Fully(mut values) = data else {
-            return Err("expected fully encoded response".into());
-        };
-        if values.len() != 1 || values[0].context_id != 3 {
-            return Err("MMS response context mismatch".into());
-        }
-        let EmbeddedValue::SingleAsn1(response) = values.remove(0).value else {
-            return Err("MMS response encoding mismatch".into());
-        };
-        let range = response.offset
-            ..response
-                .offset
-                .checked_add(response.encoded_len)
-                .ok_or("source bound overflow")?;
-        let raw = received_mms.get(range).ok_or("MMS source bounds invalid")?;
+        let frame =
+            presentation.receive_single(received_mms, 3, now(origin)?, &mut nested_budget)?;
         let ReceiveOutcome::Matched {
             ticket: actual,
             pdu: Pdu::Response { service, .. },
-        } = owner.receive(1, raw, now(origin)?, &mut nested_budget)?
+        } = owner.receive(1, frame, now(origin)?)?
         else {
             return Err("MMS response was not correlated".into());
         };

@@ -58,6 +58,7 @@ use ng_gateway_sdk::{
     admission::{ByteBudget as SdkBudget, ByteLease},
     cancellation::{Authority, Cancellation},
     capability::{Context, Definition, Reply, ResponseReservation},
+    delivery::readback::Sink,
     error::{DriverError, NorthwardError},
     southward::opcua_client::CAPABILITY_PUBLIC_CERTIFICATE_BOOT,
     supervision::state::Phase,
@@ -697,6 +698,9 @@ impl Capabilities for CapabilityOwner {
         let mut definitions = Vec::new();
         let mut selected = Vec::new();
         for (index, definition) in target.definitions.iter().enumerate() {
+            if Sink::private(definition.id) {
+                continue;
+            }
             if definition.platforms.iter().any(|platform| {
                 mem::discriminant(platform) == mem::discriminant(&BinaryOsType::current())
             }) && self
@@ -833,6 +837,9 @@ impl Capabilities for CapabilityOwner {
         expected_revision: ConfigurationRevision,
         observation: Observation,
     ) -> NGResult<Box<dyn CapabilityInvocation>> {
+        if Sink::private(&capability_id) {
+            return Err(AuthError::Forbidden.into());
+        }
         let target = self.target(resource)?;
         if target.revision != u64::from(expected_revision) {
             return Err(NGError::ConfigurationConflict(

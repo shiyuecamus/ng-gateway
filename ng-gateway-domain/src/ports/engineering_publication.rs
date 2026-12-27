@@ -1,6 +1,5 @@
 //! Host publication operations and the installed engineering catalog.
 
-use super::{engineering::EngineeringOutput, topology::ChannelTopologyInput};
 use crate::{
     authentication::AuthenticatedPrincipal,
     domain::{
@@ -9,49 +8,20 @@ use crate::{
         engineering::{AssetInfo, AssetSource},
         engineering_publication::{
             EngineeringPublicationRecord, IedContractRecord, PublicationMapping,
-            PublicationPreview, PublicationReceipt, PublicationRequest, PublishRequest,
-            RemovedEngineeringEntity,
+            PublicationRequest, RemovedEngineeringEntity,
         },
         ied_contract::CapturedDeclarations,
     },
     error::{engineering::EngineeringError, NGError, NGResult},
-    ports::capability::CapabilityBinding,
-    web::input::{RequestInput, RequestOrigin},
 };
 use async_trait::async_trait;
-use ng_gateway_runtime::allocation::Shared;
 use ng_gateway_sdk::engineering::{AssetDigest, CapturedDeclarationProvenance};
-use std::{
-    io::ErrorKind as StdErrorKind,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
 };
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
-
-/// Host publication authority; offline ingestion retains its separate connection-free port.
-#[async_trait]
-pub trait EngineeringPublication: Send + Sync + 'static {
-    /// Ordinary topology edits make earlier declarations historical, not current.
-    async fn current_contract(
-        &self,
-        channel_id: i32,
-    ) -> NGResult<EngineeringOutput<Option<IedContractRecord>>>;
-    async fn preview(
-        &self,
-        digest: AssetDigest,
-        request: RequestInput<PublicationRequest>,
-    ) -> RequestInput<NGResult<EngineeringOutput<PublicationPreview>>>;
-
-    async fn publish(
-        &self,
-        digest: AssetDigest,
-        request: RequestInput<PublishRequest>,
-        principal: AuthenticatedPrincipal,
-    ) -> RequestInput<NGResult<PublicationReceipt>>;
-}
 
 /// Read durable engineering assets from the repository installed for this process.
 #[async_trait]
@@ -104,8 +74,10 @@ pub trait PublicationSnapshot: Send {
 
 /// The reviewed immutable inputs required by the original writer.
 pub struct PublicationReview {
+    /// Canonical acquisition and IED declaration witness, independent of placement.
+    pub binding: [u8; 32],
     /// Exact canonical digest used for the reviewed proposal.
-    pub digest: AssetDigest,
+    pub digest: crate::domain::commissioning::publication::ReviewDigest,
     /// Native driver identity observed while reading the publication.
     pub identity: DriverArtifactIdentity,
     /// Original configuration witness for a replacement.
@@ -118,58 +90,32 @@ pub struct PublicationReview {
     pub removed: Vec<RemovedEngineeringEntity>,
 }
 
+/// One writer-side quota and one set of refusal counters across all IEC publication paths.
+pub struct PublicationMeter {
+    pub limits: crate::settings::EngineeringPublicationQuotaLimits,
+    pub count: std::sync::atomic::AtomicU64,
+    pub bytes: std::sync::atomic::AtomicU64,
+}
+
+impl PublicationMeter {
+    /// Count an actual refusal without changing the original installation quota.
+    pub fn refuse(&self, refusal: PublicationRefusal) {
+        let counter = match refusal {
+            PublicationRefusal::Count => &self.count,
+            PublicationRefusal::Bytes => &self.bytes,
+        };
+        let _updated = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+            Some(count.saturating_add(1))
+        });
+    }
+}
+
 /// Why the original durable publication admission refused the proposal.
 pub enum PublicationRefusal {
     /// The original record count is exhausted.
     Count,
     /// The original publication byte charge cannot fit.
     Bytes,
-}
-
-/// Host effects that must occur at defined points in the same SQLite writer.
-pub trait PublicationRuntime: Send {
-    /// Preserve the original request and stop fence when the reviewed proposal queues.
-    fn commit_fence(&self) -> PublicationCommitFence;
-    /// Resolve the exact current loaded driver.
-    fn driver_identity(&mut self, id: i32) -> NGResult<DriverArtifactIdentity>;
-
-    /// Retain the runtime operation guard for a newly allocated channel identity.
-    fn claim_channel(&mut self, id: i32) -> NGResult<()>;
-
-    /// Validate the just-staged rows and attach the already prepared native resources.
-    fn validate(&mut self, topology: ChannelTopologyInput) -> NGResult<i32>;
-
-    /// Retire the uncommitted converted topology after a failed writer step.
-    fn discard_validation(&mut self);
-
-    /// Notify the original quota observer without introducing a separate counter.
-    fn refuse_publication(&self, refusal: PublicationRefusal);
-
-    /// Observe the original pre-commit cancellation fence.
-    fn check_stopping(&self) -> NGResult<()>;
-
-    /// Recheck the original admitted caller and retain its prepared activation before commit.
-    fn ready_to_commit(&mut self, revision: u64) -> NGResult<()>;
-}
-
-/// Authority retained by the actual engineering catalogue publication.
-pub struct PublicationCommitFence {
-    pub stopping: CancellationToken,
-    pub origin: Option<Shared<dyn RequestOrigin>>,
-}
-impl PublicationCommitFence {
-    pub fn check(&self) -> NGResult<()> {
-        if self.stopping.is_cancelled() {
-            return Err(EngineeringError::Stopping.into());
-        }
-        if let Some(origin) = &self.origin {
-            origin.check().map_err(|error| match error.kind() {
-                StdErrorKind::TimedOut => EngineeringError::Deadline,
-                _ => EngineeringError::Stopping,
-            })?;
-        }
-        Ok(())
-    }
 }
 
 /// Asset registration authorization evaluated by the engineering host.
@@ -192,13 +138,19 @@ pub enum AssetCommit {
     Uncertain(NGError),
 }
 
+/// Authority to retain a completed, isolated acquisition. A database worker cannot issue IO.
+pub trait CaptureBinding: Send + Sync {
+    /// Reject a retired session or a replaced native artifact during the original writer transaction.
+    fn check_runtime(&self) -> NGResult<()>;
+}
+
 /// Only the original clock, stop signal and native binding are needed during the durability boundary.
 #[derive(Clone)]
 pub struct CaptureCommitFence {
     pub stopping: Arc<AtomicBool>,
     pub cancelled: CancellationToken,
     pub deadline: Instant,
-    pub binding: Option<Arc<dyn CapabilityBinding>>,
+    pub binding: Option<Arc<dyn CaptureBinding>>,
 }
 
 impl CaptureCommitFence {

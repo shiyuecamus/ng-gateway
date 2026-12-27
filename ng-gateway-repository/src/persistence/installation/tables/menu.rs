@@ -285,6 +285,19 @@ async fn get_menu_seed_data(_: &mut InitContext) -> Result<Option<Vec<MenuSeed>>
             ..Default::default()
         },
         MenuSeed {
+            id: 21,
+            name: "设备接入".into(),
+            parent_id: 9,
+            r#type: MenuType::Menu,
+            path: Some("/southward/commissioning".into()),
+            component: "/southward/commissioning/index".into(),
+            sort: Some(1),
+            title: "page.commissioning.title".into(),
+            icon: Some("mdi:lan-connect".into()),
+            keep_alive: false,
+            ..Default::default()
+        },
+        MenuSeed {
             id: 10,
             name: "通道".into(),
             parent_id: 9,
@@ -319,7 +332,7 @@ async fn get_menu_seed_data(_: &mut InitContext) -> Result<Option<Vec<MenuSeed>>
             r#type: MenuType::Menu,
             path: Some("/southward/driver".into()),
             component: "/southward/driver/index".into(),
-            sort: Some(1),
+            sort: Some(3),
             title: "page.southward.driver.title".into(),
             icon: Some("mdi:power-plug".into()),
             keep_alive: true,
@@ -352,15 +365,15 @@ async fn get_menu_seed_data(_: &mut InitContext) -> Result<Option<Vec<MenuSeed>>
         },
         MenuSeed {
             id: 14,
-            name: "调试".into(),
+            name: "设备操作".into(),
             parent_id: 12,
             r#type: MenuType::Menu,
-            path: Some("/maintenance/action-debug".into()),
-            component: "/maintenance/action-debug/index".into(),
+            path: Some("/maintenance/device-operations".into()),
+            component: "/maintenance/device-operations/index".into(),
             sort: Some(3),
-            title: "page.maintenance.action-debug.title".into(),
-            icon: Some("mdi:bug".into()),
-            keep_alive: true,
+            title: "page.maintenance.deviceOperations.title".into(),
+            icon: Some("mdi:gesture-tap-button".into()),
+            keep_alive: false,
             ..Default::default()
         },
         MenuSeed {

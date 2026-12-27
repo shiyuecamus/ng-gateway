@@ -119,6 +119,9 @@ async fn empty_and_multi_batch_mutations_preserve_exact_stored_content() -> Test
     );
     let actions = (0..201)
         .map(|index| ActionActiveModel {
+            target: Set(action::Target(
+                ng_gateway_models::control::method::ActionTarget::Parameters,
+            )),
             id: Set(3_000 + index),
             device_id: Set(1_000 + index),
             name: Set(format!("action-{index}")),
@@ -240,7 +243,7 @@ async fn action_json_survives_transaction() -> TestResult {
         1
     );
     let action = serde_json::from_str::<NewAction>(
-        r#"{"deviceId":1000,"name":"fixture","command":"before","inputs":[{"name":"Z","key":"z","dataType":7,"required":true,"defaultValue":"9007199254740993","driverConfig":{"x":1}},{"name":"A","key":"a","dataType":5,"required":false,"defaultValue":null,"minValue":-1.25,"transformNegate":true,"driverConfig":null}]}"#,
+        r#"{"deviceId":1000,"name":"fixture","command":"before","target":{"kind":"parameters"},"inputs":[{"name":"Z","key":"z","dataType":7,"required":true,"defaultValue":"9007199254740993","driverConfig":{"x":1}},{"name":"A","key":"a","dataType":5,"required":false,"defaultValue":null,"minValue":-1.25,"transformNegate":true,"driverConfig":null}]}"#,
     )?;
     stage(
         ConfigurationChange::CreateActions(vec![action]),
@@ -261,6 +264,7 @@ async fn action_json_survives_transaction() -> TestResult {
     transaction.commit().await?;
 
     let updated = UpdateAction {
+        target: ng_gateway_models::control::method::ActionTarget::Parameters,
         id,
         device_id: 1_000,
         name: "fixture".into(),
@@ -380,6 +384,9 @@ async fn action_deletes_roll_back() -> TestResult {
         );
         let mut actions: Vec<_> = (3000..3000 + case.count)
             .map(|id| ActionActiveModel {
+                target: Set(action::Target(
+                    ng_gateway_models::control::method::ActionTarget::Parameters,
+                )),
                 id: Set(id),
                 device_id: Set(1000),
                 name: Set(format!("action-{id}")),
@@ -388,6 +395,9 @@ async fn action_deletes_roll_back() -> TestResult {
             })
             .collect();
         actions.push(ActionActiveModel {
+            target: Set(action::Target(
+                ng_gateway_models::control::method::ActionTarget::Parameters,
+            )),
             id: Set(2999),
             device_id: Set(1001),
             name: Set("outside".into()),
@@ -468,7 +478,7 @@ async fn stage(
     change: ConfigurationChange,
     db: &DatabaseTransaction,
 ) -> StorageResult<ConfigurationMutation> {
-    let ids = TopologyIds::for_fixture(&change, db)
+    let ids = TopologyIds::projected(db, &change)
         .await
         .map_err(StorageError::database)?;
     ConfigurationMutation::stage(change, db, ids).await

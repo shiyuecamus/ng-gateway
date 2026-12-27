@@ -41,6 +41,17 @@ pub struct Limits {
     pub receive_delay: Duration,
 }
 
+/// The association must wake no later than its first outstanding receive deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceiveAck {
+    /// There are no incoming I-frames awaiting an acknowledgement.
+    Idle,
+    /// A relative-to-association timestamp, unaffected by subsequent arrivals.
+    At(Duration),
+    /// Acknowledge before consuming another I-frame.
+    Due,
+}
+
 struct Pending {
     sequence: Sequence,
     sent: Duration,
@@ -219,16 +230,25 @@ impl Window {
         self.acknowledged_receive = self.receive;
         self.first_unacknowledged_receive = None;
     }
-    /// w or t2 may require an S-frame; this read never invents a successful send.
-    pub fn receive_acknowledgement_due(&self, now: Duration) -> Result<bool, Error> {
+    /// A due acknowledgement is a send obligation, never a write receipt.
+    pub fn receive_acknowledgement(&self, now: Duration) -> Result<ReceiveAck, Error> {
         if now < self.last_time {
             return Err(Error::Time);
         }
-        let count = self.acknowledged_receive.distance(self.receive);
-        Ok(count >= self.limits.receive_threshold
-            || self
-                .first_unacknowledged_receive
-                .is_some_and(|since| now.saturating_sub(since) >= self.limits.receive_delay))
+        let Some(first) = self.first_unacknowledged_receive else {
+            return Ok(ReceiveAck::Idle);
+        };
+        if self.acknowledged_receive.distance(self.receive) >= self.limits.receive_threshold {
+            return Ok(ReceiveAck::Due);
+        }
+        let deadline = first
+            .checked_add(self.limits.receive_delay)
+            .ok_or(Error::Time)?;
+        Ok(if now >= deadline {
+            ReceiveAck::Due
+        } else {
+            ReceiveAck::At(deadline)
+        })
     }
     /// The oldest t1 expiry requires association termination; retained writes remain unacknowledged.
     pub fn expired(&self, now: Duration) -> Result<Option<Sequence>, Error> {

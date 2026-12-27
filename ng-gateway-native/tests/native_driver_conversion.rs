@@ -6,24 +6,29 @@ use ng_gateway_domain::{
     json_bound,
     lifecycle::installation::RuntimePaths,
 };
-use ng_gateway_models::value::data_type::DataType;
+use ng_gateway_models::{commissioning::Protocol, value::data_type::DataType};
 use ng_gateway_native::{
     budget::HostBudgetProvider,
-    driver_properties::Properties,
-    factory::{DriverConfiguration, FactoryError, NativeFactory},
+    driver_properties::{DriverProperties, Properties},
+    factory::{CommissioningCall, DriverConfiguration, FactoryError, NativeFactory},
     plugin_identity::resident::{ExpectedImage, NativeImageRegistry},
 };
-use ng_gateway_runtime::admission::ByteBudget;
+use ng_gateway_runtime::{
+    admission::ByteBudget, allocation::PreparedShared, execution::ProcessMemory,
+};
 use ng_gateway_sdk::{
     ffi::{
         abi::{
-            NgDriverModelIdentity, NG_OBJECT_DRIVER_ACTION, NG_OBJECT_DRIVER_CHANNEL,
-            NG_OBJECT_DRIVER_DEVICE, NG_OBJECT_DRIVER_POINT, NG_STATUS_CONFIGURATION,
+            NgDriverModelIdentity, NgOperationKey, NG_OBJECT_COMMISSIONING_SESSION,
+            NG_OBJECT_DRIVER_ACTION, NG_OBJECT_DRIVER_CHANNEL, NG_OBJECT_DRIVER_DEVICE,
+            NG_OBJECT_DRIVER_POINT, NG_STATUS_CAPABILITY_UNSUPPORTED, NG_STATUS_CONFIGURATION,
             NG_STATUS_INVALID_BUFFER, NG_STATUS_OK, NG_STATUS_RESOURCE_LIMIT,
+            NG_STATUS_RESOURCE_RETIRED,
         },
         driver_properties::ParameterDefault,
     },
     southward::{
+        commissioning::{Command, Features, IsolatedTarget, Limits, Page, Setup},
         model::{ActionModel, ChannelModel, ConnectionPolicy, DeviceModel, Parameter, PointModel},
         types::{AccessMode, CollectionType, DataPointType, ReportType, Status},
     },
@@ -35,12 +40,14 @@ use std::{
     collections::BTreeSet,
     env,
     error::Error as StdError,
-    mem::size_of,
+    io::ErrorKind,
+    net::{Ipv4Addr, TcpListener},
     path::PathBuf,
     str,
     sync::Arc,
     time::{Duration, Instant},
 };
+use uuid::Uuid;
 
 #[tokio::test]
 #[ignore = "requires the exact candidate's separately compiled Modbus product image"]
@@ -49,7 +56,14 @@ async fn modbus_conversion_retains_original_models_and_rejects_invalid_configura
     let path =
         PathBuf::from(env::var_os("NG_TEST_MODBUS_IMAGE").ok_or("missing actual Modbus image")?);
     let size = path.metadata()?.len();
-    let original = ByteBudget::try_new(64 * 1024 * 1024)?;
+    let process = ProcessMemory::with_limits(64 * 1024 * 1024, 32 * 1024 * 1024)?;
+    let original = process.runtime().clone();
+    let models = process.models();
+    let model_baseline = models.used_bytes();
+    let empty_properties = PreparedShared::<DriverProperties>::try_new(models)?;
+    let property_record = models.used_bytes() - model_baseline;
+    drop(empty_properties);
+    assert_eq!(models.used_bytes(), model_baseline);
     let images = NativeImageRegistry::process(
         NativeImageLimits {
             max_images: 1,
@@ -57,7 +71,7 @@ async fn modbus_conversion_retains_original_models_and_rejects_invalid_configura
             max_image_bytes: size,
             max_concurrent_loads: 1,
         },
-        &original,
+        &process,
         Default::default(),
         &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;
@@ -139,6 +153,7 @@ async fn modbus_conversion_retains_original_models_and_rejects_invalid_configura
         driver_config: json!({"functionCode": 3, "address": 125, "quantity": 1}),
     };
     let action = ActionModel {
+        target: ng_gateway_models::control::method::ActionTarget::Parameters,
         id: 101,
         device_id: device.id,
         name: "write-register".into(),
@@ -184,7 +199,8 @@ async fn modbus_conversion_retains_original_models_and_rejects_invalid_configura
     ]
     .into_iter()
     {
-        let before_conversion = original.used_bytes();
+        let runtime_usage = original.used_bytes();
+        let before_conversion = models.used_bytes();
         let outcome = factory.convert_driver_model(model)?;
         assert_eq!(outcome.status, NG_STATUS_OK, "{outcome:?}");
         assert_eq!(
@@ -197,12 +213,12 @@ async fn modbus_conversion_retains_original_models_and_rejects_invalid_configura
         if kind == NG_OBJECT_DRIVER_POINT {
             let encoded = serde_json::to_vec(&point)?;
             let generic_bound = json_bound::value_bound_from_slice(&encoded, 0)?;
-            assert!(original.used_bytes() - before_conversion < generic_bound.retained);
+            assert!(models.used_bytes() - before_conversion < generic_bound.retained);
         }
         let identity = NgDriverModelIdentity { id, parent_id };
-        let original_usage = original.used_bytes();
+        let original_usage = models.used_bytes();
         let properties = factory.driver_properties(&object, identity, 8192)?;
-        assert!(original.used_bytes() > original_usage);
+        assert!(models.used_bytes() > original_usage);
         match (kind, properties.value()) {
             (NG_OBJECT_DRIVER_CHANNEL, Properties::Channel(view)) => {
                 assert_eq!(view.name, "native-conversion");
@@ -218,8 +234,8 @@ async fn modbus_conversion_retains_original_models_and_rejects_invalid_configura
             }
             (NG_OBJECT_DRIVER_POINT, Properties::Point(view)) => {
                 assert_eq!(
-                    original.used_bytes() - original_usage,
-                    size_of::<Properties>()
+                    models.used_bytes() - original_usage,
+                    property_record
                         + view.name.capacity()
                         + view.key.capacity()
                         + view.unit.as_ref().map_or(0, String::capacity),
@@ -249,8 +265,12 @@ async fn modbus_conversion_retains_original_models_and_rejects_invalid_configura
             }
             _ => return Err("driver projection role differs".into()),
         }
+        assert_eq!(original.used_bytes(), runtime_usage);
+        let retained = properties.clone();
         drop(properties);
-        assert_eq!(original.used_bytes(), original_usage);
+        assert!(models.used_bytes() > original_usage);
+        drop(retained);
+        assert_eq!(models.used_bytes(), original_usage);
         assert!(matches!(
             factory.driver_properties(&object, NgDriverModelIdentity { id, parent_id: 0 }, 8192),
             Err(FactoryError::Status(NG_STATUS_INVALID_BUFFER))
@@ -259,7 +279,7 @@ async fn modbus_conversion_retains_original_models_and_rejects_invalid_configura
             factory.driver_properties(&object, identity, 1),
             Err(FactoryError::Status(NG_STATUS_RESOURCE_LIMIT))
         ));
-        assert_eq!(original.used_bytes(), original_usage);
+        assert_eq!(models.used_bytes(), original_usage);
         objects.push(object);
     }
 
@@ -303,7 +323,9 @@ async fn modbus_conversion_retains_original_models_and_rejects_invalid_configura
     }
     factory.retire()?;
     assert!(!budget.drained());
+    assert!(models.used_bytes() > model_baseline);
     drop(objects);
+    assert_eq!(models.used_bytes(), model_baseline);
     assert!(!budget.drained());
     images
         .retire_log_producers((Instant::now() + Duration::from_secs(4)).into())
@@ -311,6 +333,108 @@ async fn modbus_conversion_retains_original_models_and_rejects_invalid_configura
     assert!(budget.drained());
     println!("OBSERVED_NATIVE_DRIVER_MODELS\t{}\tchannel-device-point-action\tfour-original-refusals\tdrained-after-last-model", mapped.checksum());
     println!("OBSERVED_NATIVE_DRIVER_PROPERTIES\t{}\tchannel-device-point-action\texact-wire-logical-types-and-transform\tforeign-identity-and-bound-refused\tlast-property-owner-returns-original-credit", mapped.checksum());
+    Ok(())
+}
+
+/// Use the installed C table, including host admission and last-owner retirement.
+/// A dormant object must never start traffic when a command is refused.
+async fn dormant_iec104(factory: &NativeFactory) -> Result<(), Box<dyn StdError + Send + Sync>> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    listener.set_nonblocking(true)?;
+    let endpoint = listener.local_addr()?;
+    let budget = ByteBudget::try_new(4 * 1024 * 1024)?;
+    let root = ByteBudget::control_bytes()?;
+    assert_eq!(budget.used_bytes(), root);
+    let setup = Setup::Isolated(IsolatedTarget {
+        protocol: Protocol::Iec104,
+        endpoint,
+        source_ip: endpoint.ip(),
+        interface: "loopback".into(),
+        interface_index: 1,
+        draft_id: Uuid::new_v4(),
+        draft_revision: 1,
+        config: json!({"host":"127.0.0.1","port":endpoint.port()}),
+        limits: Limits {
+            page: 4,
+            items: 16,
+            bytes: 65536,
+            work: 64,
+        },
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let prepare = |limit| {
+        factory.start_commissioning(
+            NgOperationKey {
+                id: 1,
+                generation: 17,
+            },
+            CommissioningCall::Prepare {
+                setup: &setup,
+                installed: None,
+                revocations: None,
+            },
+            deadline,
+            &budget,
+            limit,
+        )
+    };
+    assert!(matches!(
+        prepare(255),
+        Err(FactoryError::Status(NG_STATUS_INVALID_BUFFER))
+    ));
+    assert_eq!(budget.used_bytes(), root);
+    let session = {
+        let pending = prepare(4096)?;
+        let result = tokio::time::timeout_at(deadline.into(), pending.outcome()).await?;
+        assert_eq!(result.status, NG_STATUS_OK);
+        result
+            .object
+            .ok_or("issuer did not offer the dormant object")?
+    };
+    assert_eq!(session.kind(), NG_OBJECT_COMMISSIONING_SESSION);
+    assert!(budget.used_bytes() > root);
+    let execute = |id, generation, command: &Command| {
+        factory.start_commissioning(
+            NgOperationKey { id, generation },
+            CommissioningCall::Execute {
+                session: session.clone(),
+                command,
+            },
+            deadline,
+            &budget,
+            4096,
+        )
+    };
+    assert!(matches!(
+        execute(2, 18, &Command::Next),
+        Err(FactoryError::Status(NG_STATUS_RESOURCE_RETIRED))
+    ));
+    for (id, command, status) in [
+        (3, Command::Next, NG_STATUS_CAPABILITY_UNSUPPORTED),
+        (4, Command::Close, NG_STATUS_OK),
+        (5, Command::Open, NG_STATUS_CAPABILITY_UNSUPPORTED),
+    ] {
+        let pending = execute(id, 17, &command)?;
+        let result = tokio::time::timeout_at(deadline.into(), pending.outcome()).await?;
+        assert_eq!(result.status, status);
+        assert!(result.object.is_none() && !result.detail_admission_failed);
+        if status == NG_STATUS_OK {
+            let response: Page =
+                serde_json::from_slice(result.detail.as_deref().ok_or("missing close receipt")?)?;
+            assert_eq!(response.stage, "closed");
+            assert!(response.entries.is_empty());
+        } else {
+            assert!(result.detail.is_none());
+        }
+    }
+    let last = session.clone();
+    drop(session);
+    assert!(budget.used_bytes() > root);
+    drop(last);
+    assert_eq!(budget.used_bytes(), root);
+    assert!(listener
+        .accept()
+        .is_err_and(|error| error.kind() == ErrorKind::WouldBlock));
     Ok(())
 }
 
@@ -341,11 +465,12 @@ async fn all_product_images_admit_their_exact_c_factory_and_manifest(
             max_image_bytes: largest,
             max_concurrent_loads: 1,
         },
-        &original,
+        &ng_gateway_runtime::execution::ProcessMemory::from(original.clone()),
         Default::default(),
         &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;
     let mut kind_counts = [0usize; 2];
+    let mut enabled = BTreeSet::new();
     let mut loaded = Vec::with_capacity(requested.len());
     for (id, (direction, target, file)) in (1..).zip(requested) {
         let (kind, checksum, size) = match direction.as_str() {
@@ -395,11 +520,99 @@ async fn all_product_images_admit_their_exact_c_factory_and_manifest(
         for definition in manifest.iter() {
             definition.validate()?;
         }
+        if matches!(kind, PluginKind::Northward) {
+            // The independent product contract pins the exact private reader
+            // on each image, including its permission and invocation envelope.
+            let expected: &[&str] = match target.as_str() {
+                "ng_plugin_kafka" => &["ng:northward:kafka:readback:boot"],
+                "ng_plugin_pulsar" => &["ng:northward:pulsar:readback:boot"],
+                "ng_plugin_thingsboard" => &["ng:northward:thingsboard:readback:boot"],
+                "ng_plugin_opcua_server" => &[
+                    "ng:northward:opcua-server:readback:boot",
+                    "ng:northward:opcua-server:public-certificate:boot",
+                    "ng:northward:opcua-server:inspector:boot",
+                ],
+                _ => return Err("unknown northward capability owner".into()),
+            };
+            assert!(
+                manifest
+                    .iter()
+                    .map(|item| item.id)
+                    .eq(expected.iter().copied()),
+                "{target}"
+            );
+            let reader = manifest.iter().next().ok_or("missing readback")?;
+            assert!(reader.requires_ready && reader.resource_permission.is_none());
+            assert_eq!(reader.permission_scope, "engineering:verify");
+            assert_eq!(reader.max_request_bytes, 32768);
+            assert_eq!(reader.max_response_bytes, 262144);
+            assert_eq!(reader.timeout_ms, 15000);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(reader.request_schema)?,
+                json!({"type":"object","required":["reader","locator"],"additionalProperties":false,
+                    "properties":{"reader":{"type":"object"},"locator":{"type":"object"}}})
+            );
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(reader.response_schema)?,
+                json!({"type":"object"})
+            );
+        }
         drop(manifest);
+        if matches!(kind, PluginKind::Southward) {
+            let features = factory.commissioning_features()?;
+            let isolated = Features::OBSERVE.with(Features::CONNECT);
+            let expected = match target.as_str() {
+                "ng_driver_iec104" => isolated
+                    .with(Features::INTERROGATE)
+                    .with(Features::EXTEND_READS),
+                "ng_driver_opcua" => isolated
+                    .with(Features::SERVICES)
+                    .with(Features::DIRECTORY)
+                    .with(Features::METHODS),
+                "ng_driver_iec61850" => isolated.with(Features::SERVICES).with(Features::MMS),
+                _ => Features::NONE,
+            };
+            assert_eq!(features, expected, "{target}");
+            if features != Features::NONE {
+                assert!(enabled.insert(target.clone()));
+            }
+            match target.as_str() {
+                "ng_driver_iec104" => dormant_iec104(&factory).await?,
+                "ng_driver_modbus" => {
+                    // Empty manifests still have to work with zero allocatable
+                    // bytes. All northward products now own a private reader.
+                    assert_eq!(count, 0);
+                    let baseline = original.used_bytes();
+                    let full = original
+                        .reserve(original.limit() - baseline)
+                        .ok_or("fill host budget")?;
+                    let empty = factory.capability_manifest()?;
+                    assert_eq!(empty.iter().len(), 0);
+                    drop(empty);
+                    assert_eq!(original.used_bytes(), original.limit());
+                    drop(full);
+                    assert_eq!(original.used_bytes(), baseline);
+                }
+                _ => {}
+            }
+        } else {
+            assert!(matches!(
+                factory.commissioning_features(),
+                Err(FactoryError::InvalidOutput)
+            ));
+        }
         factory.retire()?;
         loaded.push((direction, target, checksum, count, host));
     }
     assert_eq!(kind_counts, [10, 4]);
+    assert_eq!(
+        enabled,
+        BTreeSet::from([
+            "ng_driver_iec104".into(),
+            "ng_driver_iec61850".into(),
+            "ng_driver_opcua".into()
+        ])
+    );
     images
         .retire_log_producers((Instant::now() + Duration::from_secs(8)).into())
         .await?;

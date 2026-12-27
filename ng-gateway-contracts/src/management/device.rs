@@ -76,16 +76,6 @@ pub struct DeviceCreateRequest {
     pub driver_config: Option<Value>,
 }
 
-/// Acknowledgment after the device creation commits.
-#[derive(Serialize)]
-#[cfg_attr(
-    test,
-    derive(schemars::JsonSchema),
-    schemars(rename = "DeviceCreateView")
-)]
-#[serde(transparent)]
-pub struct DeviceCreateView(pub bool);
-
 /// Point to one installed device.
 #[derive(Deserialize, Validate)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -153,24 +143,17 @@ pub struct DeviceUpdateRequest {
     pub driver_config: NullablePatch<Value>,
 }
 
-/// Acknowledgment after the device update commits.
-#[derive(Serialize)]
-#[cfg_attr(
-    test,
-    derive(schemars::JsonSchema),
-    schemars(rename = "DeviceUpdateView")
-)]
-#[serde(transparent)]
-pub struct DeviceUpdateView(pub bool);
-
 #[cfg(test)]
 mod tests {
     use super::{
-        DeviceCreateRequest, DeviceCreateView, DeviceDetailRequest, DeviceDetailView,
-        DeviceListRequest, DeviceListView, DevicePageRequest, DevicePageView, DeviceUpdateRequest,
-        DeviceUpdateView, NullablePatch, SortDirection,
+        DeviceCreateRequest, DeviceDetailRequest, DeviceDetailView, DeviceListRequest,
+        DeviceListView, DevicePageRequest, DevicePageView, DeviceUpdateRequest, NullablePatch,
+        SortDirection,
     };
-    use crate::management::schema;
+    use crate::management::{
+        commissioning::{wire::edit_review, EditReviewView},
+        schema,
+    };
     use serde_json::json;
     use std::{env, error::Error, path::Path};
 
@@ -189,7 +172,8 @@ mod tests {
         let request = json!({"channel_id":42,"device_name":"Meter","device_type":"modbus","driver_config":{"slaveId":3}});
         let received: DeviceCreateRequest = serde_json::from_value(request.clone())?;
         assert_eq!(received.driver_config, Some(json!({"slaveId":3})));
-        let (mut input, output) = schema::roots::<DeviceCreateRequest, DeviceCreateView>()?;
+        let (mut input, mut output) = schema::roots::<DeviceCreateRequest, EditReviewView>()?;
+        output["title"] = json!("DeviceCreateView");
         schema::allow_positional(
             &mut input,
             &["channel_id", "device_name", "device_type", "driver_config"],
@@ -200,7 +184,7 @@ mod tests {
                 Path::new(&directory),
                 &input,
                 &output,
-                &serde_json::to_value(DeviceCreateView(true))?,
+                &serde_json::to_value(edit_review())?,
             )?;
         }
         Ok(())
@@ -248,7 +232,8 @@ mod tests {
         let mut obsolete = request;
         obsolete["status"] = json!(1);
         assert!(serde_json::from_value::<DeviceUpdateRequest>(obsolete).is_err());
-        let (mut input, output) = schema::roots::<DeviceUpdateRequest, DeviceUpdateView>()?;
+        let (mut input, mut output) = schema::roots::<DeviceUpdateRequest, EditReviewView>()?;
+        output["title"] = json!("DeviceUpdateView");
         schema::allow_positional(
             &mut input,
             &[
@@ -261,8 +246,11 @@ mod tests {
             4,
         )?;
         if let Some(directory) = env::var_os("NG_GATEWAY_DEVICE_UPDATE_SCHEMA_OUTPUT") {
-            let response = serde_json::to_value(DeviceUpdateView(true))?;
-            assert_eq!(response, json!(true));
+            let response = serde_json::to_value(edit_review())?;
+            assert_eq!(
+                response["channels"][0]["expected"],
+                json!("9007199254740993")
+            );
             schema::write(Path::new(&directory), &input, &output, &response)?;
         }
         Ok(())

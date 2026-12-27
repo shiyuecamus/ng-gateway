@@ -23,6 +23,7 @@ pub(super) struct OriginalActionInfo {
     pub(super) command: String,
     #[serde(serialize_with = "parameters_wire")]
     pub(super) inputs: Parameters,
+    pub(super) target: Value,
 }
 /// SQLite consumes the installed parameter grammar; responses expose management field names.
 fn parameters_wire<S: Serializer>(inputs: &Parameters, serializer: S) -> Result<S::Ok, S::Error> {
@@ -37,7 +38,7 @@ pub(super) async fn one(db: &DatabaseConnection) -> TestResult<Result<OriginalAc
     let row = db
         .query_one_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
-            "SELECT id,device_id,name,command,inputs FROM action",
+            "SELECT id,device_id,name,command,inputs,target FROM action",
         ))
         .await?
         .ok_or("original action fixture absent")?;
@@ -126,7 +127,7 @@ pub(super) async fn page(db: &DatabaseConnection, params: &ActionPageRequest) ->
                 })
                 .collect();
             json!({"id": action.id, "device_id": action.device_id, "name": action.name,
-                   "command": action.command, "inputs": inputs})
+                   "command": action.command, "inputs": inputs,"target":action.target})
         })
         .collect();
     Ok(

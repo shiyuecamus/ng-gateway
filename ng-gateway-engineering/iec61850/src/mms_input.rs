@@ -18,7 +18,12 @@ pub fn compile(input: &ModelInput, context: &CompileContext<'_>) -> DriverResult
     context.check()?;
     let (
         ModelBounds::Mms { max_bytes },
-        Provenance::Mms {
+        Provenance::DraftMms {
+            configuration_epoch,
+            association_epoch,
+            ..
+        }
+        | Provenance::Mms {
             configuration_epoch,
             association_epoch,
             ..

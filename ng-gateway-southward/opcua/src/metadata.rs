@@ -24,6 +24,33 @@ pub(super) fn build_metadata() -> DriverSchemas {
 fn build_channel_nodes() -> Vec<Node> {
     vec![
         Node::Field(Box::new(Field {
+            path:"serverUri".into(),label:ui_text!(en="Server Application URI",zh="服务器应用 URI"),
+            data_type:UiDataType::String,default_value:None,order:Some(16),
+            ui:Some(UiProps{help:Some(ui_text!(en="Must match the selected application, independent of the network address.",zh="须与选中的服务器应用身份一致，与连接地址分别核对。")),..Default::default()}),
+            rules:None,when:None,
+        })),
+        Node::Field(Box::new(Field {
+            path:"samplingIntervalMs".into(),label:ui_text!(en="Requested sampling interval (ms)",zh="申请采样周期（毫秒）"),
+            data_type:UiDataType::Integer,default_value:Some(json!(OpcUaChannelConfig::default_interval())),order:Some(17),
+            ui:Some(UiProps{help:Some(ui_text!(en="Zero requests the fastest available rate. The server may revise it.",zh="0 表示请求最快可用频率。实际周期由服务器协商决定。")),..Default::default()}),
+            rules:Some(Rules{min:Some(RuleValue::WithMessage{value:0.0,message:None}),max:Some(RuleValue::WithMessage{value:86_400_000.0,message:None}),..Default::default()}),when:None,
+        })),
+        Node::Field(Box::new(Field {
+            path:"publishingIntervalMs".into(),label:ui_text!(en="Requested publishing interval (ms)",zh="申请发布周期（毫秒）"),
+            data_type:UiDataType::Integer,default_value:Some(json!(OpcUaChannelConfig::default_interval())),order:Some(18),ui:None,
+            rules:Some(Rules{min:Some(RuleValue::WithMessage{value:1.0,message:None}),max:Some(RuleValue::WithMessage{value:86_400_000.0,message:None}),..Default::default()}),when:None,
+        })),
+        Node::Field(Box::new(Field {
+            path:"monitoredQueueSize".into(),label:ui_text!(en="Requested data queue size",zh="申请监视项队列长度"),
+            data_type:UiDataType::Integer,default_value:Some(json!(OpcUaChannelConfig::default_queue())),order:Some(19),
+            ui:Some(UiProps{help:Some(ui_text!(en="A queue of one retains only the latest notification.",zh="队列长度为 1 时只保留最新通知。")),..Default::default()}),
+            rules:Some(Rules{min:Some(RuleValue::WithMessage{value:1.0,message:None}),max:Some(RuleValue::WithMessage{value:65535.0,message:None}),..Default::default()}),when:None,
+        })),
+        Node::Field(Box::new(Field {
+            path:"discardOldest".into(),label:ui_text!(en="Discard oldest on overflow",zh="队满时丢弃最早的通知"),
+            data_type:UiDataType::Boolean,default_value:Some(json!(OpcUaChannelConfig::default_discard())),order:Some(20),ui:None,rules:None,when:None,
+        })),
+        Node::Field(Box::new(Field {
             path: "maxPendingServiceRequests".into(),
             label: ui_text!(en = "Pending Service Limit", zh = "未完成普通服务请求数"),
             data_type: UiDataType::Integer,
@@ -125,7 +152,7 @@ fn build_channel_nodes() -> Vec<Node> {
                 }),
                 // Basic URL check (schema://host:port/path?)
                 pattern: Some(RuleValue::WithMessage {
-                    value: "^(opc.tcp|http|https)://.+$".to_string(),
+                    value: "^opc[.]tcp://.+$".to_string(),
                     message: Some(ui_text!(en = "Enter a valid URL", zh = "请输入有效的 URL")),
                 }),
                 ..Default::default()
@@ -171,105 +198,20 @@ fn build_channel_nodes() -> Vec<Node> {
         Node::Union(Union {
             order: Some(5),
             discriminator: "auth.kind".into(),
-            mapping: vec![
-                UnionCase {
-                    case_value: json!("anonymous"),
-                    children: vec![],
-                },
-                UnionCase {
-                    case_value: json!("userPassword"),
-                    children: vec![
-                        Node::Field(Box::new(Field {
-                            path: "auth.username".into(),
-                            label: ui_text!(en = "Username", zh = "用户名"),
-                            data_type: UiDataType::String,
-                            default_value: None,
-                            order: Some(1),
-                            ui: None,
-                            rules: Some(Rules {
-                                required: Some(RuleValue::WithMessage {
-                                    value: true,
-                                    message: None,
-                                }),
-                                ..Default::default()
-                            }),
-                            when: None,
-                        })),
-                        Node::Field(Box::new(Field {
-                            path: "auth.password".into(),
-                            label: ui_text!(en = "Password", zh = "密码"),
-                            data_type: UiDataType::String,
-                            default_value: None,
-                            order: Some(2),
-                            ui: None,
-                            rules: Some(Rules {
-                                required: Some(RuleValue::WithMessage {
-                                    value: true,
-                                    message: None,
-                                }),
-                                ..Default::default()
-                            }),
-                            when: None,
-                        })),
-                    ],
-                },
-                UnionCase {
-                    case_value: json!("issuedToken"),
-                    children: vec![Node::Field(Box::new(Field {
-                        path: "auth.token".into(),
-                        label: ui_text!(en = "Issued Token", zh = "颁发令牌"),
-                        data_type: UiDataType::String,
-                        default_value: None,
-                        order: Some(1),
-                        ui: None,
-                        rules: Some(Rules {
-                            required: Some(RuleValue::WithMessage {
-                                value: true,
-                                message: None,
-                            }),
-                            ..Default::default()
-                        }),
-                        when: None,
-                    }))],
-                },
-                UnionCase {
-                    case_value: json!("certificate"),
-                    children: vec![
-                        Node::Field(Box::new(Field {
-                            path: "auth.private_key".into(),
-                            label: ui_text!(en = "Private Key", zh = "私钥"),
-                            data_type: UiDataType::String,
-                            default_value: None,
-                            order: Some(1),
-                            ui: None,
-                            rules: Some(Rules {
-                                required: Some(RuleValue::WithMessage {
-                                    value: true,
-                                    message: None,
-                                }),
-                                ..Default::default()
-                            }),
-                            when: None,
-                        })),
-                        Node::Field(Box::new(Field {
-                            path: "auth.certificate".into(),
-                            label: ui_text!(en = "Certificate", zh = "证书"),
-                            data_type: UiDataType::String,
-                            default_value: None,
-                            order: Some(2),
-                            ui: None,
-                            rules: Some(Rules {
-                                required: Some(RuleValue::WithMessage {
-                                    value: true,
-                                    message: None,
-                                }),
-                                ..Default::default()
-                            }),
-                            when: None,
-                        })),
-                    ],
-                },
-            ],
+            mapping:["anonymous","userPassword","issuedToken","certificate"].into_iter().map(|kind|UnionCase{
+                case_value:json!(kind),
+                children:if kind=="anonymous"{Vec::new()}else{vec![Node::Field(Box::new(Field{
+                    path:"auth.credentialRef".into(),
+                    label:ui_text!(en="Local credential reference (SHA-256)",zh="本机凭据引用（SHA-256）"),
+                    data_type:UiDataType::String,default_value:None,order:Some(1),ui:None,
+                    rules:Some(Rules{
+                        required:Some(RuleValue::WithMessage{value:true,message:None}),
+                        pattern:Some(RuleValue::WithMessage{value:"^[0-9a-f]{64}$".into(),
+                            message:Some(ui_text!(en="Use a local reference, never enter a secret",zh="请使用本机引用，不要输入口令或密钥"))}),
+                        ..Default::default()
+                    }),when:None,
+                }))]},
+            }).collect(),
         }),
         // Security
         Node::Field(Box::new(Field {

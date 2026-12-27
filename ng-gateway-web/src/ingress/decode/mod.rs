@@ -216,6 +216,12 @@ pub(crate) fn copy_for_validation<T: Decode>(
 
 /// Implementations are closed over the original HTTP DTO declarations.
 pub(crate) trait Decode: Sized {
+    /// Scratch space is normally bounded by the complete JSON input. A source
+    /// envelope may exclude a separately admitted borrowed raw string token.
+    fn scratch_input(_: &ByteBudget, input: &[u8]) -> Result<usize, Failure> {
+        Ok(input.len())
+    }
+
     /// Keep the standard grammar while admitting each typed allocation first.
     fn decode<'de, D: Deserializer<'de>>(
         scope: &mut Scope,
@@ -446,8 +452,7 @@ pub(crate) fn from_slice<T: Decode>(
 ) -> Result<(T, ByteLease), Failure> {
     // The pinned slice parser's scratch and bounded diagnostic copies are working
     // storage, separate from every actual typed String/Vec/Box/native tree charge.
-    let working_bytes = input
-        .len()
+    let working_bytes = T::scratch_input(original, input)?
         .checked_mul(10)
         .and_then(|bytes| bytes.checked_add(4096))
         .ok_or(Failure::Capacity)?;
@@ -787,8 +792,11 @@ macro_rules! decode_json_read_element {
 
 macro_rules! decode_json_object {
     ($($ty:ident)::+, $deny:expr, { $( $variant:ident / $field:ident : $kind:ty => $wire:literal,
-        $read:ident, $map_default:expr, $sequence_default:expr );* $(;)? }) => {
+        $read:ident, $map_default:expr, $sequence_default:expr );* $(;)? } $(, scratch = $scratch:path)?) => {
         impl $crate::ingress::decode::Decode for $($ty)::+ {
+            $(fn scratch_input(original:&ByteBudget,input:&[u8])->Result<usize,Failure> {
+                $scratch(original,input)
+            })?
             fn decode<'de, D: serde::Deserializer<'de>>(
                 scope: &mut $crate::ingress::decode::Scope,
                 deserializer: D,
@@ -806,6 +814,7 @@ macro_rules! decode_json_object {
     };
 }
 
+mod commissioning;
 #[path = "types.rs"]
 mod types;
 

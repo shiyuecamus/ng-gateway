@@ -214,6 +214,10 @@ pub(super) fn build_metadata() -> DriverSchemas {
                     label: ui_text!(en = "Read observation", zh = "采集观测"),
                 },
                 EnumItem {
+                    key: json!("readWrite"),
+                    label: ui_text!(en = "Read and set a parameter", zh = "读取与参数设定"),
+                },
+                EnumItem {
                     key: json!("parameterWrite"),
                     label: ui_text!(en = "Parameter Write", zh = "参数写入"),
                 },
@@ -304,11 +308,57 @@ pub(super) fn build_metadata() -> DriverSchemas {
     if let Node::Field(reference) = &mut object_reference {
         reference.when = Some(vec![When {
             target: "kind".into(),
-            operator: Operator::Eq,
-            value: json!("gooseRead"),
+            operator: Operator::In,
+            value: json!(["gooseRead", "readWrite"]),
             effect: WhenEffect::IfNot,
         }]);
     }
+    let mut combined = vec![field(
+        "configuration.read.objectReference",
+        ui_text!(en = "Read object reference", zh = "读取对象引用"),
+        UiDataType::String,
+        None,
+    )];
+    combined.extend(read_fields.iter().cloned().map(|mut node| {
+        if let Node::Field(field) = &mut node {
+            field.path = field
+                .path
+                .replacen("configuration.", "configuration.read.", 1);
+        }
+        node
+    }));
+    combined.extend([
+        field(
+            "configuration.write.objectReference",
+            ui_text!(
+                en = "Confirmed scalar write reference",
+                zh = "已核实的标量写入引用"
+            ),
+            UiDataType::String,
+            None,
+        ),
+        field(
+            "configuration.write.functionalConstraint",
+            ui_text!(en = "Write functional constraint", zh = "写入功能约束"),
+            UiDataType::Enum {
+                items: vec![
+                    EnumItem {
+                        key: json!("SP"),
+                        label: ui_text!(en = "SP · Setpoint", zh = "SP · 设定值"),
+                    },
+                    EnumItem {
+                        key: json!("SV"),
+                        label: ui_text!(en = "SV · Substitution", zh = "SV · 替代值"),
+                    },
+                    EnumItem {
+                        key: json!("CF"),
+                        label: ui_text!(en = "CF · Configuration", zh = "CF · 配置"),
+                    },
+                ],
+            },
+            None,
+        ),
+    ]);
     let point = vec![
         purpose,
         object_reference,
@@ -361,6 +411,10 @@ pub(super) fn build_metadata() -> DriverSchemas {
                 UnionCase {
                     case_value: json!("read"),
                     children: read_fields,
+                },
+                UnionCase {
+                    case_value: json!("readWrite"),
+                    children: combined,
                 },
                 UnionCase {
                     case_value: json!("parameterWrite"),

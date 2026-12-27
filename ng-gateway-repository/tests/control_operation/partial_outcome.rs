@@ -1,4 +1,5 @@
 use super::*;
+use ng_gateway_domain::domain::control::feedback::Dispatch;
 use ng_gateway_test_support::sqlite;
 use serde_json::Value;
 
@@ -28,7 +29,7 @@ async fn protocol_partial_completion_and_late_native_zero_send_are_durable(
                 State::Registered,
                 None,
                 Phase::Action,
-                None,
+                Dispatch::default(),
                 &receiving,
             )
             .await?;
@@ -98,7 +99,7 @@ async fn protocol_partial_completion_and_late_native_zero_send_are_durable(
             State::Registered,
             None,
             Phase::ParameterWrite,
-            None,
+            Dispatch::default(),
             &receiving,
         )
         .await?;
@@ -161,7 +162,7 @@ async fn protocol_partial_completion_is_denied_by_domain_and_sql_without_its_bat
                 State::Registered,
                 None,
                 phase,
-                None,
+                Dispatch::default(),
                 &receiving,
             )
             .await?;
@@ -254,7 +255,7 @@ async fn normal_action_and_parameter_write_partial_results_release_all_definite_
                 State::Registered,
                 None,
                 phase,
-                None,
+                Dispatch::default(),
                 &receiving,
             )
             .await?;
@@ -290,7 +291,7 @@ async fn normal_action_and_parameter_write_partial_results_release_all_definite_
                 State::PartialServiceAccepted,
                 Some(phase),
                 phase,
-                None,
+                Dispatch::default(),
                 &receiving
             )
             .await
@@ -350,7 +351,7 @@ async fn enhanced_or_wrong_phase_partial_results_cannot_release_occupancy(
                 State::Registered,
                 None,
                 phase,
-                None,
+                Dispatch::default(),
                 &receiving,
             )
             .await?;
@@ -411,7 +412,7 @@ async fn missing_partial_evidence_is_rejected_and_uncertain_evidence_stays_unkno
             State::Registered,
             None,
             Phase::Action,
-            None,
+            Dispatch::default(),
             &receiving,
         )
         .await?;

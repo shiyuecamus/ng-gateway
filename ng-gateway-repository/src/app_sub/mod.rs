@@ -166,7 +166,7 @@ impl AppSubStore for AppSubRepository {
         receiving: Shared<DataLease>,
         deadline: Option<Instant>,
     ) -> NGResult<i32> {
-        Change::submit(&self.writer, change, receiving, deadline).await
+        Change::submit(&self.db, &self.writer, change, receiving, deadline).await
     }
 
     async fn find_by_app_id(&self, app_id: i32) -> NGResult<Option<AppSubInfo>> {

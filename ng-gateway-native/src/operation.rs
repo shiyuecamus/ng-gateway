@@ -11,6 +11,7 @@ use crate::{
     factory::FactoryError,
     northward_instance::{DeliveryQuote, NorthwardServices},
     plugin_identity::resident::ResidentImage,
+    revocation::RevocationProvider,
     sample_batch::PendingIngress,
     southward_control::{ControlAuthority, ControlRequest, ResolveBinding, StartControl},
     southward_instance::{SouthwardDeviceObjects, SouthwardServices, SouthwardTopology},
@@ -37,31 +38,36 @@ use ng_gateway_sdk::{
     capability::{Context as CapabilityContext, Reply as CapabilityReply},
     collection::{plan::CollectionPlan, CollectionContext, CollectionIdentity},
     control::ControlOutcome,
-    delivery::{DeliveryConfirmation, DeliveryFencing, DeliveryReceipt, DeliveryRequest},
+    delivery::{
+        output::{Recorder, MAX_FRAME},
+        DeliveryConfirmation, DeliveryFencing, DeliveryReceipt, DeliveryRequest,
+    },
     error::{DriverError, DriverResult},
     ffi::{
         abi::{
             NgByteSlice, NgCapabilityInvokeRequest, NgCollectionIdentity, NgCollectionPlanCacheKey,
-            NgCollectionPointSpec, NgControlBindingView, NgControlOrigin, NgDeadline,
-            NgDeliveryFencing, NgDeliveryReceipt, NgDriverModelIdentity, NgFactoryHandle,
-            NgNativeObject, NgNorthwardInstanceRequest, NgNorthwardOperationRequest,
-            NgOperationHandle, NgOperationInput, NgOperationKey, NgOperationOutcome,
-            NgOperationReceiver, NgOperationRequest, NgPointKey, NgRetainedContext,
-            NgSampleGeneration, NgSessionCapabilities, NgSouthwardCollectionPlan,
-            NgSouthwardCollectionRequest, NgSouthwardControlRequest, NgSouthwardInstanceRequest,
-            NgSouthwardMaterialRequest, NgSouthwardSchedule, NG_CAPABILITY_INVOKE,
-            NG_DELIVERY_APPLIED_LOCALLY, NG_DELIVERY_BROKER_ACKNOWLEDGED,
-            NG_DELIVERY_NOT_APPLICABLE, NG_DELIVERY_RECEIPT_SIZE, NG_DELIVERY_TRANSPORT_FLUSHED,
-            NG_FACTORY_CONVERT_CONFIG, NG_FACTORY_CREATE_NORTHWARD, NG_FACTORY_CREATE_SOUTHWARD,
-            NG_FACTORY_PREPARE_MATERIAL, NG_FACTORY_VALIDATE_TRANSITION,
-            NG_FACTORY_VERIFY_MATERIAL, NG_NORTHWARD_ENCODING_CANONICAL_BINARY, NG_NORTHWARD_START,
-            NG_NORTHWARD_STOP, NG_NORTHWARD_SUBMIT_DELIVERY, NG_NORTHWARD_WAIT_DELIVERY,
-            NG_OBJECT_CAPABILITY_REPLY, NG_OBJECT_COLLECTION_OUTCOME, NG_OBJECT_COLLECTION_PLAN,
-            NG_OBJECT_DELIVERY_TICKET, NG_OBJECT_DRIVER_DEVICE, NG_OBJECT_NONE,
-            NG_OBJECT_NORTHWARD_INSTANCE, NG_OBJECT_PLUGIN_CONFIG, NG_OBJECT_PREPARED_MATERIAL,
-            NG_OBJECT_SOUTHWARD_INSTANCE, NG_SAMPLE_ATTRIBUTE_BATCH, NG_SAMPLE_TELEMETRY_BATCH,
-            NG_SOUTHWARD_COLLECT, NG_SOUTHWARD_EXECUTE_CONTROL, NG_SOUTHWARD_START,
-            NG_SOUTHWARD_STOP, NG_STATUS_CANCELLED, NG_STATUS_CONFIGURATION,
+            NgCollectionPointSpec, NgCommissioningRequest, NgControlBindingView, NgControlOrigin,
+            NgDeadline, NgDeliveryFencing, NgDeliveryReceipt, NgDriverModelIdentity,
+            NgFactoryHandle, NgNativeObject, NgNorthwardInstanceRequest,
+            NgNorthwardOperationRequest, NgOperationHandle, NgOperationInput, NgOperationKey,
+            NgOperationOutcome, NgOperationReceiver, NgOperationRequest, NgPointKey,
+            NgReadExtension, NgRetainedContext, NgSampleGeneration, NgSessionCapabilities,
+            NgSouthwardCollectionPlan, NgSouthwardCollectionRequest, NgSouthwardControlRequest,
+            NgSouthwardDevice, NgSouthwardInstanceRequest, NgSouthwardMaterialRequest,
+            NgSouthwardSchedule, NG_CAPABILITY_INVOKE, NG_DELIVERY_APPLIED_LOCALLY,
+            NG_DELIVERY_BROKER_ACKNOWLEDGED, NG_DELIVERY_NOT_APPLICABLE, NG_DELIVERY_RECEIPT_SIZE,
+            NG_DELIVERY_TRANSPORT_FLUSHED, NG_FACTORY_COMMISSIONING_COMMAND,
+            NG_FACTORY_COMMISSIONING_SESSION, NG_FACTORY_CONVERT_CONFIG,
+            NG_FACTORY_CREATE_NORTHWARD, NG_FACTORY_CREATE_SOUTHWARD, NG_FACTORY_PREPARE_MATERIAL,
+            NG_FACTORY_VALIDATE_TRANSITION, NG_FACTORY_VERIFY_MATERIAL,
+            NG_NORTHWARD_ENCODING_CANONICAL_BINARY, NG_NORTHWARD_START, NG_NORTHWARD_STOP,
+            NG_NORTHWARD_SUBMIT_DELIVERY, NG_NORTHWARD_WAIT_DELIVERY, NG_OBJECT_CAPABILITY_REPLY,
+            NG_OBJECT_COLLECTION_OUTCOME, NG_OBJECT_COLLECTION_PLAN,
+            NG_OBJECT_COMMISSIONING_SESSION, NG_OBJECT_DELIVERY_TICKET, NG_OBJECT_DRIVER_DEVICE,
+            NG_OBJECT_NONE, NG_OBJECT_NORTHWARD_INSTANCE, NG_OBJECT_PLUGIN_CONFIG,
+            NG_OBJECT_PREPARED_MATERIAL, NG_OBJECT_SOUTHWARD_INSTANCE, NG_SAMPLE_ATTRIBUTE_BATCH,
+            NG_SAMPLE_TELEMETRY_BATCH, NG_SOUTHWARD_COLLECT, NG_SOUTHWARD_EXECUTE_CONTROL,
+            NG_SOUTHWARD_START, NG_SOUTHWARD_STOP, NG_STATUS_CANCELLED, NG_STATUS_CONFIGURATION,
             NG_STATUS_CONTROL_AUTHORITY_REVOKED, NG_STATUS_CONTROL_STATE,
             NG_STATUS_DELIVERY_PAYLOAD, NG_STATUS_DELIVERY_UNSENT_TOO_LARGE, NG_STATUS_EXPIRED,
             NG_STATUS_INVALID_BUFFER, NG_STATUS_OK, NG_STATUS_PLUGIN_FAILURE,
@@ -95,6 +101,18 @@ use std::{
 };
 use tokio::{runtime::Handle, time};
 use uuid::Uuid;
+
+/// Every callback must come from the same verified southward image.
+#[derive(Clone, Copy)]
+pub(crate) struct CommissioningCallbacks {
+    pub(crate) extend: unsafe extern "C" fn(NgNativeObject, NgReadExtension) -> u32,
+    pub(crate) features: unsafe extern "C" fn(NgFactoryHandle, *mut u64) -> u32,
+    pub(crate) start: unsafe extern "C" fn(
+        NgFactoryHandle,
+        NgCommissioningRequest,
+        *mut NgOperationHandle,
+    ) -> u32,
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct OperationCallbacks {
@@ -137,6 +155,7 @@ pub(crate) struct OperationCallbacks {
     pub(crate) start_control: Option<StartControl>,
     pub(crate) capability: CapabilityCallbacks,
     pub(crate) material: Option<MaterialCallbacks>,
+    pub(crate) commissioning: Option<CommissioningCallbacks>,
     pub(crate) run_northward: Option<
         unsafe extern "C" fn(
             NgNativeObject,
@@ -178,6 +197,50 @@ struct InstanceLifecycle<Services: 'static> {
     _services: Shared<Services>,
 }
 
+/// One stack frame with no ABI-visible Rust layout. No callback is retained.
+struct PublicationBoundary<F> {
+    action: Option<F>,
+    result: Option<Result<(), FactoryError>>,
+}
+
+impl<F: FnOnce() -> Result<(), FactoryError>> PublicationBoundary<F> {
+    fn request(
+        &mut self,
+        generation: u64,
+        expected: IngressGeneration,
+        channel: NgNativeObject,
+        devices: &[NgSouthwardDevice],
+    ) -> NgReadExtension {
+        NgReadExtension {
+            generation,
+            expected: expected.into(),
+            channel,
+            devices: devices.as_ptr(),
+            device_count: devices.len() as u64,
+            context: ptr::from_mut(self).cast(),
+            publish: Some(Self::commit),
+        }
+    }
+    unsafe extern "C" fn commit(context: *mut c_void) -> u32 {
+        // SAFETY: The sole synchronous caller retains the stack frame and lends it exclusively here.
+        let Some(boundary) = (unsafe { context.cast::<Self>().as_mut() }) else {
+            return NG_STATUS_INVALID_BUFFER;
+        };
+        let Some(action) = boundary.action.take() else {
+            return NG_STATUS_INVALID_BUFFER;
+        };
+        let result =
+            catch_unwind(AssertUnwindSafe(action)).unwrap_or(Err(FactoryError::InvalidOutput));
+        let code = if result.is_ok() {
+            NG_STATUS_OK
+        } else {
+            NG_STATUS_RESOURCE_RETIRED
+        };
+        boundary.result = Some(result);
+        code
+    }
+}
+
 struct SouthwardLifecycle {
     original: ByteBudget,
     callbacks: OperationCallbacks,
@@ -187,6 +250,7 @@ struct SouthwardLifecycle {
 
 struct TicketRoute {
     id: Uuid,
+    observer: Option<Recorder>,
     original: ByteBudget,
     callbacks: OperationCallbacks,
 }
@@ -252,6 +316,46 @@ impl NativeObject {
             handle: self.handle.as_ptr(),
             kind: self.kind,
             reserved: 0,
+        }
+    }
+
+    /// Synchronize a host state change with a driver's local read projection. Only the
+    /// original driver may call the provided closure, at most once, synchronously.
+    pub fn extend_southward_reads(
+        &self,
+        generation: u64,
+        expected: IngressGeneration,
+        topology: &SouthwardTopology,
+        publish: impl FnOnce() -> Result<(), FactoryError>,
+    ) -> Result<(), FactoryError> {
+        let native = self
+            .southward_lifecycle
+            .as_ref()
+            .ok_or(FactoryError::InvalidOutput)?;
+        let api = native
+            .callbacks
+            .commissioning
+            .ok_or(FactoryError::InvalidOutput)?;
+        topology
+            .validate_image(&self.image)
+            .map_err(FactoryError::Status)?;
+        let mut boundary = PublicationBoundary {
+            action: Some(publish),
+            result: None,
+        };
+        let code =
+            SouthwardDeviceObjects::with_table(&topology.devices, &native.original, |devices| {
+                let input =
+                    boundary.request(generation, expected, topology.channel.borrow(), devices);
+                // SAFETY: Inputs from the verified image and unaliased stack callback live through this call.
+                unsafe { (api.extend)(self.borrow(), input) }
+            })
+            .map_err(FactoryError::Status)?;
+        match (code, boundary.result) {
+            (NG_STATUS_OK, Some(Ok(()))) => Ok(()),
+            (_, Some(Err(error))) => Err(error),
+            (code, None) if code != NG_STATUS_OK => Err(FactoryError::Status(code)),
+            _ => Err(FactoryError::InvalidOutput),
         }
     }
 
@@ -570,6 +674,15 @@ impl Drop for NativeObject {
 }
 
 pub(crate) enum OperationInput {
+    Commissioning {
+        opcode: u32,
+        revocations: Option<Shared<RevocationProvider>>,
+        operand: Option<Shared<NativeObject>>,
+        bytes: Bytes,
+        deadline: Instant,
+        receiving: HostBudgetProvider,
+        max_response_bytes: usize,
+    },
     Convert {
         bytes: Bytes,
     },
@@ -619,6 +732,7 @@ pub(crate) enum OperationInput {
         response: CapabilityResponseProvider,
     },
     Deliver {
+        observer: Option<Recorder>,
         instance: Shared<NativeObject>,
         bytes: Bytes,
         id: Uuid,
@@ -668,6 +782,24 @@ impl Reception {
             release: Some(release),
         };
         let (operation, bytes, objects) = match &self.input {
+            OperationInput::Commissioning {
+                opcode,
+                operand,
+                bytes,
+                ..
+            } => (
+                *opcode,
+                NgByteSlice {
+                    data: bytes.as_ptr(),
+                    len: bytes.len() as u64,
+                },
+                [
+                    operand
+                        .as_ref()
+                        .map_or_else(NgNativeObject::absent, |value| value.borrow()),
+                    NgNativeObject::absent(),
+                ],
+            ),
             OperationInput::Convert { bytes } => (
                 NG_FACTORY_CONVERT_CONFIG,
                 NgByteSlice {
@@ -1135,6 +1267,7 @@ impl NativeOperation {
             instance.handle,
             key,
             OperationInput::Deliver {
+                observer: request.data.observer().cloned(),
                 instance,
                 bytes,
                 id: request.delivery_id,
@@ -1183,6 +1316,42 @@ impl NativeOperation {
             input,
             |reception, request, output| {
                 match (&reception.input, callbacks.create_northward) {
+                    (
+                        OperationInput::Commissioning {
+                            receiving,
+                            revocations,
+                            deadline,
+                            max_response_bytes,
+                            ..
+                        },
+                        _,
+                    ) => {
+                        let Some(api) = callbacks.commissioning else {
+                            return NG_STATUS_INVALID_BUFFER;
+                        };
+                        let floor = revocations.as_ref().map(|provider| provider.comparison());
+                        // SAFETY: The issuing factory, retained input and callbacks remain live
+                        // until native completion. The deadline is read synchronously at admission.
+                        let status = unsafe {
+                            (api.start)(
+                                factory.as_ptr(),
+                                NgCommissioningRequest {
+                                    operation: request,
+                                    revocations: floor.as_ref().map_or(ptr::null(), ptr::from_ref),
+                                    deadline: NgDeadline::borrow(Some(deadline)),
+                                    receiving: receiving.callbacks(),
+                                    max_response_bytes: *max_response_bytes as u64,
+                                },
+                                output,
+                            )
+                        };
+                        if status == NG_STATUS_OK {
+                            // A successful Open can retain this account for the lifetime of the
+                            // bounded passive queue or protocol session. Retire on its final release.
+                            receiving.retire_on_last_reference();
+                        }
+                        status
+                    }
                     (OperationInput::CreateNorthward { services, .. }, Some(create)) => {
                         // SAFETY: Verified callbacks belong to the retained image, and the app service bundle
                         // remains live through the input and receiving lease.
@@ -1360,6 +1529,11 @@ impl NativeOperation {
                                             payload_encoding: 0,
                                             reserved: 0,
                                             remaining_ns: None,
+                                            record_output: instance
+                                                .delivery
+                                                .as_ref()
+                                                .and_then(|route| route.observer.as_ref())
+                                                .map(|_| record_delivery_output as _),
                                         },
                                         output,
                                     )
@@ -1375,6 +1549,7 @@ impl NativeOperation {
                             fencing,
                             max_payload_bytes,
                             receiving,
+                            observer,
                             ..
                         },
                         _,
@@ -1403,6 +1578,9 @@ impl NativeOperation {
                                                 NG_NORTHWARD_ENCODING_CANONICAL_BINARY,
                                             reserved: 0,
                                             remaining_ns: Some(delivery_remaining_ns),
+                                            record_output: observer
+                                                .as_ref()
+                                                .map(|_| record_delivery_output as _),
                                         },
                                         output,
                                     )
@@ -1626,6 +1804,37 @@ fn native_control_error(status: u32, detail: Option<&[u8]>, receiving: &DataLeas
     }
 }
 
+/// The ticket, the waiting operation and the output bytes must all belong to this
+/// delivery. An output failure never asks the plugin to replay an acknowledged effect.
+unsafe extern "C" fn record_delivery_output(context: *mut c_void, raw: NgByteSlice) -> u32 {
+    // SAFETY: Wait retains the original Reception pointer until its last callback returns.
+    let Some(reception) = (unsafe { context.cast::<Reception>().as_ref() }) else {
+        return NG_STATUS_INVALID_BUFFER;
+    };
+    let OperationInput::WaitForDelivery { ticket, id } = &reception.input else {
+        return NG_STATUS_INVALID_BUFFER;
+    };
+    let Some(observer) = ticket
+        .delivery
+        .as_ref()
+        .filter(|route| route.id == *id)
+        .and_then(|route| route.observer.as_ref())
+    else {
+        return NG_STATUS_RESOURCE_RETIRED;
+    };
+    if raw.len == 0 || raw.len > MAX_FRAME as u64 || raw.data.is_null() {
+        observer.mark_gap();
+        return NG_STATUS_INVALID_BUFFER;
+    }
+    // SAFETY: The native callback borrows this exact initialized extent, bounded above by MAX_FRAME.
+    let bytes = unsafe { slice::from_raw_parts(raw.data, raw.len as usize) };
+    match catch_unwind(AssertUnwindSafe(|| observer.offer(bytes))) {
+        Ok(true) => NG_STATUS_OK,
+        Ok(false) => NG_STATUS_RESOURCE_LIMIT,
+        Err(_) => NG_STATUS_PLUGIN_FAILURE,
+    }
+}
+
 unsafe extern "C" fn delivery_remaining_ns(context: *mut c_void, output: *mut u64) -> u32 {
     // SAFETY: The callback caller retains its exact published input through this call.
     let Some(reception) = (unsafe { context.cast::<Reception>().as_ref() }) else {
@@ -1676,6 +1885,30 @@ unsafe fn receive(
             if empty_bytes =>
         {
             Some(handle)
+        }
+        (
+            OperationInput::Commissioning {
+                opcode: NG_FACTORY_COMMISSIONING_SESSION,
+                ..
+            },
+            NG_STATUS_OK,
+            NG_OBJECT_COMMISSIONING_SESSION,
+            Some(handle),
+        ) if empty_bytes => Some(handle),
+        (
+            OperationInput::Commissioning {
+                opcode: NG_FACTORY_COMMISSIONING_COMMAND,
+                max_response_bytes,
+                ..
+            },
+            NG_STATUS_OK,
+            NG_OBJECT_NONE,
+            None,
+        ) if length > 0 && length <= *max_response_bytes => None,
+        (OperationInput::Commissioning { .. }, code, NG_OBJECT_NONE, None)
+            if code != NG_STATUS_OK && length > 1024 =>
+        {
+            return Err(NG_STATUS_INVALID_BUFFER)
         }
         (OperationInput::ValidateTransition { .. }, NG_STATUS_OK, NG_OBJECT_NONE, None) => None,
         (
@@ -1770,6 +2003,12 @@ unsafe fn receive(
         let data = unsafe { slice::from_raw_parts(outcome.bytes.data, length) };
         Shared::try_from_slice(&reception.original, data).ok()
     };
+    if has_diagnostic
+        && detail.is_none()
+        && matches!(reception.input, OperationInput::Commissioning { .. })
+    {
+        return Err(NG_STATUS_RESOURCE_LIMIT);
+    }
     let object = expected
         .map(|handle| {
             // The constructor is called only after the host control is physically admitted.
@@ -1787,8 +2026,9 @@ unsafe fn receive(
                     _ => None,
                 },
                 delivery: match &reception.input {
-                    OperationInput::Deliver { id, .. } => Some(TicketRoute {
+                    OperationInput::Deliver { id, observer, .. } => Some(TicketRoute {
                         id: *id,
+                        observer: observer.clone(),
                         original: reception.original.clone(),
                         callbacks: reception.callbacks,
                     }),
@@ -1995,6 +2235,7 @@ mod reception_cases {
                 body: no_body,
             },
             material: None,
+            commissioning: None,
             run_northward: None,
         }
     }
@@ -2062,7 +2303,7 @@ mod reception_cases {
                 max_image_bytes: 16 * 1024 * 1024,
                 max_concurrent_loads: 1,
             },
-            &native_budget::original(),
+            &ng_gateway_runtime::execution::ProcessMemory::from(native_budget::original()),
             Default::default(),
             &RuntimePaths::capture(".").expect("absolute test installation root"),
         )?;

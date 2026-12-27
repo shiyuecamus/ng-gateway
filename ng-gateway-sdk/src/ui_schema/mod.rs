@@ -128,7 +128,7 @@ impl DriverSchemas {
         R: IoRead + IoSeek,
         F: FnMut() -> Result<(), DriverError>,
     {
-        workbook::preflight(&mut reader, limits, &mut check)?;
+        workbook::preflight(&mut reader, limits, workbook::Purpose::Template, &mut check)?;
         let mut workbook = Xlsx::new(reader)
             .map_err(|error| DriverError::ExecutionError(format!("xlsx open: {error}")))?;
         let metadata = TemplateMetadata::try_from(&mut workbook)?;

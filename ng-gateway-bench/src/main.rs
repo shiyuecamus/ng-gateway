@@ -14,7 +14,7 @@ mod stats;
 
 use anyhow::{anyhow, Context, Error as AnyhowError, Result as AnyhowResult};
 use clap::{Parser, ValueEnum};
-use control_api::ControlApi;
+use control_api::{ControlApi, Target};
 use metrics::{sample_for, MetricsSummary};
 use ng_gateway_sdk::northward::NorthwardData;
 use protocol::ChannelRuntime;
@@ -140,9 +140,9 @@ struct Cli {
     /// Password for gateway API login.
     #[arg(long)]
     api_password: Option<String>,
-    /// Exact persisted point IDs, repeated or comma-separated; no synthetic device/key mapping.
-    #[arg(long = "control-point-id", value_delimiter = ',')]
-    control_point_ids: Vec<i32>,
+    /// Exact reviewed channel/device/point@revision tuples, repeated or comma-separated.
+    #[arg(long = "control-target", value_delimiter = ',')]
+    control_targets: Vec<Target>,
     /// Explicit JSON value sent to each named point, converted by the host's real point type.
     #[arg(long)]
     control_value_json: Option<String>,
@@ -532,13 +532,17 @@ fn count_point_values(list: &[NorthwardData]) -> usize {
 
 /// Validate the complete caller intent before opening any driver or HTTP connection.
 fn validate_control_args(cli: &Cli) -> AnyhowResult<()> {
-    if cli.control_point_ids.is_empty()
-        || cli.control_point_ids.iter().any(|id| *id <= 0)
-        || cli.control_point_ids.iter().collect::<BTreeSet<_>>().len()
-            != cli.control_point_ids.len()
+    if cli.control_targets.is_empty()
+        || cli
+            .control_targets
+            .iter()
+            .map(|t| t.point)
+            .collect::<BTreeSet<_>>()
+            .len()
+            != cli.control_targets.len()
     {
         return Err(anyhow!(
-            "--control-point-id requires distinct positive persisted point IDs"
+            "--control-target requires distinct persisted point IDs bound to a reviewed revision"
         ));
     }
     let value = cli
@@ -553,6 +557,7 @@ fn validate_control_args(cli: &Cli) -> AnyhowResult<()> {
     serde_json::from_str::<Value>(value).context("invalid control JSON value")?;
     if cli.control_iterations == 0
         || cli.control_timeout_ms == 0
+        || u32::try_from(cli.control_timeout_ms).is_err()
         || cli.control_poll_ms == 0
         || cli.control_observe_timeout_ms <= cli.control_timeout_ms
         || cli.control_poll_ms > cli.control_observe_timeout_ms
@@ -577,10 +582,10 @@ async fn run_api_downlink_phase(api: &ControlApi, cli: &Cli) -> AnyhowResult<Dow
     let mut outcomes = DurationStats::default();
     let mut states = BTreeMap::<String, u64>::new();
     for index in 0..cli.control_iterations {
-        let point_id = cli.control_point_ids[index % cli.control_point_ids.len()];
+        let target = cli.control_targets[index % cli.control_targets.len()];
         let observation = api
             .measure(
-                point_id,
+                target,
                 &value,
                 Duration::from_millis(cli.control_timeout_ms),
                 Duration::from_millis(cli.control_observe_timeout_ms),
@@ -606,12 +611,12 @@ async fn run_api_downlink_phase(api: &ControlApi, cli: &Cli) -> AnyhowResult<Dow
         };
         *states.entry(label).or_default() += 1;
         if let Some(error) = observation.error {
-            tracing::warn!(point_id, operation_id=?observation.operation_id,
+            tracing::warn!(point_id=target.point, operation_id=?observation.operation_id,
                 idempotency_key=%observation.idempotency_key, %error, "Control outcome was not confirmed");
         }
     }
     Ok(DownlinkStats {
-        point_count: cli.control_point_ids.len(),
+        point_count: cli.control_targets.len(),
         iterations: cli.control_iterations as u64,
         states,
         admission,
@@ -820,19 +825,42 @@ mod tests {
             "bench",
             "--scenario",
             "8",
-            "--control-point-id",
-            "17,81",
+            "--control-target",
+            "1/7/17@1,2/9/81@9007199254740993",
             "--control-value-json",
             "true",
         ])?;
         validate_control_args(&valid)?;
-        assert_eq!(valid.control_point_ids, vec![17, 81]);
+        assert_eq!(
+            valid.control_targets,
+            vec!["1/7/17@1".parse()?, "2/9/81@9007199254740993".parse()?]
+        );
+        for rejected in [
+            "17",
+            "01/7/17@1",
+            "1/7/17@0",
+            "1/0/17@1",
+            "1/7/17@9223372036854775808",
+            "1/7/17@9.0",
+        ] {
+            assert!(Cli::try_parse_from([
+                "bench",
+                "--scenario",
+                "7",
+                "--control-target",
+                rejected
+            ])
+            .is_err());
+        }
+        assert!(
+            Cli::try_parse_from(["bench", "--scenario", "7", "--control-point-id", "17"]).is_err()
+        );
         let duplicate = Cli::try_parse_from([
             "bench",
             "--scenario",
             "8",
-            "--control-point-id",
-            "17,17",
+            "--control-target",
+            "1/7/17@1,2/9/17@2",
             "--control-value-json",
             "true",
         ])?;

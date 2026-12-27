@@ -1,7 +1,9 @@
 //! Action page request and response roots.
 
 use super::query::{self, PageQueryError, SortDirection};
-use ng_gateway_models::{query::PageWindow, value::data_type::DataType};
+use ng_gateway_models::{
+    control::method::ActionTarget, query::PageWindow, value::data_type::DataType,
+};
 use serde::{Deserialize, Serialize};
 use serde_aux::prelude::deserialize_option_number_from_string;
 use serde_json::Value;
@@ -87,6 +89,9 @@ pub struct ActionDetailView {
     pub command: String,
     /// Persisted input parameters in declaration order.
     pub inputs: Vec<ActionParameter>,
+    /// Exact target carried separately from parameter-bound write addresses.
+    #[cfg_attr(test, schemars(schema_with = "super::schema::action_target"))]
+    pub target: ActionTarget,
 }
 
 /// Path to a configured action.
@@ -132,17 +137,10 @@ pub struct ActionCreateRequest {
     pub command: String,
     /// Complete configured input parameters in their declared order.
     pub inputs: Vec<ActionParameter>,
+    /// Exact target carried separately from parameter-bound write addresses.
+    #[cfg_attr(test, schemars(schema_with = "super::schema::action_target"))]
+    pub target: ActionTarget,
 }
-
-/// Acknowledgment after the action configuration commits.
-#[derive(Serialize)]
-#[cfg_attr(
-    test,
-    derive(schemars::JsonSchema),
-    schemars(rename = "ActionCreateView")
-)]
-#[serde(transparent)]
-pub struct ActionCreateView(pub bool);
 
 /// Update the action configuration and ordered parameters.
 #[derive(Debug, Deserialize, Validate)]
@@ -159,17 +157,10 @@ pub struct ActionUpdateRequest {
     pub command: String,
     /// Complete configured input parameters in their declared order.
     pub inputs: Vec<ActionParameter>,
+    /// Exact target carried separately from parameter-bound write addresses.
+    #[cfg_attr(test, schemars(schema_with = "super::schema::action_target"))]
+    pub target: ActionTarget,
 }
-
-/// Acknowledgment after the action configuration commits.
-#[derive(Serialize)]
-#[cfg_attr(
-    test,
-    derive(schemars::JsonSchema),
-    schemars(rename = "ActionUpdateView")
-)]
-#[serde(transparent)]
-pub struct ActionUpdateView(pub bool);
 
 /// The `data` payload of a successful action page response.
 #[derive(Debug, Serialize)]
@@ -192,11 +183,14 @@ pub struct ActionPageView {
 #[cfg(test)]
 mod tests {
     use super::{
-        ActionCreateRequest, ActionCreateView, ActionDetailRequest, ActionDetailView,
-        ActionListRequest, ActionListView, ActionPageRequest, ActionPageView, ActionParameter,
-        ActionUpdateRequest, ActionUpdateView, DataType, SortDirection,
+        ActionCreateRequest, ActionDetailRequest, ActionDetailView, ActionListRequest,
+        ActionListView, ActionPageRequest, ActionPageView, ActionParameter, ActionUpdateRequest,
+        DataType, SortDirection,
     };
-    use crate::management::schema;
+    use crate::management::{
+        commissioning::{wire::edit_review, EditReviewView},
+        schema,
+    };
     use serde_json::json;
     use std::{env, error::Error, path::Path};
 
@@ -206,6 +200,7 @@ mod tests {
             device_id: 42,
             name: "Set threshold".into(),
             command: "set".into(),
+            target: super::ActionTarget::Parameters,
             inputs: vec![ActionParameter {
                 name: "Threshold".into(),
                 key: "threshold".into(),
@@ -224,8 +219,9 @@ mod tests {
     }
     #[test]
     fn action_create_schema_and_wire_match() -> Result<(), Box<dyn Error>> {
-        let (mut input, output) = schema::roots::<ActionCreateRequest, ActionCreateView>()?;
-        let fields = ["device_id", "name", "command", "inputs"];
+        let (mut input, mut output) = schema::roots::<ActionCreateRequest, EditReviewView>()?;
+        output["title"] = json!("ActionCreateView");
+        let fields = ["device_id", "name", "command", "inputs", "target"];
         schema::allow_positional(&mut input, &fields, fields.len())?;
         let parameters = [
             "name",
@@ -260,15 +256,16 @@ mod tests {
                 Path::new(&dir),
                 &input,
                 &output,
-                &serde_json::to_value(ActionCreateView(true))?,
+                &serde_json::to_value(edit_review())?,
             )?;
         }
         Ok(())
     }
     #[test]
     fn action_update_schema_and_wire_match() -> Result<(), Box<dyn Error>> {
-        let (mut input, output) = schema::roots::<ActionUpdateRequest, ActionUpdateView>()?;
-        let fields = ["id", "device_id", "name", "command", "inputs"];
+        let (mut input, mut output) = schema::roots::<ActionUpdateRequest, EditReviewView>()?;
+        output["title"] = json!("ActionUpdateView");
+        let fields = ["id", "device_id", "name", "command", "inputs", "target"];
         schema::allow_positional(&mut input, &fields, fields.len())?;
         let parameters = [
             "name",
@@ -299,7 +296,7 @@ mod tests {
                 Path::new(&dir),
                 &input,
                 &output,
-                &serde_json::to_value(ActionUpdateView(true))?,
+                &serde_json::to_value(edit_review())?,
             )?;
         }
         Ok(())

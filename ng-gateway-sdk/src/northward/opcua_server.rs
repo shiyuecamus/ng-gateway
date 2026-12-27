@@ -36,6 +36,7 @@ pub const CAPABILITY_PUBLIC_CERTIFICATE_BOOT: &str =
 
 /// Registered native observations; exports keep protocol derivations inside this plugin.
 pub const CAPABILITIES: &[Definition] = &[
+    crate::delivery::readback::Sink::Opcua.definition(),
     Definition {
         id: CAPABILITY_PUBLIC_CERTIFICATE_BOOT,
         permission_scope: "northward-app:read",

@@ -22,7 +22,7 @@ workspace = true
 [dependencies.ng-gateway-domain]
 workspace = true
 [dependencies.ng-gateway-sdk]
-version = "=0.5.0"
+version = "=0.6.0"
 [dependencies.ng-gateway-utils]
 workspace = true
 

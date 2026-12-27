@@ -1,13 +1,11 @@
 //! The management representation of a current field observation.
 
-#[cfg(test)]
-use crate::management::schema;
+use crate::management::sample::{OriginView, RawQualityView, SourceQualityView};
 use chrono::{DateTime, Utc};
 use ng_gateway_models::{
     sample::{
         time::{DataTimestamp, ProtocolTimestamp, SourceTimeStatus},
-        Freshness, PointSample, QualityValidity, RawQuality, SampleOrigin, SampleUpdateKind,
-        SourceQuality, TimeQuality,
+        Freshness, PointSample, QualityValidity, SampleUpdateKind, TimeQuality,
     },
     value::{data_type::DataType, NGValue},
 };
@@ -87,43 +85,6 @@ pub(super) fn serialize_current<S: Serializer>(
 
 #[derive(Serialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
-struct RawQualityView<'a> {
-    protocol: &'a str,
-    bytes: &'a [u8],
-    bit_len: u16,
-}
-
-impl<'a> From<&'a RawQuality> for RawQualityView<'a> {
-    fn from(quality: &'a RawQuality) -> Self {
-        Self {
-            protocol: &quality.protocol,
-            bytes: &quality.bytes,
-            bit_len: quality.bit_len,
-        }
-    }
-}
-
-#[derive(Serialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
-struct SourceQualityView<'a> {
-    #[cfg_attr(test, schemars(with = "String"))]
-    validity: QualityValidity,
-    raw: Option<RawQualityView<'a>>,
-    test: Option<bool>,
-}
-
-impl<'a> From<&'a SourceQuality> for SourceQualityView<'a> {
-    fn from(quality: &'a SourceQuality) -> Self {
-        Self {
-            validity: quality.validity,
-            raw: quality.raw.as_ref().map(RawQualityView::from),
-            test: quality.test,
-        }
-    }
-}
-
-#[derive(Serialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
 struct TimeQualityView<'a> {
     #[cfg_attr(test, schemars(with = "String"))]
     validity: QualityValidity,
@@ -147,33 +108,6 @@ impl<'a> From<&'a TimeQuality> for TimeQualityView<'a> {
             substituted: quality.substituted,
             accuracy: quality.accuracy,
             raw: quality.raw.as_ref().map(RawQualityView::from),
-        }
-    }
-}
-
-#[serde_as]
-#[derive(Serialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
-struct OriginView<'a> {
-    source_id: Option<&'a str>,
-    #[serde_as(as = "Option<DisplayFromStr>")]
-    #[cfg_attr(test, schemars(with = "Option<DecimalSchema>"))]
-    config_epoch: Option<u64>,
-    #[serde_as(as = "Option<DisplayFromStr>")]
-    #[cfg_attr(test, schemars(with = "Option<DecimalSchema>"))]
-    session_epoch: Option<u64>,
-    #[serde_as(as = "Option<DisplayFromStr>")]
-    #[cfg_attr(test, schemars(with = "Option<DecimalSchema>"))]
-    source_epoch: Option<u64>,
-}
-
-impl<'a> From<&'a SampleOrigin> for OriginView<'a> {
-    fn from(origin: &'a SampleOrigin) -> Self {
-        Self {
-            source_id: origin.source_id.as_deref(),
-            config_epoch: origin.config_epoch,
-            session_epoch: origin.session_epoch,
-            source_epoch: origin.source_epoch,
         }
     }
 }
@@ -210,20 +144,6 @@ fn serialize_value<S: Serializer>(
         _ => return value.serialize(serializer),
     };
     ObservedFloat { ieee754_bits: bits }.serialize(serializer)
-}
-
-#[cfg(test)]
-struct DecimalSchema;
-
-#[cfg(test)]
-impl JsonSchema for DecimalSchema {
-    fn schema_name() -> Cow<'static, str> {
-        "UnsignedDecimal".into()
-    }
-
-    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        schema::count_schema(generator)
-    }
 }
 
 #[cfg(test)]

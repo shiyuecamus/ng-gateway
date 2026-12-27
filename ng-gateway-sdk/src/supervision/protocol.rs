@@ -13,6 +13,7 @@ use crate::{
     capability::{Context as CapabilityContext, Definition, Reply},
     error::{DriverError, DriverResult, NorthwardError, NorthwardResult},
     southward::{
+        commissioning,
         concurrency::CollectorConcurrencyProfile,
         preparation::{Context, Resources},
         RuntimeChannel,
@@ -208,6 +209,27 @@ pub trait Connector: Send + Sync + 'static {
     ) -> NorthwardResult<Reply> {
         Err(NorthwardError::CapabilityNotSupported {
             capability_id: capability_id.to_string(),
+        })
+    }
+
+    /// Pure commissioning capabilities of this protocol family.
+    fn commissioning_features() -> commissioning::Features
+    where
+        Self: Sized,
+    {
+        commissioning::Features::NONE
+    }
+
+    /// Parse only the approved isolated target. Open follows successful host acceptance.
+    fn prepare_isolated(
+        _: commissioning::IsolatedTarget,
+        _: &commissioning::Context,
+    ) -> DriverResult<Arc<dyn commissioning::Session>>
+    where
+        Self: Sized,
+    {
+        Err(DriverError::CapabilityNotSupported {
+            capability_id: "commissioning.isolated".into(),
         })
     }
 

@@ -33,6 +33,25 @@ use ng_gateway_sdk::{
 };
 use std::{error::Error as StdError, sync::atomic::AtomicUsize, time::Instant as StdTimeInstant};
 
+#[test]
+fn coalesced_contention_retains_one_identity_or_a_complete_sweep() {
+    let request = ContendedDevice::default();
+    assert!(!request.pending());
+    request.request(20);
+    request.request(20);
+    assert_eq!(request.take(), Some(RepairRequest::Device(20)));
+    assert!(!request.pending());
+
+    request.request(21);
+    request.request(20);
+    request.request(21);
+    assert!(request.pending());
+    assert_eq!(request.take(), Some(RepairRequest::Sweep));
+    assert_eq!(request.take(), None);
+    request.request(20);
+    assert_eq!(request.take(), Some(RepairRequest::Device(20)));
+}
+
 struct Submitted {
     request: DeliveryRequest,
     completion: DeliveryCompletion,
@@ -102,7 +121,8 @@ impl Plugin for TicketPlugin {
         self.state.subscribe()
     }
     async fn submit_delivery(&self, request: DeliveryRequest) -> NorthwardResult<DeliveryTicket> {
-        let (ticket, completion) = DeliveryTicket::pair(request.delivery_id);
+        let (ticket, completion) =
+            DeliveryTicket::pair(request.delivery_id, request.data.observer().cloned());
         self.submitted
             .send(Submitted {
                 request,
@@ -336,6 +356,26 @@ async fn snapshots_notifications_lifecycle_and_rpc_do_not_block_each_other() -> 
     actor.stop(None).await?;
     assert!(actor.tasks.lock().await.is_empty());
     assert_eq!(actor.state(), AppActorState::Stopped);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_contended_queue_ledger_has_no_observation_until_the_same_owner_is_visible(
+) -> NGResult<()> {
+    let (actor, _deliveries, _state) = fixture(HostBudget::try_new(2 * 1024 * 1024)?)?;
+    assert!(actor.queue_quota_snapshot().is_none());
+    actor.start().await?;
+    let before = actor.queue_quota_snapshot().ok_or(NGError::DataAdmission)?;
+    {
+        let _recording = actor.buffer_queue.ledger.lock().map_err(|_| poisoned())?;
+        assert!(actor.queue_quota_snapshot().is_none());
+    }
+    let after = actor.queue_quota_snapshot().ok_or(NGError::DataAdmission)?;
+    assert_eq!(before.owner_id, after.owner_id);
+    assert_eq!(before.configuration_revision, after.configuration_revision);
+    assert!(after.accepting && after.connected);
+    actor.stop(None).await?;
+    assert!(actor.queue_quota_snapshot().is_none());
     Ok(())
 }
 

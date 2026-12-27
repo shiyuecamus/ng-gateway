@@ -5,9 +5,14 @@ use super::{
         AssetInfoView, AssetPreviewView, AssetSourceView, CaptureDeclarations, NsdIdentityView,
         ServerPreviewView, XmlEncodingView,
     },
-    request::{AssetPreviewQuery, AssetUploadRequest, CaptureRequest},
+    request::{AssetPreviewQuery, AssetUploadRequest},
 };
-use crate::management::{channel::Sha256Digest, connection::DecimalU64, schema};
+use crate::management::{
+    channel::Sha256Digest,
+    commissioning::{TaskOperation, TaskView},
+    connection::DecimalU64,
+    schema,
+};
 use chrono::DateTime;
 use serde_json::json;
 use std::{env, error::Error, path::Path};
@@ -25,20 +30,70 @@ fn asset(source: AssetSourceView<'_>) -> AssetInfoView<'_> {
 
 #[test]
 fn capture_matches_wire() -> Result<(), Box<dyn Error>> {
-    let input: CaptureRequest<DecimalU64> = serde_json::from_value(json!({
-        "channel_id": 3, "configuration_revision": "9223372036854775807",
-        "domains": ["IEDLD0", "IED_LD1"],
-    }))?;
-    assert_eq!(input.configuration_revision.0, i64::MAX as u64);
+    let id = Uuid::from_u128(7);
+    let body = json!({"draft_id":id,"expected_draft_rev":"9223372036854775807","operation":"mms","domains":["IEDLD0","IED_LD1"]});
+    let input: TaskOperation = serde_json::from_value(body.clone())?;
+    assert_eq!(input.expected_draft_rev.0, i64::MAX as u64);
     assert_eq!(input.domains, ["IEDLD0", "IED_LD1"]);
-    for changed in [
-        json!({"channelId":3,"configurationRevision":"1","domains":["IEDLD0"]}),
-        json!({"channel_id":3,"configuration_revision":"1","domains":[]}),
-        json!({"channel_id":3,"configuration_revision":"1","domains":["IED/LD0"]}),
-        json!({"channel_id":3,"configuration_revision":"1","domains":["IEDLD0"],"observed":{}}),
-    ] {
-        assert!(serde_json::from_value::<CaptureRequest<DecimalU64>>(changed).is_err());
+    for bad in [json!([]), json!(["IED/LD0"]), json!(vec!["LD"; 257])] {
+        let mut invalid = body.clone();
+        invalid["domains"] = bad;
+        assert!(serde_json::from_value::<TaskOperation>(invalid).is_err());
     }
+    for field in [
+        "observed",
+        "configuration_revision",
+        "channel_id",
+        "request",
+        "service",
+    ] {
+        let mut invalid = body.clone();
+        invalid[field] = json!("invalid");
+        assert!(serde_json::from_value::<TaskOperation>(invalid).is_err());
+    }
+    let task = TaskView {
+        task_id: Uuid::from_u128(9),
+        draft_id: id,
+        draft_rev: DecimalU64(8),
+        phase: "reading".into(),
+        generation: Some("9007199254740993".into()),
+        expires_ms: DecimalU64(1798200000000),
+        entries: 1,
+        gaps: 0,
+        source_id: None,
+        detail: None,
+        problem: None,
+        browsed: false,
+        services: true,
+        directory: false,
+        interrogation: false,
+        mms: true,
+    };
+    let view = serde_json::to_value(task)?;
+    let (mut input, mut output) = schema::roots::<TaskOperation, TaskView>()?;
+    schema::allow_positional(
+        &mut input,
+        &[
+            "draft_id",
+            "expected_draft_rev",
+            "operation",
+            "parent",
+            "ca",
+            "qualifier",
+            "domains",
+        ],
+        6,
+    )?;
+    input["title"] = json!("CommissioningOperationRequest");
+    output["title"] = json!("CommissioningOperationView");
+    if let Some(path) = env::var_os("NG_GATEWAY_COMMISSIONING_OPERATION_SCHEMA_OUTPUT") {
+        schema::write(Path::new(&path), &input, &output, &view)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn capture_provenance_is_independent_of_the_acquisition_command() -> Result<(), Box<dyn Error>> {
     let now = DateTime::UNIX_EPOCH;
     let view = serde_json::to_value(asset(AssetSourceView::Mms {
         channel_id: 3,
@@ -57,17 +112,23 @@ fn capture_matches_wire() -> Result<(), Box<dyn Error>> {
         "9223372036854775807"
     );
     assert_eq!(view["source"]["association_epoch"], u64::MAX.to_string());
-    let (mut input, mut output) = schema::roots::<CaptureRequest<DecimalU64>, AssetInfoView<'_>>()?;
-    schema::allow_positional(
-        &mut input,
-        &["channel_id", "configuration_revision", "domains"],
-        3,
-    )?;
-    input["title"] = json!("EngineeringCaptureRequest");
-    output["title"] = json!("EngineeringCaptureView");
-    if let Some(path) = env::var_os("NG_GATEWAY_ENGINEERING_CAPTURE_SCHEMA_OUTPUT") {
-        schema::write(Path::new(&path), &input, &output, &view)?;
-    }
+
+    let draft = serde_json::to_value(asset(AssetSourceView::DraftMms {
+        draft_id: Uuid::from_u128(9),
+        draft_revision: DecimalU64(7),
+        endpoint: "127.0.0.1:1102".into(),
+        driver_sha256: Sha256Digest([7; 32]),
+        capture_id: Uuid::from_u128(8),
+        configuration_epoch: "7",
+        association_epoch: "11",
+        started_at: now,
+        completed_at: now,
+    }))?;
+    assert_eq!(draft["source"]["kind"], "draft_mms");
+    assert!(
+        draft["source"].get("channel_id").is_none()
+            && draft["source"].get("declarations").is_none()
+    );
     Ok(())
 }
 

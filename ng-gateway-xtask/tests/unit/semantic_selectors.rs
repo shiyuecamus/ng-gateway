@@ -121,11 +121,14 @@ fn deliverable_inputs_cover_the_full_static_and_native_registries() -> AnyhowRes
         );
     }
     for (suite, expected) in [
-        (Suite::Foundation, 55),
+        (
+            Suite::Foundation,
+            55 + crate::architecture::resource_policy::mailbox_cases(&root)?.len(),
+        ),
         (Suite::Lifecycle, 68),
         (Suite::Collection, 57),
         (Suite::Delivery, 52),
-        (Suite::Contracts, 107),
+        (Suite::Contracts, cases::REQUIRED_CONTRACTS),
         (Suite::Schema, 9),
     ] {
         assert_eq!(cases::checked(suite)?.len(), expected);

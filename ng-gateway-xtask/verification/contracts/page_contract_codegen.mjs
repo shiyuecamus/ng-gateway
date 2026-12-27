@@ -26,11 +26,33 @@ const rootName = new Map([
   ['system-logs', 'SystemLogs'], ['system-log-cleanup', 'SystemLogCleanup'],
   ['system-log-download', 'SystemLogDownload'],
   ['ws-monitor', 'WsMonitor'], ['ws-metrics', 'WsMetrics'], ['network', 'Network'],
-  ['engineering-capture', 'EngineeringCapture'], ['engineering-commit', 'EngineeringCommit'],
+  ['commissioning-operation', 'CommissioningOperation'], ['engineering-commit', 'EngineeringCommit'],
   ['engineering-mapping', 'EngineeringMapping'],
   ['engineering-publication', 'EngineeringPublication'],
-  ['engineering-publish', 'EngineeringPublish'],
+  ['control-submit','ControlSubmit'],
+  ['commissioning-options', 'CommissioningOptions'],
+  ['commissioning-create', 'CommissioningCreate'],
+  ['commissioning-list', 'CommissioningList'],
+  ['commissioning-draft', 'CommissioningDraft'],
+  ['commissioning-update', 'CommissioningUpdate'],
+  ['commissioning-workbook', 'CommissioningWorkbook'],
+  ['commissioning-comparison', 'CommissioningComparison'],
+  ['commissioning-inventory', 'CommissioningInventory'],
+  ['commissioning-versions', 'CommissioningVersions'],
+  ['commissioning-edit', 'CommissioningEdit'],
+  ['commissioning-source', 'CommissioningSource'],
+  ['commissioning-entries', 'CommissioningEntries'],
+  ['commissioning-select', 'CommissioningSelect'],
+  ['commissioning-start', 'CommissioningStart'],
+  ['commissioning-review', 'CommissioningReview'],
+  ['commissioning-change', 'CommissioningChange'],
+  ['commissioning-grant', 'CommissioningGrant'],
+  ['commissioning-access', 'CommissioningAccess'],
+  ['commissioning-recheck', 'CommissioningRecheck'],
+  ['commissioning-verification', 'CommissioningVerification'],
+  ['commissioning-inspect', 'CommissioningInspect'],
   ['engineering-contract', 'EngineeringContract'],
+  ['engineering-worksheet', 'EngineeringWorksheet'],
   ['engineering-preview', 'EngineeringPreview'], ['engineering-browse', 'EngineeringBrowse'], ['engineering-compare', 'EngineeringCompare'],
 ]).get(resource);
 assert.ok(rootName && schemaDir && outputDir, 'Resource, schema and output directories are required');
@@ -48,12 +70,37 @@ const isMonitor = resource === 'ws-monitor';
 const isMetrics = resource === 'ws-metrics';
 const isNetwork = resource === 'network';
 const isEngineeringPublication = [
-  'engineering-mapping', 'engineering-publication', 'engineering-publish', 'engineering-contract',
+  'engineering-mapping', 'engineering-publication', 'engineering-contract', 'engineering-worksheet',
 ].includes(resource);
 const isEngineeringCompare = resource === 'engineering-compare';
 const isEngineeringBrowse = resource === 'engineering-browse';
+const commissionedInputs=new Map([
+  ['commissioning-edit',{"request_id":"00000000-0000-0000-0000-000000000027","expected":"1@9007199254740993"}],
+  ['commissioning-versions',{"head":"9007199254740993","before":"42"}],
+  ['commissioning-inventory',{"expected_draft_rev":"9007199254740993","source_id":"00000000-0000-0000-0000-000000000027","device_ref":"rtu"}],
+  ['commissioning-comparison',{"draft_rev":"9007199254740993","category":"changed","preview_id":"00000000-0000-0000-0000-000000000027"}],
+  ['commissioning-workbook',{"expected_draft_rev":"9007199254740993","label":"Plant 2"}],
+  ['commissioning-options',null],
+  ['commissioning-create',{"request_id":"00000000-0000-0000-0000-000000000027","protocol":"opcua","devices":[]}],
+  ['commissioning-list',{"scope":"editable"}],
+  ['commissioning-draft',"00000000-0000-0000-0000-000000000027"],
+  ['commissioning-update',{"expected_draft_rev":"9007199254740993","channel":null,"devices":[]}],
+  ['commissioning-source',{"expected_draft_rev":"9007199254740993","label":"site","asset_digest":"0505050505050505050505050505050505050505050505050505050505050505"}],
+  ['commissioning-entries',{"draft_rev":"9007199254740993","source_id":"00000000-0000-0000-0000-000000000027","count":64,"purpose":"point"}],
+  ['commissioning-select',{"expected_draft_rev":"9007199254740993","source_id":"00000000-0000-0000-0000-000000000027","filter":{"purpose":"point"},"intent":"add","choice":{"device_ref":"A","offset":0,"unit":null,"negate":false}}],
+  ['commissioning-start',{"expected_draft_rev":"9007199254740993","mode":"observe","duration_secs":15}],
+  ['commissioning-review',{"expected_draft_rev":"9007199254740993"}],
+  ['commissioning-change',{"draft_id":"00000000-0000-0000-0000-000000000027","draft_rev":"9007199254740993","change_id":"00000000-0000-0000-0000-000000000027","preview_id":"00000000-0000-0000-0000-000000000027","preview_digest":"1212121212121212121212121212121212121212121212121212121212121212","confirmed_reconnect_channels":[1]}],
+  ['commissioning-grant',{"channel_id":1,"device_id":2,"operation":"point_write","target_id":17,"expected_digest":"1010101010101010101010101010101010101010101010101010101010101010","applications":[],"feedback":[],"reason":"Lab withdrawal"}],
+  ['commissioning-access',{"channel_id":1,"device_id":2,"operation":"point_write","target_id":17}],
+  ['commissioning-recheck',{"channel_id":1,"revision":"9007199254740993","points":[10,11],"applications":[3]}],
+  ['commissioning-verification',{"point_id":17,"app_id":3,"limit":1}],
+  ['commissioning-inspect',{"check_id":"00000000-0000-0000-0000-000000000027","delivery_id":"00000000-0000-0000-0000-000000000027","app_id":3,"point_id":17}],
+  ['control-submit',{operation:'point_write',target_id:3,expected_channel_id:1,expected_device_id:2,expected_configuration_revision:'9007199254740993',input:false,idempotency_key:'operator-intent'}],
+]);
+const isCommissioning=commissionedInputs.has(resource);
 const isEngineeringAsset = [
-  'engineering-capture', 'engineering-commit', 'engineering-preview',
+  'commissioning-operation', 'engineering-commit', 'engineering-preview',
 ].includes(resource);
 const isBinaryResponse = resource === 'system-log-download';
 const isMutation = resource === 'device-directory' || isChannelRead || isActionAccess || resource === 'channel-create' || isDeviceAccess || isPointAccess || isIdentity || isTopologyUpdate || ['app-sub-create', 'app-sub-update', 'app-delete', 'app-queue-change'].includes(resource);
@@ -115,7 +162,68 @@ if (isNetwork) {
 const validateInput = validator.compile(input);
 const validateOutput = output ? validator.compile(output) : null;
 
-if (resource === 'device-directory') {
+if(isCommissioning){
+  const body=commissionedInputs.get(resource);
+  assert.ok(validateInput(body),JSON.stringify(validateInput.errors));
+  assert.ok(validateOutput(response),JSON.stringify(validateOutput.errors));
+  assert.equal(validateInput({...body,principal:'forged'}),false);
+  assert.equal(validateOutput({...response,asserted_success:true}),false);
+  for(const name of ['draft_rev','expected_draft_rev','revision','expected_configuration_revision']){
+    if(body?.[name]!==undefined)assert.equal(validateInput({...body,[name]:9007199254740992}),false);
+    if(response?.[name]!==undefined)assert.equal(validateOutput({...response,[name]:9007199254740992}),false);
+  }
+  if (resource === 'commissioning-review' || resource === 'commissioning-edit') {
+    checkPublicationSpace();
+  }
+  if (resource === 'commissioning-options') {
+    const capacity = response.capacity;
+    assert.equal(capacity.publication_ceiling, '807200');
+    assert.equal(capacity.onboarding_available, '888832');
+    assert.equal(capacity.edit_available, '901408');
+    for (const publication_ceiling of [undefined, null, 807200, false]) {
+      assert.equal(validateOutput({ ...response, capacity: { ...capacity, publication_ceiling } }), false);
+    }
+  }
+  if (resource === 'commissioning-entries') {
+    const row = response.entries[0];
+    const original = row.sample;
+    assert.deepEqual(original, {
+      acquisition: { kind: 'iec104', cause: 20, originator: 3, negative: false },
+      value: false, value_present: true, origin: null, source_time: null,
+      quality: { validity: 'questionable', test: false, raw: { protocol: 'iec104-siq', bytes: [16], bit_len: 8 } },
+      received_ms: '1788991234567',
+    });
+    const accept = (fields) => validateOutput({ ...response, entries: [{ ...row, sample: { ...original, ...fields } }] });
+    const monitored = {
+      kind: 'opcua_subscription', requested_sampling_ms: 75, requested_publishing_ms: 250,
+      requested_queue_size: 4, revised_sampling_ms: 250.125,
+      revised_publishing_ms: 250, revised_queue_size: 1, discard_oldest: false,
+    };
+    for (const acquisition of [monitored, ...['opcua_read', 'mms_read', 'mms_report', 'goose'].map((kind) => ({ kind }))]) {
+      assert.ok(accept({ acquisition, quality: null, value: null, value_present: false }), JSON.stringify(validateOutput.errors));
+    }
+    for (const fields of [
+      { quality: '{"validity":"good"}' }, { quality: { ...original.quality, validity: 'accepted' } },
+      { received_ms: 1788991234567 }, { acquisition: { ...original.acquisition, cause: 84 } },
+      { acquisition: { ...monitored, revised_sampling_ms: -1 } },
+      { acquisition: { ...monitored, revised_queue_size: 0 } },
+      { acquisition: { ...monitored, revised_queue_size: undefined } },
+      { acquisition: { kind: 'mms_report', revised_queue_size: 4 } },
+      { acquisition: { kind: 'acknowledged' } },
+    ]) assert.equal(accept(fields), false);
+  }
+  if(resource==='commissioning-change'){
+    assert.equal(response.channels[0].state,'failed');
+    assert.equal(response.channels[0].applied,'1');
+    assert.equal(response.channels[0].target_revision,'9007199254740993');
+    assert.equal(validateInput({proposal:{},preview_digest:'00'.repeat(32)}),false);
+  }
+  if(resource==='control-submit'){
+    assert.ok(validateInput({...body,operation:'action',input:{}}));
+    assert.equal(validateInput({...body,operation:'debug'}),false);
+    assert.equal(validateInput({...body,input:undefined}),false);
+  }
+} else if (resource === 'device-directory') {
   for (const valid of [{}, { after_id: 7, page_size: 500 }, { channel_id: 4, page_size: 1 }]) {
     assert.ok(validateInput(valid), JSON.stringify(validateInput.errors));
   }
@@ -152,7 +260,7 @@ if (resource === 'device-directory') {
   for (const body of [{ ...config, status: -1 }, { ...config, status: 2 }, { ...config, status: null }, { ...config, can_activate: true }, { ...config, driverId: 3 }, { ...config, connection_policy: { connect_timeout_ms: 500 } }]) {
     assert.equal(validateInput(body), false, JSON.stringify(body));
   }
-  assert.ok(validateOutput(response) && response === true);
+  checkEditReview();
 } else if (isDeviceAccess) {
   checkDeviceAccess();
 } else if (isPointAccess) {
@@ -185,6 +293,12 @@ if (resource === 'device-directory') {
   assert.ok(validateInput(null) && !validateInput({}));
   assert.ok(validateOutput(response), JSON.stringify(validateOutput.errors));
   assert.equal(response.previous_run.outcome, 'unconfirmed');
+  assert.equal(response.driver_model_bytes_used, '3072');
+  assert.equal(response.driver_model_bytes_limit, '7168');
+  assert.equal(validateOutput({ ...response, driver_model_bytes_used: 3072 }), false);
+  const { driver_model_bytes_limit: limit, ...withoutModelLimit } = response;
+  assert.equal(limit, '7168');
+  assert.equal(validateOutput(withoutModelLimit), false);
   assert.equal(response.previous_run.forwarding.publication_wakes, '18446744073709551615');
   assert.equal(validateOutput({ ...response, channels: 2 }), false);
   assert.equal(validateOutput({ ...response, runId: response.run_id }), false);
@@ -403,10 +517,19 @@ function checkEngineeringPublication() {
     connection_config: { protocol: 'mms', transport: { kind: 'tcp', host: '127.0.0.1', port: 102 } },
   };
   const acquisition = { protocol: 'mms', mapping, contract };
-  const target = { kind: 'replace', channel_id: 9, base_revision: '9223372036854775807' };
+  const target = { kind: 'extend', channel_id: 9, base_revision: '9223372036854775807' };
   const proposal = { target, channel, acquisition };
   assert.ok(validateOutput(response), JSON.stringify(validateOutput.errors));
-  if (resource === 'engineering-contract') {
+  if (resource === 'engineering-worksheet') {
+    assert.ok(validateInput({ origin: 'draft' }));
+    assert.ok(validateInput({ origin: 'installed' }));
+    assert.equal(validateInput({ origin: 'active' }), false);
+    assert.equal(validateInput({ origin: 'draft', caller_id: 8 }), false);
+    assert.equal(response.acquisition.mapping.points[0].purpose.policy.selection_timeout_ms, '18446744073709551615');
+    const corrupted = structuredClone(response);
+    corrupted.acquisition.mapping.points[0].purpose.policy.selection_timeout_ms = 1000;
+    assert.equal(validateOutput(corrupted), false);
+  } else if (resource === 'engineering-contract') {
     assert.ok(validateInput({ channel_id: 9 }));
     assert.equal(validateInput({ channelId: 9 }), false);
     assert.ok(validateOutput(null));
@@ -419,12 +542,6 @@ function checkEngineeringPublication() {
     invalid.points[0].purpose.policy.selection_timeout_ms = 1000;
     assert.equal(validateInput(invalid), false);
     assert.equal(response.points[0].device_index, 0);
-  } else if (resource === 'engineering-publish') {
-    assert.ok(validateInput({ proposal, preview_digest: digest }), JSON.stringify(validateInput.errors));
-    assert.ok(validateInput([proposal, digest]), JSON.stringify(validateInput.errors));
-    assert.equal(validateInput({ proposal, previewDigest: digest }), false);
-    assert.equal(response.configuration.state, 'failed');
-    assert.equal(response.publication.preview_digest, digest);
   } else {
     assert.ok(validateInput(proposal), JSON.stringify(validateInput.errors));
     assert.ok(validateInput([target, channel, acquisition]), JSON.stringify(validateInput.errors));
@@ -514,24 +631,23 @@ function checkEngineeringAsset() {
     assert.equal(validateOutput({ ...response, totalServers: response.total_servers }), false);
     return;
   }
-  const body = { channel_id: 3, configuration_revision: '9223372036854775807', domains: ['IEDLD0'] };
-  assert.ok(validateInput(body));
-  assert.ok(validateInput([3, '9223372036854775807', ['IEDLD0']]));
+
+  const body = { draft_id: '00000000-0000-0000-0000-000000000007', expected_draft_rev:'7', operation:'mms', domains:['IEDLD0'] };
+  assert.ok(validateInput(body), JSON.stringify(validateInput.errors));
+  assert.ok(validateInput([body.draft_id, '7', 'mms', null, null, null, ['IEDLD0']]));
   for (const invalid of [
-    { channelId: 3, configurationRevision: '1', domains: ['IEDLD0'] },
-    { ...body, configuration_revision: 1 },
-    { ...body, configuration_revision: '9223372036854775808' },
+    { channel_id: 3, configuration_revision: '1', domains: ['IEDLD0'] },
+    { ...body, expected_draft_rev: 1 },
     { ...body, domains: ['IED/LD0'] },
     { ...body, domains: [] },
     { ...body, domains: Array.from({length: 257}, () => 'IEDLD0') },
     { ...body, observed: {} },
-  ]) {
-    assert.equal(validateInput(invalid), false);
-  }
-  assert.equal(response.source.association_epoch, '18446744073709551615');
-  assert.equal(response.source.declarations.kind, 'published');
-  assert.equal(validateOutput({ ...response, size_bytes: 9007199254740992 }), false);
-  assert.equal(validateOutput({ ...response, source: { ...response.source, configurationEpoch: '1' } }), false);
+    { ...body, request: {} },
+  ]) assert.equal(validateInput(invalid), false);
+  assert.equal(response.generation,'9007199254740993');
+  assert.equal(response.mms, true);
+  assert.equal(validateOutput({...response, draft_rev:8}),false);
+  assert.equal(validateOutput({...response, configuration_revision:'1'}),false);
 }
 
 function checkLogging() {
@@ -600,7 +716,8 @@ function checkControl() {
 
 function checkTopologyUpdate() {
   const channel = { id: 7, name: 'line', driver_id: 3, collection_type: 0, period: null,
-    report_type: 0, connection_policy: {}, driver_config: { connection: { kind: 'tcp' } } };
+    report_type: 0, connection_policy: {}, driver_config: { connection: { kind: 'tcp' } },
+    retained_driver_fields: [] };
   const device = { id: 7, channel_id: 3, device_name: 'line', device_type: 'demo' };
   const point = { id: 7, device_id: 3, name: 'Temperature', key: 'temp', type: 1,
     data_type: 14, access_mode: 0, transform_negate: false, driver_config: { register: 4 } };
@@ -608,8 +725,10 @@ function checkTopologyUpdate() {
     'channel-update': {
       accepted: [channel, { ...channel, connection_policy: { read_timeout_ms: '9007199254740993',
         backoff: { max_attempts: 0, max_elapsed_time_ms: '18446744073709551615' } } },
-        [7, 'line', 3, 1, 20, 0, [], {}]],
-      rejected: [{ ...channel, period: undefined }, { ...channel, status: 0 }, { ...channel, collection_type: 2 },
+        { ...channel, retained_driver_fields: ['reportSources','limits'] },
+        [7, 'line', 3, 1, 20, 0, [], {}, []]],
+      rejected: [{ ...channel, retained_driver_fields: undefined }, { ...channel, retained_driver_fields: [0] },
+        [7, 'line', 3, 1, 20, 0, [], {}], { ...channel, period: undefined }, { ...channel, status: 0 }, { ...channel, collection_type: 2 },
         { ...channel, connection_policy: { read_timeout_ms: 12 } },
         { ...channel, connection_policy: { read_timeout_ms: '18446744073709551616' } },
         { ...channel, connection_policy: { read_timeout_ms: null } },
@@ -636,7 +755,7 @@ function checkTopologyUpdate() {
   for (const request of rejected) {
     assert.equal(validateInput(request), false, JSON.stringify(request));
   }
-  assert.equal(response, true);
+  checkEditReview();
   assert.ok(validateOutput(response), JSON.stringify(validateOutput.errors));
   assert.equal(validateOutput('true'), false);
 }
@@ -651,17 +770,19 @@ function draftSevenTuples(schema) {
 
 function checkActionAccess() {
   const input = { name: 'Value', key: 'v', data_type: 5, required: true, default_value: null, max_value: null, min_value: -2.5, transform_data_type: 10, transform_scale: 0.5, transform_offset: 2, transform_negate: false, driver_config: { nativeRegister: 5 } };
-  const action = { device_id: 3, name: 'Set', command: 'set', inputs: [input] };
+  const action = { device_id: 3, name: 'Set', command: 'set', inputs: [input],target:{kind:'parameters'} };
   const record = { id: 7, ...action };
   if (resource === 'action-create' || resource === 'action-update') {
     const body = resource === 'action-create' ? action : record;
     assert.ok(validateInput(body), JSON.stringify(validateInput.errors));
     assert.ok(validateInput(Object.values(body)), JSON.stringify(validateInput.errors));
+    assert.equal(validateInput({...body,target:undefined}),false);
+    assert.equal(validateInput({...body,target:{kind:'opcua_method'}}),false);
     assert.ok(validateInput({ ...body, inputs: [{ name: 'Value', key: 'v', data_type: 5, required: true, driver_config: {} }] }), JSON.stringify(validateInput.errors));
     assert.equal(validateInput({ ...body, deviceId: 3 }), false);
     assert.equal(validateInput({ ...body, inputs: [{ ...input, driverConfig: {} }] }), false);
     assert.equal(validateInput({ ...body, inputs: [{ ...input, data_type: 15 }] }), false);
-    assert.equal(response, true);
+    checkEditReview();
   } else if (resource === 'action-detail') {
     assert.ok(validateInput({ id: 7 }));
     assert.equal(validateInput({ id: 7, action_id: 7 }), false);
@@ -686,7 +807,7 @@ function checkDeviceAccess() {
     for (const sample of [{ ...device, id: 1 }, { ...device, deviceName: 'misspelled' }, { ...device, status: 0 }]) {
       assert.equal(validateInput(sample), false);
     }
-    assert.equal(response, true);
+    checkEditReview();
   } else {
     const row = { id: 4, status: 0, ...device };
     if (resource === 'device-detail') {
@@ -717,7 +838,7 @@ function checkPointAccess() {
     for (const sample of [{ ...point, minValue: 4 }, { ...point, id: 1 }, { ...point, data_type: 15 }, { ...point, type: 2 }]) {
       assert.equal(validateInput(sample), false);
     }
-    assert.equal(response, true);
+    checkEditReview();
     assert.ok(validateOutput(response));
     return;
   }
@@ -969,7 +1090,7 @@ function checkNumberedPage() {
 }
 
 await mkdir(outputDir);
-const namedEndpoint = resource === 'lifecycle' || isMutation || isControl || isLogging || isCertificate || isMonitor || isMetrics || isNetwork || isEngineeringAsset || isEngineeringBrowse || isEngineeringCompare || isEngineeringPublication;
+const namedEndpoint = isCommissioning || resource === 'lifecycle' || isMutation || isControl || isLogging || isCertificate || isMonitor || isMetrics || isNetwork || isEngineeringAsset || isEngineeringBrowse || isEngineeringCompare || isEngineeringPublication;
 const schemaPrefix = namedEndpoint ? rootName : `${rootName}Page`;
 const filePrefix = namedEndpoint ? resource : `${resource}-page`;
 const contract = namedEndpoint ? resource : `${resource} page`;
@@ -980,12 +1101,12 @@ for (const [schema, title, file] of declarations) {
   // The declaration generator uses the draft-07 tuple shape. Ajv checked the original 2020-12 schema.
   const declarationSchema = schema === output && isMetrics
     ? metricsDeclarationSchema(schema)
-    : schema === input && (isActionAccess || resource === 'channel-create' || isDeviceAccess || isPointAccess || isIdentity || isTopologyUpdate || isControl || isLogging || isNetwork || isEngineeringBrowse || isEngineeringCompare || isEngineeringPublication || resource === 'engineering-capture')
+    : schema === input && (isActionAccess || resource === 'channel-create' || isDeviceAccess || isPointAccess || isIdentity || isTopologyUpdate || isControl || isLogging || isNetwork || isEngineeringBrowse || isEngineeringCompare || isEngineeringPublication || resource === 'commissioning-operation')
       ? draftSevenTuples(schema)
       : schema;
   const declaration = await compile(declarationSchema, title, {
     bannerComment: `// Generated from the Rust management ${contract} contract.`,
-    format: isNetwork || isEngineeringAsset || isEngineeringBrowse || isEngineeringCompare || isEngineeringPublication || (schema === output && (isMetrics || isMonitor)),
+    format: isActionAccess || resource === 'action' || isCommissioning || isNetwork || isEngineeringAsset || isEngineeringBrowse || isEngineeringCompare || isEngineeringPublication || (schema === output && (isMetrics || isMonitor)),
     unknownAny: true,
     strictIndexSignatures: true,
     unreachableDefinitions: false,
@@ -994,4 +1115,32 @@ for (const [schema, title, file] of declarations) {
   const [checked] = await lint.lintText(declaration, { filePath });
   assert.equal(checked.errorCount + checked.warningCount, 0, JSON.stringify(checked.messages));
   await writeFile(join(outputDir, file), checked.output ?? declaration, { flag: 'wx' });
+}
+
+function checkPublicationSpace() {
+  assert.deepEqual(response.storage, {
+    fits: true, permanent_growth: '1315', permanent_after: '25639',
+    projected: '25639', ceiling: '49152', remaining: '23513', shortfall: '0',
+    onboarding_reserve: '8192', editing_reserve: '8192',
+  });
+  assert.equal(validateOutput({ ...response, storage: undefined }), false);
+  for (const field of Object.keys(response.storage)) {
+    for (const value of [undefined, null, field === 'fits' ? 'true' : 1]) {
+      assert.equal(validateOutput({ ...response, storage: { ...response.storage, [field]: value } }), false);
+    }
+  }
+  const denied = { ...response.storage, fits: false, projected: '49153', remaining: '0', shortfall: '1' };
+  assert.ok(validateOutput({ ...response, storage: denied }));
+}
+
+function checkEditReview(){
+  checkPublicationSpace();
+  assert.ok(validateOutput(response),JSON.stringify(validateOutput.errors));
+  assert.equal(response.channels[0].expected,'9007199254740993');
+  assert.equal(response.channels[0].target,'9007199254740994');
+  assert.equal(response.channels[0].activation,'reconnect');
+  assert.deepEqual(response.reconnect_channels,[1]);
+  for(const invalid of [true,false,{...response,preview_id:null},{...response,channels:[{...response.channels[0],expected:1}]}]){
+    assert.equal(validateOutput(invalid),false);
+  }
 }

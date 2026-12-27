@@ -6,6 +6,7 @@ use rustls::ServerConfig;
 mod ingress;
 pub(crate) mod api;
 mod capability;
+mod commissioning_cursor;
 mod extractors;
 mod history_cursor;
 mod middleware;
@@ -38,6 +39,7 @@ use crate::{
         },
         public::health,
     },
+    commissioning_cursor::DirectoryCursors,
     history_cursor::HistoryCursorCodec,
     ingress::owner::Owner,
     middleware::lifecycle as middleware_lifecycle,
@@ -78,6 +80,7 @@ use ng_gateway_domain::{
         app_sub::AppSubReader,
         branding::{BrandingReader, BrandingWriter},
         capability::Capabilities,
+        commissioning::Commissioning,
         configuration_conflicts::ConfigurationConflicts,
         control_binding::ControlBindingReader,
         control_history::ControlHistoryReader,
@@ -86,7 +89,6 @@ use ng_gateway_domain::{
         driver_registration::DriverRegistrationStore,
         driver_template::DriverTemplateReader,
         engineering::Engineering,
-        engineering_publication::EngineeringPublication,
         logging::{HostLogging, LogOverrideScope, ScopedLogTargets, ScopedLogging},
         menu::MenuReader,
         metrics::MetricsSource,
@@ -102,9 +104,8 @@ use ng_gateway_domain::{
         user_profile::UserProfileReader,
     },
     settings::Settings,
-    ActionRuntimeCmd, AppRuntimeCmd, AppSubRuntimeCmd, ChannelRuntimeCmd, DeviceRuntimeCmd,
-    DriverRuntimeCmd, NorthwardManager, PermChecker, PluginRuntimeCmd, PointRuntimeCmd,
-    SouthwardManager, WebServer,
+    AppRuntimeCmd, AppSubRuntimeCmd, ChannelRuntimeCmd, DriverRuntimeCmd, NorthwardManager,
+    PermChecker, PluginRuntimeCmd, SouthwardManager, WebServer,
 };
 use ng_gateway_runtime::{allocation::Shared, cancellation::Cancellation, supervision::TaskTicket};
 use static_ui::{error::UiFailure, preparation::UiPreparation, UiService};
@@ -203,9 +204,6 @@ pub struct ManagementServices {
     driver_commands: Arc<dyn DriverRuntimeCmd>,
     southward: Arc<dyn SouthwardManager>,
     channel_commands: Arc<dyn ChannelRuntimeCmd>,
-    device_commands: Arc<dyn DeviceRuntimeCmd>,
-    point_commands: Arc<dyn PointRuntimeCmd>,
-    action_commands: Arc<dyn ActionRuntimeCmd>,
     control_operations: Arc<dyn ControlOperations>,
     app_commands: Arc<dyn AppRuntimeCmd>,
     plugin_commands: Arc<dyn PluginRuntimeCmd>,
@@ -227,7 +225,7 @@ pub struct ManagementServices {
     user_profiles: UserProfileReads,
     capabilities: Arc<dyn Capabilities>,
     engineering: Arc<dyn Engineering>,
-    engineering_publication: Arc<dyn EngineeringPublication>,
+    commissioning: Arc<dyn Commissioning>,
     metrics: Arc<dyn MetricsSource>,
     runtime_observation: Arc<dyn RuntimeObservationPort>,
     /// Process-wide bounded shared body cache for monitor WS fan-out.
@@ -238,6 +236,7 @@ pub struct ManagementServices {
     scoped_logging: ScopedLogService,
     /// Keyed continuation authority for the lifetime of this Web server.
     history_cursor: HistoryCursorCodec,
+    directory_cursors: DirectoryCursors,
     native_uploads: Arc<Semaphore>,
     native_max_image_bytes: u64,
     /// HTTP upload buffers are admitted before consuming multipart payloads.
@@ -306,11 +305,8 @@ pub struct NGWebServer {
     driver_commands: Arc<dyn DriverRuntimeCmd>,
     southward: Arc<dyn SouthwardManager>,
     channel_commands: Arc<dyn ChannelRuntimeCmd>,
-    device_commands: Arc<dyn DeviceRuntimeCmd>,
-    point_commands: Arc<dyn PointRuntimeCmd>,
-    action_commands: Arc<dyn ActionRuntimeCmd>,
     engineering: Arc<dyn Engineering>,
-    engineering_publication: Arc<dyn EngineeringPublication>,
+    commissioning: Arc<dyn Commissioning>,
     control_operations: Arc<dyn ControlOperations>,
     app_commands: Arc<dyn AppRuntimeCmd>,
     plugin_commands: Arc<dyn PluginRuntimeCmd>,
@@ -488,9 +484,6 @@ impl NGWebServer {
             driver_commands: Arc::clone(&self.driver_commands),
             southward: Arc::clone(&self.southward),
             channel_commands: Arc::clone(&self.channel_commands),
-            device_commands: Arc::clone(&self.device_commands),
-            point_commands: Arc::clone(&self.point_commands),
-            action_commands: Arc::clone(&self.action_commands),
             control_operations: Arc::clone(&self.control_operations),
             app_commands: Arc::clone(&self.app_commands),
             plugin_commands: Arc::clone(&self.plugin_commands),
@@ -524,13 +517,14 @@ impl NGWebServer {
             ),
             capabilities: Arc::clone(&self.capabilities),
             engineering: Arc::clone(&self.engineering),
-            engineering_publication: Arc::clone(&self.engineering_publication),
+            commissioning: Arc::clone(&self.commissioning),
             metrics: Arc::clone(&self.metrics),
             runtime_observation: Arc::clone(&self.runtime_observation),
             monitor_body_cache: Arc::clone(&self.monitor_body_cache),
             app_subscriptions: Arc::clone(&self.app_subscriptions),
             scoped_logging: self.scoped_logging.clone(),
             history_cursor: HistoryCursorCodec::generate()?,
+            directory_cursors: DirectoryCursors::new()?,
         });
 
         // The same Web native registry retains cold-file/provider initialization through real join.
@@ -690,6 +684,9 @@ impl NGWebServer {
                     web::scope(&router_prefix)
                         .app_data(json_limits.management)
                         .wrap(actix_web_middleware::from_fn(ingress::bind_output))
+                        .wrap(actix_web_middleware::from_fn(
+                            ingress::representation::prepare,
+                        ))
                         .wrap(Compress::default())
                         .wrap(actix_web_middleware::from_fn(ingress::capture_arrival))
                         .configure(move |cfg| {
@@ -797,11 +794,8 @@ impl NGWebServer {
             configuration:
                 WebConfiguration {
                     channel_commands,
-                    device_commands,
-                    point_commands,
-                    action_commands,
                     engineering,
-                    engineering_publication,
+                    commissioning,
                     action_reader,
                     configuration_conflicts,
                     topology_reader,
@@ -899,11 +893,8 @@ impl NGWebServer {
             driver_commands,
             southward,
             channel_commands,
-            device_commands,
-            point_commands,
-            action_commands,
             engineering,
-            engineering_publication,
+            commissioning,
             control_operations,
             app_commands,
             plugin_commands,

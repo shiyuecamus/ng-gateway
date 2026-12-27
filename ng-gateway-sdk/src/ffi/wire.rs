@@ -3,7 +3,7 @@
 use crate::{admission::ByteBudget, allocation::mutable::Mutable};
 use bytes::Bytes;
 use serde::Serialize;
-use std::io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult, Write};
+use std::io::{sink, Error as IoError, ErrorKind as StdErrorKind, Result as StdResult, Write};
 
 struct Writer<W> {
     output: W,
@@ -38,6 +38,16 @@ pub fn encode_into(output: impl Write, limit: usize, value: &impl Serialize) -> 
         value,
     )
     .map_err(IoError::from)
+}
+
+/// Count exactly the same JSON bytes without retaining a second encoded object.
+pub fn encoded_len(limit: usize, value: &impl Serialize) -> StdResult<usize> {
+    let mut writer = Writer {
+        output: sink(),
+        remaining: limit,
+    };
+    serde_json::to_writer(&mut writer, value).map_err(IoError::from)?;
+    Ok(limit - writer.remaining)
 }
 
 /// Charge every actual encoder buffer before growing it.

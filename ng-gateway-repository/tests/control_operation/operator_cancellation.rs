@@ -2,7 +2,7 @@
 use super::*;
 use ng_gateway_domain::{
     authentication::{AuthenticatedPrincipal, ControlRegistrationSession, DispatchAuthorization},
-    domain::{auth::Claims, control_request::CancelControlRequest},
+    domain::{auth::Claims, control::feedback::Dispatch, control_request::CancelControlRequest},
 };
 use ng_gateway_test_support::sqlite;
 
@@ -142,7 +142,10 @@ async fn queued_cancellation_is_immutable_idempotent_and_prevents_every_send(
             State::Cancelled,
             None,
             Phase::Operate,
-            Some(witness),
+            Dispatch {
+                authorization: Some(witness),
+                baselines: Vec::new()
+            },
             &receiving
         )
         .await
@@ -221,7 +224,10 @@ async fn selected_cancellation_retains_occupancy_until_correlated_cancel_respons
                 State::Registered,
                 None,
                 select,
-                Some(witness),
+                Dispatch {
+                    authorization: Some(witness),
+                    baselines: Vec::new(),
+                },
                 &receiving,
             )
             .await?;
@@ -256,7 +262,10 @@ async fn selected_cancellation_retains_occupancy_until_correlated_cancel_respons
                     State::Selected,
                     Some(select),
                     Phase::Operate,
-                    Some(witness),
+                    Dispatch {
+                        authorization: Some(witness),
+                        baselines: Vec::new()
+                    },
                     &receiving
                 )
                 .await,
@@ -277,7 +286,10 @@ async fn selected_cancellation_retains_occupancy_until_correlated_cancel_respons
                 State::Selected,
                 Some(select),
                 Phase::Cancel,
-                Some(witness),
+                Dispatch {
+                    authorization: Some(witness),
+                    baselines: Vec::new(),
+                },
                 &receiving,
             )
             .await?;
@@ -344,7 +356,10 @@ async fn writer_race_between_cancel_and_operate_never_authorizes_both() -> Resul
                 State::Registered,
                 None,
                 Phase::Select,
-                Some(witness),
+                Dispatch {
+                    authorization: Some(witness),
+                    baselines: Vec::new(),
+                },
                 &receiving,
             )
             .await?;
@@ -375,7 +390,10 @@ async fn writer_race_between_cancel_and_operate_never_authorizes_both() -> Resul
                 State::Selected,
                 Some(Phase::Select),
                 Phase::Operate,
-                Some(witness),
+                Dispatch {
+                    authorization: Some(witness),
+                    baselines: Vec::new()
+                },
                 &receiving
             )
         );
@@ -432,7 +450,10 @@ async fn revoked_session_stale_policy_and_late_request_append_no_cancel_intent(
                         State::Registered,
                         None,
                         Phase::Operate,
-                        Some(witness),
+                        Dispatch {
+                            authorization: Some(witness),
+                            baselines: Vec::new(),
+                        },
                         &receiving,
                     )
                     .await?;

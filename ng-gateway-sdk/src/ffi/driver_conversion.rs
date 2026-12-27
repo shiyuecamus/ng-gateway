@@ -23,11 +23,9 @@ use serde_json::Error as JsonError;
 
 use serde::de::DeserializeOwned;
 use std::{
-    alloc::Layout,
     fmt::Display,
     panic::{catch_unwind, AssertUnwindSafe},
     slice,
-    sync::atomic::AtomicUsize,
 };
 
 /// Convert one already charged model without IO or scheduler admission.
@@ -64,11 +62,11 @@ pub unsafe extern "C" fn convert(
         return NG_STATUS_INVALID_BUFFER;
     };
     catch_unwind(AssertUnwindSafe(|| {
-        let original = factory.binding.budget();
+        let original = &factory.model_budget;
         let Some(scratch) = original.reserve(decoding) else {
             return NG_STATUS_RESOURCE_LIMIT;
         };
-        let Some(mut credit) = original.reserve(retained) else {
+        let Some(credit) = original.reserve(retained) else {
             return NG_STATUS_RESOURCE_LIMIT;
         };
         // SAFETY: The original host lends these complete immutable bytes during conversion.
@@ -103,25 +101,11 @@ pub unsafe extern "C" fn convert(
         let (identity, object, diagnostic, status) = match result {
             Ok(model) => {
                 let identity = model.identity();
-                if let DriverModel::Point(point) = &model {
-                    if let Some(backing) = point.retained_backing_bytes() {
-                        let actual = Layout::new::<[AtomicUsize; 2]>()
-                            .extend(Layout::for_value(point.as_ref()))
-                            .ok()
-                            .and_then(|(layout, _)| {
-                                layout.pad_to_align().size().checked_add(backing)
-                            });
-                        if !actual.is_some_and(|bytes| credit.shrink_to(bytes)) {
-                            return NG_STATUS_RESOURCE_LIMIT;
-                        }
-                    }
-                }
-                let Ok(storage) = Prepared::new(original) else {
+                let Some(model) = DriverModelOwner::new(model, credit) else {
                     return NG_STATUS_RESOURCE_LIMIT;
                 };
-                let model = DriverModelOwner {
-                    value: model,
-                    _credit: credit,
+                let Ok(storage) = Prepared::new(original) else {
+                    return NG_STATUS_RESOURCE_LIMIT;
                 };
                 (
                     identity,

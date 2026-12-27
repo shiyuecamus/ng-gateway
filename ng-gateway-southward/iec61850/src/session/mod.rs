@@ -1,11 +1,16 @@
 //! Attempt-scoped native owner. Cancellation never detaches its join handle.
+mod attributes;
+
+use self::attributes::{Names, TypeWindow};
 use crate::{
-    association::{budget, error, Link, PendingWrite, RequestDeadlines, WriteStep, Writer},
+    association::{
+        budget, error, Link, PendingWrite, RequestDeadlines, SessionPayload, WriteStep, Writer,
+    },
     co_owner::{
         next_progress as next_co_progress, prepare_job as prepare_co_job,
         resolve_response as resolve_co_response, route_report as route_co_report, CoWork,
     },
-    config::{self, config_error, Limits, MmsReference, RootReference, SboClass},
+    config::{self, config_error, Limits, MmsReference, ReportMember, RootReference, SboClass},
     connector,
     gi_owner::GiOwner,
     handle::{
@@ -13,7 +18,6 @@ use crate::{
     },
     mapping::{report_time_of_entry, stale, Mapping, MemberType, ScalarCodec},
     model::{ControlPoint, ParameterPoint},
-    query_owner::{self, Job as QueryOwnerJob, Owner},
     report_owner::{self, ReportActivation},
     report_projection::ReportProjection,
     report_stream::{self, ActiveSource, Context, Incoming, Policy},
@@ -77,7 +81,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 pub(crate) struct Verified {
-    shapes: Vec<Shape>,
+    shapes: Vec<Arc<Shape>>,
     mappings: Vec<Mapping>,
     pub(crate) reports: Vec<ReportActivation>,
     parameters: BTreeMap<i32, Shape>,
@@ -150,7 +154,7 @@ impl Session for MmsSession {
             .ok_or_else(|| error("Session init cannot be repeated"))?;
         link.establish(
             &self.handle.channel.config,
-            self.handle.channel.collection_type,
+            crate::association::Purpose::Acquisition(self.handle.channel.collection_type),
             self.deadline,
             &ctx.cancel,
         )
@@ -182,8 +186,6 @@ impl Session for MmsSession {
         let (tx, rx) = mpsc::channel(self.handle.channel.config.limits.max_pending_jobs);
         let (control_tx, control_rx) =
             mpsc::channel(self.handle.channel.config.limits.max_pending_controls);
-        let (query_tx, query_rx) =
-            mpsc::channel(self.handle.channel.config.limits.max_pending_queries);
         let (done, ended) = watch::channel(OwnerExit::Running);
         let live = Arc::new(Live {
             generation: self.generation,
@@ -192,13 +194,6 @@ impl Session for MmsSession {
             receive_bound,
             tx,
             control_tx,
-            query_tx,
-            query_count: Arc::new(Semaphore::new(
-                self.handle.channel.config.limits.max_pending_queries,
-            )),
-            query_bytes: Arc::new(Semaphore::new(
-                self.handle.channel.config.limits.max_query_queue_bytes,
-            )),
             controls: Arc::clone(&verified.controls),
             control_bytes: Arc::new(Semaphore::new(
                 self.handle.channel.config.limits.max_control_queue_bytes,
@@ -225,7 +220,6 @@ impl Session for MmsSession {
                     OwnerRequests {
                         polls: rx,
                         controls: control_rx,
-                        queries: query_rx,
                     },
                     &handle,
                     &task_live,
@@ -337,6 +331,25 @@ async fn verify_exchange(
     limits: &Limits,
 ) -> DriverResult<Bytes> {
     let ticket = link.submit(request, deadline, cancel).await?;
+    receive_verified(link, deadline, cancel, limits, |actual, raw| {
+        if actual != ticket {
+            return Err(error("unexpected MMS reply during verification"));
+        }
+        Ok(Some(raw))
+    })
+    .await
+}
+
+/// Verification owns every outstanding invocation until the whole group is
+/// resolved. An unsolicited report, alien ticket or abandoned group invalidates
+/// this association. Neither a late reply nor an extra frame buys more time.
+async fn receive_verified<T>(
+    link: &mut Link,
+    deadline: Instant,
+    cancel: &CancellationToken,
+    limits: &Limits,
+    mut accept: impl FnMut(Ticket, Bytes) -> DriverResult<Option<T>>,
+) -> DriverResult<T> {
     let result = tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(DriverError::ServiceUnavailable),
@@ -345,10 +358,13 @@ async fn verify_exchange(
             let mut events = 0usize;
             let mut bytes = 0usize;
             loop {
-                let (raw, mut decode) = link.receive_mms().await?;
-                match link.classify(&raw, &mut decode)? {
-                    ReceiveOutcome::Matched { ticket: actual, .. } if actual == ticket => {
-                        return Ok(raw);
+                let mut payload = link.receive_payload().await?;
+                let (raw, outcome) = link.classify(&mut payload)?;
+                match outcome {
+                    ReceiveOutcome::Matched { ticket, .. } => {
+                        if let Some(completed) = accept(ticket, raw)? {
+                            return Ok(completed);
+                        }
                     }
                     ReceiveOutcome::Unconfirmed(frame) => reject_unexpected_report(frame)?,
                     ReceiveOutcome::Late { invoke_id, .. } => {
@@ -642,63 +658,77 @@ pub(crate) async fn verify(
         )
         .await?;
     }
-    let mut shapes = Vec::with_capacity(catalog.roots.len());
-    let mut charged = catalog.metadata_bytes;
+    let mut pool = VerifiedShapes::default();
+    let mut charged = catalog
+        .roots
+        .len()
+        .checked_mul(mem::size_of::<Arc<Shape>>())
+        .and_then(|handles| handles.checked_add(catalog.metadata_bytes))
+        .filter(|total| *total <= handle.channel.config.limits.max_schema_bytes)
+        .ok_or_else(|| config_error("root descriptor storage exceeds MMS schema byte quota"))?;
+    let mut shapes = Vec::new();
+    shapes
+        .try_reserve_exact(catalog.roots.len())
+        .map_err(|cause| config_error(format!("MMS root allocation failed: {cause}")))?;
     let mut named_types = NamedTypes::new(&handle.channel.config.limits)?;
-    for root in &catalog.roots {
-        let bytes = verify_exchange(
-            link,
-            &Request::GetVariableAccessAttributes(object(root)),
-            deadline,
-            cancel,
-            &handle.channel.config.limits,
-        )
-        .await?;
-        let specification =
-            match mms::decode(&bytes, link.codec_limits(), &mut budget()?).map_err(error)? {
-                Pdu::Response {
-                    service: Response::GetVariableAccessAttributes { specification, .. },
-                    ..
-                } => specification,
-                Pdu::ConfirmedError { error: cause, .. } => {
-                    return Err(config_error(format!(
-                        "GetVariableAccessAttributes rejected {}/{}: {cause:?}",
-                        root.domain, root.item
-                    )))
-                }
-                Pdu::Reject(cause) => {
-                    return Err(config_error(format!(
-                        "GetVariableAccessAttributes rejected {}/{}: {cause:?}",
-                        root.domain, root.item
-                    )))
-                }
-                _ => return Err(error("Unexpected GetVariableAccessAttributes response")),
-            };
-        shapes.push(
-            named_types
-                .with_type(
-                    link,
-                    specification,
-                    deadline,
-                    cancel,
-                    &handle.channel.config.limits,
-                    |specification| {
-                        Shape::compile(
-                            specification,
-                            (&handle.channel.config.limits).into(),
-                            &mut charged,
-                        )
-                        .map_err(|cause| config_error(cause.to_string()))
-                    },
-                )
-                .await
-                .map_err(|cause| {
-                    config_error(format!(
-                        "Unsupported actual type at {}/{}: {cause}",
-                        root.domain, root.item
-                    ))
-                })?,
-        );
+    let config = &handle.channel.config;
+    let required = config
+        .report_sources
+        .iter()
+        .map(|source| source.members.len())
+        .max()
+        .unwrap_or(0)
+        .max(catalog.roots.len())
+        .max(1);
+    let width = required.min(usize::from(link.calling_window()?));
+    let mut window = TypeWindow::new(&catalog.model_budget, width, link.receive_bound)?;
+    for group in catalog.roots.chunks(window.width()) {
+        window
+            .fetch(link, Names::Roots(group), deadline, cancel, &config.limits)
+            .await?;
+        for (index, root) in group.iter().enumerate() {
+            let bytes = window.response(index)?;
+            let specification =
+                match mms::decode(bytes, link.codec_limits(), &mut budget()?).map_err(error)? {
+                    Pdu::Response {
+                        service: Response::GetVariableAccessAttributes { specification, .. },
+                        ..
+                    } => specification,
+                    Pdu::ConfirmedError { error: cause, .. } => {
+                        return Err(config_error(format!(
+                            "GetVariableAccessAttributes rejected {}/{}: {cause:?}",
+                            root.domain, root.item
+                        )))
+                    }
+                    Pdu::Reject(cause) => {
+                        return Err(config_error(format!(
+                            "GetVariableAccessAttributes rejected {}/{}: {cause:?}",
+                            root.domain, root.item
+                        )))
+                    }
+                    _ => return Err(error("Unexpected GetVariableAccessAttributes response")),
+                };
+            shapes.push(
+                named_types
+                    .with_type(
+                        link,
+                        specification,
+                        deadline,
+                        cancel,
+                        &handle.channel.config.limits,
+                        |specification| {
+                            pool.intern(specification, &handle.channel.config.limits, &mut charged)
+                        },
+                    )
+                    .await
+                    .map_err(|cause| {
+                        config_error(format!(
+                            "Unsupported actual type at {}/{}: {cause}",
+                            root.domain, root.item
+                        ))
+                    })?,
+            );
+        }
     }
     if (!catalog.parameters.is_empty() || !catalog.controls.is_empty()) && !link.has_write {
         return Err(config_error(
@@ -769,6 +799,8 @@ pub(crate) async fn verify(
         .try_reserve_exact(catalog.reports.len())
         .map_err(|cause| config_error(format!("report activation allocation failed: {cause}")))?;
     let mut member_types = ReportTypes {
+        window,
+        pool,
         entries: HashMap::new(),
         charged: &mut charged,
         named: &mut named_types,
@@ -1018,8 +1050,50 @@ async fn verify_control_source(
     })
 }
 
+/// Physical names are always read and validated independently. Only the
+/// normalized immutable type can be shared, after structural equality including
+/// component names, order, widths and array cardinalities has been established.
+#[derive(Default)]
+struct VerifiedShapes {
+    unique: HashSet<Arc<Shape>>,
+}
+
+impl VerifiedShapes {
+    fn intern(
+        &mut self,
+        specification: &TypeSpecification<'_>,
+        limits: &Limits,
+        used: &mut usize,
+    ) -> DriverResult<Arc<Shape>> {
+        // The candidate is real concurrent storage even when it is a duplicate.
+        // Compile within the remaining quota. Drop the candidate before returning
+        // shared backing, never weaken limits to admit a cache hit.
+        let mut peak = *used;
+        let candidate = Shape::compile(specification, limits.into(), &mut peak)
+            .map_err(|cause| config_error(cause.to_string()))?;
+        if let Some(known) = self.unique.get(&candidate) {
+            return Ok(Arc::clone(known));
+        }
+        // Arc counters, alignment and old/new hash table slots at a grow.
+        // At most four buckets per entry on the initial insertion.
+        let reserved = peak
+            .checked_add(128)
+            .filter(|total| *total <= limits.max_schema_bytes)
+            .ok_or_else(|| config_error("verified MMS shape index exceeds schema byte quota"))?;
+        self.unique
+            .try_reserve(1)
+            .map_err(|cause| config_error(format!("MMS shape index allocation failed: {cause}")))?;
+        let shape = Arc::new(candidate);
+        self.unique.insert(Arc::clone(&shape));
+        *used = reserved;
+        Ok(shape)
+    }
+}
+
 /// Connection-attempt type cache; every selector reuses the same verified base tree.
 struct ReportTypes<'a> {
+    window: TypeWindow,
+    pool: VerifiedShapes,
     /// Source names are retained only within this startup attempt.
     entries: HashMap<MmsReference, Arc<Shape>>,
     /// Shared channel schema admission, including descriptor and cache ownership.
@@ -1029,76 +1103,78 @@ struct ReportTypes<'a> {
 }
 
 impl ReportTypes<'_> {
-    /// Read each exact base variable once and admit its immutable shared type.
-    async fn variable(
+    /// Drain and check each distinct native name before reusing its parsed
+    /// type across ordered alternate-access selectors in this association.
+    async fn load(
         &mut self,
         link: &mut Link,
-        reference: &MmsReference,
+        members: &[ReportMember],
         limits: &Limits,
         deadline: Instant,
         cancel: &CancellationToken,
-    ) -> DriverResult<Arc<Shape>> {
-        if let Some(base) = self.entries.get(reference) {
-            return Ok(Arc::clone(base));
-        }
-        let bytes = verify_exchange(
-            link,
-            &Request::GetVariableAccessAttributes(report_object(reference)),
-            deadline,
-            cancel,
-            limits,
-        )
-        .await?;
-        let specification =
-            match mms::decode(&bytes, link.codec_limits(), &mut budget()?).map_err(error)? {
-                Pdu::Response {
-                    service: Response::GetVariableAccessAttributes { specification, .. },
-                    ..
-                } => specification,
-                other => {
-                    return Err(config_error(format!(
-                        "data-set base variable {} type lookup failed: {other:?}",
+    ) -> DriverResult<()> {
+        let names = Names::Members {
+            group: members,
+            known: &self.entries,
+        };
+        self.window
+            .fetch(link, names, deadline, cancel, limits)
+            .await?;
+        let mut slot = 0;
+        for member in members {
+            let reference = &member.variable;
+            if self.entries.contains_key(reference) {
+                continue;
+            }
+            let bytes = self.window.response(slot)?;
+            slot += 1;
+            let specification =
+                match mms::decode(bytes, link.codec_limits(), &mut budget()?).map_err(error)? {
+                    Pdu::Response {
+                        service: Response::GetVariableAccessAttributes { specification, .. },
+                        ..
+                    } => specification,
+                    other => {
+                        return Err(config_error(format!(
+                            "data-set base variable {} type lookup failed: {other:?}",
+                            reference.display()
+                        )))
+                    }
+                };
+            let actual = self
+                .named
+                .with_type(
+                    link,
+                    specification,
+                    deadline,
+                    cancel,
+                    limits,
+                    |specification| self.pool.intern(specification, limits, self.charged),
+                )
+                .await
+                .map_err(|cause| {
+                    config_error(format!(
+                        "data-set base variable {} type invalid: {cause}",
                         reference.display()
-                    )))
-                }
-            };
-        let actual = self
-            .named
-            .with_type(
-                link,
-                specification,
-                deadline,
-                cancel,
-                limits,
-                |specification| {
-                    Shape::compile(specification, (limits).into(), self.charged)
-                        .map_err(|cause| config_error(cause.to_string()))
-                },
-            )
-            .await
-            .map_err(|cause| {
-                config_error(format!(
-                    "data-set base variable {} type invalid: {cause}",
-                    reference.display()
-                ))
+                    ))
+                })?;
+            let extra = reference
+                .domain
+                .len()
+                .checked_add(reference.item.len())
+                .and_then(|bytes| bytes.checked_add(128 + 2 * mem::size_of::<usize>()))
+                .ok_or_else(|| config_error("report type cache byte charge overflow"))?;
+            *self.charged = self
+                .charged
+                .checked_add(extra)
+                .filter(|bytes| *bytes <= limits.max_schema_bytes)
+                .ok_or_else(|| config_error("report type cache exceeds schema byte quota"))?;
+            self.entries.try_reserve(1).map_err(|cause| {
+                config_error(format!("report type cache allocation failed: {cause}"))
             })?;
-        let extra = reference
-            .domain
-            .len()
-            .checked_add(reference.item.len())
-            .and_then(|bytes| bytes.checked_add(128 + 2 * mem::size_of::<usize>()))
-            .ok_or_else(|| config_error("report type cache byte charge overflow"))?;
-        *self.charged = self
-            .charged
-            .checked_add(extra)
-            .filter(|bytes| *bytes <= limits.max_schema_bytes)
-            .ok_or_else(|| config_error("report type cache exceeds schema byte quota"))?;
-        self.entries.try_reserve(1).map_err(|cause| {
-            config_error(format!("report type cache allocation failed: {cause}"))
-        })?;
-        let base = Arc::new(actual);
-        self.entries.insert(reference.clone(), Arc::clone(&base));
-        Ok(base)
+            self.entries.insert(reference.clone(), actual);
+        }
+        Ok(())
     }
 }
 
@@ -1106,7 +1182,7 @@ async fn verify_report_source(
     link: &mut Link,
     handle: &MmsHandle,
     engineering: &ReportEngineering,
-    shapes: &[Shape],
+    shapes: &[Arc<Shape>],
     member_types: &mut ReportTypes<'_>,
     deadline: Instant,
     cancel: &CancellationToken,
@@ -1257,16 +1333,22 @@ async fn verify_report_source(
     member_shapes
         .try_reserve_exact(source.members.len())
         .map_err(|cause| config_error(format!("report member type allocation failed: {cause}")))?;
-    for member in &source.members {
-        let base = member_types
-            .variable(link, &member.variable, limits, deadline, cancel)
+    for members in source.members.chunks(member_types.window.width()) {
+        member_types
+            .load(link, members, limits, deadline, cancel)
             .await?;
-        member_shapes.push(MemberType::new(
-            base,
-            &member.selection,
-            limits,
-            member_types.charged,
-        )?);
+        for member in members {
+            let base = member_types
+                .entries
+                .get(&member.variable)
+                .ok_or_else(|| error("missing actual report member type"))?;
+            member_shapes.push(MemberType::new(
+                Arc::clone(base),
+                &member.selection,
+                limits,
+                member_types.charged,
+            )?);
+        }
     }
     for binding in &engineering.points {
         let point = &handle.catalog.points[binding.point_index];
@@ -1469,7 +1551,7 @@ impl PollWork {
             output.project(point.id, maximum, |expected| {
                 let sample = if let Some(data) = data {
                     match mapping.sample(point, data, received, generation, Arc::clone(&expected.point_key)) {
-                        Ok(sample) => sample,
+                        Ok(sample) => {crate::observation::Signal::poll(&catalog.tap,point,&sample);sample},
                         Err(cause) => {
                             tracing::warn!(point_id=point.id,%cause,"MMS scalar mapping rejected; preserving previous value");
                             stale(point, generation, Arc::clone(&expected.point_key))
@@ -1658,10 +1740,9 @@ enum OwnerEvent {
     Timer,
     Job(Option<Job>),
     Control(Option<ControlJob>),
-    Query(Option<QueryOwnerJob>),
     Grant(DriverResult<()>),
     CoProgress(usize, DriverResult<()>),
-    Receive(DriverResult<(Bytes, DecodeBudget)>),
+    Receive(DriverResult<SessionPayload>),
     Write(DriverResult<WriteStep>),
 }
 
@@ -1859,7 +1940,6 @@ impl ParameterWork {
 pub(crate) struct ReportOwnerEpoch<'a> {
     pub generation: IngressGeneration,
     pub cancel: &'a CancellationToken,
-    pub queries: &'a mut MpscReceiver<QueryOwnerJob>,
 }
 
 pub(crate) async fn run_reporting(
@@ -1949,10 +2029,7 @@ pub(crate) async fn run_reporting(
         &mut active,
         &context,
         &policy,
-        Incoming {
-            controls,
-            queries: epoch.queries,
-        },
+        Incoming { controls },
         cancel,
     )
     .await
@@ -1974,7 +2051,6 @@ fn close_controls(controls: &mut MpscReceiver<ControlJob>) {
 struct OwnerRequests {
     polls: MpscReceiver<Job>,
     controls: MpscReceiver<ControlJob>,
-    queries: MpscReceiver<QueryOwnerJob>,
 }
 
 async fn run_owner(
@@ -1988,7 +2064,6 @@ async fn run_owner(
     let OwnerRequests {
         polls: mut jobs,
         mut controls,
-        mut queries,
     } = requests;
     let mut writer = match link.activate() {
         Ok(writer) => writer,
@@ -2001,7 +2076,6 @@ async fn run_owner(
             live.cancel.cancel();
             jobs.close();
             close_controls(&mut controls);
-            query_owner::close(&mut queries);
             while let Ok(job) = jobs.try_recv() {
                 drop(job);
             }
@@ -2023,7 +2097,6 @@ async fn run_owner(
             ReportOwnerEpoch {
                 generation: live.generation,
                 cancel: &live.cancel,
-                queries: &mut queries,
             },
             &mut readiness,
         )
@@ -2042,7 +2115,6 @@ async fn run_owner(
         };
         live.cancel.cancel();
         close_controls(&mut controls);
-        query_owner::close(&mut queries);
         drop(writer);
         drop(link);
         return outcome;
@@ -2052,15 +2124,12 @@ async fn run_owner(
     let mut works = Vec::<PollWork>::new();
     let mut parameter = None::<ParameterWork>;
     let mut co = Vec::<CoWork>::new();
-    let mut query = Owner::new();
     let mut watchers = FuturesUnordered::new();
     let mut next_id = 0u64;
     let mut next_control_number = 1u8;
     let mut last_dispatched = 0u64;
-    let mut last_was_query = false;
     let mut accepting = true;
     let mut accepting_controls = true;
-    let mut accepting_queries = true;
     let mut interleaved_events = 0usize;
     let mut interleaved_bytes = 0usize;
     let max_active = handle.channel.config.limits.max_pending_jobs;
@@ -2095,9 +2164,6 @@ async fn run_owner(
                     ticket
                 }
             };
-            if query.retirement(retirement) {
-                continue;
-            }
             if parameter
                 .as_ref()
                 .is_some_and(|work| work.ticket == Some(ticket))
@@ -2129,10 +2195,6 @@ async fn run_owner(
         }
         if sweep.close_required {
             tracing::warn!("MMS retired-request grace elapsed; closing association");
-            break;
-        }
-        if let Err(cause) = query.tick(&mut link) {
-            tracing::warn!(%cause, "MMS observation cancellation requires closure");
             break;
         }
         if parameter.as_ref().is_some_and(ParameterWork::expired) {
@@ -2215,8 +2277,6 @@ async fn run_owner(
                 && parameter.is_none()
                 && co.is_empty()
                 && controls.is_empty()
-                && query.is_empty()
-                && queries.is_empty()
             {
                 tracing::debug!("Last cancelled MMS poll closed its exact association");
                 break 'association;
@@ -2277,31 +2337,6 @@ async fn run_owner(
                 }
             }
         }
-        if sending.is_none()
-            && matches!(
-                (link.outstanding_count(), link.calling_window()),
-                (Ok(count), Ok(window)) if count < usize::from(window)
-            )
-        {
-            match if !last_was_query || next_ready_work(&works, last_dispatched).is_none() {
-                query.prepare(
-                    &mut link,
-                    Duration::from_millis(handle.channel.connection_policy.read_timeout_ms),
-                )
-            } else {
-                Ok(None)
-            } {
-                Ok(pending) => {
-                    last_was_query |= pending.is_some();
-                    sending = pending;
-                }
-                Err(cause) => {
-                    tracing::warn!(%cause, "MMS observation preparation invalidated association");
-                    link.invalidate();
-                    break 'association;
-                }
-            }
-        }
         while sending.is_none()
             && matches!(
                 (link.outstanding_count(), link.calling_window()),
@@ -2345,7 +2380,6 @@ async fn run_owner(
                     works[index].flight = Some(Flight { ticket, start, end });
                     works[index].cursor = end;
                     last_dispatched = id;
-                    last_was_query = false;
                     sending = Some(pending);
                 }
                 Err(cause) => {
@@ -2367,8 +2401,6 @@ async fn run_owner(
         }
         if !accepting
             && !accepting_controls
-            && !accepting_queries
-            && query.is_empty()
             && works.is_empty()
             && parameter.is_none()
             && co.is_empty()
@@ -2389,7 +2421,6 @@ async fn run_owner(
             .map(|work| work.job.deadline)
             .chain(parameter.as_ref().map(ParameterWork::deadline))
             .chain(co.iter().map(CoWork::deadline))
-            .chain(query.deadline())
             .chain(retirement)
             .chain(link.next_security_deadline())
             .min();
@@ -2411,7 +2442,6 @@ async fn run_owner(
                 tokio::select! {
                     job = jobs.recv(), if accepting && works.len() < max_active => OwnerEvent::Job(job),
                     job = controls.recv(), if accepting_controls && parameter.is_none() && co.len() < max_controls => OwnerEvent::Control(job),
-                    job = queries.recv(), if accepting_queries && query.len() < handle.channel.config.limits.max_pending_queries => OwnerEvent::Query(job),
                     grant = async {
                         match parameter.as_mut().and_then(|work| work.grant.as_mut()) {
                             Some(grant) => grant.await,
@@ -2419,7 +2449,7 @@ async fn run_owner(
                         }
                     } => OwnerEvent::Grant(grant),
                     progress = next_co_progress(&mut co) => OwnerEvent::CoProgress(progress.0, progress.1),
-                    received = link.receive_mms() => OwnerEvent::Receive(received),
+                    received = link.receive_payload() => OwnerEvent::Receive(received),
                     progress = async {
                         match sending.as_mut() {
                             Some(pending) => writer.advance(pending).await,
@@ -2435,14 +2465,6 @@ async fn run_owner(
                 break;
             }
             OwnerEvent::Wake | OwnerEvent::Timer => continue,
-            OwnerEvent::Query(job) => match job {
-                Some(job) => {
-                    if let Some((cancel, done)) = query.admit(job, live.generation) {
-                        watchers.push(watch_work(cancel, done));
-                    }
-                }
-                None => accepting_queries = false,
-            },
             OwnerEvent::Control(job) => match job {
                 Some(job)
                     if job.context.target().generation != live.generation
@@ -2560,7 +2582,7 @@ async fn run_owner(
                 None => accepting = false,
             },
             OwnerEvent::Receive(received) => {
-                let (raw, mut decode) = match received {
+                let mut payload = match received {
                     Ok(received) => received,
                     Err(cause) => {
                         tracing::warn!(%cause, "MMS association receive failed");
@@ -2568,8 +2590,15 @@ async fn run_owner(
                     }
                 };
                 let received = Utc::now();
-                match link.classify(&raw, &mut decode) {
-                    Ok(ReceiveOutcome::Matched { ticket, pdu }) => {
+                let (raw, outcome) = match link.classify(&mut payload) {
+                    Ok(pair) => pair,
+                    Err(cause) => {
+                        tracing::warn!(%cause,"MMS association classification failed");
+                        break;
+                    }
+                };
+                match outcome {
+                    ReceiveOutcome::Matched { ticket, pdu } => {
                         interleaved_events = 0;
                         interleaved_bytes = 0;
                         if sending
@@ -2626,12 +2655,6 @@ async fn run_owner(
                                 link.invalidate();
                                 break;
                             }
-                        } else if query.owns(ticket) {
-                            if let Err(cause) = query.response(ticket, &pdu) {
-                                tracing::warn!(%cause, "MMS observation response invalidated association");
-                                link.invalidate();
-                                break;
-                            }
                         } else if let Err(cause) = resolve_response(
                             &mut works, ticket, pdu, received, &verified, handle, live,
                         ) {
@@ -2640,7 +2663,7 @@ async fn run_owner(
                             break;
                         }
                     }
-                    Ok(ReceiveOutcome::Unconfirmed(frame)) => {
+                    ReceiveOutcome::Unconfirmed(frame) => {
                         if !co.is_empty() {
                             if let Some(work) = co.iter_mut().find(|work| {
                                 sending.as_ref().is_some_and(|pending| {
@@ -2685,8 +2708,7 @@ async fn run_owner(
                             break;
                         }
                     }
-                    Ok(ReceiveOutcome::Late { invoke_id, .. }) => {
-                        query.late(invoke_id);
+                    ReceiveOutcome::Late { invoke_id, .. } => {
                         interleaved_events = interleaved_events.saturating_add(1);
                         interleaved_bytes = interleaved_bytes.saturating_add(raw.len());
                         if interleaved_events > handle.channel.config.limits.max_interleaved_events
@@ -2698,12 +2720,8 @@ async fn run_owner(
                         }
                         tracing::warn!(invoke_id, "MMS late response ignored by owner");
                     }
-                    Ok(other) => {
+                    other => {
                         tracing::warn!(?other, "Unexpected MMS owner event");
-                        break;
-                    }
-                    Err(cause) => {
-                        tracing::warn!(%cause, "MMS association validation failed");
                         break;
                     }
                 }
@@ -2745,7 +2763,6 @@ async fn run_owner(
                             break;
                         }
                     }
-                    let retired_query = query.retired(ticket);
                     let completion = match link.written(ticket) {
                         Ok(completion) => completion,
                         Err(cause) => {
@@ -2755,8 +2772,7 @@ async fn run_owner(
                     };
                     let early = early_response.take();
                     if !(completion == WriteCompletion::AwaitingResponse && early.is_none()
-                        || completion == WriteCompletion::IgnoredRetired
-                            && (early.is_some() || retired_query))
+                        || completion == WriteCompletion::IgnoredRetired && early.is_some())
                     {
                         tracing::warn!(?ticket, "MMS writer and response evidence disagree");
                         break;
@@ -2795,12 +2811,6 @@ async fn run_owner(
                         } else if co.iter().any(|work| work.ticket == Some(ticket)) {
                             if let Err(cause) = resolve_co_response(&mut co, ticket, &pdu) {
                                 tracing::warn!(%cause, "IEC CO early response invalidated association");
-                                link.invalidate();
-                                break;
-                            }
-                        } else if query.owns(ticket) {
-                            if let Err(cause) = query.response(ticket, &pdu) {
-                                tracing::warn!(%cause, "MMS observation early response invalidated association");
                                 link.invalidate();
                                 break;
                             }
@@ -2853,7 +2863,6 @@ async fn run_owner(
     live.cancel.cancel();
     jobs.close();
     close_controls(&mut controls);
-    query_owner::close(&mut queries);
     while let Ok(job) = jobs.try_recv() {
         drop(job);
     }
@@ -2891,4 +2900,61 @@ fn reserve_bytes(quota: &Arc<Semaphore>, bytes: usize) -> DriverResult<OwnedSema
     Arc::clone(quota)
         .try_acquire_many_owned(permits)
         .map_err(|_| error("poll output byte quota exceeded"))
+}
+
+#[cfg(test)]
+mod shape_tests {
+    use super::{Limits, TypeSpecification, VerifiedShapes};
+    use ng_gateway_sdk::error::DriverResult;
+    use ng_proto_iec61850::mms::codec::TypeComponent;
+    use std::{borrow::Cow, sync::Arc};
+
+    fn pair(first: &'static str, second: &'static str, width: u8) -> TypeSpecification<'static> {
+        TypeSpecification::Structure {
+            packed: false,
+            components: [first, second]
+                .into_iter()
+                .map(|name| TypeComponent {
+                    name: Some(Cow::Borrowed(name)),
+                    specification: TypeSpecification::Integer(width),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn equal_shapes_share_only_within_the_verified_attempt() -> DriverResult<()> {
+        let limits = Limits::default();
+        let mut charged = 0;
+        let mut pool = VerifiedShapes::default();
+        let first = pool.intern(&pair("a", "b", 32), &limits, &mut charged)?;
+        let after = charged;
+        let same = pool.intern(&pair("a", "b", 32), &limits, &mut charged)?;
+        assert!(Arc::ptr_eq(&first, &same));
+        assert_eq!(charged, after);
+        let short = Limits {
+            max_schema_bytes: after,
+            ..Limits::default()
+        };
+        assert!(pool
+            .intern(&pair("a", "b", 32), &short, &mut charged)
+            .is_err());
+        assert_eq!(charged, after);
+        for spec in [pair("b", "a", 32), pair("a", "c", 32), pair("a", "b", 16)] {
+            assert!(!Arc::ptr_eq(
+                &first,
+                &pool.intern(&spec, &limits, &mut charged)?
+            ));
+        }
+        let held = charged;
+        assert!(pool
+            .intern(&pair("a", "a", 32), &limits, &mut charged)
+            .is_err());
+        assert_eq!(held, charged);
+        drop(pool);
+        assert_eq!(Arc::strong_count(&first), 2);
+        let next = VerifiedShapes::default().intern(&pair("a", "b", 32), &limits, &mut 0)?;
+        assert!(!Arc::ptr_eq(&same, &next));
+        Ok(())
+    }
 }

@@ -19,6 +19,13 @@ use std::{
     sync::Arc,
 };
 
+fn arc_bytes(length: usize) -> Option<usize> {
+    Layout::new::<[usize; 2]>()
+        .extend(Layout::array::<u8>(length).ok()?)
+        .ok()
+        .map(|(layout, _)| layout.pad_to_align().size())
+}
+
 /// Normalized validity supplied by the source protocol.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -44,6 +51,13 @@ pub struct RawQuality {
     pub bytes: Arc<[u8]>,
     /// Number of meaningful bits, excluding trailing low-order padding bits.
     pub bit_len: u16,
+}
+
+impl RawQuality {
+    /// Account for both shared backings when a quality record is retained by itself.
+    pub fn retained_heap_bytes(&self) -> Option<usize> {
+        arc_bytes(self.protocol.len())?.checked_add(arc_bytes(self.bytes.len())?)
+    }
 }
 
 /// Source validity, independent of connection freshness.
@@ -110,6 +124,15 @@ pub struct SampleOrigin {
     /// Source model or publisher generation within the association.
     #[serde(default, with = "epoch")]
     pub source_epoch: Option<u64>,
+}
+
+impl SampleOrigin {
+    /// The source identifier is the only variable-size backing of this record.
+    pub fn retained_heap_bytes(&self) -> Option<usize> {
+        self.source_id
+            .as_ref()
+            .map_or(Some(0), |s| arc_bytes(s.len()))
+    }
 }
 
 mod epoch {
@@ -238,20 +261,12 @@ impl PointSample {
     /// Unlike a pending collection projection, this includes the canonical key
     /// and value. Shared fields are conservatively counted independently.
     pub fn retained_heap_bytes(&self) -> Option<usize> {
-        let arc_bytes = |length| {
-            Layout::new::<[usize; 2]>()
-                .extend(Layout::array::<u8>(length).ok()?)
-                .ok()
-                .map(|(layout, _)| layout.pad_to_align().size())
-        };
         let mut total = arc_bytes(self.point_key.len())?.checked_add(
             self.value
                 .as_ref()
                 .map_or(Some(0), NGValue::retained_heap_bytes)?,
         )?;
-        if let Some(source) = &self.origin.source_id {
-            total = total.checked_add(arc_bytes(source.len())?)?;
-        }
+        total = total.checked_add(self.origin.retained_heap_bytes()?)?;
         for raw in [
             self.source_quality.raw.as_ref(),
             self.time_quality
@@ -261,9 +276,7 @@ impl PointSample {
         .into_iter()
         .flatten()
         {
-            total = total
-                .checked_add(arc_bytes(raw.protocol.len())?)?
-                .checked_add(arc_bytes(raw.bytes.len())?)?;
+            total = total.checked_add(raw.retained_heap_bytes()?)?;
         }
         Some(total)
     }

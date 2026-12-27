@@ -78,6 +78,9 @@ pub struct ProcessInspection {
     pub managed_memory: (usize, usize),
     /// Used and maximum bytes on the runtime category of the same aggregate.
     pub runtime_memory: (usize, usize),
+    /// Charged driver models across staged, live, and still-referenced generations.
+    /// The local ceiling belongs to the same managed aggregate as runtime memory.
+    pub driver_model_memory: (usize, usize),
     pub business: BusinessReadiness,
     pub run_id: Option<Uuid>,
     pub previous: Option<RunRecord>,

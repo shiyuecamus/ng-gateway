@@ -1414,6 +1414,50 @@ fn mapping_request() -> MappingRequest {
 }
 
 #[test]
+fn mapping_counts_live_selector_storage_without_accumulating_completed_lookups(
+) -> Result<(), Box<dyn StdError>> {
+    let model = Document::parse(SOURCE.as_bytes(), Limits::default())?.compile()?;
+    let mut request = mapping_request();
+    let first = request.points.remove(0);
+    let member = request.reports[0].points.remove(0);
+    // Many distinct business keys may share the same three concrete member paths.
+    // The tree lookups finish one at a time. Every output and ordinal stays live.
+    request.points = (0..5000)
+        .map(|i| PointMapping {
+            key: format!("status-{i}"),
+            ..first.clone()
+        })
+        .collect();
+    request.reports[0].points = (0..request.points.len())
+        .map(|point_index| ReportPointMapping {
+            point_index,
+            ..member.clone()
+        })
+        .collect();
+    let defaults = EngineeringSettings::default();
+    let mapper = Mapper::new(
+        &model,
+        defaults.max_mapping_points,
+        defaults.max_mapping_bytes,
+    );
+    let preview = mapper.compile(AssetDigest::from([0; 32]), &request)?;
+    assert_eq!(preview.points.len(), 5000);
+    assert_eq!(preview.reports[0].points.len(), 5000);
+    assert_eq!(preview.reports[0].points[4999].point_index, 4999);
+    assert_eq!(preview.points[4999].key, "status-4999");
+    assert_eq!(
+        preview.points[4999].driver_config["configuration"]["timePath"],
+        serde_json::json!(["t"])
+    );
+    request.reports[0].points[4999].quality_member = Some(3);
+    assert!(matches!(
+        mapper.compile(AssetDigest::from([0; 32]), &request),
+        Err(EngineeringError::InvalidInput(_))
+    ));
+    Ok(())
+}
+
+#[test]
 fn mapping_compiles_effective_domain_all_semantic_fields_and_ordered_report_selectors(
 ) -> Result<(), Box<dyn StdError>> {
     let model = Document::parse(SOURCE.as_bytes(), Limits::default())?.compile()?;
@@ -1550,6 +1594,39 @@ async fn fcda_import_rejects_implicit_indices_and_maps_explicit_zero_without_per
 }
 
 #[test]
+fn mapping_byte_limit_is_exact_and_independent_of_later_attempts() -> Result<(), Box<dyn StdError>>
+{
+    let model = Document::parse(SOURCE.as_bytes(), Limits::default())?.compile()?;
+    let selection = mapping_request();
+    let compile =
+        |bytes| Mapper::new(&model, 8192, bytes).compile(AssetDigest::from([0; 32]), &selection);
+    let mut allowance = 0;
+    for _ in 0..256 {
+        match compile(allowance) {
+            Err(EngineeringError::Limit {
+                resource: "mapping_result_bytes",
+                requested,
+                maximum,
+            }) => {
+                assert!(requested > maximum && requested <= 16 * 1024 * 1024);
+                assert_eq!(maximum, allowance);
+                allowance = requested;
+            }
+            Err(e) => return Err(e.into()),
+            Ok(mapping) => {
+                assert_eq!(mapping.points.len(), 2);
+                assert!(
+                    matches!(compile(allowance-1),Err(EngineeringError::Limit{resource:"mapping_result_bytes",requested,maximum}) if requested==allowance && maximum+1==allowance)
+                );
+                assert_eq!(compile(allowance)?.reports[0].points.len(), 2);
+                return Ok(());
+            }
+        }
+    }
+    Err("mapping capacity did not converge".into())
+}
+
+#[test]
 fn mapping_rejects_wrong_array_role_final_field_and_output_admission(
 ) -> Result<(), Box<dyn StdError>> {
     let model = Document::parse(SOURCE.as_bytes(), Limits::default())?.compile()?;
@@ -1583,7 +1660,7 @@ fn mapping_rejects_wrong_array_role_final_field_and_output_admission(
         .is_err());
     assert!(matches!(
         Mapper::new(&model, 8192, 1024).compile(AssetDigest::from([0; 32]), &mapping_request()),
-        Err(EngineeringError::Capacity(_))
+        Err(EngineeringError::Limit{resource:"mapping_result_bytes",maximum:1024,requested}) if requested>1024
     ));
     Ok(())
 }
@@ -1809,6 +1886,36 @@ fn mapping_parameter_and_control_are_dedicated_intents_with_explicit_policy(
         preview.points[0].driver_config,
         serde_json::json!({"kind":"parameterWrite","configuration":{"objectReference":"PlantDomain/GGIO1.Setpoint.setVal","functionalConstraint":"SP"}})
     );
+    let mut both = request.clone();
+    let setpoint = field_target(&[("Setpoint", None), ("setVal", None)]);
+    both.points[0].purpose = MappingPurpose::ReadWrite {
+        value: setpoint.clone(),
+        quality: None,
+        source_time: None,
+        write: setpoint,
+    };
+    let combined = mapper.compile(AssetDigest::from([0; 32]), &both)?;
+    let point = &combined.points[0];
+    assert_eq!(
+        point.access_mode,
+        ng_gateway_domain::enums::common::AccessMode::ReadWrite
+    );
+    assert_eq!(
+        point.driver_config["configuration"]["read"]["functionalConstraint"],
+        "SP"
+    );
+    assert_eq!(
+        point.driver_config["configuration"]["write"]["objectReference"],
+        "PlantDomain/GGIO1.Setpoint.setVal"
+    );
+    if let MappingPurpose::ReadWrite { write, .. } = &mut both.points[0].purpose {
+        write.domain = "OtherDomain".into();
+    }
+    assert!(mapper.compile(AssetDigest::from([0; 32]), &both).is_err());
+    if let MappingPurpose::ReadWrite { write, .. } = &mut both.points[0].purpose {
+        *write = field_target(&[("Switch", None), ("ctlModel", None)]);
+    }
+    assert!(mapper.compile(AssetDigest::from([0; 32]), &both).is_err());
     assert_eq!(preview.points[1].driver_config["kind"], "control");
     assert_eq!(
         preview.points[1].driver_config["configuration"]["objectReference"],

@@ -2,12 +2,15 @@
 
 use super::OpcUaHandle;
 use crate::{
+    commissioning::observation::{Signal, SignalView},
     types::{OpcUaDevice, OpcUaPoint},
     value_codec::{NativeValue, OpcUaCodec, ScalarProjection},
 };
 use chrono::Utc;
 use futures::{stream::FuturesUnordered, StreamExt};
-use ng_gateway_models::{collection::CollectionPlanCacheKey, value::NGValue};
+use ng_gateway_models::{
+    collection::CollectionPlanCacheKey, commissioning::Acquisition, value::NGValue,
+};
 use ng_gateway_sdk::{
     admission::{ByteBudget, ByteLease},
     collection::{
@@ -401,13 +404,10 @@ impl OpcUaHandle {
                                             })
                                             .transpose()
                                         };
-                                        Ok(Some(OpcUaCodec::point_sample(
-                                            point.id,
-                                            Arc::clone(&expected.point_key),
-                                            value,
-                                            dv,
-                                            received_at,
-                                        )))
+                                        let sample=OpcUaCodec::point_sample(
+                                            point.id,Arc::clone(&expected.point_key),value,dv,received_at);
+                                        Signal::offer_batch(&self.observation,[SignalView{point, sample:&sample,acquisition:Acquisition::OpcuaRead}]);
+                                        Ok(Some(sample))
                                     },
                                 )?;
                             }

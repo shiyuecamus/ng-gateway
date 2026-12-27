@@ -13,6 +13,24 @@ use std::{alloc::Layout, slice, str, sync::Arc};
 mod tests;
 
 impl NgScalarValue {
+    /// The only legal unused scalar slot for a typed Method argument.
+    pub fn absent() -> Self {
+        Self {
+            data_type: -1,
+            reserved: [0; 6],
+            inline_bytes: [0; 16],
+            dynamic: NgByteSlice::absent(),
+        }
+    }
+
+    /// Reject dual representations and any hidden bytes in a non-scalar argument.
+    pub(crate) fn is_absent(&self) -> bool {
+        self.data_type == -1
+            && self.reserved == [0; 6]
+            && self.inline_bytes == [0; 16]
+            && self.dynamic.is_absent()
+    }
+
     /// Lend a value through a synchronous native call. Any dynamic backing
     /// retains its original owner for as long as that call can read it.
     pub fn borrow(value: &NGValue) -> Self {

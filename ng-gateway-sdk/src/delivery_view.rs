@@ -1,4 +1,4 @@
-//! Zero-materialization borrowed delivery views for ABI v3 northward payloads (D2).
+//! Zero-materialization borrowed delivery views for ABI v4 northward payloads (D2).
 //!
 //! Both in-process (`Arc<NorthwardData>`) and cross-FFI (`ValidatedBinaryFrame`) payloads
 //! project into the exact same borrowed [`DeliveryView`] without allocating `Vec<PointSample>`,
@@ -168,7 +168,7 @@ impl Serialize for BorrowedAttributes<'_> {
     }
 }
 
-/// Borrowed view over any northward delivery payload (in-process or ABI v3 flat binary frame).
+/// Borrowed view over any northward delivery payload (in-process or ABI v4 flat binary frame).
 #[derive(Clone, Copy, Debug, Serialize)]
 pub enum DeliveryView<'a> {
     /// Device connected lifecycle event.
@@ -387,7 +387,7 @@ pub enum SampleSliceView<'a> {
         owner: &'a dyn DeliverySelection,
         len: usize,
     },
-    /// Borrowed directly from fixed-stride records inside a validated ABI v3 binary frame.
+    /// Borrowed directly from fixed-stride records inside a validated ABI v4 binary frame.
     Frame {
         /// Owning validated flat binary frame.
         frame: &'a ValidatedBinaryFrame,

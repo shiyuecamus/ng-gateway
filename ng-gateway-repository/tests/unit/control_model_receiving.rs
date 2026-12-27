@@ -34,12 +34,13 @@ use tokio::runtime::Handle;
 /// Test setup failures retain their actual native diagnostics.
 type TestResult<T = ()> = Result<T, Box<dyn StdError + Send + Sync>>;
 /// Fixed complete column projections allow malformed field combinations without mutation workflows.
-const ACTION: [(&str, &str); 5] = [
+const ACTION: [(&str, &str); 6] = [
     ("id", "1"),
     ("device_id", "7"),
     ("name", "'name'"),
     ("command", "'command'"),
     ("inputs", "'[]'"),
+    ("target", "json_object('kind','parameters')"),
 ];
 /// Every original driver column is selected, including fields unused by artifact identity.
 const DRIVER: [(&str, &str); 16] = [

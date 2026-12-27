@@ -48,6 +48,12 @@ impl NativeLifecycle {
         self.active().then_some(gate)
     }
 
+    /// Synchronous projection never waits for a starting or stopping component.
+    pub(super) fn try_running(&self) -> Option<RwLockReadGuard<'_, ()>> {
+        let guard = self.gate.try_read().ok()?;
+        self.active().then_some(guard)
+    }
+
     /// Boot observations may borrow an unstarted component when their manifest allows it.
     pub(super) async fn observation(
         &self,

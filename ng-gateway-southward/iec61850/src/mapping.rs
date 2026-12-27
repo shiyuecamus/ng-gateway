@@ -35,7 +35,8 @@ pub(crate) struct MemberType {
 }
 
 impl MemberType {
-    /// Validate the concrete selection and charge its descriptor before allocation.
+    /// The enclosing member vector has already admitted this descriptor.
+    /// Charge only the independently allocated selection cursor here.
     pub fn new(
         root: Arc<Shape>,
         path: &[PathStep],
@@ -44,12 +45,8 @@ impl MemberType {
     ) -> DriverResult<Self> {
         charge(
             charged,
-            mem::size_of::<Self>()
-                .checked_add(
-                    path.len()
-                        .checked_mul(mem::size_of::<usize>())
-                        .ok_or_else(|| config_error("member type cursor byte charge overflow"))?,
-                )
+            path.len()
+                .checked_mul(mem::size_of::<usize>())
                 .ok_or_else(|| config_error("member type cursor byte charge overflow"))?,
             limits.max_schema_bytes,
         )?;

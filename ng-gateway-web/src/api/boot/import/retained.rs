@@ -1,14 +1,8 @@
 //! Bound the result that survives the workbook's blocking producer.
 
 use crate::response::error::WebError;
-use ng_gateway_domain::domain::{
-    configuration::ConfigurationFootprint,
-    import::{
-        ImportPreview, PreparedActionCommit, PreparedDeviceCommit, PreparedDevicePointsCommit,
-        PreparedPointCommit,
-    },
-};
-use ng_gateway_sdk::ui_schema::FieldError;
+use ng_gateway_domain::domain::{configuration::ConfigurationChange, import::ImportPreview};
+use ng_gateway_sdk::ui_schema::{workbook::commissioning::Table, FieldError};
 
 /// Measure heap backing after the workbook, schema and intermediate rows retire.
 pub(in crate::api::boot) trait WorkbookResult {
@@ -32,39 +26,18 @@ impl WorkbookResult for ImportPreview {
     }
 }
 
-impl WorkbookResult for PreparedDeviceCommit {
+impl WorkbookResult for ConfigurationChange {
     fn retained_bytes(&self, work_limit: usize) -> Option<usize> {
-        ConfigurationFootprint::devices(&self.devices, work_limit)
-            .ok()?
-            .bytes
-            .checked_add(diagnostic_bytes(&self.errors, self.errors.capacity())?)
+        self.retained_input(work_limit)
+            .ok()
+            .map(|footprint| footprint.bytes)
     }
 }
 
-impl WorkbookResult for PreparedDevicePointsCommit {
-    fn retained_bytes(&self, work_limit: usize) -> Option<usize> {
-        ConfigurationFootprint::imported_devices(&self.devices, work_limit)
-            .ok()?
-            .bytes
-            .checked_add(diagnostic_bytes(&self.errors, self.errors.capacity())?)
-    }
-}
-
-impl WorkbookResult for PreparedPointCommit {
-    fn retained_bytes(&self, work_limit: usize) -> Option<usize> {
-        ConfigurationFootprint::points(&self.points, work_limit)
-            .ok()?
-            .bytes
-            .checked_add(diagnostic_bytes(&self.errors, self.errors.capacity())?)
-    }
-}
-
-impl WorkbookResult for PreparedActionCommit {
-    fn retained_bytes(&self, work_limit: usize) -> Option<usize> {
-        ConfigurationFootprint::actions(&self.actions, work_limit)
-            .ok()?
-            .bytes
-            .checked_add(diagnostic_bytes(&self.errors, self.errors.capacity())?)
+impl WorkbookResult for Table {
+    fn retained_bytes(&self, _: usize) -> Option<usize> {
+        // The compressed file has already moved to the original request's storage credit.
+        Some(self.row_bytes())
     }
 }
 
@@ -92,8 +65,11 @@ pub(super) fn error_bytes(error: &WebError, reservation: usize) -> usize {
         | WebError::NativeRuntimeCapacity(message)
         | WebError::InternalError(message)
         | WebError::MultipartError(message) => message.capacity(),
-        WebError::RequestTimeout
+        WebError::Unchanged
+        | WebError::RequestTimeout
         | WebError::TooManyRequests
+        | WebError::EngineeringCapacity(_)
+        | WebError::EngineeringLimit { .. }
         | WebError::PayloadTooLarge
         | WebError::Unauthorized
         | WebError::ServiceUnavailable => 0,

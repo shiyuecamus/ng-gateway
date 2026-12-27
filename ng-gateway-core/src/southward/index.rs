@@ -6,12 +6,13 @@ use super::{
 };
 use broadcast::Sender;
 use dashmap::{mapref::entry::Entry as DashEntry, DashMap};
+use ng_gateway_domain::domain::control::access::{Grant, Grants, Subject};
 use ng_gateway_sdk::{
     northward::model::PointMeta,
-    southward::{RuntimeAction, RuntimeDelta, RuntimeDevice, RuntimePoint},
+    southward::{types::AccessMode, RuntimeAction, RuntimeDelta, RuntimeDevice, RuntimePoint},
 };
 use std::sync::Arc;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Mutex};
 
 /// Shared runtime point slice stored in the index.
 pub type RuntimePointSlice = Arc<[Arc<dyn RuntimePoint>]>;
@@ -53,8 +54,28 @@ impl DevicePointSnapshot {
 /// - reduces the risk of deadlocks caused by cross-DashMap lock ordering
 #[derive(Clone)]
 pub struct PointEntry {
+    read_only: Option<Arc<PointMeta>>,
     pub point: Arc<dyn RuntimePoint>,
     pub meta: Arc<PointMeta>,
+}
+
+impl PointEntry {
+    /// Precompute the downgraded metadata once. A write-only target is never exposed as readable.
+    pub(crate) fn new(point: Arc<dyn RuntimePoint>, meta: Arc<PointMeta>) -> Self {
+        let read_only = match meta.access_mode {
+            AccessMode::Read => Some(Arc::clone(&meta)),
+            AccessMode::ReadWrite => Some(Arc::new(PointMeta {
+                access_mode: AccessMode::Read,
+                ..(*meta).clone()
+            })),
+            AccessMode::Write => None,
+        };
+        Self {
+            point,
+            meta,
+            read_only,
+        }
+    }
 }
 
 /// Aggregated runtime index for channels, devices, and their children.
@@ -64,6 +85,10 @@ pub struct PointEntry {
 pub struct RuntimeIndex {
     // channel_id -> ChannelInstance
     pub channels: Arc<DashMap<i32, ChannelInstance>>,
+    grants: Arc<DashMap<i32, Grants>>,
+    /// Commit order shared by subscription retirement, grant publication and channel changes.
+    /// Take after owner-specific gates. Never keep this through plugin activation or I/O.
+    pub(crate) publication: Arc<Mutex<()>>,
     // device_id -> DeviceInstance
     pub devices: Arc<DashMap<i32, DeviceInstance>>,
     // device_name -> device_id
@@ -93,6 +118,8 @@ impl Default for RuntimeIndex {
         let (runtime_delta_tx, _) = broadcast::channel(1024);
         Self {
             channels: Arc::new(DashMap::new()),
+            grants: Arc::new(DashMap::new()),
+            publication: Arc::new(Mutex::new(())),
             devices: Arc::new(DashMap::new()),
             device_name_index: Arc::new(DashMap::new()),
             channel_devices: Arc::new(DashMap::new()),
@@ -112,6 +139,7 @@ impl RuntimeIndex {
     /// - This is a **control-plane** operation intended for shutdown paths.
     /// - This does **not** reset `runtime_delta_tx` to keep subscribers stable.
     pub fn clear(&self) {
+        self.grants.clear();
         self.device_points.clear();
         self.point_entries_by_id.clear();
         self.point_id_by_path.clear();
@@ -120,6 +148,82 @@ impl RuntimeIndex {
         self.device_name_index.clear();
         self.devices.clear();
         self.channels.clear();
+    }
+
+    /// Read and execute permissions remain distinct even for an all-devices subscription.
+    pub(crate) fn application_meta(
+        &self,
+        entry: &PointEntry,
+        app_id: i32,
+        app_revision: u64,
+    ) -> Option<Arc<PointMeta>> {
+        if !entry.meta.writable() {
+            return Some(Arc::clone(&entry.meta));
+        }
+        let grant = Grant {
+            app_id,
+            app_revision,
+            subject: Subject::Point,
+            device_id: entry.meta.device_id,
+            target_id: entry.meta.point_id,
+        };
+        if self
+            .grants
+            .get(&entry.meta.channel_id)
+            .is_some_and(|set| set.entries.binary_search(&grant).is_ok())
+        {
+            Some(Arc::clone(&entry.meta))
+        } else {
+            entry.read_only.as_ref().map(Arc::clone)
+        }
+    }
+
+    /// Recheck the submitted app and target against the same installed permission snapshot.
+    pub(crate) fn authorized(&self, id: i32, revision: u64, grant: Grant) -> bool {
+        self.grants.get(&id).is_some_and(|set| {
+            set.revision == revision && set.entries.binary_search(&grant).is_ok()
+        })
+    }
+
+    /// The router publishes scope removals separately. Remove cached grant rows before
+    /// replacing that router snapshot, so restoring a subscription cannot resurrect a write.
+    pub(crate) fn restrict_grants(&self, app: Option<i32>, permits: impl Fn(i32) -> bool) {
+        self.grants.retain(|_, claims| {
+            claims.entries.retain(|grant| {
+                app.is_some_and(|id| id != grant.app_id) || permits(grant.device_id)
+            });
+            !claims.entries.is_empty()
+        });
+    }
+
+    /// Announce the actual access-mode change without generating new point samples.
+    pub(crate) fn publish_grants(&self, id: i32, grants: Option<Grants>) {
+        let previous = match grants {
+            Some(claims) if !claims.entries.is_empty() => self.grants.insert(id, claims),
+            _ => self.grants.remove(&id).map(|(_, set)| set),
+        };
+        if previous.is_none() && !self.grants.contains_key(&id) {
+            return;
+        }
+        for device_id in self.channel_device_ids(id) {
+            let Some(device) = self
+                .devices
+                .get(&device_id)
+                .map(|item| Arc::clone(&item.config))
+            else {
+                continue;
+            };
+            let updated = self.get_writable_data_points(device_id);
+            if updated.is_empty() {
+                continue;
+            }
+            let _notified = self.runtime_delta_tx.send(RuntimeDelta::PointsChanged {
+                device,
+                added: Vec::new(),
+                updated,
+                removed: Vec::new(),
+            });
+        }
     }
 
     /// Get device ids bound to a channel (best-effort snapshot).
@@ -336,10 +440,7 @@ impl RuntimeIndex {
             description: description.map(Into::into),
         };
         let meta = Arc::new(meta);
-        let entry = Arc::new(PointEntry {
-            point: Arc::clone(point),
-            meta: Arc::clone(&meta),
-        });
+        let entry = Arc::new(PointEntry::new(Arc::clone(point), Arc::clone(&meta)));
         let key = make_point_path_key(
             meta.channel_name.as_ref(),
             meta.device_name.as_ref(),

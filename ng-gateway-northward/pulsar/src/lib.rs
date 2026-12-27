@@ -10,6 +10,7 @@ mod ingress;
 mod metadata;
 mod payload;
 mod producer;
+mod readback;
 mod session;
 mod subscription;
 mod tls;

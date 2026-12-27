@@ -1,10 +1,12 @@
 //! Original-domain acknowledgements survive cancelled Publish observers and stale replies.
 
+use super::{state::SubscriptionState, NotificationDispatch};
 use ng_gateway_runtime::admission::ByteBudget;
+use opcua_core::sync::Mutex;
 use opcua_nodes::allocation::table::AdmittedTable;
 use opcua_types::{
     admission::{DecodeScope, Decoded},
-    EncodingResult, Error, StatusCode, SubscriptionAcknowledgement,
+    EncodingResult, Error, PublishResponse, StatusCode, SubscriptionAcknowledgement,
 };
 use std::{collections::hash_map::RandomState, hash::BuildHasher};
 
@@ -15,6 +17,73 @@ struct Record {
     sequence_number: u32,
     serial: u64,
     generation: u64,
+    in_flight: bool,
+}
+
+impl Record {
+    fn corresponds(&self, other: &Self) -> bool {
+        self.subscription_id == other.subscription_id
+            && self.sequence_number == other.sequence_number
+            && self.serial == other.serial
+            && self.generation == other.generation
+    }
+}
+
+/// One original Publish request owns the selected acknowledgements until its
+/// response or cancellation. No lock is held across encoding or transport I/O.
+#[must_use]
+pub(super) struct PublishLease<'a> {
+    owner: &'a Mutex<SubscriptionState>,
+    pub(super) snapshot: AcknowledgementSnapshot,
+    pending: bool,
+}
+
+impl<'a> PublishLease<'a> {
+    pub(super) fn reserve(owner: &'a Mutex<SubscriptionState>) -> EncodingResult<Self> {
+        let mut state = owner.lock();
+        state.ensure_available()?;
+        let snapshot = state.acknowledgements.claim()?;
+        Ok(Self {
+            owner,
+            snapshot,
+            pending: true,
+        })
+    }
+
+    /// Validate the response and prepare the next delivery under one cache lock.
+    /// Application callbacks run only after this function releases the state.
+    pub(super) fn complete(
+        mut self,
+        response: &PublishResponse,
+    ) -> EncodingResult<Option<NotificationDispatch>> {
+        let mut state = self.owner.lock();
+        let checked = state.ensure_available().and_then(|()| {
+            state
+                .acknowledgements
+                .commit(&self.snapshot, response.results.as_deref().unwrap_or(&[]))
+        });
+        self.pending = false;
+        if let Err(error) = checked {
+            state.acknowledgements.release(&self.snapshot);
+            return Err(error);
+        }
+        state.prepare_notification(
+            response.subscription_id,
+            &response.notification_message,
+            response
+                .available_sequence_numbers
+                .as_deref()
+                .unwrap_or(&[]),
+        )
+    }
+}
+
+impl Drop for PublishLease<'_> {
+    fn drop(&mut self) {
+        if self.pending && !self.snapshot.records.is_empty() {
+            self.owner.lock().acknowledgements.release(&self.snapshot);
+        }
+    }
 }
 
 /// One immutable, admitted request snapshot; dropping it does not remove pending work.
@@ -117,6 +186,7 @@ impl Acknowledgements {
                     sequence_number,
                     serial,
                     generation,
+                    in_flight: false,
                 })
             },
         )?;
@@ -136,19 +206,50 @@ impl Acknowledgements {
         let count = self
             .values
             .iter()
-            .filter(|record| record.generation == generation)
+            .filter(|record| record.generation == generation && !record.in_flight)
             .count();
         let mut records = scope.vector::<Record>(count)?;
         records.extend(
             self.values
                 .iter()
-                .filter(|record| record.generation == generation)
+                .filter(|record| record.generation == generation && !record.in_flight)
                 .copied(),
         );
         Ok(AcknowledgementSnapshot {
             generation,
             records: scope.finish(records),
         })
+    }
+
+    /// Admit all storage before assigning exclusive request ownership. A
+    /// cancellation leaves the same serial in its original allocation domain.
+    fn claim(&mut self) -> EncodingResult<AcknowledgementSnapshot> {
+        let snapshot = self.snapshot()?;
+        for key in snapshot.records.iter() {
+            let hash = self
+                .hashes
+                .hash_one((key.subscription_id, key.sequence_number));
+            let Some(entry) = self.values.find_mut(hash, |value| value.corresponds(key)) else {
+                self.release(&snapshot);
+                return Err(Error::new(
+                    StatusCode::BadInvalidState,
+                    "Missing acknowledgement during claim",
+                ));
+            };
+            entry.in_flight = true;
+        }
+        Ok(snapshot)
+    }
+
+    fn release(&mut self, snapshot: &AcknowledgementSnapshot) {
+        for key in snapshot.records.iter() {
+            let hash = self
+                .hashes
+                .hash_one((key.subscription_id, key.sequence_number));
+            if let Some(entry) = self.values.find_mut(hash, |value| value.corresponds(key)) {
+                entry.in_flight = false;
+            }
+        }
     }
 
     /// Validate the complete shape before committing only definite acknowledgement outcomes.
@@ -179,18 +280,19 @@ impl Acknowledgements {
             ));
         }
         for (record, status) in snapshot.records.iter().zip(results) {
+            let hash = self
+                .hashes
+                .hash_one((record.subscription_id, record.sequence_number));
             if status.is_good()
                 || *status == StatusCode::BadSequenceNumberUnknown
                 || *status == StatusCode::BadSubscriptionIdInvalid
             {
-                let hash = self
-                    .hashes
-                    .hash_one((record.subscription_id, record.sequence_number));
-                self.values.remove(hash, |value| {
-                    value.subscription_id == record.subscription_id
-                        && value.sequence_number == record.sequence_number
-                        && value.serial == record.serial
-                });
+                self.values.remove(hash, |value| value.corresponds(record));
+            } else if let Some(entry) = self
+                .values
+                .find_mut(hash, |value| value.corresponds(record))
+            {
+                entry.in_flight = false;
             }
         }
         Ok(())
@@ -307,7 +409,10 @@ impl Acknowledgements {
                         && value.sequence_number == record.sequence_number
                         && value.serial == record.serial
                 }) {
-                    current.generation = generation;
+                    if current.generation != generation {
+                        current.in_flight = false;
+                        current.generation = generation;
+                    }
                 }
             } else {
                 self.values.remove(hash, |value| {
@@ -331,6 +436,100 @@ impl Acknowledgements {
 #[cfg(test)]
 mod ownership_tests {
     use super::*;
+    use crate::publication::PublicationDemand;
+    use std::{num::NonZeroUsize, time::Duration};
+
+    fn fixture() -> EncodingResult<Mutex<SubscriptionState>> {
+        let budget = ByteBudget::try_new(128 * 1024).expect("test acknowledgement owner");
+        let demand = PublicationDemand::new(&budget, NonZeroUsize::MIN)?;
+        Ok(Mutex::new(SubscriptionState::new(
+            Duration::from_millis(1),
+            demand,
+            &budget,
+            4,
+        )))
+    }
+
+    fn result(status: StatusCode) -> PublishResponse {
+        PublishResponse {
+            results: Some(vec![status]),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn overlapping_publish_requests_partition_deliveries_and_recover_cancelled_ownership(
+    ) -> EncodingResult<()> {
+        let cache = fixture()?;
+        cache.lock().acknowledgements.insert(7, 41)?;
+        let first = PublishLease::reserve(&cache)?;
+        assert_eq!(first.snapshot.request_values()?[0].sequence_number, 41);
+        assert!(!cache.lock().acknowledgements.insert(7, 41)?);
+        cache.lock().acknowledgements.insert(7, 42)?;
+        let second = PublishLease::reserve(&cache)?;
+        let next = second.snapshot.request_values()?;
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].sequence_number, 42);
+        assert!(PublishLease::reserve(&cache)?
+            .snapshot
+            .request_values()?
+            .is_empty());
+        second.complete(&result(StatusCode::Good))?;
+        drop(first);
+        let retry = PublishLease::reserve(&cache)?;
+        assert_eq!(retry.snapshot.request_values()?[0].sequence_number, 41);
+        assert!(
+            matches!(retry.complete(&PublishResponse::default()),Err(e) if e.status()==StatusCode::BadUnexpectedError)
+        );
+        let retry = PublishLease::reserve(&cache)?;
+        assert_eq!(retry.snapshot.request_values()?.len(), 1);
+        retry.complete(&result(StatusCode::BadUnexpectedError))?;
+        let retry = PublishLease::reserve(&cache)?;
+        assert_eq!(retry.snapshot.request_values()?[0].sequence_number, 41);
+        retry.complete(&result(StatusCode::Good))?;
+        assert!(cache.lock().acknowledgements.values.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_retired_or_reused_ack_cannot_free_the_new_in_flight_owner() -> EncodingResult<()> {
+        let cache = fixture()?;
+        cache.lock().acknowledgements.insert(7, 41)?;
+        let first = PublishLease::reserve(&cache)?;
+        {
+            let mut state = cache.lock();
+            state.acknowledgements.retire_session();
+            state.acknowledgements.transferred(
+                &[7],
+                &[opcua_types::TransferResult {
+                    status_code: StatusCode::Good,
+                    available_sequence_numbers: Some(vec![41, 42]),
+                }],
+            )?;
+        }
+        let transferred = PublishLease::reserve(&cache)?;
+        let wire = transferred.snapshot.request_values()?;
+        assert_eq!(wire.len(), 1);
+        assert_eq!(wire[0].sequence_number, 41);
+        assert!(
+            matches!(first.complete(&result(StatusCode::Good)),Err(e) if e.status()==StatusCode::BadSessionIdInvalid)
+        );
+        assert!(PublishLease::reserve(&cache)?
+            .snapshot
+            .request_values()?
+            .is_empty());
+        cache.lock().acknowledgements.remove_subscription(7);
+        cache.lock().acknowledgements.insert(7, 41)?;
+        let reused = PublishLease::reserve(&cache)?;
+        drop(transferred);
+        assert!(PublishLease::reserve(&cache)?
+            .snapshot
+            .request_values()?
+            .is_empty());
+        reused.complete(&result(StatusCode::BadSequenceNumberUnknown))?;
+        assert!(cache.lock().acknowledgements.values.is_empty());
+        Ok(())
+    }
 
     /// Full original-domain snapshots refuse before copying while pending keys survive and retry.
     #[test]

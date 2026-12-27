@@ -42,6 +42,9 @@ pub mod channel_read;
 /// Startup preparation for the installed channel configuration.
 pub mod channel_restoration;
 
+/// Local commissioning drafts, candidate pages and immutable submissions.
+pub mod commissioning;
+
 /// Read conflict checks from the installed configuration.
 pub mod configuration_conflicts;
 

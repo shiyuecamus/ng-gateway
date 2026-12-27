@@ -68,6 +68,9 @@ impl FromStr for CrateDigest {
 /// Private staging inputs, independent of release credentials.
 #[derive(Args, Debug)]
 pub(crate) struct Stage {
+    /// Package and install the actual editable sources in a disposable local registry. Never release eligible.
+    #[arg(long, conflicts_with = "packages")]
+    pub(super) worktree: bool,
     #[arg(long,value_parser=path)]
     pub(super) packages: Option<String>,
     #[arg(long,value_parser=path)]

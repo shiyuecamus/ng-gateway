@@ -1,6 +1,6 @@
 //! Bind each qualification job to the materialized source bytes, including embedded data.
 use super::{
-    abi::digest,
+    evidence::regular_digest,
     execution::{CommandSpec, RunContext},
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
@@ -61,7 +61,29 @@ fn private(name: &str, ui: bool) -> bool {
         )
 }
 
+/// Release evidence requires every tracked input. Local measurement may explicitly
+/// record a deletion in an editable checkout, but it must never lose the tombstone.
 pub(super) fn inputs(root: &Path, ui: bool) -> AnyhowResult<BTreeMap<String, Value>> {
+    inventory(root, ui, &BTreeSet::new())
+}
+
+pub(crate) fn working_manifest(root: &Path, ui: bool) -> AnyhowResult<String> {
+    let files = working_files(root, ui)?;
+    Ok(hex::encode(Sha256::digest(serde_json::to_vec(&files)?)))
+}
+
+/// Includes explicit tombstones. Never used by the qualification checkout.
+pub(super) fn working_files(root: &Path, ui: bool) -> AnyhowResult<BTreeMap<String, Value>> {
+    let listing = git(root, &["ls-files", "--deleted", "--deduplicate", "-z"])?;
+    let deleted = listing.split_terminator('\0').collect::<BTreeSet<_>>();
+    inventory(root, ui, &deleted)
+}
+
+fn inventory(
+    root: &Path,
+    ui: bool,
+    deleted: &BTreeSet<&str>,
+) -> AnyhowResult<BTreeMap<String, Value>> {
     ensure!(
         git(root, &["rev-parse", "--show-toplevel"])?.trim()
             == root.to_str().context("Invalid checkout path")?,
@@ -92,6 +114,15 @@ pub(super) fn inputs(root: &Path, ui: bool) -> AnyhowResult<BTreeMap<String, Val
             "Ambiguous checkout input: {name}"
         );
         let path = root.join(name);
+        if deleted.contains(name) {
+            ensure!(
+                path.symlink_metadata()
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+                "Deleted source input was replaced: {name}"
+            );
+            entries.insert(name.to_owned(), json!({"deleted":true}));
+            continue;
+        }
         let metadata = path
             .symlink_metadata()
             .with_context(|| format!("Missing selected source input: {name}"))?;
@@ -111,7 +142,7 @@ pub(super) fn inputs(root: &Path, ui: bool) -> AnyhowResult<BTreeMap<String, Val
             let executable = metadata.permissions().mode() & 0o111 != 0;
             #[cfg(not(unix))]
             let executable = false;
-            json!({"executable":executable,"sha256":digest(&path)?})
+            json!({"executable":executable,"sha256":regular_digest(&path, metadata.len())?})
         };
         ensure!(
             entries.insert(name.to_owned(), entry).is_none(),
@@ -136,7 +167,7 @@ pub(crate) fn current(root: &Path) -> AnyhowResult<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::{inputs, private};
+    use super::{inputs, private, working_files, working_manifest};
     use anyhow::Result as AnyhowResult;
     use std::{fs, process::Command};
 
@@ -152,8 +183,20 @@ mod tests {
         fs::write(root.join("other"), "retained")?;
         assert!(git(&["add", "--", "case data", "other"])?.success());
         assert_eq!(inputs(&root, false)?.len(), 2);
+        let original = working_manifest(&root, false)?;
+        fs::write(&file, "other")?;
+        assert_ne!(original, working_manifest(&root, false)?);
         fs::remove_file(&file)?;
+        let removed = working_manifest(&root, false)?;
+        assert_ne!(original, removed);
         assert!(inputs(&root, false).is_err());
+        let working = working_files(&root, false)?;
+        assert_eq!(working["case data"], serde_json::json!({"deleted":true}));
+        assert!(working["other"]["sha256"].is_string());
+        fs::write(&file, "input")?;
+        assert_eq!(original, working_manifest(&root, false)?);
+        fs::write(root.join("new"), "input")?;
+        assert_ne!(original, working_manifest(&root, false)?);
         Ok(())
     }
     #[test]

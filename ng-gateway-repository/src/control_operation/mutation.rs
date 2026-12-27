@@ -14,7 +14,7 @@ pub(super) struct GrantDispatch {
     pub(super) expected_state: ControlOperationState,
     pub(super) expected_phase: Option<ControlSendPhase>,
     pub(super) phase: ControlSendPhase,
-    pub(super) authorization: Option<DispatchAuthorization>,
+    pub(super) dispatch: Dispatch,
     pub(super) receiving: Shared<DataLease>,
 }
 
@@ -32,7 +32,11 @@ impl WriteCommand for GrantDispatch {
             expected_state,
             expected_phase,
             phase,
-            authorization,
+            dispatch:
+                Dispatch {
+                    authorization,
+                    baselines,
+                },
             receiving,
         } = self;
         let receiving = &receiving;
@@ -97,6 +101,7 @@ impl WriteCommand for GrantDispatch {
                 ControlOperationState::Dispatching,
             ));
         }
+        feedback::enroll(&transaction,operation_id,phase,baselines).await?;
         append(
             &transaction,
             &stored,

@@ -6,10 +6,13 @@
 //! No selector, abstract syntax, or transfer syntax is inferred as an IEC profile.
 
 use super::codec::{
-    ConnectAccept, ConnectReject, ConnectRequest, ContextResult, Limits as CodecLimits, UserAbort,
-    UserData,
+    self, ConnectAccept, ConnectReject, ConnectRequest, ContextResult, Limits as CodecLimits, Ppdu,
+    Service, UserAbort, UserData,
 };
-use crate::{asn1::ObjectIdentifier, error::ProtocolError};
+use crate::{
+    asn1::{DecodeBudget, EmbeddedValue, InboundValue, ObjectIdentifier},
+    error::ProtocolError,
+};
 use bytes::Bytes;
 use std::mem::size_of;
 
@@ -386,6 +389,50 @@ impl Presentation {
         }
         result
     }
+    /// Decode one P-DATA value in a caller-selected negotiated context.
+    /// The embedded root and its complete original encoding (including any EOC)
+    /// move together, so the next schema has no reason to reparse the BER.
+    pub fn receive_single<'wire, 'budget>(
+        &mut self,
+        input: &'wire [u8],
+        context_id: i128,
+        now: u64,
+        budget: &'budget mut DecodeBudget,
+    ) -> Result<InboundValue<'wire, 'budget>, ProtocolError> {
+        let Ppdu::Data(data) = codec::decode(
+            input,
+            Service::Data { simple: false },
+            self.limits.codec,
+            budget,
+        )?
+        else {
+            return Err(invalid("expected Presentation data"));
+        };
+        self.validate_user_data(&data, now)?;
+        let UserData::Fully(mut pdvs) = data else {
+            return Err(invalid("single ASN.1 value requires fully encoded data"));
+        };
+        let pdv = pdvs
+            .pop()
+            .ok_or_else(|| invalid("missing Presentation data value"))?;
+        if !pdvs.is_empty() || pdv.context_id != context_id {
+            return Err(invalid("single Presentation context mismatch"));
+        }
+        let EmbeddedValue::SingleAsn1(root) = pdv.value else {
+            return Err(invalid("expected single ASN.1 encoding"));
+        };
+        let wire = root
+            .offset
+            .checked_add(root.encoded_len)
+            .and_then(|end| input.get(root.offset..end))
+            .ok_or_else(|| invalid("Presentation content outside source"))?;
+        Ok(InboundValue {
+            wire,
+            root: Some(root),
+            budget,
+        })
+    }
+
     /// Used for P-DATA and for SS-user data on the normal-release primitives.
     /// The Session owner separately enforces send/receive sequencing during release.
     pub fn validate_user_data(

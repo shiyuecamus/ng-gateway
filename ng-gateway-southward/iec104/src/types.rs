@@ -1,5 +1,5 @@
 use crate::connection::state::ConnectionConfig;
-use ng_gateway_models::value::data_type::DataType;
+use ng_gateway_models::{commissioning::binding::ControlMode, value::data_type::DataType};
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     southward::{
@@ -20,7 +20,7 @@ use serde_json::Value;
 use std::sync::Arc;
 
 /// IEC 60870-5-104 channel
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Iec104Channel {
     pub id: i32,
@@ -37,7 +37,7 @@ pub struct Iec104Channel {
 }
 
 /// IEC 60870-5-104 channel configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Iec104ChannelConfig {
     /// Explicit CP56 interpretation; absence retains raw time without assigning UTC.
@@ -122,7 +122,7 @@ pub struct Iec104ChannelConfig {
 }
 
 /// UTC conversion requires an explicitly selected century and applicable seasonal offset.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",
@@ -478,30 +478,6 @@ impl RuntimeDevice for Iec104Device {
     }
 }
 
-/// Explicit process-control sequence; existing configurations retain direct execution.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum ControlMode {
-    #[default]
-    Direct,
-    SelectBeforeOperate,
-}
-
-impl TryFrom<&Value> for ControlMode {
-    type Error = DriverError;
-
-    /// Reject unknown or wrongly typed configuration without cloning its payload.
-    fn try_from(value: &Value) -> Result<Self, Self::Error> {
-        match value.as_str() {
-            Some("direct") => Ok(Self::Direct),
-            Some("selectBeforeOperate") => Ok(Self::SelectBeforeOperate),
-            _ => Err(DriverError::ConfigurationError(
-                "IEC104 controlMode must be direct or selectBeforeOperate".into(),
-            )),
-        }
-    }
-}
-
 /// IEC104 runtime point
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -518,13 +494,28 @@ pub struct Iec104Point {
     pub max_value: Option<f64>,
     #[serde(default)]
     pub transform: Transform,
-    /// Information object address (IOA)
+    /// Exact monitoring field. Absent for a write-only point.
+    pub read: Option<Monitoring>,
+    /// The approved command coordinates. A monitoring TypeID cannot create these.
+    pub write: Option<CommandTarget>,
+}
+
+/// A monitored information object in the configured device's CA.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Monitoring {
     #[serde(with = "information_address")]
     pub ioa: Address,
-    /// ASDU Type ID as raw u8 (mapping handled in driver)
     pub type_id: u8,
-    /// Selection is part of the configured native intent, never inferred from a value.
-    #[serde(default)]
+}
+
+/// A distinct command object, including its selection profile.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CommandTarget {
+    #[serde(with = "information_address")]
+    pub ioa: Address,
+    pub type_id: u8,
     pub control_mode: ControlMode,
 }
 
@@ -560,6 +551,13 @@ impl Iec104Point {
 }
 
 impl RuntimePoint for Iec104Point {
+    fn retained_backing_bytes(&self) -> Option<usize> {
+        self.name
+            .capacity()
+            .checked_add(self.key.capacity())?
+            .checked_add(self.unit.as_ref().map_or(0, String::capacity))
+    }
+
     fn id(&self) -> i32 {
         self.id
     }
@@ -580,9 +578,9 @@ impl RuntimePoint for Iec104Point {
     }
     fn wire_data_type(&self) -> DataType {
         DataType::from(CommandCarrier {
-            command: TypeId::try_from(self.type_id)
-                .ok()
-                .and_then(|kind| kind.map_to_command()),
+            command: self
+                .write
+                .and_then(|target| TypeId::try_from(target.type_id).ok()),
             declared: self.data_type,
         })
     }
@@ -615,6 +613,10 @@ pub struct Iec104Action {
 }
 
 impl RuntimeAction for Iec104Action {
+    fn target(&self) -> &ng_gateway_models::control::method::ActionTarget {
+        &ng_gateway_models::control::method::ActionTarget::Parameters
+    }
+
     fn id(&self) -> i32 {
         self.id
     }

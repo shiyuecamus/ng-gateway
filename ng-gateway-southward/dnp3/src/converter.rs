@@ -200,6 +200,7 @@ mod tests {
 
     fn action(data_type: DataType, driver_config: Value) -> ActionModel {
         ActionModel {
+            target: ng_gateway_models::control::method::ActionTarget::Parameters,
             id: 1,
             device_id: 1,
             name: "native command".into(),

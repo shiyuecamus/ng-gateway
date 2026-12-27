@@ -35,6 +35,7 @@ use tempfile::Builder as TempBuilder;
 
 mod catalog;
 pub(super) mod namespaces;
+pub(super) mod working;
 
 const APP: &str = "ng-gateway-ui/apps/web-antd";
 const SHELL: &str = "chromium-headless-shell";

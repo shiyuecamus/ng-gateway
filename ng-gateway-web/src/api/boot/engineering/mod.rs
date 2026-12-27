@@ -10,21 +10,20 @@ use publication::{
     ContractChannel, PublicationAcquisition as PublicationPublicationAcquisition,
     PublicationChannel as PublicationPublicationChannel,
     PublicationRequest as PublicationPublicationRequest,
-    PublicationTarget as PublicationPublicationTarget, PublishRequest as PublicationPublishRequest,
+    PublicationTarget as PublicationPublicationTarget,
 };
 use web::{Data, Path, Query, ServiceConfig};
 mod asset_projection;
 mod browse_projection;
 mod compare_projection;
 mod publication_projection;
+mod worksheet;
 
 use self::{
     asset_projection::{AssetInfoBody, AssetPreviewBody},
     browse_projection::BrowseBody,
     compare_projection::ComparisonBody,
-    publication_projection::{
-        MappingBody, PublicationPreviewBody, PublicationReceiptBody, PublicationRecordBody,
-    },
+    publication_projection::{MappingBody, PublicationPreviewBody, PublicationRecordBody},
 };
 use super::channel::connection_settings;
 use crate::{
@@ -38,8 +37,8 @@ use crate::{
 };
 use actix_multipart::Multipart;
 use actix_web::{
-    http::{header, Method, StatusCode},
-    web, CustomizeResponder, HttpResponse, Responder,
+    http::{header, Method},
+    web, HttpResponse,
 };
 use futures_util::StreamExt;
 use ng_gateway_contracts::management::engineering::{
@@ -49,27 +48,29 @@ use ng_gateway_contracts::management::engineering::{
         mapping::{goose, mms},
         request as publication,
     },
-    request::{AssetPath, AssetPreviewQuery, AssetUploadRequest, CaptureRequest},
+    request::{AssetPath, AssetPreviewQuery, AssetUploadRequest},
 };
 use ng_gateway_domain::{
     domain::{
+        commissioning::DraftVersion,
         configuration::ConfigurationRevision,
         engineering::{
             AssetSelection, AssetSource, BrowseLocation as NativeLocation,
-            BrowseRequest as BrowseCommand, CaptureRequest as CaptureCommand,
-            ComparisonRequest as CompareCommand, ComparisonStatus, MappingRequest, NodeComponent,
-            PointMapping, ReportMapping,
+            BrowseRequest as BrowseCommand, ComparisonRequest as CompareCommand, ComparisonStatus,
+            MappingRequest, NodeComponent, PointMapping, ReportMapping,
         },
         engineering_goose::{SourcePlan, SourceRequest},
         engineering_goose_publication,
         engineering_publication::{
             PublicationAcquisition, PublicationChannel, PublicationRequest, PublicationTarget,
-            PublishRequest,
         },
     },
     enums::common::{ReportType, Status},
     error::rbac::RBACError,
-    ports::engineering::Engineering,
+    ports::{
+        commissioning::{Operator, Revision},
+        engineering::Engineering,
+    },
     rbac::{PermRule, SYSTEM_ADMIN_ROLE_CODE},
     web::input::RequestInput,
     PermChecker,
@@ -78,6 +79,7 @@ use ng_gateway_sdk::engineering::{declarations::IedContract, AssetDigest, NsdRol
 use serde::Deserialize;
 use std::sync::Arc;
 use tokio::time::{timeout_at, Duration, Instant};
+use uuid::Uuid;
 
 /// Single boot route namespace for immutable IEC engineering sources.
 pub(super) const ROUTER_PREFIX: &str = "/engineering/iec61850";
@@ -94,11 +96,6 @@ pub(crate) fn configure_routes(configuration: &mut ServiceConfig, limits: ApiJso
         .route(
             "/channels/{channel_id}/contract",
             web::get().to(current_contract),
-        )
-        .service(
-            web::resource("/snapshots")
-                .app_data(limits.engineering_selection)
-                .route(web::post().to(handler::RetainedHandler(capture))),
         )
         .service(
             web::resource("/comparisons")
@@ -120,17 +117,19 @@ pub(crate) fn configure_routes(configuration: &mut ServiceConfig, limits: ApiJso
                 .route(web::post().to(handler::RetainedHandler(mapping))),
         )
         .route("/assets/{digest}/original", web::get().to(original));
-    configuration
-        .service(
-            web::resource("/assets/{digest}/publication-preview")
-                .app_data(limits.engineering_mapping)
-                .route(web::post().to(handler::RetainedHandler(publication_preview))),
-        )
-        .service(
-            web::resource("/assets/{digest}/publish")
-                .app_data(limits.engineering_mapping)
-                .route(web::post().to(handler::RetainedHandler(publish))),
-        );
+    configuration.service(
+        web::resource("/assets/{digest}/drafts/{draft_id}/revisions/{revision}")
+            .app_data(limits.engineering_mapping)
+            .route(web::post().to(handler::RetainedHandler(stage))),
+    );
+    configuration.route(
+        "/drafts/{draft_id}/revisions/{revision}/mapping",
+        web::get().to(worksheet::read),
+    );
+    configuration.route(
+        "/drafts/{draft_id}/revisions/{revision}/mapping",
+        web::delete().to(detach),
+    );
 }
 
 /// Imports and reads require explicit management scope or the administrator role.
@@ -180,13 +179,6 @@ pub(crate) async fn init_rbac_rules(
     permissions
         .register(
             Method::POST,
-            format!("{prefix}{ROUTER_PREFIX}/snapshots"),
-            has_any_role(&[SYSTEM_ADMIN_ROLE_CODE])?.or(has_scope("engineering:write")?),
-        )
-        .await?;
-    permissions
-        .register(
-            Method::POST,
             format!("{prefix}{ROUTER_PREFIX}/documents"),
             has_any_role(&[SYSTEM_ADMIN_ROLE_CODE])?.or(has_scope("engineering:write")?),
         )
@@ -205,22 +197,28 @@ pub(crate) async fn init_rbac_rules(
             has_any_role(&[SYSTEM_ADMIN_ROLE_CODE])?.or(has_scope("engineering:write")?),
         )
         .await?;
-    permissions
-        .register(
+    for (method, path) in [
+        (
             Method::POST,
-            format!("{prefix}{ROUTER_PREFIX}/assets/{{digest}}/publication-preview"),
-            has_any_role(&[SYSTEM_ADMIN_ROLE_CODE])?
-                .or(has_scope("engineering:write")?)
-                .or(has_scope("engineering:publish")?),
-        )
-        .await?;
-    permissions
-        .register(
-            Method::POST,
-            format!("{prefix}{ROUTER_PREFIX}/assets/{{digest}}/publish"),
-            has_any_role(&[SYSTEM_ADMIN_ROLE_CODE])?.or(has_scope("engineering:publish")?),
-        )
-        .await?;
+            "/assets/{digest}/drafts/{draft_id}/revisions/{revision}",
+        ),
+        (
+            Method::GET,
+            "/drafts/{draft_id}/revisions/{revision}/mapping",
+        ),
+        (
+            Method::DELETE,
+            "/drafts/{draft_id}/revisions/{revision}/mapping",
+        ),
+    ] {
+        permissions
+            .register(
+                method,
+                format!("{prefix}{ROUTER_PREFIX}{path}"),
+                has_any_role(&[SYSTEM_ADMIN_ROLE_CODE])?.or(has_scope("engineering:write")?),
+            )
+            .await?;
+    }
     Ok(())
 }
 
@@ -277,48 +275,6 @@ async fn goose_source_plan(
         .plan_goose_source(request)
         .await
         .map(|result| result.map(EngineeringResponse).map_err(WebError::from))
-}
-
-/// A live capture accepts a scope selection, never caller-supplied observed JSON.
-async fn capture(
-    context: RequestContext,
-    state: Data<ManagementServices>,
-    input: EngineeringJson<CaptureRequest<ConfigurationRevision>>,
-) -> RequestInput<WebResult<CustomizeResponder<WebResponse<AssetInfoBody>>>> {
-    let EngineeringJson {
-        value: request,
-        admission: _admission,
-    } = input;
-    let deadline = match context
-        .received_at
-        .checked_add(Duration::from_millis(state.engineering_upload_timeout_ms))
-    {
-        Some(deadline) => deadline,
-        None => return request.map(|_| Err(WebError::RequestTimeout)),
-    };
-    let principal = match context.principal {
-        Some(principal) => principal,
-        None => return request.map(|_| Err(WebError::Unauthorized)),
-    };
-    let request = request.map(|input| CaptureCommand {
-        channel_id: input.channel_id,
-        configuration_revision: input.configuration_revision,
-        domains: input.domains,
-    });
-    state
-        .engineering
-        .capture_mms(request, principal, deadline)
-        .await
-        .map(|result| {
-            result
-                .map(|info| {
-                    WebResponse::ok(AssetInfoBody(info))
-                        .customize()
-                        .with_status(StatusCode::CREATED)
-                        .insert_header((header::CACHE_CONTROL, "no-store"))
-                })
-                .map_err(WebError::from)
-        })
 }
 
 /// Consume exactly one named file, with count and byte admission before allocation.
@@ -389,7 +345,7 @@ async fn original(
                 NsdRole::Applicability => "appns",
             },
         ),
-        AssetSource::Mms { .. } => ("application/json", "json"),
+        AssetSource::DraftMms { .. } | AssetSource::Mms { .. } => ("application/json", "json"),
     };
     Ok(HttpResponse::Ok()
         .insert_header((header::CONTENT_TYPE, content_type))
@@ -486,7 +442,7 @@ async fn current_contract(
     state: Data<ManagementServices>,
 ) -> WebResult<EngineeringResponse<Option<PublicationRecordBody>>> {
     state
-        .engineering_publication
+        .engineering
         .current_contract(path.channel_id)
         .await
         .map(|output| EngineeringResponse(output.map(|record| record.map(PublicationRecordBody))))
@@ -678,17 +634,16 @@ type PublicationInput = PublicationPublicationRequest<
     PublicationPublicationChannel<Status, ReportType>,
     PublicationPublicationAcquisition<MmsMappingInput, GooseMappingInput, IedContract>,
 >;
-type PublishInput = PublicationPublishRequest<PublicationInput, AssetDigest>;
 
 fn publication_command(request: PublicationInput) -> PublicationRequest {
     let channel = request.channel;
     PublicationRequest {
         target: match request.target {
             PublicationPublicationTarget::Create {} => PublicationTarget::Create,
-            PublicationPublicationTarget::Replace {
+            PublicationPublicationTarget::Extend {
                 channel_id,
                 base_revision,
-            } => PublicationTarget::Replace {
+            } => PublicationTarget::Extend {
                 channel_id,
                 base_revision,
             },
@@ -720,9 +675,10 @@ fn publication_command(request: PublicationInput) -> PublicationRequest {
     }
 }
 
-/// Every preview binds the complete source, desired topology and loaded driver identity.
-async fn publication_preview(
-    path: Path<AssetPath<AssetDigest>>,
+/// Seal typed IEC intent. Only the common preview and confirmation can change the installation.
+async fn stage(
+    path: Path<(AssetDigest, Uuid, ConfigurationRevision)>,
+    context: RequestContext,
     input: EngineeringJson<PublicationInput>,
     state: Data<ManagementServices>,
 ) -> RequestInput<WebResult<EngineeringResponse<PublicationPreviewBody>>> {
@@ -730,9 +686,24 @@ async fn publication_preview(
         value: request,
         admission: _admission,
     } = input;
+    let Some(principal) = context.principal else {
+        return request.map(|_| Err(WebError::Unauthorized));
+    };
+    let (digest, draft_id, revision) = path.into_inner();
     state
-        .engineering_publication
-        .preview(path.digest, request.map(publication_command))
+        .commissioning
+        .stage_iec61850(
+            Operator {
+                principal,
+                received_at: context.received_at,
+            },
+            DraftVersion {
+                draft_id,
+                revision: revision.into(),
+            },
+            digest,
+            request.map(publication_command),
+        )
         .await
         .map(|result| {
             result
@@ -741,37 +712,27 @@ async fn publication_preview(
         })
 }
 
-/// A receipt acknowledges committed desired state and carries the actual activation outcome.
-async fn publish(
-    path: Path<AssetPath<AssetDigest>>,
+/// Remove only the contribution to the current draft. Original files and published channels remain.
+async fn detach(
+    path: Path<(Uuid, ConfigurationRevision)>,
     context: RequestContext,
-    input: EngineeringJson<PublishInput>,
     state: Data<ManagementServices>,
-) -> RequestInput<WebResult<CustomizeResponder<WebResponse<PublicationReceiptBody>>>> {
-    let EngineeringJson {
-        value: request,
-        admission: _admission,
-    } = input;
-    let principal = match context.principal {
-        Some(principal) => principal,
-        None => return request.map(|_| Err(WebError::Unauthorized)),
-    };
-    let command = request.map(|request| PublishRequest {
-        proposal: publication_command(request.proposal),
-        preview_digest: request.preview_digest,
-    });
+) -> WebResult<WebResponse<()>> {
+    let (draft_id, revision) = path.into_inner();
+    let principal = context.principal.ok_or(WebError::Unauthorized)?;
     state
-        .engineering_publication
-        .publish(path.digest, command, principal)
-        .await
-        .map(|result| {
-            result
-                .map(|receipt| {
-                    WebResponse::ok(PublicationReceiptBody(receipt))
-                        .customize()
-                        .with_status(StatusCode::ACCEPTED)
-                        .insert_header((header::CACHE_CONTROL, "no-store"))
-                })
-                .map_err(WebError::from)
-        })
+        .commissioning
+        .revise(
+            Operator {
+                principal,
+                received_at: context.received_at,
+            },
+            DraftVersion {
+                draft_id,
+                revision: revision.into(),
+            },
+            Revision::ClearMapping,
+        )
+        .await?;
+    Ok(WebResponse::ok(()))
 }

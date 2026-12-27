@@ -176,7 +176,7 @@ async fn full_mailbox_refuses_before_mapping_and_returns_slot_after_encoding_fai
     assert_eq!(plan.device_connected.compile_count(), 1);
     let (tx, mut rx) = mpsc::channel(1);
     let original = ByteBudget::try_new(65536)?;
-    let (_unused, completion) = DeliveryTicket::pair(Default::default());
+    let (_unused, completion) = DeliveryTicket::pair(Default::default(), None);
     tx.try_send(
         OutboundMessage {
             topic: "already-queued".into(),

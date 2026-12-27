@@ -97,6 +97,33 @@ pub enum AssetSourceView<'a> {
         /// Original document encoding.
         encoding: XmlEncodingView,
     },
+    /// Isolated commissioning capture with no published documentary authority.
+    DraftMms {
+        /// Originating commissioning draft.
+        #[cfg_attr(test, schemars(schema_with = "super::super::schema::uuid_text_schema"))]
+        draft_id: Uuid,
+        /// Revision on which the connection was explicitly requested.
+        draft_revision: DecimalU64,
+        /// Canonical original literal socket address.
+        endpoint: String,
+        /// Exact native driver artifact.
+        driver_sha256: Sha256Digest,
+        /// Host-issued capture identity.
+        #[cfg_attr(test, schemars(schema_with = "super::super::schema::uuid_text_schema"))]
+        capture_id: Uuid,
+        /// Temporary connection configuration.
+        #[cfg_attr(test, schemars(schema_with = "super::super::schema::count_schema"))]
+        configuration_epoch: &'a str,
+        /// Isolated connection generation.
+        #[cfg_attr(test, schemars(schema_with = "super::super::schema::count_schema"))]
+        association_epoch: &'a str,
+        /// Start of the acquisition.
+        #[cfg_attr(test, schemars(with = "String"))]
+        started_at: DateTime<Utc>,
+        /// Last successful directory step.
+        #[cfg_attr(test, schemars(with = "String"))]
+        completed_at: DateTime<Utc>,
+    },
     /// Observed evidence from one admitted association.
     Mms {
         /// Channel whose live association supplied the observations.

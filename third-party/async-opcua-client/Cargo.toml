@@ -89,6 +89,9 @@ features = ["full"]
 version = "^0.7"
 features = ["codec"]
 
+[dependencies.zeroize]
+version = "=1.9.1"
+
 [dependencies.tracing]
 version = "^0.1"
 features = ["log"]

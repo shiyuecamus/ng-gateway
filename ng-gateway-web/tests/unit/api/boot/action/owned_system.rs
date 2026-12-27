@@ -160,7 +160,7 @@ impl Fixture {
     }
     pub(super) async fn seed(&self, row: Seed<'_>) -> TestResult {
         let result = sqlx::query(
-            "INSERT INTO main.action(id,device_id,name,command,inputs) VALUES(?,?,?,?,?)",
+            "INSERT INTO main.action(id,device_id,name,command,inputs,target) VALUES(?,?,?,?,?,json_object('kind','parameters'))",
         )
         .bind(row.id)
         .bind(row.device_id)
@@ -174,7 +174,7 @@ impl Fixture {
     }
     /// Trusted projections only; physical tables and boot constraints remain intact.
     pub(super) async fn project(&self, overrides: &[(&str, &str)]) -> TestResult {
-        let fields = ["id", "device_id", "name", "command", "inputs"]
+        let fields = ["id", "device_id", "name", "command", "inputs", "target"]
             .iter()
             .map(|column| {
                 let expression = overrides

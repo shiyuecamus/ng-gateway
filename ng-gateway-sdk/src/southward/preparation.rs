@@ -6,6 +6,7 @@ use crate::{
     engineering::Originals,
     error::{DriverError, DriverResult},
     ffi::operation::Retained,
+    installation::InstallationRoot,
     revocation::Authority,
 };
 
@@ -19,6 +20,8 @@ use tokio_util::sync::CancellationToken;
 /// One host-owned preparation, without network access or acquisition leases.
 #[derive(Clone)]
 pub struct Context {
+    /// Immutable installation binding of the factory, never supplied in a channel payload.
+    pub installation_root: InstallationRoot,
     /// Host-owned digest-verified originals; callers cannot supply forged source roles.
     pub originals: Arc<dyn Originals>,
     /// Converted channel; preparation must not depend on disposable database identifiers.

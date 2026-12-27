@@ -1,6 +1,9 @@
 //! Pure conversion rejects unsupported capabilities before runtime activation.
 use crate::{
-    config::{config_error, ChannelConfig, DeviceConfig, PointConfig},
+    config::{
+        config_error, ChannelConfig, DeviceConfig, ParameterWritePointConfig, PointConfig,
+        ReadPointConfig,
+    },
     model::{ControlPoint, Device, GooseChannel, GoosePoint, MmsChannel, ParameterPoint, Point},
 };
 use ng_gateway_models::value::data_type::DataType;
@@ -85,7 +88,7 @@ impl SouthwardModelConverter for Iec61850Converter {
             status: device.status,
         }))
     }
-    fn convert_runtime_point(&self, point: PointModel) -> DriverResult<Arc<dyn RuntimePoint>> {
+    fn convert_runtime_point(&self, mut point: PointModel) -> DriverResult<Arc<dyn RuntimePoint>> {
         if matches!(
             point.data_type,
             DataType::Int64 | DataType::UInt64 | DataType::Int128
@@ -97,7 +100,7 @@ impl SouthwardModelConverter for Iec61850Converter {
                 "Wide integer points cannot use floating bounds or transforms",
             ));
         }
-        let configured: PointConfig = serde_json::from_value(point.driver_config)
+        let configured: PointConfig = serde_json::from_value(point.driver_config.take())
             .map_err(|error| config_error(format!("Invalid IEC 61850 point: {error}")))?;
         match configured {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -121,52 +124,22 @@ impl SouthwardModelConverter for Iec61850Converter {
             PointConfig::GooseRead(_) => Err(config_error(
                 "GOOSE subscription points require accessMode=Read",
             )),
-            PointConfig::Read(config) if point.access_mode == AccessMode::Read => {
-                let root = config.validate()?;
-                let source_id = config.source_id(&root)?;
-                Ok(Arc::new(Point {
-                    id: point.id,
-                    device_id: point.device_id,
-                    name: point.name,
-                    key: Arc::from(point.key),
-                    kind: point.r#type,
-                    data_type: point.data_type,
-                    unit: point.unit,
-                    min_value: point.min_value,
-                    max_value: point.max_value,
-                    transform: point.transform,
-                    config,
-                    root,
-                    source_id,
-                }))
+            PointConfig::Read(read) if point.access_mode == AccessMode::Read => {
+                Ok(Point::from_binding(point, read, None)?)
             }
-            PointConfig::Read(_) => Err(config_error("read IEC point requires accessMode=Read")),
-            PointConfig::ParameterWrite(config) if point.access_mode == AccessMode::Write => {
-                if !point.transform.is_identity_numeric()
-                    || point.transform.resolve_logical_datatype(point.data_type) != point.data_type
-                {
-                    return Err(config_error(
-                        "IEC parameter Write requires one exact wire value type and identity transform",
-                    ));
-                }
-                let root = config.validate()?;
-                Ok(Arc::new(ParameterPoint {
-                    id: point.id,
-                    device_id: point.device_id,
-                    name: point.name,
-                    key: Arc::from(point.key),
-                    kind: point.r#type,
-                    data_type: point.data_type,
-                    unit: point.unit,
-                    min_value: point.min_value,
-                    max_value: point.max_value,
-                    transform: point.transform,
-                    config,
-                    root,
-                }))
+            PointConfig::ReadWrite { read, write }
+                if point.access_mode == AccessMode::ReadWrite =>
+            {
+                let writer = ParameterPoint::from_binding(&point, write)?;
+                Ok(Point::from_binding(point, read, Some(writer))?)
             }
-            PointConfig::ParameterWrite(_) => Err(config_error(
-                "parameterWrite IEC point requires accessMode=Write",
+            PointConfig::ParameterWrite(write) if point.access_mode == AccessMode::Write => {
+                Ok(ParameterPoint::from_binding(&point, write)?)
+            }
+            PointConfig::Read(_)
+            | PointConfig::ReadWrite { .. }
+            | PointConfig::ParameterWrite(_) => Err(config_error(
+                "IEC access mode differs from its selected read and write bindings",
             )),
             PointConfig::Control(config) if point.access_mode == AccessMode::Write => {
                 if !point.transform.is_identity_numeric()
@@ -201,5 +174,73 @@ impl SouthwardModelConverter for Iec61850Converter {
         Err(config_error(
             "IEC 61850 actions are not implemented; use an engineered CO point",
         ))
+    }
+}
+
+impl Point {
+    fn from_binding(
+        point: PointModel,
+        config: ReadPointConfig,
+        writer: Option<Arc<ParameterPoint>>,
+    ) -> DriverResult<Arc<Self>> {
+        let root = config.validate()?;
+        if writer
+            .as_ref()
+            .is_some_and(|w| w.root.domain != root.domain)
+        {
+            return Err(config_error(
+                "IEC read and parameter write must belong to the same logical device",
+            ));
+        }
+        let source_id = config.source_id(&root)?;
+        let key = writer
+            .as_ref()
+            .map_or_else(|| Arc::from(point.key), |p| Arc::clone(&p.key));
+        Ok(Arc::new(Self {
+            id: point.id,
+            device_id: point.device_id,
+            name: point.name,
+            key,
+            kind: point.r#type,
+            data_type: point.data_type,
+            unit: point.unit,
+            min_value: point.min_value,
+            max_value: point.max_value,
+            transform: point.transform,
+            config,
+            writer,
+            root,
+            source_id,
+        }))
+    }
+}
+
+impl ParameterPoint {
+    fn from_binding(
+        point: &PointModel,
+        config: ParameterWritePointConfig,
+    ) -> DriverResult<Arc<Self>> {
+        if !point.transform.is_identity_numeric()
+            || point.transform.resolve_logical_datatype(point.data_type) != point.data_type
+        {
+            return Err(config_error(
+                "IEC parameter Write requires one exact wire value type and identity transform",
+            ));
+        }
+        let root = config.validate()?;
+        Ok(Arc::new(Self {
+            id: point.id,
+            device_id: point.device_id,
+            name: point.name.clone(),
+            key: Arc::from(point.key.as_str()),
+            kind: point.r#type,
+            data_type: point.data_type,
+            unit: point.unit.clone(),
+            min_value: point.min_value,
+            max_value: point.max_value,
+            transform: point.transform,
+            config,
+            root,
+        }))
     }
 }

@@ -150,6 +150,7 @@ impl ConfigurationFootprint {
         let mut total = Self::default();
         total.vector(rows, maximum)?;
         for row in rows {
+            total.add(row.target.retained_bytes())?;
             total.action(&row.name, &row.command, &row.inputs, maximum)?;
         }
         Ok(total)
@@ -163,12 +164,16 @@ impl C {
         match self {
             C::CreateChannel(row) => {
                 total.add(size_of_val(&**row))?;
-                total.add(row.channel.name.capacity())?;
-                total.json(&row.channel.driver_config, maximum)?;
+                total.add(row.name.capacity())?;
+                total.json(&row.driver_config, maximum)?;
             }
             C::UpdateChannel(row) => {
                 total.add(size_of_val(&**row))?;
                 total.add(row.name.capacity())?;
+                total.vector(&row.retained_driver_fields, maximum)?;
+                for field in &row.retained_driver_fields {
+                    total.add(field.capacity())?;
+                }
                 total.json(&row.driver_config, maximum)?;
             }
             C::SetChannelStatus(_) | C::SetDeviceStatus(_) | C::DeleteChannel(_) => {}
@@ -207,6 +212,7 @@ impl C {
             C::UpdateActions(rows) => {
                 total.vector(rows, maximum)?;
                 for row in rows {
+                    total.add(row.target.retained_bytes())?;
                     total.action(&row.name, &row.command, &row.inputs, maximum)?;
                 }
             }

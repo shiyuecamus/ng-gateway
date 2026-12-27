@@ -410,10 +410,7 @@ impl<'a, T, R> Browser<'a, T, R> {
     }
 
     /// Bind all browse and cleanup work to one original model-discovery identity.
-    pub(crate) fn bind_identity(
-        mut self,
-        expected: crate::session_identity::SessionIdentity,
-    ) -> Self {
+    pub fn bind_identity(mut self, expected: crate::session_identity::SessionIdentity) -> Self {
         self.expected_identity = Some(expected);
         self
     }

@@ -238,10 +238,11 @@ pub static RESOURCE_OPERATIONS: LazyLock<HashMap<EntityType, Vec<Operation>>> =
             ],
         );
 
-        // Point operations
+        // Point configuration and physical execution are separate permissions.
         map.insert(
             EntityType::Point,
             vec![
+                Operation::WritePoint,
                 Operation::Create,
                 Operation::Read,
                 Operation::Write,

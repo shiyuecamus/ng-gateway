@@ -1,33 +1,33 @@
-use web::{Data, ServiceConfig};
 mod receiver;
 
-use super::{control::projection::ControlOperationResponse, topology};
-
+use super::{commissioning::edits::Editor, topology};
 use crate::{
-    api::boot::control,
     extractors::{
         query::{page_sort, page_window},
         ValidatedJson, ValidatedPath, ValidatedQuery,
     },
-    ingress::{decode::copy_for_validation, ApiJsonLimits, RequestArrival, RequestJson},
-    middleware::RequestContext,
+    ingress::{decode::copy_for_validation, RequestArrival},
     rbac::{has_any_role, has_resource_operation, has_scope},
     response::{error::WebError, handler, WebResponse, WebResult},
     ManagementServices,
 };
-use actix_web::{http::Method, web};
+use actix_web::{
+    http::Method,
+    web::{self, Data, ServiceConfig},
+};
 use ng_gateway_contracts::management::{
+    commissioning::EditReviewView,
     point::{
-        PointCreateRequest, PointCreateView, PointDetailRequest, PointDetailView, PointListView,
-        PointPageRequest, PointPageView, PointUpdateRequest, PointUpdateView,
+        PointCreateRequest, PointDetailRequest, PointDetailView, PointListView, PointPageRequest,
+        PointPageView, PointUpdateRequest,
     },
     topology::{BatchDeleteRequest, ClearByDeviceRequest},
 };
 use ng_gateway_domain::{
     domain::{
         common::PathId,
-        control_request::{ControlRequest, ControlTargetExpectation, ControlValue},
-        point::{NewPoint, PointPageQuery, UpdatePoint, WritePointPayload},
+        configuration::ConfigurationChange,
+        point::{NewPoint, PointPageQuery, UpdatePoint},
     },
     enums::common::{AccessMode, DataPointType, EntityType, Operation},
     error::rbac::RBACError,
@@ -71,7 +71,7 @@ async fn require_unique_key(
 /// - POST `/create`: Create a new point
 /// - PUT `/update`: Update point information
 /// - DELETE `/delete/{id}`: Delete point
-pub(crate) fn configure_routes(cfg: &mut ServiceConfig, limits: ApiJsonLimits) {
+pub(crate) fn configure_routes(cfg: &mut ServiceConfig) {
     cfg.route("", web::post().to(handler::RetainedHandler(create)))
         .route("", web::put().to(handler::RetainedHandler(update)))
         .route("/list", web::get().to(handler::RetainedHandler(list)))
@@ -85,11 +85,6 @@ pub(crate) fn configure_routes(cfg: &mut ServiceConfig, limits: ApiJsonLimits) {
             web::post().to(handler::RetainedHandler(batch_delete)),
         )
         .route("/clear", web::post().to(handler::RetainedHandler(clear)))
-        .service(
-            web::resource("/write")
-                .app_data(limits.control)
-                .route(web::post().to(handler::RetainedHandler(write))),
-        )
         .route("/{id}", web::delete().to(handler::RetainedHandler(delete)));
 }
 
@@ -176,11 +171,6 @@ pub(crate) async fn init_rbac_rules(
                 )?)
                 .or(has_scope("point:delete")?),
         ),
-        (
-            Method::POST,
-            format!("{router_prefix}{ROUTER_PREFIX}/write"),
-            execution_rule()?,
-        ),
     ];
 
     for (method, path, rule) in rules {
@@ -265,25 +255,12 @@ fn page_query(params: PointPageRequest, receiving: &DataLease) -> WebResult<Poin
     })
 }
 
-/// Create a new point
-///
-/// # Endpoint
-/// `POST /api/point/create`
-///
-/// # Authorization
-/// Requires `system_admin` role
-/// Point create permission on the Point resource type
-///
-/// # Returns
-/// - `WebResult<WebResponse<bool>>`: `true` on success, `false` on failure
-///
-/// # Errors
-/// - Bad Request (400): When point data is invalid
-/// - Internal Server Error (500): When point creation fails
-pub async fn create(
+/// Validate and stage this resource change. Only an acknowledged review can install it.
+async fn create(
+    editor: Editor,
     point: ValidatedJson<PointCreateRequest>,
     state: Data<ManagementServices>,
-) -> RequestInput<WebResult<WebResponse<PointCreateView>>> {
+) -> RequestInput<WebResult<WebResponse<EditReviewView>>> {
     let input = point.into_inner();
     let point_type = match DataPointType::try_from(input.r#type) {
         Ok(value) => value,
@@ -301,7 +278,7 @@ pub async fn create(
     if let Err(error) = validation {
         return input.map(|_| Err(error));
     }
-    let result = {
+    {
         let command = input.map(|request| NewPoint {
             device_id: request.device_id,
             name: request.name,
@@ -322,35 +299,18 @@ pub async fn create(
             Ok(input) => input,
             Err(error) => return error.map(|_| Err(WebError::TooManyRequests)),
         };
-        state.point_commands.create_points(input).await
-    };
-    result.map(|result| {
-        result
-            .map(|()| WebResponse::ok(PointCreateView(true)))
-            .map_err(WebError::from)
-    })
+        editor
+            .propose(&state, input.map(ConfigurationChange::CreatePoints))
+            .await
+    }
 }
 
-/// Update an existing point
-///
-/// # Endpoint
-/// `PUT /api/point/update`
-///
-/// # Authorization
-/// Requires `system_admin` role
-/// Point write permission on the Point resource type
-///
-/// # Returns
-/// - `WebResult<WebResponse<bool>>`: `true` on success, `false` on failure
-///
-/// # Errors
-/// - Bad Request (400): When point data is invalid
-/// - Not Found (404): When point is not found
-/// - Internal Server Error (500): When point update fails
-pub async fn update(
+/// Validate and stage this resource change. Only an acknowledged review can install it.
+async fn update(
+    editor: Editor,
     point: ValidatedJson<PointUpdateRequest>,
     state: Data<ManagementServices>,
-) -> RequestInput<WebResult<WebResponse<PointUpdateView>>> {
+) -> RequestInput<WebResult<WebResponse<EditReviewView>>> {
     let input = point.into_inner();
     let point_type = match DataPointType::try_from(input.r#type) {
         Ok(value) => value,
@@ -368,7 +328,7 @@ pub async fn update(
     if let Err(error) = validation {
         return input.map(|_| Err(error));
     }
-    let result = {
+    {
         let command = input.map(|request| UpdatePoint {
             id: request.id,
             device_id: request.device_id,
@@ -390,86 +350,51 @@ pub async fn update(
             Ok(input) => input,
             Err(error) => return error.map(|_| Err(WebError::TooManyRequests)),
         };
-        state.point_commands.update_points(input).await
-    };
-    result.map(|result| {
-        result
-            .map(|()| WebResponse::ok(PointUpdateView(true)))
-            .map_err(WebError::from)
-    })
+        editor
+            .propose(&state, input.map(ConfigurationChange::UpdatePoints))
+            .await
+    }
 }
 
-/// Delete an existing point
-///
-/// # Endpoint
-/// `DELETE /api/point/delete/{id}`
-///
-/// # Authorization
-/// Requires `system_admin` role
-/// Point delete permission on the Point resource type
-///
-/// # Returns
-/// - `WebResult<WebResponse<bool>>`: `true` on success, `false` on failure
-///
-/// # Errors
-/// - Not Found (404): When point is not found
-/// - Internal Server Error (500): When point deletion fails
-pub async fn delete(
+/// Validate and stage this resource change. Only an acknowledged review can install it.
+async fn delete(
+    editor: Editor,
     params: ValidatedPath<PathId>,
     state: Data<ManagementServices>,
     arrival: RequestArrival,
-) -> WebResult<RequestInput<WebResult<WebResponse<bool>>>> {
+) -> WebResult<RequestInput<WebResult<WebResponse<EditReviewView>>>> {
     let input = match arrival.fixed(params.id)?.singleton().transpose() {
         Ok(input) => input,
         Err(error) => return Ok(error.map(|_| Err(WebError::TooManyRequests))),
     };
-    let result = state.point_commands.delete_points(input).await;
-    Ok(result.map(|result| {
-        result
-            .map(|()| WebResponse::ok(true))
-            .map_err(WebError::from)
-    }))
+    Ok(editor
+        .propose(&state, input.map(ConfigurationChange::DeletePoints))
+        .await)
 }
 
-/// Batch delete points by IDs
-///
-/// # Endpoint
-/// `POST /api/point/batch-delete`
-///
-/// # Authorization
-/// Requires `system_admin` role or point delete permission
-///
-/// # Returns
-/// - `WebResult<WebResponse<bool>>`: `true` on success, `false` on failure
-pub async fn batch_delete(
+/// Validate and stage this resource change. Only an acknowledged review can install it.
+async fn batch_delete(
+    editor: Editor,
     payload: ValidatedJson<BatchDeleteRequest>,
     state: Data<ManagementServices>,
-) -> RequestInput<WebResult<WebResponse<bool>>> {
-    state
-        .point_commands
-        .delete_points(payload.into_inner().map(|payload| payload.ids))
+) -> RequestInput<WebResult<WebResponse<EditReviewView>>> {
+    editor
+        .propose(
+            &state,
+            payload
+                .into_inner()
+                .map(|payload| payload.ids)
+                .map(ConfigurationChange::DeletePoints),
+        )
         .await
-        .map(|result| {
-            result
-                .map(|()| WebResponse::ok(true))
-                .map_err(WebError::from)
-        })
 }
 
-/// Clear all points for a given device
-///
-/// # Endpoint
-/// `POST /api/point/clear`
-///
-/// # Authorization
-/// Requires `system_admin` role or point delete permission
-///
-/// # Returns
-/// - `WebResult<WebResponse<bool>>`: `true` on success, `false` on failure
-pub async fn clear(
+/// Validate and stage this resource change. Only an acknowledged review can install it.
+async fn clear(
+    editor: Editor,
     payload: ValidatedJson<ClearByDeviceRequest>,
     state: Data<ManagementServices>,
-) -> RequestInput<WebResult<WebResponse<bool>>> {
+) -> RequestInput<WebResult<WebResponse<EditReviewView>>> {
     let input = payload.into_inner();
     let reader = match state.topology.reader() {
         Ok(reader) => reader,
@@ -483,53 +408,19 @@ pub async fn clear(
         Ok(ids) => ids,
         Err(error) => return parts.retention.wrap(Err(topology::failure(error))),
     };
-    let result = state.point_commands.delete_points(ids).await;
-    result.map(|result| {
-        result
-            .map(|()| WebResponse::ok(true))
-            .map_err(WebError::from)
-    })
-}
-
-/// Register a control request after server-side permission enforcement.
-#[instrument(name = "point-write", skip_all)]
-pub async fn write(
-    body: RequestJson<WritePointPayload>,
-    state: Data<ManagementServices>,
-    context: RequestContext,
-) -> RequestInput<WebResult<WebResponse<ControlOperationResponse>>> {
-    let input = body.into_inner().map(|payload| {
-        let caller = control::caller(
-            context,
-            "control",
-            payload.idempotency_key,
-            payload.timeout_ms,
-            payload.expected_configuration_revision,
-            ControlTargetExpectation {
-                channel_id: payload.expected_channel_id,
-                device_id: payload.expected_device_id,
-            },
-        )?;
-        Ok::<_, WebError>((
-            ControlRequest::PointWrite {
-                point_id: payload.point_id,
-                value: ControlValue::Json(payload.value),
-            },
-            caller,
-        ))
-    });
-    let input = match input.transpose() {
-        Ok(value) => value,
-        Err(error) => return error.map(Err),
-    };
-    control::submit_response(state.control_operations.submit_control(input).await)
+    editor
+        .propose(&state, ids.map(ConfigurationChange::DeletePoints))
+        .await
 }
 
 /// Keep the operator capability and route policy identical.
 pub(super) fn execution_rule() -> Result<Box<dyn PermRule>, RBACError> {
     Ok(has_any_role(&[SYSTEM_ADMIN_ROLE_CODE])?
-        .or(has_resource_operation(EntityType::Point, Operation::Write)?)
-        .or(has_scope("point:write")?))
+        .or(has_resource_operation(
+            EntityType::Point,
+            Operation::WritePoint,
+        )?)
+        .or(has_scope("point:execute")?))
 }
 
 #[cfg(test)]

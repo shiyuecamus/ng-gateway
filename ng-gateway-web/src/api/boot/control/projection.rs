@@ -2,7 +2,7 @@
 
 use ng_gateway_contracts::management::control::{
     ControlBindingView, ControlCancellationView, ControlDetailView, ControlEventView,
-    ControlOperationView,
+    ControlOperationView, FeedbackView,
 };
 use ng_gateway_domain::domain::{
     control::{ControlCancellation, ControlOperation, ControlOperationEvent},
@@ -29,6 +29,18 @@ impl Serialize for ControlDetailsResponse {
             can_cancel: details.can_cancel,
             operation: operation_view(&details.operation),
             events: ControlEvents(&details.events),
+            feedback: details
+                .feedback
+                .iter()
+                .map(|entry| FeedbackView {
+                    point_id: entry.point_id,
+                    verdict: entry.verdict.as_str(),
+                    condition: &entry.condition,
+                    baseline: entry.baseline.as_deref(),
+                    deadline_ms: entry.deadline_ms.as_deref(),
+                    observation: entry.observation.as_deref(),
+                })
+                .collect(),
             current_observation: details.current_observation.as_ref(),
         }
         .serialize(serializer)

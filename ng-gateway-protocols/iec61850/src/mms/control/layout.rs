@@ -133,6 +133,11 @@ impl ControlObject {
         })
     }
 
+    /// Heap capacity retained by the two validated MMS identifiers.
+    pub fn retained_backing_bytes(&self) -> Option<usize> {
+        self.domain.capacity().checked_add(self.item.capacity())
+    }
+
     /// MMS domain bound to this verified control object.
     pub fn domain(&self) -> &str {
         &self.domain

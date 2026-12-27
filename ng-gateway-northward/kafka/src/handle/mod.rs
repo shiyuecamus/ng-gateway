@@ -21,7 +21,10 @@ use ng_gateway_northward_codec::{
 use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
 use ng_gateway_sdk::{
     cancellation::Cancellation,
-    delivery::{DeliveryCompletion, DeliveryConfirmation, DeliveryRequest, DeliveryTicket},
+    delivery::{
+        output::{Output, Transport},
+        DeliveryCompletion, DeliveryConfirmation, DeliveryRequest, DeliveryTicket,
+    },
     error::{NorthwardError, NorthwardResult},
     northward::{runtime_api::NorthwardRuntimeApi, supervised::NorthwardHandle},
 };
@@ -155,7 +158,7 @@ impl NorthwardHandle for KafkaHandle {
                 operation: "delivery admission".into(),
             });
         }
-        let (ticket, completion) = DeliveryTicket::pair(delivery_id);
+        let (ticket, completion) = DeliveryTicket::pair(delivery_id, data.observer().cloned());
         let view = data.view();
         let Some(route) = self.uplink.select(view) else {
             completion.complete(Ok(DeliveryConfirmation::NotApplicable));
@@ -256,6 +259,20 @@ impl NorthwardHandle for KafkaHandle {
             return Err(NorthwardError::Timeout {
                 timeout_ms: 0,
                 operation: "delivery admission".into(),
+            });
+        }
+        if let Some(observer) = &completion.observer {
+            observer.message(
+                Transport::Kafka,
+                route.payload.format(),
+                0,
+                &topic,
+                Some(&key_rendered),
+                &payload,
+            );
+            observer.retain(Output::Properties {
+                event_ms: ts_ms,
+                properties: std::borrow::Cow::Borrowed(&headers),
             });
         }
         let publish = OutboundMessage {

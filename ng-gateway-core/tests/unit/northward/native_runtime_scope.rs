@@ -144,6 +144,7 @@ fn native_lookups_recheck_original_app_scope() -> Result<(), Box<dyn Error>> {
         Arc::clone(&manager),
         Arc::clone(&router),
         7,
+        1,
         sdk.clone(),
     ));
     let provider = PointMetadataProvider::new(&original, scoped)?;
@@ -226,6 +227,7 @@ fn native_scope_notices_rescan_lag_and_end() -> Result<(), Box<dyn Error>> {
         Arc::clone(&manager),
         Arc::clone(&router),
         7,
+        1,
         sdk.clone(),
     ));
     let metadata_scope = Arc::clone(&installed);
@@ -294,6 +296,7 @@ fn native_point_changes_disclose_only_authorized_ids() -> Result<(), Box<dyn Err
         Arc::clone(&manager),
         Arc::clone(&router),
         7,
+        1,
         sdk.clone(),
     ));
     let provider = RuntimeChangeProvider::new(

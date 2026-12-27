@@ -55,7 +55,32 @@ pub struct DecodeBudget {
     limits: Limits,
     usage: Usage,
 }
+/// An inbound ASN.1 value tied to the exact slice and cumulative decoding
+/// budget that admitted it. Only the Presentation decoder can hand off an
+/// already validated element. Consumers cannot pair a tree with different bytes.
+pub struct InboundValue<'a, 'budget> {
+    pub(crate) wire: &'a [u8],
+    pub(crate) root: Option<Element<'a>>,
+    pub(crate) budget: &'budget mut DecodeBudget,
+}
+
+impl AsRef<[u8]> for InboundValue<'_, '_> {
+    fn as_ref(&self) -> &[u8] {
+        self.wire
+    }
+}
+
 impl DecodeBudget {
+    /// Bind an unparsed standalone PDU. The request owner checks association,
+    /// time and negotiated size before decoding any bytes.
+    pub fn standalone<'a>(&mut self, wire: &'a [u8]) -> InboundValue<'a, '_> {
+        InboundValue {
+            wire,
+            root: None,
+            budget: self,
+        }
+    }
+
     pub fn new(limits: Limits) -> Result<Self, ProtocolError> {
         Ok(Self {
             ber: BerDecodeBudget::new(limits.ber)?,

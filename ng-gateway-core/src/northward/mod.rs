@@ -2,6 +2,8 @@ pub mod actor;
 mod alarm_monitor;
 pub mod bus;
 pub(crate) mod canonical_batch;
+#[cfg(all(ng_measurement, unix))]
+pub mod commissioning_observation;
 pub(crate) mod configuration;
 pub(crate) mod extension;
 mod latest_delivery;

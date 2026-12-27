@@ -20,6 +20,10 @@ use std::{
 };
 use uuid::Uuid;
 
+/// Independent fixture schedule. The first request precedes the write grant.
+/// The following five retain their original identities and business semantics.
+pub(super) const GATEWAY_IDS: [u32; 6] = [10, 11, 12, 13, 14, 15];
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Readback {
@@ -275,7 +279,7 @@ fn application(role: Purpose, events: &[Route], controls: &Value) -> AnyhowResul
     }
     let ids: &[u32] = match role {
         Purpose::DeviceRpc => &[61, 62],
-        Purpose::GatewayRpc => &[11, 12, 13, 14, 15],
+        Purpose::GatewayRpc => &GATEWAY_IDS,
         _ => anyhow::bail!("Unknown MQTT application"),
     };
     ensure!(events.len() == ids.len() * 2, "RPC count mismatch");
@@ -335,7 +339,7 @@ fn application(role: Purpose, events: &[Route], controls: &Value) -> AnyhowResul
                 && command.data.id == id
                 && command.data.method == "ng.point.write"
                 && params.point_key == "trip"
-                && params.value == matches!(id, 11 | 12 | 15)
+                && params.value == matches!(id, 10 | 11 | 12 | 15)
                 && !key.is_nil()
                 && response.client == "tb-iec-e2e",
             "Wrong device, direction or control request"
@@ -349,13 +353,14 @@ fn application(role: Purpose, events: &[Route], controls: &Value) -> AnyhowResul
             }
         }
         // Acceptance is the committed registration. Only request 12 is a replay of a completed write.
-        if matches!(id, 13 | 15) {
+        if matches!(id, 10 | 13 | 15) {
             let denial: GatewayReply<Refused> = decode(response.event.payload.as_bytes())?;
             ensure!(
                 denial.device == device
                     && denial.id == id
                     && !denial.data.accepted
-                    && !denial.data.error.trim().is_empty(),
+                    && !denial.data.error.trim().is_empty()
+                    && (id != 10 || denial.data.error == "permission denied"),
                 "Wrong control refusal"
             );
             continue;

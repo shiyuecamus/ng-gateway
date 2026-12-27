@@ -82,11 +82,16 @@ pub(crate) struct ChannelConfigurationRepository;
 pub(crate) struct SqliteChannelConfiguration {
     db: DatabaseConnection,
     writer: Arc<SqliteWriter>,
+    boot: uuid::Uuid,
 }
 
 impl SqliteChannelConfiguration {
     pub(crate) fn new(db: DatabaseConnection, writer: Arc<SqliteWriter>) -> Self {
-        Self { db, writer }
+        Self {
+            db,
+            writer,
+            boot: uuid::Uuid::new_v4(),
+        }
     }
 }
 

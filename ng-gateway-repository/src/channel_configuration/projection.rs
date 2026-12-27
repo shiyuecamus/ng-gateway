@@ -4,7 +4,6 @@ use super::identifiers::{Table, TopologyIds};
 use crate::{
     configuration_change::ChannelTopology,
     persistence::{
-        self,
         action::{self, Model as ActionModel},
         channel::{ActiveModel, Model},
         device::Model as DeviceModel,
@@ -13,10 +12,7 @@ use crate::{
     },
 };
 use ng_gateway_domain::{
-    domain::{
-        channel::encoded_connection_policy, configuration::ConfigurationChange, device::NewDevice,
-        point::NewPoint,
-    },
+    domain::{configuration::ConfigurationChange, device::NewDevice, point::NewPoint},
     error::{storage::StorageError, NGResult},
 };
 use sea_orm::{ActiveValue::Set, TryIntoModel};
@@ -115,7 +111,7 @@ impl Draft {
         match change {
             ConfigurationChange::CreateChannel(input) => {
                 let mut row =
-                    ActiveModel::try_from(input.channel.clone()).map_err(StorageError::database)?;
+                    ActiveModel::try_from((**input).clone()).map_err(StorageError::database)?;
                 let id = ids.take(Table::Channel)?;
                 row.id = Set(id);
                 self.channels
@@ -126,15 +122,7 @@ impl Draft {
                     .channels
                     .get_mut(&value.id)
                     .ok_or_else(|| missing("channel", value.id))?;
-                row.name.clone_from(&value.name);
-                row.driver_id = value.driver_id;
-                row.collection_type = value.collection_type.into();
-                row.period = value.period;
-                row.report_type = value.report_type.into();
-                row.connection_policy = encoded_connection_policy(&value.connection_policy)
-                    .map_err(persistence::policy_error)
-                    .map_err(StorageError::database)?;
-                row.driver_config.clone_from(&value.driver_config);
+                row.project_update(value)?;
             }
             ConfigurationChange::DeleteChannel(id) => {
                 self.channels
@@ -253,6 +241,7 @@ impl Draft {
                             name: value.name.clone(),
                             command: value.command.clone(),
                             inputs: action::Parameters(value.inputs.0.clone()),
+                            target: action::Target(value.target.clone()),
                         },
                     );
                 }
@@ -270,6 +259,7 @@ impl Draft {
                     row.name.clone_from(&value.name);
                     row.command.clone_from(&value.command);
                     row.inputs = action::Parameters(value.inputs.0.clone());
+                    row.target = action::Target(value.target.clone());
                 }
             }
             ConfigurationChange::DeleteActions(values) => {

@@ -92,7 +92,7 @@ async function brokerOffset(command, recipe, route) {
 
 async function setCollection(api, token, channelId, status, waitFor) {
   const state = status === 0 ? 'active' : 'disabled';
-  if (!await api('PUT', '/api/channel/change-status', {id: channelId, status}, token)) {
+  if (!await api.setCollection(token,channelId,status)) {
     throw new Error('The selected fixture channel did not change status');
   }
   await waitFor(async () => {

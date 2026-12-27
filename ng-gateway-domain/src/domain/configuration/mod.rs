@@ -1,11 +1,12 @@
 //! Persisted desired and applied channel configuration, independent of link health.
 
+pub mod edit;
 mod footprint;
 
 use crate::{
     domain::{
         action::{NewAction, UpdateAction},
-        channel::{ChangeChannelStatus, ChannelCreation, UpdateChannel},
+        channel::{ChangeChannelStatus, NewChannel, UpdateChannel},
         device::{ChangeDeviceStatus, NewDevice, UpdateDevice},
         import::ImportedDevicePoints,
         point::{NewPoint, UpdatePoint},
@@ -21,9 +22,10 @@ use std::{
 use validator::Validate;
 
 /// The admitted topology change and its complete requested objects.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ConfigurationChange {
-    CreateChannel(Box<ChannelCreation>),
+    CreateChannel(Box<NewChannel>),
     DeleteChannel(i32),
     SetChannelStatus(ChangeChannelStatus),
     UpdateChannel(Box<UpdateChannel>),

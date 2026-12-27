@@ -1,6 +1,9 @@
 //! A zero exit is only one prerequisite for comparing cold environments.
 use super::{hash, observer, Behavior, Observation, Target, Task, UiManifest, SCHEMA};
-use crate::{package::xsd::tests::approved_validator, verify::execution::RunContext};
+use crate::{
+    package::xsd::tests::approved_validator,
+    verify::{cases::REQUIRED_CONTRACTS, execution::RunContext},
+};
 use anyhow::{Context, Result as AnyhowResult};
 use ng_gateway_ui_artifact::{UiArtifactStore, UiBuildLimits};
 use serde_json::{json, Value};
@@ -91,6 +94,11 @@ fn the_observer_plan_accounts_for_every_identity_and_result() -> AnyhowResult<()
     Ok(())
 }
 
+/// Construct the cold-run expectation from the reviewed delta, never the running registry.
+fn contract_terminal() -> String {
+    format!("Verified {REQUIRED_CONTRACTS} of {REQUIRED_CONTRACTS} registered contracts cases")
+}
+
 #[test]
 fn task_facts_are_selected_independently_of_both_cold_runs() -> AnyhowResult<()> {
     let root = crate::workspace_root()?;
@@ -121,8 +129,8 @@ fn task_facts_are_selected_independently_of_both_cold_runs() -> AnyhowResult<()>
     for (task,mut raw) in [
         (Task::Config,vec!["Verified 5 configuration tests and 3 Compose / 2 Helm deployments".into()]),
         (Task::Schema,vec!["Verified 9 of 9 registered schema cases".into()]),
-        (Task::Contracts,vec!["Verified 107 of 107 registered contracts cases".into()]),
-        (Task::Sdk,vec!["SDK 0.5.0 / ABI v3: four packages, three consumers and release documentation verified".into()]),
+        (Task::Contracts,vec![contract_terminal()]),
+        (Task::Sdk,vec!["SDK 0.6.0 / ABI v4: four packages, three consumers and release documentation verified".into()]),
         (Task::Compiler,vec!["Verified 44 semantic results, two shared source contexts, one feature activation and eight refusals".into()]),
     ]{
         let replay=|lines| task.review(&root,Target::host()?,"",&Behavior::Facts(lines));
@@ -258,7 +266,7 @@ fn the_outer_clock_must_contain_the_sequential_tasks() -> AnyhowResult<()> {
 
 #[test]
 fn the_original_contract_output_includes_the_final_line_break() -> AnyhowResult<()> {
-    let text = "Verified 107 of 107 registered contracts cases";
+    let text = contract_terminal();
     let mut raw = json!({"command":["ng-gateway-xtask","verify","contracts"],
         "process":{"exit_code":0,"term_sent":false,"kill_sent":false,"termination_signal":null,
         "external_signal":null,"cleanup_error":null,"environment_stop":null,"runner_error":null,
@@ -276,6 +284,11 @@ fn the_original_contract_output_includes_the_final_line_break() -> AnyhowResult<
         Task::Contracts.streams(&observation, &normalized)
     };
     check(&raw)?;
+    let historical = "Verified 107 of 107 registered contracts cases";
+    let mut stale = raw.clone();
+    stale["stdout"] = json!(hash(format!("{historical}\n")));
+    stale["behavior"]["observations"] = json!([historical]);
+    assert!(check(&stale).is_err());
     for wrong in [
         hash(text),
         hash("unrelated"),

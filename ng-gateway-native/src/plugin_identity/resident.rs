@@ -6,7 +6,7 @@
 
 use super::log_retirement::{Callback as LogCallback, CallbackBatch, LogRetirement};
 use crate::{
-    artifact_abi::{ArtifactApi, ENTRY_V3},
+    artifact_abi::{ArtifactApi, ENTRY_V4},
     bin_inspect::{check_platform_bytes, inspect_binary},
     plugin_identity::PluginBuildIdentity,
 };
@@ -28,6 +28,7 @@ use ng_gateway_runtime::{
         ByteBudget,
     },
     allocation::Shared,
+    execution::ProcessMemory,
 };
 use ng_gateway_sdk::ffi::abi::NgLogSink;
 use once_cell::sync::OnceCell;
@@ -111,6 +112,7 @@ pub struct RuntimeGrant<'a> {
     key: RegistrationKey,
     pub(crate) image: &'a Arc<ResidentImage>,
     pub(crate) owner: &'a ByteBudget,
+    pub(crate) models: &'a ByteBudget,
     pub(crate) kind: PluginKind,
     pub(crate) source: SourceType,
     pub(crate) limits: PluginRuntimeLimits,
@@ -296,6 +298,7 @@ impl ResidentImage {
                         key,
                         image: self,
                         owner: &registry.original,
+                        models: &registry.models,
                         kind,
                         source,
                         limits: registry.runtime_limits,
@@ -464,6 +467,7 @@ pub struct NativeImageRegistry {
     owner_id: Uuid,
     /// Actual process authority shared by load tasks and all initialized libraries.
     original: ByteBudget,
+    models: ByteBudget,
     runtime_limits: PluginRuntimeLimits,
     limits: NativeImageLimits,
     slots: Arc<Semaphore>,
@@ -496,18 +500,20 @@ impl NativeImageRegistry {
     /// Freeze explicit startup limits. All subsequent callers must present the same policy.
     pub fn process(
         limits: NativeImageLimits,
-        original: &ByteBudget,
+        memory: &ProcessMemory,
         runtime_limits: PluginRuntimeLimits,
         paths: &RuntimePaths,
     ) -> Result<Arc<Self>, NativeImageError> {
         limits.validate()?;
         runtime_limits.validate()?;
+        let original = memory.runtime();
         let registry = PROCESS_IMAGES.get_or_try_init(|| {
             Ok::<_, NativeImageError>(Arc::new(Self {
                 log_retirement: LogRetirement::new(),
                 owner_id: Uuid::new_v4(),
                 paths: paths.clone(),
                 original: original.clone(),
+                models: memory.models().clone(),
                 runtime_limits,
                 slots: Arc::new(Semaphore::new(limits.max_concurrent_loads)),
                 limits: limits.clone(),
@@ -520,6 +526,7 @@ impl NativeImageRegistry {
         if registry.paths.root() != paths.root()
             || registry.limits != limits
             || !ByteBudget::is_same_domain(&registry.original, original)
+            || !registry.models.is_same_domain(memory.models())
             || registry.runtime_limits != runtime_limits
         {
             return Err(NativeImageError::Configuration(
@@ -1097,9 +1104,9 @@ fn remove_stale_directory(directory: &Path) -> Result<(), NativeImageError> {
 fn validate_mapped_origin(library: &Library, snapshot: &Path) -> Result<(), NativeImageError> {
     let expected = snapshot.canonicalize()?;
     // SAFETY: The retained library owns the entry and the lookup only reads its address.
-    let pointer = *unsafe { library.get::<*const c_void>(ENTRY_V3) }.map_err(|error| {
+    let pointer = *unsafe { library.get::<*const c_void>(ENTRY_V4) }.map_err(|error| {
         NativeImageError::Identity(format!(
-            "Missing native export ng_gateway_plugin_v3: {error}"
+            "Missing native export ng_gateway_plugin_v4: {error}"
         ))
     })?;
     verify_address_origin(pointer, &expected)

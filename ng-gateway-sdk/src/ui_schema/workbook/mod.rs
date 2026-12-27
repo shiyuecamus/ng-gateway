@@ -1,5 +1,7 @@
 //! Application workbook bounds around the fixed public ZIP and calamine readers.
 
+pub mod commissioning;
+
 use crate::{
     error::DriverError,
     ui_schema::{TemplateRow, ValidatedRow},
@@ -263,6 +265,7 @@ struct XmlCounts {
     shared_strings: usize,
     styles: usize,
     sheets: usize,
+    literals_only: bool,
 }
 
 /// Refuse a dishonest expanded size before another byte reaches an XML/native consumer.
@@ -373,6 +376,18 @@ fn check_xml<R: Read, F: FnMut() -> Result<(), DriverError>>(
                 if depth >= limits.max_xml_depth {
                     return Err(limit("workbook XML depth"));
                 }
+                // Reject cached or empty formula elements before any workbook reader can use a
+                // stored result. Inspect local names so a namespace prefix cannot change the rule.
+                if counts.literals_only
+                    && matches!(
+                        element.local_name().as_ref(),
+                        "f" | "externalReference" | "externalLink"
+                    )
+                {
+                    return Err(invalid(
+                        "commissioning sheets accept only literal cells and local data",
+                    ));
+                }
                 counts.element(
                     element.local_name().as_ref().as_bytes(),
                     shared,
@@ -382,6 +397,12 @@ fn check_xml<R: Read, F: FnMut() -> Result<(), DriverError>>(
                 )?;
                 for attribute in element.attributes() {
                     let attribute = attribute.map_err(invalid)?;
+                    if counts.literals_only
+                        && attribute.key.as_ref() == "TargetMode"
+                        && attribute.value.eq_ignore_ascii_case("external")
+                    {
+                        return Err(invalid("external worksheet relationships are not accepted"));
+                    }
                     if shared && attribute.key.as_ref() == "uniqueCount"
                         || styles && attribute.key.as_ref() == "count"
                     {
@@ -436,10 +457,18 @@ fn check_xml<R: Read, F: FnMut() -> Result<(), DriverError>>(
     }
 }
 
+/// Original schema templates and literal commissioning evidence have distinct cell policies.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Purpose {
+    Template,
+    Commissioning,
+}
+
 /// Check the complete original archive before calamine reads strings, styles or cells.
 pub(super) fn preflight<R: Read + Seek, F: FnMut() -> Result<(), DriverError>>(
     source: &mut R,
     limits: &TemplateReadLimits,
+    purpose: Purpose,
     check: &mut F,
 ) -> Result<(), DriverError> {
     limits.validate()?;
@@ -469,6 +498,16 @@ pub(super) fn preflight<R: Read + Seek, F: FnMut() -> Result<(), DriverError>>(
         let name = std_str::from_utf8(entry.name_raw())
             .map_err(invalid)?
             .to_ascii_lowercase();
+        if purpose == Purpose::Commissioning
+            && (name.ends_with(".bin")
+                || name.starts_with("xl/externallinks/")
+                || name == "xl/connections.xml"
+                || name.starts_with("xl/embeddings/"))
+        {
+            return Err(invalid(
+                "embedded workbooks, macros and external data are not accepted",
+            ));
+        }
         if name.ends_with("/sharedstrings.xml") && size > limits.max_shared_string_bytes {
             return Err(limit("workbook shared-string bytes"));
         }
@@ -492,7 +531,10 @@ pub(super) fn preflight<R: Read + Seek, F: FnMut() -> Result<(), DriverError>>(
             return Err(limit("workbook compression ratio"));
         }
     }
-    let mut counts = XmlCounts::default();
+    let mut counts = XmlCounts {
+        literals_only: purpose == Purpose::Commissioning,
+        ..XmlCounts::default()
+    };
     for index in 0..archive.len() {
         check()?;
         let mut entry = archive.by_index(index).map_err(zip_error)?;

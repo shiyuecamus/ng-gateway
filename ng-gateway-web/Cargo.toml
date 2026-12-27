@@ -21,7 +21,7 @@ workspace = true
 [dependencies.ng-gateway-domain]
 workspace = true
 [dependencies.ng-gateway-sdk]
-version = "=0.5.0"
+version = "=0.6.0"
 
 # Actix
 [dependencies.actix-web]
@@ -60,6 +60,7 @@ workspace = true
 workspace = true
 [dependencies.futures-util]
 workspace = true
+features = ["sink"]
 
 # UUID
 [dependencies.uuid]

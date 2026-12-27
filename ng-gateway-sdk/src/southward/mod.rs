@@ -2,6 +2,8 @@ use bytes::Bytes;
 use serde_json::Value;
 use watch::Receiver;
 pub mod codec;
+/// Restricted onboarding and passive observation contracts.
+pub mod commissioning;
 pub mod concurrency;
 pub mod log;
 pub mod model;
@@ -37,7 +39,10 @@ use model::{
 };
 use ng_gateway_models::{
     collection::{CollectionPlanCacheKey, SessionCapabilities},
-    control::binding::{ControlBinding, PhysicalAuthorityId},
+    control::{
+        binding::{ControlBinding, PhysicalAuthorityId},
+        method::{ActionTarget, MethodInput},
+    },
     key::SnapshotScope,
     value::{data_type::DataType, NGValue},
 };
@@ -94,6 +99,14 @@ macro_rules! ng_driver_factory {
         impl $crate::southward::DriverFactory for __NgComponentDriverFactory {
             fn capabilities(&self)->&'static [$crate::capability::Definition] {
                 <$component as $crate::supervision::protocol::Connector>::driver_capabilities()
+            }
+            fn commissioning_features(&self) -> $crate::southward::commissioning::Features {
+                <$component as $crate::supervision::protocol::Connector>::commissioning_features()
+            }
+            fn prepare_isolated(&self, target: $crate::southward::commissioning::IsolatedTarget,
+                context: &$crate::southward::commissioning::Context)
+                -> $crate::error::DriverResult<::std::sync::Arc<dyn $crate::southward::commissioning::Session>> {
+                <$component as $crate::supervision::protocol::Connector>::prepare_isolated(target, context)
             }
             fn preparation_bytes(&self, channel: &dyn $crate::southward::RuntimeChannel) -> $crate::error::DriverResult<usize> {
                 <$component as $crate::supervision::protocol::Connector>::preparation_bytes(channel)
@@ -239,6 +252,14 @@ macro_rules! ng_driver_factory {
             fn capabilities(&self)->&'static [$crate::capability::Definition] {
                 <$component as $crate::supervision::protocol::Connector>::driver_capabilities()
             }
+            fn commissioning_features(&self) -> $crate::southward::commissioning::Features {
+                <$component as $crate::supervision::protocol::Connector>::commissioning_features()
+            }
+            fn prepare_isolated(&self, target: $crate::southward::commissioning::IsolatedTarget,
+                context: &$crate::southward::commissioning::Context)
+                -> $crate::error::DriverResult<::std::sync::Arc<dyn $crate::southward::commissioning::Session>> {
+                <$component as $crate::supervision::protocol::Connector>::prepare_isolated(target, context)
+            }
             fn preparation_bytes(&self, channel: &dyn $crate::southward::RuntimeChannel) -> $crate::error::DriverResult<usize> {
                 <$component as $crate::supervision::protocol::Connector>::preparation_bytes(channel)
             }
@@ -369,7 +390,7 @@ macro_rules! ng_driver_factory {
                 ::serde_json::to_vec(&md).unwrap_or_else(|_| ::std::vec::Vec::new())
             });
 
-        $crate::ng_native_artifact_entry_v3!(
+        $crate::ng_native_artifact_entry_v4!(
             $crate::ffi::abi::NG_PLUGIN_SOUTHWARD,
             NG_DRIVER_TYPE,
             $name,
@@ -378,7 +399,7 @@ macro_rules! ng_driver_factory {
             $crate::southward::log::set_log_sink,
             $crate::southward::log::set_max_level,
             $crate::southward::log::poll_log_retirement,
-            ng_gateway_create_factory_v3,
+            ng_gateway_create_factory_v4,
             $crate::ffi::factory::release::<
                 $crate::allocation::Shared<dyn $crate::southward::DriverFactory>,
             >,
@@ -402,7 +423,7 @@ macro_rules! ng_driver_factory {
         pub static LIBRARY_RUNTIME: $crate::ffi::runtime::LibraryRuntime =
             $crate::ffi::runtime::LibraryRuntime::new();
 
-        unsafe extern "C" fn ng_gateway_create_factory_v3(
+        unsafe extern "C" fn ng_gateway_create_factory_v4(
             bootstrap: $crate::ffi::abi::NgFactoryBootstrap,
             output: *mut $crate::ffi::abi::NgFactoryResult,
         ) -> u32 {
@@ -481,7 +502,7 @@ pub enum RuntimeDelta {
 /// # Async runtime semantics
 ///
 /// `create_driver` is asynchronous. When the host loads a `cdylib` driver,
-/// the macro-generated entrypoint (`ng_gateway_plugin_v3`) wraps the
+/// the macro-generated entrypoint (`ng_gateway_plugin_v4`) wraps the
 /// concrete factory in [`crate::ffi::runtime_aware::RuntimeAwareDriverFactory`], which:
 ///
 /// - spawns the inner construction future onto the driver's own
@@ -497,6 +518,21 @@ pub enum RuntimeDelta {
 /// up partial state via `Drop`.
 #[async_trait]
 pub trait DriverFactory: DowncastSync + Send + Sync {
+    /// Pure capabilities available without creating a channel or opening a connection.
+    fn commissioning_features(&self) -> commissioning::Features {
+        commissioning::Features::NONE
+    }
+
+    /// Return a dormant session. No driver lifecycle, network or durable work is permitted here.
+    fn prepare_isolated(
+        &self,
+        _: commissioning::IsolatedTarget,
+        _: &commissioning::Context,
+    ) -> DriverResult<Arc<dyn commissioning::Session>> {
+        Err(DriverError::CapabilityNotSupported {
+            capability_id: "commissioning.isolated".into(),
+        })
+    }
     /// Static observational contracts, available before initializing a native connector.
     fn capabilities(&self) -> &'static [Definition] {
         &[]
@@ -557,6 +593,27 @@ pub trait DriverFactory: DowncastSync + Send + Sync {
 /// and connection management.
 #[async_trait]
 pub trait Driver: DowncastSync + Send + Sync {
+    /// Append validated reads on the exact existing connection without a protocol request.
+    /// On success the driver must call publish once at the receive boundary. All other drivers refuse.
+    fn extend_reads(
+        &self,
+        _: commissioning::ReadExtension<'_>,
+        _: &mut dyn FnMut() -> DriverResult<()>,
+    ) -> DriverResult<()> {
+        Err(DriverError::CapabilityNotSupported {
+            capability_id: "commissioning.read_extension".into(),
+        })
+    }
+
+    /// Bind only the currently installed connection. Never initiates or changes device traffic.
+    fn prepare_observation(
+        &self,
+        _: commissioning::ObservationScope,
+    ) -> DriverResult<Arc<dyn commissioning::Session>> {
+        Err(DriverError::CapabilityNotSupported {
+            capability_id: "commissioning.observe".into(),
+        })
+    }
     /// Invoke a bounded, read-only driver capability on the owning runtime.
     async fn invoke_capability(
         &self,
@@ -639,6 +696,19 @@ pub trait Driver: DowncastSync + Send + Sync {
         CollectorConcurrencyProfile::serial()
     }
 
+    /// Invoke an object-qualified, ordered method independent of scalar parameter writes.
+    async fn invoke_method(
+        &self,
+        _: Arc<dyn RuntimeDevice>,
+        _: Arc<dyn RuntimeAction>,
+        _: Vec<MethodInput>,
+        _: ControlContext,
+    ) -> DriverResult<ControlOutcome> {
+        Err(DriverError::CapabilityNotSupported {
+            capability_id: "control.method".into(),
+        })
+    }
+
     /// Execute an action/command
     async fn execute_action(
         &self,
@@ -688,6 +758,14 @@ pub trait RuntimeChannel: DowncastSync + Send + Sync + Debug {
     fn connection_policy(&self) -> &ConnectionPolicy;
     /// Get the channel's configuration
     fn config(&self) -> &dyn DriverConfig;
+    /// Bound all retained channel buffers after synchronous conversion.
+    ///
+    /// Include unused capacity, boxed values and nested allocations. The SDK
+    /// adds the channel value and its Arc header. Return `None` to keep the
+    /// complete conversion charge when the driver cannot prove a tighter bound.
+    fn retained_backing_bytes(&self) -> Option<usize> {
+        None
+    }
     /// Check if the channel is collectable
     fn collectable(&self) -> bool {
         matches!(self.collection_type(), CollectionType::Collection)
@@ -837,6 +915,9 @@ pub trait RuntimeParameter: DowncastSync + Send + Sync + Debug {
 
 /// Action trait for protocol-specific RPC commands
 pub trait RuntimeAction: DowncastSync + Send + Sync + Debug {
+    /// The driver must retain the exact operation kind and object-bound signature.
+    fn target(&self) -> &ActionTarget;
+
     /// Get the action's unique identifier
     fn id(&self) -> i32;
 

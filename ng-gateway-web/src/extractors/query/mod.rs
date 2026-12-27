@@ -17,6 +17,7 @@ use ng_gateway_contracts::management::{
     app::{AppDeleteRequest, AppPageRequest},
     app_sub::AppSubPageRequest,
     channel::{ChannelListRequest, ChannelPageRequest},
+    commissioning::EditQuery,
     control::ControlByKeyRequest,
     device::{DeviceListRequest, DevicePageRequest},
     device_directory::DeviceDirectoryRequest,
@@ -418,6 +419,20 @@ impl Parameters for AppDeleteRequest {
 /// The original required String has the same native URL/storage classes as the
 /// closed default bound. Its field name is shorter than expected_revision;
 /// no validation attributes or backend identity checks are introduced here.
+impl Parameters for EditQuery {
+    fn text_peak(query_len: usize) -> StdResult<usize> {
+        // Strict field diagnostics and a UUID visitor. Only the expected set retains text.
+        Ok(
+            bound::strict_fields_text_peak(query_len, &["request_id", "expected"])?
+                .max(bound::control_operation_text_peak(query_len)?),
+        )
+    }
+
+    fn retained_bytes(&self) -> StdResult<usize> {
+        Ok(self.expected.capacity())
+    }
+}
+
 impl Parameters for ControlByKeyRequest {
     fn retained_bytes(&self) -> StdResult<usize> {
         Ok(self.idempotency_key.capacity())

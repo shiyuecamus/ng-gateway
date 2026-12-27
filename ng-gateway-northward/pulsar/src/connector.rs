@@ -29,6 +29,8 @@ use ng_gateway_plugin_runtime::budget::native_budget;
 use ng_gateway_runtime::{admission::ByteBudget, allocation::Shared};
 use ng_gateway_sdk::{
     cancellation::Cancellation,
+    capability::{Context, Definition, Reply},
+    delivery::readback::{Request, Sink},
     error::{NorthwardError, NorthwardResult},
     installation::InstallationRoot,
     northward::{
@@ -152,6 +154,34 @@ impl Connector for PulsarConnector {
     type InitContext = NorthwardInitContext;
     type Handle = PulsarHandle;
     type Session = PulsarSession;
+
+    fn plugin_capabilities() -> &'static [Definition] {
+        const REGISTRY: &[Definition] = &[Sink::Pulsar.definition()];
+        REGISTRY
+    }
+
+    async fn invoke_capability(
+        &self,
+        id: &str,
+        body: bytes::Bytes,
+        context: Context,
+    ) -> NorthwardResult<Reply> {
+        if id != Sink::Pulsar.id() {
+            return Err(NorthwardError::CapabilityNotSupported {
+                capability_id: id.to_string(),
+            });
+        }
+        context.check()?;
+        let request = Request::decode(&body, Sink::Pulsar, self.app_id)?;
+        let observed = crate::readback::read(
+            &self.config,
+            self.installation_root.path(),
+            request,
+            &context,
+        )
+        .await?;
+        context.respond(&observed).map_err(Into::into)
+    }
 
     async fn new(ctx: Self::InitContext) -> Result<Self, <Self::Session as Session>::Error>
     where

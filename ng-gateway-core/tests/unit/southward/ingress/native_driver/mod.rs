@@ -176,7 +176,7 @@ async fn actual_modbus_lifecycle_joins_independent_tcp_peer() -> Result<(), Box<
             max_image_bytes: size,
             max_concurrent_loads: 1,
         },
-        original,
+        &ng_gateway_runtime::execution::ProcessMemory::from(original.clone()),
         Default::default(),
         &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;
@@ -319,6 +319,7 @@ async fn actual_modbus_lifecycle_joins_independent_tcp_peer() -> Result<(), Box<
         ..point_model
     };
     let action_model = ActionModel {
+        target: ng_gateway_models::control::method::ActionTarget::Parameters,
         id: 17,
         device_id: 10,
         name: "write-registers".into(),
@@ -820,7 +821,7 @@ async fn actual_core_southward_collector_owns_native_channel_and_transported_val
             max_image_bytes: size,
             max_concurrent_loads: 1,
         },
-        &original,
+        &ng_gateway_runtime::execution::ProcessMemory::from(original.clone()),
         Default::default(),
         &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;

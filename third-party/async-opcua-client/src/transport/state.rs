@@ -115,12 +115,16 @@ impl Request {
         })
     }
 
-    pub(crate) async fn send(self) -> Result<Decoded<ResponseMessage>, Error> {
+    /// Queue exactly once synchronously. The reply observer owns the original
+    /// count reservation and absolute deadline independently of the authority lock.
+    pub(crate) fn enqueue(
+        self,
+    ) -> Result<
+        impl std::future::Future<Output = Result<Decoded<ResponseMessage>, Error>> + Send,
+        StatusCode,
+    > {
         let request_handle = self.payload.request_handle();
-        let deadline = self.deadline().map_err(|status| {
-            Error::new(status, "Original request deadline expired")
-                .with_request_handle(request_handle)
-        })?;
+        let deadline = self.deadline()?;
         let (reply, receive) = ReplySender::new(self.admission.clone())?;
         self.sender.enqueue(OutgoingMessage {
             request: self.payload,
@@ -128,12 +132,21 @@ impl Request {
             deadline,
             admission: self.admission,
         })?;
-        let RequestResponse { result, admission } = timeout_at(deadline.into(), receive)
+        Ok(async move {
+            let RequestResponse { result, admission } = timeout_at(deadline.into(), receive)
+                .await
+                .map_err(|_| StatusCode::BadTimeout)?
+                .map_err(|_| StatusCode::BadConnectionClosed)?;
+            drop(admission);
+            result.map_err(|error| error.with_request_handle(request_handle))
+        })
+    }
+
+    pub(crate) async fn send(self) -> Result<Decoded<ResponseMessage>, Error> {
+        let handle = self.payload.request_handle();
+        self.enqueue()
+            .map_err(|status| Error::from(status).with_request_handle(handle))?
             .await
-            .map_err(|_| StatusCode::BadTimeout)?
-            .map_err(|_| StatusCode::BadConnectionClosed)?;
-        drop(admission);
-        result.map_err(|error| error.with_request_handle(request_handle))
     }
 }
 

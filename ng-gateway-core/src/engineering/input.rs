@@ -94,7 +94,10 @@ impl Source {
     ) -> Result<Self, EngineeringError> {
         if original.is_empty()
             || original.len() > limits.max_input_bytes
-            || !matches!(metadata, AssetSource::Mms { .. })
+            || !matches!(
+                metadata,
+                AssetSource::DraftMms { .. } | AssetSource::Mms { .. }
+            )
         {
             return Err(EngineeringError::Integrity(
                 "invalid observed source kind or size",
@@ -141,7 +144,9 @@ impl Source {
         let source = match metadata {
             AssetSource::Document {} => Self::document(original, limits)?,
             AssetSource::Scl { .. } => Self::parse_scl(original, limits)?,
-            AssetSource::Mms { .. } => Self::parse_mms(original, metadata.clone(), limits)?,
+            AssetSource::DraftMms { .. } | AssetSource::Mms { .. } => {
+                Self::parse_mms(original, metadata.clone(), limits)?
+            }
             AssetSource::Nsd { .. } => {
                 return Err(EngineeringError::InvalidInput(
                     "NSD originals require the namespace compiler".into(),

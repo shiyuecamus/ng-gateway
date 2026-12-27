@@ -59,6 +59,18 @@
 - 对每个能覆盖的行为优先切换现成实现，复查真实调用后移除同责手写逻辑。剩余例外必须写清版次、命令、依据、有限状态与退出触发条件，每个保留行为族至少有一个有出处的外部样本。标准库脚本隔离、独立手册核对和真实 TCP 交互只能证明该范围的回归。
 - 禁止导入产品内核、用待测编码器生成期望或从当次输出更新黄金数据。候选能力未核清时保持待办。确有差距才允许保留例外，不能把可补做的第三方实测永久转成例外。缺独立证据的真实能力不得签收。
 
+### 设备接入的独立观察范围
+
+三个原始脚本取自 UI 提交 `30d4f1ed8021445adb89fb81aa17c01bdcb2cfb0`。[对端角色登记](../../ng-gateway-xtask/src/verify/peers/mod.rs) 中的 `historical_source` 保留原始摘要，`source` 只准入当前审核过的字节。准备、装载和验收分别核对原件。只替换运行报告的摘要，或提交能通过历史检查的旧脚本，均不能取得本次角色。
+
+| 对端 | 本次增加的观测与独立预期 | 原有边界 |
+|---|---|---|
+| [asyncua 服务端](../../ng-gateway-ui/apps/web-antd/tests/e2e/fixtures/opcua_subscription_peer.py) | 以独立节点与参数顺序构造变量、零参和有参方法、结构体和数组，记录实际 Browse、Read、Call 和订阅请求。单独校验 [AttributeId](https://reference.opcfoundation.org/Core/Part6/v105/docs/A.1) 和值读取，验证参数换序、凭据变化、既有通道首设备和在役观察。操作页第一次调用正常回包，第二次独立记录执行结果并在 [asyncua 1.1.5 的发送边界](https://github.com/FreeOpcUa/opcua-asyncio/blob/v1.1.5/asyncua/server/uaprocessor.py) 扣住 `CallResponse`。只终止本次隔离宿主，重启后按原键查回，验证未决占用及无重发。[OPC UA Call](https://reference.opcfoundation.org/specs/OPC-10000-4/5.12.2.1) 的执行与客户收到结果分别计证。首设备场景将 [服务端实际修订](https://reference.opcfoundation.org/specs/OPC-10000-4/5.13.2.2)、监视项、客户端句柄、通知的序号和源时戳、质量、独立值与对应重传队列退役逐项核对。排除保活响应和无通知的确认。请求 75 ms、实际 250 ms 只证明协商与展示正确，不能签收 100 ms 采样。 | 保留正常、拒绝、轮询、ACK 异常及命名空间恢复模式的原始约束。认证模式只在隔离环境启用。 |
+| [asyncua 客户端](../../ng-gateway-ui/apps/web-antd/tests/e2e/fixtures/opcua_time_probe.py) | 以预定义的完整路径、命名空间、读写权限和反馈值检查授权、撤权、重订阅及增量测点。 | 删除订阅后和重建订阅但未授权时分别读回只写点缺失的状态码，并按原路径浏览。重新明确授权后再验证节点可见与禁止读取。只有原有写入场景发出一次真实 Write。 |
+| [Kafka 与 Pulsar 客户端](../../ng-gateway-ui/apps/web-antd/tests/e2e/fixtures/broker_time_probe.py) | 显式指定核验起点时，保留原始载荷摘要并按消息时间过滤，逐主题核对 `setpoint`。 | 未指定时仍核对 `steady-value`，不更改客户端依赖、消息数和总字节上限。 |
+
+脚本在隔离解释器中实际加载的库、各角色及业务记录仍须由独立验证器检查。上述审查只确认输入与业务判定边界，实际结果由每次执行的记录决定。
+
 ## 北向四种插件
 
 | 插件 | 真实服务与独立客户端 | 不能替代的事实 |

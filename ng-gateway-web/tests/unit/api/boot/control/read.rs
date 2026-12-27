@@ -475,6 +475,7 @@ fn details_value(receiving: &DataLease) -> TestResult<ControlOperationDetails> {
         operation,
         events,
         current_observation: None,
+        feedback: Vec::new(),
     })
 }
 

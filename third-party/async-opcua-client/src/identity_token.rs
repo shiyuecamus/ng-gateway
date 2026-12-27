@@ -1,4 +1,5 @@
 use std::{path::Path, sync::Arc};
+use zeroize::Zeroize;
 
 use async_trait::async_trait;
 use ng_gateway_runtime::admission::ByteBudget;
@@ -59,6 +60,12 @@ impl std::fmt::Debug for IssuedTokenWrapper {
 /// debug in a way that does not expose the password.
 pub struct Password(pub String);
 
+impl Drop for Password {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
 impl Password {
     /// Create a new password from a string.
     pub fn new(password: impl Into<String>) -> Self {
@@ -81,7 +88,7 @@ impl std::fmt::Debug for Password {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 /// Client-side identity token representation.
 pub enum IdentityToken {
     /// Anonymous identity token
@@ -92,6 +99,17 @@ pub enum IdentityToken {
     X509(Box<X509>, Box<PrivateKey>),
     /// Issued token
     IssuedToken(IssuedTokenWrapper),
+}
+
+impl std::fmt::Debug for IdentityToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Anonymous => "Anonymous",
+            Self::UserName(_, _) => "UserName(<redacted>)",
+            Self::X509(_, _) => "X509(<redacted>)",
+            Self::IssuedToken(_) => "IssuedToken(<redacted>)",
+        })
+    }
 }
 
 impl IdentityToken {

@@ -203,52 +203,6 @@ impl TypeId {
                 | Self::C_SE_TC_1
         )
     }
-
-    /// Map a supported process measurement to its corresponding command identity.
-    pub fn map_to_command(&self) -> Option<Self> {
-        // A command preserves its exact application identity.
-        match *self {
-            Self::C_SC_NA_1
-            | Self::C_SC_TA_1
-            | Self::C_DC_NA_1
-            | Self::C_DC_TA_1
-            | Self::C_RC_NA_1
-            | Self::C_RC_TA_1
-            | Self::C_BO_NA_1
-            | Self::C_BO_TA_1
-            | Self::C_SE_NA_1
-            | Self::C_SE_TA_1
-            | Self::C_SE_NB_1
-            | Self::C_SE_TB_1
-            | Self::C_SE_NC_1
-            | Self::C_SE_TC_1 => return Some(*self),
-            _ => {}
-        }
-
-        // Measurement types (M_*) mapped to command types (C_*), per design doc.
-        Some(match *self {
-            // Single point
-            Self::M_SP_NA_1 => Self::C_SC_NA_1,
-            Self::M_SP_TA_1 | Self::M_SP_TB_1 => Self::C_SC_TA_1,
-            // Double point
-            Self::M_DP_NA_1 => Self::C_DC_NA_1,
-            Self::M_DP_TA_1 | Self::M_DP_TB_1 => Self::C_DC_TA_1,
-            // Step
-            Self::M_ST_NA_1 => Self::C_RC_NA_1,
-            Self::M_ST_TA_1 | Self::M_ST_TB_1 => Self::C_RC_TA_1,
-            // 32-bit bitstring
-            Self::M_BO_NA_1 => Self::C_BO_NA_1,
-            Self::M_BO_TA_1 | Self::M_BO_TB_1 => Self::C_BO_TA_1,
-            // Measurements: Normalized/Scaled/Float
-            Self::M_ME_NA_1 | Self::M_ME_ND_1 => Self::C_SE_NA_1,
-            Self::M_ME_TA_1 | Self::M_ME_TD_1 => Self::C_SE_TA_1,
-            Self::M_ME_NB_1 => Self::C_SE_NB_1,
-            Self::M_ME_TB_1 | Self::M_ME_TE_1 => Self::C_SE_TB_1,
-            Self::M_ME_NC_1 => Self::C_SE_NC_1,
-            Self::M_ME_TC_1 | Self::M_ME_TF_1 => Self::C_SE_TC_1,
-            _ => return None,
-        })
-    }
 }
 
 /// VSQ retains its raw sequence flag and exact bounded information-object count.

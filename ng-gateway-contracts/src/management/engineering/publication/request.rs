@@ -3,7 +3,7 @@
 use crate::management::channel::ChannelConnectionPolicyRequest;
 #[cfg(test)]
 use schemars::{Schema, SchemaGenerator};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Create a new channel or replace exactly the reviewed desired revision.
@@ -13,8 +13,8 @@ use serde_json::Value;
 pub enum PublicationTarget<Revision> {
     /// Allocate a new channel identity within the publication transaction.
     Create {},
-    /// Replace the complete topology of the selected channel.
-    Replace {
+    /// Extend the selected channel at a known revision.
+    Extend {
         /// Channel being replaced.
         channel_id: i32,
         /// Positive exact desired revision used in the preview.
@@ -53,7 +53,7 @@ pub(super) fn binary_code(_: &mut SchemaGenerator) -> Schema {
 }
 
 /// Actual publication requests are either for one MMS association or a GOOSE source group.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(tag = "protocol", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PublicationAcquisition<Mms, Goose, Contract> {
@@ -84,18 +84,6 @@ pub struct PublicationRequest<Target, Channel, Acquisition> {
     pub acquisition: Acquisition,
 }
 
-/// A publish operation accepts the exact proposal and its previously reviewed identity.
-#[derive(Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
-pub struct PublishRequest<Proposal, Digest> {
-    /// Reviewed proposal to recompute before committing.
-    pub proposal: Proposal,
-    /// Identity of the complete admitted preview.
-    #[cfg_attr(test, schemars(with = "crate::management::channel::Sha256Digest"))]
-    pub preview_digest: Digest,
-}
-
 /// Read the declaration record owned by the identified channel.
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -103,4 +91,24 @@ pub struct PublishRequest<Proposal, Digest> {
 pub struct ContractChannel {
     /// Existing channel whose current revision is examined.
     pub channel_id: i32,
+}
+
+/// Frozen worksheet provenance. This is never a request for an online capture.
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum WorksheetSource {
+    /// Explicitly staged selection on this draft.
+    Draft,
+    /// Existing publication matching the exact installed channel revision.
+    Installed,
+}
+
+/// Origin selection for the worksheet belonging to a versioned draft path.
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct WorksheetQuery {
+    /// No automatic fallback between a staged and an installed selection.
+    pub origin: WorksheetSource,
 }

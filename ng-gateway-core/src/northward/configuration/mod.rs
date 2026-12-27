@@ -449,13 +449,12 @@ impl AppConfigurationOwner {
                     priority: input.priority,
                 })?;
                 self.check(context)?;
-                self.subscriptions
-                    .commit(
-                        SubscriptionChange::Create { input, expected },
-                        context.storage_credit().clone(),
-                        context.origin().deadline(),
-                    )
-                    .await?;
+                self.commit_subscription(
+                    SubscriptionChange::Create { input, expected },
+                    prepared.as_deref(),
+                    context,
+                )
+                .await?;
                 if let Some(prepared) = prepared {
                     self.manager.update_subscription(prepared).await?;
                 }
@@ -472,13 +471,12 @@ impl AppConfigurationOwner {
                 }
                 let prepared = self.prepare_subscription(patch.resolve(expected.selection()))?;
                 self.check(context)?;
-                self.subscriptions
-                    .commit(
-                        SubscriptionChange::Update { patch, expected },
-                        context.storage_credit().clone(),
-                        context.origin().deadline(),
-                    )
-                    .await?;
+                self.commit_subscription(
+                    SubscriptionChange::Update { patch, expected },
+                    prepared.as_deref(),
+                    context,
+                )
+                .await?;
                 if let Some(prepared) = prepared {
                     self.manager.update_subscription(prepared).await?;
                 }
@@ -487,12 +485,7 @@ impl AppConfigurationOwner {
             Operation::DeleteSubscription(id) => {
                 self.check(context)?;
                 let app_id = self
-                    .subscriptions
-                    .commit(
-                        SubscriptionChange::Delete { id },
-                        context.storage_credit().clone(),
-                        context.origin().deadline(),
-                    )
+                    .commit_subscription(SubscriptionChange::Delete { id }, None, context)
                     .await?;
                 self.manager.remove_subscription(app_id);
                 Ok(())
@@ -500,6 +493,44 @@ impl AppConfigurationOwner {
         };
         drop(operation_guard);
         result
+    }
+
+    /// Serialise only the SQLite cutover and grant mask. Publishing an external
+    /// subscription or waiting on plugin lifecycle must not own this shared guard.
+    async fn commit_subscription(
+        &self,
+        change: SubscriptionChange,
+        route: Option<&SubscriptionInfo>,
+        context: &RequestInput<()>,
+    ) -> NGResult<i32> {
+        let index = &self.manager.southward_manager.runtime.index;
+        let _cutover = index.publication.lock().await;
+        self.check(context)?;
+        let affected = match &change {
+            SubscriptionChange::Create { input, .. } => Some(input.app_id),
+            SubscriptionChange::Update { expected, .. } => Some(expected.app.id),
+            SubscriptionChange::Delete { .. } => None,
+        };
+        let app = self
+            .subscriptions
+            .commit(
+                change,
+                context.storage_credit().clone(),
+                context.origin().deadline(),
+            )
+            .await
+            .inspect_err(|error| {
+                // An unknown durable outcome cannot entitle an in-flight command.
+                if error.unconfirmed_write().is_some() {
+                    index.restrict_grants(affected, |_| false);
+                }
+            })?;
+        if !route.is_some_and(|scope| scope.all_devices) {
+            index.restrict_grants(Some(app), |device| {
+                route.is_some_and(|scope| scope.permits(device))
+            });
+        }
+        Ok(app)
     }
 
     /// Prepare a route for live publication. Activation reads the persisted selection for disabled apps.
@@ -542,7 +573,17 @@ impl AppConfigurationOwner {
             grant.check()?;
             Some(grant)
         };
+        let publication = self
+            .manager
+            .southward_manager
+            .runtime
+            .index
+            .publication
+            .lock()
+            .await;
+        self.check(context)?;
         let created = self.configuration.create(create).await?;
+        drop(publication);
         self.activate(&created, start_timeout_ms, activation_grant)
             .await
     }
@@ -584,7 +625,17 @@ impl AppConfigurationOwner {
                 ));
             }
         }
+        let publication = self
+            .manager
+            .southward_manager
+            .runtime
+            .index
+            .publication
+            .lock()
+            .await;
+        self.check(context)?;
         let updated = self.configuration.update(update, expected).await?;
+        drop(publication);
         self.activate(&updated, start_timeout_ms, None).await
     }
 
@@ -600,6 +651,15 @@ impl AppConfigurationOwner {
         // This is serialized with every existing app edit and scope transition.
         self.check(context)?;
         grant.check()?;
+        let publication = self
+            .manager
+            .southward_manager
+            .runtime
+            .index
+            .publication
+            .lock()
+            .await;
+        self.check(context)?;
         let Some(committed) = self
             .app_queue
             .commit(
@@ -615,6 +675,7 @@ impl AppConfigurationOwner {
         else {
             return Ok(());
         };
+        drop(publication);
         let desired_revision = committed.receipt().desired_revision;
         let desired = committed.desired;
         let app = &committed.activation;
@@ -643,11 +704,20 @@ impl AppConfigurationOwner {
         context: &RequestInput<()>,
     ) -> NGResult<()> {
         let expected = parse_revision(&change.expected_revision)?;
+        let publication = self
+            .manager
+            .southward_manager
+            .runtime
+            .index
+            .publication
+            .lock()
+            .await;
         self.check(context)?;
         let updated = self
             .configuration
             .change_status(change.id, change.status, expected)
             .await?;
+        drop(publication);
         self.activate(&updated, start_timeout_ms, None).await
     }
 
@@ -658,12 +728,21 @@ impl AppConfigurationOwner {
         context: &RequestInput<()>,
     ) -> NGResult<()> {
         let expected = parse_revision(expected_revision)?;
+        let publication = self
+            .manager
+            .southward_manager
+            .runtime
+            .index
+            .publication
+            .lock()
+            .await;
         self.check(context)?;
         let revision = self
             .configuration
             .change_status(app_id, Status::Disabled, expected)
             .await?
             .revision;
+        drop(publication);
         self.configuration
             .record_activation(app_id, revision, AppActivationUpdate::Activating)
             .await?;

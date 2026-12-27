@@ -168,31 +168,7 @@ impl Published {
         let (contract, graph) = contract::check(root, run, true).context(
             "Check offline SDK contract and cargo metadata --locked --all-features --offline",
         )?;
-        let mut cargo = CommandSpec::cargo(root, Duration::from_secs(1800))?;
-        cargo
-            .command()
-            .env_remove("CARGO_BUILD_BUILD_DIR")
-            .env("CARGO_TARGET_DIR", directory)
-            .args([
-                "package",
-                "--locked",
-                "--offline",
-                "--registry",
-                "crates-io",
-                "-j",
-                "2",
-            ]);
-        for name in contract::PACKAGES {
-            cargo.command().args(["-p", name]);
-        }
-        let packaging = cargo
-            .run(run, &directory.join("packaging"), &[])
-            .context("Start offline SDK packaging")?;
-        packaging
-            .require_success()
-            .with_context(|| format!("SDK packaging {:?}", packaging.argv))?;
-        let archives = Archives::open(root, &directory.join("package"), commit, &contract, &graph)
-            .context("Verify offline SDK packages against the selected checkout")?;
+        let archives = Archives::package(root, directory, commit, &contract, &graph, run)?;
         run.check_active()?;
         Ok(Self {
             root: root.to_owned(),
@@ -516,13 +492,13 @@ pub(crate) fn verify_collection(root: &Path, report: &Value, peer: &str) -> Anyh
 
 impl Stage {
     /// Staging is deliberately local. No publication command or credentials enter this invocation.
-    pub(super) fn run(
-        self,
+    pub(super) fn exercise(
+        &self,
         root: &Path,
         staged: &Staged,
         contract: &Contract,
         run: &RunContext,
-    ) -> AnyhowResult<()> {
+    ) -> AnyhowResult<Value> {
         let storage = TempBuilder::new().prefix("ng-sdk-stage-").tempdir()?;
         let base = storage.path().canonicalize()?;
         let result = (|| -> AnyhowResult<Value> {
@@ -559,7 +535,6 @@ impl Stage {
             (Ok(_), Err(cleanup)) => return Err(cleanup).context("Retire SDK staging"),
         };
         run.check_active()?;
-        println!("{}", serde_json::to_string(&receipt)?);
-        Ok(())
+        Ok(receipt)
     }
 }

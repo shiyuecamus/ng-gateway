@@ -8,15 +8,16 @@ use super::{
     mapping::{AcquisitionView, MappedDeviceView, MappedPointView, PublicationMappingView},
     request::{
         ContractChannel, PublicationAcquisition, PublicationChannel, PublicationRequest,
-        PublicationTarget, PublishRequest,
+        PublicationTarget, WorksheetQuery,
     },
-    view::{
-        PublicationPreviewView, PublicationReceiptView, PublicationRecordView, RemovedEntityView,
-    },
+    view::{PublicationPreviewView, PublicationRecordView, RemovedEntityView, WorksheetView},
 };
 use crate::management::{
-    channel::{ChannelConfigurationView, ChannelPublicationView, Sha256Digest},
-    connection::{ConfigurationStateView, DecimalU64},
+    channel::{
+        ChannelConfigurationView, ChannelConnectionPolicyView, ChannelPublicationView, Sha256Digest,
+    },
+    commissioning::DraftChannelView,
+    connection::{ConfigurationStateView, DecimalU64, RetryPolicyView},
     engineering::{
         browse::location::BrowseComponent,
         publication::mapping::{
@@ -45,7 +46,6 @@ type Input = PublicationRequest<
     PublicationChannel<i16, i16>,
     PublicationAcquisition<Mms, Goose, IedContract>,
 >;
-type Publish = PublishRequest<Input, NativeDigest>;
 type Report<'a> = MappedReportView<'a, Vec<ReportPointMapping>>;
 type Source =
     MappedSourceView<GooseSource<String, SourceSelection>, IedContract, Vec<NativeDigest>>;
@@ -116,7 +116,7 @@ fn contract_payload() -> Value {
 
 fn proposal(acquisition: Value) -> Value {
     json!({
-        "target":{"kind":"replace","channel_id":9,"base_revision":REVISION},
+        "target":{"kind":"extend","channel_id":9,"base_revision":REVISION},
         "channel":{
             "name":"Meter","driver_id":3,"status":0,"period":null,"report_type":0,
             "connection_policy":{"read_timeout_ms":"18446744073709551615","backoff":{}},
@@ -351,7 +351,7 @@ fn publication_matches_wire() -> Result<(), Box<dyn Error>> {
     let parsed: Input = serde_json::from_value(input.clone())?;
     assert!(matches!(
         parsed.target,
-        PublicationTarget::Replace { channel_id: 9, .. }
+        PublicationTarget::Extend { channel_id: 9, .. }
     ));
     let mut malformed = input.clone();
     malformed["target"] = json!({"kind":"create","channel_id":9});
@@ -393,50 +393,6 @@ fn publication_matches_wire() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn publish_matches_wire() -> Result<(), Box<dyn Error>> {
-    let proposal =
-        proposal(json!({"protocol":"mms","mapping":mms_request(),"contract":contract_payload()}));
-    let digest = "02".repeat(32);
-    let input: Publish =
-        serde_json::from_value(json!({"proposal":proposal,"preview_digest":digest}))?;
-    assert!(matches!(
-        input.proposal.acquisition,
-        PublicationAcquisition::Mms { .. }
-    ));
-    assert!(
-        serde_json::from_value::<Publish>(json!({"proposal":proposal,"previewDigest":digest}))
-            .is_err()
-    );
-    let receipt = PublicationReceiptView {
-        configuration: configuration(ConfigurationStateView::Failed),
-        publication: publication(),
-        contract: Some(serde_json::from_value::<IedContract>(contract_payload())?),
-    };
-    let view = serde_json::to_value(receipt)?;
-    assert_eq!(view["configuration"]["state"], "failed");
-    assert_eq!(
-        view["configuration"]["applied_revision"],
-        "9223372036854775806"
-    );
-    assert_eq!(view["publication"]["preview_digest"], digest);
-    declarations::<Publish, PublicationReceiptView<'_, IedContract>>(
-        "PUBLISH",
-        "EngineeringPublish",
-        &view,
-        |input| {
-            proposal_positions(input)?;
-            position_def(
-                input,
-                "PublicationRequest",
-                &["target", "channel", "acquisition"],
-                3,
-            )?;
-            schema::allow_positional(input, &["proposal", "preview_digest"], 2)
-        },
-    )
-}
-
-#[test]
 fn current_contract_matches_wire() -> Result<(), Box<dyn Error>> {
     let path: ContractChannel = serde_json::from_value(json!({"channel_id":9}))?;
     assert_eq!(path.channel_id, 9);
@@ -454,6 +410,53 @@ fn current_contract_matches_wire() -> Result<(), Box<dyn Error>> {
     declarations::<ContractChannel, Option<PublicationRecordView<'_, IedContract>>>(
         "CONTRACT",
         "EngineeringContract",
+        &view,
+        |_| Ok(()),
+    )
+}
+
+#[test]
+fn worksheet_matches_wire() -> Result<(), Box<dyn Error>> {
+    type Acquisition = PublicationAcquisition<Mms, Goose, IedContract>;
+    for origin in ["installed", "draft"] {
+        serde_json::from_value::<WorksheetQuery>(json!({"origin":origin}))?;
+    }
+    assert!(serde_json::from_value::<WorksheetQuery>(json!({"origin":"observed"})).is_err());
+    let request = json!({"protocol":"mms","contract":contract_payload(),"mapping":mms_request()});
+    let view = WorksheetView {
+        asset_digest: Sha256Digest([2; 32]),
+        channel: DraftChannelView {
+            name: "Meter".to_owned(),
+            driver_id: 3,
+            collection_type: 1,
+            period: Some(1000),
+            report_type: 0,
+            status: 1,
+            driver_config: json!({"protocol":"mms","transport":{"kind":"tcp","host":"127.0.0.1","port":102}}),
+            connection_policy: ChannelConnectionPolicyView {
+                connect_timeout_ms: DecimalU64(5000),
+                read_timeout_ms: DecimalU64(10000),
+                write_timeout_ms: DecimalU64(5000),
+                backoff: RetryPolicyView {
+                    max_attempts: None,
+                    initial_interval_ms: DecimalU64(250),
+                    max_interval_ms: DecimalU64(3000),
+                    randomization_factor: 0.1,
+                    multiplier: 2.0,
+                    max_elapsed_time_ms: None,
+                },
+            },
+        },
+        acquisition: serde_json::from_value::<Acquisition>(request.clone())?,
+    };
+    let view = serde_json::to_value(view)?;
+    assert_eq!(view["acquisition"], request);
+    let multicast = json!({"protocol":"goose","mapping":goose_request()});
+    let restored = serde_json::to_value(serde_json::from_value::<Acquisition>(multicast.clone())?)?;
+    assert_eq!(restored, multicast);
+    declarations::<WorksheetQuery, WorksheetView<Acquisition>>(
+        "WORKSHEET",
+        "EngineeringWorksheet",
         &view,
         |_| Ok(()),
     )

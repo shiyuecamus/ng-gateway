@@ -2,11 +2,16 @@
 //! bounded replaceable retry timers, shared canonical sample admission, and full
 //! generation fencing.
 
+#[cfg(all(ng_measurement, unix))]
+use super::commissioning_observation::{
+    Handoff, Outcome as HandoffOutcome, Selected as TracedSelection,
+};
 #[cfg(ng_measurement)]
 use super::mapped_delivery_observation::MappingDeliveryTrace;
 #[cfg(ng_measurement)]
 use crate::dirty_observation;
 use crate::{
+    commissioning::verification::output::Attempt,
     native_operation::ComponentBackend,
     northward::canonical_batch::{
         measure_json_bytes, CanonicalPointEntry, CanonicalSampleBatch, RevisionToken,
@@ -296,8 +301,13 @@ struct DeliveryObservations {
 /// Active in-flight delivery attempt bound to its exact host fencing identity,
 /// generational point keys, and sample revisions.
 struct AttemptRecord {
+    #[cfg(all(ng_measurement, unix))]
+    traced: Option<TracedSelection>,
+    evidence: Option<Attempt>,
     fencing: DeliveryFencing,
     revisions: Vec<(PointKey, RevisionToken)>,
+    /// Only a byte-limited selection can supply a group packing hint.
+    full_envelope: Option<DeliveryGroupKey>,
 }
 
 /// Outstanding position in an authoritative device replay. A new refusal during
@@ -322,6 +332,8 @@ pub(super) struct RepairPosition {
 
 /// Latest values and destination confirmation are deliberately different states.
 pub(crate) struct LatestDelivery {
+    /// Bound once before the app actor accepts any data.
+    pub(super) destination: Option<(i32, u64)>,
     policy: QueuePolicy,
     /// Unique nonzero incarnation of the owning northward app actor.
     app_instance_id: NonZeroU64,
@@ -341,6 +353,9 @@ pub(crate) struct LatestDelivery {
     source_replay_required: bool,
     /// Compatibility groups holding ready points (`O(1)` lookup per group).
     groups: HashMap<DeliveryGroupKey, ReadyGroup>,
+    /// One advisory hint per scope, not a cache growing with device churn.
+    /// It can narrow packing but cannot authorize, refuse or confirm a point.
+    split_groups: [Option<DeliveryGroupKey>; SnapshotScope::COUNT],
     /// Device-to-group reverse index for O(groups_for_device) unblocking when lifecycle barriers clear.
     device_groups: HashMap<i32, HashSet<DeliveryGroupKey>>,
     /// Fair round-robin queue of currently runnable, unblocked groups.
@@ -383,6 +398,7 @@ impl LatestDelivery {
         route_generation: RouteGeneration,
     ) -> Self {
         Self {
+            destination: None,
             policy,
             app_instance_id,
             sink_session_generation: Some(SessionGeneration::initial()),
@@ -394,6 +410,7 @@ impl LatestDelivery {
             reclaimable: BTreeSet::new(),
             source_replay_required: false,
             groups: HashMap::new(),
+            split_groups: [None; SnapshotScope::COUNT],
             device_groups: HashMap::new(),
             runnable_groups: VecDeque::new(),
             retry_timers: RetryTimerIndex::default(),
@@ -489,6 +506,11 @@ impl LatestDelivery {
         source: Option<IngressGeneration>,
     ) {
         if self.announced.insert(id, (key, source)) != Some((key, source)) {
+            for hint in &mut self.split_groups {
+                if hint.is_some_and(|key| key.device_id == id) {
+                    *hint = None;
+                }
+            }
             self.repair_devices.remove(&id);
         }
         self.mark_repair_device(id);
@@ -532,12 +554,14 @@ impl LatestDelivery {
         let stop = index.saturating_add(64).min(slots);
         while index < stop {
             if let Some(id) = authorized_id(index) {
-                if !self.repair_devices.contains_key(&id) {
-                    if self.repair_devices.len() >= self.repair_capacity() {
-                        break;
-                    }
-                    self.repair_devices.insert(id, DeviceRepair::default());
+                if self.repair_devices.len() >= self.repair_capacity()
+                    && !self.repair_devices.contains_key(&id)
+                {
+                    break;
                 }
+                // A missed update may concern a prefix an existing cursor
+                // already visited. Preserve its progress and queue one replay.
+                self.mark_repair_device(id);
             }
             index += 1;
         }
@@ -892,6 +916,22 @@ impl LatestDelivery {
             self.reclaimable.remove(&key);
         }
         self.snapshot_admissions = self.snapshot_admissions.saturating_add(1);
+        #[cfg(all(ng_measurement, unix))]
+        if let Some(trace) = Handoff::active() {
+            let newer = batch.entries.iter().filter_map(|item| {
+                let previous = self
+                    .points
+                    .get(&item.point_key)
+                    .and_then(|slot| slot.latest.as_deref());
+                if previous
+                    .is_some_and(|old| item.token == old.token || item.token.precedes(&old.token))
+                {
+                    return None;
+                }
+                Some((item.as_ref(), previous))
+            });
+            trace.admit(self.destination, newer);
+        }
         #[cfg(ng_measurement)]
         if let Some(trace) = MappingDeliveryTrace::active() {
             let accepted = batch.entries.iter().filter_map(|entry| {
@@ -1200,6 +1240,7 @@ impl LatestDelivery {
         let mut visited = 0usize;
         let mut selected: Vec<Arc<CanonicalPointEntry>> = Vec::new();
         let mut first_entry: Option<Arc<CanonicalPointEntry>> = None;
+        let mut full_envelope = None;
 
         while let Some(group_key) = self.runnable_groups.pop_front() {
             if self.device_blocked(group_key.device_id) {
@@ -1214,6 +1255,8 @@ impl LatestDelivery {
             group.in_runnable = false;
             let mut estimated_bytes = 0usize;
             let mut batch_limit = MAX_POINTS_PER_QUANTUM;
+            let mut target_bytes = max_payload;
+            let mut cut_at_limit = false;
 
             while selected.len() < batch_limit {
                 let Some(key) = group.points.pop_front() else {
@@ -1251,23 +1294,29 @@ impl LatestDelivery {
                     break;
                 }
                 batch_limit = batch_limit.min(slot.batch_limit);
-                let incremental = if selected.is_empty() {
-                    entry.encoded_bytes()
-                } else {
-                    entry.sample_bytes.saturating_add(1)
-                };
-                if !selected.is_empty() && estimated_bytes.saturating_add(incremental) > max_payload
-                {
-                    group.points.push_front(key);
-                    break;
-                }
-                // The canonical JSON cost guides grouping. A singleton may occupy fewer
-                // bytes in the native frame or the actual sink's selected encoding.
-                slot.schedule = ScheduleState::Idle;
-                estimated_bytes = estimated_bytes.saturating_add(incremental);
-                if first_entry.is_none() {
+                if selected.is_empty() {
+                    // A sink may need additional framing. After an explicit
+                    // pre-transport refusal, bisect the sample space, keeping
+                    // the fixed envelope whole. Smaller values can still pack
+                    // more points. A singleton always gets the full wire limit.
+                    if self.split_groups[group_key.scope.index()] == Some(group_key) {
+                        target_bytes -=
+                            max_payload.saturating_sub(entry.envelope_overhead_bytes) / 2;
+                    }
+                    estimated_bytes = entry.encoded_bytes();
                     first_entry = Some(Arc::clone(entry));
+                } else {
+                    let next = estimated_bytes
+                        .saturating_add(1)
+                        .saturating_add(entry.sample_bytes);
+                    if next > target_bytes {
+                        cut_at_limit = true;
+                        group.points.push_front(key);
+                        break;
+                    }
+                    estimated_bytes = next;
                 }
+                slot.schedule = ScheduleState::Idle;
                 selected.push(Arc::clone(entry));
             }
 
@@ -1284,6 +1333,14 @@ impl LatestDelivery {
             }
 
             if !selected.is_empty() {
+                // A tiny prefix followed by a huge point is not evidence
+                // that normal full envelopes have reached this codec's limit.
+                if target_bytes == max_payload
+                    && estimated_bytes > max_payload / 2
+                    && (cut_at_limit || estimated_bytes == max_payload)
+                {
+                    full_envelope = Some(group_key);
+                }
                 break;
             }
         }
@@ -1312,15 +1369,32 @@ impl LatestDelivery {
         }
         #[cfg(ng_measurement)]
         dirty_observation::submitted(id, selected.iter().map(|entry| &entry.sample), now);
+        #[cfg(all(ng_measurement, unix))]
+        let traced = Handoff::active()
+            .and_then(|trace| trace.select(self.destination, selected.iter().map(AsRef::as_ref)));
+        let evidence = Attempt::select(self.destination, &selected);
         let data: Arc<dyn DeliverySelection> = Arc::new(SelectedPoints {
             context: first,
             entries: selected,
         });
-        self.attempts
-            .insert(id, AttemptRecord { fencing, revisions });
+        let mut data = ng_gateway_sdk::delivery::DeliveryPayload::from(data);
+        if let Some(active) = &evidence {
+            data = data.with_observer(active.log.clone());
+        }
+        self.attempts.insert(
+            id,
+            AttemptRecord {
+                #[cfg(all(ng_measurement, unix))]
+                traced,
+                evidence,
+                fencing,
+                revisions,
+                full_envelope,
+            },
+        );
         Some(DeliveryRequest {
             delivery_id: id,
-            data: data.into(),
+            data,
             deadline: now + Duration::from_millis(self.policy.delivery_timeout_ms),
             max_payload_bytes: self.policy.delivery_max_payload_bytes as usize,
             fencing,
@@ -1380,6 +1454,16 @@ impl LatestDelivery {
                 ..
             })
         ) && revisions.len() > 1;
+        #[cfg(all(ng_measurement, unix))]
+        if let Some(traced) = record.traced {
+            if split {
+                traced.finish(HandoffOutcome::UnsentSplit);
+            } else if matches!(result, Ok(receipt) if receipt.confirmation==DeliveryConfirmation::BrokerAcknowledged)
+            {
+                traced.finish(HandoffOutcome::Acknowledged);
+            }
+        }
+        let mut refused_group = record.full_envelope.filter(|_| split);
         let next_limit = revisions.len().div_ceil(2);
         let outcome = match result {
             Err(_) if split => CompletionOutcome::Split,
@@ -1399,6 +1483,9 @@ impl LatestDelivery {
             }) => CompletionOutcome::Blocked,
             Err(_) => CompletionOutcome::Retry,
         };
+        if let (Some(evidence), Ok(receipt)) = (record.evidence, result) {
+            evidence.confirmed(id, fencing, receipt.confirmation, now);
+        }
         let mut any_blocked = false;
         let retry_deadline = now + Duration::from_millis(self.policy.delivery_retry_ms);
         for (key, token) in revisions {
@@ -1423,6 +1510,11 @@ impl LatestDelivery {
                 }
                 Err(_) if split => {
                     slot.dirty = true;
+                    if let Some(group) = refused_group {
+                        if latest.token == token && DeliveryGroupKey::from_entry(&latest) == group {
+                            self.split_groups[group.scope.index()] = refused_group.take();
+                        }
+                    }
                     if latest.token.origin == token.origin {
                         slot.batch_limit = slot.batch_limit.min(next_limit);
                     }
@@ -1522,6 +1614,7 @@ impl LatestDelivery {
             return;
         }
         self.route_generation = generation;
+        self.split_groups.fill(None);
         if self.attempts.is_empty() {
             return;
         }
@@ -1582,6 +1675,7 @@ impl LatestDelivery {
         }
         self.attempts.clear();
         self.groups.clear();
+        self.split_groups.fill(None);
         self.device_groups.clear();
         self.runnable_groups.clear();
         self.retry_timers.clear();
@@ -1663,6 +1757,11 @@ impl LatestDelivery {
 
     fn retain_lifecycle_devices(&mut self, keep: impl Fn(i32) -> bool) {
         self.announced.retain(|id, _| keep(*id));
+        for hint in &mut self.split_groups {
+            if hint.is_some_and(|key| !keep(key.device_id)) {
+                *hint = None;
+            }
+        }
         self.connected_devices.retain(|device_id, device| {
             if keep(*device_id) {
                 return true;
@@ -2017,6 +2116,170 @@ mod tests {
                 .quota_progress(reconnect + Duration::from_secs(2))
                 .has_pending_work
         );
+        Ok(())
+    }
+
+    /// One oversized unsent envelope is evidence about this active group,
+    /// not just the first points that happened to be selected by the worker.
+    #[test]
+    fn a_full_unsent_group_does_not_repeat_the_same_encoding_failure_on_untouched_keys(
+    ) -> NGResult<()> {
+        let now = Instant::now();
+        let items: Vec<_> = (100..132).map(|id| (id, 25)).collect();
+        let source = dispatch(1, &items);
+        let sample = &source.entries[0];
+        let limit = sample.envelope_overhead_bytes + 8 * sample.sample_bytes + 7;
+        let mut ledger = test_ledger(QueuePolicy {
+            delivery_max_payload_bytes: limit as u64,
+            ..QueuePolicy::default()
+        });
+        assert!(ledger.admit(&source, now)?);
+        let mut received = BTreeSet::new();
+        let mut rejected = 0;
+        let mut requests = 0;
+        while let Some(request) = ledger.next_attempt(now) {
+            requests += 1;
+            assert!(requests < items.len());
+            assert_eq!(request.max_payload_bytes, limit);
+            let DeliveryView::Telemetry(batch) = request.data.view() else {
+                panic!("expected telemetry");
+            };
+            let count = batch.values.len();
+            assert!(count > 0);
+            let result = if count > 4 {
+                assert_eq!(count, 8);
+                rejected += 1;
+                Err(DeliveryError::UnsentPayloadTooLarge.into())
+            } else {
+                for field in batch.values.iter() {
+                    assert!(received.insert(field.point_id));
+                }
+                acknowledged(request.delivery_id)
+            };
+            ledger.complete(request.delivery_id, request.fencing, &result, now);
+        }
+        assert_eq!(received, (100..132).collect());
+        assert_eq!(rejected, 1, "re-encoded an already refused full envelope");
+        assert_eq!(requests, 9);
+        assert!(!ledger.quota_progress(now).has_pending_work);
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_current_full_unsent_attempt_can_narrow_other_points() -> NGResult<()> {
+        let now = Instant::now();
+        let items: Vec<_> = (100..132).map(|key| (key, 31)).collect();
+        let source = dispatch(1, &items);
+        let sample = &source.entries[0];
+        let limit = sample.envelope_overhead_bytes
+            + 8 * (sample.sample_bytes + 1)
+            + sample.sample_bytes / 2;
+        let policy = QueuePolicy {
+            delivery_max_payload_bytes: limit as u64,
+            ..QueuePolicy::default()
+        };
+        for cause in [
+            DeliveryError::TimedOut,
+            DeliveryError::Disconnected,
+            DeliveryError::PayloadRejected("field".into()),
+            DeliveryError::UnsentPayloadTooLarge,
+        ] {
+            let mut ledger = test_ledger(policy);
+            ledger.admit(&source, now)?;
+            let first = ledger.next_attempt(now).ok_or(NGError::DataAdmission)?;
+            if matches!(cause, DeliveryError::UnsentPayloadTooLarge) {
+                ledger.set_route_generation(
+                    first
+                        .fencing
+                        .route_generation
+                        .checked_next()
+                        .ok_or(NGError::DataAdmission)?,
+                    now,
+                );
+            }
+            ledger.complete(first.delivery_id, first.fencing, &Err(cause.into()), now);
+            let second = ledger.next_attempt(now).ok_or(NGError::DataAdmission)?;
+            let DeliveryView::Telemetry(batch) = second.data.view() else {
+                panic!("expected telemetry")
+            };
+            assert_eq!(batch.values.len(), 8);
+        }
+        // A small individually unencodable pair cannot poison a full group.
+        let mut ledger = test_ledger(policy);
+        ledger.admit(&dispatch(1, &[(98, 12), (99, 13)]), now)?;
+        let tiny = ledger.next_attempt(now).ok_or(NGError::DataAdmission)?;
+        ledger.admit(&source, now)?;
+        let failure = Err(DeliveryError::UnsentPayloadTooLarge.into());
+        ledger.complete(tiny.delivery_id, tiny.fencing, &failure, now);
+        let next = ledger.next_attempt(now).ok_or(NGError::DataAdmission)?;
+        let DeliveryView::Telemetry(batch) = next.data.view() else {
+            panic!("expected telemetry")
+        };
+        assert_eq!(batch.values.len(), 8);
+        Ok(())
+    }
+
+    #[test]
+    fn packing_feedback_preserves_other_devices_and_expires_with_authority() -> NGResult<()> {
+        let now = Instant::now();
+        let entries: Vec<_> = (100..132).map(|id| (id, 25)).collect();
+        let batch = dispatch(1, &entries);
+        let sample = &batch.entries[0];
+        let limit = sample.envelope_overhead_bytes
+            + 8 * (sample.sample_bytes + 1)
+            + sample.sample_bytes / 2;
+        let mut ledger = test_ledger(QueuePolicy {
+            delivery_max_payload_bytes: limit as u64,
+            ..QueuePolicy::default()
+        });
+        ledger.admit(&batch, now)?;
+        ledger.admit(&batch_for(8, SnapshotScope::Telemetry, 1, &entries), now)?;
+        let attempt = ledger.next_attempt(now).ok_or(NGError::DataAdmission)?;
+        assert_eq!(attempt.data.view().device_id(), 7);
+        assert_eq!(
+            ledger.complete(
+                attempt.delivery_id,
+                attempt.fencing,
+                &Err(DeliveryError::UnsentPayloadTooLarge.into()),
+                now
+            ),
+            CompletionOutcome::Split
+        );
+        for (id, count) in [(8, 8), (7, 4)] {
+            let next = ledger.next_attempt(now).ok_or(NGError::DataAdmission)?;
+            let DeliveryView::Telemetry(data) = next.data.view() else {
+                panic!("expected telemetry")
+            };
+            assert_eq!((data.device_id, data.values.len()), (id, count));
+            ledger.complete(
+                next.delivery_id,
+                next.fencing,
+                &acknowledged(next.delivery_id),
+                now,
+            );
+        }
+        // New route: untried points may fill a whole envelope again.
+        ledger.set_route_generation(
+            attempt
+                .fencing
+                .route_generation
+                .checked_next()
+                .ok_or(NGError::DataAdmission)?,
+            now,
+        );
+        for id in [8, 7] {
+            let next = ledger.next_attempt(now).ok_or(NGError::DataAdmission)?;
+            let DeliveryView::Telemetry(data) = next.data.view() else {
+                panic!("expected telemetry")
+            };
+            assert_eq!((data.device_id, data.values.len()), (id, 8));
+            ledger.complete(
+                next.delivery_id,
+                next.fencing,
+                &acknowledged(next.delivery_id),
+                now,
+            );
+        }
         Ok(())
     }
 
@@ -2805,6 +3068,32 @@ mod tests {
             .next_attempt(t0 + Duration::from_millis(510))
             .expect("superseded point immediately ready");
         assert_eq!(immediate.data.view().device_id(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_second_sweep_revisits_the_already_scanned_prefix_without_discarding_the_cursor(
+    ) -> NGResult<()> {
+        let mut ledger = test_ledger(QueuePolicy::default());
+        ledger.request_sweep();
+        ledger.refill_repairs(1, |_| Some(7));
+        let prefix = ledger.next_repair().ok_or(NGError::DataAdmission)?;
+        assert_eq!(prefix.offset, 0);
+        ledger.finish_repair(prefix, Some(64), true);
+
+        // Two concurrent nonblocking offers for the prefix lost the race
+        // with this destination. Their notifications may coalesce.
+        ledger.request_sweep();
+        ledger.request_sweep();
+        ledger.refill_repairs(1, |_| Some(7));
+        let tail = ledger.next_repair().ok_or(NGError::DataAdmission)?;
+        assert_eq!((tail.device_id, tail.offset), (7, 64));
+        ledger.refill_repairs(1, |_| Some(7));
+        ledger.finish_repair(tail, None, true);
+        let retry = ledger.next_repair().ok_or(NGError::DataAdmission)?;
+        assert_eq!((retry.device_id, retry.offset), (7, 0));
+        ledger.finish_repair(retry, None, true);
+        assert!(!ledger.has_repair_devices());
         Ok(())
     }
 

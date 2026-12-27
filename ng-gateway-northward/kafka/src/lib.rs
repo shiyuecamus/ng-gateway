@@ -12,6 +12,7 @@ mod error;
 mod handle;
 mod metadata;
 mod producer;
+mod readback;
 mod session;
 
 use connector::KafkaConnector;

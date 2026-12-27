@@ -1,5 +1,7 @@
 use super::common::SortParams;
-use ng_gateway_models::{query::PageWindow, value::data_type::DataType};
+use ng_gateway_models::{
+    control::method::ActionTarget, query::PageWindow, value::data_type::DataType,
+};
 use ng_gateway_sdk::{
     error::DriverError,
     southward::model::Parameter as ModelParameter,
@@ -94,6 +96,8 @@ pub struct ActionInfo {
     pub command: String,
     /// Input parameters
     pub inputs: Parameters,
+    /// Exact operation declared for this action.
+    pub target: ActionTarget,
 }
 
 /// Payload to create a new action
@@ -108,6 +112,8 @@ pub struct NewAction {
     pub command: String,
     /// Input parameters
     pub inputs: Parameters,
+    /// Exact operation declared for this action.
+    pub target: ActionTarget,
 }
 
 impl FromValidatedRow for NewAction {
@@ -198,6 +204,7 @@ impl FromValidatedRow for NewAction {
             .unwrap_or(Json::Object(Map::new()));
 
         Ok(NewAction {
+            target: ActionTarget::Parameters,
             device_id,
             name,
             command,
@@ -233,4 +240,6 @@ pub struct UpdateAction {
     pub command: String,
     /// Input parameters
     pub inputs: Parameters,
+    /// Exact operation declared for this action.
+    pub target: ActionTarget,
 }

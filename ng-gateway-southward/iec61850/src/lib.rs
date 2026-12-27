@@ -3,6 +3,7 @@
 
 mod association;
 mod co_owner;
+mod commissioning;
 pub mod config;
 pub mod connector;
 pub mod converter;
@@ -13,8 +14,8 @@ mod handle;
 mod mapping;
 mod metadata;
 mod model;
+mod observation;
 mod query;
-mod query_owner;
 mod report_health;
 mod report_owner;
 mod report_projection;

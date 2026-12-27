@@ -1,0 +1,56 @@
+--- a/reports.c
++++ b/reports.c
+@@ -11,6 +11,7 @@
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <sys/resource.h>
+ #include <time.h>
+ #include <unistd.h>
+ 
+@@ -29,6 +30,12 @@
+         abort();
+     return (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
+ }
++static uint64_t cpu_ns(void) {
++    struct timespec t;
++    if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t) != 0)
++        abort();
++    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
++}
+ static unsigned number(const char *s, unsigned lo, unsigned hi) {
+     char *tail = 0;
+     unsigned long n = strtoul(s, &tail, 10);
+@@ -153,6 +160,13 @@
+     if (mode != 'i' && (active != 1 || connections != 1 || enabled != population / PER_SET ||
+                         disabled || gi != enabled))
+         return 2;
++    struct rusage prior, final;
++    uint64_t before = 0;
++    if (mode == 'a') {
++        if (getrusage(RUSAGE_SELF, &prior) != 0)
++            return 3;
++        before = cpu_ns();
++    }
+     uint64_t start = tick();
+     uint64_t stamp = Hal_getTimeInMs() - ((mode == 'o') ? 60000 : 0);
+     IedServer_lockDataModel(server);
+@@ -168,7 +182,17 @@
+     }
+     IedServer_unlockDataModel(server);
+     changes += n;
+-    printf("ISSUED %c %" PRIu64 " %" PRIu64 " %u %" PRIu64 "\n", mode, start, tick(), n, stamp);
++    uint64_t end = tick();
++    if (mode == 'a') {
++        uint64_t elapsed = cpu_ns() - before;
++        if (getrusage(RUSAGE_SELF, &final) != 0)
++            return 4;
++        printf("COST %u %" PRIu64 " %" PRIu64 " %" PRIu64 " %ld %ld %ld %ld\n",
++               lane, start, end, elapsed, final.ru_majflt - prior.ru_majflt,
++               final.ru_minflt - prior.ru_minflt, final.ru_nvcsw - prior.ru_nvcsw,
++               final.ru_nivcsw - prior.ru_nivcsw);
++    }
++    printf("ISSUED %c %" PRIu64 " %" PRIu64 " %u %" PRIu64 "\n", mode, start, end, n, stamp);
+     fflush(stdout);
+     return 0;
+ }

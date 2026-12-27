@@ -154,7 +154,7 @@ impl ServiceState {
             .install_cpu(Arc::clone(&cpu));
         let gateway = NGGateway::prepare(
             &self.settings,
-            bundles::gateway_persistence(&database),
+            bundles::gateway_persistence(&database, &self.settings.general.commissioning),
             start,
             GatewayResources {
                 execution: process.execution().clone(),

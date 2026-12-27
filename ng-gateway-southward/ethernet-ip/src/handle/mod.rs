@@ -248,6 +248,11 @@ impl SouthwardHandle for EthernetIpHandle {
     ) -> DriverResult<ControlBinding> {
         self.inner.config.validate()?;
         let device = match &request {
+            ControlBindingRequest::Method { .. } => {
+                return Err(DriverError::CapabilityNotSupported {
+                    capability_id: "control.method".into(),
+                })
+            }
             ControlBindingRequest::Point { device, .. }
             | ControlBindingRequest::Action { device, .. } => *device,
         };

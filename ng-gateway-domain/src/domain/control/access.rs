@@ -1,0 +1,108 @@
+//! Explicit per-application execution scopes. A data subscription alone carries no write authority.
+
+use super::feedback::{Binding, Rule};
+use ng_gateway_runtime::allocation::Buffer;
+use serde::{Deserialize, Serialize};
+
+/// The two independent ID spaces can contain the same numerical ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Subject {
+    /// Direct point write.
+    Point,
+    /// Execute the one named action.
+    Action,
+}
+
+impl Subject {
+    /// Stable installation representation.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Point => "point",
+            Self::Action => "action",
+        }
+    }
+}
+
+/// Exact fixed-size application permission compiled into a channel activation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Grant {
+    /// Stable device.
+    pub device_id: i32,
+    /// Kind of controlled resource.
+    pub subject: Subject,
+    /// Actual point or action ID.
+    pub target_id: i32,
+    /// Exact consuming application.
+    pub app_id: i32,
+    /// Changes of endpoint or app configuration require a fresh grant.
+    pub app_revision: u64,
+}
+
+/// A channel grant set can only authorize its installed revision.
+pub struct Grants {
+    /// Exact current channel revision.
+    pub revision: u64,
+    /// Ordered and physically admitted at original catalog load.
+    pub entries: Buffer<Grant>,
+}
+
+/// Operator-selected target and exact installed application revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Address {
+    /// Reviewed channel.
+    pub channel_id: i32,
+    /// Reviewed device in this channel.
+    pub device_id: i32,
+    /// Permission family.
+    pub subject: Subject,
+    /// Exact action or point ID.
+    pub target_id: i32,
+}
+
+/// Current subscriptions and explicit grants for one concrete target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Consumer {
+    /// Stable application ID.
+    pub id: i32,
+    /// Operator-visible application name.
+    pub name: String,
+    /// Reviewed application revision.
+    pub revision: i64,
+    /// A grant never enables data access or starts the application.
+    pub granted: bool,
+}
+
+/// An immutable view used for readback and compare-and-swap.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Access {
+    /// Target binding.
+    pub address: Address,
+    /// Currently installed topology.
+    pub revision: i64,
+    /// Label of the effective write or action binding.
+    pub name: String,
+    /// Exact authorized choices for the bound device.
+    pub applications: Vec<Consumer>,
+    /// Original point identities and rules bound by this confirmation.
+    pub feedback: Vec<Binding>,
+    /// Invalidating a dependency blocks further controls until explicitly re-confirmed.
+    pub feedback_stale: bool,
+    /// Review proof over the installed target, app revisions and prior grants.
+    pub digest: [u8; 32],
+}
+
+/// Replace the complete application set for one reviewed point or action.
+#[derive(Debug, Serialize)]
+pub struct SetAccess {
+    /// Exact target.
+    pub address: Address,
+    /// Original reviewed identity.
+    pub expected: [u8; 32],
+    /// Sorted explicit grant set. An empty set revokes every grant.
+    pub applications: Vec<i32>,
+    /// Omission preserves all current bindings. An explicit empty list removes them.
+    pub feedback: Option<Vec<Rule>>,
+    /// Audit explanation supplied by the operator.
+    pub reason: String,
+}

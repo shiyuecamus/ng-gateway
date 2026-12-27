@@ -233,6 +233,22 @@ impl NativeDriver {
         receiving: &DataLease,
     ) -> DriverResult<NativeControlRequest<'a>> {
         let (device, target) = match request {
+            ControlBindingRequest::Method {
+                device,
+                action,
+                arguments,
+            } => {
+                let action = action
+                    .downcast_ref::<NativeAction>()
+                    .ok_or_else(foreign_model)?;
+                (
+                    device,
+                    NativeControlTarget::Method {
+                        object: &action.model.raw,
+                        arguments,
+                    },
+                )
+            }
             ControlBindingRequest::Point {
                 device,
                 point,
@@ -378,6 +394,10 @@ pub(crate) struct NativeControlRequest<'a> {
 }
 
 enum NativeControlTarget<'a> {
+    Method {
+        object: &'a NativeObject,
+        arguments: &'a [ng_gateway_models::control::method::MethodInput],
+    },
     Point {
         object: &'a NativeObject,
         value: &'a NGValue,
@@ -391,6 +411,10 @@ enum NativeControlTarget<'a> {
 impl NativeControlRequest<'_> {
     pub(crate) fn view(&self) -> ControlRequest<'_> {
         let invocation = match &self.target {
+            NativeControlTarget::Method { object, arguments } => ControlInvocation::Method {
+                action: object,
+                arguments,
+            },
             NativeControlTarget::Point { object, value } => ControlInvocation::Point {
                 point: object,
                 value,

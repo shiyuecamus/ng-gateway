@@ -1,13 +1,20 @@
 //! Attempt-scoped subscription admission over one immutable namespace snapshot.
 
+mod notification;
+
+use self::notification::Notifications;
 use super::capacity::SubscriptionCapacity;
 use crate::{
-    types::{MonitoredItemFailureKind, PointMeta, PointSnapshot},
+    commissioning::observation::Signal,
+    types::{MonitoredItemFailureKind, OpcUaChannelConfig, PointMeta, PointSnapshot},
     value_codec::{arc_bytes, NativeValue, OpcUaCodec, ScalarProjection},
 };
 use chrono::{DateTime, Utc};
 use ng_gateway_models::{sample::PointSample, value::NGValue};
-use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
+use ng_gateway_runtime::{
+    admission::{ByteBudget, ByteLease},
+    allocation::Shared,
+};
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     ingress::{IngressGeneration, SampleIngress},
@@ -16,6 +23,7 @@ use ng_gateway_sdk::{
         NorthwardData,
     },
     southward::{
+        commissioning::observation::Tap,
         types::{DataPointType, Status},
         RuntimePoint,
     },
@@ -24,14 +32,19 @@ use ng_gateway_sdk::{
 use opcua_client::{
     callback::SubscriptionCallback,
     services::{CreateMonitoredItems, CreateSubscription},
-    MonitoredItem, Session, SubscriptionCallbacks,
+    Session,
 };
 use opcua_types::{
-    admission::DecodeScope, enums::MonitoringMode, DataValue, EncodingResult,
-    Error as OpcuaTypesError, MonitoredItemCreateRequest, MonitoringParameters, NodeId,
-    ReadValueId, TimestampsToReturn,
+    admission::DecodeScope, enums::MonitoringMode, DataValue, Error as OpcuaTypesError,
+    MonitoredItemCreateRequest, MonitoringParameters, NodeId, ReadValueId, TimestampsToReturn,
+    Variant,
 };
-use std::{alloc::Layout, mem, sync::Arc, time::Instant};
+use std::{
+    alloc::Layout,
+    mem,
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
 
 /// A complete set of unique physical nodes; limits never truncate engineering intent.
 pub(super) struct SubscriptionPlan<'a> {
@@ -56,31 +69,28 @@ pub(super) struct CallbackSource {
     pub(super) reconnect: ReconnectHandle,
     /// Gateway-wide credit for actual temporary host observations.
     pub(super) staging: ByteBudget,
+    /// Inactive except during an enrolled observation window.
+    pub(super) observation: Arc<Tap<Signal>>,
 }
 
-/// Complete aliases of one native observation. Declaration order retires every
-/// envelope and shared backing before returning the associated byte credit.
-struct CallbackBatch {
-    /// All logical aliases are submitted in one atomic host admission.
-    data: Vec<NorthwardData>,
-    /// One shared physical backing, constructed only after byte admission.
-    wire: Option<NGValue>,
-    /// Last field: retained through host admission and destruction of all data.
-    _lease: ByteLease,
+/// Borrow the source and its complete alias set until one synchronous handoff.
+/// Estimate the fixed allocation first, before creating any owned sample.
+struct Reading<'a> {
+    handle: u32,
+    metas: &'a [PointMeta],
+    data: &'a DataValue,
+    count: usize,
+    bytes: usize,
 }
 
-impl CallbackBatch {
-    /// Measure borrowed topology first, then construct the complete admitted batch.
+impl<'a> Reading<'a> {
     fn new(
         snapshot: &PointSnapshot,
-        metas: &[PointMeta],
-        budget: &ByteBudget,
-        data: &DataValue,
-        received: DateTime<Utc>,
+        handle: u32,
+        metas: &'a [PointMeta],
+        data: &'a DataValue,
     ) -> DriverResult<Self> {
-        let exhausted = || DriverError::ResourceExhausted {
-            resource: "OPC UA subscription projection bytes".into(),
-        };
+        let exhausted = CallbackBatch::exhausted;
         let mut count = 0usize;
         let mut bytes = 0usize;
         for meta in metas {
@@ -98,7 +108,93 @@ impl CallbackBatch {
                 .and_then(|bytes| bytes.checked_add(OpcUaCodec::sample_heap_bytes().ok()?))
                 .ok_or_else(exhausted)?;
         }
-        let native = if count == 0 || data.status.is_some_and(|status| status.is_bad()) {
+        let envelopes = Layout::array::<NorthwardData>(count)
+            .map_err(|_| exhausted())?
+            .size();
+        let bytes = bytes.checked_add(envelopes).ok_or_else(exhausted)?;
+        Ok(Self {
+            handle,
+            metas,
+            data,
+            count,
+            bytes,
+        })
+    }
+
+    /// Keep variable-sized payloads and a physical value's aliases indivisible.
+    /// A large value must not consume a sparse neighbour's staging allowance.
+    fn isolated(&self) -> bool {
+        self.count > 1
+            || matches!(
+                self.data.value,
+                Some(Variant::String(_) | Variant::ByteString(_))
+            )
+    }
+}
+
+/// A full notification page, in input order. Every envelope and all sample
+/// backing are destroyed before their single original byte lease.
+struct CallbackBatch {
+    data: Vec<NorthwardData>,
+    lease: ByteLease,
+}
+
+impl CallbackBatch {
+    fn exhausted() -> DriverError {
+        DriverError::ResourceExhausted {
+            resource: "OPC UA subscription projection bytes".into(),
+        }
+    }
+
+    fn new(
+        snapshot: &PointSnapshot,
+        changes: &[Reading<'_>],
+        budget: &ByteBudget,
+        received: DateTime<Utc>,
+    ) -> DriverResult<Self> {
+        let exhausted = Self::exhausted;
+        let (count, bytes) = changes
+            .iter()
+            .try_fold((0usize, 0usize), |(count, bytes), reading| {
+                Some((
+                    count.checked_add(reading.count)?,
+                    bytes.checked_add(reading.bytes)?,
+                ))
+            })
+            .ok_or_else(exhausted)?;
+        let mut batch = Self {
+            data: Vec::new(),
+            lease: budget.reserve(bytes).ok_or_else(exhausted)?,
+        };
+        batch
+            .data
+            .try_reserve_exact(count)
+            .map_err(|_| exhausted())?;
+        if batch.data.capacity() != count {
+            return Err(DriverError::ExecutionError(
+                "OPC UA callback allocator changed its capacity contract".into(),
+            ));
+        }
+        for reading in changes {
+            batch.append(snapshot, reading, received)?;
+        }
+        Ok(batch)
+    }
+
+    fn append(
+        &mut self,
+        snapshot: &PointSnapshot,
+        reading: &Reading<'_>,
+        received: DateTime<Utc>,
+    ) -> DriverResult<()> {
+        let exhausted = Self::exhausted;
+        let Reading {
+            metas, data, count, ..
+        } = *reading;
+        if count == 0 {
+            return Ok(());
+        }
+        let native = if data.status.is_some_and(|status| status.is_bad()) {
             Ok(None)
         } else {
             data.value
@@ -124,34 +220,15 @@ impl CallbackBatch {
                 })
         };
         let invalid = native.is_err();
-        bytes = bytes
-            .checked_add(
-                Layout::array::<NorthwardData>(count)
-                    .map_err(|_| exhausted())?
-                    .size(),
-            )
-            .and_then(|bytes| {
-                bytes.checked_add(match &native {
-                    Ok(Some(value)) => value.heap_bytes().ok()?,
-                    _ => 0,
-                })
-            })
-            .ok_or_else(exhausted)?;
-        let mut batch = Self {
-            data: Vec::new(),
-            wire: None,
-            _lease: budget.reserve(bytes).ok_or_else(exhausted)?,
-        };
-        batch
-            .data
-            .try_reserve_exact(count)
-            .map_err(|_| exhausted())?;
-        if batch.data.capacity() != count {
-            return Err(DriverError::ExecutionError(
-                "OPC UA callback allocator changed its capacity contract".into(),
-            ));
+        if let Ok(Some(value)) = &native {
+            let extra = value.heap_bytes()?;
+            if extra != 0 && !self.lease.grow(extra) {
+                return Err(exhausted());
+            }
         }
-        batch.wire = native.ok().flatten().map(NGValue::from);
+        // Materialize the physical bytes once. Projected aliases share this
+        // backing through their own immutable value handles.
+        let wire = native.ok().flatten().map(NGValue::from);
         for meta in metas {
             let device = snapshot.devices.get(&meta.device_id).ok_or_else(|| {
                 DriverError::ConfigurationError("OPC UA callback device is absent".into())
@@ -164,9 +241,7 @@ impl CallbackBatch {
                     "OPC UA native value cannot be represented".into(),
                 ))
             } else {
-                batch
-                    .wire
-                    .as_ref()
+                wire.as_ref()
                     .map(|value| {
                         NGValue::try_from(ScalarProjection {
                             value,
@@ -191,7 +266,7 @@ impl CallbackBatch {
                 data,
                 received,
             ));
-            batch.data.push(match meta.point.r#type {
+            self.data.push(match meta.point.r#type {
                 DataPointType::Telemetry => NorthwardData::Telemetry(TelemetryData::new_with_ts(
                     meta.device_id,
                     device.name.clone(),
@@ -208,7 +283,7 @@ impl CallbackBatch {
                 }
             });
         }
-        Ok(batch)
+        Ok(())
     }
 }
 
@@ -284,6 +359,7 @@ impl<'a> SubscriptionPlan<'a> {
         session: &Session,
         source: Arc<CallbackSource>,
         deadline: Instant,
+        config: &OpcUaChannelConfig,
     ) -> DriverResult<()> {
         for nodes in self.nodes.chunks(self.per_subscription) {
             let callback_budget = session
@@ -292,16 +368,31 @@ impl<'a> SubscriptionPlan<'a> {
                 .allocation_budget()
                 .clone();
             let callback_source = Arc::clone(&source);
+            let revision = Shared::try_new(&source.staging, OnceLock::<Duration>::new)
+                .map_err(|_| DriverError::DataAdmission)?;
+            let timing = Timing {
+                revision: revision.clone(),
+                sampling_ms: config.sampling_interval_ms,
+                publishing_ms: config.publishing_interval_ms,
+                queue_size: config.monitored_queue_size,
+            };
             let callbacks =
-                SubscriptionCallback::build(DecodeScope::new(&callback_budget), move |scope| {
-                    make_callbacks(scope, callback_source)
+                SubscriptionCallback::build(DecodeScope::new(&callback_budget), move |_| {
+                    Ok(Notifications {
+                        source: callback_source,
+                        timing,
+                    })
                 })
                 .map_err(|error| DriverError::ResourceExhausted {
                     resource: format!("OPC UA callback admission: {error}"),
                 })?;
             let sid = session
                 .create_subscription(
-                    CreateSubscription::new(session).deadline(deadline),
+                    CreateSubscription::new(session)
+                        .publishing_interval(Duration::from_millis(u64::from(
+                            config.publishing_interval_ms,
+                        )))
+                        .deadline(deadline),
                     callbacks,
                 )
                 .await
@@ -310,6 +401,15 @@ impl<'a> SubscriptionPlan<'a> {
                         format!("OPC UA CreateSubscription failed: {status}",),
                     )
                 })?;
+            let publishing = session
+                .subscription_state()
+                .lock()
+                .get(sid)
+                .map(|sub| sub.publishing_interval())
+                .ok_or(DriverError::ServiceUnavailable)?;
+            revision.set(publishing).map_err(|_| {
+                DriverError::InvalidStateError("subscription already initialized".into())
+            })?;
             for chunk in nodes.chunks(self.per_call) {
                 let budget = session
                     .encoding_context()
@@ -331,9 +431,9 @@ impl<'a> SubscriptionPlan<'a> {
                         monitoring_mode: MonitoringMode::Reporting,
                         requested_parameters: MonitoringParameters {
                             client_handle: 0,
-                            sampling_interval: 500.0,
-                            queue_size: 1,
-                            discard_oldest: true,
+                            sampling_interval: f64::from(config.sampling_interval_ms),
+                            queue_size: config.monitored_queue_size,
+                            discard_oldest: config.discard_oldest,
                             ..Default::default()
                         },
                     });
@@ -374,53 +474,11 @@ impl<'a> SubscriptionPlan<'a> {
     }
 }
 
-fn make_callbacks(
-    scope: &DecodeScope,
-    source: Arc<CallbackSource>,
-) -> EncodingResult<SubscriptionCallbacks> {
-    let status_source = Arc::clone(&source);
-    SubscriptionCallbacks::new(
-        scope,
-        move |notification| {
-            if !notification.status.is_good() {
-                tracing::warn!(
-                    status = notification.status.bits(),
-                    "OPC UA subscription lost its baseline"
-                );
-                status_source.recover("opcua subscription status failure");
-            }
-        },
-        move |dv: &DataValue, item: &MonitoredItem| {
-            if source.ingress.generation().ok() != Some(source.generation) {
-                return;
-            }
-            let node = &item.item_to_monitor().node_id;
-            let Some(metas) = source.snapshot.node_to_meta.get(node) else {
-                return;
-            };
-            let batch = match CallbackBatch::new(
-                &source.snapshot,
-                metas,
-                &source.staging,
-                dv,
-                Utc::now(),
-            ) {
-                Ok(batch) => batch,
-                Err(error) => {
-                    tracing::warn!(%error, "OPC UA callback staging rejected");
-                    source.recover("opcua callback staging rejected");
-                    return;
-                }
-            };
-            if !batch.data.is_empty() {
-                if let Err(error) = source.ingress.accept(source.generation, &batch.data) {
-                    tracing::warn!(%error, "OPC UA sample publication rejected");
-                    source.recover("opcua latest-state admission rejected");
-                }
-            }
-        },
-        |_, _| {},
-    )
+struct Timing {
+    revision: Shared<OnceLock<Duration>>,
+    sampling_ms: u32,
+    publishing_ms: u32,
+    queue_size: u32,
 }
 
 #[cfg(test)]

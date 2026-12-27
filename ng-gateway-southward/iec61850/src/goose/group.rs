@@ -3,12 +3,14 @@
 use crate::{
     config::config_error,
     goose::receiver::{Context as ReceiverContext, Model, Outcome, Reception, Source},
+    observation::Signal,
 };
 use chrono::{DateTime, Utc};
 use ng_gateway_sdk::{
     admission::ByteBudget,
     error::{DriverError, DriverResult},
     ingress::{IngressGeneration, SampleIngress},
+    southward::commissioning::observation::Tap,
     southward::transport::ethernet::{EthernetCaptureRegistry, EthernetRuntimeLease},
 };
 
@@ -238,6 +240,12 @@ impl GroupBudget {
 }
 
 impl Sources {
+    /// An observer is passive, never able to open or modify a capture filter.
+    pub(super) fn observe(&mut self, tap: &Arc<Tap<Signal>>) {
+        for record in &mut self.records {
+            record.source.tap = Some(Arc::clone(tap));
+        }
+    }
     /// Validate every complete model and exact route before a candidate has a live ingress generation.
     pub(super) fn validate_models(
         inputs: Vec<Input>,

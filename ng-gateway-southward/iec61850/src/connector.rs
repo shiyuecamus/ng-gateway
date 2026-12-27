@@ -7,7 +7,7 @@ use crate::{
     query,
     session::MmsSession,
     stream::Stream,
-    tls::{Identity, Material, Prepared},
+    tls::{Identity, Material, Prepared, Purpose},
 };
 use bytes::Bytes;
 use ng_gateway_sdk::{
@@ -33,6 +33,7 @@ use std::{
 };
 use tokio::{net::TcpStream, time};
 use tokio_rustls::TlsConnector;
+use tokio_util::sync::CancellationToken;
 
 /// Certificate/protocol rejection is fatal; transient socket loss retains normal backoff.
 fn handshake_error(cause: IoError) -> DriverError {
@@ -120,7 +121,9 @@ impl Connector for MmsConnector {
                 None => context.respond(&Identity::Tcp).map_err(Into::into),
             };
         }
-        self.handle.query(capability_id, payload, context).await
+        Err(DriverError::CapabilityNotSupported {
+            capability_id: capability_id.into(),
+        })
     }
     async fn new(ctx: SouthwardInitContext) -> DriverResult<Self> {
         let channel = Arc::clone(&ctx.runtime_channel)
@@ -174,33 +177,7 @@ impl Connector for MmsConnector {
         let stream = tokio::select! {biased;_=ctx.cancel.cancelled()=>return Err(DriverError::ServiceUnavailable),_=time::sleep_until(deadline.into())=>return Err(DriverError::Timeout(duration)),result=TcpStream::connect(address)=>result.map_err(error)?};
         stream.set_nodelay(true).map_err(error)?;
         let metered = MeteredStream::new(stream, Arc::clone(&self.meter));
-        let stream = match &tls {
-            None => Stream::Tcp(metered),
-            Some((material, tls)) => {
-                let (configuration, authentication) = tls.attempt();
-                let connector = TlsConnector::from(configuration);
-                let io = tokio::select! {
-                    biased;
-                    _ = ctx.cancel.cancelled() => return Err(DriverError::ServiceUnavailable),
-                    _ = time::sleep_until(deadline.into()) => return Err(DriverError::Timeout(duration)),
-                    result = connector.connect_with(tls.server_name.clone(), metered,
-                        |connection| connection.set_buffer_limit(Some(128 * 1024))) =>
-                        result.map_err(handshake_error)?,
-                };
-                authentication.require_selected()?;
-                let chain = io
-                    .get_ref()
-                    .1
-                    .peer_certificates()
-                    .ok_or_else(|| config_error("TLS peer certificate is absent"))?;
-                let security = tls.peer(chain, material.revocations())?;
-                security.check(&ctx.cancel, deadline).await?;
-                Stream::Tls {
-                    io: Box::new(io),
-                    security,
-                }
-            }
-        };
+        let stream = handshake(metered, tls, Purpose::Installed, &ctx.cancel, deadline).await?;
         let link = Link::new(
             stream,
             &self.channel.config,
@@ -223,4 +200,42 @@ impl Connector for MmsConnector {
         }
         Ok(())
     }
+}
+
+/// Share wire security while keeping isolated evidence read-only on the host.
+pub(crate) async fn handshake(
+    metered: MeteredStream<TcpStream>,
+    tls: Option<(&Arc<Material>, Arc<Prepared>)>,
+    purpose: Purpose,
+    cancel: &CancellationToken,
+    deadline: Instant,
+) -> DriverResult<Stream> {
+    let duration = deadline.saturating_duration_since(Instant::now());
+    Ok(match tls {
+        None => Stream::Tcp(metered),
+        Some((material, tls)) => {
+            let (configuration, authentication) = tls.attempt();
+            let connector = TlsConnector::from(configuration);
+            let io = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(DriverError::ServiceUnavailable),
+                _ = time::sleep_until(deadline.into()) => return Err(DriverError::Timeout(duration)),
+                result = connector.connect_with(tls.server_name.clone(), metered,
+                    |connection| connection.set_buffer_limit(Some(128 * 1024))) =>
+                    result.map_err(handshake_error)?,
+            };
+            authentication.require_selected()?;
+            let chain = io
+                .get_ref()
+                .1
+                .peer_certificates()
+                .ok_or_else(|| config_error("TLS peer certificate is absent"))?;
+            let security = tls.peer(chain, material.revocations(), purpose)?;
+            security.check(cancel, deadline).await?;
+            Stream::Tls {
+                io: Box::new(io),
+                security,
+            }
+        }
+    })
 }

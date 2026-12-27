@@ -64,6 +64,16 @@ struct Reservation {
     _bytes: OwnedSemaphorePermit,
 }
 
+/// Confirmations and monitoring are delivered on independent queues. The
+/// actual association owner stamps both boundaries in receive order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Boundary {
+    /// Successfully queued monitoring ASDUs before this confirmation.
+    pub enqueued: u64,
+    /// Loss observed by the same owner up to this boundary.
+    pub dropped: u64,
+}
+
 /// A remote lifecycle conclusion does not assert complete gateway point coverage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Completion {
@@ -76,6 +86,10 @@ pub struct Completion {
     /// Original COT, N(S), N(R) of the definitive response.
     pub terminal: (u8, u16, u16),
     pub result: Conclusion,
+    /// Queue boundary at positive acceptance. A rejected request has no start.
+    pub begin: Option<Boundary>,
+    /// All entries through this ordinal must be consumed before claiming completion.
+    pub end: Boundary,
 }
 
 /// The caller may leave; native matching facts and reservations remain until
@@ -86,6 +100,7 @@ pub(super) struct Pending {
     written: Option<TransportWritten>,
     ordinal: u64,
     acceptance: Option<(u8, u16, u16)>,
+    begin: Option<Boundary>,
     reply: Sender<Completion>,
     _reservation: Reservation,
 }
@@ -129,6 +144,7 @@ impl Connection {
             written: None,
             ordinal: 0,
             acceptance: None,
+            begin: None,
             reply,
             _reservation: reservation,
         })));
@@ -149,6 +165,7 @@ pub(super) fn receive(
     send: Sequence,
     receive: Sequence,
     acknowledged_count: u64,
+    boundary: Boundary,
 ) -> bool {
     let kind = if asdu.identifier.type_id == TypeId::C_IC_NA_1 {
         Kind::General
@@ -182,6 +199,7 @@ pub(super) fn receive(
     let result = match progress {
         Progress::Accepted => {
             pending.acceptance = Some(facts);
+            pending.begin = Some(boundary);
             return true;
         }
         Progress::Finished(result) => result,
@@ -193,6 +211,8 @@ pub(super) fn receive(
         transmission_ordinal: pending.ordinal,
         acceptance: pending.acceptance,
         terminal: facts,
+        begin: pending.begin,
+        end: boundary,
         result,
     };
     if let Some(owner) = owners.remove(&key) {

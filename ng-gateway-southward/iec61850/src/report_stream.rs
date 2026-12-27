@@ -2,12 +2,11 @@
 //! A source exists here only after its requested GI passed host admission.
 
 use crate::{
-    association::{budget, error, Link, PendingWrite, WriteStep, Writer},
+    association::{budget, error, Link, PendingWrite, SessionPayload, WriteStep, Writer},
     co_owner::{self, prepare_job as prepare_co_job, CoWork},
     config::{config_error, Limits},
     handle::{ControlJob, MmsCatalog},
     model::{ControlPoint, MmsChannel},
-    query_owner::{self, Job, Owner},
     report_health::{self, Owner as ReportHealthOwner},
     report_owner::{self, ReportActivation},
     report_projection::StagedFields,
@@ -22,15 +21,12 @@ use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     ingress::{IngressGeneration, SampleIngress},
 };
-use ng_proto_iec61850::{
-    asn1::DecodeBudget,
-    mms::{
-        codec as mms, control,
-        data::AccessResult,
-        model::Shape,
-        owner::{ReceiveOutcome, Retirement, Ticket, UnconfirmedFrame, WriteCompletion},
-        report::{self, order, segments},
-    },
+use ng_proto_iec61850::mms::{
+    codec as mms, control,
+    data::AccessResult,
+    model::Shape,
+    owner::{ReceiveOutcome, Retirement, Ticket, UnconfirmedFrame, WriteCompletion},
+    report::{self, order, segments},
 };
 use order::{Disposition, Guard, Outcome};
 use report::{Limits as ReportLimits, Report};
@@ -221,6 +217,7 @@ impl ActiveSource {
             }
         }
         plan.commit();
+        context.catalog.observe_report(patches.data());
         Ok(())
     }
 
@@ -306,7 +303,7 @@ pub(crate) async fn wait_for_deadline(deadline: Option<Instant>) {
 }
 
 enum ParameterEvent {
-    Received(DriverResult<(Bytes, DecodeBudget)>),
+    Received(DriverResult<SessionPayload>),
     Written(DriverResult<WriteStep>),
     SegmentDeadline,
 }
@@ -376,16 +373,17 @@ async fn run_parameter(
                     return Err(DriverError::Timeout(Duration::ZERO));
                 },
                 _ = wait_for_deadline(segment_due) => ParameterEvent::SegmentDeadline,
-                received = link.receive_mms() => ParameterEvent::Received(received),
+                received = link.receive_payload() => ParameterEvent::Received(received),
                 progress = writer.advance(&mut pending), if !written => ParameterEvent::Written(progress),
             };
             match event {
                 ParameterEvent::SegmentDeadline => continue,
                 ParameterEvent::Received(received) => {
-                    let (raw, mut decode) = received?;
+                    let mut payload = received?;
                     let observed_at = Instant::now();
                     let received_at = Utc::now();
-                    match link.classify(&raw, &mut decode)? {
+                    let (raw,outcome)=link.classify(&mut payload)?;
+                    match outcome {
                         ReceiveOutcome::Matched { ticket: actual, .. } if actual == ticket => {
                             if !pending.started() || early.is_some() {
                                 return Err(error("IEC parameter response lacks its sent request or repeats"));
@@ -463,19 +461,16 @@ enum ReportEvent {
     SegmentDeadline,
     ParameterDeadline,
     ControlDeadline,
-    QueryDeadline,
     Health,
     Control(Option<ControlJob>),
-    Query(Option<Job>),
     Grant(DriverResult<()>),
     CoProgress(usize, DriverResult<()>),
-    Received(DriverResult<(Bytes, DecodeBudget)>),
+    Received(DriverResult<SessionPayload>),
     Written(DriverResult<WriteStep>),
 }
 
 pub(crate) struct Incoming<'a> {
     pub controls: &'a mut Receiver<ControlJob>,
-    pub queries: &'a mut Receiver<Job>,
 }
 
 pub(crate) async fn run(
@@ -503,13 +498,11 @@ pub(crate) async fn run(
         .ok_or_else(|| config_error("report health interval overflow"))?;
     let mut parameter = None::<ParameterWork>;
     let mut co = Vec::<CoWork>::new();
-    let mut query = Owner::new();
     let mut sending = None::<PendingWrite>;
     let mut early_response = None::<(Ticket, Bytes)>;
     let mut watchers = FuturesUnordered::new();
     let mut next_control_number = 1u8;
     let mut accepting_controls = true;
-    let mut accepting_queries = true;
     let mut interleaved_events = 0usize;
     let mut interleaved_bytes = 0usize;
     let result = async {
@@ -519,24 +512,25 @@ pub(crate) async fn run(
             }
             link.check_security(cancel).await?;
             let sweep = link.expire()?;
+            let mut expired = false;
             for retirement in sweep.retired {
-                if query.retirement(retirement) {
-                    continue;
-                }
                 let ticket = match retirement {
                     Retirement::NotSent { ticket, .. }
                     | Retirement::Unconfirmed { ticket, .. } => ticket,
                 };
                 if let Some(index) = co.iter().position(|work| work.ticket == Some(ticket)) {
                     co.remove(index).lost(DriverError::Timeout(Duration::ZERO));
-                    return Err(error("IEC CO ticket expired during report ownership"));
+                    expired = true;
+                } else {
+                    return Err(error("report owner retired an unowned MMS ticket"));
                 }
-                return Err(error("report owner retired an unowned MMS ticket"));
+            }
+            if expired {
+                return Err(error("IEC CO ticket expired during report ownership"));
             }
             if sweep.close_required {
                 return Err(error("MMS retired-request grace closed report association"));
             }
-            query.tick(link)?;
             if parameter.as_ref().is_some_and(ParameterWork::expired) {
                 if let Some(work) = parameter.take() {
                     work.fail(DriverError::Timeout(Duration::ZERO));
@@ -568,7 +562,6 @@ pub(crate) async fn run(
             }
             if parameter.as_ref().is_some_and(ParameterWork::ready)
                 && co.is_empty()
-                && !query.in_flight()
                 && sending.is_none()
                 && link.outstanding_count()? == 0
             {
@@ -579,7 +572,7 @@ pub(crate) async fn run(
             }
             let health_due = Instant::now() >= next_health;
             if sending.is_none()
-                && !(health_due && !query.in_flight() && report_health::can_scan(link, &co)?)
+                && !(health_due && report_health::can_scan(link, &co)?)
                 && link.outstanding_count()? < usize::from(link.calling_window()?)
             {
                 if let Some(index) = co.iter().position(CoWork::ready) {
@@ -601,13 +594,6 @@ pub(crate) async fn run(
                     }
                 }
             }
-            // Control stages and due health sweeps take precedence over observations.
-            if sending.is_none()
-                && !(health_due && !query.in_flight() && report_health::can_scan(link, &co)?)
-                && link.outstanding_count()? < usize::from(link.calling_window()?)
-            {
-                sending = query.prepare(link, Duration::from_millis(policy.channel.connection_policy.read_timeout_ms))?;
-            }
             let segment_due = next_segment_deadline(sources, Instant::now())?;
             let co_deadline = co.iter().map(CoWork::deadline).min();
             let parameter_deadline = parameter.as_ref().map(ParameterWork::deadline);
@@ -615,7 +601,7 @@ pub(crate) async fn run(
             let parameter_cancel = parameter
                 .as_ref()
                 .map(|work| work.job.context.cancellation().clone());
-            let health_allowed = sending.is_none() && !query.in_flight() && report_health::can_scan(link, &co)?;
+            let health_allowed = sending.is_none() && report_health::can_scan(link, &co)?;
             let accept_control = accepting_controls
                 && parameter.is_none()
                 && co.len() < context.limits.max_pending_controls
@@ -633,7 +619,6 @@ pub(crate) async fn run(
                 _ = wait_for_deadline(segment_due) => ReportEvent::SegmentDeadline,
                 _ = wait_for_deadline(parameter_deadline) => ReportEvent::ParameterDeadline,
                 _ = wait_for_deadline(co_deadline) => ReportEvent::ControlDeadline,
-                _ = wait_for_deadline(query.deadline()) => ReportEvent::QueryDeadline,
                 _ = wait_for_deadline(retirement_deadline) => ReportEvent::Wake,
                 _ = wait_for_deadline(link.next_security_deadline()) => ReportEvent::Wake,
                 progress = co_owner::next_progress(&mut co) => ReportEvent::CoProgress(progress.0, progress.1),
@@ -644,9 +629,8 @@ pub(crate) async fn run(
                     }
                 } => ReportEvent::Written(progress),
                 _ = time::sleep_until(next_health.into()), if health_allowed => ReportEvent::Health,
-                received = link.receive_mms() => ReportEvent::Received(received),
+                received = link.receive_payload() => ReportEvent::Received(received),
                 control = incoming.controls.recv(), if accept_control => ReportEvent::Control(control),
-                observation = incoming.queries.recv(), if accepting_queries && query.len() < context.limits.max_pending_queries && Instant::now() < next_health => ReportEvent::Query(observation),
                 grant = async {
                     match parameter.as_mut().and_then(|work| work.grant.as_mut()) {
                         Some(grant) => grant.await,
@@ -659,16 +643,7 @@ pub(crate) async fn run(
                 ReportEvent::Wake
                 | ReportEvent::SegmentDeadline
                 | ReportEvent::ParameterDeadline
-                | ReportEvent::ControlDeadline
-                | ReportEvent::QueryDeadline => continue,
-                ReportEvent::Query(job) => match job {
-                    Some(job) => {
-                        if let Some((cancel, done)) = query.admit(job, context.generation) {
-                            watchers.push(session::watch_work(cancel, done));
-                        }
-                    }
-                    None => accepting_queries = false,
-                },
+                | ReportEvent::ControlDeadline => continue,
                 ReportEvent::Control(control) => match control {
                     Some(job) if job.context.target().generation != context.generation
                         || job.context.remaining().is_err()
@@ -739,10 +714,11 @@ pub(crate) async fn run(
                         .ok_or_else(|| config_error("report health interval overflow"))?;
                 }
                 ReportEvent::Received(received) => {
-                    let (raw, mut decode) = received?;
+                    let mut payload = received?;
                     let observed_at = Instant::now();
                     let received_at = Utc::now();
-                    match link.classify(&raw, &mut decode)? {
+                    let (raw,outcome)=link.classify(&mut payload)?;
+                    match outcome {
                         ReceiveOutcome::Matched { ticket, pdu } => {
                             interleaved_events = 0;
                             interleaved_bytes = 0;
@@ -753,11 +729,11 @@ pub(crate) async fn run(
                                 }
                                 if let Some(work) = co.iter_mut().find(|work| work.ticket == Some(ticket)) {
                                     work.send_started()?;
-                                } else if !query.owns(ticket) {
+                                } else {
                                     return Err(error("MMS writer has no owning work"));
                                 }
                                 early_response = Some((ticket, raw));
-                            } else if !query.response(ticket, &pdu)? && !co_owner::resolve_response(&mut co, ticket, &pdu)? {
+                            } else if !co_owner::resolve_response(&mut co, ticket, &pdu)? {
                                 return Err(error("report association received an unowned confirmed response"));
                             }
                         }
@@ -767,7 +743,7 @@ pub(crate) async fn run(
                                     work.send_started()?;
                                 }
                             }
-                            if co.iter().any(|work| work.ticket.is_some()) || !query.is_empty() {
+                            if co.iter().any(|work| work.ticket.is_some()) {
                                 interleaved_events = interleaved_events.saturating_add(1);
                                 interleaved_bytes = interleaved_bytes.saturating_add(raw.len());
                                 if interleaved_events > context.limits.max_interleaved_events
@@ -781,7 +757,6 @@ pub(crate) async fn run(
                             route_unconfirmed(sources, context, frame, observed_at, received_at, &mut co)?;
                         }
                         ReceiveOutcome::Late { invoke_id, .. } => {
-                            query.late(invoke_id);
                             interleaved_events = interleaved_events.saturating_add(1);
                             interleaved_bytes = interleaved_bytes.saturating_add(raw.len());
                             if interleaved_events > context.limits.max_interleaved_events
@@ -798,7 +773,7 @@ pub(crate) async fn run(
                         if let Some(pending) = sending.as_ref().filter(|pending| pending.started()) {
                             if let Some(work) = co.iter_mut().find(|work| work.ticket == Some(pending.ticket)) {
                                 work.send_started()?;
-                            } else if !query.owns(pending.ticket) {
+                            } else {
                                 return Err(error("MMS writer has no owning work"));
                             }
                         }
@@ -806,14 +781,13 @@ pub(crate) async fn run(
                     Ok(WriteStep::Complete(ticket)) => {
                         if let Some(work) = co.iter_mut().find(|work| work.ticket == Some(ticket)) {
                             work.sent()?;
-                        } else if !query.owns(ticket) {
+                        } else {
                             return Err(error("MMS writer completed an unowned ticket"));
                         }
-                        let retired_query = query.retired(ticket);
                         let completion = link.written(ticket)?;
                         let early = early_response.take();
                         if !(completion == WriteCompletion::AwaitingResponse && early.is_none()
-                            || completion == WriteCompletion::IgnoredRetired && (early.is_some() || retired_query)) {
+                            || completion == WriteCompletion::IgnoredRetired && early.is_some()) {
                             return Err(error("IEC CO writer and response evidence disagree"));
                         }
                         sending = None;
@@ -822,7 +796,7 @@ pub(crate) async fn run(
                                 return Err(error("IEC CO early response belongs to another writer"));
                             }
                             let pdu = mms::decode(&raw, context.codec_limits, &mut budget()?).map_err(error)?;
-                            if !query.response(ticket, &pdu)? && !co_owner::resolve_response(&mut co, ticket, &pdu)? {
+                            if !co_owner::resolve_response(&mut co, ticket, &pdu)? {
                                 return Err(error("IEC CO early response has no owning work"));
                             }
                         }
@@ -840,7 +814,6 @@ pub(crate) async fn run(
         }
     }
     .await;
-    query_owner::close(incoming.queries);
     if let Some(work) = parameter.take() {
         work.fail(DriverError::ServiceUnavailable);
     }

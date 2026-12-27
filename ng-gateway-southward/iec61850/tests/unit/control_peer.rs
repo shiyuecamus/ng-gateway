@@ -39,8 +39,9 @@ async fn exchange(link: &mut Link, request: &Request<'_>) -> AnyhowResult<(Bytes
     let ticket = link.submit(request, deadline, &cancel).await?;
     let mut events = Vec::new();
     loop {
-        let (raw, mut decode) = timeout(Duration::from_secs(5), link.receive_mms()).await??;
-        match link.classify(&raw, &mut decode)? {
+        let mut payload = timeout(Duration::from_secs(5), link.receive_payload()).await??;
+        let (raw, outcome) = link.classify(&mut payload)?;
+        match outcome {
             ReceiveOutcome::Matched { ticket: actual, .. } if actual == ticket => {
                 return Ok((raw, events));
             }
@@ -278,8 +279,8 @@ async fn operate(
         if let Some(event) = events.first() {
             termination(event, layout, value, negative)?;
         } else {
-            let (raw, mut decode) = timeout(Duration::from_secs(3), link.receive_mms()).await??;
-            let ReceiveOutcome::Unconfirmed(frame) = link.classify(&raw, &mut decode)? else {
+            let mut payload = timeout(Duration::from_secs(3), link.receive_payload()).await??;
+            let (_, ReceiveOutcome::Unconfirmed(frame)) = link.classify(&mut payload)? else {
                 return Err(anyhow!("enhanced control termination was not unconfirmed"));
             };
             termination(frame.raw(), layout, value, negative)?;
@@ -344,7 +345,7 @@ async fn reference_peer_four_control_models_accept_our_real_mms_requests() -> An
     let deadline = Instant::now() + Duration::from_secs(5);
     link.establish(
         &config,
-        CollectionType::Collection,
+        crate::association::Purpose::Acquisition(CollectionType::Collection),
         deadline,
         &CancellationToken::new(),
     )

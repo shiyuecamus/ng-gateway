@@ -196,7 +196,7 @@ impl NativeEngineeringModelInputs {
             {
                 ModelBounds::Nsd(source.nsd_limits)
             }
-            Provenance::Mms { .. }
+            Provenance::Mms { .. } | Provenance::DraftMms { .. }
                 if source.scl_limits == Default::default()
                     && source.nsd_limits == Default::default()
                     && normalization_limit == 0
@@ -221,7 +221,9 @@ impl NativeEngineeringModelInputs {
                 *snapshot_digest,
                 &provenance,
             )?,
-            Provenance::Mms { .. } if source.captured_contract.is_absent() => {
+            Provenance::Mms { .. } | Provenance::DraftMms { .. }
+                if source.captured_contract.is_absent() =>
+            {
                 // SAFETY: The issued model input retains the complete immutable original.
                 (
                     unsafe { object.into_bytes(extent) },

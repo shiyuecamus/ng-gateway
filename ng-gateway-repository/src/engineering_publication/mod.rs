@@ -13,10 +13,8 @@ use crate::{
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ng_gateway_domain::{
-    authentication::SessionProof,
     domain::{
         configuration::ConfigurationRevision,
-        control::ControlCapacity,
         driver::DriverArtifactIdentity,
         engineering_publication::{
             EngineeringPublicationRecord, IedContractRecord, PublicationMapping, PublicationRequest,
@@ -24,54 +22,22 @@ use ng_gateway_domain::{
         ied_contract::{CapturedContract, CapturedDeclarations},
     },
     error::{engineering::EngineeringError, storage::StorageError, NGError, NGResult},
-    ports::{
-        engineering::EngineeringOutput,
-        engineering_publication::{
-            EngineeringPublicationReader, PublicationRuntime, PublicationSnapshot,
-        },
-    },
+    ports::engineering_publication::{EngineeringPublicationReader, PublicationSnapshot},
     settings::{EngineeringPublicationQuotaLimits, EngineeringSettings},
 };
-use ng_gateway_runtime::{admission::DataLease, allocation::Shared};
 use ng_gateway_sdk::engineering::{
     declarations::{IedContract, MAX_CONTRACT_BYTES},
     AssetDigest,
 };
 use sea_orm::{
+    raw_sql,
     sea_query::{Expr, ExprTrait, Query, SelectStatement},
     ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction,
     DeriveIden, EntityName, EntityTrait, QueryFilter, QueryResult, QuerySelect, QueryTrait,
     Statement, Value,
 };
 use std::{collections::BTreeSet, sync::Arc};
-
-/// The receiving domain and immutable proposal already admitted by the Core worker.
-pub struct PublicationWrite {
-    /// Canonical publication request.
-    pub request: PublicationRequest,
-    /// Compiled host mapping reviewed before publication.
-    pub mapping: EngineeringOutput<PublicationMapping>,
-    /// Exact loaded artifact checked before handing off the proposal.
-    pub identity: DriverArtifactIdentity,
-    /// Digest compared against the writer snapshot.
-    pub preview_digest: AssetDigest,
-    /// Snapshot and materialization limits captured during review.
-    pub settings: EngineeringSettings,
-    /// Original request serialization retained for audit.
-    pub request_json: String,
-    /// Authorized actor text persisted in the publication.
-    pub published_by: String,
-    /// Current session and revision witness to revalidate under the writer.
-    pub authorization: (SessionProof, i64),
-    /// Original channels against which the writer fences physical control.
-    pub old_channels: BTreeSet<i32>,
-    /// Original durable count and byte admission.
-    pub publication_limits: EngineeringPublicationQuotaLimits,
-    /// Original control and audit quota.
-    pub control_capacity: ControlCapacity,
-    /// Original request domain for writer arguments and typed error causes.
-    pub receiving: Shared<DataLease>,
-}
+use uuid::Uuid;
 
 /// Publication review and the complete single database writer use case.
 #[async_trait]
@@ -90,13 +56,6 @@ pub trait EngineeringPublicationStore: EngineeringPublicationReader {
         request: &PublicationRequest,
         mapping: &PublicationMapping,
     ) -> NGResult<()>;
-
-    /// Advance configuration, authority, immutable evidence and durable charge together.
-    async fn commit(
-        &self,
-        input: PublicationWrite,
-        runtime: &mut dyn PublicationRuntime,
-    ) -> NGResult<EngineeringPublicationRecord>;
 }
 
 /// Columns retained by the current-publication projection.
@@ -176,7 +135,7 @@ impl PublicationSql {
                 }
                 other => NGError::ConfigurationError(other.to_string()),
             })?
-            .ok_or(EngineeringError::NotFound)?;
+            .ok_or(EngineeringError::NotFound("engineering asset"))?;
         if actual.desired_revision != i64::from(revision) {
             return Err(NGError::ConfigurationConflict(format!("capture channel {channel_id} desired revision changed: expected {revision}, actual {}", actual.desired_revision_value().map_err(StorageError::database)?)));
         }
@@ -291,7 +250,7 @@ impl PublicationSql {
     async fn insert(
         db: &DatabaseTransaction,
         record: &EngineeringPublicationRecord,
-        request_json: &str,
+        worksheet_id: Uuid,
         contract: Option<&IedContract>,
         dependencies: &[AssetDigest],
         limits: &EngineeringPublicationQuotaLimits,
@@ -299,10 +258,29 @@ impl PublicationSql {
         if let Some(contract) = contract {
             contract.validate()?;
         }
+        // Publication limits include the complete logical record, even though
+        // all referencing revisions use one physical worksheet. Reading byte
+        // length from the indexed row does not materialize a second proposal.
+        let worksheet = worksheet_id.to_string();
+        let original = db
+            .query_one_raw(raw_sql!(
+                Sqlite,
+                r#"
+            SELECT octet_length(proposal) AS bytes
+              FROM commissioning_iec61850 WHERE source_id={worksheet}
+        "#
+            ))
+            .await
+            .map_err(StorageError::database)?
+            .ok_or(EngineeringError::Integrity("missing original worksheet"))?;
+        let original = usize::try_from(
+            original
+                .try_get::<i64>("", "bytes")
+                .map_err(StorageError::database)?,
+        )?;
         let contract_json = serde_json::to_string(&contract)?;
         let charged = i64::try_from(
-            request_json
-                .len()
+            original
                 .checked_add(contract_json.len())
                 .and_then(|bytes| {
                     bytes.checked_add(
@@ -319,10 +297,18 @@ impl PublicationSql {
         .map_err(|_| invalid("publication byte charge overflow"))?;
         let maximum = i64::try_from(limits.max_publication_bytes)
             .map_err(|_| invalid("publication budget overflow"))?;
-        let result = db.execute_raw(statement(
-            "UPDATE engineering_publication_capacity SET used_count=used_count+1,used_bytes=used_bytes+? WHERE singleton=1 AND used_count<? AND used_bytes<=?-?",
-            vec![charged.into(),i64::try_from(limits.max_publications)?.into(),maximum.into(),charged.into()],
-        )).await.map_err(StorageError::database)?;
+        let count = i64::try_from(limits.max_publications)?;
+        let result = db
+            .execute_raw(raw_sql!(
+                Sqlite,
+                r#"
+            UPDATE engineering_publication_capacity
+               SET used_count=used_count+1,used_bytes=used_bytes+{charged}
+             WHERE singleton=1 AND used_count<{count} AND used_bytes<={maximum}-{charged}
+        "#
+            ))
+            .await
+            .map_err(StorageError::database)?;
         if result.rows_affected() != 1 {
             // The transaction still holds the original write boundary.
             let (count, bytes) = usage_in(db).await?;
@@ -337,22 +323,63 @@ impl PublicationSql {
             )
             .into());
         }
-        db.execute_raw(statement(
-            "INSERT INTO engineering_publication(channel_id,desired_revision,base_revision,source_digest,preview_digest,published_by,request_json,contract_json,charged_bytes,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
-            vec![record.channel_id.into(), i64::from(record.desired_revision.parse::<ConfigurationRevision>()?).into(),record.base_revision.as_deref().map(str::parse::<ConfigurationRevision>).transpose()?.map(i64::from).into(),record.source_digest.to_string().into(),record.preview_digest.to_string().into(),record.published_by.clone().into(),request_json.into(),contract_json.into(),charged.into(),record.created_at.into()],
-        )).await.map_err(StorageError::database)?;
+        let channel = record.channel_id;
+        let desired = i64::from(record.desired_revision.parse::<ConfigurationRevision>()?);
+        let base = record
+            .base_revision
+            .as_deref()
+            .map(str::parse::<ConfigurationRevision>)
+            .transpose()?
+            .map(i64::from);
+        let digest = record.source_digest.to_string();
+        let preview = record.preview_digest.to_string();
+        let actor = record.published_by.as_str();
+        let created = record.created_at;
+        let inserted = db
+            .execute_raw(raw_sql!(
+                Sqlite,
+                r#"
+            INSERT INTO engineering_publication(
+                channel_id,desired_revision,base_revision,source_digest,preview_digest,
+                published_by,worksheet_id,contract_json,charged_bytes,created_at)
+            VALUES ({channel},{desired},{base},{digest},{preview},
+                    {actor},{worksheet},{contract_json},{charged},{created})
+        "#
+            ))
+            .await
+            .map_err(StorageError::database)?;
+        if inserted.rows_affected() != 1 {
+            return Err(
+                EngineeringError::Integrity("engineering publication was not recorded").into(),
+            );
+        }
         for document in contract
             .into_iter()
             .flat_map(|contract| &contract.documents)
         {
-            db.execute_raw(statement(
-                "INSERT INTO engineering_publication_document(channel_id,desired_revision,digest) VALUES(?,?,?)",
-                vec![record.channel_id.into(), i64::from(record.desired_revision.parse::<ConfigurationRevision>()?).into(), document.digest.to_string().into()],
-            )).await.map_err(StorageError::database)?;
+            let digest = document.digest.to_string();
+            let inserted = db
+                .execute_raw(raw_sql!(
+                    Sqlite,
+                    r#"
+                INSERT INTO engineering_publication_document(channel_id,desired_revision,digest)
+                VALUES ({channel},{desired},{digest})
+            "#
+                ))
+                .await
+                .map_err(StorageError::database)?;
+            if inserted.rows_affected() != 1 {
+                return Err(
+                    EngineeringError::Integrity("engineering document was not recorded").into(),
+                );
+            }
         }
         for digest in dependencies {
-            let inserted=db.execute_raw(statement("INSERT INTO engineering_publication_dependency(channel_id,desired_revision,digest,source_json) SELECT ?,?,digest,source_json FROM engineering_asset WHERE digest=?",
-                vec![record.channel_id.into(),i64::from(record.desired_revision.parse::<ConfigurationRevision>()?).into(),digest.to_string().into()])).await.map_err(StorageError::database)?;
+            let asset = digest.to_string();
+            let inserted=db.execute_raw(raw_sql!(Sqlite,r#"
+                INSERT INTO engineering_publication_dependency(channel_id,desired_revision,digest,source_json)
+                SELECT {channel},{desired},digest,source_json FROM engineering_asset WHERE digest={asset}
+            "#)).await.map_err(StorageError::database)?;
             if inserted.rows_affected() != 1 {
                 return Err(invalid("immutable publication dependency is absent"));
             }
@@ -515,7 +542,7 @@ fn record(row: &QueryResult) -> NGResult<EngineeringPublicationRecord> {
         preview_digest: row
             .try_get::<String>("", "preview_digest")
             .map_err(StorageError::database)?
-            .parse::<AssetDigest>()
+            .parse()
             .map_err(|_| NGError::Error("persisted publication digest is invalid".into()))?,
         published_by: row
             .try_get("", "published_by")
@@ -535,7 +562,7 @@ fn invalid(message: &str) -> NGError {
 
 mod assets;
 mod capture;
-mod configuration;
+pub(crate) mod configuration;
 
 #[cfg(test)]
 #[path = "../../tests/unit/publication_writer.rs"]

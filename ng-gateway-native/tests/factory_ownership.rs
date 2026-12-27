@@ -68,6 +68,7 @@ fn factory_refuses_then_releases() -> StdResult<()> {
             len: 1,
         },
         budget: provider.callbacks(),
+        model_budget: provider.callbacks(),
         worker_threads,
         max_blocking_threads: 1,
         reserved: 0,
@@ -88,6 +89,16 @@ fn factory_refuses_then_releases() -> StdResult<()> {
     assert_eq!(construction.get(), 0);
     assert_eq!(original.used_bytes(), original.limit());
     drop(pressure);
+
+    let mut missing_models = boot(&provider, 1, 0);
+    missing_models.model_budget.retain_context = None;
+    assert_eq!(
+        invoke(missing_models, &mut result),
+        NG_STATUS_INVALID_BUFFER
+    );
+    assert!(result.handle.is_null());
+    assert_eq!(construction.get(), 0);
+    assert_eq!(original.used_bytes(), baseline);
 
     let mut relative = boot(&provider, 1, 0);
     relative.installation_root = NgByteSlice {
@@ -153,6 +164,7 @@ fn factory_preserves_native_errno() -> StdResult<()> {
                 max_blocking_threads: 1,
                 reserved: 0,
                 budget: provider.callbacks(),
+                model_budget: provider.callbacks(),
                 worker_threads: 1,
                 flags: 0,
             },

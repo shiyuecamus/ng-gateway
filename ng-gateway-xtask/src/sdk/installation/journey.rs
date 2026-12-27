@@ -2,6 +2,7 @@
 use super::{
     api::Destination,
     api::{module, number, one, Api},
+    configuration::Setup,
 };
 use crate::{
     sdk::qualification::Delivery,
@@ -223,9 +224,8 @@ impl Api<'_> {
             "Unconfigured SDK driver is already referenced"
         );
         let proxy = self.destination.proxy();
-        self.call(
-            "POST",
-            "/channel",
+        let created = self.publish(
+            Setup::Channel,
             json!({"name":"sdk-registry-sample","driver_id":driver["id"],"status":1,
             "collection_type":1,"report_type":1,"period":500,"connection_policy":{
             "connect_timeout_ms":"1000","read_timeout_ms":"1000","write_timeout_ms":"1000"},
@@ -237,9 +237,12 @@ impl Api<'_> {
         );
         let channel = one(&self.get("/channel/list")?)?["id"].clone();
         let channel_id = number(&channel)?;
-        self.call(
-            "POST",
-            "/device",
+        ensure!(
+            created == channel_id,
+            "SDK registration returned the wrong channel"
+        );
+        self.publish(
+            Setup::Device(channel_id),
             json!({"channel_id":channel,"device_name":"sdk-independent-register",
             "device_type":"reference","driver_config":{"unit":1}}),
         )?;
@@ -255,15 +258,8 @@ impl Api<'_> {
         }
         let mut invalid = input.clone();
         invalid["minValue"] = json!(13);
-        ensure!(
-            self.http("POST", "/api/point", invalid)?.0 == 400
-                && self.get("/point/list")? == json!([]),
-            "Malformed point was accepted"
-        );
-        ensure!(
-            self.call("POST", "/point", input.clone())? == true,
-            "Cannot install staged point"
-        );
+        self.reject_point(channel_id, invalid)?;
+        self.publish(Setup::Point(channel_id), input.clone())?;
         let point = self.point(&input)?;
         self.call("POST","/northward-app",json!({"pluginId":plugin["id"],"name":"staged-sdk-mqtt","description":"Independent SDK MQTT",
             "config":{"endpoint":format!("{proxy}:{}",broker.address.port()),"topic":self.destination.topic()},"retryPolicy":{},"queuePolicy":{"latestCapacity":20,
@@ -275,11 +271,7 @@ impl Api<'_> {
             "/northward-sub",
             json!({"app_id":app,"all_devices":true,"device_ids":null,"priority":0}),
         )?;
-        self.call(
-            "PUT",
-            "/channel/change-status",
-            json!({"id":channel,"status":0}),
-        )?;
+        self.publish(Setup::Enable(channel_id), json!({"id":channel,"status":0}))?;
         let initial = self.receive(broker, number(&app)?, 11)?;
         ensure!(
             one(&self.get("/point/list")?)? == &point,
@@ -312,9 +304,9 @@ impl Api<'_> {
         self.call("POST",&format!("/control/routes/{device_id}/verify"),json!({"expectedRevision":route["revision"],
             "reason":"Verify the local unit and holding register","evidence":{"unitId":1,"register":11}}))?;
         let idempotency_key = Uuid::new_v4();
-        let write = json!({"expectedChannelId":channel,"expectedDeviceId":device,"expectedConfigurationRevision":active["applied_revision"],
-            "pointId":point["id"],"value":542,"timeoutMs":8000,"idempotencyKey":idempotency_key});
-        let submitted = self.call("POST", "/point/write", write.clone())?;
+        let write = json!({"operation":"point_write","expected_channel_id":channel,"expected_device_id":device,"expected_configuration_revision":active["applied_revision"],
+            "target_id":point["id"],"input":542,"timeout_ms":8000,"idempotency_key":idempotency_key});
+        let submitted = self.call("POST", "/control/operations", write.clone())?;
         let operation_id = Uuid::deserialize(&submitted["operation_id"])?;
         let operation = Operation {
             operation_id,
@@ -392,14 +384,13 @@ impl Api<'_> {
         );
         let app = number(&one(&self.get("/northward-app/list")?)?["id"])?;
         let recovered = self.receive(broker, app, 542)?;
-        let replay = self.call("POST", "/point/write", installed.write.clone())?;
+        let replay = self.call("POST", "/control/operations", installed.write.clone())?;
         ensure!(
             installed.operation.observe(&replay)? == WriteState::ServiceAccepted,
             "Replayed write lost its terminal"
         );
-        self.call(
-            "PUT",
-            "/channel/change-status",
+        self.publish(
+            Setup::Disable(number(&installed.channel)?),
             json!({"id":installed.channel,"status":1}),
         )?;
         let id = installed.operation.operation_id;
@@ -430,14 +421,10 @@ impl Api<'_> {
             input["type"] = json!(0);
             input["driver_config"] =
                 json!({"address":address,"scope":format!("{scope}_attribute")});
-            ensure!(
-                self.call("POST", "/point", input)? == true,
-                "Missing {scope} attribute installation"
-            );
+            self.publish(Setup::Point(number(&installed.channel)?), input)?;
         }
-        self.call(
-            "PUT",
-            "/channel/change-status",
+        self.publish(
+            Setup::Enable(number(&installed.channel)?),
             json!({"id":installed.channel,"status":0}),
         )?;
         let mut received = BTreeMap::new();

@@ -43,6 +43,11 @@ pub struct ControlAuthority {
 
 /// The point or ordered action arguments after host logical-to-wire projection.
 pub enum ControlInvocation<'a> {
+    /// One native method with typed values in signature order.
+    Method {
+        action: &'a NativeObject,
+        arguments: &'a [ng_gateway_models::control::method::MethodInput],
+    },
     Point {
         point: &'a NativeObject,
         value: &'a NGValue,
@@ -64,7 +69,9 @@ impl ControlRequest<'_> {
     fn model(&self) -> (&NativeObject, u32) {
         match &self.invocation {
             ControlInvocation::Point { point, .. } => (point, NG_OBJECT_DRIVER_POINT),
-            ControlInvocation::Action { action, .. } => (action, NG_OBJECT_DRIVER_ACTION),
+            ControlInvocation::Method { action, .. } | ControlInvocation::Action { action, .. } => {
+                (action, NG_OBJECT_DRIVER_ACTION)
+            }
         }
     }
 
@@ -145,12 +152,33 @@ impl ControlRequest<'_> {
         Ok(match &self.invocation {
             ControlInvocation::Point { value, .. } => invoke(&[NgControlArgument {
                 key: NgByteSlice::absent(),
+                typed_value: NgByteSlice::absent(),
                 value: NgScalarValue::borrow(value),
             }]),
+            ControlInvocation::Method { arguments, .. } => {
+                let table = Buffer::try_new(budget, arguments.len(), |index| {
+                    let row = &arguments[index];
+                    let data = row.value.get().as_bytes();
+                    NgControlArgument {
+                        key: NgByteSlice {
+                            data: row.key.as_ptr(),
+                            len: row.key.len() as u64,
+                        },
+                        value: NgScalarValue::absent(),
+                        typed_value: NgByteSlice {
+                            data: data.as_ptr(),
+                            len: data.len() as u64,
+                        },
+                    }
+                })
+                .map_err(FactoryError::Io)?;
+                invoke(&table)
+            }
             ControlInvocation::Action { parameters, .. } => {
                 let arguments = Buffer::try_new(budget, parameters.len(), |index| {
                     let (key, value) = parameters[index];
                     NgControlArgument {
+                        typed_value: NgByteSlice::absent(),
                         key: NgByteSlice {
                             data: key.as_ptr(),
                             len: key.len() as u64,

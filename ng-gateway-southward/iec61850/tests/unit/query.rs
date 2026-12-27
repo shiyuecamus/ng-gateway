@@ -1,104 +1,89 @@
 use super::*;
 use crate::{
     association,
-    handle::Live,
+    commissioning::Association,
+    observation::Signal,
     query::{self, Query},
-    query_owner::Owner,
 };
 use ::anyhow::{Error as AnyhowError, Result as AnyhowResult};
-use ::bytes::Bytes;
 use data::{AccessError, AccessResult, FloatingPoint};
 use mms::{
     ObjectName, Pdu, Request, Response, TypeSpecification as MmsTypeSpecification, VariableAccess,
 };
-use ng_gateway_error::capability::CapabilityError;
+use ng_gateway_models::commissioning::Protocol;
 use ng_gateway_sdk::{
-    admission::{ByteBudget, ByteLease},
     cancellation::Authority,
-    capability::{Context as QueryContext, Reply, ResponseReservation},
-    southward::types::CollectionType,
+    southward::commissioning::{
+        observation::Tap, Command as Step, Context as QueryContext, IsolatedTarget,
+        Limits as TaskLimits, MmsService, ObservationScope, Session as IsolatedSession,
+    },
 };
-use std::{env, process::Stdio, result::Result as GenericResult};
-
 use serde_json::{json, Value};
+use std::{env, path::Path, process::Stdio};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::Command,
-    sync::{OwnedSemaphorePermit, Semaphore},
     task as tokio_task, time,
 };
 
-fn parse(id: &str, value: Value, limits: &Limits) -> DriverResult<Query> {
+fn parse(service: MmsService, value: Value, limits: &Limits) -> DriverResult<Query> {
     let encoded = serde_json::to_vec(&value).map_err(association::error)?;
-    Query::parse(id, &encoded, limits)
+    Query::parse(service, &encoded, limits)
+}
+
+fn admitted(limit: usize, duration: Duration) -> QueryContext {
+    let budget = ByteBudget::try_new(24 * 1024 * 1024).expect("fixture budget");
+    QueryContext {
+        cancel: Authority::new(budget.clone()).expect("fixture signal"),
+        generation: 9,
+        revocations: None,
+        deadline: Instant::now() + duration,
+        installation: InstallationRoot::new(Path::new("/"), &budget).expect("fixture installation"),
+        budget,
+        response_bytes: limit,
+    }
+}
+
+fn isolated(port: u16, context: &QueryContext) -> AnyhowResult<Arc<dyn IsolatedSession>> {
+    let (configured, _) = engineering_report_handle(port, false)?;
+    let interface = if cfg!(target_os = "macos") {
+        "lo0"
+    } else {
+        "lo"
+    };
+    let setup = IsolatedTarget {
+        endpoint: SocketAddr::from(([127, 0, 0, 1], port)),
+        source_ip: [127, 0, 0, 1].into(),
+        interface: interface.into(),
+        interface_index: nix::net::if_::if_nametoindex(interface)?,
+        protocol: Protocol::Iec61850,
+        draft_id: Uuid::new_v4(),
+        draft_revision: 7,
+        config: serde_json::to_value(ChannelConfig::Mms(Box::new(
+            configured.channel.config.clone(),
+        )))?,
+        limits: TaskLimits {
+            page: 2,
+            items: 1024,
+            bytes: 24 * 1024 * 1024,
+            work: 256,
+        },
+    };
+    Ok(Association::prepare(setup, context)?)
 }
 async fn observe(
-    handle: &MmsHandle,
-    id: &str,
+    session: &Arc<dyn IsolatedSession>,
+    service: MmsService,
     value: Value,
     context: QueryContext,
-) -> DriverResult<Reply> {
-    let encoded = serde_json::to_vec(&value).map_err(association::error)?;
-    handle.query(id, Bytes::from(encoded), context).await
+) -> DriverResult<Bytes> {
+    let request = serde_json::to_string(&value).map_err(association::error)?;
+    let result = session
+        .execute(Step::Mms { service, request }, context)
+        .await?;
+    let body = result.mms.ok_or(DriverError::ServiceUnavailable)?;
+    Ok(Bytes::copy_from_slice(body.get().as_bytes()))
 }
-
-struct Reservation {
-    permit: OwnedSemaphorePermit,
-    limit: usize,
-    budget: ByteBudget,
-}
-impl ResponseReservation for Reservation {
-    fn response_limit(&self) -> usize {
-        self.limit
-    }
-    fn allocation_budget(&self) -> &ByteBudget {
-        &self.budget
-    }
-    fn reserve_response(&self, bytes: usize) -> GenericResult<ByteLease, CapabilityError> {
-        self.budget
-            .reserve(bytes)
-            .ok_or(CapabilityError::ResourceExhausted {
-                resource: "fixture response backing",
-            })
-    }
-}
-impl Drop for Reservation {
-    fn drop(&mut self) {
-        assert_eq!(self.permit.num_permits(), self.limit);
-    }
-}
-fn admitted(limit: usize, duration: Duration) -> QueryContext {
-    let semaphore = Arc::new(Semaphore::new(limit));
-    // Aggregate admission includes the separately owned root and operation signal.
-    // The registered wire ceiling and its original semaphore remain unchanged.
-    let budget = {
-        let root = ByteBudget::control_bytes().expect("test root layout");
-        ByteBudget::try_new(
-            root.checked_add(
-                limit
-                    .checked_mul(2)
-                    .expect("fixture aggregate byte capacity")
-                    .max(65536),
-            )
-            .expect("test quota total"),
-        )
-        .expect("test budget admission")
-    };
-    let authority = Authority::new(budget.clone()).expect("fixture query cancellation authority");
-    QueryContext::new(
-        Instant::now() + duration,
-        authority,
-        Arc::new(Reservation {
-            permit: semaphore
-                .try_acquire_many_owned(limit as u32)
-                .expect("test response reservation"),
-            limit,
-            budget,
-        }),
-    )
-    .expect("fixture query operation admission")
-}
-
 #[test]
 fn named_type_observation_preserves_scope_and_uses_its_readonly_service_contract(
 ) -> AnyhowResult<()> {
@@ -107,7 +92,7 @@ fn named_type_observation_preserves_scope_and_uses_its_readonly_service_contract
         json!({"kind":"domain","domain":"PlantDomain","item":"Native"}),
         json!({"kind":"association","item":"Native"}),
     ] {
-        let query = parse(query::NAMED_TYPE, body.clone(), &Limits::default())?;
+        let query = parse(MmsService::NamedType, body.clone(), &Limits::default())?;
         let request = query.request();
         let Request::GetNamedTypeAttributes(name) = request else {
             return Err(anyhow!("named type became a variable query"));
@@ -139,7 +124,7 @@ fn named_type_observation_preserves_scope_and_uses_its_readonly_service_contract
         json!({"kind":"association","item":"Native","domain":"PlantDomain"}),
         json!({"kind":"vmd","item":"Native\n"}),
     ] {
-        assert!(parse(query::NAMED_TYPE, invalid, &Limits::default()).is_err());
+        assert!(parse(MmsService::NamedType, invalid, &Limits::default()).is_err());
     }
     Ok(())
 }
@@ -153,35 +138,41 @@ fn observational_contract_rejects_control_and_unregistered_requests_before_wire_
         "LLN0$BR$buffered$RptEna",
         "GGIO1$ST",
         "GGIO1$ST$Ind$",
+        "GGIO1$ST$Ind",
+        "GGIO1$CF$SBO",
+        "GGIO1$EX$SBOw",
+        "GGIO1$SP$GrRef",
+        "GGIO1$EX$Ind$SBO",
     ] {
         assert!(matches!(
             parse(
-                query::READ,
+                MmsService::Metadata,
                 json!({"variables":[{"domain":"PlantDomain","item":item}]}),
                 &Limits::default()
             ),
             Err(DriverError::ConfigurationError(_))
         ));
     }
-    assert!(matches!(
-        parse("unregistered", json!(null), &Limits::default()),
-        Err(DriverError::CapabilityNotSupported { .. })
-    ));
+    assert!(serde_json::from_str::<MmsService>(r#""unregistered""#).is_err());
+    assert_eq!(
+        query::DEFINITIONS.iter().map(|d| d.id).collect::<Vec<_>>(),
+        [query::TLS_IDENTITY]
+    );
     assert!(parse(
-        query::TYPE,
+        MmsService::VariableType,
         json!({"domain":"PlantDomain","item":"GGIO1$ST$Ind","write":true}),
         &Limits::default()
     )
     .is_err());
     assert!(parse(
-        query::DIRECTORY,
+        MmsService::Directory,
         json!({"class":"domains","domain":"other"}),
         &Limits::default()
     )
     .is_err());
     let read = parse(
-        query::READ,
-        json!({"variables":[{"domain":"PlantDomain","item":"GGIO1$ST$Ind"}]}),
+        MmsService::Metadata,
+        json!({"variables":[{"domain":"PlantDomain","item":"LLN0$SP$GrRef"}]}),
         &Limits::default(),
     )?;
     assert!(matches!(read.request(), Request::Read { .. }));
@@ -194,7 +185,7 @@ fn observational_contract_rejects_control_and_unregistered_requests_before_wire_
 #[test]
 fn report_control_observation_reads_one_complete_block_and_rejects_other_access() -> AnyhowResult<()>
 {
-    const REPORT: &str = "ng:southward:iec61850:mms:report-control-read";
+    const REPORT: MmsService = MmsService::Report;
     for item in ["LLN0$RP$urEvents01", "LLN0$BR$buffered"] {
         let query = parse(
             REPORT,
@@ -218,7 +209,7 @@ fn report_control_observation_reads_one_complete_block_and_rejects_other_access(
         );
         assert!(variables[0].alternate_access.is_none());
         assert!(parse(
-            query::READ,
+            MmsService::Metadata,
             json!({"variables":[{"domain":"PlantDomain","item":item}]}),
             &Limits::default(),
         )
@@ -257,7 +248,7 @@ fn report_control_observation_reads_one_complete_block_and_rejects_other_access(
 fn report_control_observation_retains_raw_values_and_rejects_result_count_mismatch(
 ) -> AnyhowResult<()> {
     let query = parse(
-        "ng:southward:iec61850:mms:report-control-read",
+        MmsService::Report,
         json!({"domain":"PlantDomain","item":"LLN0$RP$urEvents01"}),
         &Limits::default(),
     )?;
@@ -303,7 +294,7 @@ fn report_control_observation_retains_raw_values_and_rejects_result_count_mismat
 fn type_contract_retains_named_components_signed_lengths_and_absent_scl_metadata(
 ) -> AnyhowResult<()> {
     let query = parse(
-        query::TYPE,
+        MmsService::VariableType,
         json!({"domain":"PlantDomain","item":"GGIO1$MX$Vector"}),
         &Limits::default(),
     )?;
@@ -346,10 +337,10 @@ fn type_contract_retains_named_components_signed_lengths_and_absent_scl_metadata
 fn passive_read_keeps_wide_integer_nan_bits_access_failure_and_source_time_octets(
 ) -> AnyhowResult<()> {
     let variables = (0..4)
-        .map(|_| json!({"domain":"PlantDomain","item":"GGIO1$ST$Ind"}))
+        .map(|_| json!({"domain":"PlantDomain","item":"GGIO1$CF$Ind"}))
         .collect::<Vec<_>>();
     let query = parse(
-        query::READ,
+        MmsService::Metadata,
         json!({"variables":variables}),
         &Limits::default(),
     )?;
@@ -378,7 +369,7 @@ fn passive_read_keeps_wide_integer_nan_bits_access_failure_and_source_time_octet
 #[test]
 fn directory_requires_progress_and_output_never_exceeds_actual_admission() -> AnyhowResult<()> {
     let query = parse(
-        query::DIRECTORY,
+        MmsService::Directory,
         json!({"class":"domains","continue_after":"PlantDomain"}),
         &Limits::default(),
     )?;
@@ -408,63 +399,30 @@ fn directory_requires_progress_and_output_never_exceeds_actual_admission() -> An
     ));
     Ok(())
 }
+
 #[tokio::test]
-async fn queued_query_deadline_cannot_be_renewed_or_transmitted() -> AnyhowResult<()> {
-    let (mut fixture, _, ingress) = fixture(15000, vec![])?;
-    fixture.devices.clear();
-    fixture.points_by_device.clear();
-    let channel = Arc::clone(&fixture.runtime_channel)
-        .downcast_arc::<MmsChannel>()
-        .map_err(|_| anyhow!("channel"))?;
-    let handle = MmsHandle::new(
-        Arc::clone(&channel),
-        Arc::new(MmsCatalog::new(&fixture, &channel)?),
-        ingress,
-        fixture.pending_ingress.clone(),
-    );
-    let (tx, mut rx) = mpsc::channel(1);
-    let count = Arc::new(Semaphore::new(1));
-    let bytes = Arc::new(Semaphore::new(65536));
-    handle.live.store(Some(Arc::new(Live {
-        generation: GENERATION,
-        calling_window: 1,
-        send_bound: 65536,
-        receive_bound: 65536,
-        tx: mpsc::channel(1).0,
-        control_tx: mpsc::channel(1).0,
-        query_tx: tx,
-        query_count: Arc::clone(&count),
-        query_bytes: Arc::clone(&bytes),
-        controls: Arc::new(BTreeMap::new()),
-        control_bytes: Arc::new(Semaphore::new(1024)),
-        control_count: Arc::new(Semaphore::new(1)),
-        cancel: CancellationToken::new(),
-        quota: Arc::new(Semaphore::new(1)),
-        result_bytes: Arc::new(Semaphore::new(1024)),
-    })));
-    let result = observe(
-        &handle,
-        query::DIRECTORY,
-        json!({"class":"domains"}),
-        admitted(4096, Duration::from_millis(20)),
-    )
-    .await;
-    assert!(matches!(result, Err(DriverError::Timeout(_))));
-    assert_eq!(
-        count.available_permits(),
-        0,
-        "native admission survives an uncollected queued job"
-    );
-    let job = rx.try_recv()?;
-    let mut owner = Owner::new();
-    assert!(owner.admit(job, GENERATION).is_none());
-    assert!(owner.is_empty());
-    assert_eq!(count.available_permits(), 1);
-    assert_eq!(bytes.available_permits(), 65536);
+async fn expired_query_cannot_open_or_transmit_and_close_releases_admission() -> AnyhowResult<()> {
+    let current = admitted(4096, Duration::from_secs(2));
+    let before = current.budget.used_bytes();
+    let session = isolated(15000, &current)?;
+    assert!(current.budget.used_bytes() > before);
+    let mut expired = current.clone();
+    expired.deadline = Instant::now();
+    assert!(matches!(
+        session.execute(Step::Open, expired).await,
+        Err(DriverError::Timeout(_))
+    ));
+    assert!(matches!(
+        session.execute(Step::Services, current.clone()).await,
+        Err(DriverError::ServiceUnavailable)
+    ));
+    session.execute(Step::Close, current.clone()).await?;
+    drop(session);
+    assert_eq!(current.budget.used_bytes(), before);
     Ok(())
 }
 
-async fn online_queries_with_peer(report_mode: bool) -> AnyhowResult<()> {
+async fn independent_associations(report_mode: bool) -> AnyhowResult<()> {
     let binary = env::var("NG_IEC61850_ENGINEERING_PEER_BIN")?;
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let port = listener.local_addr()?.port();
@@ -480,6 +438,119 @@ async fn online_queries_with_peer(report_mode: bool) -> AnyhowResult<()> {
         .await??
         .context("peer READY")?;
     assert!(ready_line.starts_with("READY"), "{ready_line}");
+
+    let context = admitted(2 * 1024 * 1024, Duration::from_secs(8));
+    let session = isolated(port, &context)?;
+    let initial = session.execute(Step::Open, context.clone()).await?;
+    assert_eq!(initial.stage, "mms_associated");
+    let mut page = session.execute(Step::Services, context.clone()).await?;
+    let mut names = Vec::new();
+    loop {
+        assert!(page.entries.len() <= 2);
+        names.extend(page.entries.into_iter().map(|entry| entry.label));
+        if !page.more {
+            break;
+        }
+        page = session.execute(Step::Next, context.clone()).await?;
+    }
+    assert!(names.iter().any(|name| name == "PlantDomain"));
+    let directory = observe(
+        &session,
+        MmsService::Directory,
+        json!({"class":"domains"}),
+        context.clone(),
+    )
+    .await?;
+    let directory: Value = serde_json::from_slice(directory.as_ref())?;
+    let directory = &directory["result"];
+    assert_eq!(directory["names"], json!(["PlantDomain"]));
+    assert_eq!(directory["more_follows"], false);
+    let specification = observe(
+        &session,
+        MmsService::VariableType,
+        json!({"domain":"PlantDomain","item":"GGIO1$MX$Vector"}),
+        context.clone(),
+    )
+    .await?;
+    let specification: Value = serde_json::from_slice(specification.as_ref())?;
+    let specification = &specification["result"];
+    assert_eq!(
+        specification["specification"]["components"][0]["specification"]["elements"],
+        3
+    );
+    let members = observe(
+        &session,
+        MmsService::Members,
+        json!({"domain":"PlantDomain","item":"LLN0$Events"}),
+        context.clone(),
+    )
+    .await?;
+    let members: Value = serde_json::from_slice(members.as_ref())?;
+    let members = &members["result"];
+    let slots = members["members"].as_array().context("members")?;
+    assert_eq!(slots.len(), 6);
+    assert_eq!(slots[1], slots[2]);
+    assert_eq!(
+        slots[3]["alternate_access"]["entries"][0]["selection"],
+        json!({"kind":"index","index":0})
+    );
+    assert_eq!(
+        slots[4]["alternate_access"]["entries"][0]["selection"],
+        json!({"kind":"index","index":1})
+    );
+    let response = observe(
+        &session,
+        MmsService::Metadata,
+        json!({"variables":[{"domain":"PlantDomain","item":"GGIO1$EX$NamPlt"}]}),
+        context.clone(),
+    )
+    .await?;
+    let response: Value = serde_json::from_slice(response.as_ref())?;
+    let response = &response["result"];
+    assert_eq!(response["results"][0]["value"]["kind"], "structure");
+    let block_type = observe(
+        &session,
+        MmsService::VariableType,
+        json!({"domain":"PlantDomain","item":"LLN0$RP$urEvents01"}),
+        context.clone(),
+    )
+    .await?;
+    let block_type: Value = serde_json::from_slice(block_type.as_ref())?;
+    let block = observe(
+        &session,
+        MmsService::Report,
+        json!({"domain":"PlantDomain","item":"LLN0$RP$urEvents01"}),
+        context.clone(),
+    )
+    .await?;
+    let block: Value = serde_json::from_slice(block.as_ref())?;
+    assert_eq!(block["config_epoch"], block_type["config_epoch"]);
+    assert_eq!(block["session_epoch"], block_type["session_epoch"]);
+    let components = block_type["result"]["specification"]["components"]
+        .as_array()
+        .context("RCB type components")?;
+    let values = block["result"]["results"][0]["value"]["values"]
+        .as_array()
+        .context("RCB actual values")?;
+    assert_eq!(components.len(), values.len());
+    for (field, expected) in [("RptID", json!("ArrayEvents")), ("ConfRev", json!("7"))] {
+        let index = components
+            .iter()
+            .position(|component| component["name"] == field)
+            .with_context(|| format!("missing RCB field {field}"))?;
+        assert_eq!(values[index]["value"], expected);
+    }
+
+    session.execute(Step::Close, context.clone()).await?;
+    drop(session);
+    // Only after the last isolated handle is closed may the operational owner connect.
+    assert_eq!(
+        MmsConnector::driver_capabilities()
+            .iter()
+            .map(|d| d.id)
+            .collect::<Vec<_>>(),
+        [query::TLS_IDENTITY]
+    );
     let (configured, ingress) = engineering_report_handle(port, false)?;
     let (mut context, _, _) = fixture(port, vec![])?;
     let original = &configured.channel;
@@ -519,92 +590,32 @@ async fn online_queries_with_peer(report_mode: bool) -> AnyhowResult<()> {
     let (supervisor, task, handle) = ready(context).await?;
     let live = handle.live.load_full().context("live association")?;
     let checks = async {
-        let directory = observe(
-            &handle,
-            query::DIRECTORY,
-            json!({"class":"domains"}),
-            admitted(2 * 1024 * 1024, Duration::from_secs(3)),
-        )
-        .await?;
-        let directory: Value = serde_json::from_slice(directory.as_ref())?;
-        let directory = &directory["result"];
-        assert_eq!(directory["names"], json!(["PlantDomain"]));
-        assert_eq!(directory["more_follows"], false);
-        let specification = observe(
-            &handle,
-            query::TYPE,
-            json!({"domain":"PlantDomain","item":"GGIO1$MX$Vector"}),
-            admitted(2 * 1024 * 1024, Duration::from_secs(3)),
-        )
-        .await?;
-        let specification: Value = serde_json::from_slice(specification.as_ref())?;
-        let specification = &specification["result"];
-        assert_eq!(
-            specification["specification"]["components"][0]["specification"]["elements"],
-            3
-        );
-        let members = observe(
-            &handle,
-            query::MEMBERS,
-            json!({"domain":"PlantDomain","item":"LLN0$Events"}),
-            admitted(2 * 1024 * 1024, Duration::from_secs(3)),
-        )
-        .await?;
-        let members: Value = serde_json::from_slice(members.as_ref())?;
-        let members = &members["result"];
-        let slots = members["members"].as_array().context("members")?;
-        assert_eq!(slots.len(), 6);
-        assert_eq!(slots[1], slots[2]);
-        assert_eq!(
-            slots[3]["alternate_access"]["entries"][0]["selection"],
-            json!({"kind":"index","index":0})
-        );
-        assert_eq!(
-            slots[4]["alternate_access"]["entries"][0]["selection"],
-            json!({"kind":"index","index":1})
-        );
-        let response = observe(
-            &handle,
-            query::READ,
-            json!({"variables":[{"domain":"PlantDomain","item":"GGIO1$ST$Ind"}]}),
-            admitted(2 * 1024 * 1024, Duration::from_secs(3)),
-        )
-        .await?;
-        let response: Value = serde_json::from_slice(response.as_ref())?;
-        let response = &response["result"];
-        assert_eq!(response["results"][0]["value"]["kind"], "structure");
-        let block_type = observe(
-            &handle,
-            query::TYPE,
-            json!({"domain":"PlantDomain","item":"LLN0$RP$urEvents01"}),
-            admitted(2 * 1024 * 1024, Duration::from_secs(3)),
-        )
-        .await?;
-        let block_type: Value = serde_json::from_slice(block_type.as_ref())?;
-        let block = observe(
-            &handle,
-            query::REPORT,
-            json!({"domain":"PlantDomain","item":"LLN0$RP$urEvents01"}),
-            admitted(2 * 1024 * 1024, Duration::from_secs(3)),
-        )
-        .await?;
-        let block: Value = serde_json::from_slice(block.as_ref())?;
-        assert_eq!(block["config_epoch"], block_type["config_epoch"]);
-        assert_eq!(block["session_epoch"], block_type["session_epoch"]);
-        let components = block_type["result"]["specification"]["components"]
-            .as_array()
-            .context("RCB type components")?;
-        let values = block["result"]["results"][0]["value"]["values"]
-            .as_array()
-            .context("RCB actual values")?;
-        assert_eq!(components.len(), values.len());
-        for (field, expected) in [("RptID", json!("ArrayEvents")), ("ConfRev", json!("7"))] {
-            let index = components
-                .iter()
-                .position(|component| component["name"] == field)
-                .with_context(|| format!("missing RCB field {field}"))?;
-            assert_eq!(values[index]["value"], expected);
-        }
+        let scope = ObservationScope {
+            channel_id: handle.channel.id,
+            revision: 7,
+            device: Some("PlantDomain".into()),
+            duration_ms: 5000,
+            limits: TaskLimits {
+                page: 128,
+                items: 512,
+                bytes: 2 * 1024 * 1024,
+                work: 100,
+            },
+        };
+        let observer = handle.prepare_observation(scope)?;
+        let observer_context = admitted(2 * 1024 * 1024, Duration::from_secs(5));
+        observer
+            .execute(Step::Open, observer_context.clone())
+            .await?;
+        assert!(observer
+            .execute(Step::Services, observer_context.clone())
+            .await
+            .is_err());
+        assert!(observer
+            .execute(Step::Next, observer_context.clone())
+            .await?
+            .entries
+            .is_empty());
         if report_mode {
             let baseline = ingress
                 .accepted
@@ -618,18 +629,6 @@ async fn online_queries_with_peer(report_mode: bool) -> AnyhowResult<()> {
                 .status()
                 .await?
                 .success());
-            let queries = async {
-                for _ in 0..12 {
-                    observe(
-                        &handle,
-                        query::REPORT,
-                        json!({"domain":"PlantDomain","item":"LLN0$RP$urEvents01"}),
-                        admitted(4096, Duration::from_secs(3)),
-                    )
-                    .await?;
-                }
-                Ok::<(), AnyhowError>(())
-            };
             let reports = async {
                 timeout(Duration::from_secs(3), async {
                     loop {
@@ -647,7 +646,7 @@ async fn online_queries_with_peer(report_mode: bool) -> AnyhowResult<()> {
                 .await??;
                 Ok::<(), AnyhowError>(())
             };
-            tokio::try_join!(queries, reports)?;
+            reports.await?;
         } else {
             let device = Arc::clone(handle.catalog.devices.get(&2).context("device")?)
                 as Arc<dyn RuntimeDevice>;
@@ -658,29 +657,35 @@ async fn online_queries_with_peer(report_mode: bool) -> AnyhowResult<()> {
                 .map(|point| Arc::clone(point) as Arc<dyn RuntimePoint>)
                 .collect();
             let items = vec![(device, points)];
-            let (poll, observation) = tokio::join!(
-                collect_compiled(&handle, &items, collection_context(&items)?),
-                observe(
-                    &handle,
-                    query::TYPE,
-                    json!({"domain":"PlantDomain","item":"GGIO1$ST$Ind"}),
-                    admitted(4096, Duration::from_secs(3))
-                )
-            );
-            assert_eq!(poll?.data().len(), 1);
-            observation?;
+
+            let poll = collect_compiled(&handle, &items, collection_context(&items)?).await?;
+            assert_eq!(poll.data().len(), 1);
         }
+        let seen = observer
+            .execute(Step::Stop, observer_context.clone())
+            .await?;
+        assert!(
+            seen.coverage.complete && !seen.entries.is_empty(),
+            "{seen:?}"
+        );
+        assert!(seen
+            .entries
+            .iter()
+            .all(|entry| entry.parent == "PlantDomain"
+                && entry.readable
+                && !entry.writable
+                && entry
+                    .sample
+                    .as_ref()
+                    .is_some_and(|sample| sample.origin.is_some())));
+        observer.execute(Step::Close, observer_context).await?;
         assert!(
             handle
                 .live
                 .load()
                 .as_ref()
                 .is_some_and(|current| Arc::ptr_eq(current, &live)),
-            "queries must preserve the original association"
-        );
-        assert_eq!(
-            live.query_count.available_permits(),
-            handle.channel.config.limits.max_pending_queries
+            "local observation must preserve the original association"
         );
         Ok::<(), AnyhowError>(())
     }
@@ -692,25 +697,25 @@ async fn online_queries_with_peer(report_mode: bool) -> AnyhowResult<()> {
     child.wait().await?;
     checks.map_err(|cause| {
         anyhow!(
-            "online queries report={report_mode}: {cause}; state: {:?}",
+            "isolated capture before installed report={report_mode}: {cause}; state: {:?}",
             observed_state
         )
     })
 }
 #[tokio::test]
 #[ignore = "requires pinned independent engineering-test-peer binary"]
-async fn independent_peer_registered_queries_share_the_polling_association() -> AnyhowResult<()> {
-    online_queries_with_peer(false).await
+async fn independent_peer_isolated_capture_closes_before_polling() -> AnyhowResult<()> {
+    independent_associations(false).await
 }
 #[tokio::test]
 #[ignore = "requires pinned independent engineering-test-peer binary"]
-async fn independent_peer_registered_queries_keep_reports_and_gi_live() -> AnyhowResult<()> {
-    online_queries_with_peer(true).await
+async fn independent_peer_isolated_capture_never_activates_installed_reports() -> AnyhowResult<()> {
+    independent_associations(true).await
 }
 
 #[tokio::test]
 #[ignore = "requires pinned independent engineering-test-peer binary"]
-async fn independent_peer_abandoned_query_retains_native_admission_until_its_late_response(
+async fn independent_peer_late_response_cannot_reuse_the_failed_isolated_association(
 ) -> AnyhowResult<()> {
     let binary = env::var("NG_IEC61850_ENGINEERING_PEER_BIN")?;
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
@@ -732,70 +737,90 @@ async fn independent_peer_abandoned_query_retains_native_admission_until_its_lat
         ProxyFault::DelayQuery(Duration::from_millis(250)),
     )
     .await?;
-    let (mut context, _, _) = fixture(proxy.port, vec![])?;
-    Arc::get_mut(&mut context.runtime_channel)
-        .and_then(|channel| channel.downcast_mut::<MmsChannel>())
-        .context("unique query fixture channel")?
-        .connection_policy
-        .read_timeout_ms = 60;
-    context.devices = vec![Arc::new(Device {
-        id: 2,
-        channel_id: 1,
-        name: "online".into(),
-        kind: "ied".into(),
-        logical_device: Arc::from("PlantDomain"),
-        status: Status::Enabled,
-    })];
-    let (_, task, handle) = ready(context).await?;
-    let live = handle.live.load_full().context("live association")?;
+
+    let context = admitted(2 * 1024 * 1024, Duration::from_secs(5));
+    let baseline = context.budget.used_bytes();
+    let session = isolated(proxy.port, &context)?;
+    session.execute(Step::Open, context.clone()).await?;
     proxy.armed.store(true, Ordering::Release);
     let checks = async {
+        let mut early = context.clone();
+        early.deadline = Instant::now() + Duration::from_millis(65);
         let result = observe(
-            &handle,
-            query::TYPE,
+            &session,
+            MmsService::VariableType,
             json!({"domain":"PlantDomain","item":"GGIO1$ST$Ind"}),
-            admitted(4096, Duration::from_secs(1)),
+            early,
         )
         .await;
         assert!(matches!(result, Err(DriverError::Timeout(_))));
         assert_eq!(proxy.seen_count.load(Ordering::Acquire), 1);
-        assert_eq!(live.query_count.available_permits(), 1);
-        assert_eq!(
-            live.query_bytes.available_permits(),
-            handle.channel.config.limits.max_query_queue_bytes - 32 * 1024
-        );
-        timeout(Duration::from_secs(2), async {
-            loop {
-                if live.query_count.available_permits() == 2 {
-                    break;
-                }
-                time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await?;
-        assert_eq!(
-            live.query_bytes.available_permits(),
-            handle.channel.config.limits.max_query_queue_bytes
-        );
-        assert!(handle
-            .live
-            .load()
-            .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, &live)));
-        proxy.armed.store(false, Ordering::Release);
-        observe(
-            &handle,
-            query::DIRECTORY,
-            json!({"class":"domains"}),
-            admitted(4096, Duration::from_secs(1)),
-        )
-        .await?;
+        assert!(context.budget.used_bytes() > baseline);
+        assert!(matches!(
+            session.execute(Step::Services, context.clone()).await,
+            Err(DriverError::ServiceUnavailable)
+        ));
+        time::sleep(Duration::from_millis(280)).await;
+        assert_eq!(proxy.seen_count.load(Ordering::Acquire), 1);
         Ok::<(), AnyhowError>(())
     }
     .await;
-    task.stop().await?;
+    session.execute(Step::Close, context.clone()).await?;
+    drop(session);
+    assert_eq!(context.budget.used_bytes(), baseline);
     proxy.stop().await;
     child.kill().await?;
     child.wait().await?;
     checks
+}
+
+/// Another logical device and gateway-only freshness transitions are not
+/// missing observations, even when the window cannot retain a single sample.
+#[tokio::test]
+async fn passive_scope_precedes_sample_storage_and_gap_accounting() -> AnyhowResult<()> {
+    let point = parameter_read_point()?;
+    let observation = PointSample::observed(
+        point.id,
+        Arc::clone(&point.key),
+        NGValue::Int32(37),
+        Utc::now(),
+    );
+    let stale = observation.with_freshness(Freshness::Stale, Utc::now());
+    let tap = Arc::new(Tap::default());
+    let ctx = admitted(65536, Duration::from_secs(5));
+    let baseline = ctx.budget.used_bytes();
+    let local: &str = &point.root.domain;
+    for (domain, sample, bytes, entries, gaps) in [
+        ("AnotherDevice", &observation, 4096, 0, 0),
+        (local, &stale, 4096, 0, 0),
+        (local, &observation, 4096, 0, 1),
+        (local, &observation, 65536, 1, 0),
+    ] {
+        let session = tap.prepare(ObservationScope {
+            channel_id: 1,
+            revision: 7,
+            device: Some(domain.into()),
+            duration_ms: 5000,
+            limits: TaskLimits {
+                page: 1,
+                items: 1,
+                bytes,
+                work: 1,
+            },
+        })?;
+        session.execute(Step::Open, ctx.clone()).await?;
+        Signal::poll(&tap, &point, sample);
+        let page = session.execute(Step::Stop, ctx.clone()).await?;
+        assert_eq!(page.entries.len(), entries);
+        assert_eq!(page.coverage.gaps, gaps, "{domain}: {bytes} bytes");
+        assert_eq!(page.coverage.complete, gaps == 0);
+        assert_eq!(page.coverage.last.is_some(), entries == 1);
+        if let [entry] = page.entries.as_slice() {
+            assert_eq!(entry.parent, local);
+            assert_eq!(entry.sample.as_ref().map(|v| &v.value), Some(&json!(37)));
+        }
+        session.execute(Step::Close, ctx.clone()).await?;
+        assert_eq!(ctx.budget.used_bytes(), baseline);
+    }
+    Ok(())
 }

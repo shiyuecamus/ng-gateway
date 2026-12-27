@@ -20,12 +20,14 @@ pub(in crate::verify) enum Reader {
     Audit,
     Browser,
     Measurement,
+    Commissioning,
+    Stability,
 }
 
 impl Reader {
     pub(super) fn name(self) -> &'static str {
         match self {
-            Self::Audit | Self::Measurement => "ng-audit",
+            Self::Audit | Self::Measurement | Self::Commissioning | Self::Stability => "ng-audit",
             Self::Browser => "ng-observer",
         }
     }
@@ -54,7 +56,11 @@ pub(in crate::verify) fn arguments(role: Subject, reader: Reader) -> Vec<&'stati
         "-t",
         filter,
         "-W",
-        "3300",
+        if reader == Reader::Stability {
+            "87000"
+        } else {
+            "3300"
+        },
         "-F",
         "%j",
     ]
@@ -97,13 +103,24 @@ pub(in crate::verify) fn with_client<T>(
     run: &RunContext,
     client: impl FnOnce() -> AnyhowResult<T>,
 ) -> AnyhowResult<(T, ProcessOutcome)> {
-    let mut command = CommandSpec::tool("docker", dir, Duration::from_secs(3330))?;
+    let lifetime = if reader == Reader::Stability {
+        87030
+    } else {
+        3330
+    };
+    let mut command = CommandSpec::tool("docker", dir, Duration::from_secs(lifetime))?;
     command
         .command()
         .env("HOME", dir)
         .args(["--host", &session.owner.endpoint, "exec", &session.id])
         .args(arguments(role, reader));
-    if reader != Reader::Measurement {
+    if matches!(reader, Reader::Commissioning | Reader::Stability) {
+        ensure!(
+            role == Subject::Telemetry,
+            "Expected a telemetry subscriber"
+        );
+        command.observe_telemetry(&session.id, &arguments(role, reader))?;
+    } else if reader != Reader::Measurement {
         command.limit_output(CLIENT_LOG_BYTES)?;
     } else {
         ensure!(

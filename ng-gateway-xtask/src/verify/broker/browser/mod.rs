@@ -440,15 +440,21 @@ fn review_logs(role: Purpose, logs: &str) -> AnyhowResult<Value> {
     match role {
         Purpose::GatewayRpc => {
             ensure!(
-                (connected(client) == 1
-                    && triggered.iter().map(|(id, _)| *id).eq(11..=15)
-                    && acked.len() == triggered.len()
+                connected(client) == 1,
+                "Wrong number of gateway RPC connections"
+            );
+            ensure!(
+                triggered.iter().map(|(id, _)| *id).eq(traffic::GATEWAY_IDS),
+                "Missing or reordered gateway RPC, including its pre-grant denial"
+            );
+            ensure!(
+                acked.len() == triggered.len()
                     && observed.is_empty()
                     && consumed
                         .iter()
                         .map(|v| v.1)
-                        .eq(received.iter().map(|v| v.1))),
-                "Gateway RPC lost its independent request or self-delivery"
+                        .eq(received.iter().map(|v| v.1)),
+                "Missing gateway RPC response, consumer PUBACK or application self-delivery"
             );
             let directions = triggered.iter().zip(&acked).flat_map(|(a, b)| [a.1, b.1]);
             ensure!(

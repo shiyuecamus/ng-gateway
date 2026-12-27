@@ -128,6 +128,7 @@ impl Provisioned {
             .into_iter()
             .find(|t| t.triple() == self.inputs.target)
             .context("Unknown peer platform")?;
+        Inputs::verify_programs(expected, &self.inputs.files)?;
         ensure!(
             expected == self.audience
                 && self.inputs == Selection::load(root, expected, target)?.inputs
@@ -402,6 +403,34 @@ fn check_service(
             "opcua-read-window.spec.ts" | "opcua-subscription.spec.ts",
             [value, mode],
         ) => port(value) && title.starts_with(&format!("OPC UA {mode} ")),
+        (Reference::OpcuaServer, "opcua-commissioning.spec.ts", [value, stage, path])
+            if matches!(*stage, "commissioningSecure" | "commissioningCA") =>
+        {
+            port(value)
+                && Path::new(path).is_absolute()
+                && Path::new(path).ends_with("opcua-enrollment")
+                && title.starts_with(if *stage == "commissioningSecure" {
+                    "OPC UA protected sign-in "
+                } else {
+                    "OPC UA protected discovery "
+                })
+        }
+        (Reference::OpcuaServer, "opcua-commissioning.spec.ts", [value, "commissioningTyped"]) => {
+            port(value) && title.starts_with("OPC UA typed Method validates ")
+        }
+        (Reference::OpcuaServer, "opcua-commissioning.spec.ts", [value, "commissioningUi"]) => {
+            port(value) && title.starts_with("OPC UA browser browses an isolated server, ")
+        }
+        (
+            Reference::OpcuaServer,
+            "opcua-commissioning.spec.ts",
+            [value, "commissioningChannel"],
+        ) => {
+            port(value) && title.starts_with("OPC UA adds the first device to an existing channel ")
+        }
+        (Reference::OpcuaServer, "opcua-commissioning.spec.ts", [value, "commissioning"]) => {
+            port(value) && title.starts_with("OPC UA commissioning from an empty gateway ")
+        }
         (
             Reference::Mms,
             "iec61850-publication.spec.ts",
@@ -413,8 +442,8 @@ fn check_service(
                 && if title.starts_with("Chromium selects both anonymous array axes,") {
                     rest == ["--nested-arrays"]
                 } else {
-                    title.starts_with("Chromium publishes explicit native report bindings")
-                        && rest.is_empty()
+                    (title.starts_with("Chromium publishes explicit native report bindings")
+                        || title.starts_with("Chromium commissions a captured report and checks GOOSE source evidence")) && rest.is_empty()
                 }
         }
         _ => false,
@@ -437,6 +466,7 @@ fn check_service(
 enum Access {
     Write,
     Absent,
+    Ungranted,
     Present,
 }
 
@@ -444,6 +474,7 @@ enum Access {
 enum Probe {
     Service,
     Control(Access),
+    Commission(opcua::Stage),
     Time(Freshness),
 }
 
@@ -469,9 +500,23 @@ fn required(
         );
         for &role in roles {
             let modes: &[Probe] = match role {
+                Reference::OpcuaControl if file == "opcua-commissioning.spec.ts" => &[
+                    Probe::Commission(opcua::Stage::Restricted),
+                    Probe::Commission(opcua::Stage::Granted),
+                    Probe::Commission(opcua::Stage::Resubscribed),
+                    Probe::Commission(opcua::Stage::Regranted),
+                    Probe::Commission(opcua::Stage::Revoked),
+                    Probe::Commission(opcua::Stage::Applied),
+                    Probe::Commission(opcua::Stage::Cleared),
+                ],
+                Reference::OpcuaControl if file == "iec104-interrogation.spec.ts" => &[
+                    Probe::Commission(opcua::Stage::Station101),
+                    Probe::Commission(opcua::Stage::Station110),
+                ],
                 Reference::OpcuaControl => &[
                     Probe::Control(Access::Write),
                     Probe::Control(Access::Absent),
+                    Probe::Control(Access::Ungranted),
                     Probe::Control(Access::Present),
                 ],
                 Reference::Kafka | Reference::Pulsar | Reference::OpcuaTime => &[
@@ -499,6 +544,33 @@ fn required(
         }
     }
     if audience == Audience::Browser {
+        select(
+            "iec104-interrogation.spec.ts",
+            "IEC104 supplement with existing GI ",
+            &[Reference::OpcuaControl],
+        )?;
+        for journey in [
+            "OPC UA protected sign-in ",
+            "OPC UA protected discovery ",
+            "OPC UA typed Method validates ",
+            "OPC UA adds the first device to an existing channel ",
+        ] {
+            select(
+                "opcua-commissioning.spec.ts",
+                journey,
+                &[Reference::OpcuaServer],
+            )?;
+        }
+        select(
+            "opcua-commissioning.spec.ts",
+            "OPC UA commissioning from an empty gateway ",
+            &[Reference::OpcuaServer, Reference::OpcuaControl],
+        )?;
+        select(
+            "opcua-commissioning.spec.ts",
+            "OPC UA browser browses an isolated server, ",
+            &[Reference::OpcuaServer],
+        )?;
         for profile in ["standard2004", "standard2018", "yiduWaterV12"] {
             select(
                 "cjt188-kernel.spec.ts",
@@ -538,6 +610,7 @@ fn required(
         for name in [
             "Chromium selects both anonymous array axes,",
             "Chromium publishes explicit native report bindings",
+            "Chromium commissions a captured report and checks GOOSE source evidence",
         ] {
             select("iec61850-publication.spec.ts", name, &[Reference::Mms])?;
         }
@@ -583,6 +656,8 @@ pub(in crate::verify) fn verify(
     let mut owners = BTreeSet::new();
     let mut times = Vec::new();
     let mut control_endpoint = None;
+    let mut commissioned = opcua::Readbacks::default();
+    let mut station = opcua::Readbacks::default();
     for item in observations["sessions"]
         .as_array()
         .context("Missing reference children")?
@@ -616,6 +691,12 @@ pub(in crate::verify) fn verify(
                     .context("Missing broker freshness")?
                     .as_str(),
             )?),
+            Reference::OpcuaControl if file == "iec104-interrogation.spec.ts" => {
+                Probe::Commission(station.record(&child.args, &row.payload)?)
+            }
+            Reference::OpcuaControl if file == "opcua-commissioning.spec.ts" => {
+                Probe::Commission(commissioned.record(&child.args, &row.payload)?)
+            }
             Reference::OpcuaControl => {
                 let mode = child.args.last().context("Missing UA control mode")?;
                 Probe::Control(Access::deserialize(StrDeserializer::<JsonError>::new(
@@ -654,7 +735,7 @@ pub(in crate::verify) fn verify(
                     && control_endpoint.get_or_insert_with(|| endpoint.clone()) == endpoint,
                 "Misdirected OPC UA control or visibility check"
             );
-            let (code, steps) = if access == Access::Absent {
+            let (code, steps) = if matches!(access, Access::Absent | Access::Ungranted) {
                 (BAD_NODE_ID_UNKNOWN, 3)
             } else {
                 (BAD_USER_ACCESS_DENIED, 4)

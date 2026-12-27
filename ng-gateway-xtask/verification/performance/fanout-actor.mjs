@@ -76,7 +76,7 @@ export async function observeDelivery(api, token, fixture, apps, channelId, wait
     await holdInput();
   } else {
     await awaitWindowTail();
-    if (!await api('PUT', '/api/channel/change-status', {id: channelId, status: 1}, token)) {
+    if (!await api.setCollection(token,channelId,1)) {
       throw new Error('The selected test channel did not stop admitting new input');
     }
     await waitFor(async () => {

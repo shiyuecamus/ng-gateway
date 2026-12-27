@@ -2,13 +2,13 @@
 
 use super::{
     abi::{
-        NgDeliveryFencing, NgDeliveryReceipt, NgNativeObject, NgNorthwardOperationRequest,
-        NgOperationHandle, NgOperationRequest, NG_DELIVERY_APPLIED_LOCALLY,
-        NG_DELIVERY_BROKER_ACKNOWLEDGED, NG_DELIVERY_NOT_APPLICABLE, NG_DELIVERY_TRANSPORT_FLUSHED,
-        NG_NORTHWARD_ENCODING_CANONICAL_BINARY, NG_OBJECT_DELIVERY_TICKET, NG_STATUS_BUSY,
-        NG_STATUS_CANCELLED, NG_STATUS_CONFIGURATION, NG_STATUS_DELIVERY_CAPACITY_INPUT,
-        NG_STATUS_DELIVERY_CAPACITY_OTHER, NG_STATUS_DELIVERY_DISCONNECTED,
-        NG_STATUS_DELIVERY_PAYLOAD, NG_STATUS_DELIVERY_TRANSIENT,
+        NgByteSlice, NgDeliveryFencing, NgDeliveryReceipt, NgNativeObject,
+        NgNorthwardOperationRequest, NgOperationHandle, NgOperationRequest,
+        NG_DELIVERY_APPLIED_LOCALLY, NG_DELIVERY_BROKER_ACKNOWLEDGED, NG_DELIVERY_NOT_APPLICABLE,
+        NG_DELIVERY_TRANSPORT_FLUSHED, NG_NORTHWARD_ENCODING_CANONICAL_BINARY,
+        NG_OBJECT_DELIVERY_TICKET, NG_STATUS_BUSY, NG_STATUS_CANCELLED, NG_STATUS_CONFIGURATION,
+        NG_STATUS_DELIVERY_CAPACITY_INPUT, NG_STATUS_DELIVERY_CAPACITY_OTHER,
+        NG_STATUS_DELIVERY_DISCONNECTED, NG_STATUS_DELIVERY_PAYLOAD, NG_STATUS_DELIVERY_TRANSIENT,
         NG_STATUS_DELIVERY_UNSENT_TOO_LARGE, NG_STATUS_EXPIRED, NG_STATUS_INVALID_BUFFER,
         NG_STATUS_OK, NG_STATUS_PLUGIN_FAILURE, NG_STATUS_RESOURCE_LIMIT,
         NG_STATUS_RESOURCE_RETIRED,
@@ -24,8 +24,8 @@ use crate::{
     admission::{ByteBudget, DataLease},
     allocation::{BackingOwner, PreparedShared, Shared},
     delivery::{
-        DeliveryConfirmation, DeliveryError, DeliveryFencing, DeliveryPayload, DeliveryReceipt,
-        DeliveryRequest, DeliveryTicket,
+        output::Recorder, DeliveryConfirmation, DeliveryError, DeliveryFencing, DeliveryPayload,
+        DeliveryReceipt, DeliveryRequest, DeliveryTicket,
     },
     error::NorthwardError,
     ffi::owned::Prepared,
@@ -43,6 +43,7 @@ use std::{
 use uuid::Uuid;
 
 pub(super) struct Ticket {
+    evidence: Option<Recorder>,
     original: Mutex<Option<DeliveryTicket>, Spinlock>,
     binding: LibraryBinding,
     generation: u64,
@@ -100,6 +101,7 @@ pub(super) unsafe fn submit(
     {
         return NG_STATUS_INVALID_BUFFER;
     }
+    let capture = request.record_output.is_some();
     let generation = request.request.key.generation;
     let delivery_id = Uuid::from_bytes(request.delivery_id);
     let started = catch_unwind(AssertUnwindSafe(|| {
@@ -227,6 +229,11 @@ pub(super) unsafe fn submit(
                         DeliveryPayload::received_owned(owned)
                     };
                     drop(input);
+                    let evidence = capture.then(|| Recorder::new(original).ok()).flatten();
+                    let data = match evidence.as_ref() {
+                        Some(log) => data.with_observer(log.clone()),
+                        None => data,
+                    };
                     let request = DeliveryRequest {
                         delivery_id,
                         fencing,
@@ -246,6 +253,7 @@ pub(super) unsafe fn submit(
                         Err(_) => return Reply::status(NG_STATUS_EXPIRED),
                     };
                     match ticket.initialize(Ticket {
+                        evidence,
                         original: Mutex::new_with_raw_mutex(Some(pending), Spinlock::new()),
                         binding: active.binding.clone(),
                         generation,
@@ -268,6 +276,7 @@ pub(super) unsafe fn submit(
 pub(super) unsafe fn wait(
     raw: NgNativeObject,
     request: NgOperationRequest,
+    record: Option<unsafe extern "C" fn(*mut std::ffi::c_void, NgByteSlice) -> u32>,
     output: *mut NgOperationHandle,
 ) -> u32 {
     if raw.kind != NG_OBJECT_DELIVERY_TICKET {
@@ -291,7 +300,6 @@ pub(super) unsafe fn wait(
                 output,
                 AcknowledgementMode::Direct,
                 move |input, cancel| async move {
-                    drop(input);
                     let Some(pending) = admitted.original.lock().take() else {
                         return Reply::status(NG_STATUS_RESOURCE_RETIRED);
                     };
@@ -302,7 +310,33 @@ pub(super) unsafe fn wait(
                     };
                     let original = admitted.binding.budget();
                     match result {
-                        Ok(Ok(receipt)) => confirmed(receipt),
+                        Ok(Ok(receipt)) => {
+                            // Only the separate Wait input remains retained. Holding the submission
+                            // here would keep its host waiting for its own admission to retire.
+                            if let Some(record) = record {
+                                if let Some(log) = &admitted.evidence {
+                                    let originals = log.drain();
+                                    let mut gap = originals.gap;
+                                    for frame in originals.frames {
+                                        let bytes = NgByteSlice {
+                                            data: frame.as_ptr(),
+                                            len: frame.len() as u64,
+                                        };
+                                        if record(input.context(), bytes) != NG_STATUS_OK {
+                                            gap = true;
+                                            break;
+                                        }
+                                    }
+                                    if gap {
+                                        let _reported =
+                                            record(input.context(), NgByteSlice::absent());
+                                    }
+                                } else {
+                                    let _reported = record(input.context(), NgByteSlice::absent());
+                                }
+                            }
+                            confirmed(receipt)
+                        }
                         Ok(Err(error)) => completion_failure(error, original),
                         Err(_) => Reply::status(NG_STATUS_EXPIRED),
                     }

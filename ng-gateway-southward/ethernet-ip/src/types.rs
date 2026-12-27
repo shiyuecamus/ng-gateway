@@ -629,6 +629,10 @@ impl TryFrom<ActionModel> for EthernetIpAction {
 }
 
 impl RuntimeAction for EthernetIpAction {
+    fn target(&self) -> &ng_gateway_models::control::method::ActionTarget {
+        &ng_gateway_models::control::method::ActionTarget::Parameters
+    }
+
     fn id(&self) -> i32 {
         self.id
     }

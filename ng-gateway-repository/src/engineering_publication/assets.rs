@@ -9,7 +9,8 @@ use ng_gateway_domain::{
 };
 use ng_gateway_sdk::engineering::AssetDigest;
 use sea_orm::{
-    ActiveModelTrait, ConnectionTrait, EntityTrait, QueryOrder, QuerySelect, Set, Statement,
+    raw_sql, ActiveModelTrait, ConnectionTrait, EntityTrait, FromQueryResult, QueryOrder,
+    QuerySelect, Set,
 };
 
 /// Read and validate one optional immutable record.
@@ -63,29 +64,29 @@ pub(super) async fn insert<C: ConnectionTrait>(
     AssetInfo::try_from(&row)
 }
 
-/// Read aggregate durable quota usage in the caller's transaction snapshot.
+/// Account the actual immutable originals once, independently of draft references.
+#[derive(FromQueryResult)]
+struct AssetUsage {
+    assets: i64,
+    bytes: i64,
+}
+
 async fn usage<C: ConnectionTrait>(db: &C) -> Result<(u64, u64), EngineeringError> {
-    let row = db
-        .query_one_raw(Statement::from_string(
-            db.get_database_backend(),
-            "SELECT COUNT(*) AS count, COALESCE(SUM(size_bytes),0) AS bytes FROM engineering_asset",
-        ))
-        .await
-        .map_err(EngineeringError::storage)?
-        .ok_or(EngineeringError::Integrity(
-            "engineering usage returned no row",
-        ))?;
-    let count: i64 = row
-        .try_get("", "count")
-        .map_err(EngineeringError::storage)?;
-    let bytes: i64 = row
-        .try_get("", "bytes")
-        .map_err(EngineeringError::storage)?;
+    let usage = AssetUsage::find_by_statement(raw_sql!(
+        Sqlite,
+        "SELECT assets,bytes FROM engineering_asset_usage WHERE singleton=1"
+    ))
+    .one(db)
+    .await
+    .map_err(EngineeringError::storage)?
+    .ok_or(EngineeringError::Integrity(
+        "missing engineering asset owner",
+    ))?;
     Ok((
-        u64::try_from(count).map_err(|cause| {
+        u64::try_from(usage.assets).map_err(|cause| {
             EngineeringError::catalog_conversion("asset aggregate count", "u64", cause)
         })?,
-        u64::try_from(bytes).map_err(|cause| {
+        u64::try_from(usage.bytes).map_err(|cause| {
             EngineeringError::catalog_conversion("asset aggregate bytes", "u64", cause)
         })?,
     ))

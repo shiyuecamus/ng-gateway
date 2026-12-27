@@ -5,6 +5,7 @@
 //! - `connect()`: establishes an OPC UA session and returns an attempt-scoped `OpcUaSession`.
 
 use super::{
+    credential::{self, Policy},
     handle::OpcUaHandle,
     session::OpcUaSession,
     trust,
@@ -18,12 +19,17 @@ use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
     capability::{Context, Definition, Reply},
     error::{DriverError, DriverResult},
+    installation::InstallationRoot,
     southward::{
+        commissioning::{self, Features, IsolatedTarget},
         model::SouthwardInitContext,
         opcua_client::{
-            ClientIdentity, CAPABILITY_PUBLIC_CERTIFICATE_BOOT, PUBLIC_CERTIFICATE_CAPABILITIES,
+            Authentication, ClientIdentity, CAPABILITY_PUBLIC_CERTIFICATE_BOOT,
+            PUBLIC_CERTIFICATE_CAPABILITIES,
         },
+        preparation::{Context as MaterialContext, Prepared, Resources},
         transport::{stream::MeteredStream, SouthwardTransportMeter},
+        RuntimeChannel,
     },
     supervision::{
         protocol::{Connector as NgConnector, Session, SessionContext},
@@ -35,7 +41,7 @@ use opcua_client::{
         admission::RequestRecv, Connector as UaConnector, SecureChannelState, StreamConnection,
         StreamConnector, StreamTransport, TransportConfiguration,
     },
-    ClientBuilder, ConnectionSource, IdentityToken, Session as UaSession, SessionEventLoop,
+    Client, ClientBuilder, ConnectionSource, Session as UaSession, SessionEventLoop,
 };
 use opcua_core::{
     comms::{
@@ -51,7 +57,6 @@ use opcua_crypto::{
 use opcua_types::{
     admission::{shared::SharedDecoded, DecodeScope, Decoded},
     DecodingOptions, EndpointDescription, Error as UaError, MessageSecurityMode, StatusCode,
-    UserTokenType,
 };
 use sha2::{Digest, Sha256};
 #[cfg(unix)]
@@ -75,51 +80,23 @@ use url::Url;
 
 type MeteredReadHalf = ReadHalf<MeteredStream<TcpStream>>;
 type MeteredWriteHalf = WriteHalf<MeteredStream<TcpStream>>;
-static TRUST_PREPARATION: Semaphore = Semaphore::const_new(1);
+pub(crate) static TRUST_PREPARATION: Semaphore = Semaphore::const_new(1);
 const MAX_PUBLIC_CERTIFICATE_READS: usize = 4;
-
-fn endpoint_supports_identity(endpoint: &EndpointDescription, identity: &IdentityToken) -> bool {
-    match identity {
-        // This matches async-opcua's own selection semantics:
-        // if a server does not advertise user identity tokens, we treat it as anonymous-friendly.
-        IdentityToken::Anonymous => {
-            endpoint.user_identity_tokens.is_none()
-                || endpoint
-                    .user_identity_tokens
-                    .as_ref()
-                    .is_some_and(|tokens| {
-                        tokens
-                            .iter()
-                            .any(|p| p.token_type == UserTokenType::Anonymous)
-                    })
-        }
-        IdentityToken::UserName(_, _) => endpoint
-            .user_identity_tokens
-            .as_ref()
-            .is_some_and(|t| t.iter().any(|p| p.token_type == UserTokenType::UserName)),
-        IdentityToken::X509(_, _) => endpoint
-            .user_identity_tokens
-            .as_ref()
-            .is_some_and(|t| t.iter().any(|p| p.token_type == UserTokenType::Certificate)),
-        IdentityToken::IssuedToken(_) => endpoint
-            .user_identity_tokens
-            .as_ref()
-            .is_some_and(|t| t.iter().any(|p| p.token_type == UserTokenType::IssuedToken)),
-    }
-}
 
 fn select_endpoint(
     endpoints: Decoded<Vec<EndpointDescription>>,
     desired_policy: UaSecurityPolicy,
     desired_mode: MessageSecurityMode,
-    identity: &IdentityToken,
+    auth: Authentication,
     configured_url: &str,
+    server_uri: Option<&str>,
 ) -> DriverResult<Decoded<EndpointDescription>> {
     let selected = endpoints.try_map(|endpoints| {
         endpoints.into_iter().filter(|endpoint| {
-            endpoint.security_mode == desired_mode
+            server_uri.is_none_or(|uri|endpoint.server.application_uri.as_ref()==uri) && endpoint.security_mode == desired_mode
                 && UaSecurityPolicy::from_uri(endpoint.security_policy_uri.as_ref()) == desired_policy
-                && endpoint_supports_identity(endpoint, identity)
+                && credential::offered(endpoint,auth)
+                && (server_uri.is_none()||endpoint.endpoint_url.as_ref()==configured_url)
         }).reduce(|best, candidate| {
             if candidate.security_level > best.security_level
                 || (candidate.security_level == best.security_level
@@ -156,7 +133,12 @@ fn configured_endpoint_url(advertised_url: &str, configured_url: &str) -> Driver
     let mut ep_uri = Url::parse(advertised_url).map_err(|error| {
         DriverError::SessionError(format!("Server advertised an invalid OPC UA URL: {error}"))
     })?;
-    if ep_uri.scheme() != "opc.tcp" {
+    if ep_uri.scheme() != "opc.tcp"
+        || !ep_uri.username().is_empty()
+        || ep_uri.password().is_some()
+        || ep_uri.fragment().is_some()
+        || ep_uri.query().is_some()
+    {
         return Err(DriverError::SessionError(
             "Server advertised an endpoint with a non-OPC UA scheme".into(),
         ));
@@ -171,7 +153,7 @@ fn configured_endpoint_url(advertised_url: &str, configured_url: &str) -> Driver
 }
 
 /// Read exact instance-bound material synchronously inside the admitted runtime poll.
-fn read_public_identity(
+pub(crate) fn read_public_identity(
     pki_dir: &Path,
     expected_sha256: Option<[u8; 32]>,
     budget: &ByteBudget,
@@ -392,24 +374,26 @@ pub struct OpcUaConnector {
     handle: Arc<OpcUaHandle>,
     transport_meter: Arc<dyn SouthwardTransportMeter>,
     pki_dir: PathBuf,
+    installation: InstallationRoot,
+    identity_dir: PathBuf,
+    _policy: Option<Prepared>,
     client_certificate_sha256: Option<[u8; 32]>,
     certificate_reads: Arc<Semaphore>,
     allocation_budget: ByteBudget,
 }
 
 impl OpcUaConnector {
-    fn build_client(
+    pub(crate) fn build_client(
         cfg: &OpcUaChannelConfig,
         pki_dir: &Path,
         budget: &ByteBudget,
     ) -> ClientBuilder {
-        let secure_channel = !matches!(cfg.security_mode, SecurityMode::None);
         ClientBuilder::new(pki_dir, budget.clone())
             .application_name(&cfg.application_name)
             .application_uri(&cfg.application_uri)
             .trust_server_certs(false)
             .verify_server_certs(true)
-            .create_sample_keypair(secure_channel)
+            .create_sample_keypair(false)
             .session_retry_limit(0)
             .max_pending_service_requests(cfg.max_pending_service_requests)
             .max_pending_publish_requests(cfg.max_pending_publish_requests)
@@ -418,7 +402,42 @@ impl OpcUaConnector {
             .keep_alive_interval(Duration::from_millis(cfg.keep_alive_interval as u64))
     }
 
-    fn materialize_client_certificate(
+    /// Use the stable client application key with the caller's own scoped trust directory.
+    pub(crate) fn session_client(
+        cfg: &OpcUaChannelConfig,
+        trust: &Path,
+        identity: &Path,
+        budget: &ByteBudget,
+        expected: Option<[u8; 32]>,
+        timeout: Option<Duration>,
+    ) -> DriverResult<Client> {
+        let mut builder = Self::build_client(cfg, trust, budget);
+        if let Some(limit) = timeout {
+            builder = builder.request_timeout(limit);
+        }
+        if expected.is_some() {
+            builder = builder
+                .certificate_path(identity.join("own/cert.der"))
+                .private_key_path(identity.join("private/private.pem"));
+        }
+        let client = builder.client().map_err(|_| {
+            DriverError::ConfigurationError("cannot construct the OPC UA client".into())
+        })?;
+        if let Some(digest) = expected {
+            let store = client.certificate_store().read();
+            let cert = store.read_own_cert().map_err(|_| {
+                DriverError::ConfigurationError("client application certificate unavailable".into())
+            })?;
+            if <[u8; 32]>::from(Sha256::digest(cert.as_der())) != digest {
+                return Err(DriverError::ConfigurationError(
+                    "local client certificate changed; review the new identity".into(),
+                ));
+            }
+        }
+        Ok(client)
+    }
+
+    pub(crate) fn materialize_client_certificate(
         cfg: &OpcUaChannelConfig,
         pki_dir: &Path,
         budget: &ByteBudget,
@@ -427,6 +446,7 @@ impl OpcUaConnector {
             return Ok(None);
         }
         let client = Self::build_client(cfg, pki_dir, budget)
+            .create_sample_keypair(cfg.client_certificate_sha256.is_none())
             .client()
             .map_err(|errors| {
                 DriverError::ConfigurationError(format!(
@@ -554,7 +574,16 @@ impl OpcUaConnector {
                 "OPC UA client certificate file differs from its parsed identity".into(),
             ));
         }
-        Ok(Some(Sha256::digest(on_disk.as_der()).into()))
+        let digest = <[u8; 32]>::from(Sha256::digest(on_disk.as_der()));
+        if cfg
+            .client_certificate_sha256
+            .is_some_and(|expected| <[u8; 32]>::from(expected) != digest)
+        {
+            return Err(DriverError::ConfigurationError(
+                "local client certificate differs from the accepted identity".into(),
+            ));
+        }
+        Ok(Some(digest))
     }
 
     async fn connect_once(
@@ -564,17 +593,22 @@ impl OpcUaConnector {
         SharedDecoded<UaSession>,
         SessionEventLoop<MeteredTcpConnector>,
     )> {
-        let client = Self::build_client(cfg, &self.pki_dir, &self.allocation_budget)
-            .client()
-            .map_err(|e| {
-                DriverError::SessionError(format!("OPC UA build client error: {:?}", e))
-            })?;
-
-        let identity: IdentityToken = cfg
-            .auth
-            .identity_token(DecodeScope::new(&self.allocation_budget))
-            .map_err(|e| DriverError::ConfigurationError(format!("OPC UA identity error: {e}")))?;
-
+        let client = {
+            let _lane = TRUST_PREPARATION
+                .acquire()
+                .await
+                .map_err(|_| DriverError::ServiceUnavailable)?;
+            task::block_in_place(|| {
+                Self::session_client(
+                    cfg,
+                    &self.pki_dir,
+                    &self.identity_dir,
+                    &self.allocation_budget,
+                    self.client_certificate_sha256,
+                    None,
+                )
+            })?
+        };
         let url = cfg.url.trim();
         let connect_timeout_ms = self.channel.connection_policy.connect_timeout_ms.max(1);
         let discovery_connector = MeteredTcpConnector::new(
@@ -595,8 +629,24 @@ impl OpcUaConnector {
 
         let desired_policy = UaSecurityPolicy::from(cfg.security_policy);
         let desired_mode: MessageSecurityMode = cfg.security_mode.into();
-        let selected = select_endpoint(endpoints, desired_policy, desired_mode, &identity, url)?;
+        let selected = select_endpoint(
+            endpoints,
+            desired_policy,
+            desired_mode,
+            cfg.auth,
+            url,
+            cfg.server_uri.as_deref(),
+        )?;
 
+        let identity = {
+            let _lane = TRUST_PREPARATION
+                .acquire()
+                .await
+                .map_err(|_| DriverError::ServiceUnavailable)?;
+            task::block_in_place(|| {
+                credential::load(&self.installation, cfg, &self.allocation_budget)
+            })?
+        };
         let connection_source = MeteredTcpConnectionSource {
             transport_meter: Arc::clone(&self.transport_meter),
             connect_timeout_ms,
@@ -627,6 +677,16 @@ impl NgConnector for OpcUaConnector {
         let channel = Arc::clone(&ctx.runtime_channel)
             .downcast_arc::<OpcUaChannel>()
             .map_err(|_| DriverError::ConfigurationError("Invalid OpcUaChannel".to_string()))?;
+        if Policy::required(&channel.config)
+            && ctx
+                .prepared
+                .as_ref()
+                .is_none_or(|material| !material.resources().accepts(channel.as_ref()))
+        {
+            return Err(DriverError::ConfigurationError(
+                "OPC UA identity material has not been verified for this channel".into(),
+            ));
+        }
         let trust_permit = TRUST_PREPARATION.acquire().await.map_err(|error| {
             DriverError::ExecutionError(format!("OPC UA trust preparation unavailable: {error}"))
         })?;
@@ -642,19 +702,24 @@ impl NgConnector for OpcUaConnector {
         }
         let allocation_budget =
             native_budget(&ctx.pending_ingress).map_err(|_| DriverError::DataAdmission)?;
-        let (pki_dir, client_certificate_sha256) = task::block_in_place(|| {
+        let (pki_dir, identity_dir, client_certificate_sha256) = task::block_in_place(|| {
             let pki_dir = trust::prepare(
                 &ctx.installation_root,
                 channel.id,
                 &channel.config,
                 DecodeScope::new(&allocation_budget),
             )?;
+            let identity = if channel.config.security_mode == SecurityMode::None {
+                pki_dir.clone()
+            } else {
+                trust::application(&ctx.installation_root, &channel.config)?
+            };
             let digest = Self::materialize_client_certificate(
                 &channel.config,
-                &pki_dir,
+                &identity,
                 &allocation_budget,
             )?;
-            Ok::<_, DriverError>((pki_dir, digest))
+            Ok::<_, DriverError>((pki_dir, identity, digest))
         })?;
         drop(trust_permit);
         let handle = Arc::new(OpcUaHandle::new(
@@ -668,10 +733,45 @@ impl NgConnector for OpcUaConnector {
             handle,
             transport_meter: ctx.transport_meter,
             pki_dir,
+            identity_dir,
+            installation: ctx.installation_root,
+            _policy: ctx.prepared,
             client_certificate_sha256,
             certificate_reads: Arc::new(Semaphore::new(MAX_PUBLIC_CERTIFICATE_READS)),
             allocation_budget,
         })
+    }
+
+    fn preparation_bytes(channel: &dyn RuntimeChannel) -> DriverResult<usize> {
+        let config = &channel
+            .downcast_ref::<OpcUaChannel>()
+            .ok_or_else(|| DriverError::ConfigurationError("missing OPC UA channel".into()))?
+            .config;
+        Ok(if Policy::required(config) {
+            credential::MATERIAL_BYTES
+        } else {
+            0
+        })
+    }
+    async fn prepare_configuration(
+        context: MaterialContext,
+    ) -> DriverResult<Option<Arc<dyn Resources>>> {
+        Policy::compile(context).await
+    }
+
+    fn commissioning_features() -> Features {
+        Features::OBSERVE
+            .with(Features::CONNECT)
+            .with(Features::SERVICES)
+            .with(Features::DIRECTORY)
+            .with(Features::METHODS)
+    }
+
+    fn prepare_isolated(
+        target: IsolatedTarget,
+        _: &commissioning::Context,
+    ) -> DriverResult<Arc<dyn commissioning::Session>> {
+        crate::commissioning::Station::prepare(target)
     }
 
     fn driver_capabilities() -> &'static [Definition] {
@@ -715,7 +815,11 @@ impl NgConnector for OpcUaConnector {
             .observe(async {
                 // No detached File::open/read worker can outlive this poll and its read permit.
                 task::block_in_place(|| {
-                    read_public_identity(&self.pki_dir, self.client_certificate_sha256, &allocation)
+                    read_public_identity(
+                        &self.identity_dir,
+                        self.client_certificate_sha256,
+                        &allocation,
+                    )
                 })
             })
             .await?;
@@ -770,10 +874,11 @@ mod endpoint_tests {
     use super::{configured_endpoint_url, read_public_identity, OpcUaConnector};
     use crate::{
         connector::ClientIdentity,
-        types::{OpcUaAuth, OpcUaChannelConfig, SecurityMode, SecurityPolicy},
+        types::{OpcUaChannelConfig, SecurityMode, SecurityPolicy},
     };
     use base64::{engine::general_purpose, Engine as _};
     use ng_gateway_runtime::admission::ByteBudget;
+    use ng_gateway_sdk::southward::opcua_client::Authentication;
     use opcua_client::{services::subscriptions::PublishLimits, transport::admission::RequestSend};
     use opcua_types::{admission::DecodeScope, ContextOwned, EndpointDescription};
     use std::{error::Error as StdError, fs, sync::Arc};
@@ -860,7 +965,9 @@ mod endpoint_tests {
             application_name: "Gateway channel 7".into(),
             application_uri: "urn:ng:opcua-client:channel-7".into(),
             url: "opc.tcp://127.0.0.1:4840".into(),
-            auth: OpcUaAuth::Anonymous,
+            server_uri: None,
+            client_certificate_sha256: None,
+            auth: Authentication::Anonymous,
             security_policy: SecurityPolicy::Basic256Sha256,
             security_mode: SecurityMode::SignAndEncrypt,
             trusted_server_certs: Vec::new(),
@@ -868,6 +975,10 @@ mod endpoint_tests {
             keep_alive_interval: 30_000,
             max_failed_keep_alive_count: 3,
             subscribe_batch_size: 10,
+            sampling_interval_ms: 500,
+            publishing_interval_ms: 500,
+            monitored_queue_size: 1,
+            discard_oldest: true,
             max_concurrent_reads: 4,
             max_pending_service_requests: RequestSend::DEFAULT_SERVICE_LIMIT,
             max_pending_publish_requests: PublishLimits::DEFAULT_MAX_PENDING_REQUESTS,

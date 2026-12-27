@@ -11,6 +11,7 @@ mod metadata;
 mod mqtt;
 pub(crate) mod payload;
 mod provision;
+mod readback;
 mod session;
 mod topics;
 mod types;

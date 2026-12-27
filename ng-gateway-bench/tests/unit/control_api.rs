@@ -15,7 +15,8 @@ async fn peer(responses: Vec<Value>) -> AnyhowResult<(String, JoinHandle<AnyhowR
     let base = format!("http://{}", listener.local_addr()?);
     let task = tokio::spawn(async move {
         let mut requests = Vec::new();
-        for response in responses {
+        let mut key = Value::Null;
+        for mut response in responses {
             let (stream, _) = listener.accept().await?;
             let mut stream = BufReader::new(stream);
             let mut request = String::new();
@@ -46,6 +47,14 @@ async fn peer(responses: Vec<Value>) -> AnyhowResult<(String, JoinHandle<AnyhowR
             } else {
                 serde_json::from_slice(&bytes)?
             };
+            if request.starts_with("POST /api/control/operations ") {
+                key = body["idempotency_key"].clone();
+            }
+            if response["data"]["operation_id"].is_string() {
+                response["data"]["idempotency_key"] = key.clone();
+            } else if response["data"]["operation"]["operation_id"].is_string() {
+                response["data"]["operation"]["idempotency_key"] = key.clone();
+            }
             requests.push((request, body));
             let bytes = serde_json::to_vec(&response)?;
             stream.get_mut().write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",bytes.len()).as_bytes()).await?;
@@ -61,7 +70,8 @@ fn envelope(data: Value) -> Value {
     json!({"code":0,"message":"ok","data":data})
 }
 fn operation(id: Uuid, state: ControlOperationState) -> Value {
-    json!({"operation_id":id,"state":state})
+    json!({"operation_id":id,"state":state,"channel_id":2,"device_id":8,"configuration_revision":"9007199254740993",
+        "target_snapshot":{"pointId":73,"deviceId":8}})
 }
 
 #[tokio::test]
@@ -84,7 +94,7 @@ async fn admission_is_followed_by_durable_query_and_outcomes_remain_distinct() -
         let api = ControlApi::login(&base, "fixture-user", "fixture-password").await?;
         let result = api
             .measure(
-                73,
+                "2/8/73@9007199254740993".parse()?,
                 &json!(1.25),
                 Duration::from_millis(100),
                 Duration::from_secs(1),
@@ -97,11 +107,18 @@ async fn admission_is_followed_by_durable_query_and_outcomes_remain_distinct() -
         assert!(result.admission.is_some());
         assert!(result.error.is_none());
         let requests = server.await??;
-        assert!(requests[1].0.starts_with("POST /api/point/write "));
-        assert_eq!(requests[1].1["pointId"], 73);
-        assert_eq!(requests[1].1["value"], 1.25);
+        assert!(requests[1].0.starts_with("POST /api/control/operations "));
+        assert_eq!(requests[1].1["target_id"], 73);
+        assert_eq!(requests[1].1["operation"], "point_write");
+        assert_eq!(requests[1].1["expected_channel_id"], 2);
+        assert_eq!(requests[1].1["expected_device_id"], 8);
         assert_eq!(
-            requests[1].1["idempotencyKey"],
+            requests[1].1["expected_configuration_revision"],
+            "9007199254740993"
+        );
+        assert_eq!(requests[1].1["input"], 1.25);
+        assert_eq!(
+            requests[1].1["idempotency_key"],
             result.idempotency_key.to_string()
         );
         assert!(requests[1].1.get("deviceId").is_none());
@@ -128,7 +145,7 @@ async fn pending_at_observation_deadline_is_not_service_acceptance() -> AnyhowRe
     };
     let result = api
         .measure(
-            73,
+            "2/8/73@9007199254740993".parse()?,
             &json!(true),
             Duration::from_millis(10),
             Duration::from_millis(40),
@@ -160,7 +177,7 @@ async fn reject_foreign_operation_results() -> AnyhowResult<()> {
     };
     let result = api
         .measure(
-            73,
+            "2/8/73@9007199254740993".parse()?,
             &json!(true),
             Duration::from_millis(10),
             Duration::from_secs(1),
@@ -171,5 +188,35 @@ async fn reject_foreign_operation_results() -> AnyhowResult<()> {
     assert_eq!(result.state, Some(ControlOperationState::Registered));
     assert!(result.error.is_some());
     server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_receipt_from_another_target_revision_cannot_confirm_this_request() -> AnyhowResult<()> {
+    let id = Uuid::new_v4();
+    let mut wrong = operation(id, ControlOperationState::ProtocolSucceeded);
+    wrong["configuration_revision"] = json!("9007199254740992");
+    let (base, server) = peer(vec![
+        envelope(operation(id, ControlOperationState::Registered)),
+        envelope(json!({"operation":wrong})),
+    ])
+    .await?;
+    let api = ControlApi {
+        client: Client::new(),
+        base,
+        token: "fixture".into(),
+    };
+    let result = api
+        .measure(
+            "2/8/73@9007199254740993".parse()?,
+            &json!(true),
+            Duration::from_millis(10),
+            Duration::from_secs(1),
+            Duration::from_millis(10),
+        )
+        .await;
+    assert!(result.admission.is_some() && !result.observed_outcome && result.error.is_some());
+    assert_eq!(result.state, Some(ControlOperationState::Registered));
+    assert_eq!(server.await??.len(), 2);
     Ok(())
 }

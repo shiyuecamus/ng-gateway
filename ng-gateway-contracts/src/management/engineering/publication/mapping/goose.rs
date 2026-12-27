@@ -38,7 +38,7 @@ pub struct Source<Text, Selection> {
 }
 
 /// One exact path axis, independently of any display text.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(untagged)]
 pub enum Step {
@@ -47,7 +47,7 @@ pub enum Step {
 }
 
 /// Bound scalar field within one ordered native source member.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Field {
@@ -56,7 +56,7 @@ pub struct Field {
 }
 
 /// Point selection and independent quality and time evidence.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Point<Kind> {
@@ -72,7 +72,7 @@ pub struct Point<Kind> {
 }
 
 /// Gateway display identity of a selected protocol domain.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Device {
@@ -81,7 +81,7 @@ pub struct Device {
 }
 
 /// Complete reviewed source group and point bindings.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[cfg_attr(
     test,
     derive(schemars::JsonSchema),

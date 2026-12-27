@@ -361,6 +361,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "aliasable"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "250f629c0161ad8107cf89319e990051fae62832fd343083bea452d93e2205fd"
+
+[[package]]
 name = "alloc-no-stdlib"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -729,6 +735,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -3911,7 +3918,6 @@ dependencies = [
  "async-trait",
  "bytes",
  "chrono",
- "dashmap",
  "futures",
  "futures-util",
  "ng-gateway-error",
@@ -3919,6 +3925,7 @@ dependencies = [
  "ng-gateway-sdk",
  "ng-gateway-southward-transport",
  "ng-proto-iec104",
+ "parking_lot",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -3946,6 +3953,7 @@ dependencies = [
  "ng-gateway-models",
  "ng-gateway-pki",
  "ng-gateway-sdk",
+ "ng-gateway-southward-transport",
  "ng-proto-iec61850",
  "nix 0.31.3",
  "pcap",
@@ -4017,6 +4025,7 @@ name = "ng-driver-opcua"
 version = "0.4.0-rc.1"
 dependencies = [
  "anyhow",
+ "arrayvec",
  "async-opcua-client",
  "async-opcua-core",
  "async-opcua-crypto",
@@ -4027,6 +4036,8 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "bytes",
+ "cap-fs-ext",
+ "cap-std",
  "chrono",
  "futures",
  "hex",
@@ -4034,11 +4045,14 @@ dependencies = [
  "ng-gateway-plugin-runtime",
  "ng-gateway-runtime",
  "ng-gateway-sdk",
+ "ng-gateway-southward-transport",
  "pem-rfc7468 1.0.0",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "serde_repr",
  "sha2 0.11.1",
+ "sync_wrapper",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -4318,13 +4332,14 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "url",
  "uuid",
  "validator",
 ]
 
 [[package]]
 name = "ng-gateway-error"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4344,13 +4359,14 @@ dependencies = [
 
 [[package]]
 name = "ng-gateway-models"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
  "chrono",
  "hex",
  "ng-gateway-error",
+ "percent-encoding",
  "serde",
  "serde_json",
  "serde_repr",
@@ -4443,7 +4459,7 @@ dependencies = [
 
 [[package]]
 name = "ng-gateway-plugin-wire"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4458,6 +4474,7 @@ dependencies = [
  "futures-util",
  "hex",
  "libc",
+ "ng-gateway-compression",
  "ng-gateway-domain",
  "ng-gateway-macros",
  "ng-gateway-models",
@@ -4477,6 +4494,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
+ "zstd 0.14.3",
 ]
 
 [[package]]
@@ -4497,7 +4515,7 @@ dependencies = [
 
 [[package]]
 name = "ng-gateway-sdk"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4542,7 +4560,9 @@ dependencies = [
 name = "ng-gateway-southward-transport"
 version = "0.4.0-rc.1"
 dependencies = [
+ "ng-gateway-models",
  "ng-gateway-sdk",
+ "socket2",
  "tokio",
  "tokio-util",
  "tracing",
@@ -4643,6 +4663,7 @@ dependencies = [
  "quick-xml",
  "reqwest",
  "rusqlite",
+ "rust_xlsxwriter",
  "rustix 1.1.6",
  "serde",
  "serde_json",
@@ -4734,6 +4755,7 @@ name = "ng-gateway-xtask"
 version = "0.4.0-rc.1"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "cap-fs-ext",
  "cap-std",
  "chrono",
@@ -4768,6 +4790,7 @@ name = "ng-plugin-kafka"
 version = "0.4.0-rc.1"
 dependencies = [
  "async-trait",
+ "bytes",
  "futures-util",
  "ng-gateway-northward-codec",
  "ng-gateway-plugin-runtime",
@@ -4785,6 +4808,7 @@ dependencies = [
 name = "ng-plugin-opcua-server"
 version = "0.4.0-rc.1"
 dependencies = [
+ "async-opcua-client",
  "async-opcua-core",
  "async-opcua-crypto",
  "async-opcua-nodes",
@@ -4859,6 +4883,7 @@ dependencies = [
  "ng-gateway-sdk",
  "openssl-probe",
  "rcgen",
+ "reqwest",
  "rumqttc-core-next",
  "rumqttc-v4-next",
  "rustls-native-certs",
@@ -5270,6 +5295,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "ouroboros"
+version = "0.18.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e0f050db9c44b97a94723127e6be766ac5c340c48f2c4bb3ffa11713744be59"
+dependencies = [
+ "aliasable",
+ "ouroboros_macro",
+ "static_assertions",
+]
+
+[[package]]
+name = "ouroboros_macro"
+version = "0.18.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c7028bdd3d43083f6d8d4d5187680d0d3560d54df4cc9d752005268b41e64d0"
+dependencies = [
+ "heck 0.4.1",
+ "proc-macro2",
+ "proc-macro2-diagnostics",
+ "quote",
+ "syn 2.0.117",
+]
+
+[[package]]
 name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5669,6 +5718,7 @@ dependencies = [
  "quote",
  "syn 2.0.117",
  "version_check",
+ "yansi",
 ]
 
 [[package]]
@@ -6370,6 +6420,7 @@ version = "0.100.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c44904ffb6c57b148ffcc8ce3011c28bc49b97e1a8343b2d632283cd566e1393"
 dependencies = [
+ "tempfile",
  "zip",
 ]
 
@@ -6687,6 +6738,7 @@ dependencies = [
  "itertools",
  "log",
  "mac_address",
+ "ouroboros",
  "pgvector",
  "rust_decimal",
  "sea-orm-arrow",
@@ -7425,6 +7477,12 @@ name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
+
+[[package]]
+name = "static_assertions"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "stringprep"
@@ -9243,6 +9301,12 @@ name = "xxhash-rust"
 version = "0.8.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fdd20c5420375476fbd4394763288da7eb0cc0b8c11deed431a91562af7335d3"
+
+[[package]]
+name = "yansi"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cfe53a6657fd280eaa890a3bc59152892ffa3e30101319d168b781ed6529b049"
 
 [[package]]
 name = "yasna"

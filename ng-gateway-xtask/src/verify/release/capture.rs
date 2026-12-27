@@ -1,5 +1,9 @@
 //! One Release invocation, with separate raw compile and test terminals.
-use super::{cargo, inputs::Inputs, source_hash, verify_sources};
+use super::{
+    cargo,
+    inputs::{Inputs, Origin},
+    source_hash, verify_sources,
+};
 use crate::{
     architecture::compiler_audit::receipts::{Audit, Driver},
     package::native::{ImageKind, Target},
@@ -44,6 +48,20 @@ pub(in crate::verify) enum Selection<'a> {
 }
 
 impl Selection<'_> {
+    /// Limit editable input sets to the three standalone diagnostics.
+    fn diagnostic_sources<'a>(&self, origin: &'a Origin) -> AnyhowResult<Option<&'a [String]>> {
+        match (origin, self) {
+            (Origin::Registered, _) => Ok(None),
+            (
+                Origin::Worktree { removed },
+                Self::Configuration | Self::Cases(Suite::Contracts | Suite::Schema, _, None),
+            ) => Ok(Some(removed)),
+            (Origin::Worktree { .. }, _) => {
+                anyhow::bail!("Local preflight cannot supply workspace or qualification builds")
+            }
+        }
+    }
+
     fn workspace(&self) -> bool {
         matches!(self, Self::Workspace)
     }
@@ -321,6 +339,7 @@ impl ReleaseSet {
         inputs: &Inputs,
         selection: Selection<'_>,
     ) -> AnyhowResult<Self> {
+        let diagnostic = selection.diagnostic_sources(&inputs.origin)?;
         let products = dir.join("artifacts");
         fs::create_dir(&products)?;
         let roots = CargoRoots::select(products, target.to_path_buf())?;
@@ -417,6 +436,9 @@ impl ReleaseSet {
             "source_bindings_sha256":inputs.identity["source_bindings_sha256"],"verification_inputs_sha256":inputs.identity["verification_inputs_sha256"],
             "feature_selection":if selection.all_features(){"all-features"}else{"default"},"command":row["argv"],
             "cargo_events_sha256":digest(&path)?,"executables_sha256":programs,"native_images_sha256":{}});
+        if let Some(removed) = diagnostic {
+            manifest["worktree_only"] = json!({"deleted":removed});
+        }
         if let Selection::Cases(suite, registered, Some(_)) = selection {
             let name = match suite {
                 Suite::Collection => "collection",
@@ -468,10 +490,7 @@ impl ReleaseSet {
             manifest["native_cargo_events_sha256"] = native["native_cargo_events_sha256"].take();
             manifest["native_sdk"] = native["native_sdk"].take();
         }
-        ensure!(
-            Inputs::capture(root, run)? == *inputs,
-            "Release inputs changed during compilation"
-        );
+        inputs.recheck(root, run)?;
         let receipt = dir.join("build-receipt.json");
         receipts::terminal(&receipt, &manifest)?;
         let mut identity = json!({"receipt_sha256":digest(&receipt)?,
@@ -524,6 +543,35 @@ impl ReleaseSet {
                     && digest(path)? == *hash,
                 "Release executable changed: {name}"
             );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editable_cases_are_not_workspace_or_native_system_inputs() -> AnyhowResult<()> {
+        let local = Origin::Worktree {
+            removed: vec!["removed.rs".into()],
+        };
+        let selection = Selection::Cases(Suite::Contracts, &[], None);
+        assert_eq!(
+            selection
+                .diagnostic_sources(&local)?
+                .context("No local identity")?,
+            ["removed.rs"]
+        );
+        for forbidden in [
+            Selection::Workspace,
+            Selection::Cases(Suite::Foundation, &[], None),
+            Selection::Cases(Suite::Collection, &[], None),
+            Selection::Cases(Suite::Lifecycle, &[], None),
+        ] {
+            assert!(forbidden.diagnostic_sources(&local).is_err());
+            assert!(forbidden.diagnostic_sources(&Origin::Registered)?.is_none());
         }
         Ok(())
     }

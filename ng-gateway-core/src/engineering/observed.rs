@@ -18,32 +18,37 @@ fn decode_archive<'a>(
     maximum: usize,
 ) -> Result<(Archive<'a, AssetSource, CapturedDeclarations>, usize), EngineeringError> {
     metadata.validate()?;
-    let AssetSource::Mms {
-        channel_id,
-        configuration_revision,
-        declarations,
-        ..
-    } = metadata
-    else {
-        return Err(EngineeringError::Integrity(
-            "observed archive lacks captured provenance",
-        ));
-    };
     let remaining = mms_replay::archive_scratch(maximum, original.len()).map_err(replay_error)?;
     let archive: Archive<'_, AssetSource, CapturedDeclarations> = serde_json::from_slice(original)
         .map_err(|_| EngineeringError::Integrity("invalid captured source archive"))?;
-    archive
-        .declarations
-        .validate(*channel_id, *configuration_revision)
-        .map_err(|_| {
-            EngineeringError::Integrity("captured documentary snapshot identity is invalid")
-        })?;
-    if CapturedDeclarationProvenance::try_from(DeclarationFacts(&archive.declarations))?
-        != *declarations
-    {
-        return Err(EngineeringError::Integrity(
-            "captured documentary snapshot digest differs from provenance",
-        ));
+    match metadata {
+        AssetSource::DraftMms { .. }
+            if matches!(&archive.declarations, CapturedDeclarations::Unrecorded {}) => {}
+        AssetSource::Mms {
+            channel_id,
+            configuration_revision,
+            declarations,
+            ..
+        } => {
+            archive
+                .declarations
+                .validate(*channel_id, *configuration_revision)
+                .map_err(|_| {
+                    EngineeringError::Integrity("captured documentary snapshot identity is invalid")
+                })?;
+            if CapturedDeclarationProvenance::try_from(DeclarationFacts(&archive.declarations))?
+                != *declarations
+            {
+                return Err(EngineeringError::Integrity(
+                    "captured documentary snapshot digest differs from provenance",
+                ));
+            }
+        }
+        _ => {
+            return Err(EngineeringError::Integrity(
+                "observed archive lacks matching capture authority",
+            ))
+        }
     }
     if archive.source != *metadata || archive.records.len() > 65536 {
         return Err(EngineeringError::Integrity(
@@ -68,11 +73,16 @@ pub(super) fn compile(
     maximum: usize,
 ) -> Result<Model, EngineeringError> {
     metadata.validate()?;
-    let AssetSource::Mms {
+    let (AssetSource::DraftMms {
         configuration_epoch,
         association_epoch,
         ..
-    } = metadata
+    }
+    | AssetSource::Mms {
+        configuration_epoch,
+        association_epoch,
+        ..
+    }) = metadata
     else {
         return Err(EngineeringError::Integrity(
             "observed archive lacks captured provenance",
@@ -459,7 +469,8 @@ mod tests {
                     desired_revision: "1".into(),
                     base_revision: None,
                     source_digest: AssetDigest::from([2; 32]),
-                    preview_digest: AssetDigest::from([3; 32]),
+                    preview_digest:
+                        ng_gateway_domain::domain::commissioning::publication::ReviewDigest([3; 32]),
                     published_by: "user:1".into(),
                     created_at: Utc::now(),
                 },

@@ -1,7 +1,7 @@
-//! Production commit validation with real workbook bytes and real domain converters.
+//! Production workbook review validation with real workbook bytes and real domain converters.
 //! No Gateway, authority, collection, Session or native-bus path is started here.
 
-use super::{super::device::fixture, validate_for_commit};
+use super::{super::device::fixture, validate_for_review};
 use http_test::TestRequest;
 use sea_orm::sqlx;
 use tokio::time;
@@ -183,14 +183,14 @@ fn invalid_last_row_rejects_the_whole_workbook_and_a_corrected_retry_maps_every_
             assert_eq!(preview_rows.len(), 1, "{entity}/{locale}");
             assert!(!errors.is_empty());
             assert!(errors.iter().all(|error| error.row == 3));
-            let error = match validate_for_commit(
+            let error = match validate_for_review(
                 &bad.template,
                 bad.rows,
                 locale,
                 &TemplateReadLimits::default(),
                 &mut || Ok(()),
             ) {
-                Ok(_) => return Err("invalid workbook produced a commit batch".into()),
+                Ok(_) => return Err("invalid workbook produced a review batch".into()),
                 Err(error) => error,
             };
             assert!(matches!(error, WebError::UnprocessableEntity(_)));
@@ -200,16 +200,17 @@ fn invalid_last_row_rejects_the_whole_workbook_and_a_corrected_retry_maps_every_
             assert!(message.contains("row 3, field"), "{message}");
 
             let good = parsed(entity, locale, false)?;
-            let (rows, errors, warnings) = validate_for_commit(
+            let validated = validate_for_review(
                 &good.template,
                 good.rows,
                 locale,
                 &TemplateReadLimits::default(),
                 &mut || Ok(()),
             )?;
+            let rows = validated.rows;
             assert_eq!(rows.len(), 2);
-            assert!(errors.is_empty());
-            assert_eq!(warnings, 0);
+            assert!(validated.errors.is_empty());
+            assert_eq!(validated.summary.warn, 0);
             let context = RowMappingContext {
                 entity_id: 37,
                 driver_type: "import-fixture".into(),
@@ -751,7 +752,7 @@ fn original_four_preview_routes_and_whole_batch_guard_refuse_invalid_optional_ce
                         &Default::default(),
                         || Ok(()),
                     )?;
-                    let batch = validate_for_commit(
+                    let batch = validate_for_review(
                         &parsed.template,
                         parsed.rows,
                         locale,
@@ -761,9 +762,9 @@ fn original_four_preview_routes_and_whole_batch_guard_refuse_invalid_optional_ce
                     if invalid > 0 {
                         assert!(matches!(batch, Err(WebError::UnprocessableEntity(_))));
                     } else {
-                        let (rows, errors, _) = batch?;
-                        assert_eq!(rows.len(), 2);
-                        assert!(errors.is_empty());
+                        let validated = batch?;
+                        assert_eq!(validated.rows.len(), 2);
+                        assert!(validated.errors.is_empty());
                     }
                 }
             }
@@ -795,13 +796,14 @@ fn original_point_and_action_model_converters_keep_affine_fields_and_exact_any_v
                 &Default::default(),
                 || Ok(()),
             )?;
-            let (rows, _, _) = validate_for_commit(
+            let rows = validate_for_review(
                 &parsed.template,
                 parsed.rows,
                 locale,
                 &Default::default(),
                 &mut || Ok(()),
-            )?;
+            )?
+            .rows;
             let context = RowMappingContext {
                 entity_id: 37,
                 driver_type: "import-fixture".into(),

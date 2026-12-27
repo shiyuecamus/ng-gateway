@@ -158,3 +158,38 @@ pub(super) fn write(
     }
     Ok(())
 }
+
+/// Named Method arguments are distinct from per-parameter write bindings.
+pub(super) fn action_target(generator: &mut SchemaGenerator) -> Schema {
+    let scalar = generator.subschema_for::<DataTypeCode>();
+    let argument = json!({"type":"object","additionalProperties":false,
+        "required":["name","type_id","data_type","value_rank","dimensions","optional"],
+        "properties":{"name":{"type":"string"},"type_id":{"type":"string"},"data_type":{"anyOf":[scalar,{"type":"null"}]},
+        "value_rank":{"type":"integer"},"dimensions":{"type":"array","items":{"type":"integer","minimum":0}},"optional":{"type":"boolean"}}});
+    let definition = json!({"oneOf":[
+        {"type":"object","additionalProperties":false,"required":["kind","data_type"],
+            "properties":{"kind":{"const":"scalar"},"data_type":scalar}},
+        {"type":"object","additionalProperties":false,"required":["kind","literals"],
+            "properties":{"kind":{"const":"enumeration"},"literals":{"type":"array","items":{"type":"object","additionalProperties":false,
+            "required":["name","value"],"properties":{"name":{"type":"string"},"value":{"type":"integer"}}}}}},
+        {"type":"object","additionalProperties":false,"required":["kind","encoding_id","optional_fields","fields"],
+            "properties":{"kind":{"const":"structure"},"encoding_id":{"type":"string"},"optional_fields":{"type":"boolean"},
+                "fields":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["field","max_string_length"],
+                    "properties":{"field":argument,"max_string_length":{"type":"integer","minimum":0}}}}}}
+    ]});
+    let dependency = json!({"type":"object","additionalProperties":false,"required":["type_id","base_type_id","name","definition"],
+        "properties":{"type_id":{"type":"string"},"base_type_id":{"type":"string"},"name":{"type":"string"},"definition":definition}});
+    let default_input = json!({"type":"object","additionalProperties":false,"required":["name","value"],
+        "properties":{"name":{"type":"string"},"value":generator.subschema_for::<JsonValue>()}});
+    json_schema!({"oneOf":[
+        {"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"const":"parameters"}}},
+        {"type":"object","additionalProperties":false,"required":["kind","signature","effect","output_limit"],
+        "properties":{"kind":{"const":"opcua_method"},"output_limit":{"type":"integer","minimum":1},
+            "effect":{"oneOf":[{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"const":"authority"}}},
+            {"type":"object","additionalProperties":false,"required":["kind","nodes"],"properties":{"kind":{"const":"nodes"},"nodes":{"type":"array","items":{"type":"string"},"minItems":1,"uniqueItems":true}}}]},
+            "signature":{"type":"object","additionalProperties":false,"required":["server_uri","object_id","method_id","declaration","inputs","outputs","types","defaults"],
+               "properties":{"server_uri":{"type":"string"},"object_id":{"type":"string"},"method_id":{"type":"string"},"declaration":{"type":"string"},
+                "types":{"type":"array","items":dependency},"defaults":{"type":"array","items":default_input},"inputs":{"type":"array","items":argument},"outputs":{"type":"array","items":argument}}}
+        }}
+    ]})
+}

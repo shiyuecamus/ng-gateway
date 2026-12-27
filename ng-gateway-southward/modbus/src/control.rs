@@ -26,6 +26,11 @@ pub(crate) fn resolve(
     word_order: Endianness,
 ) -> DriverResult<ControlBinding> {
     let (device, plans) = match request {
+        ControlBindingRequest::Method { .. } => {
+            return Err(DriverError::CapabilityNotSupported {
+                capability_id: "control.method".into(),
+            })
+        }
         ControlBindingRequest::Point {
             device,
             point,

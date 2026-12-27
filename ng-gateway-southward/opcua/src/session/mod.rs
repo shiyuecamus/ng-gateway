@@ -234,7 +234,10 @@ impl Session for OpcUaSession {
 }
 
 /// Validate the product URI profile before publishing under the original identity and deadline.
-async fn load_namespace_map(session: &UaSession, deadline: Instant) -> Result<(), DriverError> {
+pub(crate) async fn load_namespace_map(
+    session: &UaSession,
+    deadline: Instant,
+) -> Result<(), DriverError> {
     let identity = session.server_session().ok_or_else(|| {
         DriverError::SessionError("OPC UA namespace admission has no live identity".into())
     })?;

@@ -33,7 +33,9 @@ async fn publish(
         desired_revision: desired_revision.to_string(),
         base_revision: base_revision.map(|revision| revision.to_string()),
         source_digest,
-        preview_digest: AssetDigest::from([3; 32]),
+        preview_digest: ng_gateway_domain::domain::commissioning::publication::ReviewDigest(
+            [3; 32],
+        ),
         published_by: "user:1".into(),
         created_at: Utc::now(),
     };
@@ -52,7 +54,9 @@ async fn insert_sqlite_valid_but_undecodable_date(
         desired_revision: "1".into(),
         base_revision: None,
         source_digest,
-        preview_digest: AssetDigest::from([4; 32]),
+        preview_digest: ng_gateway_domain::domain::commissioning::publication::ReviewDigest(
+            [4; 32],
+        ),
         published_by: "user:1".into(),
         created_at: Utc::now(),
     };
@@ -65,14 +69,13 @@ async fn seed_publication(
     record: &EngineeringPublicationRecord,
     created_at: Value,
 ) -> TestResult {
-    let request_json = "{}";
     let contract_json = "null";
     let published_by = record.published_by.as_str();
     // Exactly the existing insert() charge with no contract documents/dependencies.
-    let charged = request_json
+    let charged = "{}"
         .len()
         .checked_add(contract_json.len())
-        .and_then(|bytes| bytes.checked_add(published_by.len()))
+        .and_then(|size| size.checked_add(published_by.len()))
         .and_then(|bytes| bytes.checked_add(512))
         .and_then(|bytes| i64::try_from(bytes).ok())
         .ok_or_else(|| IoError::other("publication fixture charge overflow"))?;
@@ -80,6 +83,13 @@ async fn seed_publication(
     let maximum_bytes = i64::try_from(settings.max_publication_bytes)?;
     let maximum_count = i64::try_from(settings.max_publications)?;
     let transaction = db.begin().await?;
+    let worksheet = ng_gateway_test_support::sqlite_rows::seal_worksheet(
+        &transaction,
+        record.source_digest,
+        "{}",
+    )
+    .await?
+    .to_string();
     let capacity = transaction
         .execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
@@ -93,7 +103,7 @@ async fn seed_publication(
     let inserted = transaction
         .execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
-            "INSERT INTO engineering_publication(channel_id,desired_revision,base_revision,source_digest,preview_digest,published_by,request_json,contract_json,charged_bytes,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO engineering_publication(channel_id,desired_revision,base_revision,source_digest,preview_digest,published_by,worksheet_id,contract_json,charged_bytes,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
             vec![
                 record.channel_id.into(),
                 record.desired_revision.parse::<i64>()?.into(),
@@ -101,7 +111,7 @@ async fn seed_publication(
                 record.source_digest.to_string().into(),
                 record.preview_digest.to_string().into(),
                 published_by.into(),
-                request_json.into(),
+                worksheet.into(),
                 contract_json.into(),
                 charged.into(),
                 created_at,

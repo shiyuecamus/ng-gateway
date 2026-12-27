@@ -1,4 +1,7 @@
-use super::{ItemModificationSnapshot, ItemProperties, PreparedItemModification};
+use super::{
+    acknowledgements::PublishLease, ItemModificationSnapshot, ItemProperties,
+    PreparedItemModification,
+};
 use crate::callback::SubscriptionCallback;
 use opcua_types::admission::{buffer::StagedVec, cloning::AdmittedClone, DecodeScope, Decoded};
 use opcua_types::session::SessionAuthenticationToken;
@@ -2467,33 +2470,18 @@ impl Session {
     /// Send a publish request, returning `true` if the session should send a new request
     /// immediately.
     pub(crate) async fn publish(&self) -> Result<bool, Error> {
-        self.subscription_state.lock().ensure_available()?;
         let deadline = Instant::now()
             .checked_add(self.publish_timeout)
             .ok_or(StatusCode::BadTimeout)?;
-        let snapshot = { self.subscription_state.lock().acknowledgements.snapshot()? };
-        let acks = snapshot.request_values()?;
+        let lease = PublishLease::reserve(&self.subscription_state)?;
+        let acks = lease.snapshot.request_values()?;
         // Pending records remain in their owner if this observer is cancelled or the request fails.
         let response = Publish::new(self)
             .acks(acks)
             .deadline(deadline)
             .send(&self.channel)
             .await?;
-        let dispatch = {
-            let mut state = self.subscription_state.lock();
-            state.ensure_available()?;
-            state
-                .acknowledgements
-                .commit(&snapshot, response.results.as_deref().unwrap_or(&[]))?;
-            state.prepare_notification(
-                response.subscription_id,
-                &response.notification_message,
-                response
-                    .available_sequence_numbers
-                    .as_deref()
-                    .unwrap_or(&[]),
-            )?
-        };
+        let dispatch = lease.complete(&response)?;
         if let Some(dispatch) = dispatch {
             dispatch.dispatch(&response.notification_message);
         }

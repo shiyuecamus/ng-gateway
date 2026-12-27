@@ -11,8 +11,9 @@ name = "ng-gateway-xtask"
 path = "src/main.rs"
 
 [dependencies]
+base64 = "=0.23.1"
 hex = { workspace = true }
-chrono = { workspace = true }
+chrono = { workspace = true, features = ["serde"] }
 anyhow = "1.0.104"
 cap-fs-ext = { workspace = true }
 cap-std = { workspace = true }

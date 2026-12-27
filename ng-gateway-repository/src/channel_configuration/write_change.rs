@@ -6,15 +6,22 @@ use super::{
     ChannelConfigurationRepository, SqliteChannelConfiguration,
 };
 use crate::{
-    auth_identity::AuthIdentityRepository,
-    configuration_change::{self, load_channels, ChannelTopology, ConfigurationMutation},
+    commissioning::{self, edits},
+    configuration_change::{
+        self,
+        history::{self, Archive, Revision},
+        ChannelTopology, ConfigurationMutation,
+    },
     control_authority::ControlAuthorityRepository,
     persistence::{begin_writer, channel::Model},
     writer::{WriteAdmission, WriteClass, WriteCommand, WriteCommit},
 };
 use async_trait::async_trait;
 use ng_gateway_domain::{
-    domain::{configuration::ConfigurationChange, control::ControlCapacity},
+    domain::{
+        configuration::{edit::Approved, ConfigurationChange},
+        control::ControlCapacity,
+    },
     error::{
         storage::{StorageError, WriterError},
         NGError, NGResult,
@@ -24,7 +31,7 @@ use ng_gateway_domain::{
         channel_restoration::PendingRevision,
         configuration_write::{
             CommittedConfiguration, ConfigurationCommitAuthority, ConfigurationRuntime,
-            ConfigurationWrite, ConfigurationWriter,
+            ConfigurationWrite, ConfigurationWriter, EditPhase, Evaluation,
         },
         topology::ChannelInput,
     },
@@ -51,14 +58,6 @@ impl ConfigurationWriter for SqliteChannelConfiguration {
         related: &BTreeSet<i32>,
     ) -> NGResult<BTreeMap<i32, ChannelInput>> {
         let read = self.db.begin().await.map_err(StorageError::database)?;
-        if let ConfigurationChange::CreateChannel(creation) = change {
-            AuthIdentityRepository::validate_session(
-                &read,
-                creation.authority.session,
-                creation.authority.policy_revision,
-            )
-            .await?;
-        }
         let mut channels = BTreeMap::new();
         for id in related {
             channels.insert(*id, ChannelTopology::channel(&read, *id).await?);
@@ -66,7 +65,6 @@ impl ConfigurationWriter for SqliteChannelConfiguration {
         read.commit().await.map_err(StorageError::database)?;
         match change {
             ConfigurationChange::CreateChannel(value) => {
-                let value = &value.channel;
                 channels.insert(
                     0,
                     Model {
@@ -86,13 +84,7 @@ impl ConfigurationWriter for SqliteChannelConfiguration {
                 let row = channels.get_mut(&value.id).ok_or_else(|| {
                     NGError::ConfigurationError("update channel is absent".into())
                 })?;
-                row.driver_id = value.driver_id;
-                row.name.clone_from(&value.name);
-                row.collection_type = value.collection_type.into();
-                row.period = value.period;
-                row.report_type = value.report_type.into();
-                row.connection_policy = serde_json::to_value(&value.connection_policy)?;
-                row.driver_config.clone_from(&value.driver_config);
+                row.project_update(value)?;
             }
             ConfigurationChange::DeleteChannel(id) => {
                 channels.remove(id);
@@ -105,13 +97,14 @@ impl ConfigurationWriter for SqliteChannelConfiguration {
             .collect())
     }
 
-    async fn commit(
+    async fn evaluate(
         &self,
         input: ConfigurationWrite<'_>,
         runtime: &mut dyn ConfigurationRuntime,
-    ) -> NGResult<CommittedConfiguration> {
+    ) -> NGResult<Evaluation> {
         let ConfigurationWrite {
             change,
+            phase,
             original_channels,
             control_capacity,
             receiving,
@@ -143,20 +136,30 @@ impl ConfigurationWriter for SqliteChannelConfiguration {
             .checked_mul(2)
             .and_then(|n| n.checked_add(candidate_nodes))
             .ok_or(WriterError::TooLarge)?;
-        let bytes = payload
+        let mut bytes = payload
             .bytes
             .checked_add(proof_bytes)
             .ok_or(WriterError::TooLarge)?;
         if bytes > self.writer.application_byte_limit() {
             return Err(WriterError::TooLarge.into());
         }
-        let credit = self.writer.retain_input(
-            proof_bytes
-                .checked_add(payload.bytes.saturating_sub(receiving.bytes()))
-                .ok_or(WriterError::TooLarge)?,
-        )?;
+        phase.basis().validate(&change)?;
+        if phase.basis().channels.keys().ne(original_channels.iter()) {
+            return Err(NGError::ConfigurationConflict(
+                "edit scope no longer matches the opened channels".into(),
+            ));
+        }
+        let source = match &phase {
+            EditPhase::Propose { budget, .. } => budget,
+            EditPhase::Confirm(approved) => approved.storage.budget(),
+        };
+        let mut credit = source
+            .reserve(proof_bytes + 4096)
+            .ok_or(WriterError::Capacity)?;
         let mut work = payload.work.checked_add(1).ok_or(WriterError::TooLarge)?;
-        let ids = TopologyIds::reserve(&self.writer, &change, authority.request.deadline()).await?;
+        let read = self.db.begin().await.map_err(StorageError::database)?;
+        commissioning::authorize(&read, phase.authority()).await?;
+        let ids = TopologyIds::projected(&read, &change).await?;
         let created = if matches!(change, ConfigurationChange::CreateChannel(_)) {
             let mut reserved = ids;
             let id = reserved.take(Table::Channel)?;
@@ -165,22 +168,33 @@ impl ConfigurationWriter for SqliteChannelConfiguration {
         } else {
             None
         };
-        let read = self.db.begin().await.map_err(StorageError::database)?;
-        let prior = load_channels(&read, original_channels).await?;
+        // Capture the admitted row graph and its proof in one ordered keyset pass.
+        // A stale editor must not force decoding an entire 100k-point configuration.
         let mut before = BTreeMap::new();
-        // The digest streams at most one bounded SQLite page. Its CPU work is metered
-        // per row or per KiB, whichever dominates, independently of queue-retained bytes.
-        let byte_limit = maximum_work.saturating_mul(1024);
-        for topology in &prior {
-            let id = topology.channel.id;
+        let mut prior = Vec::with_capacity(original_channels.len());
+        for (&id, &expected) in &phase.basis().channels {
+            authority.check()?;
             let state = ChannelConfigurationRepository::get(&read, id)
                 .await?
                 .ok_or_else(|| {
                     NGError::ConfigurationConflict("configuration revision disappeared".into())
                 })?;
-            let (digest, scanned, rows) = topology.fingerprint(byte_limit)?;
+            if state.desired_revision != i64::from(expected) {
+                return Err(NGError::ConfigurationConflict(
+                    "a newer channel revision is installed; reopen the editor".into(),
+                ));
+            }
+            let remaining = maximum_work
+                .checked_sub(work)
+                .ok_or(WriterError::TooLarge)?;
+            let mut staged =
+                ChannelTopology::stage_snapshot(&read, id, source, remaining, || authority.check())
+                    .await?;
+            if !credit.merge(&mut staged.storage) {
+                return Err(WriterError::Capacity.into());
+            }
             work = work
-                .checked_add(rows.max(scanned.div_ceil(1024)))
+                .checked_add(staged.work)
                 .filter(|n| *n <= maximum_work)
                 .ok_or(WriterError::TooLarge)?;
             before.insert(
@@ -189,22 +203,136 @@ impl ConfigurationWriter for SqliteChannelConfiguration {
                     state
                         .desired_revision_value()
                         .map_err(StorageError::database)?,
-                    digest,
+                    staged.fingerprint,
                 ),
             );
+            prior.push(staged.topology);
         }
+        let snapshot = edits::Snapshot::read(
+            &read,
+            phase.basis(),
+            &prior,
+            self.writer.application_byte_limit(),
+            &mut credit,
+        )
+        .await?;
+        work = work
+            .checked_add(snapshot.links.work)
+            .filter(|n| *n <= maximum_work)
+            .ok_or(WriterError::TooLarge)?;
+        let byte_limit = maximum_work.saturating_mul(1024);
+        let mut driver_ids = prior
+            .iter()
+            .map(|c| c.channel.driver_id)
+            .collect::<BTreeSet<_>>();
+        match &change {
+            ConfigurationChange::CreateChannel(new) => {
+                driver_ids.insert(new.driver_id);
+            }
+            ConfigurationChange::UpdateChannel(edited) => {
+                driver_ids.insert(edited.driver_id);
+            }
+            _ => {}
+        }
+        let tracked = history::drivers(&read, driver_ids).await?;
         read.commit().await.map_err(StorageError::database)?;
+        let mut history = BTreeMap::new();
         let draft = Draft::from(prior).apply(&change, ids)?;
-        let mut after = BTreeMap::new();
+        let evaluated = snapshot.evaluate(
+            phase.basis(),
+            &change,
+            edits::Projected {
+                channels: &draft,
+                tracked: &tracked,
+                ids,
+                byte_limit: self.writer.application_byte_limit(),
+                work_limit: maximum_work
+                    .checked_sub(work)
+                    .ok_or(WriterError::TooLarge)?,
+                credit: &mut credit,
+            },
+            runtime,
+        )?;
+        work = work
+            .checked_add(evaluated.work)
+            .filter(|v| *v <= maximum_work)
+            .ok_or(WriterError::TooLarge)?;
+        for targets in evaluated.enrollment.values() {
+            bytes = bytes
+                .checked_add(targets.retained())
+                .filter(|v| *v <= self.writer.application_byte_limit())
+                .ok_or(WriterError::TooLarge)?;
+        }
+        let materialized = match &change {
+            ConfigurationChange::UpdateChannel(edit) if !edit.retained_driver_fields.is_empty() => {
+                let [one] = draft.as_slice() else {
+                    return Err(NGError::ConfigurationConflict(
+                        "channel edit changed scope".into(),
+                    ));
+                };
+                if one.channel.id != edit.id || one.channel.driver_id != edit.driver_id {
+                    return Err(NGError::ConfigurationConflict(
+                        "channel edit changed driver".into(),
+                    ));
+                }
+                let config = &one.channel.driver_config;
+                let (held, visited) =
+                    json_bound::owned_value_bound(config, maximum_work.saturating_sub(work))
+                        .map_err(|_| WriterError::TooLarge)?;
+                bytes = bytes
+                    .checked_add(held)
+                    .filter(|n| *n <= self.writer.application_byte_limit())
+                    .ok_or(WriterError::TooLarge)?;
+                work = work
+                    .checked_add(visited)
+                    .filter(|n| *n <= maximum_work)
+                    .ok_or(WriterError::TooLarge)?;
+                // Only the confirmation carries an additional owned copy to the
+                // writer. A preview still checks the identical transaction cost.
+                if matches!(phase, EditPhase::Confirm(_)) {
+                    if !credit.grow(held) {
+                        return Err(WriterError::Capacity.into());
+                    }
+                    Some(ResolvedDriver {
+                        channel: edit.id,
+                        driver: edit.driver_id,
+                        config: config.clone(),
+                    })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
         let preparation: NGResult<()> = (|| {
             for topology in draft {
                 let id = topology.channel.id;
-                let (fingerprint, bytes, rows) = topology.fingerprint(byte_limit)?;
-                work = work
-                    .checked_add(rows.max(bytes.div_ceil(1024)))
-                    .filter(|n| *n <= maximum_work)
-                    .ok_or(WriterError::TooLarge)?;
-                after.insert(id, fingerprint);
+                if let Some(&protocol) = tracked.get(&topology.channel.driver_id) {
+                    let maximum = self.writer.application_byte_limit();
+                    let archived = Revision::<(), ()> {
+                        topology: &topology,
+                        origins: &[],
+                        grants: &[],
+                    }
+                    .encode(
+                        protocol,
+                        &mut credit,
+                        maximum.saturating_sub(bytes),
+                        phase.authority().deadline,
+                    )?;
+                    work = work
+                        .checked_add(archived.bytes().div_ceil(1024) + 1)
+                        .filter(|v| *v <= maximum_work)
+                        .ok_or(WriterError::TooLarge)?;
+                    bytes = bytes
+                        .checked_add(archived.bytes() + 128)
+                        .filter(|v| *v <= maximum)
+                        .ok_or(WriterError::TooLarge)?;
+                    if !credit.grow(128) {
+                        return Err(WriterError::Capacity.into());
+                    }
+                    history.insert(id, archived);
+                }
                 runtime.validate(topology.into(), created == Some(id))?;
             }
             runtime.before_commit()
@@ -213,6 +341,35 @@ impl ConfigurationWriter for SqliteChannelConfiguration {
             runtime.discard_validation();
             return Err(error);
         }
+        let approval = match phase {
+            EditPhase::Propose {
+                authority,
+                basis,
+                limits,
+                ..
+            } => {
+                runtime.discard_validation();
+                let history_bytes = evaluated.history_bytes(&history)?;
+                let proposal = edits::Proposal {
+                    history_bytes,
+                    access: authority,
+                    basis,
+                    command: change,
+                    limits,
+                    credit,
+                    result: evaluated,
+                    work,
+                };
+                return proposal
+                    .submit(&self.writer)
+                    .await
+                    .map(Evaluation::Reviewed);
+            }
+            EditPhase::Confirm(approval) => {
+                evaluated.check(&approval)?;
+                approval
+            }
+        };
         let admission = WriteAdmission {
             class: WriteClass::Application,
             bytes,
@@ -224,13 +381,17 @@ impl ConfigurationWriter for SqliteChannelConfiguration {
             .submit(admission, || {
                 Ok(CommitChange {
                     change,
+                    materialized,
+                    approval,
                     original_channels: original_channels.clone(),
                     receiving: receiving.clone(),
                     control_capacity: *control_capacity,
                     ids,
                     before,
-                    after,
+                    after: evaluated.fingerprints,
+                    enrollment: evaluated.enrollment,
                     byte_limit,
+                    history,
                     authority,
                     _credit: credit,
                 })
@@ -242,20 +403,32 @@ impl ConfigurationWriter for SqliteChannelConfiguration {
         {
             runtime.discard_validation();
         }
-        result
+        result.map(Evaluation::Committed)
     }
+}
+
+/// Filled from the validated projection. The exact requested split is retained
+/// independently until the writer has authenticated the stored preview.
+struct ResolvedDriver {
+    channel: i32,
+    driver: i32,
+    config: Value,
 }
 
 /// Commit only the immutable candidate accepted by the original configuration owner.
 struct CommitChange {
+    approval: Box<Approved>,
     change: ConfigurationChange,
+    materialized: Option<ResolvedDriver>,
     original_channels: BTreeSet<i32>,
     control_capacity: ControlCapacity,
     receiving: Shared<DataLease>,
     ids: TopologyIds,
     before: BTreeMap<i32, (u64, [u8; 32])>,
     after: BTreeMap<i32, [u8; 32]>,
+    enrollment: BTreeMap<i32, edits::impact::Enrollment>,
     byte_limit: usize,
+    history: BTreeMap<i32, Archive>,
     authority: ConfigurationCommitAuthority,
     _credit: ByteLease,
 }
@@ -279,28 +452,25 @@ impl WriteCommand for CommitChange {
 impl CommitChange {
     async fn stage(self, transaction: &DatabaseTransaction) -> NGResult<CommittedConfiguration> {
         let Self {
-            change,
+            mut change,
+            materialized,
+            approval,
             original_channels,
             control_capacity,
             receiving,
             ids,
             before,
             after,
+            enrollment,
             byte_limit,
+            mut history,
             authority,
             _credit,
         } = self;
         let original_channels = &original_channels;
         let receiving = &receiving;
         let control_capacity = &control_capacity;
-        if let ConfigurationChange::CreateChannel(creation) = &change {
-            AuthIdentityRepository::validate_session(
-                transaction,
-                creation.authority.session,
-                creation.authority.policy_revision,
-            )
-            .await?;
-        }
+        edits::guard(transaction, &approval, &change, ids, byte_limit).await?;
         // The SQLite fence also covers other aliases of the same physical routes.
         let routes = ControlAuthorityRepository::guard_configuration_channels(
             transaction,
@@ -309,13 +479,6 @@ impl CommitChange {
         )
         .await
         .map_err(|error| error.into_received_configuration_error(receiving))?;
-        if ConfigurationMutation::affected_channels(&change, transaction).await?
-            != *original_channels
-        {
-            return Err(NGError::ConfigurationConflict(
-                "ownership changed before the transaction snapshot".into(),
-            ));
-        }
         let removed_routes =
             ConfigurationMutation::removed_route_devices(&change, transaction).await?;
         ControlAuthorityRepository::remove_routes(
@@ -347,6 +510,22 @@ impl CommitChange {
                     "configuration was changed during validation".into(),
                 ));
             }
+        }
+        if let Some(resolved) = materialized {
+            let ConfigurationChange::UpdateChannel(edit) = &mut change else {
+                return Err(NGError::ConfigurationConflict(
+                    "channel command changed".into(),
+                ));
+            };
+            if (edit.id, edit.driver_id) != (resolved.channel, resolved.driver)
+                || edit.retained_driver_fields.is_empty()
+            {
+                return Err(NGError::ConfigurationConflict(
+                    "driver field resolution changed".into(),
+                ));
+            }
+            edit.driver_config = resolved.config;
+            edit.retained_driver_fields.clear();
         }
         let mutation = ConfigurationMutation::stage(change, transaction, ids).await?;
         ControlAuthorityRepository::invalidate_changed_configuration_routes(
@@ -401,11 +580,33 @@ impl CommitChange {
                     .desired_revision_value()
                     .map_err(StorageError::database)?
             };
+            if let Some(archive) = history.remove(&channel_id) {
+                let fingerprint = *after.get(&channel_id).ok_or_else(|| {
+                    NGError::ConfigurationConflict("missing version fingerprint".into())
+                })?;
+                archive
+                    .seal(
+                        transaction,
+                        channel_id,
+                        i64::try_from(revision)?,
+                        fingerprint,
+                        None,
+                    )
+                    .await?;
+            }
             revisions.push(PendingRevision {
                 channel_id,
                 revision,
             });
         }
+        edits::finish(
+            transaction,
+            &approval,
+            &after,
+            &mutation.deleted_channels,
+            enrollment,
+        )
+        .await?;
         authority.check()?;
         Ok(CommittedConfiguration {
             revisions,

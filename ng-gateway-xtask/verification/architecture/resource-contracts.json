@@ -1,7 +1,7 @@
 {
   "suite": "foundation",
   "schema_version": 3,
-  "cargo_lock_sha256": "7ccb7213e05bf142b4d74ef610058de4e716cc9c2312fec44f914015a80d4c4c",
+  "cargo_lock_sha256": "f34471cea20a446eed81cd24aa8f3abf824c3c06e73cabdc762ef7308577bf91",
   "sites": [
     {
       "file": "ng-gateway-core/src/northward/extension/mod.rs",
@@ -20,13 +20,13 @@
       "source_sha256": {
         "ng-gateway-core/src/northward/extension/mod.rs": "aa4a96cedd7ea3371a5fd28850a31a823a199439ca03445ed77ef3228c190f6d",
         "ng-gateway-core/src/northward/extension/capacity.rs": "9f468e7e0ec093d1c3db4d8ff7f60e61d7dd2d1b0e68704b571840458021e234",
-        "ng-gateway-domain/src/settings.rs": "bd170360f84b314d9583447c65f430a48b7a7a6e45079d267ebcabe9f4d43bac",
+        "ng-gateway-domain/src/settings.rs": "b864b42d726b7ef519b97a7a1113287e299bd270f5e3bd8549ba649e7543e7c3",
         "ng-gateway-core/tests/unit/northward/extension/mod.rs": "61224e76ad45f6b390818e092aae8e6461fc1098ca64bf1e2152a088324d6f35",
         "ng-gateway-repository/src/app_ext.rs": "bc84142681d1a92e8c561d1f604d59609191805544b872923efef795643dbaa9",
         "ng-gateway-repository/src/writer/mod.rs": "4e6c7c5770c4e6edfad629f94a3a80255066de4788a4783be29a64892d80694b",
         "ng-gateway-repository/src/writer/queue.rs": "a8ca9b4bcda64a664987d7ea4d2774b22cb9ab315f39f680e8f456b61e4abb58",
         "ng-gateway-repository/tests/unit/writer.rs": "6bc0ab8340e35db4cd90681f1bbdfd857a009e8440de7ab7231c099ac5f90fb6",
-        "ng-gateway-xtask/src/verify/cases/foundation.rs": "7f259e01e27245aa8ee400a9c98506959019c09fcf627d4ced4374669bff970e"
+        "ng-gateway-xtask/src/verify/cases/foundation.rs": "f838824f001de4c80f9b2ba4a386bd3f840fe99486c8a3e5c571655bbbfad714"
       },
       "behavior_cases": [
         "queued-and-started-sql-retirement",
@@ -36,8 +36,8 @@
     {
       "file": "ng-gateway-core/src/southward/state/mod.rs",
       "span": {
-        "start": 5307,
-        "end": 5356
+        "start": 7639,
+        "end": 7688
       },
       "callee": "southward::observations::ObservationQueue::new",
       "owner": "southward::state::ChannelStateStore",
@@ -53,18 +53,63 @@
         "observation-queue-retirement"
       ],
       "source_sha256": {
-        "ng-gateway-core/Cargo.toml": "e5fc55f56fe1751dbd68fe179d0418720bbc8692910a660f9c97ab0608d2d150",
-        "ng-gateway-core/src/lib.rs": "baf59bc602cb2b0ea29881856407790e2dc8461b888c6587e5206244b3e9dadf",
+        "ng-gateway-core/Cargo.toml": "a13fe3278a428ca1d9a812771b577c5337ce25acd7bfaf0911868225846f52d6",
+        "ng-gateway-core/src/lib.rs": "5ac4f542d14e8e88cfc4b4b1e55e9210068fd001b58aff21af2206a9dccef2cb",
         "ng-gateway-core/src/southward/observations.rs": "45a04d1caa68ff22334daf2fd1b25a24f95bd4ce2b2f77fb97e93cbfc7975f36",
-        "ng-gateway-core/src/southward/state/mod.rs": "c3fabecf59915d3c9efb5694aa3c661a5a6d44a7216e486ed7beff6563b46716",
-        "ng-gateway-core/src/southward/state/slots.rs": "7dce1c954efff452524a12938843c74ac6d1f9ff28d8b8972b3b35d84c331363",
-        "ng-gateway-core/tests/unit/southward/ingress/collection_publication.rs": "9edeed4a3332bf2c6c4ebb8586dc22796e6932d3c9bcf5955e1ea4b5c67b03ff",
-        "ng-gateway-core/tests/unit/southward/ingress/mod.rs": "12cd6fa23b5b0d532f3301e1ae0ac3955053567920641ba8662d4d6ab4fc3efe",
+        "ng-gateway-core/src/southward/state/mod.rs": "c2d335064e23281b752160e76519624a3de2cf957e04e25ff4496bb4ca8200d1",
+        "ng-gateway-core/src/southward/state/slots.rs": "19a2f93e0c197170cead3a313e85529ab37d38f105db7b7e793c78712f17f9d7",
+        "ng-gateway-core/tests/unit/southward/ingress/collection_publication.rs": "1ee3210b7219491ebb84148f32dfeaebf33707cad60067e3232be14444deda92",
+        "ng-gateway-core/tests/unit/southward/ingress/mod.rs": "2571b1868ddfcada973c25e634d43a35ad1084973c86ddc2d687bfb60e27c253",
         "ng-gateway-runtime/src/admission/mod.rs": "7b0bfcb8ede24b06c45242392493291d08b20a5c1005152a66da362c4f9fc5c0",
-        "ng-gateway-runtime/src/allocation/mod.rs": "7ce6f9f672cdeb670eb0756abe8e9504350c357e1b3c18fbd74de8f7726193a2",
+        "ng-gateway-runtime/src/allocation/mod.rs": "503a5f69d26cfe50a0ddeba5446a65b4dd1a9cc8b785cada8bb390fbbe890cc5",
         "ng-gateway-runtime/src/allocation/mutable.rs": "162e18e1e713c023be653013cebbd943e7c3c9d524b5afd72c28780d616bf93c",
-        "ng-gateway-xtask/src/verify/cases/foundation.rs": "7f259e01e27245aa8ee400a9c98506959019c09fcf627d4ced4374669bff970e"
+        "ng-gateway-xtask/src/verify/cases/foundation.rs": "f838824f001de4c80f9b2ba4a386bd3f840fe99486c8a3e5c571655bbbfad714"
       }
+    },
+    {
+      "file": "ng-gateway-core/src/commissioning/mailbox/mod.rs",
+      "span": {
+        "start": 2493,
+        "end": 2513
+      },
+      "callee": "sync::mpsc::bounded::channel",
+      "owner": "commissioning::mailbox::Writers",
+      "count_limit": "Each admitted worker owns one temporary command slot or up to 2048 pages of 1 to 128 committed observations. At most 8 further pages are being consumed. An output inbox of 128 exists only with subscribed applications.",
+      "byte_limit": "The task or verification ByteBudget covers channel state, blocks, permits and payloads. A page has one Shared header, a bounded vector and additional credits for all pinned sample data. The encoded copy uses the separate worker serialization reserve.",
+      "reserve": "Writers::open admits the backing before mpsc construction. Reserve a permit and page bytes before publishing the first row. The single writer appends only by try_lock on a still-attached tail and reserves every additional variable payload first.",
+      "release": "Each endpoint retires the Tokio handle before releasing its backing. The consumer detaches each page exactly once before encoding. A detached producer handle keeps only the admitted empty header. Rows and delivery credits retire with their final owners.",
+      "cancellation": "No waiting sends or unpublished partial pages. The producer records every failed capture and keeps acquisition independent. A coalesced wake reports monotone loss during the window. No data depends on receiving a wakeup to drain.",
+      "drain": "Revocation stops commands before temporary session close. Disarm the single writer under its commit lock, close both inboxes, drain outstanding permits and account unpersisted rows against the terminal gap counter before sealing.",
+      "source_sha256": {
+        "ng-gateway-core/src/commissioning/mailbox/mod.rs": "d5354aed912b438902b21685c445ee440ff86e8099815b5673efd8b4de26916c",
+        "ng-gateway-core/tests/unit/commissioning_mailbox.rs": "bf846e2acb88cd2062d9ad0ed115f540721a38368d6b89bb3b41e40878a6c86c",
+        "ng-gateway-xtask/src/verify/cases/foundation.rs": "f838824f001de4c80f9b2ba4a386bd3f840fe99486c8a3e5c571655bbbfad714",
+        "ng-gateway-core/Cargo.toml": "a13fe3278a428ca1d9a812771b577c5337ce25acd7bfaf0911868225846f52d6",
+        "ng-gateway-core/src/lib.rs": "5ac4f542d14e8e88cfc4b4b1e55e9210068fd001b58aff21af2206a9dccef2cb",
+        "ng-gateway-core/src/commissioning/mod.rs": "4a37b5ad307e5551eaf8a5ba9b291e4671ba12f561f9418587e7221266a7cc63",
+        "ng-gateway-core/src/commissioning/task.rs": "c51a83e6a01c9329cc8dac892aedac0c1c8842b12f5fe309ee3976e7dd1daa1a",
+        "ng-gateway-core/src/commissioning/verification/mod.rs": "1e67f0a750086604b7c844d346a998dd8899b470a66274c637a5d61b21c97f5e",
+        "ng-gateway-core/src/commissioning/verification/capture.rs": "e838659b027580755bf829f11c37ba506f6062e518b5a66f1180d15acbe1be85",
+        "ng-gateway-core/src/commissioning/verification/output/mod.rs": "e96a923c970f37712c3241c91c1824252c88687bf8d137b140156fb2856683ee",
+        "ng-gateway-core/tests/unit/commissioning_capture.rs": "7527f9949b1e7f614707c179bb69bbde62fd38fc465a13c491752fd25ea63bf1",
+        "ng-gateway-core/tests/unit/southward/ingress/collection_publication.rs": "1ee3210b7219491ebb84148f32dfeaebf33707cad60067e3232be14444deda92",
+        "ng-gateway-runtime/src/admission/mod.rs": "7b0bfcb8ede24b06c45242392493291d08b20a5c1005152a66da362c4f9fc5c0",
+        "ng-gateway-runtime/src/allocation/mod.rs": "503a5f69d26cfe50a0ddeba5446a65b4dd1a9cc8b785cada8bb390fbbe890cc5",
+        "third-party/tokio/src/sync/notify.rs": "7903a5d0e9b266cbb31e9e0b7386956e248831a30ea92ca1656a3682e4de6dbe",
+        "third-party/tokio/src/sync/mpsc/mod.rs": "455441acb6e0fadf2ba5599d8459bd5eabe823aae8a84782cc0056fb1053f5dc",
+        "third-party/tokio/src/sync/mpsc/block.rs": "6a07388633ac63408ea5078d48473650e298d4768872d0eeb5fcd6b3ed1a81fc",
+        "third-party/tokio/src/sync/mpsc/list.rs": "1c0ca232d15fe6bc3d71f631b3706d8ed5fab08079891b52b94dd247e0925db3",
+        "third-party/tokio/src/sync/mpsc/bounded.rs": "f229ccaa6711bffb17d8021dade6405d17595d5f64dac2f03107c05a4cc381f2",
+        "third-party/tokio/src/sync/mpsc/chan.rs": "cbc283b9f4a824e33ec3b137b155dd7044ce296596685070c1acb306a1660542"
+      },
+      "behavior_cases": [
+        "command-mailbox-retirement",
+        "confirmation-mailbox-drain",
+        "commissioning-mailbox-admission",
+        "verification-first-qualified",
+        "verification-burst-and-isolated-samples",
+        "verification-evidence-overload"
+      ]
     }
   ]
 }

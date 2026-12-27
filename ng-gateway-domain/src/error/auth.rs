@@ -17,8 +17,8 @@ pub enum AuthError {
     /// This session is restricted to completing credential bootstrap.
     #[error("password change is required")]
     PasswordChangeRequired,
-    /// The enabled identity no longer has permission for the requested operation.
-    #[error("authorization has been revoked")]
+    /// The current operation is forbidden. No prior authorization is implied.
+    #[error("permission denied")]
     Forbidden,
     /// A mutation cannot lock out the last configured administrator.
     #[error("at least one enabled administrator with a changed password must remain")]

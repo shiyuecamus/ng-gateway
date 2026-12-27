@@ -171,9 +171,10 @@ pub mod services {
     //! Note that these let you pass a session manually, in this case you are responsible for
     //! passing a valid session matching the secure channel.
 
+    pub mod method;
     pub mod write;
     pub use super::session::{
-        ActivateSession, AddNodes, AddReferences, Browse, BrowseNext, Call, Cancel, CloseSession,
+        ActivateSession, AddNodes, AddReferences, Browse, BrowseNext, Cancel, CloseSession,
         CreateMonitoredItems, CreateSession, CreateSubscription, DeleteMonitoredItems, DeleteNodes,
         DeleteReferences, DeleteSubscriptions, HistoryRead, HistoryUpdate, ModifyMonitoredItems,
         ModifySubscription, Publish, Read, RegisterNodes, Republish, SetMonitoringMode,

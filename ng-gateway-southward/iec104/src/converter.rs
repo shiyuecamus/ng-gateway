@@ -5,9 +5,10 @@
 //! and MUST NOT perform any network or blocking I/O.
 
 use super::types::{
-    ControlMode, Iec104Action, Iec104Channel, Iec104ChannelConfig, Iec104Device, Iec104Parameter,
-    Iec104Point,
+    CommandTarget, Iec104Action, Iec104Channel, Iec104ChannelConfig, Iec104Device, Iec104Parameter,
+    Iec104Point, Monitoring,
 };
+use ng_gateway_models::commissioning::binding::{ControlMode, Information, StationPoint};
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     southward::{
@@ -66,18 +67,73 @@ impl SouthwardModelConverter for Iec104Converter {
     }
 
     fn convert_runtime_point(&self, point: PointModel) -> DriverResult<Arc<dyn RuntimePoint>> {
-        let driver_config = point.driver_config;
-        let ioa = checked_ioa(&driver_config)?;
-        let type_id = checked_type_id(&driver_config)?;
-        let writable_command =
-            matches!(point.access_mode, AccessMode::Write | AccessMode::ReadWrite)
-                && Iec104Parameter::COMMAND_TYPES.contains(&type_id);
-        if !Iec104Point::MONITORING_TYPES.contains(&type_id) && !writable_command {
-            return Err(DriverError::ConfigurationError(format!(
-                "IEC104 point typeId {} has no monitoring projection or permitted write entry",
-                u8::from(type_id)
-            )));
-        }
+        let signal = StationPoint::try_from(&point.driver_config)
+            .map_err(|error| DriverError::ConfigurationError(error.to_string()))?;
+        let (read, command) =
+            match (point.access_mode, signal) {
+                (
+                    AccessMode::Read,
+                    StationPoint::Monitor {
+                        read,
+                        command: None,
+                    },
+                ) => (Some(read), None),
+                (
+                    AccessMode::ReadWrite,
+                    StationPoint::Monitor {
+                        read,
+                        command: Some(write),
+                    },
+                ) => (Some(read), Some(write)),
+                (AccessMode::Write, StationPoint::Write(write)) => (None, Some(write)),
+                _ => return Err(DriverError::ConfigurationError(
+                    "IEC104 access requires matching monitoring and explicit command coordinates"
+                        .into(),
+                )),
+            };
+        let read = if let Some(address) = read {
+            let (ioa, kind) = coordinate(address)?;
+            if !Iec104Point::MONITORING_TYPES.contains(&kind) {
+                return Err(DriverError::ConfigurationError(
+                    "a readable point requires a monitoring TypeID".into(),
+                ));
+            }
+            if command.is_some()
+                && matches!(
+                    kind,
+                    TypeId::M_IT_NA_1 | TypeId::M_IT_TA_1 | TypeId::M_IT_TB_1
+                )
+            {
+                return Err(DriverError::ConfigurationError(
+                    "integrated totals cannot be set as process commands".into(),
+                ));
+            }
+            Some(Monitoring {
+                ioa,
+                type_id: u8::from(kind),
+            })
+        } else {
+            None
+        };
+        let write = if let Some(target) = command {
+            let (address, control_mode) = target.parts();
+            let (ioa, kind) = coordinate(address)?;
+            if !Iec104Parameter::COMMAND_TYPES.contains(&kind)
+                || matches!(kind, TypeId::C_BO_NA_1 | TypeId::C_BO_TA_1)
+                    && control_mode == ControlMode::SelectBeforeOperate
+            {
+                return Err(DriverError::ConfigurationError(
+                    "unsupported process command or selection mode".into(),
+                ));
+            }
+            Some(CommandTarget {
+                ioa,
+                type_id: u8::from(kind),
+                control_mode,
+            })
+        } else {
+            None
+        };
         Ok(Arc::new(Iec104Point {
             id: point.id,
             device_id: point.device_id,
@@ -90,13 +146,8 @@ impl SouthwardModelConverter for Iec104Converter {
             min_value: point.min_value,
             max_value: point.max_value,
             transform: point.transform,
-            ioa,
-            type_id: u8::from(type_id),
-            control_mode: driver_config
-                .get("controlMode")
-                .map(ControlMode::try_from)
-                .transpose()?
-                .unwrap_or_default(),
+            read,
+            write,
         }))
     }
 
@@ -128,7 +179,8 @@ impl SouthwardModelConverter for Iec104Converter {
                     control_mode: driver_config
                         .get("controlMode")
                         .map(ControlMode::try_from)
-                        .transpose()?
+                        .transpose()
+                        .map_err(|e| DriverError::ConfigurationError(e.to_string()))?
                         .unwrap_or_default(),
                 })
             })
@@ -144,6 +196,14 @@ impl SouthwardModelConverter for Iec104Converter {
                 .collect(),
         }))
     }
+}
+
+fn coordinate(address: Information) -> DriverResult<(Address, TypeId)> {
+    let (ioa, kind) = address.parts();
+    let ioa = Address::try_from(ioa).map_err(|e| DriverError::ConfigurationError(e.to_string()))?;
+    let kind =
+        TypeId::try_from(kind).map_err(|e| DriverError::ConfigurationError(e.to_string()))?;
+    Ok((ioa, kind))
 }
 
 /// Preserve the independently bounded common address without truncating input.
@@ -278,7 +338,7 @@ mod runtime_type_admission_tests {
     };
     use std::{collections::BTreeSet, error::Error};
 
-    /// Exercise the real converter over the complete octet domain and every access mode.
+    /// Check both independent octet domains. No monitoring TypeID or IOA supplies a command.
     #[test]
     fn point_type_admission_preserves_monitoring_and_explicit_writable_commands(
     ) -> Result<(), Box<dyn Error>> {
@@ -286,9 +346,17 @@ mod runtime_type_admission_tests {
         let commands: BTreeSet<u8> = (45..=51).chain(58..=64).collect();
         let converter = Iec104Converter;
         for access_mode in [AccessMode::Read, AccessMode::Write, AccessMode::ReadWrite] {
-            let mut accepted = 0;
+            let mut accepted = BTreeSet::new();
             for type_id in 0..=u8::MAX {
-                let model = PointModel {
+                let control = serde_json::json!({"ioa":131081,"typeId":if access_mode==AccessMode::Write{type_id}else{48},"controlMode":"direct"});
+                let driver_config = match access_mode {
+                    AccessMode::Read => serde_json::json!({"ioa":65543,"typeId":type_id}),
+                    AccessMode::ReadWrite => {
+                        serde_json::json!({"ioa":65543,"typeId":type_id,"write":control})
+                    }
+                    AccessMode::Write => serde_json::json!({"write":control}),
+                };
+                let point = PointModel {
                     id: 1,
                     device_id: 2,
                     name: "admission".into(),
@@ -300,35 +368,53 @@ mod runtime_type_admission_tests {
                     min_value: None,
                     max_value: None,
                     transform: Transform::default(),
-                    driver_config: serde_json::json!({"ioa":65543,"typeId":type_id}),
+                    driver_config,
                 };
-                let permitted = monitoring.contains(&type_id)
-                    || (access_mode != AccessMode::Read && commands.contains(&type_id));
-                match converter.convert_runtime_point(model) {
-                    Ok(point) => {
-                        assert!(permitted, "unsupported {type_id} with {access_mode:?}");
-                        let point = point
+                if access_mode != AccessMode::Read {
+                    let mut implicit = point.clone();
+                    implicit.driver_config = serde_json::json!({"ioa":65543,"typeId":type_id});
+                    assert!(matches!(
+                        converter.convert_runtime_point(implicit),
+                        Err(DriverError::ConfigurationError(_))
+                    ));
+                }
+                match converter.convert_runtime_point(point) {
+                    Ok(projected) => {
+                        let item = projected
                             .downcast_ref::<Iec104Point>()
-                            .ok_or("converted point type changed")?;
-                        assert_eq!(point.type_id, type_id);
-                        assert_eq!(point.ioa, Address::from([7, 0, 1]));
-                        accepted += 1;
+                            .ok_or("invalid point projection")?;
+                        assert_eq!(item.read.is_some(), access_mode != AccessMode::Write);
+                        assert_eq!(item.write.is_some(), access_mode != AccessMode::Read);
+                        if let Some(read) = item.read {
+                            assert_eq!(read.type_id, type_id);
+                            assert_eq!(read.ioa, Address::from([7, 0, 1]));
+                        }
+                        if let Some(write) = item.write {
+                            assert_eq!(
+                                write.type_id,
+                                if access_mode == AccessMode::Write {
+                                    type_id
+                                } else {
+                                    48
+                                }
+                            );
+                            assert_eq!(write.ioa, Address::from([9, 0, 2]));
+                        }
+                        accepted.insert(type_id);
                     }
-                    Err(DriverError::ConfigurationError(_)) => assert!(
-                        !permitted,
-                        "supported {type_id} with {access_mode:?} rejected"
-                    ),
+                    Err(DriverError::ConfigurationError(_)) => {}
                     Err(error) => return Err(error.into()),
                 }
             }
-            assert_eq!(
-                accepted,
-                if access_mode == AccessMode::Read {
-                    25
-                } else {
-                    39
-                }
-            );
+            let expected = match access_mode {
+                AccessMode::Read => monitoring.clone(),
+                AccessMode::Write => commands.clone(),
+                AccessMode::ReadWrite => monitoring
+                    .difference(&BTreeSet::from([15, 16, 37]))
+                    .copied()
+                    .collect(),
+            };
+            assert_eq!(accepted, expected);
         }
         Ok(())
     }
@@ -342,6 +428,7 @@ mod runtime_type_admission_tests {
         let mut accepted = 0;
         for type_id in 0..=u8::MAX {
             let model = ActionModel {
+                target: ng_gateway_models::control::method::ActionTarget::Parameters,
                 id: 1,
                 device_id: 2,
                 name: "admission".into(),

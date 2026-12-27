@@ -1,4 +1,4 @@
-//! Management inputs for immutable engineering assets and live observations.
+//! Management inputs for immutable engineering assets and offline comparisons.
 
 #[cfg(test)]
 use schemars::{Schema, SchemaGenerator};
@@ -46,22 +46,6 @@ pub struct AssetPreviewQuery {
     pub limit: Option<usize>,
 }
 
-/// Select a live association and exact MMS domains for a capture.
-#[derive(Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
-pub struct CaptureRequest<Revision> {
-    /// Installed channel that owns the requested association.
-    pub channel_id: i32,
-    /// Positive installed revision verified by the original capture owner.
-    #[cfg_attr(test, schemars(schema_with = "revision_schema"))]
-    pub configuration_revision: Revision,
-    /// Explicit MMS domains to observe.
-    #[serde(deserialize_with = "capture_domains")]
-    #[cfg_attr(test, schemars(schema_with = "domains_schema"))]
-    pub domains: Vec<String>,
-}
-
 #[cfg(test)]
 pub(super) fn revision_schema(_: &mut SchemaGenerator) -> Schema {
     schemars::json_schema!({
@@ -72,7 +56,7 @@ pub(super) fn revision_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 #[cfg(test)]
-pub(super) fn domains_schema(_: &mut SchemaGenerator) -> Schema {
+pub(crate) fn domains_schema(_: &mut SchemaGenerator) -> Schema {
     schemars::json_schema!({
         "type": "array",
         "minItems": 1,
@@ -81,7 +65,7 @@ pub(super) fn domains_schema(_: &mut SchemaGenerator) -> Schema {
     })
 }
 
-pub(super) fn capture_domains<'de, D: Deserializer<'de>>(
+pub(crate) fn capture_domains<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<String>, D::Error> {
     struct Domains;

@@ -10,7 +10,7 @@ use mms::{
 };
 use ng_gateway_models::{
     change::{NullablePatch, Patch},
-    control::binding::PhysicalAuthorityId,
+    control::{binding::PhysicalAuthorityId, method::ActionTarget},
     value::data_type::DataType,
 };
 use ng_gateway_sdk::{
@@ -31,7 +31,7 @@ use ng_gateway_sdk::{
 use publication::{
     PublicationAcquisition as PublicationPublicationAcquisition,
     PublicationChannel as PublicationPublicationChannel, PublicationRequest,
-    PublicationTarget as PublicationPublicationTarget, PublishRequest,
+    PublicationTarget as PublicationPublicationTarget,
 };
 use std::{
     alloc::Layout,
@@ -48,7 +48,7 @@ use ng_gateway_contracts::management::{
         ChannelConnectionPolicyRequest, ChannelCreateRequest, ChannelPeriod, ChannelUpdateRequest,
     },
     connection::DecimalU64,
-    control::{ControlCancelRequest, ControlReconcileRequest},
+    control::{ControlCancelRequest, ControlKind, ControlReconcileRequest, SubmitControl},
     device::{DeviceCreateRequest, DeviceUpdateRequest},
     engineering::{
         browse::location::{BrowseLocation, BrowseRequest},
@@ -57,7 +57,6 @@ use ng_gateway_contracts::management::{
             mapping::{goose, mms},
             request as publication,
         },
-        request::CaptureRequest,
     },
     identity::{AuthLoginRequest, AuthPasswordRequest, AuthTicketEndpoint, AuthTicketRequest},
     network::request::{
@@ -88,7 +87,6 @@ use ng_gateway_domain::{
             Step as EngineeringGoosePublicationStep, Tag, TrafficDomain,
         },
         net_debug::{HttpMethod, HttpRequest, PingMode, PingRequest, TcpConnectRequest},
-        point::WritePointPayload,
         resource_alarm::{QuotaAlarmAction, QuotaAlarmRuleEdit},
         resource_quota::{
             app_configuration::AppConfigurationQuotaPatch,
@@ -513,11 +511,41 @@ decode_json_object!(RolePermission, true, {
     F2 / operation: String => "operation", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
 });
 
+impl Decode for ActionTarget {
+    fn decode<'de, D: Deserializer<'de>>(
+        scope: &mut Scope,
+        deserializer: D,
+    ) -> Result<Self, D::Error> {
+        let input = <&RawValue>::deserialize(deserializer)?;
+        let len = input.get().len();
+        if len > 131072 {
+            return Err(D::Error::custom(
+                "action target exceeds the configured limit",
+            ));
+        }
+        let peak = len.saturating_mul(32).saturating_add(512);
+        scope.reserve::<D::Error>(peak)?;
+        let target: Self = serde_json::from_str(input.get())
+            .map_err(|_| D::Error::custom("invalid action target"))?;
+        let retained = target.retained_bytes();
+        scope.release::<D::Error>(
+            peak.checked_sub(retained)
+                .ok_or_else(|| D::Error::custom("target reservation exceeded"))?,
+        )?;
+        Ok(target)
+    }
+    fn copy_value(&self, scope: &mut Scope) -> Result<Self, Failure> {
+        scope.reserve::<Failure>(self.retained_bytes())?;
+        Ok(self.clone())
+    }
+}
+
 decode_json_object!(ActionCreateRequest, true, {
     F0 / device_id: i32 => "device_id", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
     F1 / name: String => "name", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
     F2 / command: String => "command", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
     F3 / inputs: Vec<ActionParameter> => "inputs", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
+    F4 / target: ActionTarget => "target", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
 });
 
 decode_json_object!(ActionUpdateRequest, true, {
@@ -526,6 +554,7 @@ decode_json_object!(ActionUpdateRequest, true, {
     F2 / name: String => "name", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
     F3 / command: String => "command", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
     F4 / inputs: Vec<ActionParameter> => "inputs", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
+    F5 / target: ActionTarget => "target", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
 });
 
 decode_json_object!(ChangeAppStatus, false, {
@@ -605,6 +634,7 @@ decode_json_object!(ChannelUpdateRequest, true, {
     F5 / report_type: i16 => "report_type", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
     F6 / connection_policy: ChannelConnectionPolicyRequest => "connection_policy", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
     F7 / driver_config: Value => "driver_config", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
+    F8 / retained_driver_fields: Vec<String> => "retained_driver_fields", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
 });
 
 decode_json_object!(BatchDeleteRequest, true, {
@@ -853,14 +883,6 @@ decode_json_object!(BrowseInput, true, {
     F2 / limit: usize => "limit", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
 });
 
-type CaptureBody = CaptureRequest<ConfigurationRevision>;
-
-decode_json_object!(CaptureBody, true, {
-    F0 / channel_id: i32 => "channel_id", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
-    F1 / configuration_revision: ConfigurationRevision => "configuration_revision", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
-    F2 / domains: Vec<String> => "domains", domains, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
-});
-
 type CompareSelection = AssetSelection<AssetDigest>;
 type CompareInput = ComparisonRequest<AssetDigest, ComparisonStatus>;
 
@@ -985,7 +1007,12 @@ impl Decode for MappingPurpose {
             raw,
             scope.depth,
             "kind",
-            &[("read", 0), ("parameter_write", 1), ("control", 2)],
+            &[
+                ("read", 0),
+                ("parameter_write", 1),
+                ("control", 2),
+                ("read_write", 3),
+            ],
         )
         .map_err(D::Error::custom)?;
         scope.enter::<D::Error>()?;
@@ -995,6 +1022,14 @@ impl Decode for MappingPurpose {
                 decode_json_object_body!(scope, &mut parser, MappingPurpose, MappingPurpose::Read, true, Some("kind"), {     F0 / value: FieldTarget => "value", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
     F1 / quality: Option<FieldTarget> => "quality", plain, Default::default(), { return Err(DeserializeError::custom("missing JSON field")); };
     F2 / source_time: Option<FieldTarget> => "source_time", plain, Default::default(), { return Err(DeserializeError::custom("missing JSON field")); }; })
+            }
+            3 => {
+                decode_json_object_body!(scope,&mut parser,MappingPurpose,MappingPurpose::ReadWrite,true,Some("kind"),{
+                    F0 / value:FieldTarget=>"value",plain,{return Err(DeserializeError::custom("missing value"));},{return Err(DeserializeError::custom("missing value"));};
+                    F1 / quality:Option<FieldTarget> =>"quality",plain,Default::default(),{return Err(DeserializeError::custom("missing quality"));};
+                    F2 / source_time:Option<FieldTarget> =>"source_time",plain,Default::default(),{return Err(DeserializeError::custom("missing source time"));};
+                    F3 / write:FieldTarget=>"write",plain,{return Err(DeserializeError::custom("missing writer"));},{return Err(DeserializeError::custom("missing writer"));};
+                })
             }
             1 => {
                 decode_json_object_body!(scope, &mut parser, MappingPurpose, MappingPurpose::ParameterWrite, true, Some("kind"), {     F0 / target: FieldTarget => "target", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); }; })
@@ -1022,6 +1057,17 @@ impl Decode for MappingPurpose {
                 value: value.copy_value(scope)?,
                 quality: quality.copy_value(scope)?,
                 source_time: source_time.copy_value(scope)?,
+            }),
+            Self::ReadWrite {
+                value,
+                quality,
+                source_time,
+                write,
+            } => Ok(Self::ReadWrite {
+                value: value.copy_value(scope)?,
+                quality: quality.copy_value(scope)?,
+                source_time: source_time.copy_value(scope)?,
+                write: write.copy_value(scope)?,
             }),
             Self::ParameterWrite { target } => Ok(Self::ParameterWrite {
                 target: target.copy_value(scope)?,
@@ -1241,7 +1287,6 @@ type PublicationChannel = PublicationPublicationChannel<Status, ReportType>;
 type PublicationTarget = PublicationPublicationTarget<ConfigurationRevision>;
 type PublicationInput =
     PublicationRequest<PublicationTarget, PublicationChannel, PublicationAcquisition>;
-type PublishInput = PublishRequest<PublicationInput, AssetDigest>;
 
 impl Decode for PublicationAcquisition {
     fn decode<'de, D: Deserializer<'de>>(
@@ -1305,14 +1350,14 @@ impl Decode for PublicationTarget {
         deserializer: D,
     ) -> Result<Self, D::Error> {
         let raw = <&RawValue>::deserialize(deserializer)?;
-        let selected = super::tag(raw, scope.depth, "kind", &[("create", 0), ("replace", 1)])
+        let selected = super::tag(raw, scope.depth, "kind", &[("create", 0), ("extend", 1)])
             .map_err(D::Error::custom)?;
         scope.enter::<D::Error>()?;
         let mut parser = SerdeJsonDeserializer::from_str(raw.get());
         let result = match selected {
             0 => KindOnly::deserialize(&mut parser).map(|_| Self::Create {}),
             1 => {
-                decode_json_object_body!(scope, &mut parser, PublicationTarget, PublicationTarget::Replace, true, Some("kind"), {     F0 / channel_id: i32 => "channel_id", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
+                decode_json_object_body!(scope, &mut parser, PublicationTarget, PublicationTarget::Extend, true, Some("kind"), {     F0 / channel_id: i32 => "channel_id", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
     F1 / base_revision: ConfigurationRevision => "base_revision", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); }; })
             }
             _ => Err(DeserializeError::custom("unknown JSON variant")),
@@ -1327,21 +1372,16 @@ impl Decode for PublicationTarget {
     fn copy_value(&self, scope: &mut Scope) -> Result<Self, Failure> {
         match self {
             Self::Create {} => Ok(Self::Create {}),
-            Self::Replace {
+            Self::Extend {
                 channel_id,
                 base_revision,
-            } => Ok(Self::Replace {
+            } => Ok(Self::Extend {
                 channel_id: channel_id.copy_value(scope)?,
                 base_revision: base_revision.copy_value(scope)?,
             }),
         }
     }
 }
-
-decode_json_object!(PublishInput, true, {
-    F0 / proposal: PublicationInput => "proposal", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
-    F1 / preview_digest: AssetDigest => "preview_digest", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
-});
 
 decode_json_object!(HttpRequest, false, {
     F0 / method: HttpMethod => "method", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
@@ -1519,14 +1559,17 @@ decode_json_object!(PointUpdateRequest, true, {
     F14 / driver_config: Value => "driver_config", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
 });
 
-decode_json_object!(WritePointPayload, true, {
-    F0 / expected_channel_id: Option<i32> => "expectedChannelId", plain, Default::default(), { return Err(DeserializeError::custom("missing JSON field")); };
-    F1 / expected_device_id: Option<i32> => "expectedDeviceId", plain, Default::default(), { return Err(DeserializeError::custom("missing JSON field")); };
-    F2 / point_id: i32 => "pointId", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
-    F3 / value: Value => "value", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
-    F4 / idempotency_key: String => "idempotencyKey", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
-    F5 / timeout_ms: Option<u64> => "timeoutMs", plain, Default::default(), { return Err(DeserializeError::custom("missing JSON field")); };
-    F6 / expected_configuration_revision: Option<String> => "expectedConfigurationRevision", plain, Default::default(), { return Err(DeserializeError::custom("missing JSON field")); };
+impl Fixed for ControlKind {}
+
+decode_json_object!(SubmitControl, true, {
+    F0 / operation: ControlKind => "operation", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
+    F1 / target_id: i32 => "target_id", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
+    F2 / input: Value => "input", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
+    F3 / idempotency_key: String => "idempotency_key", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
+    F4 / expected_channel_id: i32 => "expected_channel_id", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
+    F5 / expected_device_id: i32 => "expected_device_id", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
+    F6 / expected_configuration_revision: String => "expected_configuration_revision", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
+    F7 / timeout_ms: Option<u32> => "timeout_ms", plain, Default::default(), { return Err(DeserializeError::custom("missing JSON field")); };
 });
 
 decode_json_object!(NewRole, false, {

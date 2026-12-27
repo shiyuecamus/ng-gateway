@@ -64,6 +64,9 @@ pub enum DriverError {
     ServiceUnavailable,
     #[error("Validation error: {0}")]
     ValidationError(String),
+    /// Bounded operator-safe classification for one temporary protocol operation.
+    #[error("Commissioning failed ({0})")]
+    Commissioning(ng_gateway_models::commissioning::Problem),
     /// A control value could not be encoded for the device.
     #[error(transparent)]
     WriteValue(#[from] WriteValueError),

@@ -410,6 +410,21 @@ impl AsyncSecureChannel {
         self.prepare_encoded_until(request, deadline).await
     }
 
+    /// Serialize only admission to the original writer queue against server-session
+    /// replacement. Response I/O must never hold the session publication mutex.
+    pub(crate) fn submit_session_request(
+        &self,
+        expected: &SessionIdentity,
+        request: Request,
+    ) -> Result<
+        impl std::future::Future<Output = Result<Decoded<ResponseMessage>, Error>> + Send,
+        StatusCode,
+    > {
+        self.state
+            .identity
+            .with_current(expected, || request.enqueue())
+    }
+
     /// Send a native admitted DTO without detaching its original owner during encoding.
     pub(crate) async fn send_admitted_until(
         &self,

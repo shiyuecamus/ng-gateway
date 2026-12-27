@@ -1,5 +1,6 @@
 //! Transactional topology mutations. Runtime activation is deliberately outside this module.
 
+pub(crate) mod history;
 mod snapshot;
 
 use crate::{
@@ -10,12 +11,14 @@ use crate::{
         action::{
             self, ActiveModel as ActionActiveModel, Entity as ActionEntity, Model as ActionModel,
         },
-        channel::{ActiveModel, Entity as ChannelEntity, Model},
+        channel::{ActiveModel, Column as ChannelColumn, Entity as ChannelEntity, Model},
         device::{
             ActiveModel as DeviceActiveModel, Column, Entity as DeviceEntity, Model as DeviceModel,
         },
         integer_enum::DataType as StoredDataType,
-        point::{ActiveModel as PointActiveModel, Entity, Model as PointModel},
+        point::{
+            ActiveModel as PointActiveModel, Column as PointColumn, Entity, Model as PointModel,
+        },
         policy_error,
     },
     point::PointRepository,
@@ -31,10 +34,56 @@ use ng_gateway_domain::{
 };
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseTransaction, DbErr,
-    EntityTrait, IntoActiveValue, QueryFilter,
+    EntityTrait, IntoActiveValue, QueryFilter, QueryOrder, QuerySelect,
 };
 use serde::Serialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+
+const ID_PAGE: usize = 256;
+
+/// Resolve only ownership columns. Comparing the sorted primary keys prevents
+/// an incomplete batch from silently shrinking the set of publication locks.
+async fn owners<E: EntityTrait>(
+    db: &impl ConnectionTrait,
+    ids: impl Iterator<Item = i32>,
+    primary: E::Column,
+    parent: E::Column,
+    mut accept: impl FnMut(i32, i32) + Send,
+) -> StorageResult<()> {
+    let mut ids = ids;
+    let mut page = Vec::with_capacity(ID_PAGE);
+    loop {
+        page.clear();
+        page.extend(ids.by_ref().take(ID_PAGE));
+        if page.is_empty() {
+            return Ok(());
+        }
+        let rows = E::find()
+            .select_only()
+            .column(primary)
+            .column(parent)
+            .filter(primary.is_in(page.iter().copied()))
+            .order_by_asc(primary)
+            .into_tuple::<(i32, i32)>()
+            .all(db)
+            .await
+            .map_err(StorageError::database)?;
+        for (offset, key) in page.iter().enumerate() {
+            let Some(&(child, owner)) = rows.get(offset).filter(|row| row.0 == *key) else {
+                return Err(StorageError::EntityNotFound(format!(
+                    "{} {key}",
+                    E::default().table_name()
+                )));
+            };
+            accept(child, owner);
+        }
+        if rows.len() != page.len() {
+            return Err(StorageError::database(DbErr::Custom(
+                "duplicate configuration owner".into(),
+            )));
+        }
+    }
+}
 
 impl ConfigurationMutation {
     /// Resolve both sides of a move before acquiring runtime activation fences.
@@ -76,67 +125,89 @@ impl ConfigurationMutation {
             }
             ConfigurationChange::UpdatePoints(values) => {
                 devices.extend(values.iter().map(|value| value.device_id));
-                let ids = unique_ids(values.iter().map(|value| value.id))?;
-                for id in ids {
-                    let row = Entity::find_by_id(id)
-                        .one(db)
-                        .await
-                        .map_err(StorageError::database)?
-                        .ok_or_else(|| StorageError::EntityNotFound(format!("point {id}")))?;
-                    devices.insert(row.device_id);
-                }
+                owners::<Entity>(
+                    db,
+                    unique_ids(values.iter().map(|v| v.id))?.into_iter(),
+                    PointColumn::Id,
+                    PointColumn::DeviceId,
+                    |_, id| {
+                        devices.insert(id);
+                    },
+                )
+                .await?;
             }
             ConfigurationChange::DeletePoints(ids) => {
-                for id in unique_ids(ids.iter().copied())? {
-                    let row = Entity::find_by_id(id)
-                        .one(db)
-                        .await
-                        .map_err(StorageError::database)?
-                        .ok_or_else(|| StorageError::EntityNotFound(format!("point {id}")))?;
-                    devices.insert(row.device_id);
-                }
+                owners::<Entity>(
+                    db,
+                    unique_ids(ids.iter().copied())?.into_iter(),
+                    PointColumn::Id,
+                    PointColumn::DeviceId,
+                    |_, id| {
+                        devices.insert(id);
+                    },
+                )
+                .await?;
             }
             ConfigurationChange::CreateActions(values) => {
                 devices.extend(values.iter().map(|value| value.device_id));
             }
             ConfigurationChange::UpdateActions(values) => {
                 devices.extend(values.iter().map(|value| value.device_id));
-                for id in unique_ids(values.iter().map(|value| value.id))? {
-                    let row = ActionEntity::find_by_id(id)
-                        .one(db)
-                        .await
-                        .map_err(StorageError::database)?
-                        .ok_or_else(|| StorageError::EntityNotFound(format!("action {id}")))?;
-                    devices.insert(row.device_id);
-                }
+                owners::<ActionEntity>(
+                    db,
+                    unique_ids(values.iter().map(|v| v.id))?.into_iter(),
+                    action::Column::Id,
+                    action::Column::DeviceId,
+                    |_, id| {
+                        devices.insert(id);
+                    },
+                )
+                .await?;
             }
             ConfigurationChange::DeleteActions(ids) => {
-                for id in unique_ids(ids.iter().copied())? {
-                    let row = ActionEntity::find_by_id(id)
-                        .one(db)
-                        .await
-                        .map_err(StorageError::database)?
-                        .ok_or_else(|| StorageError::EntityNotFound(format!("action {id}")))?;
-                    devices.insert(row.device_id);
-                }
+                owners::<ActionEntity>(
+                    db,
+                    unique_ids(ids.iter().copied())?.into_iter(),
+                    action::Column::Id,
+                    action::Column::DeviceId,
+                    |_, id| {
+                        devices.insert(id);
+                    },
+                )
+                .await?;
             }
         }
-        for id in devices {
-            let row = DeviceEntity::find_by_id(id)
-                .one(db)
-                .await
-                .map_err(StorageError::database)?
-                .ok_or_else(|| StorageError::EntityNotFound(format!("device {id}")))?;
-            channels.insert(row.channel_id);
-        }
-        for id in &channels {
-            if ChannelEntity::find_by_id(*id)
-                .one(db)
-                .await
-                .map_err(StorageError::database)?
-                .is_none()
-            {
-                return Err(StorageError::EntityNotFound(format!("channel {id}")));
+        owners::<DeviceEntity>(
+            db,
+            devices.into_iter(),
+            Column::Id,
+            Column::ChannelId,
+            |_, id| {
+                channels.insert(id);
+            },
+        )
+        .await?;
+        if !channels.is_empty() {
+            let keys = channels.iter().copied().collect::<Vec<_>>();
+            for page in keys.chunks(ID_PAGE) {
+                let rows = ChannelEntity::find()
+                    .select_only()
+                    .column(ChannelColumn::Id)
+                    .filter(ChannelColumn::Id.is_in(page.iter().copied()))
+                    .order_by_asc(ChannelColumn::Id)
+                    .into_tuple::<i32>()
+                    .all(db)
+                    .await
+                    .map_err(StorageError::database)?;
+                if let Some((index, id)) = page
+                    .iter()
+                    .enumerate()
+                    .find(|(i, id)| rows.get(*i) != Some(id))
+                {
+                    return Err(StorageError::EntityNotFound(format!(
+                        "channel {id} at index {index}"
+                    )));
+                }
             }
         }
         Ok(channels)
@@ -149,32 +220,59 @@ impl ConfigurationMutation {
         db: &C,
     ) -> StorageResult<Vec<i32>> {
         match change {
-            ConfigurationChange::DeleteChannel(id) => Ok(DeviceEntity::find()
-                .filter(Column::ChannelId.eq(*id))
-                .all(db)
-                .await
-                .map_err(StorageError::database)?
-                .into_iter()
-                .map(|row| row.id)
-                .collect()),
+            ConfigurationChange::DeleteChannel(id) => {
+                let mut removed = Vec::new();
+                let mut after = 0;
+                loop {
+                    let page = DeviceEntity::find()
+                        .select_only()
+                        .column(Column::Id)
+                        .filter(Column::ChannelId.eq(*id))
+                        .filter(Column::Id.gt(after))
+                        .order_by_asc(Column::Id)
+                        .limit(ID_PAGE as u64)
+                        .into_tuple::<i32>()
+                        .all(db)
+                        .await
+                        .map_err(StorageError::database)?;
+                    let Some(last) = page.last() else {
+                        break;
+                    };
+                    after = *last;
+                    let done = page.len() < ID_PAGE;
+                    removed.extend(page);
+                    if done {
+                        break;
+                    }
+                }
+                Ok(removed)
+            }
             ConfigurationChange::DeleteDevices(ids) => {
                 Ok(unique_ids(ids.iter().copied())?.into_iter().collect())
             }
             ConfigurationChange::UpdateDevices(values) => {
-                unique_ids(values.iter().map(|value| value.id))?;
-                let mut removed = Vec::new();
+                let mut destinations = BTreeMap::new();
                 for value in values {
-                    let previous = DeviceEntity::find_by_id(value.id)
-                        .one(db)
-                        .await
-                        .map_err(StorageError::database)?
-                        .ok_or_else(|| {
-                            StorageError::EntityNotFound(format!("device {}", value.id))
-                        })?;
-                    if previous.channel_id != value.channel_id {
-                        removed.push(value.id);
+                    if destinations.insert(value.id, value.channel_id).is_some() {
+                        return Err(StorageError::database(DbErr::Custom(format!(
+                            "duplicate configuration identifier {}",
+                            value.id
+                        ))));
                     }
                 }
+                let mut removed = Vec::new();
+                owners::<DeviceEntity>(
+                    db,
+                    destinations.keys().copied(),
+                    Column::Id,
+                    Column::ChannelId,
+                    |id, prior| {
+                        if destinations.get(&id) != Some(&prior) {
+                            removed.push(id);
+                        }
+                    },
+                )
+                .await?;
                 Ok(removed)
             }
             _ => Ok(Vec::new()),
@@ -191,7 +289,7 @@ impl ConfigurationMutation {
         match change {
             ConfigurationChange::CreateChannel(value) => {
                 let mut channel: ActiveModel =
-                    value.channel.try_into().map_err(StorageError::database)?;
+                    (*value).try_into().map_err(StorageError::database)?;
                 channel.id = Set(identifiers.take(Table::Channel)?);
                 mutation
                     .created_channels
@@ -219,6 +317,11 @@ impl ConfigurationMutation {
                     .map_err(StorageError::database)?;
             }
             ConfigurationChange::UpdateChannel(value) => {
+                if !value.retained_driver_fields.is_empty() {
+                    return Err(StorageError::database(DbErr::Custom(
+                        "unresolved driver fields reached the storage boundary".into(),
+                    )));
+                }
                 let connection_policy = encoded_connection_policy(&value.connection_policy)
                     .map_err(policy_error)
                     .map_err(StorageError::database)?;
@@ -356,6 +459,7 @@ impl ConfigurationMutation {
                                 name: Set(value.name),
                                 command: Set(value.command),
                                 inputs: Set(action::Parameters(value.inputs.0)),
+                                target: Set(action::Target(value.target)),
                             })
                         })
                         .collect::<StorageResult<Vec<_>>>()?,
@@ -371,6 +475,7 @@ impl ConfigurationMutation {
                         name: Set(value.name),
                         command: Set(value.command),
                         inputs: Set(action::Parameters(value.inputs.0)),
+                        target: Set(action::Target(value.target)),
                     }
                     .update(db)
                     .await

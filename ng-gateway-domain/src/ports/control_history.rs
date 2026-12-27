@@ -44,6 +44,8 @@ pub struct ControlHistorySnapshot {
     pub operation: ControlOperation,
     /// Events selected in their original sequence order.
     pub events: Vec<ControlOperationEvent>,
+    /// Declared feedback and any observations, read in the same snapshot as the operation.
+    pub feedback: Vec<crate::domain::control::feedback::Evidence>,
 }
 
 /// The permanent discovery ceiling and exclusive descending continuation.

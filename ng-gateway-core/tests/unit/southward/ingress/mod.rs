@@ -430,6 +430,10 @@ struct BoundsAction {
     inputs: Vec<Arc<dyn RuntimeParameter>>,
 }
 impl RuntimeAction for BoundsAction {
+    fn target(&self) -> &ng_gateway_models::control::method::ActionTarget {
+        &ng_gateway_models::control::method::ActionTarget::Parameters
+    }
+
     fn id(&self) -> i32 {
         self.model.id
     }
@@ -729,13 +733,11 @@ impl Fixture {
                 transform: Transform::default(),
                 description: None,
             });
-            manager.runtime.index.point_entries_by_id.insert(
-                id,
-                Arc::new(PointEntry {
-                    point: Arc::clone(&point),
-                    meta,
-                }),
-            );
+            manager
+                .runtime
+                .index
+                .point_entries_by_id
+                .insert(id, Arc::new(PointEntry::new(Arc::clone(&point), meta)));
             points.push(point);
         }
         manager.runtime.index.set_device_points(10, points);
@@ -941,13 +943,11 @@ impl Fixture {
             transform: Transform::default(),
             description: None,
         });
-        self.manager.runtime.index.point_entries_by_id.insert(
-            9,
-            Arc::new(PointEntry {
-                point: Arc::clone(&point),
-                meta,
-            }),
-        );
+        self.manager
+            .runtime
+            .index
+            .point_entries_by_id
+            .insert(9, Arc::new(PointEntry::new(Arc::clone(&point), meta)));
         self.manager
             .runtime
             .index
@@ -2936,6 +2936,7 @@ fn validation_does_not_initialize_drivers_or_hide_an_invalid_action() -> Result<
     let original_generation = fixture.ingress.generation()?;
     let (channel, mut topology) = desired_topology(9, Status::Enabled);
     topology[0].2.push(ActionModel {
+        target: ng_gateway_models::control::method::ActionTarget::Parameters,
         id: 4,
         device_id: 10,
         name: "invalid-action".into(),
@@ -3575,6 +3576,7 @@ fn wide_action_definitions_require_exact_bounds_before_the_candidate_can_be_publ
                 driver_config: serde_json::json!({}),
             };
             topology[0].2.push(ActionModel {
+                target: ng_gateway_models::control::method::ActionTarget::Parameters,
                 id: 4,
                 device_id: 10,
                 name: "bounded action".into(),
@@ -3606,6 +3608,7 @@ fn wide_action_defaults_are_validated_before_any_driver_owner_is_created(
     for kind in [DataType::Int64, DataType::UInt64, DataType::Int128] {
         let (channel, mut topology) = desired_topology(9, Status::Enabled);
         topology[0].2.push(ActionModel {
+            target: ng_gateway_models::control::method::ActionTarget::Parameters,
             id: 4,
             device_id: 10,
             name: "wide default".into(),
@@ -4622,10 +4625,7 @@ fn partial_projection_preserves_each_existing_attribute_namespace() -> Result<()
         });
         index.point_entries_by_id.insert(
             7,
-            Arc::new(PointEntry {
-                point: Arc::clone(&point),
-                meta: Arc::new(meta),
-            }),
+            Arc::new(PointEntry::new(Arc::clone(&point), Arc::new(meta))),
         );
         let other = index
             .point_entries_by_id

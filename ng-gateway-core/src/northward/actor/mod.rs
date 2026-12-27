@@ -74,7 +74,7 @@ use std::{
     future,
     num::NonZeroU64,
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, Ordering},
         Arc, Mutex, OnceLock, Weak,
     },
     time::{Duration, Instant},
@@ -98,12 +98,52 @@ use uuid::Uuid;
 
 pub(crate) type BufferQueue = Arc<BufferedEvents>;
 
+/// Notifications can coalesce. Keep the lost device independently, without
+/// waiting on the contended ledger or retaining a second copy of its samples.
+/// Several distinct devices require a bounded sweep of the current route.
+#[derive(Default)]
+struct ContendedDevice(AtomicI32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RepairRequest {
+    Device(i32),
+    Sweep,
+}
+
+impl ContendedDevice {
+    const EMPTY: i32 = 0;
+    const SWEEP: i32 = -1;
+
+    fn request(&self, id: i32) {
+        self.0
+            .update(Ordering::AcqRel, Ordering::Acquire, |pending| {
+                if id > 0 && (pending == Self::EMPTY || pending == id) {
+                    id
+                } else {
+                    Self::SWEEP
+                }
+            });
+    }
+
+    fn take(&self) -> Option<RepairRequest> {
+        match self.0.swap(Self::EMPTY, Ordering::AcqRel) {
+            Self::EMPTY => None,
+            Self::SWEEP => Some(RepairRequest::Sweep),
+            id => Some(RepairRequest::Device(id)),
+        }
+    }
+
+    fn pending(&self) -> bool {
+        self.0.load(Ordering::Acquire) != Self::EMPTY
+    }
+}
+
 /// The disconnected event queue shares its byte reservations with the delivery ledger.
 pub(crate) struct BufferedEvents {
     queue: Mutex<VecDeque<(Arc<NorthwardData>, Instant)>>,
     ledger: Arc<Mutex<LatestDelivery>>,
     sync_requested: AtomicBool,
-    sweep_requested: AtomicBool,
+    contended: ContendedDevice,
     notify: Arc<Notify>,
 }
 
@@ -211,7 +251,7 @@ impl AppIo {
             buffer_queue: Arc::new(BufferedEvents {
                 queue: Mutex::new(VecDeque::new()),
                 sync_requested: AtomicBool::new(true),
-                sweep_requested: AtomicBool::new(false),
+                contended: ContendedDevice::default(),
                 ledger: Arc::new(Mutex::new(LatestDelivery::new(
                     queue_policy,
                     app_instance_id,
@@ -304,6 +344,13 @@ impl AppActor {
                 "at least two delivery slots are required to reserve event capacity".into(),
             ));
         }
+        params
+            .io
+            .buffer_queue
+            .ledger
+            .lock()
+            .map_err(|_| poisoned())?
+            .destination = Some((params.app_id, params.configuration_revision));
         Ok(Self {
             original: params.original,
             reply_budget: params.reply_budget,
@@ -395,7 +442,12 @@ impl AppActor {
                 timeout_ms: QuotaAmount(policy.delivery_timeout_ms),
                 retry_ms: QuotaAmount(policy.delivery_retry_ms),
             },
-            progress: ledger.quota_progress(now),
+            progress: {
+                let mut progress = ledger.quota_progress(now);
+                progress.has_pending_work |=
+                    ledger.has_repair_devices() || self.buffer_queue.contended.pending();
+                progress
+            },
         })
     }
 
@@ -472,9 +524,7 @@ impl AppActor {
             return false;
         }
         let Ok(mut ledger) = self.buffer_queue.ledger.try_lock() else {
-            self.buffer_queue
-                .sweep_requested
-                .store(true, Ordering::Release);
+            self.buffer_queue.contended.request(batch.device_id);
             self.buffer_queue.notify.notify_one();
             return false;
         };
@@ -1350,7 +1400,7 @@ struct Worker {
     token: CancellationToken,
 }
 
-/// Maximum deferred devices repaired per worker loop turn to bound CPU per wakeup.
+/// Maximum snapshot fragments per worker turn, including repeat visits.
 const REPAIR_CURSOR_BATCH_LIMIT: usize = 16;
 
 impl Worker {
@@ -1364,8 +1414,12 @@ impl Worker {
             let Ok(mut ledger) = self.buffer.ledger.lock() else {
                 return false;
             };
-            if self.buffer.sweep_requested.swap(false, Ordering::AcqRel) {
-                ledger.request_sweep();
+            match self.buffer.contended.take() {
+                Some(RepairRequest::Device(id)) if routes.permits(self.app_id, id) => {
+                    ledger.mark_repair_device(id)
+                }
+                Some(RepairRequest::Sweep) => ledger.request_sweep(),
+                Some(RepairRequest::Device(_)) | None => {}
             }
             ledger.refill_repairs(slots.device_slot_count(), |index| {
                 let id = slots.device_at(index)?.device_id;
@@ -1373,8 +1427,16 @@ impl Worker {
             });
             ledger.repair_count().min(REPAIR_CURSOR_BATCH_LIMIT)
         };
+        if count == 0 {
+            return false;
+        }
         let mut backpressured = false;
-        for _ in 0..count {
+        // Continue a progressing cursor in the same bounded turn. Do not add a
+        // timer per 64 points or spin on a refused destination.
+        for visit in 0..REPAIR_CURSOR_BATCH_LIMIT {
+            if backpressured && visit >= count {
+                break;
+            }
             let position = {
                 let Ok(mut ledger) = self.buffer.ledger.lock() else {
                     break;

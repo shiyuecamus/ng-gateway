@@ -53,6 +53,7 @@ use ng_gateway_plugin_runtime::budget::native_budget;
 use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
     capability::{Context, Definition, Reply},
+    delivery::readback::{Request, Sink},
     error::{NorthwardError, NorthwardResult},
     log::fields as log_fields,
     northward::{
@@ -399,6 +400,11 @@ impl Connector for OpcuaServerConnector {
         context.check()?;
         match capability_id {
             CAPABILITY_INSPECTOR_BOOT => self.inspector.handle(request, context).await,
+            id if id == Sink::Opcua.id() => {
+                let request = Request::decode(&request, Sink::Opcua, self.app_id)?;
+                let result = crate::readback::read(&self.config, request, &context).await?;
+                context.respond(&result).map_err(Into::into)
+            }
             CAPABILITY_PUBLIC_CERTIFICATE_BOOT
                 if serde_json::from_slice::<()>(&request).is_ok() =>
             {

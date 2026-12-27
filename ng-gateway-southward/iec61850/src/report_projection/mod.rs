@@ -213,10 +213,13 @@ impl ReportProjection {
                 )
                 .ok_or_else(|| config_error("report projection byte charge overflow"))?;
         }
-        *charged = charged
+        let total = charged
             .checked_add(bytes)
-            .filter(|total| *total <= limits.max_schema_bytes)
-            .ok_or_else(|| config_error("report projection exceeds schema byte quota"))?;
+            .ok_or_else(|| config_error("report projection byte charge overflow"))?;
+        if total > limits.max_schema_bytes {
+            return Err(config_error(format!("report projection exceeds schema byte quota (source {}, catalog {}, previous {}, projection {}, limit {})",engineering.source_index,catalog.metadata_bytes,*charged,bytes,limits.max_schema_bytes)));
+        }
+        *charged = total;
         if points.len() != engineering.points.len()
             || points
                 .iter()

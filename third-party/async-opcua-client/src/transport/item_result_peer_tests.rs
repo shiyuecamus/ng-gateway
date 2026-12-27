@@ -1,7 +1,10 @@
 //! Mixed operation results through actual managed services, native decoding and cached owners.
 
 use crate::{
-    services::{CreateMonitoredItems, CreateSubscription},
+    services::{
+        method::{CallFailure, PreparedCall},
+        CreateMonitoredItems, CreateSubscription,
+    },
     Client, ClientBuilder, Session, SubscriptionCallbacks,
 };
 use futures::FutureExt;
@@ -13,7 +16,10 @@ use opcua_core::{
 };
 use opcua_types::admission::shared::SharedDecoded;
 use opcua_types::{admission::DecodeScope, ByteString, NodeId, StatusCode};
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 /// An owned real client/session and controlled native peer, with isolated explicit authorities.
 struct Fixture {
@@ -2070,6 +2076,153 @@ async fn actual_modify_handle_permutation_preserves_both_new_notification_bindin
     fixture.assert_item(11, 250.5, 2);
     fixture.assert_item(12, 250.5, 2);
     drop(message);
+    drop(session);
+    fixture.finish();
+    Ok(())
+}
+
+/// The device has two equally named methods. Only the exact ObjectId/MethodId
+/// pair supplied at preparation may appear, and only after consuming the grant.
+#[tokio::test]
+async fn prepared_call_requires_a_live_original_session_and_a_single_explicit_send(
+) -> anyhow::Result<()> {
+    let mut fixture = Fixture::new()?;
+    let session = fixture.session.clone();
+    let identity = session
+        .server_session()
+        .ok_or_else(|| anyhow::anyhow!("missing server session"))?;
+    let method = opcua_types::CallMethodRequest {
+        object_id: NodeId::new(2, 31u32),
+        method_id: NodeId::new(2, 32u32),
+        input_arguments: Some(vec![
+            opcua_types::Variant::Int32(53),
+            opcua_types::Variant::Boolean(true),
+        ]),
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let before = fixture.budget.used_bytes();
+    let first = PreparedCall::prepare(&session, &identity, vec![method.clone()], deadline).await?;
+    assert!(fixture.receive.try_recv().is_err());
+    drop(first);
+    assert_eq!(fixture.budget.used_bytes(), before);
+    let prepared =
+        PreparedCall::prepare(&session, &identity, vec![method.clone()], deadline).await?;
+    let handle = prepared.request_handle();
+    assert!(fixture.receive.try_recv().is_err());
+    let mut result = Box::pin(prepared.send());
+    assert!(result.as_mut().now_or_never().is_none());
+    let outgoing = fixture
+        .receive
+        .try_recv()
+        .map_err(|_| anyhow::anyhow!("missing approved Call"))?;
+    assert_eq!(outgoing.request.request_handle(), handle);
+    let request = fixture.decode_request::<opcua_types::CallRequest>(&outgoing)?;
+    assert_eq!(
+        request.methods_to_call.as_deref(),
+        Some(std::slice::from_ref(&method))
+    );
+    drop(request);
+    let expected = vec![
+        opcua_types::Variant::UInt64(9_007_199_254_740_993),
+        opcua_types::Variant::Int32(53),
+    ];
+    fixture.respond(
+        outgoing,
+        opcua_types::CallResponse {
+            response_header: opcua_types::ResponseHeader {
+                request_handle: handle,
+                ..Default::default()
+            },
+            results: Some(vec![opcua_types::CallMethodResult {
+                status_code: StatusCode::Good,
+                output_arguments: Some(expected.clone()),
+                ..Default::default()
+            }]),
+            diagnostic_infos: None,
+        }
+        .into(),
+    )?;
+    let response = result.await.map_err(opcua_types::Error::from)?;
+    assert_eq!(response.response_header.request_handle, handle);
+    assert_eq!(
+        response
+            .results
+            .as_ref()
+            .and_then(|r| r.first())
+            .and_then(|r| r.output_arguments.as_ref()),
+        Some(&expected)
+    );
+    drop(response);
+    assert!(fixture.receive.try_recv().is_err());
+    let stale = PreparedCall::prepare(&session, &identity, vec![method], deadline).await?;
+    session.retire_server_session();
+    assert!(
+        matches!(stale.send().await,Err(CallFailure::NotSubmitted(e)) if e.status()==StatusCode::BadSessionIdInvalid)
+    );
+    assert!(fixture.receive.try_recv().is_err());
+    drop(identity);
+    drop(session);
+    fixture.finish();
+    Ok(())
+}
+
+#[tokio::test]
+async fn prepared_call_rejects_mismatched_service_and_result_evidence() -> anyhow::Result<()> {
+    let mut fixture = Fixture::new()?;
+    let session = fixture.session.clone();
+    let identity = session
+        .server_session()
+        .ok_or_else(|| anyhow::anyhow!("missing session"))?;
+    for (status, count, expected) in [
+        (
+            StatusCode::BadUserAccessDenied,
+            1,
+            StatusCode::BadUserAccessDenied,
+        ),
+        (StatusCode::Good, 0, StatusCode::BadUnexpectedError),
+        (StatusCode::Good, 2, StatusCode::BadUnexpectedError),
+    ] {
+        let method = opcua_types::CallMethodRequest {
+            object_id: NodeId::new(2, 31u32),
+            method_id: NodeId::new(2, 34u32),
+            input_arguments: None,
+        };
+        let prepared = PreparedCall::prepare(
+            &session,
+            &identity,
+            vec![method],
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await?;
+        let request_handle = prepared.request_handle();
+        let mut result = Box::pin(prepared.send());
+        assert!(result.as_mut().now_or_never().is_none());
+        let outgoing = fixture
+            .receive
+            .try_recv()
+            .map_err(|_| anyhow::anyhow!("missing approved Call"))?;
+        fixture.respond(
+            outgoing,
+            opcua_types::CallResponse {
+                response_header: opcua_types::ResponseHeader {
+                    request_handle,
+                    service_result: status,
+                    ..Default::default()
+                },
+                results: Some(vec![opcua_types::CallMethodResult::default(); count]),
+                diagnostic_infos: None,
+            }
+            .into(),
+        )?;
+        let failure = result.await.expect_err("malformed or rejected Call");
+        assert_eq!(
+            matches!(&failure, CallFailure::Rejected(_)),
+            status.is_bad()
+        );
+        assert_eq!(opcua_types::Error::from(failure).status(), expected);
+        assert!(fixture.receive.try_recv().is_err());
+    }
+    drop(identity);
     drop(session);
     fixture.finish();
     Ok(())

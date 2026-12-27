@@ -1,7 +1,7 @@
 //! Host-local views of the opaque models that a native driver actually converted.
 
 use crate::native_operation::ComponentBackend;
-use ng_gateway_domain::error::{NGError, NGResult};
+use ng_gateway_domain::error::{engineering::EngineeringError, NGError, NGResult};
 use ng_gateway_models::{key::SnapshotScope, value::data_type::DataType};
 use ng_gateway_native::{
     driver_properties::{DriverProperties, Properties},
@@ -39,13 +39,11 @@ pub(super) struct NativeModel<T: 'static> {
 
 impl<T: 'static> NativeModel<T> {
     fn new(
-        original: &ByteBudget,
         raw: Shared<NativeObject>,
-        projected: DriverProperties,
+        projected: Shared<DriverProperties>,
         select: impl for<'a> FnOnce(&'a Properties) -> Option<&'a T>,
     ) -> NGResult<Self> {
-        let fields = Shared::try_new(original, || projected)?
-            .try_map(|owner| select(owner.value()).ok_or_else(wrong_role))?;
+        let fields = projected.try_map(|owner| select(owner.value()).ok_or_else(wrong_role))?;
         Ok(Self { raw, fields })
     }
 }
@@ -61,10 +59,10 @@ impl RuntimeChannelView {
     pub(super) fn native(
         original: &ByteBudget,
         raw: Shared<NativeObject>,
-        projected: DriverProperties,
+        projected: Shared<DriverProperties>,
     ) -> NGResult<Arc<Self>> {
         let credit = reserve_arc::<Self>(original)?;
-        let model = NativeModel::new(original, raw, projected, |view| match view {
+        let model = NativeModel::new(raw, projected, |view| match view {
             Properties::Channel(value) => Some(value),
             _ => None,
         })?;
@@ -162,10 +160,10 @@ impl NativeDevice {
     pub(super) fn new(
         original: &ByteBudget,
         raw: Shared<NativeObject>,
-        projected: DriverProperties,
+        projected: Shared<DriverProperties>,
     ) -> NGResult<Arc<Self>> {
         let _arc = reserve_arc::<Self>(original)?;
-        let model = NativeModel::new(original, raw, projected, |view| match view {
+        let model = NativeModel::new(raw, projected, |view| match view {
             Properties::Device(value) => Some(value),
             _ => None,
         })?;
@@ -202,10 +200,10 @@ impl NativePoint {
     pub(super) fn new(
         original: &ByteBudget,
         raw: Shared<NativeObject>,
-        projected: DriverProperties,
+        projected: Shared<DriverProperties>,
     ) -> NGResult<Arc<Self>> {
         let _arc = reserve_arc::<Self>(original)?;
-        let model = NativeModel::new(original, raw, projected, |view| match view {
+        let model = NativeModel::new(raw, projected, |view| match view {
             Properties::Point(value) => Some(value),
             _ => None,
         })?;
@@ -280,10 +278,10 @@ impl NativeAction {
     pub(super) fn new(
         original: &ByteBudget,
         raw: Shared<NativeObject>,
-        projected: DriverProperties,
+        projected: Shared<DriverProperties>,
     ) -> NGResult<Arc<Self>> {
         let _arc = reserve_arc::<Self>(original)?;
-        let model = NativeModel::new(original, raw, projected, |view| match view {
+        let model = NativeModel::new(raw, projected, |view| match view {
             Properties::Action(value) => Some(value),
             _ => None,
         })?;
@@ -313,6 +311,10 @@ impl NativeAction {
 }
 
 impl RuntimeAction for NativeAction {
+    fn target(&self) -> &ng_gateway_models::control::method::ActionTarget {
+        &self.model.fields.target
+    }
+
     fn id(&self) -> i32 {
         self.model.fields.id
     }
@@ -391,13 +393,16 @@ pub(super) fn convert(
     factory: &NativeFactory,
     original: &ByteBudget,
     model: DriverConfiguration<'_>,
-) -> NGResult<(Shared<NativeObject>, DriverProperties)> {
-    let receipt = factory.convert_driver_model(model).map_err(|error| {
-        observe_conversion_refusal("native conversion", original, &error);
-        factory_error(error)
-    })?;
+) -> NGResult<(Shared<NativeObject>, Shared<DriverProperties>)> {
+    let receipt = factory
+        .convert_driver_model(model)
+        .map_err(|error| conversion_error("native conversion", original, error))?;
     if receipt.detail_admission_failed {
-        return Err(IoError::from(StdErrorKind::OutOfMemory).into());
+        return Err(conversion_error(
+            "conversion detail",
+            original,
+            FactoryError::Status(NG_STATUS_RESOURCE_LIMIT),
+        ));
     }
     if receipt.status != NG_STATUS_OK {
         if let Some(detail) = receipt
@@ -407,22 +412,23 @@ pub(super) fn convert(
         {
             return Err(NGError::DriverError(detail.into()));
         }
-        return Err(factory_error(FactoryError::Status(receipt.status)));
+        return Err(conversion_error(
+            "model construction",
+            original,
+            FactoryError::Status(receipt.status),
+        ));
     }
     let identity = receipt.driver_identity.ok_or_else(wrong_role)?;
     let raw = receipt.object.ok_or_else(wrong_role)?;
     let properties = factory
         .driver_properties(&raw, identity, original.limit())
-        .map_err(|error| {
-            observe_conversion_refusal("property receive", original, &error);
-            factory_error(error)
-        })?;
+        .map_err(|error| conversion_error("property receive", original, error))?;
     Ok((raw, properties))
 }
 
-fn observe_conversion_refusal(stage: &'static str, original: &ByteBudget, error: &FactoryError) {
+fn conversion_error(stage: &'static str, original: &ByteBudget, error: FactoryError) -> NGError {
     if matches!(error, FactoryError::Status(NG_STATUS_RESOURCE_LIMIT))
-        || matches!(error, FactoryError::Io(error) if error.kind() == StdErrorKind::OutOfMemory)
+        || matches!(&error, FactoryError::Io(cause) if cause.kind() == StdErrorKind::OutOfMemory)
     {
         tracing::warn!(
             stage,
@@ -430,7 +436,9 @@ fn observe_conversion_refusal(stage: &'static str, original: &ByteBudget, error:
             limit_bytes = original.limit(),
             "Native topology allocation refused"
         );
+        return EngineeringError::Capacity("native_model_bytes").into();
     }
+    factory_error(error)
 }
 
 pub(super) fn factory_error(error: FactoryError) -> NGError {

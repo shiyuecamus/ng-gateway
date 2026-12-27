@@ -1,126 +1,15 @@
-use opcua_types::session::SessionAuthenticationToken;
-use opcua_types::Error;
+use crate::{services::method::PreparedCall, session::session_error, Session};
 use opcua_types::{
     admission::{cloning::AdmittedClone, DecodeScope, Decoded},
     array::values::Values,
+    CallMethodRequest, CallMethodResult, Error, MethodId, NodeId, ObjectId, StatusCode, Variant,
 };
-use std::time::Duration;
-
-use crate::{
-    session::{
-        process_unexpected_response,
-        request_builder::{builder_base, builder_debug, builder_error, RequestHeaderBuilder},
-        session_error,
-    },
-    AsyncSecureChannel, Session, UARequest,
-};
-use opcua_core::ResponseMessage;
-use opcua_types::{
-    CallMethodRequest, CallMethodResult, CallRequest, CallResponse, IntegerId, MethodId, NodeId,
-    ObjectId, StatusCode, Variant,
-};
-
-#[derive(Debug, Clone)]
-/// Calls a list of methods on the server by sending a [`CallRequest`] to the server.
-///
-/// See OPC UA Part 4 - Services 5.11.2 for complete description of the service and error responses.
-pub struct Call {
-    methods: Vec<CallMethodRequest>,
-
-    header: RequestHeaderBuilder,
-}
-
-builder_base!(Call);
-
-impl Call {
-    /// Create a new call to the `Call` service.
-    pub fn new(session: &Session) -> Self {
-        Self {
-            methods: Vec::new(),
-            header: RequestHeaderBuilder::new_from_session(session),
-        }
-    }
-
-    /// Construct a new call to the `Call` service, setting header parameters manually.
-    pub fn new_manual(
-        session_id: u32,
-        timeout: Duration,
-        auth_token: SessionAuthenticationToken,
-        request_handle: IntegerId,
-    ) -> Self {
-        Self {
-            methods: Vec::new(),
-            header: RequestHeaderBuilder::new(session_id, timeout, auth_token, request_handle),
-        }
-    }
-
-    /// Set the list of methods to call.
-    pub fn methods_to_call(mut self, methods: Vec<CallMethodRequest>) -> Self {
-        self.methods = methods;
-        self
-    }
-
-    /// Add a method to call.
-    pub fn method(mut self, method: impl Into<CallMethodRequest>) -> Self {
-        self.methods.push(method.into());
-        self
-    }
-}
-
-impl UARequest for Call {
-    type Out = CallResponse;
-
-    async fn send<'a>(self, channel: &'a AsyncSecureChannel) -> Result<Decoded<Self::Out>, Error>
-    where
-        Self: 'a,
-    {
-        let request_handle = self.header.header.request_handle;
-        async move {
-        if self.methods.is_empty() {
-            builder_error!(self, "call(), was not supplied with any methods to call");
-            return Err(StatusCode::BadNothingToDo.into());
-        }
-
-        builder_debug!(self, "call()");
-        let cnt = self.methods.len();
-        let request = CallRequest {
-            request_header: self.header.header,
-            methods_to_call: Some(self.methods),
-        };
-        let response = channel.send(request, self.header.timeout).await?;
-        response.try_map(|response| {
-        if let ResponseMessage::Call(response) = response {
-            if let Some(results) = &response.results {
-                if results.len() != cnt {
-                    builder_error!(
-                        self,
-                        "call(), expecting {cnt} results from the call to the server, got {} results",
-                        results.len()
-                    );
-                    Err(StatusCode::BadUnexpectedError)
-                } else {
-                    Ok(*response)
-                }
-            } else {
-                builder_error!(
-                    self,
-                    "call(), expecting a result from the call to the server, got nothing"
-                );
-                Err(StatusCode::BadUnexpectedError)
-            }
-        } else {
-            Err(process_unexpected_response(&response))
-        }
-        }).map_err(Error::from)
-
-        }.await.map_err(|error: opcua_types::Error| error.with_request_handle(request_handle))
-    }
-}
+use std::time::Instant;
 
 impl Session {
     /// Calls a list of methods on the server by sending a [`CallRequest`] to the server.
     ///
-    /// See OPC UA Part 4 - Services 5.11.2 for complete description of the service and error responses.
+    /// See OPC UA Part 4 - Services 5.12.2 for complete description of the service and error responses.
     ///
     /// # Arguments
     ///
@@ -135,16 +24,23 @@ impl Session {
         &self,
         methods: Vec<CallMethodRequest>,
     ) -> Result<Decoded<Vec<CallMethodResult>>, Error> {
-        Ok(Call::new(self)
-            .methods_to_call(methods)
-            .send(&self.channel)
+        let identity = self
+            .server_session()
+            .ok_or(StatusCode::BadSessionIdInvalid)?;
+        let deadline = Instant::now()
+            .checked_add(self.request_timeout)
+            .ok_or(StatusCode::BadTimeout)?;
+        PreparedCall::prepare(self, &identity, methods, deadline)
             .await?
-            .map(|response| response.results.unwrap_or_default()))
+            .send()
+            .await?
+            .try_map(|response| response.results.ok_or(StatusCode::BadUnexpectedError))
+            .map_err(Error::from)
     }
 
     /// Calls a single method on an object on the server by sending a [`CallRequest`] to the server.
     ///
-    /// See OPC UA Part 4 - Services 5.11.2 for complete description of the service and error responses.
+    /// See OPC UA Part 4 - Services 5.12.2 for complete description of the service and error responses.
     ///
     /// # Arguments
     ///

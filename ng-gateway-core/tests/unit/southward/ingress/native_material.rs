@@ -87,7 +87,7 @@ async fn material_factory(
             max_image_bytes: size,
             max_concurrent_loads: 1,
         },
-        budget,
+        &ng_gateway_runtime::execution::ProcessMemory::from(budget.clone()),
         Default::default(),
         &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;

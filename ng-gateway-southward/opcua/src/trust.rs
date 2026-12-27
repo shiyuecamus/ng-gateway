@@ -1,6 +1,8 @@
 //! Exact server-certificate pins for one OPC UA channel.
 
 use crate::types::{OpcUaChannelConfig, SecurityMode, SecurityPolicy};
+use cap_fs_ext::DirExt;
+use cap_std::{ambient_authority, fs::Dir};
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     installation::InstallationRoot,
@@ -12,6 +14,7 @@ use sha2::{Digest, Sha256};
 use std::os::unix::fs::PermissionsExt;
 use std::{
     fs::{self, Permissions},
+    io::ErrorKind,
     path::{Path, PathBuf},
 };
 
@@ -22,7 +25,10 @@ fn invalid(reason: impl Into<String>) -> DriverError {
     DriverError::ConfigurationError(reason.into())
 }
 
-fn parse_pins(config: &OpcUaChannelConfig, scope: DecodeScope) -> DriverResult<CertificatePins> {
+pub(crate) fn parse_pins(
+    config: &OpcUaChannelConfig,
+    scope: DecodeScope,
+) -> DriverResult<CertificatePins> {
     let secure = match (config.security_policy, config.security_mode) {
         (SecurityPolicy::None, SecurityMode::None) => false,
         (SecurityPolicy::Basic128Rsa15 | SecurityPolicy::Basic256 | SecurityPolicy::Unknown, _)
@@ -61,6 +67,46 @@ fn parse_pins(config: &OpcUaChannelConfig, scope: DecodeScope) -> DriverResult<C
     .map_err(|error| invalid(format!("trustedServerCerts: {error}")))
 }
 
+/// Application identities are installation-scoped. Lab and production trust lists
+/// stay separate even when they deliberately use the same application certificate.
+pub(super) fn application(
+    installation: &InstallationRoot,
+    config: &OpcUaChannelConfig,
+) -> DriverResult<PathBuf> {
+    let digest = Sha256::digest(config.application_uri.as_bytes());
+    let key = format!("application-{}", hex::encode(digest));
+    let mut path = installation.path().to_path_buf();
+    let mut dir = Dir::open_ambient_dir(&path, ambient_authority())
+        .map_err(|_| invalid("OPC UA installation directory unavailable"))?;
+    for part in ["pki", "opcua-client", key.as_str()] {
+        if let Err(error) = dir.create_dir(part) {
+            if error.kind() != ErrorKind::AlreadyExists {
+                return Err(invalid("cannot create OPC UA application directory"));
+            }
+        }
+        dir = dir
+            .open_dir_nofollow(part)
+            .map_err(|_| invalid("unsafe OPC UA application directory"))?;
+        path.push(part);
+    }
+    #[cfg(unix)]
+    fs::set_permissions(&path, Permissions::from_mode(0o700))
+        .map_err(|_| invalid("cannot protect application certificate store"))?;
+    for (directory, file) in [("own", "cert.der"), ("private", "private.pem")] {
+        let child = match dir.open_dir_nofollow(directory) {
+            Ok(d) => d,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(_) => return Err(invalid("unsafe OPC UA identity directory")),
+        };
+        match child.symlink_metadata(file) {
+            Ok(meta) if meta.is_file() => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            _ => return Err(invalid("unsafe OPC UA application certificate or key")),
+        }
+    }
+    Ok(path)
+}
+
 /// Materialize the configured pins as the only trusted certificates for a
 /// channel. A new client reads the directory only after replacement completes.
 pub(super) fn prepare(
@@ -84,7 +130,11 @@ pub(super) fn prepare(
     Ok(root)
 }
 
-fn prepare_at(root: &Path, config: &OpcUaChannelConfig, scope: DecodeScope) -> DriverResult<()> {
+pub(crate) fn prepare_at(
+    root: &Path,
+    config: &OpcUaChannelConfig,
+    scope: DecodeScope,
+) -> DriverResult<()> {
     let pins = parse_pins(config, scope)?;
     fs::create_dir_all(root)
         .map_err(|error| invalid(format!("cannot create OPC UA PKI directory: {error}")))?;
@@ -162,10 +212,10 @@ fn prepare_at(root: &Path, config: &OpcUaChannelConfig, scope: DecodeScope) -> D
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::OpcUaAuth;
     use ::base64::engine::general_purpose;
     use base64::Engine as _;
     use ng_gateway_runtime::admission::ByteBudget;
+    use ng_gateway_sdk::southward::opcua_client::Authentication;
     use opcua_client::{services::subscriptions::PublishLimits, transport::admission::RequestSend};
     use opcua_crypto::{CertificateStore, SecurityPolicy as UaSecurityPolicy, X509Data, X509};
     use opcua_types::{ApplicationDescription, ApplicationType, ContextOwned};
@@ -210,7 +260,9 @@ mod tests {
             application_name: "test".into(),
             application_uri: "urn:test".into(),
             url: "opc.tcp://127.0.0.1:4840".into(),
-            auth: OpcUaAuth::Anonymous,
+            server_uri: None,
+            client_certificate_sha256: None,
+            auth: Authentication::Anonymous,
             security_policy: SecurityPolicy::Basic256Sha256,
             security_mode: SecurityMode::SignAndEncrypt,
             trusted_server_certs: Vec::new(),
@@ -218,6 +270,10 @@ mod tests {
             keep_alive_interval: 30_000,
             max_failed_keep_alive_count: 3,
             subscribe_batch_size: 10,
+            sampling_interval_ms: 500,
+            publishing_interval_ms: 500,
+            monitored_queue_size: 1,
+            discard_oldest: true,
             max_concurrent_reads: 4,
             max_pending_service_requests: RequestSend::DEFAULT_SERVICE_LIMIT,
             max_pending_publish_requests: PublishLimits::DEFAULT_MAX_PENDING_REQUESTS,

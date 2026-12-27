@@ -10,7 +10,7 @@ use super::*;
 use crate::{
     handle::control_tests::native_peer::ControlPeer,
     node_ref::namespace_map,
-    types::{OpcUaAuth, OpcUaChannelConfig, SecurityMode, SecurityPolicy},
+    types::{OpcUaChannelConfig, SecurityMode, SecurityPolicy},
 };
 use ng_gateway_models::value::data_type::DataType;
 use ng_gateway_runtime::admission::ByteBudget;
@@ -25,6 +25,7 @@ use ng_gateway_sdk::{
         TimedIngressReceipt,
     },
     northward::NorthwardData,
+    southward::opcua_client::Authentication,
     southward::{
         model::ConnectionPolicy,
         types::{DataPointType, ReportType, Status},
@@ -116,7 +117,9 @@ fn handle() -> OpcUaHandle {
             application_name: "test".into(),
             application_uri: "urn:test".into(),
             url: "opc.tcp://127.0.0.1:1".into(),
-            auth: OpcUaAuth::Anonymous,
+            server_uri: None,
+            client_certificate_sha256: None,
+            auth: Authentication::Anonymous,
             security_policy: SecurityPolicy::None,
             security_mode: SecurityMode::None,
             trusted_server_certs: Vec::new(),
@@ -124,6 +127,10 @@ fn handle() -> OpcUaHandle {
             keep_alive_interval: 30000,
             max_failed_keep_alive_count: 3,
             subscribe_batch_size: 10,
+            sampling_interval_ms: 500,
+            publishing_interval_ms: 500,
+            monitored_queue_size: 1,
+            discard_oldest: true,
             max_concurrent_reads: 4,
             max_pending_service_requests: RequestSend::DEFAULT_SERVICE_LIMIT,
             max_pending_publish_requests: PublishLimits::DEFAULT_MAX_PENDING_REQUESTS,
@@ -141,6 +148,7 @@ fn handle() -> OpcUaHandle {
         point_catalog: Vec::new(),
         device_catalog: HashMap::new(),
         subscribe_enabled: false,
+        observation: Arc::new(Tap::default()),
         subscribe_batch_size: 10,
         ingress: Arc::new(InactiveIngress),
         staging: {

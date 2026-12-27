@@ -684,7 +684,7 @@ async fn verify_close_after_transport_loss(scenario: CloseScenario) -> TestResul
             properties: HashMap::new(),
             event_time: Some(123),
         };
-        let receipt = cache.send(topic.into(), message()).await
+        let receipt = cache.send(topic.into(), message(), None).await
             .map_err(|error| format!("initial send admission failed: {error:?}"))?;
         receipt.await.map_err(|error| format!("initial send receipt failed: {error:?}"))?;
         if matches!(scenario, CloseScenario::MissingAck | CloseScenario::WrongIdentity | CloseScenario::AuthenticationDenied) {
@@ -703,7 +703,7 @@ async fn verify_close_after_transport_loss(scenario: CloseScenario) -> TestResul
             }
             assert_eq!(cache.producers.len(), 1);
             assert!(matches!(
-                cache.send(topic.into(), message()).await,
+                cache.send(topic.into(), message(), None).await,
                 Err(DeliveryError::Disconnected)
             ));
         } else {
@@ -812,7 +812,7 @@ async fn verify_metadata_race(topic: &str, expected_metadata_requests: usize) ->
                 properties: HashMap::new(),
                 event_time: None,
             };
-            cache.send(topic.into(), message).await?.await?;
+            cache.send(topic.into(), message, None).await?.await?;
         }
         assert_eq!(cache.routes.get(topic), Some(&0));
         assert_eq!(cache.producers.len(), 1);
@@ -912,6 +912,7 @@ async fn new_broker_close_ack_never_retires_original_association() -> TestResult
                     properties: HashMap::new(),
                     event_time: None,
                 },
+                None,
             )
             .await
             .map_err(|e| format!("initial send failed: {e:?}"))?;
@@ -1010,6 +1011,7 @@ async fn verify_explicit_closure_path(
                     properties: HashMap::new(),
                     event_time: None,
                 },
+                None,
             )
             .await
             .map_err(|e| format!("initial admission: {e:?}"))?;
@@ -1099,6 +1101,7 @@ async fn persistence_retry_signal_never_becomes_original_close_confirmation() ->
                     properties: HashMap::new(),
                     event_time: None,
                 },
+                None,
             )
             .await
             .map_err(|e| format!("admission: {e:?}"))?;
@@ -1176,6 +1179,7 @@ async fn native_executor_closes_and_joins_real_peer_tasks_in_original_domain() -
                     properties: HashMap::new(),
                     event_time: Some(123),
                 },
+                None,
             )
             .await?;
         receipt.await?;
@@ -1275,6 +1279,7 @@ async fn pending_native_data_retains_original_capacity_after_receipt_observer_dr
                         event_time: None,
                         data_owner: Some(owner),
                     },
+                    None,
                 )
                 .await?;
             loop {
@@ -1385,6 +1390,7 @@ async fn outgoing_frame_refusal_precedes_native_registration_and_preserves_conne
                     event_time: None,
                     data_owner: Some(owner),
                 },
+                None,
             )
             .await;
         assert!(matches!(rejected, Err(DeliveryError::PayloadRejected(_))));
@@ -1403,6 +1409,7 @@ async fn outgoing_frame_refusal_precedes_native_registration_and_preserves_conne
                     event_time: None,
                     data_owner: Some(owner),
                 },
+                None,
             )
             .await?
             .await?;
@@ -1553,20 +1560,20 @@ async fn pending_request_capacity_survives_observer_drop_and_control_close_recov
         let message = || OutboundMessage { payload: b"state".to_vec(), partition_key: Some("device".into()),
             properties: HashMap::new(), event_time: None, data_owner: None };
         let topic = "persistent://public/default/request-capacity-partition-3";
-        let receipt = cache.send(topic.into(), message()).await?;
+        let receipt = cache.send(topic.into(), message(), None).await?;
         loop {
             if state.lock().map_err(|_| "peer poisoned")?.send_requests == 1 { break; }
             tokio_task::yield_now().await;
         }
         drop(receipt);
-        let second = cache.send(topic.into(), message()).await;
+        let second = cache.send(topic.into(), message(), None).await;
         let refused = matches!(&second, Err(DeliveryError::Transient(reason)) if reason.contains("SlowDown"));
         drop(second);
         cache.close().await?;
         drop(owner);
         state.lock().map_err(|_| "peer poisoned")?.hold_receipt = false;
         let mut next = ProducerCache::new(client.clone(), PulsarProducerConfig::default())?;
-        next.send("persistent://public/default/request-recovery-partition-3".into(), message()).await?.await?;
+        next.send("persistent://public/default/request-recovery-partition-3".into(), message(), None).await?.await?;
         next.close().await?;
         drop(next); drop(client);
         attempt.shutdown().await?; drop(attempt);

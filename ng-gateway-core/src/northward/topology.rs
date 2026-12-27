@@ -238,6 +238,7 @@ impl NGNorthwardManager {
             Arc::clone(&self.southward_manager),
             Arc::clone(&self.router),
             app.id,
+            configuration_revision,
             self.plugin_budget.clone(),
         ));
         let (plugin, capabilities) = match configuration {

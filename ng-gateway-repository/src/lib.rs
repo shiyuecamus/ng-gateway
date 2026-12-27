@@ -21,6 +21,7 @@ pub mod action;
 pub mod app_ext;
 mod channel;
 pub mod channel_configuration;
+mod commissioning;
 pub mod configuration_change;
 mod configuration_conflicts;
 mod control_authority;

@@ -196,6 +196,7 @@ pub async fn build_modbus_channel_runtime(
                 &allocation_budget,
             )
             .map_err(|err| DriverError::ConfigurationError(err.to_string()))?,
+            model_budget: allocation_budget.clone(),
             allocation_budget,
             pending_ingress: ByteBudget::try_new(64 * 1024 * 1024)
                 .map_err(|_| DriverError::ServiceUnavailable)?,

@@ -303,6 +303,9 @@ impl Fixture {
             restoration: repository.channel_restoration(),
             writer: repository.configuration_writer(),
             publication_store: repository.publication_writer(),
+            commissioning: repository.commissioning_store(Arc::new(
+                ng_gateway_domain::domain::commissioning::limits::CommissioningSettings::default(),
+            )),
             runtime,
             collector,
             capabilities: None,

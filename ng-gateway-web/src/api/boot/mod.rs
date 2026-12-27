@@ -9,6 +9,7 @@ pub(crate) mod branding;
 mod certificate;
 mod channel;
 mod channel_capability;
+mod commissioning;
 mod control;
 mod device;
 mod driver;
@@ -147,6 +148,10 @@ fn configure_protected_routes(
             )
             .service(web::scope(driver::ROUTER_PREFIX).configure(driver::configure_routes))
             .service(
+                web::scope(commissioning::ROUTER_PREFIX)
+                    .configure(move |cfg| commissioning::configure_routes(cfg, limits)),
+            )
+            .service(
                 web::scope(engineering::ROUTER_PREFIX)
                     .configure(move |cfg| engineering::configure_routes(cfg, limits)),
             )
@@ -155,14 +160,8 @@ fn configure_protected_routes(
                 web::scope(control::ROUTER_PREFIX)
                     .configure(move |cfg| control::configure_routes(cfg, limits)),
             )
-            .service(
-                web::scope(point::ROUTER_PREFIX)
-                    .configure(move |cfg| point::configure_routes(cfg, limits)),
-            )
-            .service(
-                web::scope(action::ROUTER_PREFIX)
-                    .configure(move |cfg| action::configure_routes(cfg, limits)),
-            )
+            .service(web::scope(point::ROUTER_PREFIX).configure(point::configure_routes))
+            .service(web::scope(action::ROUTER_PREFIX).configure(action::configure_routes))
             .service(web::scope(plugin::ROUTER_PREFIX).configure(plugin::configure_routes))
             .service(
                 web::scope(app::ROUTER_PREFIX)
@@ -216,6 +215,7 @@ pub async fn init_rbac_rules(
     // Driver module rules
     driver::init_rbac_rules(router_prefix, perm_checker).await?;
     engineering::init_rbac_rules(router_prefix, perm_checker).await?;
+    commissioning::init_rbac_rules(router_prefix, perm_checker).await?;
 
     // Device module rules
     device::init_rbac_rules(router_prefix, perm_checker).await?;

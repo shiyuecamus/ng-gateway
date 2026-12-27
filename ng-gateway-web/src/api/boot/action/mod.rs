@@ -1,35 +1,33 @@
-use serde::de::Error as DeserializeError;
-use serde_json::Value;
-use web::{Data, ServiceConfig};
 mod receiver;
 
-use super::control::projection::ControlOperationResponse;
+use super::commissioning::edits::Editor;
 use crate::{
-    api::boot::control,
     extractors::{
         query::{page_sort, page_window},
         ValidatedJson, ValidatedPath, ValidatedQuery,
     },
-    ingress::{self, decode::copy_for_validation, ApiJsonLimits, RequestArrival, RequestJson},
-    middleware::RequestContext,
+    ingress::{self, decode::copy_for_validation, RequestArrival},
     rbac::{has_any_role, has_resource_operation, has_scope},
     response::{error::WebError, handler, WebResponse, WebResult},
     ManagementServices,
 };
-use actix_web::{http::Method, web};
+use actix_web::{
+    http::Method,
+    web::{self, Data, ServiceConfig},
+};
 use ng_gateway_contracts::management::{
     action::{
-        ActionCreateRequest, ActionCreateView, ActionDetailRequest, ActionDetailView,
-        ActionListRequest, ActionListView, ActionPageRequest, ActionPageView, ActionParameter,
-        ActionUpdateRequest, ActionUpdateView,
+        ActionCreateRequest, ActionDetailRequest, ActionDetailView, ActionListRequest,
+        ActionListView, ActionPageRequest, ActionPageView, ActionParameter, ActionUpdateRequest,
     },
+    commissioning::EditReviewView,
     topology::{BatchDeleteRequest, ClearByDeviceRequest},
 };
 use ng_gateway_domain::{
     domain::{
         action::{ActionPageQuery, NewAction, Parameter, Parameters, UpdateAction},
         common::PathId,
-        control_request::{ControlRequest, ControlTargetExpectation},
+        configuration::ConfigurationChange,
     },
     enums::common::{EntityType, Operation},
     error::{rbac::RBACError, storage::StorageError},
@@ -136,7 +134,7 @@ impl ActionReads {
 /// - POST `/create`: Create a new action
 /// - PUT `/update`: Update action information
 /// - DELETE `/delete/{id}`: Delete action
-pub(crate) fn configure_routes(cfg: &mut ServiceConfig, limits: ApiJsonLimits) {
+pub(crate) fn configure_routes(cfg: &mut ServiceConfig) {
     cfg.route("", web::post().to(handler::RetainedHandler(create)))
         .route("", web::put().to(handler::RetainedHandler(update)))
         .route("/list", web::get().to(handler::RetainedHandler(list)))
@@ -154,11 +152,6 @@ pub(crate) fn configure_routes(cfg: &mut ServiceConfig, limits: ApiJsonLimits) {
             web::post().to(handler::RetainedHandler(batch_delete)),
         )
         .route("/clear", web::post().to(handler::RetainedHandler(clear)))
-        .service(
-            web::resource("/{id}/debug")
-                .app_data(limits.control)
-                .route(web::post().to(handler::RetainedHandler(debug))),
-        )
         .route("/{id}", web::delete().to(handler::RetainedHandler(delete)));
 }
 
@@ -254,11 +247,6 @@ pub(crate) async fn init_rbac_rules(
                     Operation::Delete,
                 )?)
                 .or(has_scope("action:delete")?),
-        ),
-        (
-            Method::POST,
-            format!("{router_prefix}{ROUTER_PREFIX}/{{id}}/debug"),
-            execution_rule()?,
         ),
     ];
 
@@ -363,25 +351,13 @@ fn command_parameters(
         .map_err(ingress::input_error)
 }
 
-/// Create a new action
-///
-/// # Endpoint
-/// `POST /api/action/create`
-///
-/// # Authorization
-/// Requires `system_admin` role
-/// Action create permission on the Action resource type
-///
-/// # Returns
-/// - `WebResult<WebResponse<bool>>`: `true` on success, `false` on failure
-///
-/// # Errors
-/// - Bad Request (400): When action data is invalid
-pub async fn create(
+/// Validate and stage this resource change. Only an acknowledged review can install it.
+async fn create(
+    editor: Editor,
     action: ValidatedJson<ActionCreateRequest>,
     state: Data<ManagementServices>,
     reads: Data<ActionReads>,
-) -> RequestInput<WebResult<WebResponse<ActionCreateView>>> {
+) -> RequestInput<WebResult<WebResponse<EditReviewView>>> {
     let input = action.into_inner();
     let validation = async {
         let checked = copy_for_validation(&input)?;
@@ -393,7 +369,7 @@ pub async fn create(
     if let Err(error) = validation {
         return input.map(|_| Err(error));
     }
-    let result = {
+    {
         let original = input.storage_credit().clone();
         let command = input.map(|request| -> WebResult<NewAction> {
             Ok(NewAction {
@@ -401,6 +377,7 @@ pub async fn create(
                 name: request.name,
                 command: request.command,
                 inputs: command_parameters(request.inputs, &original)?,
+                target: request.target,
             })
         });
         let command = match command.transpose() {
@@ -411,36 +388,19 @@ pub async fn create(
             Ok(input) => input,
             Err(error) => return error.map(|_| Err(WebError::TooManyRequests)),
         };
-        state.action_commands.create_actions(input).await
-    };
-    result.map(|result| {
-        result
-            .map(|()| WebResponse::ok(ActionCreateView(true)))
-            .map_err(WebError::from)
-    })
+        editor
+            .propose(&state, input.map(ConfigurationChange::CreateActions))
+            .await
+    }
 }
 
-/// Update an existing action
-///
-/// # Endpoint
-/// `PUT /api/action/update`
-///
-/// # Authorization
-/// Requires `system_admin` role
-/// Action write permission on the Action resource type
-///
-/// # Returns
-/// - `WebResult<WebResponse<bool>>`: `true` on success, `false` on failure
-///
-/// # Errors
-/// - Bad Request (400): When action data is invalid
-/// - Not Found (404): When action is not found
-/// - Internal Server Error (500): When action update fails
-pub async fn update(
+/// Validate and stage this resource change. Only an acknowledged review can install it.
+async fn update(
+    editor: Editor,
     action: ValidatedJson<ActionUpdateRequest>,
     state: Data<ManagementServices>,
     reads: Data<ActionReads>,
-) -> RequestInput<WebResult<WebResponse<ActionUpdateView>>> {
+) -> RequestInput<WebResult<WebResponse<EditReviewView>>> {
     let input = action.into_inner();
     let validation = async {
         let checked = copy_for_validation(&input)?;
@@ -452,7 +412,7 @@ pub async fn update(
     if let Err(error) = validation {
         return input.map(|_| Err(error));
     }
-    let result = {
+    {
         let original = input.storage_credit().clone();
         let command = input.map(|request| -> WebResult<UpdateAction> {
             Ok(UpdateAction {
@@ -461,6 +421,7 @@ pub async fn update(
                 name: request.name,
                 command: request.command,
                 inputs: command_parameters(request.inputs, &original)?,
+                target: request.target,
             })
         });
         let command = match command.transpose() {
@@ -471,133 +432,52 @@ pub async fn update(
             Ok(input) => input,
             Err(error) => return error.map(|_| Err(WebError::TooManyRequests)),
         };
-        state.action_commands.update_actions(input).await
-    };
-    result.map(|result| {
-        result
-            .map(|()| WebResponse::ok(ActionUpdateView(true)))
-            .map_err(WebError::from)
-    })
+        editor
+            .propose(&state, input.map(ConfigurationChange::UpdateActions))
+            .await
+    }
 }
 
-/// Delete an existing action
-///
-/// # Endpoint
-/// `DELETE /api/action/delete/{id}`
-///
-/// # Authorization
-/// Requires `system_admin` role
-/// Action delete permission on the Action resource type
-///
-/// # Returns
-/// - `WebResult<WebResponse<bool>>`: `true` on success, `false` on failure
-///
-/// # Errors
-/// - Not Found (404): When action is not found
-/// - Internal Server Error (500): When action delete fails
-pub async fn delete(
+/// Validate and stage this resource change. Only an acknowledged review can install it.
+async fn delete(
+    editor: Editor,
     params: ValidatedPath<PathId>,
     state: Data<ManagementServices>,
     arrival: RequestArrival,
-) -> WebResult<RequestInput<WebResult<WebResponse<bool>>>> {
+) -> WebResult<RequestInput<WebResult<WebResponse<EditReviewView>>>> {
     let input = match arrival.fixed(params.id)?.singleton().transpose() {
         Ok(input) => input,
         Err(error) => return Ok(error.map(|_| Err(WebError::TooManyRequests))),
     };
-    let result = state.action_commands.delete_actions(input).await;
-    Ok(result.map(|result| {
-        result
-            .map(|()| WebResponse::ok(true))
-            .map_err(WebError::from)
-    }))
+    Ok(editor
+        .propose(&state, input.map(ConfigurationChange::DeleteActions))
+        .await)
 }
 
-/// Action intent must retain the same idempotency key across retries.
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct DebugPayload {
-    expected_channel_id: Option<i32>,
-    expected_device_id: Option<i32>,
-    params: Value,
-    idempotency_key: String,
-    timeout_ms: Option<u64>,
-    expected_configuration_revision: Option<String>,
-}
-
-#[instrument(name = "action-debug", skip_all)]
-async fn debug(
-    path: ValidatedPath<PathId>,
-    body: RequestJson<DebugPayload>,
-    state: Data<ManagementServices>,
-    context: RequestContext,
-) -> RequestInput<WebResult<WebResponse<ControlOperationResponse>>> {
-    let input = body.into_inner().map(|body| {
-        let caller = control::caller(
-            context,
-            "control",
-            body.idempotency_key,
-            body.timeout_ms,
-            body.expected_configuration_revision,
-            ControlTargetExpectation {
-                channel_id: body.expected_channel_id,
-                device_id: body.expected_device_id,
-            },
-        )?;
-        Ok::<_, WebError>((
-            ControlRequest::Action {
-                action_id: path.id,
-                params: body.params,
-            },
-            caller,
-        ))
-    });
-    let input = match input.transpose() {
-        Ok(value) => value,
-        Err(error) => return error.map(Err),
-    };
-    control::submit_response(state.control_operations.submit_control(input).await)
-}
-
-/// Batch delete actions by IDs
-///
-/// # Endpoint
-/// `POST /api/action/batch-delete`
-///
-/// # Authorization
-/// Requires `system_admin` role or action delete permission
-///
-/// # Returns
-/// - `WebResult<WebResponse<bool>>`: `true` on success, `false` on failure
-pub async fn batch_delete(
+/// Validate and stage this resource change. Only an acknowledged review can install it.
+async fn batch_delete(
+    editor: Editor,
     payload: ValidatedJson<BatchDeleteRequest>,
     state: Data<ManagementServices>,
-) -> RequestInput<WebResult<WebResponse<bool>>> {
-    state
-        .action_commands
-        .delete_actions(payload.into_inner().map(|payload| payload.ids))
+) -> RequestInput<WebResult<WebResponse<EditReviewView>>> {
+    editor
+        .propose(
+            &state,
+            payload
+                .into_inner()
+                .map(|payload| payload.ids)
+                .map(ConfigurationChange::DeleteActions),
+        )
         .await
-        .map(|result| {
-            result
-                .map(|()| WebResponse::ok(true))
-                .map_err(WebError::from)
-        })
 }
 
-/// Clear all actions for a given device
-///
-/// # Endpoint
-/// `POST /api/action/clear`
-///
-/// # Authorization
-/// Requires `system_admin` role or action delete permission
-///
-/// # Returns
-/// - `WebResult<WebResponse<bool>>`: `true` on success, `false` on failure
-pub async fn clear(
+/// Validate and stage this resource change. Only an acknowledged review can install it.
+async fn clear(
+    editor: Editor,
     payload: ValidatedJson<ClearByDeviceRequest>,
     state: Data<ManagementServices>,
     reads: Data<ActionReads>,
-) -> RequestInput<WebResult<WebResponse<bool>>> {
+) -> RequestInput<WebResult<WebResponse<EditReviewView>>> {
     let input = payload.into_inner();
     let repository = match reads.repository() {
         Ok(repository) => repository,
@@ -611,12 +491,9 @@ pub async fn clear(
         Ok(ids) => ids,
         Err(error) => return context.map(|()| Err(receiver::failure(error))),
     };
-    let result = state.action_commands.delete_actions(ids).await;
-    result.map(|result| {
-        result
-            .map(|()| WebResponse::ok(true))
-            .map_err(WebError::from)
-    })
+    editor
+        .propose(&state, ids.map(ConfigurationChange::DeleteActions))
+        .await
 }
 
 /// Keep the operator capability and route policy identical.
@@ -628,15 +505,6 @@ pub(super) fn execution_rule() -> Result<Box<dyn PermRule>, RBACError> {
         )?),
     )
 }
-
-decode_json_object!(DebugPayload, true, {
-    F0 / expected_channel_id: Option<i32> => "expectedChannelId", plain, Default::default(), { return Err(DeserializeError::custom("missing JSON field")); };
-    F1 / expected_device_id: Option<i32> => "expectedDeviceId", plain, Default::default(), { return Err(DeserializeError::custom("missing JSON field")); };
-    F2 / params: Value => "params", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
-    F3 / idempotency_key: String => "idempotencyKey", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
-    F4 / timeout_ms: Option<u64> => "timeoutMs", plain, Default::default(), { return Err(DeserializeError::custom("missing JSON field")); };
-    F5 / expected_configuration_revision: Option<String> => "expectedConfigurationRevision", plain, Default::default(), { return Err(DeserializeError::custom("missing JSON field")); };
-});
 
 #[cfg(test)]
 #[path = "../../../../tests/unit/api/boot/action/action/mod.rs"]

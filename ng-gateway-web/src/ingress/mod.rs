@@ -5,6 +5,7 @@ use web::Data;
 #[macro_use]
 pub(crate) mod decode;
 pub(crate) mod owner;
+pub(crate) mod representation;
 
 use crate::{
     capability::ObservationOutputBinding,

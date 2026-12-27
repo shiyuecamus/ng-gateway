@@ -210,7 +210,12 @@ fn retained_source(source: &AssetSource) -> usize {
     match source {
         AssetSource::Document {} => 0,
         AssetSource::Scl { profile, .. } => profile.capacity(),
-        AssetSource::Mms {
+        AssetSource::DraftMms {
+            configuration_epoch,
+            association_epoch,
+            ..
+        }
+        | AssetSource::Mms {
             configuration_epoch,
             association_epoch,
             ..

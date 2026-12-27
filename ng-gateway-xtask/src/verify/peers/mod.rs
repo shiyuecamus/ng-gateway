@@ -59,8 +59,9 @@ impl Reference {
         }
     }
 
-    /// Independent review pins prevent a changed peer from vouching for its own new hash.
-    pub(super) fn source(self) -> &'static str {
+    /// Frozen pre-commissioning inputs. The original revision remains independently
+    /// addressable for review. It cannot be presented as a current observer.
+    fn historical_source(self) -> &'static str {
         match self {
             Self::Cjt188 => "accf4c10cde7a2d8dbfdd3ff224f963d9fffa0f6b49cd208efff69b80c69be34",
             Self::Dlt645 => "b8a96c9afaa2b231bda6a7109218cab8a61a959a0900e5d0289c2731f31356fc",
@@ -73,6 +74,21 @@ impl Reference {
             Self::Kafka | Self::Pulsar => {
                 "7da53c371d9662760b3f2961bc846b87c4f42ecef92d2ec17d789ca8d3237aae"
             }
+        }
+    }
+
+    /// Approved observers pin actual service evidence separately from browser cases.
+    /// The corresponding protocol changes are recorded in independent-protocol-peers.md.
+    pub(super) fn source(self) -> &'static str {
+        match self {
+            Self::OpcuaServer => "13fa45a162d189f29ed453297a72c819aa5e07b638500ea959519cf33dc5fb3e",
+            Self::OpcuaControl | Self::OpcuaTime => {
+                "6edebc9077590b871aea3ec15a373bf6bb3dbb4af6486f8e1f9efb44dec388a7"
+            }
+            Self::Kafka | Self::Pulsar => {
+                "9ebd691b82567fb3b8d919413a7b07b726c0f0e193b513fa50eab01b79d338c9"
+            }
+            Self::Cjt188 | Self::Dlt645 | Self::Mc | Self::Mms => self.historical_source(),
         }
     }
 

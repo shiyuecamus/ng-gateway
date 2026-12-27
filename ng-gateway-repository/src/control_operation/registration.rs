@@ -517,7 +517,9 @@ impl WriteCommand for Register {
             created_at: now,
             updated_at: now,
         };
-        let retained_bytes = encoded_size(&operation, limits.max_bytes)?;
+        let feedback=super::feedback::Conditions::resolve(&transaction,&operation,receiving).await?;
+        let retained_bytes=encoded_size(&operation,limits.max_bytes)?.checked_add(feedback.retained())
+            .ok_or(ControlError::CapacityExhausted)?;
         let max_events = u64::try_from(
             maximum_control_events(
                 operation.binding.requires_termination,
@@ -562,6 +564,7 @@ impl WriteCommand for Register {
             receiving,
         )?;
         arguments.execute(&transaction, "INSERT INTO control_operation(operation_id,principal,scope,idempotency_key,client_request,fingerprint,target_snapshot,channel_id,device_id,authority_id,authority_binding_revision,binding_json,max_footprints,max_binding_bytes,configuration_revision,requires_termination,requires_release,deadline,state,phase,phase_mask,event_count,max_events,max_event_bytes,max_json_depth,max_json_nodes,max_request_bytes,retained_bytes,remaining_bytes,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)").await?;
+        feedback.register(&transaction,stored.operation.operation_id).await?;
         for (ordinal, footprint) in stored.operation.binding.footprints.iter().enumerate() {
             FootprintColumns::from(footprint)
                 .insert(&transaction, &stored.operation, ordinal, receiving)

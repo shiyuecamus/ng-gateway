@@ -255,7 +255,12 @@ checks = [
 ]
 
 [scopes.resources]
-sources = ["ng-gateway-core/src/lib.rs", "ng-gateway-runtime/src/allocation/mod.rs", "ng-gateway-runtime/src/admission/task.rs", "ng-gateway-runtime/src/admission/future.rs", "ng-gateway-core/src/southward/observations.rs", "ng-gateway-core/src/southward/state/slots.rs", "ng-gateway-runtime/src/allocation/mutable.rs", "ng-gateway-runtime/src/admission/mod.rs"]
+sources = ["ng-gateway-core/src/lib.rs", "ng-gateway-core/src/commissioning/mod.rs", "ng-gateway-core/src/commissioning/task.rs", "ng-gateway-core/src/commissioning/verification/mod.rs", "ng-gateway-core/src/commissioning/verification/capture.rs", "ng-gateway-core/src/commissioning/verification/output/mod.rs", "ng-gateway-runtime/src/allocation/mod.rs", "ng-gateway-runtime/src/admission/task.rs", "ng-gateway-runtime/src/admission/future.rs", "ng-gateway-core/src/southward/observations.rs", "ng-gateway-core/src/southward/state/slots.rs", "ng-gateway-runtime/src/allocation/mutable.rs", "ng-gateway-runtime/src/admission/mod.rs"]
+[[scopes.resources.targets]]
+file = "ng-gateway-core/src/commissioning/mailbox/mod.rs"
+checks = [
+  { kind = "resolve_call", symbol = "mpsc::channel" },
+]
 [[scopes.resources.targets]]
 file = "ng-gateway-core/src/northward/extension/mod.rs"
 checks = [
@@ -525,6 +530,13 @@ checks = [
 [scopes.control-status-wiring]
 sources = ["ng-gateway-core/src/gateway/mod.rs", "ng-gateway-core/src/control/mod.rs", "ng-gateway-domain/src/domain/control_request/mod.rs"]
 [[scopes.control-status-wiring.targets]]
+file = "ng-gateway-web/src/api/boot/control/mod.rs"
+checks = [
+  { kind = "resolve_call", symbol = "action::execution_rule", owner = "submit" },
+  { kind = "resolve_call", symbol = "point::execution_rule", owner = "submit" },
+  { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "ports::control_operations::ControlOperations::submit_control" }, symbol = "submit_control", owner = "submit" },
+]
+[[scopes.control-status-wiring.targets]]
 file = "ng-gateway-core/src/gateway/mod.rs"
 checks = [
   { kind = "resolve_method", symbol = "status_with_credentials" },
@@ -661,7 +673,12 @@ checks = [
 file = "ng-gateway-repository/src/engineering_publication/configuration.rs"
 checks = [
   { kind = "resolve_call", symbol = "assets::get", owner = "snapshot_in" },
-  { kind = "resolve_call", symbol = "assets::get", owner = "commit_in" },
+  { kind = "resolve_call", symbol = "assets::get", owner = "record", expect_callee = { crate_root = "ng-gateway-repository/src/lib.rs", definition = "engineering_publication::assets::get" } },
+]
+[[scopes.engineering-assets-installed-wiring.targets]]
+file = "ng-gateway-repository/src/commissioning/publication/commit.rs"
+checks = [
+  { kind = "resolve_call", symbol = "crate::engineering_publication::configuration::record", implementation = "Plan", owner = "install", expect_callee = { crate_root = "ng-gateway-repository/src/lib.rs", definition = "engineering_publication::configuration::record" } },
 ]
 [[scopes.engineering-assets-installed-wiring.targets]]
 file = "ng-gateway-repository/src/lib.rs"
@@ -950,19 +967,35 @@ checks = [
   { kind = "resolve_method", symbol = "prepare_startup" },
   { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "ports::channel_restoration::ChannelRestoration::prepare_reactivation" }, symbol = "prepare_reactivation" },
   { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "ports::configuration_write::ConfigurationWriter::affected_channels" }, symbol = "affected_channels", owner = "commit_change", each = true },
-  { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "ports::configuration_write::ConfigurationWriter::commit" }, symbol = "commit" },
+  { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "ports::configuration_write::ConfigurationWriter::evaluate" }, symbol = "evaluate", owner = "stage_edit" },
+  { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "ports::configuration_write::ConfigurationWriter::evaluate" }, symbol = "evaluate", owner = "commit_change" },
   { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "ports::configuration_write::ConfigurationWriter::material_inputs" }, symbol = "material_inputs" },
   { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "ports::channel_restoration::ChannelRestoration::material_input" }, symbol = "material_input" },
-  { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "ports::channel_activation::ChannelActivationStore::view" }, symbol = "view" },
+  { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "ports::channel_activation::ChannelActivationStore::update" }, symbol = "update", receiver = "self.activation_store", each = true },
+]
+[[scopes.installed-channel-activation-wiring.targets]]
+file = "ng-gateway-core/src/configuration/commissioning.rs"
+checks = [
+  { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "ports::channel_activation::ChannelActivationStore::grants" }, symbol = "grants", owner = "acknowledge_activation" },
+  { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "ports::channel_activation::ChannelActivationStore::update" }, symbol = "update", owner = "acknowledge_activation" },
+  { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "ports::commissioning::PreparedWrite::commit" }, symbol = "commit", owner = "install_approved" },
+]
+[[scopes.installed-channel-activation-wiring.targets]]
+file = "ng-gateway-repository/src/commissioning/publication/commit.rs"
+checks = [
+  { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-repository/src/lib.rs", definition = "writer::WriteCommit::conclude" }, symbol = "conclude", owner = "execute" },
 ]
 [[scopes.installed-channel-activation-wiring.targets]]
 file = "ng-gateway-repository/src/channel_configuration/activation.rs"
 checks = [
+  { kind = "resolve_call", expect_callee = { crate_root = "ng-gateway-repository/src/lib.rs", definition = "channel_configuration::ChannelConfigurationRepository::get" }, symbol = "ChannelConfigurationRepository::get", owner = "view" },
   { kind = "resolve_call", expect_callee = { crate_root = "ng-gateway-repository/src/lib.rs", definition = "channel_configuration::ChannelConfigurationRepository::mark_active" }, symbol = "ChannelConfigurationRepository::mark_active" },
 ]
 [[scopes.installed-channel-activation-wiring.targets]]
 file = "ng-gateway-repository/src/channel_configuration/write_change.rs"
 checks = [
+  { kind = "resolve_call", expect_callee = { crate_root = "ng-gateway-repository/src/lib.rs", definition = "commissioning::edits::guard" }, symbol = "edits::guard", owner = "stage" },
+  { kind = "resolve_call", expect_callee = { crate_root = "ng-gateway-repository/src/lib.rs", definition = "commissioning::edits::finish" }, symbol = "edits::finish", owner = "stage" },
   { kind = "resolve_call", expect_callee = { crate_root = "ng-gateway-repository/src/lib.rs", definition = "configuration_change::ConfigurationMutation::stage" }, symbol = "ConfigurationMutation::stage" },
   { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-repository/src/lib.rs", definition = "writer::WriteCommit::conclude" }, symbol = "conclude" },
 ]
@@ -1029,11 +1062,8 @@ checks = [
 
 [scopes.layout-json-object]
 sources = ["ng-gateway-xtask/semantic/src/expansions.rs", "ng-gateway-xtask/semantic/src/main.rs"]
-[[scopes.layout-json-object.targets]]
-file = "ng-gateway-web/src/api/boot/action/mod.rs"
-checks = [
-  { kind = "expand_macro", symbol = "decode_json_object" },
-]
+# The dedicated DebugPayload route was retired. SubmitControl shares the typed decoder
+# below. The authority split and live submission are checked in control-status-wiring.
 [[scopes.layout-json-object.targets]]
 file = "ng-gateway-web/src/ingress/decode/types.rs"
 checks = [
@@ -1473,6 +1503,11 @@ checks = [
   { kind = "resolve_method", symbol = "driver_template_reader" },
 ]
 [[scopes.installed-driver-template-metadata-and-commit-wiring.targets]]
+file = "ng-gateway-web/src/api/boot/commissioning/edits.rs"
+checks = [
+  { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "ports::commissioning::Commissioning::propose" }, symbol = "propose", owner = "propose" },
+]
+[[scopes.installed-driver-template-metadata-and-commit-wiring.targets]]
 file = "ng-gateway-web/src/api/boot/driver/mod.rs"
 checks = [
   { kind = "resolve_method", symbol = "template_source", owner = "get_metadata_by_id" },
@@ -1482,17 +1517,21 @@ checks = [
 file = "ng-gateway-web/src/api/boot/channel/mod.rs"
 checks = [
   { kind = "resolve_method", symbol = "channel_template", owner = "import_device_preview" },
-  { kind = "resolve_method", symbol = "channel_template", owner = "import_device_commit" },
+  { kind = "resolve_method", symbol = "channel_template", owner = "import_device_review" },
+  { kind = "resolve_method", symbol = "propose", owner = "import_device_review" },
   { kind = "resolve_method", symbol = "channel_template", owner = "import_device_points_preview" },
-  { kind = "resolve_method", symbol = "channel_template", owner = "import_device_points_commit" },
+  { kind = "resolve_method", symbol = "channel_template", owner = "import_device_points_review" },
+  { kind = "resolve_method", symbol = "propose", owner = "import_device_points_review" },
 ]
 [[scopes.installed-driver-template-metadata-and-commit-wiring.targets]]
 file = "ng-gateway-web/src/api/boot/device/mod.rs"
 checks = [
   { kind = "resolve_method", symbol = "device_template", owner = "import_point_preview" },
-  { kind = "resolve_method", symbol = "device_template", owner = "import_point_commit" },
+  { kind = "resolve_method", symbol = "device_template", owner = "import_point_review" },
+  { kind = "resolve_method", symbol = "propose", owner = "import_point_review" },
   { kind = "resolve_method", symbol = "device_template", owner = "import_action_preview" },
-  { kind = "resolve_method", symbol = "device_template", owner = "import_action_commit" },
+  { kind = "resolve_method", symbol = "device_template", owner = "import_action_review" },
+  { kind = "resolve_method", symbol = "propose", owner = "import_action_review" },
 ]
 
 [scopes.installed-darwin-corewlan-interface-names]

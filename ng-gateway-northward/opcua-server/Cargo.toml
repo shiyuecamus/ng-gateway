@@ -10,7 +10,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 ng-gateway-models.workspace = true
-ng-gateway-sdk = "=0.5.0"
+ng-gateway-sdk = "=0.6.0"
 tokio = { version = "1.53.3", features = ["full", "tracing"] }
 tokio-util = { version = "0.7.20", features = ["rt", "io"] }
 serde.workspace = true
@@ -19,6 +19,7 @@ async-trait = { version = "0.1.92" }
 tracing = { version = "0.1.44" }
 parking_lot = { workspace = true }
 chrono = { version = "0.4.45" }
+async-opcua-client = { workspace = true }
 async-opcua-core = { workspace = true }
 async-opcua-crypto = { workspace = true }
 async-opcua-server = { workspace = true }

@@ -17,7 +17,10 @@ use mpsc::{error::TrySendError, Sender};
 use ng_gateway_sdk::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::{BackingOwner, Shared},
-    delivery::{DeliveryCompletion, DeliveryConfirmation, DeliveryRequest, DeliveryTicket},
+    delivery::{
+        output::{Format, Transport},
+        DeliveryCompletion, DeliveryConfirmation, DeliveryRequest, DeliveryTicket,
+    },
     delivery_view::{DeliveryView, SampleSliceView},
     error::{NorthwardError, NorthwardResult},
     northward::{supervised::NorthwardHandle, types::TargetType},
@@ -324,7 +327,8 @@ impl NorthwardHandle for ThingsBoardHandle {
                 message: "ThingsBoard delivery requires implemented JSON encoding".into(),
             });
         }
-        let (ticket, completion) = DeliveryTicket::pair(request.delivery_id);
+        let (ticket, completion) =
+            DeliveryTicket::pair(request.delivery_id, request.data.observer().cloned());
         let view = request.data.view();
         let lane = match view {
             DeliveryView::RpcResponse(_) => DeliveryLane::Reply,
@@ -458,6 +462,18 @@ impl NorthwardHandle for ThingsBoardHandle {
         });
         if bytes.is_none_or(|bytes| bytes > request.max_payload_bytes) {
             return Err(NorthwardError::UnsentPayloadTooLarge);
+        }
+        if let Some(observer) = &completion.observer {
+            for (index, packet) in messages.iter().enumerate() {
+                observer.message(
+                    Transport::ThingsBoard,
+                    Format::Gateway,
+                    index as u32,
+                    &packet.topic,
+                    None,
+                    &packet.payload,
+                );
+            }
         }
         self.outbound
             .try_send(OutboundDelivery {

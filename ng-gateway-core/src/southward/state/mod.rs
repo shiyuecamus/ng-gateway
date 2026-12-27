@@ -22,14 +22,21 @@ use self::{
     slots::ChannelTopologySnapshot,
     snapshot::{DefaultStateVersion, PreparedEmptyVersion, SlotView},
 };
+#[cfg(all(ng_measurement, unix))]
+use super::commissioning_observation::Start;
 use super::{
     ingress::capacity::{BatchReservation, ChannelRetainedBudget, RetainedStateQuotaOwner},
     observations::ObservationQueue,
 };
 #[cfg(ng_measurement)]
 use crate::northward::mapped_delivery_observation::MappingDeliveryTrace;
+use crate::{
+    commissioning::verification::{capture::Recorder, output::Routes},
+    control::feedback::tracking::{Watch, Watches},
+};
 use arc_swap::{ArcSwap, ArcSwapOption, Guard};
 use chrono::{DateTime, Utc};
+use ng_gateway_domain::domain::commissioning::verification::RunId;
 use ng_gateway_models::{
     key::SnapshotScope,
     sample::{Freshness, PointSample},
@@ -47,6 +54,7 @@ use std::{
     },
     time::Instant,
 };
+use uuid::Uuid;
 
 /// Staged validated slot update awaiting atomic publication into [`ChannelStateStore`].
 #[derive(Debug)]
@@ -90,6 +98,13 @@ pub(crate) struct StateCommitReceipt {
     pub(crate) changes: Vec<CommittedChangeRecord>,
 }
 
+#[derive(Default)]
+struct Consumers {
+    external: Weak<ObservationQueue>,
+    commissioning: Option<Recorder>,
+    feedback: Watches,
+}
+
 /// Authoritative per-channel state store owning structural-sharing snapshots.
 ///
 /// Dropping this store releases its remaining logical retained-state charge from
@@ -100,7 +115,7 @@ pub(crate) struct ChannelStateStore {
     memory: ByteBudget,
     current: ArcSwap<DefaultStateVersion>,
     pub(crate) connected_source: ArcSwapOption<IngressGeneration>,
-    write_lock: Mutex<Weak<ObservationQueue>>,
+    write_lock: Mutex<Consumers>,
     dirty_queue: Arc<DirtyQueue>,
     logical_bytes: AtomicUsize,
     global_logical_bytes: Arc<AtomicUsize>,
@@ -119,7 +134,10 @@ impl Debug for ChannelStateStore {
 
 impl Drop for ChannelStateStore {
     fn drop(&mut self) {
-        if let Some(queue) = self.write_lock.get_mut().upgrade() {
+        if let Some(route) = self.current.load().topology.output.swap(None) {
+            route.close();
+        }
+        if let Some(queue) = self.write_lock.get_mut().external.upgrade() {
             queue.close();
         }
         let remaining = self.logical_bytes.swap(0, Ordering::AcqRel);
@@ -133,8 +151,55 @@ impl Drop for ChannelStateStore {
 
 impl ChannelStateStore {
     pub(crate) fn retire_observations(&self) {
-        if let Some(queue) = mem::take(&mut *self.write_lock.lock()).upgrade() {
+        let mut owner = self.write_lock.lock();
+        if let Some(route) = self.current.load().topology.output.swap(None) {
+            route.close();
+        }
+        if let Some(queue) = mem::take(&mut *owner).external.upgrade() {
             queue.close();
+        }
+    }
+
+    /// Enroll all requested feedback paths just before the effective operation.
+    pub(crate) fn begin_feedback(&self, watches: Vec<Watch>) -> bool {
+        let mut owner = self.write_lock.lock();
+        owner.feedback.arm(&self.current.load(), watches)
+    }
+
+    pub(crate) fn holds_feedback(&self, operation: Uuid, slot: u32) -> bool {
+        self.write_lock.lock().feedback.has(operation, slot)
+    }
+
+    pub(crate) fn take_feedback(&self, operation: Uuid, slot: u32, forced: bool) -> Option<Watch> {
+        self.write_lock
+            .lock()
+            .feedback
+            .take(operation, slot, forced)
+    }
+
+    /// Installing a window and publishing a sample share the exact same boundary.
+    pub(crate) fn arm(&self, recorder: Recorder, routes: Option<Arc<Routes>>) -> bool {
+        let mut writer = self.write_lock.lock();
+        if writer.commissioning.is_some() {
+            return false;
+        }
+        if let Some(routes) = routes {
+            let current = self.current.load();
+            routes.begin(current.version);
+            current.topology.output.store(Some(routes));
+        }
+        writer.commissioning = Some(recorder);
+        true
+    }
+
+    /// Wait for in-flight commit handoff before the last gap counter is read.
+    pub(crate) fn disarm(&self, id: RunId) {
+        let mut writer = self.write_lock.lock();
+        if writer.commissioning.as_ref().is_some_and(|r| r.id == id) {
+            if let Some(route) = self.current.load().topology.output.swap(None) {
+                route.close();
+            }
+            writer.commissioning = None;
         }
     }
 
@@ -144,12 +209,29 @@ impl ChannelStateStore {
         bytes: usize,
     ) -> StdResult<Arc<ObservationQueue>> {
         let mut writer = self.write_lock.lock();
-        if writer.upgrade().is_some() {
+        if writer.external.upgrade().is_some() {
             return Err(StdErrorKind::AlreadyExists.into());
         }
         let queue = ObservationQueue::new(&self.memory, count, bytes)?;
-        *writer = Arc::downgrade(&queue);
+        writer.external = Arc::downgrade(&queue);
         Ok(queue)
+    }
+
+    /// Prepare a new slot domain with the same live association. The old root stays
+    /// valid and owns the logical charge until directory publication commits.
+    pub(super) fn extended(&self, topology: Arc<ChannelTopologySnapshot>) -> StdResult<Self> {
+        let version = self.current.load().extend(topology, &self.memory)?;
+        Ok(Self {
+            channel_id: self.channel_id,
+            memory: self.memory.clone(),
+            current: ArcSwap::from(version),
+            connected_source: ArcSwapOption::new(self.connected_source.load_full()),
+            write_lock: Mutex::new(Consumers::default()),
+            dirty_queue: Arc::clone(&self.dirty_queue),
+            logical_bytes: AtomicUsize::new(0),
+            global_logical_bytes: Arc::clone(&self.global_logical_bytes),
+            channel_retained_budget: Arc::clone(&self.channel_retained_budget),
+        })
     }
 
     /// Construct an initially empty authoritative state store from pre-reserved backing.
@@ -168,7 +250,7 @@ impl ChannelStateStore {
             memory,
             current: ArcSwap::from(initial),
             connected_source: ArcSwapOption::empty(),
-            write_lock: Mutex::new(Weak::new()),
+            write_lock: Mutex::new(Consumers::default()),
             dirty_queue,
             logical_bytes: AtomicUsize::new(0),
             global_logical_bytes,
@@ -192,7 +274,7 @@ impl ChannelStateStore {
             memory,
             current: ArcSwap::from(initial),
             connected_source: ArcSwapOption::empty(),
-            write_lock: Mutex::new(Weak::new()),
+            write_lock: Mutex::new(Consumers::default()),
             dirty_queue,
             logical_bytes: AtomicUsize::new(0),
             global_logical_bytes,
@@ -256,7 +338,9 @@ impl ChannelStateStore {
         admit_check: impl FnOnce() -> Result<(), IngressError>,
         #[cfg(ng_measurement)] record_changes: bool,
     ) -> Result<StateCommitReceipt, IngressError> {
-        let _writer = self.write_lock.lock();
+        #[cfg(all(ng_measurement, unix))]
+        let observation = Start::capture(self.channel_id);
+        let mut writer = self.write_lock.lock();
         if updates.is_empty() {
             admit_check()?;
             return Ok(StateCommitReceipt {
@@ -333,7 +417,7 @@ impl ChannelStateStore {
         touched_devices.sort_unstable();
         touched_devices.dedup();
 
-        let target = _writer.upgrade();
+        let target = writer.external.upgrade();
         let frame = target.as_ref().map(|queue| {
             (
                 queue,
@@ -358,6 +442,10 @@ impl ChannelStateStore {
         // Single atomic publication point: readers never observe a partial cross-device update.
         let handoff = frame.map(|(queue, frame)| (queue, frame, Instant::now()));
         self.current.store(Arc::clone(&next_version));
+        #[cfg(all(ng_measurement, unix))]
+        if let Some(capture) = observation {
+            capture.committed(&next_version, &dirty_pairs, accepted_samples);
+        }
         #[cfg(ng_measurement)]
         if let Some(mut trace) = trace {
             trace.published(
@@ -384,7 +472,11 @@ impl ChannelStateStore {
             self.logical_bytes
                 .fetch_sub(old_bytes - new_bytes, Ordering::AcqRel);
         }
-        drop(_writer);
+        writer.feedback.publish(&next_version, &dirty_pairs);
+        if let Some(proof) = writer.commissioning.as_mut() {
+            proof.publish(&next_version, &dirty_pairs, commit_now.timestamp_millis());
+        }
+        drop(writer);
 
         self.notify_dirty_pairs(&next_version.topology, &mut dirty_pairs);
 
@@ -406,7 +498,7 @@ impl ChannelStateStore {
         now: DateTime<Utc>,
         mut predicate: impl FnMut(SlotView<'_>) -> bool,
     ) -> Result<usize, IngressError> {
-        let _writer = self.write_lock.lock();
+        let mut writer = self.write_lock.lock();
         let current = self.current.load_full();
         let point_count = current.topology.point_count() as u32;
         let mut mutations = Vec::new();
@@ -465,7 +557,8 @@ impl ChannelStateStore {
                 limit: self.memory.limit(),
             })?;
         self.current.store(Arc::clone(&next_version));
-        drop(_writer);
+        writer.feedback.publish(&next_version, &dirty_pairs);
+        drop(writer);
 
         self.notify_dirty_pairs(&next_version.topology, &mut dirty_pairs);
         Ok(changed)
@@ -481,7 +574,7 @@ impl ChannelStateStore {
         if local_slots.is_empty() {
             return Ok(0);
         }
-        let _writer = self.write_lock.lock();
+        let mut writer = self.write_lock.lock();
         let current = self.current.load_full();
         let mut mutations = Vec::new();
         let mut touched_devices: Vec<u32> = Vec::new();
@@ -527,7 +620,8 @@ impl ChannelStateStore {
                 limit: self.memory.limit(),
             })?;
         self.current.store(Arc::clone(&next_version));
-        drop(_writer);
+        writer.feedback.publish(&next_version, &dirty_pairs);
+        drop(writer);
 
         self.notify_dirty_pairs(&next_version.topology, &mut dirty_pairs);
         Ok(changed)

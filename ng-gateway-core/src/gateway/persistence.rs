@@ -7,6 +7,7 @@ use ng_gateway_domain::ports::{
     builtin_artifacts::BuiltinArtifactStore,
     channel_activation::ChannelActivationStore,
     channel_restoration::ChannelRestoration,
+    commissioning::CommissioningStore,
     configuration_write::ConfigurationWriter,
     control_binding::ControlAuthorityStore,
     control_recovery::ControlRecoveryStore,
@@ -28,6 +29,8 @@ use std::sync::Arc;
 
 /// Exact installed resources selected by the application composition root.
 pub struct GatewayPersistence {
+    /// Versioned commissioning data held by the same installed writer.
+    pub commissioning: Arc<dyn CommissioningStore>,
     /// Credentials and authorization state from the installed identity store.
     pub authentication: Arc<dyn AuthenticationStore>,
     /// Previously admitted source artifacts used by engineering.

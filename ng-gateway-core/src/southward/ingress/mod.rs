@@ -26,7 +26,10 @@ use crate::dirty_observation::DirtyBatch;
 use arc_swap::ArcSwapOption;
 use chrono::Utc;
 use ng_gateway_common::metrics::{southward::SouthwardChannelMetricHandles, NGMetricsHub};
-use ng_gateway_domain::domain::resource_quota::southward_retained_state::ChannelRetainedStateQuotaSnapshot;
+use ng_gateway_domain::{
+    domain::resource_quota::southward_retained_state::ChannelRetainedStateQuotaSnapshot,
+    error::{NGError, NGResult},
+};
 use ng_gateway_models::{
     key::SnapshotScope,
     sample::{Freshness, PointSample, RawQuality, SampleUpdateKind},
@@ -286,6 +289,34 @@ impl ChannelSampleIngress {
                 })));
         }
         self.state_store.store(Some(store));
+    }
+
+    /// Preserve the physical connection epoch and fence all ingress while the installed
+    /// slot directory advances to a new activation generation.
+    pub(super) fn publish_read_extension(
+        &self,
+        expected: IngressGeneration,
+        publish: impl FnOnce(&Arc<ChannelStateStore>) -> NGResult<Arc<ChannelStateStore>>,
+    ) -> NGResult<()> {
+        let session = self
+            .session
+            .lock()
+            .map_err(|_| NGError::ServiceUnavailable)?;
+        self.check_session_generation(&session, expected)
+            .map_err(|_| NGError::ConfigurationConflict("input association has changed".into()))?;
+        if !session.phase.is_connected() {
+            return Err(NGError::ServiceUnavailable);
+        }
+        let old = self
+            .require_state_store()
+            .map_err(|_| NGError::ServiceUnavailable)?;
+        let next = publish(&old)?;
+        self.state_store.store(Some(next));
+        old.connected_source.store(None);
+        drop(session);
+        self.bus.notify_lifecycle();
+        self.notify();
+        Ok(())
     }
 
     /// Drop the bound [`ChannelStateStore`] immediately upon channel removal or replacement.

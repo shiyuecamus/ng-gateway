@@ -198,7 +198,6 @@ impl<T: Clone + Send + 'static> Work<T> {
 
 impl Material {
     /// Pure construction prevents a cancelled factory from orphaning filesystem tasks.
-    #[cfg(test)]
     pub(super) fn new(policy: &TlsConfig, authority: Arc<dyn Authority>) -> Self {
         Self {
             _reservation: None,
@@ -280,6 +279,7 @@ impl Material {
         let security = Security {
             prepared: Arc::clone(&prepared),
             validity: prepared.validity,
+            purpose: Purpose::Installed,
             authority: Arc::clone(&self.authority),
         };
         security.check(cancel, deadline).await?;
@@ -300,10 +300,18 @@ impl Material {
     }
 }
 
+/// Only installed acquisition may advance the durable anti-rollback floor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Purpose {
+    Installed,
+    Isolated,
+}
+
 /// Every active connection additionally owns its original complete peer chain bounds.
 pub(super) struct Security {
     /// Shared immutable material and cryptographic configuration.
     prepared: Arc<Prepared>,
+    purpose: Purpose,
     /// Actual authenticated peer validity, never a configured or inferred hostname assertion.
     validity: Validity,
     /// Durable admission is supplied by the installed runtime, after compilation.
@@ -769,6 +777,7 @@ impl Prepared {
         self: &Arc<Self>,
         chain: &[CertificateDer<'_>],
         authority: &Arc<dyn Authority>,
+        purpose: Purpose,
     ) -> DriverResult<Arc<Security>> {
         if chain.is_empty() || chain.len() > self.policy.limits.max_certificates {
             return Err(config_error(
@@ -780,6 +789,7 @@ impl Prepared {
             validity.include_certificate(certificate)?;
         }
         Ok(Arc::new(Security {
+            purpose,
             prepared: Arc::clone(self),
             validity,
             authority: Arc::clone(authority),
@@ -811,10 +821,14 @@ impl Security {
         }
         let prepared = Arc::clone(&self.prepared);
         let authority = Arc::clone(&self.authority);
+        let purpose = self.purpose;
         let timeout = Duration::from_millis(prepared.policy.material_timeout_ms);
         work.wait(
             |deadline| async move {
                 prepared.check_files().await?;
+                if purpose == Purpose::Isolated {
+                    return authority.check(&prepared.generations);
+                }
                 authority
                     .admit(
                         prepared.generations.clone(),

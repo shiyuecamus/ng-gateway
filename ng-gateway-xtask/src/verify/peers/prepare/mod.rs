@@ -57,7 +57,11 @@ impl Protocol {
     fn members(self, target: Target) -> BTreeSet<String> {
         let files: &[&str] = match self {
             Self::Modbus => return BTreeSet::from([modbus::DRIVER.into(), modbus::gateway()]),
-            Self::Iec104 => &["iec104-reference_peer", "iec104-interrogation_peer"],
+            Self::Iec104 => &[
+                "iec104-reference_peer",
+                "iec104-interrogation_peer",
+                "iec104-cadence_peer",
+            ],
             Self::Dnp3 => &["opendnp3-peer"],
             Self::EthernetIp => {
                 return Format::ALL
@@ -708,3 +712,45 @@ pub(in crate::verify) fn inspect_report(
 #[cfg(test)]
 #[path = "../../../../tests/unit/reference_selection.rs"]
 mod tests;
+
+/// Load only the controlled-station application for a commissioning workload.
+/// The preparation authority, pinned upstream, licence, fixture, and executable
+/// remain subject to the same independent inspection as the protocol suite.
+pub(in crate::verify) fn cadence(root: &Path, directory: &Path) -> AnyhowResult<(PathBuf, String)> {
+    resolve_station(root, directory, Protocol::Iec104, "iec104-cadence_peer")
+}
+
+/// A native reference tree may contain just the spontaneous station. A
+/// scheduled or mixed campaign must additionally authenticate the TCP peer.
+pub(in crate::verify) fn polling(
+    root: &Path,
+    directory: &Path,
+) -> AnyhowResult<Option<(PathBuf, String)>> {
+    let index = directory.join(Protocol::Modbus.index());
+    if !index.try_exists()? && !index.is_symlink() {
+        return Ok(None);
+    }
+    resolve_station(root, directory, Protocol::Modbus, &modbus::gateway()).map(Some)
+}
+
+fn resolve_station(
+    root: &Path,
+    directory: &Path,
+    protocol: Protocol,
+    member: &str,
+) -> AnyhowResult<(PathBuf, String)> {
+    let index = directory.join(protocol.index());
+    let verifier = digest(&env::current_exe()?.canonicalize()?)?;
+    let original = digest(&index)?;
+    let record: Record = read_json(&index)?;
+    record.inspect(protocol, root, directory, &verifier)?;
+    ensure!(
+        index.canonicalize()? == index && digest(&index)? == original,
+        "Changed station build index"
+    );
+    ensure!(
+        record.files.contains_key(member),
+        "Missing registered cadence station"
+    );
+    Ok((directory.join(member), original))
+}

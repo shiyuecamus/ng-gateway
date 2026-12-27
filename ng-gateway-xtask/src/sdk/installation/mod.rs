@@ -25,6 +25,7 @@ use std::{
 use uuid::Uuid;
 
 mod api;
+mod configuration;
 pub(super) mod guest;
 mod journey;
 

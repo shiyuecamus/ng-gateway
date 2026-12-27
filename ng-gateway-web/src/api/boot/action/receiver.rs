@@ -81,6 +81,7 @@ fn detail_view(action: ActionInfo, scope: &mut Scope) -> WebResult<ActionDetailV
         name: action.name,
         command: action.command,
         inputs,
+        target: action.target,
     })
 }
 

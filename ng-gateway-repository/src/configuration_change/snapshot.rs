@@ -16,7 +16,7 @@ use ng_gateway_domain::{
         storage::{StorageError, WriterError},
         NGError, NGResult,
     },
-    ports::{channel_restoration::ReactivationRuntime, topology::ChannelDeviceInput},
+    ports::topology::ChannelDeviceInput,
 };
 use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
 use ng_gateway_sdk::southward::model::{
@@ -203,16 +203,16 @@ impl ChannelTopology {
     }
 
     /// Retain each decoded row against the original budget before staging it for native conversion.
-    pub(crate) async fn stage_restoration(
+    pub(crate) async fn stage_snapshot(
         db: &impl ConnectionTrait,
         id: i32,
         original: &ByteBudget,
         maximum_work: usize,
-        runtime: &mut dyn ReactivationRuntime,
-    ) -> NGResult<PreparedRestoration> {
-        runtime.check_stopping()?;
+        mut check: impl FnMut() -> NGResult<()> + Send,
+    ) -> NGResult<PreparedSnapshot> {
+        check()?;
         let channel = Self::channel(db, id).await?;
-        let mut meter = RestorationMeter {
+        let mut meter = SnapshotMeter {
             storage: ByteLease::new(original.clone()),
             proof: Transcript::new(maximum_work.saturating_mul(1024)),
             footprint: WriteAdmission {
@@ -231,12 +231,12 @@ impl ChannelTopology {
         )?;
         let stage = &mut meter;
         let topology = Self::collect(db, channel, move |member| {
-            runtime.check_stopping()?;
+            check()?;
             stage.member(member)
         })
         .await?;
         let (fingerprint, bytes, rows) = meter.proof.finish();
-        Ok(PreparedRestoration {
+        Ok(PreparedSnapshot {
             topology,
             storage: meter.storage,
             fingerprint,
@@ -290,7 +290,7 @@ impl ChannelTopology {
 }
 
 /// Staged topology and exact SQLite proof retained through conversion.
-pub(crate) struct PreparedRestoration {
+pub(crate) struct PreparedSnapshot {
     pub(crate) topology: ChannelTopology,
     pub(crate) fingerprint: [u8; 32],
     pub(crate) work: usize,
@@ -298,14 +298,14 @@ pub(crate) struct PreparedRestoration {
 }
 
 /// Charges the immutable row graph, owned array headroom and its conversion overlap.
-struct RestorationMeter {
+struct SnapshotMeter {
     storage: ByteLease,
     proof: Transcript,
     footprint: WriteAdmission,
     maximum_work: usize,
 }
 
-impl RestorationMeter {
+impl SnapshotMeter {
     fn charge<'a>(
         &mut self,
         arrays: usize,
@@ -369,7 +369,11 @@ impl RestorationMeter {
                         )
                     })
                     .ok_or(WriterError::TooLarge)?;
-                self.charge(bytes, &[&row.name, &row.command], [])?;
+                self.charge(
+                    bytes.saturating_add(row.target.0.retained_bytes()),
+                    &[&row.name, &row.command],
+                    [],
+                )?;
                 for parameter in parameters {
                     self.charge(
                         0,

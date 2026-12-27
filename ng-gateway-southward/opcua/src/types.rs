@@ -4,24 +4,19 @@ use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     southward::{
         model::ConnectionPolicy,
+        opcua_client::Authentication,
         types::{AccessMode, CollectionType, DataPointType, ReportType, Status},
         DriverConfig, RuntimeAction, RuntimeChannel, RuntimeDevice, RuntimeParameter, RuntimePoint,
     },
     transform::Transform,
 };
-use opcua_client::{
-    services::subscriptions::PublishLimits, transport::admission::RequestSend, IdentityToken,
-    IssuedTokenWrapper,
-};
-use opcua_crypto::{
-    rsa_key::PrivateKey, secret::SecretBytes, SecurityPolicy as OpcuaCryptoSecurityPolicy, X509,
-};
-use opcua_types::{admission::DecodeScope, MessageSecurityMode, NodeId, StatusCode};
+use opcua_client::{services::subscriptions::PublishLimits, transport::admission::RequestSend};
+use opcua_crypto::SecurityPolicy as OpcuaCryptoSecurityPolicy;
+use opcua_types::{MessageSecurityMode, NodeId, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_repr::{Deserialize_repr, Serialize_repr};
 use std::{collections::HashMap, num::NonZeroUsize, sync::Arc};
-use zeroize::Zeroizing;
 
 /// OPC UA channel
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,7 +36,7 @@ pub struct OpcUaChannel {
 }
 
 /// OPC UA channel configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OpcUaChannelConfig {
     /// Application name
@@ -50,8 +45,12 @@ pub struct OpcUaChannelConfig {
     pub application_uri: String,
     /// OPC UA server endpoint URL
     pub url: String,
+    /// Bind discovery and activation to the selected server application URI.
+    pub server_uri: Option<String>,
+    /// Optional exact local application certificate accepted in the operator's review.
+    pub client_certificate_sha256: Option<ng_gateway_sdk::engineering::AssetDigest>,
     /// Authentication configuration
-    pub auth: OpcUaAuth,
+    pub auth: Authentication,
     /// Security policy
     pub security_policy: SecurityPolicy,
     /// Security mode
@@ -72,6 +71,18 @@ pub struct OpcUaChannelConfig {
     /// Batch size for create/modify/delete monitored items
     #[serde(default = "OpcUaChannelConfig::default_subscribe_batch_size")]
     pub subscribe_batch_size: usize,
+    /// Requested native monitored-item interval in milliseconds. Zero requests fastest.
+    #[serde(default = "OpcUaChannelConfig::default_interval")]
+    pub sampling_interval_ms: u32,
+    /// Requested subscription publishing interval in milliseconds.
+    #[serde(default = "OpcUaChannelConfig::default_interval")]
+    pub publishing_interval_ms: u32,
+    /// Number of queued DataValues requested per physical node.
+    #[serde(default = "OpcUaChannelConfig::default_queue")]
+    pub monitored_queue_size: u32,
+    /// Drop the oldest queued item on server overflow.
+    #[serde(default = "OpcUaChannelConfig::default_discard")]
+    pub discard_oldest: bool,
     /// Maximum native Read futures driven concurrently by one collection.
     #[serde(default = "OpcUaChannelConfig::default_max_concurrent_reads")]
     pub max_concurrent_reads: usize,
@@ -97,6 +108,64 @@ impl OpcUaChannelConfig {
 
     /// Bound ordinary services above one Read window and one Session KeepAlive.
     pub(crate) fn validate(&self) -> DriverResult<()> {
+        if self.application_name.is_empty()
+            || self.application_name.len() > 256
+            || self.application_uri.len() > 2048
+            || url::Url::parse(&self.application_uri).is_err()
+            || self.application_uri.chars().any(char::is_control)
+        {
+            return Err(DriverError::ConfigurationError(
+                "invalid OPC UA client application identity".into(),
+            ));
+        }
+        if self.client_certificate_sha256.is_some() && self.security_mode == SecurityMode::None {
+            return Err(DriverError::ConfigurationError(
+                "an unsecured OPC UA connection cannot bind a client certificate".into(),
+            ));
+        }
+        let valid_url = url::Url::parse(&self.url).is_ok_and(|url| {
+            url.scheme() == "opc.tcp"
+                && url.host().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && url.port() != Some(0)
+        });
+        if !valid_url
+            || self.url.len() > 2048
+            || self
+                .url
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(DriverError::ConfigurationError(
+                "use a plain OPC TCP endpoint without credentials, query or fragment".into(),
+            ));
+        }
+        if self.auth.reference().is_some()
+            && (self.security_mode != SecurityMode::SignAndEncrypt
+                || self.server_uri.is_none()
+                || self.trusted_server_certs.len() != 1)
+        {
+            return Err(DriverError::ConfigurationError("local user identity requires SignAndEncrypt, one pinned server certificate and an explicit server URI".into()));
+        }
+        if self.server_uri.as_ref().is_some_and(|v| {
+            v.len() > 2048 || v.chars().any(char::is_control) || url::Url::parse(v).is_err()
+        }) {
+            return Err(DriverError::ConfigurationError(
+                "invalid server application URI".into(),
+            ));
+        }
+        if self.sampling_interval_ms > 86_400_000
+            || !(1..=86_400_000).contains(&self.publishing_interval_ms)
+            || !(1..=65_535).contains(&self.monitored_queue_size)
+            || !(1..=1024).contains(&self.subscribe_batch_size)
+        {
+            return Err(DriverError::ConfigurationError(
+                "invalid OPC UA sampling, publishing or monitored queue limits".into(),
+            ));
+        }
         if !(1..=64).contains(&self.max_concurrent_reads) {
             return Err(DriverError::ConfigurationError(
                 "OPC UA maxConcurrentReads must be between 1 and 64".into(),
@@ -121,6 +190,16 @@ impl OpcUaChannelConfig {
             ));
         }
         Ok(())
+    }
+
+    pub(crate) const fn default_interval() -> u32 {
+        500
+    }
+    pub(crate) const fn default_queue() -> u32 {
+        1
+    }
+    pub(crate) const fn default_discard() -> bool {
+        true
     }
 
     fn default_service_queue_limit() -> NonZeroUsize {
@@ -253,6 +332,14 @@ pub struct OpcUaPoint {
 }
 
 impl RuntimePoint for OpcUaPoint {
+    fn retained_backing_bytes(&self) -> Option<usize> {
+        self.name
+            .capacity()
+            .checked_add(self.key.capacity())?
+            .checked_add(self.node_id.retained_bytes())?
+            .checked_add(self.unit.as_ref().map_or(0, String::capacity))
+    }
+
     fn id(&self) -> i32 {
         self.id
     }
@@ -356,9 +443,15 @@ pub struct OpcUaAction {
     pub name: String,
     pub command: String,
     pub input_parameters: Vec<Arc<dyn RuntimeParameter>>,
+    /// Native object-bound operation, independent of parameter targets.
+    pub target: ng_gateway_models::control::method::ActionTarget,
 }
 
 impl RuntimeAction for OpcUaAction {
+    fn target(&self) -> &ng_gateway_models::control::method::ActionTarget {
+        &self.target
+    }
+
     fn id(&self) -> i32 {
         self.id
     }
@@ -377,64 +470,6 @@ impl RuntimeAction for OpcUaAction {
 
     fn input_parameters(&self) -> &[Arc<dyn RuntimeParameter>] {
         &self.input_parameters
-    }
-}
-
-/// OPC UA authentication types
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", tag = "kind")]
-pub enum OpcUaAuth {
-    Anonymous,
-    UserPassword {
-        username: String,
-        password: String,
-    },
-    IssuedToken {
-        token: String,
-    },
-    Certificate {
-        /// Erase this configured PEM buffer when its owner is dropped.
-        private_key: Zeroizing<String>,
-        certificate: String,
-    },
-}
-
-impl OpcUaAuth {
-    /// Build an identity using the original connector allocation domain.
-    pub fn identity_token(&self, scope: DecodeScope) -> DriverResult<IdentityToken> {
-        match self {
-            Self::Anonymous => Ok(IdentityToken::Anonymous),
-            Self::UserPassword { username, password } => Ok(IdentityToken::new_user_name(
-                username.as_str(),
-                password.as_str(),
-            )),
-            Self::IssuedToken { token } => {
-                let bytes = SecretBytes::from_base64(token, scope).map_err(|e| {
-                    DriverError::ConfigurationError(format!("Invalid issued token: {e}"))
-                })?;
-                Ok(IdentityToken::IssuedToken(IssuedTokenWrapper::new_source(
-                    bytes,
-                )))
-            }
-            Self::Certificate {
-                private_key,
-                certificate,
-            } => {
-                let certificate_scope = scope
-                    .child()
-                    .map_err(|error| DriverError::ConfigurationError(error.to_string()))?;
-                let certificate = X509::from_pem(certificate.as_bytes(), certificate_scope)
-                    .map_err(|error| DriverError::ConfigurationError(error.to_string()))?;
-                let private_key = PrivateKey::from_pem(private_key.as_bytes(), scope)
-                    .map_err(|error| DriverError::ConfigurationError(error.to_string()))?;
-                if !certificate.matches_private_key(&private_key) {
-                    return Err(DriverError::ConfigurationError(
-                        "OPC UA user certificate and private key do not match".into(),
-                    ));
-                }
-                Ok(IdentityToken::new_x509(certificate, private_key))
-            }
-        }
     }
 }
 

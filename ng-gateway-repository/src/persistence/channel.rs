@@ -10,8 +10,9 @@ use super::{
 };
 use crate::persistence::{device::Entity as DeviceEntity, driver::Entity as DriverEntity};
 use ng_gateway_domain::{
-    domain::channel::{encoded_connection_policy, ChangeChannelStatus, NewChannel},
+    domain::channel::{encoded_connection_policy, ChangeChannelStatus, NewChannel, UpdateChannel},
     enums::common::{CollectionType, ReportType, Status},
+    error::{storage::StorageError, NGResult},
 };
 use ng_gateway_sdk::southward::model::{ChannelModel, ConnectionPolicy};
 use sea_orm::{
@@ -21,9 +22,9 @@ use sea_orm::{
     },
     ActiveValue, IntoActiveValue, Set,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-#[derive(Clone, Debug, PartialEq, DeriveEntityModel, Serialize)]
+#[derive(Clone, Debug, PartialEq, DeriveEntityModel, Serialize, Deserialize)]
 #[sea_orm(table_name = "channel")]
 pub struct Model {
     #[sea_orm(primary_key)]
@@ -44,6 +45,23 @@ pub struct Model {
     pub connection_policy: Value,
     /// Driver configuration
     pub driver_config: Value,
+}
+
+impl Model {
+    /// Material checks and the versioned snapshot must resolve identical fields,
+    /// including a change of driver and any original fields selected by the editor.
+    pub(crate) fn project_update(&mut self, value: &UpdateChannel) -> NGResult<()> {
+        value.project_driver(self.driver_id, &mut self.driver_config)?;
+        self.name.clone_from(&value.name);
+        self.driver_id = value.driver_id;
+        self.collection_type = value.collection_type.into();
+        self.period = value.period;
+        self.report_type = value.report_type.into();
+        self.connection_policy = encoded_connection_policy(&value.connection_policy)
+            .map_err(policy_error)
+            .map_err(StorageError::database)?;
+        Ok(())
+    }
 }
 
 impl TryFrom<Model> for ChannelModel {

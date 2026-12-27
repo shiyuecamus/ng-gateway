@@ -176,7 +176,7 @@ impl FromValidatedRow for NewPoint {
 }
 
 /// Configuration command for an existing point.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdatePoint {
     /// Point id
@@ -194,32 +194,49 @@ pub struct UpdatePoint {
     /// Access mode
     pub access_mode: AccessMode,
     /// Unit (use Some(None) to clear)
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_with::rust::double_option"
+    )]
     pub unit: Option<Option<String>>,
     /// Min value (use Some(None) to clear)
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_with::rust::double_option"
+    )]
     pub min_value: Option<Option<f64>>,
     /// Max value (use Some(None) to clear)
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_with::rust::double_option"
+    )]
     pub max_value: Option<Option<f64>>,
     /// Logical data type change, including an explicit clear.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_with::rust::double_option"
+    )]
     pub transform_data_type: Option<Option<DataType>>,
     /// Transform scale change, including an explicit clear.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_with::rust::double_option"
+    )]
     pub transform_scale: Option<Option<f64>>,
     /// Transform offset change, including an explicit clear.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_with::rust::double_option"
+    )]
     pub transform_offset: Option<Option<f64>>,
     /// Whether to negate after affine mapping.
     pub transform_negate: bool,
     /// Driver configuration payload
     pub driver_config: Json,
-}
-
-/// A write request identifies an immutable configured point and a reusable client intent key.
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct WritePointPayload {
-    pub expected_channel_id: Option<i32>,
-    pub expected_device_id: Option<i32>,
-    pub point_id: i32,
-    pub value: Json,
-    pub idempotency_key: String,
-    pub timeout_ms: Option<u64>,
-    pub expected_configuration_revision: Option<String>,
 }

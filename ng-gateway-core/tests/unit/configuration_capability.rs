@@ -30,7 +30,7 @@ use ng_gateway_domain::{
         user::NewUser,
     },
     enums::{common::Status, role::RoleType},
-    error::NGError as ErrorNGError,
+    error::{auth::AuthError, NGError as ErrorNGError},
     ports::capability::{Capabilities, CapabilityInvocation, Observation, ObservationResponse},
     settings::{CapabilitySettings, ExtensionStoreSettings, Northward},
 };
@@ -748,7 +748,7 @@ async fn runtime_replacement_and_unready_owner_cannot_receive_old_admitted_work(
     let invocation = fixture.invocation().await?;
     fixture
         .topology
-        .coordinator
+        .editor
         .apply_fixture(update_channel(1, "replaced", serde_json::json!({})))
         .await?;
     assert!(matches!(
@@ -762,7 +762,7 @@ async fn runtime_replacement_and_unready_owner_cannot_receive_old_admitted_work(
         .store(true, Ordering::Release);
     fixture
         .topology
-        .coordinator
+        .editor
         .apply_fixture(update_channel(1, "unavailable", serde_json::json!({})))
         .await?;
     assert!(matches!(
@@ -1068,6 +1068,7 @@ const APP_DEFINITIONS: &[Definition] = &[
     },
     opcua_server::CAPABILITIES[0],
     opcua_server::CAPABILITIES[1],
+    opcua_server::CAPABILITIES[2],
 ];
 
 #[derive(Debug)]
@@ -1725,12 +1726,16 @@ async fn local_preview_preserves_exact_resource_and_scope_alternatives(
         Err(NGError::Authentication(_))
     ));
     let _app = fixture.install_app().await?;
-    for definition in opcua_server::CAPABILITIES {
+    // Only the two public observations belong to the application read role.
+    for identifier in [
+        opcua_server::CAPABILITY_PUBLIC_CERTIFICATE_BOOT,
+        opcua_server::CAPABILITY_INSPECTOR_BOOT,
+    ] {
         let admitted = fixture
             .owner
             .admit(
                 CapabilityTarget::App(1),
-                definition.id.into(),
+                identifier.into(),
                 "1".parse()?,
                 Observation {
                     principal: operator.clone(),
@@ -1739,6 +1744,25 @@ async fn local_preview_preserves_exact_resource_and_scope_alternatives(
             )
             .await?;
         drop(admitted);
+    }
+    // Neither broad admin rights nor per-app read access may enter the internal
+    // challenge/observation capability through the general-purpose HTTP surface.
+    for principal in [&operator, &fixture.principal] {
+        assert!(matches!(
+            fixture
+                .owner
+                .admit(
+                    CapabilityTarget::App(1),
+                    "ng:northward:opcua-server:readback:boot".into(),
+                    "1".parse()?,
+                    Observation {
+                        principal: principal.clone(),
+                        received_at: Instant::now()
+                    }
+                )
+                .await,
+            Err(NGError::Authentication(AuthError::Forbidden))
+        ));
     }
     fixture.close().await?;
     Ok(())

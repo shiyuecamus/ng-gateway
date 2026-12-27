@@ -15,14 +15,9 @@ pub mod web;
 
 use crate::{
     domain::{
-        action::{NewAction, UpdateAction},
         app::{ChangeAppStatus, NewApp, UpdateApp},
         app_sub::{AppSubUpdate, NewAppSub},
-        channel::{ChangeChannelStatus, ChannelCreation, UpdateChannel},
-        device::{ChangeDeviceStatus, NewDevice, UpdateDevice},
-        import::ImportedDevicePoints,
         native_artifact::{DriverProbeInfo, NorthwardProbeInfo},
-        point::{NewPoint, UpdatePoint},
         resource_alarm::{AppAlarmClock, QuotaAlarmHealth, QuotaAlarmResource},
         resource_quota::{
             northward_app_queue::AppQueueQuotaChangeRequest,
@@ -173,95 +168,8 @@ pub trait NorthwardManager: Send + Sync + 'static {
 
 #[async_trait::async_trait]
 pub trait ChannelRuntimeCmd: Send + Sync + 'static {
-    /// Create a new channel in the gateway
-    async fn create_channel(
-        &self,
-        channel: RequestInput<ChannelCreation>,
-    ) -> RequestInput<NGResult<()>>;
-
-    /// Update an existing channel in the gateway
-    async fn update_channel(
-        &self,
-        channel: RequestInput<UpdateChannel>,
-    ) -> RequestInput<NGResult<()>>;
-
-    /// Delete an existing channel in the gateway
-    async fn delete_channel(&self, channel_id: RequestInput<i32>) -> RequestInput<NGResult<()>>;
-
-    /// Change the status of an existing channel in the gateway
-    async fn change_channel_status(
-        &self,
-        channel: RequestInput<ChangeChannelStatus>,
-    ) -> RequestInput<NGResult<()>>;
-
-    /// Commit all devices and their points as one desired topology revision.
-    async fn import_device_points(
-        &self,
-        devices: RequestInput<Vec<ImportedDevicePoints>>,
-    ) -> RequestInput<NGResult<()>>;
-
     /// Reapply exactly the desired revision observed by the operator.
     async fn activate_channel(&self, channel_id: i32, expected_revision: u64) -> NGResult<()>;
-}
-
-#[async_trait::async_trait]
-pub trait DeviceRuntimeCmd: Send + Sync + 'static {
-    /// Batch create devices (DB insert + runtime add with compensation)
-    async fn create_devices(
-        &self,
-        devices: RequestInput<Vec<NewDevice>>,
-    ) -> RequestInput<NGResult<()>>;
-
-    /// Batch update devices (DB update + runtime replace with compensation)
-    async fn update_devices(
-        &self,
-        devices: RequestInput<Vec<UpdateDevice>>,
-    ) -> RequestInput<NGResult<()>>;
-
-    /// Batch delete devices (DB delete + runtime remove with compensation)
-    async fn delete_devices(&self, ids: RequestInput<Vec<i32>>) -> RequestInput<NGResult<()>>;
-
-    /// Change the status of an existing device in the gateway
-    async fn change_device_status(
-        &self,
-        device: RequestInput<ChangeDeviceStatus>,
-    ) -> RequestInput<NGResult<()>>;
-}
-
-#[async_trait::async_trait]
-pub trait PointRuntimeCmd: Send + Sync + 'static {
-    /// Batch create points (DB insert + runtime update, transactional)
-    async fn create_points(
-        &self,
-        points: RequestInput<Vec<NewPoint>>,
-    ) -> RequestInput<NGResult<()>>;
-
-    /// Batch update points (DB update + runtime delta, transactional with compensation)
-    async fn update_points(
-        &self,
-        points: RequestInput<Vec<UpdatePoint>>,
-    ) -> RequestInput<NGResult<()>>;
-
-    /// Batch delete points (DB delete + runtime remove, transactional with compensation)
-    async fn delete_points(&self, ids: RequestInput<Vec<i32>>) -> RequestInput<NGResult<()>>;
-}
-
-#[async_trait::async_trait]
-pub trait ActionRuntimeCmd: Send + Sync + 'static {
-    /// Batch create actions (DB insert + runtime update, transactional)
-    async fn create_actions(
-        &self,
-        actions: RequestInput<Vec<NewAction>>,
-    ) -> RequestInput<NGResult<()>>;
-
-    /// Batch update actions (DB update + runtime delta, transactional with compensation)
-    async fn update_actions(
-        &self,
-        actions: RequestInput<Vec<UpdateAction>>,
-    ) -> RequestInput<NGResult<()>>;
-
-    /// Batch delete actions (DB delete + runtime remove, transactional with compensation)
-    async fn delete_actions(&self, ids: RequestInput<Vec<i32>>) -> RequestInput<NGResult<()>>;
 }
 
 #[async_trait::async_trait]

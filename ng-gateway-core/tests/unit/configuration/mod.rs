@@ -2,6 +2,10 @@ use super::*;
 use crate::{
     auth::tests,
     configuration::Operation,
+    configuration::{
+        commissioning::{Approved, ApprovedEdit},
+        publication::PreparedPublication,
+    },
     request_input_fixture,
     southward::{index::RuntimeIndex, loader::SouthwardRegistration},
 };
@@ -11,15 +15,20 @@ use ::tempfile::TempDir;
 use async_trait::async_trait;
 use ng_gateway_common::metrics::NGMetricsHub;
 use ng_gateway_domain::{
+    authentication::{AuthenticatedPrincipal, AuthorizationDecision, SessionProof},
     domain::{
-        channel::{ChangeChannelStatus, ChannelCreation, NewChannel, UpdateChannel},
+        channel::{ChangeChannelStatus, NewChannel, UpdateChannel},
+        commissioning::{
+            iec61850::WorksheetOrigin, publication::Confirmation, Authority, NewDraft,
+        },
         configuration::ConfigurationState,
         control::{
-            ControlRegistration, ControlRouteProposal, ControlTransition, ControlVerification,
-            ControlVerificationState,
+            feedback::Dispatch, ControlRegistration, ControlRouteProposal, ControlTransition,
+            ControlVerification, ControlVerificationState,
         },
         device::{ChangeDeviceStatus, NewDevice, UpdateDevice},
         driver::DriverArtifactIdentity,
+        engineering_publication::{PublicationReceipt, PublicationTarget},
         import::ImportedDevicePoints,
         point::{NewPoint, UpdatePoint},
         resource_quota::southward_materials::SouthwardMaterialQuotaSnapshot,
@@ -30,6 +39,7 @@ use ng_gateway_domain::{
         Status,
     },
     error::{
+        engineering::EngineeringError,
         material::MaterialError,
         storage::{StorageError, WriterError},
         NGError as ErrorNGError,
@@ -90,6 +100,7 @@ use sea_orm::{
     ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, Statement, TransactionTrait,
 };
 use serde_json::{Error as JsonError, Value};
+use sha2::{Digest, Sha256};
 use std::{
     error::Error as StdError,
     future::{pending, poll_fn, Future},
@@ -188,6 +199,8 @@ struct Controls {
     capability_release: Notify,
     material_required: AtomicBool,
     material_invalid: AtomicBool,
+    verify_invalid: AtomicBool,
+    material_verifications: AtomicUsize,
     material_calls: AtomicUsize,
     material_pause: AtomicBool,
     material_entered: Notify,
@@ -212,7 +225,11 @@ impl Resources for TestMaterials {
     }
     async fn verify(&self, context: Context) -> DriverResult<()> {
         context.check()?;
+        self.controls
+            .material_verifications
+            .fetch_add(1, Ordering::AcqRel);
         if !self.accepts(context.channel.as_ref())
+            || self.controls.verify_invalid.load(Ordering::Acquire)
             || self.controls.material_invalid.load(Ordering::Acquire)
         {
             return Err(DriverError::ConfigurationError(
@@ -389,10 +406,36 @@ impl DriverFactory for TestFactory {
             "fixture does not define points".into(),
         ))
     }
-    fn convert_runtime_action(&self, _: ActionModel) -> DriverResult<Arc<dyn RuntimeAction>> {
+    fn convert_runtime_action(&self, action: ActionModel) -> DriverResult<Arc<dyn RuntimeAction>> {
+        if self.controls.engineering.load(Ordering::Acquire) && action.inputs.is_empty() {
+            return Ok(Arc::new(RetainedAction(action)));
+        }
         Err(DriverError::ConfigurationError(
             "fixture does not define actions".into(),
         ))
+    }
+}
+
+#[derive(Debug)]
+struct RetainedAction(ActionModel);
+impl RuntimeAction for RetainedAction {
+    fn target(&self) -> &ng_gateway_models::control::method::ActionTarget {
+        &self.0.target
+    }
+    fn id(&self) -> i32 {
+        self.0.id
+    }
+    fn device_id(&self) -> i32 {
+        self.0.device_id
+    }
+    fn name(&self) -> &str {
+        &self.0.name
+    }
+    fn command(&self) -> &str {
+        &self.0.command
+    }
+    fn input_parameters(&self) -> &[Arc<dyn RuntimeParameter>] {
+        &[]
     }
 }
 
@@ -641,7 +684,14 @@ fn mixed_access_topology_publishes_a_stable_readable_snapshot() {
     assert_eq!(readable.len(), 1);
 }
 
+struct FixtureEditor {
+    db: DatabaseConnection,
+    coordinator: Arc<ConfigurationCoordinator>,
+    authority: Authority,
+}
+
 struct Fixture {
+    editor: Arc<FixtureEditor>,
     /// Metadata observations share the coordinator's existing original domain.
     receiving: Shared<DataLease>,
     db: DatabaseConnection,
@@ -742,6 +792,9 @@ impl Fixture {
             restoration: repository.channel_restoration(),
             writer: repository.configuration_writer(),
             publication_store: repository.publication_writer(),
+            commissioning: repository.commissioning_store(Arc::new(
+                ng_gateway_domain::domain::commissioning::limits::CommissioningSettings::default(),
+            )),
             runtime,
             collector,
             capabilities: None,
@@ -757,7 +810,18 @@ impl Fixture {
         let receiving = Shared::try_new(&coordinator.original, || {
             DataLease::from(ByteLease::new(coordinator.original.clone()))
         })?;
+        let authority = tests::configuration_authority(
+            repository.authentication_store().as_ref(),
+            Status::Enabled,
+        )
+        .await?;
+        let editor = Arc::new(FixtureEditor {
+            db: db.clone(),
+            coordinator: Arc::clone(&coordinator),
+            authority,
+        });
         Ok(Self {
+            editor,
             receiving,
             db,
             authorities: repository.control_authority(),
@@ -793,24 +857,9 @@ impl Fixture {
     }
 
     async fn create_channel_fixture(&self, channel: NewChannel) -> Result<(), Box<dyn StdError>> {
-        let (_, repository) = self
-            .installed
-            .as_ref()
-            .ok_or("channel creation requires its own installed fixture")?;
-        let authority = tests::channel_creation_grant(
-            repository.authentication_store().as_ref(),
-            channel.status,
-        )
-        .await?;
-        let input = request_input_fixture::input(&self.coordinator.original, || ChannelCreation {
-            channel,
-            authority,
-        })?;
-        self.coordinator
-            .create_channel(input)
-            .await
-            .into_parts()
-            .value?;
+        self.editor
+            .apply_fixture(ConfigurationChange::CreateChannel(Box::new(channel)))
+            .await?;
         Ok(())
     }
 
@@ -898,18 +947,23 @@ fn activated_collection_outlives_the_configuration_requests_runtime(
         .build()?;
     let request_runtime = Builder::new_current_thread().enable_all().build()?;
     let fixture = host.block_on(Fixture::new(Southward::default()))?;
-    request_runtime.block_on(fixture.coordinator.apply_fixture(
-        ConfigurationChange::UpdateChannel(Box::new(UpdateChannel {
-            id: 1,
-            name: "runtime-owner".into(),
-            driver_id: 1,
-            collection_type: StoredCollectionType::Collection,
-            period: Some(1000),
-            report_type: StoredReportType::Change,
-            connection_policy: ConnectionPolicy::default(),
-            driver_config: serde_json::json!({}),
-        })),
-    ))?;
+    request_runtime.block_on(
+        fixture
+            .editor
+            .apply_fixture(ConfigurationChange::UpdateChannel(Box::new(
+                UpdateChannel {
+                    id: 1,
+                    name: "runtime-owner".into(),
+                    retained_driver_fields: vec![],
+                    driver_id: 1,
+                    collection_type: StoredCollectionType::Collection,
+                    period: Some(1000),
+                    report_type: StoredReportType::Change,
+                    connection_policy: ConnectionPolicy::default(),
+                    driver_config: serde_json::json!({}),
+                },
+            ))),
+    )?;
     assert_eq!(
         host.block_on(fixture.state(1))?.state,
         ConfigurationState::Active
@@ -937,6 +991,7 @@ fn update_channel(id: i32, name: &str, config: Value) -> ConfigurationChange {
         report_type: StoredReportType::Change,
         connection_policy: ConnectionPolicy::default(),
         driver_config: config,
+        retained_driver_fields: vec![],
     }))
 }
 
@@ -951,6 +1006,7 @@ async fn complete_channel_update_clears_polling_period_when_switching_to_reports
         let request = UpdateChannel {
             id: 1,
             name: "acquisition-switch".into(),
+            retained_driver_fields: vec![],
             driver_id: 1,
             collection_type,
             period,
@@ -959,7 +1015,7 @@ async fn complete_channel_update_clears_polling_period_when_switching_to_reports
             driver_config: serde_json::json!({}),
         };
         fixture
-            .coordinator
+            .editor
             .apply_fixture(ConfigurationChange::UpdateChannel(Box::new(request)))
             .await?;
         let stored = ChannelRow::read(&fixture.db, 1)
@@ -988,13 +1044,11 @@ async fn configuration_admission_fence_refuses_a_prepared_input_before_any_persi
             driver_config: Some(serde_json::json!({"address": 7})),
         }])
     };
-    fixture
-        .coordinator
-        .apply_fixture(make("before-stop"))
-        .await?;
+    fixture.editor.apply_fixture(make("before-stop")).await?;
     let count = DeviceRow::all(&fixture.db).await?.len();
     let late = request_input_fixture::input(&fixture.coordinator.original, || make("after-stop"))?;
     assert!(fixture.coordinator.quota_snapshot()?.accepting);
+    let late = fixture.editor.prepare(late).await?;
     let lock = fixture.coordinator.tasks.lock().await;
     let mut late = pin!(fixture.coordinator.apply(late));
     poll_fn(|cx| {
@@ -1020,7 +1074,7 @@ async fn topology_updates_commit_nullable_changes_and_keep_device_status(
     fixture.controls.engineering.store(true, Ordering::Release);
     let address = serde_json::json!({"address": 7});
     fixture
-        .coordinator
+        .editor
         .apply_fixture(ConfigurationChange::CreateDevices(vec![NewDevice {
             channel_id: 1,
             device_name: "configuration patch".into(),
@@ -1030,14 +1084,14 @@ async fn topology_updates_commit_nullable_changes_and_keep_device_status(
         .await?;
     let device = DeviceRow::first(&fixture.db).await?.ok_or("device")?;
     fixture
-        .coordinator
+        .editor
         .apply_fixture(ConfigurationChange::SetDeviceStatus(ChangeDeviceStatus {
             id: device.id,
             status: Status::Disabled,
         }))
         .await?;
     fixture
-        .coordinator
+        .editor
         .apply_fixture(ConfigurationChange::CreatePoints(vec![NewPoint {
             device_id: device.id,
             name: "temperature".into(),
@@ -1070,7 +1124,7 @@ async fn topology_updates_commit_nullable_changes_and_keep_device_status(
         (Some(None), Some(None), Some(None), None, None, None),
     ] {
         fixture
-            .coordinator
+            .editor
             .apply_fixture(ConfigurationChange::UpdateDevices(vec![UpdateDevice {
                 id: device.id,
                 channel_id: 1,
@@ -1079,26 +1133,43 @@ async fn topology_updates_commit_nullable_changes_and_keep_device_status(
                 driver_config,
             }]))
             .await?;
+        let mut patch = UpdatePoint {
+            id: stored.id,
+            device_id: device.id,
+            name: "temperature".into(),
+            key: "temp".into(),
+            r#type: stored.r#type,
+            data_type: stored.data_type,
+            access_mode: stored.access_mode,
+            unit,
+            min_value: None,
+            max_value: None,
+            transform_data_type: None,
+            transform_scale: scale,
+            transform_offset: None,
+            transform_negate: false,
+            driver_config: serde_json::json!({}),
+        };
+        let before = fixture.state(1).await?.desired_revision;
+        if patch.unit.is_none() {
+            // The original all-omitted point form is valid but has nothing to commit.
+            let same = fixture
+                .editor
+                .apply_fixture(ConfigurationChange::UpdatePoints(vec![patch.clone()]))
+                .await;
+            assert!(matches!(
+                same,
+                Err(NGError::Engineering(EngineeringError::Unchanged))
+            ));
+            assert_eq!(fixture.state(1).await?.desired_revision, before);
+        }
+        // Exercise a real mutation with omitted, replaced, and explicitly cleared fields.
+        patch.name = "temperature sensor".into();
         fixture
-            .coordinator
-            .apply_fixture(ConfigurationChange::UpdatePoints(vec![UpdatePoint {
-                id: stored.id,
-                device_id: device.id,
-                name: "temperature".into(),
-                key: "temp".into(),
-                r#type: stored.r#type,
-                data_type: stored.data_type,
-                access_mode: stored.access_mode,
-                unit,
-                min_value: None,
-                max_value: None,
-                transform_data_type: None,
-                transform_scale: scale,
-                transform_offset: None,
-                transform_negate: false,
-                driver_config: serde_json::json!({}),
-            }]))
+            .editor
+            .apply_fixture(ConfigurationChange::UpdatePoints(vec![patch]))
             .await?;
+        assert_eq!(fixture.state(1).await?.desired_revision, before + 1);
         let device = DeviceRow::read(&fixture.db, device.id)
             .await?
             .ok_or("updated device")?;
@@ -1129,7 +1200,7 @@ async fn strict_validation_rolls_back_desired_and_keeps_old_runtime_live(
     let token = ingress.generation()?;
     let before = fixture.controls.created.load(Ordering::Acquire);
     assert!(fixture
-        .coordinator
+        .editor
         .apply_fixture(update_channel(
             1,
             "invalid",
@@ -1165,7 +1236,7 @@ async fn factory_failure_keeps_committed_desired_and_permanently_revokes_old_sou
         .map(|channel| Arc::clone(&channel.ingress))
         .ok_or("missing runtime")?;
     fixture
-        .coordinator
+        .editor
         .apply_fixture(update_channel(
             1,
             "saved-new",
@@ -1199,7 +1270,7 @@ async fn activation_deadline_marks_the_fenced_runtime_failed() -> Result<(), Box
     let fixture = Fixture::new(settings).await?;
     fixture.coordinator.reactivate(1, 1).await?;
     fixture
-        .coordinator
+        .editor
         .apply_fixture(update_channel(
             1,
             "unreachable",
@@ -1228,6 +1299,10 @@ async fn activation_deadline_marks_the_fenced_runtime_failed() -> Result<(), Box
         failure.code.as_deref(),
         Some("configuration_activation_failed")
     );
+    assert!(failure
+        .summary
+        .contains("general.southward.start_timeout_ms (50 ms)"));
+    assert!(!failure.summary.contains("read/write timeout"));
     assert_eq!(
         Some(failure.summary.as_ref()),
         persisted.last_error.as_deref()
@@ -1245,7 +1320,7 @@ async fn caller_cancellation_after_commit_does_not_cancel_activation_or_hold_dat
 ) -> Result<(), Box<dyn StdError>> {
     let fixture = Fixture::new(Southward::default()).await?;
     fixture.coordinator.reactivate(1, 1).await?;
-    let coordinator = Arc::clone(&fixture.coordinator);
+    let coordinator = Arc::clone(&fixture.editor);
     let caller = tokio::spawn(async move {
         coordinator
             .apply_fixture(update_channel(
@@ -1290,6 +1365,47 @@ async fn caller_cancellation_after_commit_does_not_cancel_activation_or_hold_dat
 }
 
 #[tokio::test]
+async fn collector_cancellation_cannot_start_an_attempt_while_other_drivers_are_retiring(
+) -> Result<(), Box<dyn StdError>> {
+    let fixture = Fixture::new(Southward::default()).await?;
+    fixture.coordinator.reactivate(1, 1).await?;
+    fixture
+        .create_channel_fixture(new_channel("retirement", serde_json::json!({})))
+        .await?;
+    fixture.coordinator.shutdown().await?;
+    let runtime = &fixture.coordinator.runtime;
+    let ids = runtime.get_channel_ids();
+    assert_eq!(ids.len(), 2);
+    let mut sources = Vec::new();
+    for &id in &ids {
+        let channel = runtime.get_channel(id).ok_or("missing live channel")?;
+        channel.ingress.generation()?;
+        sources.push(Arc::clone(&channel.ingress));
+    }
+    let prior = fixture.controls.stopped.load(Ordering::Acquire);
+    let joining = runtime.begin_retirement(TimeInstant::now() + TimeDuration::from_secs(10));
+    // The next physical connect must obtain a generation. No driver joins
+    // are polled yet, exactly the interval in which collection is cancelled.
+    for source in &sources {
+        assert!(matches!(
+            source.generation(),
+            Err(ng_gateway_sdk::ingress::IngressError::ObsoleteGeneration)
+        ));
+        assert!(!source.shutdown_confirmed()?);
+    }
+    assert_eq!(fixture.controls.stopped.load(Ordering::Acquire), prior);
+    joining.await?;
+    assert_eq!(fixture.controls.stopped.load(Ordering::Acquire), prior + 2);
+    for source in &sources {
+        assert!(source.shutdown_confirmed()?);
+    }
+    assert_eq!(runtime.get_channel_ids().len(), 2);
+    runtime.release_quiescent_channels()?;
+    assert!(runtime.get_channel_ids().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn create_disable_and_delete_use_the_same_fenced_workflow() -> Result<(), Box<dyn StdError>> {
     let fixture = Fixture::new(Southward::default()).await?;
     fixture
@@ -1302,20 +1418,17 @@ async fn create_disable_and_delete_use_the_same_fenced_workflow() -> Result<(), 
         .ok_or("created channel missing")?;
     assert_eq!(fixture.state(id).await?.state, ConfigurationState::Active);
     fixture
-        .coordinator
+        .editor
         .change_channel_status_fixture(id, Status::Disabled)
         .await?;
     let state = fixture.state(id).await?;
     assert_eq!(state.desired_revision, 2);
     assert_eq!(state.applied_revision, Some(2));
     assert_eq!(state.state, ConfigurationState::Disabled);
-    let deletion = request_input_fixture::input(&fixture.coordinator.original, || id)?;
     fixture
-        .coordinator
-        .delete_channel(deletion)
-        .await
-        .into_parts()
-        .value?;
+        .editor
+        .apply_fixture(ConfigurationChange::DeleteChannel(id))
+        .await?;
     assert!(ConfigurationRow::read(&fixture.db, id).await?.is_none());
     assert!(fixture.coordinator.runtime.get_channel(id).is_none());
     fixture.coordinator.shutdown().await?;
@@ -1337,7 +1450,7 @@ async fn moved_device_changes_both_channel_revisions_without_partial_index_owner
         .find(|id| **id != 1)
         .ok_or("other channel")?;
     fixture
-        .coordinator
+        .editor
         .apply_fixture(ConfigurationChange::CreateDevices(vec![NewDevice {
             channel_id: 1,
             device_name: "moving".into(),
@@ -1349,7 +1462,7 @@ async fn moved_device_changes_both_channel_revisions_without_partial_index_owner
     let old_revision = fixture.state(1).await?.desired_revision;
     let new_revision = fixture.state(other).await?.desired_revision;
     fixture
-        .coordinator
+        .editor
         .apply_fixture(ConfigurationChange::UpdateDevices(vec![UpdateDevice {
             id: device.id,
             channel_id: other,
@@ -1527,7 +1640,7 @@ async fn workbook_import_rolls_back_and_reopens() -> Result<(), Box<dyn StdError
     )
     .await?;
     let rejected = fixture
-        .coordinator
+        .editor
         .apply_fixture(ConfigurationChange::ImportDevicePoints(groups.clone()))
         .await;
     db.execute_unprepared("DROP TRIGGER refuse_workbook_point")
@@ -1557,7 +1670,7 @@ async fn workbook_import_rolls_back_and_reopens() -> Result<(), Box<dyn StdError
         .invalid_point
         .store(true, Ordering::Release);
     assert!(matches!(
-        fixture.coordinator.apply_fixture(ConfigurationChange::ImportDevicePoints(groups.clone())).await,
+        fixture.editor.apply_fixture(ConfigurationChange::ImportDevicePoints(groups.clone())).await,
         Err(NGError::ConfigurationError(message)) if message.contains("rejected final engineering point")
     ));
     assert!(DeviceRow::all(db).await?.is_empty());
@@ -1571,7 +1684,7 @@ async fn workbook_import_rolls_back_and_reopens() -> Result<(), Box<dyn StdError
         .invalid_point
         .store(false, Ordering::Release);
     fixture
-        .coordinator
+        .editor
         .apply_fixture(ConfigurationChange::ImportDevicePoints(groups))
         .await?;
     let committed = fixture.state(1).await?;
@@ -1610,7 +1723,7 @@ async fn admission_is_bounded_by_count_and_serialized_bytes_without_spawning_wai
         "configuration_max_pending": 1, "configuration_max_pending_bytes": 4096,
     }))?;
     let fixture = Fixture::new(settings).await?;
-    let coordinator = Arc::clone(&fixture.coordinator);
+    let coordinator = Arc::clone(&fixture.editor);
     let caller = tokio::spawn(async move {
         coordinator
             .apply_fixture(update_channel(
@@ -1632,7 +1745,7 @@ async fn admission_is_bounded_by_count_and_serialized_bytes_without_spawning_wai
     assert_eq!(busy.bytes.used, busy.bytes.peak);
     assert!(matches!(
         fixture
-            .coordinator
+            .editor
             .change_channel_status_fixture(1, Status::Disabled)
             .await,
         Err(NGError::ServiceUnavailable)
@@ -1643,7 +1756,7 @@ async fn admission_is_bounded_by_count_and_serialized_bytes_without_spawning_wai
     caller.await??;
     assert!(matches!(
         fixture
-            .coordinator
+            .editor
             .apply_fixture(update_channel(
                 1,
                 "too-large",
@@ -1688,7 +1801,7 @@ async fn bind_device(
     authority_id: PhysicalAuthorityId,
 ) -> Result<i32, Box<dyn StdError>> {
     fixture
-        .coordinator
+        .editor
         .apply_fixture(ConfigurationChange::CreateDevices(vec![NewDevice {
             channel_id,
             device_name: format!("device-{channel_id}"),
@@ -1820,7 +1933,7 @@ async fn unknown_operation(
             ControlOperationState::Registered,
             None,
             ControlSendPhase::Operate,
-            None,
+            Dispatch::default(),
             &receiving,
         )
         .await?;
@@ -1869,7 +1982,7 @@ async fn unknown_control_freezes_all_route_aliases_but_same_revision_monitoring_
         ConfigurationChange::DeleteChannel(alias),
     ] {
         assert!(matches!(
-            fixture.coordinator.apply_fixture(change).await,
+            fixture.editor.apply_fixture(change).await,
             Err(NGError::ConfigurationConflict(_))
         ));
         assert_eq!(
@@ -1921,7 +2034,7 @@ async fn route_verification_changes_only_with_physical_configuration_and_rolls_b
     let authority = physical_authority(&fixture).await?;
     let device_id = bind_device(&fixture, 1, authority).await?;
     fixture
-        .coordinator
+        .editor
         .apply_fixture(update_channel(1, "renamed", serde_json::json!({})))
         .await?;
     let route = fixture
@@ -1934,7 +2047,7 @@ async fn route_verification_changes_only_with_physical_configuration_and_rolls_b
     let events = fixture.authority_events(authority).await?.len();
     assert!(matches!(
         fixture
-            .coordinator
+            .editor
             .apply_fixture(update_channel(
                 1,
                 "invalid",
@@ -1954,7 +2067,7 @@ async fn route_verification_changes_only_with_physical_configuration_and_rolls_b
         2
     );
     fixture
-        .coordinator
+        .editor
         .apply_fixture(update_channel(
             1,
             "changed-route",
@@ -1995,7 +2108,7 @@ async fn settled_route_deletion_and_device_move_retain_engineering_history(
         .find(|id| **id != 1)
         .ok_or("other")?;
     fixture
-        .coordinator
+        .editor
         .apply_fixture(ConfigurationChange::UpdateDevices(vec![UpdateDevice {
             id: device_id,
             channel_id: other,
@@ -2018,13 +2131,10 @@ async fn settled_route_deletion_and_device_move_retain_engineering_history(
     );
     let events = fixture.authority_events(authority).await?;
     assert_eq!(events.last().map(String::as_str), Some("routeRemoved"));
-    let deletion = request_input_fixture::input(&fixture.coordinator.original, || other)?;
     fixture
-        .coordinator
-        .delete_channel(deletion)
-        .await
-        .into_parts()
-        .value?;
+        .editor
+        .apply_fixture(ConfigurationChange::DeleteChannel(other))
+        .await?;
     assert_eq!(
         fixture.authority_events(authority).await?.len(),
         events.len()
@@ -2049,7 +2159,7 @@ async fn channel_readers_share_dispatch_access_and_configuration_writer_waits(
     let gate = fixture.coordinator.gates.lock_for(1);
     let first = Arc::clone(&gate).read_owned().await;
     let second = Arc::clone(&gate).try_read_owned()?;
-    let coordinator = Arc::clone(&fixture.coordinator);
+    let coordinator = Arc::clone(&fixture.editor);
     let mut change = tokio::spawn(async move {
         coordinator
             .apply_fixture(update_channel(1, "after-readers", serde_json::json!({})))
@@ -2086,7 +2196,7 @@ async fn failed_engineering_audit_rolls_back_device_delete_before_runtime_revoke
     fixture.db.execute_raw(Statement::from_string(DatabaseBackend::Sqlite,
         "CREATE TRIGGER fail_engineering_audit BEFORE INSERT ON control_authority_event BEGIN SELECT RAISE(ABORT,'fixture audit storage failure'); END")).await?;
     assert!(fixture
-        .coordinator
+        .editor
         .apply_fixture(ConfigurationChange::DeleteDevices(vec![device_id]))
         .await
         .is_err());
@@ -2116,7 +2226,7 @@ async fn material_rejection_preserves_desired_topology_before_sql_commit(
     let before = fixture.state(1).await?;
     let channel = ChannelRow::read(&fixture.db, 1).await?;
     let result = fixture
-        .coordinator
+        .editor
         .apply_fixture(update_channel(
             1,
             "invalid-material",
@@ -2143,21 +2253,25 @@ async fn material_rejection_preserves_desired_topology_before_sql_commit(
 async fn abandoned_material_waiter_retains_compilation_and_bytes_without_holding_sql(
 ) -> Result<(), Box<dyn StdError>> {
     let fixture = Fixture::new(Southward::default()).await?;
+    let input = request_input_fixture::input(&fixture.coordinator.original, || {
+        update_channel(1, "compiled", serde_json::json!({"material":true}))
+    })?;
+    let approved = fixture.editor.prepare(input).await?;
+    // Consume the preview notification first. Pause only the separately
+    // authenticated publication, after its own accepted worker has started.
+    time::timeout(
+        Duration::from_secs(2),
+        fixture.controls.material_entered.notified(),
+    )
+    .await?;
+    assert_eq!(fixture.controls.material_calls.load(Ordering::Acquire), 1);
     fixture
         .controls
         .material_pause
         .store(true, Ordering::Release);
     let bytes = fixture.material_quota().bytes.available.0;
     let coordinator = Arc::clone(&fixture.coordinator);
-    let request = tokio::spawn(async move {
-        coordinator
-            .apply_fixture(update_channel(
-                1,
-                "compiled",
-                serde_json::json!({"material":true}),
-            ))
-            .await
-    });
+    let request = tokio::spawn(async move { coordinator.apply(approved).await.into_parts().value });
     time::timeout(
         Duration::from_secs(2),
         fixture.controls.material_entered.notified(),
@@ -2181,7 +2295,7 @@ async fn abandoned_material_waiter_retains_compilation_and_bytes_without_holding
     })
     .await??;
     fixture.coordinator.shutdown().await?;
-    assert_eq!(fixture.controls.material_calls.load(Ordering::Acquire), 1);
+    assert_eq!(fixture.controls.material_calls.load(Ordering::Acquire), 2);
     assert_eq!(fixture.material_quota().compilations.available.0, 4);
     fixture
         .coordinator
@@ -2196,20 +2310,24 @@ async fn abandoned_material_waiter_retains_compilation_and_bytes_without_holding
 async fn shutdown_joins_actual_material_completion_before_releasing_admission(
 ) -> Result<(), Box<dyn StdError>> {
     let fixture = Fixture::new(Southward::default()).await?;
+    let input = request_input_fixture::input(&fixture.coordinator.original, || {
+        update_channel(1, "retired-material", serde_json::json!({"material":true}))
+    })?;
+    let approved = fixture.editor.prepare(input).await?;
+    // Consume the preview notification first. Pause only the separately
+    // authenticated publication, after its own accepted worker has started.
+    time::timeout(
+        Duration::from_secs(2),
+        fixture.controls.material_entered.notified(),
+    )
+    .await?;
+    assert_eq!(fixture.controls.material_calls.load(Ordering::Acquire), 1);
     fixture
         .controls
         .material_pause
         .store(true, Ordering::Release);
     let coordinator = Arc::clone(&fixture.coordinator);
-    let request = tokio::spawn(async move {
-        coordinator
-            .apply_fixture(update_channel(
-                1,
-                "retired-material",
-                serde_json::json!({"material":true}),
-            ))
-            .await
-    });
+    let request = tokio::spawn(async move { coordinator.apply(approved).await.into_parts().value });
     time::timeout(
         Duration::from_secs(2),
         fixture.controls.material_entered.notified(),
@@ -2402,6 +2520,76 @@ async fn material_compilation_count_admission_cannot_start_a_fifth_worker(
 }
 
 #[tokio::test]
+async fn material_preparation_and_recheck_preserve_retryable_topology_refusals(
+) -> Result<(), Box<dyn StdError>> {
+    let fixture = Fixture::new(Southward::default()).await?;
+    let mut channel = ChannelRow::read(&fixture.db, 1).await?.ok_or("channel")?;
+    channel.driver_config = serde_json::json!({"material":true});
+    let runtime = &fixture.coordinator.runtime;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let cancel = CancellationToken::new();
+    let prepared = runtime
+        .prepare_channel_materials(material_fixture(&channel), deadline, cancel.clone())
+        .await?
+        .ok_or("prepared resource")?;
+    let used = fixture.material_quota().bytes.used;
+    for verify in [false, true] {
+        let check = async |cause| {
+            let mut request = material_fixture(&channel);
+            request.model = Err(cause);
+            let result = if verify {
+                runtime
+                    .verify_channel_materials(request, &prepared, deadline, cancel.clone())
+                    .await
+            } else {
+                runtime
+                    .prepare_channel_materials(request, deadline, cancel.clone())
+                    .await
+                    .map(drop)
+            };
+            assert_eq!(fixture.material_quota().bytes.used, used);
+            result
+        };
+        assert!(matches!(
+            check(NGError::IoError(IoError::from(StdErrorKind::OutOfMemory))).await,
+            Err(NGError::IoError(cause)) if cause.kind() == StdErrorKind::OutOfMemory
+        ));
+        assert!(matches!(
+            check(NGError::DataAdmission).await,
+            Err(NGError::DataAdmission)
+        ));
+        assert!(matches!(
+            check(NGError::ServiceUnavailable).await,
+            Err(NGError::ServiceUnavailable)
+        ));
+        assert!(matches!(
+            check(EngineeringError::Capacity("native_model_bytes").into()).await,
+            Err(NGError::Engineering(EngineeringError::Capacity(
+                "native_model_bytes"
+            )))
+        ));
+        assert!(matches!(
+            check(NGError::DriverError("invalid topology".into())).await,
+            Err(NGError::ConfigurationError(message)) if message.contains("invalid topology")
+        ));
+    }
+    assert_eq!(
+        fixture
+            .controls
+            .material_verifications
+            .load(Ordering::Acquire),
+        0
+    );
+    drop(prepared);
+    assert_eq!(fixture.material_quota().bytes.used.0, 0);
+    fixture.coordinator.shutdown().await?;
+    runtime
+        .shutdown(TimeInstant::now() + TimeDuration::from_secs(10))
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn material_staging_is_returned_only_after_compile_and_retained_bytes_follow_last_owner(
 ) -> Result<(), Box<dyn StdError>> {
     let settings: Southward =
@@ -2453,7 +2641,7 @@ async fn dynamic_topology_metrics_follow_activation_connection_and_removal(
         "an installed live channel must not retain the empty startup totals"
     );
     fixture
-        .coordinator
+        .editor
         .apply_fixture(ConfigurationChange::CreateDevices(vec![NewDevice {
             channel_id: 1,
             device_name: "metrics-device".into(),
@@ -2473,7 +2661,7 @@ async fn dynamic_topology_metrics_follow_activation_connection_and_removal(
         "transformOffset": null, "transformNegate": false, "driverConfig": {}
     }))?;
     fixture
-        .coordinator
+        .editor
         .apply_fixture(ConfigurationChange::CreatePoints(vec![point]))
         .await?;
     let points = fixture.coordinator.runtime.get_device_points(device.id);
@@ -2493,7 +2681,7 @@ async fn dynamic_topology_metrics_follow_activation_connection_and_removal(
     assert_eq!(fixture.topology_counts().await, [1, 1, 1, 1, 1]);
     assert!(matches!(
         fixture
-            .coordinator
+            .editor
             .apply_fixture(update_channel(
                 1,
                 "invalid-metrics",
@@ -2504,7 +2692,7 @@ async fn dynamic_topology_metrics_follow_activation_connection_and_removal(
     ));
     assert_eq!(fixture.topology_counts().await, [1, 1, 1, 1, 1]);
     fixture
-        .coordinator
+        .editor
         .apply_fixture(ConfigurationChange::DeletePoints(vec![point_id]))
         .await?;
     assert_eq!(fixture.topology_counts().await, [1, 1, 1, 1, 0]);
@@ -2512,12 +2700,12 @@ async fn dynamic_topology_metrics_follow_activation_connection_and_removal(
     driver.stop().await?;
     assert_eq!(fixture.topology_counts().await, [1, 1, 1, 1, 0]);
     fixture
-        .coordinator
+        .editor
         .apply_fixture(ConfigurationChange::DeleteDevices(vec![device.id]))
         .await?;
     assert_eq!(fixture.topology_counts().await, [1, 1, 0, 0, 0]);
     fixture
-        .coordinator
+        .editor
         .apply_fixture(ConfigurationChange::DeleteChannel(1))
         .await?;
     assert_eq!(fixture.topology_counts().await, [0, 0, 0, 0, 0]);
@@ -2548,20 +2736,105 @@ async fn imported_devices_use_their_moved_backing_under_a_large_original_receipt
         }])
     })?;
     input.reserve(48 * 1024 * 1024)?;
-    fixture.coordinator.apply(input).await.into_parts().value?;
+    let approved = fixture.editor.prepare(input).await?;
+    fixture
+        .coordinator
+        .apply(approved)
+        .await
+        .into_parts()
+        .value?;
     assert_eq!(DeviceRow::all(&fixture.db).await?.len(), 1);
     Ok(())
 }
 
-impl ConfigurationCoordinator {
-    /// The real accepted coordinator task receives an explicit test origin and receipt.
-    pub(crate) async fn apply_fixture(
-        self: &Arc<Self>,
-        change: ConfigurationChange,
-    ) -> NGResult<()> {
-        let input =
-            request_input_fixture::input(&self.original, || change).map_err(|_| overloaded())?;
-        self.apply(input).await.into_parts().value
+impl FixtureEditor {
+    /// Use the installed policy, original request and the real short-lived review.
+    async fn prepare(
+        &self,
+        input: RequestInput<ConfigurationChange>,
+    ) -> NGResult<RequestInput<ApprovedEdit>> {
+        let context = input.context();
+        let parts = input.into_parts();
+        let mut channels = BTreeMap::new();
+        for id in self
+            .coordinator
+            .writer
+            .affected_channels(&parts.value)
+            .await?
+        {
+            let row = ConfigurationRow::read(&self.db, id)
+                .await
+                .map_err(StorageError::database)?
+                .ok_or(NGError::ServiceUnavailable)?;
+            channels.insert(
+                id,
+                row.desired_revision
+                    .try_into()
+                    .map_err(|_| NGError::ServiceUnavailable)?,
+            );
+        }
+        let limits =
+            ng_gateway_domain::domain::commissioning::limits::CommissioningSettings::default();
+        let budget = self.coordinator.original.category(limits.max_task_bytes)?;
+        let basis = edit::Basis {
+            request_id: Uuid::new_v4(),
+            channels,
+        };
+        let assessed = self
+            .coordinator
+            .stage_edit(
+                parts.value,
+                EditPhase::Propose {
+                    authority: self.authority,
+                    basis,
+                    limits: (&limits).into(),
+                    budget: budget.clone(),
+                },
+                &context,
+            )
+            .await?;
+        assert!(assessed.storage.fits());
+        let review = assessed.review;
+        let confirmation = Confirmation {
+            change_id: Uuid::new_v4().try_into()?,
+            version: review.version,
+            preview_id: review.preview_id,
+            preview_digest: review.digest,
+            confirmed_reconnect_channels: review.impact.reconnect_channels,
+        };
+        let digest = ng_gateway_domain::domain::commissioning::publication::IntentDigest(
+            Sha256::digest(serde_json::to_vec(&confirmation)?).into(),
+        );
+        let pending = self
+            .coordinator
+            .commissioning
+            .pending_edit(self.authority, review.version, &budget)
+            .await?
+            .ok_or(NGError::ServiceUnavailable)?;
+        let approved = pending.approve(
+            self.authority,
+            confirmation,
+            digest,
+            Utc::now().timestamp_millis(),
+        )?;
+        let permit = Arc::new(tokio::sync::Semaphore::new(1))
+            .try_acquire_owned()
+            .map_err(|_| overloaded())?;
+        Ok(parts.retention.wrap(ApprovedEdit {
+            command: approved,
+            _claim: Arc::new(()),
+            _permit: permit,
+        }))
+    }
+
+    async fn apply_fixture(&self, change: ConfigurationChange) -> NGResult<()> {
+        let input = request_input_fixture::input(&self.coordinator.original, || change)
+            .map_err(|_| overloaded())?;
+        self.coordinator
+            .apply(self.prepare(input).await?)
+            .await
+            .into_parts()
+            .value
     }
     async fn change_channel_status_fixture(
         self: &Arc<Self>,
@@ -2576,15 +2849,170 @@ impl ConfigurationCoordinator {
     }
 }
 
+/// Keep fixture credentials with the exact reviewed plan. Only the real commissioning writer
+/// may persist a change; this adapter has no direct storage or activation privileges.
+pub(crate) struct ReviewedProject {
+    projection: Option<ByteBudget>,
+    proposal: PreparedPublication,
+    principal: AuthenticatedPrincipal,
+    decision: AuthorizationDecision,
+}
+
+impl PreparedPublication {
+    pub(crate) fn reviewed_fixture(
+        self,
+        expected: ng_gateway_domain::domain::commissioning::publication::ReviewDigest,
+        principal: AuthenticatedPrincipal,
+        decision: AuthorizationDecision,
+    ) -> NGResult<ReviewedProject> {
+        if self.preview_digest != expected {
+            return Err(NGError::ConfigurationConflict(
+                "review the changed proposal".into(),
+            ));
+        }
+        if !decision.allowed || decision.credential_generation != principal.credential_generation {
+            return Err(ng_gateway_domain::error::auth::AuthError::Forbidden.into());
+        }
+        Ok(ReviewedProject {
+            projection: None,
+            proposal: self,
+            principal,
+            decision,
+        })
+    }
+}
+
 impl ConfigurationCoordinator {
-    /// Bind an actual publication worker to this fixture's canonical original domain.
     pub(crate) async fn publish_fixture(
         self: &Arc<Self>,
-        proposal: PreparedPublication,
+        reviewed: ReviewedProject,
     ) -> NGResult<PublicationReceipt> {
+        let ReviewedProject {
+            projection,
+            proposal,
+            principal,
+            decision,
+        } = reviewed;
+        let authority = Authority {
+            session: SessionProof::try_from(&principal)?,
+            policy_revision: decision.policy_revision,
+            deadline: Some(std::time::Instant::now() + Duration::from_secs(30)),
+        };
+        let store = &self.commissioning;
+        let (channel_id, expected) = match proposal.request.target {
+            PublicationTarget::Create => (None, None),
+            PublicationTarget::Extend {
+                channel_id,
+                base_revision,
+            } => (Some(channel_id), Some(i64::from(base_revision))),
+        };
+        let draft = store
+            .create(
+                authority,
+                NewDraft {
+                    restore: None,
+                    request_id: Uuid::new_v4(),
+                    protocol: ng_gateway_models::commissioning::Protocol::Iec61850,
+                    channel_id,
+                    device_id: None,
+                    target: Default::default(),
+                },
+            )
+            .await?;
+        let draft = store.draft(authority, draft.draft_id).await?;
+        if draft.base_revision != expected {
+            return Err(NGError::ConfigurationConflict(
+                "base revision changed".into(),
+            ));
+        }
+        let driver = proposal.request.channel.driver_id;
+        let version = self
+            .stage_project(authority, draft, &proposal, &self.original)
+            .await?;
+        let contract = proposal.request.acquisition.contract().cloned();
+        drop(proposal);
+        let context =
+            self.review_context(authority, version, Uuid::new_v4(), driver, channel_id)?;
+        let engineering = self
+            .engineering
+            .as_ref()
+            .ok_or(NGError::ServiceUnavailable)?;
+        let stored = store
+            .engineering(authority, version, WorksheetOrigin::Draft, &self.original)
+            .await?
+            .ok_or(NGError::ServiceUnavailable)?;
+        let plan = engineering
+            .recompile_project(
+                stored,
+                Arc::clone(self),
+                authority.deadline.ok_or(NGError::ServiceUnavailable)?,
+            )
+            .await?;
+        let metered = projection.is_some();
+        let candidate = store
+            .prepare(
+                context.clone(),
+                projection.unwrap_or_else(|| self.original.clone()),
+                Some(plan),
+            )
+            .await?;
+        if metered {
+            assert!(candidate.credit.bytes() > 0);
+        }
+        let id = candidate.topology.channel.channel_id;
+        let mut preview = candidate.preview.clone();
+        if preview.impact.conflict_count != 0 || !preview.impact.changed() {
+            return Err(NGError::ConfigurationConflict(format!(
+                "no applicable proposal {:?}",
+                preview.impact
+            )));
+        }
+        let assessed = store
+            .stage_review(authority, preview.clone(), candidate.history_bytes)
+            .await?;
+        assert!(assessed.storage.fits());
+        assert!(assessed.storage.permanent_growth > candidate.history_bytes as u64);
+        drop(preview.document.take());
+        let confirmation = Confirmation {
+            change_id: Uuid::new_v4().try_into()?,
+            version,
+            preview_id: preview.id,
+            preview_digest: preview.digest,
+            confirmed_reconnect_channels: preview.impact.reconnect_channels,
+        };
+        let intent_digest = ng_gateway_domain::domain::commissioning::publication::IntentDigest(
+            Sha256::digest(serde_json::to_vec(&confirmation)?).into(),
+        );
+        let _permit = Arc::new(tokio::sync::Semaphore::new(1))
+            .try_acquire_owned()
+            .map_err(|_| overloaded())?;
+        let approved = Approved {
+            context,
+            candidate,
+            confirmation,
+            intent_digest,
+            _draft: Arc::new(()),
+            _permit,
+        };
         let input =
-            request_input_fixture::input(&self.original, || proposal).map_err(|_| overloaded())?;
-        self.publish(input).await.into_parts().value
+            request_input_fixture::input(&self.original, || approved).map_err(|_| overloaded())?;
+        self.commission(input).await.into_parts().value?;
+        let publication = self
+            .publication_store
+            .current(id)
+            .await?
+            .ok_or(NGError::ServiceUnavailable)?;
+        let configuration = self
+            .activation_store
+            .view(id)
+            .await?
+            .ok_or(NGError::ServiceUnavailable)?;
+        assert_eq!(publication.preview_digest, preview.digest);
+        Ok(PublicationReceipt {
+            publication,
+            configuration,
+            contract,
+        })
     }
 }
 

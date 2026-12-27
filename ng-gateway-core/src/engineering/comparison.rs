@@ -125,7 +125,10 @@ impl<'a> Comparer<'a> {
         declaration.source.validate()?;
         observation.source.validate()?;
         if !matches!(declaration.source, AssetSource::Scl { .. })
-            || !matches!(observation.source, AssetSource::Mms { .. })
+            || !matches!(
+                observation.source,
+                AssetSource::DraftMms { .. } | AssetSource::Mms { .. }
+            )
         {
             return Err(invalid(
                 "comparison requires an SCL declaration and a host-captured MMS observation",
@@ -151,7 +154,8 @@ impl<'a> Comparer<'a> {
         }
         let contract = match (&sources.observation_info.source, sources.declarations) {
             (
-                AssetSource::Mms {
+                AssetSource::DraftMms { .. }
+                | AssetSource::Mms {
                     declarations: CapturedDeclarationProvenance::Unrecorded {},
                     ..
                 },

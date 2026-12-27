@@ -26,6 +26,16 @@ pub enum WebError {
     RequestTimeout,
     #[error("Too many requests")]
     TooManyRequests,
+    /// Only a static diagnostic is visible. No user or target data crosses this boundary.
+    #[error("Engineering capacity unavailable ({0})")]
+    EngineeringCapacity(&'static str),
+    /// A measured, permanent request limit has different retry semantics from a busy worker.
+    #[error("{resource} exceeds its limit ({requested} requested, maximum {maximum})")]
+    EngineeringLimit {
+        resource: &'static str,
+        requested: usize,
+        maximum: usize,
+    },
     /// Preserve the allocation refusal as the cause of the fixed public response.
     #[error("Too many requests")]
     AllocationCapacity(#[source] IoError),
@@ -43,6 +53,9 @@ pub enum WebError {
     UnprocessableEntity(String),
     #[error("Conflict: `{0}`")]
     Conflict(String),
+    /// Valid intent with no effective change. Separate from a stale form.
+    #[error("The installed configuration is unchanged")]
+    Unchanged,
     #[error("ServiceUnavailable")]
     ServiceUnavailable,
     /// The resident native runtime budget is unavailable until the installation is restarted.
@@ -133,10 +146,23 @@ impl From<NGError> for WebError {
             },
             NGError::Authentication(error) => error.into(),
             NGError::Engineering(error) => match error {
+                EngineeringError::Discovery(problem) => {
+                    Self::UnprocessableEntity(problem.to_string())
+                }
                 EngineeringError::InvalidInput(message)
                 | EngineeringError::SchemaRejected(message) => Self::UnprocessableEntity(message),
-                EngineeringError::NotFound => Self::NotFound("engineering asset".into()),
-                EngineeringError::Capacity(_) => Self::TooManyRequests,
+                EngineeringError::NotFound(name) => Self::NotFound(name.into()),
+                EngineeringError::Unchanged => Self::Unchanged,
+                EngineeringError::Capacity(resource) => Self::EngineeringCapacity(resource),
+                EngineeringError::Limit {
+                    resource,
+                    requested,
+                    maximum,
+                } => Self::EngineeringLimit {
+                    resource,
+                    requested,
+                    maximum,
+                },
                 EngineeringError::Deadline => Self::RequestTimeout,
                 EngineeringError::Stopping | EngineeringError::ValidatorUnavailable(_) => {
                     Self::ServiceUnavailable
@@ -214,7 +240,10 @@ impl Serialize for WebError {
             | Self::NetworkAdmission(
                 NetworkAdmissionError::Capacity(_) | NetworkAdmissionError::Deadline(_),
             ) => None,
+            Self::EngineeringCapacity(_) => Some("EngineeringCapacity"),
+            Self::EngineeringLimit { .. } => Some("EngineeringLimit"),
             Self::Conflict(_) => Some("Conflict"),
+            Self::Unchanged => Some("ConfigurationUnchanged"),
             Self::ServiceUnavailable
             | Self::NativeRuntimeCapacity(_)
             | Self::NetworkAdmission(NetworkAdmissionError::Unavailable(_)) => {
@@ -229,13 +258,32 @@ impl Serialize for WebError {
             Self::StorageError(_) => Some("Storage Error"),
             Self::MultipartError(_) => Some("Multipart Error"),
         };
-        let mut map = serializer.serialize_map(Some(if label.is_some() { 2 } else { 1 }))?;
+        let extra = match self {
+            Self::EngineeringLimit { .. } => 3,
+            Self::EngineeringCapacity(_) => 1,
+            _ => 0,
+        };
+        let mut map =
+            serializer.serialize_map(Some(extra + if label.is_some() { 2 } else { 1 }))?;
         if let Some(label) = label {
             map.serialize_entry("error", label)?;
         }
         match self {
             Self::MultipartError(message) => map.serialize_entry("message", message)?,
             _ => map.serialize_entry("message", &Displayed(self))?,
+        }
+        if let Self::EngineeringCapacity(resource) = self {
+            map.serialize_entry("resource", resource)?;
+        }
+        if let Self::EngineeringLimit {
+            resource,
+            requested,
+            maximum,
+        } = self
+        {
+            map.serialize_entry("resource", resource)?;
+            map.serialize_entry("requested", requested)?;
+            map.serialize_entry("maximum", maximum)?;
         }
         map.end()
     }
@@ -293,17 +341,18 @@ impl ResponseError for WebError {
                 StatusCode::REQUEST_TIMEOUT
             }
             Self::TooManyRequests
+            | Self::EngineeringCapacity(_)
             | Self::AllocationCapacity(_)
             | Self::NetworkAdmission(NetworkAdmissionError::Capacity(_)) => {
                 StatusCode::TOO_MANY_REQUESTS
             }
-            Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::PayloadTooLarge | Self::EngineeringLimit { .. } => StatusCode::PAYLOAD_TOO_LARGE,
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::Forbidden(_) => StatusCode::FORBIDDEN,
             Self::UnprocessableEntity(_) => StatusCode::UNPROCESSABLE_ENTITY,
-            Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::Conflict(_) | Self::Unchanged => StatusCode::CONFLICT,
             Self::ServiceUnavailable
             | Self::NativeRuntimeCapacity(_)
             | Self::NetworkAdmission(NetworkAdmissionError::Unavailable(_)) => {
@@ -551,6 +600,15 @@ mod tests {
                 WebError::TooManyRequests,
                 429,
                 r#"{"message":"Too many requests"}"#,
+            ),
+            (
+                WebError::from(NGError::Engineering(EngineeringError::Limit {
+                    resource: "draft_candidates",
+                    requested: 100001,
+                    maximum: 100000,
+                })),
+                413,
+                r#"{"error":"EngineeringLimit","message":"draft_candidates exceeds its limit (100001 requested, maximum 100000)","resource":"draft_candidates","requested":100001,"maximum":100000}"#,
             ),
             (
                 WebError::PayloadTooLarge,

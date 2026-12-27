@@ -149,6 +149,17 @@ impl<const F: usize, const P: usize> StateTree<F, P> {
         }
     }
 
+    /// A pure suffix extension at unchanged height shares the entire tree.
+    pub(super) fn extend_capacity(&self, capacity: u32) -> Option<Self> {
+        (self.capacity <= capacity && self.height == compute_height::<F, P>(capacity)).then(|| {
+            Self {
+                capacity,
+                height: self.height,
+                root: self.root.clone(),
+            }
+        })
+    }
+
     /// Return the fixed height of this tree (`0` = single leaf page).
     #[cfg(test)]
     pub(crate) fn height(&self) -> u8 {

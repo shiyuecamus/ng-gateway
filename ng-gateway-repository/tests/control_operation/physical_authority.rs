@@ -1,5 +1,8 @@
 use super::*;
-use ng_gateway_domain::{domain::control::ControlVerificationState, error::NGError};
+use ng_gateway_domain::{
+    domain::control::{feedback::Dispatch, ControlVerificationState},
+    error::NGError,
+};
 use ng_gateway_test_support::sqlite;
 use sea_orm::Value;
 
@@ -193,7 +196,7 @@ async fn concurrent_cross_channel_aliases_share_the_same_physical_exclusion(
             State::Registered,
             None,
             Phase::Operate,
-            None,
+            Dispatch::default(),
             &receiving,
         )
         .await?;
@@ -379,7 +382,7 @@ async fn complete_multi_target_claims_roll_back_together_and_unknown_holds_the_u
             State::Registered,
             None,
             Phase::Action,
-            None,
+            Dispatch::default(),
             &receiving,
         )
         .await?;
@@ -597,7 +600,7 @@ async fn changed_route_configuration_cannot_reuse_a_verified_binding_or_grant_di
                 State::Registered,
                 None,
                 Phase::Operate,
-                None,
+                Dispatch::default(),
                 &receiving
             )
             .await,
@@ -812,7 +815,7 @@ async fn mixed_driver_routes_require_whole_authority_even_when_spaces_differ(
             State::Registered,
             None,
             Phase::Operate,
-            None,
+            Dispatch::default(),
             &receiving,
         )
         .await?;
@@ -841,7 +844,7 @@ async fn dispatch_rechecks_mixed_route_scope_even_after_a_direct_storage_bypass(
     // Deliberately bypass the configuration coordinator to verify the persistence send gate itself.
     execute(&db, "UPDATE channel SET driver_id=2 WHERE id=2").await?;
     assert!(
-        matches!(store.record_dispatch(registered.operation_id,State::Registered,None,Phase::Operate, None, &receiving).await,
+        matches!(store.record_dispatch(registered.operation_id,State::Registered,None,Phase::Operate, Dispatch::default(), &receiving).await,
         Err(ControlError::MixedProtocolScopeRequired(id)) if id==authority_id())
     );
     assert!(execute(&db,&format!("INSERT INTO control_operation_event(operation_id,sequence,previous_state,state,phase,phase_mask,reason,recorded_at,encoded_bytes) VALUES('{}',2,'registered','dispatching','operate',16,'bypassed application',CURRENT_TIMESTAMP,256)",registered.operation_id)).await.is_err());
@@ -903,7 +906,7 @@ async fn registered_narrow_claim_freezes_new_cross_driver_route_before_it_can_ex
             State::Registered,
             None,
             Phase::Operate,
-            None,
+            Dispatch::default(),
             &receiving,
         )
         .await?;

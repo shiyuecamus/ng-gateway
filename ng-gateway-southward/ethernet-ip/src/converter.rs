@@ -229,6 +229,7 @@ mod tests {
         .collect();
         assert!(EthernetIpConverter
             .convert_runtime_action(ActionModel {
+                target: ng_gateway_models::control::method::ActionTarget::Parameters,
                 id: 1,
                 device_id: 1,
                 name: "write setpoints".into(),

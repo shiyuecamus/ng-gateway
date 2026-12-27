@@ -66,6 +66,7 @@ impl NGSouthwardManager {
         });
         Ok(Self {
             allocation_budget,
+            model_budget: memory.models().clone(),
             host_runtime,
             runtime,
             southward_registry,

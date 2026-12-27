@@ -7,10 +7,15 @@ use super::{
 };
 use crate::{
     architecture::dependency_graph::Report as DependencyGraphReport,
-    verify::{abi::digest, cases::foundation_sources, evidence::read_json},
+    verify::{
+        abi::digest,
+        cases::foundation_sources,
+        evidence::{bounded_bytes, decode},
+    },
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -21,6 +26,9 @@ use std::{
 pub(super) const RULE: &str = "AR008";
 const REPORT_FILE: &str = "resources.json";
 const REGISTRY: &str = "ng-gateway-xtask/verification/architecture/resource-contracts.json";
+// The reviewed input, independent of the semantic receipt or a caller-supplied
+// outer digest. See the AR008 source/behavior delta in verification/README.md.
+const REVIEWED_REGISTRY: &str = "2b68a837b3f1fab16b45c4fbcb5b38f0f3997b8c7fa08be8bcdc32393063f45e";
 const BEHAVIOR: &str = "ng-gateway-xtask/src/verify/cases/foundation.rs";
 const OBSERVATION_QUEUE: &str = "southward::observations::ObservationQueue::new";
 const OBSERVATION_SOURCE: &str = "ng-gateway-core/src/southward/observations.rs";
@@ -57,7 +65,12 @@ struct Registry {
 
 impl Registry {
     fn open(root: &Path) -> AnyhowResult<Self> {
-        let registry: Self = read_json(&root.join(REGISTRY))?;
+        let bytes = bounded_bytes(&root.join(REGISTRY), 1024 * 1024)?;
+        ensure!(
+            hex::encode(Sha256::digest(&bytes)) == REVIEWED_REGISTRY,
+            "Unreviewed AR008 registry"
+        );
+        let registry: Self = decode(bytes.as_slice())?;
         ensure!(
             registry.suite == "foundation"
                 && registry.schema_version == 3
@@ -93,6 +106,32 @@ pub(crate) fn verify_inputs(root: &Path) -> AnyhowResult<()> {
         }
     }
     Ok(())
+}
+
+/// Only the new mailbox obligations may extend the historical Foundation inventory.
+#[cfg(test)]
+pub(crate) fn mailbox_cases(root: &Path) -> AnyhowResult<BTreeSet<String>> {
+    let mut sites = Registry::open(root)?
+        .sites
+        .into_iter()
+        .filter(|site| site.owner == "commissioning::mailbox::Writers");
+    let mailbox = sites
+        .next()
+        .context("Missing commissioning mailbox obligations")?;
+    ensure!(
+        sites.next().is_none(),
+        "Ambiguous commissioning mailbox obligations"
+    );
+    let cases = mailbox
+        .behavior_cases
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    ensure!(
+        !cases.is_empty() && cases.len() == mailbox.behavior_cases.len(),
+        "Empty or repeated commissioning mailbox obligations"
+    );
+    Ok(cases)
 }
 
 struct ObservationQueueSite<'a> {
@@ -444,6 +483,40 @@ mod tests {
         bytes.push(b'\n');
         fs::write(root.join("Cargo.lock"), bytes)?;
         assert!(Registry::open(&root).is_err_and(|e| e.to_string().contains("Cargo.lock")));
+        Ok(())
+    }
+
+    #[test]
+    fn updated_receipt_and_rewritten_lock_cannot_remove_queue_obligations() -> AnyhowResult<()> {
+        let root = crate::workspace_root()?;
+        let work = tempfile::tempdir()?;
+        let local = work.path().canonicalize()?;
+        let file = local.join(REGISTRY);
+        fs::create_dir_all(file.parent().context("Registry directory")?)?;
+        fs::write(local.join("Cargo.lock"), b"alternate release")?;
+        let mut edited: Value = serde_json::from_slice(&fs::read(root.join(REGISTRY))?)?;
+        edited["cargo_lock_sha256"] =
+            Value::String(crate::verify::abi::digest(&local.join("Cargo.lock"))?);
+        let sites = edited["sites"].as_array_mut().context("Missing sites")?;
+        let index = sites
+            .iter()
+            .position(|row| row["owner"] == "commissioning::mailbox::Writers")
+            .context("Missing commissioning mailbox")?;
+        sites.remove(index);
+        fs::write(&file, serde_json::to_vec(&edited)?)?;
+        let rewritten = crate::verify::abi::digest(&file)?;
+        assert_ne!(rewritten, super::REVIEWED_REGISTRY);
+        let altered: Registry = serde_json::from_slice(&fs::read(&file)?)?;
+        assert_eq!(
+            altered.cargo_lock_sha256,
+            crate::verify::abi::digest(&local.join("Cargo.lock"))?
+        );
+        assert!(altered
+            .sites
+            .iter()
+            .all(|site| site.owner != "commissioning::mailbox::Writers"));
+        assert!(Registry::open(&local)
+            .is_err_and(|e| e.to_string().contains("Unreviewed AR008 registry")));
         Ok(())
     }
 

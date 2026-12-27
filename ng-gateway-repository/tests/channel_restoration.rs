@@ -7,6 +7,7 @@ use ng_gateway_domain::{
     },
     lifecycle::StartupContext,
     ports::{
+        channel_activation::ActivationUpdate,
         channel_restoration::{PendingRevision, ReactivationRuntime},
         topology::ChannelTopologyInput,
     },
@@ -286,6 +287,64 @@ async fn writer_below_one_revision_proves_empty_or_fails_before_mutation(
         )))
     ));
     assert_eq!(catalogue(&db).await?, vec![(1, "active".into(), 7, 7)]);
+    db.close().await?;
+    repository.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn late_acknowledgement_cannot_complete_a_retry_or_another_boot() -> Result<(), Box<dyn Error>>
+{
+    let installed = InstalledSqlite::new().await?;
+    let (repository, db) = InstalledSqlite::open_at_with_pool(installed.path()).await?;
+    fixture_channels(&db, 1).await?;
+    let store = repository.channel_activation_store();
+    let original = store.update(1, 7, ActivationUpdate::Activating).await?;
+    store
+        .update(
+            1,
+            7,
+            ActivationUpdate::Failed(original, "simulated installation error"),
+        )
+        .await?;
+    let next = store.update(1, 7, ActivationUpdate::Activating).await?;
+    assert_eq!(next.number, original.number + 1);
+    let stale = store.update(1, 7, ActivationUpdate::Active(original)).await;
+    assert!(matches!(
+        stale.map_err(NGError::from),
+        Err(NGError::ConfigurationConflict(_))
+    ));
+    assert_eq!(catalogue(&db).await?, vec![(1, "activating".into(), 7, 7)]);
+    drop(store);
+    db.close().await?;
+    repository.close().await?;
+    let (repository, db) = reopened(&installed, 64, 32).await?;
+    repository
+        .channel_restoration()
+        .prepare_startup(&startup()?)
+        .await?;
+    let store = repository.channel_activation_store();
+    let restored = store.update(1, 7, ActivationUpdate::Activating).await?;
+    assert_eq!(restored.number, next.number + 1);
+    assert_ne!(restored.boot_id, next.boot_id);
+    let old = store.update(1, 7, ActivationUpdate::Active(next)).await;
+    assert!(matches!(
+        old.map_err(NGError::from),
+        Err(NGError::ConfigurationConflict(_))
+    ));
+    store
+        .update(1, 7, ActivationUpdate::Active(restored))
+        .await?;
+    let attempts=db.query_all_raw(Statement::from_string(DatabaseBackend::Sqlite,
+        "SELECT phase,finished_ms FROM activation_attempt WHERE channel_id=1 AND revision=7 ORDER BY attempt")).await?;
+    let states = attempts
+        .iter()
+        .map(|row| row.try_get::<String>("", "phase"))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(states, ["failed", "interrupted", "active"]);
+    for row in attempts {
+        assert!(row.try_get::<i64>("", "finished_ms")? > 0);
+    }
     db.close().await?;
     repository.close().await?;
     Ok(())

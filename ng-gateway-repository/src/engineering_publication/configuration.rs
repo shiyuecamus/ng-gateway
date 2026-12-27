@@ -1,29 +1,16 @@
-//! Own the original single SQLite transaction for one complete engineering publication.
+//! Establish IEC provenance and persistent references in the common commissioning transaction.
 
 use super::{
-    assets, EngineeringPublicationStore, PublicationInsert, PublicationSql, PublicationWrite,
-    SqlitePublicationStore,
+    assets, EngineeringPublicationStore, PublicationInsert, PublicationSql, SqlitePublicationStore,
 };
 use crate::{
-    action::ActionRepository,
-    auth_identity::AuthIdentityRepository,
-    channel_configuration::{
-        identifiers::{Table, TopologyIds},
-        ChannelConfigurationRepository,
-    },
-    configuration_change::ChannelTopology,
-    control_authority::ControlAuthorityRepository,
-    device::DeviceRepository,
-    persistence::{
-        channel::Model as ChannelModel, device::Model, driver::Entity, point::Model as PointModel,
-    },
-    point::PointRepository,
-    writer::{WriteAdmission, WriteClass, WriteCommand, WriteCommit},
+    channel_configuration::ChannelConfigurationRepository, configuration_change::ChannelTopology,
+    persistence::driver::Entity,
 };
 use async_trait::async_trait;
-use chrono::Utc;
 use ng_gateway_domain::{
     domain::{
+        commissioning::{iec61850::Project, publication::ReviewDigest},
         configuration::ConfigurationView,
         driver::DriverArtifactIdentity,
         engineering::AssetSource,
@@ -32,19 +19,15 @@ use ng_gateway_domain::{
             PublicationMapping, PublicationRequest, PublicationTarget, RemovedEngineeringEntity,
         },
     },
-    enums::common::Status,
     error::{storage::StorageError, NGError, NGResult},
     ports::engineering_publication::{
-        PublicationCommitFence, PublicationRefusal, PublicationReview, PublicationRuntime,
-        PublicationSnapshot,
+        PublicationMeter, PublicationRefusal, PublicationReview, PublicationSnapshot,
     },
     settings::EngineeringSettings,
 };
+use ng_gateway_models::commissioning::binding::Iec61850;
 use ng_gateway_sdk::engineering::{declarations::DocumentRole, AssetDigest};
-use sea_orm::{
-    ActiveModelTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, EntityTrait,
-    IntoActiveModel, TransactionTrait,
-};
+use sea_orm::{raw_sql, ConnectionTrait, DatabaseTransaction, EntityTrait, TransactionTrait};
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -75,6 +58,11 @@ impl PublicationSnapshot for StoredSnapshot {
             maximum,
         )?;
         Ok(PublicationReview {
+            binding: crate::writer::fingerprint::bounded_json(
+                &(mapping, request.acquisition.contract()),
+                maximum,
+            )?
+            .0,
             digest,
             identity: self.identity,
             configuration: self.configuration,
@@ -116,133 +104,6 @@ impl EngineeringPublicationStore for SqlitePublicationStore {
     ) -> NGResult<()> {
         check_names(&self.db, request, mapping).await
     }
-
-    async fn commit(
-        &self,
-        input: PublicationWrite,
-        runtime: &mut dyn PublicationRuntime,
-    ) -> NGResult<EngineeringPublicationRecord> {
-        let fence = runtime.commit_fence();
-        fence.check()?;
-        let read = self.db.begin().await.map_err(StorageError::database)?;
-        AuthIdentityRepository::validate_session(
-            &read,
-            input.authorization.0,
-            input.authorization.1,
-        )
-        .await?;
-        let snapshot = snapshot_in(&read, &input.request, &input.settings, |id| {
-            runtime.driver_identity(id)
-        })
-        .await?;
-        validate_review(&snapshot, &input)?;
-        check_names(&read, &input.request, &input.mapping.page).await?;
-        let (devices, points, _removed) =
-            identities(snapshot.topology.as_ref(), &input.mapping.page)?;
-        let prior = snapshot.topology.as_ref().map(|stage| stage.channel.id);
-        drop(snapshot);
-        read.commit().await.map_err(StorageError::database)?;
-        let mut ids = TopologyIds::reserve_counts(
-            &self.writer,
-            [
-                usize::from(prior.is_none()),
-                devices.iter().filter(|id| id.is_none()).count(),
-                points.iter().filter(|id| id.is_none()).count(),
-                0,
-            ],
-            Some(input.authorization),
-            fence.origin.as_ref().and_then(|origin| origin.deadline()),
-        )
-        .await?;
-        let channel = match prior {
-            Some(id) => id,
-            None => {
-                let id = ids.take(Table::Channel)?;
-                runtime.claim_channel(id)?;
-                id
-            }
-        };
-        let resolve =
-            |values: Vec<Option<i32>>, ids: &mut TopologyIds, table| -> NGResult<Vec<i32>> {
-                values
-                    .into_iter()
-                    .map(|value| match value {
-                        Some(id) => Ok(id),
-                        None => ids.take(table).map_err(NGError::from),
-                    })
-                    .collect()
-            };
-        let devices = resolve(devices, &mut ids, Table::Device)?;
-        let points = resolve(points, &mut ids, Table::Point)?;
-        let rechecked = runtime.driver_identity(input.request.channel.driver_id)?;
-        if rechecked != input.identity {
-            return Err(conflict(
-                "loaded engineering driver changed during preparation",
-            ));
-        }
-        let topology = input.project(channel, &devices, &points)?;
-        let (digest, bytes, work) = topology.fingerprint(input.settings.max_mapping_bytes)?;
-        let revision = match input.request.target {
-            PublicationTarget::Create => 1,
-            PublicationTarget::Replace { base_revision, .. } => u64::from(base_revision)
-                .checked_add(1)
-                .ok_or_else(|| invalid("configuration revision exhausted"))?,
-        };
-        let prepared = (|| {
-            let validated = runtime.validate(topology.into())?;
-            if validated != channel {
-                return Err(invalid(
-                    "validated channel identity differs from the proposed row",
-                ));
-            }
-            runtime.check_stopping()?;
-            runtime.ready_to_commit(revision)
-        })();
-        if let Err(error) = prepared {
-            runtime.discard_validation();
-            return Err(error);
-        }
-        let queued = WriteAdmission {
-            class: WriteClass::Application,
-            bytes: bytes
-                .max(input.receiving.bytes())
-                .saturating_add(input.request_json.capacity()),
-            work: work.max(1),
-            deadline: fence.origin.as_ref().and_then(|o| o.deadline()),
-        };
-        let result = self
-            .writer
-            .submit(queued, || {
-                Ok(Publish {
-                    input,
-                    plan: PublicationPlan {
-                        channel,
-                        devices,
-                        points,
-                        digest,
-                        revision,
-                    },
-                    fence,
-                })
-            })
-            .await;
-        match result {
-            Ok(Published::Committed(row)) => Ok(row),
-            Ok(Published::Refused(refusal)) => {
-                runtime.discard_validation();
-                runtime.refuse_publication(refusal);
-                Err(NGError::ResourceExhausted(
-                    "durable engineering publication count/bytes".into(),
-                ))
-            }
-            Err(error) => {
-                if error.unconfirmed_write().is_none() {
-                    runtime.discard_validation();
-                }
-                Err(error)
-            }
-        }
-    }
 }
 
 async fn check_names<C: ConnectionTrait>(
@@ -252,7 +113,7 @@ async fn check_names<C: ConnectionTrait>(
 ) -> NGResult<()> {
     let retained = match request.target {
         PublicationTarget::Create => None,
-        PublicationTarget::Replace { channel_id, .. } => Some(channel_id),
+        PublicationTarget::Extend { channel_id, .. } => Some(channel_id),
     };
     let names = (0..mapping.devices.len())
         .map(|index| mapping.device_name(index))
@@ -293,7 +154,7 @@ async fn snapshot_in<C: ConnectionTrait>(
     let identity = driver(request.channel.driver_id)?;
     let (topology, configuration) = match &request.target {
         PublicationTarget::Create => (None, None),
-        PublicationTarget::Replace {
+        PublicationTarget::Extend {
             channel_id,
             base_revision,
         } => {
@@ -350,224 +211,137 @@ async fn snapshot_in<C: ConnectionTrait>(
         identity,
     })
 }
-async fn commit_in(
-    transaction: &DatabaseTransaction,
-    proposal: &PublicationWrite,
-    plan: &PublicationPlan,
-    fence: &PublicationCommitFence,
-    refusal_observed: &mut Option<PublicationRefusal>,
-) -> NGResult<(EngineeringPublicationRecord, u64)> {
-    // This first SQL write shares the durable physical-control writer fence.
-    let routes = ControlAuthorityRepository::guard_configuration_channels(
-        transaction,
-        &proposal.old_channels,
-        &proposal.receiving,
-    )
-    .await
-    .map_err(|error| error.into_received_configuration_error(&proposal.receiving))?;
-    AuthIdentityRepository::validate_session(
-        transaction,
-        proposal.authorization.0,
-        proposal.authorization.1,
+
+/// The caller owns all topology work, revision allocation and rollback. No second writer can
+/// publish a partial IEC tree. Recheck the exact proposal and its durable originals before insert.
+pub(crate) async fn record(
+    tx: &DatabaseTransaction,
+    project: &Project,
+    evidence: &EngineeringPublicationRecord,
+    meter: &PublicationMeter,
+) -> NGResult<()> {
+    let source = project.stored.reference;
+    let worksheet = source.source_id.to_string();
+    let proposal = project.stored.request.as_str();
+    let binding = source.binding.to_vec();
+    let intent = source.intent.to_vec();
+    let owner=tx.query_one_raw(raw_sql!(Sqlite,r#"
+        SELECT 1 FROM commissioning_iec61850
+         WHERE source_id={worksheet} AND proposal={proposal} AND binding={binding} AND intent={intent}
+    "#)).await.map_err(StorageError::database)?;
+    if owner.is_none() || assets::get(tx, source.asset).await?.is_none() {
+        return Err(conflict("engineering proposal or original changed"));
+    }
+    // The merged rows already exist in this transaction, including on first installation.
+    let mapping = &project.mapping.page;
+    let names = (0..mapping.devices.len())
+        .map(|index| mapping.device_name(index))
+        .collect::<NGResult<Vec<_>>>()?;
+    PublicationSql::check_device_names(tx, &names, Some(evidence.channel_id)).await?;
+    let dependencies = publication_dependencies(&project.mapping.page);
+    let outcome = PublicationSql::insert(
+        tx,
+        evidence,
+        source.source_id,
+        project.request.acquisition.contract(),
+        &dependencies,
+        &meter.limits,
     )
     .await?;
-    let snapshot = snapshot_in(transaction, &proposal.request, &proposal.settings, |id| {
-        if id == proposal.request.channel.driver_id {
-            Ok(proposal.identity.clone())
-        } else {
-            Err(conflict("publication driver identity changed"))
-        }
-    })
-    .await?;
-    validate_review(&snapshot, proposal)?;
-    check_names(transaction, &proposal.request, &proposal.mapping.page).await?;
-    if assets::get(transaction, proposal.mapping.page.digest)
-        .await?
-        .is_none()
-    {
-        return Err(conflict("durable engineering source is absent"));
-    }
-    let (retained_devices, retained_points, removed) =
-        identities(snapshot.topology.as_ref(), &proposal.mapping.page)?;
-    let removed_devices = removed
-        .iter()
-        .filter(|entry| entry.kind == "device")
-        .map(|entry| entry.id)
-        .collect::<Vec<_>>();
-    ControlAuthorityRepository::remove_routes(
-        transaction,
-        &removed_devices,
-        &proposal.published_by,
-        "Device route removed by reviewed engineering publication",
-        &proposal.control_capacity,
-        &proposal.receiving,
-    )
-    .await
-    .map_err(|error| error.into_received_configuration_error(&proposal.receiving))?;
-    let channel_id = plan.channel;
-    if let Some(prior) = snapshot.topology.as_ref() {
-        if prior.channel.id != channel_id {
-            return Err(conflict("engineering channel reservation changed"));
-        }
-    } else {
-        proposal
-            .channel_row(channel_id, &plan.points)?
-            .into_active_model()
-            .reset_all()
-            .insert(transaction)
-            .await
-            .map_err(StorageError::database)?;
-        ChannelConfigurationRepository::insert_initial(transaction, channel_id).await?;
-    }
-    // Remove only reviewed missing rows. Matching domain/key identities survive revisions.
-    for entry in &removed {
-        match entry.kind.as_str() {
-            "point" => {
-                PointRepository::delete_by_ids(vec![entry.id], transaction).await?;
-            }
-            "action" => {
-                ActionRepository::delete_ids(vec![entry.id], transaction).await?;
-            }
-            "device" => {}
-            _ => return Err(invalid("unknown engineering removal role")),
-        }
-    }
-    if !removed_devices.is_empty() {
-        DeviceRepository::delete_by_ids(removed_devices, transaction).await?;
-    }
-    if retained_devices.len() != plan.devices.len() || retained_points.len() != plan.points.len() {
-        return Err(conflict("engineering mapping cardinality changed"));
-    }
-    for (index, retained) in retained_devices.into_iter().enumerate() {
-        let id = plan.devices[index];
-        let row = proposal
-            .device_row(index, id, channel_id)?
-            .into_active_model()
-            .reset_all();
-        match retained {
-            Some(previous) if previous != id => {
-                return Err(conflict("engineering device identity changed"))
-            }
-            Some(_) => {
-                row.update(transaction)
-                    .await
-                    .map_err(StorageError::database)?;
-            }
-            None => {
-                row.insert(transaction)
-                    .await
-                    .map_err(StorageError::database)?;
-            }
-        }
-    }
-    for (index, retained) in retained_points.into_iter().enumerate() {
-        let id = plan.points[index];
-        let row = proposal
-            .point_row(index, id, &plan.devices)?
-            .into_active_model()
-            .reset_all();
-        match retained {
-            Some(previous) if previous != id => {
-                return Err(conflict("engineering point identity changed"))
-            }
-            Some(_) => {
-                row.update(transaction)
-                    .await
-                    .map_err(StorageError::database)?;
-            }
-            None => {
-                row.insert(transaction)
-                    .await
-                    .map_err(StorageError::database)?;
-            }
-        }
-    }
-    if snapshot.topology.is_some() {
-        proposal
-            .channel_row(channel_id, &plan.points)?
-            .into_active_model()
-            .reset_all()
-            .update(transaction)
-            .await
-            .map_err(StorageError::database)?;
-    }
-    ControlAuthorityRepository::invalidate_changed_configuration_routes(
-        transaction,
-        &routes,
-        &proposal.published_by,
-        &proposal.control_capacity,
-        &proposal.receiving,
-    )
-    .await
-    .map_err(|error| error.into_received_configuration_error(&proposal.receiving))?;
-    if ChannelTopology::stored_fingerprint(
-        transaction,
-        channel_id,
-        proposal.settings.max_mapping_bytes,
-    )
-    .await?
-        != plan.digest
-    {
-        return Err(conflict(
-            "actual engineering topology differs from the validated candidate",
-        ));
-    }
-    let id = channel_id;
-    let previous = ChannelConfigurationRepository::get(transaction, id)
-        .await?
-        .ok_or_else(|| NGError::Error(format!("configuration state missing for channel {id}")))?;
-    let revision = if snapshot.topology.is_none() {
-        previous
-            .desired_revision_value()
-            .map_err(StorageError::database)?
-    } else {
-        ChannelConfigurationRepository::advance(
-            transaction,
-            id,
-            previous
-                .desired_revision_value()
-                .map_err(StorageError::database)?,
-        )
-        .await?
-        .desired_revision_value()
+    charged(outcome, meter)
+}
+
+fn charged(outcome: PublicationInsert, meter: &PublicationMeter) -> NGResult<()> {
+    let refusal = match outcome {
+        PublicationInsert::Inserted => return Ok(()),
+        PublicationInsert::CountLimit => PublicationRefusal::Count,
+        PublicationInsert::ByteLimit => PublicationRefusal::Bytes,
+    };
+    meter.refuse(refusal);
+    Err(NGError::ResourceExhausted(
+        "engineering publication count or bytes".into(),
+    ))
+}
+
+/// Assign the old engineering originals to the new desired revision, with a
+/// fresh preview fingerprint and a fresh publisher under the same write fence.
+pub(crate) struct RestorePublication {
+    pub channel: i32,
+    pub previous: i64,
+    pub selected: i64,
+    pub revision: i64,
+    pub digest: ReviewDigest,
+    pub owner: i32,
+}
+
+pub(crate) async fn restore(
+    tx: &DatabaseTransaction,
+    input: RestorePublication,
+    meter: &PublicationMeter,
+) -> NGResult<()> {
+    let RestorePublication {
+        channel,
+        previous,
+        selected,
+        revision,
+        digest,
+        owner,
+    } = input;
+    let original = tx
+        .query_one_raw(super::statement(
+            "SELECT source_digest,worksheet_id,contract_json FROM engineering_publication
+         WHERE channel_id=? AND desired_revision=?",
+            vec![channel.into(), selected.into()],
+        ))
+        .await
         .map_err(StorageError::database)?
-    };
-    let publication = EngineeringPublicationRecord {
-        channel_id,
+        .ok_or_else(|| conflict("historical engineering publication disappeared"))?;
+    let worksheet = original
+        .try_get::<String>("", "worksheet_id")
+        .map_err(StorageError::database)?
+        .parse()
+        .map_err(|_| invalid("invalid historical worksheet identifier"))?;
+    let contract = original
+        .try_get::<String>("", "contract_json")
+        .map_err(StorageError::database)?;
+    let contract = serde_json::from_str::<
+        Option<ng_gateway_sdk::engineering::declarations::IedContract>,
+    >(&contract)?;
+    let source_digest = original
+        .try_get::<String>("", "source_digest")
+        .map_err(StorageError::database)?
+        .parse()
+        .map_err(|_| invalid("invalid historical engineering source"))?;
+    let mut dependencies = Vec::new();
+    for row in tx.query_all_raw(super::statement(
+         "SELECT d.digest,a.source_json=d.source_json AS matches FROM engineering_publication_dependency d
+          JOIN engineering_asset a ON a.digest=d.digest WHERE d.channel_id=? AND d.desired_revision=? ORDER BY d.digest",
+         vec![channel.into(),selected.into()])).await.map_err(StorageError::database)?{
+        if !row.try_get::<bool>("","matches").map_err(StorageError::database)?{
+            return Err(conflict("source of an engineering dependency changed"));
+        }
+        let value=row.try_get::<String>("","digest").map_err(StorageError::database)?;
+        dependencies.push(value.parse().map_err(|_|invalid("invalid engineering dependency"))?);
+    }
+    let record = EngineeringPublicationRecord {
+        channel_id: channel,
         desired_revision: revision.to_string(),
-        base_revision: snapshot.configuration.map(|view| view.desired_revision),
-        source_digest: proposal.mapping.page.digest,
-        preview_digest: proposal.preview_digest,
-        published_by: proposal.published_by.to_owned(),
-        created_at: Utc::now(),
+        base_revision: Some(previous.to_string()),
+        source_digest,
+        preview_digest: digest,
+        published_by: format!("user:{owner}"),
+        created_at: chrono::Utc::now(),
     };
-    let admission = PublicationSql::insert(
-        transaction,
-        &publication,
-        &proposal.request_json,
-        proposal.request.acquisition.contract(),
-        &publication_dependencies(&proposal.mapping.page),
-        &proposal.publication_limits,
+    let outcome = PublicationSql::insert(
+        tx,
+        &record,
+        worksheet,
+        contract.as_ref(),
+        &dependencies,
+        &meter.limits,
     )
     .await?;
-    let refusal = match admission {
-        PublicationInsert::Inserted => None,
-        PublicationInsert::CountLimit => Some(PublicationRefusal::Count),
-        PublicationInsert::ByteLimit => Some(PublicationRefusal::Bytes),
-    };
-    if let Some(refusal) = refusal {
-        *refusal_observed = Some(refusal);
-        return Err(NGError::ResourceExhausted(
-            "durable engineering publication count/bytes".into(),
-        ));
-    }
-    fence.check()?;
-    if revision != plan.revision {
-        return Err(conflict(
-            "engineering desired revision changed during validation",
-        ));
-    }
-    Ok((publication, revision))
+    charged(outcome, meter)
 }
 
 fn validate_request(request: &PublicationRequest) -> NGResult<()> {
@@ -597,7 +371,7 @@ fn validate_request(request: &PublicationRequest) -> NGResult<()> {
             "engineering channel name, driver or acquisition period is invalid",
         ));
     }
-    if matches!(request.target,PublicationTarget::Replace {channel_id,..} if channel_id<=0) {
+    if matches!(request.target,PublicationTarget::Extend {channel_id,..} if channel_id<=0) {
         return Err(invalid("engineering channel identity must be positive"));
     }
     let config = channel
@@ -652,72 +426,45 @@ fn identities(
     mapping: &PublicationMapping,
 ) -> NGResult<IdentityPlan> {
     let mut devices = BTreeMap::new();
+    let mut points = BTreeMap::<(i32, String), Option<i32>>::new();
     if let Some(prior) = prior {
-        for (device, points, _) in &prior.devices {
-            if let Some(domain) = device
+        for (device, existing, _) in &prior.devices {
+            let domain = device
                 .driver_config
                 .as_ref()
-                .and_then(|config| config["logicalDevice"].as_str())
-            {
-                if devices.insert(domain, (device, points)).is_some() {
-                    return Err(invalid("existing engineering device domain is ambiguous"));
-                }
+                .and_then(|c| c["logicalDevice"].as_str())
+                .ok_or_else(|| invalid("existing logical device is absent"))?;
+            if devices.insert(domain, device.id).is_some() {
+                return Err(invalid("existing logical device domain is ambiguous"));
+            }
+            for point in existing {
+                let coordinate = Iec61850::try_from(&point.driver_config)
+                    .and_then(Iec61850::coordinate)
+                    .map_err(|_| invalid("invalid retained IEC coordinate"))?;
+                points
+                    .entry((device.id, coordinate))
+                    .and_modify(|id| *id = None)
+                    .or_insert(Some(point.id));
             }
         }
     }
     let device_ids = mapping
         .devices
         .iter()
-        .map(|device| devices.get(device.domain.as_str()).map(|(row, _)| row.id))
+        .map(|device| devices.get(device.domain.as_str()).copied())
         .collect::<Vec<_>>();
     let mut point_ids = Vec::with_capacity(mapping.points.len());
     for point in &mapping.points {
-        let device = mapping
-            .devices
+        let owner = device_ids
             .get(point.device_index)
             .ok_or_else(|| invalid("mapping device ordinal is absent"))?;
-        point_ids.push(
-            devices
-                .get(device.domain.as_str())
-                .and_then(|(_, points)| points.iter().find(|row| row.key == point.key))
-                .map(|row| row.id),
-        );
+        let coordinate = Iec61850::try_from(&point.driver_config)
+            .and_then(Iec61850::coordinate)
+            .map_err(|_| invalid("invalid projected IEC coordinate"))?;
+        point_ids.push(owner.and_then(|id| points.get(&(id, coordinate)).copied().flatten()));
     }
-    let kept_devices = device_ids
-        .iter()
-        .flatten()
-        .copied()
-        .collect::<BTreeSet<_>>();
-    let kept_points = point_ids.iter().flatten().copied().collect::<BTreeSet<_>>();
-    let mut removed = Vec::new();
-    if let Some(prior) = prior {
-        for (device, points, actions) in &prior.devices {
-            for point in points {
-                if !kept_points.contains(&point.id) {
-                    removed.push(RemovedEngineeringEntity {
-                        kind: "point".into(),
-                        id: point.id,
-                        name: point.name.clone(),
-                    });
-                }
-            }
-            for action in actions {
-                removed.push(RemovedEngineeringEntity {
-                    kind: "action".into(),
-                    id: action.id,
-                    name: action.name.clone(),
-                });
-            }
-            if !kept_devices.contains(&device.id) {
-                removed.push(RemovedEngineeringEntity {
-                    kind: "device".into(),
-                    id: device.id,
-                    name: device.device_name.clone(),
-                });
-            }
-        }
-    }
-    Ok((device_ids, point_ids, removed))
+    // Omissions never request deletion. The common selection editor owns explicit retirements.
+    Ok((device_ids, point_ids, Vec::new()))
 }
 
 #[derive(Serialize)]
@@ -746,161 +493,13 @@ impl Write for HashWriter {
     }
 }
 
-struct PublicationPlan {
-    channel: i32,
-    devices: Vec<i32>,
-    points: Vec<i32>,
-    digest: [u8; 32],
-    revision: u64,
-}
-struct Publish {
-    input: PublicationWrite,
-    plan: PublicationPlan,
-    fence: PublicationCommitFence,
-}
-enum Published {
-    Committed(EngineeringPublicationRecord),
-    Refused(PublicationRefusal),
-}
-
-fn validate_review(snapshot: &StoredSnapshot, input: &PublicationWrite) -> NGResult<()> {
-    if snapshot.identity != input.identity
-        || preview_digest(
-            &input.request,
-            &input.mapping.page,
-            snapshot.topology.as_ref(),
-            &snapshot.identity,
-            input.settings.max_mapping_bytes,
-        )? != input.preview_digest
-    {
-        return Err(conflict(
-            "engineering preview is stale in the writer transaction",
-        ));
-    }
-    Ok(())
-}
-
-#[async_trait]
-impl WriteCommand for Publish {
-    type Output = Published;
-    type Error = NGError;
-    async fn execute(self, db: &DatabaseConnection, commit: WriteCommit) -> NGResult<Published> {
-        self.fence.check()?;
-        let tx = db.begin().await.map_err(StorageError::database)?;
-        let mut refusal = None;
-        let result = commit_in(&tx, &self.input, &self.plan, &self.fence, &mut refusal).await;
-        match commit.conclude(tx, result).await {
-            Ok((row, _)) => Ok(Published::Committed(row)),
-            Err(error) => match refusal {
-                Some(cause) if error.unconfirmed_write().is_none() => Ok(Published::Refused(cause)),
-                _ => Err(error),
-            },
-        }
-    }
-}
-
-impl PublicationWrite {
-    fn device_row(&self, index: usize, id: i32, channel_id: i32) -> NGResult<Model> {
-        let model = self.mapping.page.device_model(index, id, channel_id)?;
-        Ok(Model {
-            id: model.id,
-            channel_id: model.channel_id,
-            device_name: model.device_name,
-            device_type: model.device_type,
-            status: Status::from(model.status).into(),
-            driver_config: model.driver_config,
-        })
-    }
-    fn point_row(&self, index: usize, id: i32, devices: &[i32]) -> NGResult<PointModel> {
-        let mapped = self
-            .mapping
-            .page
-            .points
-            .get(index)
-            .ok_or_else(|| invalid("engineering point ordinal is absent"))?;
-        let device_id = *devices
-            .get(mapped.device_index)
-            .ok_or_else(|| invalid("compiled point device ordinal is absent"))?;
-        Ok(PointModel {
-            id,
-            device_id,
-            name: mapped.name.clone(),
-            key: mapped.key.clone(),
-            r#type: mapped.r#type.into(),
-            data_type: mapped.data_type.into(),
-            access_mode: mapped.access_mode.into(),
-            unit: mapped.unit.clone(),
-            min_value: None,
-            max_value: None,
-            transform_data_type: None,
-            transform_scale: None,
-            transform_offset: None,
-            transform_negate: false,
-            driver_config: mapped.driver_config.clone(),
-        })
-    }
-    fn project(
-        &self,
-        channel_id: i32,
-        devices: &[i32],
-        points: &[i32],
-    ) -> NGResult<ChannelTopology> {
-        let mut members = devices
-            .iter()
-            .copied()
-            .enumerate()
-            .map(|(index, id)| {
-                self.device_row(index, id, channel_id)
-                    .map(|row| (row, Vec::new(), Vec::new()))
-            })
-            .collect::<NGResult<Vec<_>>>()?;
-        for (index, id) in points.iter().copied().enumerate() {
-            let row = self.point_row(index, id, devices)?;
-            let ordinal = self.mapping.page.points[index].device_index;
-            members
-                .get_mut(ordinal)
-                .ok_or_else(|| invalid("engineering device ordinal is absent"))?
-                .1
-                .push(row);
-        }
-        for (_, rows, _) in &mut members {
-            rows.sort_unstable_by_key(|row| row.id);
-        }
-        members.sort_unstable_by_key(|item| item.0.id);
-        Ok(ChannelTopology {
-            channel: self.channel_row(channel_id, points)?,
-            devices: members,
-        })
-    }
-
-    /// Serialize the private row immediately before the original writer stages it.
-    fn channel_row(&self, id: i32, point_ids: &[i32]) -> NGResult<ChannelModel> {
-        let ready = &self.request.channel;
-        let (collection_type, driver_config) = self
-            .mapping
-            .page
-            .driver_config(&ready.connection_config, point_ids)?;
-        Ok(ChannelModel {
-            id,
-            driver_id: ready.driver_id,
-            name: ready.name.clone(),
-            collection_type: collection_type.into(),
-            period: ready.period,
-            report_type: ready.report_type.into(),
-            status: ready.status.into(),
-            connection_policy: serde_json::to_value(&ready.connection_policy)?,
-            driver_config,
-        })
-    }
-}
-
 fn preview_digest(
     request: &PublicationRequest,
     mapping: &PublicationMapping,
     prior: Option<&ChannelTopology>,
     identity: &DriverArtifactIdentity,
     maximum: usize,
-) -> NGResult<AssetDigest> {
+) -> NGResult<ReviewDigest> {
     let mut writer = HashWriter {
         hash: Sha256::new(),
         remaining: maximum,
@@ -919,7 +518,7 @@ fn preview_digest(
         },
     )
     .map_err(|error| NGError::ResourceExhausted(error.to_string()))?;
-    Ok(AssetDigest::from(<[u8; 32]>::from(writer.hash.finalize())))
+    Ok(ReviewDigest(writer.hash.finalize().into()))
 }
 fn invalid(message: &str) -> NGError {
     NGError::ConfigurationError(message.into())

@@ -17,6 +17,10 @@ use ng_proto_iec61850::{
             self, ReceiveOutcome, RequestOwner, Retirement, RetirementReason, WriteCompletion,
         },
     },
+    presentation::{
+        codec as presentation,
+        machine::{Limits as ContextLimits, Presentation, Role},
+    },
 };
 use owner::{Error as OwnerError, Limits as OwnerLimits, State, Ticket};
 use std::{borrow::Cow, str as std_str};
@@ -279,7 +283,8 @@ fn unsolicited_information_report_does_not_consume_a_pending_write() -> Result<(
     assert_eq!(owner.written(ticket, 2)?, WriteCompletion::AwaitingResponse);
 
     let report = r1_peer("information_report");
-    let ReceiveOutcome::Unconfirmed(frame) = owner.receive(17, &report, 3, &mut budget()?)? else {
+    let ReceiveOutcome::Unconfirmed(frame) = owner.receive(17, budget()?.standalone(&report), 3)?
+    else {
         return Err(OwnerError::Protocol(ProtocolError::InvalidMms(
             "captured report was not delivered as unconfirmed",
         )));
@@ -313,7 +318,7 @@ fn unsolicited_information_report_does_not_consume_a_pending_write() -> Result<(
     )?;
     let response = writer.finish()?;
     assert!(matches!(
-        owner.receive(17, &response, 4, &mut budget()?)?,
+        owner.receive(17,budget()?.standalone(&response),4)?,
         ReceiveOutcome::Matched {
             ticket: actual,
             pdu: Pdu::Response {
@@ -325,6 +330,174 @@ fn unsolicited_information_report_does_not_consume_a_pending_write() -> Result<(
     assert_eq!(owner.outstanding_count(), 0);
     Ok(())
 }
+fn established_contexts() -> Result<Presentation, ProtocolError> {
+    let cases = include_str!("fixtures/association_vectors.txt");
+    let cp = vector(cases, "cp");
+    let cpa = vector(cases, "cpa");
+    let presentation::Ppdu::ConnectRequest(offer) = presentation::decode(
+        &cp,
+        presentation::Service::ConnectRequest,
+        presentation::Limits::default(),
+        &mut budget()?,
+    )?
+    else {
+        return Err(ProtocolError::InvalidValue("missing CP"));
+    };
+    let presentation::Ppdu::ConnectAccept(accepted) = presentation::decode(
+        &cpa,
+        presentation::Service::ConnectAccepted,
+        presentation::Limits::default(),
+        &mut budget()?,
+    )?
+    else {
+        return Err(ProtocolError::InvalidValue("missing CPA"));
+    };
+    let mut session = Presentation::new(Role::Initiator, ContextLimits::default(), 0)?;
+    session.propose(&offer, false, 0)?;
+    session.accept(&accepted, true, 1)?;
+    Ok(session)
+}
+
+#[test]
+fn presented_input_rejects_foreign_context_truncation_and_exhausted_work(
+) -> Result<(), ProtocolError> {
+    let input = directory_payload(3, LengthForm::Definite)?;
+    let mut session = established_contexts()?;
+    let mut reference = link_budget()?;
+    let stored = session.receive_single(&input, 3, 2, &mut reference)?;
+    assert!(stored.as_ref().len() > 62000);
+    let work = reference.ber_usage().work;
+    for context in [1, 7] {
+        let frame = directory_payload(context, LengthForm::Definite)?;
+        assert!(session
+            .receive_single(&frame, 3, 3, &mut link_budget()?)
+            .is_err());
+    }
+    assert!(session
+        .receive_single(&input[..input.len() - 1], 3, 4, &mut link_budget()?)
+        .is_err());
+    let mut short = DecodeBudget::new(BudgetLimits {
+        ber: Limits {
+            max_work: work - 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    })?;
+    assert!(matches!(
+        session.receive_single(&input, 3, 5, &mut short),
+        Err(ProtocolError::LimitExceeded {
+            resource: "BER work",
+            ..
+        })
+    ));
+    assert_eq!(short.ber_usage().input_bytes, input.len());
+    Ok(())
+}
+
+/// A GetNameList response with node cardinality and lengths representative
+/// of one 65k negotiated page of the independent structured MX station.
+fn directory_payload(context: i128, form: LengthForm) -> Result<bytes::Bytes, ProtocolError> {
+    let mut writer = Writer::new(EncodeLimits::default())?;
+    let integer = Tag::new(Class::Universal, false, 2);
+    writer.constructed(Tag::new(Class::Application, true, 1), form, |writer| {
+        writer.constructed(Tag::new(Class::Universal, true, 16), form, |writer| {
+            writer.integer_i128(integer, context)?;
+            writer.constructed(Tag::new(Class::Context, true, 0), form, |writer| {
+                writer.constructed(Tag::new(Class::Context, true, 1), form, |writer| {
+                    writer.integer_i128(integer, 1)?;
+                    writer.constructed(Tag::new(Class::Context, true, 1), form, |writer| {
+                        writer.constructed(Tag::new(Class::Context, true, 0), form, |writer| {
+                            for index in 0..2500 {
+                                let name = format!("GGIO1$MX$Block{index:04}$s1$q");
+                                writer.primitive(
+                                    Tag::new(Class::Universal, false, 26),
+                                    name.as_bytes(),
+                                )?;
+                            }
+                            Ok(())
+                        })
+                    })
+                })
+            })
+        })
+    })?;
+    writer.finish()
+}
+
+fn link_budget() -> Result<DecodeBudget, ProtocolError> {
+    let bound = 65000 + 4096;
+    DecodeBudget::new(BudgetLimits {
+        ber: Limits {
+            max_depth: 64,
+            max_input_bytes: bound * 3,
+            max_work: bound * 8,
+            ..Default::default()
+        },
+        max_work: bound * 8,
+        ..Default::default()
+    })
+}
+
+#[test]
+fn large_directory_is_validated_within_one_presentation_budget(
+) -> Result<(), Box<dyn std::error::Error>> {
+    for form in [LengthForm::Definite, LengthForm::Indefinite] {
+        let mut owner = make_owner(1)?;
+        let ticket = owner.admit(
+            &Request::GetNameList {
+                class: ObjectClass::NamedVariable,
+                scope: ObjectScope::Domain(Cow::Borrowed("BenchLD0")),
+                continue_after: None,
+            },
+            100,
+            0,
+            EncodeLimits::default(),
+            &mut budget()?,
+        )?;
+        assert_eq!(ticket.invoke_id, 1);
+        let sent = owner.begin_send(ticket, 1)?.bytes.len();
+        owner.written(ticket, 2)?;
+        let payload = directory_payload(3, form)?;
+        assert!(payload.len() < 65000);
+        let mut decoded = link_budget()?;
+        let mut session = established_contexts()?;
+        let frame = session.receive_single(&payload, 3, 2, &mut decoded)?;
+        let encoded = frame.as_ref().len();
+        assert!(encoded > 62000 && encoded < payload.len());
+        let received = owner.receive(17, frame, 3)?;
+        let used = decoded.ber_usage();
+        eprintln!(
+            "DIRECTORY octets={} nested={encoded} request={sent} owner={used:?}",
+            payload.len()
+        );
+        assert_eq!(used.input_bytes, payload.len() + sent);
+        assert!(used.work < 552768);
+        let ReceiveOutcome::Matched {
+            ticket: actual,
+            pdu:
+                Pdu::Response {
+                    service: Response::GetNameList { names, .. },
+                    ..
+                },
+        } = received
+        else {
+            return Err(format!("rejected directory: {received:?}").into());
+        };
+        assert_eq!(ticket, actual);
+        assert_eq!(names.len(), 2500);
+        assert_eq!(
+            names.first().map(AsRef::as_ref),
+            Some("GGIO1$MX$Block0000$s1$q")
+        );
+        assert_eq!(
+            names.last().map(AsRef::as_ref),
+            Some("GGIO1$MX$Block2499$s1$q")
+        );
+        assert_eq!(owner.outstanding_count(), 0);
+    }
+    Ok(())
+}
+
 fn names() -> Request<'static> {
     Request::GetNameList {
         class: ObjectClass::Domain,
@@ -606,19 +779,19 @@ fn response_timeout_holds_remote_window_until_its_own_late_reply() -> Result<(),
     ));
     let late = response_with_id("read_response", first.invoke_id)?;
     assert!(
-        matches!(owner.receive(17,&late,12,&mut budget()?)?,ReceiveOutcome::Late{invoke_id,..}if invoke_id==first.invoke_id)
+        matches!(owner.receive(17,budget()?.standalone(&late),12)?,ReceiveOutcome::Late{invoke_id,..}if invoke_id==first.invoke_id)
     );
     assert_eq!(owner.outstanding_count(), 0);
     owner.begin_send(second, 13)?;
     owner.written(second, 14)?;
     assert!(matches!(
-        owner.receive(17, &late, 15, &mut budget()?)?,
+        owner.receive(17, budget()?.standalone(&late), 15)?,
         ReceiveOutcome::Late { .. }
     ));
     assert_eq!(owner.pending_count(), 1);
     let current = response_with_id("read_response", second.invoke_id)?;
     assert!(
-        matches!(owner.receive(17,&current,16,&mut budget()?)?,ReceiveOutcome::Matched{ticket,..}if ticket==second)
+        matches!(owner.receive(17,budget()?.standalone(&current),16)?,ReceiveOutcome::Matched{ticket,..}if ticket==second)
     );
     assert_eq!(owner.pending_count(), 0);
     Ok(())
@@ -675,13 +848,13 @@ fn stale_association_wrong_service_and_wrong_result_count_cannot_complete_reques
     owner.written(ticket, 2)?;
     let data = response_with_id("read_response", ticket.invoke_id)?;
     assert!(matches!(
-        owner.receive(16, &data, 0, &mut budget()?)?,
+        owner.receive(16, budget()?.standalone(&data), 0)?,
         ReceiveOutcome::StaleAssociation
     ));
     assert_eq!(owner.outstanding_count(), 1);
     let wrong = response_with_id("get_names_response", ticket.invoke_id)?;
     assert!(matches!(
-        owner.receive(17, &wrong, 3, &mut budget()?)?,
+        owner.receive(17, budget()?.standalone(&wrong), 3)?,
         ReceiveOutcome::CloseRequired {
             reason: ProtocolError::InvalidMms("response service differs from the issued request")
         }
@@ -692,7 +865,7 @@ fn stale_association_wrong_service_and_wrong_result_count_cannot_complete_reques
     owner.written(ticket, 2)?;
     let empty = [0xa1, 7, 2, 1, 1, 0xa4, 2, 0xa1, 0];
     assert!(matches!(
-        owner.receive(17, &empty, 3, &mut budget()?)?,
+        owner.receive(17, budget()?.standalone(&empty), 3)?,
         ReceiveOutcome::CloseRequired {
             reason: ProtocolError::InvalidMms(
                 "Read access-result count differs from requested variable count"
@@ -709,7 +882,7 @@ fn response_first_observed_after_deadline_is_retired_not_delivered() -> Result<(
     owner.written(ticket, 2)?;
     let bytes = response_with_id("read_response", ticket.invoke_id)?;
     assert!(matches!(
-        owner.receive(17, &bytes, 10, &mut budget()?)?,
+        owner.receive(17, budget()?.standalone(&bytes), 10)?,
         ReceiveOutcome::Late {
             newly_retired: Some(Retirement::Unconfirmed {
                 reason: RetirementReason::Deadline,
@@ -735,7 +908,7 @@ fn empty_more_follows_page_and_requested_specification_omission_are_explicit_err
     // moreFollows defaults TRUE when omitted; empty identifiers cannot make progress.
     let empty = [0xa1, 7, 2, 1, 1, 0xa1, 2, 0xa0, 0];
     assert!(matches!(
-        ledger.receive(17, &empty, 3, &mut budget()?)?,
+        ledger.receive(17, budget()?.standalone(&empty), 3)?,
         ReceiveOutcome::CloseRequired {
             reason: ProtocolError::InvalidMms("GetNameList continuation made no progress")
         }
@@ -755,7 +928,7 @@ fn empty_more_follows_page_and_requested_specification_omission_are_explicit_err
     ledger.written(ticket, 2)?;
     let bytes = response_with_id("read_response", ticket.invoke_id)?;
     assert!(matches!(
-        ledger.receive(17, &bytes, 3, &mut budget()?)?,
+        ledger.receive(17, budget()?.standalone(&bytes), 3)?,
         ReceiveOutcome::CloseRequired {
             reason: ProtocolError::InvalidMms(
                 "Read response omitted requested variable specification"
@@ -818,7 +991,7 @@ fn active_writer_is_exclusive_and_keeps_its_byte_charge_when_reply_arrives_first
     let before = ledger.retained_bytes();
     let bytes = response_with_id("read_response", first.invoke_id)?;
     assert!(
-        matches!(ledger.receive(17,&bytes,2,&mut budget()?)?,ReceiveOutcome::Matched{ticket,..}if ticket==first)
+        matches!(ledger.receive(17,budget()?.standalone(&bytes),2)?,ReceiveOutcome::Matched{ticket,..}if ticket==first)
     );
     assert_eq!(ledger.retained_bytes(), before);
     assert_eq!(ledger.outstanding_count(), 0);
@@ -854,7 +1027,7 @@ fn negotiated_window_correlates_out_of_order_services_without_reusing_ids() -> R
 
     let second_response = response_with_id("get_names_response", second.invoke_id)?;
     assert!(matches!(
-        ledger.receive(17, &second_response, 6, &mut budget()?)?,
+        ledger.receive(17,budget()?.standalone(&second_response),6)?,
         ReceiveOutcome::Matched { ticket, .. } if ticket == second
     ));
     ledger.begin_send(third, 7)?;
@@ -862,12 +1035,12 @@ fn negotiated_window_correlates_out_of_order_services_without_reusing_ids() -> R
     assert_eq!(ledger.outstanding_count(), 2);
     let first_response = response_with_id("read_response", first.invoke_id)?;
     assert!(matches!(
-        ledger.receive(17, &first_response, 9, &mut budget()?)?,
+        ledger.receive(17,budget()?.standalone(&first_response),9)?,
         ReceiveOutcome::Matched { ticket, .. } if ticket == first
     ));
     let third_response = response_with_id("read_response", third.invoke_id)?;
     assert!(matches!(
-        ledger.receive(17, &third_response, 10, &mut budget()?)?,
+        ledger.receive(17,budget()?.standalone(&third_response),10)?,
         ReceiveOutcome::Matched { ticket, .. } if ticket == third
     ));
     assert_eq!(ledger.outstanding_count(), 0);
@@ -975,7 +1148,7 @@ fn byte_admission_and_negotiated_receive_size_fail_before_claiming_or_parsing(
     let malicious = vec![0; 65001];
     let mut decode_budget = budget()?;
     assert!(matches!(
-        ledger.receive(17, &malicious, 3, &mut decode_budget)?,
+        ledger.receive(17, decode_budget.standalone(&malicious), 3)?,
         ReceiveOutcome::CloseRequired {
             reason: ProtocolError::LimitExceeded {
                 resource: "negotiated MMS receive PDU",
@@ -1062,7 +1235,7 @@ fn whole_service_error_is_correlated_without_becoming_a_success_value() -> Resul
     ledger.written(ticket, 2)?;
     let failure = hex("a20a800101a205a003870103");
     assert!(
-        matches!(ledger.receive(17,&failure,3,&mut budget()?)?,ReceiveOutcome::Matched{ticket:actual,pdu:Pdu::ConfirmedError{error:ServiceError{class:7,code:3,..},..}}if actual==ticket)
+        matches!(ledger.receive(17,budget()?.standalone(&failure),3)?,ReceiveOutcome::Matched{ticket:actual,pdu:Pdu::ConfirmedError{error:ServiceError{class:7,code:3,..},..}}if actual==ticket)
     );
     assert_eq!(ledger.pending_count(), 0);
     assert_eq!(ledger.state(), State::Open);
@@ -1070,7 +1243,7 @@ fn whole_service_error_is_correlated_without_becoming_a_success_value() -> Resul
     ledger.begin_send(ticket, 5)?;
     ledger.written(ticket, 6)?;
     assert!(matches!(
-        ledger.receive(17, &hex("a403850100"), 7, &mut budget()?)?,
+        ledger.receive(17, budget()?.standalone(&hex("a403850100")), 7)?,
         ReceiveOutcome::CloseRequired {
             reason: ProtocolError::InvalidMms("uncorrelated MMS Reject")
         }
@@ -1139,7 +1312,7 @@ fn echoed_read_specification_must_match_the_exact_original_object_names() -> Res
     ledger.begin_send(ticket, 1)?;
     ledger.written(ticket, 2)?;
     assert!(matches!(
-        ledger.receive(17, &response, 3, &mut budget()?)?,
+        ledger.receive(17, budget()?.standalone(&response), 3)?,
         ReceiveOutcome::CloseRequired {
             reason: ProtocolError::InvalidMms(
                 "Read variable specification differs from the request"

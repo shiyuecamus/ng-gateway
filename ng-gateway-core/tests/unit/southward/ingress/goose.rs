@@ -13,6 +13,8 @@ use ng_driver_iec61850::{
     goose::{catalog::Wire, group, receiver},
 };
 use ng_gateway_domain::settings::Southward;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use ng_gateway_models::commissioning::Acquisition;
 use ng_gateway_models::{
     sample::{time::ProtocolTimeKind, Freshness, PointSample, SampleOrigin},
     value::{data_type::DataType, NGValue},
@@ -21,11 +23,12 @@ use ng_gateway_runtime::admission::ByteBudget as AdmissionByteBudget;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use ng_gateway_sdk::{
     admission::ByteBudget,
+    cancellation::Authority,
     installation::InstallationRoot,
     revocation,
     southward::{
-        model::SouthwardInitContext, preparation::Prepared, transport::noop, RuntimeChannel,
-        RuntimeDevice, RuntimePoint,
+        commissioning, model::SouthwardInitContext, preparation::Prepared,
+        supervised::SouthwardHandle, transport::noop, RuntimeChannel, RuntimeDevice, RuntimePoint,
     },
     supervision::{
         observer,
@@ -76,7 +79,10 @@ use std::{
     time::{Duration, Instant},
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use tokio::{process::Command, time};
+use tokio::{
+    process::{Child, Command},
+    time,
+};
 use wire::{Envelope, Limits as WireLimits};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -163,26 +169,9 @@ impl NativeFactoryFixture {
             assert_eq!(sample.freshness, Freshness::Current);
             assert!(sample.source_time.is_none());
             assert_eq!(sample.origin.source_id.as_deref(), Some("qualified-events"));
-            let status = peer.wait().await?;
-            if !status.success() {
-                return Err("independent prepared-source publisher failed".into());
-            }
-            time::timeout(Duration::from_secs(2), async {
-                loop {
-                    if self
-                        ._fixture
-                        .manager
-                        .get_device_snapshot(10)
-                        .is_some_and(|snapshot| {
-                            snapshot.telemetry_entries()[&7].sample.freshness == Freshness::Stale
-                        })
-                    {
-                        break;
-                    }
-                    time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await?;
+
+            self.observe_installed_window(&supervisor, &mut peer, &sample)
+                .await?;
             Ok::<_, Box<dyn Error>>(())
         }
         .await;
@@ -194,6 +183,149 @@ impl NativeFactoryFixture {
         }
         stopped?;
         observations
+    }
+
+    /// Attach only after a real first sample. Keep the same generation and check
+    /// the frozen page boundary after the native publisher exits and TAL expires.
+    async fn observe_installed_window(
+        &self,
+        supervisor: &SupervisorLoop<IecConnector>,
+        peer: &mut Child,
+        sample: &PointSample,
+    ) -> TestResult {
+        // Only the existing connected handle can open a monitor. The independent
+        // publisher is already sending when the operator attaches this window.
+        let generation = self._fixture.ingress.generation()?;
+        let handle = supervisor
+            .load_handle_at_generation(generation)
+            .ok_or("no connected GOOSE handle")?;
+        let scope = commissioning::ObservationScope {
+            channel_id: 1,
+            revision: 1,
+            device: Some("PlantDomain".into()),
+            duration_ms: 5_000,
+            limits: commissioning::Limits {
+                page: 7,
+                items: 128,
+                work: 128,
+                bytes: 1024 * 1024,
+            },
+        };
+        let mut foreign = scope.clone();
+        foreign.device = Some("UnselectedDomain".into());
+        assert!(matches!(
+            handle.prepare_observation(foreign),
+            Err(DriverError::ConfigurationError(_))
+        ));
+        let session = handle.prepare_observation(scope)?;
+        let budget = ByteBudget::try_new(2 * 1024 * 1024)?;
+        let context = commissioning::Context {
+            generation: generation.session_epoch,
+            deadline: Instant::now() + Duration::from_secs(5),
+            revocations: None,
+            cancel: Authority::new(budget.clone())?,
+            installation: InstallationRoot::new(&env::current_dir()?, &budget)?,
+            budget: budget.clone(),
+            response_bytes: 64 * 1024,
+        };
+        let before = budget.used_bytes();
+        let opening = session
+            .execute(commissioning::Command::Open, context.clone())
+            .await?;
+        assert!(opening.entries.is_empty());
+        assert!(matches!(
+            session
+                .execute(commissioning::Command::Services, context.clone())
+                .await,
+            Err(DriverError::InvalidStateError(_))
+        ));
+        let status = peer.wait().await?;
+        if !status.success() {
+            return Err("independent prepared-source publisher failed".into());
+        }
+        time::timeout(Duration::from_secs(2), async {
+            loop {
+                if self
+                    ._fixture
+                    .manager
+                    .get_device_snapshot(10)
+                    .is_some_and(|snapshot| {
+                        snapshot.telemetry_entries()[&7].sample.freshness == Freshness::Stale
+                    })
+                {
+                    break;
+                }
+                time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        // A TAL expiry is a host freshness change and never supplies a new
+        // observation, resets the physical association or creates a new sample.
+        let prior = self
+            ._fixture
+            .manager
+            .get_device_snapshot(10)
+            .ok_or("missing expired snapshot")?;
+        let stale = &prior.telemetry_entries()[&7].sample;
+        assert_eq!(stale.freshness, Freshness::Stale);
+        assert_eq!(stale.origin, sample.origin);
+        let last_received = u64::try_from(
+            stale
+                .received_time
+                .ok_or("missing last reception")?
+                .timestamp_millis(),
+        )?;
+        let mut page = session
+            .execute(commissioning::Command::Stop, context.clone())
+            .await?;
+        let mut count = 0u32;
+        let mut last = 0;
+        loop {
+            assert!(page.entries.len() <= 7);
+            assert_eq!(page.coverage.gaps, 0);
+            assert_eq!(page.coverage.complete, !page.more);
+            assert_eq!(page.coverage.first.as_deref(), Some("1"));
+            for row in page.entries {
+                assert_eq!(row.native_id, r#"["goose","qualified-events",0,[]]"#);
+                assert_eq!(row.parent, "PlantDomain");
+                assert_eq!(row.key.as_deref(), Some("point-7"));
+                assert_eq!(row.configuration["installedDeviceId"], 10);
+                assert_eq!(row.configuration["installedPointId"], 7);
+                assert!(row.readable && !row.writable && row.unavailable.is_none());
+                let value = row.sample.ok_or("missing accepted GOOSE frame")?;
+                assert_eq!(value.acquisition, Acquisition::Goose);
+                assert!(value.value_present);
+                assert_eq!(value.value.as_bool(), Some(true));
+                assert_eq!(value.origin.as_ref(), Some(&sample.origin));
+                assert_eq!(value.quality.as_ref(), Some(&sample.source_quality));
+                assert!(value.source_time.is_none());
+                assert!(last <= value.received_ms && value.received_ms <= last_received);
+                last = value.received_ms;
+                count += 1;
+            }
+            if !page.more {
+                assert_eq!(page.coverage.last, Some(count.to_string()));
+                break;
+            }
+            assert!(count < 80);
+            page = session
+                .execute(commissioning::Command::Next, context.clone())
+                .await?;
+        }
+        assert!((1..80).contains(&count));
+        assert_eq!(last, last_received);
+        session
+            .execute(commissioning::Command::Close, context.clone())
+            .await?;
+        assert_eq!(budget.used_bytes(), before);
+        assert!(supervisor
+            .load_handle_at_generation(generation)
+            .is_some_and(|owner| Arc::ptr_eq(&owner, &handle)));
+        println!(
+            "OBSERVED_GOOSE_COMMISSIONING\tframes_seen={count}\tlast_received={last}\t\
+             unknown_quality_preserved\tno_stale_as_observation\tno_reconnect"
+        );
+        Ok(())
     }
 }
 
@@ -221,6 +353,7 @@ pub(crate) fn native_factory_context(
                 &allocation_budget,
             )
             .expect("admitted test installation root"),
+            model_budget: allocation_budget.clone(),
             allocation_budget,
             channel_id: channel.id(),
             runtime_channel: channel,

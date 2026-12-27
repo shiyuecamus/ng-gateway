@@ -467,7 +467,7 @@ fn detail_view(channel: ChannelInfo) -> ChannelDetailView {
                 desired_revision: value.desired_revision,
                 base_revision: value.base_revision,
                 source_digest: Sha256Digest(value.source_digest.into()),
-                preview_digest: Sha256Digest(value.preview_digest.into()),
+                preview_digest: Sha256Digest(value.preview_digest.0),
                 published_by: value.published_by,
                 created_at: value.created_at,
             }

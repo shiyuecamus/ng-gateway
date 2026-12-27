@@ -419,3 +419,25 @@ impl MemberBinding<'_> {
         Ok(true)
     }
 }
+
+/// Exclude IEC status, control services and their policy attributes at every depth.
+/// FC and an independently confirmed scalar type are additional requirements.
+pub fn parameter_component(name: &str) -> bool {
+    !matches!(
+        name,
+        "stVal"
+            | "ctlVal"
+            | "SBO"
+            | "SBOw"
+            | "Oper"
+            | "Cancel"
+            | "ctlModel"
+            | "sboClass"
+            | "sboTimeout"
+            | "operTimeout"
+            | "origin"
+            | "ctlNum"
+            | "Test"
+            | "Check"
+    )
+}

@@ -1,9 +1,12 @@
 #![forbid(unsafe_code)]
 mod capacity;
+mod commissioning;
 pub mod connector;
 mod converter;
+mod credential;
 mod handle;
 mod metadata;
+mod model;
 pub mod node_ref;
 mod session;
 mod subscribe;

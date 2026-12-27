@@ -25,7 +25,7 @@ pub(in crate::verify) struct Event {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(in crate::verify) struct Route {
+pub(in crate::verify) struct Route<T = Event> {
     pub(in crate::verify) client: String,
     pub(in crate::verify) generation: u32,
     pub(in crate::verify) publisher_mid: u16,
@@ -33,7 +33,7 @@ pub(in crate::verify) struct Route {
     pub(in crate::verify) routed: usize,
     pub(in crate::verify) broker_ack: usize,
     pub(in crate::verify) subscriber_ack: usize,
-    pub(in crate::verify) event: Event,
+    pub(in crate::verify) event: T,
     pub(super) readback_sha256: Option<String>,
 }
 
@@ -173,16 +173,65 @@ pub(in crate::verify) fn sdk_acknowledgements(logs: &str, expected: &str) -> Any
     Ok(confirmed.len() as u64)
 }
 
-/// The pinned broker emits each subscriber route during the corresponding publication,
-/// before its publisher PUBACK. Only an uninterrupted, single delivery interval is eligible.
+/// An independent subscriber must provide the exact next delivery, including
+/// topic, byte count and the broker's separate subscriber packet identifier.
+pub(in crate::verify) struct Delivery<'a> {
+    topic: &'a str,
+    mid: u16,
+    size: usize,
+}
+
+impl Route<Delivery<'_>> {
+    pub(in crate::verify) fn observe(self, event: Event) -> AnyhowResult<Route> {
+        event.verify()?;
+        ensure!(
+            event.topic == self.event.topic
+                && event.mid == self.event.mid
+                && event.payloadlen == self.event.size,
+            "Ambiguous or unmatched subscriber delivery"
+        );
+        Ok(Route {
+            client: self.client,
+            generation: self.generation,
+            publisher_mid: self.publisher_mid,
+            start: self.start,
+            routed: self.routed,
+            broker_ack: self.broker_ack,
+            subscriber_ack: self.subscriber_ack,
+            event,
+            readback_sha256: None,
+        })
+    }
+}
+
+/// Bounded application receipts retain each complete event. The high-rate
+/// reader consumes the same obligations one frame at a time instead.
 pub(in crate::verify) fn link(
     role: Subject,
     logs: &str,
     stream: Vec<Event>,
 ) -> AnyhowResult<Vec<Route>> {
-    let mut original = stream.into_iter();
+    let declared = deliveries(role, logs, stream.len())?;
+    ensure!(
+        declared.len() == stream.len(),
+        "Incomplete MQTT trace: extra subscriber payload"
+    );
+    declared
+        .into_iter()
+        .zip(stream)
+        .map(|(route, body)| route.observe(body))
+        .collect()
+}
+
+/// The pinned broker emits each subscriber route during the corresponding publication,
+/// before its publisher PUBACK. Only an uninterrupted, single delivery interval is eligible.
+pub(in crate::verify) fn deliveries(
+    role: Subject,
+    logs: &str,
+    maximum: usize,
+) -> AnyhowResult<Vec<Route<Delivery<'_>>>> {
     let mut generations = BTreeMap::<&str, u32>::new();
-    let mut deliveries = Vec::<Route>::new();
+    let mut deliveries = Vec::<Route<Delivery>>::new();
     let mut pending = BTreeMap::<u16, usize>::new();
     let mut publishing = None;
     let mut auxiliary = None;
@@ -255,19 +304,16 @@ pub(in crate::verify) fn link(
             let (client, generation, publisher_mid, name, size, opened) =
                 publishing.context("Audit delivery without a publisher")?;
             let (id, n) = message(packet)?;
-            let event = original
-                .next()
-                .context("Missing independent subscriber payload")?;
-            event.verify()?;
+            ensure!(
+                deliveries.len() < maximum,
+                "Missing independent subscriber payload"
+            );
             ensure!(
                 generations.get("ng-audit") == Some(&1)
                     && !closed.contains("ng-audit")
                     && routed.is_none()
                     && n == size
                     && topic(packet)? == name
-                    && event.topic == name
-                    && event.mid == id
-                    && event.payloadlen == size
                     && pending.insert(id, deliveries.len()).is_none(),
                 "Ambiguous or unmatched subscriber delivery"
             );
@@ -280,7 +326,11 @@ pub(in crate::verify) fn link(
                 routed: start,
                 broker_ack: 0,
                 subscriber_ack: 0,
-                event,
+                event: Delivery {
+                    mid: id,
+                    topic: name,
+                    size,
+                },
                 readback_sha256: None,
             });
         }
@@ -334,19 +384,26 @@ pub(in crate::verify) fn link(
             && auxiliary.is_none()
             && pending.is_empty()
             && routed.is_none()
-            && original.next().is_none()
             && !deliveries.is_empty(),
         "Incomplete MQTT trace"
     );
+    ordered(&deliveries, |e| Ok(e.mid))?;
     Ok(deliveries)
 }
 
 pub(in crate::verify) fn check_order(traces: &[Route]) -> AnyhowResult<()> {
+    ordered(traces, |event| {
+        event.verify()?;
+        Ok(event.mid)
+    })
+}
+
+fn ordered<T>(traces: &[Route<T>], packet: impl Fn(&T) -> AnyhowResult<u16>) -> AnyhowResult<()> {
     let mut previous = 0;
     let mut packets = BTreeSet::new();
     let mut last = BTreeMap::new();
     for trace in traces {
-        trace.event.verify()?;
+        let mid = packet(&trace.event)?;
         ensure!(
             trace.generation > 0
                 && trace.publisher_mid > 0
@@ -356,7 +413,7 @@ pub(in crate::verify) fn check_order(traces: &[Route]) -> AnyhowResult<()> {
                 && trace.broker_ack < trace.subscriber_ack
                 && packets.insert(trace.subscriber_ack)
                 && last
-                    .insert(trace.event.mid, trace.subscriber_ack)
+                    .insert(mid, trace.subscriber_ack)
                     .is_none_or(|prior| prior < trace.routed),
             "Crossed or duplicated MQTT acknowledgement"
         );

@@ -26,7 +26,7 @@ use ng_gateway_sdk::{
     },
     sdk::{SDK_BOOT_CONTRACT, SDK_VERSION},
 };
-use ng_gateway_test_support::sqlite::InstalledSqlite;
+use ng_gateway_test_support::{sqlite::InstalledSqlite, sqlite_rows::seal_worksheet};
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement, TransactionTrait};
 use std::{error::Error, path::Path};
 
@@ -137,7 +137,9 @@ async fn old_claims_remain_snapshot_evidence_and_cannot_be_substituted_after_rev
         desired_revision: "1".into(),
         base_revision: None,
         source_digest: AssetDigest::from([2; 32]),
-        preview_digest: AssetDigest::from([3; 32]),
+        preview_digest: ng_gateway_domain::domain::commissioning::publication::ReviewDigest(
+            [3; 32],
+        ),
         published_by: "user:1".into(),
         created_at: Utc::now(),
     };
@@ -158,9 +160,11 @@ async fn old_claims_remain_snapshot_evidence_and_cannot_be_substituted_after_rev
         ..limits
     };
     let reviewed_body = serde_json::json!({ "review": "test evidence ".repeat(320) }).to_string();
+    let large = seal_worksheet(&tx, record.source_digest, &reviewed_body).await?;
+    let current = seal_worksheet(&tx, record.source_digest, "{}").await?;
+    let other = seal_worksheet(&tx, next_batch.source_digest, "{}").await?;
     assert_eq!(
-        PublicationSql::insert(&tx, &record, &reviewed_body, Some(&contract()), &[], &small,)
-            .await?,
+        PublicationSql::insert(&tx, &record, large, Some(&contract()), &[], &small,).await?,
         PublicationInsert::ByteLimit
     );
     let accounting = tx
@@ -178,10 +182,10 @@ async fn old_claims_remain_snapshot_evidence_and_cannot_be_substituted_after_rev
         (0, 0)
     );
     let inserted =
-        PublicationSql::insert(&tx, &record, "{}", Some(&contract()), &[], &limits).await?;
+        PublicationSql::insert(&tx, &record, current, Some(&contract()), &[], &limits).await?;
     assert_eq!(inserted, PublicationInsert::Inserted);
     assert_eq!(
-        PublicationSql::insert(&tx, &next_batch, "{}", None, &[], &limits).await?,
+        PublicationSql::insert(&tx, &next_batch, other, None, &[], &limits).await?,
         PublicationInsert::Inserted
     );
     tx.commit().await?;
@@ -258,7 +262,9 @@ async fn activation_reads_all_originals_in_digest_order() -> Result<(), Box<dyn 
         desired_revision: "1".into(),
         base_revision: None,
         source_digest: AssetDigest::from([2; 32]),
-        preview_digest: AssetDigest::from([3; 32]),
+        preview_digest: ng_gateway_domain::domain::commissioning::publication::ReviewDigest(
+            [3; 32],
+        ),
         published_by: "user:1".into(),
         created_at: Utc::now(),
     };
@@ -274,7 +280,7 @@ async fn activation_reads_all_originals_in_digest_order() -> Result<(), Box<dyn 
         PublicationSql::insert(
             &transaction,
             &record,
-            "{}",
+            seal_worksheet(&transaction, record.source_digest, "{}").await?,
             Some(&contract),
             &dependencies,
             &EngineeringPublicationQuotaLimits::from(&EngineeringSettings::default()),
@@ -335,7 +341,9 @@ async fn namespace_citations_remain_standard_only_through_atomic_publication_and
         desired_revision: "1".into(),
         base_revision: None,
         source_digest: AssetDigest::from([2; 32]),
-        preview_digest: AssetDigest::from([3; 32]),
+        preview_digest: ng_gateway_domain::domain::commissioning::publication::ReviewDigest(
+            [3; 32],
+        ),
         published_by: "user:1".into(),
         created_at: Utc::now(),
     };
@@ -364,7 +372,7 @@ async fn namespace_citations_remain_standard_only_through_atomic_publication_and
             PublicationSql::insert(
                 &tx,
                 &record,
-                "{}",
+                seal_worksheet(&tx, record.source_digest, "{}").await?,
                 Some(&invalid),
                 &[],
                 &EngineeringPublicationQuotaLimits::from(&EngineeringSettings::default()),
@@ -383,7 +391,7 @@ async fn namespace_citations_remain_standard_only_through_atomic_publication_and
     let inserted = PublicationSql::insert(
         &tx,
         &record,
-        "{}",
+        seal_worksheet(&tx, record.source_digest, "{}").await?,
         Some(&reference),
         &[],
         &EngineeringPublicationQuotaLimits::from(&EngineeringSettings::default()),

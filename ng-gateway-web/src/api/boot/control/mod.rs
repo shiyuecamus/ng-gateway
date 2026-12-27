@@ -14,7 +14,7 @@ use crate::{
     history_cursor::CursorAuthority,
     ingress::{ApiJsonLimits, RequestArrival, RequestJson},
     middleware::RequestContext,
-    rbac::{has_any_role, has_resource_operation, has_scope},
+    rbac::{has_any_role, has_scope},
     response::{error::WebError, handler, WebResponse, WebResult},
     ManagementServices,
 };
@@ -24,7 +24,8 @@ use actix_web::{
 };
 use ng_gateway_contracts::management::{
     control::{
-        ControlByKeyRequest, ControlCancelRequest, ControlDetailRequest, ControlReconcileRequest,
+        ControlByKeyRequest, ControlCancelRequest, ControlDetailRequest, ControlKind,
+        ControlReconcileRequest, SubmitControl,
     },
     control_history::{
         ControlHistoryPageRequest, ControlHistoryPageView, ControlHistoryRecord, HistoryAudience,
@@ -35,9 +36,9 @@ use ng_gateway_domain::{
     domain::{
         control::{ControlAuthority, ControlOperation, ControlRouteBinding},
         control_request::{
-            CancelControlRequest, ControlCaller, ControlCapabilities, ControlServiceStatus,
-            ControlTargetExpectation, CreateControlAuthority, ProposeControlRoute,
-            ReconcileControlRequest, VerifyControlAuthority,
+            CancelControlRequest, ControlCaller, ControlCapabilities, ControlRequest,
+            ControlServiceStatus, ControlTargetExpectation, ControlValue, CreateControlAuthority,
+            ProposeControlRoute, ReconcileControlRequest, VerifyControlAuthority,
         },
     },
     enums::common::{EntityType, Operation},
@@ -57,7 +58,7 @@ use uuid::Uuid;
 
 pub(super) const ROUTER_PREFIX: &str = "/control";
 
-/// Receive the two submit responses without detaching native diagnostics from their input.
+/// Receive the governed submission without detaching native diagnostics from their input.
 pub(super) fn submit_response(
     input: RequestInput<NGResult<ControlOperation>>,
 ) -> RequestInput<WebResult<WebResponse<ControlOperationResponse>>> {
@@ -84,6 +85,10 @@ pub(super) fn submit_response(
 pub(crate) fn configure_routes(cfg: &mut ServiceConfig, limits: ApiJsonLimits) {
     cfg.app_data(limits.control)
         .route("/capabilities", web::get().to(capabilities))
+        .route(
+            "/operations",
+            web::post().to(handler::RetainedHandler(submit)),
+        )
         .route("/status", web::get().to(handler::RetainedHandler(status)))
         .route(
             "/operations",
@@ -142,6 +147,13 @@ pub(crate) async fn init_rbac_rules(
     checker
         .register(
             Method::POST,
+            format!("{prefix}{ROUTER_PREFIX}/operations"),
+            point::execution_rule()?.or(action::execution_rule()?),
+        )
+        .await?;
+    checker
+        .register(
+            Method::POST,
             format!("{prefix}{ROUTER_PREFIX}/operations/{{id}}/cancel"),
             point::execution_rule()?,
         )
@@ -196,13 +208,8 @@ pub(crate) async fn init_rbac_rules(
             format!("{prefix}{ROUTER_PREFIX}/operations/{{id}}"),
             has_any_role(&[SYSTEM_ADMIN_ROLE_CODE])?
                 .or(has_scope("control:read")?)
-                .or(has_resource_operation(EntityType::Point, Operation::Write)?)
-                .or(has_scope("point:write")?)
-                .or(has_resource_operation(
-                    EntityType::Action,
-                    Operation::DoAction,
-                )?)
-                .or(has_scope("action:write")?),
+                .or(point::execution_rule()?)
+                .or(action::execution_rule()?),
         )
         .await?;
     checker
@@ -232,8 +239,81 @@ pub(crate) async fn init_rbac_rules(
     Ok(())
 }
 
+/// Verify the exact kind before even looking up an old idempotency key. The core
+/// repeats the actual kind-specific authority check before durable registration.
+async fn submit(
+    body: RequestJson<SubmitControl>,
+    state: Data<ManagementServices>,
+    context: RequestContext,
+) -> RequestInput<WebResult<WebResponse<ControlOperationResponse>>> {
+    let input = body.into_inner();
+    let permission = async {
+        let rule = match input.operation {
+            ControlKind::PointWrite => point::execution_rule(),
+            ControlKind::Action => action::execution_rule(),
+        }?;
+        let principal = context.principal.clone().ok_or(WebError::Unauthorized)?;
+        if !rule
+            .check(
+                "POST",
+                "/control/operations",
+                AuthorizationContext {
+                    principal: Arc::new(principal),
+                    authority: Arc::clone(&state.authentication),
+                },
+            )
+            .await?
+        {
+            return Err(WebError::Forbidden(
+                "this operation is not authorized".into(),
+            ));
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(error) = permission {
+        return input.map(|_| Err(error));
+    }
+    let command = input.map(|payload| {
+        if payload.target_id <= 0
+            || payload.expected_device_id <= 0
+            || payload.expected_channel_id <= 0
+        {
+            return Err(WebError::BadRequest(
+                "a positive target, device and channel are required".into(),
+            ));
+        }
+        let caller = caller(
+            context,
+            "control",
+            payload.idempotency_key,
+            payload.timeout_ms.map(u64::from),
+            Some(payload.expected_configuration_revision),
+            ControlTargetExpectation {
+                channel_id: Some(payload.expected_channel_id),
+                device_id: Some(payload.expected_device_id),
+            },
+        )?;
+        let request = match payload.operation {
+            ControlKind::PointWrite => ControlRequest::PointWrite {
+                point_id: payload.target_id,
+                value: ControlValue::Json(payload.input),
+            },
+            ControlKind::Action => ControlRequest::Action {
+                action_id: payload.target_id,
+                params: payload.input,
+            },
+        };
+        Ok::<_, WebError>((request, caller))
+    });
+    match command.transpose() {
+        Ok(input) => submit_response(state.control_operations.submit_control(input).await),
+        Err(error) => error.map(Err),
+    }
+}
+
 /// Build authority from authenticated claims, never from client-supplied principal fields.
-pub(super) fn caller(
+fn caller(
     context: RequestContext,
     scope: &str,
     key: String,
@@ -475,7 +555,7 @@ impl ControlReadPrincipal {
                 .format(format_args!("{}", EntityType::Point))
                 .map_err(|_| WebError::TooManyRequests)?,
             operation: working
-                .format(format_args!("{}", Operation::Write))
+                .format(format_args!("{}", Operation::WritePoint))
                 .map_err(|_| WebError::TooManyRequests)?,
         };
         if authority
@@ -488,7 +568,7 @@ impl ControlReadPrincipal {
         }
         let scope = Permission::Scope(
             working
-                .format(format_args!("point:write"))
+                .format(format_args!("point:execute"))
                 .map_err(|_| WebError::TooManyRequests)?,
         );
         authority

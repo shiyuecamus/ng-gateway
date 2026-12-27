@@ -3,6 +3,7 @@
 
 use crate::persistence::device::Entity as DeviceEntity;
 use ng_gateway_domain::domain::action::Parameter;
+use ng_gateway_models::control::method::ActionTarget;
 use ng_gateway_sdk::southward::model::{ActionModel, Parameter as ModelParameter};
 use sea_orm::{
     entity::prelude::{
@@ -26,7 +27,13 @@ pub struct Model {
     pub command: String,
     /// Inputs
     pub inputs: Parameters,
+    /// Explicit service and signature, never inferred from input count.
+    pub target: Target,
 }
+
+/// The only SQLite JSON representation of a formal action target.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, FromJsonQueryResult)]
+pub struct Target(pub ActionTarget);
 
 impl From<Model> for ActionModel {
     fn from(value: Model) -> Self {
@@ -36,6 +43,7 @@ impl From<Model> for ActionModel {
             name: value.name,
             command: value.command,
             inputs: value.inputs.into(),
+            target: value.target.0,
         }
     }
 }

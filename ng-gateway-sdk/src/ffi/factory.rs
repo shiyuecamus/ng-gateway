@@ -43,6 +43,7 @@ use std::{
 pub(super) struct Factory<T> {
     pub(super) value: T,
     pub(super) binding: LibraryBinding,
+    pub(super) model_budget: ByteBudget,
 }
 
 /// Measure the original channel and check an already compiled resource against its pure policy.
@@ -129,6 +130,10 @@ pub unsafe fn create<T: Send + Sync + 'static>(
             // SAFETY: The caller supplies the original retained host accounting table.
             let budget = unsafe { HostBudget::from_abi(bootstrap.budget) }
                 .map_err(|error| (budget_status(error), 0))?;
+            // SAFETY: The verified host lends both contexts until retention succeeds or creation fails.
+            let models = unsafe { HostBudget::from_abi(bootstrap.model_budget) }
+                .map_err(|error| (budget_status(error), 0))?;
+            let model_budget = ByteBudget::from_host(models).map_err(io_status)?;
             let generation = budget.generation();
             let original = ByteBudget::from_host(budget).map_err(io_status)?;
             let root = bootstrap.installation_root;
@@ -151,7 +156,11 @@ pub unsafe fn create<T: Send + Sync + 'static>(
                 .map_err(io_status)?;
             let value = make(binding.clone(), bootstrap.flags & NG_FACTORY_DEBUG != 0)
                 .map_err(io_status)?;
-            Ok::<_, (u32, i32)>(slot.publish(Factory { value, binding }))
+            Ok::<_, (u32, i32)>(slot.publish(Factory {
+                value,
+                binding,
+                model_budget,
+            }))
         }));
         match made {
             Ok(Ok(handle)) => {

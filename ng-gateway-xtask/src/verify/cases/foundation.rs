@@ -421,6 +421,53 @@ pub(super) fn cases() -> Vec<Case> {
         Some("INV04"),
         &[],
     ));
+    cases.push(Case::new(
+        target,
+        "verification-first-qualified",
+        "southward::ingress::tests::collection_publication::verification_retains_only_the_first_and_first_good_after_the_boundary",
+        Some("INV07"),
+        &[],
+    ));
+    cases.push(Case::new(
+        target,
+        "verification-burst-and-isolated-samples",
+        "southward::ingress::tests::collection_publication::verification_packs_distinct_commits_and_detaches_sparse_pages_without_waiting",
+        Some("INV07"),
+        &[],
+    ));
+    cases.push(Case::new(
+        target,
+        "verification-evidence-overload",
+        "southward::ingress::tests::collection_publication::verification_drops_a_full_tail_or_a_byte_refusal_without_refusing_production",
+        Some("INV07"),
+        &[],
+    ));
+    let target = (
+        "ng-gateway-core",
+        "lib",
+        "ng-gateway-core/tests/unit/commissioning_mailbox.rs",
+    );
+    cases.push(Case::new(
+        target,
+        "command-mailbox-retirement",
+        "commissioning::mailbox::tests::occupied_command_rejects_and_late_sender_retains_queue",
+        Some("INV04"),
+        &[],
+    ));
+    cases.push(Case::new(
+        target,
+        "confirmation-mailbox-drain",
+        "commissioning::mailbox::tests::outstanding_confirmation_drain_owns_bytes_through_final_consumer",
+        Some("INV04"),
+        &[],
+    ));
+    cases.push(Case::new(
+        target,
+        "commissioning-mailbox-admission",
+        "commissioning::mailbox::tests::exhausted_mailbox_rejects_before_queue_or_partial_lease_can_escape",
+        Some("INV07"),
+        &[],
+    ));
     let target = (
         "ng-gateway-core",
         "lib",

@@ -57,6 +57,46 @@ pub struct Model {
     pub driver_config: Value,
 }
 
+/// Meaning of an installed point for write authority and feedback. Point
+/// display names are labels. The device route and external key are identities.
+#[derive(Serialize, PartialEq)]
+pub(crate) struct Binding<'a> {
+    device_id: i32,
+    key: &'a str,
+    kind: StoredDataPointType,
+    data_type: StoredDataType,
+    access_mode: StoredAccessMode,
+    unit: Option<&'a str>,
+    min_value: Option<f64>,
+    max_value: Option<f64>,
+    transform_data_type: Option<StoredDataType>,
+    transform_scale: Option<f64>,
+    transform_offset: Option<f64>,
+    transform_negate: bool,
+    driver_config: &'a Value,
+}
+
+impl Model {
+    /// The corresponding SQLite invalidation triggers compare these same columns.
+    pub(crate) fn binding(&self) -> Binding<'_> {
+        Binding {
+            device_id: self.device_id,
+            key: &self.key,
+            kind: self.r#type,
+            data_type: self.data_type,
+            access_mode: self.access_mode,
+            unit: self.unit.as_deref(),
+            min_value: self.min_value,
+            max_value: self.max_value,
+            transform_data_type: self.transform_data_type,
+            transform_scale: self.transform_scale,
+            transform_offset: self.transform_offset,
+            transform_negate: self.transform_negate,
+            driver_config: &self.driver_config,
+        }
+    }
+}
+
 impl From<Model> for PointModel {
     fn from(value: Model) -> Self {
         Self {

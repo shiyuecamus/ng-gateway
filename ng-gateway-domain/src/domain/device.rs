@@ -85,7 +85,7 @@ impl FromValidatedRow for NewDevice {
 }
 
 /// Configuration command for an existing device. Runtime status has its own command.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateDevice {
     /// Device id
@@ -97,6 +97,11 @@ pub struct UpdateDevice {
     /// Device type
     pub device_type: String,
     /// Driver configuration payload, use Some(None) to clear
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_with::rust::double_option"
+    )]
     pub driver_config: Option<Option<Json>>,
 }
 

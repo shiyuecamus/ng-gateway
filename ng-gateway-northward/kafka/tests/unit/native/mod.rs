@@ -141,7 +141,7 @@ fn request(
     payload: &str,
 ) -> Result<(OutboundPublish, DeliveryTicket), Box<dyn Error>> {
     let id = format!("00000000-0000-4000-8000-{number:012x}").parse()?;
-    let (ticket, completion) = DeliveryTicket::pair(id);
+    let (ticket, completion) = DeliveryTicket::pair(id, None);
     let publish = OutboundMessage {
         topic: topic.into(),
         key: key.into(),

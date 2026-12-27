@@ -13,7 +13,7 @@ use super::{
     receipts,
     release::{
         capture::{ReleaseSet, Selection},
-        inputs::Inputs,
+        inputs::{Inputs, Origin},
     },
     system,
     terminal::{self, TerminalState},
@@ -23,6 +23,7 @@ use anyhow::{ensure, Context, Result as AnyhowResult};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
@@ -179,6 +180,92 @@ fn test_declarations(source: &str) -> AnyhowResult<BTreeMap<String, usize>> {
     Ok(tests)
 }
 
+/// Historical contract inventory from 3776c3fe, keyed by stable ID. Preserve both the
+/// libtest coordinate and rule memberships when reversing the reviewed migration.
+const HISTORICAL_CONTRACTS: usize = 107;
+pub(super) const RETIRED_CONTRACTS: [(&str, &str); 2] = [
+    (
+        "engineering-publish-directional-roots",
+        "management::engineering::publication::tests::publish_matches_wire",
+    ),
+    (
+        "engineering-capture-directional-roots",
+        "management::engineering::source_wire::capture_matches_wire",
+    ),
+];
+
+/// Source-owned positive and negative wire behaviors replacing capture and standalone publication.
+pub(super) const COMMISSIONING_CASES: [&str; 24] = [
+    "commissioning-edit-directional-roots",
+    "commissioning-versions-directional-roots",
+    "commissioning-inventory-directional-roots",
+    "commissioning-comparison-directional-roots",
+    "commissioning-workbook-directional-roots",
+    "engineering-worksheet-directional-roots",
+    "commissioning-options-directional-roots",
+    "commissioning-create-directional-roots",
+    "commissioning-list-directional-roots",
+    "commissioning-draft-directional-roots",
+    "commissioning-update-directional-roots",
+    "commissioning-source-directional-roots",
+    "commissioning-entries-directional-roots",
+    "commissioning-select-directional-roots",
+    "commissioning-start-directional-roots",
+    "commissioning-review-directional-roots",
+    "commissioning-change-directional-roots",
+    "commissioning-grant-directional-roots",
+    "commissioning-access-directional-roots",
+    "commissioning-recheck-directional-roots",
+    "commissioning-verification-directional-roots",
+    "commissioning-inspect-directional-roots",
+    "control-submit-directional-roots",
+    "commissioning-operation-directional-roots",
+];
+
+#[cfg(test)]
+pub(crate) const REQUIRED_CONTRACTS: usize =
+    HISTORICAL_CONTRACTS - RETIRED_CONTRACTS.len() + COMMISSIONING_CASES.len();
+
+fn contract_lineage(cases: &[Case]) -> AnyhowResult<()> {
+    const ORIGINAL: &str = "9cd8db5ecc735cd477954fa55863da53e68fc2f08e3f245880635d8ce1de9277";
+    let mut missing = BTreeSet::from(COMMISSIONING_CASES);
+    let mut original = BTreeMap::new();
+    for case in cases {
+        if missing.remove(case.id.as_str()) {
+            ensure!(
+                case.groups == ["CT007", "CT008"],
+                "Wrong wire obligations for {}",
+                case.id
+            );
+        } else {
+            ensure!(
+                original
+                    .insert(case.id.as_str(), (case.name, case.groups))
+                    .is_none(),
+                "Duplicate retained contract {}",
+                case.id
+            );
+        }
+    }
+    ensure!(
+        missing.is_empty(),
+        "Missing commissioning contracts {missing:?}"
+    );
+    for (id, name) in RETIRED_CONTRACTS {
+        ensure!(
+            original.insert(id, (name, &["CT007", "CT008"])).is_none(),
+            "Retired contract remains active: {id}"
+        );
+    }
+    let observed = hex::encode(Sha256::digest(serde_json::to_vec(&original)?));
+    ensure!(
+        original.len() == HISTORICAL_CONTRACTS && observed == ORIGINAL,
+        "Retained contract IDs, libtest names or rule memberships differ from contracts.rs at 3776c3fe: reconstructed {} entries, expected {HISTORICAL_CONTRACTS} ({ORIGINAL}), observed {observed}",
+        original.len()
+    );
+    Ok(())
+}
+
 /// Check the registered domain obligations independently from the libtest names.
 fn obligations(suite: Suite, cases: &[Case]) -> AnyhowResult<()> {
     let mut bindings = BTreeMap::new();
@@ -195,6 +282,7 @@ fn obligations(suite: Suite, cases: &[Case]) -> AnyhowResult<()> {
     let groups: BTreeSet<_> = bindings.keys().copied().collect();
     let required: &[&str] = match suite {
         Suite::Contracts => {
+            contract_lineage(cases)?;
             let independent: BTreeSet<_> = cases
                 .iter()
                 .filter(|case| case.groups.is_empty())
@@ -216,13 +304,26 @@ fn obligations(suite: Suite, cases: &[Case]) -> AnyhowResult<()> {
                 ("CT003", 5),
                 ("CT005", 5),
                 ("CT006", 10),
+                // Both groups contain the two retired routes' replacements and the reviewed
+                // workflow resources. Their explicit memberships are independently checked below.
                 ("CT007", 58),
                 ("CT008", 34),
             ] {
-                ensure!(
-                    bindings.get(rule).is_some_and(|ids| ids.len() == expected),
-                    "Unexpected number of wire tests for {rule}"
-                );
+                let members = bindings.get(rule).context("missing contract family")?;
+                if matches!(rule, "CT007" | "CT008") {
+                    let changed = BTreeSet::from(COMMISSIONING_CASES);
+                    ensure!(
+                        changed.is_subset(members)
+                            && members.difference(&changed).count() + RETIRED_CONTRACTS.len()
+                                == expected,
+                        "Endpoint migration or retained {rule} coverage mismatch"
+                    );
+                } else {
+                    ensure!(
+                        members.len() == expected,
+                        "Unexpected number of wire tests for {rule}"
+                    );
+                }
             }
             &[
                 "CT001", "CT002", "CT003", "CT005", "CT006", "CT007", "CT008",
@@ -636,7 +737,16 @@ pub(super) fn gate(
 }
 
 /// Select only the required programs for a standalone gate.
-pub(super) fn standalone(selected: Gate) -> AnyhowResult<()> {
+pub(super) fn standalone(selected: Gate, worktree: bool) -> AnyhowResult<()> {
+    let capture = if worktree {
+        ensure!(
+            matches!(selected, Gate::Schema | Gate::Config | Gate::Contracts),
+            "Unsupported worktree diagnostic"
+        );
+        Inputs::worktree
+    } else {
+        Inputs::capture
+    };
     let root = workspace_root()?;
     let target = env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from);
     let run = RunContext::install()?;
@@ -650,7 +760,14 @@ pub(super) fn standalone(selected: Gate) -> AnyhowResult<()> {
             inventory = checked(suite)?;
             Selection::Cases(suite, &inventory, None)
         };
-        let inputs = Inputs::capture(&root, &run)?;
+        let inputs = capture(&root, &run)?;
+        if let Origin::Worktree { removed } = &inputs.origin {
+            println!(
+                "Local preflight only, no release receipt. {} {}",
+                inputs.identity,
+                json!({"deleted":removed})
+            );
+        }
         let release = ReleaseSet::capture(
             &root,
             &scratch.capture("release")?,
@@ -662,10 +779,7 @@ pub(super) fn standalone(selected: Gate) -> AnyhowResult<()> {
         let dir = scratch.capture("registered")?;
         let report = gate(selected, &root, &dir, &release, &run)?;
         receipts::terminal(&dir.join("report.json"), &report)?;
-        ensure!(
-            Inputs::capture(&root, &run)? == inputs,
-            "Registered case inputs changed"
-        );
+        inputs.recheck(&root, &run)?;
         ensure!(
             Coverage::deserialize(&report["coverage"])? == Coverage::Complete
                 && report["remaining"] == json!([]),
@@ -812,7 +926,10 @@ mod tests {
 
     #[test]
     fn suite_inventory_preserves_behavior() -> AnyhowResult<()> {
-        let mut system = BTreeSet::new();
+        let mailbox =
+            crate::architecture::resource_policy::mailbox_cases(&crate::workspace_root()?)?;
+        let mut retained = BTreeSet::new();
+        let mut added = BTreeSet::new();
         for (suite, count) in [
             (Suite::Foundation, 55),
             (Suite::Lifecycle, 68),
@@ -820,12 +937,65 @@ mod tests {
             (Suite::Delivery, 52),
         ] {
             let rows = checked(suite)?;
-            assert_eq!(rows.len(), count);
-            system.extend(rows.iter().map(|row| (row.package, row.target, row.name)));
+            let mut original = 0;
+            for row in rows {
+                let coordinate = (row.package, row.target, row.name);
+                if suite == Suite::Foundation && mailbox.contains(&row.id) {
+                    assert!(added.insert(coordinate));
+                } else {
+                    original += 1;
+                    retained.insert(coordinate);
+                }
+            }
+            assert_eq!(original, count);
         }
-        assert_eq!(system.len(), 215);
-        assert_eq!(checked(Suite::Contracts)?.len(), 107);
+        assert_eq!(retained.len(), 215);
+        assert_eq!(added.len(), mailbox.len());
+        assert!(retained.is_disjoint(&added));
+        // Keep the prior non-migrated obligations intact and compare the migration by exact name.
+        let contracts = checked(Suite::Contracts)?;
+        let expected = BTreeSet::from(super::COMMISSIONING_CASES);
+        let migrated = contracts
+            .iter()
+            .filter_map(|case| {
+                expected
+                    .contains(case.id.as_str())
+                    .then_some(case.id.as_str())
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(migrated, expected);
+        assert_eq!(
+            contracts.len() - migrated.len() + super::RETIRED_CONTRACTS.len(),
+            super::HISTORICAL_CONTRACTS
+        );
         assert_eq!(checked(Suite::Schema)?.len(), 9);
+        Ok(())
+    }
+
+    #[test]
+    fn contract_lineage_rejects_same_size_substitution_and_swapped_obligations() -> AnyhowResult<()>
+    {
+        let mut contracts = super::registered(Suite::Contracts);
+        super::contract_lineage(&contracts)?;
+        let index = contracts
+            .iter()
+            .position(|case| case.groups == ["CT007"])
+            .ok_or_else(|| anyhow::anyhow!("No retained CT007 contract"))?;
+        let original =
+            std::mem::replace(&mut contracts[index].id, "substitute-wire-case".to_owned());
+        assert!(super::obligations(Suite::Contracts, &contracts).is_err());
+        contracts[index].id = original;
+        let other = contracts
+            .iter()
+            .position(|case| case.groups == ["CT008"])
+            .ok_or_else(|| anyhow::anyhow!("No retained CT008 contract"))?;
+        contracts[index].groups = &["CT008"];
+        contracts[other].groups = &["CT007"];
+        assert!(super::obligations(Suite::Contracts, &contracts).is_err());
+        contracts[index].groups = &["CT007"];
+        contracts[other].groups = &["CT008"];
+        contracts[index].name = contracts[other].name;
+        assert!(super::obligations(Suite::Contracts, &contracts).is_err());
         Ok(())
     }
 

@@ -49,6 +49,10 @@ mod tests;
 
 /// Per-command stdout and stderr are independently bounded, including during replay.
 pub(super) const LOG_BYTES: u64 = 64 * 1024 * 1024;
+/// Two subscribed lanes, each up to 250 * 1000 observed samples,
+/// plus bounded routing headers. Only the identified Mosquitto consumer
+/// can use this raw data pipe. Ordinary stdout and all stderr keep their caps.
+pub(super) const SUBSCRIBER_BYTES: u64 = 512 * 1024 * 1024;
 
 const SAMPLE_PERIOD: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_millis(250);
@@ -378,6 +382,35 @@ impl CommandSpec {
             anyhow::bail!("Incompatible private output mode")
         };
         self.limit = Output::Private(limit);
+        Ok(())
+    }
+
+    /// Register a dedicated data stream from a single owned container. This
+    /// does not grant additional logging to the gateway, relay or general tools.
+    pub(super) fn observe_telemetry(
+        &mut self,
+        container: &str,
+        expected: &[&str],
+    ) -> AnyhowResult<()> {
+        let args = self
+            .command
+            .get_args()
+            .map(|a| a.to_str().context("Invalid MQTT argument"))
+            .collect::<AnyhowResult<Vec<_>>>()?;
+        ensure!(
+            matches!(self.limit, Output::Logs(LOG_BYTES))
+                && Path::new(self.command.get_program())
+                    .file_name()
+                    .is_some_and(|n| n == "docker")
+                && container.len() == 64
+                && container.bytes().all(|b| b.is_ascii_hexdigit())
+                && matches!(args.as_slice(),["--host",socket,"exec",id,tail @ ..]
+               if socket.starts_with("unix:///") && *id==container && tail==expected
+               &&matches!(*tail,["mosquitto_sub","-h","127.0.0.1","-V","mqttv311","-i","ng-audit","-q","1","-t","v1/gateway/telemetry","-W",seconds,"-F","%j"]
+                    if seconds=="3300"||(seconds=="87000"&&self.timeout==Duration::from_secs(87_030)))),
+            "Only the original telemetry observer can retain this stream"
+        );
+        self.limit = Output::Telemetry;
         Ok(())
     }
 

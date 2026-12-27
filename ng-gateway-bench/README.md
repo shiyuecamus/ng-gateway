@@ -54,7 +54,7 @@ cargo run --release -p ng-gateway-bench --bin ng-gateway-bench -- \
   --scenario 8 \
   --api-base-url http://127.0.0.1:5678 \
   --api-username "$BENCH_USER" --api-password "$BENCH_PASSWORD" \
-  --control-point-id 17,81 --control-value-json true \
+  --control-target 1/7/17@1,2/9/81@3 --control-value-json true \
   --control-iterations 100 --control-timeout-ms 3000 \
   --control-observe-timeout-ms 10000 --control-poll-ms 100
 ```
@@ -67,14 +67,14 @@ cargo run --release -p ng-gateway-bench --bin ng-gateway-bench -- \
 
 | 参数 | 含义 | 缺省 |
 |---|---|---|
-| `--control-point-id` | 已持久配置的准确点位 ID，可重复或逗号分隔 | 必填 |
+| `--control-target` | 已核对的通道 ID/设备 ID/点位 ID@生效版本，可重复指定或逗号分隔 | 必填 |
 | `--control-value-json` | 本次测试的明确 JSON 值 | 必填 |
 | `--control-iterations` | 顺序执行的操作次数 | 100 |
 | `--control-timeout-ms` | 宿主单个操作的绝对执行预算 | 3000 |
 | `--control-observe-timeout-ms` | HTTP 登记与持久结果观察预算 | 10000 |
 | `--control-poll-ms` | 未终结操作的查询间隔 | 100 |
 
-API 使用现有 `/api/auth/login` 获取 Bearer token，`POST /api/point/write` 登记，`GET /api/control/operations/{operationId}` 查询。观察失败与协议失败分别展示；不得把 HTTP 200 或登记回执统计为现场执行成功。
+API 使用现有 `/api/auth/login` 获取 Bearer token，`POST /api/control/operations` 按目标、修订和幂等键登记写点请求，`GET /api/control/operations/{operationId}` 查询。观察失败与协议失败分别展示；不得把 HTTP 200 或登记回执统计为现场执行成功。
 
 ## 点位表生成
 

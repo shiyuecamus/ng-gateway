@@ -473,6 +473,12 @@ impl<T> Buffer<T> {
         })
     }
 
+    /// Remove values in place while keeping the entire original backing charged.
+    /// Remaining elements retain their relative order for binary search.
+    pub fn retain(&mut self, keep: impl FnMut(&T) -> bool) {
+        self.values.retain(keep);
+    }
+
     /// Invoke the factory only within admitted storage; never grow or retry it.
     pub fn try_push_with(&mut self, make: impl FnOnce() -> T) -> StdResult<()> {
         if self.values.len() >= self.limit {

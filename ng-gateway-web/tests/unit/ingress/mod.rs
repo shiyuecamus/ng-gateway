@@ -16,7 +16,7 @@ use ::actix_web::{
 use ::bytes::Bytes;
 use ::futures_util::stream as futures_util_stream;
 use ::reqwest::Client;
-use futures_util::Stream;
+use futures_util::{Stream, TryStreamExt};
 use ng_gateway_compression::Compression;
 use ng_gateway_runtime::{
     admission::ByteBudget,
@@ -40,7 +40,8 @@ mod query_tests;
 
 use super::*;
 use actix_web::{
-    dev::Payload,
+    body::MessageBody,
+    dev::{Decompress, Payload},
     error::PayloadError,
     http::{header, StatusCode},
     rt::{System, SystemRunner},
@@ -861,5 +862,105 @@ async fn standard_json_extractor_carries_its_exact_decoded_limit() -> Result<(),
             assert_eq!(echoed["sample"], "measured correctly");
         }
     }
+    Ok(())
+}
+
+/// Large materialized catalogues must either have a complete coded body
+/// or refuse before a successful response can escape.
+#[actix_web::rt::test(system = "OwnedSystem")]
+async fn prepared_json_charges_the_actual_window_and_refuses_before_headers(
+) -> Result<(), Box<dyn StdError>> {
+    let owner = test_owner()?;
+    let budget = owner.allocation_budget().clone();
+    let app = test::init_service(
+        App::new()
+            .app_data(owner.clone())
+            .wrap(middleware::from_fn(ingress::bind_output))
+            .wrap(middleware::from_fn(ingress::representation::prepare))
+            .wrap(middleware::Compress::default())
+            .wrap(middleware::from_fn(ingress::capture_arrival))
+            .route(
+                "/catalog",
+                web::get().to(|| async { WebResponse::ok("signal-xxxxx".repeat(10_100)) }),
+            ),
+    )
+    .await;
+    let original = budget.used_bytes();
+    let input = serde_json::to_vec(&WebResponse::ok("signal-xxxxx".repeat(10_100)))?;
+    let request = |coding: &str| {
+        TestRequest::get()
+            .uri("/catalog")
+            .insert_header((header::ACCEPT_ENCODING, coding))
+            .to_request()
+    };
+    // Leave less than the full native 22-bit stream ring but enough for the
+    // input-sized quality-3 encoder, issuance and final encoded allocation.
+    let held = budget
+        .reserve(budget.limit() - original - 6 * 1024 * 1024)
+        .ok_or("pressure")?;
+    let baseline = budget.used_bytes();
+    for (header_value, expected) in [
+        ("br", header::ContentEncoding::Brotli),
+        ("br;q=0.1, gzip;q=1", header::ContentEncoding::Gzip),
+        ("deflate", header::ContentEncoding::Deflate),
+        ("identity", header::ContentEncoding::Identity),
+    ] {
+        let answer = test::call_service(&app, request(header_value)).await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        if expected == header::ContentEncoding::Identity {
+            assert!(!answer.headers().contains_key(header::CONTENT_ENCODING));
+        } else {
+            assert_eq!(
+                answer.headers().get(header::CONTENT_ENCODING),
+                Some(&expected.to_header_value())
+            );
+            assert!(answer
+                .headers()
+                .get_all(header::VARY)
+                .any(|v| v.as_bytes().eq_ignore_ascii_case(b"accept-encoding")));
+        }
+        let data = answer
+            .into_body()
+            .try_into_bytes()
+            .map_err(|_| "a known JSON body was still streaming")?;
+        let alias = data.clone();
+        let stream = futures_util_stream::iter([Ok::<_, PayloadError>(data)]);
+        let mut decoder = Decompress::new(stream, expected).limit(input.len());
+        let mut output = Vec::new();
+        while let Some(bytes) = decoder.try_next().await? {
+            output.extend_from_slice(&bytes);
+        }
+        drop(decoder);
+        assert_eq!(output, input);
+        assert!(budget.used_bytes() > baseline);
+        drop(alias);
+        assert_eq!(budget.used_bytes(), baseline);
+    }
+    let tight = budget
+        .reserve(budget.limit() - baseline - 640 * 1024)
+        .ok_or("tight pressure")?;
+    assert!(Compression::Brotli.workspace_bytes(input.len())? > 640 * 1024);
+    let refused = test::try_call_service(&app, request("br")).await;
+    match refused {
+        Err(cause) => assert_eq!(
+            cause.as_response_error().status_code(),
+            StatusCode::TOO_MANY_REQUESTS
+        ),
+        Ok(response) => assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS),
+    }
+    drop(tight);
+    drop(held);
+    assert_eq!(budget.used_bytes(), original);
+    let response = test::call_service(&app, request("zstd")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get(header::CONTENT_ENCODING),
+        Some(&header::ContentEncoding::Zstd.to_header_value())
+    );
+    let coded = test::read_body(response).await;
+    assert!(!coded.is_empty());
+    drop(coded);
+    owner.stop().await?;
+    assert!(owner.is_retired());
     Ok(())
 }

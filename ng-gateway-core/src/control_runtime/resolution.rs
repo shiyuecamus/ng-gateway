@@ -1,5 +1,5 @@
 //! Closed native snapshot producers and their actual receiving/handoff owners.
-use super::{ActionSnapshot, ClientIntent, ControlJsonBytes, PointSnapshot};
+use super::{ActionSnapshot, ClientIntent, ControlJsonBytes, MethodSnapshot, PointSnapshot};
 use ng_gateway_domain::{
     error::{NGError, NGResult},
     json_bound::map_bound,
@@ -23,7 +23,7 @@ use std::{
     ops::Deref,
 };
 
-/// Only the three original native serializers may enter the funded byte writer.
+/// Only the closed native serializers may enter the funded byte writer.
 pub(super) enum ControlJson<'a> {
     /// Existing authenticated client intent, with its original field order.
     Client(&'a ClientIntent<'a>),
@@ -31,6 +31,8 @@ pub(super) enum ControlJson<'a> {
     Point(&'a PointSnapshot<'a>),
     /// Original ordered action parameter evidence.
     Action(&'a ActionSnapshot<'a>),
+    /// The approved signature and ordered typed Method inputs.
+    Method(&'a MethodSnapshot<'a>),
 }
 impl Serialize for ControlJson<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -38,6 +40,7 @@ impl Serialize for ControlJson<'_> {
             Self::Client(value) => value.serialize(serializer),
             Self::Point(value) => value.serialize(serializer),
             Self::Action(value) => value.serialize(serializer),
+            Self::Method(value) => value.serialize(serializer),
         }
     }
 }

@@ -1,13 +1,76 @@
-//! Exercise the independent v3 review with deliberately re-sealed input files.
+//! Exercise the independent v4 review with deliberately re-sealed input files.
 use super::{contract::Contract, digest, inspect, Layout, Receipt, Target};
 use crate::{
     verify::execution::{CommandSpec, RunContext},
     workspace_root,
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path, time::Duration};
 use tempfile::tempdir;
+
+/// Reconstruct the approved LP64 observation independently of the producer's
+/// Rust syntax tree and the evidence submitted by the claimant.
+fn layout_identity(review: &Contract) -> String {
+    let mut rows = Sha256::new();
+    for item in &review.structures {
+        rows.update(format!("{} {} {}", item.name, item.size, item.alignment));
+        for field in &item.fields {
+            rows.update(format!(" {}={}", field.name, field.offset));
+        }
+        rows.update(b"\n");
+    }
+    for (name, value) in &review.status {
+        rows.update(format!("{name} {value}\n"));
+    }
+    hex::encode(rows.finalize())
+}
+
+/// Keep the portable engineering fixture bound to the reviewed C names,
+/// declarations, offsets and callbacks, including the original library multiplicity.
+pub(in crate::verify) fn reviewed_receipt(
+    root: &Path,
+    events: &str,
+    libraries: Vec<String>,
+) -> AnyhowResult<Value> {
+    let target = Target::host()?;
+    let review = Contract::approved(target)?;
+    let mut digest_rows = Sha256::new();
+    let mut add = |role: &str, ty: &str| {
+        digest_rows.update(format!("{role} {}\n", ty.replace(char::is_whitespace, "")));
+    };
+    for (alias, kind) in &review.aliases {
+        add(alias, kind);
+    }
+    add(&review.entry.alias, &review.entry.pointer);
+    let mut callbacks = 0;
+    let mut members = 0;
+    for item in &review.structures {
+        for field in &item.fields {
+            add(&format!("{}.{}", item.name, field.name), &field.kind);
+            members += 1;
+            callbacks += usize::from(field.kind.contains("(*)"));
+        }
+    }
+    Ok(serde_json::to_value(Receipt {
+        target: target.triple().to_owned(),
+        reference_sha256: digest(
+            &root.join("ng-gateway-xtask/verification/architecture/native-abi-v4-lp64.json"),
+        )?,
+        structures: review.structures.len(),
+        field_offsets: members,
+        callback_fields: callbacks,
+        status_codes: review.status.len(),
+        entry_signature: review.entry.alias.clone(),
+        declarations_sha256: hex::encode(digest_rows.finalize()),
+        layout_sha256: layout_identity(&review),
+        header_sha256: digest(&root.join("ng-gateway-sdk/abi/ng_gateway_plugin_v4.h"))?,
+        rust_abi_sha256: digest(&root.join("ng-gateway-sdk/src/ffi/abi.rs"))?,
+        cargo_events_sha256: events.to_owned(),
+        libraries_sha256: libraries,
+    })?)
+}
 
 /// Simulate a claimant able to update both source hashes and the declaration
 /// digest. Only the separately reviewed LP64 data supplies the expected ABI.
@@ -15,7 +78,7 @@ fn submitted(root: &Path, header: &str, rust: &str, target: &str) -> AnyhowResul
     let sdk = root.join("ng-gateway-sdk");
     fs::create_dir_all(sdk.join("abi"))?;
     fs::create_dir_all(sdk.join("src/ffi"))?;
-    let c = sdk.join("abi/ng_gateway_plugin_v3.h");
+    let c = sdk.join("abi/ng_gateway_plugin_v4.h");
     let rs = sdk.join("src/ffi/abi.rs");
     fs::write(&c, header)?;
     fs::write(&rs, rust)?;
@@ -24,15 +87,15 @@ fn submitted(root: &Path, header: &str, rust: &str, target: &str) -> AnyhowResul
         target: target.to_owned(),
         reference_sha256: digest(
             &workspace_root()?
-                .join("ng-gateway-xtask/verification/architecture/native-abi-v3-lp64.json"),
+                .join("ng-gateway-xtask/verification/architecture/native-abi-v4-lp64.json"),
         )?,
         structures: layout.fields.len(),
         field_offsets: layout.fields.values().map(Vec::len).sum(),
         callback_fields: layout.callbacks.len(),
         status_codes: layout.codes.len(),
-        entry_signature: "NgPluginEntryV3".into(),
+        entry_signature: "NgPluginEntryV4".into(),
         declarations_sha256: layout.declarations_sha256()?,
-        layout_sha256: "b232f7c7f65cec0ca91d16097a862dfc4d3aba0c6ec1eb1a9fa80a79e2652c19".into(),
+        layout_sha256: layout_identity(&Contract::approved(Target::host()?)?),
         header_sha256: digest(&c)?,
         rust_abi_sha256: digest(&rs)?,
         cargo_events_sha256: "e".repeat(64),
@@ -51,13 +114,13 @@ fn submitted(root: &Path, header: &str, rust: &str, target: &str) -> AnyhowResul
 fn source_identity_and_approved_layout_are_independent() -> AnyhowResult<()> {
     let root = workspace_root()?;
     let sdk = root.join("ng-gateway-sdk");
-    let header = fs::read_to_string(sdk.join("abi/ng_gateway_plugin_v3.h"))?;
+    let header = fs::read_to_string(sdk.join("abi/ng_gateway_plugin_v4.h"))?;
     let rust = fs::read_to_string(sdk.join("src/ffi/abi.rs"))?;
     let private = tempdir()?;
     let directory = private.path();
     let target = Target::host()?.triple();
     let before =
-        digest(&root.join("ng-gateway-xtask/verification/architecture/native-abi-v3-lp64.json"))?;
+        digest(&root.join("ng-gateway-xtask/verification/architecture/native-abi-v4-lp64.json"))?;
     submitted(directory, &header, &rust, target)?;
     let comment = format!("/* Metadata change */\n{header}");
     assert_ne!(Sha256::digest(&header), Sha256::digest(&comment));
@@ -116,7 +179,7 @@ fn source_identity_and_approved_layout_are_independent() -> AnyhowResult<()> {
         .is_err_and(|e| e.to_string().contains("target differs")));
     assert_eq!(
         before,
-        digest(&root.join("ng-gateway-xtask/verification/architecture/native-abi-v3-lp64.json"))?
+        digest(&root.join("ng-gateway-xtask/verification/architecture/native-abi-v4-lp64.json"))?
     );
     Ok(())
 }
@@ -125,7 +188,7 @@ fn source_identity_and_approved_layout_are_independent() -> AnyhowResult<()> {
 fn c11_type_assertions_fail_even_before_the_measurement_runs() -> AnyhowResult<()> {
     let root = workspace_root()?;
     let sdk = root.join("ng-gateway-sdk");
-    let header = fs::read_to_string(sdk.join("abi/ng_gateway_plugin_v3.h"))?;
+    let header = fs::read_to_string(sdk.join("abi/ng_gateway_plugin_v4.h"))?;
     let layout = Layout::parse(&fs::read_to_string(sdk.join("src/ffi/abi.rs"))?)?;
     let scratch = tempdir()?;
     let work = scratch.path().canonicalize()?;
@@ -144,7 +207,7 @@ fn c11_type_assertions_fail_even_before_the_measurement_runs() -> AnyhowResult<(
             "NgControlBindingReceiver.diagnostic",
         ),
     ] {
-        fs::write(work.join("ng_gateway_plugin_v3.h"), change)?;
+        fs::write(work.join("ng_gateway_plugin_v4.h"), change)?;
         let mut command = CommandSpec::tool("cc", &work, Duration::from_secs(30))?;
         command.inherit(&["HOME", "SDKROOT"]);
         command

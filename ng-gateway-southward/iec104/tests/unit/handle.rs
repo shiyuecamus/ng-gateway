@@ -1,13 +1,18 @@
 //! Real request preparation uses protocol units and the configured operator-value mapping.
+use super::mapping::Mapping;
 use crate::{
     handle::Iec104Handle,
     types::{
-        ControlMode, Iec104Channel, Iec104ChannelConfig, Iec104Device, Iec104Parameter, Iec104Point,
+        CommandTarget, Iec104Channel, Iec104ChannelConfig, Iec104Device, Iec104Parameter,
+        Iec104Point, Monitoring,
     },
 };
-use dashmap::DashMap;
-use ng_gateway_models::value::{data_type::DataType, NGValue};
+use ng_gateway_models::{
+    commissioning::binding::ControlMode,
+    value::{data_type::DataType, NGValue},
+};
 use ng_gateway_sdk::{
+    admission::ByteBudget,
     error::DriverError,
     ingress::{
         IngressError, IngressGeneration, IngressReceipt, IngressWork, PointPatch, SampleIngress,
@@ -26,7 +31,16 @@ use ng_proto_iec104::{
     asdu::{Address, TypeId},
     command::{Message, Value},
 };
-use std::{error::Error, sync::Arc, time::Instant};
+use std::{collections::HashMap, error::Error, sync::Arc, time::Instant};
+
+/// This fixture deliberately reads a different IOA than the command object.
+fn direct(type_id: u8) -> CommandTarget {
+    CommandTarget {
+        ioa: Address::from([7, 0, 1]),
+        type_id,
+        control_mode: ControlMode::Direct,
+    }
+}
 
 /// Configuration never infers SBO from a numeric value or silently accepts an unknown mode.
 #[test]
@@ -139,7 +153,12 @@ impl Iec104Handle {
                 config,
             }),
             Arc::new(InactiveIngress),
-            Arc::new(DashMap::new()),
+            Mapping::build(
+                &[],
+                &HashMap::new(),
+                &ByteBudget::try_new(65536).expect("test budget"),
+            )
+            .expect("empty test mapping"),
         )
     }
 }
@@ -175,9 +194,11 @@ fn point_commands_inverse_transform_normalized_units_without_clamping() -> Resul
             transform_offset: Some(10.0),
             ..Transform::default()
         },
-        ioa: Address::from([7, 0, 1]),
-        type_id: 9,
-        control_mode: Default::default(),
+        read: Some(Monitoring {
+            ioa: Address::from([17, 0, 2]),
+            type_id: 9,
+        }),
+        write: Some(direct(48)),
     };
     let wire_value = ValueCodec::logical_to_wire_value(
         &NGValue::Float64(11.0),
@@ -246,12 +267,14 @@ fn categorical_commands_deny_rounding_and_preserve_every_bitstring_bit(
         min_value: None,
         max_value: None,
         transform: Transform::default(),
-        ioa: Address::from([7, 0, 1]),
-        type_id: 3,
-        control_mode: Default::default(),
+        read: Some(Monitoring {
+            ioa: Address::from([17, 0, 2]),
+            type_id: 3,
+        }),
+        write: Some(direct(46)),
     };
-    for type_id in [3, 5] {
-        point.type_id = type_id;
+    for type_id in [46, 47] {
+        point.write = Some(direct(type_id));
         for value in [0.0, 1.3, 2.3, 3.0, 4.0, f64::NAN, f64::INFINITY] {
             assert!(handle
                 .prepare_point_command(&device, &point, &NGValue::Float64(value))
@@ -260,7 +283,7 @@ fn categorical_commands_deny_rounding_and_preserve_every_bitstring_bit(
         let command = handle.prepare_point_command(&device, &point, &NGValue::Float64(2.0))?;
         assert_eq!(command.raw.as_ref(), &[7, 0, 1, 2]);
     }
-    point.type_id = 7;
+    point.write = Some(direct(51));
     point.data_type = DataType::UInt32;
     let command = handle.prepare_point_command(&device, &point, &NGValue::UInt32(u32::MAX))?;
     assert_eq!(command.raw.as_ref(), &[7, 0, 1, 0xff, 0xff, 0xff, 0xff]);
@@ -310,12 +333,14 @@ fn core_inverse_mapping_cannot_round_a_fraction_into_another_command() -> Result
             transform_offset: Some(10.0),
             ..Transform::default()
         },
-        ioa: Address::from([7, 0, 1]),
-        type_id: 3,
-        control_mode: Default::default(),
+        read: Some(Monitoring {
+            ioa: Address::from([17, 0, 2]),
+            type_id: 3,
+        }),
+        write: Some(direct(46)),
     };
-    for type_id in [1, 3, 5, 7, 11] {
-        point.type_id = type_id;
+    for type_id in [45, 46, 47, 51, 49] {
+        point.write = Some(direct(type_id));
         let wire = ValueCodec::logical_to_wire_value(
             &NGValue::Float64(12.6),
             point.logical_data_type(),
@@ -329,7 +354,7 @@ fn core_inverse_mapping_cannot_round_a_fraction_into_another_command() -> Result
             "Type {type_id} must not round a fractional inverse into a physical command: {wire:?}"
         );
     }
-    point.type_id = 3;
+    point.write = Some(direct(46));
     let wire = ValueCodec::logical_to_wire_value(
         &NGValue::Float64(14.0),
         point.logical_data_type(),
@@ -343,7 +368,7 @@ fn core_inverse_mapping_cannot_round_a_fraction_into_another_command() -> Result
             .as_ref(),
         &[7, 0, 1, 2]
     );
-    point.type_id = 9;
+    point.write = Some(direct(48));
     let wire = ValueCodec::logical_to_wire_value(
         &NGValue::Float64(11.0),
         point.logical_data_type(),
@@ -357,7 +382,7 @@ fn core_inverse_mapping_cannot_round_a_fraction_into_another_command() -> Result
             .as_ref(),
         &[7, 0, 1, 0, 0x40, 0]
     );
-    point.type_id = 13;
+    point.write = Some(direct(50));
     let wire = ValueCodec::logical_to_wire_value(
         &NGValue::Float64(12.6),
         point.logical_data_type(),
@@ -378,7 +403,7 @@ fn core_inverse_mapping_cannot_round_a_fraction_into_another_command() -> Result
         min_value: None,
         max_value: None,
         transform: point.transform,
-        ioa: point.ioa,
+        ioa: Address::from([7, 0, 1]),
         type_id: 46,
         control_mode: Default::default(),
     };

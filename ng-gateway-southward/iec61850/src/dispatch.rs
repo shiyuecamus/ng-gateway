@@ -24,6 +24,7 @@ use ng_gateway_sdk::{
     control::{ControlBindingRequest, ControlContext, ControlOutcome},
     error::{DriverError, DriverResult},
     southward::{
+        commissioning,
         concurrency::CollectorConcurrencyProfile,
         model::SouthwardInitContext,
         preparation::{Context, Resources},
@@ -53,6 +54,16 @@ pub enum Handle {
 
 #[async_trait::async_trait]
 impl SouthwardHandle for Handle {
+    fn prepare_observation(
+        &self,
+        scope: commissioning::ObservationScope,
+    ) -> DriverResult<Arc<dyn commissioning::Session>> {
+        match self {
+            Self::Mms(handle) => handle.prepare_observation(scope),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::Goose(handle) => handle.prepare_observation(scope),
+        }
+    }
     fn resolve_control_binding(
         &self,
         authority: PhysicalAuthorityId,
@@ -252,6 +263,18 @@ impl Connector for IecConnector {
                 })
             }
         }
+    }
+    fn commissioning_features() -> commissioning::Features {
+        commissioning::Features::OBSERVE
+            .with(commissioning::Features::CONNECT)
+            .with(commissioning::Features::SERVICES)
+            .with(commissioning::Features::MMS)
+    }
+    fn prepare_isolated(
+        target: commissioning::IsolatedTarget,
+        context: &commissioning::Context,
+    ) -> DriverResult<Arc<dyn commissioning::Session>> {
+        crate::commissioning::Association::prepare(target, context)
     }
     fn driver_capabilities() -> &'static [Definition] {
         query::DEFINITIONS

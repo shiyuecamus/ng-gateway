@@ -11,6 +11,7 @@ use crate::{
         NativeObject, NativeOperation, OperationCallbacks, OperationInput, OperationOutcome,
     },
     plugin_identity::resident::{ResidentImage, RuntimeGrant},
+    revocation::RevocationProvider,
     southward_instance::{SouthwardServices, SouthwardTopology},
     southward_material::{MaterialRequest, MaterialServices},
     wire,
@@ -24,14 +25,18 @@ use ng_gateway_sdk::{
     ffi::{
         abi::{
             NgByteSlice, NgDriverModelIdentity, NgFactoryBootstrap, NgFactoryHandle,
-            NgFactoryResult, NgNativeObject, NgOperationKey, NG_FACTORY_DEBUG,
+            NgFactoryResult, NgNativeObject, NgOperationKey, NG_FACTORY_COMMISSIONING_COMMAND,
+            NG_FACTORY_COMMISSIONING_SESSION, NG_FACTORY_DEBUG, NG_OBJECT_COMMISSIONING_SESSION,
             NG_OBJECT_DRIVER_ACTION, NG_OBJECT_DRIVER_CHANNEL, NG_OBJECT_DRIVER_DEVICE,
-            NG_OBJECT_DRIVER_POINT, NG_OBJECT_PREPARED_MATERIAL, NG_STATUS_INVALID_BUFFER,
-            NG_STATUS_NATIVE_IO, NG_STATUS_OK, NG_STATUS_RESOURCE_LIMIT,
+            NG_OBJECT_DRIVER_POINT, NG_OBJECT_PREPARED_MATERIAL, NG_OBJECT_SOUTHWARD_INSTANCE,
+            NG_STATUS_INVALID_BUFFER, NG_STATUS_NATIVE_IO, NG_STATUS_OK, NG_STATUS_RESOURCE_LIMIT,
         },
         northward_instance::NorthwardIdentity,
     },
-    southward::model::{ActionModel, ChannelModel, DeviceModel, PointModel},
+    southward::{
+        commissioning::{Command, Features, Setup},
+        model::{ActionModel, ChannelModel, DeviceModel, PointModel},
+    },
 };
 use serde_json::Value;
 use std::{
@@ -40,6 +45,7 @@ use std::{
     num::NonZeroU64,
     ptr::{self, NonNull},
     sync::Arc,
+    time::Instant,
 };
 use thiserror::Error;
 
@@ -81,6 +87,27 @@ pub enum DriverConfiguration<'a> {
     Action(&'a ActionModel),
 }
 
+/// Only the first call can accept a production object. Further calls require
+/// the specific opaque session returned by its own verified factory.
+pub enum CommissioningCall<'a> {
+    /// Create a dormant session. The installed instance is mandatory for live observation.
+    Prepare {
+        /// Authorized target and limits.
+        setup: &'a Setup,
+        /// Original driver for passive use, absent for an isolated target.
+        installed: Option<Shared<NativeObject>>,
+        /// Retained floor owner. Only a synchronous comparison may cross this boundary.
+        revocations: Option<Shared<RevocationProvider>>,
+    },
+    /// A previously accepted, generation-scoped command.
+    Execute {
+        /// Same-image opaque engineering session.
+        session: Shared<NativeObject>,
+        /// No direct native service or byte-oriented operation is allowed.
+        command: &'a Command,
+    },
+}
+
 /// Unique responsibility to release a factory through its creating image.
 pub struct NativeFactory {
     raw: Option<NonNull<c_void>>,
@@ -91,6 +118,7 @@ pub struct NativeFactory {
     convert_driver_model: Option<Convert>,
     image: Arc<ResidentImage>,
     original: ByteBudget,
+    models: ByteBudget,
     operations: OperationCallbacks,
     kind: PluginKind,
 }
@@ -101,6 +129,87 @@ unsafe impl Send for NativeFactory {}
 unsafe impl Sync for NativeFactory {}
 
 impl NativeFactory {
+    /// Query the installed image's exact capabilities without establishing a protocol connection.
+    pub fn commissioning_features(&self) -> Result<Features, FactoryError> {
+        let api = self
+            .operations
+            .commissioning
+            .ok_or(FactoryError::InvalidOutput)?;
+        let raw = self.raw.ok_or(FactoryError::InvalidOutput)?;
+        let mut flags = 0;
+        // SAFETY: The verified same-image factory is still retained and flags is an exclusive local output.
+        let status = unsafe { (api.features)(raw.as_ptr(), &mut flags) };
+        if status != NG_STATUS_OK {
+            return Err(FactoryError::Status(status));
+        }
+        Features::try_from(flags).map_err(|_| FactoryError::InvalidOutput)
+    }
+
+    /// Retain the exact operand, authorized budget and deadline through the terminal receipt.
+    pub fn start_commissioning(
+        &self,
+        key: NgOperationKey,
+        call: CommissioningCall<'_>,
+        deadline: Instant,
+        receiving: &ByteBudget,
+        max_response_bytes: usize,
+    ) -> Result<NativeOperation, FactoryError> {
+        if self.kind != PluginKind::Southward
+            || self.operations.commissioning.is_none()
+            || key.generation == 0
+            || key.id == 0
+            || deadline <= Instant::now()
+            || !(256..=4 * 1024 * 1024).contains(&max_response_bytes)
+        {
+            return Err(FactoryError::Status(NG_STATUS_INVALID_BUFFER));
+        }
+        let (opcode, operand, bytes, revocations) = match call {
+            CommissioningCall::Prepare {
+                setup,
+                installed,
+                revocations,
+            } => {
+                if matches!(setup, Setup::Live(_)) != installed.is_some()
+                    || installed.is_some() && revocations.is_some()
+                    || installed.as_ref().is_some_and(|object| {
+                        !object.is_driver_model_of(&self.image, NG_OBJECT_SOUTHWARD_INSTANCE)
+                    })
+                {
+                    return Err(FactoryError::Status(NG_STATUS_INVALID_BUFFER));
+                }
+                (
+                    NG_FACTORY_COMMISSIONING_SESSION,
+                    installed,
+                    wire::bounded_json(receiving, 262144, setup),
+                    revocations,
+                )
+            }
+            CommissioningCall::Execute { session, command } => {
+                if !session.is_driver_model_of(&self.image, NG_OBJECT_COMMISSIONING_SESSION) {
+                    return Err(FactoryError::Status(NG_STATUS_INVALID_BUFFER));
+                }
+                (
+                    NG_FACTORY_COMMISSIONING_COMMAND,
+                    Some(session),
+                    wire::bounded_json(receiving, 262144, command),
+                    None,
+                )
+            }
+        };
+        self.start_operation(
+            key,
+            OperationInput::Commissioning {
+                opcode,
+                revocations,
+                operand,
+                bytes: bytes.map_err(FactoryError::Io)?,
+                deadline,
+                max_response_bytes,
+                receiving: HostBudgetProvider::new(receiving).map_err(FactoryError::Io)?,
+            },
+        )
+    }
+
     /// Invoke only verified factory operations from this admitted resident image.
     pub fn create(
         grant: RuntimeGrant<'_>,
@@ -129,7 +238,9 @@ impl NativeFactory {
             os_error: 0,
             reserved: 0,
         };
+        let model_budget = HostBudgetProvider::new(grant.models).map_err(FactoryError::Io)?;
         let bootstrap = NgFactoryBootstrap {
+            model_budget: model_budget.callbacks(),
             budget: budget.callbacks(),
             installation_root: {
                 let root = grant.installation_root.as_os_str().as_encoded_bytes();
@@ -146,6 +257,9 @@ impl NativeFactory {
         // SAFETY: Both functions were verified in the retained image. The output
         // is exclusively owned and the host budget remains available for retention.
         let status = unsafe { (callbacks.create)(bootstrap, &mut output) };
+        // Retained models can outlive their creating factory and still own
+        // credit in the delegated account until the last object is released.
+        model_budget.retire_on_last_reference();
         let raw = NonNull::new(output.handle);
         if output.reserved != 0 || (status != NG_STATUS_OK && raw.is_some()) {
             return Err(FactoryError::InvalidOutput);
@@ -160,6 +274,7 @@ impl NativeFactory {
                 convert_driver_model: callbacks.convert_driver_model,
                 image,
                 original,
+                models: grant.models.clone(),
                 operations: callbacks.operations,
                 kind,
             }),
@@ -186,7 +301,7 @@ impl NativeFactory {
         model: &NativeObject,
         identity: NgDriverModelIdentity,
         maximum: usize,
-    ) -> Result<DriverProperties, FactoryError> {
+    ) -> Result<Shared<DriverProperties>, FactoryError> {
         if !matches!(
             model.kind(),
             NG_OBJECT_DRIVER_CHANNEL
@@ -204,7 +319,7 @@ impl NativeFactory {
         // SAFETY: Both opaque objects and the already verified projection function belong to this image.
         unsafe {
             DriverProperties::read(
-                &self.original,
+                &self.models,
                 project,
                 factory.as_ptr(),
                 model.borrow(),
@@ -303,7 +418,7 @@ impl NativeFactory {
                 .ok_or(FactoryError::InvalidOutput)?,
             release: self.operations.release_object,
             image: &self.image,
-            original: &self.original,
+            original: &self.models,
         };
         // SAFETY: The retained verified factory and its callbacks all belong to one resident image.
         unsafe { converter.execute(model) }
@@ -337,10 +452,20 @@ impl NativeFactory {
         input: OperationInput,
     ) -> Result<NativeOperation, FactoryError> {
         let raw = self.raw.ok_or(FactoryError::InvalidOutput)?;
+        // The factory lives as long as its image. A directory, passive page
+        // or temporary MMS session has a separate, short-lived task owner.
+        let task;
+        let original = match &input {
+            OperationInput::Commissioning { receiving, .. } => {
+                task = receiving.original();
+                &task
+            }
+            _ => &self.original,
+        };
         NativeOperation::start(
             Arc::clone(&self.image),
             self.operations,
-            &self.original,
+            original,
             raw,
             key,
             input,

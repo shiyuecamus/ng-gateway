@@ -9,7 +9,7 @@ use super::{
 use mpsc::{error::TryRecvError, Receiver as MpscReceiver};
 use ng_gateway_runtime::admission::{native::NativeJoinScope, ByteBudget, ByteLease};
 use ng_gateway_sdk::{
-    delivery::{DeliveryCompletion, DeliveryConfirmation, DeliveryError},
+    delivery::{output::Output, DeliveryCompletion, DeliveryConfirmation, DeliveryError},
     error::{NorthwardError, NorthwardResult},
     supervision::protocol::{ReconnectHandle, SessionContext},
 };
@@ -19,7 +19,7 @@ use rdkafka::{
     error::{KafkaError, RDKafkaErrorCode},
     message::{Header, OwnedHeaders},
     producer::{BaseProducer, BaseRecord, DeliveryResult, Producer, ProducerContext, PurgeConfig},
-    ClientConfig, Message,
+    ClientConfig, Message, Offset,
 };
 use std::{
     collections::HashMap,
@@ -172,6 +172,7 @@ struct PendingDelivery {
 
 struct DeliveryReport {
     token: usize,
+    position: Option<(i32, i64)>,
     error: Option<KafkaError>,
 }
 
@@ -219,6 +220,10 @@ impl ProducerContext for DeliveryContext {
         }
         reports.ready.push(DeliveryReport {
             token,
+            position: result
+                .as_ref()
+                .ok()
+                .map(|message| (message.partition(), message.offset())),
             error: result.as_ref().err().map(|(error, _)| error.clone()),
         });
         if let (Some(observe), Ok(message)) = (self.observe_ack.get(), result) {
@@ -343,6 +348,20 @@ impl NativeProducer {
                 incomplete = true;
                 continue;
             };
+            if let (Some(log), Some((partition, offset))) = (&completion.observer, report.position)
+            {
+                match Offset::from_raw(offset) {
+                    Offset::Offset(n) if n >= 0 => log.retain(Output::Kafka {
+                        partition,
+                        offset: Some(n),
+                    }),
+                    Offset::Invalid => log.retain(Output::Kafka {
+                        partition,
+                        offset: None,
+                    }),
+                    _ => log.mark_gap(),
+                }
+            }
             let outcome = match report.error {
                 None => Ok(DeliveryConfirmation::BrokerAcknowledged),
                 Some(error) => {

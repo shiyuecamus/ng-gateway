@@ -5,8 +5,8 @@ use crate::{
     request_input_fixture,
 };
 use ng_gateway_domain::{
-    authentication::ChannelCreationGrant,
     domain::auth_session::SessionIssue,
+    domain::commissioning::Authority as EditAuthority,
     enums::common::{EntityType, Operation, Status},
     error::NGResult,
     lifecycle::installation::DatabaseOpen,
@@ -32,10 +32,10 @@ use tokio::{
 const AUTHORITY_DB: &str = "authority.db";
 
 /// Issue a real session in the configuration fixture's database and evaluate its installed policy.
-pub(crate) async fn channel_creation_grant(
+pub(crate) async fn configuration_authority(
     store: &dyn AuthenticationStore,
     status: Status,
-) -> Result<ChannelCreationGrant, Box<dyn Error>> {
+) -> Result<EditAuthority, Box<dyn Error>> {
     let settings = Authentication::default();
     let limits = AuthenticationWriteLimits {
         deadline: None,
@@ -112,7 +112,17 @@ pub(crate) async fn channel_creation_grant(
         principal.credential_generation,
         &required,
     )?;
-    Ok(ChannelCreationGrant::granted(&principal, decision)?)
+    if !decision.allowed
+        || principal.bootstrap_required
+        || decision.credential_generation != principal.credential_generation
+    {
+        return Err("unverified test principal".into());
+    }
+    Ok(EditAuthority {
+        session: ng_gateway_domain::authentication::SessionProof::try_from(&principal)?,
+        policy_revision: decision.policy_revision,
+        deadline: None,
+    })
 }
 
 pub(crate) struct Fixture {

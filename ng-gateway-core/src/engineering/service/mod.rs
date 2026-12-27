@@ -30,9 +30,9 @@ use ng_gateway_domain::{
     },
     domain::{
         engineering::{
-            AssetInfo, AssetPreview, AssetSource, BrowsePage, BrowseRequest, CaptureRequest,
-            ComparisonPage, ComparisonRequest, EngineeringOriginal, EngineeringStatus,
-            MappingPreview, MappingRequest,
+            AssetInfo, AssetPreview, AssetSource, BrowsePage, BrowseRequest, ComparisonPage,
+            ComparisonRequest, EngineeringOriginal, EngineeringStatus, MappingPreview,
+            MappingRequest,
         },
         engineering_goose::{SourcePlan, SourceRequest},
         engineering_publication::{
@@ -46,10 +46,9 @@ use ng_gateway_domain::{
     },
     error::{auth::AuthError, engineering::EngineeringError, NGError, NGResult},
     ports::{
-        capability::{Capabilities, CapabilityBinding},
         engineering::{Engineering, EngineeringBodyReservation, EngineeringOutput},
         engineering_publication::{
-            AssetCommit, CaptureCommitFence, CaptureWrite, CaptureWriteRuntime,
+            AssetCommit, CaptureBinding, CaptureCommitFence, CaptureWrite, CaptureWriteRuntime,
             EngineeringAssetReader, EngineeringCaptureStore,
         },
     },
@@ -91,7 +90,7 @@ use std::{
     mem,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex as StdMutex, OnceLock, Weak,
+        Arc, Mutex as StdMutex, Weak,
     },
     time::{Duration, Instant as TimeInstant, SystemTime},
 };
@@ -363,11 +362,6 @@ enum Work {
     Comparison(ComparisonRequest),
     /// Both actual source roles and every complete type are required before returning a plan.
     GooseSource(SourceRequest),
-    Capture {
-        request: CaptureRequest,
-        principal: AuthenticatedPrincipal,
-        capabilities: Arc<dyn Capabilities>,
-    },
     /// Select servers from one digest-bound immutable graph.
     Preview {
         digest: AssetDigest,
@@ -406,14 +400,14 @@ enum Work {
 }
 
 struct SourceCommit<'a> {
-    binding: Option<Arc<dyn CapabilityBinding>>,
+    binding: Option<Arc<dyn CaptureBinding>>,
     principal: &'a AuthenticatedPrincipal,
     policy_revision: i64,
 }
 
 struct AssetCommitRuntime<'a> {
     service: &'a EngineeringService,
-    binding: Option<Arc<dyn CapabilityBinding>>,
+    binding: Option<Arc<dyn CaptureBinding>>,
     cancelled: &'a CancellationToken,
     deadline: Instant,
 }
@@ -485,8 +479,6 @@ pub struct EngineeringService {
     /// Immutable asset reads use the same installed repository as capture writes.
     asset_reader: Arc<dyn EngineeringAssetReader>,
     capture_store: Arc<dyn EngineeringCaptureStore>,
-    /// Actual runtime-bound observation port is installed once after southward ownership exists.
-    capabilities: OnceLock<Arc<dyn Capabilities>>,
     /// Import authorization is available independently of the optional live discovery port.
     authentication: Arc<dyn AuthenticationAuthority>,
     /// Full startup resource policy.
@@ -627,7 +619,6 @@ impl EngineeringService {
             original,
             asset_reader,
             capture_store,
-            capabilities: OnceLock::new(),
             authentication,
             jobs: EngineeringJobQuota::new(settings.max_jobs, &quota),
             quota,
@@ -758,12 +749,6 @@ impl EngineeringService {
         })
     }
 
-    pub(crate) fn bind_capabilities(&self, capabilities: Arc<dyn Capabilities>) -> NGResult<()> {
-        self.capabilities.set(capabilities).map_err(|_| {
-            NGError::InvalidStateError("engineering observation port is already installed".into())
-        })
-    }
-
     /// Keep the recovery witness available even when the native boot probe failed.
     pub(crate) fn validator_quota_snapshot(&self) -> EngineeringValidatorQuotaSnapshot {
         let counts = self.quota.snapshot();
@@ -810,6 +795,83 @@ impl EngineeringService {
         Ok(decision)
     }
 
+    /// Runs under the issuing commissioning worker. Its registry owns both session and cancellation
+    /// through storage. Blocking parsing uses this service's ordinary joined admission.
+    pub(crate) async fn capture_isolated<R>(
+        &self,
+        request: capture::Acquisition<R>,
+    ) -> NGResult<AssetInfo>
+    where
+        R: capture::Reader + CaptureBinding + 'static,
+    {
+        let capture::Acquisition {
+            origin,
+            domains,
+            reader,
+            principal,
+            policy_revision,
+            deadline,
+            cancelled,
+        } = request;
+        let deadline = Instant::from_std(deadline);
+        self.check(&cancelled, deadline)?;
+        reader.check_runtime()?;
+        let mut job = Job::admit(&self.jobs, None)?;
+        let reservation = self.reserve_model(self.settings.max_model_bytes)?;
+        let _declarations_admission = self.reserve_page()?;
+        let declarations = match origin {
+            capture::Origin::Draft { .. } => CapturedDeclarations::Unrecorded {},
+            capture::Origin::Installed {
+                channel_id,
+                revision,
+            } => {
+                let current = self
+                    .capture_store
+                    .capture_declarations(channel_id, revision, self.settings.max_browse_bytes)
+                    .await?;
+                self.verify_capture_documents(&mut job, &current, &cancelled, deadline)
+                    .await?;
+                current
+            }
+        };
+        let capture = capture::capture(
+            reader.as_ref(),
+            CaptureJob {
+                origin,
+                domains,
+                declarations,
+            },
+            self.settings.max_input_bytes,
+        )
+        .await?;
+        self.check(&cancelled, deadline)?;
+        reader.check_runtime()?;
+        self.verify_capture_documents(&mut job, &capture.declarations, &cancelled, deadline)
+            .await?;
+        let limits = self.limits();
+        let (source, reservation) = job
+            .blocking(&self.runtime, &self.original, reservation, move |_| {
+                Source::parse_mms(capture.original, capture.metadata, limits)
+            })
+            .await?;
+        let (source, model) = self.compile(&mut job, source?, reservation).await?;
+        let decision = time::timeout_at(deadline, self.authorize_import(&principal))
+            .await
+            .map_err(|_| EngineeringError::Deadline)??;
+        if decision.policy_revision != policy_revision {
+            return Err(AuthError::Forbidden.into());
+        }
+        let evidence = SourceCommit {
+            binding: Some(reader),
+            principal: &principal,
+            policy_revision,
+        };
+        let info = self
+            .persist(&mut job, source, &cancelled, deadline, evidence)
+            .await?;
+        self.cache_graph(&info, model)?;
+        Ok(info)
+    }
     /// Publication observers share offline job ownership and cannot detach compilation.
     pub(crate) async fn prepare_publication(
         &self,
@@ -841,17 +903,108 @@ impl EngineeringService {
         })
     }
 
-    /// Current-contract reads retain page admission through their encoded HTTP body.
-    pub(crate) async fn current_contract(
+    /// Read an authenticated, normalized proposal without opening an MMS association or
+    /// depending on driver availability. Both the parse and outbound body have bounded owners.
+    pub(crate) async fn open_worksheet(
         &self,
-        channel_id: i32,
-    ) -> NGResult<EngineeringOutput<Option<IedContractRecord>>> {
-        match self.submit(Work::Contract { channel_id }, None).await? {
-            Reply::Contract(record) => Ok(*record),
-            _ => Err(NGError::InvalidStateError(
-                "IED contract reply kind mismatch".into(),
-            )),
-        }
+        stored: ng_gateway_domain::domain::commissioning::iec61850::Stored,
+        deadline: TimeInstant,
+    ) -> NGResult<EngineeringOutput<ng_gateway_domain::domain::commissioning::iec61850::Worksheet>>
+    {
+        let asset = stored.reference.asset;
+        self.submit_job(
+            Some(deadline.into()),
+            move |service, mut job, cancelled, deadline| async move {
+                let output = service.reserve_mapping_output()?;
+                if stored.request.len() > output.capacity() {
+                    return Err(EngineeringError::Capacity("retained worksheet").into());
+                }
+                let (result, _stored) = job
+                    .blocking(&service.runtime, &service.original, stored, |recipe| {
+                        serde_json::from_str::<PublicationRequest>(&recipe.request)
+                    })
+                    .await?;
+                if cancelled.is_cancelled() || Instant::now() >= deadline {
+                    return Err(EngineeringError::Deadline.into());
+                }
+                let request =
+                    result.map_err(|_| EngineeringError::Integrity("invalid worksheet recipe"))?;
+                ng_gateway_domain::domain::commissioning::check_public_config(
+                    &request.channel.connection_config,
+                )?;
+                Ok(EngineeringOutput::new(
+                    ng_gateway_domain::domain::commissioning::iec61850::Worksheet {
+                        asset,
+                        request,
+                    },
+                    Box::new(output),
+                ))
+            },
+        )
+        .await
+    }
+
+    /// Recompile the stored recipe against its immutable originals. Retain the exact admitted input
+    /// even when the HTTP confirmation disappears while a native parser still owns the job.
+    pub(crate) async fn recompile_project(
+        &self,
+        stored: ng_gateway_domain::domain::commissioning::iec61850::Stored,
+        coordinator: Arc<ConfigurationCoordinator>,
+        deadline: TimeInstant,
+    ) -> NGResult<ng_gateway_domain::domain::commissioning::iec61850::Project> {
+        let digest = stored.reference.asset;
+        self.submit_job(
+            Some(deadline.into()),
+            move |service, mut job, cancelled, deadline| async move {
+                let (request, stored) = job
+                    .blocking(&service.runtime, &service.original, stored, |record| {
+                        serde_json::from_str::<PublicationRequest>(&record.request)
+                    })
+                    .await?;
+                let request = request
+                    .map_err(|_| EngineeringError::Integrity("invalid retained IEC proposal"))?;
+                let result = service
+                    .run(
+                        Work::Publication {
+                            digest,
+                            request: Box::new(request),
+                            coordinator,
+                        },
+                        job,
+                        &cancelled,
+                        deadline,
+                    )
+                    .await
+                    .map_err(|cause| match cause {
+                        NGError::Engineering(EngineeringError::NotFound(_)) => {
+                            NGError::ConfigurationConflict(
+                                "a reviewed IEC original is no longer available".into(),
+                            )
+                        }
+                        other => other,
+                    })?;
+                let Reply::Publication(prepared) = result else {
+                    return Err(
+                        EngineeringError::Integrity("unexpected IEC compilation outcome").into(),
+                    );
+                };
+                if prepared.request_json != stored.request
+                    || prepared.binding != stored.reference.binding
+                {
+                    return Err(NGError::ConfigurationConflict(
+                        "the mapped original changed since it was reviewed".into(),
+                    ));
+                }
+                Ok(
+                    ng_gateway_domain::domain::commissioning::iec61850::Project {
+                        stored,
+                        request: prepared.request,
+                        mapping: prepared.mapping,
+                    },
+                )
+            },
+        )
+        .await
     }
 
     /// Recheck the committed source and references in the existing admitted worker.
@@ -1361,73 +1514,6 @@ impl EngineeringService {
                 drop(snapshot_admission);
                 Ok(Reply::Publication(Box::new(proposal)))
             }
-            Work::Capture {
-                request,
-                principal,
-                capabilities,
-            } => {
-                let reservation = self.reserve_model(self.settings.max_model_bytes)?;
-                let declarations_admission = self.reserve_page()?;
-                let declarations = self
-                    .capture_store
-                    .capture_declarations(
-                        request.channel_id,
-                        request.configuration_revision,
-                        self.settings.max_browse_bytes,
-                    )
-                    .await?;
-                self.verify_capture_documents(&mut job, &declarations, cancelled, deadline)
-                    .await?;
-                let capture = capture::capture(
-                    capabilities.as_ref(),
-                    CaptureJob {
-                        channel_id: request.channel_id,
-                        revision: request.configuration_revision,
-                        domains: request.domains,
-                        principal: principal.clone(),
-                        declarations,
-                    },
-                    self.settings.max_input_bytes,
-                    deadline.into_std(),
-                    cancelled.child_token(),
-                )
-                .await?;
-                self.check(cancelled, deadline)?;
-                self.verify_capture_documents(&mut job, &capture.declarations, cancelled, deadline)
-                    .await?;
-                let limits = self.limits();
-                let metadata = capture.metadata;
-                let original = capture.original;
-                let (source, reservation) = job
-                    .blocking(&self.runtime, &self.original, reservation, move |_| {
-                        Source::parse_mms(original, metadata, limits)
-                    })
-                    .await?;
-                let source = source?;
-                let (source, model) = self.compile(&mut job, source, reservation).await?;
-                let policy_revision = loop {
-                    let read = capture.binding.verify().await?;
-                    let write = time::timeout_at(deadline, self.authorize_import(&principal))
-                        .await
-                        .map_err(|_| EngineeringError::Deadline)??;
-                    if read.policy_revision == write.policy_revision {
-                        break write.policy_revision;
-                    }
-                    self.check(cancelled, deadline)?;
-                };
-                let evidence = SourceCommit {
-                    binding: Some(Arc::clone(&capture.binding)),
-                    principal: &principal,
-                    policy_revision,
-                };
-                let info = self
-                    .persist(&mut job, source, cancelled, deadline, evidence)
-                    .await?;
-                drop(declarations_admission);
-                self.cache_graph(&info, model)?;
-                drop(job);
-                Ok(Reply::Import(info))
-            }
             Work::Import { bytes, principal } => {
                 let reservation = self.reserve_model(self.settings.max_model_bytes)?;
                 let limits = self.limits();
@@ -1883,7 +1969,10 @@ impl EngineeringService {
                 EngineeringError::Capacity("requested source original/model bounds").into(),
             );
         }
-        if matches!(info.source, AssetSource::Mms { .. }) {
+        if matches!(
+            info.source,
+            AssetSource::DraftMms { .. } | AssetSource::Mms { .. }
+        ) {
             return self
                 .verified_mms_input(job, info, max_bytes, cancelled, deadline)
                 .await;
@@ -2008,7 +2097,8 @@ impl EngineeringService {
                 self.native_declarations(job, &info, Some(original.clone()), cancelled, deadline)
                     .await?
             }
-            AssetSource::Mms {
+            AssetSource::DraftMms { .. }
+            | AssetSource::Mms {
                 declarations: CapturedDeclarationProvenance::Unrecorded {},
                 ..
             } => {
@@ -2053,7 +2143,8 @@ impl EngineeringService {
                 declarations: CapturedDeclarationProvenance::Published { snapshot_digest },
                 ..
             } => *snapshot_digest,
-            AssetSource::Mms {
+            AssetSource::DraftMms { .. }
+            | AssetSource::Mms {
                 declarations: CapturedDeclarationProvenance::Unrecorded {},
                 ..
             } => return Ok(DeclarationSource::Unrecorded),
@@ -2192,9 +2283,11 @@ impl EngineeringService {
 
     /// Preserve the original validator's exact error and record its installed count refusal.
     fn validate_mapping(&self, request: &MappingRequest) -> Result<(), EngineeringError> {
-        Mapper::validate(request, self.settings.max_mapping_points).inspect_err(|_| {
-            self.observe_mapping_item_refusal(request.points.len().max(request.reports.len()));
-        })
+        Mapper::validate(request, self.settings.max_mapping_points)
+            .map(|_| ())
+            .inspect_err(|_| {
+                self.observe_mapping_item_refusal(request.points.len().max(request.reports.len()));
+            })
     }
 
     /// Count only requests that exceed the installed mapping item limit.
@@ -2242,7 +2335,7 @@ impl EngineeringService {
         self.asset_reader
             .get(digest)
             .await?
-            .ok_or_else(|| EngineeringError::NotFound.into())
+            .ok_or_else(|| EngineeringError::NotFound("engineering asset").into())
     }
 
     /// Reserve the exact model or native construction envelope after evicting cache references.
@@ -2775,6 +2868,18 @@ impl Drop for CallerWait {
 
 #[async_trait]
 impl Engineering for EngineeringService {
+    /// Current-contract reads retain page admission through their encoded HTTP body.
+    async fn current_contract(
+        &self,
+        channel_id: i32,
+    ) -> NGResult<EngineeringOutput<Option<IedContractRecord>>> {
+        match self.submit(Work::Contract { channel_id }, None).await? {
+            Reply::Contract(record) => Ok(*record),
+            _ => Err(NGError::InvalidStateError(
+                "IED contract reply kind mismatch".into(),
+            )),
+        }
+    }
     fn status(&self) -> EngineeringStatus {
         EngineeringStatus {
             document_import_available: self.assets.is_some()
@@ -2784,9 +2889,7 @@ impl Engineering for EngineeringService {
                 && !self.stopping.load(Ordering::Acquire),
             nsd_import_available: self.validator.is_some()
                 && !self.stopping.load(Ordering::Acquire),
-            mms_capture_available: self.assets.is_some()
-                && self.capabilities.get().is_some()
-                && !self.stopping.load(Ordering::Acquire),
+            mms_capture_available: self.assets.is_some() && !self.stopping.load(Ordering::Acquire),
             goose_source_plan_available: self.assets.is_some()
                 && self.validator.is_some()
                 && !self.stopping.load(Ordering::Acquire),
@@ -2803,43 +2906,6 @@ impl Engineering for EngineeringService {
     }
     fn record_original_file_limit_refusal(&self) {
         self.quota.refuse_asset_file_size();
-    }
-    async fn capture_mms(
-        &self,
-        request: RequestInput<CaptureRequest>,
-        principal: AuthenticatedPrincipal,
-        deadline: TimeInstant,
-    ) -> RequestInput<NGResult<AssetInfo>> {
-        let deadline = request
-            .origin()
-            .deadline()
-            .map_or(deadline, |original| original.min(deadline));
-        let capabilities = match self.capabilities.get() {
-            Some(capabilities) => Arc::clone(capabilities),
-            None => return request.map(|_| Err(NGError::ServiceUnavailable)),
-        };
-        let authorized = time::timeout_at(deadline.into(), self.authorize_import(&principal))
-            .await
-            .map_err(|_| NGError::from(EngineeringError::Deadline))
-            .and_then(|value| value);
-        if let Err(error) = authorized {
-            return request.map(|_| Err(error));
-        }
-        self.submit_input(
-            request.map(|request| Work::Capture {
-                request,
-                principal,
-                capabilities,
-            }),
-            Some(deadline.into()),
-        )
-        .await
-        .map(|reply| match reply? {
-            Reply::Import(info) => Ok(info),
-            _ => Err(NGError::InvalidStateError(
-                "captured engineering reply kind mismatch".into(),
-            )),
-        })
     }
     async fn import_scl(
         &self,
@@ -3106,7 +3172,7 @@ fn source_read_error(error: NGError) -> DriverError {
         NGError::Engineering(
             EngineeringError::Stopping | EngineeringError::ValidatorUnavailable(_),
         ) => DriverError::ServiceUnavailable,
-        NGError::Engineering(EngineeringError::NotFound | EngineeringError::Integrity(_)) => {
+        NGError::Engineering(EngineeringError::NotFound(_) | EngineeringError::Integrity(_)) => {
             DriverError::ValidationError(error.to_string())
         }
         other => DriverError::ExecutionError(other.to_string()),
@@ -3122,6 +3188,31 @@ fn source_provenance(source: AssetSource) -> NGResult<Provenance> {
         AssetSource::Nsd {
             schema, identity, ..
         } => Provenance::Nsd { schema, identity },
+        AssetSource::DraftMms {
+            draft_id,
+            draft_revision,
+            endpoint,
+            driver_sha256,
+            capture_id,
+            configuration_epoch,
+            association_epoch,
+            started_at,
+            completed_at,
+        } => Provenance::DraftMms {
+            draft_id,
+            draft_revision,
+            endpoint: endpoint.to_string(),
+            driver_sha256: driver_sha256.into(),
+            capture_id,
+            configuration_epoch: configuration_epoch
+                .parse()
+                .map_err(|_| EngineeringError::Integrity("invalid draft configuration epoch"))?,
+            association_epoch: association_epoch
+                .parse()
+                .map_err(|_| EngineeringError::Integrity("invalid draft association epoch"))?,
+            started_at,
+            completed_at,
+        },
         AssetSource::Mms {
             channel_id,
             configuration_revision,
@@ -3168,12 +3259,11 @@ mod nsd_service_tests;
 mod commit_tests {
     use super::{EngineeringService, Job, Source, SourceCommit, SourceOwner};
     use crate::auth::tests::Fixture;
-    use async_trait::async_trait;
     use bytes::Bytes;
     use ng_gateway_domain::{
-        authentication::{AuthenticationAuthority, AuthorizationDecision, Permission},
+        authentication::{AuthenticationAuthority, Permission},
         error::{NGError, NGResult},
-        ports::capability::{CapabilityBinding, CapabilityInvocation},
+        ports::engineering_publication::CaptureBinding,
         rbac,
         settings::EngineeringSettings,
     };
@@ -3194,14 +3284,7 @@ mod commit_tests {
         checks: Arc<AtomicUsize>,
         fail_on: usize,
     }
-    #[async_trait]
-    impl CapabilityBinding for CommitBinding {
-        fn configuration_revision(&self) -> u64 {
-            1
-        }
-        async fn verify(&self) -> NGResult<AuthorizationDecision> {
-            Err(NGError::ServiceUnavailable)
-        }
+    impl CaptureBinding for CommitBinding {
         fn check_runtime(&self) -> NGResult<()> {
             let check = self.checks.fetch_add(1, Ordering::AcqRel) + 1;
             if check == self.fail_on {
@@ -3210,9 +3293,6 @@ mod commit_tests {
                 ));
             }
             Ok(())
-        }
-        async fn admit(&self, _: String) -> NGResult<Box<dyn CapabilityInvocation>> {
-            Err(NGError::ServiceUnavailable)
         }
     }
     #[tokio::test]

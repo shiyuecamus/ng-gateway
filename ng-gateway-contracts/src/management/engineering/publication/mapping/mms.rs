@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Exact location of a native IEC field.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct FieldTarget<Components> {
@@ -16,7 +16,7 @@ pub struct FieldTarget<Components> {
 }
 
 /// An independent operator choice for select-before-operate control.
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SelectionClass {
@@ -25,7 +25,7 @@ pub enum SelectionClass {
 }
 
 /// Explicit CO policy and exact wide timeouts.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ControlPolicy {
@@ -41,7 +41,7 @@ pub struct ControlPolicy {
 }
 
 /// A scalar read, parameter write, or governed control, each with its own exact input.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MappingPurpose<Leaf> {
@@ -49,6 +49,13 @@ pub enum MappingPurpose<Leaf> {
         value: Leaf,
         quality: Option<Leaf>,
         source_time: Option<Leaf>,
+    },
+    /// One business point. The explicit writer never comes from guessing a related name.
+    ReadWrite {
+        value: Leaf,
+        quality: Option<Leaf>,
+        source_time: Option<Leaf>,
+        write: Leaf,
     },
     ParameterWrite {
         target: Leaf,
@@ -60,7 +67,7 @@ pub enum MappingPurpose<Leaf> {
 }
 
 /// One complete reviewed scalar mapping.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct PointMapping<Kind, Purpose> {
@@ -94,7 +101,7 @@ pub struct ReportPointMapping {
 }
 
 /// Explicit RCB owner, live identity expectation and ordered points.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ReportMapping {
@@ -107,7 +114,7 @@ pub struct ReportMapping {
 }
 
 /// Prepare a complete bounded MMS mapping under the selected immutable source.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[cfg_attr(
     test,
     derive(schemars::JsonSchema),

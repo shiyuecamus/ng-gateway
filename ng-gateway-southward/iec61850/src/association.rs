@@ -189,6 +189,28 @@ impl Writer {
     }
 }
 
+/// Only the Session reader can issue this association-bound input.
+pub(crate) struct SessionPayload {
+    epoch: u64,
+    bytes: Bytes,
+    // A received input has one cumulative allowance, including failed decoding.
+    budget: Option<DecodeBudget>,
+}
+
+/// Construct a view over the same receipt without panicking on a bad range.
+fn retain_slice(owner: &Bytes, part: &[u8]) -> DriverResult<Bytes> {
+    let offset = part
+        .as_ptr()
+        .addr()
+        .checked_sub(owner.as_ptr().addr())
+        .ok_or_else(|| error("embedded value before received buffer"))?;
+    let end = offset
+        .checked_add(part.len())
+        .filter(|end| *end <= owner.len())
+        .ok_or_else(|| error("embedded value exceeds received buffer"))?;
+    Ok(owner.slice(offset..end))
+}
+
 pub(crate) struct Link {
     stream: Option<Stream>,
     reader: Option<ReadHalf<Stream>>,
@@ -212,6 +234,13 @@ pub(crate) struct Link {
     pub has_directory: bool,
     pub has_write: bool,
 }
+/// An engineering association has no process ingress and never enables reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    Acquisition(CollectionType),
+    Discovery,
+}
+
 impl Link {
     pub fn new(
         stream: impl Into<Stream>,
@@ -412,7 +441,6 @@ impl Link {
     pub fn invalidate(&mut self) {
         self.poisoned = true;
     }
-    #[cfg(test)]
     pub fn poisoned(&self) -> bool {
         self.poisoned
     }
@@ -444,10 +472,9 @@ impl Link {
             }
         }
     }
-    /// The sole association reader validates Session and Presentation before
-    /// handing a bounded MMS value to the request owner. The same schema budget
-    /// continues through MMS decoding by the caller.
-    pub(crate) async fn receive_mms(&mut self) -> DriverResult<(Bytes, DecodeBudget)> {
+    /// Session validation is the asynchronous boundary. The caller keeps these
+    /// bytes alive while Presentation and MMS borrow their original storage.
+    pub(crate) async fn receive_payload(&mut self) -> DriverResult<SessionPayload> {
         let received = self.tsdu().await?;
         let outcome = self
             .session
@@ -460,60 +487,39 @@ impl Link {
         let Some(Indication::Data(payload)) = outcome.indication else {
             return Err(error("peer released/aborted Session during MMS exchange"));
         };
-        let mut decode = self.wire_budget()?;
-        let Ppdu::Data(data) = presentation::decode(
-            payload,
-            Service::Data { simple: false },
-            PresentationLimits::default(),
-            &mut decode,
-        )
-        .map_err(error)?
-        else {
-            return Err(error("unexpected Presentation data"));
-        };
-        self.presentation
-            .validate_user_data(&data, self.now()?)
-            .map_err(error)?;
-        let UserData::Fully(mut pdvs) = data else {
-            return Err(error(
-                "simple Presentation data is unsupported by this binding",
-            ));
-        };
-        if pdvs.len() != 1 || pdvs[0].context_id != 3 {
-            return Err(error("MMS presentation context mismatch"));
-        }
-        let EmbeddedValue::SingleAsn1(value) = pdvs.remove(0).value else {
-            return Err(error("MMS value must be one ASN.1 element"));
-        };
-        let end = value
-            .offset
-            .checked_add(value.encoded_len)
-            .ok_or_else(|| error("MMS source bounds overflow"))?;
-        let raw = payload
-            .get(value.offset..end)
-            .ok_or_else(|| error("MMS source bounds invalid"))?;
-        let offset = (raw.as_ptr() as usize)
-            .checked_sub(received.as_ptr() as usize)
-            .ok_or_else(|| error("MMS source is outside the received TSDU"))?;
-        let end = offset
-            .checked_add(raw.len())
-            .ok_or_else(|| error("MMS source offset overflow"))?;
-        if end > received.len() {
-            return Err(error("MMS source exceeds the received TSDU"));
-        }
-        Ok((received.slice(offset..end), decode))
+        Ok(SessionPayload {
+            epoch: self.epoch,
+            bytes: retain_slice(&received, payload)?,
+            budget: Some(self.wire_budget()?),
+        })
     }
+
+    /// Parse a server frame exactly once. Its raw MMS slice is retained for
+    /// pending or interleaved work, never reconstructed from parsed fields.
     pub(crate) fn classify<'a>(
         &mut self,
-        raw: &'a [u8],
-        decode: &mut DecodeBudget,
-    ) -> DriverResult<ReceiveOutcome<'a>> {
+        input: &'a mut SessionPayload,
+    ) -> DriverResult<(Bytes, ReceiveOutcome<'a>)> {
+        if input.epoch != self.epoch {
+            return Err(error("MMS data belongs to a retired association"));
+        }
+        let mut decode = input
+            .budget
+            .take()
+            .ok_or_else(|| error("MMS session data was already processed"))?;
+        let frame = self
+            .presentation
+            .receive_single(&input.bytes, 3, self.now()?, &mut decode)
+            .map_err(error)?;
+        let raw = retain_slice(&input.bytes, frame.as_ref())?;
         let now = self.now()?;
-        self.owner
+        let result = self
+            .owner
             .as_mut()
             .ok_or_else(|| error("missing request owner"))?
-            .receive(self.epoch, raw, now, decode)
-            .map_err(error)
+            .receive(input.epoch, frame, now)
+            .map_err(error)?;
+        Ok((raw, result))
     }
     pub(crate) fn calling_window(&self) -> DriverResult<u16> {
         self.owner
@@ -598,11 +604,11 @@ impl Link {
     pub async fn establish(
         &mut self,
         cfg: &MmsConfig,
-        collection_type: CollectionType,
+        purpose: Purpose,
         deadline: Instant,
         cancel: &CancellationToken,
     ) -> DriverResult<()> {
-        let result = tokio::select! {biased;_ = cancel.cancelled()=>Err(DriverError::ServiceUnavailable),_ = time::sleep_until(deadline.into())=>Err(error("association deadline elapsed")),result=self.establish_inner(cfg,collection_type,deadline)=>result};
+        let result = tokio::select! {biased;_ = cancel.cancelled()=>Err(DriverError::ServiceUnavailable),_ = time::sleep_until(deadline.into())=>Err(error("association deadline elapsed")),result=self.establish_inner(cfg,purpose,deadline)=>result};
         if result.is_err() {
             self.poisoned = true;
         }
@@ -611,7 +617,7 @@ impl Link {
     async fn establish_inner(
         &mut self,
         cfg: &MmsConfig,
-        collection_type: CollectionType,
+        purpose: Purpose,
         deadline: Instant,
     ) -> DriverResult<()> {
         let a = &cfg.association;
@@ -641,12 +647,17 @@ impl Link {
             .service(InitiateService::Read)
             .service(InitiateService::GetVariableAccessAttributes);
         calling = calling.service(InitiateService::GetNamedTypeAttributes);
-        if collection_type == CollectionType::Report {
+        if purpose == Purpose::Acquisition(CollectionType::Report) {
             calling = calling
                 .parameter(ParameterCbb::Vlis)
                 .service(InitiateService::Write)
                 .service(InitiateService::GetNamedVariableListAttributes)
                 .information_reports();
+        }
+        if purpose == Purpose::Discovery {
+            calling = calling
+                .parameter(ParameterCbb::Vlis)
+                .service(InitiateService::GetNamedVariableListAttributes);
         }
         let parameters = calling.parameter_bytes();
         let services = calling.service_bytes();
@@ -833,23 +844,10 @@ impl Link {
             },
         )
         .map_err(error)?;
-        for service in [
-            InitiateService::Read,
-            InitiateService::GetVariableAccessAttributes,
-        ] {
-            if !negotiated.supports(service) {
-                return Err(error(format!(
-                    "peer does not advertise required {service:?}"
-                )));
-            }
-        }
-        if !negotiated.supports_parameter(2) {
-            return Err(error("peer did not negotiate named-variable access"));
-        }
-        if collection_type == CollectionType::Report {
+        if purpose != Purpose::Discovery {
             for service in [
-                InitiateService::Write,
-                InitiateService::GetNamedVariableListAttributes,
+                InitiateService::Read,
+                InitiateService::GetVariableAccessAttributes,
             ] {
                 if !negotiated.supports(service) {
                     return Err(error(format!(
@@ -857,11 +855,26 @@ impl Link {
                     )));
                 }
             }
-            if !negotiated.supports_parameter(ParameterCbb::Vlis.support_bit()) {
-                return Err(error("peer did not negotiate named-variable-list access"));
+            if !negotiated.supports_parameter(2) {
+                return Err(error("peer did not negotiate named-variable access"));
             }
-            if !negotiated.supports_information_reports() {
-                return Err(error("peer does not advertise InformationReport support"));
+            if purpose == Purpose::Acquisition(CollectionType::Report) {
+                for service in [
+                    InitiateService::Write,
+                    InitiateService::GetNamedVariableListAttributes,
+                ] {
+                    if !negotiated.supports(service) {
+                        return Err(error(format!(
+                            "peer does not advertise required {service:?}"
+                        )));
+                    }
+                }
+                if !negotiated.supports_parameter(ParameterCbb::Vlis.support_bit()) {
+                    return Err(error("peer did not negotiate named-variable-list access"));
+                }
+                if !negotiated.supports_information_reports() {
+                    return Err(error("peer does not advertise InformationReport support"));
+                }
             }
         }
         self.has_directory = negotiated.supports(InitiateService::GetNameList);

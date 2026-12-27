@@ -1,0 +1,94 @@
+{
+  "schema_version": 1,
+  "cadence_contract_sha256": "daa16d585f65a133ea460e18ebd7ac1982f8cf766b6da989e73f32d936cbf6db",
+  "transport": "private_ipv4_loopback",
+  "clock": "CLOCK_MONOTONIC",
+  "input": "independently_changed_int32",
+  "profiles": {
+    "opcua": {
+      "source": "open62541",
+      "commit": "0efcedd79fde32de822acac48d1fc38007cea9ea",
+      "fixture": "subscription.c",
+      "fixture_sha256": "95ba783e2aa423d60e3588846ee0572a1a6c64718c49ac048f81c8e0cd841553",
+      "stations_and_points": [
+        [
+          1,
+          1000
+        ],
+        [
+          10,
+          1000
+        ],
+        [
+          10,
+          10000
+        ]
+      ],
+      "sampling_ms": {
+        "requested": 75,
+        "revised": 100
+      },
+      "publishing_ms": 100,
+      "queue_size": 4,
+      "namespace_reindex_on_recovery": true
+    },
+    "iec61850": {
+      "source": "libiec61850",
+      "commit": "a13961110b8238d2d8ea577c1fb7592ba3017ad8",
+      "fixture": "reports.c",
+      "fixture_sha256": "5c9eea5307ef15fc2c9cbd2b25f27375c488d32448812fcc17c72b4edc7b7d17",
+      "stations_and_points": [
+        [
+          1,
+          1000
+        ],
+        [
+          10,
+          1000
+        ],
+        [
+          25,
+          4000
+        ]
+      ],
+      "service": "URCB",
+      "members_per_rcb": 250,
+      "periodic_health_ms": 30000,
+      "maximum_early_jitter_ms": 100
+    }
+  },
+  "sequence": [
+    "qualified_first",
+    "silent",
+    "single",
+    "hundred",
+    "all",
+    "quality_only",
+    "quality_restored",
+    "older_source_time",
+    "reconnect_first_station"
+  ],
+  "events": "2 * registered + 104 + first_station_population",
+  "quiet_ms": 850,
+  "settle_ms": [
+    800,
+    900,
+    3200,
+    900,
+    900,
+    1000
+  ],
+  "omitted": 0,
+  "duplicate": 0,
+  "reordered": 0,
+  "wrong_field": 0,
+  "extra_observation_service": 0,
+  "pair": "same software without and with observation of the first installed device",
+  "pairs": 5,
+  "order": [
+    "off,observe",
+    "observe,off"
+  ],
+  "burst_service_scope": "full-change population per interval between the first write and the last exact current sample. Includes publisher, protocol and subscription sampling delays. Not a periodic capacity claim.",
+  "minimum_full_change_retained_percent": 95
+}

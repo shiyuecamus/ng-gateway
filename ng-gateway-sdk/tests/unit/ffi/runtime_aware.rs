@@ -1,4 +1,4 @@
-use super::{DriverCall, RuntimeAwareDriver};
+use super::{ActionArguments, DriverCall, RuntimeAwareDriver};
 use crate::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::Shared,
@@ -318,6 +318,10 @@ impl RuntimeDevice for Target {
     }
 }
 impl RuntimeAction for Target {
+    fn target(&self) -> &ng_gateway_models::control::method::ActionTarget {
+        &ng_gateway_models::control::method::ActionTarget::Parameters
+    }
+
     fn id(&self) -> i32 {
         1
     }
@@ -579,7 +583,7 @@ async fn bounded_actor_rejects_expired_queued_controls_before_dispatch(
         .send(DriverCall::Execute {
             device: Arc::new(Target),
             action: Arc::new(Target),
-            parameters: Vec::new(),
+            parameters: ActionArguments::Writes(Vec::new()),
             context: expired,
             reply,
         })
@@ -658,7 +662,7 @@ async fn cancelled_queued_controls_never_reach_the_driver_or_journal(
         .send(DriverCall::Execute {
             device: Arc::new(Target),
             action: Arc::new(Target),
-            parameters: Vec::new(),
+            parameters: ActionArguments::Writes(Vec::new()),
             context: control,
             reply,
         })
@@ -990,7 +994,7 @@ async fn actor_registry_and_control_task_quota_refuse_before_native_dispatch(
         .send(DriverCall::Execute {
             device: Arc::new(Target),
             action: Arc::new(Target),
-            parameters: Vec::new(),
+            parameters: ActionArguments::Writes(Vec::new()),
             context: context(Duration::from_secs(2), Arc::clone(&journal)),
             reply,
         })

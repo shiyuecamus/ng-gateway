@@ -29,7 +29,10 @@ use crate::{
 use tokio::time;
 
 use ng_gateway_models::{
-    control::binding::{ControlFootprint, PhysicalAuthorityId},
+    control::{
+        binding::{ControlFootprint, PhysicalAuthorityId},
+        method::{ActionTarget, MethodInput},
+    },
     value::NGValue,
 };
 use std::{
@@ -50,6 +53,10 @@ struct ControlInputs {
 }
 
 enum Invocation {
+    Method {
+        action: Arc<dyn RuntimeAction>,
+        values: Buffer<MethodInput>,
+    },
     Point {
         point: Arc<dyn RuntimePoint>,
         value: NGValue,
@@ -89,7 +96,7 @@ impl ControlInputs {
                 let [argument] = arguments else {
                     return Err(NG_STATUS_INVALID_BUFFER);
                 };
-                if !argument.key.is_absent() {
+                if !argument.key.is_absent() || !argument.typed_value.is_absent() {
                     return Err(NG_STATUS_INVALID_BUFFER);
                 }
                 // SAFETY: The original caller lends the exact complete value through this read.
@@ -103,6 +110,66 @@ impl ControlInputs {
                 }
             }
             DriverModel::Action(action) if action.device_id() == device.id() => {
+                if let ActionTarget::OpcuaMethod(binding) = action.target() {
+                    let signature = &binding.signature;
+                    if !action.input_parameters().is_empty()
+                        || arguments.len() > signature.inputs.len()
+                        || signature.inputs[arguments.len()..]
+                            .iter()
+                            .any(|arg| !arg.optional)
+                    {
+                        return Err(NG_STATUS_CONFIGURATION);
+                    }
+                    let mut values = Buffer::try_with_capacity(receiving, arguments.len())
+                        .map_err(|_| NG_STATUS_RESOURCE_LIMIT)?;
+                    for (input, expected) in arguments.iter().zip(&signature.inputs) {
+                        if !input.value.is_absent()
+                            || input.key.is_absent()
+                            || input.typed_value.is_absent()
+                        {
+                            return Err(NG_STATUS_INVALID_BUFFER);
+                        }
+                        // SAFETY: Both exact byte views are borrowed only for this synchronous validation.
+                        let (key, data) = unsafe {
+                            (
+                                view(input.key.data, input.key.len, receiving.limit())?,
+                                view(
+                                    input.typed_value.data,
+                                    input.typed_value.len,
+                                    receiving.limit(),
+                                )?,
+                            )
+                        };
+                        if key != expected.name.as_bytes() {
+                            return Err(NG_STATUS_CONFIGURATION);
+                        }
+                        if !value_credit.grow(data.len().saturating_add(key.len())) {
+                            return Err(NG_STATUS_RESOURCE_LIMIT);
+                        }
+                        let value =
+                            serde_json::from_slice(data).map_err(|_| NG_STATUS_INVALID_BUFFER)?;
+                        values
+                            .try_push_with(|| MethodInput {
+                                key: expected.name.clone(),
+                                value,
+                            })
+                            .map_err(|_| NG_STATUS_RESOURCE_LIMIT)?;
+                    }
+                    return Ok(Self {
+                        device: Arc::clone(device),
+                        invocation: Invocation::Method {
+                            action: Arc::clone(action),
+                            values,
+                        },
+                        value_credit,
+                    });
+                }
+                if arguments
+                    .iter()
+                    .any(|argument| !argument.typed_value.is_absent())
+                {
+                    return Err(NG_STATUS_INVALID_BUFFER);
+                }
                 let mut inputs = arguments.iter().peekable();
                 let mut values = Buffer::try_with_capacity(receiving, arguments.len())
                     .map_err(|_| NG_STATUS_RESOURCE_LIMIT)?;
@@ -156,6 +223,11 @@ impl ControlInputs {
     fn binding_request(&self) -> ControlBindingRequest<'_> {
         let device = self.device.as_ref();
         match &self.invocation {
+            Invocation::Method { action, values } => ControlBindingRequest::Method {
+                device,
+                action: action.as_ref(),
+                arguments: values,
+            },
             Invocation::Point { point, value } => ControlBindingRequest::Point {
                 device,
                 point: point.as_ref(),
@@ -184,6 +256,14 @@ impl ControlInputs {
             .merge(&mut value_credit)
             .map_err(|_| DriverError::DataAdmission)?;
         match invocation {
+            Invocation::Method { action, values } => {
+                let arguments = values
+                    .transfer(&receiving)
+                    .map_err(|_| DriverError::DataAdmission)?;
+                driver
+                    .invoke_method(device, action, arguments, context)
+                    .await
+            }
             Invocation::Point { point, value } => {
                 driver.write_point(device, point, &value, context).await
             }

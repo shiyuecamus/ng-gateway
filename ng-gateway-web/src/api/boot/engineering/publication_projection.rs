@@ -15,10 +15,7 @@ use ng_gateway_contracts::management::{
         mapping::{
             goose, mms, AcquisitionView, MappedDeviceView, MappedPointView, PublicationMappingView,
         },
-        view::{
-            PublicationPreviewView, PublicationReceiptView, PublicationRecordView,
-            RemovedEntityView,
-        },
+        view::{PublicationPreviewView, PublicationRecordView, RemovedEntityView},
     },
 };
 use ng_gateway_domain::domain::{
@@ -31,7 +28,7 @@ use ng_gateway_domain::domain::{
     engineering_goose_publication::{MappedSource, Tag, TrafficDomain},
     engineering_publication::{
         CompiledAcquisition, EngineeringPublicationRecord, IedContractRecord, PublicationMapping,
-        PublicationPreview, PublicationReceipt, RemovedEngineeringEntity,
+        PublicationPreview, RemovedEngineeringEntity,
     },
 };
 use ng_gateway_sdk::engineering::{declarations::IedContract, AssetDigest};
@@ -57,27 +54,13 @@ impl Serialize for PublicationPreviewBody {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let preview = &self.0;
         PublicationPreviewView {
-            preview_digest: Sha256Digest(preview.preview_digest.into()),
+            preview_digest: Sha256Digest(preview.preview_digest.0),
             current_configuration: preview.current_configuration.as_ref().map(configuration),
             mapping: mapping(&preview.mapping),
             device_ids: &preview.device_ids,
             point_ids: &preview.point_ids,
             removed: SliceView(&preview.removed, removed_entity),
             contract: preview.contract.as_ref(),
-        }
-        .serialize(serializer)
-    }
-}
-
-/// Preserve the actual applied outcome and provenance until the receipt is encoded.
-pub(super) struct PublicationReceiptBody(pub PublicationReceipt);
-
-impl Serialize for PublicationReceiptBody {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        PublicationReceiptView {
-            publication: publication(&self.0.publication),
-            configuration: configuration(&self.0.configuration),
-            contract: self.0.contract.as_ref(),
         }
         .serialize(serializer)
     }
@@ -97,7 +80,7 @@ fn publication(record: &EngineeringPublicationRecord) -> ChannelPublicationView<
         desired_revision: &record.desired_revision,
         base_revision: record.base_revision.as_deref(),
         source_digest: Sha256Digest(record.source_digest.into()),
-        preview_digest: Sha256Digest(record.preview_digest.into()),
+        preview_digest: Sha256Digest(record.preview_digest.0),
         published_by: &record.published_by,
         created_at: record.created_at,
     }

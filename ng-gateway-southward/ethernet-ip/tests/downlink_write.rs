@@ -125,6 +125,7 @@ async fn execute_two_parameter_action() -> AnyhowResult<()> {
     let exercise = async {
         wait_connected(driver.subscribe_connection_state(), Duration::from_secs(10)).await?;
         let action = EthernetIpAction::try_from(ActionModel {
+            target: ng_gateway_models::control::method::ActionTarget::Parameters,
             id: 1,
             device_id: 1,
             name: "write setpoints".into(),

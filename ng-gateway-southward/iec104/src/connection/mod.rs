@@ -1,12 +1,15 @@
-use crate::connection::{
-    application::Pending,
-    confirmation::{Batch, Budget},
-    interrogation::Budget as InterrogationBudget,
+use crate::{
+    commissioning::Signal,
+    connection::{
+        application::Pending,
+        confirmation::{Batch, Budget},
+        interrogation::Budget as InterrogationBudget,
+    },
 };
 use broadcast::{Receiver as BroadcastReceiver, Sender as BroadcastSender};
 use bytes::Bytes;
 use mpsc::{Receiver, Sender as MpscSender};
-use ng_gateway_sdk::cancellation::Cancellation;
+use ng_gateway_sdk::{cancellation::Cancellation, southward::commissioning::observation::Tap};
 use oneshot::Sender;
 use watch::{Receiver as WatchReceiver, Sender as WatchSender};
 mod application;
@@ -186,6 +189,8 @@ impl Drop for ControlWaitGuard {
 }
 
 pub struct Connection {
+    /// This association alone can supply candidates to its temporary observation.
+    pub(crate) observation: Arc<Tap<Signal>>,
     control_budget: Option<Budget>,
     interrogation_budget: Option<InterrogationBudget>,
     sender: Arc<ArcSwapOption<MpscSender<Request>>>,
@@ -452,6 +457,7 @@ impl Connection {
         let sender: Arc<ArcSwapOption<MpscSender<Request>>> = Arc::new(ArcSwapOption::from(None));
 
         let session = Arc::new(Connection {
+            observation: Arc::new(Tap::default()),
             control_budget: Budget::new(&config),
             interrogation_budget: InterrogationBudget::new(&config),
             sender,

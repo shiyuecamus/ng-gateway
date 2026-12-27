@@ -9,10 +9,14 @@ rust-version = { workspace = true }
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+arrayvec = "=0.7.6"
+cap-std.workspace = true
+cap-fs-ext.workspace = true
+ng-gateway-southward-transport.workspace = true
 ng-gateway-models.workspace = true
 ng-gateway-runtime = { workspace = true }
 ng-gateway-plugin-runtime = { workspace = true }
-ng-gateway-sdk = "=0.5.0"
+ng-gateway-sdk = "=0.6.0"
 bytes = { version = "=1.12.1" }
 tokio = { version = "1.53.3", features = ["full", "tracing"] }
 serde.workspace = true
@@ -29,11 +33,15 @@ futures = { version = "0.3.34" }
 tokio-util = { version = "0.7.20", features = ["rt", "io"] }
 tracing = { version = "0.1.44" }
 url = { version = "2.5.8" }
+sync_wrapper = "=1.0.2"
 tempfile = "3.27.0"
 base64 = "0.23.1"
 sha2 = "0.11.1"
 hex = "0.4.3"
 zeroize = { workspace = true, features = ["serde"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs", "process"] }
 
 [dev-dependencies]
 async-opcua-nodes = "=0.19.0"

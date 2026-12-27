@@ -3,14 +3,16 @@
 use super::{
     abi::{
         NgDriverModelIdentity, NgNativeObject, NG_OBJECT_CAPABILITY_REPLY,
-        NG_OBJECT_COLLECTION_OUTCOME, NG_OBJECT_COLLECTION_PLAN, NG_OBJECT_DELIVERY_TICKET,
-        NG_OBJECT_DRIVER_ACTION, NG_OBJECT_DRIVER_CHANNEL, NG_OBJECT_DRIVER_DEVICE,
-        NG_OBJECT_DRIVER_POINT, NG_OBJECT_ENGINEERING_ARTIFACT, NG_OBJECT_ENGINEERING_COMPILATION,
-        NG_OBJECT_ENGINEERING_MODEL_INPUT, NG_OBJECT_ENGINEERING_ORIGINAL,
-        NG_OBJECT_INGRESS_RESERVATION, NG_OBJECT_NORTHWARD_INSTANCE, NG_OBJECT_PLUGIN_CONFIG,
-        NG_OBJECT_PREPARED_MATERIAL, NG_OBJECT_SOUTHWARD_INSTANCE, NG_STATUS_BUSY,
-        NG_STATUS_INVALID_BUFFER, NG_STATUS_OK, NG_STATUS_PLUGIN_FAILURE,
+        NG_OBJECT_COLLECTION_OUTCOME, NG_OBJECT_COLLECTION_PLAN, NG_OBJECT_COMMISSIONING_SESSION,
+        NG_OBJECT_DELIVERY_TICKET, NG_OBJECT_DRIVER_ACTION, NG_OBJECT_DRIVER_CHANNEL,
+        NG_OBJECT_DRIVER_DEVICE, NG_OBJECT_DRIVER_POINT, NG_OBJECT_ENGINEERING_ARTIFACT,
+        NG_OBJECT_ENGINEERING_COMPILATION, NG_OBJECT_ENGINEERING_MODEL_INPUT,
+        NG_OBJECT_ENGINEERING_ORIGINAL, NG_OBJECT_INGRESS_RESERVATION,
+        NG_OBJECT_NORTHWARD_INSTANCE, NG_OBJECT_PLUGIN_CONFIG, NG_OBJECT_PREPARED_MATERIAL,
+        NG_OBJECT_SOUTHWARD_INSTANCE, NG_STATUS_BUSY, NG_STATUS_INVALID_BUFFER, NG_STATUS_OK,
+        NG_STATUS_PLUGIN_FAILURE,
     },
+    commissioning::Issued,
     engineering_model::HostedModelInput,
     northward_delivery::Ticket,
     northward_instance::Instance,
@@ -32,10 +34,11 @@ use crate::{
 };
 
 use std::{
+    alloc::Layout,
     io::Result as StdResult,
     num::NonZeroU64,
     panic::{catch_unwind, AssertUnwindSafe},
-    sync::Arc,
+    sync::{atomic::AtomicUsize, Arc},
 };
 use tokio::sync::mpsc::OwnedPermit;
 
@@ -50,8 +53,35 @@ pub(super) enum DriverModel {
 }
 
 pub(super) struct DriverModelOwner {
-    pub(super) value: DriverModel,
-    pub(super) _credit: ByteLease,
+    value: DriverModel,
+    credit: ByteLease,
+}
+
+impl DriverModelOwner {
+    /// Settle only after conversion has dropped the decoded input. The separate
+    /// scratch reservation remains live until the receiver can take the model.
+    pub(super) fn new(value: DriverModel, credit: ByteLease) -> Option<Self> {
+        let mut owner = Self { value, credit };
+        let (value, backing) = match &owner.value {
+            DriverModel::Channel(channel) => (
+                Layout::for_value(channel.as_ref()),
+                channel.retained_backing_bytes(),
+            ),
+            DriverModel::Point(point) => (
+                Layout::for_value(point.as_ref()),
+                point.retained_backing_bytes(),
+            ),
+            DriverModel::Device(_) | DriverModel::Action(_) => return Some(owner),
+        };
+        if let Some(backing) = backing {
+            let (layout, _) = Layout::new::<[AtomicUsize; 2]>().extend(value).ok()?;
+            let bytes = layout.pad_to_align().size().checked_add(backing)?;
+            if !owner.credit.shrink_to(bytes) {
+                return None;
+            }
+        }
+        Some(owner)
+    }
 }
 
 impl DriverModel {
@@ -76,6 +106,18 @@ impl DriverModel {
 }
 
 impl OfferedObject {
+    /// Offer only the dormant session that has never attached or opened a connection.
+    pub(super) fn commissioning(
+        storage: Prepared<Shared<Issued>>,
+        session: Shared<Issued>,
+    ) -> Self {
+        Self(NgNativeObject {
+            handle: storage.publish(session),
+            kind: NG_OBJECT_COMMISSIONING_SESSION,
+            reserved: 0,
+        })
+    }
+
     pub(super) fn driver(storage: Prepared<DriverModelOwner>, config: DriverModelOwner) -> Self {
         let kind = config.value.role();
         Self(NgNativeObject {
@@ -358,6 +400,10 @@ pub unsafe extern "C" fn release(object: NgNativeObject) -> u32 {
         },
         // SAFETY: The issuing image retires its exact resources and original host permit.
         NG_OBJECT_PREPARED_MATERIAL => unsafe { owned::retire::<PreparedMaterial>(object.handle) },
+        // SAFETY: The issuing library owns this opaque handle until its single retirement.
+        NG_OBJECT_COMMISSIONING_SESSION => unsafe {
+            owned::retire::<Shared<Issued>>(object.handle)
+        },
         // SAFETY: Only the original native job issued and can retire its typed artifact.
         NG_OBJECT_ENGINEERING_ARTIFACT => unsafe {
             owned::retire::<Box<dyn Artifact>>(object.handle)

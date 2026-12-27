@@ -4,17 +4,22 @@ use crate::engineering::value_type;
 use ng_gateway_domain::{
     domain::engineering::{
         FieldTarget, MappedDevice, MappedPoint, MappedReport, MappingPreview, MappingPurpose,
-        MappingRequest, ReportReservation,
+        MappingRequest, ReportPointMapping, ReportReservation,
     },
     enums::common::AccessMode,
     error::engineering::EngineeringError,
+    json_bound::owned_value_bound,
 };
 use ng_gateway_models::value::data_type::DataType;
 use ng_gateway_sdk::engineering::AssetDigest;
 use ng_proto_iec61850::{
     engineering::{
-        selection::{Error as SelectionError, FieldPath, ReadBinding, ResolvedField, Step},
-        BasicType, DataNode, FunctionalConstraint, Model, NodeKind, PathComponent, ValueType,
+        selection::{
+            parameter_component, Error as SelectionError, FieldPath, ReadBinding, ResolvedField,
+            Step,
+        },
+        BasicType, DataNode, FunctionalConstraint, Model, NodeKind, PathComponent, Server,
+        ValueType,
     },
     mms::report::rcb::Kind,
 };
@@ -33,14 +38,80 @@ pub(super) struct Mapper<'a> {
 
 /// Encoded and descriptor charges are conservative; every owned result is charged first.
 struct Budget {
-    remaining: usize,
+    maximum: usize,
+    used: usize,
 }
 impl Budget {
     fn charge(&mut self, bytes: usize) -> Result<(), EngineeringError> {
-        self.remaining = self
-            .remaining
-            .checked_sub(bytes)
-            .ok_or(EngineeringError::Capacity("mapping result bytes"))?;
+        let requested = self.used.saturating_add(bytes);
+        if requested > self.maximum {
+            return Err(EngineeringError::Limit {
+                resource: "mapping_result_bytes",
+                requested,
+                maximum: self.maximum,
+            });
+        }
+        self.used = requested;
+        Ok(())
+    }
+
+    fn array<T>(&mut self, count: usize) -> Result<(), EngineeringError> {
+        self.charge(
+            count
+                .checked_mul(mem::size_of::<T>())
+                .ok_or(EngineeringError::Capacity("mapping array layout"))?,
+        )
+    }
+
+    fn json(&mut self, value: &Value) -> Result<(), EngineeringError> {
+        let (bytes, _) = owned_value_bound(value, self.maximum)
+            .map_err(|_| EngineeringError::Capacity("mapping JSON layout"))?;
+        self.charge(bytes)
+    }
+
+    /// Measure real allocation capacities independently of the logical projection.
+    /// These are two checks on the same objects, not two grants from the pool.
+    fn verify_backing(
+        &self,
+        output: &MappingPreview,
+        path_peak: usize,
+    ) -> Result<(), EngineeringError> {
+        let mut actual = Self {
+            maximum: self.maximum,
+            used: 0,
+        };
+        actual.charge(mem::size_of::<MappingPreview>())?;
+        actual.charge(path_peak)?;
+        actual.charge(output.access_point.as_ref().map_or(0, String::capacity))?;
+        actual.array::<MappedDevice>(output.devices.capacity())?;
+        for device in &output.devices {
+            actual.charge(device.domain.capacity())?;
+            actual.charge(
+                device
+                    .declared_instance
+                    .as_ref()
+                    .map_or(0, String::capacity),
+            )?;
+        }
+        actual.array::<MappedPoint>(output.points.capacity())?;
+        for point in &output.points {
+            actual.charge(point.name.capacity())?;
+            actual.charge(point.key.capacity())?;
+            actual.charge(point.unit.as_ref().map_or(0, String::capacity))?;
+            actual.json(&point.driver_config)?;
+        }
+        actual.array::<MappedReport>(output.reports.capacity())?;
+        for report in &output.reports {
+            actual.charge(report.report_id.capacity())?;
+            actual.charge(report.kind.capacity())?;
+            actual.json(&report.rcb)?;
+            actual.json(&report.data_set)?;
+            actual.array::<Value>(report.members.capacity())?;
+            actual.array::<ReportPointMapping>(report.points.capacity())?;
+            for member in &report.members {
+                actual.json(member)?;
+            }
+        }
         Ok(())
     }
     fn text(&mut self, text: &str) -> Result<String, EngineeringError> {
@@ -52,42 +123,6 @@ impl Budget {
         )?;
         Ok(text.into())
     }
-    /// Convert owned temporary native paths only after source/name descriptor admission.
-    fn native_path(
-        &mut self,
-        target: &FieldTarget,
-    ) -> Result<Vec<PathComponent>, EngineeringError> {
-        self.charge(
-            target
-                .path
-                .len()
-                .checked_mul(128)
-                .ok_or(EngineeringError::Capacity("mapping input descriptors"))?,
-        )?;
-        for part in &target.path {
-            self.charge(
-                part.name
-                    .len()
-                    .checked_mul(6)
-                    .ok_or(EngineeringError::Capacity("mapping input path bytes"))?,
-            )?;
-            self.charge(
-                part.indices
-                    .len()
-                    .checked_mul(16)
-                    .ok_or(EngineeringError::Capacity("mapping index bytes"))?,
-            )?;
-        }
-        Ok(target
-            .path
-            .iter()
-            .map(|part| PathComponent {
-                name: part.name.clone().into_boxed_str(),
-                indices: part.indices.clone(),
-            })
-            .collect())
-    }
-
     fn steps<'a>(
         &mut self,
         steps: impl Iterator<Item = Step<'a>>,
@@ -114,11 +149,13 @@ impl<'a> Mapper<'a> {
         }
     }
 
-    /// Reject excessive input count/name/path work before loading or retaining a source model.
+    /// Reject excessive input before model loading and bound concurrent selector
+    /// backing. Each point may hold value, quality, time and writer paths together.
+    /// Report validation resolves one field of one such point at a time.
     pub fn validate(
         request: &MappingRequest,
         maximum_points: usize,
-    ) -> Result<(), EngineeringError> {
+    ) -> Result<usize, EngineeringError> {
         if request.points.is_empty()
             || request.points.len() > maximum_points
             || request.reports.len() > maximum_points
@@ -128,6 +165,7 @@ impl<'a> Mapper<'a> {
         if let Some(access_point) = &request.access_point {
             identifier(access_point)?;
         }
+        let mut path_peak = 0usize;
         for point in &request.points {
             if point.name.is_empty()
                 || point.name.len() > 256
@@ -144,20 +182,42 @@ impl<'a> Mapper<'a> {
                     "mapping point name/key must be nonempty and bounded",
                 ));
             }
+            let mut simultaneous = 0usize;
+            let mut include = |field: &FieldTarget| -> Result<(), EngineeringError> {
+                simultaneous = simultaneous
+                    .checked_add(validate_target(field)?)
+                    .ok_or(EngineeringError::Capacity("mapping selector layout"))?;
+                Ok(())
+            };
             match &point.purpose {
                 MappingPurpose::Read {
                     value,
                     quality,
                     source_time,
+                }
+                | MappingPurpose::ReadWrite {
+                    value,
+                    quality,
+                    source_time,
+                    ..
                 } => {
-                    validate_target(value)?;
+                    if let MappingPurpose::ReadWrite { write, .. } = &point.purpose {
+                        include(write)?;
+                        if write.domain != value.domain {
+                            return Err(invalid(
+                                "read and parameter write belong to different logical devices",
+                            ));
+                        }
+                    }
+                    include(value)?;
                     for field in [quality, source_time].into_iter().flatten() {
-                        validate_target(field)?;
+                        include(field)?;
                     }
                 }
                 MappingPurpose::ParameterWrite { target }
-                | MappingPurpose::Control { target, .. } => validate_target(target)?,
+                | MappingPurpose::Control { target, .. } => include(target)?,
             }
+            path_peak = path_peak.max(simultaneous);
         }
         let mut bindings = 0usize;
         for report in &request.reports {
@@ -182,7 +242,7 @@ impl<'a> Mapper<'a> {
                 ));
             }
         }
-        Ok(())
+        Ok(path_peak)
     }
 
     /// All scalar purpose and report relationships succeed before returning one complete proposal.
@@ -191,7 +251,7 @@ impl<'a> Mapper<'a> {
         digest: AssetDigest,
         request: &MappingRequest,
     ) -> Result<MappingPreview, EngineeringError> {
-        Self::validate(request, self.maximum_points)?;
+        let path_peak = Self::validate(request, self.maximum_points)?;
         let server = self
             .model
             .servers()
@@ -214,8 +274,10 @@ impl<'a> Mapper<'a> {
             _ => {}
         }
         let mut budget = Budget {
-            remaining: self.maximum_bytes,
+            maximum: self.maximum_bytes,
+            used: 0,
         };
+        budget.charge(path_peak)?;
         budget.charge(1024)?;
         let mut devices = Vec::new();
         let mut device_indices = BTreeMap::<String, usize>::new();
@@ -237,16 +299,16 @@ impl<'a> Mapper<'a> {
                     value,
                     quality,
                     source_time,
+                }
+                | MappingPurpose::ReadWrite {
+                    value,
+                    quality,
+                    source_time,
+                    ..
                 } => {
-                    let value_path = budget.native_path(value)?;
-                    let quality_path = quality
-                        .as_ref()
-                        .map(|field| budget.native_path(field))
-                        .transpose()?;
-                    let time_path = source_time
-                        .as_ref()
-                        .map(|field| budget.native_path(field))
-                        .transpose()?;
+                    let value_path = native_path(value)?;
+                    let quality_path = quality.as_ref().map(native_path).transpose()?;
+                    let time_path = source_time.as_ref().map(native_path).transpose()?;
                     let binding = ReadBinding::new(
                         server,
                         field_path(value, &value_path)?,
@@ -262,63 +324,44 @@ impl<'a> Mapper<'a> {
                             .transpose()?,
                     )
                     .map_err(selection_error)?;
-                    let config = json!({"kind":"read","configuration":{
+                    let read = json!({
                         "objectReference":reference(&binding.value,&mut budget)?,"functionalConstraint":binding.value.value_constraint().map_err(selection_error)?.to_string(),
                         "valuePath":budget.steps(binding.value.steps())?,"qualityPath":binding.quality.as_ref().map(|field|budget.steps(field.steps())).transpose()?,"timePath":binding.source_time.as_ref().map(|field|budget.steps(field.steps())).transpose()?
-                    }});
-                    (
-                        value,
-                        DataType::try_from(NativeScalar(binding.value.node))?,
-                        AccessMode::Read,
-                        config,
-                    )
-                }
-                MappingPurpose::ParameterWrite { target } => {
-                    let path = budget.native_path(target)?;
-                    let field = server
-                        .resolve(field_path(target, &path)?)
-                        .map_err(selection_error)?;
-                    let fc = field.value_constraint().map_err(selection_error)?;
-                    if !matches!(
-                        fc,
-                        FunctionalConstraint::Sp
-                            | FunctionalConstraint::Sv
-                            | FunctionalConstraint::Cf
-                    ) || path.iter().any(|part| !part.indices.is_empty())
-                    {
-                        return Err(invalid("parameter mapping requires an exact supported scalar SP/SV/CF variable"));
-                    }
-                    for part in &path {
-                        if matches!(
-                            part.name.as_ref(),
-                            "Oper"
-                                | "SBO"
-                                | "SBOw"
-                                | "Cancel"
-                                | "ctlModel"
-                                | "ctlVal"
-                                | "origin"
-                                | "ctlNum"
-                                | "Test"
-                                | "Check"
-                                | "sboClass"
-                                | "sboTimeout"
-                        ) {
+                    });
+                    let data_type = DataType::try_from(NativeScalar(binding.value.node))?;
+                    if let MappingPurpose::ReadWrite { write, .. } = &point.purpose {
+                        let (wire_type, write) = parameter(server, write, &mut budget)?;
+                        if wire_type != data_type {
                             return Err(invalid(
-                                "parameter mapping cannot select a CO service or control policy",
+                                "the confirmed parameter wire type differs from the read type",
                             ));
                         }
+                        (
+                            value,
+                            data_type,
+                            AccessMode::ReadWrite,
+                            json!({"kind":"readWrite","configuration":{"read":read,"write":write}}),
+                        )
+                    } else {
+                        (
+                            value,
+                            data_type,
+                            AccessMode::Read,
+                            json!({"kind":"read","configuration":read}),
+                        )
                     }
-                    let object = full_reference(&field, &mut budget)?;
+                }
+                MappingPurpose::ParameterWrite { target } => {
+                    let (kind, config) = parameter(server, target, &mut budget)?;
                     (
                         target,
-                        DataType::try_from(NativeScalar(field.node))?,
+                        kind,
                         AccessMode::Write,
-                        json!({"kind":"parameterWrite","configuration":{"objectReference":object,"functionalConstraint":fc.to_string()}}),
+                        json!({"kind":"parameterWrite","configuration":config}),
                     )
                 }
                 MappingPurpose::Control { target, policy } => {
-                    let path = budget.native_path(target)?;
+                    let path = native_path(target)?;
                     let field = server
                         .resolve(field_path(target, &path)?)
                         .map_err(selection_error)?;
@@ -439,7 +482,11 @@ impl<'a> Mapper<'a> {
                 driver_config,
             });
         }
+        budget.array::<MappedReport>(request.reports.len())?;
         let mut reports = Vec::new();
+        reports
+            .try_reserve_exact(request.reports.len())
+            .map_err(|_| EngineeringError::Capacity("mapped report allocation"))?;
         let mut mapped = BTreeSet::new();
         let mut instances = BTreeSet::new();
         for report in &request.reports {
@@ -491,6 +538,7 @@ impl<'a> Mapper<'a> {
                     .checked_mul(512)
                     .ok_or(EngineeringError::Capacity("mapped member descriptors"))?,
             )?;
+            budget.array::<ReportPointMapping>(report.points.len())?;
             let mut members = Vec::new();
             members
                 .try_reserve_exact(set.members.len())
@@ -506,11 +554,17 @@ impl<'a> Mapper<'a> {
                     ));
                 }
                 let point = &request.points[binding.point_index];
-                let MappingPurpose::Read {
+                let (MappingPurpose::Read {
                     value,
                     quality,
                     source_time,
-                } = &point.purpose
+                }
+                | MappingPurpose::ReadWrite {
+                    value,
+                    quality,
+                    source_time,
+                    ..
+                }) = &point.purpose
                 else {
                     return Err(invalid(
                         "CO and parameter-write points cannot be report values",
@@ -527,7 +581,7 @@ impl<'a> Mapper<'a> {
                                 .members
                                 .get(index)
                                 .ok_or_else(|| invalid("report member index is absent"))?;
-                            let path = budget.native_path(field)?;
+                            let path = native_path(field)?;
                             let selected = server
                                 .resolve(field_path(field, &path)?)
                                 .map_err(selection_error)?;
@@ -563,14 +617,17 @@ impl<'a> Mapper<'a> {
         }
         if !reports.is_empty()
             && request.points.iter().enumerate().any(|(index, point)| {
-                matches!(point.purpose, MappingPurpose::Read { .. }) && !mapped.contains(&index)
+                matches!(
+                    point.purpose,
+                    MappingPurpose::Read { .. } | MappingPurpose::ReadWrite { .. }
+                ) && !mapped.contains(&index)
             })
         {
             return Err(invalid(
                 "every read point in report mode requires one explicit RCB binding",
             ));
         }
-        Ok(MappingPreview {
+        let output = MappingPreview {
             digest,
             server: request.server,
             access_point: request
@@ -581,8 +638,40 @@ impl<'a> Mapper<'a> {
             devices,
             points,
             reports,
-        })
+        };
+        budget.verify_backing(&output, path_peak)?;
+        Ok(output)
     }
+}
+
+/// Resolve the writer independently, even for a combined point. A model is not an access grant.
+fn parameter(
+    server: &Server,
+    target: &FieldTarget,
+    budget: &mut Budget,
+) -> Result<(DataType, Value), EngineeringError> {
+    let path = native_path(target)?;
+    let field = server
+        .resolve(field_path(target, &path)?)
+        .map_err(selection_error)?;
+    let fc = field.value_constraint().map_err(selection_error)?;
+    if !matches!(
+        fc,
+        FunctionalConstraint::Sp | FunctionalConstraint::Sv | FunctionalConstraint::Cf
+    ) || path.len() < 2
+        || path
+            .iter()
+            .any(|part| !part.indices.is_empty() || !parameter_component(&part.name))
+    {
+        return Err(invalid(
+            "a parameter requires a non-control SP/SV/CF scalar without array addressing",
+        ));
+    }
+    let object = full_reference(&field, budget)?;
+    Ok((
+        DataType::try_from(NativeScalar(field.node))?,
+        json!({"objectReference":object,"functionalConstraint":fc.to_string()}),
+    ))
 }
 
 fn field_path<'a>(
@@ -601,7 +690,20 @@ fn field_path<'a>(
         path,
     })
 }
-fn validate_target(target: &FieldTarget) -> Result<(), EngineeringError> {
+/// Use only validated targets from the currently admitted proposal.
+fn native_path(target: &FieldTarget) -> Result<Vec<PathComponent>, EngineeringError> {
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(target.path.len())
+        .map_err(|_| EngineeringError::Capacity("mapping input descriptors"))?;
+    output.extend(target.path.iter().map(|part| PathComponent {
+        name: part.name.as_str().into(),
+        indices: part.indices.clone(),
+    }));
+    Ok(output)
+}
+
+fn validate_target(target: &FieldTarget) -> Result<usize, EngineeringError> {
     if let Some(fc) = &target.functional_constraint {
         fc.parse::<FunctionalConstraint>()
             .map_err(|_| invalid("unknown mapping Functional Constraint"))?;
@@ -619,10 +721,18 @@ fn validate_target(target: &FieldTarget) -> Result<(), EngineeringError> {
     {
         return Err(invalid("mapping path is empty or too deep"));
     }
+    // The independent path cap (64 component/index positions) precedes
+    // allocation. Keep the same conservative descriptor and expansion bounds.
+    let mut bytes = 0usize;
     for part in &target.path {
         identifier(&part.name)?;
+        bytes = bytes
+            .checked_add(128)
+            .and_then(|n| n.checked_add(part.name.len().checked_mul(6)?))
+            .and_then(|n| n.checked_add(part.indices.len().checked_mul(16)?))
+            .ok_or(EngineeringError::Capacity("mapping input path bytes"))?;
     }
-    Ok(())
+    Ok(bytes)
 }
 fn identifier(name: &str) -> Result<(), EngineeringError> {
     if name.is_empty()

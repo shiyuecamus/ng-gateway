@@ -4,9 +4,8 @@ use crate::{
     authentication::AuthenticatedPrincipal,
     domain::{
         engineering::{
-            AssetInfo, AssetPreview, BrowsePage, BrowseRequest, CaptureRequest, ComparisonPage,
-            ComparisonRequest, EngineeringOriginal, EngineeringStatus, MappingPreview,
-            MappingRequest,
+            AssetInfo, AssetPreview, BrowsePage, BrowseRequest, ComparisonPage, ComparisonRequest,
+            EngineeringOriginal, EngineeringStatus, MappingPreview, MappingRequest,
         },
         engineering_goose::{SourcePlan, SourceRequest},
     },
@@ -18,10 +17,7 @@ use bytes::Bytes;
 use ng_gateway_runtime::admission::output::{Buffer as OutputBuffer, Output};
 use ng_gateway_sdk::engineering::{AssetDigest, NsdRole};
 use serde::{Serialize, Serializer};
-use std::{
-    io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult, Write},
-    time::Instant,
-};
+use std::io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult, Write};
 
 /// Host admission moves from the page through serialization to the last body clone.
 /// This port exposes no executor, semaphore or storage implementation to callers.
@@ -116,13 +112,6 @@ pub trait Engineering: Send + Sync + 'static {
     fn status(&self) -> EngineeringStatus;
     /// Observe one transport upload rejected by the installed per-file byte limit.
     fn record_original_file_limit_refusal(&self);
-    /// Capture actual registered observations and persist their complete immutable source.
-    async fn capture_mms(
-        &self,
-        request: RequestInput<CaptureRequest>,
-        principal: AuthenticatedPrincipal,
-        deadline: Instant,
-    ) -> RequestInput<NGResult<AssetInfo>>;
     /// Validate complete source bytes, persist them, then return committed metadata.
     async fn import_scl(
         &self,
@@ -142,6 +131,13 @@ pub trait Engineering: Send + Sync + 'static {
         bytes: Vec<u8>,
         principal: AuthenticatedPrincipal,
     ) -> NGResult<AssetInfo>;
+    /// Read the IEC declaration for precisely the current installed revision.
+    async fn current_contract(
+        &self,
+        channel_id: i32,
+    ) -> NGResult<
+        EngineeringOutput<Option<crate::domain::engineering_publication::IedContractRecord>>,
+    >;
     /// Read committed source metadata without compiling document bytes.
     async fn asset_info(&self, digest: AssetDigest) -> NGResult<AssetInfo>;
     /// Read one immutable asset's bounded server-selection page.

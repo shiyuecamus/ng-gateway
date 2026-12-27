@@ -269,6 +269,11 @@ impl Receiver {
             if let Some(object) = reply.object.take() {
                 object.accepted();
             }
+            // Direct replies are confirmed by the accepting callback. Two-phase
+            // consumers already transferred their receipt into confirmation above.
+            if let Some(receipt) = reply.acknowledgement.take() {
+                receipt.accept();
+            }
         } else {
             if let Some(confirmation) = confirmation {
                 let refused = confirmation.lock().take();

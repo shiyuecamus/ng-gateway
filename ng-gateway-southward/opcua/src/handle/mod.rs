@@ -11,9 +11,11 @@
 
 use crate::types::OpcUaParameter as TypesOpcUaParameter;
 mod collect;
+pub(crate) mod method;
 
 use super::{
     capacity::SubscriptionCapacity,
+    commissioning::observation::Signal,
     node_ref::OpcUaNodeRef,
     subscribe::{CallbackSource, SubscriptionPlan},
     types::{
@@ -27,6 +29,7 @@ use ng_gateway_models::{
     collection::{CollectionPlanCacheKey, SessionCapabilities},
     control::{
         binding::{ControlBinding, PhysicalAuthorityId},
+        method::{ActionTarget, MethodInput},
         phase::ControlSendPhase,
     },
     generation::CapabilityVersion,
@@ -42,6 +45,7 @@ use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     ingress::SampleIngress,
     southward::{
+        commissioning::{observation::Tap, ObservationScope, Session as ObservationSession},
         model::SouthwardInitContext,
         supervised::SouthwardHandle,
         types::{AccessMode, CollectionType, Status},
@@ -101,6 +105,7 @@ pub struct OpcUaHandle {
     device_catalog: HashMap<i32, DeviceMeta>,
 
     /// Subscription mode config.
+    observation: Arc<Tap<Signal>>,
     subscribe_enabled: bool,
     subscribe_batch_size: usize,
     ingress: Arc<dyn SampleIngress>,
@@ -135,6 +140,7 @@ impl OpcUaHandle {
             consecutive_timeouts: AtomicU64::new(0),
             point_catalog,
             device_catalog,
+            observation: Arc::new(Tap::default()),
             subscribe_enabled,
             subscribe_batch_size,
             ingress,
@@ -265,8 +271,10 @@ impl OpcUaHandle {
                     snapshot: Arc::clone(&snapshot),
                     reconnect,
                     staging: self.staging.clone(),
+                    observation: Arc::clone(&self.observation),
                 }),
                 deadline,
+                &self.inner.config,
             )
             .await
     }
@@ -370,6 +378,9 @@ impl OpcUaHandle {
                 })
             };
         match request {
+            ControlBindingRequest::Method { .. } => Err(DriverError::CapabilityNotSupported {
+                capability_id: "control.method".into(),
+            }),
             ControlBindingRequest::Point {
                 device,
                 point,
@@ -406,7 +417,10 @@ impl OpcUaHandle {
                 let action = action.downcast_ref::<OpcUaAction>().ok_or_else(|| {
                     DriverError::ConfigurationError("RuntimeAction is not OpcUaAction".into())
                 })?;
-                if device.channel_id != self.inner.id || action.device_id != device.id {
+                if device.channel_id != self.inner.id
+                    || action.device_id != device.id
+                    || !matches!(action.target, ActionTarget::Parameters)
+                {
                     return Err(DriverError::ValidationError(
                         "OPC UA action does not belong to this channel/device".into(),
                     ));
@@ -586,13 +600,48 @@ impl OpcUaHandle {
 
 #[async_trait]
 impl SouthwardHandle for OpcUaHandle {
+    fn prepare_observation(
+        &self,
+        scope: ObservationScope,
+    ) -> DriverResult<Arc<dyn ObservationSession>> {
+        if scope.channel_id != self.inner.id
+            || self.session.read().is_none()
+            || self.ingress.generation().is_err()
+        {
+            return Err(DriverError::ServiceUnavailable);
+        }
+        if scope.device.as_ref().is_some_and(|text| {
+            text.parse::<i32>().ok().is_none_or(|id| {
+                id.to_string() != *text
+                    || !self
+                        .device_catalog
+                        .get(&id)
+                        .is_some_and(|device| device.status == Status::Enabled)
+            })
+        }) {
+            return Err(DriverError::ValidationError(
+                "unknown active OPC UA device".into(),
+            ));
+        }
+        self.observation.prepare(scope)
+    }
+
     fn resolve_control_binding(
         &self,
         authority_id: PhysicalAuthorityId,
         request: ControlBindingRequest<'_>,
     ) -> DriverResult<ControlBinding> {
         let session = self.load_session()?;
-        Self::binding_for_writes(authority_id, &self.prepare_writes(&session, request)?)
+        match request {
+            ControlBindingRequest::Method {
+                device,
+                action,
+                arguments,
+            } => self.method_binding(&session, authority_id, device, action, arguments),
+            writes => {
+                Self::binding_for_writes(authority_id, &self.prepare_writes(&session, writes)?)
+            }
+        }
     }
 
     fn collection_group_key(&self, device: &dyn RuntimeDevice) -> Option<CollectionGroupKey> {
@@ -641,6 +690,24 @@ impl SouthwardHandle for OpcUaHandle {
         context: CollectionContext,
     ) -> DriverResult<CollectionOutcome> {
         self.execute_plan(plan, context).await
+    }
+
+    async fn invoke_method(
+        &self,
+        device: Arc<dyn RuntimeDevice>,
+        action: Arc<dyn RuntimeAction>,
+        arguments: Vec<MethodInput>,
+        context: ControlContext,
+    ) -> DriverResult<ControlOutcome> {
+        let session = self.load_session()?;
+        self.dispatch_method(
+            session,
+            device.as_ref(),
+            action.as_ref(),
+            &arguments,
+            context,
+        )
+        .await
     }
 
     async fn execute_action(

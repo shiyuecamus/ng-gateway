@@ -301,16 +301,6 @@ pub struct ChannelCreateRequest {
     pub status: i16,
 }
 
-/// Acknowledgment after the channel creation and requested initial state commit.
-#[derive(Serialize)]
-#[cfg_attr(
-    test,
-    derive(schemars::JsonSchema),
-    schemars(rename = "ChannelCreateView")
-)]
-#[serde(transparent)]
-pub struct ChannelCreateView(pub bool);
-
 /// Replace the configured channel and connection policy at the existing update route.
 #[derive(Debug, Deserialize, Validate)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -333,30 +323,24 @@ pub struct ChannelUpdateRequest {
     pub report_type: i16,
     /// Complete connection policy including its retry defaults.
     pub connection_policy: ChannelConnectionPolicyRequest,
-    /// Configuration interpreted by the selected driver.
+    /// Explicit replacement fields for the selected driver.
     #[cfg_attr(test, schemars(with = "super::schema::JsonValue"))]
     pub driver_config: Value,
+    /// Unchanged top-level fields of the exact original driver configuration.
+    /// Empty requests a full replacement. A key cannot be supplied and retained.
+    pub retained_driver_fields: Vec<String>,
 }
-
-/// Acknowledgment after committing the channel configuration.
-#[derive(Serialize)]
-#[cfg_attr(
-    test,
-    derive(schemars::JsonSchema),
-    schemars(rename = "ChannelUpdateView")
-)]
-#[serde(transparent)]
-pub struct ChannelUpdateView(pub bool);
 
 #[cfg(test)]
 mod tests {
     use super::{
         ChannelConfigurationView, ChannelConnectionPolicyView, ChannelCreateRequest,
-        ChannelCreateView, ChannelDetailRequest, ChannelDetailView, ChannelListRequest,
-        ChannelListView, ChannelPageRequest, ChannelPageView, ChannelPublicationView,
-        ChannelUpdateRequest, ChannelUpdateView, Sha256Digest,
+        ChannelDetailRequest, ChannelDetailView, ChannelListRequest, ChannelListView,
+        ChannelPageRequest, ChannelPageView, ChannelPublicationView, ChannelUpdateRequest,
+        Sha256Digest,
     };
     use crate::management::{
+        commissioning::{wire::edit_review, EditReviewView},
         connection::{fixtures, ConfigurationStateView, DecimalU64},
         query::SortDirection,
         schema,
@@ -462,7 +446,8 @@ mod tests {
             Validate::validate(&request)?;
             assert_eq!(request.status, state);
         }
-        let (mut input, output) = schema::roots::<ChannelCreateRequest, ChannelCreateView>()?;
+        let (mut input, mut output) = schema::roots::<ChannelCreateRequest, EditReviewView>()?;
+        output["title"] = json!("ChannelCreateView");
         let fields = [
             "name",
             "driver_id",
@@ -480,7 +465,7 @@ mod tests {
                 Path::new(&directory),
                 &input,
                 &output,
-                &serde_json::to_value(ChannelCreateView(true))?,
+                &serde_json::to_value(edit_review())?,
             )?;
         }
         Ok(())
@@ -491,9 +476,16 @@ mod tests {
         let request = json!({"id": 7, "name": "line", "driver_id": 3, "collection_type": 0,
             "period": null, "report_type": 0, "connection_policy": {"read_timeout_ms": "9007199254740993",
                 "backoff": {"max_attempts": 0, "max_elapsed_time_ms": "18446744073709551615"}},
-            "driver_config": {"connection": {"kind": "tcp"}}});
+            "driver_config": {"connection": {"kind": "tcp"}},"retained_driver_fields":["reportSources"]});
         let typed: ChannelUpdateRequest = serde_json::from_value(request.clone())?;
         assert!(typed.period.0.is_none());
+        assert_eq!(typed.retained_driver_fields, ["reportSources"]);
+        let mut absent = request.clone();
+        absent
+            .as_object_mut()
+            .ok_or("missing fields")?
+            .remove("retained_driver_fields");
+        assert!(serde_json::from_value::<ChannelUpdateRequest>(absent).is_err());
         assert_eq!(
             typed.connection_policy.read_timeout_ms,
             Patch::Set(DecimalU64(9_007_199_254_740_993))
@@ -504,7 +496,7 @@ mod tests {
             Some(DecimalU64(u64::MAX))
         );
         let default: ChannelUpdateRequest =
-            serde_json::from_value(json!([7, "line", 3, 1, 20, 0, [], {}]))?;
+            serde_json::from_value(json!([7, "line", 3, 1, 20, 0, [], {}, []]))?;
         assert_eq!(default.period.0, Some(20));
         assert_eq!(default.connection_policy.read_timeout_ms, Patch::Keep);
         let mut omitted = request.clone();
@@ -519,7 +511,8 @@ mod tests {
         let mut obsolete = request;
         obsolete["connection_policy"]["readTimeoutMs"] = json!("10");
         assert!(serde_json::from_value::<ChannelUpdateRequest>(obsolete).is_err());
-        let (mut input, output) = schema::roots::<ChannelUpdateRequest, ChannelUpdateView>()?;
+        let (mut input, mut output) = schema::roots::<ChannelUpdateRequest, EditReviewView>()?;
+        output["title"] = json!("ChannelUpdateView");
         let fields = [
             "id",
             "name",
@@ -529,12 +522,16 @@ mod tests {
             "report_type",
             "connection_policy",
             "driver_config",
+            "retained_driver_fields",
         ];
         schema::allow_positional(&mut input, &fields, fields.len())?;
         connection_policy_schema(&mut input)?;
         if let Some(directory) = env::var_os("NG_GATEWAY_CHANNEL_UPDATE_SCHEMA_OUTPUT") {
-            let response = serde_json::to_value(ChannelUpdateView(true))?;
-            assert_eq!(response, json!(true));
+            let response = serde_json::to_value(edit_review())?;
+            assert_eq!(
+                response["channels"][0]["expected"],
+                json!("9007199254740993")
+            );
             schema::write(Path::new(&directory), &input, &output, &response)?;
         }
         Ok(())

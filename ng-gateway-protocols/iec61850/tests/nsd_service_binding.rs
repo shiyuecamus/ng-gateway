@@ -1,5 +1,8 @@
 //! Service applicability and mapping closure retain exact immutable original owners.
 
+#[path = "unit/nsd_original.rs"]
+mod nsd_original;
+
 use ng_proto_iec61850::{
     engineering::namespace::coverage::{Limits as CoverageLimits, Selection},
     nsd::{
@@ -644,12 +647,7 @@ fn official_b6_data_and_a4_service_applicability_are_cross_checked() -> Result<(
         let bytes = fs::read(root.join(format!(
             "IEC_61850-{part}.NSD.2007B6.Light/IEC_61850-{part}_2007B6.nsd"
         )))?;
-        data.push(Document::parse(
-            &bytes,
-            Role::Data,
-            Limits::default(),
-            &mut || Ok(()),
-        )?);
+        data.push(nsd_original::data(part, &bytes)?);
     }
     let bytes = fs::read(root.join("IEC_61850-8-1.NSD.2003A4.Light/IEC_61850-8-1_2003A4.snsd"))?;
     let service = Document::parse(&bytes, Role::Service, Limits::default(), &mut || Ok(()))?;

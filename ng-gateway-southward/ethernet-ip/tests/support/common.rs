@@ -214,7 +214,21 @@ pub async fn build_init_context(
         .map_err(|_| DriverError::ResourceExhausted {
             resource: "fixture catalog quota".into(),
         })?;
+    let allocation_budget = {
+        let root = ByteBudget::control_bytes().expect("test root layout");
+        ByteBudget::try_new(
+            root.checked_add(256 * 1024 * 1024)
+                .expect("test quota total"),
+        )
+        .expect("test budget admission")
+    };
+    let installation_root = InstallationRoot::new(
+        &env::current_dir().expect("test launch directory"),
+        &allocation_budget,
+    )
+    .expect("admitted test installation root");
     let resources = <EthernetIpConnector as Connector>::prepare_configuration(Context {
+        installation_root: installation_root.clone(),
         channel: Arc::clone(&runtime_channel),
         originals: Arc::new(engineering::Unavailable),
         revocations: Arc::new(revocation::Unavailable),
@@ -227,20 +241,9 @@ pub async fn build_init_context(
     })?;
     let prepared = Prepared::new(resources, Arc::new(capacity));
     let ctx = {
-        let allocation_budget = {
-            let root = ByteBudget::control_bytes().expect("test root layout");
-            ByteBudget::try_new(
-                root.checked_add(256 * 1024 * 1024)
-                    .expect("test quota total"),
-            )
-            .expect("test budget admission")
-        };
         SouthwardInitContext {
-            installation_root: InstallationRoot::new(
-                &env::current_dir().expect("test launch directory"),
-                &allocation_budget,
-            )
-            .expect("admitted test installation root"),
+            installation_root,
+            model_budget: allocation_budget.clone(),
             allocation_budget,
             pending_ingress: {
                 let root = ByteBudget::control_bytes().expect("test root layout");

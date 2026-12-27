@@ -147,7 +147,7 @@ fn read_only(file: &Path, id: FileId) -> AnyhowResult<Connection> {
     Ok(db)
 }
 
-fn request<T: DeserializeOwned>() -> AnyhowResult<T> {
+pub(super) fn request<T: DeserializeOwned>() -> AnyhowResult<T> {
     const REQUEST_BYTES: u64 = 1024;
     let mut raw = Vec::new();
     io::stdin().take(REQUEST_BYTES + 1).read_to_end(&mut raw)?;

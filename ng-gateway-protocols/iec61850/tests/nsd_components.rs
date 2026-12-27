@@ -1,5 +1,8 @@
 //! Independent NSD evidence and dialect/resource rejection; no runtime grants are asserted.
 
+#[path = "unit/nsd_original.rs"]
+mod nsd_original;
+
 use ng_proto_iec61850::nsd::{
     schema::Format, set::NamespaceSet, DependencyType, Document, Error, Kind, Limits,
     NamespaceType, Role,
@@ -304,7 +307,7 @@ fn official_nsd_components_preserve_complete_types_and_reject_invalid_history(
             "IEC_61850-{part}.NSD.2007B3.light/IEC_61850-{part}_2007B3.nsd"
         ));
         let bytes = fs::read(path)?;
-        let ns = Document::parse(&bytes, Role::Data, Limits::default(), &mut || Ok(()))?;
+        let ns = nsd_original::data(part, &bytes)?;
         assert_eq!(
             ns.identity()
                 .component()
@@ -350,7 +353,13 @@ fn official_nsd_components_preserve_complete_types_and_reject_invalid_history(
     }
     let bytes = fs::read(root.join("IEC_61850-7-4.NSD.2007B3.light/IEC_61850-7-4_2007B3.nsd"))?;
     assert!(
-        Document::parse(&bytes, Role::Data, Limits::default(), &mut || Ok(())).is_err(),
+        matches!(
+            Document::parse(&bytes, Role::Data, Limits::default(), &mut || Ok(())),
+            Err(Error::Invalid {
+                reason: "NSD unsigned integer lexical value",
+                ..
+            })
+        ),
         "original 7-4 B3 has invalid empty Changes coordinates and must not acquire a grant"
     );
     let mut pinned = Vec::new();
@@ -358,7 +367,7 @@ fn official_nsd_components_preserve_complete_types_and_reject_invalid_history(
         let bytes = fs::read(root.join(format!(
             "IEC_61850-{part}.NSD.2007B4.Light/IEC_61850-{part}_2007B4.nsd"
         )))?;
-        let ns = Document::parse(&bytes, Role::Data, Limits::default(), &mut || Ok(()))?;
+        let ns = nsd_original::data(part, &bytes)?;
         assert_eq!(
             ns.identity()
                 .component()
@@ -370,7 +379,7 @@ fn official_nsd_components_preserve_complete_types_and_reject_invalid_history(
     }
     NamespaceSet::resolve(&pinned, [], Default::default(), &mut || Ok(()))?;
     let newer = fs::read(root.join("IEC_61850-7-4.NSD.2007B5.Light/IEC_61850-7-4_2007B5.nsd"))?;
-    let newer = Document::parse(&newer, Role::Data, Limits::default(), &mut || Ok(()))?;
+    let newer = nsd_original::data("7-4", &newer)?;
     assert_eq!(newer.format(), Format::V2017B5);
     assert_eq!(
         newer
@@ -410,7 +419,7 @@ fn official_nsd_components_preserve_complete_types_and_reject_invalid_history(
         let bytes = fs::read(root.join(format!(
             "IEC_61850-{part}.NSD.2007B5.Light/IEC_61850-{part}_2007B5.nsd"
         )))?;
-        let namespace = Document::parse(&bytes, Role::Data, Limits::default(), &mut || Ok(()))?;
+        let namespace = nsd_original::data(part, &bytes)?;
         assert_eq!(namespace.format(), Format::V2017B5);
         assert_eq!(
             namespace

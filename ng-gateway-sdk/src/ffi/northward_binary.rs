@@ -1,4 +1,4 @@
-//! Pure-safe, fixed-stride, zero-materialization canonical binary framing for ABI v3 (D2).
+//! Pure-safe, fixed-stride, zero-materialization canonical binary framing for ABI v4 (D2).
 //!
 //! Layout (`NGB3` v2):
 //! - Fixed header (`6` bytes prefix + `20` or `48` bytes variant header)
@@ -89,7 +89,7 @@ const ORIGIN_MASK_ALL: u8 = ORIGIN_HAS_SOURCE_ID
 
 const TAG_ABSENT: u8 = 0xFF;
 
-/// Failure returned while encoding, validating, or reading an ABI v3 binary delivery frame.
+/// Failure returned while encoding, validating, or reading an ABI v4 binary delivery frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BinaryFrameError {
     /// Output exceeded the caller's configured byte ceiling.
@@ -197,7 +197,7 @@ pub struct FrameLayout {
     blob_len: usize,
 }
 
-/// Immutable, single-allocation validated ABI v3 delivery frame backing zero-copy [`DeliveryView`]s.
+/// Immutable, single-allocation validated ABI v4 delivery frame backing zero-copy [`DeliveryView`]s.
 #[derive(Clone, Debug)]
 pub struct ValidatedBinaryFrame {
     bytes: Box<[u8]>,

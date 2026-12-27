@@ -12,7 +12,7 @@ use opcua_types::{ByteString, StatusCode, Variant};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Three aliases include both envelope kinds and two independent business devices.
-fn aliases(data_type: DataType) -> DriverResult<(PointSnapshot, Vec<PointMeta>)> {
+pub(super) fn aliases(data_type: DataType) -> DriverResult<(PointSnapshot, Vec<PointMeta>)> {
     let mut metas = Vec::new();
     for (id, device_id, kind) in [
         (1, 7, DataPointType::Telemetry),
@@ -60,6 +60,79 @@ fn aliases(data_type: DataType) -> DriverResult<(PointSnapshot, Vec<PointMeta>)>
     Ok((snapshot, metas))
 }
 
+fn first_value(batch: &CallbackBatch) -> Option<&NGValue> {
+    let NorthwardData::Telemetry(first) = batch.data.first()? else {
+        return None;
+    };
+    first.values.first()?.value.as_ref()
+}
+
+fn one_notification(
+    snapshot: &PointSnapshot,
+    aliases: &[PointMeta],
+    budget: &ByteBudget,
+    value: &DataValue,
+    received: DateTime<Utc>,
+) -> DriverResult<CallbackBatch> {
+    let row = Reading::new(snapshot, 11, aliases, value)?;
+    CallbackBatch::new(snapshot, &[row], budget, received)
+}
+
+#[test]
+fn callback_preserves_native_order_quality_and_scope_across_one_commit() -> DriverResult<()> {
+    let (snapshot, metas) = aliases(DataType::Int32)?;
+    let received = Utc::now();
+    let good = DataValue::value_only(Variant::Int32(17));
+    let questionable = DataValue {
+        status: Some(StatusCode::Uncertain),
+        ..DataValue::value_only(Variant::Int32(19))
+    };
+    let input = [
+        Reading::new(&snapshot, 9, &metas[2..], &good)?,
+        Reading::new(&snapshot, 1, &metas[1..2], &questionable)?,
+        Reading::new(&snapshot, 4, &metas[..1], &good)?,
+    ];
+    let budget = ByteBudget::try_new(65536).expect("test admission");
+    let before = budget.used_bytes();
+    let batch = CallbackBatch::new(&snapshot, &input, &budget, received)?;
+    let [NorthwardData::Telemetry(first), NorthwardData::Attributes(second), NorthwardData::Telemetry(last)] =
+        batch.data.as_slice()
+    else {
+        return Err(DriverError::ExecutionError(
+            "lost or reordered envelopes".into(),
+        ));
+    };
+    for (value, id, reading, quality) in [
+        (&first.values[0], 3, 17, QualityValidity::Good),
+        (
+            &second.client_attributes[0],
+            2,
+            19,
+            QualityValidity::Questionable,
+        ),
+        (&last.values[0], 1, 17, QualityValidity::Good),
+    ] {
+        assert_eq!(value.point_id, id);
+        assert_eq!(value.value, Some(NGValue::Int32(reading)));
+        assert_eq!(value.source_quality.validity, quality);
+        assert_eq!(value.received_time, Some(received));
+    }
+    let used = budget.used_bytes();
+    assert_eq!(
+        used - before,
+        input.iter().map(|reading| reading.bytes).sum::<usize>()
+    );
+    drop(batch);
+    assert_eq!(budget.used_bytes(), before);
+    let short = ByteBudget::try_new(used - 1).expect("test admission");
+    assert!(matches!(
+        CallbackBatch::new(&snapshot, &input, &short, received),
+        Err(DriverError::ResourceExhausted { .. })
+    ));
+    assert_eq!(short.used_bytes(), before);
+    Ok(())
+}
+
 /// Measure an actual owned Arc's dynamic layout, independently of the producer's
 /// declared lengths and pre-allocation cost model.
 fn observed_arc_bytes<T: ?Sized>(value: &Arc<T>) -> DriverResult<usize> {
@@ -78,7 +151,7 @@ fn callback_complete_alias_batch_fits_its_exact_admission_and_shares_one_string(
     let data = DataValue::value_only(Variant::String("shared physical value".into()));
     let received = Utc::now();
     let measured = ByteBudget::try_new(usize::MAX).expect("test budget admission");
-    let first = CallbackBatch::new(&snapshot, &metas, &measured, &data, received)?;
+    let first = one_notification(&snapshot, &metas, &measured, &data, received)?;
     let bytes = measured.used_bytes() - ByteBudget::control_bytes().expect("root layout");
     assert!(bytes > 0);
     drop(first);
@@ -89,14 +162,14 @@ fn callback_complete_alias_batch_fits_its_exact_admission_and_shares_one_string(
     let root76 = ByteBudget::control_bytes().expect("test root layout");
     let budget = ByteBudget::try_new(root76.checked_add(bytes).expect("test quota total"))
         .expect("test budget admission");
-    let batch = CallbackBatch::new(&snapshot, &metas, &budget, &data, received)?;
+    let batch = one_notification(&snapshot, &metas, &budget, &data, received)?;
     assert_eq!(
         budget.used_bytes(),
         bytes + ByteBudget::control_bytes().expect("root layout")
     );
     assert_eq!(batch.data.len(), 3);
     assert_eq!(batch.data.capacity(), 3);
-    let Some(NGValue::String(backing)) = &batch.wire else {
+    let Some(NGValue::String(backing)) = first_value(&batch) else {
         return Err(DriverError::ValidationError(
             "missing admitted string".into(),
         ));
@@ -159,14 +232,14 @@ fn callback_complete_alias_batch_fits_its_exact_admission_and_shares_one_string(
     let denied = ByteBudget::try_new(root77.checked_add(bytes - 1).expect("test quota total"))
         .expect("test budget admission");
     assert!(matches!(
-        CallbackBatch::new(&snapshot, &metas, &denied, &data, received),
+        one_notification(&snapshot, &metas, &denied, &data, received),
         Err(DriverError::ResourceExhausted { .. })
     ));
     assert_eq!(
         denied.used_bytes(),
         ByteBudget::control_bytes().expect("root layout")
     );
-    let recovered = CallbackBatch::new(&snapshot, &metas, &budget, &data, received)?;
+    let recovered = one_notification(&snapshot, &metas, &budget, &data, received)?;
     assert_eq!(recovered.data.len(), 3);
     Ok(())
 }
@@ -201,8 +274,8 @@ fn callback_binary_actual_owner_retires_before_its_staging_lease() -> DriverResu
     let root78 = ByteBudget::control_bytes().expect("test root layout");
     let budget = ByteBudget::try_new(root78.checked_add(16384).expect("test quota total"))
         .expect("test budget admission");
-    let mut batch = CallbackBatch::new(&snapshot, &metas, &budget, &data, Utc::now())?;
-    let Some(NGValue::Binary(wire)) = &batch.wire else {
+    let mut batch = one_notification(&snapshot, &metas, &budget, &data, Utc::now())?;
+    let Some(NGValue::Binary(wire)) = first_value(&batch) else {
         return Err(DriverError::ValidationError(
             "missing admitted binary".into(),
         ));
@@ -236,7 +309,7 @@ fn callback_binary_actual_owner_retires_before_its_staging_lease() -> DriverResu
         };
         samples[0].value = Some(NGValue::Binary(canonical.clone()));
     }
-    batch.wire = Some(NGValue::Binary(canonical));
+    drop(canonical);
     drop(batch);
     assert!(retired.load(Ordering::Acquire));
     assert_eq!(budget.used_bytes(), root78);
@@ -253,13 +326,13 @@ fn callback_disabled_topology_needs_no_credit_and_missing_device_is_rejected() -
     let root79 = ByteBudget::control_bytes().expect("test root layout");
     let budget = ByteBudget::try_new(root79.checked_add(0).expect("test quota total"))
         .expect("test budget admission");
-    let batch = CallbackBatch::new(&snapshot, &metas, &budget, &data, Utc::now())?;
+    let batch = one_notification(&snapshot, &metas, &budget, &data, Utc::now())?;
     assert!(batch.data.is_empty());
-    assert!(batch.wire.is_none());
+    assert!(first_value(&batch).is_none());
     assert_eq!(budget.used_bytes(), root79);
     snapshot.devices.remove(&8);
     assert!(matches!(
-        CallbackBatch::new(&snapshot, &metas, &budget, &data, Utc::now()),
+        one_notification(&snapshot, &metas, &budget, &data, Utc::now()),
         Err(DriverError::ConfigurationError(_))
     ));
     Ok(())
@@ -278,8 +351,8 @@ fn callback_bad_source_status_preserves_quality_and_omits_even_mismatched_value(
     let budget = ByteBudget::try_new(root80.checked_add(16384).expect("test quota total"))
         .expect("test budget admission");
     let received = Utc::now();
-    let batch = CallbackBatch::new(&snapshot, &metas, &budget, &data, received)?;
-    assert!(batch.wire.is_none());
+    let batch = one_notification(&snapshot, &metas, &budget, &data, received)?;
+    assert!(first_value(&batch).is_none());
     for envelope in &batch.data {
         let sample = match envelope {
             NorthwardData::Telemetry(data) => &data.values[0],

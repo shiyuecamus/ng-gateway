@@ -17,6 +17,8 @@ use std::{
 use tokio::runtime::Builder;
 use uuid::Uuid;
 
+pub(super) mod commissioning;
+mod host;
 pub(super) mod installation;
 #[cfg(target_os = "linux")]
 pub(super) mod systemd;
@@ -132,6 +134,37 @@ struct Request {
     body: Option<Value>,
 }
 
+fn valid_id(raw: &str) -> bool {
+    Uuid::parse_str(raw).is_ok_and(|id| !id.is_nil() && id.to_string() == raw)
+}
+
+/// The SDK peer can propose only a single fixture change with its original basis.
+fn proposal(method: &str, path: &str) -> bool {
+    let Some((resource, query)) = path.split_once("?request_id=") else {
+        return false;
+    };
+    let Some((request, head)) = query.split_once("&expected=") else {
+        return false;
+    };
+    if !valid_id(request) {
+        return false;
+    }
+    match (method, resource) {
+        ("POST", "/api/channel") => head == "new",
+        ("POST", "/api/device" | "/api/point") | ("PUT", "/api/channel/change-status") => {
+            let Some((id, revision)) = head.split_once('@') else {
+                return false;
+            };
+            id.parse::<i32>()
+                .is_ok_and(|n| n > 0 && n.to_string() == id)
+                && revision
+                    .parse::<i64>()
+                    .is_ok_and(|n| n > 0 && n.to_string() == revision)
+        }
+        _ => false,
+    }
+}
+
 /// Dynamic parts are identifiers returned by this same local service.
 fn permitted(method: &str, path: &str) -> bool {
     let numeric = |word: &str| {
@@ -155,15 +188,14 @@ fn permitted(method: &str, path: &str) -> bool {
             | "/api/plugin/install"
             | "/api/driver/probe"
             | "/api/driver/install"
-            | "/api/channel"
-            | "/api/device"
-            | "/api/point"
+            | "/api/commissioning/changes"
             | "/api/northward-app"
             | "/api/northward-sub"
             | "/api/control/authorities"
-            | "/api/point/write",
+            | "/api/control/operations",
         )
-        | ("PUT", "/api/auth/password" | "/api/channel/change-status") => true,
+        | ("PUT", "/api/auth/password") => true,
+        ("POST" | "PUT", proposal_path) if proposal(method, proposal_path) => true,
         ("GET", page) if page.starts_with("/api/point/page?device_id=") => page
             .strip_prefix("/api/point/page?device_id=")
             .and_then(|value| {
@@ -184,6 +216,7 @@ fn permitted(method: &str, path: &str) -> bool {
                 )
                 | ("PUT", ["", "api", "control", "routes", id])
                 | ("POST", ["", "api", "control", "routes", id, "verify"]) => numeric(id),
+                ("GET", ["", "api", "commissioning", "changes", id]) => valid_id(id),
                 ("GET", ["", "api", "control", "operations", id])
                 | ("POST", ["", "api", "control", "authorities", id, "verify"]) => {
                     Uuid::parse_str(id).is_ok()
@@ -315,4 +348,45 @@ pub(super) fn http() -> AnyhowResult<()> {
         .enable_time()
         .build()?
         .block_on(exchange(request))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::permitted;
+
+    #[test]
+    fn staging_requires_the_exact_method_path_request_and_captured_head() {
+        let request = "00000000-0000-4000-8000-000000000009";
+        let route = |resource: &str, head: &str| {
+            format!("/api/{resource}?request_id={request}&expected={head}")
+        };
+        assert!(permitted("POST", &route("channel", "new")));
+        assert!(permitted("POST", &route("point", "29@1")));
+        assert!(permitted(
+            "PUT",
+            &route("channel/change-status", "29@9007199254740993")
+        ));
+        assert!(permitted(
+            "GET",
+            &format!("/api/commissioning/changes/{request}")
+        ));
+        assert!(permitted("POST", "/api/commissioning/changes"));
+        for head in [
+            "new",
+            "0@1",
+            "1@0",
+            "01@2",
+            "1@2&extra=user",
+            "1@2,3@4",
+            "1@9223372036854775808",
+        ] {
+            assert!(!permitted("POST", &route("point", head)));
+        }
+        assert!(!permitted("POST", "/api/point"));
+        assert!(!permitted("DELETE", &route("channel", "new")));
+        assert!(!permitted(
+            "POST",
+            &route("point", "2@3").replace(request, "00000000-0000-0000-0000-000000000000")
+        ));
+    }
 }

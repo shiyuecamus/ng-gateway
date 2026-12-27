@@ -192,7 +192,8 @@ impl Session for BrokerSession {
 #[async_trait::async_trait]
 impl NorthwardHandle for PublishHandle {
     async fn submit_delivery(&self, request: DeliveryRequest) -> NorthwardResult<DeliveryTicket> {
-        let (ticket, completion) = DeliveryTicket::pair(request.delivery_id);
+        let (ticket, completion) =
+            DeliveryTicket::pair(request.delivery_id, request.data.observer().cloned());
         let run = timeout_at(request.deadline.into(), self.publish(request));
         let outcome = tokio::select! {
             biased;

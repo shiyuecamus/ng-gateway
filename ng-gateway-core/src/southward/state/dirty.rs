@@ -418,6 +418,45 @@ impl DirtyQueue {
         ring.shrink_if_idle(live_slots);
     }
 
+    /// Called under the directory publication fence and the channel's receive fence.
+    /// Transfer only outstanding wakeups. Carried state is never replayed as fresh data.
+    pub(super) fn extend_reads(
+        &self,
+        old: &ChannelTopologySnapshot,
+        next: &ChannelTopologySnapshot,
+        retired: &[DeviceKey],
+        capacity: usize,
+    ) {
+        let previous = self.slots.load();
+        self.activate_batch(&[next], retired, capacity);
+        for device in &old.devices {
+            let Some(slot) = previous
+                .get(device.key.slot_index())
+                .and_then(Option::as_ref)
+            else {
+                continue;
+            };
+            let (full, offsets) = slot.take_dirty_bits(&mut DeviceDirtySlot::take_word);
+            let Some(new) = next.device_by_id(device.device_id) else {
+                continue;
+            };
+            let remap = |offset: u32| {
+                let before = old.point(device.point_range.start.checked_add(offset)?)?;
+                new.relative_offset(next.local_slot_by_id(before.point_id)?)
+            };
+            let moved = if full {
+                (0..device.point_count() as u32)
+                    .filter_map(remap)
+                    .collect::<Vec<_>>()
+            } else {
+                offsets.into_iter().filter_map(remap).collect::<Vec<_>>()
+            };
+            if !moved.is_empty() {
+                self.mark_dirty(new.key, &moved);
+            }
+        }
+    }
+
     /// Retire device keys for removed channels and reclaim retired slot table and ring capacity.
     pub(crate) fn retire_devices(&self, retired: &[DeviceKey]) {
         if retired.is_empty() {

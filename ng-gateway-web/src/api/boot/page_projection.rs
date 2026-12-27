@@ -7,12 +7,19 @@ use crate::{
     },
     response::{error::WebError, WebResult},
 };
-use ng_gateway_contracts::management::connection::{
-    BackoffView, ConfigurationStateView, ConnectionFailureKind, ConnectionFailurePhase,
-    ConnectionFailureView, ConnectionPhase, ConnectionStateView, DecimalU64, RetryBudgetView,
-    RetryPolicyView,
+use ng_gateway_contracts::management::{
+    channel::ChannelConnectionPolicyView,
+    commissioning::DraftChannelView,
+    connection::{
+        BackoffView, ConfigurationStateView, ConnectionFailureKind, ConnectionFailurePhase,
+        ConnectionFailureView, ConnectionPhase, ConnectionStateView, DecimalU64, RetryBudgetView,
+        RetryPolicyView,
+    },
 };
-use ng_gateway_domain::{domain::configuration::ConfigurationState, web::input::InputRetention};
+use ng_gateway_domain::{
+    domain::{channel::NewChannel, configuration::ConfigurationState},
+    web::input::InputRetention,
+};
 use ng_gateway_sdk::{
     retry::RetryPolicy,
     supervision::state::{ConnectionState, FailureKind, FailurePhase, Phase},
@@ -104,6 +111,25 @@ pub(super) fn connection_state(state: ConnectionState) -> ConnectionStateView {
         budget: RetryBudgetView {
             exhausted: state.budget.exhausted,
             remaining_hint: state.budget.remaining_hint,
+        },
+    }
+}
+
+/// Use the same exact connection timeouts in a draft and its recovered engineering worksheet.
+pub(super) fn draft_channel(c: NewChannel) -> DraftChannelView {
+    DraftChannelView {
+        name: c.name,
+        driver_id: c.driver_id,
+        collection_type: c.collection_type as i16,
+        period: c.period,
+        report_type: c.report_type as i16,
+        status: c.status as i16,
+        driver_config: c.driver_config,
+        connection_policy: ChannelConnectionPolicyView {
+            connect_timeout_ms: DecimalU64(c.connection_policy.connect_timeout_ms),
+            read_timeout_ms: DecimalU64(c.connection_policy.read_timeout_ms),
+            write_timeout_ms: DecimalU64(c.connection_policy.write_timeout_ms),
+            backoff: retry_policy(c.connection_policy.backoff),
         },
     }
 }

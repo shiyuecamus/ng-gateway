@@ -35,6 +35,20 @@ supervised_task_limit = 32
 max_pending = 8
 max_pending_bytes = 16777216
 
+# Engineering work never opens a lab connection without an explicit isolated route.
+[general.commissioning]
+max_drafts = 128
+max_sources = 64
+max_candidates = 250000
+max_source_bytes = 536870912
+draft_ttl_secs = 604800
+preview_ttl_secs = 900
+max_tasks = 2
+max_task_secs = 900
+max_task_bytes = 134217728
+# Each item pins protocol, endpoint, source_ip and interface in a dedicated lab.
+isolated_targets = []
+
 [general.engineering]
 asset_dir = "data/engineering"
 validator_path = "/app/libexec/xmllint"

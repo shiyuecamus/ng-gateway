@@ -20,6 +20,41 @@ use serde_json::Value;
 use uuid::Uuid;
 use validator::Validate;
 
+/// The endpoint does not choose permissions from a mutable device parameter.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ControlKind {
+    /// One point with a verified native write binding.
+    PointWrite,
+    /// A named action, including an OPC UA Method.
+    Action,
+}
+
+/// Submit one explicitly addressed command on the originally displayed active revision.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SubmitControl {
+    /// The operation controls the required authorization.
+    pub operation: ControlKind,
+    /// Point ID for a write or action ID for a named command.
+    pub target_id: i32,
+    /// A single business value or a named argument object.
+    #[cfg_attr(test, schemars(with = "super::schema::JsonValue"))]
+    pub input: Value,
+    /// Immutable client key for replay.
+    pub idempotency_key: String,
+    /// Reviewed channel identity.
+    pub expected_channel_id: i32,
+    /// Reviewed device identity.
+    pub expected_device_id: i32,
+    /// Canonical positive decimal revision.
+    pub expected_configuration_revision: String,
+    /// Total caller budget including upload and validation.
+    pub timeout_ms: Option<u32>,
+}
+
 /// Existing operation addressed by the native URL capture.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(
@@ -81,6 +116,8 @@ pub struct ControlDetailView<'a, Events> {
     pub operation: ControlOperationView<'a>,
     /// Original operation events, in retained order.
     pub events: Events,
+    /// Ordered feedback from the execution window, never reconstructed from a current read.
+    pub feedback: Vec<FeedbackView<'a>>,
     /// Current field observation, independent of physical execution evidence.
     #[serde(serialize_with = "observation::serialize_current")]
     #[cfg_attr(test, schemars(with = "Option<observation::ObservationView<'_>>"))]
@@ -296,3 +333,24 @@ impl JsonSchema for PhaseSchema {
 
 #[cfg(test)]
 mod wire;
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
+/// Feedback observed during an operation. It does not replace its protocol result.
+pub struct FeedbackView<'a> {
+    /// The point bound at execution.
+    pub point_id: i32,
+    /// Frozen expected value and acceptance condition.
+    #[cfg_attr(test, schemars(with = "super::schema::JsonValue"))]
+    pub condition: &'a serde_json::value::RawValue,
+    /// Immediately preceding state, if the effective phase was granted.
+    #[cfg_attr(test, schemars(with = "Option<super::schema::JsonValue>"))]
+    pub baseline: Option<&'a serde_json::value::RawValue>,
+    /// Passive observation deadline.
+    pub deadline_ms: Option<&'a str>,
+    /// Independent disposition of the observed state.
+    pub verdict: &'a str,
+    /// The actual stored observation and its provenance.
+    #[cfg_attr(test, schemars(with = "Option<super::schema::JsonValue>"))]
+    pub observation: Option<&'a serde_json::value::RawValue>,
+}

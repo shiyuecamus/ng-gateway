@@ -10,6 +10,7 @@ use crate::{
         receiver::PointBinding,
     },
     model::{Device, GooseChannel, GoosePoint},
+    observation::Signal,
 };
 use ng_gateway_models::{
     collection::{CollectionPlanCacheKey, SessionCapabilities},
@@ -25,6 +26,7 @@ use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     ingress::SampleIngress,
     southward::{
+        commissioning::{observation::Tap, ObservationScope, Session as ObservationSession},
         model::SouthwardInitContext,
         preparation::{self, Resources},
         supervised::SouthwardHandle,
@@ -51,9 +53,27 @@ use std::{
 use tokio::sync::Mutex;
 
 /// GOOSE exposes no polling, parameter write or control service.
-pub struct Handle;
+pub struct Handle {
+    channel_id: i32,
+    tap: Arc<Tap<Signal>>,
+    domains: Vec<Arc<str>>,
+}
 #[async_trait::async_trait]
 impl SouthwardHandle for Handle {
+    fn prepare_observation(
+        &self,
+        scope: ObservationScope,
+    ) -> DriverResult<Arc<dyn ObservationSession>> {
+        if self.channel_id != scope.channel_id
+            || scope
+                .device
+                .as_deref()
+                .is_some_and(|domain| !self.domains.iter().any(|name| name.as_ref() == domain))
+        {
+            return Err(config_error("invalid GOOSE observation scope"));
+        }
+        self.tap.prepare(scope)
+    }
     fn resolve_control_binding(
         &self,
         _: PhysicalAuthorityId,
@@ -353,6 +373,11 @@ impl Connector for GooseConnector {
                 "every required GOOSE source needs a complete enabled point projection",
             ));
         }
+        let handle = Arc::new(Handle {
+            channel_id: channel.id,
+            tap: Arc::new(Tap::default()),
+            domains: domains.into_iter().map(Arc::from).collect(),
+        });
         let result = Self {
             channel,
             prepared,
@@ -363,7 +388,7 @@ impl Connector for GooseConnector {
             meter: context.transport_meter,
             opener: Opener::default(),
             retiring: Mutex::new(None),
-            handle: Arc::new(Handle),
+            handle,
             _memory: memory,
         };
         // Construction validates complete projection/routing without consulting inactive ingress.
@@ -419,7 +444,7 @@ impl Connector for GooseConnector {
                 .limits
                 .group(&self.channel.config.capture),
         );
-        let sources = match sources {
+        let mut sources = match sources {
             Ok(sources) => sources,
             Err(cause) => {
                 capture.close().map_err(|close| DriverError::ShutdownIncomplete {
@@ -428,6 +453,7 @@ impl Connector for GooseConnector {
                 return Err(cause);
             }
         };
+        sources.observe(&self.handle.tap);
         let runtime = Runtime::new(
             sources,
             capture,

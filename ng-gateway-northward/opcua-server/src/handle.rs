@@ -102,7 +102,8 @@ impl NorthwardHandle for OpcuaServerHandle {
                 operation: "OPC UA delivery admission".into(),
             });
         }
-        let (ticket, completion) = DeliveryTicket::pair(request.delivery_id);
+        let (ticket, completion) =
+            DeliveryTicket::pair(request.delivery_id, request.data.observer().cloned());
         match request.data.view() {
             DeliveryView::Telemetry(_) | DeliveryView::Attributes(_) => {
                 let batch = UpdateBatch {

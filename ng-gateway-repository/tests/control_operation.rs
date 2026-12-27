@@ -1,6 +1,5 @@
 //! Real SQLite persistence, concurrency, crash recovery and immutable audit tests.
 
-use serde::de::value::Error as ValueError;
 #[path = "control_operation/physical_authority.rs"]
 mod physical_authority;
 
@@ -31,8 +30,8 @@ use chrono::{Duration, Utc};
 use ng_gateway_domain::{
     authentication::{ControlRegistrationSession, DispatchAuthorization},
     domain::control::{
-        ControlCancellation, ControlOperation, ControlReconciliation, ControlRegistration,
-        ControlRouteProposal, ControlTransition,
+        feedback::Dispatch, ControlCancellation, ControlOperation, ControlReconciliation,
+        ControlRegistration, ControlRouteProposal, ControlTransition,
     },
 };
 use ng_gateway_models::control::{
@@ -54,6 +53,7 @@ use sea_orm::{
     sqlx, ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, RuntimeErr, Statement,
     TransactionTrait,
 };
+use serde::de::value::Error as ValueError;
 use serde_json::{json, Value};
 use std::error::Error;
 use uuid::Uuid;
@@ -271,8 +271,22 @@ async fn dispatch_cas_grants_once_and_sbo_unknown_history_has_the_reserved_compl
     );
     let id = operation.operation_id;
     let (one, two) = tokio::join!(
-        store.record_dispatch(id, State::Registered, None, Phase::Select, None, &receiving),
-        store.record_dispatch(id, State::Registered, None, Phase::Select, None, &receiving)
+        store.record_dispatch(
+            id,
+            State::Registered,
+            None,
+            Phase::Select,
+            Dispatch::default(),
+            &receiving
+        ),
+        store.record_dispatch(
+            id,
+            State::Registered,
+            None,
+            Phase::Select,
+            Dispatch::default(),
+            &receiving
+        )
     );
     assert_eq!(usize::from(one.is_ok()) + usize::from(two.is_ok()), 1);
     assert!(matches!(
@@ -305,7 +319,7 @@ async fn dispatch_cas_grants_once_and_sbo_unknown_history_has_the_reserved_compl
                 State::Selected,
                 Some(Phase::SelectWithValue),
                 Phase::Operate,
-                None,
+                Dispatch::default(),
                 &receiving
             )
             .await,
@@ -317,7 +331,7 @@ async fn dispatch_cas_grants_once_and_sbo_unknown_history_has_the_reserved_compl
             State::Selected,
             Some(Phase::Select),
             Phase::Select,
-            None,
+            Dispatch::default(),
             &receiving
         )
         .await
@@ -328,7 +342,7 @@ async fn dispatch_cas_grants_once_and_sbo_unknown_history_has_the_reserved_compl
             State::Selected,
             Some(Phase::Select),
             Phase::Operate,
-            None,
+            Dispatch::default(),
             &receiving,
         )
         .await?;
@@ -457,7 +471,7 @@ async fn crash_recovery_cancels_only_never_sent_work_and_preserves_unknown_occup
             State::Registered,
             None,
             Phase::SelectWithValue,
-            None,
+            Dispatch::default(),
             &receiving,
         )
         .await?;
@@ -485,7 +499,7 @@ async fn crash_recovery_cancels_only_never_sent_work_and_preserves_unknown_occup
             State::Registered,
             None,
             Phase::ParameterWrite,
-            None,
+            Dispatch::default(),
             &receiving,
         )
         .await?;
@@ -504,7 +518,7 @@ async fn crash_recovery_cancels_only_never_sent_work_and_preserves_unknown_occup
             State::Registered,
             None,
             Phase::Operate,
-            None,
+            Dispatch::default(),
             &receiving,
         )
         .await?;
@@ -603,7 +617,7 @@ async fn readonly_and_real_sqlite_full_errors_never_issue_a_dispatch_grant_or_lo
             State::Registered,
             None,
             Phase::Operate,
-            None,
+            Dispatch::default(),
             &receiving,
         )
         .await
@@ -638,7 +652,7 @@ async fn readonly_and_real_sqlite_full_errors_never_issue_a_dispatch_grant_or_lo
             State::Registered,
             None,
             Phase::Operate,
-            None,
+            Dispatch::default(),
             &receiving,
         )
         .await?;
@@ -769,7 +783,7 @@ async fn capacity_is_durable_and_existing_results_use_their_reserved_budget(
             State::Registered,
             None,
             Phase::Action,
-            None,
+            Dispatch::default(),
             &receiving,
         )
         .await?;
@@ -980,11 +994,25 @@ async fn selection_cancel_has_its_own_grant_and_cannot_release_without_protocol_
     );
     let id = registered.operation_id;
     assert!(store
-        .record_dispatch(id, State::Registered, None, Phase::Cancel, None, &receiving)
+        .record_dispatch(
+            id,
+            State::Registered,
+            None,
+            Phase::Cancel,
+            Dispatch::default(),
+            &receiving
+        )
         .await
         .is_err());
     store
-        .record_dispatch(id, State::Registered, None, Phase::Select, None, &receiving)
+        .record_dispatch(
+            id,
+            State::Registered,
+            None,
+            Phase::Select,
+            Dispatch::default(),
+            &receiving,
+        )
         .await?;
     assert!(store
         .record_transition(
@@ -1021,7 +1049,7 @@ async fn selection_cancel_has_its_own_grant_and_cannot_release_without_protocol_
             State::Selected,
             Some(Phase::Select),
             Phase::Cancel,
-            None,
+            Dispatch::default(),
             &receiving,
         )
         .await?;
@@ -1075,7 +1103,14 @@ async fn late_cancel_response_resolves_only_its_selected_granted_operation(
     );
     let id = operation.operation_id;
     store
-        .record_dispatch(id, State::Registered, None, Phase::Select, None, &receiving)
+        .record_dispatch(
+            id,
+            State::Registered,
+            None,
+            Phase::Select,
+            Dispatch::default(),
+            &receiving,
+        )
         .await?;
     store
         .record_transition(
@@ -1092,7 +1127,7 @@ async fn late_cancel_response_resolves_only_its_selected_granted_operation(
             State::Selected,
             Some(Phase::Select),
             Phase::Cancel,
-            None,
+            Dispatch::default(),
             &receiving,
         )
         .await?;
@@ -1161,7 +1196,14 @@ async fn operate_many_retains_each_result_until_a_separate_cancel_grant(
         );
         let id = registered.operation_id;
         store
-            .record_dispatch(id, State::Registered, None, select, None, &receiving)
+            .record_dispatch(
+                id,
+                State::Registered,
+                None,
+                select,
+                Dispatch::default(),
+                &receiving,
+            )
             .await?;
         store
             .record_transition(
@@ -1178,7 +1220,7 @@ async fn operate_many_retains_each_result_until_a_separate_cancel_grant(
                 State::Selected,
                 Some(select),
                 Phase::Operate,
-                None,
+                Dispatch::default(),
                 &receiving,
             )
             .await?;
@@ -1244,7 +1286,7 @@ async fn operate_many_retains_each_result_until_a_separate_cancel_grant(
                 State::ReleasePending,
                 Some(Phase::Operate),
                 Phase::Cancel,
-                None,
+                Dispatch::default(),
                 &receiving,
             )
             .await?;
@@ -1291,7 +1333,7 @@ async fn late_operate_many_result_retains_occupancy_without_authorizing_cancel(
             State::Registered,
             None,
             Phase::SelectWithValue,
-            None,
+            Dispatch::default(),
             &receiving,
         )
         .await?;
@@ -1310,7 +1352,7 @@ async fn late_operate_many_result_retains_occupancy_without_authorizing_cancel(
             State::Selected,
             Some(Phase::SelectWithValue),
             Phase::Operate,
-            None,
+            Dispatch::default(),
             &receiving,
         )
         .await?;
@@ -1351,7 +1393,7 @@ async fn late_operate_many_result_retains_occupancy_without_authorizing_cancel(
             State::ReleasePendingLate,
             Some(Phase::Operate),
             Phase::Cancel,
-            None,
+            Dispatch::default(),
             &receiving
         )
         .await
@@ -1397,7 +1439,14 @@ async fn late_cancel_response_releases_only_the_original_retained_result(
         );
         let id = registered.operation_id;
         store
-            .record_dispatch(id, State::Registered, None, select, None, &receiving)
+            .record_dispatch(
+                id,
+                State::Registered,
+                None,
+                select,
+                Dispatch::default(),
+                &receiving,
+            )
             .await?;
         store
             .record_transition(
@@ -1414,7 +1463,7 @@ async fn late_cancel_response_releases_only_the_original_retained_result(
                 State::Selected,
                 Some(select),
                 Phase::Operate,
-                None,
+                Dispatch::default(),
                 &receiving,
             )
             .await?;
@@ -1466,7 +1515,7 @@ async fn late_cancel_response_releases_only_the_original_retained_result(
                 State::ReleasePending,
                 Some(Phase::Operate),
                 Phase::Cancel,
-                None,
+                Dispatch::default(),
                 &receiving,
             )
             .await?;
@@ -1559,7 +1608,7 @@ async fn verified_security_model_prevents_service_acceptance_from_completing_enh
                 State::Registered,
                 None,
                 Phase::Operate,
-                None,
+                Dispatch::default(),
                 &receiving,
             )
             .await?;
@@ -1712,7 +1761,7 @@ async fn stronger_verified_outcomes_are_allowed_when_termination_is_not_required
                 State::Registered,
                 None,
                 Phase::Operate,
-                None,
+                Dispatch::default(),
                 &receiving,
             )
             .await?;
@@ -1896,7 +1945,10 @@ async fn changed_policy_cannot_use_a_previous_authorization_decision_to_grant_se
                 State::Registered,
                 None,
                 Phase::Select,
-                Some(witness),
+                Dispatch {
+                    authorization: Some(witness),
+                    baselines: Vec::new()
+                },
                 &receiving
             )
             .await
@@ -1922,7 +1974,10 @@ async fn changed_policy_cannot_use_a_previous_authorization_decision_to_grant_se
             State::Registered,
             None,
             Phase::Select,
-            Some(witness),
+            Dispatch {
+                authorization: Some(witness),
+                baselines: Vec::new(),
+            },
             &receiving,
         )
         .await?;

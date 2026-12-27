@@ -99,7 +99,7 @@ impl Revision {
         )
     }
 
-    pub(super) fn immediately_precedes(self, next: Self) -> bool {
+    pub(crate) fn immediately_precedes(self, next: Self) -> bool {
         self.0.checked_add(1) == Some(next.0)
     }
 }

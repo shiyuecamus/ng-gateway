@@ -172,9 +172,10 @@ impl Record {
                         "compile-lib60870",
                         "compile-iec104",
                         "compile-iec104",
+                        "compile-iec104",
                     ],
                 )?;
-                let apps = ["reference_peer", "interrogation_peer"]
+                let apps = ["reference_peer", "interrogation_peer", "cadence_peer"]
                     .into_iter()
                     .map(|name| {
                         (

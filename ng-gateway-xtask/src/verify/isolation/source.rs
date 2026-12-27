@@ -4,6 +4,7 @@ use crate::{
     package::xsd,
     sdk::staging::COLLECTION_BROKER,
     verify::{
+        browser::Selection,
         cases::Suite,
         checkout::git,
         kafka::Broker,
@@ -238,10 +239,26 @@ fn registered_literal(name: &str, value: &str) -> bool {
     }
 }
 
+const E2E: &str = "ng-gateway-ui/apps/web-antd/tests/e2e/";
+
+/// The IEC 104 journey can read its published result through a UA client.
+/// Only the UA journey itself also owns an independent reference server.
+fn commissioning_roles(file: &str) -> &'static [Reference] {
+    match file {
+        "opcua-commissioning.spec.ts" => &[Reference::OpcuaServer, Reference::OpcuaControl],
+        "iec104-interrogation.spec.ts" => &[Reference::OpcuaControl],
+        _ => &[],
+    }
+}
+
 fn reference_line(name: &str, line: &str) -> bool {
-    let Some(file) = name.strip_prefix("ng-gateway-ui/apps/web-antd/tests/e2e/") else {
+    let Some(file) = name.strip_prefix(E2E) else {
         return false;
     };
+    let roles = commissioning_roles(file);
+    if !roles.is_empty() {
+        return roles.iter().any(|role| reference_argument(*role, line));
+    }
     let role=match file {
         "reference-peer.ts"=>return line=="!entry.endsWith('/bin/python') ||",
         "fixtures/broker-time-requirements.txt"=>return line=="kafka-python==2.3.2",
@@ -256,6 +273,10 @@ fn reference_line(name: &str, line: &str) -> bool {
         "broker-time-peer.ts"=>Reference::Kafka,
         _=>return false,
     };
+    reference_argument(role, line)
+}
+
+fn reference_argument(role: Reference, line: &str) -> bool {
     // Only a named input to the registered adapter can cross this boundary.
     if [
         "spawn",
@@ -283,8 +304,7 @@ fn reference_line(name: &str, line: &str) -> bool {
                 .replace("const python =", ""),
         );
     }
-    let prefix = "ng-gateway-ui/apps/web-antd/tests/e2e/";
-    let program = role.script().strip_prefix(prefix).map_or_else(
+    let program = role.script().strip_prefix(E2E).map_or_else(
         || format!("../../../../../{}", role.script()),
         str::to_owned,
     );
@@ -798,6 +818,12 @@ fn executable_text(name: &str, text: &str, exec: bool) -> AnyhowResult<()> {
 }
 
 pub(super) fn check(name: &str, bytes: &[u8], exec: bool) -> AnyhowResult<()> {
+    if let Some(file) = name
+        .strip_prefix(E2E)
+        .filter(|file| !commissioning_roles(file).is_empty() || *file == "reference-peer.ts")
+    {
+        Selection::Full.verify_reference_input(file, bytes)?;
+    }
     ensure!(
         !script_name(Path::new(name)) && !shebang(bytes),
         "Unregistered interpreter file {name}"
@@ -831,12 +857,49 @@ fn source_bytes(name: &str, bytes: &[u8], exec: bool) -> AnyhowResult<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        projections, reference, Broker, Compose, Workflow, CHECK_WORKFLOW, TIME_BROKERS, UI,
+        check, projections, reference, reference_line, Broker, Compose, Workflow, CHECK_WORKFLOW,
+        E2E, TIME_BROKERS, UI,
     };
     use crate::workspace_root;
     use anyhow::{Context, Result as AnyhowResult};
     use serde_saphyr::from_slice;
     use std::mem;
+
+    #[test]
+    fn commissioning_observers_are_scoped_to_exact_roles_and_verified_caller_bytes(
+    ) -> AnyhowResult<()> {
+        let root = workspace_root()?;
+        let ua = format!("{E2E}opcua-commissioning.spec.ts");
+        let station = format!("{E2E}iec104-interrogation.spec.ts");
+        let helper = format!("{E2E}reference-peer.ts");
+        for name in [&ua, &station, &helper] {
+            let mut bytes = reference(&root.join(name))?;
+            check(name, &bytes, false)?;
+            bytes.extend(b"\nprobeReference();\n");
+            assert!(check(name, &bytes, false).is_err());
+        }
+        let server = "const python = process.env.NG_A4_OPCUA_PYTHON;";
+        let client = "process.env.NG_CONTROL_OPCUA_PYTHON ?? '',";
+        assert!(reference_line(&ua, server));
+        assert!(!reference_line(&station, server));
+        for name in [&ua, &station] {
+            assert!(reference_line(name, client));
+            assert!(!reference_line(name, "process.env.NG_TIME_OPCUA_PYTHON,"));
+            assert!(!reference_line(
+                name,
+                "resolve(import.meta.dirname, 'fixtures/other.py'),"
+            ));
+            assert!(!reference_line(
+                name,
+                "spawn(process.env.NG_CONTROL_OPCUA_PYTHON, []);"
+            ));
+        }
+        assert!(!reference_line(
+            "other/iec104-interrogation.spec.ts",
+            client
+        ));
+        Ok(())
+    }
 
     #[test]
     fn prefetch_and_time_brokers_reject_sibling_images_and_tag_drift() -> AnyhowResult<()> {

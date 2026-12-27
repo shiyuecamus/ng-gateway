@@ -18,6 +18,43 @@ pub(crate) mod xsd;
 
 const HOST: &str = "ng-gateway-bin";
 
+/// Prevent a random private source directory in `__FILE__` diagnostics.
+/// Clang takes one argument. CMake requires one quoted compiler word.
+#[derive(Clone, Copy)]
+pub(crate) struct MacroPrefix<'a>(&'a str);
+
+impl<'a> TryFrom<&'a Path> for MacroPrefix<'a> {
+    type Error = anyhow::Error;
+
+    fn try_from(work: &'a Path) -> AnyhowResult<Self> {
+        let path = work.to_str().context("Invalid native compilation path")?;
+        // This argument is a quoted compiler word in both CMake and the generated
+        // build files. It may contain spaces but cannot introduce expansions.
+        ensure!(
+            work.is_absolute()
+                && work.file_name().is_some()
+                && work
+                    .components()
+                    .all(|p| matches!(p, Component::RootDir | Component::Normal(_)))
+                && !path.chars().any(char::is_control)
+                && !path.contains(['"', '\\', '$', '`', '#', ';', '=']),
+            "Invalid native compiler prefix"
+        );
+
+        Ok(Self(path))
+    }
+}
+
+impl MacroPrefix<'_> {
+    pub(crate) fn compiler(self) -> String {
+        format!("-fmacro-prefix-map={}=.", self.0)
+    }
+
+    pub(crate) fn cmake(self) -> String {
+        format!("-DCMAKE_C_FLAGS_INIT=\"{}\"", self.compiler())
+    }
+}
+
 #[derive(Subcommand)]
 pub(crate) enum Action {
     /// Print the selected gateway's distribution identities without publishing them.

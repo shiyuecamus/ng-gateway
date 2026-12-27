@@ -8,9 +8,7 @@ use crate::response::{error::WebError, WebResult};
 use ng_gateway_domain::{error::storage::StorageError, web::input::RequestInput};
 use ng_gateway_sdk::{
     error::DriverError,
-    ui_schema::{
-        workbook::TemplateReadLimits, DriverEntityTemplate, FieldError, TemplateRow, ValidatedRow,
-    },
+    ui_schema::{workbook::TemplateReadLimits, DriverEntityTemplate, RowValidation, TemplateRow},
 };
 
 /// Encoded bytes keep the exact original capacity receipt until their last response alias retires.
@@ -28,30 +26,34 @@ impl AsRef<[u8]> for ExportBody {
     }
 }
 
-/// Keep the commit routes' original not-found and database responses.
-pub(super) fn commit_template_error(error: StorageError) -> WebError {
+/// Preserve not-found semantics for workbook owners.
+pub(super) fn review_template_error(error: StorageError) -> WebError {
     match error {
         StorageError::EntityNotFound(entity) => WebError::NotFound(entity),
         other => other.into(),
     }
 }
 
-/// Preserve preview diagnostics while refusing an incomplete commit batch.
-pub(super) fn validate_for_commit(
+/// Revalidate the submitted workbook and reject any incomplete proposal.
+pub(super) fn validate_for_review(
     template: &DriverEntityTemplate,
     rows: Vec<TemplateRow>,
     locale: &str,
     limits: &TemplateReadLimits,
     check: &mut dyn FnMut() -> Result<(), DriverError>,
-) -> WebResult<(Vec<ValidatedRow>, Vec<FieldError>, usize)> {
+) -> WebResult<RowValidation> {
     let total = rows.len();
     let validation = template
         .validate_and_normalize_rows(rows, locale, limits, check)
         .map_err(transport::parse_error)?;
-    let (valid, errors, warnings) = (validation.rows, validation.errors, validation.summary.warn);
-    if valid.len() != total || !errors.is_empty() {
-        let invalid = total.saturating_sub(valid.len());
-        let detail = errors.first().map_or_else(
+    if total == 0 {
+        return Err(WebError::UnprocessableEntity(
+            "the workbook has no data rows".into(),
+        ));
+    }
+    if validation.rows.len() != total || !validation.errors.is_empty() {
+        let invalid = total.saturating_sub(validation.rows.len());
+        let detail = validation.errors.first().map_or_else(
             || "incomplete row validation".to_owned(),
             |error| {
                 format!(
@@ -64,7 +66,7 @@ pub(super) fn validate_for_commit(
             "Import rejected: {invalid} of {total} rows are invalid; {detail}. No configuration was submitted"
         )));
     }
-    Ok((valid, errors, warnings))
+    Ok(validation)
 }
 
 #[cfg(test)]

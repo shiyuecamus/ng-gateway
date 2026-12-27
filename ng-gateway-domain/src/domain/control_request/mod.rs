@@ -94,6 +94,8 @@ pub struct ControlOperationDetails {
     pub operation: ControlOperation,
     pub events: Vec<ControlOperationEvent>,
     pub current_observation: Option<PointSample>,
+    /// Historical feedback is not replaced by the current observation.
+    pub feedback: Vec<super::control::feedback::Evidence>,
 }
 
 /// Operator intent addresses an existing immutable operation, not a newly resolved route.

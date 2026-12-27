@@ -25,6 +25,7 @@ pub struct CoreNorthwardRuntimeApi {
     southward: Arc<NGSouthwardManager>,
     router: Arc<SubscriptionRouter>,
     app_id: i32,
+    app_revision: u64,
     original: ByteBudget,
 }
 
@@ -34,12 +35,14 @@ impl CoreNorthwardRuntimeApi {
         southward: Arc<NGSouthwardManager>,
         router: Arc<SubscriptionRouter>,
         app_id: i32,
+        app_revision: u64,
         original: ByteBudget,
     ) -> Self {
         Self {
             southward,
             router,
             app_id,
+            app_revision,
             original,
         }
     }
@@ -60,7 +63,9 @@ impl NorthwardRuntimeApi for CoreNorthwardRuntimeApi {
         Ok(self
             .router
             .permits(self.app_id, entry.value().meta.device_id)
-            .then(|| PointSnapshot::Local(Arc::clone(&entry.value().meta))))
+            .then(|| index.application_meta(entry.value(), self.app_id, self.app_revision))
+            .flatten()
+            .map(PointSnapshot::Local))
     }
 
     fn get_point_meta_by_path(
@@ -80,7 +85,9 @@ impl NorthwardRuntimeApi for CoreNorthwardRuntimeApi {
         Ok(self
             .router
             .permits(self.app_id, entry.value().meta.device_id)
-            .then(|| PointSnapshot::Local(Arc::clone(&entry.value().meta))))
+            .then(|| index.application_meta(entry.value(), self.app_id, self.app_revision))
+            .flatten()
+            .map(PointSnapshot::Local))
     }
 
     fn subscribe_point_changes(&self) -> NorthwardResult<PointChanges> {
@@ -104,7 +111,11 @@ impl NorthwardRuntimeApi for CoreNorthwardRuntimeApi {
                     self.router
                         .permits(self.app_id, entry.value().meta.device_id)
                 })
-                .map(|e| PointSnapshot::Local(Arc::clone(&e.value().meta)))
+                .filter_map(|e| {
+                    index
+                        .application_meta(e.value(), self.app_id, self.app_revision)
+                        .map(PointSnapshot::Local)
+                })
                 .collect(),
         ))
     }

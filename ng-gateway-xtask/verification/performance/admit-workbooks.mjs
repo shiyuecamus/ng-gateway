@@ -28,10 +28,10 @@ if (request === '--check-thermal') {
 const output = resolve(outputArg);
 const plan = JSON.parse(await readFile(request, 'utf8'));
 const roles = new Set(['baseline', 'candidate']);
-if (plan.gateway_contract !== undefined && plan.gateway_contract !== 'installed-v2') {
-  throw new Error('Unrecognized installed Gateway contract');
+if (plan.gateway_contract !== (plan.role === 'candidate' ? 'installed-v3' : undefined)) {
+  throw new Error('Gateway actor and installation contract do not match');
 }
-const contractRole = plan.gateway_contract === 'installed-v2' ? 'candidate' : plan.role;
+const contractRole = plan.role;
 const mapping = plan.mapping;
 const fieldReadTimeoutMs = 1000;
 const fanout = plan.fanout;
@@ -357,7 +357,7 @@ async function observePeerDrain(peer) {
 
 /** Keep the original route/header and retain only diagnostics that contain no credentials. */
 function apiClient(origin) {
-  return async (method, path, data, token, signal = AbortSignal.timeout(30_000)) => {
+  const api = async (method, path, data, token, signal = AbortSignal.timeout(30_000)) => {
     const headers = new Headers({ Origin: origin, 'X-Gateway-Contract': 'boot' });
     if (token) headers.set('Authorization', `Bearer ${token}`);
     let body;
@@ -394,6 +394,68 @@ function apiClient(origin) {
     }
     return envelope.data;
   };
+
+  // This isolated fixture is the only editor. Preserve its acknowledged head so
+  // another writer or an unexpected reconnect invalidates the trial.
+  const installed = new Map();
+  async function publish(token, method, route, body, channelId, impact) {
+    const original = installed.get(channelId);
+    if (channelId !== undefined && !original) throw new Error('Unknown registered channel');
+    const expected = original ? channelId + '@' + original.revision : 'new';
+    const address = route + '?' + new URLSearchParams({request_id: randomUUID(), expected});
+    const review = await api(method, address, body, token);
+    const target = review?.channels?.[0];
+    const id = target?.channel_id;
+    const reconnect = original?.enabled ? [id] : [];
+    const activation = impact.enabled ? (original?.enabled ? 'reconnect' : 'start') : 'disabled';
+    if (!Number.isInteger(id) || id <= 0 || review.channels.length !== 1 ||
+        (original ? id !== channelId : installed.has(id)) ||
+        target.expected !== (original?.revision ?? null) ||
+        target.target !== String(BigInt(original?.revision ?? '0') + 1n) ||
+        target.activation !== activation ||
+        review.control_targets !== 0 || review.stale_feedback !== 0 || review.retired_grants !== 0 ||
+        JSON.stringify(review.reconnect_channels) !== JSON.stringify(reconnect) ||
+        target.devices.added !== (impact.devices ?? 0) || target.points.added !== (impact.points ?? 0) ||
+        target.actions.added !== 0 ||
+        [target.devices,target.points,target.actions].some(counts => counts.changed !== 0 || counts.removed !== 0)) {
+      throw new Error('The actual revision or edit impact differs from the registered physical workload');
+    }
+    const change_id = randomUUID();
+    const changes = '/api/commissioning/changes';
+    const result = await api('POST', changes, {
+      change_id, draft_id: review.draft_id, draft_rev: review.draft_rev,
+      preview_id: review.preview_id, preview_digest: review.preview_digest,
+      confirmed_reconnect_channels: reconnect,
+    }, token);
+    for (const receipt of [result, await api('GET', changes + '/' + change_id, undefined, token)]) {
+      const applied = receipt?.channels?.[0];
+      if (receipt?.change_id !== change_id || receipt.draft_id !== review.draft_id ||
+          receipt.draft_rev !== review.draft_rev || receipt.channels.length !== 1 ||
+          applied?.channel_id !== id || applied.target_revision !== target.target ||
+          applied.desired !== target.target) {
+        throw new Error('Physical fixture receipt changed after durable confirmation');
+      }
+    }
+    installed.set(id, {revision:target.target,enabled:impact.enabled});
+    return result;
+  }
+
+  // The immutable historical host has its own runner contract. Never try a
+  // second route when a candidate refuses its registered input.
+  api.createChannel = (token, input) => contractRole === 'baseline'
+    ? api('POST','/api/channel',input,token)
+    : publish(token,'POST','/api/channel',input,undefined,{enabled:true});
+  api.installWorkbook = (token, id, file) => contractRole === 'baseline'
+    ? api('POST', `/api/channel/${id}/import-device-points-commit`, file,token)
+    : publish(token,'POST',`/api/channel/${id}/import-device-points-review`,file,id,
+        {enabled:true,devices:devicesPerChannel,points:pointsPerChannel});
+  api.configure = (token, input) => contractRole === 'baseline'
+    ? api('PUT','/api/channel',input,token)
+    : publish(token,'PUT','/api/channel',{...input,retained_driver_fields:[]},input.id,{enabled:true});
+  api.setCollection = (token,id,status) => contractRole === 'baseline'
+    ? api('PUT','/api/channel/change-status',{id,status},token)
+    : publish(token,'PUT','/api/channel/change-status',{id,status},id,{enabled:status===0});
+  return api;
 }
 
 async function upload(path) {
@@ -515,7 +577,7 @@ async function capturePreparation(api, token, pid, selected, configuration) {
     },
   };
   if (preparation.persistent_plan) await markPreparation('reconfigured');
-  if (!await api('PUT', '/api/channel', updated, token)) throw new Error('The changed collection configuration was refused');
+  if (!await api.configure(token, updated)) throw new Error('The changed collection configuration was refused');
   await active(oldRevision);
   await mark('reconfigured');
   await writeJson('preparation-phases.json', phases);
@@ -690,7 +752,7 @@ try {
         connect_timeout_ms: '1000', read_timeout_ms: '1000', write_timeout_ms: '1000',
       }, driver_config: configuration.driverConfig,
     };
-    const created = await api('POST', '/api/channel', create, token);
+    const created = await api.createChannel(token, create);
     if (!created) throw new Error(`Actual channel create refused for ${name}`);
     const channel = (await api('GET', '/api/channel/list', undefined, token)).find(entry => entry.name === name);
     if (!channel) throw new Error(`Actual channel list omitted ${name}`);
@@ -701,7 +763,7 @@ try {
     }
     let imported;
     try {
-      imported = await api('POST', `/api/channel/${channel.id}/import-device-points-commit`, await upload(input.path), token);
+      imported = await api.installWorkbook(token, channel.id, await upload(input.path));
     } catch (error) {
       await sampleQuotas(input.channel, 'rejected');
       throw error;

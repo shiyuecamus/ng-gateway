@@ -450,7 +450,7 @@ async fn full_mailbox_refuses_before_mapping_evaluation() -> TestResult {
         &sdk_budget,
     )?;
     let (tx, mut rx) = mpsc::channel(1);
-    let (_unused, completion) = DeliveryTicket::pair(Default::default());
+    let (_unused, completion) = DeliveryTicket::pair(Default::default(), None);
     tx.try_send(OutboundPublish {
         topic: "already-queued".into(),
         msg: OutboundMessage {

@@ -1,11 +1,12 @@
 //! One IEC104 I/O owner drives link, confirmations and read-service candidates.
 use super::{
     application,
+    interrogation::Boundary,
     state::{ConnectionLifecycle, Observation, SessionEvent, SessionState},
     Connection, ConnectionConfig, OutboundI, Priority, ReceivedAsdu, Request, Transport,
     TransportWritten, CONTROL_QUEUED, CONTROL_WRITING,
 };
-use crate::{connection::application::Owners, error::Error, framing::Codec};
+use crate::{commissioning, connection::application::Owners, error::Error, framing::Codec};
 use bytes::Bytes;
 use chrono::Utc;
 use futures::StreamExt;
@@ -14,6 +15,7 @@ use mpsc::error::TrySendError;
 use ng_proto_iec104::{
     frame::{Apdu, Error as FrameError, Function, Kind, Sequence},
     link::{Due, Error as LinkError},
+    window::ReceiveAck,
 };
 use std::{
     collections::VecDeque,
@@ -63,6 +65,7 @@ pub(super) async fn run_connection_with_stream(
     let mut hi_queue: VecDeque<(OutboundI, usize)> = VecDeque::new();
     let mut hi_queue_bytes: usize = 0;
     let mut applications = Owners::new();
+    let mut boundary = Boundary::default();
     let mut controls = JoinSet::new();
     let control_stop = CancellationToken::new();
 
@@ -108,9 +111,46 @@ pub(super) async fn run_connection_with_stream(
     }
 
     'connection: loop {
+        // The peer may have no send slots left once w is reached. Neither
+        // the housekeeping period nor a busy caller may defer this receipt.
+        let wake = match state.window.receive_acknowledgement(state.origin.elapsed()) {
+            Ok(ReceiveAck::Idle) => None,
+            Ok(ReceiveAck::At(at)) => {
+                let Some(deadline) = state.origin.checked_add(at) else {
+                    tracing::error!("IEC104 receive timer overflow");
+                    break;
+                };
+                Some(TimeInstant::from_std(deadline))
+            }
+            Ok(ReceiveAck::Due) => {
+                let ack = Apdu::supervisory(u16::from(state.window.receive_sequence()));
+                if let Err(error) = send_link_frame(
+                    &mut framed,
+                    ack,
+                    &cancel,
+                    Duration::from_millis(config.t1_ms),
+                )
+                .await
+                {
+                    tracing::warn!(%error,"send S-ACK failed");
+                    break;
+                }
+                state.window.receive_acknowledgement_written();
+                if let Err(error) = state.link.traffic(state.origin.elapsed()) {
+                    tracing::error!(%error,"S-frame receipt time invalid");
+                    break;
+                }
+                None
+            }
+            Err(error) => {
+                tracing::error!(%error,"invalid receive acknowledgement time");
+                break;
+            }
+        };
         // Keep inbound acknowledgements fair against a continuously busy caller queue.
         select! {
             _ = cancel.cancelled() => { break; }
+            _ = async { if let Some(at)=wake{sleep_until(at).await;} }, if wake.is_some()=>continue,
             completed = controls.join_next(), if !controls.is_empty() => {
                 if !matches!(completed, Some(Ok(Ok(())))) {
                     tracing::error!(?completed, "IEC104 confirmation owner failed; closing association");
@@ -124,7 +164,7 @@ pub(super) async fn run_connection_with_stream(
                 };
                 // Expired controls must release backlog capacity even while k is full.
                 prune_abandoned_controls(&mut hi_queue, &mut hi_queue_bytes);
-                // t0/t1/t2/t3 checks
+                // Periodic supervision is independent of the receive threshold.
                 // A missing peer acknowledgement terminates this association.
                 // Expiry cannot advance N(R) or open a slot for a queued command.
                 let expired = match state.window.expired(elapsed) {
@@ -149,16 +189,6 @@ pub(super) async fn run_connection_with_stream(
                         if let Err(error)=Duration::try_from(Observation {origin:state.origin,observed:Instant::now()}).map_err(|_|LinkError::Time).and_then(|time|state.link.written(Function::TestActivation,time)) {tracing::error!(%error,"TESTFR receipt invalid");break;}
                     }
                     Due::None=>{},
-                }
-
-                // t2/w: send S-ACK aggregation
-                if match state.window.receive_acknowledgement_due(elapsed) {
-                    Ok(due)=>due,
-                    Err(error)=> { tracing::error!(%error,"invalid receive acknowledgement time");break; }
-                } {
-                    if let Err(e) = send_link_frame(&mut framed, Apdu::supervisory(u16::from(state.window.receive_sequence())), &cancel,Duration::from_millis(config.t1_ms)).await { tracing::warn!(error=%e, "send S-ACK failed"); break; }
-                    state.window.receive_acknowledgement_written();
-                    if let Err(error)=Duration::try_from(Observation {origin:state.origin,observed:Instant::now()}).map_err(|_|LinkError::Time).and_then(|time|state.link.traffic(time)) {tracing::error!(%error,"S-frame receipt time invalid");break;}
                 }
 
                 // flush high-priority backlog first when window allows
@@ -282,13 +312,21 @@ pub(super) async fn run_connection_with_stream(
                                 }
 
                                 if let Some(mut asdu) = apdu.asdu {
-                                    if !application::receive(&mut applications, &asdu, send, receive, state.window.acknowledged_count()) {
+                                    if !application::receive(&mut applications, &asdu, send, receive, state.window.acknowledged_count(),boundary) {
                                         // Detach the bounded payload from any larger codec backing buffer.
                                         asdu.raw = Bytes::copy_from_slice(&asdu.raw);
                                         let received = ReceivedAsdu { asdu, received_at: now, received_time: Utc::now() };
+                                        if session.observation.enabled(){
+                                            commissioning::observe(&session.observation,&received);
+                                        }
                                         match session.asdu_tx.try_send(received) {
-                                            Ok(()) => {},
+                                            Ok(()) => {
+                                                let Some(next)=boundary.enqueued.checked_add(1) else{tracing::error!("IEC104 monitor sequence exhausted");break;};
+                                                boundary.enqueued=next;
+                                            },
                                             Err(TrySendError::Full(_)) => {
+                                                boundary.dropped=boundary.dropped.saturating_add(1);
+                                                session.observation.mark_gap();
                                                 if session.asdu_drops.try_update(Ordering::AcqRel, Ordering::Acquire, |value|value.checked_add(1)).is_err() {
                                                     tracing::error!("IEC104 inbound loss counter exhausted");break;
                                                 }

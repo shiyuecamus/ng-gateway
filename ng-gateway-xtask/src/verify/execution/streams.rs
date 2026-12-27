@@ -31,6 +31,7 @@ use std::{
 pub(super) enum Output {
     Logs(u64),
     KafkaTopic,
+    Telemetry,
     Private(u64),
 }
 
@@ -42,6 +43,7 @@ impl Output {
             }
             Self::Logs(_) | Self::Private(_) => anyhow::bail!("Invalid command I/O budget"),
             Self::KafkaTopic => Ok((kafka::TOPIC_BYTES, LOG_BYTES)),
+            Self::Telemetry => Ok((super::SUBSCRIBER_BYTES, LOG_BYTES)),
         }
     }
 }
@@ -127,7 +129,9 @@ impl Sink {
         let size = match self.reader.read(&mut block) {
             Ok(0) => {
                 self.closed = true;
-                return Ok(false);
+                // EOF is a one-time state transition. The command owner must
+                // check waitid again before it can wait on another descriptor.
+                return Ok(true);
             }
             Ok(n) => n,
             Err(e)
@@ -183,6 +187,7 @@ pub(super) struct Streams<'a> {
     stdin: Option<(PipeWriter, &'a [u8])>,
     stdout_limit: u64,
     stderr_limit: u64,
+    after_eof: Duration,
 }
 
 impl<'a> Streams<'a> {
@@ -217,6 +222,7 @@ impl<'a> Streams<'a> {
             stdin,
             stdout_limit,
             stderr_limit,
+            after_eof: Duration::from_millis(1),
         })
     }
 
@@ -246,7 +252,7 @@ impl<'a> Streams<'a> {
     }
 
     /// Sleep only until the first ready descriptor or the next supervision deadline.
-    pub(super) fn ready(&self, duration: Duration) -> AnyhowResult<()> {
+    pub(super) fn ready(&mut self, duration: Duration) -> AnyhowResult<()> {
         let mut fds = Vec::with_capacity(3);
         for output in [&self.stdout, &self.stderr] {
             if !output.closed {
@@ -256,6 +262,16 @@ impl<'a> Streams<'a> {
         if let Some((writer, _)) = &self.stdin {
             fds.push(PollFd::new(writer, PollFlags::OUT));
         }
+        // With all streams gone, poll cannot wake on a child exit. Give a
+        // retiring leader another check promptly, then back off for programs
+        // that deliberately close their descriptors before exiting.
+        let duration = if fds.is_empty() {
+            let wait = duration.min(self.after_eof);
+            self.after_eof = (self.after_eof * 2).min(super::POLL);
+            wait
+        } else {
+            duration
+        };
         match poll(&mut fds, Some(&Timespec::try_from(duration)?)) {
             Ok(_) | Err(Errno::INTR) => Ok(()),
             Err(e) => Err(e.into()),
@@ -280,5 +296,37 @@ impl<'a> Streams<'a> {
     /// Report both stream failures even if the first readback fails.
     pub(super) fn finish(self) -> [AnyhowResult<Option<Log>>; 2] {
         [self.stdout.finish(), self.stderr.finish()]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AnyhowResult, Command, Duration, Output, Streams};
+
+    #[test]
+    fn final_pipe_closure_is_progress_before_waiting_for_the_leader() -> AnyhowResult<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cmd = Command::new("/usr/bin/true");
+        let mut streams =
+            Streams::attach(&mut cmd, &dir.path().join("empty"), &[], Output::Logs(4096))?;
+        let mut child = cmd.spawn()?;
+        drop(cmd);
+        assert!(child.wait()?.success());
+        // Neither pipe ever produced a byte. Closing them must wake the
+        // owner's waitid check once, without turning EOF into a busy loop.
+        assert!(streams.pump()?, "missed both EOF notifications");
+        assert!(streams.stdout.closed && streams.stderr.closed);
+        assert!(!streams.pump()?);
+        streams.ready(Duration::ZERO)?;
+        assert_eq!(streams.after_eof, Duration::from_millis(2));
+        for _ in 0..12 {
+            streams.ready(Duration::ZERO)?;
+        }
+        assert_eq!(streams.after_eof, super::super::POLL);
+        streams.drain()?;
+        for log in streams.finish() {
+            assert_eq!(log?.map(|l| l.bytes), Some(0));
+        }
+        Ok(())
     }
 }

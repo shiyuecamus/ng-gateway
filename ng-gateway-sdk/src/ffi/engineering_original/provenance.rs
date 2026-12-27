@@ -6,9 +6,9 @@ use crate::{
     engineering::{CapturedDeclarationProvenance, NsdIdentity, Original, Provenance},
     ffi::abi::{
         NgByteSlice, NgEngineeringOriginalView, NgNsdOriginalIdentity, NgSampleUtc,
-        NG_ORIGINAL_DOCUMENT, NG_ORIGINAL_MMS, NG_ORIGINAL_MMS_DECLARATION_PRESENT,
-        NG_ORIGINAL_NSD, NG_ORIGINAL_NSD_APPLICABILITY, NG_ORIGINAL_NSD_DATA,
-        NG_ORIGINAL_NSD_SERVICE, NG_ORIGINAL_SCL, NG_STATUS_CONFIGURATION,
+        NG_ORIGINAL_DOCUMENT, NG_ORIGINAL_DRAFT_MMS, NG_ORIGINAL_MMS,
+        NG_ORIGINAL_MMS_DECLARATION_PRESENT, NG_ORIGINAL_NSD, NG_ORIGINAL_NSD_APPLICABILITY,
+        NG_ORIGINAL_NSD_DATA, NG_ORIGINAL_NSD_SERVICE, NG_ORIGINAL_SCL, NG_STATUS_CONFIGURATION,
         NG_STATUS_INVALID_BUFFER, NG_STATUS_RESOURCE_LIMIT,
     },
 };
@@ -32,6 +32,10 @@ impl NgEngineeringOriginalView {
             started_at: NgSampleUtc::default(),
             completed_at: NgSampleUtc::default(),
             channel_id: 0,
+            draft_id: [0; 16],
+            draft_revision: 0,
+            draft_endpoint: NgByteSlice::absent(),
+            draft_driver_sha256: [0; 32],
             role: NG_ORIGINAL_DOCUMENT,
             flags: 0,
             reserved: 0,
@@ -46,6 +50,28 @@ impl NgEngineeringOriginalView {
                 result.role = NG_ORIGINAL_NSD;
                 result.profile_or_schema = bytes(schema.as_bytes());
                 result.nsd_identity = NgNsdOriginalIdentity::borrow(identity);
+            }
+            Provenance::DraftMms {
+                draft_id,
+                draft_revision,
+                endpoint,
+                driver_sha256,
+                capture_id,
+                configuration_epoch,
+                association_epoch,
+                started_at,
+                completed_at,
+            } => {
+                result.role = NG_ORIGINAL_DRAFT_MMS;
+                result.draft_id = *draft_id.as_bytes();
+                result.draft_revision = *draft_revision;
+                result.draft_endpoint = bytes(endpoint.as_bytes());
+                result.draft_driver_sha256 = *driver_sha256;
+                result.capture_id = *capture_id.as_bytes();
+                result.configuration_epoch = *configuration_epoch;
+                result.association_epoch = *association_epoch;
+                result.started_at = Some(*started_at).into();
+                result.completed_at = Some(*completed_at).into();
             }
             Provenance::Mms {
                 channel_id,
@@ -83,7 +109,15 @@ impl NgEngineeringOriginalView {
         if self.role != NG_ORIGINAL_NSD && !self.nsd_identity.is_absent() {
             return Err(NG_STATUS_INVALID_BUFFER);
         }
-        if self.role != NG_ORIGINAL_MMS && !self.mms_absent()? {
+        if self.role != NG_ORIGINAL_DRAFT_MMS
+            && (self.draft_id != [0; 16]
+                || self.draft_revision != 0
+                || !self.draft_endpoint.is_absent()
+                || self.draft_driver_sha256 != [0; 32])
+        {
+            return Err(NG_STATUS_INVALID_BUFFER);
+        }
+        if !matches!(self.role, NG_ORIGINAL_DRAFT_MMS | NG_ORIGINAL_MMS) && !self.mms_absent()? {
             return Err(NG_STATUS_INVALID_BUFFER);
         }
         let mut credit = ByteLease::new(budget.clone());
@@ -108,6 +142,54 @@ impl NgEngineeringOriginalView {
                     .validate(&schema)
                     .map_err(|_| NG_STATUS_CONFIGURATION)?;
                 Provenance::Nsd { schema, identity }
+            }
+            NG_ORIGINAL_DRAFT_MMS if self.profile_or_schema.is_absent() => {
+                if self.draft_endpoint.len > 128 {
+                    return Err(NG_STATUS_INVALID_BUFFER);
+                }
+                // SAFETY: The caller lends this complete bounded endpoint during synchronous decoding.
+                let endpoint = unsafe { receive_text(self.draft_endpoint, &mut credit) }?;
+                let draft_id = Uuid::from_bytes(self.draft_id);
+                let capture_id = Uuid::from_bytes(self.capture_id);
+                let started_at = Option::<DateTime<Utc>>::try_from(self.started_at)?
+                    .ok_or(NG_STATUS_INVALID_BUFFER)?;
+                let completed_at = Option::<DateTime<Utc>>::try_from(self.completed_at)?
+                    .ok_or(NG_STATUS_INVALID_BUFFER)?;
+                if self.draft_revision > i64::MAX as u64
+                    || self.draft_revision != self.configuration_epoch
+                    || draft_id.is_nil()
+                    || capture_id.is_nil()
+                    || self.channel_id != 0
+                    || self.configuration_revision != 0
+                    || self.configuration_epoch == 0
+                    || self.association_epoch == 0
+                    || self.flags != 0
+                    || self.declaration_digest != [0; 32]
+                    || self.draft_driver_sha256 == [0; 32]
+                    || completed_at < started_at
+                    || endpoint
+                        .parse::<std::net::SocketAddr>()
+                        .ok()
+                        .is_none_or(|v| {
+                            v.to_string() != endpoint
+                                || v.port() == 0
+                                || v.ip().is_unspecified()
+                                || v.ip().is_multicast()
+                        })
+                {
+                    return Err(NG_STATUS_INVALID_BUFFER);
+                }
+                Provenance::DraftMms {
+                    draft_id,
+                    draft_revision: self.draft_revision,
+                    endpoint,
+                    driver_sha256: self.draft_driver_sha256,
+                    capture_id,
+                    configuration_epoch: self.configuration_epoch,
+                    association_epoch: self.association_epoch,
+                    started_at,
+                    completed_at,
+                }
             }
             NG_ORIGINAL_MMS if self.profile_or_schema.is_absent() => self.mms()?,
             _ => return Err(NG_STATUS_INVALID_BUFFER),

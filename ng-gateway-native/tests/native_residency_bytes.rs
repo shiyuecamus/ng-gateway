@@ -42,7 +42,7 @@ async fn image_and_total_byte_limits_reject_before_mapping_and_duplicates_do_not
             max_image_bytes: max_image,
             max_concurrent_loads: 1,
         },
-        &native_budget::original(),
+        &ng_gateway_runtime::execution::ProcessMemory::from(native_budget::original()),
         Default::default(),
         &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;

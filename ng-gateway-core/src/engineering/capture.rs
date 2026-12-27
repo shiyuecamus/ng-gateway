@@ -1,6 +1,7 @@
-//! Host-owned live capture; every response belongs to one runtime binding and association.
+//! Host-owned capture on one isolated association. The browser can select only domains.
 
 use crate::engineering::observed;
+use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::Utc;
 use ng_engineering_iec61850::{
@@ -10,13 +11,15 @@ use ng_engineering_iec61850::{
 use ng_gateway_domain::{
     authentication::AuthenticatedPrincipal,
     domain::{
-        capability::CapabilityTarget, configuration::ConfigurationRevision,
-        engineering::AssetSource, ied_contract::CapturedDeclarations,
+        configuration::ConfigurationRevision, engineering::AssetSource,
+        ied_contract::CapturedDeclarations,
     },
     error::{engineering::EngineeringError, NGError, NGResult},
-    ports::capability::{Capabilities, CapabilityBinding},
 };
-use ng_gateway_sdk::engineering::{AssetDigest, CapturedDeclarationProvenance};
+use ng_gateway_sdk::{
+    engineering::{AssetDigest, CapturedDeclarationProvenance},
+    southward::commissioning::MmsService,
+};
 use ng_proto_iec61850::engineering::directory::Name as VariableName;
 use serde::{
     de::{Error as DeserializeError, SeqAccess, Visitor},
@@ -27,18 +30,12 @@ use std::{
     collections::BTreeSet,
     fmt::{Formatter, Result as FmtResult},
     iter, mem,
+    net::SocketAddr,
     sync::Arc,
     time::Instant,
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-
-pub(super) const DIRECTORY: &str = "ng:southward:iec61850:mms:directory";
-pub(super) const TYPE: &str = "ng:southward:iec61850:mms:variable-type";
-pub(super) const NAMED_TYPE: &str = "ng:southward:iec61850:mms:named-type";
-pub(super) const MEMBERS: &str = "ng:southward:iec61850:mms:data-set-members";
-pub(super) const REPORT: &str = "ng:southward:iec61850:mms:report-control-read";
-pub(super) const READ: &str = "ng:southward:iec61850:mms:passive-read";
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
@@ -96,7 +93,7 @@ impl TryFrom<DeclarationFacts<'_>> for CapturedDeclarationProvenance {
 struct Builder {
     bytes: Vec<u8>,
     maximum: usize,
-    first: bool,
+    records: usize,
     generation: Option<(String, String)>,
     index_bytes: usize,
 }
@@ -108,7 +105,7 @@ impl Builder {
         Ok(Self {
             bytes: b"{\"records\":[".to_vec(),
             maximum,
-            first: true,
+            records: 0,
             generation: None,
             index_bytes: 0,
         })
@@ -162,10 +159,13 @@ impl Builder {
             ));
         }
         self.generation.get_or_insert(generation);
-        if !self.first {
+        if self.records >= 65536 {
+            return Err(EngineeringError::Capacity("MMS source record count").into());
+        }
+        if self.records > 0 {
             self.append(b",")?;
         }
-        self.first = false;
+        self.records += 1;
         self.append(b"{\"operation\":")?;
         let encoded = serde_json::to_vec(operation)?;
         self.append(&encoded)?;
@@ -187,35 +187,52 @@ impl Builder {
     }
 }
 
-pub(super) struct CaptureJob {
-    pub channel_id: i32,
-    pub revision: ConfigurationRevision,
+/// Only a reviewed disabled configuration can supply the documentary identity.
+#[derive(Clone, Copy)]
+pub(crate) enum Origin {
+    Draft {
+        draft_id: Uuid,
+        draft_revision: u64,
+        endpoint: SocketAddr,
+        driver_sha256: AssetDigest,
+    },
+    Installed {
+        channel_id: i32,
+        revision: ConfigurationRevision,
+    },
+}
+
+/// A command cannot outlive its host session. Both scope and deadline are part of this reader.
+#[async_trait]
+pub(crate) trait Reader: Send + Sync {
+    fn max_request_bytes(&self) -> usize;
+    async fn read(&self, service: MmsService, request: Bytes) -> NGResult<Bytes>;
+}
+
+/// The original task's authorization, acquisition target and deadline are inseparable.
+pub(crate) struct Acquisition<R> {
+    pub origin: Origin,
     pub domains: Vec<String>,
+    pub reader: Arc<R>,
     pub principal: AuthenticatedPrincipal,
+    pub policy_revision: i64,
+    pub deadline: Instant,
+    pub cancelled: CancellationToken,
+}
+
+pub(super) struct CaptureJob {
+    pub origin: Origin,
+    pub domains: Vec<String>,
     pub declarations: CapturedDeclarations,
 }
 pub(super) struct CapturedSource {
     pub original: Bytes,
     pub metadata: AssetSource,
     pub declarations: CapturedDeclarations,
-    pub binding: Arc<dyn CapabilityBinding>,
 }
-/// Capture explicit domains with complete directory pagination and a single total deadline.
-pub(super) async fn capture(
-    capabilities: &dyn Capabilities,
-    job: CaptureJob,
-    maximum: usize,
-    deadline: Instant,
-    cancelled: CancellationToken,
-) -> NGResult<CapturedSource> {
-    let CaptureJob {
-        channel_id,
-        revision,
-        domains,
-        principal,
-        declarations,
-    } = job;
-    declarations.validate(channel_id, revision)?;
+
+/// Reject repeated or invalid domain names before any native request.
+pub(crate) fn validate(domains: &[String]) -> NGResult<()> {
     if domains.is_empty() || domains.len() > 256 || domains.iter().any(|domain| !identifier(domain))
     {
         return Err(EngineeringError::InvalidInput(
@@ -223,28 +240,38 @@ pub(super) async fn capture(
         )
         .into());
     }
-    let count = domains.len();
-    let selected: BTreeSet<_> = domains.into_iter().collect();
-    if selected.len() != count {
+    if domains.iter().collect::<BTreeSet<_>>().len() != domains.len() {
         return Err(EngineeringError::InvalidInput("capture domain is repeated".into()).into());
     }
-    let binding = capabilities
-        .bind(
-            CapabilityTarget::Channel(channel_id),
-            vec![
-                DIRECTORY.into(),
-                TYPE.into(),
-                NAMED_TYPE.into(),
-                MEMBERS.into(),
-                REPORT.into(),
-                READ.into(),
-            ],
+    Ok(())
+}
+
+/// Capture explicit domains with complete pagination and a single total deadline.
+pub(super) async fn capture(
+    reader: &dyn Reader,
+    job: CaptureJob,
+    maximum: usize,
+) -> NGResult<CapturedSource> {
+    let CaptureJob {
+        origin,
+        domains,
+        declarations,
+    } = job;
+    validate(&domains)?;
+    match origin {
+        Origin::Installed {
+            channel_id,
             revision,
-            principal,
-            deadline,
-            cancelled,
-        )
-        .await?;
+        } => declarations.validate(channel_id, revision)?,
+        Origin::Draft { .. } if !matches!(declarations, CapturedDeclarations::Unrecorded {}) => {
+            return Err(EngineeringError::Integrity(
+                "a draft cannot assert any installed declaration",
+            )
+            .into())
+        }
+        Origin::Draft { .. } => {}
+    }
+    let selected: BTreeSet<_> = domains.into_iter().collect();
     let started_at = Utc::now();
     let mut builder = Builder::new(maximum)?;
     // Documentary snapshot storage is admitted with all retained capture indices.
@@ -288,10 +315,11 @@ pub(super) async fn capture(
             } else {
                 serde_json::json!({"class":"domains","continue_after":continuation})
             };
-            let response = binding
-                .admit(DIRECTORY.into())
-                .await?
-                .execute(Bytes::from(serde_json::to_vec(&request)?))
+            let response = reader
+                .read(
+                    MmsService::Directory,
+                    Bytes::from(serde_json::to_vec(&request)?),
+                )
                 .await?;
             let envelope: Envelope<'_> = serde_json::from_slice(response.as_ref())?;
             let result: DirectoryResult =
@@ -423,10 +451,8 @@ pub(super) async fn capture(
         let payload = Bytes::from(serde_json::to_vec(
             &serde_json::json!({"domain":domain,"item":item}),
         )?);
-        let response = binding
-            .admit(TYPE.into())
-            .await?
-            .execute(payload.clone())
+        let response = reader
+            .read(MmsService::VariableType, payload.clone())
             .await?;
         builder.record(
             &Operation::ReportType {
@@ -444,7 +470,7 @@ pub(super) async fn capture(
             }
         }
         drop(response);
-        let response = binding.admit(REPORT.into()).await?.execute(payload).await?;
+        let response = reader.read(MmsService::Report, payload).await?;
         builder.record(
             &Operation::ReportRead {
                 domain: domain.clone(),
@@ -462,7 +488,7 @@ pub(super) async fn capture(
         let payload = Bytes::from(serde_json::to_vec(
             &serde_json::json!({"domain":domain,"item":item}),
         )?);
-        let response = binding.admit(TYPE.into()).await?.execute(payload).await?;
+        let response = reader.read(MmsService::VariableType, payload).await?;
         if item.split('$').nth(1) == Some("EX") {
             builder.index(domain.len() + item.len() + mem::size_of::<ReadVariable>() * 2)?;
             namespace_reads
@@ -506,11 +532,7 @@ pub(super) async fn capture(
         let payload = Bytes::from(serde_json::to_vec(
             &serde_json::json!({"domain":domain,"item":item}),
         )?);
-        let response = binding
-            .admit(MEMBERS.into())
-            .await?
-            .execute(payload)
-            .await?;
+        let response = reader.read(MmsService::Members, payload).await?;
         builder.record(
             &Operation::DataSetMembers { domain, item },
             response.as_ref(),
@@ -523,11 +545,7 @@ pub(super) async fn capture(
             continue;
         }
         let payload = Bytes::from(serde_json::to_vec(&name)?);
-        let response = binding
-            .admit(NAMED_TYPE.into())
-            .await?
-            .execute(payload)
-            .await?;
+        let response = reader.read(MmsService::NamedType, payload).await?;
         builder.record(
             &Operation::NamedType { name: name.clone() },
             response.as_ref(),
@@ -550,14 +568,13 @@ pub(super) async fn capture(
     ] {
         let mut read_offset = 0;
         while read_offset < reads.len() {
-            let invocation = binding.admit(READ.into()).await?;
             let mut read_end = read_offset.saturating_add(32).min(reads.len());
             let (variables, payload) = loop {
                 let variables = &reads[read_offset..read_end];
                 let payload = Bytes::from(serde_json::to_vec(&serde_json::json!({
                     "variables": variables,
                 }))?);
-                if payload.len() <= invocation.max_request_bytes() {
+                if payload.len() <= reader.max_request_bytes() {
                     break (variables, payload);
                 }
                 if read_end == read_offset + 1 {
@@ -568,7 +585,7 @@ pub(super) async fn capture(
                 }
                 read_end -= 1;
             };
-            let response = invocation.execute(payload).await?;
+            let response = reader.read(MmsService::Metadata, payload).await?;
             // Serialize the exact request list without cloning its retained descriptors.
             builder.record(
                 &serde_json::json!({"kind": kind, "variables": variables}),
@@ -582,7 +599,7 @@ pub(super) async fn capture(
         let payload = Bytes::from(serde_json::to_vec(
             &serde_json::json!({"domain":domain,"item":item}),
         )?);
-        let response = binding.admit(REPORT.into()).await?.execute(payload).await?;
+        let response = reader.read(MmsService::Report, payload).await?;
         builder.record(
             &Operation::ReportRead {
                 domain,
@@ -593,7 +610,6 @@ pub(super) async fn capture(
         )?;
         drop(response);
     }
-    binding.verify().await?;
     let (configuration_epoch, association_epoch) =
         builder
             .generation
@@ -602,24 +618,46 @@ pub(super) async fn capture(
             .ok_or(EngineeringError::Integrity(
                 "capture has no association evidence",
             ))?;
-    let source = AssetSource::Mms {
-        channel_id,
-        configuration_revision: revision,
-        capture_id: Uuid::new_v4(),
-        configuration_epoch,
-        association_epoch,
-        started_at,
-        completed_at: Utc::now(),
-        declarations: CapturedDeclarationProvenance::try_from(DeclarationFacts(&declarations))?,
+
+    let capture_id = Uuid::new_v4();
+    let completed_at = Utc::now();
+    let source = match origin {
+        Origin::Draft {
+            draft_id,
+            draft_revision,
+            endpoint,
+            driver_sha256,
+        } => AssetSource::DraftMms {
+            draft_id,
+            draft_revision,
+            endpoint,
+            driver_sha256,
+            capture_id,
+            configuration_epoch,
+            association_epoch,
+            started_at,
+            completed_at,
+        },
+        Origin::Installed {
+            channel_id,
+            revision,
+        } => AssetSource::Mms {
+            channel_id,
+            configuration_revision: revision,
+            capture_id,
+            configuration_epoch,
+            association_epoch,
+            started_at,
+            completed_at,
+            declarations: CapturedDeclarationProvenance::try_from(DeclarationFacts(&declarations))?,
+        },
     };
     source.validate()?;
-    let bytes = builder.finish(&source, &declarations)?;
-    binding.verify().await?;
+    let original = builder.finish(&source, &declarations)?;
     Ok(CapturedSource {
-        original: bytes,
+        original,
         metadata: source,
         declarations,
-        binding,
     })
 }
 fn identifier(value: &str) -> bool {
@@ -632,32 +670,15 @@ fn identifier(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{capture, CaptureJob, DIRECTORY, MEMBERS, REPORT, TYPE};
-    use crate::{auth::tests::Fixture, engineering::observed};
+
+    use super::{capture, CaptureJob, MmsService, Origin, Reader};
+    use crate::engineering::observed;
     use async_trait::async_trait;
     use bytes::Bytes;
     use ng_engineering_iec61850::mms_capture::{Archive, Operation, ReadPhase};
     use ng_gateway_domain::{
-        authentication::{AuthenticatedPrincipal, AuthenticationAuthority, AuthorizationDecision},
-        domain::{
-            capability::CapabilityTarget, configuration::ConfigurationRevision,
-            engineering::AssetSource, ied_contract::CapturedDeclarations,
-        },
+        domain::{engineering::AssetSource, ied_contract::CapturedDeclarations},
         error::{engineering::EngineeringError, NGError, NGResult},
-        ports::capability::{
-            Capabilities, CapabilityBinding, CapabilityInvocation, CapabilityPublication,
-            CapabilityResult, Observation, ObservationPublication,
-        },
-    };
-    use ng_gateway_error::capability::CapabilityError;
-    use ng_gateway_native::budget::HostBudgetProvider;
-    use ng_gateway_runtime::admission::{
-        blocking::BlockingWork, future::AdmittedFuture, ByteBudget as AdmissionByteBudget,
-    };
-    use ng_gateway_sdk::{
-        admission::{ByteBudget, ByteLease},
-        cancellation::Authority,
-        capability::{Context, ResponseReservation},
     };
     use ng_proto_iec61850::{
         engineering::{
@@ -666,218 +687,39 @@ mod tests {
         },
         mms::data::{AccessError, AccessResult, Data},
     };
-    use serde_json::{json, value::RawValue, Value};
+    use serde_json::{json, Value};
     use std::{
         error::Error,
         sync::{
             atomic::{AtomicUsize, Ordering},
             Arc, Mutex,
         },
-        time::{Duration, Instant},
     };
-    use tokio_util::sync::CancellationToken;
 
     struct Script {
         replies: Vec<Bytes>,
         calls: AtomicUsize,
-        requests: Mutex<Vec<(String, Bytes)>>,
+        requests: Mutex<Vec<(MmsService, Bytes)>>,
         request_bytes: usize,
     }
-    struct FixtureCapabilities(Arc<Script>);
-    struct Binding {
-        script: Arc<Script>,
-        deadline: Instant,
-        cancelled: CancellationToken,
-    }
-    struct FixtureReservation(ByteBudget);
-    impl ResponseReservation for FixtureReservation {
-        fn response_limit(&self) -> usize {
-            8 * 1024 * 1024
-        }
-        fn allocation_budget(&self) -> &ByteBudget {
-            &self.0
-        }
-        fn reserve_response(&self, size: usize) -> Result<ByteLease, CapabilityError> {
-            self.0
-                .reserve(size)
-                .ok_or(CapabilityError::ResourceExhausted {
-                    resource: "capture fixture response",
-                })
-        }
-    }
-    struct FixturePublication(Context, CancellationToken, AdmissionByteBudget);
-    #[async_trait]
-    impl ObservationPublication for FixturePublication {
-        /// This parsing-only fixture has no host executor and refuses native submission.
-        fn spawn_blocking(
-            self: Arc<Self>,
-            _work: BlockingWork,
-        ) -> NGResult<AdmittedFuture<'static, NGResult<()>>> {
-            Err(NGError::ServiceUnavailable)
-        }
 
-        fn context(&self) -> &Context {
-            &self.0
-        }
-        fn host_budget(&self) -> &AdmissionByteBudget {
-            &self.2
-        }
-        fn check(&self) -> NGResult<()> {
-            if self.1.is_cancelled() {
-                return Err(NGError::ServiceUnavailable);
-            }
-            self.0.check().map_err(Into::into)
-        }
-        async fn verify(&self) -> NGResult<()> {
-            self.check()
-        }
-        fn revoked(self: Arc<Self>) -> NGResult<AdmittedFuture<'static, ()>> {
-            let budget = self.host_budget().clone();
-            AdmittedFuture::new(&budget, move || async move {
-                tokio::select! {
-                    _ = self.context().cancellation().cancelled() => {},
-                    _ = self.1.cancelled() => {},
-                }
-            })
-            .ok_or_else(|| NGError::ResourceExhausted("publication revocation future".into()))
-        }
-    }
-    impl CapabilityPublication for FixturePublication {
-        fn configuration_revision(&self) -> u64 {
-            1
-        }
-    }
-    struct Invocation {
-        script: Arc<Script>,
-        deadline: Instant,
-        cancelled: CancellationToken,
-        id: String,
-    }
     #[async_trait]
-    impl CapabilityInvocation for Invocation {
+    impl Reader for Script {
         fn max_request_bytes(&self) -> usize {
-            self.script.request_bytes
+            self.request_bytes
         }
-        fn deadline(&self) -> Instant {
-            self.deadline
-        }
-        async fn execute(self: Box<Self>, payload: Bytes) -> NGResult<CapabilityResult> {
-            if self.cancelled.is_cancelled() || Instant::now() >= self.deadline {
-                return Err(NGError::ServiceUnavailable);
-            }
-            let index = self.script.calls.fetch_add(1, Ordering::AcqRel);
-            self.script
-                .requests
+        async fn read(&self, id: MmsService, request: Bytes) -> NGResult<Bytes> {
+            assert!(request.len() <= self.request_bytes);
+            let index = self.calls.fetch_add(1, Ordering::AcqRel);
+            self.requests
                 .lock()
                 .map_err(|_| NGError::ServiceUnavailable)?
-                .push((self.id, payload));
-            let payload = self
-                .script
+                .push((id, request));
+            Ok(self
                 .replies
                 .get(index)
-                .ok_or(NGError::ServiceUnavailable)?;
-            let budget = {
-                let root = AdmissionByteBudget::control_bytes().expect("test root layout");
-                AdmissionByteBudget::try_new(
-                    root.checked_add(16 * 1024 * 1024)
-                        .expect("test quota total"),
-                )
-                .expect("test budget admission")
-            };
-            let sdk = HostBudgetProvider::retained_sdk(&budget)?;
-            let context = Context::new(
-                self.deadline,
-                Authority::new(sdk.clone()).map_err(|_| {
-                    NGError::ResourceExhausted("capability cancellation storage".into())
-                })?,
-                Arc::new(FixtureReservation(sdk)),
-            )?;
-            let raw: &RawValue = serde_json::from_slice(payload)?;
-            let reply = context.respond(raw)?;
-            let publication = Arc::new(FixturePublication(context, self.cancelled.clone(), budget));
-            publication.check()?;
-            CapabilityResult::new(reply, publication)
-        }
-    }
-    #[async_trait]
-    impl CapabilityBinding for Binding {
-        fn configuration_revision(&self) -> u64 {
-            1
-        }
-        fn check_runtime(&self) -> NGResult<()> {
-            if self.cancelled.is_cancelled() || Instant::now() >= self.deadline {
-                return Err(NGError::ServiceUnavailable);
-            }
-            Ok(())
-        }
-        async fn verify(&self) -> NGResult<AuthorizationDecision> {
-            self.check_runtime()?;
-            Ok(AuthorizationDecision {
-                allowed: true,
-                credential_generation: 1,
-                policy_revision: 1,
-            })
-        }
-        async fn admit(&self, id: String) -> NGResult<Box<dyn CapabilityInvocation>> {
-            if ![
-                DIRECTORY,
-                TYPE,
-                MEMBERS,
-                REPORT,
-                super::NAMED_TYPE,
-                super::READ,
-            ]
-            .contains(&id.as_str())
-            {
-                return Err(NGError::ServiceUnavailable);
-            }
-            self.check_runtime()?;
-            Ok(Box::new(Invocation {
-                script: Arc::clone(&self.script),
-                deadline: self.deadline,
-                cancelled: self.cancelled.clone(),
-                id,
-            }))
-        }
-    }
-    #[async_trait]
-    impl Capabilities for FixtureCapabilities {
-        async fn admit_certificate_preview(
-            &self,
-            _: Observation,
-        ) -> NGResult<Arc<dyn ObservationPublication>> {
-            Err(NGError::ServiceUnavailable)
-        }
-        async fn inventory(
-            &self,
-            _: CapabilityTarget,
-            _: Observation,
-        ) -> NGResult<CapabilityResult> {
-            Err(NGError::ServiceUnavailable)
-        }
-        async fn admit(
-            &self,
-            _: CapabilityTarget,
-            _: String,
-            _: ConfigurationRevision,
-            _: Observation,
-        ) -> NGResult<Box<dyn CapabilityInvocation>> {
-            Err(NGError::ServiceUnavailable)
-        }
-        async fn bind(
-            &self,
-            _: CapabilityTarget,
-            _: Vec<String>,
-            _: ConfigurationRevision,
-            _: AuthenticatedPrincipal,
-            deadline: Instant,
-            cancelled: CancellationToken,
-        ) -> NGResult<Arc<dyn CapabilityBinding>> {
-            Ok(Arc::new(Binding {
-                script: Arc::clone(&self.0),
-                deadline,
-                cancelled,
-            }))
+                .ok_or(NGError::ServiceUnavailable)?
+                .clone())
         }
     }
     fn page(
@@ -894,8 +736,6 @@ mod tests {
     #[tokio::test]
     async fn captured_named_type_closure_replays_exact_scopes_and_rejects_missing_or_cyclic_definitions(
     ) -> Result<(), Box<dyn Error>> {
-        let auth = Fixture::new().await?;
-        let principal = auth.ready().await?;
         let reply = |kind: &str, specification: Value| -> Result<Bytes, Box<dyn Error>> {
             Ok(Bytes::from(serde_json::to_vec(
                 &json!({"config_epoch":"1","session_epoch":"1","result":{"kind":kind,"deletable":false,"specification":specification}}),
@@ -925,17 +765,16 @@ mod tests {
             ],
         });
         let captured = capture(
-            &FixtureCapabilities(Arc::clone(&script)),
+            script.as_ref(),
             CaptureJob {
                 declarations: CapturedDeclarations::Unrecorded {},
-                channel_id: 1,
-                revision: "1".parse()?,
+                origin: Origin::Installed {
+                    channel_id: 1,
+                    revision: "1".parse()?,
+                },
                 domains: vec!["PlantDomain".into()],
-                principal,
             },
             65536,
-            Instant::now() + Duration::from_secs(2),
-            CancellationToken::new(),
         )
         .await?;
         assert_eq!(script.calls.load(Ordering::Acquire), 6);
@@ -977,15 +816,12 @@ mod tests {
                 "mutation {mutation}"
             );
         }
-        auth.service.stop().await?;
         Ok(())
     }
 
     #[tokio::test]
     async fn configuration_capture_batches_cf_without_borrowing_namespace_or_status_reads(
     ) -> Result<(), Box<dyn Error>> {
-        let auth = Fixture::new().await?;
-        let principal = auth.ready().await?;
         let names = ["GGIO1$CF$Ind", "GGIO1$EX$NamPlt", "GGIO1$ST$Ind"];
         let type_reply = |components| -> Result<Bytes, Box<dyn Error>> {
             Ok(Bytes::from(serde_json::to_vec(
@@ -1017,17 +853,16 @@ mod tests {
             request_bytes: 1024,
         });
         let captured = capture(
-            &FixtureCapabilities(Arc::clone(&script)),
+            script.as_ref(),
             CaptureJob {
                 declarations: CapturedDeclarations::Unrecorded {},
-                channel_id: 1,
-                revision: "1".parse()?,
+                origin: Origin::Installed {
+                    channel_id: 1,
+                    revision: "1".parse()?,
+                },
                 domains: vec!["PlantDomain".into()],
-                principal,
             },
             1024 * 1024,
-            Instant::now() + Duration::from_secs(3),
-            CancellationToken::new(),
         )
         .await?;
         let archive: Archive<'_, AssetSource, CapturedDeclarations> =
@@ -1058,15 +893,12 @@ mod tests {
         assert!(
             matches!(&object.observed_reads[0].result,AccessResult::Success(Data::Structure(values)) if matches!(values.as_slice(),[Data::Integer(4)]))
         );
-        auth.service.stop().await?;
         Ok(())
     }
 
     #[tokio::test]
     async fn namespace_capture_batches_exact_requests_and_replays_failures_and_original_values(
     ) -> Result<(), Box<dyn Error>> {
-        let auth = Fixture::new().await?;
-        let principal = auth.ready().await?;
         for (object_count, request_bytes, first_batch) in [(33, 16384, 32), (5, 254, 4)] {
             let mut names = (0..object_count)
                 .map(|index| format!("GGIO1$EX$Ind{index}"))
@@ -1101,24 +933,23 @@ mod tests {
                 request_bytes,
             });
             let captured = capture(
-                &FixtureCapabilities(Arc::clone(&script)),
+                script.as_ref(),
                 CaptureJob {
                     declarations: CapturedDeclarations::Unrecorded {},
-                    channel_id: 1,
-                    revision: "1".parse()?,
+                    origin: Origin::Installed {
+                        channel_id: 1,
+                        revision: "1".parse()?,
+                    },
                     domains: vec!["PlantDomain".into()],
-                    principal: principal.clone(),
                 },
                 1024 * 1024,
-                Instant::now() + Duration::from_secs(3),
-                CancellationToken::new(),
             )
             .await?;
             {
                 let requests = script.requests.lock().map_err(|_| "request mutex")?;
                 let reads = requests
                     .iter()
-                    .filter(|(id, _)| id == super::READ)
+                    .filter(|(id, _)| *id == MmsService::Metadata)
                     .collect::<Vec<_>>();
                 assert_eq!(reads.len(), 2);
                 assert!(reads.iter().all(|request| request.1.len() <= request_bytes));
@@ -1199,7 +1030,6 @@ mod tests {
                 );
             }
         }
-        auth.service.stop().await?;
         Ok(())
     }
 
@@ -1257,8 +1087,6 @@ mod tests {
     #[tokio::test]
     async fn captured_rcb_requires_ordered_matching_configuration_witnesses_and_keeps_actual_state(
     ) -> Result<(), Box<dyn Error>> {
-        let auth = Fixture::new().await?;
-        let principal = auth.ready().await?;
         for conf_rev in ["7", "8"] {
             let script = Arc::new(Script {
                 replies: vec![
@@ -1277,17 +1105,16 @@ mod tests {
                 request_bytes: 16384,
             });
             let captured = capture(
-                &FixtureCapabilities(Arc::clone(&script)),
+                script.as_ref(),
                 CaptureJob {
                     declarations: CapturedDeclarations::Unrecorded {},
-                    channel_id: 1,
-                    revision: "1".parse()?,
+                    origin: Origin::Installed {
+                        channel_id: 1,
+                        revision: "1".parse()?,
+                    },
                     domains: vec!["PlantDomain".into()],
-                    principal: principal.clone(),
                 },
                 65536,
-                Instant::now() + Duration::from_secs(2),
-                CancellationToken::new(),
             )
             .await?;
             assert_eq!(script.calls.load(Ordering::Acquire), 7);
@@ -1364,15 +1191,12 @@ mod tests {
                 );
             }
         }
-        auth.service.stop().await?;
         Ok(())
     }
 
     #[tokio::test]
     async fn captured_dataset_replays_duplicate_slots_full_scope_and_access_in_the_common_graph(
     ) -> Result<(), Box<dyn Error>> {
-        let auth = Fixture::new().await?;
-        let principal = auth.ready().await?;
         let type_reply = Bytes::from(serde_json::to_vec(
             &json!({"config_epoch":"1","session_epoch":"1","result":{"kind":"variableType","deletable":false,"specification":{"kind":"structure","packed":false,"components":[{"name":"stVal","specification":{"kind":"boolean"}}]}}}),
         )?);
@@ -1396,17 +1220,16 @@ mod tests {
                 request_bytes: 16384,
             });
             let result = capture(
-                &FixtureCapabilities(Arc::clone(&script)),
+                script.as_ref(),
                 CaptureJob {
                     declarations: CapturedDeclarations::Unrecorded {},
-                    channel_id: 1,
-                    revision: "1".parse()?,
+                    origin: Origin::Installed {
+                        channel_id: 1,
+                        revision: "1".parse()?,
+                    },
                     domains: vec!["PlantDomain".into()],
-                    principal: principal.clone(),
                 },
                 65536,
-                Instant::now() + Duration::from_secs(2),
-                CancellationToken::new(),
             )
             .await;
             assert_eq!(script.calls.load(Ordering::Acquire), 5);
@@ -1430,14 +1253,11 @@ mod tests {
                 Err(SelectionError::MemberAccess)
             ));
         }
-        auth.service.stop().await?;
         Ok(())
     }
     #[tokio::test]
     async fn malformed_pages_cross_association_and_repeated_domain_fail_before_more_work(
     ) -> Result<(), Box<dyn Error>> {
-        let auth = Fixture::new().await?;
-        let principal = auth.ready().await?;
         for (replies, maximum_calls) in [
             (vec![page(vec![], true, Some("PlantDomain"), "1")?], 1),
             (
@@ -1469,17 +1289,16 @@ mod tests {
                 request_bytes: 16384,
             });
             assert!(capture(
-                &FixtureCapabilities(Arc::clone(&script)),
+                script.as_ref(),
                 CaptureJob {
                     declarations: CapturedDeclarations::Unrecorded {},
-                    channel_id: 1,
-                    revision: "1".parse()?,
+                    origin: Origin::Installed {
+                        channel_id: 1,
+                        revision: "1".parse()?
+                    },
                     domains: vec!["PlantDomain".into()],
-                    principal: principal.clone()
                 },
                 65536,
-                Instant::now() + Duration::from_secs(1),
-                CancellationToken::new()
             )
             .await
             .is_err());
@@ -1492,22 +1311,20 @@ mod tests {
             request_bytes: 16384,
         });
         assert!(capture(
-            &FixtureCapabilities(Arc::clone(&script)),
+            script.as_ref(),
             CaptureJob {
                 declarations: CapturedDeclarations::Unrecorded {},
-                channel_id: 1,
-                revision: "1".parse()?,
+                origin: Origin::Installed {
+                    channel_id: 1,
+                    revision: "1".parse()?
+                },
                 domains: vec!["PlantDomain".into(), "PlantDomain".into()],
-                principal
             },
             65536,
-            Instant::now() + Duration::from_secs(1),
-            CancellationToken::new()
         )
         .await
         .is_err());
         assert_eq!(script.calls.load(Ordering::Acquire), 0);
-        auth.service.stop().await?;
         Ok(())
     }
 }

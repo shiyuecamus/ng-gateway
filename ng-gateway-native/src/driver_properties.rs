@@ -2,7 +2,10 @@
 
 use crate::factory::FactoryError;
 use ng_gateway_domain::json_bound::value_bound_from_slice;
-use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
+use ng_gateway_runtime::{
+    admission::{ByteBudget, ByteLease},
+    allocation::{PreparedShared, Shared},
+};
 use ng_gateway_sdk::ffi::{
     abi::{
         NgDriverModelIdentity, NgDriverPropertiesReceiver, NgDriverPropertiesView, NgFactoryHandle,
@@ -63,7 +66,10 @@ impl DriverProperties {
         object: NgNativeObject,
         identity: NgDriverModelIdentity,
         maximum: usize,
-    ) -> Result<Self, FactoryError> {
+    ) -> Result<Shared<Self>, FactoryError> {
+        // The shared owner includes the fixed enum and lease. Keep only the
+        // variable backing on the data receipt once the temporary graph retires.
+        let storage = PreparedShared::<Self>::try_new(original).map_err(FactoryError::Io)?;
         let mut reception = Reception {
             original,
             expected: identity,
@@ -89,7 +95,9 @@ impl DriverProperties {
         if status != NG_STATUS_OK {
             return Err(FactoryError::Status(status));
         }
-        reception.value.ok_or(FactoryError::InvalidOutput)
+        storage
+            .initialize(reception.value.ok_or(FactoryError::InvalidOutput)?)
+            .map_err(FactoryError::Io)
     }
 }
 
@@ -173,7 +181,6 @@ impl Reception<'_> {
                 }),
             _ => graph.retained.checked_add(parameters),
         }
-        .and_then(|bytes| bytes.checked_add(size_of::<Properties>()))
         .ok_or(NG_STATUS_RESOURCE_LIMIT)?;
         if !credit.shrink_to(retained) {
             return Err(NG_STATUS_RESOURCE_LIMIT);

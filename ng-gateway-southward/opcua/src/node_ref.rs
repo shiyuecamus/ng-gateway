@@ -4,7 +4,10 @@
 //! intentionally rejected at configuration conversion: their URI cannot be safely
 //! inferred from a later connection to a potentially different namespace table.
 
-use ng_gateway_models::control::binding::ControlFootprint;
+use ng_gateway_models::{
+    commissioning::opcua::{check_namespace, Namespace, Node},
+    control::binding::ControlFootprint,
+};
 use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::error::{DriverError, DriverResult};
 use opcua_types::{
@@ -18,9 +21,6 @@ use std::{
     str::FromStr,
 };
 use url::Url;
-
-/// Namespace zero has this fixed identity in every conforming OPC UA server.
-pub const STANDARD_NAMESPACE_URI: &str = "http://opcfoundation.org/UA/";
 
 /// Persisted namespace URI and typed node identifier. Wire indexes are resolved
 /// afresh for each session; they never form part of a physical exclusion key.
@@ -36,9 +36,16 @@ impl OpcUaNodeRef {
     pub(crate) fn identifier_bytes(&self) -> usize {
         match &self.identifier {
             Identifier::Numeric(_) | Identifier::Guid(_) => 0,
-            Identifier::String(text) => text.as_ref().len(),
-            Identifier::ByteString(bytes) => bytes.value.as_ref().map_or(0, Vec::len),
+            Identifier::String(text) => text.value().as_ref().map_or(0, String::capacity),
+            Identifier::ByteString(bytes) => bytes.value.as_ref().map_or(0, Vec::capacity),
         }
+    }
+
+    /// Bound the complete immutable node held by a passive observation.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.namespace_uri
+            .capacity()
+            .saturating_add(self.identifier_bytes())
     }
 
     /// Resolve the configured URI using this association's validated namespace map.
@@ -63,46 +70,33 @@ impl OpcUaNodeRef {
     }
 }
 
+impl TryFrom<(&NodeId, &NamespaceMap)> for OpcUaNodeRef {
+    type Error = DriverError;
+    fn try_from((node, namespaces): (&NodeId, &NamespaceMap)) -> DriverResult<Self> {
+        if node.is_null() {
+            return Err(invalid("the null node is not a target"));
+        }
+        let uri = namespaces
+            .iter()
+            .find_map(|(uri, index)| (index == node.namespace).then_some(uri))
+            .ok_or_else(|| invalid("server returned a node outside NamespaceArray"))?;
+        validate_uri(uri)?;
+        Ok(Self {
+            namespace_uri: uri.into(),
+            identifier: node.identifier.clone(),
+        })
+    }
+}
+
 impl FromStr for OpcUaNodeRef {
     type Err = DriverError;
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        if value.chars().any(char::is_control) {
-            return Err(invalid("NodeId must not contain control characters"));
-        }
-        let value = value.strip_prefix("svr=0;").unwrap_or(value);
-        if value.starts_with("svr=") || value.starts_with("svu=") {
-            return Err(invalid(
-                "a point must reference this server, not another server index or URI",
-            ));
-        }
-        let (namespace_uri, identifier_text) = if let Some(value) = value.strip_prefix("nsu=") {
-            let (uri, identifier) = value
-                .split_once(';')
-                .ok_or_else(|| invalid("nsu=URI must be followed by a typed identifier"))?;
-            (decode_uri(uri)?, identifier)
-        } else if let Some(value) = value.strip_prefix("ns=") {
-            let (index, identifier) = value
-                .split_once(';')
-                .ok_or_else(|| invalid("malformed namespace index"))?;
-            if index.parse::<u16>().ok() != Some(0) {
-                return Err(invalid("nonzero ns=N is session-local; engineering must verify and persist nsu=NamespaceURI before activation"));
-            }
-            (STANDARD_NAMESPACE_URI.to_string(), identifier)
-        } else {
-            (STANDARD_NAMESPACE_URI.to_string(), value)
-        };
-        validate_uri(&namespace_uri)?;
-        // The native Identifier parser slices at byte two; guard UTF-8 boundaries first.
-        if !matches!(identifier_text.get(..2), Some("i=" | "s=" | "g=" | "b=")) {
-            return Err(invalid("expected i=, s=, g= or b= identifier"));
-        }
-        let identifier = Identifier::from_str(identifier_text)
+        let node = Node::try_from(value).map_err(|e| invalid(&e.to_string()))?;
+        validate_uri(node.namespace())?;
+        let identifier = Identifier::from_str(node.identifier())
             .map_err(|_| invalid("invalid typed node identifier"))?;
-        if namespace_uri == STANDARD_NAMESPACE_URI && NodeId::new(0, identifier.clone()).is_null() {
-            return Err(invalid("the null NodeId is not a target"));
-        }
         Ok(Self {
-            namespace_uri,
+            namespace_uri: node.namespace().to_owned(),
             identifier,
         })
     }
@@ -121,17 +115,7 @@ impl From<OpcUaNodeRef> for String {
 }
 impl Display for OpcUaNodeRef {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
-        if self.namespace_uri != STANDARD_NAMESPACE_URI {
-            formatter.write_str("nsu=")?;
-            for byte in self.namespace_uri.bytes() {
-                match byte {
-                    b'%' => formatter.write_str("%25")?,
-                    b';' => formatter.write_str("%3B")?,
-                    _ => write!(formatter, "{}", char::from(byte))?,
-                }
-            }
-            formatter.write_str(";")?;
-        }
+        Namespace(&self.namespace_uri).fmt(formatter)?;
         self.identifier.fmt(formatter)
     }
 }
@@ -155,62 +139,11 @@ pub(crate) fn namespace_map(array: &Array, budget: &ByteBudget) -> DriverResult<
 }
 
 fn validate_uri(uri: &str) -> DriverResult<()> {
-    if !uri.is_ascii()
-        || uri.is_empty()
-        || uri
-            .bytes()
-            .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
-        || Url::parse(uri).is_err()
-    {
-        return Err(invalid(
-            "namespace identity must be a nonempty absolute URI",
-        ));
-    }
-    // Validate URI escapes without normalizing the identity string received from engineering.
-    let bytes = uri.as_bytes();
-    let mut offset = 0;
-    while offset < bytes.len() {
-        if bytes[offset] == b'%' {
-            if !bytes
-                .get(offset + 1..offset + 3)
-                .is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit))
-            {
-                return Err(invalid("namespace URI has an invalid percent escape"));
-            }
-            offset += 3;
-        } else {
-            offset += 1;
-        }
-    }
+    check_namespace(uri).map_err(|e| invalid(&e.to_string()))?;
+    Url::parse(uri).map_err(|_| invalid("namespace identity must be an absolute URI"))?;
     Ok(())
 }
-fn decode_uri(value: &str) -> DriverResult<String> {
-    let bytes = value.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut offset = 0;
-    while offset < bytes.len() {
-        if bytes[offset] == b'%' {
-            let pair = bytes
-                .get(offset + 1..offset + 3)
-                .ok_or_else(|| invalid("incomplete namespace URI escape"))?;
-            let high = char::from(pair[0])
-                .to_digit(16)
-                .ok_or_else(|| invalid("invalid namespace URI escape"))?;
-            let low = char::from(pair[1])
-                .to_digit(16)
-                .ok_or_else(|| invalid("invalid namespace URI escape"))?;
-            decoded.push(
-                u8::try_from((high << 4) | low)
-                    .map_err(|_| invalid("invalid namespace URI octet"))?,
-            );
-            offset += 3;
-        } else {
-            decoded.push(bytes[offset]);
-            offset += 1;
-        }
-    }
-    String::from_utf8(decoded).map_err(|_| invalid("namespace URI escape is not UTF-8"))
-}
+
 fn invalid(reason: &str) -> DriverError {
     DriverError::ConfigurationError(format!("OPC UA node reference: {reason}"))
 }
@@ -218,6 +151,7 @@ fn invalid(reason: &str) -> DriverError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ng_gateway_models::commissioning::opcua::STANDARD_NAMESPACE_URI;
     #[test]
     fn persisted_uri_survives_reindexing_without_rebinding_to_another_namespace() -> DriverResult<()>
     {

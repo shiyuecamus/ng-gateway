@@ -15,8 +15,25 @@ use std::{
     str::from_utf8,
 };
 
-const FILE: &str = "ng-gateway-xtask/verification/browser-cases.json";
-const ORIGINAL: &[u8] = include_bytes!("../../../verification/browser-cases.json");
+const FILE: &str = "ng-gateway-xtask/verification/browser-cases.v2.json";
+const ORIGINAL: &[u8] = include_bytes!("../../../verification/browser-cases.v2.json");
+const FROZEN: &[u8] = include_bytes!("../../../verification/browser-cases.json");
+const BASELINE: &str = "3c7e423016efbd9565ddbca837494ca9339c5b06a88c4b774d35341473f0335a";
+// The tested listing, test runner and submitted result cannot approve replacements.
+const APPROVED: &str = "e8c1986c15e576b0519c84fa263c58aabf3745095511113f5bbde387c8a543c4";
+
+fn authorize(bytes: &[u8]) -> AnyhowResult<Registration> {
+    ensure!(
+        hex::encode(Sha256::digest(bytes)) == APPROVED,
+        "Unapproved browser declaration"
+    );
+    let source: Registration = decode(bytes)?;
+    ensure!(
+        source.previous_sha256 == BASELINE && hex::encode(Sha256::digest(FROZEN)) == BASELINE,
+        "Different historical browser inventory"
+    );
+    Ok(source)
+}
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -38,6 +55,8 @@ pub(super) struct Registration {
     lock_sha256: String,
     config_sha256: String,
     files: BTreeMap<String, String>,
+    previous_sha256: String,
+    support: BTreeMap<String, String>,
     pub(super) journeys: BTreeMap<String, Case>,
 }
 
@@ -247,11 +266,33 @@ impl Selection {
             && (self != Self::BrokerTime || item.title.contains("native modbus"))
     }
 
+    /// A registered interpreter can be used only by its reviewed caller.
+    /// Match the inspected bytes, including the code surrounding role literals.
+    pub(in crate::verify) fn verify_reference_input(
+        self,
+        name: &str,
+        bytes: &[u8],
+    ) -> AnyhowResult<()> {
+        let registry = self.registered()?;
+        let expected = if name.ends_with(".spec.ts") {
+            registry.files.get(name)
+        } else {
+            registry.support.get(name)
+        }
+        .context("Unknown browser reference caller")?;
+        ensure!(
+            hex::encode(Sha256::digest(bytes)) == *expected,
+            "Unapproved browser reference caller {name}"
+        );
+        Ok(())
+    }
+
     /// Only the compiled, reviewed inventory can supply expected case identities.
     pub(super) fn registered(self) -> AnyhowResult<Registration> {
-        let mut source: Registration = decode(ORIGINAL)?;
+        let mut source = authorize(ORIGINAL)?;
         ensure!(
-            source.version == 1
+            source.version == 2
+                && !source.support.is_empty()
                 && !source.files.is_empty()
                 && source
                     .journeys
@@ -318,6 +359,41 @@ impl Selection {
             "Unbound Playwright version, source or selection policy"
         );
         let selected = &source.journeys;
+        let prior = root.join("ng-gateway-xtask/verification/browser-cases.json");
+        ensure!(
+            prior.canonicalize()? == prior && bounded_bytes(&prior, FROZEN.len() as u64)? == FROZEN,
+            "Replaced historical Playwright inventory"
+        );
+        let helpers = root.join(APP).join("tests/e2e");
+        let mut names = BTreeSet::new();
+        for entry in std::fs::read_dir(&helpers)? {
+            let entry = entry?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("Non UTF-8 browser input"))?;
+            if name.ends_with(".ts") && !name.ends_with(".spec.ts") {
+                ensure!(
+                    entry.file_type()?.is_file() && names.insert(name),
+                    "Aliased or duplicated browser helper"
+                );
+            }
+        }
+        ensure!(
+            names.iter().eq(source.support.keys()),
+            "Unreviewed or missing Playwright dependencies"
+        );
+        for (name, approved) in &source.support {
+            let entry = helpers.join(name);
+            ensure!(
+                name.ends_with(".ts")
+                    && !name.ends_with(".spec.ts")
+                    && !name.contains(['/', '\\'])
+                    && entry.canonicalize()? == entry
+                    && digest(&entry)? == *approved,
+                "Unreviewed browser helper {name}"
+            );
+        }
         let files = source.files.keys().map(String::as_str);
         for name in files {
             let path = root.join(APP).join("tests/e2e").join(name);
@@ -443,5 +519,50 @@ impl Selection {
             );
         }
         Ok(registry.files.into_keys().collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_reviewed_upgrade_keeps_all_prior_journeys_even_when_line_numbers_move(
+    ) -> AnyhowResult<()> {
+        let baseline: Value = decode(FROZEN)?;
+        let old = BTreeMap::<String, Case>::deserialize(&baseline["journeys"])?;
+        let registration = Selection::Full.registered()?;
+        for (id, case) in old {
+            let current = registration
+                .journeys
+                .get(&id)
+                .context("Lost reviewed browser case")?;
+            ensure!(
+                current.file == case.file
+                    && current.title == case.title
+                    && current.project_name == case.project_name
+                    && current.project_id == case.project_id,
+                "Changed reviewed journey {id}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn recalculating_external_digests_cannot_authorize_a_changed_dependency_or_case(
+    ) -> AnyhowResult<()> {
+        for group in ["journeys", "support"] {
+            let mut value: Value = decode(ORIGINAL)?;
+            let items = value[group]
+                .as_object_mut()
+                .context("Missing obligations")?;
+            let key = items.keys().next().context("Empty obligations")?.clone();
+            items.remove(&key);
+            let bytes = serde_json::to_vec(&value)?;
+            let outer = hex::encode(Sha256::digest(&bytes));
+            assert_ne!(outer, APPROVED);
+            assert!(authorize(&bytes).is_err());
+        }
+        Ok(())
     }
 }

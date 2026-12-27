@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+mod commissioning;
 pub mod connection;
 mod connector;
 mod control;

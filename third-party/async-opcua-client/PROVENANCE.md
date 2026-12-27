@@ -130,3 +130,32 @@ The exact original SymbolName remains metadata and numeric/wire IDs are unchange
 All project callers migrate directly; no compatibility aliases or forwarding
 exports are provided. Native codec/projection evidence remains distinct from
 actual Session/security, full Gateway, performance, platform and recovery gates.
+
+## Commissioning and controlled Method calls
+
+The upstream coordinate stays at 0.19.0. The crates.io package SHA-256 is
+`df6b6057fb54758328c3f069c39d55920470247e2cf183bbf9ab8a293d6604b4`.
+The package contains 35 Rust members. The independent foundation baseline
+`4a60f5659dea89761e947d323e8a271a7924fef1` contains 64 Rust members, including
+the previous local adaptations. The [review inventory](../../ng-gateway-xtask/verification/architecture/vendor-provenance.json)
+keeps both baseline digests, the original Git blobs, the normalized SHA-256
+of the eight replaced Rust files before and after review, the separate new
+`src/services/method.rs` and the revised manifest with `zeroize = 1.9.1`.
+Line endings are normalized for Rust review. The registry archive is checked as raw bytes.
+
+The [upstream Method implementation](https://github.com/FreeOpcUa/async-opcua/blob/9ad28fc011002398f2e8a95696a50408a14531d9/async-opcua-client/src/session/services/method.rs)
+and [OPC UA Part 4, Call](https://reference.opcfoundation.org/specs/OPC-10000-4/5.12.2.2)
+provide the service and response semantics. Preparation now admits the encoded
+request against one absolute deadline and session. It cannot enqueue a Call.
+Sending consumes that prepared owner. The original session is checked during
+synchronous enqueue. Waiting on transport releases the publication lock.
+The caller distinguishes a pre-queue refusal, a correlated service rejection,
+and an unknown effect after handoff. Every response must have the original
+request handle and the expected number of item results. Session helpers use
+this same implementation. The former Call builder and its exports are removed.
+
+The browser can pin the same session for all continuations and cleanup.
+Identity debug output is redacted. Each owned password string is zeroized on
+drop. This guarantee is scoped to that allocation. The independent peer tests
+also exercise session replacement, response mismatch and exact wide outputs.
+These observations do not imply a hardware or protocol certification.

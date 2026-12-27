@@ -319,6 +319,7 @@ async fn planned_tls_close_preserves_unfinished_writes_and_the_deadline() -> Res
                 .peer_certificates()
                 .ok_or("peer certificate is absent")?,
             &authority,
+            Purpose::Installed,
         )?;
         if unfinished {
             io.get_mut().1.writer().write_all(b"pending")?;
@@ -775,6 +776,7 @@ async fn live_tls_certificate_expiry_fences_application_io_and_joins_the_peer() 
             .peer_certificates()
             .ok_or("peer certificate is absent")?,
         &authority,
+        Purpose::Installed,
     )?;
     let cancel = CancellationToken::new();
     security

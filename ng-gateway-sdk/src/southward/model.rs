@@ -16,7 +16,7 @@ use crate::{
     revocation::Authority,
     southward::{preparation::Prepared, transport::ethernet::EthernetCaptureRegistry},
 };
-use ng_gateway_models::value::data_type::DataType;
+use ng_gateway_models::{control::method::ActionTarget, value::data_type::DataType};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::HashMap, sync::Arc, time::Duration};
@@ -102,6 +102,8 @@ pub struct ActionModel {
     pub command: String,
     /// Inputs
     pub inputs: Vec<Parameter>,
+    /// Exact operation kind, independently of the number of input parameters.
+    pub target: ActionTarget,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -139,6 +141,9 @@ pub struct SouthwardInitContext {
     pub installation_root: InstallationRoot,
     /// Exact original process domain for actual actor output and runtime storage.
     pub allocation_budget: ByteBudget,
+    /// Installed protocol indexes and projected configuration. Retain their
+    /// credit through the final reader of each mapping generation.
+    pub model_budget: ByteBudget,
     /// Host-global sample staging capacity shared by every channel and producer.
     pub pending_ingress: ByteBudget,
     /// Canonical compiled resources retain their host byte admission until native retirement.

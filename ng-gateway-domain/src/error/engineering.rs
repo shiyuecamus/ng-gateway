@@ -22,6 +22,12 @@ pub enum EngineeringError {
     /// Bytes or declarations violate the accepted XML/SCL input contract.
     #[error("invalid engineering input: {0}")]
     InvalidInput(String),
+    /// An identical effective configuration requires no preview or revision.
+    #[error("the proposal does not change the installed configuration")]
+    Unchanged,
+    /// Closed discovery failure classification with no private credential material.
+    #[error("commissioning failed ({0})")]
+    Discovery(ng_gateway_models::commissioning::Problem),
     /// The exact pinned XSD rejected the complete document.
     #[error("engineering XML schema validation failed: {0}")]
     SchemaRejected(String),
@@ -40,9 +46,19 @@ pub enum EngineeringError {
     /// One of the process pipes exceeded its cumulative output quota.
     #[error("engineering validator diagnostic output exceeds its byte budget")]
     DiagnosticLimit,
-    /// A content digest is absent from the durable catalog.
-    #[error("engineering asset not found")]
-    NotFound,
+    /// A row is absent from the caller's authorized scope. Never include a foreign identifier.
+    #[error("{0} not found")]
+    NotFound(&'static str),
+    /// An immutable input or aggregate would exceed a fixed limit. A retry cannot make it fit.
+    #[error("{resource} exceeds its limit ({requested} requested, maximum {maximum})")]
+    Limit {
+        /// Stable bounded resource name for presentation.
+        resource: &'static str,
+        /// Measured size in the resource's stated units.
+        requested: usize,
+        /// Active limit in the same units.
+        maximum: usize,
+    },
     /// Persisted metadata and immutable asset content disagree.
     #[error("engineering asset integrity failure: {0}")]
     Integrity(&'static str),

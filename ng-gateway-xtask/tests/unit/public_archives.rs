@@ -1,16 +1,21 @@
 //! Small independently encoded archives exercise the same strict decoder as real packages.
-use super::{graph, Contents};
+use super::{graph, Contents, Origin};
 use crate::sdk::contract::Package;
 use anyhow::Result as AnyhowResult;
 use flate2::{write::GzEncoder, Compression};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, fs::File, io::Write, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::File,
+    io::Write,
+    path::Path,
+};
 use tar::{Builder, EntryType, Header};
 
 const STEM: &str = "ng-gateway-sdk-0.5.0";
 const PACKAGE: &str = "ng-gateway-sdk";
-const HEADER: &str = "abi/ng_gateway_plugin_v3.h";
+const HEADER: &str = "abi/ng_gateway_plugin_v4.h";
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 /// Make a real gzip tar, including cases a safe unpacker would never produce.
@@ -69,7 +74,22 @@ fn published_vcs_identity_does_not_excuse_missing_or_replaced_sources() -> Anyho
         .is_err());
     contents.vcs.git.dirty = true;
     assert!(contents.verify_sources(PACKAGE, HEAD, &expected).is_err());
+    assert!(Origin::Committed
+        .check(&contents, PACKAGE, HEAD, &expected)
+        .is_err());
+    let changes = BTreeSet::from([PACKAGE]);
+    let origin = Origin::Working(&changes);
+    origin.check(&contents, PACKAGE, HEAD, &expected)?;
+    let mut substituted = expected.clone();
+    substituted.insert("src/lib.rs".to_owned(), "b".repeat(64));
+    assert!(origin
+        .check(&contents, PACKAGE, HEAD, &substituted)
+        .is_err());
+    assert!(origin
+        .check(&contents, PACKAGE, &"a2".repeat(20), &expected)
+        .is_err());
     contents.vcs.git.dirty = false;
+    assert!(origin.check(&contents, PACKAGE, HEAD, &expected).is_err());
     expected.insert("src/removed.rs".to_owned(), "f".repeat(64));
     assert!(contents
         .verify_sources(PACKAGE, HEAD, &expected)

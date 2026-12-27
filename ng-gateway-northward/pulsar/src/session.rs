@@ -18,7 +18,7 @@ use mpsc::Receiver;
 use ng_gateway_northward_codec::downlink::DownlinkRouteTable;
 use ng_gateway_runtime::allocation::Shared;
 use ng_gateway_sdk::{
-    delivery::{DeliveryConfirmation, DeliveryError},
+    delivery::{output::Output, DeliveryConfirmation, DeliveryError},
     error::NorthwardError,
     northward::event_ingress::NorthwardEventSender,
     retry::{RetryController, RetryPolicy},
@@ -241,7 +241,7 @@ async fn spawn_publisher_loop(
                 // Native creation/send admission is not cancellation safe. Keep
                 // the attempt owner until it returns; stop remains pending and
                 // no replacement may start while a producer might be created.
-                let send = producer.send(p.topic, p.msg).await;
+                let send = producer.send(p.topic, p.msg,p.completion.observer.as_ref()).await;
                 match send {
                     Ok(receipt_f) => {
                         let cancellation = cancel.clone();
@@ -251,7 +251,13 @@ async fn spawn_publisher_loop(
                                 _ = cancellation.cancelled() => Err(DeliveryError::Disconnected),
                                 _ = time::sleep_until(p.deadline.into()) => Err(DeliveryError::TimedOut),
                                 result = receipt_f => match result {
-                                    Ok(_) => Ok(DeliveryConfirmation::BrokerAcknowledged),
+                                    Ok(receipt) => {
+                                        if let (Some(log),Some(message))=(&p.completion.observer,receipt.message_id){
+                                            log.retain(Output::Pulsar{ledger:message.ledger_id,entry:message.entry_id,
+                                                partition:message.partition,batch:message.batch_index});
+                                        }
+                                        Ok(DeliveryConfirmation::BrokerAcknowledged)
+                                    },
                                     Err(error) => Err(DeliveryError::from(NativeFailure::from(error))),
                                 },
                             };

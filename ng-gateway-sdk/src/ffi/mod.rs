@@ -9,6 +9,8 @@ pub mod budget;
 pub mod capability_invoke;
 pub mod capability_response;
 pub(crate) mod client;
+/// Bounded engineering session operations for verified southward factories.
+pub mod commissioning;
 pub mod control_binding;
 pub mod control_progress;
 pub mod deadline;

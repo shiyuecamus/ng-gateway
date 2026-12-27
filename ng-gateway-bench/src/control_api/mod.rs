@@ -6,18 +6,78 @@ use ng_gateway_sdk::sdk::SDK_BOOT_CONTRACT;
 use reqwest::{redirect::Policy, Client, Response, Url};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::Value;
-use std::time::{Duration, Instant};
+use std::{
+    str::FromStr,
+    time::{Duration, Instant},
+};
 use tokio::time;
 use uuid::Uuid;
 
 /// Fixed response memory ceiling for the sequential benchmark caller, not a server limit.
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
+/// Reviewed persisted point, device, channel and activation revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Target {
+    channel: i32,
+    device: i32,
+    /// The exact target on the indicated device.
+    pub point: i32,
+    revision: i64,
+}
+
+impl FromStr for Target {
+    type Err = AnyhowError;
+    fn from_str(text: &str) -> AnyhowResult<Self> {
+        let malformed =
+            || anyhow!("expected channel/device/point@revision with canonical positive IDs");
+        let (ids, version) = text.split_once('@').ok_or_else(malformed)?;
+        let (channel, ids) = ids.split_once('/').ok_or_else(malformed)?;
+        let (device, point) = ids.split_once('/').ok_or_else(malformed)?;
+        if [channel, device, point, version]
+            .iter()
+            .any(|v| v.is_empty() || v.starts_with('0') || !v.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return Err(malformed());
+        }
+        Ok(Self {
+            channel: channel.parse()?,
+            device: device.parse()?,
+            point: point.parse()?,
+            revision: version.parse()?,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Snapshot {
+    point_id: i32,
+    device_id: i32,
+}
+
 /// Exact committed identity and state fields needed by a read-only operation observer.
 #[derive(Deserialize)]
 struct Operation {
     operation_id: Uuid,
     state: ControlOperationState,
+    idempotency_key: Uuid,
+    channel_id: i32,
+    device_id: i32,
+    configuration_revision: String,
+    target_snapshot: Snapshot,
+}
+
+impl Operation {
+    fn matches(&self, key: Uuid, target: Target) -> bool {
+        !self.operation_id.is_nil()
+            && self.idempotency_key == key
+            && self.channel_id == target.channel
+            && self.device_id == target.device
+            && self.target_snapshot.device_id == target.device
+            && self.target_snapshot.point_id == target.point
+            && self.configuration_revision == target.revision.to_string()
+    }
 }
 
 #[derive(Deserialize)]
@@ -96,7 +156,7 @@ impl ControlApi {
     /// A lost submission response is not retried with a new idempotency key or counted as rejection.
     pub async fn measure(
         &self,
-        point_id: i32,
+        target: Target,
         value: &Value,
         control_timeout: Duration,
         observe_timeout: Duration,
@@ -114,14 +174,18 @@ impl ControlApi {
             observed_outcome: false,
         };
         let operation = async {
-            let response = self.client.post(format!("{}/api/point/write",self.base))
+            let response = self.client.post(format!("{}/api/control/operations",self.base))
                 .bearer_auth(&self.token).header("X-Gateway-Contract",SDK_BOOT_CONTRACT)
-                .json(&serde_json::json!({"pointId":point_id,"value":value,"idempotencyKey":key.to_string(),
-                    "timeoutMs":u64::try_from(control_timeout.as_millis())?}))
+                .json(&serde_json::json!({"operation":"point_write","target_id":target.point,
+                    "expected_channel_id":target.channel,"expected_device_id":target.device,
+                    "expected_configuration_revision":target.revision.to_string(),"input":value,
+                    "idempotency_key":key,"timeout_ms":u32::try_from(control_timeout.as_millis())?}))
                 .send().await?;
             let registered: Operation = decode(response).await?;
-            if registered.operation_id.is_nil() {
-                return Err(anyhow!("gateway returned a nil operation identity"));
+            if !registered.matches(key, target) {
+                return Err(anyhow!(
+                    "gateway returned a different control target or intent"
+                ));
             }
             observation.operation_id = Some(registered.operation_id);
             observation.state = Some(registered.state);
@@ -138,7 +202,9 @@ impl ControlApi {
                     .send()
                     .await?;
                 let details: Details = decode(response).await?;
-                if details.operation.operation_id != registered.operation_id {
+                if details.operation.operation_id != registered.operation_id
+                    || !details.operation.matches(key, target)
+                {
                     return Err(anyhow!("gateway returned a different operation identity"));
                 }
                 let state = details.operation.state;

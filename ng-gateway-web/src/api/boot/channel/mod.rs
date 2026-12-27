@@ -1,9 +1,6 @@
-use serde_json::{Map, Value};
-use web::Data;
 pub(super) mod receiver;
 
-use super::{device::receiver as device_receiver, topology};
-
+use super::{commissioning::edits::Editor, device::receiver as device_receiver, topology};
 use crate::{
     api::boot::{
         channel::receiver::{ReadFailure, StoredChannels},
@@ -25,31 +22,29 @@ use crate::{
 use actix_multipart::Multipart;
 use actix_web::{
     http::Method,
-    web::{self, ServiceConfig},
+    web::{self, Data, ServiceConfig},
 };
 use ng_gateway_contracts::management::{
     channel::{
-        ChannelConnectionPolicyRequest, ChannelCreateRequest, ChannelCreateView,
-        ChannelDetailRequest, ChannelDetailView, ChannelListRequest, ChannelListView,
-        ChannelPageRequest, ChannelPageView, ChannelUpdateRequest, ChannelUpdateView,
+        ChannelConnectionPolicyRequest, ChannelCreateRequest, ChannelDetailRequest,
+        ChannelDetailView, ChannelListRequest, ChannelListView, ChannelPageRequest,
+        ChannelPageView, ChannelUpdateRequest,
     },
+    commissioning::EditReviewView,
     connection::DecimalU64,
     device::{DeviceListRequest, DeviceListView},
 };
 use ng_gateway_domain::{
-    authentication::{ChannelCreationGrant, Permission},
+    authentication::Permission,
     domain::{
         channel::{
-            encoded_connection_policy, ChangeChannelStatus, ChannelCreation, ChannelPageQuery,
-            NewChannel, UpdateChannel,
+            encoded_connection_policy, ChangeChannelStatus, ChannelPageQuery, NewChannel,
+            UpdateChannel,
         },
         common::PathId,
-        configuration::{ActivateRequest, ConfigurationView},
+        configuration::{ActivateRequest, ConfigurationChange, ConfigurationView},
         device::NewDevice,
-        import::{
-            CommitResult, DeviceGroup, DeviceRef, ImportPreview, ImportedDevicePoints,
-            PreparedDeviceCommit, PreparedDevicePointsCommit,
-        },
+        import::{DeviceGroup, DeviceRef, ImportPreview, ImportedDevicePoints},
         point::NewPoint,
         system_settings::{ChannelLogLevelView, ChannelLogOverrideView, SetChannelLogLevelRequest},
     },
@@ -69,6 +64,7 @@ use ng_gateway_sdk::{
         ValidatedRow, ValidationCode,
     },
 };
+use serde_json::{Map, Value};
 use std::{
     collections::{HashMap, HashSet},
     iter,
@@ -134,16 +130,16 @@ pub(crate) fn configure_routes(cfg: &mut ServiceConfig) {
             web::post().to(handler::RetainedHandler(import_device_preview)),
         )
         .route(
-            "{id}/import-device-commit",
-            web::post().to(handler::RetainedHandler(import_device_commit)),
+            "{id}/import-device-review",
+            web::post().to(handler::RetainedHandler(import_device_review)),
         )
         .route(
             "{id}/import-device-points-preview",
             web::post().to(handler::RetainedHandler(import_device_points_preview)),
         )
         .route(
-            "{id}/import-device-points-commit",
-            web::post().to(handler::RetainedHandler(import_device_points_commit)),
+            "{id}/import-device-points-review",
+            web::post().to(handler::RetainedHandler(import_device_points_review)),
         );
 }
 
@@ -236,7 +232,7 @@ pub(crate) async fn init_rbac_rules(
         ),
         (
             Method::POST,
-            format!("{router_prefix}{ROUTER_PREFIX}/{{id}}/import-device-commit"),
+            format!("{router_prefix}{ROUTER_PREFIX}/{{id}}/import-device-review"),
             has_any_role(&[SYSTEM_ADMIN_ROLE_CODE])?
                 .or(has_resource_operation(
                     EntityType::Channel,
@@ -256,7 +252,7 @@ pub(crate) async fn init_rbac_rules(
         ),
         (
             Method::POST,
-            format!("{router_prefix}{ROUTER_PREFIX}/{{id}}/import-device-points-commit"),
+            format!("{router_prefix}{ROUTER_PREFIX}/{{id}}/import-device-points-review"),
             has_any_role(&[SYSTEM_ADMIN_ROLE_CODE])?
                 .or(has_resource_operation(
                     EntityType::Channel,
@@ -422,30 +418,13 @@ pub async fn get_by_id(
     receiver::receive_detail(snapshot, manager.as_ref(), can_activate)
 }
 
-/// Create a new channel
-///
-/// # Endpoint
-/// `POST /api/channel/create`
-///
-/// # Authorization
-/// Requires `system_admin` role
-/// Channel create permission on the Channel resource type
-///
-/// # Returns
-/// - `WebResult<WebResponse<bool>>`: `true` on success, `false` on failure
-///
-/// # Errors
-/// - Bad Request (400): When channel data is invalid
-/// - Internal Server Error (500): When channel creation fails
-pub async fn create(
-    context: RequestContext,
+/// Validate and stage this resource change. Only an acknowledged review can install it.
+async fn create(
+    editor: Editor,
     channel: ValidatedJson<ChannelCreateRequest>,
     state: Data<ManagementServices>,
-) -> RequestInput<WebResult<WebResponse<ChannelCreateView>>> {
+) -> RequestInput<WebResult<WebResponse<EditReviewView>>> {
     let input = channel.into_inner();
-    let Some(principal) = context.principal else {
-        return input.map(|_| Err(WebError::Unauthorized));
-    };
     let status = match input.status {
         0 => ChannelStatus::Enabled,
         1 => ChannelStatus::Disabled,
@@ -457,80 +436,43 @@ pub async fn create(
             })
         }
     };
-    let creation = Permission::operation(EntityType::Channel, Operation::Create, "channel:create");
-    let required = if status == ChannelStatus::Enabled {
-        Permission::All(vec![creation, activation_permission()])
-    } else {
-        creation
-    };
-    let decision = state
-        .authentication
-        .authorize(
-            principal.user_id,
-            principal.credential_generation,
-            &required,
-        )
-        .await
-        .and_then(|decision| ChannelCreationGrant::granted(&principal, decision));
-    let authority = match decision {
-        Ok(authority) => authority,
-        Err(error) => return input.map(|_| Err(WebError::from(error))),
-    };
     let connection_policy = connection_settings(input.connection_policy);
     if let Err(error) = encoded_connection_policy(&connection_policy) {
         return input.map(|_| Err(WebError::BadRequest(error.to_string())));
     }
-    let command = input.map(|request| ChannelCreation {
-        authority,
-        channel: NewChannel {
-            status,
-            name: request.name,
-            driver_id: request.driver_id,
-            collection_type: if request.collection_type == 0 {
-                CollectionType::Report
-            } else {
-                CollectionType::Collection
-            },
-            period: request.period,
-            report_type: if request.report_type == 0 {
-                ReportType::Change
-            } else {
-                ReportType::Always
-            },
-            connection_policy,
-            driver_config: request.driver_config,
+    let command = input.map(|request| NewChannel {
+        status,
+        name: request.name,
+        driver_id: request.driver_id,
+        collection_type: if request.collection_type == 0 {
+            CollectionType::Report
+        } else {
+            CollectionType::Collection
         },
+        period: request.period,
+        report_type: if request.report_type == 0 {
+            ReportType::Change
+        } else {
+            ReportType::Always
+        },
+        connection_policy,
+        driver_config: request.driver_config,
     });
-    state
-        .channel_commands
-        .create_channel(command)
+    let input = match command.boxed().transpose() {
+        Ok(value) => value,
+        Err(error) => return error.map(|_| Err(WebError::TooManyRequests)),
+    };
+    editor
+        .propose(&state, input.map(ConfigurationChange::CreateChannel))
         .await
-        .map(|result| {
-            result
-                .map(|()| WebResponse::ok(ChannelCreateView(true)))
-                .map_err(WebError::from)
-        })
 }
 
-/// Update channel information
-///
-/// # Endpoint
-/// `PUT /api/channel/update`
-///
-/// # Authorization
-/// Requires `system_admin` role
-/// Channel write permission on the Channel resource type
-///
-/// # Returns
-/// - `WebResult<WebResponse<bool>>`: `true` on success, `false` on failure
-///
-/// # Errors
-/// - Bad Request (400): When channel data is invalid
-/// - Internal Server Error (500): When channel update fails
-pub async fn update(
+/// Validate and stage this resource change. Only an acknowledged review can install it.
+async fn update(
+    editor: Editor,
     channel: ValidatedJson<ChannelUpdateRequest>,
     state: Data<ManagementServices>,
-) -> RequestInput<WebResult<WebResponse<ChannelUpdateView>>> {
+) -> RequestInput<WebResult<WebResponse<EditReviewView>>> {
     let input = channel.into_inner();
     let connection_policy = connection_settings(input.connection_policy);
     if let Err(error) = connection_policy.validate() {
@@ -546,6 +488,7 @@ pub async fn update(
             CollectionType::Collection
         },
         period: request.period.0,
+        retained_driver_fields: request.retained_driver_fields,
         report_type: if request.report_type == 0 {
             ReportType::Change
         } else {
@@ -554,12 +497,13 @@ pub async fn update(
         connection_policy,
         driver_config: request.driver_config,
     });
-    let result = state.channel_commands.update_channel(command).await;
-    result.map(|result| {
-        result
-            .map(|()| WebResponse::ok(ChannelUpdateView(true)))
-            .map_err(WebError::from)
-    })
+    let input = match command.boxed().transpose() {
+        Ok(value) => value,
+        Err(error) => return error.map(|_| Err(WebError::TooManyRequests)),
+    };
+    editor
+        .propose(&state, input.map(ConfigurationChange::UpdateChannel))
+        .await
 }
 
 pub(super) fn connection_settings(request: ChannelConnectionPolicyRequest) -> ConnectionPolicy {
@@ -609,57 +553,25 @@ pub(super) fn connection_settings(request: ChannelConnectionPolicyRequest) -> Co
     }
 }
 
-/// Delete channel
-///
-/// # Endpoint
-/// `DELETE /api/channel/delete/{id}`
-///
-/// # Authorization
-/// Requires `system_admin` role
-/// Channel delete permission on the Channel resource type
-///
-/// # Returns
-/// - `WebResult<WebResponse<bool>>`: `true` on success, `false` on failure
-///
-/// # Errors
-/// - Not Found (404): When channel is not found
-/// - Internal Server Error (500): When channel deletion fails
-pub async fn delete(
+/// Validate and stage this resource change. Only an acknowledged review can install it.
+async fn delete(
+    editor: Editor,
     params: ValidatedPath<PathId>,
     state: Data<ManagementServices>,
     arrival: RequestArrival,
-) -> WebResult<RequestInput<WebResult<WebResponse<bool>>>> {
+) -> WebResult<RequestInput<WebResult<WebResponse<EditReviewView>>>> {
     let input = arrival.fixed(params.id)?;
-    Ok(state
-        .channel_commands
-        .delete_channel(input)
-        .await
-        .map(|result| {
-            result
-                .map(|()| WebResponse::ok(true))
-                .map_err(WebError::from)
-        }))
+    Ok(editor
+        .propose(&state, input.map(ConfigurationChange::DeleteChannel))
+        .await)
 }
 
-/// Change channel status
-///
-/// # Endpoint
-/// `POST /api/channel/change-status`
-///
-/// # Authorization
-/// Requires `system_admin` role
-/// Channel write permission on the Channel resource type
-///
-/// # Returns
-/// - `WebResult<WebResponse<bool>>`: `true` on success, `false` on failure
-///
-/// # Errors
-/// - Bad Request (400): When channel data is invalid
-/// - Internal Server Error (500): When channel status change fails
-pub async fn change_status(
+/// Validate and stage this resource change. Only an acknowledged review can install it.
+async fn change_status(
+    editor: Editor,
     req: ValidatedJson<ChangeChannelStatus>,
     state: Data<ManagementServices>,
-) -> RequestInput<WebResult<WebResponse<bool>>> {
+) -> RequestInput<WebResult<WebResponse<EditReviewView>>> {
     let input = req.into_inner();
     let reader = match state.topology.reader() {
         Ok(reader) => reader,
@@ -672,15 +584,9 @@ pub async fn change_status(
         }
         Err(error) => return input.map(|_| Err(error.into())),
     }
-    state
-        .channel_commands
-        .change_channel_status(input)
+    editor
+        .propose(&state, input.map(ConfigurationChange::SetChannelStatus))
         .await
-        .map(|result| {
-            result
-                .map(|()| WebResponse::ok(true))
-                .map_err(WebError::from)
-        })
 }
 
 /// Get sub devices by channel id
@@ -837,31 +743,21 @@ pub async fn import_device_preview(
     Ok(prepared.map(|result| result.map(WebResponse::ok)))
 }
 
-/// Import device template and commit
-///
-/// # Endpoint
-/// `POST /api/channel/{id}/import-device`
-///
-/// # Authorization
-/// Requires `system_admin` role
-/// Channel read permission on the Channel resource type
-///
-/// # Returns
-/// - `WebResult<WebResponse<CommitResult>>`: Result of import and commit on success
-///   or appropriate error response
-pub async fn import_device_commit(
+/// Validate and stage this resource change. Only an acknowledged review can install it.
+async fn import_device_review(
+    editor: Editor,
     params: ValidatedPath<PathId>,
     mut multipart: Multipart,
     state: Data<ManagementServices>,
     templates: Data<DriverTemplateReads>,
     arrival: RequestArrival,
     imports: Data<Service>,
-) -> WebResult<RequestInput<WebResult<WebResponse<CommitResult>>>> {
+) -> WebResult<RequestInput<WebResult<WebResponse<EditReviewView>>>> {
     let driver = templates
         .repository()?
         .channel_template(params.id)
         .await
-        .map_err(import::commit_template_error)?;
+        .map_err(import::review_template_error)?;
 
     let uploaded = imports.upload(&arrival, &mut multipart).await?;
     let channel_id = params.id;
@@ -874,7 +770,7 @@ pub async fn import_device_commit(
             driver.metadata,
             source_type,
             FlattenEntity::Device,
-            move |parsed, limits, check| -> WebResult<PreparedDeviceCommit> {
+            move |parsed, limits, check| -> WebResult<ConfigurationChange> {
                 let ParsedDriverTemplate {
                     metadata,
                     template,
@@ -883,10 +779,8 @@ pub async fn import_device_commit(
 
                 let locale = metadata.locale.clone();
 
-                let total_rows = rows.len();
-                let (valids, errors, warn_count) =
-                    import::validate_for_commit(&template, rows, &locale, limits, check)?;
-                let valid_count = valids.len();
+                let valids =
+                    import::validate_for_review(&template, rows, &locale, limits, check)?.rows;
 
                 let devices: Vec<NewDevice> = template
                     .map_to_domain(
@@ -899,13 +793,7 @@ pub async fn import_device_commit(
                     )
                     .map_err(|e| WebError::UnprocessableEntity(e.to_string()))?;
 
-                Ok(PreparedDeviceCommit {
-                    total_rows,
-                    warn_count,
-                    valid_count,
-                    devices,
-                    errors,
-                })
+                Ok(ConfigurationChange::CreateDevices(devices))
             },
         )
         .await;
@@ -914,26 +802,7 @@ pub async fn import_device_commit(
         Err(error) => return Ok(error.map(Err)),
     };
 
-    // Commit via gateway
-    let parts = prepared.into_parts();
-    let prepared = parts.value;
-    let num_devices = prepared.devices.len();
-    let input = parts.retention.wrap(prepared.devices);
-    let result = state.device_commands.create_devices(input).await;
-    Ok(result.map(|result| {
-        result
-            .map(|()| {
-                WebResponse::ok(CommitResult {
-                    total_rows: prepared.total_rows,
-                    valid: prepared.valid_count,
-                    invalid: prepared.total_rows.saturating_sub(prepared.valid_count),
-                    warn: prepared.warn_count,
-                    inserted: num_devices,
-                    errors: prepared.errors,
-                })
-            })
-            .map_err(WebError::from)
-    }))
+    Ok(editor.propose(&state, prepared).await)
 }
 
 /// Group validated rows by device name and validate consistency within each group.
@@ -1197,31 +1066,21 @@ pub async fn import_device_points_preview(
     Ok(prepared.map(|result| result.map(WebResponse::ok)))
 }
 
-/// Import device with points template and commit
-///
-/// # Endpoint
-/// `POST /api/channel/{id}/import-device-points-commit`
-///
-/// # Authorization
-/// Requires `system_admin` role
-/// Channel write permission on the Channel resource type
-///
-/// # Returns
-/// - `WebResult<WebResponse<CommitResult>>`: Result of import and commit on success
-///   or appropriate error response
-pub async fn import_device_points_commit(
+/// Validate and stage this resource change. Only an acknowledged review can install it.
+async fn import_device_points_review(
+    editor: Editor,
     params: ValidatedPath<PathId>,
     mut multipart: Multipart,
     state: Data<ManagementServices>,
     templates: Data<DriverTemplateReads>,
     arrival: RequestArrival,
     imports: Data<Service>,
-) -> WebResult<RequestInput<WebResult<WebResponse<CommitResult>>>> {
+) -> WebResult<RequestInput<WebResult<WebResponse<EditReviewView>>>> {
     let driver = templates
         .repository()?
         .channel_template(params.id)
         .await
-        .map_err(import::commit_template_error)?;
+        .map_err(import::review_template_error)?;
 
     let uploaded = imports.upload(&arrival, &mut multipart).await?;
     let channel_id = params.id;
@@ -1234,7 +1093,7 @@ pub async fn import_device_points_commit(
             driver.metadata,
             source_type,
             FlattenEntity::DevicePoints,
-            move |parsed, limits, check| -> WebResult<PreparedDevicePointsCommit> {
+            move |parsed, limits, check| -> WebResult<ConfigurationChange> {
                 let ParsedDriverTemplate {
                     metadata,
                     template,
@@ -1244,9 +1103,8 @@ pub async fn import_device_points_commit(
                 let locale = metadata.locale.clone();
 
                 // Validate and normalize
-                let total_rows = rows.len();
-                let (valids, errors, warn_count) =
-                    import::validate_for_commit(&template, rows, &locale, limits, check)?;
+                let valids =
+                    import::validate_for_review(&template, rows, &locale, limits, check)?.rows;
 
                 // Group by device and validate device-level consistency in a single pass
                 let grouped = group_rows_by_device(valids).map_err(|group_errors| {
@@ -1325,12 +1183,7 @@ pub async fn import_device_points_commit(
                     });
                 }
 
-                Ok(PreparedDevicePointsCommit {
-                    total_rows,
-                    warn_count,
-                    devices,
-                    errors,
-                })
+                Ok(ConfigurationChange::ImportDevicePoints(devices))
             },
         )
         .await;
@@ -1339,37 +1192,7 @@ pub async fn import_device_points_commit(
         Err(error) => return Ok(error.map(Err)),
     };
 
-    let parts = prepared.into_parts();
-    let PreparedDevicePointsCommit {
-        total_rows,
-        warn_count,
-        devices,
-        errors,
-    } = parts.value;
-    let inserted = devices.iter().map(|device| 1 + device.points.len()).sum();
-    let invalid_row_count = errors
-        .iter()
-        .map(|error| error.row)
-        .collect::<HashSet<_>>()
-        .len();
-    let result = state
-        .channel_commands
-        .import_device_points(parts.retention.wrap(devices))
-        .await;
-    Ok(result.map(|result| {
-        result
-            .map(|()| {
-                WebResponse::ok(CommitResult {
-                    total_rows,
-                    valid: total_rows.saturating_sub(invalid_row_count),
-                    invalid: invalid_row_count,
-                    warn: warn_count,
-                    inserted,
-                    errors: errors.into_iter().take(50).collect(),
-                })
-            })
-            .map_err(WebError::from)
-    }))
+    Ok(editor.propose(&state, prepared).await)
 }
 
 /// Retry a failed/pending configuration without incrementing its desired revision.

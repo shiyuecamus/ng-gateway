@@ -961,24 +961,35 @@ async fn topology_clear_routes_require_parent_fields() -> TestResult {
         ("/action/clear", "device_id", "deviceId"),
         ("/device/clear", "channel_id", "channelId"),
     ] {
-        assert_eq!(
-            gateway
-                .request(
-                    Method::POST,
-                    route,
-                    Some(&token),
-                    Some(json!({(legacy):missing}))
-                )
-                .await?
-                .0,
-            StatusCode::BAD_REQUEST,
-        );
-        assert_eq!(
-            gateway
-                .ok(Method::POST, route, &token, Some(json!({(key):missing})))
-                .await?,
-            true,
-        );
+        let body = json!({(key):missing});
+        // An absent editing basis fails in the query extractor, before a
+        // handler has produced a JSON envelope.
+        let no_basis = gateway
+            .send_request(Method::POST, route, Some(&token), Some(body.clone()))
+            .await?;
+        assert_eq!(no_basis.status(), StatusCode::BAD_REQUEST);
+        let path = format!("{route}?request_id={}&expected={missing}@1", Uuid::new_v4());
+        let (status, _) = gateway
+            .request(
+                Method::POST,
+                &path,
+                Some(&token),
+                Some(json!({(legacy):missing})),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // Canonical fields reach the command owner. No parent exists and
+        // no revision can bind that empty scope to the proposed channel.
+        let (status, reason) = gateway
+            .request(Method::POST, &path, Some(&token), Some(body.clone()))
+            .await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(field(&reason, "message")?.contains("selected channel scope has changed"));
+        let path = format!("{route}?request_id={}&expected=new", Uuid::new_v4());
+        let (status, _) = gateway
+            .request(Method::POST, &path, Some(&token), Some(body))
+            .await?;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     }
     gateway.stop().await?;
     gateway.completed = true;
@@ -2237,7 +2248,7 @@ async fn real_json_limits_safe_errors_and_original_slow_body_deadline() -> TestR
         .strip_prefix("http://")
         .ok_or("unexpected test origin")?;
     let mut stream = TcpStream::connect(address).await?;
-    let head = format!("POST /api/point/write HTTP/1.1\r\nHost: localhost\r\nX-Gateway-Contract: boot\r\nAuthorization: Bearer {admin}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{");
+    let head = format!("POST /api/control/operations HTTP/1.1\r\nHost: localhost\r\nX-Gateway-Contract: boot\r\nAuthorization: Bearer {admin}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{");
     AsyncWriteExt::write_all(&mut stream, head.as_bytes()).await?;
     let mut response = Vec::new();
     time::timeout(

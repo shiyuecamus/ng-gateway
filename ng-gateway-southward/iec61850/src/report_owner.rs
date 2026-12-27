@@ -4,7 +4,9 @@
 //! activation response or pre-GI report can publish a Current point.
 
 use crate::{
-    association::{budget, error, Link, PendingWrite, RequestDeadlines, WriteStep, Writer},
+    association::{
+        budget, error, Link, PendingWrite, RequestDeadlines, SessionPayload, WriteStep, Writer,
+    },
     config::{config_error, Limits, MmsConfig, ReportSource},
     handle::MmsCatalog,
     mapping,
@@ -19,7 +21,6 @@ use mms::{
 };
 use ng_gateway_sdk::error::{DriverError, DriverResult};
 use ng_proto_iec61850::{
-    asn1::DecodeBudget,
     ber::BitString,
     mms::{
         codec as mms,
@@ -315,7 +316,7 @@ pub(crate) fn source_index(
 }
 
 enum ExchangeEvent {
-    Received(DriverResult<(Bytes, DecodeBudget)>),
+    Received(DriverResult<SessionPayload>),
     Written(DriverResult<WriteStep>),
 }
 
@@ -374,7 +375,7 @@ pub(crate) async fn activate(
                     biased;
                     _ = cancel.cancelled() => return Err(DriverError::ServiceUnavailable),
                     _ = tokio_time::sleep_until(deadline.into()) => return Err(error("RCB activation deadline elapsed")),
-                    received = link.receive_mms() => ExchangeEvent::Received(received),
+                    received = link.receive_payload() => ExchangeEvent::Received(received),
                     progress = writer.advance(&mut pending), if !written => ExchangeEvent::Written(progress),
                 };
                 if Instant::now() >= deadline {
@@ -384,9 +385,10 @@ pub(crate) async fn activate(
                 }
                 match event {
                     ExchangeEvent::Received(received) => {
-                        let (raw, mut decode) = received?;
+                        let mut payload = received?;
                         let received_at = Utc::now();
-                        match link.classify(&raw, &mut decode)? {
+                        let (raw, outcome) = link.classify(&mut payload)?;
+                        match outcome {
                             ReceiveOutcome::Matched { ticket: actual, .. } if actual == ticket => {
                                 if response.is_some() || !pending.started() {
                                     return Err(error("RCB response arrived before request bytes or more than once"));

@@ -5,12 +5,12 @@ pub mod control;
 
 use super::{
     abi::{
-        NgFactoryHandle, NgNativeObject, NgOperationHandle, NgOperationRequest, NgSampleGeneration,
-        NgSessionCapabilities, NgSouthwardInstanceRequest, NgSouthwardSchedule,
-        NG_FACTORY_CREATE_SOUTHWARD, NG_OBJECT_SOUTHWARD_INSTANCE, NG_SOUTHWARD_START,
-        NG_SOUTHWARD_STOP, NG_STATUS_CONFIGURATION, NG_STATUS_INVALID_BUFFER, NG_STATUS_OK,
-        NG_STATUS_PLUGIN_FAILURE, NG_STATUS_RESOURCE_LIMIT, NG_STATUS_RESOURCE_RETIRED,
-        NG_STATUS_SAMPLE_UNAVAILABLE, NG_STATUS_SHUTDOWN_INCOMPLETE,
+        NgFactoryHandle, NgNativeObject, NgOperationHandle, NgOperationRequest, NgReadExtension,
+        NgSampleGeneration, NgSessionCapabilities, NgSouthwardDevice, NgSouthwardInstanceRequest,
+        NgSouthwardSchedule, NG_FACTORY_CREATE_SOUTHWARD, NG_OBJECT_SOUTHWARD_INSTANCE,
+        NG_SOUTHWARD_START, NG_SOUTHWARD_STOP, NG_STATUS_CONFIGURATION, NG_STATUS_INVALID_BUFFER,
+        NG_STATUS_OK, NG_STATUS_PLUGIN_FAILURE, NG_STATUS_RESOURCE_LIMIT,
+        NG_STATUS_RESOURCE_RETIRED, NG_STATUS_SAMPLE_UNAVAILABLE, NG_STATUS_SHUTDOWN_INCOMPLETE,
     },
     budget::HostBudget,
     factory::Factory,
@@ -33,8 +33,9 @@ use crate::{
     ffi::{abi, owned::Prepared},
     installation::InstallationRoot,
     southward::{
-        model::SouthwardInitContext, transport::ethernet::EthernetCaptureRegistry, Driver,
-        DriverFactory, RuntimeChannel, RuntimeDevice, RuntimePoint,
+        commissioning::ReadExtension, model::SouthwardInitContext,
+        transport::ethernet::EthernetCaptureRegistry, Driver, DriverFactory, RuntimeChannel,
+        RuntimeDevice, RuntimePoint,
     },
 };
 
@@ -53,10 +54,12 @@ pub(super) struct DriverInstance {
     pub(super) binding: LibraryBinding,
     pub(super) generation: u64,
     pub(super) capabilities: &'static [Definition],
-    channel_id: i32,
+    pub(super) channel_id: i32,
     pending: ByteBudget,
     pub(super) lifecycle: NativeLifecycle,
     _installed: Shared<DataLease>,
+    // Keep model arrays and their category until the driver itself retires.
+    model_storage: DataLease,
 }
 
 impl DriverInstance {
@@ -72,6 +75,7 @@ impl DriverInstance {
 }
 
 struct Models {
+    budget: ByteBudget,
     channel: Arc<dyn RuntimeChannel>,
     devices: Vec<Arc<dyn RuntimeDevice>>,
     points: HashMap<i32, Vec<Arc<dyn RuntimePoint>>>,
@@ -81,18 +85,18 @@ impl Models {
     /// # Safety
     /// All device and point controls are verified original objects immutably retained by the host.
     unsafe fn copy(
-        request: &NgSouthwardInstanceRequest,
-        original: &ByteBudget,
+        model: NgNativeObject,
+        devices: *const NgSouthwardDevice,
+        count: u64,
         installed: &DataLease,
     ) -> Result<Self, u32> {
+        let original = installed.budget();
         // SAFETY: The installing host retains this same-image channel through dispatch.
-        let Some(DriverModel::Channel(channel)) =
-            (unsafe { object::driver_model(request.request.input.objects[0]) })
-        else {
+        let Some(DriverModel::Channel(channel)) = (unsafe { object::driver_model(model) }) else {
             return Err(NG_STATUS_INVALID_BUFFER);
         };
         // SAFETY: The installing peer lends the complete topology through this synchronous copy.
-        let offered = unsafe { view(request.devices, request.device_count, original.limit()) }?;
+        let offered = unsafe { view(devices, count, original.limit()) }?;
         let mut devices = Buffer::try_with_capacity(original, offered.len())
             .map_err(|_| NG_STATUS_RESOURCE_LIMIT)?;
         let mut points = HashMap::new();
@@ -137,6 +141,7 @@ impl Models {
                 .map_err(|_| NG_STATUS_RESOURCE_LIMIT)?;
         }
         Ok(Self {
+            budget: original.clone(),
             channel: Arc::clone(channel),
             devices: devices
                 .transfer(installed)
@@ -224,6 +229,7 @@ unsafe fn install(
     Ok(SouthwardInitContext {
         installation_root: root.clone(),
         allocation_budget: original.clone(),
+        model_budget: models.budget,
         pending_ingress: pending,
         prepared,
         revocations: Arc::new(revocations),
@@ -279,8 +285,16 @@ pub unsafe extern "C" fn create(
         }) else {
             return NG_STATUS_RESOURCE_LIMIT;
         };
+        let model_storage = DataLease::from(ByteLease::new(factory.model_budget.clone()));
         // SAFETY: Every raw topology object and slice stays retained during this copy.
-        let models = match unsafe { Models::copy(&request, original, &installed) } {
+        let models = match unsafe {
+            Models::copy(
+                request.request.input.objects[0],
+                request.devices,
+                request.device_count,
+                &model_storage,
+            )
+        } {
             Ok(models) => models,
             Err(code) => return code,
         };
@@ -328,6 +342,7 @@ pub unsafe extern "C" fn create(
                             pending,
                             lifecycle: NativeLifecycle::default(),
                             _installed: installed,
+                            model_storage,
                         }) {
                             Ok(instance) => {
                                 Reply::offered(OfferedObject::southward_instance(storage, instance))
@@ -399,6 +414,77 @@ pub unsafe extern "C" fn schedule(
         Ok(Err(code)) => code,
         Err(_) => NG_STATUS_PLUGIN_FAILURE,
     }
+}
+
+/// Swap one read-only mapping at the receive boundary without reopening the transport.
+///
+/// # Safety
+/// The host retains all models and lends the context and publish callback exclusively
+/// on this thread until return. The callback publishes a complete host root or rejects it.
+pub unsafe extern "C" fn extend_reads(raw: NgNativeObject, input: NgReadExtension) -> u32 {
+    if input.context.is_null()
+        || input.device_count == 0
+        || input.expected.session_epoch == 0
+        || input.expected.config_epoch == 0
+    {
+        return NG_STATUS_INVALID_BUFFER;
+    }
+    let Some(publish) = input.publish else {
+        return NG_STATUS_INVALID_BUFFER;
+    };
+    // SAFETY: The original instance object belongs to this verified issuing table.
+    let Some(instance) = (unsafe { DriverInstance::borrow(raw) }) else {
+        return NG_STATUS_INVALID_BUFFER;
+    };
+    if instance.generation != input.generation {
+        return NG_STATUS_RESOURCE_RETIRED;
+    }
+    let status = catch_unwind(AssertUnwindSafe(|| {
+        let Some(_guard) = instance.lifecycle.try_running() else {
+            return abi::NG_STATUS_BUSY;
+        };
+        let storage = DataLease::from(ByteLease::new(instance.model_storage.budget().clone()));
+        // SAFETY: Same-image typed objects are retained until the host call has finished.
+        let models = match unsafe {
+            Models::copy(input.channel, input.devices, input.device_count, &storage)
+        } {
+            Ok(models) if models.channel.id() == instance.channel_id => models,
+            Ok(_) => return NG_STATUS_CONFIGURATION,
+            Err(status) => return status,
+        };
+        let mut published = None;
+        let extension = ReadExtension {
+            expected: input.expected.into(),
+            channel: models.channel.as_ref(),
+            devices: &models.devices,
+            points: &models.points,
+            model_budget: &models.budget,
+        };
+        let result = instance.driver.extend_reads(extension, &mut || {
+            if published.is_some() {
+                return Err(DriverError::ServiceUnavailable);
+            }
+            // SAFETY: No async operation or task can acquire this stack-borrowed callback.
+            let code = unsafe { publish(input.context) };
+            published = Some(code);
+            if code == NG_STATUS_OK {
+                Ok(())
+            } else {
+                Err(DriverError::ServiceUnavailable)
+            }
+        });
+        match (result, published) {
+            (Ok(()), Some(NG_STATUS_OK)) => NG_STATUS_OK,
+            (_, Some(code)) if code != NG_STATUS_OK => code,
+            (Err(DriverError::CapabilityNotSupported { .. }), None) => {
+                abi::NG_STATUS_CAPABILITY_UNSUPPORTED
+            }
+            (Err(DriverError::DataAdmission), None) => NG_STATUS_RESOURCE_LIMIT,
+            (Err(_), None) => NG_STATUS_CONFIGURATION,
+            _ => NG_STATUS_PLUGIN_FAILURE,
+        }
+    }));
+    status.unwrap_or(NG_STATUS_PLUGIN_FAILURE)
 }
 
 /// Query negotiated protocol capabilities for the active session at `expected_generation`.

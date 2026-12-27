@@ -306,6 +306,91 @@ impl<const F: usize, const P: usize> ChannelStateVersion<F, P> {
         }))
     }
 
+    /// Retained values keep their actual timestamps, sample revisions and origin.
+    /// A new activation is a new cursor domain; adding slots is not an observation.
+    pub(super) fn extend(
+        &self,
+        topology: Arc<ChannelTopologySnapshot>,
+        budget: &ByteBudget,
+    ) -> StdResult<Arc<Self>> {
+        if self.channel_id != topology.channel_id
+            || self.topology.device_count() != topology.device_count()
+            || self
+                .topology
+                .devices
+                .iter()
+                .zip(topology.devices.iter())
+                .any(|(old, new)| {
+                    old.device_id != new.device_id
+                        || old.device_name != new.device_name
+                        || old.local_device_idx != new.local_device_idx
+                })
+        {
+            return Err(StdErrorKind::InvalidInput.into());
+        }
+        let mut suffix = true;
+        for old in &self.topology.points {
+            let new = topology
+                .point_by_id(old.point_id)
+                .ok_or(StdErrorKind::InvalidInput)?;
+            if old.point_key != new.point_key
+                || old.device_id != new.device_id
+                || old.point_type != new.point_type
+                || old.logical_data_type != new.logical_data_type
+                || old.fixed_scope != new.fixed_scope
+            {
+                return Err(StdErrorKind::InvalidInput.into());
+            }
+            suffix &= old.local_slot == new.local_slot;
+        }
+        let capacity =
+            u32::try_from(topology.point_count()).map_err(|_| StdErrorKind::InvalidInput)?;
+        let lease = reserve_version_lease::<F, P>(budget)?;
+        let tree = if let Some(shared) = self.tree.extend_capacity(capacity).filter(|_| suffix) {
+            shared
+        } else {
+            // Device offsets may move when telemetry is appended before attributes.
+            let count = self.topology.point_count();
+            let _scratch = budget
+                .reserve(
+                    count
+                        .saturating_mul(size_of::<SlotMutation>())
+                        .saturating_mul(2),
+                )
+                .ok_or(StdErrorKind::OutOfMemory)?;
+            let mut retained = Vec::new();
+            retained
+                .try_reserve_exact(count)
+                .map_err(|_| StdErrorKind::OutOfMemory)?;
+            for old in &self.topology.points {
+                if let Some(state) = self.tree.get(old.local_slot) {
+                    let local_slot = topology
+                        .local_slot_by_id(old.point_id)
+                        .ok_or(StdErrorKind::InvalidInput)?;
+                    retained.push(SlotMutation {
+                        local_slot,
+                        state: state.clone(),
+                    });
+                }
+            }
+            StateTree::empty(capacity).apply_batch(
+                budget,
+                retained,
+                self.last_update.timestamp_nanos_opt().unwrap_or(0),
+            )?
+        };
+        Ok(Arc::new(Self {
+            channel_id: self.channel_id,
+            activation_generation: topology.activation_generation,
+            version: self.version,
+            last_update: self.last_update,
+            topology,
+            tree,
+            device_summaries: self.device_summaries.clone(),
+            _version_lease: lease,
+        }))
+    }
+
     /// Build a successor immutable version by applying `mutations` atomically under `budget`.
     ///
     /// Fails closed with zero mutation to `self` if `budget` cannot admit all new pages,
@@ -784,17 +869,6 @@ impl RuntimeObservationPort for NGSouthwardManager {
 const DIRTY_DRAIN_BATCH_LIMIT: usize = 256;
 
 impl NGSouthwardManager {
-    /// Load the latest immutable state version for `channel_id` without locking.
-    pub(crate) fn load_channel_state(&self, channel_id: i32) -> Option<Arc<DefaultStateVersion>> {
-        Some(
-            self.runtime
-                .slot_directory
-                .load()
-                .channel_store(channel_id)?
-                .load_full(),
-        )
-    }
-
     /// Load the latest immutable state version owning `device_id` via `SlotDirectory`.
     pub(crate) fn load_device_state(&self, device_id: i32) -> Option<Arc<DefaultStateVersion>> {
         let dir = self.runtime.slot_directory.load();
@@ -806,15 +880,18 @@ impl NGSouthwardManager {
     /// Drain up to one bounded batch of dirty devices from `DirtyQueue` in O(dirty),
     /// building one shared [`CanonicalSampleBatch`] per device for fan-out across all sinks.
     pub(crate) fn take_pending_canonical_batches(&self) -> Vec<Arc<CanonicalSampleBatch>> {
-        let batch = self
-            .runtime
-            .dirty_queue
-            .dequeue_batch(DIRTY_DRAIN_BATCH_LIMIT);
+        // Pin the correct slot domain while claiming each token. Payload construction and
+        // downstream work occur after releasing the publication guard.
+        let batch = self.runtime.slot_directory.at_publication(|root| {
+            self.runtime
+                .dirty_queue
+                .dequeue_batch(DIRTY_DRAIN_BATCH_LIMIT)
+                .into_iter()
+                .filter_map(|item| Some((root.channel_store(item.channel_id)?.load_full(), item)))
+                .collect::<Vec<_>>()
+        });
         let mut dispatches = Vec::with_capacity(batch.len());
-        for drained in batch {
-            let Some(version) = self.load_channel_state(drained.channel_id) else {
-                continue;
-            };
+        for (version, drained) in batch {
             let Some(dev_meta) = version.topology.device(drained.local_device_idx) else {
                 continue;
             };

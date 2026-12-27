@@ -1,10 +1,8 @@
-//! Registered passive MMS observations; wire evidence never implies SCL semantics.
+//! Isolated typed MMS observations; wire evidence never implies SCL semantics.
 
 use crate::{
     association,
     config::{config_error, identifier, Limits},
-    handle::MmsHandle,
-    query_owner::Job,
 };
 use bytes::Bytes;
 use mms::{
@@ -13,9 +11,11 @@ use mms::{
 };
 use ng_gateway_models::artifact_platform::BinaryOsType;
 use ng_gateway_sdk::{
-    capability::{Context, Definition, Reply, ResourcePermission},
+    capability::{Definition, ResourcePermission},
     error::{DriverError, DriverResult},
+    ffi::wire,
     ingress::IngressGeneration,
+    southward::commissioning::{Context, MmsService},
 };
 use ng_proto_iec61850::mms::{
     alternate::{AlternateAccess, Entry, Selection},
@@ -31,16 +31,8 @@ use std::{
     borrow::Cow,
     fmt::{Display, Formatter, Result as FmtResult},
     iter, mem,
-    sync::Arc,
 };
-use tokio::sync::oneshot;
 
-pub(crate) const DIRECTORY: &str = "ng:southward:iec61850:mms:directory";
-pub(crate) const TYPE: &str = "ng:southward:iec61850:mms:variable-type";
-pub(crate) const NAMED_TYPE: &str = "ng:southward:iec61850:mms:named-type";
-pub(crate) const MEMBERS: &str = "ng:southward:iec61850:mms:data-set-members";
-pub(crate) const READ: &str = "ng:southward:iec61850:mms:passive-read";
-pub(crate) const REPORT: &str = "ng:southward:iec61850:mms:report-control-read";
 pub(crate) const TLS_IDENTITY: &str = "ng:southward:iec61850:tls-identity:boot";
 #[derive(Serialize)]
 pub(crate) struct Observation<'a, T> {
@@ -52,14 +44,20 @@ fn response<T: Serialize>(
     context: &Context,
     generation: IngressGeneration,
     value: &T,
-) -> DriverResult<Reply> {
-    context
-        .respond(&Observation {
+) -> DriverResult<Bytes> {
+    context.remaining()?;
+    wire::bounded_json(
+        &context.budget,
+        context.response_bytes.min(2 * 1024 * 1024),
+        &Observation {
             config_epoch: generation.config_epoch.to_string(),
             session_epoch: generation.session_epoch.to_string(),
             result: value,
-        })
-        .map_err(Into::into)
+        },
+    )
+    .map_err(|_| DriverError::ResourceExhausted {
+        resource: "MMS observation output".into(),
+    })
 }
 const PLATFORMS: &[BinaryOsType] = &[
     BinaryOsType::Linux,
@@ -67,67 +65,21 @@ const PLATFORMS: &[BinaryOsType] = &[
     BinaryOsType::Windows,
 ];
 
-const fn definition(id: &'static str, request: &'static str, response: &'static str) -> Definition {
-    Definition {
-        id,
-        permission_scope: "engineering:read",
-        resource_permission: None,
-        platforms: PLATFORMS,
-        request_schema: request,
-        response_schema: response,
-        max_request_bytes: 16 * 1024,
-        max_response_bytes: 2 * 1024 * 1024,
-        timeout_ms: 15_000,
-        requires_ready: true,
-    }
-}
-pub(crate) const DEFINITIONS: &[Definition] = &[
-    Definition {
-        id: TLS_IDENTITY,
-        permission_scope: "channel:read",
-        resource_permission: Some(ResourcePermission {
-            resource: "CHANNEL",
-            operation: "READ",
-        }),
-        platforms: PLATFORMS,
-        request_schema: r#"{"type":"null"}"#,
-        response_schema: include_str!("query_contracts/tls-identity-response.json"),
-        max_request_bytes: 4,
-        max_response_bytes: 128 * 1024,
-        timeout_ms: 5000,
-        requires_ready: false,
-    },
-    definition(
-        DIRECTORY,
-        include_str!("query_contracts/directory-request.json"),
-        include_str!("query_contracts/directory-response.json"),
-    ),
-    definition(
-        TYPE,
-        include_str!("query_contracts/type-request.json"),
-        include_str!("query_contracts/type-response.json"),
-    ),
-    definition(
-        NAMED_TYPE,
-        include_str!("query_contracts/named-type-request.json"),
-        include_str!("query_contracts/named-type-response.json"),
-    ),
-    definition(
-        MEMBERS,
-        include_str!("query_contracts/members-request.json"),
-        include_str!("query_contracts/members-response.json"),
-    ),
-    definition(
-        READ,
-        include_str!("query_contracts/read-request.json"),
-        include_str!("query_contracts/read-response.json"),
-    ),
-    definition(
-        REPORT,
-        include_str!("query_contracts/report-request.json"),
-        include_str!("query_contracts/report-response.json"),
-    ),
-];
+pub(crate) const DEFINITIONS: &[Definition] = &[Definition {
+    id: TLS_IDENTITY,
+    permission_scope: "channel:read",
+    resource_permission: Some(ResourcePermission {
+        resource: "CHANNEL",
+        operation: "READ",
+    }),
+    platforms: PLATFORMS,
+    request_schema: r#"{"type":"null"}"#,
+    response_schema: include_str!("query_contracts/tls-identity-response.json"),
+    max_request_bytes: 4,
+    max_response_bytes: 128 * 1024,
+    timeout_ms: 5000,
+    requires_ready: false,
+}];
 
 #[derive(Deserialize)]
 #[serde(tag = "class", rename_all = "camelCase", deny_unknown_fields)]
@@ -288,27 +240,25 @@ impl Query {
         };
         payload
             .checked_add(descriptors)
-            .and_then(|bytes| bytes.checked_add(mem::size_of::<Job>()))
+            .and_then(|bytes| bytes.checked_add(mem::size_of::<Self>()))
             .and_then(|bytes| u32::try_from(bytes).ok())
             .ok_or_else(|| config_error("MMS observation input accounting overflow"))
     }
-    pub(crate) fn parse(id: &str, value: &[u8], limits: &Limits) -> DriverResult<Self> {
+    pub(crate) fn parse(service: MmsService, value: &[u8], limits: &Limits) -> DriverResult<Self> {
         fn parse<T: DeserializeOwned>(value: &[u8]) -> DriverResult<T> {
             serde_json::from_slice(value)
                 .map_err(|cause| config_error(format!("invalid MMS observation request: {cause}")))
         }
-        let query = match id {
-            DIRECTORY => Self::Directory(parse(value)?),
-            TYPE => Self::Type(parse(value)?),
-            NAMED_TYPE => Self::NamedType(parse(value)?),
-            MEMBERS => Self::Members(parse(value)?),
-            READ => Self::Read(parse(value)?),
-            REPORT => Self::Report(parse(value)?),
-            _ => {
-                return Err(DriverError::CapabilityNotSupported {
-                    capability_id: id.into(),
-                })
-            }
+        if value.is_empty() || value.len() > 16 * 1024 {
+            return Err(config_error("MMS request size is invalid"));
+        }
+        let query = match service {
+            MmsService::Directory => Self::Directory(parse(value)?),
+            MmsService::VariableType => Self::Type(parse(value)?),
+            MmsService::NamedType => Self::NamedType(parse(value)?),
+            MmsService::Members => Self::Members(parse(value)?),
+            MmsService::Metadata => Self::Read(parse(value)?),
+            MmsService::Report => Self::Report(parse(value)?),
         };
         match &query {
             Self::Directory(directory) => {
@@ -348,6 +298,10 @@ impl Query {
                 if node.is_none()
                     || !matches!(kind, Some("RP" | "BR"))
                     || name.is_none()
+                    || reference
+                        .item
+                        .split('$')
+                        .any(|part| matches!(part, "SBO" | "SBOw"))
                     || parts.next().is_some()
                 {
                     return Err(config_error(
@@ -366,13 +320,19 @@ impl Query {
                 for variable in &request.variables {
                     variable.validate()?;
                     let mut parts = variable.item.split('$');
-                    let _ = parts.next();
-                    if !matches!(
-                        parts.next(),
-                        Some("ST" | "MX" | "SP" | "SV" | "CF" | "DC" | "EX" | "SR" | "OR" | "BL")
-                    ) || parts.next().is_none()
+                    let node = parts.next();
+                    let fc = parts.next();
+                    let component = parts.next();
+                    if !(variable.item == "LLN0$SP$GrRef" || matches!(fc, Some("CF" | "EX")))
+                        || node.is_none()
+                        || component.is_none()
+                        || parts.next().is_some()
+                        || variable
+                            .item
+                            .split('$')
+                            .any(|part| matches!(part, "SBO" | "SBOw"))
                     {
-                        return Err(config_error("passive MMS Read requires an exact data reference with an observational FC; CO and control blocks are forbidden"));
+                        return Err(config_error("MMS metadata reads require exact namespace, configuration or logical hierarchy roots"));
                     }
                 }
             }
@@ -433,7 +393,7 @@ impl Query {
         context: &Context,
         generation: IngressGeneration,
         pdu: &Pdu<'_>,
-    ) -> DriverResult<Reply> {
+    ) -> DriverResult<Bytes> {
         match pdu {
             Pdu::Response { service, .. } => match (self, service) {
                 (
@@ -563,75 +523,6 @@ impl Query {
                 "MMS observation received an uncorrelated PDU",
             )),
         }
-    }
-}
-
-impl MmsHandle {
-    pub(crate) async fn query(
-        &self,
-        id: &str,
-        payload: Bytes,
-        context: Context,
-    ) -> DriverResult<Reply> {
-        context.check()?;
-        let live = self
-            .live
-            .load_full()
-            .ok_or(DriverError::ServiceUnavailable)?;
-        if live.cancel.is_cancelled() {
-            return Err(DriverError::ServiceUnavailable);
-        }
-        let count = Arc::clone(&live.query_count)
-            .try_acquire_owned()
-            .map_err(|_| exhausted("MMS observation operations"))?;
-        let bytes = Arc::clone(&live.query_bytes)
-            .try_acquire_many_owned(32 * 1024)
-            .map_err(|_| exhausted("MMS observation request bytes"))?;
-        if payload.len() > 16 * 1024 {
-            return Err(exhausted("MMS observation encoded input bytes"));
-        }
-        let query = Query::parse(id, &payload, &self.channel.config.limits)?;
-        if query.retained_bytes()? > 32 * 1024 {
-            return Err(exhausted("MMS observation retained input bytes"));
-        }
-        drop(payload);
-        let (sender, receiver) = oneshot::channel();
-        let job = Job {
-            query,
-            context: context.clone(),
-            generation: live.generation,
-            reply: Some(sender),
-            count,
-            bytes,
-        };
-        context.observe(async {
-            tokio::select! { biased;
-                _ = live.cancel.cancelled() => Err(DriverError::ServiceUnavailable),
-                result = live.query_tx.send(job) => result.map_err(|_| DriverError::ServiceUnavailable),
-            }
-        }).await?;
-        let reply = context
-            .observe(async {
-                tokio::select! { biased;
-                    _ = live.cancel.cancelled() => Err(DriverError::ServiceUnavailable),
-                    result = receiver => result.map_err(|_| DriverError::ServiceUnavailable)?,
-                }
-            })
-            .await?;
-        context.check()?;
-        let current = self.live.load();
-        if !current
-            .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, &live))
-        {
-            return Err(DriverError::ServiceUnavailable);
-        }
-        Ok(reply)
-    }
-}
-fn exhausted(resource: &str) -> DriverError {
-    DriverError::ResourceExhausted {
-        resource: resource.into(),
     }
 }
 

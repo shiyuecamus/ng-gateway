@@ -16,6 +16,7 @@ use crate::{
         app_sub::AppSubReader,
         branding::BrandingReader,
         capability::Capabilities,
+        commissioning::Commissioning,
         configuration_conflicts::ConfigurationConflicts,
         control_binding::ControlBindingReader,
         control_history::ControlHistoryReader,
@@ -24,7 +25,6 @@ use crate::{
         driver_registration::DriverRegistrationStore,
         driver_template::DriverTemplateReader,
         engineering::Engineering,
-        engineering_publication::EngineeringPublication,
         logging::{ScopedLogTargets, ScopedLogging},
         menu::MenuReader,
         metrics::MetricsSource,
@@ -39,8 +39,8 @@ use crate::{
         topology::TopologyReader,
         user_profile::UserProfileReader,
     },
-    ActionRuntimeCmd, AppRuntimeCmd, AppSubRuntimeCmd, ChannelRuntimeCmd, DeviceRuntimeCmd,
-    DriverRuntimeCmd, NorthwardManager, PluginRuntimeCmd, PointRuntimeCmd, SouthwardManager,
+    AppRuntimeCmd, AppSubRuntimeCmd, ChannelRuntimeCmd, DriverRuntimeCmd, NorthwardManager,
+    PluginRuntimeCmd, SouthwardManager,
 };
 use ng_gateway_runtime::{
     allocation::Shared,
@@ -160,18 +160,13 @@ pub struct WebSouthward {
 
 /// Installed channel, device, point, and action observations.
 pub struct WebConfiguration {
+    /// Manage local drafts and explicitly requested engineering work.
+    pub commissioning: Arc<dyn Commissioning>,
     /// Apply channel changes through the original coordinator.
     pub channel_commands: Arc<dyn ChannelRuntimeCmd>,
-    /// Apply device changes through the original coordinator.
-    pub device_commands: Arc<dyn DeviceRuntimeCmd>,
-    /// Apply point changes through the original coordinator.
-    pub point_commands: Arc<dyn PointRuntimeCmd>,
-    /// Apply action changes through the original coordinator.
-    pub action_commands: Arc<dyn ActionRuntimeCmd>,
+
     /// Refer to the installed engineering service.
     pub engineering: Arc<dyn Engineering>,
-    /// Publish through the original engineering authority.
-    pub engineering_publication: Arc<dyn EngineeringPublication>,
     /// Observe actions from the already installed repository.
     pub action_reader: Arc<dyn ActionReader>,
     /// Check configuration keys before publishing a mutation.

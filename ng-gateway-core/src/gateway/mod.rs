@@ -22,12 +22,13 @@ use crate::{
     auth::AuthenticationService,
     capability::CapabilityOwner,
     collector::NGCollector,
+    commissioning::{CommissioningContext, CommissioningService},
     configuration::{
         ChannelOperationGates, ConfigurationCoordinator, ConfigurationCoordinatorParams,
     },
     control::ControlCoordinator,
     control_runtime::{ControlPersistence, ControlRuntime},
-    engineering::{publication::PublicationService, service::EngineeringService},
+    engineering::service::EngineeringService,
     gateway::forwarding::Forwarder,
     network::service::NetworkService,
     northward::{
@@ -60,21 +61,15 @@ use ng_gateway_domain::{
         NorthwardAppStatsSnapshot,
     },
     domain::{
-        action::{NewAction, UpdateAction},
         app::{ChangeAppStatus, NewApp, UpdateApp},
         app_sub::{AppSubUpdate, NewAppSub},
-        channel::{ChangeChannelStatus, ChannelCreation, UpdateChannel},
-        configuration::ConfigurationChange,
         control::{ControlAuthority, ControlCapacity, ControlOperation, ControlRouteBinding},
         control_request::{
             CancelControlRequest, ControlCaller, ControlOperationDetails, ControlRequest,
             ControlServiceStatus, ControlValue, CreateControlAuthority, ProposeControlRoute,
             ReconcileControlRequest, VerifyControlAuthority,
         },
-        device::{ChangeDeviceStatus, NewDevice, UpdateDevice},
-        import::ImportedDevicePoints,
         native_artifact::{DriverProbeInfo, NorthwardProbeInfo},
-        point::{NewPoint, UpdatePoint},
         resource_quota::{
             app_configuration::{AppConfigurationQuotaPatch, AppConfigurationQuotaSnapshot},
             auth_admission::{AuthAdmissionQuotaPatch, AuthAdmissionQuotaSnapshot},
@@ -160,10 +155,10 @@ use ng_gateway_domain::{
     lifecycle::{tasks::ProcessTasks, StartupContext},
     ports::{
         capability::Capabilities,
+        commissioning::Commissioning,
         control_operations::ControlOperations,
         driver_registration::{DriverArtifactReader, DriverInstallation, DriverRegistrationStore},
         engineering::Engineering,
-        engineering_publication::EngineeringPublication,
         logging::LogOverrideScope,
         metrics::MetricsSource,
         network::{NetworkManagement, NetworkStart, NetworkStarter},
@@ -177,8 +172,8 @@ use ng_gateway_domain::{
         SouthwardRetainedStateLimits,
     },
     web::{input::RequestInput, PrometheusTextPayload},
-    ActionRuntimeCmd, AppRuntimeCmd, AppSubRuntimeCmd, ChannelRuntimeCmd, DeviceRuntimeCmd,
-    DriverRuntimeCmd, NorthwardManager, PluginRuntimeCmd, PointRuntimeCmd, SouthwardManager,
+    AppRuntimeCmd, AppSubRuntimeCmd, ChannelRuntimeCmd, DriverRuntimeCmd, NorthwardManager,
+    PluginRuntimeCmd, SouthwardManager,
 };
 use ng_gateway_models::{
     artifact_platform::{BinaryArch, BinaryOsType},
@@ -377,8 +372,9 @@ pub struct NGGateway {
     authentication: Arc<AuthenticationService>,
     /// Owns every offline schema job, source catalog and immutable model lease.
     engineering: Arc<EngineeringService>,
+    /// Account-bound local drafts and strictly scoped acquisition work.
+    commissioning: Arc<CommissioningService>,
     capabilities: Arc<CapabilityOwner>,
-    engineering_publication: Arc<PublicationService>,
     /// Component tasks outlive HTTP workers and bind to this process runtime.
     host_runtime: Handle,
     /// Native network work is admitted on the original process data domain.
@@ -491,7 +487,7 @@ impl NGGateway {
             settings,
             host_runtime.clone(),
             original_runtime.clone(),
-            cpu,
+            Arc::clone(&cpu),
             startup.deadline,
         )
         .await
@@ -547,7 +543,7 @@ impl NGGateway {
 
         let native_images = NativeImageRegistry::process(
             (&settings.general.native_libraries).into(),
-            &original_runtime,
+            memory,
             (&settings.general.runtime).into(),
             settings.paths(),
         )
@@ -729,6 +725,7 @@ impl NGGateway {
             restoration: persistence.channel_restoration,
             writer: persistence.configuration_writer,
             publication_store: persistence.publication_writer,
+            commissioning: persistence.commissioning,
             runtime: Arc::clone(&southward_manager),
             collector: Arc::clone(&collector),
             capabilities: Some(Arc::clone(&capabilities)),
@@ -746,17 +743,6 @@ impl NGGateway {
             cause: Box::new(cause),
         })?;
         let control_authentication = Arc::clone(&authentication);
-        engineering
-            .bind_capabilities(Arc::clone(&capabilities) as Arc<dyn Capabilities>)
-            .map_err(|cause| InitContextError::Component {
-                stage: "gateway preparation",
-                cause: Box::new(cause),
-            })?;
-        let engineering_publication = PublicationService::new(
-            Arc::clone(&engineering),
-            Arc::clone(&configuration),
-            Arc::clone(&authentication) as Arc<dyn AuthenticationAuthority>,
-        );
         let control = ControlRuntime::new(
             control_authentication,
             coordinator,
@@ -788,12 +774,30 @@ impl NGGateway {
             stage: "gateway preparation",
             cause: Box::new(cause),
         })?;
+        let commissioning = Arc::new(
+            CommissioningService::new(CommissioningContext {
+                coordinator: Arc::clone(&configuration),
+                southward: Arc::clone(&southward_manager),
+                runtime: host_runtime.clone(),
+                capabilities: Arc::clone(&capabilities) as Arc<dyn Capabilities>,
+                authentication: Arc::clone(&authentication) as Arc<dyn AuthenticationAuthority>,
+                engineering: Arc::clone(&engineering),
+                settings: &settings.general.commissioning,
+                engineering_settings: &settings.general.engineering,
+                original: memory,
+                cpu,
+            })
+            .map_err(|cause| InitContextError::Component {
+                stage: "commissioning preparation",
+                cause: Box::new(cause),
+            })?,
+        );
         let gateway = Arc::new(Self {
             revocations,
             authentication,
             engineering,
+            commissioning,
             capabilities,
-            engineering_publication,
             host_runtime,
             network_budget: original_runtime,
             driver_artifacts: persistence.driver_artifacts,
@@ -876,9 +880,9 @@ impl NGGateway {
         Arc::clone(&self.capabilities) as Arc<dyn Capabilities>
     }
 
-    /// Reviewed source publication uses the sole desired/activation authority.
-    pub fn engineering_publication(&self) -> Arc<dyn EngineeringPublication> {
-        Arc::clone(&self.engineering_publication) as Arc<dyn EngineeringPublication>
+    /// Draft reads never imply permission to operate the installed runtime.
+    pub fn commissioning(&self) -> Arc<dyn Commissioning> {
+        Arc::clone(&self.commissioning) as Arc<dyn Commissioning>
     }
 
     /// Offline engineering has its own resource/lifetime owner and needs no live driver.
@@ -906,6 +910,7 @@ impl NGGateway {
         }
         // Common already holds this exact Arc before any background owner starts.
         context.check()?;
+        self.commissioning.recover(&context).await?;
         self.app_configuration
             .initialize_topology(
                 Arc::clone(&self.quota_alarms),
@@ -1633,6 +1638,13 @@ impl NGGateway {
         // Continue observing actual owners on repeated waits, while old failure
         // evidence and the original deadline remain unchanged.
         retire_gateway_stage(
+            &mut retirement.failures[13],
+            ShutdownComponent::GatewayCommissioning,
+            deadline,
+            self.commissioning.shutdown(),
+        )
+        .await;
+        retire_gateway_stage(
             &mut retirement.failures[0],
             ShutdownComponent::GatewayCapabilities,
             deadline,
@@ -1689,6 +1701,9 @@ impl NGGateway {
             },
         )
         .await;
+        // A cancelled native read can request an immediate reconnect. Close
+        // every channel's attempt authority before issuing that cancellation.
+        let southward = self.southward_manager.begin_retirement(deadline);
         retire_gateway_stage(
             &mut retirement.failures[8],
             ShutdownComponent::GatewayCollector,
@@ -1700,7 +1715,7 @@ impl NGGateway {
             &mut retirement.failures[9],
             ShutdownComponent::GatewaySouthward,
             deadline,
-            self.southward_manager.quiesce(deadline),
+            southward,
         )
         .await;
         retire_gateway_stage(
@@ -2415,176 +2430,9 @@ impl MetricsSource for NGGateway {
 
 #[async_trait]
 impl ChannelRuntimeCmd for NGGateway {
-    async fn create_channel(
-        &self,
-        channel: RequestInput<ChannelCreation>,
-    ) -> RequestInput<NGResult<()>> {
-        self.configuration.create_channel(channel).await
-    }
-    async fn update_channel(
-        &self,
-        channel: RequestInput<UpdateChannel>,
-    ) -> RequestInput<NGResult<()>> {
-        match channel
-            .boxed()
-            .map(|result| {
-                result
-                    .map(ConfigurationChange::UpdateChannel)
-                    .map_err(|_| NGError::ServiceUnavailable)
-            })
-            .transpose()
-        {
-            Ok(change) => self.configuration.apply(change).await,
-            Err(error) => error.map(Err),
-        }
-    }
-    async fn delete_channel(&self, channel_id: RequestInput<i32>) -> RequestInput<NGResult<()>> {
-        self.configuration.delete_channel(channel_id).await
-    }
-    async fn change_channel_status(
-        &self,
-        channel: RequestInput<ChangeChannelStatus>,
-    ) -> RequestInput<NGResult<()>> {
-        self.configuration
-            .apply(channel.map(ConfigurationChange::SetChannelStatus))
-            .await
-    }
-    async fn import_device_points(
-        &self,
-        devices: RequestInput<Vec<ImportedDevicePoints>>,
-    ) -> RequestInput<NGResult<()>> {
-        if devices.is_empty() {
-            return devices.map(|_| Ok(()));
-        }
-        let original = devices.origin().allocation_budget().clone();
-        let result = self
-            .configuration
-            .apply(devices.map(ConfigurationChange::ImportDevicePoints))
-            .await;
-        if matches!(&*result, Err(NGError::DataAdmission))
-            || matches!(&*result, Err(NGError::IoError(error)) if error.kind() == StdErrorKind::OutOfMemory)
-        {
-            tracing::warn!(
-                used_bytes = original.used_bytes(),
-                limit_bytes = original.limit(),
-                "Topology import allocation refused"
-            );
-        }
-        result
-    }
     async fn activate_channel(&self, channel_id: i32, expected_revision: u64) -> NGResult<()> {
         self.configuration
             .reactivate(channel_id, expected_revision)
-            .await
-    }
-}
-
-#[async_trait]
-impl DeviceRuntimeCmd for NGGateway {
-    async fn create_devices(
-        &self,
-        devices: RequestInput<Vec<NewDevice>>,
-    ) -> RequestInput<NGResult<()>> {
-        if devices.is_empty() {
-            return devices.map(|_| Ok(()));
-        }
-        self.configuration
-            .apply(devices.map(ConfigurationChange::CreateDevices))
-            .await
-    }
-    async fn update_devices(
-        &self,
-        devices: RequestInput<Vec<UpdateDevice>>,
-    ) -> RequestInput<NGResult<()>> {
-        if devices.is_empty() {
-            return devices.map(|_| Ok(()));
-        }
-        self.configuration
-            .apply(devices.map(ConfigurationChange::UpdateDevices))
-            .await
-    }
-    async fn delete_devices(&self, ids: RequestInput<Vec<i32>>) -> RequestInput<NGResult<()>> {
-        if ids.is_empty() {
-            return ids.map(|_| Ok(()));
-        }
-        self.configuration
-            .apply(ids.map(ConfigurationChange::DeleteDevices))
-            .await
-    }
-    async fn change_device_status(
-        &self,
-        device: RequestInput<ChangeDeviceStatus>,
-    ) -> RequestInput<NGResult<()>> {
-        self.configuration
-            .apply(device.map(ConfigurationChange::SetDeviceStatus))
-            .await
-    }
-}
-
-#[async_trait]
-impl PointRuntimeCmd for NGGateway {
-    async fn create_points(
-        &self,
-        points: RequestInput<Vec<NewPoint>>,
-    ) -> RequestInput<NGResult<()>> {
-        if points.is_empty() {
-            return points.map(|_| Ok(()));
-        }
-        self.configuration
-            .apply(points.map(ConfigurationChange::CreatePoints))
-            .await
-    }
-    async fn update_points(
-        &self,
-        points: RequestInput<Vec<UpdatePoint>>,
-    ) -> RequestInput<NGResult<()>> {
-        if points.is_empty() {
-            return points.map(|_| Ok(()));
-        }
-        self.configuration
-            .apply(points.map(ConfigurationChange::UpdatePoints))
-            .await
-    }
-    async fn delete_points(&self, ids: RequestInput<Vec<i32>>) -> RequestInput<NGResult<()>> {
-        if ids.is_empty() {
-            return ids.map(|_| Ok(()));
-        }
-        self.configuration
-            .apply(ids.map(ConfigurationChange::DeletePoints))
-            .await
-    }
-}
-
-#[async_trait]
-impl ActionRuntimeCmd for NGGateway {
-    async fn create_actions(
-        &self,
-        actions: RequestInput<Vec<NewAction>>,
-    ) -> RequestInput<NGResult<()>> {
-        if actions.is_empty() {
-            return actions.map(|_| Ok(()));
-        }
-        self.configuration
-            .apply(actions.map(ConfigurationChange::CreateActions))
-            .await
-    }
-    async fn update_actions(
-        &self,
-        actions: RequestInput<Vec<UpdateAction>>,
-    ) -> RequestInput<NGResult<()>> {
-        if actions.is_empty() {
-            return actions.map(|_| Ok(()));
-        }
-        self.configuration
-            .apply(actions.map(ConfigurationChange::UpdateActions))
-            .await
-    }
-    async fn delete_actions(&self, ids: RequestInput<Vec<i32>>) -> RequestInput<NGResult<()>> {
-        if ids.is_empty() {
-            return ids.map(|_| Ok(()));
-        }
-        self.configuration
-            .apply(ids.map(ConfigurationChange::DeleteActions))
             .await
     }
 }
@@ -3328,7 +3176,7 @@ mod gateway_command_cases;
 #[derive(Default)]
 struct GatewayRetirement {
     deadline: Option<TimeInstant>,
-    failures: [Option<Arc<ShutdownStageFailure>>; 13],
+    failures: [Option<Arc<ShutdownStageFailure>>; 14],
 }
 
 /// A cancelled caller leaves each component's real handles owned by that component.

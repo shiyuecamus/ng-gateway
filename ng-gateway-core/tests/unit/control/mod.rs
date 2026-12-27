@@ -678,6 +678,7 @@ impl Fixture {
         })
         .expect("fixture control input receipt admission");
         ControlLaunch {
+            feedback_store: std::sync::Weak::new(),
             input_credit,
             execution: ControlExecution::App {
                 _admission: self
@@ -1643,7 +1644,8 @@ async fn operator_cancellation_is_owned_and_prevents_operate_before_releasing_se
             northward,
             Arc::new(ChannelOperationGates::default()),
         );
-        let permission = Permission::operation(EntityType::Point, Operation::Write, "point:write");
+        let permission =
+            Permission::operation(EntityType::Point, Operation::WritePoint, "point:execute");
         let mut launch = fixture.launch("operator-selected", false, Duration::from_secs(10));
         let ControlExecution::App {
             _admission: admission,

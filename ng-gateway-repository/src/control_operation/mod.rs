@@ -3,6 +3,7 @@
 //! Capacity is the retained serialized audit payload plus reserved future event payloads,
 //! not SQLite file size or process RSS. No network work is performed in these transactions.
 
+mod feedback;
 mod history;
 mod list;
 mod mutation;
@@ -19,11 +20,11 @@ use crate::{
 };
 use native::AuditArguments;
 use ng_gateway_domain::{
-    authentication::{AuthenticatedPrincipal, DispatchAuthorization, SessionProof},
+    authentication::{AuthenticatedPrincipal, SessionProof},
     domain::{
         control::{
-            ControlCancellation, ControlCapacity, ControlOperation, ControlOperationEvent,
-            ControlReconciliation, ControlTransition,
+            feedback::Dispatch, ControlCancellation, ControlCapacity, ControlOperation,
+            ControlOperationEvent, ControlReconciliation, ControlTransition,
         },
         control_request::CancelControlRequest,
     },
@@ -231,10 +232,25 @@ impl ControlHistoryReader for SqliteControlHistoryReader {
         operation_id: Uuid,
         retention: &InputRetention,
     ) -> NGResult<Option<ControlHistorySnapshot>> {
-        let snapshot = self
-            .read_snapshot(operation_id, retention.storage_credit())
-            .await?;
-        Ok(snapshot.map(|(operation, events)| ControlHistorySnapshot { operation, events }))
+        let receiving = retention.storage_credit();
+        let tx = self.db.begin().await.map_err(StorageError::database)?;
+        let snapshot = SqliteControlOperations::history(&tx, operation_id, receiving)
+            .await
+            .map_err(|error| error.into_received_error(receiving))?;
+        let result = if let Some((operation, events)) = snapshot {
+            let feedback = feedback::evidence(&tx, operation_id, receiving)
+                .await
+                .map_err(|error| error.into_received_error(receiving))?;
+            Some(ControlHistorySnapshot {
+                operation,
+                events,
+                feedback,
+            })
+        } else {
+            None
+        };
+        tx.commit().await.map_err(StorageError::database)?;
+        Ok(result)
     }
 }
 
@@ -296,10 +312,15 @@ impl SqliteControlOperations {
         expected_state: ControlOperationState,
         expected_phase: Option<ControlSendPhase>,
         phase: ControlSendPhase,
-        authorization: Option<DispatchAuthorization>,
+        dispatch: Dispatch,
         receiving: &Shared<DataLease>,
     ) -> Result<ControlOperation, ControlError> {
-        let admission = Self::write_admission(WriteClass::Control, mem::size_of::<GrantDispatch>());
+        let mut admission =
+            Self::write_admission(WriteClass::Control, mem::size_of::<GrantDispatch>());
+        for baseline in &dispatch.baselines {
+            admission.charge_bytes(baseline.original.get().len() + mem::size_of_val(baseline))?;
+            admission.work += 1;
+        }
         self.writer
             .submit(admission, || {
                 Ok(GrantDispatch {
@@ -307,7 +328,7 @@ impl SqliteControlOperations {
                     expected_state,
                     expected_phase,
                     phase,
-                    authorization,
+                    dispatch,
                     receiving: receiving.clone(),
                 })
             })

@@ -117,7 +117,7 @@ pub(super) fn iec104(
     let original = digest(&library)?;
     let source = tree.join("lib60870-C");
     let mut programs = json!({});
-    for name in ["reference_peer", "interrogation_peer"] {
+    for name in ["reference_peer", "interrogation_peer", "cadence_peer"] {
         let dir = work.join(name);
         fs::create_dir(&dir)?;
         let application = format!("iec104-{name}");

@@ -1,6 +1,9 @@
 //! Admitted review, commit acknowledgement and current declaration projections.
 
-use crate::management::channel::{ChannelConfigurationView, ChannelPublicationView, Sha256Digest};
+use crate::management::{
+    channel::{ChannelConfigurationView, ChannelPublicationView, Sha256Digest},
+    commissioning::DraftChannelView,
+};
 use serde::Serialize;
 
 /// Existing topology identity scheduled for removal by a complete replacement.
@@ -35,18 +38,6 @@ pub struct PublicationPreviewView<'a, Mapping, Removed, Contract> {
     pub contract: Option<Contract>,
 }
 
-/// A commit acknowledgement records the actual result of activation.
-#[derive(Serialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
-pub struct PublicationReceiptView<'a, Contract> {
-    /// Immutable committed publication provenance.
-    pub publication: ChannelPublicationView<&'a str>,
-    /// Desired and applied revisions, including a failed activation when applicable.
-    pub configuration: ChannelConfigurationView<&'a str>,
-    /// Exact documentary declarations committed for an MMS association.
-    pub contract: Option<Contract>,
-}
-
 /// Declaration record for the current desired revision of one channel.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
@@ -55,4 +46,16 @@ pub struct PublicationRecordView<'a, Contract> {
     pub publication: ChannelPublicationView<&'a str>,
     /// Complete operator declarations with references to immutable originals.
     pub contract: Contract,
+}
+
+/// Normalized worksheet content. Neither a reviewed preview nor executable activation authority.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
+pub struct WorksheetView<Acquisition> {
+    /// Exact source selected by the operator.
+    pub asset_digest: Sha256Digest,
+    /// Previously reviewed non-secret driver settings.
+    pub channel: DraftChannelView,
+    /// All editable point, report, GOOSE and declaration selections.
+    pub acquisition: Acquisition,
 }

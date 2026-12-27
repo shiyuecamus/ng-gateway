@@ -289,6 +289,11 @@ pub(crate) fn working_bytes(
         Ok(0)
     };
     let (count, input_bytes) = match request {
+        ControlBindingRequest::Method { .. } => {
+            return Err(DriverError::CapabilityNotSupported {
+                capability_id: "control.method".into(),
+            })
+        }
         ControlBindingRequest::Point { point, value, .. } => {
             let point = point
                 .downcast_ref::<EthernetIpPoint>()
@@ -334,6 +339,9 @@ pub(crate) fn prepare(
     profile: ValueCodec,
 ) -> DriverResult<Vec<PreparedTagWrite>> {
     match request {
+        ControlBindingRequest::Method { .. } => Err(DriverError::CapabilityNotSupported {
+            capability_id: "control.method".into(),
+        }),
         ControlBindingRequest::Point {
             device,
             point,

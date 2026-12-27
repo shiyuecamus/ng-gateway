@@ -29,6 +29,8 @@ use ng_gateway_plugin_runtime::budget::native_budget;
 use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
     cancellation::Cancellation,
+    capability::{Context, Definition, Reply},
+    delivery::readback::{Request, Sink},
     error::{NorthwardError, NorthwardResult},
     installation::InstallationRoot,
     northward::{
@@ -148,6 +150,28 @@ impl Connector for KafkaConnector {
     type InitContext = NorthwardInitContext;
     type Handle = KafkaHandle;
     type Session = KafkaSession;
+
+    fn plugin_capabilities() -> &'static [Definition] {
+        const REGISTRY: &[Definition] = &[Sink::Kafka.definition()];
+        REGISTRY
+    }
+
+    async fn invoke_capability(
+        &self,
+        id: &str,
+        body: bytes::Bytes,
+        context: Context,
+    ) -> NorthwardResult<Reply> {
+        if id != Sink::Kafka.id() {
+            return Err(NorthwardError::CapabilityNotSupported {
+                capability_id: id.to_string(),
+            });
+        }
+        context.check()?;
+        let request = Request::decode(&body, Sink::Kafka, self.app_id)?;
+        let observed = crate::readback::read(&self.config.connection, request, &context).await?;
+        context.respond(&observed).map_err(Into::into)
+    }
 
     async fn new(ctx: Self::InitContext) -> Result<Self, <Self::Session as Session>::Error>
     where

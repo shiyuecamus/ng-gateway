@@ -4,6 +4,8 @@ use super::receiver::{Field, Limits, PointBinding};
 use crate::{
     config::{config_error, PathStep},
     mapping::{at, scalar, source_quality, source_time, ScalarCodec},
+    model::Device,
+    observation::Signal,
 };
 use chrono::{DateTime, Utc};
 use ng_gateway_models::{
@@ -22,6 +24,7 @@ use ng_gateway_sdk::{
     },
     southward::{
         codec::ValueCodec,
+        commissioning::observation::Tap,
         types::{AccessMode, DataPointType, Status},
         RuntimeDevice, RuntimePoint,
     },
@@ -105,6 +108,41 @@ pub(super) struct Samples {
 }
 
 impl Projection {
+    /// Projection order and the original group order are identical, including duplicate slots.
+    pub(super) fn observe(&self, tap: &Tap<Signal>, samples: &Samples) {
+        if self.groups.len() != samples.data.len() {
+            tap.mark_gap();
+            return;
+        }
+        for (group, data) in self.groups.iter().zip(&samples.data) {
+            let Some(device) = group.device.downcast_ref::<Device>() else {
+                tap.mark_gap();
+                continue;
+            };
+            let values = match data {
+                NorthwardData::Telemetry(data) => &data.values,
+                NorthwardData::Attributes(data) => &data.client_attributes,
+                _ => {
+                    tap.mark_gap();
+                    continue;
+                }
+            };
+            if values.len() != group.points.len() {
+                tap.mark_gap();
+                continue;
+            }
+            Signal::goose(
+                tap,
+                &device.logical_device,
+                group
+                    .points
+                    .iter()
+                    .map(|binding| &binding.point)
+                    .zip(values),
+            );
+        }
+    }
+
     /// Validate point ownership and every semantic field before compiling receive cursors.
     pub(super) fn compile(
         channel: i32,

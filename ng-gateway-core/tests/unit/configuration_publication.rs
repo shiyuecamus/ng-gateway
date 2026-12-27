@@ -2,8 +2,7 @@
 
 use super::*;
 use crate::{
-    auth::tests::Fixture as TestsFixture, configuration::publication::PreparedPublication,
-    engineering::service::EngineeringService, request_input_fixture,
+    auth::tests::Fixture as TestsFixture, engineering::service::EngineeringService,
     southward::loader::SouthwardRegistration,
 };
 use ::tempfile::TempDir;
@@ -161,8 +160,8 @@ async fn report_publication_uses_allocated_ids_and_preserves_duplicate_member_sl
 ) -> Result<(), Box<dyn StdError>> {
     let fixture = PublicationFixture::new(16).await?;
     let db = &fixture.topology.db;
-    db.execute_raw(Statement::from_string(DatabaseBackend::Sqlite,"INSERT INTO device(id,channel_id,device_name,device_type,status,driver_config) VALUES(99,1,'obsolete','obsolete',1,NULL)")).await?;
-    db.execute_raw(Statement::from_string(DatabaseBackend::Sqlite,"INSERT INTO point(id,device_id,name,key,type,data_type,access_mode,driver_config) VALUES(313,99,'obsolete','obsolete',1,0,0,'{}')")).await?;
+    db.execute_raw(Statement::from_string(DatabaseBackend::Sqlite,"INSERT INTO device(id,channel_id,device_name,device_type,status,driver_config) VALUES(99,1,'manual','manual',1,json_object('logicalDevice','SiteManual'))")).await?;
+    db.execute_raw(Statement::from_string(DatabaseBackend::Sqlite,"INSERT INTO point(id,device_id,name,key,type,data_type,access_mode,driver_config) VALUES(313,99,'manual','manual',1,0,0,json_object('kind','read','configuration',json_object('objectReference','SiteManual/LN.Do','functionalConstraint','ST','valuePath',json_array('stVal'))))")).await?;
     let mut request = fixture.request("1")?;
     request.channel.period = None;
     mms_mut(&mut request)?.0.reports = vec![ReportMapping {
@@ -194,7 +193,8 @@ async fn report_publication_uses_allocated_ids_and_preserves_duplicate_member_sl
         .await?;
     let topology = topology_fixture(db, 1).await?;
     let sources = &topology.channel.driver_config["reportSources"][0];
-    let points = &topology.devices[0].1;
+    assert_eq!(topology.devices[0].1[0].id, 313);
+    let points = &topology.devices[1].1;
     assert!(points[0].id > 313);
     assert!(points[1].id > 313);
     assert_eq!(sources["points"][0]["pointId"], points[0].id);
@@ -301,6 +301,9 @@ impl PublicationFixture {
             "UPDATE driver SET driver_type='iec61850' WHERE id=1",
         ))
         .await?;
+        // A newly seeded fixture otherwise has no completed activation boundary.
+        db.execute_raw(Statement::from_string(DatabaseBackend::Sqlite,
+            "UPDATE channel_configuration SET state='failed',last_error='fixture has no installed instance' WHERE channel_id=1 AND state='pending'")).await?;
         let installed = auth
             .repository()
             .driver_artifacts()
@@ -349,7 +352,7 @@ impl PublicationFixture {
         let target = if base == "create" {
             PublicationTarget::Create
         } else {
-            PublicationTarget::Replace {
+            PublicationTarget::Extend {
                 channel_id: 1,
                 base_revision: base.parse()?,
             }
@@ -414,7 +417,7 @@ impl PublicationFixture {
     async fn admitted(
         &self,
         request: PublicationRequest,
-    ) -> Result<PreparedPublication, Box<dyn StdError>> {
+    ) -> Result<ReviewedProject, Box<dyn StdError>> {
         let preview = self
             .service
             .prepare_publication_fixture(
@@ -426,7 +429,7 @@ impl PublicationFixture {
             .preview();
         let expected = preview.page.preview_digest;
         drop(preview);
-        let mut proposal = self
+        let proposal = self
             .service
             .prepare_publication_fixture(
                 self.digest,
@@ -434,8 +437,7 @@ impl PublicationFixture {
                 Arc::clone(&self.topology.coordinator),
             )
             .await?;
-        proposal.authorize(expected, self.principal.clone(), self.decision)?;
-        Ok(proposal)
+        Ok(proposal.reviewed_fixture(expected, self.principal.clone(), self.decision)?)
     }
 
     async fn count(&self, table: &str) -> Result<i64, Box<dyn StdError>> {
@@ -537,9 +539,10 @@ async fn complete_publication_preserves_ids_provenance_and_exact_attribute_role(
     fixture.close().await
 }
 
-/// A reviewed Action on a kept device is deleted before durable publication evidence is inserted.
+/// An omitted action and unrelated points survive a late insertion rollback and a successful retry.
 #[tokio::test]
-async fn reviewed_action_deletion_rolls_back() -> Result<(), Box<dyn StdError>> {
+async fn partial_mapping_keeps_actions_and_rolls_back_every_edited_field(
+) -> Result<(), Box<dyn StdError>> {
     let fixture = PublicationFixture::new(16).await?;
     let coordinator = &fixture.topology.coordinator;
     let db = &fixture.topology.db;
@@ -552,7 +555,7 @@ async fn reviewed_action_deletion_rolls_back() -> Result<(), Box<dyn StdError>> 
     let setup = db.begin().await?;
     setup
         .execute_raw(statement(
-            "INSERT INTO action(device_id,name,command,inputs) VALUES(?,?,?,?)",
+            "INSERT INTO action(device_id,name,command,inputs,target) VALUES(?,?,?,?,json_object('kind','parameters'))",
             [
                 device_id.into(),
                 "prior action".into(),
@@ -572,42 +575,39 @@ async fn reviewed_action_deletion_rolls_back() -> Result<(), Box<dyn StdError>> 
     assert_eq!(prior_usage.0, 1);
     assert!(prior_usage.1 > 0);
 
-    let request = fixture.request("2")?;
+    let mut request = fixture.request("2")?;
+    mms_mut(&mut request)?.0.points.truncate(1);
+    mms_mut(&mut request)?.0.points[0].name = "explicitly edited".into();
     let preview = fixture
         .service
         .prepare_publication_fixture(fixture.digest, request.clone(), Arc::clone(coordinator))
         .await?
         .preview();
-    let [removed] = preview.page.removed.as_slice() else {
-        return Err("expected exactly one reviewed removal".into());
-    };
-    assert_eq!(removed.kind, "action");
-    assert_eq!(removed.id, action.id);
-    assert_eq!(removed.name, action.name);
+    assert!(preview.page.removed.is_empty());
     assert_eq!(preview.page.device_ids, [Some(device_id)]);
     let reviewed_digest = preview.page.preview_digest;
     drop(preview);
 
-    // Returning the second cause proves the explicit deletion ran inside this
-    // writer before the late evidence INSERT. The device is retained by review.
+    // Distinct trigger failures prove omission never deletes the existing action.
     db.execute_raw(Statement::from_string(
         DatabaseBackend::Sqlite,
         format!(
             "CREATE TRIGGER refuse_reviewed_action_publication BEFORE INSERT ON engineering_publication
              WHEN NEW.channel_id = 1 AND NEW.desired_revision = 3 BEGIN
-               SELECT CASE WHEN EXISTS (SELECT 1 FROM action WHERE id = {})
-                 THEN RAISE(ABORT, 'reviewed Action remains in the writer') END;
-               SELECT RAISE(ABORT, 'publication stopped after reviewed Action deletion');
+               SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM action WHERE id = {})
+                 THEN RAISE(ABORT, 'prior Action was lost') END;
+               SELECT RAISE(ABORT, 'publication stopped with prior action retained');
              END",
             action.id
         ),
     ))
     .await?;
-    let mut attempt = fixture
+    let attempt = fixture
         .service
         .prepare_publication_fixture(fixture.digest, request.clone(), Arc::clone(coordinator))
         .await?;
-    attempt.authorize(reviewed_digest, fixture.principal.clone(), fixture.decision)?;
+    let attempt =
+        attempt.reviewed_fixture(reviewed_digest, fixture.principal.clone(), fixture.decision)?;
     let failed = coordinator.publish_fixture(attempt).await;
     assert!(matches!(
         failed,
@@ -615,7 +615,7 @@ async fn reviewed_action_deletion_rolls_back() -> Result<(), Box<dyn StdError>> 
             if matches!(database_cause(&error), Some(DbErr::Exec(RuntimeErr::SqlxError(error)))
             if error.as_database_error().is_some_and(|cause|
                 cause.code().as_deref() == Some("1811")
-                    && cause.message() == "publication stopped after reviewed Action deletion"))
+                    && cause.message() == "publication stopped with prior action retained"))
     ));
     let restored = topology_fixture(db, 1).await?;
     assert_eq!(restored.channel, before.channel);
@@ -630,24 +630,29 @@ async fn reviewed_action_deletion_rolls_back() -> Result<(), Box<dyn StdError>> 
         "DROP TRIGGER refuse_reviewed_action_publication",
     ))
     .await?;
-    let mut retry = fixture
+    let retry = fixture
         .service
         .prepare_publication_fixture(fixture.digest, request, Arc::clone(coordinator))
         .await?;
-    retry.authorize(reviewed_digest, fixture.principal.clone(), fixture.decision)?;
+    let retry =
+        retry.reviewed_fixture(reviewed_digest, fixture.principal.clone(), fixture.decision)?;
     let receipt = coordinator.publish_fixture(retry).await?;
     assert_eq!(receipt.configuration.desired_revision, "3");
     assert_eq!(receipt.configuration.applied_revision.as_deref(), Some("3"));
     assert_eq!(receipt.configuration.state, ConfigurationState::Disabled);
     assert_eq!(receipt.publication.base_revision.as_deref(), Some("2"));
-    assert_eq!(receipt.publication.preview_digest, reviewed_digest);
+    assert_ne!(
+        receipt.publication.preview_digest, reviewed_digest,
+        "the final proof also binds the commissioning target and selection"
+    );
     assert_eq!(receipt.publication.source_digest, fixture.digest);
     assert_eq!(store.current(1).await?, Some(receipt.publication));
     let after = topology_fixture(db, 1).await?;
     assert_eq!(after.devices.len(), 1);
     assert_eq!(after.devices[0].0.id, device_id);
-    assert_eq!(after.devices[0].1, before.devices[0].1);
-    assert!(after.devices[0].2.is_empty());
+    assert_eq!(after.devices[0].1[0].name, "explicitly edited");
+    assert_eq!(after.devices[0].1[1], before.devices[0].1[1]);
+    assert_eq!(after.devices[0].2, before.devices[0].2);
     assert_eq!(fixture.count("engineering_publication").await?, 2);
     let usage = store.usage().await?;
     assert_eq!(usage.0, 2);
@@ -714,7 +719,9 @@ async fn durable_quota_rejects_the_entire_next_revision_and_cascade_releases_it(
     let fixture = PublicationFixture::new(1).await?;
     let first = fixture.admitted(fixture.request("1")?).await?;
     fixture.topology.coordinator.publish_fixture(first).await?;
-    let next = fixture.admitted(fixture.request("2")?).await?;
+    let mut amended = fixture.request("2")?;
+    mms_mut(&mut amended)?.0.points[0].name = "publishable change".into();
+    let next = fixture.admitted(amended).await?;
     assert!(matches!(
         fixture.topology.coordinator.publish_fixture(next).await,
         Err(NGError::ResourceExhausted(_))
@@ -733,14 +740,11 @@ async fn durable_quota_rejects_the_entire_next_revision_and_cascade_releases_it(
         .ok_or("durable publication usage is missing")?;
     assert_eq!(before_release.used_count.0, 1);
     assert!(before_release.used_bytes.0 > 0);
-    let deletion = request_input_fixture::input(&fixture.topology.coordinator.original, || 1)?;
     fixture
         .topology
-        .coordinator
-        .delete_channel(deletion)
-        .await
-        .into_parts()
-        .value?;
+        .editor
+        .apply_fixture(ConfigurationChange::DeleteChannel(1))
+        .await?;
     let usage = fixture
         .topology
         .db
@@ -798,6 +802,39 @@ async fn unconfirmed_old_stop_keeps_historical_applied_and_prevents_a_second_dri
         ConfigurationState::Disabled
     );
     assert_eq!(fixture.topology.state(1).await?.desired_revision, 2);
+    fixture.close().await
+}
+
+/// The former SQL projection and comparison pages are not native driver inputs.
+#[tokio::test]
+async fn committed_projection_is_released_before_the_driver_factory_runs(
+) -> Result<(), Box<dyn StdError>> {
+    let fixture = PublicationFixture::new(16).await?;
+    let coordinator = Arc::clone(&fixture.topology.coordinator);
+    let projection = coordinator.original.category(32 * 1024 * 1024)?;
+    let mut input = fixture.admitted(fixture.request("1")?).await?;
+    input.projection = Some(projection.clone());
+    fixture
+        .topology
+        .controls
+        .pause_factory
+        .store(true, Ordering::Release);
+    let waiter = tokio::spawn(async move { coordinator.publish_fixture(input).await });
+    time::timeout(
+        Duration::from_secs(3),
+        fixture.topology.controls.entering_factory.notified(),
+    )
+    .await?;
+    let held = projection.used_bytes();
+    fixture.topology.controls.release_factory.notify_one();
+    let receipt = waiter.await??;
+    assert_eq!(receipt.configuration.applied_revision.as_deref(), Some("2"));
+    assert_eq!(fixture.count("engineering_publication").await?, 1);
+    assert_eq!(
+        held, 0,
+        "SQL projection still charged during native startup"
+    );
+    assert_eq!(projection.used_bytes(), 0);
     fixture.close().await
 }
 
@@ -991,7 +1028,7 @@ async fn ied_contract_binds_exact_sources_parts_and_revision_without_service_gra
     let stale = preview.page.preview_digest;
     drop(preview);
     mms_mut(&mut request)?.1.firmware = Some("declared-v2".into());
-    let mut changed = fixture
+    let changed = fixture
         .service
         .prepare_publication_fixture(
             fixture.digest,
@@ -1000,7 +1037,7 @@ async fn ied_contract_binds_exact_sources_parts_and_revision_without_service_gra
         )
         .await?;
     assert!(matches!(
-        changed.authorize(stale, fixture.principal.clone(), fixture.decision),
+        changed.reviewed_fixture(stale, fixture.principal.clone(), fixture.decision),
         Err(NGError::ConfigurationConflict(_))
     ));
     let proposal = fixture.admitted(request.clone()).await?;
@@ -1071,11 +1108,12 @@ async fn ied_contract_binds_exact_sources_parts_and_revision_without_service_gra
     let row = topology.channel;
     fixture
         .topology
-        .coordinator
+        .editor
         .apply_fixture(ConfigurationChange::UpdateChannel(Box::new(
             UpdateChannel {
                 id: row.id,
                 name: "ordinary channel edit".into(),
+                retained_driver_fields: vec![],
                 driver_id: row.driver_id,
                 collection_type: row.collection_type,
                 period: row.period,
@@ -1419,7 +1457,7 @@ async fn publication_writer_rechecks_originals_before_advancing_desired_revision
     fixture
         .topology
         .controls
-        .material_invalid
+        .verify_invalid
         .store(true, Ordering::Release);
     assert!(
         matches!(fixture.topology.coordinator.publish_fixture(proposal).await,
@@ -1430,9 +1468,9 @@ async fn publication_writer_rechecks_originals_before_advancing_desired_revision
         fixture
             .topology
             .controls
-            .material_calls
+            .material_verifications
             .load(Ordering::Acquire),
-        2
+        1
     );
     for table in ["engineering_publication", "device", "point"] {
         assert_eq!(fixture.count(table).await?, 0);

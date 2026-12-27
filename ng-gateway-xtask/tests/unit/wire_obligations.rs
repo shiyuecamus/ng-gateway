@@ -1,15 +1,43 @@
 //! Exact wire case membership and source diagnostics are independent requirements.
 use super::{compiler, obligations, rules, Consumer};
-use crate::workspace_root;
+use crate::{
+    verify::cases::{COMMISSIONING_CASES, RETIRED_CONTRACTS},
+    workspace_root,
+};
 use anyhow::{Context, Result as AnyhowResult};
 use serde_json::json;
-use std::fs;
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeSet, fs};
 
 /// R015. A registered, passing case for one obligation cannot replace a different obligation.
 #[test]
 fn rule_membership_rejects_all_six_substitutions() -> AnyhowResult<()> {
     let inventory = rules()?;
-    assert_eq!(inventory.roots.len(), 56);
+    // Undo just the independently reviewed endpoint migration, then require the
+    // historical resources at 3776c3fe by name. All six negative cases still run.
+    let mut original = inventory.roots.keys().copied().collect::<BTreeSet<_>>();
+    for id in COMMISSIONING_CASES {
+        let role = id
+            .strip_suffix("-directional-roots")
+            .context("Non-directional replacement")?;
+        assert_eq!(inventory.roots[role].id, id);
+        assert!(original.remove(role));
+    }
+    for (id, _) in RETIRED_CONTRACTS {
+        assert!(original.insert(
+            id.strip_suffix("-directional-roots")
+                .context("Non-directional retired role")?
+        ));
+    }
+    assert_eq!(original.len(), 56);
+    let names = original
+        .into_iter()
+        .map(|role| format!("{role}\n"))
+        .collect::<String>();
+    assert_eq!(
+        hex::encode(Sha256::digest(names)),
+        "34b9e52b06f6a49349929a52886fbcf33f2fecdcb5784f5968d620c6676cbfa2"
+    );
     let groups = serde_json::to_value(inventory.obligations)?;
     obligations(&groups)?;
     for index in 0..6 {

@@ -3,11 +3,17 @@
 `ng-gateway-sdk` is the official Rust SDK for building **southward drivers** and **northward plugins**
 for NG Gateway.
 
-## Migrating to SDK 0.5.0
+## Migrating to SDK 0.6.0
 
-Rebuild the host, all drivers and all plugins together. The entry point remains
-`ng_gateway_plugin_v3`. The SDK version and header fingerprint change together.
+Rebuild the host, all drivers and all plugins together. The sole entry point is
+`ng_gateway_plugin_v4`. Version 4 adds an independent commissioning session, typed method inputs
+and optional message evidence. A dormant session must never open a socket. Only an admitted
+isolated operation may contact its configured peer. Production observation stays local. The SDK version and header fingerprint change together.
 Remove dependencies on the former allocation and preparation observation helpers.
+Passive producers use `Tap::offer` for one fact or `Tap::offer_batch` for a bounded input.
+The selector borrows native data, checks the active scope and quotes the heap cost.
+Return `Ok(None)` for an unrelated sample. Only the admitted builder may clone payloads.
+A rejected in-scope observation contributes a gap even if there is no later sample.
 Production binaries use their platform allocator. Instrumentation belongs to the
 isolated measurement build and is unavailable to consumer code.
 
@@ -27,7 +33,7 @@ isolated measurement build and is unavailable to consumer code.
   (`NGValue`) to avoid JSON on critical paths.
 - **Product-grade observability**: `tracing` bridge to host, runtime log level governance, and
   structured state snapshots for UI/ops.
-- **Native ABI** uses the `boot` contract, SDK `0.5.0` and one versioned C entry. Built-in components
+- **Native ABI** uses the `boot` contract, SDK `0.6.0` and one versioned C entry. Built-in components
   share the host build fingerprint. Independently built components retain their own artifact identity.
 
 ## UI enum label lookup
@@ -57,16 +63,16 @@ Union selectors reuse their existing typed field and normalize before branch fie
 
 Declare each attribute's fixed namespace through `RuntimePoint::snapshot_scope()`. Read incoming northward samples through `DeliveryRequest.data.view()`. Snapshots and delta batches can share immutable sample storage across destinations until an encoder writes the transport representation.
 
-Signal `UnsentPayloadTooLarge` only when encoding exceeded the delivery limit and every transport or local action is still unsubmitted. The ABI v3 status is `NG_STATUS_DELIVERY_UNSENT_TOO_LARGE`. The host can then issue smaller point batches under the original destination and source fences. A single irreducible point waits for a repaired revision. Confirmations and failures after external submission retain their original delivery outcome.
+Signal `UnsentPayloadTooLarge` only when encoding exceeded the delivery limit and every transport or local action is still unsubmitted. The ABI v4 status is `NG_STATUS_DELIVERY_UNSENT_TOO_LARGE`. The host can then issue smaller point batches under the original destination and source fences. A single irreducible point waits for a repaired revision. Confirmations and failures after external submission retain their original delivery outcome.
 
 ## Native runtime resource ownership
 
-Both factory macros export `ng_gateway_plugin_v3`. The host reads the descriptor and verifies the
+Both factory macros export `ng_gateway_plugin_v4`. The host reads the descriptor and verifies the
 component kind, target platform, SDK version, ABI fingerprint and artifact checksum before
 construction. Built-in components must belong to the exact host build cohort. Independently built
 components are installed through the authorized Custom driver or plugin path using their own
 validated artifact identity. The published header defines the entry point, handles and callback
-tables. [Native ABI header](abi/ng_gateway_plugin_v3.h)
+tables. [Native ABI header](abi/ng_gateway_plugin_v4.h)
 
 The host lends the allocation domain and its configured worker count through the native bootstrap
 table. The issuing image constructs and owns its runtime and Rust objects. Callbacks borrow data
@@ -186,7 +192,7 @@ usual `target/` satisfies this when packages are subdirectories. Native tool
 binaries and installed libraries need separately pinned source or artifact evidence.
 
 For an independent extension, use a separate Cargo project, pin the crates published
-at `0.5.0`, keep its own `Cargo.lock` and leave `NG_GATEWAY_BUILD_ROOT` unset.
+at `0.6.0`, keep its own `Cargo.lock` and leave `NG_GATEWAY_BUILD_ROOT` unset.
 The packaged SDK derives its build identity from its own sources, ABI header,
 available package metadata and compiler settings. Build the `cdylib` for the
 host target and install it with the SHA-256 of that exact image.
@@ -216,7 +222,7 @@ Declare the library output and pin the SDK.
 crate-type = ["cdylib"]
 
 [dependencies]
-ng-gateway-sdk = "=0.5.0"
+ng-gateway-sdk = "=0.6.0"
 ```
 
 Export a driver factory via macro:
@@ -243,7 +249,7 @@ Declare the library output and pin the SDK.
 crate-type = ["cdylib"]
 
 [dependencies]
-ng-gateway-sdk = "=0.5.0"
+ng-gateway-sdk = "=0.6.0"
 ```
 
 Export a plugin factory via macro:

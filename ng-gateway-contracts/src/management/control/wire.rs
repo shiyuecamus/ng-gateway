@@ -103,6 +103,7 @@ fn control_detail_schema_and_wire_match() -> Result<(), Box<dyn Error>> {
             recorded_at: DateTime::UNIX_EPOCH,
         }],
         current_observation: Some(&sample),
+        feedback: Vec::new(),
     })?;
     assert_eq!(response["operation"]["operation_id"], json!(OPERATION_ID));
     assert_eq!(
@@ -208,6 +209,51 @@ fn write_mutation<R: JsonSchema>(
         let response = serde_json::to_value(operation(&binding, &Value::Null))?;
         assert_eq!(response["operation_id"], json!(OPERATION_ID));
         schema::write(Path::new(&directory), &input, &output, &response)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn control_submit_schema_and_wire_match() -> Result<(), Box<dyn Error>> {
+    let command = json!({"operation":"action","target_id":5,"expected_channel_id":4,"expected_device_id":7,
+        "expected_configuration_revision":"9007199254740993","idempotency_key":"operation-7","input":{"enabled":false,"setpoint":"18446744073709551615"}});
+    let parsed: super::SubmitControl = serde_json::from_value(command.clone())?;
+    assert_eq!(parsed.input["enabled"], false);
+    assert_eq!(
+        parsed.expected_configuration_revision,
+        EXACT_REVISION.to_string()
+    );
+    for field in [
+        "target_id",
+        "operation",
+        "input",
+        "expected_channel_id",
+        "expected_device_id",
+        "expected_configuration_revision",
+        "idempotency_key",
+    ] {
+        let mut missing = command.clone();
+        missing
+            .as_object_mut()
+            .ok_or("object expected")?
+            .remove(field);
+        assert!(serde_json::from_value::<super::SubmitControl>(missing).is_err());
+    }
+    let mut forged = command;
+    forged["principal"] = json!("user:7");
+    assert!(serde_json::from_value::<super::SubmitControl>(forged).is_err());
+    let (mut input, mut output) =
+        schema::roots::<super::SubmitControl, ControlOperationView<'_>>()?;
+    input["title"] = json!("ControlSubmitRequest");
+    output["title"] = json!("ControlSubmitView");
+    if let Some(path) = env::var_os("NG_GATEWAY_CONTROL_SUBMIT_SCHEMA_OUTPUT") {
+        let binding = binding()?;
+        schema::write(
+            Path::new(&path),
+            &input,
+            &output,
+            &serde_json::to_value(operation(&binding, &Value::Null))?,
+        )?;
     }
     Ok(())
 }

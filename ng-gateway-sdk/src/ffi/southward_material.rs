@@ -199,6 +199,7 @@ pub unsafe extern "C" fn start(
         };
         let channel = Arc::clone(channel);
         let compiler = factory.value.clone();
+        let installation_root = factory.binding.installation_root().clone();
         let owned_budget = original.clone();
         // SAFETY: The registered owner retains the real request and exclusive receiver.
         unsafe {
@@ -212,6 +213,7 @@ pub unsafe extern "C" fn start(
                     drop(input);
                     let _lifetime = scope;
                     let context = Context {
+                        installation_root,
                         originals: Arc::new(engineering),
                         channel,
                         deadline,

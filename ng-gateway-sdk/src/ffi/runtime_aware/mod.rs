@@ -47,6 +47,7 @@ use crate::{
     ingress::IngressGeneration,
     northward::{NorthwardInitContext, Plugin, PluginConfig, PluginFactory},
     southward::{
+        commissioning,
         concurrency::CollectorConcurrencyProfile,
         model::{ActionModel, ChannelModel, DeviceModel, PointModel, SouthwardInitContext},
         preparation::{Context, Resources},
@@ -63,7 +64,10 @@ use uuid::Uuid;
 
 use ng_gateway_models::{
     collection::{CollectionPlanCacheKey, SessionCapabilities},
-    control::binding::{ControlBinding, PhysicalAuthorityId},
+    control::{
+        binding::{ControlBinding, PhysicalAuthorityId},
+        method::MethodInput,
+    },
     value::NGValue,
 };
 use std::{
@@ -143,6 +147,19 @@ impl RuntimeAwareDriverFactory {
 
 #[async_trait::async_trait]
 impl DriverFactory for RuntimeAwareDriverFactory {
+    fn commissioning_features(&self) -> commissioning::Features {
+        self.inner.commissioning_features()
+    }
+
+    fn prepare_isolated(
+        &self,
+        target: commissioning::IsolatedTarget,
+        context: &commissioning::Context,
+    ) -> DriverResult<Arc<dyn commissioning::Session>> {
+        // The commissioning operation already runs on this factory's library runtime.
+        self.inner.prepare_isolated(target, context)
+    }
+
     fn capabilities(&self) -> &'static [Definition] {
         self.inner.capabilities()
     }
@@ -249,6 +266,12 @@ impl DriverFactory for RuntimeAwareDriverFactory {
     }
 }
 
+/// Both command kinds share a single bounded authority and cancellation registry.
+enum ActionArguments {
+    Writes(Vec<(Arc<dyn RuntimeParameter>, NGValue)>),
+    Method(Vec<MethodInput>),
+}
+
 /// Calls that may run concurrently within the configured actor budget.
 enum DriverCall {
     Collect {
@@ -259,7 +282,7 @@ enum DriverCall {
     Execute {
         device: Arc<dyn RuntimeDevice>,
         action: Arc<dyn RuntimeAction>,
-        parameters: Vec<(Arc<dyn RuntimeParameter>, NGValue)>,
+        parameters: ActionArguments,
         context: ControlContext,
         reply: Sender<DriverResult<ControlOutcome>>,
     },
@@ -360,6 +383,21 @@ impl RuntimeAwareDriver {
 
 #[async_trait::async_trait]
 impl Driver for RuntimeAwareDriver {
+    fn extend_reads(
+        &self,
+        input: commissioning::ReadExtension<'_>,
+        publish: &mut dyn FnMut() -> DriverResult<()>,
+    ) -> DriverResult<()> {
+        self.inner.extend_reads(input, publish)
+    }
+
+    fn prepare_observation(
+        &self,
+        scope: commissioning::ObservationScope,
+    ) -> DriverResult<Arc<dyn commissioning::Session>> {
+        self.inner.prepare_observation(scope)
+    }
+
     async fn invoke_capability(
         &self,
         capability_id: &str,
@@ -491,7 +529,13 @@ impl Driver for RuntimeAwareDriver {
                                         let input = input.take();
                                         async move {
                                             let Some((device,action,parameters,context,reply)) = input else { return Err(DriverError::InvalidStateError("control factory input absent".into())); };
-                                            let result = match context.remaining() { Ok(_) => inner.execute_action(device,action,parameters,context).await, Err(error) => Err(error) };
+                                            let result = match context.remaining() {
+                                                Ok(_)=>match parameters {
+                                                    ActionArguments::Writes(values)=>inner.execute_action(device,action,values,context).await,
+                                                    ActionArguments::Method(values)=>inner.invoke_method(device,action,values,context).await,
+                                                },
+                                                Err(error)=>Err(error),
+                                            };
                                             drop(reply.send(result));Ok(id)
                                         }.in_current_span()
                                     });
@@ -654,7 +698,25 @@ impl Driver for RuntimeAwareDriver {
         let call = DriverCall::Execute {
             device,
             action,
-            parameters,
+            parameters: ActionArguments::Writes(parameters),
+            context: context.clone(),
+            reply,
+        };
+        self.dispatch_control(&context, call, result).await
+    }
+
+    async fn invoke_method(
+        &self,
+        device: Arc<dyn RuntimeDevice>,
+        action: Arc<dyn RuntimeAction>,
+        arguments: Vec<MethodInput>,
+        context: ControlContext,
+    ) -> DriverResult<ControlOutcome> {
+        let (reply, result) = oneshot::channel();
+        let call = DriverCall::Execute {
+            device,
+            action,
+            parameters: ActionArguments::Method(arguments),
             context: context.clone(),
             reply,
         };

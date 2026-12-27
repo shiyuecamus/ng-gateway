@@ -3,6 +3,7 @@
 use crate::application::process::AppProcess;
 use ng_gateway_core::gateway::{persistence::GatewayPersistence, NGGateway};
 use ng_gateway_domain::{
+    domain::commissioning::limits::CommissioningSettings,
     lifecycle::{
         WebAlarm, WebConfiguration, WebControl, WebIdentity, WebInfrastructure, WebManagement,
         WebNorthward, WebSouthward, WebStartup,
@@ -12,14 +13,17 @@ use ng_gateway_domain::{
         logging::ScopedLogging, metrics::MetricsSource, network::NetworkStarter,
         runtime_quotas::RuntimeQuotas,
     },
-    ActionRuntimeCmd, AppRuntimeCmd, AppSubRuntimeCmd, ChannelRuntimeCmd, DeviceRuntimeCmd,
-    DriverRuntimeCmd, PluginRuntimeCmd, PointRuntimeCmd,
+    AppRuntimeCmd, AppSubRuntimeCmd, ChannelRuntimeCmd, DriverRuntimeCmd, PluginRuntimeCmd,
 };
 use ng_gateway_repository::installation::SqliteRepository;
 use std::sync::Arc;
 
-pub(super) fn gateway_persistence(repository: &Arc<SqliteRepository>) -> GatewayPersistence {
+pub(super) fn gateway_persistence(
+    repository: &Arc<SqliteRepository>,
+    limits: &CommissioningSettings,
+) -> GatewayPersistence {
     GatewayPersistence {
+        commissioning: repository.commissioning_store(Arc::new(limits.clone())),
         authentication: repository.authentication_store(),
         engineering_assets: repository.engineering_asset_reader(),
         engineering_capture: repository.engineering_capture_store(),
@@ -79,12 +83,9 @@ pub(super) fn web_startup(
             driver_registrations: repository.driver_registrations(),
         },
         configuration: WebConfiguration {
+            commissioning: gateway.commissioning(),
             channel_commands: Arc::clone(gateway) as Arc<dyn ChannelRuntimeCmd>,
-            device_commands: Arc::clone(gateway) as Arc<dyn DeviceRuntimeCmd>,
-            point_commands: Arc::clone(gateway) as Arc<dyn PointRuntimeCmd>,
-            action_commands: Arc::clone(gateway) as Arc<dyn ActionRuntimeCmd>,
             engineering: gateway.engineering(),
-            engineering_publication: gateway.engineering_publication(),
             action_reader: repository.action_reader(),
             configuration_conflicts: repository.configuration_conflicts(),
             topology_reader: repository.topology_reader(),

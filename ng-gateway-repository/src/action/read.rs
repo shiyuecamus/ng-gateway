@@ -37,7 +37,7 @@ use sqlx::{error as sqlx_error, types::Json, Error as SqlxError};
 use std::mem::size_of;
 
 /// The complete original ActionInfo projection in declaration order.
-const SELECT: &str = "SELECT id,device_id,name,command,inputs FROM action";
+const SELECT: &str = "SELECT id,device_id,name,command,inputs,target FROM action";
 /// The count uses the same filter and snapshot as the selected rows.
 const COUNT: &str = "SELECT COUNT(*) FROM action";
 
@@ -161,14 +161,39 @@ impl ActionRow<'_> {
             .map(|bytes| parameters::receive(bytes, receiving, &mut output))
             .transpose()?;
         let fields = prefix.finish(inputs)?;
+        let target = self.target(&mut output)?;
         let value = Model {
             id: fields.id,
             device_id: fields.device_id,
             name: native_text::copy(fields.name, &mut output)?,
             command: native_text::copy(fields.command, &mut output)?,
             inputs: StoredParameters(fields.inputs.0),
+            target,
         };
         Ok(BackingOwner::new(value, output))
+    }
+
+    /// Bound the native typed target before materializing its owned vectors and strings.
+    fn target(
+        &self,
+        output: &mut ByteLease,
+    ) -> Result<crate::persistence::action::Target, ReadError> {
+        let text = required(native_text::text(self.0, "target")?, "target")?;
+        if text.len() > 131072 {
+            return Err(ReadError::Capacity);
+        }
+        let size = if text.len() < 64 {
+            1024
+        } else {
+            text.len().saturating_mul(32)
+        };
+        let _peak = output.budget().reserve(size).ok_or(ReadError::Capacity)?;
+        let value: crate::persistence::action::Target =
+            serde_json::from_str(text).map_err(|error| native_text::json_error("target", error))?;
+        if !output.grow(value.0.retained_bytes()) {
+            return Err(ReadError::Capacity);
+        }
+        Ok(value)
     }
 
     /// Preserve id/device/name/command DbErr precedence while deferring required NULL.
@@ -721,6 +746,7 @@ impl ActionRows for SelectedActionRows<'_> {
                 name: model.name,
                 command: model.command,
                 inputs: Parameters(model.inputs.0),
+                target: model.target.0,
             });
             value
                 .transfer(self.receiving)

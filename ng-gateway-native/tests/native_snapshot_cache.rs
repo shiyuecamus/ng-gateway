@@ -100,7 +100,7 @@ async fn snapshot_cache_child() -> TestResult {
             max_image_bytes: 64 * 1024 * 1024,
             max_concurrent_loads: 1,
         },
-        &native_budget::original(),
+        &ng_gateway_runtime::execution::ProcessMemory::from(native_budget::original()),
         Default::default(),
         &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;

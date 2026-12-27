@@ -222,6 +222,7 @@ impl Fixture {
                     &allocation_budget,
                 )
                 .expect("admitted test installation root"),
+                model_budget: allocation_budget.clone(),
                 allocation_budget,
                 pending_ingress: {
                     let root = ByteBudget::control_bytes().expect("test root layout");

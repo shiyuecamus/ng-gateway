@@ -55,12 +55,13 @@ pub(super) fn receive(
     send: Sequence,
     receive: Sequence,
     acknowledged_count: u64,
+    boundary: interrogation::Boundary,
 ) -> bool {
     if matches!(
         asdu.identifier.type_id,
         TypeId::C_IC_NA_1 | TypeId::C_CI_NA_1
     ) {
-        interrogation::receive(owners, asdu, send, receive, acknowledged_count)
+        interrogation::receive(owners, asdu, send, receive, acknowledged_count, boundary)
     } else {
         confirmation::receive(owners, asdu, send, receive, acknowledged_count)
     }

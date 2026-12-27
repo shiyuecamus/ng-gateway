@@ -5,8 +5,7 @@ use crate::{
 use ng_driver_opcua::{
     connector::OpcUaConnector,
     types::{
-        OpcUaAuth, OpcUaChannel, OpcUaChannelConfig, OpcUaDevice, OpcUaPoint, SecurityMode,
-        SecurityPolicy,
+        OpcUaChannel, OpcUaChannelConfig, OpcUaDevice, OpcUaPoint, SecurityMode, SecurityPolicy,
     },
 };
 use ng_gateway_models::value::data_type::DataType;
@@ -17,6 +16,7 @@ use ng_gateway_sdk::{
     ingress::SampleIngress,
     installation::InstallationRoot,
     revocation,
+    southward::opcua_client::Authentication,
     southward::{
         model::{ConnectionPolicy, SouthwardInitContext},
         supervised::SupervisedDriver,
@@ -84,7 +84,7 @@ pub async fn build_opcua_channel_runtime(
             "applicationName": args.application_name,
             "applicationUri": args.application_uri,
             "url": args.endpoint_url,
-            "auth": OpcUaAuth::Anonymous,
+            "auth": Authentication::Anonymous,
             "securityPolicy": SecurityPolicy::None,
             "securityMode": SecurityMode::None,
             "trustedServerCerts": [],
@@ -177,6 +177,7 @@ pub async fn build_opcua_channel_runtime(
                 &allocation_budget,
             )
             .map_err(|err| DriverError::ConfigurationError(err.to_string()))?,
+            model_budget: allocation_budget.clone(),
             allocation_budget,
             pending_ingress: ByteBudget::try_new(64 * 1024 * 1024)
                 .map_err(|_| DriverError::ServiceUnavailable)?,

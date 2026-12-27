@@ -30,21 +30,28 @@ pub(crate) const REQUIRED: &[&str] = &[
     "ng-gateway-xtask/verification/system/locks/mms.json",
     "ng-gateway-xtask/verification/fixture-cases.json",
     "ng-gateway-xtask/verification/browser-cases.json",
+    "ng-gateway-xtask/verification/browser-cases.v2.json",
     ".github/workflows/check-build.yml",
     "scripts/seal-engineering.sh",
     ".github/workflows/release-publish.yml",
     "ng-gateway-xtask/verification/performance/workloads.json",
+    "ng-gateway-xtask/verification/performance/commissioning.json",
+    "ng-gateway-xtask/verification/performance/commissioning-control.json",
+    "ng-gateway-xtask/verification/performance/commissioning-delivery.json",
+    "ng-gateway-xtask/verification/performance/commissioning-polling.json",
+    "ng-gateway-xtask/tests/fixtures/peers/modbus_tcp.c",
+    "ng-gateway-protocols/iec104/tests/fixtures/cadence_peer.c",
     ".cargo/config.toml",
     "rust-toolchain.toml",
     ".gitattributes",
     "ng-gateway-ui/apps/web-antd/tests/e2e/fixtures/broker-time-requirements.txt",
     "ng-gateway-protocols/iec61850/tests/fixtures/run_named_type_proxy.py",
     "ng-gateway-protocols/iec61850/tests/fixtures/generate_named_type_vectors.py",
-    "ng-gateway-sdk/abi/ng_gateway_plugin_v3.h",
+    "ng-gateway-sdk/abi/ng_gateway_plugin_v4.h",
     "ng-gateway-sdk/boot-contract",
     "ng-gateway-xtask/verification/architecture/semantic.toml",
     "ng-gateway-xtask/verification/architecture/native-cases.toml",
-    "ng-gateway-xtask/verification/architecture/native-abi-v3-lp64.json",
+    "ng-gateway-xtask/verification/architecture/native-abi-v4-lp64.json",
     "ng-gateway-xtask/verification/architecture/vendor-provenance.json",
     "ng-gateway-xtask/src/verify/native_cases/mod.rs",
     "ng-gateway-xtask/src/architecture/semantic_capture/mod.rs",
@@ -59,9 +66,17 @@ pub(crate) const REQUIRED: &[&str] = &[
     "deploy/docker/gateway.Dockerfile",
 ];
 
-/// Keep the input bytes for later per-case checks, not just their aggregate.
+/// Working snapshots cannot supply the workspace or a deployment qualification.
+#[derive(PartialEq)]
+pub(in crate::verify) enum Origin {
+    Registered,
+    Worktree { removed: Vec<String> },
+}
+
+/// Keep each input alongside its selection policy.
 #[derive(PartialEq)]
 pub(in crate::verify) struct Inputs {
+    pub(in crate::verify) origin: Origin,
     pub(in crate::verify) identity: Value,
     pub(in crate::verify) hashes: Value,
     pub(in crate::verify) external: Value,
@@ -122,10 +137,43 @@ impl Inputs {
         let material = checkout::inputs(root, false)?;
         let ui = root.join("ng-gateway-ui");
         let ui_files = checkout::inputs(&ui, true)?;
+        Self::inspect(root, run, material, ui_files)
+    }
+
+    /// Only for disposable standalone case execution. A materialized deletion
+    /// remains part of the identity and is never treated as a file digest.
+    pub(in crate::verify) fn worktree(root: &Path, run: &RunContext) -> AnyhowResult<Self> {
+        run.check_active()?;
+        let material = checkout::working_files(root, false)?;
+        let ui = checkout::working_files(&root.join("ng-gateway-ui"), true)?;
+        let removed = material
+            .iter()
+            .filter(|(_, v)| v["deleted"] == true)
+            .map(|(path, _)| path.clone())
+            .chain(
+                ui.iter()
+                    .filter(|(_, v)| v["deleted"] == true)
+                    .map(|(path, _)| format!("ng-gateway-ui/{path}")),
+            )
+            .collect::<Vec<_>>();
+        let (identity, hashes) = Self::inspect(root, run, material, ui)?;
+        Self::bind(identity, hashes, run, Origin::Worktree { removed })
+    }
+
+    fn inspect(
+        root: &Path,
+        run: &RunContext,
+        material: BTreeMap<String, Value>,
+        ui_files: BTreeMap<String, Value>,
+    ) -> AnyhowResult<(Value, Value)> {
         let methods = verification_hash(&material)?;
         let materialized = Transcript::compact(&material)?;
         let mut files = BTreeMap::new();
         for (key, mut record) in material {
+            if record["deleted"] == true {
+                files.insert(key, Value::Null);
+                continue;
+            }
             if record.get("link").is_some() {
                 ensure!(
                     !verification_file(&key) && !key.ends_with(".rs"),
@@ -178,6 +226,7 @@ impl Inputs {
         result.require_success()?;
         let version = fs::read_to_string(result.log.context("Missing compiler identity")?.path)?;
         temp.close()?;
+        let ui = root.join("ng-gateway-ui");
         let gitlink = checkout::git(root, &["rev-parse", "HEAD:ng-gateway-ui"])?;
         let head = checkout::git(&ui, &["rev-parse", "--verify", "HEAD"])?;
         let status = checkout::git(&ui, &["status", "--porcelain=v1", "--untracked-files=all"])?;
@@ -194,6 +243,30 @@ impl Inputs {
 
     pub(in crate::verify) fn capture(root: &Path, run: &RunContext) -> AnyhowResult<Self> {
         let (identity, hashes) = Self::provenance(root, run)?;
+        Self::bind(identity, hashes, run, Origin::Registered)
+    }
+
+    /// Reopen the whole snapshot with the originally authorized selection.
+    /// Worktree mode recomputes removals from Git. The previous list is evidence
+    /// to compare, never permission to ignore a newly vanished path.
+    pub(in crate::verify) fn recheck(&self, root: &Path, run: &RunContext) -> AnyhowResult<()> {
+        let current = match &self.origin {
+            Origin::Registered => Self::capture(root, run)?,
+            Origin::Worktree { .. } => Self::worktree(root, run)?,
+        };
+        ensure!(
+            current == *self,
+            "Release inputs or selection changed during execution"
+        );
+        Ok(())
+    }
+
+    fn bind(
+        identity: Value,
+        hashes: Value,
+        run: &RunContext,
+        origin: Origin,
+    ) -> AnyhowResult<Self> {
         let validator = executable("NG__GENERAL__ENGINEERING__VALIDATOR_PATH")?;
         let peer = executable("NG_GATEWAY_MODBUS_REFERENCE_PEER")?;
         let mut external = json!({"xsd_validator_sha256":validator["sha256"],"validator":validator,
@@ -217,6 +290,7 @@ impl Inputs {
         }
         run.check_active()?;
         Ok(Self {
+            origin,
             identity,
             hashes,
             external,
@@ -226,10 +300,28 @@ impl Inputs {
 
 #[cfg(test)]
 mod tests {
-    use super::verification_hash;
+    use super::{verification_hash, Inputs, Origin, RunContext};
+    use crate::workspace_root;
     use anyhow::Result as AnyhowResult;
     use serde_json::json;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn local_recheck_binds_tombstones_and_does_not_ignore_an_altered_approval() -> AnyhowResult<()>
+    {
+        let root = workspace_root()?.canonicalize()?;
+        let run = RunContext::install()?;
+        let mut selected = Inputs::worktree(&root, &run)?;
+        selected.recheck(&root, &run)?;
+        let Origin::Worktree { removed } = &mut selected.origin else {
+            anyhow::bail!("unexpected release selection");
+        };
+        removed.push("test-only-unapproved-missing-source.rs".to_owned());
+        assert!(selected
+            .recheck(&root, &run)
+            .is_err_and(|error| error.to_string().contains("inputs or selection changed")));
+        Ok(())
+    }
 
     #[test]
     fn both_new_rust_owners_and_execution_modes_invalidate_the_method() -> AnyhowResult<()> {

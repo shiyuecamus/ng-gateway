@@ -1,5 +1,5 @@
 //! The two real Mosquitto directions use independent packet identifier spaces.
-use super::{application, check_order, correlate, link, Event, Purpose, Route};
+use super::{super::review_logs, application, check_order, correlate, link, Event, Purpose, Route};
 use crate::{
     package::version::GatewayVersion,
     verify::broker::routing::{self, GATEWAY},
@@ -7,6 +7,7 @@ use crate::{
 };
 use anyhow::Result as AnyhowResult;
 use serde_json::{json, Value};
+use std::fmt::Write;
 use uuid::Uuid;
 
 const CONNECT:&str="1: New client connected from 127.0.0.1:31001 as ng-audit (p2, c1, k60).\n2: New client connected from 127.0.0.1:31002 as tb-iec-e2e (p2, c1, k60).\n";
@@ -269,16 +270,23 @@ fn gateway_acceptance_cannot_replace_completion_or_smuggle_a_second_operation() 
         {"id":rejected,"state":"protocolRejected"}]});
     let build = |change: &str| -> AnyhowResult<Vec<Route>> {
         let mut rows = Vec::new();
-        for id in 11u32..=15 {
+        for id in 10u32..=15 {
             let device = if id == 15 {
                 "Unknown IED"
             } else {
                 "TB IEC IED"
             };
-            let key = Uuid::from_u128(if id <= 13 { 11 } else { id.into() });
+            let key = Uuid::from_u128(
+                if (11..=13).contains(&id) || (id == 10 && change == "pre-grant key reused") {
+                    11
+                } else {
+                    id.into()
+                },
+            );
             let request = json!({"device":device,"data":{"method":"ng.point.write","id":id,
-                "params":{"pointKey":"trip","value":matches!(id,11|12|15),"idempotencyKey":key}}});
+                "params":{"pointKey":"trip","value":matches!(id,10|11|12|15),"idempotencyKey":key}}});
             let mut data = match id {
+                10 => json!({"accepted":false,"error":"permission denied"}),
                 11 | 12 | 14 => {
                     json!({"accepted":true,"operation":{"operationId":if id==14 {rejected} else {op},
                     "state":if id==12{"protocolSucceeded"}else{"registered"}}})
@@ -286,6 +294,14 @@ fn gateway_acceptance_cannot_replace_completion_or_smuggle_a_second_operation() 
                 _ => json!({"accepted":false,"error":"rejected"}),
             };
             match (id, change) {
+                (10, "pre-grant acceptance") => {
+                    data =
+                        json!({"accepted":true,"operation":{"operationId":op,"state":"registered"}})
+                }
+                (10, "pre-grant operation") => {
+                    data["operation"] = json!({"operationId":op,"state":"registered"})
+                }
+                (10, "unrelated denial") => data["error"] = json!("unknown device"),
                 (11, "wrong initial") => data["operation"]["state"] = json!("failedBeforeDispatch"),
                 (11, "missing state") => data["operation"]["state"] = Value::Null,
                 (12, "error on success") => data["error"] = json!("conflicting outcome"),
@@ -311,8 +327,13 @@ fn gateway_acceptance_cannot_replace_completion_or_smuggle_a_second_operation() 
     };
     let original = build("")?;
     verify(&original, &control)?;
+    assert!(verify(&original[2..], &control).is_err());
     let mut accepted = Vec::new();
     for issue in [
+        "pre-grant key reused",
+        "pre-grant acceptance",
+        "pre-grant operation",
+        "unrelated denial",
         "wrong initial",
         "missing state",
         "error on success",
@@ -331,5 +352,58 @@ fn gateway_acceptance_cannot_replace_completion_or_smuggle_a_second_operation() 
         accepted.is_empty(),
         "Contradictory RPC decisions: {accepted:?}"
     );
+    Ok(())
+}
+
+#[test]
+fn broker_schedule_requires_the_denial_and_both_directions_of_all_six_exchanges() -> AnyhowResult<()>
+{
+    let mut logs = String::from("mosquitto version 2.0.22 running\n");
+    logs.push_str(CONNECT);
+    logs.push_str("tb-iec-e2e 1 v1/gateway/rpc\ntb-iec-e2e 1 v1/devices/me/rpc/request/+\n");
+    let header = logs.len();
+    let mut after_denial = 0;
+    for number in 10..=15 {
+        if number == 11 {
+            after_denial = logs.len();
+        }
+        for direction in [0, 1] {
+            let from = if direction == 0 {
+                format!("ng-request-{number}")
+            } else {
+                "tb-iec-e2e".into()
+            };
+            let packet = 100 + 2 * number + direction;
+            let bytes = 70 + number * 10 + direction;
+            writeln!(logs,"Received PUBLISH from {from} (d0, q1, r0, m{packet}, 'v1/gateway/rpc', ... ({bytes} bytes))")?;
+            for (client, mid) in [("tb-iec-e2e", packet + 100), ("ng-observer", packet + 200)] {
+                writeln!(logs,"Sending PUBLISH to {client} (d0, q1, r0, m{mid}, 'v1/gateway/rpc', ... ({bytes} bytes))")?;
+                writeln!(logs, "Received PUBACK from {client} (Mid: {mid}, RC:0)")?;
+            }
+            writeln!(logs, "Sending PUBACK to {from} (m{packet}, rc0)")?;
+        }
+    }
+    let check = |text: &str| review_logs(Purpose::GatewayRpc, text);
+    let valid = check(&logs)?;
+    assert_eq!(valid["published"].as_array().map(Vec::len), Some(6));
+    assert_eq!(
+        valid["application_received"].as_array().map(Vec::len),
+        Some(12)
+    );
+    assert_eq!(
+        valid["observer_received"].as_array().map(Vec::len),
+        Some(12)
+    );
+    let missing = format!("{}{}", &logs[..header], &logs[after_denial..]);
+    assert!(check(&missing).is_err_and(|e| e.to_string().contains("pre-grant denial")));
+    for change in [
+        logs.replace("ng-request-10", "ng-request-9"),
+        logs.replace("Received PUBACK from tb-iec-e2e (Mid: 221, RC:0)", ""),
+        logs.replace("Received PUBACK from ng-observer (Mid: 320, RC:0)", ""),
+        logs.replace("Sending PUBACK to ng-request-10 (m120, rc0)", ""),
+    ] {
+        assert_ne!(change, logs);
+        assert!(check(&change).is_err());
+    }
     Ok(())
 }

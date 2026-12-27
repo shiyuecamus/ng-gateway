@@ -1,8 +1,13 @@
 //! Different test IDs with the same role and mode cannot cover a missing independent journey.
 use super::{mc, meters, mms, opcua, required, Audience, Child, Freshness, Probe, Reference};
+use crate::{
+    package::native::Target,
+    verify::{abi::digest, peers::runtime::Selection},
+};
 use anyhow::{Context, Result as AnyhowResult};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::fs;
 
 #[test]
@@ -201,6 +206,105 @@ fn concurrent_mms_alias_scopes_need_a_distinct_invocation_in_the_same_associatio
 }
 
 #[test]
+fn native_method_calls_require_the_original_object_typed_arguments_effects_and_outputs(
+) -> AnyhowResult<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("events");
+    let events = r#"{"event":"ready","library":"1.1.5","namespace":2,"mode":"commissioning"}
+{"event":"getEndpoints"}
+{"event":"findServers"}
+{"event":"browse","nodes":["ns=2;s=PumpA"]}
+{"event":"readAttributes","items":[["ns=2;s=First",14],["ns=2;s=First",15],["ns=2;s=First",16],["ns=2;s=First",17],["ns=2;s=First",18],["ns=2;s=First",19],["ns=2;s=Second",14],["ns=2;s=Second",15],["ns=2;s=Second",16],["ns=2;s=Second",17],["ns=2;s=Second",18],["ns=2;s=Second",19]]}
+{"event":"readValues","nodes":["ns=2;s=First","ns=2;s=Second"]}
+{"event":"writeValues","nodes":["ns=2;s=First"]}
+{"event":"methodRequest","object":"ns=2;s=PumpA","method":"ns=2;s=PumpA.Apply","inputs":[["Int32","53"],["Boolean","True"]]}
+{"event":"methodApplied","object":"ns=2;s=PumpA","value":53}
+{"event":"methodResult","status":0,"outputs":[["UInt64","9007199254740993"],["Int32","53"]]}
+{"event":"methodRequest","object":"ns=2;s=PumpA","method":"ns=2;s=PumpA.Reset","inputs":[]}
+{"event":"methodApplied","object":"ns=2;s=PumpA","value":0}
+{"event":"methodResult","status":0,"outputs":[]}
+{"event":"methodRequest","object":"ns=2;s=PumpA","method":"ns=2;s=PumpA.Apply","inputs":[["Int32","99"],["Boolean","False"]]}
+{"event":"methodApplied","object":"ns=2;s=PumpA","value":0}
+{"event":"methodResult","status":0,"outputs":[["UInt64","9007199254740993"],["Int32","0"]]}
+{"event":"methodRequest","object":"ns=2;s=PumpA","method":"ns=2;s=PumpA.Reset","inputs":[]}
+{"event":"methodApplied","object":"ns=2;s=PumpA","value":0}
+{"event":"methodResult","status":0,"outputs":[]}
+"#;
+    let check = |stream: &str| -> AnyhowResult<()> {
+        fs::write(&file, stream)?;
+        opcua::verify(
+            &["7780", "commissioning"],
+            &json!("1.1.5"),
+            &opcua::capture(&file)?,
+        )
+    };
+    check(events)?;
+    let browser = events
+        .lines()
+        .take_while(|line| !line.contains("PumpA.Reset"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .replace("commissioning", "commissioningUi");
+    fs::write(&file, format!("{browser}\n"))?;
+    let first = opcua::capture(&file)?;
+    assert!(opcua::verify(&["7780", "commissioningUi"], &json!("1.1.5"), &first).is_err());
+    let withheld = r#"{"event":"methodRequest","object":"ns=2;s=PumpA","method":"ns=2;s=PumpA.Apply","inputs":[["Int32","71"],["Boolean","True"]]}
+{"event":"methodApplied","object":"ns=2;s=PumpA","value":71}
+{"event":"methodResult","status":0,"outputs":[["UInt64","9007199254740993"],["Int32","71"]]}
+{"event":"withheldCallResponse","request":41,"status":0}
+"#;
+    for changed in [
+        withheld.replace(r#""request":41"#, r#""request":0"#),
+        withheld.replace(r#""status":0"#, r#""status":1"#),
+        withheld.replace("PumpA.Apply", "PumpB.Apply"),
+        withheld.replace("9007199254740993", "9007199254740992"),
+        format!("{withheld}{withheld}"),
+    ] {
+        fs::write(&file, format!("{browser}\n{changed}"))?;
+        let altered = opcua::capture(&file)?;
+        assert!(opcua::verify(&["7780", "commissioningUi"], &json!("1.1.5"), &altered).is_err());
+    }
+    fs::write(&file, format!("{browser}\n{withheld}"))?;
+    let snapshot = opcua::capture(&file)?;
+    opcua::verify(&["7780", "commissioningUi"], &json!("1.1.5"), &snapshot)?;
+    assert!(opcua::verify(&["7780", "commissioning"], &json!("1.1.5"), &snapshot).is_err());
+    for changed in [
+        events.replace(r#"["ns=2;s=First",15]"#, r#"["ns=2;s=First",14]"#),
+        events.replace(r#"["ns=2;s=Second",18]"#, r#"["ns=2;s=Second",13]"#),
+        events.replace("findServers", "getEndpoints"),
+        events.replace("getEndpoints", "findServers"),
+        events.replace("PumpA.Apply", "PumpB.Apply"),
+        events.replace("False", "True"),
+        events.replace("99", "98"),
+        events.replace("9007199254740993", "9007199254740992"),
+        events.replace("Int32", "UInt32"),
+        events.replace(
+            r#"["Int32","53"],["Boolean","True"]"#,
+            r#"["Boolean","True"],["Int32","53"]"#,
+        ),
+        events.replace(r#""value":53"#, r#""value":52"#),
+        events
+            .lines()
+            .filter(|line| !line.contains("methodApplied"))
+            .map(|line| format!("{line}\n"))
+            .collect::<String>(),
+        format!(
+            "{events}{}\n",
+            events
+                .lines()
+                .find(|line| line.contains("methodRequest"))
+                .context("missing method")?
+        ),
+    ] {
+        assert!(
+            check(&changed).is_err(),
+            "Corrupt or repeated execution was accepted"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn the_stock_malformed_ack_cannot_be_replaced_with_a_success_or_an_empty_request(
 ) -> AnyhowResult<()> {
     let dir = tempfile::tempdir()?;
@@ -228,6 +332,73 @@ fn the_stock_malformed_ack_cannot_be_replaced_with_a_success_or_an_empty_request
         response.replace("1.1.5", "1.1.6"),
     ] {
         assert!(check(&altered).is_err(), "Invalid ACK evidence: {altered}");
+    }
+    Ok(())
+}
+
+#[test]
+fn commissioned_readback_requires_the_same_gateway_node_and_actual_access() -> AnyhowResult<()> {
+    let mut probes = opcua::Readbacks::default();
+    let mut args = [
+        "opc.tcp://127.0.0.1:7878/",
+        "urn:ng:commissioning:points",
+        "Commissioned pumps/Bench actuators/setpoint",
+        "commission-restricted",
+    ]
+    .map(str::to_owned);
+    let mut row = json!({"mode":args[3],"node":args[2],"index":2,
+        "namespace":args[1],"status":[0,0,0],"values":[29,1,1]});
+    assert_eq!(probes.record(&args, &row)?, opcua::Stage::Restricted);
+    args[3] = "commission-granted".into();
+    row["mode"] = json!(args[3]);
+    assert!(probes.record(&args, &row).is_err());
+    row["values"] = json!([29, 3, 3]);
+    assert_eq!(probes.record(&args, &row)?, opcua::Stage::Granted);
+    for (key, value) in [
+        ("index", json!(3)),
+        ("node", json!("feedback")),
+        ("status", json!([0, 0, 1])),
+        ("values", json!([29, 3, 1])),
+        ("mode", json!("commission-revoked")),
+    ] {
+        let mut forged = row.clone();
+        forged[key] = value;
+        assert!(probes.record(&args, &forged).is_err());
+    }
+    args[0] = "opc.tcp://127.0.0.1:7879/".into();
+    assert!(probes.record(&args, &row).is_err());
+    Ok(())
+}
+
+#[test]
+fn replayed_or_repacked_independent_scripts_do_not_inherit_current_authority() -> AnyhowResult<()> {
+    let root = crate::workspace_root()?;
+    let current = Selection::load(&root, Audience::Browser, Target::host()?)?;
+    for observer in [
+        Reference::OpcuaServer,
+        Reference::OpcuaControl,
+        Reference::OpcuaTime,
+        Reference::Kafka,
+        Reference::Pulsar,
+    ] {
+        let relative = observer.script();
+        let path = root.join(relative);
+        assert_eq!(current.inputs.files[relative], observer.source());
+        assert_ne!(observer.source(), observer.historical_source());
+        assert_eq!(digest(&path)?, observer.source());
+        let mut changed = fs::read(path)?;
+        changed.extend_from_slice(b"\n# unrelated\n");
+        let hash = hex::encode(Sha256::digest(&changed));
+        let mut manifest = serde_json::to_value(&current.inputs)?;
+        manifest["files"][relative] = json!(hash);
+        let outer = Sha256::digest(serde_json::to_vec(&manifest)?);
+        assert_ne!(outer, Sha256::digest(serde_json::to_vec(&current.inputs)?));
+        let mut forged = serde_json::from_value::<super::Inputs>(manifest)?;
+        assert!(super::Inputs::verify_programs(Audience::Browser, &forged.files).is_err());
+        forged
+            .files
+            .insert(relative.into(), observer.historical_source().into());
+        assert!(super::Inputs::verify_programs(Audience::Browser, &forged.files).is_err());
     }
     Ok(())
 }

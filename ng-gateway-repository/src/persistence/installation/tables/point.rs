@@ -137,6 +137,13 @@ fn create_point_indexes(_: DatabaseBackend) -> Option<Vec<IndexCreateStatement>>
             .unique()
             .to_owned(),
         Index::create()
+            .name("ux_point_device_key")
+            .table(Point::Table)
+            .col(Point::DeviceId)
+            .col(Point::Key)
+            .unique()
+            .to_owned(),
+        Index::create()
             .name("idx_point_device_access")
             .table(Point::Table)
             .col(Point::DeviceId)

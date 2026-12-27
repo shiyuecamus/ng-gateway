@@ -163,6 +163,11 @@ pub(crate) fn resolve(
 ) -> DriverResult<ControlBinding> {
     EndpointAddress::try_new(outstation).map_err(|error| invalid(&error.to_string()))?;
     let footprints = match request {
+        ControlBindingRequest::Method { .. } => {
+            return Err(DriverError::CapabilityNotSupported {
+                capability_id: "control.method".into(),
+            })
+        }
         ControlBindingRequest::Point {
             device,
             point,

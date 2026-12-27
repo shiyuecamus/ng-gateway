@@ -19,6 +19,7 @@ static IMAGE: AtomicU8 = AtomicU8::new(0);
 pub struct ProcessMemory {
     managed: ByteBudget,
     runtime: ByteBudget,
+    models: ByteBudget,
 }
 
 impl ProcessMemory {
@@ -29,12 +30,23 @@ impl ProcessMemory {
         }
         let managed = ByteBudget::try_new(managed_bytes)?;
         let runtime = managed.category(runtime_bytes)?;
-        Ok(Self { managed, runtime })
+        let models = managed.category(managed_bytes)?;
+        Ok(Self {
+            managed,
+            runtime,
+            models,
+        })
     }
 
     /// Original host execution and ordinary request-backing category.
     pub fn runtime(&self) -> &ByteBudget {
         &self.runtime
+    }
+
+    /// Converted driver models outlive request and scheduler storage. Every
+    /// generation, including staged replacements, shares this process account.
+    pub fn models(&self) -> &ByteBudget {
+        &self.models
     }
 
     /// Mint an installation category. Every allocation is charged to the same global account.
@@ -63,6 +75,7 @@ impl From<ByteBudget> for ProcessMemory {
     fn from(original: ByteBudget) -> Self {
         Self {
             managed: original.clone(),
+            models: original.clone(),
             runtime: original,
         }
     }

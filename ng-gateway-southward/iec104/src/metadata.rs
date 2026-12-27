@@ -579,8 +579,7 @@ fn control_mode_node() -> Node {
 
 /// Build point-level configuration nodes for the IEC104 driver.
 fn build_point_nodes() -> Vec<Node> {
-    vec![
-        control_mode_node(),
+    let mut fields = vec![
         Node::Field(Box::new(Field {
             path: "ioa".into(),
             label: ui_text!(en = "IOA", zh = "IOA"),
@@ -754,7 +753,31 @@ fn build_point_nodes() -> Vec<Node> {
             }),
             when: None,
         })),
-    ]
+    ];
+    for item in &mut fields {
+        if let Node::Field(field) = item {
+            if let Some(rule) = field.rules.as_mut() {
+                rule.required = None;
+            }
+        }
+    }
+    for item in build_action_nodes() {
+        if let Node::Field(mut field) = item {
+            field.label = match field.path.as_str() {
+                "ioa" => ui_text!(en = "Command IOA", zh = "命令信息体地址"),
+                "typeId" => ui_text!(en = "Command TypeID", zh = "命令类型"),
+                _ => ui_text!(en = "Command mode", zh = "命令执行方式"),
+            };
+            field.path = format!("write.{}", field.path);
+            field.default_value = None;
+            field.order = field.order.map(|n| n + 2);
+            if let Some(rule) = field.rules.as_mut() {
+                rule.required = None;
+            }
+            fields.push(Node::Field(field));
+        }
+    }
+    fields
 }
 
 /// Build action-level configuration nodes for the IEC104 driver.

@@ -14,7 +14,7 @@ use futures::{stream::FuturesUnordered, FutureExt, StreamExt};
 use mpsc::Receiver;
 use ng_gateway_sdk::{
     allocation::BackingOwner,
-    delivery::{DeliveryCompletion, DeliveryConfirmation, DeliveryError},
+    delivery::{output::Output, DeliveryCompletion, DeliveryConfirmation, DeliveryError},
     error::{NorthwardError, NorthwardResult},
     mqtt::router::{MessageContext, MessageRouter},
     supervision::protocol::{RunOutcome, Session, SessionContext},
@@ -273,7 +273,7 @@ impl ThingsBoardSession {
                         if publishing.inflight.saturating_add(restored) >= publishing.limit {
                             break;
                         }
-                        let Some((id, message)) = publishing.queued.pop_front() else {
+                        let Some((id, index, message)) = publishing.queued.pop_front() else {
                             break;
                         };
                         let MqttPublish {
@@ -288,7 +288,9 @@ impl ThingsBoardSession {
                         ) {
                             Ok(notice) => {
                                 publishing.inflight += 1;
-                                receipts.push(async move { (id, lane, notice.wait_async().await) });
+                                receipts.push(async move {
+                                    (id, index, lane, notice.wait_async().await)
+                                });
                             }
                             Err(ClientError::RequestChannelFull(request)) => {
                                 let Request::Publish(message) = *request else {
@@ -298,6 +300,7 @@ impl ThingsBoardSession {
                                 };
                                 publishing.queued.push_front((
                                     id,
+                                    index,
                                     MqttPublish {
                                         topic,
                                         payload: message.payload,
@@ -328,7 +331,7 @@ impl ThingsBoardSession {
                     Some(first) = receipts.next(), if !receipts.is_empty() => {
                         let mut notice = first;
                         loop {
-                            let (id, lane, result) = notice;
+                            let (id,index,lane,result) = notice;
                             lanes[lane.index()].inflight -= 1;
                             let result = match result {
                                 Ok(result) => result,
@@ -338,6 +341,14 @@ impl ThingsBoardSession {
                                 break 'session Err(NorthwardError::RuntimeError {
                                     reason: "MQTT notice QoS mismatch".into(),
                                 });
+                            }
+                            if let Some(log)=pending.get(&id).and_then(|delivery|delivery.completion.observer.as_ref()){
+                                let (qos,packet_id)=match &result{
+                                    PublishResult::Qos0Flushed=>(0,None),
+                                    PublishResult::Qos1(packet)=>(1,Some(packet.pkid)),
+                                    PublishResult::Qos2Completed(packet)=>(2,Some(packet.pkid)),
+                                };
+                                log.retain(Output::Mqtt{index,packet_id,qos});
                             }
                             let confirmation = match result {
                                 PublishResult::Qos0Flushed => DeliveryConfirmation::TransportFlushed,
@@ -383,9 +394,9 @@ impl ThingsBoardSession {
                         let lane = delivery.lane;
                         let slot = delivery.slot;
                         pending.insert(id, PendingDelivery { remaining: delivery.messages.len(), deadline: delivery.deadline, completion: delivery.completion, _slot: Arc::clone(&slot) });
-                        lanes[lane.index()].queued.extend(delivery.messages.into_iter().map(|mut message| {
+                        lanes[lane.index()].queued.extend(delivery.messages.into_iter().enumerate().map(|(index,mut message)| {
                             message.payload = Bytes::from_owner(BackingOwner::new(message.payload, Arc::clone(&slot)));
-                            (id, message)
+                            (id,index as u32,message)
                         }));
                     }
                     event = &mut poll => {
@@ -455,7 +466,7 @@ struct PendingDelivery {
 /// One attempt-local native queue and its explicit outstanding notice count.
 struct PublishLane {
     /// Only admitted host deliveries can enqueue packets here.
-    queued: VecDeque<(Uuid, MqttPublish)>,
+    queued: VecDeque<(Uuid, u32, MqttPublish)>,
     /// Number of actually accepted native notices not yet joined.
     inflight: usize,
     /// Hard native lane bound, independent of host admission backlog.
@@ -1033,7 +1044,7 @@ mod tests {
                 });
                 let released = Arc::new(AtomicBool::new(false));
                 let id = Uuid::new_v4();
-                let (ticket, completion) = DeliveryTicket::pair(id);
+                let (ticket, completion) = DeliveryTicket::pair(id, None);
                 outbound_tx
                     .send(OutboundDelivery {
                         delivery_id: id,

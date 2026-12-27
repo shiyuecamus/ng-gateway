@@ -36,6 +36,7 @@ const MAX_RESTORE_CHANNELS: usize = 256;
 #[async_trait]
 impl ChannelRestoration for SqliteChannelConfiguration {
     async fn prepare_startup(&self, context: &StartupContext) -> NGResult<Buffer<PendingRevision>> {
+        self.interrupt_attempts(context).await?;
         let budget = self.writer.budget()?;
         let maximum = (self.writer.application_work_limit() / RESTORE_WORK_PER_CHANNEL)
             .min(
@@ -127,12 +128,13 @@ impl ChannelRestoration for SqliteChannelConfiguration {
             ));
         }
         let maximum_work = self.writer.application_work_limit();
-        let staged = ChannelTopology::stage_restoration(
+        let source = &mut *runtime;
+        let staged = ChannelTopology::stage_snapshot(
             &read,
             channel_id,
             self.writer.budget()?,
             maximum_work,
-            runtime,
+            move || source.check_stopping(),
         )
         .await?;
         read.commit().await.map_err(StorageError::database)?;

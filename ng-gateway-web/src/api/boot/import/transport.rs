@@ -27,6 +27,7 @@ use ng_gateway_domain::{
     settings::TemplateImport,
     web::input::RequestInput,
 };
+use ng_gateway_models::commissioning::Protocol;
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease},
     allocation::BackingOwner,
@@ -34,8 +35,8 @@ use ng_gateway_runtime::{
 use ng_gateway_sdk::{
     error::DriverError,
     ui_schema::{
-        workbook::TemplateReadLimits, DriverSchemas, FlattenEntity, ParsedDriverTemplate,
-        TemplateMetadata,
+        workbook::{commissioning::Table, TemplateReadLimits},
+        DriverSchemas, FlattenEntity, ParsedDriverTemplate, TemplateMetadata,
     },
 };
 use rust_xlsxwriter::Workbook;
@@ -138,6 +139,11 @@ impl Service {
                 .next()
                 .await
                 .ok_or_else(|| WebError::BadRequest("No file uploaded".into()))??;
+            if field.name() != Some("file") {
+                return Err(WebError::BadRequest(
+                    "workbook field must be named file".into(),
+                ));
+            }
             let mut backing = ByteLease::new(original.clone());
             let mut bytes = Vec::<u8>::new();
             while let Some(chunk) = field.next().await {
@@ -254,6 +260,37 @@ impl Service {
             quota.observe_workbook(parsed.rows.last().map(|row| row.row_index));
             drop(schemas);
             make(parsed, &limits, check)
+        })
+        .await
+    }
+
+    /// Decode one literal engineering table on the existing upload, deadline and blocking owner.
+    pub(in crate::api::boot) async fn commissioning(
+        &self,
+        arrival: &RequestArrival,
+        input: RequestInput<Upload>,
+        protocol: Protocol,
+    ) -> RequestInput<WebResult<Table>> {
+        let parts = input.into_parts();
+        let Upload {
+            bytes,
+            slot,
+            deadline,
+        } = parts.value;
+        let input = parts.retention.wrap(bytes);
+        let receiving = input.storage_credit().clone();
+        let limits = self.policy.limits;
+        let quota = Arc::clone(&self.quota);
+        self.work(arrival, input, slot, deadline, move |bytes, check| {
+            let raw = bytes.transfer(&receiving).map_err(input_error)?;
+            let table = Table::read(raw, protocol, &limits, check).map_err(|cause| {
+                if matches!(&cause, DriverError::ResourceExhausted { .. }) {
+                    quota.refuse(Refusal::WorkbookResources);
+                }
+                parse_error(cause)
+            })?;
+            quota.observe_workbook(Some(table.row_count() + 1));
+            Ok(table)
         })
         .await
     }

@@ -1,4 +1,4 @@
-use super::{preflight, TemplateReadLimits};
+use super::{commissioning::Table, preflight, TemplateReadLimits};
 use crate::{
     error::DriverError,
     ui_schema::{
@@ -7,6 +7,8 @@ use crate::{
     },
 };
 use calamine::{Data, Reader, Xlsx};
+use ng_gateway_models::commissioning::Protocol;
+use rust_xlsxwriter::Formula;
 use std::{
     error::Error,
     io::{Cursor, Write},
@@ -29,7 +31,12 @@ fn archive(entries: &[(&str, &[u8])]) -> TestResult<Vec<u8>> {
 }
 
 fn accepts(bytes: &[u8], limits: &TemplateReadLimits) -> Result<(), DriverError> {
-    preflight(&mut Cursor::new(bytes), limits, &mut || Ok(()))
+    preflight(
+        &mut Cursor::new(bytes),
+        limits,
+        super::Purpose::Template,
+        &mut || Ok(()),
+    )
 }
 
 fn limit_is(error: Result<(), DriverError>, expected: &str) {
@@ -256,6 +263,7 @@ fn callback_cancellation_is_observed_during_the_actual_workbook_consumer() -> Te
     let result = preflight(
         &mut Cursor::new(bytes),
         &TemplateReadLimits::default(),
+        super::Purpose::Template,
         &mut || {
             calls += 1;
             if calls >= 5 {
@@ -571,5 +579,64 @@ fn real_union_workbook_resolves_its_folded_driver_config_discriminator() -> Test
             .validate_and_normalize_rows(parsed.rows, "en-US", &limits, || Ok(()))?;
     assert_eq!(validation.summary.valid, 1);
     assert_eq!(validation.error_count, 0);
+    Ok(())
+}
+
+#[test]
+fn commissioning_template_is_literal_ordered_and_rejects_omitted_coordinates() -> TestResult {
+    let limits = TemplateReadLimits::default();
+    let mut book = Table::template(Protocol::Iec104)?;
+    let row = [
+        "point", "4660", "Status", "status", "0", "", "0", "65543", "1",
+    ];
+    let page = book.worksheet_from_index(0)?;
+    page.write_row(1, 0, row)?;
+    let original = book.save_to_buffer()?;
+    let valid = Table::read(original.clone(), Protocol::Iec104, &limits, || Ok(()))?;
+    assert_eq!(valid.row_count(), 1);
+    let (bytes, content) = valid.into_parts();
+    assert_eq!(bytes, original);
+    assert_eq!(content[0].fields, row);
+    assert!(matches!(
+        Table::read(original.clone(), Protocol::OpcUa, &limits, || Ok(())),
+        Err(DriverError::ValidationError(_))
+    ));
+    let reduced = TemplateReadLimits {
+        max_mapped_bytes: 16,
+        ..limits
+    };
+    limit_is(
+        Table::read(original.clone(), Protocol::Iec104, &reduced, || Ok(())).map(drop),
+        "workbook mapped bytes",
+    );
+    let mut stale = Table::template(Protocol::Iec104)?;
+    let page = stale.worksheet_from_index(0)?;
+    page.write_row(2, 0, row)?;
+    assert!(matches!(
+        Table::read(
+            stale.save_to_buffer()?,
+            Protocol::Iec104,
+            &limits,
+            || Ok(())
+        ),
+        Err(DriverError::ValidationError(_))
+    ));
+    let page = book.worksheet_from_index(0)?;
+    page.write_formula(1, 7, Formula::new("=1+2").set_result("3"))?;
+    assert!(matches!(
+        Table::read(book.save_to_buffer()?, Protocol::Iec104, &limits, || Ok(())),
+        Err(DriverError::ValidationError(_))
+    ));
+    let mut stopped = 0;
+    let result = Table::read(original, Protocol::Iec104, &limits, || {
+        stopped += 1;
+        if stopped > 12 {
+            Err(DriverError::ServiceUnavailable)
+        } else {
+            Ok(())
+        }
+    });
+    assert!(matches!(result, Err(DriverError::ServiceUnavailable)));
+    assert_eq!(stopped, 13);
     Ok(())
 }

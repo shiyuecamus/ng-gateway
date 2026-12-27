@@ -1,4 +1,4 @@
-//! Independently reviewed declarations and physical layout of the published C interface.
+//! Independent LP64 declarations with the original public parent and reviewed v4 changes.
 use super::Layout;
 use crate::{
     build_artifacts::{is_git_commit, is_sha256},
@@ -8,6 +8,7 @@ use crate::{
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use semver::Version;
 use serde::Deserialize;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -15,7 +16,20 @@ use std::{
 };
 
 const APPROVED: &[u8] =
+    include_bytes!("../../../verification/architecture/native-abi-v4-lp64.json");
+const PUBLIC_BASIS: &[u8] =
     include_bytes!("../../../verification/architecture/native-abi-v3-lp64.json");
+
+/// The v4 contract predates public distribution. Only its unchanged basis has
+/// archive provenance. The declared changes are not inferred from a candidate.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Revision {
+    sdk: String,
+    basis_sha256: String,
+    basis: Origin,
+    delta: Vec<String>,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -80,14 +94,14 @@ pub(super) struct Contract {
     pub(super) abi_major: u16,
     model: String,
     targets: Vec<String>,
-    origin: Origin,
+    origin: Revision,
     pub(super) entry: Entry,
     pub(super) aliases: BTreeMap<String, String>,
     pub(super) structures: Vec<Structure>,
     pub(super) status: BTreeMap<String, u32>,
 }
 
-/// C identifiers include one C++ keyword escape in the public v3 header.
+/// C identifiers include one C++ keyword escape in the public v4 header.
 pub(super) fn c_name<'a>(owner: &str, field: &'a str) -> &'a str {
     match (owner, field) {
         ("NgNsdOriginalIdentity", "namespace") => "namespace_",
@@ -128,11 +142,21 @@ pub(super) fn compare_type(member: &str, actual: &str, expected: &str) -> Anyhow
 impl Contract {
     pub(super) fn approved(target: Target) -> AnyhowResult<Self> {
         let data: Self = decode(APPROVED)?;
-        let source = &data.origin;
+        let source = &data.origin.basis;
+        let base: Value = decode(PUBLIC_BASIS)?;
         ensure!(
-            data.format == 1
+            data.format == 2
                 && data.model == "LP64"
-                && data.abi_major == 3
+                && data.abi_major == 4
+                && Version::parse(&data.origin.sdk).is_ok()
+                && data.origin.basis_sha256 == hex::encode(Sha256::digest(PUBLIC_BASIS))
+                && base["origin"] == decode::<Value>(APPROVED)?["origin"]["basis"]
+                && !data.origin.delta.is_empty()
+                && data
+                    .origin
+                    .delta
+                    .iter()
+                    .all(|change| !change.trim().is_empty())
                 && data
                     .targets
                     .iter()

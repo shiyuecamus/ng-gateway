@@ -20,6 +20,8 @@ pub enum ShutdownComponent {
     Logging,
     /// Gateway capabilities retirement.
     GatewayCapabilities,
+    /// Temporary device sessions and local observation windows.
+    GatewayCommissioning,
     /// Gateway engineering retirement.
     GatewayEngineering,
     /// Gateway authentication retirement.
@@ -66,6 +68,7 @@ impl Display for ShutdownComponent {
         output.write_str(match self {
             Self::Logging => "logging cleanup",
             Self::GatewayCapabilities => "gateway capabilities",
+            Self::GatewayCommissioning => "gateway commissioning",
             Self::GatewayEngineering => "gateway engineering",
             Self::GatewayAuthentication => "gateway authentication",
             Self::GatewayControl => "gateway control",
@@ -393,7 +396,7 @@ impl Error for ProcessFailure {
 #[derive(Debug)]
 pub struct GatewayShutdownFailure {
     /// Stable stage ordering is the gateway's real shutdown dependency order.
-    pub failures: [Option<Arc<ShutdownStageFailure>>; 13],
+    pub failures: [Option<Arc<ShutdownStageFailure>>; 14],
 }
 impl Display for GatewayShutdownFailure {
     fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {

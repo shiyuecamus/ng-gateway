@@ -27,6 +27,7 @@ use ng_gateway_domain::{
     domain::{
         configuration::ConfigurationRevision,
         control::{
+            access::{Grant, Subject},
             ControlAuthority, ControlCapacity, ControlOperation, ControlRegistration,
             ControlRouteBinding, ControlRouteProposal, ControlVerification,
             ControlVerificationState,
@@ -50,7 +51,10 @@ use ng_gateway_domain::{
 };
 use ng_gateway_error::control::WritePointErrorKind;
 use ng_gateway_models::{
-    control::binding::{ControlFootprint, PhysicalAuthorityId},
+    control::{
+        binding::{ControlFootprint, PhysicalAuthorityId},
+        method::{ActionTarget, MethodBinding, MethodInput},
+    },
     value::{data_type::DataType, NGValue},
 };
 use ng_gateway_native::{
@@ -130,6 +134,10 @@ struct ControlIngress {
 
 /// Immutable resolved inputs. No driver may resolve a different configured target later.
 enum Invocation {
+    Method {
+        action: Arc<dyn RuntimeAction>,
+        arguments: Vec<MethodInput>,
+    },
     Point {
         point: Arc<dyn RuntimePoint>,
         value: NGValue,
@@ -148,6 +156,11 @@ impl Invocation {
                 device,
                 point: point.as_ref(),
                 value,
+            },
+            Self::Method { action, arguments } => ControlBindingRequest::Method {
+                device,
+                action: action.as_ref(),
+                arguments,
             },
             Self::Action { action, parameters } => ControlBindingRequest::Action {
                 device,
@@ -197,6 +210,31 @@ impl Invocation {
                     }
                 }
             }
+            Self::Method { action, arguments } => match driver.backend() {
+                ComponentBackend::Native(driver) => {
+                    let request = driver.control_request(
+                        ControlBindingRequest::Method {
+                            device: device.as_ref(),
+                            action: action.as_ref(),
+                            arguments: &arguments,
+                        },
+                        context.receiving(),
+                    )?;
+                    NativeOperation::execute_southward_control(
+                        &driver.object,
+                        driver.key()?,
+                        &request.view(),
+                        context,
+                        limits,
+                    )
+                    .await
+                }
+                ComponentBackend::Fixture(driver) => {
+                    driver
+                        .invoke_method(device, action, arguments, linked_context(context)?)
+                        .await
+                }
+            },
             Self::Action { action, parameters } => {
                 let parameters = parameters.transfer(&ActionStorage(context.receiving()))?;
                 match driver.backend() {
@@ -287,7 +325,11 @@ impl ControlRuntime {
                 .authorize(
                     principal.user_id,
                     principal.credential_generation,
-                    &Permission::operation(EntityType::Point, Operation::Write, "point:write"),
+                    &Permission::operation(
+                        EntityType::Point,
+                        Operation::WritePoint,
+                        "point:execute",
+                    ),
                 )
                 .await?;
             if !self.authentication.control_ready() || !decision.allowed {
@@ -680,7 +722,7 @@ impl ControlRuntime {
         let execution = if let Some(user) = &caller.user {
             let permission = match &request {
                 ControlRequest::PointWrite { .. } | ControlRequest::DevicePointWrite { .. } => {
-                    Permission::operation(EntityType::Point, Operation::Write, "point:write")
+                    Permission::operation(EntityType::Point, Operation::WritePoint, "point:execute")
                 }
                 _ => Permission::Any(vec![
                     Permission::AnyRole(vec![rbac::SYSTEM_ADMIN_ROLE_CODE.into()]),
@@ -786,6 +828,25 @@ impl ControlRuntime {
                 .map(NGError::InvalidStateError)
                 .unwrap_or(NGError::DataAdmission)
         })?;
+        let (invocation, target_snapshot) =
+            self.resolve_invocation(&request, device_id, &input_credit)?;
+        let grant = source.as_ref().map(|app| {
+            let (subject, target_id) = match &invocation {
+                Invocation::Point { point, .. } => (Subject::Point, point.id()),
+                Invocation::Action { action, .. } | Invocation::Method { action, .. } => {
+                    (Subject::Action, action.id())
+                }
+            };
+            Grant {
+                app_id: app.app_id(),
+                app_revision: app.configuration_revision(),
+                device_id,
+                subject,
+                target_id,
+            }
+        });
+        let manager = Arc::clone(&self.southward);
+        let revision = channel.configuration_revision;
         let ingress = Arc::clone(&channel.ingress);
         let northward = Arc::clone(&self.northward);
         let source_cancel = source.as_ref().map(|source| source.control_cancellation());
@@ -806,14 +867,15 @@ impl ControlRuntime {
                 if source
                     .as_ref()
                     .is_some_and(|source| !northward.permits_device_control(source, device_id))
+                    || grant.is_some_and(|item| {
+                        !manager.runtime.index.authorized(channel_id, revision, item)
+                    })
                 {
                     return Err(DriverError::ControlAuthorityRevoked);
                 }
                 Ok(())
             });
         check_authority().map_err(|error| driver_error(error, &input_credit))?;
-        let (invocation, target_snapshot) =
-            self.resolve_invocation(&request, device_id, &input_credit)?;
         let route = self
             .authorities
             .retained_route(device_id, &input_credit)
@@ -938,6 +1000,11 @@ impl ControlRuntime {
         self.coordinator
             .launch(
                 ControlLaunch {
+                    feedback_store: channel
+                        .ingress
+                        .require_state_store()
+                        .ok()
+                        .map_or_else(std::sync::Weak::new, |store| Arc::downgrade(&store)),
                     input_credit,
                     source_cancel: execution.authorization_cancellation().or(source_cancel),
                     execution,
@@ -1100,6 +1167,21 @@ impl ControlRuntime {
                     _ => None,
                 };
                 let maximum = usize::try_from(self.coordinator.capacity().max_request_bytes)?;
+                if let ActionTarget::OpcuaMethod(binding) = action.target() {
+                    let arguments = method_arguments(binding, params, maximum, receiving)?;
+                    let snapshot = TargetSnapshot::receive(
+                        ControlJson::Method(&MethodSnapshot {
+                            action_id: action.id(),
+                            device_id,
+                            command: action.command(),
+                            binding,
+                            arguments: &arguments,
+                        }),
+                        self.coordinator.capacity().max_request_bytes,
+                        receiving,
+                    )?;
+                    return Ok((Invocation::Method { action, arguments }, snapshot));
+                }
                 let limits =
                     ActionInputLimits::new(self.coordinator.capacity().max_json_nodes, maximum)
                         .map_err(|error| driver_error(error, receiving))?;
@@ -1261,8 +1343,11 @@ impl ControlRuntime {
         retention: &InputRetention,
     ) -> NGResult<Option<ControlOperationDetails>> {
         let receiving = retention.storage_credit();
-        let Some(ControlHistorySnapshot { operation, events }) =
-            history.snapshot(id, retention).await?
+        let Some(ControlHistorySnapshot {
+            operation,
+            events,
+            feedback,
+        }) = history.snapshot(id, retention).await?
         else {
             return Ok(None);
         };
@@ -1320,6 +1405,7 @@ impl ControlRuntime {
                 && self.coordinator.has_live_owner(id),
             operation,
             events,
+            feedback,
             current_observation,
         }))
     }
@@ -1548,6 +1634,73 @@ fn bounded_json(value: &impl Serialize, maximum: u64) -> NGResult<Value> {
         }
     })?;
     Ok(serde_json::from_slice(&writer.bytes)?)
+}
+
+/// Order by the immutable native signature. Unknown names, missing required
+/// fields and omissions before a supplied optional field are configuration errors.
+fn method_arguments(
+    binding: &MethodBinding,
+    params: Option<&Value>,
+    limit: usize,
+    receiving: &DataLease,
+) -> NGResult<Vec<MethodInput>> {
+    let fields = match params {
+        None => None,
+        Some(Value::Object(values)) => Some(values),
+        _ => {
+            return Err(NGError::ConfigurationError(
+                "Method arguments must be a named object".into(),
+            ))
+        }
+    };
+    let supplied = fields.map_or(0, |map| map.len());
+    let declared = &binding.signature.inputs;
+    if supplied > declared.len() || declared[supplied..].iter().any(|arg| !arg.optional) {
+        return Err(NGError::ConfigurationError(
+            "Method requires the declared arguments and permits only trailing omissions".into(),
+        ));
+    }
+    let bytes = Layout::array::<MethodInput>(supplied)
+        .map_err(|_| NGError::DataAdmission)?
+        .size();
+    receiving.grow(bytes)?;
+    let mut arguments = Vec::new();
+    arguments
+        .try_reserve_exact(supplied)
+        .map_err(|_| NGError::DataAdmission)?;
+    let mut available = limit;
+    for arg in &declared[..supplied] {
+        let value = fields
+            .and_then(|values| values.get(&arg.name))
+            .ok_or_else(|| {
+                NGError::ConfigurationError(format!("missing ordered method argument {}", arg.name))
+            })?;
+        let length = ng_gateway_sdk::ffi::wire::encoded_len(available, value)
+            .map_err(|_| NGError::DataAdmission)?;
+        available = available
+            .checked_sub(length)
+            .ok_or(NGError::DataAdmission)?;
+        let _scratch = receiving
+            .budget()
+            .reserve(length.saturating_mul(2) + 128)
+            .ok_or(NGError::DataAdmission)?;
+        receiving.grow(arg.name.len() + length)?;
+        arguments.push(MethodInput {
+            key: arg.name.clone(),
+            value: serde_json::value::to_raw_value(value)?,
+        });
+    }
+    Ok(arguments)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MethodSnapshot<'a> {
+    action_id: i32,
+    device_id: i32,
+    command: &'a str,
+    binding: &'a MethodBinding,
+    arguments: &'a [MethodInput],
 }
 
 /// Borrowed resolution evidence is admitted before JSON/native payload copies.
@@ -1781,7 +1934,7 @@ mod tests {
         .await?;
         let db = fixture.database();
         db.execute_unprepared(
-            "INSERT INTO action(id,device_id,name,command,inputs) VALUES(41,7,'fixture','set','[]')",
+            "INSERT INTO action(id,device_id,name,command,inputs,target) VALUES(41,7,'fixture','set','[]',json_object('kind','parameters'))",
         )
         .await?;
 

@@ -3,6 +3,9 @@
 /// Physical authority identity and its bounded exclusion footprint.
 pub mod binding;
 
+/// Canonical object-bound OPC UA Method declarations.
+pub mod method;
+
 /// Independently granted phases of a physical control.
 pub mod phase;
 

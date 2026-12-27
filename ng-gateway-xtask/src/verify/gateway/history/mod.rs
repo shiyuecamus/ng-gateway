@@ -998,6 +998,7 @@ mod tests {
         let cohort = root.join("cohort");
         fs::create_dir(&cohort)?;
         let inputs = Inputs {
+            origin: crate::verify::release::inputs::Origin::Registered,
             identity: Value::Null,
             hashes: Value::Null,
             external: Value::Null,
