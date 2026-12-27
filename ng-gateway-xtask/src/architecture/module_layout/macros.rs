@@ -740,8 +740,45 @@ fn valid_span(span: Span, end: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{authored_occurrence, DeriveOutcome, Finding};
-    use std::path::{Path, PathBuf};
+    use super::{authored_occurrence, DeriveOutcome, Finding, CALLER_CONTEXT_SCOPE, SCOPES};
+    use crate::{architecture::semantic_queries::REGISTRY, verify::discovery, workspace_root};
+    use anyhow::{Context, Result as AnyhowResult};
+    use std::{
+        collections::BTreeSet,
+        path::{Path, PathBuf},
+    };
+
+    /// Detect orphaned callers before the full compiler evidence run.
+    #[test]
+    fn registered_callers_match_the_selected_layout_expansions() -> AnyhowResult<()> {
+        let root = workspace_root()?;
+        let inventory = discovery::registered(&root, &root.join(REGISTRY))?;
+        let scopes = inventory["scopes"]
+            .as_object()
+            .context("Missing layout scopes")?;
+        let mut expanded = BTreeSet::new();
+        for scope in SCOPES {
+            // The analyzer also emits derived scopes with no static selectors.
+            let Some(selection) = scopes.get(scope.trim_end_matches(".json")) else {
+                continue;
+            };
+            for file in selection["files"]
+                .as_array()
+                .context("Missing layout files")?
+            {
+                expanded.insert(file["file"].as_str().context("Missing expansion path")?);
+            }
+        }
+        let callers = scopes[CALLER_CONTEXT_SCOPE.trim_end_matches(".json")]["files"]
+            .as_array()
+            .context("Missing macro callers")?
+            .iter()
+            .map(|file| file["file"].as_str().context("Missing caller path"))
+            .collect::<AnyhowResult<BTreeSet<_>>>()?;
+        assert!(!expanded.is_empty());
+        assert_eq!(callers, expanded);
+        Ok(())
+    }
 
     #[test]
     fn shared_allocator_has_one_macro_site_and_two_independent_consumers() {

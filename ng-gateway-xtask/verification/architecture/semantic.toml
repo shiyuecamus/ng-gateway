@@ -1258,11 +1258,7 @@ file = "ng-gateway-southward/s7/src/lib.rs"
 checks = [
   { kind = "module_contexts" },
 ]
-[[scopes.layout-caller-contexts.targets]]
-file = "ng-gateway-web/src/api/boot/action/mod.rs"
-checks = [
-  { kind = "module_contexts" },
-]
+# SubmitControl now owns the former action decoder in layout-json-object.
 [[scopes.layout-caller-contexts.targets]]
 file = "ng-gateway-web/src/ingress/decode/types.rs"
 checks = [
