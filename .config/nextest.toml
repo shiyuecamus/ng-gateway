@@ -1,0 +1,99 @@
+# ═══════════════════════════════════════════════════════════════════════════
+# cargo-nextest 0.9.154 工作区测试执行策略
+# ═══════════════════════════════════════════════════════════════════════════
+
+[store]
+dir = "target/nextest"
+
+# ─── 资源并发组（替代手工端口/文件串行锁） ────────────────────────────────
+[test-groups.sqlite-heavy]
+# 含大规模 WAL/Migration/并发事务压测的 SQLite 测试，限制并发防磁盘 IO 抖动
+max-threads = 4
+
+[test-groups.uds-plugin]
+# 拉起真实外部插件子进程 + Unix Domain Socket + memfd 的集成测试
+max-threads = 2
+
+[test-groups.protocol-peers]
+# 连接外部容器 C 协议对端或 Broker 的互操作测试，限制并发避免端口与会话争抢
+max-threads = 2
+
+[test-groups.process-e2e]
+# 拉起完整 ng-gateway-bin 子进程的集成测试
+max-threads = 2
+
+# ─── 本地默认开发 Profile（快速反馈、零重试、不隐藏偶现缺陷） ───────────────
+[profile.default]
+fail-fast = true
+retries = 0
+status-level = "pass"
+final-status-level = "flaky"
+slow-timeout = { period = "30s", terminate-after = 2, grace-period = "5s" }
+leak-timeout = "500ms"
+# 运行标记为 #[ignore] 的互操作测试时使用 --profile interop --run-ignored only。
+default-filter = "not test(/^interop_/)"
+
+[[profile.default.overrides]]
+filter = "(package(ng-gateway-storage) | package(ng-gateway-repository)) & kind(test)"
+test-group = "sqlite-heavy"
+
+[[profile.default.overrides]]
+filter = "package(ng-gateway-core) & (test(/^uds_/) | test(/^plugin_host_/))"
+test-group = "uds-plugin"
+
+[[profile.default.overrides]]
+filter = "package(ng-gateway-bin) & kind(test)"
+test-group = "process-e2e"
+slow-timeout = { period = "45s", terminate-after = 2, grace-period = "10s" }
+
+# S0.1 只运行快速库单测，完整套件可按 --partition hash:i/3 分片。
+[profile.ci-pr]
+inherits = "default"
+fail-fast = false
+# 单元测试零静默重试（确保发现真实确定性缺陷）；仅网络/子进程测试在下文局部豁免
+retries = 0
+status-level = "retry"
+final-status-level = "slow"
+slow-timeout = { period = "45s", terminate-after = 2, grace-period = "10s" }
+leak-timeout = "1s"
+# PR 阶段跳过需外部 Docker 协议对端的 interop_* 与超长压测 stress_*
+default-filter = "not (test(/^interop_/) | test(/^stress_/))"
+
+[profile.ci-pr.junit]
+path = "junit-pr.xml"
+store-success-output = false
+store-failure-output = true
+
+[[profile.ci-pr.overrides]]
+# 仅允许真实子进程/UDS 集成测试在 CI 偶发调度抖动时最多重试 1 次（并在报告中标记 flaky）
+filter = "kind(test) & (package(ng-gateway-bin) | (package(ng-gateway-core) & (test(/^uds_/) | test(/^plugin_host_/))))"
+retries = { backoff = "fixed", count = 1, delay = "2s" }
+
+# ─── Nightly 完整 Profile（含重型集成测试与压测，不跳过 stress_*） ───────────
+[profile.ci-nightly]
+inherits = "ci-pr"
+default-filter = "not test(/^interop_/)"
+slow-timeout = { period = "120s", terminate-after = 2, grace-period = "15s" }
+
+[profile.ci-nightly.junit]
+path = "junit-nightly.xml"
+store-success-output = false
+store-failure-output = true
+
+# ─── 真实协议对端互操作 Profile（仅运行 interop_*，配合 compose.interop.yml） ─
+[profile.interop]
+inherits = "ci-nightly"
+# 明确包含标记了 #[ignore] 的真实对端互操作测试（在命令行配合 --run-ignored only）
+default-filter = "test(/^interop_/)"
+retries = { backoff = "exponential", count = 2, delay = "3s", max-delay = "15s" }
+slow-timeout = { period = "90s", terminate-after = 3, grace-period = "15s" }
+leak-timeout = "2s"
+
+[[profile.interop.overrides]]
+filter = "all()"
+test-group = "protocol-peers"
+
+[profile.interop.junit]
+path = "junit-interop.xml"
+store-success-output = false
+store-failure-output = true

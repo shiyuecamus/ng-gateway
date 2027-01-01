@@ -1,0 +1,158 @@
+name: PR CI
+
+on:
+  pull_request:
+    branches: [refactor/v1, main]
+  push:
+    branches: [refactor/v1, main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-pr-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  docs-hygiene:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.scope.outputs.rust }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 2
+          submodules: true
+          persist-credentials: false
+      - id: scope
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [[ -z "$BASE" ]]; then
+            echo 'rust=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git fetch --no-tags --depth=1 origin "$BASE"
+          if git diff --quiet "$BASE" HEAD -- . ':(exclude)*.md'; then
+            echo 'rust=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'rust=true' >> "$GITHUB_OUTPUT"
+          fi
+      - run: ./scripts/check-docs-hygiene.sh
+
+  rust-policy:
+    needs: docs-hygiene
+    if: needs.docs-hygiene.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - run: cargo fmt --all -- --check
+      - uses: taiki-e/install-action@3e258e9f8bebcb4a8b78db183a4c155b8469827b # v2
+        with:
+          tool: cargo-deny@0.22.3
+      - run: cargo deny --locked check
+      - name: Reject new wildcard and duplicate declarations
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE"
+          base="$RUNNER_TEMP/base"
+          git worktree add --detach "$base" "$BASE"
+          trap 'git worktree remove "$base"' EXIT
+          # Report both trees without fork exceptions. Even an existing crate
+          # gaining a second offending edge must fail the comparison.
+          python3 - "$base" <<'PY'
+          import json
+          import subprocess
+          import sys
+          from collections import Counter
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+
+          def findings(root, policy):
+              output = subprocess.check_output([
+                  "cargo", "deny", "--locked", "--all-features", "--config", str(policy),
+                  "--format", "sarif", "check", "bans",
+              ], cwd=root)
+              found = Counter()
+              for result in json.loads(output)["runs"][0]["results"]:
+                  rule = result["ruleId"]
+                  if rule not in {"b:wildcard", "b:workspace-duplicate"}:
+                      continue
+                  for item in result["locations"]:
+                      location = item["physicalLocation"]
+                      region = location["region"]
+                      if region.get("message", {}).get("text") == "workspace dependency":
+                          continue
+                      path = location["artifactLocation"]["uri"].removeprefix(root.as_uri() + "/")
+                      found[rule, path, region["snippet"]["text"]] += 1
+              return found
+
+          with TemporaryDirectory() as tmp:
+              policy = Path(tmp, "inventory.toml")
+              policy.write_text("""
+          [bans]
+          multiple-versions = "warn"
+          wildcards = "warn"
+          allow-wildcard-paths = true
+          [bans.workspace-dependencies]
+          duplicates = "warn"
+          include-path-dependencies = false
+          unused = "warn"
+          """)
+              added = findings(Path.cwd(), policy) - findings(Path(sys.argv[1]).resolve(), policy)
+              for rule, path, snippet in added:
+                  print(f"{path} {rule} {snippet!r}")
+              sys.exit(bool(added))
+          PY
+
+  rust-check:
+    needs: docs-hygiene
+    if: needs.docs-hygiene.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          # Remove libpcap-dev at S3.4
+          sudo apt-get install -y --no-install-recommends \
+            clang libclang-dev cmake pkg-config libpcap-dev libsasl2-dev libssl-dev protobuf-compiler
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo check --workspace --locked --all-targets
+
+  rust-unit:
+    needs: docs-hygiene
+    if: needs.docs-hygiene.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@3e258e9f8bebcb4a8b78db183a4c155b8469827b # v2
+        with:
+          tool: cargo-nextest@0.9.154
+      - run: |
+          cargo nextest run --locked --profile ci-pr --lib \
+            -p ng-gateway-models -p ng-gateway-contracts -p ng-gateway-runtime
+
+  # S4.5–S4.6 openapi-check requires the exporter and generated UI contract.
+  # S4.7 require cargo clippy --workspace --all-targets -- -D warnings after Rust 2024.
+  # S5.1 proto-and-sdk requires the external plugin protocol and SDK crate.

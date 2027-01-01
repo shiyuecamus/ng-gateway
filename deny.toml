@@ -1,0 +1,140 @@
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+]
+all-features = true
+no-default-features = false
+exclude-dev = false
+
+[output]
+feature-depth = 1
+
+[advisories]
+version = 2
+db-path = "~/.cargo/advisory-db"
+db-urls = ["https://github.com/rustsec/advisory-db"]
+yanked = "deny"
+# Only the findings on the S0.1 input lockfile are accepted. Remove each ID
+# with its dependency change. Any other RustSec vulnerability remains an error.
+ignore = [
+    # rand 0.8.5 (S1.3)
+    { id = "RUSTSEC-2026-0097", reason = "S1.3 upgrade rand on the 0.8 line to at least 0.8.6" },
+    # actix-files 0.7.1 (S4.5)
+    { id = "RUSTSEC-2026-0443", reason = "S4.5 remove the Actix test dependency during the Axum migration" },
+    # chrono 0.4.45 (S3.1)
+    { id = "RUSTSEC-2026-0543", reason = "S3.1 review unmaintained chrono with SeaORM time mappings and migrate the remaining users" },
+    # url 2.5.8 (S2.1)
+    { id = "RUSTSEC-2026-0592", reason = "S2.1 upgrade url to at least 2.5.9 across connectors" },
+    # cookie 0.16.2 (S4.5)
+    { id = "RUSTSEC-2026-0594", reason = "S4.5 retire the Actix cookie dependency and verify no affected version remains" },
+    # calamine 0.38.0 (S1.3), CVSS 7.5 High. Update both SDK and Web.
+    { id = "RUSTSEC-2026-0628", reason = "S1.3 upgrade calamine to >=0.39.0 and rerun Excel reader unit tests" },
+    # serde_json 1.0.154 (S2.1)
+    { id = "RUSTSEC-2026-0649", reason = "S2.1 upgrade serde_json to at least 1.0.157 for RawValue validation" },
+    # serde_json 1.0.154 (S2.1)
+    { id = "RUSTSEC-2026-0650", reason = "S2.1 upgrade serde_json to at least 1.0.157 for Value parsing" },
+    # serde_json 1.0.154 (S2.1)
+    { id = "RUSTSEC-2026-0659", reason = "S2.1 upgrade serde_json together with the other JSON fixes for map keys" },
+    # zbus 6.0.0 (S2.8)
+    { id = "RUSTSEC-2026-0724", reason = "S2.8 upgrade zbus for ng-netd and Core, including header handling" },
+    # zbus 6.0.0 (S2.8)
+    { id = "RUSTSEC-2026-0740", reason = "S2.8 upgrade zbus for ng-netd and Core, including message handling" },
+    # zbus 6.0.0 (S2.8)
+    { id = "RUSTSEC-2026-0752", reason = "S2.8 move all zbus 6 users to at least 6.12.0 and recheck D-Bus liveness" },
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.92
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "BSL-1.0",
+    "MPL-2.0",
+    "bzip2-1.0.6",
+]
+
+# This exception grants no commercial rights. The project owner handles
+# production licensing separately with Step Function I/O LLC.
+[[licenses.clarify]]
+name = "dnp3"
+version = "=1.7.0"
+expression = "LicenseRef-StepFunc-NonCommercial"
+license-files = [{ path = "LICENSE.txt", hash = 0x61b99a4d }]
+
+[[licenses.exceptions]]
+name = "dnp3"
+version = "=1.7.0"
+allow = ["LicenseRef-StepFunc-NonCommercial"]
+
+[licenses.private]
+ignore = true
+
+[bans]
+# S4.7 tighten to deny after the 29-fork cleanup. S6.1 retires the final protocol forks.
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+# cargo-deny 0.22.3 treats these local forks as publishable. Its path
+# exception misses their five local edges. CI compares all manifests without
+# these four version-specific skips against the PR base.
+skip = [
+    { name = "actix-http", version = "=3.20.1", reason = "S4.5 remove the local runtime and compression edges" },
+    { name = "h2", version = "=0.3.27", reason = "S4.5 remove the local runtime edge" },
+    { name = "sfio-rustls-config", version = "=0.4.0", reason = "S2.2 remove the local PKI edge" },
+    { name = "sqlx-sqlite", version = "=0.9.0", reason = "S3.1 remove the local runtime edge" },
+]
+deny = [
+    { name = "openssl", reason = "Use rustls for Rust TLS endpoints" },
+    { name = "native-tls", reason = "Use rustls for Rust TLS endpoints" },
+    # Kafka needs vendored OpenSSL until the P2 rskafka migration.
+    { name = "openssl-sys", wrappers = ["rdkafka-sys"], reason = "Only librdkafka may link OpenSSL" },
+    { name = "dnp3", wrappers = ["ng-driver-dnp3"], reason = "Keep the license exception inside the DNP3 driver" },
+
+    # S2.1 after the jaq migration
+    # "jmespath",
+    # S2.2 remove the local sfio-rustls-config patch and require crates.io.
+    # { name = "sfio-rustls-config", wrappers = ["dnp3"] },
+    # S2.5 remove the tokio fork and reject local patches, not upstream tokio.
+    # S3.1 retire the sea-orm, sqlx-sqlite and futures-intrusive forks.
+    # Enforce the SeaORM boundary after moving repository and test users.
+    # { name = "sea-orm", wrappers = ["ng-gateway-storage"] },
+    # S3.2 after the prometheus-client migration
+    # "prometheus",
+    # S4.4 after static composition and network privilege separation
+    # "libloading",
+    # { name = "zbus", wrappers = ["ng-netd"] },
+    # S4.5 after migrating actix-* and awc to Axum
+    # "actix-web", "actix-http", "actix-server", "actix-rt", "awc",
+    # { name = "axum", wrappers = ["ng-gateway-web"] },
+    # S4.7 confirm the final SQLx graph and retire the legacy runtime.
+    # { name = "sqlx-sqlite", wrappers = ["sqlx"] },
+    # "maitake-sync", "triomphe", "once_cell",
+    # S5.1/S5.2 after introducing the plugin host and SDK
+    # { name = "tonic", wrappers = ["ng-gateway-core", "ng-gateway-plugin-sdk"] },
+    # S6.1 only third-party/dnp3 1.7.0 retains a local fork exception.
+]
+
+[bans.workspace-dependencies]
+# S4.7 restores deny after consolidation. PRs already block new declarations.
+duplicates = "warn"
+include-path-dependencies = false
+unused = "warn"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

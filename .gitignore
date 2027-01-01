@@ -82,6 +82,10 @@ dist/
 !/docs/design/*.md
 !/docs/release/
 !/docs/release/*.md
+!/docs/adr/
+!/docs/adr/*.md
+!/docs/development/
+!/docs/development/*.md
 
 # By default, don't ignore .github directory!
 !.github/

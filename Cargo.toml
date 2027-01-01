@@ -84,7 +84,7 @@ exclude = [
   "third-party/actix-server",
   "third-party/http_02",
 ]
-resolver = "2"
+resolver = "3"
 
 [workspace.metadata.ng-plugin-build]
 # Existing, mandatory input roots. Adding a root changes this watched manifest.
@@ -547,7 +547,7 @@ features = ["unprefixed_malloc_on_supported_platforms"]
 #
 # Two-tier strategy:
 #   dev     → fast iteration  (compile speed first, deps at O2)
-#   release → production      (Full LTO + Os, smallest binary, near-peak perf)
+#   release → production      (full LTO, O3, panic unwinding)
 #
 # NOTE: Full LTO generates large intermediate artifacts (~50-100 GB).
 #       Run `cargo clean --release` periodically to reclaim disk space.
@@ -586,9 +586,7 @@ debug = false
 opt-level = 3
 
 # ─── Release ─────────────────────────────────────────────────────────────
-# Goal: smallest possible binary with near-peak performance.
-# Full LTO + "s" produces aggressive cross-crate DCE and inlining,
-# often yielding a binary that is BOTH smaller AND competitive with O3.
+# Fault injection and measurement inherit the production optimization profile.
 [profile.fault-injection]
 inherits = "release"
 
@@ -596,21 +594,16 @@ inherits = "release"
 inherits = "release"
 
 [profile.release]
-# Optimize for size while preserving near-O2 performance.
-# Unlike "z" (which disables inlining entirely), "s" still allows
-# profitable inlining and loop optimizations — typically within 2-5%
-# of O3 for I/O-bound gateway workloads.
-opt-level = "s"
+# Prioritize runtime performance over binary size.
+opt-level = 3
 # Single codegen unit per crate — maximizes cross-function optimization
 # (inlining, dead-code elimination, constant propagation).
 codegen-units = 1
 # Full LTO: the linker sees the entire program as one LLVM module,
 # enabling maximum dead-code elimination and cross-crate inlining.
 lto = true
-# Abort on panic: eliminates unwinding tables, landing pads, and the
-# personality function from every stack frame. Reduces binary size by
-# ~5-10% and removes a branch from every function epilogue.
-panic = 'abort'
+# Preserve stack unwinding for destructors and Rust panic boundaries.
+panic = "unwind"
 # Strip symbol table from final binary — no runtime impact.
 # Saves ~2-5 MB depending on total symbol count.
 strip = "symbols"
