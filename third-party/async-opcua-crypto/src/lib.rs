@@ -110,13 +110,8 @@ pub fn create_signature_data(
     contained_cert: &[u8],
     nonce: &[u8],
 ) -> EncodingResult<Decoded<SignatureData>> {
+    security_policy.ensure_supported()?;
     let (algorithm, signature) = match security_policy {
-        SecurityPolicy::Unknown => {
-            return Err(Error::new(
-                StatusCode::BadSecurityPolicyRejected,
-                "Unknown signature policy",
-            ))
-        }
         SecurityPolicy::None => (UAString::null(), ByteString::null()),
         security_policy => {
             if contained_cert.is_empty() {
@@ -172,8 +167,16 @@ pub fn verify_signature_data(
     contained_cert: &X509,
     contained_nonce: &[u8],
 ) -> EncodingResult<()> {
+    security_policy.ensure_supported()?;
+    if security_policy == SecurityPolicy::None
+        || signature.algorithm.as_ref() != security_policy.asymmetric_signature_algorithm()
+    {
+        return Err(Error::new(
+            StatusCode::BadSecurityPolicyRejected,
+            "Signature algorithm does not match the security policy",
+        ));
+    }
     let verification_key = signing_cert.public_key(scope.child()?)?;
-    // This is the data that the should have been signed
     let size = contained_cert.as_der().len();
     let count = size.checked_add(contained_nonce.len()).ok_or_else(|| {
         Error::new(

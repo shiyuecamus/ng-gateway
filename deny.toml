@@ -20,8 +20,6 @@ yanked = "deny"
 # Only the findings on the S0.1 input lockfile are accepted. Remove each ID
 # with its dependency change. Any other RustSec vulnerability remains an error.
 ignore = [
-    # rand 0.8.5 (S1.3)
-    { id = "RUSTSEC-2026-0097", reason = "S1.3 upgrade rand on the 0.8 line to at least 0.8.6" },
     # actix-files 0.7.1 (S4.5)
     { id = "RUSTSEC-2026-0443", reason = "S4.5 remove the Actix test dependency during the Axum migration" },
     # chrono 0.4.45 (S3.1)
@@ -30,8 +28,6 @@ ignore = [
     { id = "RUSTSEC-2026-0592", reason = "S2.1 upgrade url to at least 2.5.9 across connectors" },
     # cookie 0.16.2 (S4.5)
     { id = "RUSTSEC-2026-0594", reason = "S4.5 retire the Actix cookie dependency and verify no affected version remains" },
-    # calamine 0.38.0 (S1.3), CVSS 7.5 High. Update both SDK and Web.
-    { id = "RUSTSEC-2026-0628", reason = "S1.3 upgrade calamine to >=0.39.0 and rerun Excel reader unit tests" },
     # serde_json 1.0.154 (S2.1)
     { id = "RUSTSEC-2026-0649", reason = "S2.1 upgrade serde_json to at least 1.0.157 for RawValue validation" },
     # serde_json 1.0.154 (S2.1)

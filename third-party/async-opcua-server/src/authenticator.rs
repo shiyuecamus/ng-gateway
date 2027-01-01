@@ -7,9 +7,8 @@ use opcua_types::{Error, NodeId, StatusCode, UAString, UserTokenPolicy, UserToke
 use tracing::{debug, error};
 
 use crate::identity_token::{
-    POLICY_ID_ANONYMOUS, POLICY_ID_ISSUED_TOKEN_NONE, POLICY_ID_ISSUED_TOKEN_RSA_15,
-    POLICY_ID_ISSUED_TOKEN_RSA_OAEP, POLICY_ID_ISSUED_TOKEN_RSA_OAEP_SHA256,
-    POLICY_ID_USER_PASS_NONE, POLICY_ID_USER_PASS_RSA_15, POLICY_ID_USER_PASS_RSA_OAEP,
+    POLICY_ID_ANONYMOUS, POLICY_ID_ISSUED_TOKEN_NONE, POLICY_ID_ISSUED_TOKEN_RSA_OAEP,
+    POLICY_ID_ISSUED_TOKEN_RSA_OAEP_SHA256, POLICY_ID_USER_PASS_NONE, POLICY_ID_USER_PASS_RSA_OAEP,
     POLICY_ID_USER_PASS_RSA_OAEP_SHA256, POLICY_ID_X509,
 };
 
@@ -316,6 +315,9 @@ impl AuthManager for DefaultAuthenticator {
     }
 
     fn user_token_policies(&self, endpoint: &ServerEndpoint) -> Vec<UserTokenPolicy> {
+        let Ok(password_policy_id) = user_pass_security_policy_id(endpoint) else {
+            return Vec::new();
+        };
         let mut user_identity_tokens = Vec::with_capacity(3);
 
         // Anonymous policy
@@ -335,7 +337,7 @@ impl AuthManager for DefaultAuthenticator {
         }) {
             // The endpoint may set a password security policy
             user_identity_tokens.push(UserTokenPolicy {
-                policy_id: user_pass_security_policy_id(endpoint),
+                policy_id: password_policy_id.into(),
                 token_type: UserTokenType::UserName,
                 issued_token_type: UAString::null(),
                 issuer_endpoint_url: UAString::null(),
@@ -351,7 +353,7 @@ impl AuthManager for DefaultAuthenticator {
                 token_type: UserTokenType::Certificate,
                 issued_token_type: UAString::null(),
                 issuer_endpoint_url: UAString::null(),
-                security_policy_uri: UAString::from(SecurityPolicy::Basic128Rsa15.to_uri()),
+                security_policy_uri: UAString::from(SecurityPolicy::Basic256Sha256.to_uri()),
             });
         }
 
@@ -375,43 +377,43 @@ impl AuthManager for DefaultAuthenticator {
     }
 }
 
-/// Get the username and password policy ID for the given endpoint.
-pub fn user_pass_security_policy_id(endpoint: &ServerEndpoint) -> UAString {
-    match endpoint.password_security_policy() {
-        SecurityPolicy::None => POLICY_ID_USER_PASS_NONE,
-        SecurityPolicy::Basic128Rsa15 => POLICY_ID_USER_PASS_RSA_15,
-        SecurityPolicy::Basic256
-        | SecurityPolicy::Basic256Sha256
-        | SecurityPolicy::Aes128Sha256RsaOaep => POLICY_ID_USER_PASS_RSA_OAEP,
-        SecurityPolicy::Aes256Sha256RsaPss => POLICY_ID_USER_PASS_RSA_OAEP_SHA256,
-        _ => {
-            panic!("Invalid security policy for username and password")
+/// Return the username policy ID only for supported channel and token policies.
+pub fn user_pass_security_policy_id(endpoint: &ServerEndpoint) -> Result<&'static str, Error> {
+    match endpoint.resolve_password_policy(UserTokenType::UserName)? {
+        SecurityPolicy::None => Ok(POLICY_ID_USER_PASS_NONE),
+        SecurityPolicy::Basic256Sha256 | SecurityPolicy::Aes128Sha256RsaOaep => {
+            Ok(POLICY_ID_USER_PASS_RSA_OAEP)
         }
+        SecurityPolicy::Aes256Sha256RsaPss => Ok(POLICY_ID_USER_PASS_RSA_OAEP_SHA256),
+        _ => Err(Error::new(
+            StatusCode::BadSecurityPolicyRejected,
+            "Unsupported username token security policy",
+        )),
     }
-    .into()
 }
 
-/// Get the issued token policy ID for the given endpoint.
-pub fn issued_token_security_policy(endpoint: &ServerEndpoint) -> UAString {
-    match endpoint.password_security_policy() {
-        SecurityPolicy::None => POLICY_ID_ISSUED_TOKEN_NONE,
-        SecurityPolicy::Basic128Rsa15 => POLICY_ID_ISSUED_TOKEN_RSA_15,
-        SecurityPolicy::Basic256
-        | SecurityPolicy::Basic256Sha256
-        | SecurityPolicy::Aes128Sha256RsaOaep => POLICY_ID_ISSUED_TOKEN_RSA_OAEP,
-        SecurityPolicy::Aes256Sha256RsaPss => POLICY_ID_ISSUED_TOKEN_RSA_OAEP_SHA256,
-        _ => {
-            panic!("Invalid security policy for username and password")
+/// Return the issued token policy ID only for supported channel and token policies.
+pub fn issued_token_security_policy(endpoint: &ServerEndpoint) -> Result<&'static str, Error> {
+    match endpoint.resolve_password_policy(UserTokenType::IssuedToken)? {
+        SecurityPolicy::None => Ok(POLICY_ID_ISSUED_TOKEN_NONE),
+        SecurityPolicy::Basic256Sha256 | SecurityPolicy::Aes128Sha256RsaOaep => {
+            Ok(POLICY_ID_ISSUED_TOKEN_RSA_OAEP)
         }
+        SecurityPolicy::Aes256Sha256RsaPss => Ok(POLICY_ID_ISSUED_TOKEN_RSA_OAEP_SHA256),
+        _ => Err(Error::new(
+            StatusCode::BadSecurityPolicyRejected,
+            "Unsupported issued token security policy",
+        )),
     }
-    .into()
 }
 
-/// Get the username and password policy URI for the given endpioint.
-pub fn user_pass_security_policy_uri(_endpoint: &ServerEndpoint) -> UAString {
-    // TODO we could force the security policy uri for passwords to be something other than the default
-    //  here to ensure they're secure even when the endpoint's security policy is None.
-    UAString::null()
+/// Return the explicit password policy URI, or inherit the endpoint policy.
+pub fn user_pass_security_policy_uri(endpoint: &ServerEndpoint) -> UAString {
+    if endpoint.password_security_policy.is_some() {
+        UAString::from(endpoint.password_security_policy().to_uri())
+    } else {
+        UAString::null()
+    }
 }
 
 #[cfg(test)]
@@ -482,6 +484,113 @@ mod principal_owner_contract_tests {
 #[cfg(test)]
 mod authentication_factory_contract_tests {
     use super::*;
+    use crate::ServerBuilder;
+    use ng_gateway_runtime::admission::ByteBudget;
+    use opcua_types::{ContextOwned, MessageSecurityMode};
+
+    #[test]
+    fn invalid_channel_and_token_policies_are_rejected_before_publication() {
+        let auth = DefaultAuthenticator::new(BTreeMap::new());
+        for name in ["Basic128Rsa15", "Basic256", "NotRecognized"] {
+            for password in [false, true] {
+                let mut endpoint = ServerEndpoint::new(
+                    "/",
+                    SecurityPolicy::Basic256Sha256,
+                    MessageSecurityMode::SignAndEncrypt,
+                    &[ANONYMOUS_USER_TOKEN_ID.to_owned()],
+                );
+                if password {
+                    endpoint.password_security_policy = Some(name.into());
+                } else {
+                    endpoint.security_policy = name.into();
+                }
+                let errors = endpoint
+                    .validate("test", &auth.users)
+                    .expect_err("an unsupported policy must invalidate the endpoint");
+                assert!(errors.iter().any(|message| message.contains(name)));
+                assert!(auth.user_token_policies(&endpoint).is_empty());
+                for result in [
+                    user_pass_security_policy_id(&endpoint),
+                    issued_token_security_policy(&endpoint),
+                ] {
+                    assert_eq!(
+                        result.err().map(|err| err.status()),
+                        Some(StatusCode::BadSecurityPolicyRejected)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_none_password_policy_requires_more_than_a_signature() {
+        let mut endpoint = ServerEndpoint::new(
+            "/",
+            SecurityPolicy::Basic256Sha256,
+            MessageSecurityMode::Sign,
+            &[String::from("operator")],
+        );
+        let auth = DefaultAuthenticator::new(BTreeMap::from([(
+            String::from("operator"),
+            ServerUserToken::user_pass("operator", "fixture"),
+        )]));
+        assert_eq!(endpoint.validate("test", &auth.users), Ok(()));
+        endpoint.password_security_policy = Some(SecurityPolicy::None.to_uri().into());
+        assert!(endpoint.validate("test", &auth.users).is_err());
+        assert!(auth.user_token_policies(&endpoint).is_empty());
+        for result in [
+            user_pass_security_policy_id(&endpoint),
+            issued_token_security_policy(&endpoint),
+        ] {
+            assert_eq!(
+                result.err().map(|err| err.status()),
+                Some(StatusCode::BadSecurityPolicyRejected)
+            );
+        }
+        endpoint.security_mode = MessageSecurityMode::SignAndEncrypt.to_string();
+        assert_eq!(endpoint.validate("test", &auth.users), Ok(()));
+        assert_eq!(auth.user_token_policies(&endpoint).len(), 1);
+    }
+
+    #[test]
+    fn sample_endpoints_use_modern_token_policies_and_allow_anonymous_none(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let budget = ByteBudget::try_new(
+            ByteBudget::control_bytes()? + ContextOwned::DEFAULT_ALLOCATION_BYTES,
+        )?;
+        let sample = ServerBuilder::new_sample(budget);
+        let config = sample.config();
+        let auth = DefaultAuthenticator::new(config.user_tokens.clone());
+        assert_eq!(config.endpoints.len(), 7);
+        for (id, endpoint) in &config.endpoints {
+            assert_eq!(endpoint.validate(id, &auth.users), Ok(()));
+            let policy = endpoint.security_policy();
+            let expected = match policy {
+                SecurityPolicy::None => POLICY_ID_USER_PASS_NONE,
+                SecurityPolicy::Basic256Sha256 | SecurityPolicy::Aes128Sha256RsaOaep => {
+                    POLICY_ID_USER_PASS_RSA_OAEP
+                }
+                SecurityPolicy::Aes256Sha256RsaPss => POLICY_ID_USER_PASS_RSA_OAEP_SHA256,
+                _ => return Err(format!("unsupported sample endpoint {id}").into()),
+            };
+            assert_eq!(user_pass_security_policy_id(endpoint)?, expected);
+            assert_eq!(issued_token_security_policy(endpoint)?, expected);
+            let tokens = auth.user_token_policies(endpoint);
+            assert!(tokens
+                .iter()
+                .any(|token| token.token_type == UserTokenType::Anonymous));
+            assert!(tokens
+                .iter()
+                .any(|token| token.token_type == UserTokenType::UserName
+                    && token.policy_id.as_ref() == expected));
+            assert!(tokens
+                .iter()
+                .any(|token| token.token_type == UserTokenType::Certificate
+                    && token.security_policy_uri.as_ref()
+                        == SecurityPolicy::Basic256Sha256.to_uri()));
+        }
+        Ok(())
+    }
 
     /// Real username/certificate lookup preserves validation and creates only original-domain principals.
     #[tokio::test]

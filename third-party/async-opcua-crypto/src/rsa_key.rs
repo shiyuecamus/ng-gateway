@@ -70,10 +70,10 @@ impl RsaEncryptionAlgorithm {
     }
 }
 
-/// RSA signature profiles supported by the existing OPC UA security policies.
+/// RSA signature profiles recognized in OPC UA security policies.
 #[derive(Clone, Copy, Debug)]
 pub enum RsaSignatureAlgorithm {
-    /// Explicit legacy PKCS#1 v1.5 with SHA-1.
+    /// Deprecated PKCS#1 v1.5 with SHA-1, rejected for both signing and verification.
     Pkcs1Sha1,
     /// PKCS#1 v1.5 with SHA-256.
     Pkcs1Sha256,
@@ -86,13 +86,18 @@ struct PrivateMaterial {
     decrypting: PrivateDecryptingKey,
 }
 
-impl From<RsaKeyPair> for PrivateMaterial {
-    fn from(signing: RsaKeyPair) -> Self {
-        let decrypting = PrivateDecryptingKey::from(&signing);
-        Self {
+impl TryFrom<RsaKeyPair> for PrivateMaterial {
+    type Error = Error;
+
+    fn try_from(signing: RsaKeyPair) -> EncodingResult<Self> {
+        // AWS-LC exposes separate native keys. Its owned PKCS#8 buffer zeroizes on drop.
+        let encoded: Pkcs8V1Der<'static> = signing.as_der().map_err(|_| operation_failed())?;
+        let decrypting =
+            PrivateDecryptingKey::from_pkcs8(encoded.as_ref()).map_err(|_| operation_failed())?;
+        Ok(Self {
             signing,
             decrypting,
-        }
+        })
     }
 }
 
@@ -151,14 +156,14 @@ fn rsa_algorithm(algorithm: x509_cert::spki::AlgorithmIdentifierRef<'_>) -> Enco
     Ok(())
 }
 
-fn public_parts(modulus: &[u8], exponent: &[u8]) -> EncodingResult<bool> {
+fn validate_public_parts(modulus: &[u8], exponent: &[u8]) -> EncodingResult<()> {
     let first = modulus.first().ok_or_else(invalid_key)?;
     let bits = modulus
         .len()
         .checked_mul(8)
         .and_then(|bits| bits.checked_sub(first.leading_zeros() as usize))
         .ok_or_else(invalid_key)?;
-    if !(1024..=4096).contains(&bits) || exponent.len() > 5 {
+    if !(2048..=4096).contains(&bits) || exponent.len() > 5 {
         return Err(invalid_key());
     }
     let exponent = exponent
@@ -171,36 +176,37 @@ fn public_parts(modulus: &[u8], exponent: &[u8]) -> EncodingResult<bool> {
     if !(2..=(1u64 << 33) - 1).contains(&exponent) {
         return Err(invalid_key());
     }
-    Ok(bits < 2048)
+    Ok(())
 }
 
 impl PrivateKey {
-    /// Generate a key in the existing1024..=4096-bit policy range.
-    /// Historical nonstandard strengths use the explicit legacy provider API.
+    /// Generate an RSA key of 2048, 3072 or 4096 bits.
     pub fn generate(bits: u32, scope: DecodeScope) -> EncodingResult<Self> {
-        if !(1024..=4096).contains(&bits) {
-            return Err(invalid_key());
-        }
-        if !bits.is_multiple_of(128) {
-            return Err(Error::new(
-                StatusCode::BadNotSupported,
-                "AWS-LC key generation requires an exact multiple of128 bits",
-            ));
-        }
+        let size = match bits {
+            0..=2047 => {
+                return Err(Error::new(
+                    StatusCode::BadSecurityPolicyRejected,
+                    "RSA keys must be at least 2048 bits",
+                ))
+            }
+            2048 => KeySize::Rsa2048,
+            3072 => KeySize::Rsa3072,
+            4096 => KeySize::Rsa4096,
+            _ => {
+                return Err(Error::new(
+                    StatusCode::BadNotSupported,
+                    "RSA key generation supports 2048, 3072 or 4096 bits",
+                ))
+            }
+        };
         let material = SharedDecoded::build(scope, |scope| {
             // Reserve the concrete key record before entering bounded provider generation.
             scope.reserve_array::<PrivateMaterial>(1)?;
-            let signing = match bits {
-                2048 => RsaKeyPair::generate(KeySize::Rsa2048),
-                3072 => RsaKeyPair::generate(KeySize::Rsa3072),
-                4096 => RsaKeyPair::generate(KeySize::Rsa4096),
-                _ => RsaKeyPair::generate_legacy(bits),
-            }
-            .map_err(|_| operation_failed())?;
+            let signing = RsaKeyPair::generate(size).map_err(|_| operation_failed())?;
             // The provider creates this canonical DER; admit its real retained bytes before
             // publication. Its private allocation peaks are outside the data measure.
             scope.reserve_array::<u8>(signing.public_key().as_ref().len())?;
-            let material = PrivateMaterial::from(signing);
+            let material = PrivateMaterial::try_from(signing)?;
             if material.decrypting.key_size_bits() != bits as usize {
                 return Err(operation_failed());
             }
@@ -247,19 +253,22 @@ impl PrivateKey {
             _ => return Err(invalid_key()),
         };
         let key = pkcs1::RsaPrivateKey::from_der(pkcs1_bytes).map_err(|_| invalid_key())?;
-        let legacy = public_parts(key.modulus.as_bytes(), key.public_exponent.as_bytes())?;
+        validate_public_parts(key.modulus.as_bytes(), key.public_exponent.as_bytes())?;
         let material = SharedDecoded::build(scope, |scope| {
             scope.reserve_array::<PrivateMaterial>(1)?;
-            let signing = match (kind, legacy) {
-                (Kind::Pkcs8PrivateKey, true) => RsaKeyPair::from_legacy_pkcs8(bytes),
-                (Kind::Pkcs8PrivateKey, false) => RsaKeyPair::from_pkcs8(bytes),
-                (Kind::Pkcs1PrivateKey, true) => RsaKeyPair::from_legacy_der(bytes),
-                (Kind::Pkcs1PrivateKey, false) => RsaKeyPair::from_der(bytes),
+            let material = match kind {
+                Kind::Pkcs8PrivateKey => PrivateMaterial {
+                    signing: RsaKeyPair::from_pkcs8(bytes).map_err(|_| invalid_key())?,
+                    decrypting: PrivateDecryptingKey::from_pkcs8(bytes)
+                        .map_err(|_| invalid_key())?,
+                },
+                Kind::Pkcs1PrivateKey => PrivateMaterial::try_from(
+                    RsaKeyPair::from_der(bytes).map_err(|_| invalid_key())?,
+                )?,
                 _ => return Err(invalid_key()),
-            }
-            .map_err(|_| invalid_key())?;
-            scope.reserve_array::<u8>(signing.public_key().as_ref().len())?;
-            Ok(PrivateMaterial::from(signing))
+            };
+            scope.reserve_array::<u8>(material.signing.public_key().as_ref().len())?;
+            Ok(material)
         })?;
         Ok(Self { material })
     }
@@ -299,12 +308,17 @@ impl PrivateKey {
         data: &[u8],
         out: &mut [u8],
     ) -> EncodingResult<usize> {
-        let out = out.get_mut(..self.size()).ok_or_else(operation_failed)?;
         let encoding: &dyn signature::RsaEncoding = match algorithm {
-            RsaSignatureAlgorithm::Pkcs1Sha1 => &signature::RSA_PKCS1_SHA1_FOR_LEGACY_USE_ONLY,
+            RsaSignatureAlgorithm::Pkcs1Sha1 => {
+                return Err(Error::new(
+                    StatusCode::BadSecurityPolicyRejected,
+                    "RSA PKCS#1 SHA-1 signing is deprecated",
+                ))
+            }
             RsaSignatureAlgorithm::Pkcs1Sha256 => &signature::RSA_PKCS1_SHA256,
             RsaSignatureAlgorithm::PssSha256 => &signature::RSA_PSS_SHA256,
         };
+        let out = out.get_mut(..self.size()).ok_or_else(operation_failed)?;
         self.material
             .signing
             .sign(encoding, &SystemRandom::new(), data, out)
@@ -372,15 +386,10 @@ impl PublicKey {
         rsa_algorithm(info.algorithm)?;
         let pkcs1 = info.subject_public_key.as_bytes().ok_or_else(invalid_key)?;
         let parts = pkcs1::RsaPublicKey::from_der(pkcs1).map_err(|_| invalid_key())?;
-        let legacy = public_parts(parts.modulus.as_bytes(), parts.public_exponent.as_bytes())?;
+        validate_public_parts(parts.modulus.as_bytes(), parts.public_exponent.as_bytes())?;
         let material = SharedDecoded::build(scope, |scope| {
             scope.reserve_array::<PublicMaterial>(1)?;
-            let encrypting = if legacy {
-                PublicEncryptingKey::from_legacy_der(encoded)
-            } else {
-                PublicEncryptingKey::from_der(encoded)
-            }
-            .map_err(|_| invalid_key())?;
+            let encrypting = PublicEncryptingKey::from_der(encoded).map_err(|_| invalid_key())?;
             let mut bytes = scope.vector::<u8>(pkcs1.len())?;
             bytes.extend_from_slice(pkcs1);
             Ok(PublicMaterial {
@@ -401,15 +410,11 @@ impl PublicKey {
         self.material.encrypting.key_size_bits()
     }
 
-    /// Verify a supported profile with the original key-size policy.
+    /// Verify a SHA-256 signature. Deprecated SHA-1 signatures always fail.
     pub fn verify(&self, algorithm: RsaSignatureAlgorithm, data: &[u8], signature: &[u8]) -> bool {
         let parameters = match algorithm {
-            RsaSignatureAlgorithm::Pkcs1Sha1 => {
-                &signature::RSA_PKCS1_1024_8192_SHA1_FOR_LEGACY_USE_ONLY
-            }
-            RsaSignatureAlgorithm::Pkcs1Sha256 => {
-                &signature::RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY
-            }
+            RsaSignatureAlgorithm::Pkcs1Sha1 => return false,
+            RsaSignatureAlgorithm::Pkcs1Sha256 => &signature::RSA_PKCS1_2048_8192_SHA256,
             RsaSignatureAlgorithm::PssSha256 => &signature::RSA_PSS_2048_8192_SHA256,
         };
         signature::UnparsedPublicKey::new(parameters, &self.material.pkcs1)

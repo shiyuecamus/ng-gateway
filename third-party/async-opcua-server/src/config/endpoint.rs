@@ -6,7 +6,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use opcua_crypto::SecurityPolicy;
-use opcua_types::MessageSecurityMode;
+use opcua_types::{Error, MessageSecurityMode, UserTokenType};
 
 use super::server::{ServerUserToken, ANONYMOUS_USER_TOKEN_ID};
 
@@ -86,9 +86,7 @@ impl ServerEndpoint {
     /// Recommends a security level for the supplied security policy
     fn security_level(security_policy: SecurityPolicy, security_mode: MessageSecurityMode) -> u8 {
         let security_level = match security_policy {
-            SecurityPolicy::Basic128Rsa15 => 1,
             SecurityPolicy::Aes128Sha256RsaOaep => 2,
-            SecurityPolicy::Basic256 => 3,
             SecurityPolicy::Basic256Sha256 => 4,
             SecurityPolicy::Aes256Sha256RsaPss => 5,
             _ => 0,
@@ -109,78 +107,6 @@ impl ServerEndpoint {
             path,
             SecurityPolicy::None,
             MessageSecurityMode::None,
-            user_token_ids,
-        )
-    }
-
-    #[deprecated]
-    /// Create a new server endpoint with Basic128 signature.
-    ///
-    /// # Warning
-    ///
-    /// This security mode is deprecated in the OPC-UA standard for being insecure.
-    pub fn new_basic128rsa15_sign<T>(path: T, user_token_ids: &[String]) -> Self
-    where
-        T: Into<String>,
-    {
-        Self::new(
-            path,
-            SecurityPolicy::Basic128Rsa15,
-            MessageSecurityMode::Sign,
-            user_token_ids,
-        )
-    }
-
-    #[deprecated]
-    /// Create a new server endpoint with Basic128 encryption.
-    ///
-    /// # Warning
-    ///
-    /// This security mode is deprecated in the OPC-UA standard for being insecure.
-    pub fn new_basic128rsa15_sign_encrypt<T>(path: T, user_token_ids: &[String]) -> Self
-    where
-        T: Into<String>,
-    {
-        Self::new(
-            path,
-            SecurityPolicy::Basic128Rsa15,
-            MessageSecurityMode::SignAndEncrypt,
-            user_token_ids,
-        )
-    }
-
-    #[deprecated]
-    /// Create a new server endpoint with Basic256 signature.
-    ///
-    /// # Warning
-    ///
-    /// This security mode is deprecated in the OPC-UA standard for being insecure.
-    pub fn new_basic256_sign<T>(path: T, user_token_ids: &[String]) -> Self
-    where
-        T: Into<String>,
-    {
-        Self::new(
-            path,
-            SecurityPolicy::Basic256,
-            MessageSecurityMode::Sign,
-            user_token_ids,
-        )
-    }
-
-    #[deprecated]
-    /// Create a new server endpoint with Basic256 encryption.
-    ///
-    /// # Warning
-    ///
-    /// This security mode is deprecated in the OPC-UA standard for being insecure.
-    pub fn new_basic256_sign_encrypt<T>(path: T, user_token_ids: &[String]) -> Self
-    where
-        T: Into<String>,
-    {
-        Self::new(
-            path,
-            SecurityPolicy::Basic256,
-            MessageSecurityMode::SignAndEncrypt,
             user_token_ids,
         )
     }
@@ -291,31 +217,19 @@ impl ServerEndpoint {
             }
         }
 
-        if let Some(ref password_security_policy) = self.password_security_policy {
-            let password_security_policy =
-                SecurityPolicy::from_str(password_security_policy).unwrap();
-            if password_security_policy == SecurityPolicy::Unknown {
-                errors.push(format!("Endpoint {id} is invalid. Password security policy \"{password_security_policy}\" is invalid. Valid values are None, Basic128Rsa15, Basic256, Basic256Sha256"));
+        let security_policy = self.security_policy();
+        let security_mode = self.message_security_mode();
+        if let Err(status) = security_policy.ensure_mode(security_mode) {
+            errors.push(format!(
+                "Endpoint {id} has incompatible security policy '{}' and mode '{}': {status:?}",
+                self.security_policy, self.security_mode
+            ));
+        } else if let Some(password_policy) = &self.password_security_policy {
+            if let Err(error) = self.resolve_password_policy(UserTokenType::UserName) {
+                errors.push(format!(
+                    "Endpoint {id} has incompatible password security policy '{password_policy}': {error}"
+                ));
             }
-        }
-
-        // Validate the security policy and mode
-        let security_policy = SecurityPolicy::from_str(&self.security_policy).unwrap();
-        let security_mode = MessageSecurityMode::from(self.security_mode.as_ref());
-        if security_policy == SecurityPolicy::Unknown {
-            errors.push(format!("Endpoint {} is invalid. Security policy \"{}\" is invalid. Valid values are None, Basic128Rsa15, Basic256, Basic256Sha256, Aes128Sha256RsaOaep, Aes256Sha256RsaPss,", id, self.security_policy));
-        } else if security_mode == MessageSecurityMode::Invalid {
-            errors.push(format!("Endpoint {} is invalid. Security mode \"{}\" is invalid. Valid values are None, Sign, SignAndEncrypt", id, self.security_mode));
-        } else if (security_policy == SecurityPolicy::None
-            && security_mode != MessageSecurityMode::None)
-            || (security_policy != SecurityPolicy::None
-                && security_mode == MessageSecurityMode::None)
-        {
-            errors.push(format!("Endpoint {id} is invalid. Security policy and security mode must both contain None or neither of them should (1)."));
-        } else if security_policy != SecurityPolicy::None
-            && security_mode == MessageSecurityMode::None
-        {
-            errors.push(format!("Endpoint {id} is invalid. Security policy and security mode must both contain None or neither of them should (2)."));
         }
 
         if errors.is_empty() {
@@ -327,7 +241,7 @@ impl ServerEndpoint {
 
     /// Get the security policy of this endpoint.
     pub fn security_policy(&self) -> SecurityPolicy {
-        SecurityPolicy::from_str(&self.security_policy).unwrap()
+        SecurityPolicy::from_str(&self.security_policy).unwrap_or(SecurityPolicy::Unknown)
     }
 
     /// Get the message security mode of this endpoint.
@@ -343,17 +257,22 @@ impl ServerEndpoint {
     /// Returns the effective password security policy for the endpoint. This is the explicitly set password
     /// security policy, or just the regular security policy.
     pub fn password_security_policy(&self) -> SecurityPolicy {
-        let mut password_security_policy = self.security_policy();
-        if let Some(ref security_policy) = self.password_security_policy {
-            match SecurityPolicy::from_str(security_policy).unwrap() {
-                SecurityPolicy::Unknown => {
-                    panic!("Password security policy {security_policy} is unrecognized");
-                }
-                security_policy => {
-                    password_security_policy = security_policy;
-                }
-            }
+        match &self.password_security_policy {
+            Some(policy) => SecurityPolicy::from_str(policy).unwrap_or(SecurityPolicy::Unknown),
+            None => self.security_policy(),
         }
-        password_security_policy
+    }
+
+    /// Resolve the configured policy for the default username or issued-token policy ID.
+    pub(crate) fn resolve_password_policy(
+        &self,
+        kind: UserTokenType,
+    ) -> Result<SecurityPolicy, Error> {
+        let uri = match &self.password_security_policy {
+            Some(_) => self.password_security_policy().to_uri(),
+            None => "",
+        };
+        self.security_policy()
+            .resolve_user_token(self.message_security_mode(), kind, uri)
     }
 }

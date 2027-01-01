@@ -126,42 +126,6 @@ impl ServerBuilder {
                 ),
             )
             .add_endpoint(
-                "basic128rsa15_sign",
-                (
-                    endpoint_path,
-                    SecurityPolicy::Basic128Rsa15,
-                    MessageSecurityMode::Sign,
-                    &user_token_ids as &[&str],
-                ),
-            )
-            .add_endpoint(
-                "basic128rsa15_sign_encrypt",
-                (
-                    endpoint_path,
-                    SecurityPolicy::Basic128Rsa15,
-                    MessageSecurityMode::SignAndEncrypt,
-                    &user_token_ids as &[&str],
-                ),
-            )
-            .add_endpoint(
-                "basic256_sign",
-                (
-                    endpoint_path,
-                    SecurityPolicy::Basic256,
-                    MessageSecurityMode::Sign,
-                    &user_token_ids as &[&str],
-                ),
-            )
-            .add_endpoint(
-                "basic256_sign_encrypt",
-                (
-                    endpoint_path,
-                    SecurityPolicy::Basic256,
-                    MessageSecurityMode::SignAndEncrypt,
-                    &user_token_ids as &[&str],
-                ),
-            )
-            .add_endpoint(
                 "basic256sha256_sign",
                 (
                     endpoint_path,

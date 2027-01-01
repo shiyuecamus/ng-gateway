@@ -1,16 +1,13 @@
 //! Bounded trust material and vetted certificate-path verification for one original store.
 
 use super::{CertificateStore, X509};
-use aws_lc_rs::signature;
 use der::{
     asn1::{AnyRef, BitStringRef, ObjectIdentifier, OctetStringRef},
     Decode, Encode, Reader, Sequence, SliceReader, Tag, TagNumber, Tagged,
 };
 use ng_gateway_pki::pem::{Document, Limits, Role};
 use opcua_types::{admission::DecodeScope, EncodingResult, Error, StatusCode};
-use rustls_pki_types::{
-    AlgorithmIdentifier, CertificateDer, InvalidSignature, SignatureVerificationAlgorithm, UnixTime,
-};
+use rustls_pki_types::{CertificateDer, UnixTime};
 use sha1::{Digest, Sha1};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
@@ -360,38 +357,8 @@ fn self_issued(bytes: &[u8]) -> EncodingResult<bool> {
     Ok(issuer == subject)
 }
 
-/// Explicit low-level legacy profiles retain their existing RSA key range.
-/// Shipping adapters separately reject deprecated policy selection.
-#[derive(Debug)]
-struct LegacySha256;
-
-impl SignatureVerificationAlgorithm for LegacySha256 {
-    fn verify_signature(
-        &self,
-        public_key: &[u8],
-        message: &[u8],
-        signature: &[u8],
-    ) -> Result<(), InvalidSignature> {
-        signature::UnparsedPublicKey::new(
-            &signature::RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY,
-            public_key,
-        )
-        .verify(message, signature)
-        .map_err(|_| InvalidSignature)
-    }
-    fn public_key_alg_id(&self) -> AlgorithmIdentifier {
-        webpki::aws_lc_rs::RSA_PKCS1_2048_8192_SHA256.public_key_alg_id()
-    }
-    fn signature_alg_id(&self) -> AlgorithmIdentifier {
-        webpki::aws_lc_rs::RSA_PKCS1_2048_8192_SHA256.signature_alg_id()
-    }
-}
-
 /// Even a configured trust anchor must possess a valid self-signature.
-fn verify_root(
-    bytes: &[u8],
-    algorithms: &[&dyn SignatureVerificationAlgorithm],
-) -> EncodingResult<()> {
+fn verify_root(bytes: &[u8]) -> EncodingResult<()> {
     let outer = AnyRef::from_der(bytes).map_err(|_| invalid())?;
     let cert = SignedCertificate::from_der(bytes).map_err(|_| invalid())?;
     let tbs_len: u32 = cert.tbs.encoded_len().map_err(|_| invalid())?.into();
@@ -399,7 +366,7 @@ fn verify_root(
     let signature = cert.signature.as_bytes().ok_or_else(invalid)?;
     let der = CertificateDer::from(bytes);
     let entity = EndEntityCert::try_from(&der).map_err(path_error)?;
-    if algorithms.iter().any(|algorithm| {
+    if webpki::ALL_VERIFICATION_ALGS.iter().any(|algorithm| {
         algorithm.signature_alg_id().as_ref() == cert.algorithm.value()
             && entity
                 .verify_signature(*algorithm, signed, signature)
@@ -619,18 +586,6 @@ pub(super) fn validate(
     }
     let mut crl_refs = scope.vector::<&CertRevocationList<'_>>(crls.len())?;
     crl_refs.extend(crls.iter());
-    let mut algorithms = scope
-        .vector::<&dyn SignatureVerificationAlgorithm>(webpki::ALL_VERIFICATION_ALGS.len() + 1)?;
-    let legacy = LegacySha256;
-    if matches!(
-        policy,
-        crate::SecurityPolicy::Basic128Rsa15 | crate::SecurityPolicy::Basic256
-    ) {
-        algorithms.push(&legacy);
-    }
-    // A matching algorithm's verification failure is terminal in webpki. The
-    // explicitly selected legacy key range must precede the modern RSA range.
-    algorithms.extend_from_slice(webpki::ALL_VERIFICATION_ALGS);
     let mut intermediate = scope.vector::<CertificateDer<'_>>(certificates.len())?;
     for item in &certificates {
         if item.bytes.as_slice() != peer && !self_issued(&item.bytes)? {
@@ -665,7 +620,7 @@ pub(super) fn validate(
                 continue;
             }
         }
-        verify_root(&root.bytes, &algorithms)?;
+        verify_root(&root.bytes)?;
         root_policy(&root.bytes, root.bytes.as_slice() == peer)?;
         let root_der = CertificateDer::from(root.bytes.as_slice());
         let anchors = [anchor_from_trusted_cert(&root_der).map_err(path_error)?];
@@ -687,7 +642,7 @@ pub(super) fn validate(
             )
         };
         match entity.verify_for_usage(
-            &algorithms,
+            webpki::ALL_VERIFICATION_ALGS,
             &anchors,
             &intermediate,
             UnixTime::now(),

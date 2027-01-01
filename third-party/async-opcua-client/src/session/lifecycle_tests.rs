@@ -112,7 +112,7 @@ impl Fixture {
             retired: Arc::new(AtomicUsize::new(0)),
             fail_immediately,
         };
-        let endpoint = connector.default_endpoint(&budget)?;
+        let endpoint = client.anonymous_session_endpoint("opc.tcp://127.0.0.1:4840/")?;
         let (session, event_loop) = client
             .session_builder()
             .with_connector(connector.clone())

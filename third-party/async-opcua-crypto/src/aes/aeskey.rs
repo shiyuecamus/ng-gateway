@@ -17,6 +17,15 @@ type Aes128CbcDec = cbc::Decryptor<aes::Aes128>;
 type Aes256CbcEnc = cbc::Encryptor<aes::Aes256>;
 type Aes256CbcDec = cbc::Decryptor<aes::Aes256>;
 
+// The mode owns its IV and the cipher owns its expanded key independently of AesKey.
+const _: () = {
+    const fn require_erasure<T: zeroize::ZeroizeOnDrop>() {}
+    require_erasure::<Aes128CbcEnc>();
+    require_erasure::<Aes128CbcDec>();
+    require_erasure::<Aes256CbcEnc>();
+    require_erasure::<Aes256CbcDec>();
+};
+
 type EncryptResult = Result<usize, Error>;
 
 /// Supported AES key bytes are inline and erased when their owner retires.

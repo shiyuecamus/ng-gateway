@@ -51,10 +51,6 @@ fn make_test_cert(key_size: u32) -> (X509, PrivateKey) {
     cert.unwrap()
 }
 
-fn make_test_cert_1024() -> (X509, PrivateKey) {
-    make_test_cert(1024)
-}
-
 pub(crate) fn make_test_cert_2048() -> (X509, PrivateKey) {
     make_test_cert(2048)
 }

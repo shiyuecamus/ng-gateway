@@ -125,15 +125,13 @@ impl Server {
                 allocation_budget.clone(),
             );
 
-        if server_certificate.is_none() || server_pkey.is_none() {
-            if config
+        if (server_certificate.is_none() || server_pkey.is_none())
+            && config
                 .endpoints
                 .values()
                 .any(|endpoint| endpoint.message_security_mode() != MessageSecurityMode::None)
-            {
-                return Err("Secure server endpoints require a readable matching application certificate and private key".into());
-            }
-            info!("Server has no application identity; only no-security endpoints are configured");
+        {
+            return Err("Secure server endpoints require a readable matching application certificate and private key".into());
         }
         if builder.expected_certificate_sha256.is_some_and(|expected| {
             !server_certificate
@@ -199,6 +197,15 @@ impl Server {
             },
         };
 
+        for (id, endpoint) in &config.endpoints {
+            info.advertised_user_token_policies(endpoint)
+                .map_err(|error| {
+                    format!("Invalid user token policies for endpoint {id}: {error}")
+                })?;
+        }
+        if info.server_certificate.is_none() {
+            info!("Server has no application identity; only no-security endpoints are configured");
+        }
         let info = Arc::new(info);
         let subscriptions = Arc::new(SubscriptionCache::new(
             config.limits.subscriptions,

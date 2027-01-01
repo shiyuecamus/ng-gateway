@@ -6,7 +6,7 @@ use ng_gateway_runtime::admission::ByteBudget;
 use opcua_crypto::rsa_key::PrivateKey;
 use opcua_crypto::secret::SecretBytes;
 use opcua_crypto::{CertificateStore, X509};
-use opcua_types::{admission::DecodeScope, Error, StatusCode};
+use opcua_types::{admission::DecodeScope, Error, StatusCode, UserTokenType};
 
 #[async_trait]
 /// Source for an issued token. Since each re-authentication when using
@@ -113,6 +113,15 @@ impl std::fmt::Debug for IdentityToken {
 }
 
 impl IdentityToken {
+    pub(crate) fn token_type(&self) -> UserTokenType {
+        match self {
+            Self::Anonymous => UserTokenType::Anonymous,
+            Self::UserName(_, _) => UserTokenType::UserName,
+            Self::X509(_, _) => UserTokenType::Certificate,
+            Self::IssuedToken(_) => UserTokenType::IssuedToken,
+        }
+    }
+
     /// Create a new anonymous identity token.
     pub fn new_anonymous() -> Self {
         IdentityToken::Anonymous

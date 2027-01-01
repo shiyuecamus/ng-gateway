@@ -1,14 +1,13 @@
 use ng_gateway_runtime::admission::ByteBudget;
 use opcua_types::admission::shared::SharedDecoded;
 use opcua_types::admission::Decoded;
-use std::{net::SocketAddr, str::FromStr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc};
 
 use opcua_core::{comms::url::is_opc_ua_binary_url, sync::RwLock};
 use opcua_crypto::{CertificateStore, SecurityPolicy};
 use opcua_types::namespaces::NamespaceMap;
 use opcua_types::{
     ContextOwned, EndpointDescription, Error, MessageSecurityMode, StatusCode, TypeLoader,
-    UserTokenType,
 };
 use tokio::net::TcpListener;
 
@@ -175,7 +174,7 @@ impl<'a, T, C> SessionBuilder<'a, T, (), C> {
 }
 
 impl<'a, T, R, C> SessionBuilder<'a, T, R, C> {
-    /// Set the user identity token to use.
+    /// Set the identity before choosing among advertised endpoints so incompatible candidates are skipped.
     pub fn user_identity_token(mut self, identity_token: IdentityToken) -> Self {
         self.inner.user_identity_token = identity_token;
         self
@@ -187,30 +186,6 @@ impl<'a, T, R, C> SessionBuilder<'a, T, R, C> {
     pub fn type_loader(mut self, type_loader: Arc<dyn TypeLoader>) -> Self {
         self.inner.type_loaders.push(type_loader);
         self
-    }
-
-    fn endpoint_supports_token(&self, endpoint: &EndpointDescription) -> bool {
-        match &self.inner.user_identity_token {
-            IdentityToken::Anonymous => {
-                endpoint.user_identity_tokens.is_none()
-                    || endpoint
-                        .user_identity_tokens
-                        .as_ref()
-                        .is_some_and(|e| e.iter().any(|p| p.token_type == UserTokenType::Anonymous))
-            }
-            IdentityToken::UserName(_, _) => endpoint
-                .user_identity_tokens
-                .as_ref()
-                .is_some_and(|e| e.iter().any(|p| p.token_type == UserTokenType::UserName)),
-            IdentityToken::X509(_, _) => endpoint
-                .user_identity_tokens
-                .as_ref()
-                .is_some_and(|e| e.iter().any(|p| p.token_type == UserTokenType::Certificate)),
-            IdentityToken::IssuedToken(_) => endpoint
-                .user_identity_tokens
-                .as_ref()
-                .is_some_and(|e| e.iter().any(|p| p.token_type == UserTokenType::IssuedToken)),
-        }
     }
 
     /// Set the connection source to use. This is used to create the transport
@@ -236,30 +211,33 @@ impl<'a, C> SessionBuilder<'a, (), Decoded<Vec<EndpointDescription>>, C> {
         endpoint: impl Into<EndpointDescription>,
     ) -> Result<SessionBuilder<'a, Decoded<EndpointDescription>, (), C>, Error> {
         let endpoint = endpoint.into();
-
-        let security_policy = SecurityPolicy::from_str(endpoint.security_policy_uri.as_ref())
-            .map_err(|_| {
-                Error::new(
-                    StatusCode::BadSecurityPolicyRejected,
-                    format!(
-                        "Invalid security policy: {}",
-                        endpoint.security_policy_uri.as_ref()
-                    ),
-                )
-            })?;
-        let server_endpoint = Client::find_matching_endpoint(
-            &self.endpoints,
+        let security_policy = Client::endpoint_security_policy(&endpoint)?;
+        self.select_session_endpoint(
             endpoint.endpoint_url.as_ref(),
             security_policy,
             endpoint.security_mode,
         )
-        .ok_or(Error::new(
-            StatusCode::BadTcpEndpointUrlInvalid,
-            format!(
-                "Cannot find matching endpoint for {}",
-                endpoint.endpoint_url.as_ref()
-            ),
-        ))?;
+    }
+
+    fn select_session_endpoint(
+        self,
+        url: &str,
+        security_policy: SecurityPolicy,
+        security_mode: MessageSecurityMode,
+    ) -> Result<SessionBuilder<'a, Decoded<EndpointDescription>, (), C>, Error> {
+        let server_endpoint = Client::find_matching_endpoint_for(
+            &self.endpoints,
+            url,
+            security_policy,
+            security_mode,
+            Some(self.inner.user_identity_token.token_type()),
+        )
+        .ok_or_else(|| {
+            Error::new(
+                StatusCode::BadTcpEndpointUrlInvalid,
+                format!("Cannot find a matching endpoint and identity for {url}"),
+            )
+        })?;
 
         Ok(SessionBuilder {
             inner: self.inner,
@@ -273,37 +251,16 @@ impl<'a, C> SessionBuilder<'a, (), Decoded<Vec<EndpointDescription>>, C> {
     /// Connect to the configured default endpoint, this will use the user identity token configured in the
     /// default endpoint.
     pub fn connect_to_default_endpoint(
-        mut self,
+        self,
     ) -> Result<SessionBuilder<'a, Decoded<EndpointDescription>, (), C>, Error> {
-        let default_endpoint_id = self.config.default_endpoint.clone();
-        let endpoint = if default_endpoint_id.is_empty() {
+        if self.config.default_endpoint.is_empty() {
             return Err(Error::new(
                 StatusCode::BadConfigurationError,
                 "No default endpoint has been specified",
             ));
-        } else if let Some(endpoint) = self.config.endpoints.get(&default_endpoint_id) {
-            endpoint.clone()
-        } else {
-            return Err(Error::new(
-                StatusCode::BadInvalidArgument,
-                format!("Cannot find default endpoint with id {default_endpoint_id}"),
-            ));
-        };
-        let user_identity_token = self.config.client_identity_token(
-            &endpoint.user_token_id,
-            opcua_types::admission::DecodeScope::new(&self.inner.allocation_budget),
-        )?;
-        let endpoint = self
-            .config
-            .endpoint_description_for_client_endpoint(&endpoint, &self.endpoints)?;
-        self.inner.user_identity_token = user_identity_token;
-        Ok(SessionBuilder {
-            inner: self.inner,
-            endpoint: self.endpoints.map(|_| endpoint),
-            config: self.config,
-            endpoints: (),
-            connection_source: self.connection_source,
-        })
+        }
+        let id = &self.config.default_endpoint;
+        self.connect_to_endpoint_id(id)
     }
 
     /// Connect to the configured endpoint with the given id, this will use the user identity token configured in the
@@ -319,22 +276,12 @@ impl<'a, C> SessionBuilder<'a, (), Decoded<Vec<EndpointDescription>>, C> {
                 format!("Cannot find endpoint with id {endpoint_id}"),
             )
         })?;
-        let user_identity_token = self.config.client_identity_token(
+        let (policy, mode) = endpoint.security_settings()?;
+        self.inner.user_identity_token = self.config.client_identity_token(
             &endpoint.user_token_id,
             opcua_types::admission::DecodeScope::new(&self.inner.allocation_budget),
         )?;
-
-        let endpoint = self
-            .config
-            .endpoint_description_for_client_endpoint(endpoint, &self.endpoints)?;
-        self.inner.user_identity_token = user_identity_token;
-        Ok(SessionBuilder {
-            inner: self.inner,
-            endpoint: self.endpoints.map(|_| endpoint),
-            config: self.config,
-            endpoints: (),
-            connection_source: self.connection_source,
-        })
+        self.select_session_endpoint(&endpoint.url, policy, mode)
     }
 
     /// Attempt to pick the "best" endpoint. If `secure` is `false` this means
@@ -345,17 +292,17 @@ impl<'a, C> SessionBuilder<'a, (), Decoded<Vec<EndpointDescription>>, C> {
         self,
         secure: bool,
     ) -> Result<SessionBuilder<'a, Decoded<EndpointDescription>, (), C>, Error> {
+        let token_type = self.inner.user_identity_token.token_type();
+        let mut candidates = self.endpoints.iter().enumerate().filter(|(_, endpoint)| {
+            (endpoint.security_mode != MessageSecurityMode::None) == secure
+                && Client::find_supported_token_policy(endpoint, token_type).is_some()
+        });
         let endpoint = if secure {
-            self.endpoints
-                .iter()
-                .filter(|e| self.endpoint_supports_token(e))
-                .max_by(|a, b| a.security_level.cmp(&b.security_level))
+            candidates.max_by_key(|(_, e)| e.security_level)
         } else {
-            self.endpoints.iter().find(|e| {
-                e.security_mode == MessageSecurityMode::None && self.endpoint_supports_token(e)
-            })
+            candidates.next()
         };
-        let Some(endpoint) = endpoint else {
+        let Some((selected, _)) = endpoint else {
             return Err(Error::new(
                 StatusCode::BadInvalidArgument,
                 "No suitable endpoint found",
@@ -363,20 +310,9 @@ impl<'a, C> SessionBuilder<'a, (), Decoded<Vec<EndpointDescription>>, C> {
         };
         Ok(SessionBuilder {
             inner: self.inner,
-            endpoint: {
-                let selected = self
-                    .endpoints
-                    .iter()
-                    .position(|candidate| std::ptr::eq(candidate, endpoint))
-                    .ok_or_else(|| {
-                        Error::new(
-                            StatusCode::BadUnexpectedError,
-                            "Selected endpoint is absent",
-                        )
-                    })?;
-                self.endpoints
-                    .map(|mut endpoints| endpoints.swap_remove(selected))
-            },
+            endpoint: self
+                .endpoints
+                .map(|mut endpoints| endpoints.swap_remove(selected)),
             config: self.config,
             endpoints: (),
             connection_source: self.connection_source,
@@ -391,6 +327,7 @@ impl<'a, R, C> SessionBuilder<'a, (), R, C> {
         self,
         endpoint: Decoded<EndpointDescription>,
     ) -> Result<SessionBuilder<'a, Decoded<EndpointDescription>, R, C>, Error> {
+        Client::endpoint_security_policy(&endpoint)?;
         if !is_opc_ua_binary_url(endpoint.endpoint_url.as_ref()) {
             return Err(Error::new(
                 StatusCode::BadTcpEndpointUrlInvalid,
@@ -428,6 +365,15 @@ where
             &self.inner.allocation_budget,
         ) {
             return Err(StatusCode::BadInvalidArgument.into());
+        }
+        // Direct endpoints and late identity overrides did not participate in discovery filtering.
+        if Client::find_supported_token_policy(
+            &self.endpoint,
+            self.inner.user_identity_token.token_type(),
+        )
+        .is_none()
+        {
+            return Err(StatusCode::BadSecurityPolicyRejected.into());
         }
         let ctx = self.make_encoding_context();
         let endpoint = SharedDecoded::from(self.endpoint);
@@ -517,9 +463,167 @@ where
 #[cfg(test)]
 mod shared_session_factory_tests {
     use super::*;
-    use crate::{lifecycle::SessionLifecycle, ClientBuilder};
+    use crate::{lifecycle::SessionLifecycle, ClientBuilder, ClientEndpoint, ClientUserToken};
     use opcua_core::config::Config;
     use opcua_types::admission::{cloning::AdmittedClone, DecodeScope};
+    use opcua_types::{RegisteredServer, UserTokenPolicy, UserTokenType};
+
+    #[test]
+    fn retired_endpoint_cannot_be_selected_directly_or_by_security_level() -> anyhow::Result<()> {
+        let (client, _channel, _connector, _directory, budget) = fixture()?;
+        let url = "opc.tcp://127.0.0.1:4840/";
+        for policy in [SecurityPolicy::Basic128Rsa15, SecurityPolicy::Basic256] {
+            for mode in [
+                MessageSecurityMode::Sign,
+                MessageSecurityMode::SignAndEncrypt,
+            ] {
+                let mut retired = EndpointDescription::from((
+                    url,
+                    policy.to_uri(),
+                    mode,
+                    UserTokenPolicy::anonymous(),
+                ));
+                retired.security_level = u8::MAX;
+                assert!(!client.is_supported_endpoint(&retired));
+                assert!(Client::find_matching_endpoint(
+                    std::slice::from_ref(&retired),
+                    url,
+                    policy,
+                    mode
+                )
+                .is_none());
+                let direct =
+                    client
+                        .session_builder()
+                        .connect_to_endpoint_directly(Decoded::cloned(
+                            &retired,
+                            DecodeScope::new(&budget),
+                        )?);
+                assert_eq!(
+                    direct.err().map(|e| e.status()),
+                    Some(StatusCode::BadSecurityPolicyRejected)
+                );
+                let none = EndpointDescription::from((
+                    url,
+                    SecurityPolicy::None.to_uri(),
+                    MessageSecurityMode::None,
+                    UserTokenPolicy::anonymous(),
+                ));
+                let mut endpoints = vec![retired, none.clone()];
+                let candidates = Decoded::cloned(&endpoints, DecodeScope::new(&budget))?;
+                assert_eq!(
+                    client
+                        .session_builder()
+                        .with_endpoints(candidates)
+                        .connect_to_best_endpoint(true)
+                        .err()
+                        .map(|e| e.status()),
+                    Some(StatusCode::BadInvalidArgument)
+                );
+                let explicit = client
+                    .session_builder()
+                    .with_endpoints(Decoded::cloned(&endpoints, DecodeScope::new(&budget))?)
+                    .connect_to_best_endpoint(false)?;
+                assert_eq!(explicit.endpoint.as_ref(), &none);
+                let modern = SecurityPolicy::Aes256Sha256RsaPss;
+                let mut missing = EndpointDescription::from((url, modern.to_uri(), mode));
+                missing.security_level = u8::MAX;
+                endpoints.push(missing);
+                let eligible = EndpointDescription::from((
+                    url,
+                    modern.to_uri(),
+                    mode,
+                    UserTokenPolicy::anonymous(),
+                ));
+                endpoints.push(eligible.clone());
+                let candidates = Decoded::cloned(&endpoints, DecodeScope::new(&budget))?;
+                let selected = client
+                    .session_builder()
+                    .with_endpoints(candidates)
+                    .connect_to_best_endpoint(true)?;
+                assert_eq!(selected.endpoint.as_ref(), &eligible);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn session_selection_checks_the_requested_identity_before_committing_a_match(
+    ) -> anyhow::Result<()> {
+        let (mut client, _channel, _connector, _directory, budget) = fixture()?;
+        let url = "opc.tcp://127.0.0.1:4840/";
+        let policy = SecurityPolicy::Basic256Sha256;
+        let mode = MessageSecurityMode::Sign;
+        let token = |id: &str, uri: &str| UserTokenPolicy {
+            token_type: UserTokenType::UserName,
+            policy_id: id.into(),
+            security_policy_uri: uri.into(),
+            ..Default::default()
+        };
+        let incompatible = EndpointDescription::from((
+            url,
+            policy.to_uri(),
+            mode,
+            vec![
+                UserTokenPolicy::anonymous(),
+                token("deprecated", SecurityPolicy::Basic256.to_uri()),
+                token("invalid", SecurityPolicy::None.to_uri()),
+            ],
+        ));
+        let supported = EndpointDescription::from((url, policy.to_uri(), mode, token("valid", "")));
+        let endpoints = vec![incompatible.clone(), supported.clone()];
+        let candidates = || Decoded::cloned(&endpoints, DecodeScope::new(&budget));
+
+        let mut configured = ClientEndpoint::new(url);
+        configured.security_mode = mode.into();
+        configured.security_policy = policy.to_str().into();
+        configured.user_token_id = "user".into();
+        client
+            .config
+            .user_tokens
+            .insert("user".into(), ClientUserToken::user_pass("tester", ""));
+        client.config.endpoints.insert("target".into(), configured);
+        client.config.default_endpoint = "target".into();
+        let selected = client
+            .session_builder()
+            .with_endpoints(candidates()?)
+            .connect_to_default_endpoint()?;
+        assert_eq!(selected.endpoint.as_ref(), &supported);
+
+        let identity = IdentityToken::UserName("tester".into(), "".into());
+        let selected = client
+            .session_builder()
+            .user_identity_token(identity.clone())
+            .with_endpoints(candidates()?)
+            .connect_to_matching_endpoint((url, policy.to_str(), mode))?;
+        assert_eq!(selected.endpoint.as_ref(), &supported);
+        let direct = client.connect_to_endpoint_directly(incompatible, identity);
+        assert_eq!(
+            direct.err().map(|e| e.status()),
+            Some(StatusCode::BadSecurityPolicyRejected)
+        );
+        let missing = client.connect_to_endpoint_directly(url, IdentityToken::Anonymous);
+        assert_eq!(
+            missing.err().map(|e| e.status()),
+            Some(StatusCode::BadSecurityPolicyRejected)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn registration_rejects_an_unsecured_endpoint_before_connector_creation(
+    ) -> anyhow::Result<()> {
+        let (client, _channel, _connector, _directory, _budget) = fixture()?;
+        let endpoint = EndpointDescription::from("opc.tcp://127.0.0.1:4840/");
+        let result = client
+            .register_server("invalid-url", &endpoint, RegisteredServer::default())
+            .await;
+        assert_eq!(
+            result.err().map(|e| e.status()),
+            Some(StatusCode::BadSecurityPolicyRejected)
+        );
+        Ok(())
+    }
 
     /// Construct actual caller-owned channel inputs before isolating Session factory admission.
     fn fixture() -> anyhow::Result<(

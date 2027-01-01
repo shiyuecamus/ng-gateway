@@ -44,9 +44,18 @@ path = "src/lib.rs"
 [dependencies.ng-gateway-pki]
 path = "../../ng-gateway-pki"
 
+# Enable erasure on the actual PBES2 decryptors even in standalone DNP3 builds.
+[dependencies.aes]
+version = "0.8.2"
+features = ["zeroize"]
+default-features = false
+
+[dependencies.cbc]
+version = "0.1.2"
+features = ["zeroize"]
+
 [dependencies.pkcs5]
 version = "0.7.1"
-path = "../pkcs5"
 default-features = false
 
 [dependencies.pkcs8]
@@ -107,6 +116,3 @@ broken_intra_doc_links = "deny"
 version = "0.23"
 default-features = false
 features = ["aws_lc_rs", "ring"]
-
-[patch.crates-io]
-pkcs5 = { path = "../pkcs5" }

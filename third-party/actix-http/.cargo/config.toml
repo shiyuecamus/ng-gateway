@@ -2,7 +2,6 @@
 [patch.crates-io]
 actix-http = { path = "." }
 actix-server = { path = "../actix-server" }
-aws-lc-rs = { path = "../aws-lc-rs" }
 flate2 = { path = "../flate2" }
 h2 = { path = "../h2" }
 http = { path = "../http_02" }

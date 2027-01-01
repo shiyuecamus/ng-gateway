@@ -1,6 +1,6 @@
 //! Exact server-certificate pins for one OPC UA channel.
 
-use crate::types::{OpcUaChannelConfig, SecurityMode, SecurityPolicy};
+use crate::types::{OpcUaChannelConfig, SecurityMode};
 use cap_fs_ext::DirExt;
 use cap_std::{ambient_authority, fs::Dir};
 use ng_gateway_sdk::{
@@ -29,19 +29,8 @@ pub(crate) fn parse_pins(
     config: &OpcUaChannelConfig,
     scope: DecodeScope,
 ) -> DriverResult<CertificatePins> {
-    let secure = match (config.security_policy, config.security_mode) {
-        (SecurityPolicy::None, SecurityMode::None) => false,
-        (SecurityPolicy::Basic128Rsa15 | SecurityPolicy::Basic256 | SecurityPolicy::Unknown, _)
-        | (_, SecurityMode::Invalid) => {
-            return Err(invalid(
-                "deprecated or unsupported OPC UA security policy or mode",
-            ));
-        }
-        (SecurityPolicy::None, _) | (_, SecurityMode::None) => {
-            return Err(invalid("OPC UA security policy and mode disagree"));
-        }
-        _ => true,
-    };
+    config.validate_security()?;
+    let secure = config.security_mode != SecurityMode::None;
     if secure && config.trusted_server_certs.is_empty() {
         return Err(invalid(
             "secure OPC UA channels require explicit trustedServerCerts pins",
@@ -212,6 +201,7 @@ pub(crate) fn prepare_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::SecurityPolicy;
     use ::base64::engine::general_purpose;
     use base64::Engine as _;
     use ng_gateway_runtime::admission::ByteBudget;
@@ -289,15 +279,33 @@ mod tests {
         assert!(parse_pins(&config, fixture_scope()).is_err());
         config.security_policy = SecurityPolicy::None;
         assert!(parse_pins(&config, fixture_scope()).is_err());
-        config.security_policy = SecurityPolicy::Basic128Rsa15;
-        assert!(parse_pins(&config, fixture_scope()).is_err());
-        config.security_policy = SecurityPolicy::Basic256;
-        assert!(parse_pins(&config, fixture_scope()).is_err());
-        config.security_policy = SecurityPolicy::None;
         config.security_mode = SecurityMode::None;
         assert!(parse_pins(&config, fixture_scope()).is_err());
         config.trusted_server_certs.clear();
+        assert!(config.validate().is_ok());
         assert!(parse_pins(&config, fixture_scope()).is_ok());
+    }
+
+    #[test]
+    fn channel_policy_is_checked_before_pin_parsing() -> Result<(), Box<dyn StdError>> {
+        let mut wire = serde_json::to_value(config())?;
+        for (code, expected) in [(1, "Basic128Rsa15"), (2, "Basic256"), (6, "Unknown")] {
+            wire["securityPolicy"] = code.into();
+            let channel: OpcUaChannelConfig = serde_json::from_value(wire.clone())?;
+            let reason = format!("deprecated or unsupported OPC UA security policy: {expected}");
+            assert!(matches!(channel.validate(),
+                Err(DriverError::ConfigurationError(message)) if message == reason));
+            assert!(matches!(parse_pins(&channel, fixture_scope()),
+                Err(DriverError::ConfigurationError(message)) if message == reason));
+        }
+        for code in [3, 4, 5] {
+            wire["securityPolicy"] = code.into();
+            let channel: OpcUaChannelConfig = serde_json::from_value(wire.clone())?;
+            channel.validate()?;
+            assert!(matches!(parse_pins(&channel, fixture_scope()),
+                Err(DriverError::ConfigurationError(message)) if message.contains("require explicit trustedServerCerts")));
+        }
+        Ok(())
     }
 
     #[test]

@@ -68,11 +68,8 @@ exclude = [
   "third-party/rust-ethernet-ip",
   "third-party/rust-ethernet-ip-protocol",
   "third-party/h2",
-  "third-party/aws-lc-rs",
   "third-party/jmespath",
   "third-party/sfio-rustls-config",
-  "third-party/pkcs5",
-  "third-party/scrypt",
   "third-party/actix-http",
   "third-party/flate2",
   "third-party/tokio",
@@ -140,8 +137,6 @@ actix-server = { path = "./third-party/actix-server" }
 async-opcua-xml = { path = "./third-party/async-opcua-xml" }
 # Native JSON literals retain numeric and ordinary-object identity under arbitrary precision.
 jmespath = { path = "./third-party/jmespath" }
-# Explicit deprecated OPC RSA capabilities; normal AWS-LC/TLS constructors stay strict.
-aws-lc-rs = { path = "./third-party/aws-lc-rs" }
 # Source-bound cumulative DATA framing/flow-control security for Actix HTTP0.2.
 h2 = { path = "./third-party/h2" }
 async-opcua-crypto = { path = "./third-party/async-opcua-crypto" }
@@ -168,8 +163,6 @@ rust-ethernet-ip = { path = "./third-party/rust-ethernet-ip" }
 rust-ethernet-ip-protocol = { path = "./third-party/rust-ethernet-ip-protocol" }
 # Native DNP3 control phases and master-task completion are owned in-tree.
 dnp3 = { path = "./third-party/dnp3" }
-# PBES2 imports use the lock-matched backend with erased derived-key and scrypt workspace owners.
-pkcs5 = { path = "./third-party/pkcs5" }
 
 # External NG common api
 [workspace.dependencies.ng-gateway-storage]
@@ -234,6 +227,9 @@ default-features = false
 [workspace.dependencies.ng-gateway-sdk]
 path = "./ng-gateway-sdk"
 version = "0.7.0"
+
+[workspace.dependencies.calamine]
+version = "0.41.0"
 
 # SCL tokenization uses an audited, already resolved XML reader without async/serde.
 [workspace.dependencies.quick-xml]
@@ -396,7 +392,7 @@ version = "1.15.1"
 default-features = false
 
 [workspace.dependencies.aws-lc-rs]
-version = "1.18.2"
+version = "1.20.0"
 default-features = false
 features = ["prebuilt-nasm"]
 

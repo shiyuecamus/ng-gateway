@@ -37,7 +37,7 @@ sha1 = { workspace = true }
 sha2 = { workspace = true }
 x509-cert = { workspace = true }
 
-aws-lc-rs = { workspace = true, features = ["non-fips", "legacy-rsa"] }
+aws-lc-rs = { workspace = true, features = ["non-fips"] }
 zeroize = { workspace = true }
 ng-gateway-runtime = { workspace = true }
 ng-gateway-pki = { workspace = true }

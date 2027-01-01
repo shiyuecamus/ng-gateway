@@ -112,8 +112,27 @@ impl OpcUaChannelConfig {
     /// Finite adapter policy, independent of optional server operation limits.
     pub(crate) const MAX_PENDING_SERVICE_REQUESTS: usize = 256;
 
+    /// Keep historical wire values readable, but reject them before preparing credentials.
+    pub(super) fn validate_security(&self) -> DriverResult<()> {
+        OpcuaCryptoSecurityPolicy::from(self.security_policy)
+            .ensure_mode(self.security_mode.into())
+            .map_err(|status| {
+                DriverError::ConfigurationError(match status {
+                    StatusCode::BadSecurityPolicyRejected => format!(
+                        "deprecated or unsupported OPC UA security policy: {:?}",
+                        self.security_policy
+                    ),
+                    _ if self.security_mode == SecurityMode::Invalid => {
+                        "invalid OPC UA security mode".into()
+                    }
+                    _ => "OPC UA security policy and mode disagree".into(),
+                })
+            })
+    }
+
     /// Bound ordinary services above one Read window and one Session KeepAlive.
     pub(crate) fn validate(&self) -> DriverResult<()> {
+        self.validate_security()?;
         if self.application_name.is_empty()
             || self.application_name.len() > 256
             || self.application_uri.len() > 2048

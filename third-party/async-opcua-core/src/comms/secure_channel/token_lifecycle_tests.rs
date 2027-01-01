@@ -172,12 +172,38 @@ fn token_lifecycle_server_delays_new_outbound_until_peer_uses_it() -> Result<(),
     Ok(())
 }
 
+#[test]
+fn deprecated_policies_cannot_replace_an_installed_token() -> Result<(), StatusCode> {
+    for role in [Role::Client, Role::Server] {
+        for mode in [
+            MessageSecurityMode::Sign,
+            MessageSecurityMode::SignAndEncrypt,
+        ] {
+            for policy in [SecurityPolicy::Basic128Rsa15, SecurityPolicy::Basic256] {
+                let mut channel = SecureChannel::new_no_certificate_store(role);
+                channel.install_security_token(token(1), &ByteString::null())?;
+                channel.set_security_mode(mode);
+                channel.set_security_policy(policy);
+                let nonce = ByteString::from(vec![4; policy.secure_channel_nonce_length()]);
+                assert_eq!(
+                    channel.install_security_token(token(2), &nonce),
+                    Err(StatusCode::BadSecurityPolicyRejected)
+                );
+                assert_eq!(channel.token_id(), 1);
+                assert_eq!(
+                    wire(&channel, 1),
+                    Err(StatusCode::BadSecurityPolicyRejected)
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Exercise every supported RSA policy in both symmetric modes, plus None.
 fn modes() -> impl Iterator<Item = (MessageSecurityMode, SecurityPolicy)> {
     std::iter::once((MessageSecurityMode::None, SecurityPolicy::None)).chain(
         [
-            SecurityPolicy::Basic128Rsa15,
-            SecurityPolicy::Basic256,
             SecurityPolicy::Basic256Sha256,
             SecurityPolicy::Aes128Sha256RsaOaep,
             SecurityPolicy::Aes256Sha256RsaPss,

@@ -1,6 +1,11 @@
 //! OPC UA write dispatch and reply ownership regressions.
 
 use super::*;
+use crate::{
+    pki::{prepare_for_runtime, CertIntent},
+    protocol::{make_node_id, validate_advertised_endpoints},
+    server::{OpcuaServerRuntime, OpcuaServerRuntimeStartParams},
+};
 use mpsc::Receiver;
 use ng_gateway_runtime::admission::ByteBudget as AdmissionByteBudget;
 use ng_gateway_sdk::{
@@ -15,7 +20,12 @@ use ng_gateway_sdk::{
     southward::types::{AccessMode, DataPointType},
     transform::Transform,
 };
-use opcua_types::admission::{DecodeScope, Decoded};
+use opcua_client::{ClientBuilder, IdentityToken};
+use opcua_nodes::AccessLevel;
+use opcua_types::{
+    admission::{DecodeScope, Decoded},
+    AttributeId, ContextOwned, ReadValueId, TimestampsToReturn, WriteValue,
+};
 
 #[path = "reply_receiving.rs"]
 mod reply_receiving_tests;
@@ -25,6 +35,7 @@ use std::{
     alloc::Layout,
     error::Error as StdError,
     future::{poll_fn, Future},
+    net::TcpListener,
     pin::Pin,
     task::Poll,
 };
@@ -57,19 +68,8 @@ impl NorthwardRuntimeApi for Runtime {
     }
 }
 
-fn fixture(
-    kind: DataType,
-    count: usize,
-    bytes: usize,
-    transform: Transform,
-) -> NorthwardResult<(WriteDispatcher, Receiver<NorthwardIngress>, NodeId, Uuid)> {
-    let config = Arc::new(OpcuaServerPluginConfig {
-        write_max_pending: count,
-        write_max_value_bytes: bytes,
-        write_max_pending_value_bytes: bytes,
-        ..Default::default()
-    });
-    let meta = Arc::new(PointMeta {
+fn point_meta(kind: DataType, transform: Transform) -> Arc<PointMeta> {
+    Arc::new(PointMeta {
         point_id: 7,
         device_id: 3,
         channel_id: 1,
@@ -85,7 +85,22 @@ fn fixture(
         max_value: None,
         transform,
         description: None,
+    })
+}
+
+fn fixture(
+    kind: DataType,
+    count: usize,
+    bytes: usize,
+    transform: Transform,
+) -> NorthwardResult<(WriteDispatcher, Receiver<NorthwardIngress>, NodeId, Uuid)> {
+    let config = Arc::new(OpcuaServerPluginConfig {
+        write_max_pending: count,
+        write_max_value_bytes: bytes,
+        write_max_pending_value_bytes: bytes,
+        ..Default::default()
     });
+    let meta = point_meta(kind, transform);
     let budget = {
         let root = AdmissionByteBudget::control_bytes().expect("test root layout");
         AdmissionByteBudget::try_new(root.checked_add(1024 * 1024).expect("test quota total"))
@@ -108,6 +123,118 @@ fn fixture(
     let (sender, receiver) = mpsc::channel(1);
     let dispatcher = WriteDispatcher::new(config, Arc::new(Runtime(meta)), cache, sender.into())?;
     Ok((dispatcher, receiver, node, incarnation))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicitly_enabled_anonymous_none_endpoint_dispatches_a_writable_point(
+) -> Result<(), Box<dyn StdError>> {
+    let root = tempfile::tempdir()?;
+    let budget = AdmissionByteBudget::try_new(
+        AdmissionByteBudget::control_bytes()? + ContextOwned::DEFAULT_ALLOCATION_BYTES,
+    )?;
+    let bind = TcpListener::bind("127.0.0.1:0")?;
+    let address = bind.local_addr()?;
+    let url = format!("opc.tcp://{address}/");
+    let config = Arc::new(OpcuaServerPluginConfig {
+        bind_addr: address.to_string(),
+        advertised_endpoints: vec![url.clone()],
+        allow_no_security_endpoint: true,
+        ..Default::default()
+    });
+    let pki_dir = root.path().join("server");
+    let endpoints = validate_advertised_endpoints(&config.advertised_endpoints)?;
+    let summary = tokio::task::block_in_place(|| {
+        prepare_for_runtime(
+            &pki_dir,
+            "test",
+            &config.product_uri,
+            &CertIntent::new(&config.application_uri, &endpoints),
+            config.cert_expiry_warn_days,
+            1,
+            &budget,
+        )
+    })?;
+    let meta = point_meta(DataType::Boolean, Transform::default());
+    let cache = Arc::new(NodeCache::new(&budget));
+    let incarnation = Uuid::new_v4();
+    cache.begin_attempt(incarnation);
+    let (sender, mut receiver) = mpsc::channel(1);
+    let dispatcher = Arc::new(WriteDispatcher::new(
+        Arc::clone(&config),
+        Arc::new(Runtime(Arc::clone(&meta))),
+        Arc::clone(&cache),
+        sender.into(),
+    )?);
+    drop(bind);
+    let mut server = OpcuaServerRuntime::start(OpcuaServerRuntimeStartParams {
+        app_id: 1,
+        incarnation,
+        allocation_budget: budget.clone(),
+        config,
+        write_dispatch: Arc::clone(&dispatcher),
+        cert_summary: Arc::new(summary),
+        pki_dir,
+        shutdown: CancellationToken::new(),
+    })
+    .await?;
+    let exchange = time::timeout(Duration::from_secs(15), async {
+        server.wait_running().await?;
+        let id = make_node_id(server.namespace_index(), &meta, DecodeScope::new(&budget))?;
+        let binding = cache.materialize(incarnation, &meta, id, |node, previous| {
+            server.upsert_point_node(node, previous)
+        })?;
+        let mut client = ClientBuilder::new(root.path().join("client"), budget.clone())
+            .application_name("test client")
+            .application_uri("urn:test:anonymous-write")
+            .create_sample_keypair(false)
+            .session_retry_limit(0)
+            .client()
+            .map_err(|errors| errors.join(", "))?;
+        let (session, event_loop) = client
+            .connect_to_matching_endpoint(url.as_str(), IdentityToken::Anonymous).await?;
+        let write = async {
+            if !session.wait_for_connection().await {
+                return Err("anonymous session failed to activate".into());
+            }
+            let node = binding.node_id.as_ref();
+            let access = session.read(
+                &[ReadValueId::new(node.clone(), AttributeId::UserAccessLevel)],
+                TimestampsToReturn::Neither, 0.0,
+            ).await?;
+            let expected = AccessLevel::CURRENT_READ | AccessLevel::CURRENT_WRITE;
+            assert_eq!(access[0].value, Some(Variant::Byte(expected.bits())));
+            let values = [WriteValue::value_attr(node.clone(), Variant::Boolean(true))];
+            let mut pending = Box::pin(session.write(&values));
+            let ingress = tokio::select! {
+                ingress = receiver.recv() => ingress.ok_or("host ingress closed")?,
+                result = &mut pending => return Err(format!("write completed before dispatch: {:?}", result?.as_slice()).into()),
+            };
+            let (input, _, _) = ingress.into_parts();
+            let Ok(NorthwardEvent::WritePoint(intent)) = input.event else {
+                return Err("expected point write".into());
+            };
+            assert_eq!(intent.point_id, meta.point_id);
+            assert_eq!(intent.value, NGValue::Boolean(true));
+            dispatcher.on_write_point_response(Arc::new(
+                NorthwardData::WritePointResponse(response(intent, ControlOperationState::ProtocolSucceeded))
+            ).into())?;
+            assert_eq!(pending.await?.as_slice(), &[StatusCode::Good]);
+            session.disconnect().await?;
+            Ok::<_, Box<dyn StdError>>(())
+        };
+        let driver = async {
+            let status = event_loop.run().await;
+            if status != StatusCode::Good {
+                return Err(format!("anonymous event loop failed: {status:?}").into());
+            }
+            Ok::<_, Box<dyn StdError>>(())
+        };
+        tokio::try_join!(write, driver)?;
+        Ok::<_, Box<dyn StdError>>(())
+    }).await;
+    server.shutdown().await?;
+    exchange??;
+    Ok(())
 }
 
 #[tokio::test]

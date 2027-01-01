@@ -19,7 +19,7 @@ use opcua_types::{
     ApplicationDescription, ByteString, CancelRequest, CancelResponse, CloseSessionRequest,
     CloseSessionResponse, CreateSessionRequest, CreateSessionResponse, EndpointDescription, Error,
     IntegerId, IssuedIdentityToken, MessageSecurityMode, SignatureData, SignedSoftwareCertificate,
-    StatusCode, UAString, UserNameIdentityToken, UserTokenType, X509IdentityToken,
+    StatusCode, UAString, UserNameIdentityToken, X509IdentityToken,
 };
 use tracing::error;
 
@@ -28,7 +28,7 @@ use crate::{
         process_service_result, process_unexpected_response,
         request_builder::{builder_base, builder_error, RequestHeaderBuilder},
     },
-    AsyncSecureChannel, IdentityToken, Session, UARequest,
+    AsyncSecureChannel, Client, IdentityToken, Session, UARequest,
 };
 
 #[derive(Clone)]
@@ -376,13 +376,16 @@ impl<'a> ActivateSession<'a> {
         security_mode: MessageSecurityMode,
         channel_security_policy: SecurityPolicy,
     ) -> Result<(ExtensionObject, SignatureData), Error> {
-        let user_token_type = match &self.identity_token {
-            IdentityToken::Anonymous => UserTokenType::Anonymous,
-            IdentityToken::UserName(_, _) => UserTokenType::UserName,
-            IdentityToken::X509(_, _) => UserTokenType::Certificate,
-            IdentityToken::IssuedToken(_) => UserTokenType::IssuedToken,
-        };
-        let Some(policy) = self.endpoint.find_policy(user_token_type) else {
+        if Client::endpoint_security_policy(self.endpoint)? != channel_security_policy {
+            return Err(StatusCode::BadSecurityPolicyRejected.into());
+        }
+        if self.endpoint.security_mode != security_mode {
+            return Err(StatusCode::BadSecurityModeRejected.into());
+        }
+        let user_token_type = self.identity_token.token_type();
+        let Some((policy, security_policy)) =
+            Client::find_supported_token_policy(self.endpoint, user_token_type)
+        else {
             builder_error!(
                 self,
                 "Cannot find user token type {:?} for this endpoint, cannot connect",
@@ -395,20 +398,6 @@ impl<'a> ActivateSession<'a> {
                 ),
             ));
         };
-        let security_policy = if policy.security_policy_uri.is_empty() {
-            channel_security_policy
-        } else {
-            SecurityPolicy::from_uri(policy.security_policy_uri.as_ref())
-        };
-
-        if security_policy == SecurityPolicy::Unknown {
-            error!("Unknown security policy {}", policy.security_policy_uri);
-            return Err(Error::new(
-                StatusCode::BadSecurityPolicyRejected,
-                format!("Unknown security policy {}", policy.security_policy_uri),
-            ));
-        }
-
         match &self.identity_token {
             IdentityToken::Anonymous => {
                 let token = ExtensionObject::build(scope.child()?, |scope| {

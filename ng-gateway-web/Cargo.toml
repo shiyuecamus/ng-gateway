@@ -104,7 +104,7 @@ ui-embedded = ["dep:rust-embed"]
 [dev-dependencies]
 ng-gateway-native = { workspace = true }
 ng-gateway-ui-artifact = { workspace = true }
-calamine = "0.38.0"
+calamine = { workspace = true }
 rcgen = "0.14.10"
 
 [dependencies.rand]

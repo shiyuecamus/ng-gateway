@@ -26,7 +26,7 @@ use ng_gateway_sdk::{
         RuntimeChannel,
     },
 };
-use opcua_client::IdentityToken;
+use opcua_client::{Client, IdentityToken};
 use opcua_crypto::{rsa_key::PrivateKey, secret::SecretBytes, X509};
 use opcua_types::{admission::DecodeScope, EndpointDescription, UserTokenType};
 use rustix::{fs::OFlags, process};
@@ -225,10 +225,7 @@ pub(super) fn offered(endpoint: &EndpointDescription, auth: Authentication) -> b
         Authentication::IssuedToken { .. } => UserTokenType::IssuedToken,
         Authentication::Certificate { .. } => UserTokenType::Certificate,
     };
-    match endpoint.user_identity_tokens.as_deref() {
-        None => expected == UserTokenType::Anonymous,
-        Some(policies) => policies.iter().any(|p| p.token_type == expected),
-    }
+    Client::find_supported_token_policy(endpoint, expected).is_some()
 }
 
 /// The caller owns a bounded blocking trust-preparation slot. No endpoint discovery

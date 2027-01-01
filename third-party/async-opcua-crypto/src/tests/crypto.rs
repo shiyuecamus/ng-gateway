@@ -1,11 +1,15 @@
 use crate::rsa_key::RsaSignatureAlgorithm;
 use crate::tests::fixture_scope;
+use der::{
+    asn1::{BitString, UintRef},
+    Decode, Encode,
+};
 use ng_gateway_runtime::admission::ByteBudget;
 use opcua_types::admission::DecodeScope;
 use std::fs::File;
 use std::io::Write;
 
-use opcua_types::StatusCode;
+use opcua_types::{SignatureData, StatusCode, UAString};
 
 use crate::rsa_key::{PrivateKey, PublicKey};
 use crate::{
@@ -16,10 +20,7 @@ use crate::{
         OaepSha256, Pkcs1v15,
     },
     random,
-    tests::{
-        make_certificate_store, make_test_cert_1024, make_test_cert_2048, APPLICATION_HOSTNAME,
-        APPLICATION_URI,
-    },
+    tests::{make_certificate_store, make_test_cert_2048, APPLICATION_HOSTNAME, APPLICATION_URI},
     user_identity::{legacy_secret_decrypt, legacy_secret_encrypt},
     x509::{X509Data, X509},
     SecurityPolicy, SHA1_SIZE, SHA256_SIZE,
@@ -27,7 +28,7 @@ use crate::{
 
 #[test]
 fn create_cert() {
-    let (x509, _) = make_test_cert_1024();
+    let (x509, _) = make_test_cert_2048();
     let not_before = x509.not_before().unwrap().to_string();
     println!("Not before = {not_before}");
     let not_after = x509.not_after().unwrap().to_string();
@@ -77,7 +78,7 @@ fn create_own_cert_in_pki() {
 fn create_rejected_cert_in_pki() {
     let (tmp_dir, cert_store) = make_certificate_store();
 
-    let (cert, _) = make_test_cert_1024();
+    let (cert, _) = make_test_cert_2048();
     let result = cert_store.store_rejected_cert(&cert);
     assert!(result.is_ok());
 
@@ -94,10 +95,10 @@ fn test_and_reject_application_instance_cert() {
     let (tmp_dir, cert_store) = make_certificate_store();
 
     // Make an unrecognized cert
-    let (cert, _) = make_test_cert_1024();
+    let (cert, _) = make_test_cert_2048();
     let result = cert_store.validate_application_instance_cert(
         &cert,
-        SecurityPolicy::Basic128Rsa15,
+        SecurityPolicy::Basic256Sha256,
         None,
         None,
     );
@@ -114,7 +115,7 @@ fn test_and_trust_application_instance_cert() {
     let (tmp_dir, cert_store) = make_certificate_store();
 
     // Make a cert, write it to the trusted dir
-    let (cert, _) = make_test_cert_1024();
+    let (cert, _) = make_test_cert_2048();
 
     // Simulate user/admin copying cert to the trusted folder
     let der = cert.as_der().to_vec();
@@ -133,7 +134,7 @@ fn test_and_trust_application_instance_cert() {
     // Now validate the cert was stored properly
     let result = cert_store.validate_application_instance_cert(
         &cert,
-        SecurityPolicy::Basic128Rsa15,
+        SecurityPolicy::Basic256Sha256,
         None,
         None,
     );
@@ -150,8 +151,8 @@ fn test_and_reject_thumbprint_mismatch() {
     let (tmp_dir, cert_store) = make_certificate_store();
 
     // Make two certs, write it to the trusted dir
-    let (cert, _) = make_test_cert_1024();
-    let (cert2, _) = make_test_cert_1024();
+    let (cert, _) = make_test_cert_2048();
+    let (cert2, _) = make_test_cert_2048();
 
     // Simulate user/admin copying cert to the trusted folder and renaming it to cert2's name,
     // e.g. to trick the cert store to trust an untrusted cert
@@ -170,7 +171,7 @@ fn test_and_reject_thumbprint_mismatch() {
     // Now validate the cert was rejected because the thumbprint does not match the one on disk
     let result = cert_store.validate_application_instance_cert(
         &cert2,
-        SecurityPolicy::Basic128Rsa15,
+        SecurityPolicy::Basic256Sha256,
         None,
         None,
     );
@@ -217,7 +218,7 @@ fn native_rsa_decrypt_rejects_partial_ciphertext_block() -> Result<(), opcua_typ
     let (cert, key) = make_test_cert_2048();
     let public = cert.public_key(fixture_scope())?;
     for policy in [
-        SecurityPolicy::Basic128Rsa15,
+        SecurityPolicy::Aes128Sha256RsaOaep,
         SecurityPolicy::Basic256Sha256,
         SecurityPolicy::Aes256Sha256RsaPss,
     ] {
@@ -242,7 +243,7 @@ fn native_rsa_destination_bounds_are_checked_and_exact_plaintext_fits(
     let (cert, key) = make_test_cert_2048();
     let public = cert.public_key(fixture_scope())?;
     for policy in [
-        SecurityPolicy::Basic128Rsa15,
+        SecurityPolicy::Aes128Sha256RsaOaep,
         SecurityPolicy::Basic256Sha256,
         SecurityPolicy::Aes256Sha256RsaPss,
     ] {
@@ -274,8 +275,6 @@ fn asymmetric_encrypt_and_decrypt() {
     let (cert, key) = make_test_cert_2048();
     // Try all security policies, ensure they encrypt / decrypt for various sizes
     for security_policy in &[
-        SecurityPolicy::Basic128Rsa15,
-        SecurityPolicy::Basic256,
         SecurityPolicy::Basic256Sha256,
         SecurityPolicy::Aes128Sha256RsaOaep,
         SecurityPolicy::Aes256Sha256RsaPss,
@@ -408,7 +407,7 @@ fn test_calculate_cipher_text_size() {
 
 #[test]
 fn calculate_cipher_text_size2() {
-    let (cert, private_key) = make_test_cert_1024();
+    let (cert, private_key) = make_test_cert_2048();
     let public_key = cert.public_key(fixture_scope()).unwrap();
 
     fn inner_test<T: AesAsymmetricEncryptionAlgorithm>(
@@ -437,7 +436,7 @@ fn calculate_cipher_text_size2() {
             let mut src2 = vec![0u8; expected_size];
             let src2_len = private_key.decrypt(T::ALGORITHM, &dst, &mut src2).unwrap();
             assert_eq!(src_len, src2_len);
-            assert_eq!(&src[..], &src[..src2_len]);
+            assert_eq!(&src[..], &src2[..src2_len]);
         }
     }
 
@@ -447,28 +446,48 @@ fn calculate_cipher_text_size2() {
 }
 
 #[test]
-fn sign_verify_sha1() {
+fn retired_policies_reject_asymmetric_operations() -> Result<(), opcua_types::Error> {
     let (cert, private_key) = make_test_cert_2048();
-    let public_key = cert.public_key(fixture_scope()).unwrap();
-
-    let msg = b"Mary had a little lamb";
-    let msg2 = b"It's fleece was white as snow";
-    let mut signature = [0u8; 256];
-    let signed_len = private_key
-        .sign(RsaSignatureAlgorithm::Pkcs1Sha1, msg, &mut signature)
-        .unwrap();
-
-    assert_eq!(signed_len, 256);
-    assert!(public_key.verify(RsaSignatureAlgorithm::Pkcs1Sha1, msg, &signature));
-    assert!(!public_key.verify(RsaSignatureAlgorithm::Pkcs1Sha1, msg2, &signature));
-
-    assert!(!public_key.verify(
-        RsaSignatureAlgorithm::Pkcs1Sha1,
-        msg,
-        &signature[..signature.len() - 1]
-    ));
-    signature[0] = !signature[0]; // bitwise not
-    assert!(!public_key.verify(RsaSignatureAlgorithm::Pkcs1Sha1, msg, &signature));
+    let public_key = cert.public_key(fixture_scope())?;
+    let mut output = vec![0xa5; private_key.size()];
+    let data = b"policy rejection";
+    for policy in [
+        SecurityPolicy::Basic128Rsa15,
+        SecurityPolicy::Basic256,
+        SecurityPolicy::Unknown,
+    ] {
+        let rejected = StatusCode::BadSecurityPolicyRejected;
+        assert_eq!(
+            policy
+                .asymmetric_sign(&private_key, data, &mut output)
+                .unwrap_err()
+                .status(),
+            rejected
+        );
+        assert_eq!(
+            policy
+                .asymmetric_verify_signature(&public_key, data, &output)
+                .unwrap_err()
+                .status(),
+            rejected
+        );
+        assert_eq!(
+            policy
+                .asymmetric_encrypt(&public_key, data, &mut output)
+                .unwrap_err()
+                .status(),
+            rejected
+        );
+        assert_eq!(
+            policy
+                .asymmetric_decrypt(&private_key, data, &mut output)
+                .unwrap_err()
+                .status(),
+            rejected
+        );
+        assert!(output.iter().all(|byte| *byte == 0xa5));
+    }
+    Ok(())
 }
 
 #[test]
@@ -575,15 +594,13 @@ fn sign_hmac_sha256() {
 fn generate_nonce() {
     // Generate a random nonce through the function and ensure it is the expected length
     assert!(SecurityPolicy::None.random_nonce().is_null());
-    assert_eq!(
-        SecurityPolicy::Basic128Rsa15.random_nonce().as_ref().len(),
-        16
-    );
-    assert_eq!(SecurityPolicy::Basic256.random_nonce().as_ref().len(), 32);
-    assert_eq!(
-        SecurityPolicy::Basic256Sha256.random_nonce().as_ref().len(),
-        32
-    );
+    for policy in [
+        SecurityPolicy::Basic256Sha256,
+        SecurityPolicy::Aes128Sha256RsaOaep,
+        SecurityPolicy::Aes256Sha256RsaPss,
+    ] {
+        assert_eq!(policy.random_nonce().as_ref().len(), 32);
+    }
 }
 
 #[test]
@@ -623,7 +640,7 @@ fn encrypt_decrypt_password() {
     let password = String::from("abcdef123456");
     let nonce = random::byte_string(20);
 
-    let (cert, pkey) = make_test_cert_1024();
+    let (cert, pkey) = make_test_cert_2048();
 
     let scope = fixture_scope();
     let secret = legacy_secret_encrypt(
@@ -711,27 +728,48 @@ fn rejected_certificate_persistence_failure_preserves_denial(
     Ok(())
 }
 
-/// Key policy remains mandatory before a requested verification override is refused.
 #[test]
-fn skip_optional_certificate_checks_retains_policy_key_length(
+fn skip_optional_certificate_checks_cannot_enable_retired_policies(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let _fixture_cpu = crate::tests::CERTIFICATE_VALIDATION_TEST_CPU
         .lock()
         .expect("certificate validation fixture scheduling lock");
     let (_dir, mut store) = make_certificate_store();
-    let (cert, _) = make_test_cert_1024();
+    let (cert, _) = make_test_cert_2048();
     store.set_trust_unknown_certs(true);
     store.set_skip_verify_certs(true);
+    // A short modulus must fail before the verification override or the fixture's signature.
+    let mut weak = x509_cert::Certificate::from_der(cert.as_der())?;
+    let public = pkcs1::RsaPublicKey {
+        modulus: UintRef::new(&[0x81; 128])?,
+        public_exponent: UintRef::new(&[1, 0, 1])?,
+    };
+    weak.tbs_certificate
+        .subject_public_key_info
+        .subject_public_key = BitString::from_bytes(&public.to_der()?)?;
+    let weak = X509::from_der(&weak.to_der()?, fixture_scope())?;
+    assert_eq!(weak.key_length()?, 1024);
+    assert_eq!(
+        weak.public_key(fixture_scope()).unwrap_err().status(),
+        StatusCode::BadCertificateInvalid
+    );
+    let error = store
+        .validate_application_instance_cert(&weak, SecurityPolicy::Basic256Sha256, None, None)
+        .expect_err("short keys must fail even if optional checks are skipped");
+    assert_eq!(error.status(), StatusCode::BadSecurityChecksFailed);
+    assert!(error.to_string().contains("key length"));
+    for policy in [SecurityPolicy::Basic128Rsa15, SecurityPolicy::Basic256] {
+        let error = store
+            .validate_application_instance_cert(&cert, policy, None, None)
+            .expect_err("a verification override must not permit a retired policy");
+        assert_eq!(error.status(), StatusCode::BadSecurityPolicyRejected);
+    }
     let error = store
         .validate_application_instance_cert(&cert, SecurityPolicy::Basic256Sha256, None, None)
-        .expect_err("short RSA key must fail even when optional checks are skipped");
-    assert_eq!(error.status(), StatusCode::BadSecurityChecksFailed);
-    let error = store
-        .validate_application_instance_cert(&cert, SecurityPolicy::Basic128Rsa15, None, None)
         .expect_err("verification override is not part of the validated certificate profile");
     assert_eq!(error.status(), StatusCode::BadNotSupported);
     store.set_skip_verify_certs(false);
-    store.validate_application_instance_cert(&cert, SecurityPolicy::Basic128Rsa15, None, None)?;
+    store.validate_application_instance_cert(&cert, SecurityPolicy::Basic256Sha256, None, None)?;
     Ok(())
 }
 
@@ -765,6 +803,50 @@ fn actual_rsa_signature_result_keeps_original_credit_until_final_owner_retires(
     assert_eq!(budget.used_bytes(), baseline);
     drop(key);
     assert_eq!(budget.used_bytes(), root161);
+    Ok(())
+}
+
+#[test]
+fn session_signature_algorithm_must_match_the_negotiated_policy() -> Result<(), opcua_types::Error>
+{
+    let (certificate, key) = make_test_cert_2048();
+    let nonce = [23; 32];
+    for policy in [
+        SecurityPolicy::Basic256Sha256,
+        SecurityPolicy::Aes128Sha256RsaOaep,
+        SecurityPolicy::Aes256Sha256RsaPss,
+    ] {
+        let signature = crate::create_signature_data(
+            &key,
+            fixture_scope(),
+            policy,
+            certificate.as_der(),
+            &nonce,
+        )?;
+        let verify = |data: &SignatureData| {
+            crate::verify_signature_data(
+                data,
+                fixture_scope(),
+                policy,
+                &certificate,
+                &certificate,
+                &nonce,
+            )
+        };
+        verify(&signature)?;
+        for uri in [crate::algorithms::DSIG_RSA_SHA1, "", "unknown"] {
+            let mislabeled = SignatureData {
+                algorithm: UAString::from(uri),
+                signature: signature.signature.clone(),
+            };
+            assert_eq!(
+                verify(&mislabeled)
+                    .expect_err("signature URI mismatch")
+                    .status(),
+                StatusCode::BadSecurityPolicyRejected
+            );
+        }
+    }
     Ok(())
 }
 

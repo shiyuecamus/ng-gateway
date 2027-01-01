@@ -1,5 +1,4 @@
 use std::{
-    str::FromStr,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -7,7 +6,7 @@ use std::{
 use crate::session_identity::credentials::SessionCredentials;
 use crate::session_identity::SessionIdentity;
 use crate::{
-    session::{process_unexpected_response, EndpointInfo},
+    session::{process_unexpected_response, Client, EndpointInfo},
     transport::core::TransportPollResult,
 };
 use opcua_core::{
@@ -25,7 +24,7 @@ use opcua_types::{
     SecurityTokenRequestType, StatusCode,
 };
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error};
+use tracing::debug;
 
 use super::{
     admission::RequestSend,
@@ -518,6 +517,7 @@ impl AsyncSecureChannel {
         &self,
         connector: &T,
     ) -> Result<SecureChannelEventLoop<T::Transport>, Error> {
+        Client::endpoint_security_policy(&self.endpoint_info.endpoint)?;
         let retired = self.request_send.write().take();
         drop(retired);
         let mut backoff = self.session_retry_policy.new_backoff();
@@ -542,11 +542,6 @@ impl AsyncSecureChannel {
         &self,
         connector: &T,
     ) -> Result<SecureChannelEventLoop<T::Transport>, Error> {
-        {
-            let mut secure_channel = trace_write_lock!(self.secure_channel);
-            secure_channel.clear_security_token();
-        }
-
         let (mut transport, send) = self.create_transport(connector).await?;
 
         let request = self.state.begin_issue_or_renew_secure_channel(
@@ -571,8 +566,6 @@ impl AsyncSecureChannel {
             }
         };
 
-        let retired = self.request_send.write().replace(send);
-        drop(retired);
         if !matches!(resp.as_ref(), ResponseMessage::OpenSecureChannel(_)) {
             return Err(Error::new(
                 process_unexpected_response(&resp),
@@ -580,6 +573,8 @@ impl AsyncSecureChannel {
             ));
         }
 
+        let retired = self.request_send.write().replace(send);
+        drop(retired);
         Ok(SecureChannelEventLoop { transport })
     }
 
@@ -588,52 +583,42 @@ impl AsyncSecureChannel {
         connector: &T,
     ) -> Result<(T::Transport, RequestSend), Error> {
         debug!("Connect");
-        let security_policy =
-            SecurityPolicy::from_str(self.endpoint_info.endpoint.security_policy_uri.as_ref())
-                .map_err(|_| StatusCode::BadSecurityPolicyRejected)?;
+        let security_policy = Client::endpoint_security_policy(&self.endpoint_info.endpoint)?;
+        let (cert, key) = {
+            let certificate_store = trace_write_lock!(self.certificate_store);
+            (
+                certificate_store.read_own_cert().ok(),
+                certificate_store.read_own_private_key().ok(),
+            )
+        };
 
-        if security_policy == SecurityPolicy::Unknown {
-            error!(
-                "connect, security policy \"{}\" is unknown",
-                self.endpoint_info.endpoint.security_policy_uri.as_ref()
-            );
-            Err(StatusCode::BadSecurityPolicyRejected.into())
-        } else {
-            let (cert, key) = {
-                let certificate_store = trace_write_lock!(self.certificate_store);
-                (
-                    certificate_store.read_own_cert().ok(),
-                    certificate_store.read_own_private_key().ok(),
-                )
-            };
-
-            {
-                let mut secure_channel = trace_write_lock!(self.secure_channel);
-                secure_channel.set_private_key(key);
-                secure_channel.set_cert(cert);
-                secure_channel.set_security_policy(security_policy);
-                secure_channel.set_security_mode(self.endpoint_info.endpoint.security_mode);
-                secure_channel.set_remote_cert_from_byte_string(
-                    &self.endpoint_info.endpoint.server_certificate,
-                )?;
-                debug!("Security policy = {:?}", security_policy);
-                debug!(
-                    "Security mode = {:?}",
-                    self.endpoint_info.endpoint.security_mode
-                );
-            }
-
-            let (send, recv) = RequestSend::new(
-                self.transport_config.max_pending_service_requests,
-                self.transport_config.max_pending_publish_requests,
-                Arc::clone(&self.encoding_context),
+        {
+            let mut secure_channel = trace_write_lock!(self.secure_channel);
+            secure_channel.set_remote_cert_from_byte_string(
+                &self.endpoint_info.endpoint.server_certificate,
             )?;
-            let transport = connector
-                .connect(self.state.clone(), recv, self.transport_config.clone())
-                .await?;
-
-            Ok((transport, send))
+            secure_channel.clear_security_token();
+            secure_channel.set_private_key(key);
+            secure_channel.set_cert(cert);
+            secure_channel.set_security_policy(security_policy);
+            secure_channel.set_security_mode(self.endpoint_info.endpoint.security_mode);
+            debug!("Security policy = {:?}", security_policy);
+            debug!(
+                "Security mode = {:?}",
+                self.endpoint_info.endpoint.security_mode
+            );
         }
+
+        let (send, recv) = RequestSend::new(
+            self.transport_config.max_pending_service_requests,
+            self.transport_config.max_pending_publish_requests,
+            Arc::clone(&self.encoding_context),
+        )?;
+        let transport = connector
+            .connect(self.state.clone(), recv, self.transport_config.clone())
+            .await?;
+
+        Ok((transport, send))
     }
 
     /// Close the secure channel, optionally wait for the channel to close.

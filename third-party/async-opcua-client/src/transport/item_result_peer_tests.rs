@@ -48,9 +48,7 @@ impl Fixture {
             .product_uri("urn:ng:actual-item-result")
             .client()
             .map_err(|errors| anyhow::anyhow!(errors.join("; ")))?;
-        let endpoint = DecodeScope::new(&budget).finish(opcua_types::EndpointDescription::from(
-            "opc.tcp://127.0.0.1:4840/",
-        ));
+        let endpoint = client.anonymous_session_endpoint("opc.tcp://127.0.0.1:4840/")?;
         let (session, event_loop) = client
             .session_builder()
             .connect_to_endpoint_directly(endpoint)?

@@ -5,7 +5,7 @@ use crate::{browser::NoneBrowserPolicy, ClientBuilder};
 use futures::FutureExt;
 use ng_gateway_runtime::admission::ByteBudget;
 use opcua_types::admission::shared::SharedDecoded;
-use opcua_types::{admission::DecodeScope, EndpointDescription};
+use opcua_types::admission::DecodeScope;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -32,8 +32,7 @@ fn session(budget: &ByteBudget, path: &std::path::Path) -> anyhow::Result<Shared
         .create_sample_keypair(false)
         .client()
         .map_err(|errors| anyhow::anyhow!(errors.join("; ")))?;
-    let endpoint =
-        DecodeScope::new(budget).finish(EndpointDescription::from("opc.tcp://127.0.0.1:1/"));
+    let endpoint = client.anonymous_session_endpoint("opc.tcp://127.0.0.1:1/")?;
     let (session, event_loop) = client
         .session_builder()
         .connect_to_endpoint_directly(endpoint)?

@@ -18,7 +18,7 @@ use opcua_core::{comms::url::url_matches_except_host, config::Config};
 use opcua_crypto::{CertificateStore, SecurityPolicy, Thumbprint};
 use opcua_types::{
     ApplicationDescription, ApplicationType, DecodingOptions, LocalizedText, MessageSecurityMode,
-    UAString,
+    UAString, UserTokenType,
 };
 
 use super::{endpoint::ServerEndpoint, limits::Limits};
@@ -540,11 +540,15 @@ impl ServerConfig {
         security_policy: SecurityPolicy,
         security_mode: MessageSecurityMode,
     ) -> Option<&ServerEndpoint> {
+        if security_policy.ensure_mode(security_mode).is_err() {
+            return None;
+        }
         let endpoint = self.endpoints.iter().find(|&(_, e)| {
             // Test end point's security_policy_uri and matching url
             if url_matches_except_host(&e.endpoint_url(base_endpoint_url), endpoint_url) {
                 if e.security_policy() == security_policy
                     && e.message_security_mode() == security_mode
+                    && e.resolve_password_policy(UserTokenType::UserName).is_ok()
                 {
                     trace!("Found matching endpoint for url {} - {:?}", endpoint_url, e);
                     true

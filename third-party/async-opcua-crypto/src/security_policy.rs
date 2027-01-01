@@ -9,7 +9,7 @@ use std::str::FromStr;
 
 use tracing::error;
 
-use opcua_types::{constants, ByteString, Error};
+use opcua_types::{constants, ByteString, Error, MessageSecurityMode, StatusCode, UserTokenType};
 
 use crate::policy::{PaddingInfo, SecurityPolicyImpl};
 use crate::rsa_key::{PrivateKey, PublicKey};
@@ -31,6 +31,11 @@ macro_rules! call_with_policy {
             Self::Unknown => panic!("Unknown security policy"),
         }
     };
+
+    (checked $r:expr, |$x:ident| $t:tt) => {{
+        $r.ensure_supported()?;
+        call_with_policy!($r, |$x| $t)
+    }};
 
     ($r:expr, |$x:ident| $t:tt) => {
         call_with_policy!(_inner $r,
@@ -109,8 +114,11 @@ impl From<SecurityPolicy> for String {
 impl SecurityPolicy {
     /// Get the security policy URI from this policy.
     ///
-    /// This will panic if the security policy is `Unknown`.
+    /// Unknown policies retain a nonempty diagnostic name.
     pub fn to_uri(&self) -> &'static str {
+        if matches!(self, Self::Unknown) {
+            return "Unknown";
+        }
         call_with_policy!(self, |T| { T::uri() })
     }
 
@@ -119,12 +127,72 @@ impl SecurityPolicy {
         matches!(
             self,
             SecurityPolicy::None
-                | SecurityPolicy::Basic128Rsa15
-                | SecurityPolicy::Basic256
                 | SecurityPolicy::Basic256Sha256
                 | SecurityPolicy::Aes128Sha256RsaOaep
                 | SecurityPolicy::Aes256Sha256RsaPss
         )
+    }
+
+    /// Reject unknown and retired policies before using channel or token material.
+    pub fn ensure_supported(&self) -> Result<(), Error> {
+        if self.is_supported() {
+            return Ok(());
+        }
+        Err(Error::new(
+            StatusCode::BadSecurityPolicyRejected,
+            format!("Unsupported security policy: {self:?}"),
+        ))
+    }
+
+    /// Check the policy and mode together before selecting or preparing a channel.
+    pub fn ensure_mode(&self, mode: MessageSecurityMode) -> Result<(), StatusCode> {
+        if !self.is_supported() {
+            return Err(StatusCode::BadSecurityPolicyRejected);
+        }
+        if mode == MessageSecurityMode::Invalid
+            || (*self == Self::None) != (mode == MessageSecurityMode::None)
+        {
+            return Err(StatusCode::BadSecurityModeRejected);
+        }
+        Ok(())
+    }
+
+    /// Resolve the advertised token policy in the context of this SecureChannel.
+    /// An omitted URI inherits the channel policy. An explicit None never does.
+    pub fn resolve_user_token(
+        &self,
+        mode: MessageSecurityMode,
+        kind: UserTokenType,
+        uri: &str,
+    ) -> Result<Self, Error> {
+        self.ensure_mode(mode)?;
+        let policy = if uri.is_empty() {
+            *self
+        } else {
+            let policy = Self::from_uri(uri);
+            policy.ensure_supported()?;
+            policy
+        };
+        if policy == Self::None {
+            match kind {
+                UserTokenType::Certificate => {
+                    return Err(Error::new(
+                        StatusCode::BadSecurityPolicyRejected,
+                        "X.509 identity requires a signature policy",
+                    ));
+                }
+                UserTokenType::UserName | UserTokenType::IssuedToken
+                    if mode == MessageSecurityMode::Sign =>
+                {
+                    return Err(Error::new(
+                        StatusCode::BadSecurityPolicyRejected,
+                        "A sign-only channel requires encrypted credentials",
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Ok(policy)
     }
 
     /// Returns true if the security policy has been deprecated by the OPC UA specification
@@ -135,8 +203,11 @@ impl SecurityPolicy {
 
     /// Get a string representation of this policy.
     ///
-    /// This will panic if the security policy is `Unknown`.
+    /// Unknown policies retain a nonempty diagnostic name.
     pub fn to_str(&self) -> &'static str {
+        if matches!(self, Self::Unknown) {
+            return "Unknown";
+        }
         call_with_policy!(self, |T| { T::as_str() })
     }
 
@@ -170,7 +241,7 @@ impl SecurityPolicy {
 
     /// Tests if the supplied key length is valid for this policy
     pub fn is_valid_keylength(&self, keylength: usize) -> bool {
-        call_with_policy!(self, |T| { T::is_valid_key_length(keylength) })
+        self.is_supported() && call_with_policy!(self, |T| { T::is_valid_key_length(keylength) })
     }
 
     /// Creates a random nonce in a bytestring with a length appropriate for the policy
@@ -256,7 +327,7 @@ impl SecurityPolicy {
         secret: &[u8],
         seed: &[u8],
     ) -> Result<AesDerivedKeys, Error> {
-        call_with_policy!(self, |T| { T::derive_secure_channel_keys(secret, seed) })
+        call_with_policy!(checked self, |T| { T::derive_secure_channel_keys(secret, seed) })
     }
 
     /// Produce a signature of the data using an asymmetric key. Stores the signature in the supplied
@@ -267,7 +338,7 @@ impl SecurityPolicy {
         data: &[u8],
         signature: &mut [u8],
     ) -> Result<usize, Error> {
-        call_with_policy!(self, |T| {
+        call_with_policy!(checked self, |T| {
             T::asymmetric_sign(signing_key, data, signature)
         })
     }
@@ -281,7 +352,7 @@ impl SecurityPolicy {
         data: &[u8],
         signature: &[u8],
     ) -> Result<(), Error> {
-        call_with_policy!(self, |T| {
+        call_with_policy!(checked self, |T| {
             T::asymmetric_verify_signature(verification_key, data, signature)
         })
     }
@@ -294,7 +365,7 @@ impl SecurityPolicy {
     /// Get information about message padding for asymmetric encryption using this policy,
     /// requires the public key of the receiver.
     pub fn asymmetric_padding_info(&self, key_size: usize) -> Result<PaddingInfo, Error> {
-        call_with_policy!(self, |T| { T::asymmetric_padding_info(key_size) })
+        call_with_policy!(checked self, |T| { T::asymmetric_padding_info(key_size) })
     }
 
     /// Calculate the size of the cipher text for asymmetric encryption.
@@ -303,7 +374,7 @@ impl SecurityPolicy {
         plain_text_size: usize,
         key: &PublicKey,
     ) -> Result<usize, Error> {
-        call_with_policy!(self, |T| {
+        call_with_policy!(checked self, |T| {
             T::calculate_cipher_text_size(plain_text_size, key)
         })
     }
@@ -316,7 +387,7 @@ impl SecurityPolicy {
         src: &[u8],
         dst: &mut [u8],
     ) -> Result<usize, Error> {
-        call_with_policy!(self, |T| {
+        call_with_policy!(checked self, |T| {
             T::asymmetric_encrypt(encryption_key, src, dst)
         })
     }
@@ -330,7 +401,7 @@ impl SecurityPolicy {
         src: &[u8],
         dst: &mut [u8],
     ) -> Result<usize, Error> {
-        call_with_policy!(self, |T| {
+        call_with_policy!(checked self, |T| {
             T::asymmetric_decrypt(decryption_key, src, dst)
         })
     }
@@ -343,7 +414,7 @@ impl SecurityPolicy {
         data: &[u8],
         signature: &mut [u8],
     ) -> Result<(), Error> {
-        call_with_policy!(self, |T| { T::symmetric_sign(keys, data, signature) })
+        call_with_policy!(checked self, |T| { T::symmetric_sign(keys, data, signature) })
     }
 
     /// Verify the signature of a data block using the supplied symmetric key.
@@ -353,7 +424,7 @@ impl SecurityPolicy {
         data: &[u8],
         signature: &[u8],
     ) -> Result<(), Error> {
-        call_with_policy!(self, |T| {
+        call_with_policy!(checked self, |T| {
             T::symmetric_verify_signature(keys, data, signature)
         })
     }
@@ -365,7 +436,7 @@ impl SecurityPolicy {
         src: &[u8],
         dst: &mut [u8],
     ) -> Result<usize, Error> {
-        call_with_policy!(self, |T| { T::symmetric_encrypt(keys, src, dst) })
+        call_with_policy!(checked self, |T| { T::symmetric_encrypt(keys, src, dst) })
     }
 
     /// Decrypts the supplied data using the supplied key storing the result in the destination.
@@ -375,7 +446,7 @@ impl SecurityPolicy {
         src: &[u8],
         dst: &mut [u8],
     ) -> Result<usize, Error> {
-        call_with_policy!(self, |T| { T::symmetric_decrypt(keys, src, dst) })
+        call_with_policy!(checked self, |T| { T::symmetric_decrypt(keys, src, dst) })
     }
 
     /// Get the key length used for symmetric encryption.

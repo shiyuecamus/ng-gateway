@@ -48,9 +48,9 @@ flowchart TB
 | :-: | :--- | :--- | :--- |
 | 1 | **端口与明文 HTTP 策略** | 全平台（开发 / Linux 包 / Docker / Helm）默认端口统一为 **`8978` (HTTP) / `8979` (HTTPS)**；**启用 TLS 后默认关闭明文 HTTP `8978`** | 不得在 TLS 模式下无条件强制绑定明文端口；仅在显式配置 `http_enabled = true` 时放开 |
 | 2 | **`/metrics` 端点暴露** | 保留在业务主监听端口且**无鉴权**，仅叠加只读（`GET`/`HEAD`）、并发上限与慢客户端写超时保护 | **严禁将 `/metrics` 移至独立内网端口，严禁对其增加 Bearer/mTLS 鉴权** |
-| 3 | **OPC UA Server 无安全端点** | 修复 `authenticator.rs` `panic!` 并移除废弃 `Basic128Rsa15`，支持可选用户鉴权 | 开启 `allow_no_security_endpoint = true` 时**严禁强制限制为只读**（尊重客户现场老旧 SCADA 写点兼容需求） |
+| 3 | **OPC UA Server 无安全端点** | `MED-04` 已随 `S1.3` 提前闭环。认证器拒绝不支持的策略并返回错误。 | 显式开启 `allow_no_security_endpoint = true` 时保留既有读写权限，不强制只读。 |
 | 4 | **`third-party/dnp3`** | **暂维持现状**（客户现场刚性需求，商业授权由业务方单独沟通），通过 `panic = 'unwind'` 与通道级隔离兜底 | 不在本轮强行卸载或重写 DNP3，在 `deny.toml` 中显式标注受控豁免 |
-| 5 | **OPC UA 弱算法与 `aws-lc-rs`** | **正式废弃 OPC UA `Basic128Rsa15`**；立刻卸载 `third-party/aws-lc-rs`，回归上游 **`aws-lc-rs >= 1.20.0`** | 严禁保留任何本地加密库 Fork；不再暴露 `*_FOR_LEGACY_USE_ONLY` 弱 RSA 接口 |
+| 5 | **OPC UA 弱算法与 `aws-lc-rs`** | 保留 `Basic128Rsa15` 和 `Basic256` 枚举变体以解析旧配置，运行期拒用两者。已切回官方 `aws-lc-rs 1.20.0`。 | 禁止本地加密库 Fork 和弱 RSA 私有接口。 |
 | 6 | **SQLite 敏感凭证静态加密** | 复用上游 `aws-lc-rs` 实现 **AES-256-GCM 字段级信封加密**（唯一 KEK `/var/lib/ng-gateway/secrets/master.key` `0600` + `installed_run.kek_fingerprint` 防呆 + 稳定 `uid` AAD + 唯一密文 `$enc:v1:aes256gcm:<kid>:<b64_nonce_12B>:<b64_ct_and_tag>`），前端以 `"********"` 或省略键保原 | 彻底淘汰 `retained_driver_fields` 与旧 `credentials` 表；严禁向浏览器返回任何明文或密文 |
 | 7 | **密码哈希与口令策略** | 升级至 **`argon2 0.6.0` (Argon2id)**（`password-hash` feature 单参自动生盐，`constrained` 档夹紧 `Semaphore(2)` + 2s 快速失败），存量 `$2b$`/`$2a$` 登录验证通过后同事务惰性重哈希写回 `user.password_hash`；**默认最小密码长度严格保持 15 位** | 严禁降低 15 位最小口令基线；严禁强制存量用户一次性重置密码 |
 | 8 | **通用操作审计表 `audit_log`** | 延续收敛后的 `control_audit` 物理控制审计落库与结构化 `tracing` 审计日志 | **本轮暂不引入通用操作审计表 `audit_log`、也不引入 `VACUUM INTO` 热备 / `.ngbak` 备份恢复** |
@@ -96,7 +96,7 @@ flowchart LR
 | `MED-01` | **Medium** | [collector/mod.rs#L708-L785](../../../ng-gateway-core/src/collector/mod.rs#L708-L785) | 通道级独立生命周期锁 + 先从 `DashMap` 移出句柄释锁后再 `abort()` + 带超时 `await` | 并发级根除 |
 | `MED-02` | **Medium** | [resident.rs#L936](../../../ng-gateway-native/src/plugin_identity/resident.rs#L936), [L1019-L1026](../../../ng-gateway-native/src/plugin_identity/resident.rs#L1019-L1026) | 彻底废除 `/tmp` 下 `dlopen`；外部插件解包与执行归口 `<runtime_dir>/plugins/extracted/`（`0700`） | 架构级根除 |
 | `MED-03` | **Medium** | [sqlite.rs#L120-L163](../../../ng-gateway-storage/src/sql/sqlite.rs#L120-L163), [auth/mod.rs#L790-L797](../../../ng-gateway-core/src/auth/mod.rs#L790-L797) | SQLite 切换 `WAL + FULL` + `auth_session` 强一致有界内存缓存（吊销同步驱逐 + `policy_events` 即时断开 WS） | 存储+缓存根除 |
-| `MED-04` | **Medium** | [opcua-server/src/server.rs#L79-L108](../../../ng-gateway-northward/opcua-server/src/server.rs#L79-L108), [authenticator.rs#L350-L408](../../../third-party/async-opcua-server/src/authenticator.rs#L350-L408) | 保留无安全端点写兼容；根除 `authenticator.rs` 两处 `panic!` 与 `Basic128Rsa15` 宣告，补全用户名密码/X.509 可选鉴权 | 合规边界内根除 |
+| `MED-04` | **Medium** | [北向端点](../../../ng-gateway-northward/opcua-server/src/server.rs#L77-L113)、[认证器](../../../third-party/async-opcua-server/src/authenticator.rs#L350-L408) | 消除两处 `panic!`，停止宣告 `Basic128Rsa15` 和 `Basic256`，保留显式启用的 `None` 端点读写能力。 | 已随 `S1.3` 提前闭环 |
 | `MED-05` | **Medium** | [auth/bootstrap.rs#L24-L128](../../../ng-gateway-core/src/auth/bootstrap.rs#L24-L128), [auth/mod.rs#L202-L855](../../../ng-gateway-core/src/auth/mod.rs#L202-L855) | JWT 32B 密钥、Bootstrap 口令、登录/改密明文、KEK 与解密后凭证全链路强制 `Zeroizing<T>` | 内存级根除 |
 | `MED-06` | **Medium** | [interface_commands.rs#L181-L219](../../../ng-gateway-core/src/network/platform/interface_commands.rs#L181-L219), [command_batch.rs#L73-L90](../../../ng-gateway-core/src/network/platform/command_batch.rs#L73-L90) | macOS `networksetup` 严禁 `-` 参数前缀与非 RFC 1035 域名；`CommandArg::Redacted` 日志脱敏；Linux 收归 `ng-netd` | 校验+脱敏根除 |
 | `MED-EX` | **Medium** | [role.rs#L49-L56](../../../ng-gateway-domain/src/domain/role.rs#L49-L56), [driver.rs#L69-L84](../../../ng-gateway-domain/src/domain/driver.rs#L69-L84), [app.rs#L139-L157](../../../ng-gateway-domain/src/domain/app.rs#L139-L157), [workbook/mod.rs#L50-L120](../../../ng-gateway-sdk/src/ui_schema/workbook/mod.rs#L50-L120) | 统一 `Patch<T>` / `NullablePatch<T>` 根除 `Option<Option<T>>` 反序列化错位；固化路径遍历、ZIP/XML 炸弹与整数溢出防线 | 契约+防线根除 |
@@ -681,7 +681,7 @@ fn parse_headers(items: &[String]) -> Result<Vec<HeaderName>, CorsConfigError> {
      - `RUSTSEC-2026-0554`（[dispatcher.rs#L1481-L1499](../../../third-party/actix-http/src/h1/dispatcher.rs#L1481-L1499)）：Keep-Alive 复用连接第二请求不重新武装 `head_timer`，Slowloris 永久耗尽连接槽；
      - `RUSTSEC-2026-0455`（[decoder.rs#L396-L401](../../../third-party/actix-http/src/encoding/decoder.rs#L396-L401)）：无窗口限制的 Brotli 解压可借几 KB 请求体放大至 ~1 GiB 触发边缘设备 OOM；
      - `RUSTSEC-2026-0552`（[chunked.rs#L198-L222](../../../third-party/actix-http/src/h1/chunked.rs#L198-L222)）：Chunked Trailer 忽略裸 LF 导致反代后 HTTP 请求走私。
-  2. [Cargo.toml#L125](../../../Cargo.toml#L125) 锁定 `third-party/aws-lc-rs`（仅为了给早已废弃的 OPC UA `Basic128Rsa15` 开后门），滞后暴露 `CVE-2026-134056`（填充块密码解密越界写）及 `CVE-2026-3336/3337/3338/4428`。
+  2. 重构前，根清单为旧版 OPC UA 策略 `Basic128Rsa15` 和 `Basic256` 引入了 `third-party/aws-lc-rs`，阻碍上游安全更新。原风险包括 `CVE-2026-134056` 及 `CVE-2026-3336/3337/3338/4428`。
 - **破坏式根治方案**：
   1. **Web 栈整体迁至 `axum 0.8 + hyper 1.x + hyper-util + tower-http 0.6.11`**：
      - 彻底删除 `third-party/actix-http`、`third-party/actix-server`、`third-party/http_02`、`third-party/h2` 与所有 `actix-*` 依赖；
@@ -689,10 +689,10 @@ fn parse_headers(items: &[String]) -> Result<Vec<HeaderName>, CorsConfigError> {
        - `http1().header_read_timeout(Duration::from_secs(10))`（每个 Keep-Alive 复用请求均独立计时，彻底免疫 Slowloris）；
        - `http1().max_buf_size(64 * 1024)` 与 `http2().max_concurrent_streams(128)`；
        - **管理 API 仅启用响应侧压缩**（`tower_http::compression::CompressionLayer`），**禁止启用无界请求体 Brotli 解压**；所有路由强制挂载 `DefaultBodyLimit::max(...)`（普通 JSON 1 MiB，导入/上传路由按需独立放宽至 32/64 MiB）。
-  2. **正式废弃 OPC UA `Basic128Rsa15` 并回归上游 `aws-lc-rs >= 1.20.0`**：
+  2. **`S1.3` 已切回官方 `aws-lc-rs 1.20.0`，运行期拒用 `Basic128Rsa15` 和 `Basic256`。**
      - 删除 `third-party/aws-lc-rs` 与 `[patch.crates-io]` 中 `aws-lc-rs` 覆写条目；
-     - 在 OPC UA 南向客户端与北向服务端安全策略枚举中彻底移除 `Basic128Rsa15`（保留现代合规策略 `Basic256Sha256`、`Aes128Sha256RsaOaep`、`Aes256Sha256RsaPss`，以及按锁定决策保留的 `None` 兼容端点）；
-     - 根 `Cargo.toml` 声明 `aws-lc-rs = "1.20"`（允许 `cargo update` 零摩擦跟踪 1.20.x 安全补丁）。
+     - 保留两种旧策略的枚举变体，支持解析历史配置和 URI。端点、通道、令牌和签名校验均拒用这两种策略。继续支持 `Basic256Sha256`、`Aes128Sha256RsaOaep`、`Aes256Sha256RsaPss` 以及显式启用的 `None` 端点。
+     - 根 `Cargo.toml` 使用 `aws-lc-rs` 的 `1.20.0` SemVer 版本范围，`Cargo.lock` 记录实际解析版本。
   3. **供应链 CI 强门禁**：仓库根新增 `deny.toml` 并接入 `cargo deny check advisories bans licenses sources` + `cargo audit --deny warnings`（仅对经业务方拍板暂留的 `third-party/dnp3` 在 `deny.toml` 的 `licenses.exceptions` 中登记受控豁免并标注复审日期）。
 
 ---
@@ -1392,14 +1392,11 @@ impl LoginAccountIpLimiter {
      - **强一致失效路径（零时间窗，顺序不可颠倒）**：在 `logout`、`change_password`、管理员禁用/删除用户、修改角色权限时，在 `session_gate` 内**先写库提交吊销会话 / 递增 `user.credential_generation`，随后严格按序执行四连击**：① **`self.revocation_epoch.fetch_add(1, Ordering::AcqRel)`**（先立围栏阻断一切在途读库协程回填）；② 从 `session_cache` 移除单条（`logout`）或按 `user_id` 全部驱逐（改密/禁用/权限变更）；③ 刷新 `ArcSwap<PolicySnapshot>`；④ 通过 `policy_events` watch 通道广播撤销信号，所有活跃 WebSocket 监听协程立即断开受影响会话！
      - **JWT 签名密钥独立治理**：JWT 签名密钥独立存放于 `/var/lib/ng-gateway/secrets/signing.key`（`0600`，`ng-gateway:ng-gateway`，与 `master.key` 共享 `0700` `secrets/` 目录并纳入 Support Bundle `PathGuard` 硬禁采，但生命周期与 DB KEK `master.key` 解耦——执行 `rotate-key` 轮换 DB KEK 绝不会意外踢掉活跃管理员会话）。
 
-#### `MED-04`：北向 `opcua-server` 遗留 `panic!` 与 `Basic128Rsa15` 根治（严守无安全端点不强制只读边界）
-- **现网位置**：[opcua-server/src/server.rs#L79-L108](../../../ng-gateway-northward/opcua-server/src/server.rs#L79-L108)、[third-party/async-opcua-server/src/authenticator.rs#L350-L408](../../../third-party/async-opcua-server/src/authenticator.rs#L350-L408)。
-- **根治设计**：
-  1. **尊重现场兼容红线**：当运维显式开启 `allow_no_security_endpoint = true` 时，**保持完整读写能力，不强制只读**；同时在启动日志发出高危 `warn!` 并在 Web UI 对应 App 卡片上展示“已开启明文匿名端点”风险徽章。
-  2. **根除 `authenticator.rs` 崩溃与弱策略**：回归上游 `async-opcua >= 0.20.1`（并审计确认）：
-     - 消灭 `user_pass_security_policy_id` 与 `issued_token_security_policy` 中两处 `panic!("Invalid security policy for username and password")`，改为返回 `Option<&'static str>` / `Err(StatusCode::BadSecurityPolicyRejected)`；
-     - 将 X.509 `UserTokenPolicy.security_policy_uri` 硬编码的废弃 `SecurityPolicy::Basic128Rsa15` 替换为 `SecurityPolicy::Basic256Sha256`（与端点默认强策略一致）。
-  3. **增量安全选项**：在 `opcua-server` 配置中补充可选 `users`（用户名 + Argon2id 哈希）与客户端 X.509 信任列表，高安全现场可关闭匿名并启用 `Basic256Sha256 SignAndEncrypt + UserName/X509`。
+#### `MED-04` 北向 OPC UA 认证器与旧策略拒用（`S1.3` 已提前闭环）
+
+- [认证器](../../../third-party/async-opcua-server/src/authenticator.rs#L350-L408)的 `user_pass_security_policy_id` 和 `issued_token_security_policy` 均返回 `Result`，遇到不支持的策略返回 `BadSecurityPolicyRejected`。X.509 用户令牌宣告 `Basic256Sha256`。
+- [安全策略](../../../third-party/async-opcua-crypto/src/security_policy.rs#L126-L157)保留 `Basic128Rsa15` 和 `Basic256` 枚举变体以识别旧配置，运行期拒用两者。[北向端点](../../../ng-gateway-northward/opcua-server/src/server.rs#L77-L113)显式启用 `None` 时记录告警，并保留既有读写授权。
+- 后续扩展包括 Web 风险徽章、可配置的 `users`（用户名和 Argon2id 哈希）、关闭匿名访问及 X.509 用户鉴权。这些功能不计入本次闭环。
 
 #### `MED-05`：核心认证密钥与明文口令全链路 `Zeroizing` 内存清零
 - **现网位置**：[auth/bootstrap.rs#L24-L128](../../../ng-gateway-core/src/auth/bootstrap.rs#L24-L128)、[auth/mod.rs#L202-L855](../../../ng-gateway-core/src/auth/mod.rs#L202-L855)。
@@ -2631,7 +2628,7 @@ impl PasswordHasherService {
 | `SEC-T11` | `HIGH-05` | 正/负例 | ① 启用 TLS 默认配置启动，探测 `8978` 与 `8979`；② 未认证请求 `GET /metrics` 与 `POST /metrics`；③ 32 并发刷 `/metrics` 与慢读客户端挂起 12s | `8978` 连接被拒（未监听），`8979` HTTPS 正常；`GET /metrics` 无鉴权返 `200`，`POST` 返 `405`；1s 内共享快照，慢读客户端 10s 被断开 |
 | `SEC-T12` | `HIGH-06` | 负例 | IP-A 伪造 `X-Forwarded-For: 1.2.3.4` 连续提交 25 次错误密码爆破 `admin`；同时 IP-B 使用正确密码登录 `admin` | IP-A 第 6 次被 `(IP-A, admin)` 限流返 `429`（伪造 XFF 无效）；IP-B 登录 `admin` 100% 成功不被锁死 |
 | `SEC-T13` | `MED-01/03` | 并发 | 通道 A 阻塞退出时对通道 B 执行启停；高频写库期间并发执行 100 req/s API 认证；并发触发 `authenticate` 缓存 Miss 查库与 `logout`/`change_password` 吊销竞态 | 通道 B 不受阻塞；SQLite WAL 无 `SQLITE_BUSY`；`revocation_epoch` 围栏阻断陈旧会话回填缓存，旧 JWT 立即 `401` 且 WS 立即收到关闭帧 |
-| `SEC-T14` | `MED-04` | 正/负例 | OPC UA Server 开启 `allow_no_security_endpoint=true` 执行匿名读写；构造未知安全策略枚举触发 `authenticator` | 匿名读与写均正常（遵循兼容决策）；未知安全策略返回 `BadSecurityPolicyRejected` 不 panic；`Basic128Rsa15` 不可选 |
+| `SEC-T14` | `MED-04` | 正反例 | 显式启用 `None` 端点并验证匿名读写。解析 `Basic128Rsa15` 和 `Basic256`，验证两者及未知策略均被拒绝。 | 读写遵循既有授权。旧策略保留枚举变体，运行期拒用。认证器返回 `BadSecurityPolicyRejected`，无 panic。 |
 | `SEC-T15` | `MED-EX` | 负/正例 | `PATCH /api/v1/apps/{id}` 分别省略 `description`、传 `null`、传 `"new"`；上传压缩比 1000x 的 XLSX 炸弹 | 分别精确映射为 `Keep`/`Clear`/`Set("new")`；XLSX 炸弹在预检期被拒且 RSS 增长 < 4 MiB |
 | `SEC-T16` | `LOW-01` | 门禁 | 运行路由与 RBAC 双向对账集成测试 | `OpenApiRouter` 路由集合与 `RBAC ∪ PublicAllowlist` 100% 严格相等 |
 | `SEC-T17` | **AES-GCM 加密** | 正/负例 | ① 创建/更新含嵌套数组（`opcua-server.users[]`）的北向 App 与 `certificate` 检查 SQLite 原始值；② 把 App #1 密文直接 SQL 拷贝至 App #2 尝试启动解密；③ `PUT` 省略密码键或传 `"********"`；④ 移除 `master.key` 后重启已有 `installed_run` 的实例；⑤ 执行 `rotate-key --prune-old` 覆盖全部 7 处（含 `config_snapshot` 回滚） | ① SQLite 仅见 `$enc:v1:aes256gcm:<kid>:<nonce>:<ct_tag>` 无明文，GET 返回 `"********"`；② App #2 因 `stable_uid` AAD 不匹配解密失败；③ 省略键与 `"********"` 均保留原密文，删数组首项后其余用户仍可解；④ 立即 `exit 78` 报 `kek_fingerprint` 防呆错绝不新建密钥；⑤ 7 处全部重加密且历史 `config_snapshot` 回滚可解，旧 key 残余计数严格为 `0` |
@@ -2648,7 +2645,7 @@ impl PasswordHasherService {
 | :---: | :--- | :--- |
 | **可选应急分支**<br/>(`hotfix/0.4.x`) | **仅当现网 `0.4.x` 站点需立刻止血时**从 `main` 独立拉出，定点修补旧 Actix `/probe` 权限、旧 `cors.rs` `.unwrap()`、旧 `core/network` AP 注入与旧 `QuotaAlarmMonitor`；**绝不合回或污染 `refactor/v1`** | 现网 `0.4.x` 紧急止血（`CRIT-01`/`CRIT-03`/`HIGH-02` 临时缓解） |
 | **`refactor/v1`**<br/>**Stage 0 (`S0.1`)** | `[profile.release]` 切换 **`panic = "unwind"`**；同步落盘新版 `AGENTS.md` / 安全禁令与过渡 `deny.toml` | `CRIT-02` / `SEC-T04` |
-| **`refactor/v1`**<br/>**Stage 1 (`S1.3`)** | 删除 `third-party/{aws-lc-rs,pkcs5,scrypt}` 3 个密码学 Fork，回归上游 **`aws-lc-rs >= 1.20.0`**，同步在运行期拒绝弱算法 **`Basic128Rsa15`** | `HIGH-01` / `MED-04` / `SEC-T07`, `SEC-T14` |
+| **`refactor/v1`**<br/>**Stage 1 (`S1.3`)** | 已删除 `third-party/{aws-lc-rs,pkcs5,scrypt}`，切回官方 `aws-lc-rs 1.20.0`。`Basic128Rsa15` 和 `Basic256` 均保留枚举变体，运行期拒用。**`MED-04` 已随 `S1.3` 提前闭环。** | `HIGH-01` 密码库部分 / `MED-04` / `SEC-T07`、`SEC-T14` |
 | **`refactor/v1`**<br/>**Stage 2 (`S2.8`)** | 独立新建 Linux 特权守护进程 **`ng-netd`**（`SO_PEERCRED` 校验 UID + PID + `/proc/<pid>/exe`），根治 AP `hostapd` `\r\n` 注入与 `net-debug` 三重 SSRF（IPv6 映射 / `SafeDnsResolver` / 3xx 重检） | `HIGH-02` / `HIGH-03` / `MED-06` / `SEC-T08`, `SEC-T09` |
 | **`refactor/v1`**<br/>**Stage 3 (`S3.1`)** | 在统一 `ng-gateway-storage` 一次性落地 AES-256-GCM 唯一密文 **`$enc:v1:aes256gcm:<kid>:<b64_nonce_12B>:<b64_ct_and_tag>`** + 稳定逻辑 `uid` AAD + `/var/lib/ng-gateway/secrets/master.key`（`0600`）+ `installed_run.kek_fingerprint` 启动防呆 + 全覆盖 7 处密文的 **`rotate-key`**；落地 **`argon2 0.6.0`**（单参自动生盐、15 位最小口令、512MB 机夹紧并发 2）+ `auth_session` **`revocation_epoch`** + `Zeroizing` | `MED-03` / `MED-05` / `SEC-T13`, `SEC-T17`, `SEC-T18` |
 | **`refactor/v1`**<br/>**Stage 4 (`S4.3`–`S4.5`, `S4.7`)** | 1. **`S4.3` – `S4.4`**：双缓冲预校验热更新与通道级细粒度锁；组合根 `ng-gateway-bin` 接入 `rotate-key` CLI、cgroup v2 `host/` 叶节点自迁移并删除 35k `native` `dlopen` FFI 与旧 `core/network`；<br/>2. **`S4.5`**：一次性写对 Axum 0.8 + Hyper 1.x —— `/api/v1/{drivers,plugins}/probe` 严格收口 **`SYSTEM_ADMIN`**、**`(client_ip, username)`** 双维限流（`governor 0.10.4` + `tower_governor 0.8.0`）、统一端口 `8978/8979` & **`[web.tls] allow_plaintext_http = false`**、消除 `cors.rs` `.unwrap()`、删除 5 个 Web Fork（含 `actix-http`）；<br/>3. **`S4.7`**：全仓激活 `clippy::unwrap_used/expect_used/panic = "deny"` 与终态 `deny.toml` | `CRIT-01`/`CRIT-03` / `HIGH-01`/`04`/`05`/`06` / `MED-01`/`02`/`EX` / `LOW-01`–`03` / `SEC-T01`, `T05`–`T06`, `T10`–`T12`, `T15`–`T16` |

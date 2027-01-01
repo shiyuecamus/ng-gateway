@@ -28,7 +28,7 @@ use opcua_types::{
     ApplicationDescription, ContextOwned, DecodingOptions, EndpointDescription, Error,
     FindServersOnNetworkRequest, FindServersOnNetworkResponse, FindServersRequest,
     GetEndpointsRequest, MessageSecurityMode, RegisterServerRequest, RegisteredServer, StatusCode,
-    UAString,
+    UAString, UserTokenPolicy, UserTokenType,
 };
 
 use super::{
@@ -108,6 +108,12 @@ impl Client {
         &mut self,
         endpoint_id: impl Into<String>,
     ) -> Result<(SharedDecoded<Session>, SessionEventLoop<TcpConnector>), Error> {
+        let endpoint_id = endpoint_id.into();
+        self.config
+            .endpoints
+            .get(&endpoint_id)
+            .ok_or(StatusCode::BadInvalidArgument)?
+            .security_settings()?;
         self.session_builder()
             .with_endpoints(self.get_server_endpoints().await?)
             .connect_to_endpoint_id(endpoint_id)?
@@ -140,13 +146,13 @@ impl Client {
     ) -> Result<(SharedDecoded<Session>, SessionEventLoop<TcpConnector>), Error> {
         let endpoint = endpoint.into();
 
-        // Get the server endpoints
+        Self::endpoint_security_policy(&endpoint)?;
         let server_url = endpoint.endpoint_url.as_ref();
 
         self.session_builder()
             .with_endpoints(self.get_server_endpoints_from_url(server_url).await?)
-            .connect_to_matching_endpoint(endpoint)?
             .user_identity_token(user_identity_token)
+            .connect_to_matching_endpoint(endpoint)?
             .build(self.certificate_store.clone())
     }
 
@@ -174,6 +180,7 @@ impl Client {
         identity_token: IdentityToken,
     ) -> Result<(SharedDecoded<Session>, SessionEventLoop<TcpConnector>), Error> {
         let endpoint = endpoint.into();
+        Self::endpoint_security_policy(&endpoint)?;
         let admitted = Decoded::cloned(&endpoint, DecodeScope::new(&self.allocation_budget))?;
         drop(endpoint);
         self.session_builder()
@@ -203,10 +210,11 @@ impl Client {
     pub async fn connect_to_default_endpoint(
         &mut self,
     ) -> Result<(SharedDecoded<Session>, SessionEventLoop<TcpConnector>), Error> {
-        self.session_builder()
-            .with_endpoints(self.get_server_endpoints().await?)
-            .connect_to_default_endpoint()?
-            .build(self.certificate_store.clone())
+        if self.config.default_endpoint.is_empty() {
+            return Err(StatusCode::BadConfigurationError.into());
+        }
+        self.connect_to_endpoint_id(self.config.default_endpoint.clone())
+            .await
     }
 
     /// Create a secure channel using the provided [`SessionInfo`].
@@ -650,10 +658,24 @@ impl Client {
         security_policy: SecurityPolicy,
         security_mode: MessageSecurityMode,
     ) -> Option<EndpointDescription> {
-        if security_policy == SecurityPolicy::Unknown {
-            return None;
-        }
+        Self::find_matching_endpoint_for(
+            endpoints,
+            endpoint_url,
+            security_policy,
+            security_mode,
+            None,
+        )
+    }
 
+    /// Search criteria may omit tokens. Actual session candidates must advertise a usable one.
+    pub(super) fn find_matching_endpoint_for(
+        endpoints: &[EndpointDescription],
+        endpoint_url: &str,
+        security_policy: SecurityPolicy,
+        security_mode: MessageSecurityMode,
+        token_type: Option<UserTokenType>,
+    ) -> Option<EndpointDescription> {
+        security_policy.ensure_mode(security_mode).ok()?;
         let mut matching_endpoint = endpoints
             .iter()
             .find(|e| {
@@ -661,6 +683,8 @@ impl Client {
                 security_mode == e.security_mode
                     && security_policy == SecurityPolicy::from_uri(e.security_policy_uri.as_ref())
                     && url_matches_except_host(endpoint_url, e.endpoint_url.as_ref())
+                    && token_type
+                        .is_none_or(|kind| Self::find_supported_token_policy(e, kind).is_some())
             })
             .cloned()?;
 
@@ -674,22 +698,41 @@ impl Client {
         Some(matching_endpoint)
     }
 
-    /// Determine if we recognize the security of this endpoint.
-    ///
-    /// # Arguments
-    ///
-    /// * `endpoint` - Endpoint to check.
-    ///
-    /// # Returns
-    ///
-    /// * `bool` - `true` if the endpoint is supported.
+    /// Return the first usable advertised token and its effective policy, including inheritance.
+    pub fn find_supported_token_policy(
+        endpoint: &EndpointDescription,
+        token_type: UserTokenType,
+    ) -> Option<(&UserTokenPolicy, SecurityPolicy)> {
+        let channel = Self::endpoint_security_policy(endpoint).ok()?;
+        endpoint
+            .user_identity_tokens
+            .as_ref()?
+            .iter()
+            .filter(|policy| policy.token_type == token_type)
+            .find_map(|policy| {
+                channel
+                    .resolve_user_token(
+                        endpoint.security_mode,
+                        token_type,
+                        policy.security_policy_uri.as_ref(),
+                    )
+                    .ok()
+                    .map(|effective| (policy, effective))
+            })
+    }
+
+    pub(crate) fn endpoint_security_policy(
+        endpoint: &EndpointDescription,
+    ) -> Result<SecurityPolicy, Error> {
+        let policy = SecurityPolicy::from_str(endpoint.security_policy_uri.as_ref())
+            .map_err(|_| StatusCode::BadSecurityPolicyRejected)?;
+        policy.ensure_mode(endpoint.security_mode)?;
+        Ok(policy)
+    }
+
+    /// Check the endpoint's advertised security policy and mode.
     pub fn is_supported_endpoint(&self, endpoint: &EndpointDescription) -> bool {
-        if let Ok(security_policy) = SecurityPolicy::from_str(endpoint.security_policy_uri.as_ref())
-        {
-            !matches!(security_policy, SecurityPolicy::Unknown)
-        } else {
-            false
-        }
+        Self::endpoint_security_policy(endpoint).is_ok()
     }
 
     async fn register_server_inner(
@@ -713,7 +756,25 @@ impl Client {
         }
     }
 
-    /// Get the best endpoint for the server, "best" here is the endpoint with the highest security level.
+    /// Registration uses a secure channel without activating a user session.
+    fn ensure_registration_endpoint(endpoint: &EndpointDescription) -> Result<(), Error> {
+        if Self::endpoint_security_policy(endpoint)? == SecurityPolicy::None {
+            return Err(StatusCode::BadSecurityPolicyRejected.into());
+        }
+        Ok(())
+    }
+
+    fn registration_endpoint(
+        endpoints: Vec<EndpointDescription>,
+    ) -> Result<EndpointDescription, StatusCode> {
+        endpoints
+            .into_iter()
+            .filter(|endpoint| Self::ensure_registration_endpoint(endpoint).is_ok())
+            .max_by_key(|endpoint| endpoint.security_level)
+            .ok_or(StatusCode::BadSecurityPolicyRejected)
+    }
+
+    /// Get the supported secure endpoint with the highest security level.
     ///
     /// # Arguments
     ///
@@ -731,14 +792,10 @@ impl Client {
         }
 
         endpoints
-            .try_map(|endpoints| {
-                endpoints
-                    .into_iter()
-                    .filter(|endpoint| self.is_supported_endpoint(endpoint))
-                    .max_by_key(|endpoint| endpoint.security_level)
-                    .ok_or(StatusCode::BadUnexpectedError)
+            .try_map(Self::registration_endpoint)
+            .map_err(|status| {
+                Error::new(status, "No supported secure endpoints returned from server")
             })
-            .map_err(|status| Error::new(status, "No supported endpoints returned from server"))
     }
 
     /// This function is used by servers that wish to register themselves with a discovery server.
@@ -752,8 +809,7 @@ impl Client {
     ///
     /// * `connector` - Connector to the discovery server. This is implemented for `String` and `&str`.
     ///   A simple usage would be to just pass `server_endpoint.endpoint_url.as_ref()` here.
-    /// * `server_endpoint` - The endpoint to use for registration. If this requires security, you first need to get an appropriate.
-    ///   server endpoint using `get_best_endpoint` or `get_server_endpoints_from_url`.
+    /// * `server_endpoint` - A secure endpoint obtained with `get_best_endpoint` or `get_server_endpoints_from_url`.
     /// * `server` - The server to register
     ///
     /// # Returns
@@ -767,6 +823,7 @@ impl Client {
         server_endpoint: &EndpointDescription,
         server: RegisteredServer,
     ) -> Result<(), Error> {
+        Self::ensure_registration_endpoint(server_endpoint)?;
         let endpoint_info = EndpointInfo {
             endpoint: SharedDecoded::from(Decoded::cloned(
                 server_endpoint,
@@ -819,6 +876,23 @@ impl Client {
     /// Get the certificate store.
     pub fn certificate_store(&self) -> &Arc<RwLock<CertificateStore>> {
         &self.certificate_store
+    }
+}
+
+#[cfg(test)]
+impl Client {
+    /// Build an explicit anonymous session target in the original allocation domain.
+    pub(crate) fn anonymous_session_endpoint(
+        &self,
+        url: &str,
+    ) -> Result<Decoded<EndpointDescription>, Error> {
+        let endpoint = EndpointDescription::from((
+            url,
+            SecurityPolicy::None.to_uri(),
+            MessageSecurityMode::None,
+            UserTokenPolicy::anonymous(),
+        ));
+        Decoded::cloned(&endpoint, DecodeScope::new(&self.allocation_budget))
     }
 }
 
@@ -896,13 +970,108 @@ mod allocation_budget_tests {
         }
     }
 
-    /// Rejection of Unknown preserves the exact existing legacy and modern policy/mode matches.
+    #[test]
+    fn token_selection_skips_deprecated_uris_and_keeps_inherited_channel_security() {
+        for policy in [SecurityPolicy::Basic128Rsa15, SecurityPolicy::Basic256] {
+            let mut token = UserTokenPolicy::anonymous();
+            token.security_policy_uri = policy.to_uri().into();
+            let mut endpoint = EndpointDescription::from((
+                "opc.tcp://127.0.0.1:4840/",
+                SecurityPolicy::Basic256Sha256.to_uri(),
+                MessageSecurityMode::SignAndEncrypt,
+                token,
+            ));
+            assert!(
+                Client::find_supported_token_policy(&endpoint, UserTokenType::Anonymous).is_none()
+            );
+            let eligible = UserTokenPolicy::anonymous();
+            endpoint
+                .user_identity_tokens
+                .as_mut()
+                .expect("explicit tokens")
+                .push(eligible.clone());
+            assert_eq!(
+                Client::find_supported_token_policy(&endpoint, UserTokenType::Anonymous),
+                Some((&eligible, SecurityPolicy::Basic256Sha256)),
+            );
+        }
+    }
+
+    #[test]
+    fn token_selection_skips_unusable_none_before_a_compatible_policy() {
+        let modern = SecurityPolicy::Aes128Sha256RsaOaep;
+        for token_type in [
+            UserTokenType::UserName,
+            UserTokenType::IssuedToken,
+            UserTokenType::Certificate,
+        ] {
+            let incompatible = UserTokenPolicy {
+                token_type,
+                security_policy_uri: SecurityPolicy::None.to_uri().into(),
+                ..Default::default()
+            };
+            let eligible = UserTokenPolicy {
+                token_type,
+                security_policy_uri: modern.to_uri().into(),
+                ..Default::default()
+            };
+            let mut endpoint = EndpointDescription::from((
+                "opc.tcp://127.0.0.1:4840/",
+                SecurityPolicy::Basic256Sha256.to_uri(),
+                MessageSecurityMode::Sign,
+                vec![incompatible.clone(), eligible.clone()],
+            ));
+            assert_eq!(
+                Client::find_supported_token_policy(&endpoint, token_type),
+                Some((&eligible, modern))
+            );
+            endpoint.security_mode = MessageSecurityMode::SignAndEncrypt;
+            let expected = if token_type == UserTokenType::Certificate {
+                (&eligible, modern)
+            } else {
+                (&incompatible, SecurityPolicy::None)
+            };
+            assert_eq!(
+                Client::find_supported_token_policy(&endpoint, token_type),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn registration_uses_only_secure_endpoints_even_without_session_tokens() {
+        let url = "opc.tcp://127.0.0.1:4840/";
+        let mut none = EndpointDescription::from(url);
+        none.security_level = u8::MAX;
+        let retired = EndpointDescription::from((
+            url,
+            SecurityPolicy::Basic256.to_uri(),
+            MessageSecurityMode::Sign,
+        ));
+        let mut candidates = vec![none, retired];
+        assert_eq!(
+            Client::registration_endpoint(candidates.clone()),
+            Err(StatusCode::BadSecurityPolicyRejected)
+        );
+        let mut allowed = EndpointDescription::from((
+            url,
+            SecurityPolicy::Aes256Sha256RsaPss.to_uri(),
+            MessageSecurityMode::SignAndEncrypt,
+        ));
+        allowed.security_level = 9;
+        candidates.push(allowed.clone());
+        candidates.push(EndpointDescription::from((
+            url,
+            SecurityPolicy::Basic256Sha256.to_uri(),
+            MessageSecurityMode::Sign,
+        )));
+        assert_eq!(Client::registration_endpoint(candidates), Ok(allowed));
+    }
+
     #[test]
     fn supported_endpoint_selection_keeps_exact_policy_and_security_mode() {
         for policy in [
             SecurityPolicy::None,
-            SecurityPolicy::Basic128Rsa15,
-            SecurityPolicy::Basic256,
             SecurityPolicy::Basic256Sha256,
             SecurityPolicy::Aes128Sha256RsaOaep,
             SecurityPolicy::Aes256Sha256RsaPss,

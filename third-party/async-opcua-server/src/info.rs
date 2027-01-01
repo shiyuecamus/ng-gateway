@@ -16,7 +16,7 @@ use opcua_nodes::DefaultTypeTree;
 use tracing::{debug, error, warn};
 
 use crate::{
-    authenticator::{user_pass_security_policy_id, Password},
+    authenticator::Password,
     diagnostics::{ServerDiagnostics, ServerDiagnosticsSummary},
     node_manager::TypeTreeForUser,
 };
@@ -26,8 +26,10 @@ use opcua_core::{
     sync::RwLock,
 };
 use opcua_crypto::rsa_key::PrivateKey;
-use opcua_crypto::{legacy_decrypt_secret, verify_x509_identity_token, SecurityPolicy, X509};
-use opcua_types::admission::DecodeScope;
+use opcua_crypto::{
+    legacy_decrypt_secret, verify_x509_identity_token, LegacySecret, SecurityPolicy, X509,
+};
+use opcua_types::admission::{DecodeScope, Decoded};
 use opcua_types::extension_object::ExtensionObject;
 use opcua_types::namespaces::NamespaceMap;
 use opcua_types::{
@@ -35,14 +37,15 @@ use opcua_types::{
     ApplicationType, ByteString, ContextOwned, DateTime, DecodingOptions, EndpointDescription,
     Error, IssuedIdentityToken, LocalizedText, MessageSecurityMode, RegisteredServer,
     ServerState as ServerStateType, SignatureData, TypeLoader, TypeLoaderCollection, UAString,
-    UserNameIdentityToken, UserTokenType, X509IdentityToken,
+    UserNameIdentityToken, UserTokenPolicy, UserTokenType, X509IdentityToken,
 };
+use zeroize::Zeroizing;
 
 use crate::config::{ServerConfig, ServerEndpoint};
 
 use super::{
     authenticator::{AuthManager, UserToken},
-    identity_token::{IdentityToken, POLICY_ID_ANONYMOUS, POLICY_ID_X509},
+    identity_token::{IdentityToken, POLICY_ID_ANONYMOUS},
     OperationalLimits, ServerCapabilities, ANONYMOUS_USER_TOKEN_ID,
 };
 
@@ -197,6 +200,70 @@ impl ServerInfo {
         })
     }
 
+    fn resolve_token_policy(
+        &self,
+        endpoint: &ServerEndpoint,
+        token: &UserTokenPolicy,
+    ) -> Result<SecurityPolicy, Error> {
+        let policy = endpoint.security_policy().resolve_user_token(
+            endpoint.message_security_mode(),
+            token.token_type,
+            token.security_policy_uri.as_ref(),
+        )?;
+        if token.token_type != UserTokenType::Anonymous
+            && policy != SecurityPolicy::None
+            && (self.server_certificate.is_none() || self.server_pkey.is_none())
+        {
+            return Err(Error::new(
+                StatusCode::BadCertificateInvalid,
+                "Protected user tokens require a matching application certificate and private key",
+            ));
+        }
+        Ok(policy)
+    }
+
+    /// Validate the actual authenticator's offers at startup and whenever they are published.
+    pub(crate) fn advertised_user_token_policies(
+        &self,
+        endpoint: &ServerEndpoint,
+    ) -> Result<Vec<UserTokenPolicy>, Error> {
+        endpoint
+            .security_policy()
+            .ensure_mode(endpoint.message_security_mode())?;
+        let policies = self.authenticator.user_token_policies(endpoint);
+        for token in &policies {
+            self.resolve_token_policy(endpoint, token)?;
+        }
+        Ok(policies)
+    }
+
+    /// A custom authenticator can offer multiple policies for a single token type.
+    fn identity_security_policy(
+        &self,
+        endpoint: &ServerEndpoint,
+        kind: UserTokenType,
+        policy_id: &str,
+    ) -> Result<SecurityPolicy, Error> {
+        let mut matching = self
+            .authenticator
+            .user_token_policies(endpoint)
+            .into_iter()
+            .filter(|token| token.token_type == kind && token.policy_id.as_ref() == policy_id);
+        let token = matching.next().ok_or_else(|| {
+            Error::new(
+                StatusCode::BadIdentityTokenRejected,
+                "The endpoint did not offer this user token policy",
+            )
+        })?;
+        if matching.next().is_some() {
+            return Err(Error::new(
+                StatusCode::BadIdentityTokenRejected,
+                "Ambiguous user token policy ID",
+            ));
+        }
+        self.resolve_token_policy(endpoint, &token)
+    }
+
     /// Constructs a new endpoint description using the server's info and that in an Endpoint
     fn new_endpoint_description(
         &self,
@@ -206,7 +273,7 @@ impl ServerInfo {
     ) -> Result<EndpointDescription, Error> {
         let base_endpoint_url = self.base_endpoint();
 
-        let user_identity_tokens = self.authenticator.user_token_policies(endpoint);
+        let user_identity_tokens = self.advertised_user_token_policies(endpoint)?;
 
         // CreateSession doesn't need all the endpoint description
         // and docs say not to bother sending the server and server
@@ -336,6 +403,7 @@ impl ServerInfo {
         user_identity_token: ExtensionObject,
         server_nonce: &ByteString,
     ) -> Result<UserToken, Error> {
+        security_policy.ensure_mode(security_mode)?;
         let principal = if let Some(endpoint) = self.config.find_endpoint(
             endpoint_url,
             &self.base_endpoint(),
@@ -360,32 +428,21 @@ impl ServerInfo {
                         .await
                 }
                 IdentityToken::UserName(token) => {
-                    self.authenticate_username_identity_token(
-                        endpoint,
-                        &token,
-                        &self.server_pkey,
-                        server_nonce,
-                    )
-                    .await
+                    self.authenticate_username_identity_token(endpoint, &token, server_nonce)
+                        .await
                 }
                 IdentityToken::X509(token) => {
                     self.authenticate_x509_identity_token(
                         endpoint,
                         &token,
                         &request.user_token_signature,
-                        &self.server_certificate,
                         server_nonce,
                     )
                     .await
                 }
                 IdentityToken::IssuedToken(token) => {
-                    self.authenticate_issued_identity_token(
-                        endpoint,
-                        &token,
-                        &self.server_pkey,
-                        server_nonce,
-                    )
-                    .await
+                    self.authenticate_issued_identity_token(endpoint, &token, server_nonce)
+                        .await
                 }
                 IdentityToken::Invalid(o) => Err(Error::new(
                     StatusCode::BadIdentityTokenInvalid,
@@ -436,197 +493,159 @@ impl ServerInfo {
         UserToken::new(ANONYMOUS_USER_TOKEN_ID, &self.allocation_budget)
     }
 
-    /// Authenticates the username identity token with the supplied endpoint. The function returns the user token identifier
-    /// that matches the identity token.
+    /// The token's algorithm must agree with its advertised policy before handling its secret.
+    fn decrypt_identity_secret(
+        &self,
+        token: &impl LegacySecret,
+        policy: SecurityPolicy,
+        server_nonce: &ByteString,
+    ) -> Result<Decoded<Zeroizing<Vec<u8>>>, Error> {
+        let expected = if policy == SecurityPolicy::None {
+            ""
+        } else {
+            policy
+                .asymmetric_encryption_algorithm()
+                .ok_or(StatusCode::BadSecurityPolicyRejected)?
+        };
+        if token.encryption_algorithm().as_ref() != expected {
+            return Err(Error::new(
+                StatusCode::BadSecurityPolicyRejected,
+                "Identity encryption algorithm does not match the advertised token policy",
+            ));
+        }
+        let scope = DecodeScope::new(&self.allocation_budget);
+        if policy == SecurityPolicy::None {
+            let secret = token.raw_secret().as_ref();
+            let mut bytes = Zeroizing::new(scope.vector::<u8>(secret.len())?);
+            bytes.extend_from_slice(secret);
+            return Ok(scope.finish(bytes));
+        }
+        let key = self.server_pkey.as_ref().ok_or_else(|| {
+            Error::new(
+                StatusCode::BadIdentityTokenInvalid,
+                "Encrypted identity token requires a private key",
+            )
+        })?;
+        legacy_decrypt_secret(token, scope, server_nonce.as_ref(), key)
+    }
+
     async fn authenticate_username_identity_token(
         &self,
         endpoint: &ServerEndpoint,
         token: &UserNameIdentityToken,
-        server_key: &Option<PrivateKey>,
         server_nonce: &ByteString,
     ) -> Result<UserToken, Error> {
         if !self.authenticator.supports_user_pass(endpoint) {
-            Err(Error::new(
+            return Err(Error::new(
                 StatusCode::BadIdentityTokenRejected,
                 "Endpoint doesn't support username password tokens",
-            ))
-        } else if token.policy_id != user_pass_security_policy_id(endpoint) {
-            Err(Error::new(
-                StatusCode::BadIdentityTokenRejected,
-                "Token doesn't possess the correct policy id",
-            ))
-        } else if token.user_name.is_empty() {
-            Err(Error::new(
-                StatusCode::BadIdentityTokenRejected,
-                "User identify token supplied no username",
-            ))
-        } else {
-            debug!(
-                "policy id = {}, encryption algorithm = {}",
-                token.policy_id.as_ref(),
-                token.encryption_algorithm.as_ref()
-            );
-            let scope = opcua_types::admission::DecodeScope::new(&self.allocation_budget);
-            let decrypted = if token.encryption_algorithm.is_empty() {
-                let mut bytes =
-                    zeroize::Zeroizing::new(scope.vector::<u8>(token.password.as_ref().len())?);
-                bytes.extend_from_slice(token.password.as_ref());
-                scope.finish(bytes)
-            } else {
-                let key = server_key.as_ref().ok_or_else(|| {
-                    Error::new(
-                        StatusCode::BadIdentityTokenInvalid,
-                        "Encrypted identity token requires a private key",
-                    )
-                })?;
-                legacy_decrypt_secret(token, scope, server_nonce.as_ref(), key)?
-            };
-            let token_password = std::str::from_utf8(decrypted.as_slice()).map_err(|_| {
-                Error::new(
-                    StatusCode::BadIdentityTokenInvalid,
-                    "Invalid identity token",
-                )
-            })?;
-
-            self.authenticator
-                .authenticate_username_identity_token(
-                    endpoint,
-                    token.user_name.as_ref(),
-                    &Password::new(token_password),
-                    &self.allocation_budget,
-                )
-                .await
+            ));
         }
+        let policy = self.identity_security_policy(
+            endpoint,
+            UserTokenType::UserName,
+            token.policy_id.as_ref(),
+        )?;
+        if token.user_name.is_empty() {
+            return Err(Error::new(
+                StatusCode::BadIdentityTokenRejected,
+                "User identity token supplied no username",
+            ));
+        }
+        let decrypted = self.decrypt_identity_secret(token, policy, server_nonce)?;
+        let token_password = std::str::from_utf8(decrypted.as_slice()).map_err(|_| {
+            Error::new(
+                StatusCode::BadIdentityTokenInvalid,
+                "Invalid identity token",
+            )
+        })?;
+        self.authenticator
+            .authenticate_username_identity_token(
+                endpoint,
+                token.user_name.as_ref(),
+                &Password::new(token_password),
+                &self.allocation_budget,
+            )
+            .await
     }
 
-    /// Authenticate the x509 token against the endpoint. The function returns the user token identifier
-    /// that matches the identity token.
     async fn authenticate_x509_identity_token(
         &self,
         endpoint: &ServerEndpoint,
         token: &X509IdentityToken,
         user_token_signature: &SignatureData,
-        server_certificate: &Option<X509>,
         server_nonce: &ByteString,
     ) -> Result<UserToken, Error> {
         if !self.authenticator.supports_x509(endpoint) {
-            error!("Endpoint doesn't support x509 tokens");
-            Err(Error::new(
+            return Err(Error::new(
                 StatusCode::BadIdentityTokenRejected,
                 "Endpoint doesn't support x509 tokens",
-            ))
-        } else if token.policy_id.as_ref() != POLICY_ID_X509 {
-            error!("Token doesn't possess the correct policy id");
-            Err(Error::new(
-                StatusCode::BadIdentityTokenRejected,
-                "Token doesn't possess the correct policy id",
-            ))
-        } else {
-            match server_certificate {
-                Some(ref server_certificate) => {
-                    // Find the security policy used for verifying tokens
-                    let user_identity_tokens = self.authenticator.user_token_policies(endpoint);
-                    let security_policy = user_identity_tokens
-                        .iter()
-                        .find(|t| t.token_type == UserTokenType::Certificate)
-                        .map(|t| SecurityPolicy::from_uri(t.security_policy_uri.as_ref()))
-                        .unwrap_or_else(|| endpoint.security_policy());
-
-                    // The security policy has to be something that can encrypt
-                    match security_policy {
-                        SecurityPolicy::Unknown | SecurityPolicy::None => Err(Error::new(
-                            StatusCode::BadIdentityTokenInvalid,
-                            "Bad security policy",
-                        )),
-                        security_policy => {
-                            // Verify token
-                            verify_x509_identity_token(
-                                &self.certificate_store.read(),
-                                token,
-                                opcua_types::admission::DecodeScope::new(&self.allocation_budget),
-                                user_token_signature,
-                                security_policy,
-                                server_certificate,
-                                server_nonce.as_ref(),
-                            )
-                        }
-                    }
-                }
-                None => Err(Error::new(
-                    StatusCode::BadIdentityTokenInvalid,
-                    "Server certificate missing, cannot validate X509 tokens",
-                )),
-            }?;
-
-            // Check the endpoint to see if this token is supported
-            let signing_cert = X509::from_byte_string(
-                &token.certificate_data,
-                opcua_types::admission::DecodeScope::new(&self.allocation_budget),
-            )?;
-            let signing_thumbprint = signing_cert.thumbprint().map_err(|_| {
-                Error::new(
-                    StatusCode::BadIdentityTokenInvalid,
-                    "Cannot encode signing certificate",
-                )
-            })?;
-
-            self.authenticator
-                .authenticate_x509_identity_token(
-                    endpoint,
-                    &signing_thumbprint,
-                    &self.allocation_budget,
-                )
-                .await
+            ));
         }
+        let policy = self.identity_security_policy(
+            endpoint,
+            UserTokenType::Certificate,
+            token.policy_id.as_ref(),
+        )?;
+        let server_certificate = self.server_certificate.as_ref().ok_or_else(|| {
+            Error::new(
+                StatusCode::BadIdentityTokenInvalid,
+                "Server certificate missing, cannot validate X509 tokens",
+            )
+        })?;
+        verify_x509_identity_token(
+            &self.certificate_store.read(),
+            token,
+            DecodeScope::new(&self.allocation_budget),
+            user_token_signature,
+            policy,
+            server_certificate,
+            server_nonce.as_ref(),
+        )?;
+        let signing_cert = X509::from_byte_string(
+            &token.certificate_data,
+            DecodeScope::new(&self.allocation_budget),
+        )?;
+        let signing_thumbprint = signing_cert.thumbprint().map_err(|_| {
+            Error::new(
+                StatusCode::BadIdentityTokenInvalid,
+                "Cannot encode signing certificate",
+            )
+        })?;
+        self.authenticator
+            .authenticate_x509_identity_token(
+                endpoint,
+                &signing_thumbprint,
+                &self.allocation_budget,
+            )
+            .await
     }
 
     async fn authenticate_issued_identity_token(
         &self,
         endpoint: &ServerEndpoint,
         token: &IssuedIdentityToken,
-        server_key: &Option<PrivateKey>,
         server_nonce: &ByteString,
     ) -> Result<UserToken, Error> {
         if !self.authenticator.supports_issued_token(endpoint) {
-            Err(Error::new(
+            return Err(Error::new(
                 StatusCode::BadIdentityTokenRejected,
                 "Endpoint doesn't support issued tokens",
-            ))
-        } else if token.policy_id != user_pass_security_policy_id(endpoint) {
-            Err(Error::new(
-                StatusCode::BadIdentityTokenRejected,
-                "Token doesn't possess the correct policy id",
-            ))
-        } else {
-            debug!(
-                "policy id = {}, encryption algorithm = {}",
-                token.policy_id.as_ref(),
-                token.encryption_algorithm.as_ref()
-            );
-            let scope = opcua_types::admission::DecodeScope::new(&self.allocation_budget);
-            let decrypted_token = if token.encryption_algorithm.is_empty() {
-                let mut bytes =
-                    zeroize::Zeroizing::new(scope.vector::<u8>(token.token_data.as_ref().len())?);
-                bytes.extend_from_slice(token.token_data.as_ref());
-                scope.finish(bytes)
-            } else {
-                let key = server_key.as_ref().ok_or_else(|| {
-                    Error::new(
-                        StatusCode::BadIdentityTokenInvalid,
-                        "Encrypted identity token requires a private key",
-                    )
-                })?;
-                legacy_decrypt_secret(token, scope, server_nonce.as_ref(), key)?
-            };
-
-            self.authenticator
-                .authenticate_issued_identity_token(
-                    endpoint,
-                    decrypted_token.as_slice(),
-                    &self.allocation_budget,
-                )
-                .await
+            ));
         }
+        let policy = self.identity_security_policy(
+            endpoint,
+            UserTokenType::IssuedToken,
+            token.policy_id.as_ref(),
+        )?;
+        let decrypted_token = self.decrypt_identity_secret(token, policy, server_nonce)?;
+        self.authenticator
+            .authenticate_issued_identity_token(
+                endpoint,
+                decrypted_token.as_slice(),
+                &self.allocation_budget,
+            )
+            .await
     }
 
     pub(crate) fn initial_encoding_context(&self) -> ContextOwned {
@@ -734,6 +753,212 @@ mod principal_admission_contract_tests {
         assert!(
             charged,
             "authenticated principal escaped original-domain backing admission"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod token_policy_tests {
+    use super::*;
+    use crate::{ServerBuilder, ServerUserToken};
+    use opcua_crypto::LegacyEncryptedSecret;
+    use std::{error::Error as StdError, path::Path};
+
+    fn builder(path: &Path) -> Result<ServerBuilder, Box<dyn StdError>> {
+        let budget = ByteBudget::try_new(
+            ByteBudget::control_bytes()? + ContextOwned::DEFAULT_ALLOCATION_BYTES,
+        )?;
+        Ok(ServerBuilder::new(budget)
+            .application_name("Token policy test")
+            .application_uri("urn:ng:test:user-token-policy")
+            .product_uri("urn:ng:test:user-token-policy")
+            .discovery_urls(vec!["opc.tcp://127.0.0.1:4855/".to_owned()])
+            .pki_dir(path)
+            .add_user_token(
+                "operator",
+                ServerUserToken::user_pass("fixture", "test-password"),
+            ))
+    }
+
+    #[tokio::test]
+    async fn protected_username_on_none_requires_a_matching_application_identity(
+    ) -> Result<(), Box<dyn StdError>> {
+        let directory = tempfile::tempdir()?;
+        let mut endpoint = ServerEndpoint::new_none("/", &["operator".to_owned()]);
+        endpoint.password_security_policy = Some(SecurityPolicy::Basic256Sha256.to_string());
+        let result = builder(directory.path())?
+            .add_endpoint("test", endpoint)
+            .create_sample_keypair(false)
+            .build();
+        assert!(
+            matches!(result, Err(error) if error.contains("Protected user tokens require a matching application certificate and private key"))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn username_activation_requires_the_advertised_encryption_algorithm(
+    ) -> Result<(), Box<dyn StdError>> {
+        let directory = tempfile::tempdir()?;
+        let mut builder = builder(directory.path())?.create_sample_keypair(true);
+        let basic = SecurityPolicy::Basic256Sha256;
+        let pss = SecurityPolicy::Aes256Sha256RsaPss;
+        let none = SecurityPolicy::None;
+        let cases = [
+            ("protected", none, Some(basic)),
+            ("inherited", pss, None),
+            ("channel-only", basic, Some(none)),
+        ];
+        for (id, channel, override_policy) in cases {
+            let mode = if channel == none {
+                MessageSecurityMode::None
+            } else {
+                MessageSecurityMode::SignAndEncrypt
+            };
+            let mut endpoint = ServerEndpoint::new("/", channel, mode, &["operator".to_owned()]);
+            endpoint.password_security_policy = override_policy.map(|policy| policy.to_string());
+            builder = builder.add_endpoint(id, endpoint);
+        }
+        let (_server, handle) = builder.build().map_err(std::io::Error::other)?;
+        let info = handle.info();
+        let nonce = opcua_crypto::random::byte_string(32);
+        for (id, channel, override_policy) in cases {
+            let endpoint = &info.config.endpoints[id];
+            let mode = endpoint.message_security_mode();
+            let scope = DecodeScope::new(&info.allocation_budget);
+            let description = info.new_endpoint_description(endpoint, true, &scope)?;
+            let mut offer = description
+                .user_identity_tokens
+                .and_then(|tokens| {
+                    tokens
+                        .into_iter()
+                        .find(|token| token.token_type == UserTokenType::UserName)
+                })
+                .ok_or("missing username policy")?;
+            assert_eq!(
+                offer.security_policy_uri.as_ref(),
+                override_policy.map_or("", |policy| policy.to_uri())
+            );
+            for actual in [basic, pss, none] {
+                // Keep the advertised ID while varying how a client encodes the same credential.
+                offer.security_policy_uri = actual.to_uri().into();
+                let token = ExtensionObject::build(scope.child()?, |scope| {
+                    let secret = LegacyEncryptedSecret::encrypt(
+                        scope,
+                        channel,
+                        mode,
+                        &offer,
+                        nonce.as_ref(),
+                        &info.server_certificate,
+                        b"test-password",
+                    )?;
+                    Ok(UserNameIdentityToken {
+                        policy_id: secret.policy,
+                        user_name: UAString::copy_from("fixture", scope)?,
+                        password: secret.secret,
+                        encryption_algorithm: secret.encryption_algorithm,
+                    })
+                })?;
+                let result = info
+                    .authenticate_endpoint(
+                        &ActivateSessionRequest::default(),
+                        description.endpoint_url.as_ref(),
+                        channel,
+                        mode,
+                        token,
+                        &nonce,
+                    )
+                    .await;
+                if actual == override_policy.unwrap_or(channel) {
+                    assert_eq!(result?.as_ref(), "operator");
+                } else {
+                    assert_eq!(
+                        result.err().map(|error| error.status()),
+                        Some(StatusCode::BadSecurityPolicyRejected)
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    struct CustomPolicies;
+
+    impl AuthManager for CustomPolicies {
+        fn user_token_policies(&self, _: &ServerEndpoint) -> Vec<UserTokenPolicy> {
+            [
+                (
+                    "first",
+                    UserTokenType::Certificate,
+                    SecurityPolicy::Basic256Sha256,
+                ),
+                (
+                    "second",
+                    UserTokenType::Certificate,
+                    SecurityPolicy::Aes256Sha256RsaPss,
+                ),
+                (
+                    "issued",
+                    UserTokenType::IssuedToken,
+                    SecurityPolicy::Aes128Sha256RsaOaep,
+                ),
+            ]
+            .into_iter()
+            .map(|(id, kind, policy)| UserTokenPolicy {
+                token_type: kind,
+                policy_id: id.into(),
+                security_policy_uri: policy.to_uri().into(),
+                ..Default::default()
+            })
+            .collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_authenticator_matches_both_token_type_and_policy_id(
+    ) -> Result<(), Box<dyn StdError>> {
+        let directory = tempfile::tempdir()?;
+        let (_server, handle) = builder(directory.path())?
+            .create_sample_keypair(true)
+            .add_endpoint("test", ServerEndpoint::new_none("/", &[]))
+            .with_authenticator(Arc::new(CustomPolicies))
+            .build()
+            .map_err(std::io::Error::other)?;
+        let info = handle.info();
+        let endpoint = &info.config.endpoints["test"];
+        assert_eq!(
+            info.identity_security_policy(endpoint, UserTokenType::Certificate, "second")?,
+            SecurityPolicy::Aes256Sha256RsaPss
+        );
+        for id in ["x509", "issued"] {
+            let token = X509IdentityToken {
+                policy_id: id.into(),
+                ..Default::default()
+            };
+            let result = info
+                .authenticate_x509_identity_token(
+                    endpoint,
+                    &token,
+                    &SignatureData::null(),
+                    &ByteString::null(),
+                )
+                .await;
+            assert_eq!(
+                result.err().map(|error| error.status()),
+                Some(StatusCode::BadIdentityTokenRejected)
+            );
+        }
+        let token = IssuedIdentityToken {
+            policy_id: "issued".into(),
+            ..Default::default()
+        };
+        let result = info
+            .authenticate_issued_identity_token(endpoint, &token, &ByteString::null())
+            .await;
+        assert_eq!(
+            result.err().map(|error| error.status()),
+            Some(StatusCode::BadSecurityPolicyRejected)
         );
         Ok(())
     }

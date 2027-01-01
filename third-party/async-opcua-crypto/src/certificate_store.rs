@@ -323,6 +323,7 @@ impl CertificateStore {
         hostname: Option<&str>,
         application_uri: Option<&str>,
     ) -> Result<(), Error> {
+        security_policy.ensure_supported()?;
         let cert_file_name = CertificateStore::cert_file_name(cert).map_err(|_| {
             Error::new(
                 StatusCode::BadCertificateInvalid,
@@ -403,6 +404,7 @@ impl CertificateStore {
         cert: &X509,
         security_policy: SecurityPolicy,
     ) -> Result<(), Error> {
+        security_policy.ensure_supported()?;
         let _validated = validation::validate(
             self,
             cert,

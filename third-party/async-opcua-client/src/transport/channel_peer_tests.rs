@@ -328,7 +328,7 @@ async fn exercise_browse_owner_wire(session: &Session, native_server: bool) -> a
     Ok(())
 }
 
-async fn exercise(mode: MessageSecurityMode) -> anyhow::Result<()> {
+async fn exercise(mode: MessageSecurityMode, policy: SecurityPolicy) -> anyhow::Result<()> {
     let _certificate_cpu = crate::CERTIFICATE_PEER_TEST_CPU.lock().await;
     let pki = tempfile::tempdir()?;
     let server_path = pki.path().join("server");
@@ -352,11 +352,6 @@ async fn exercise(mode: MessageSecurityMode) -> anyhow::Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let url = format!("opc.tcp://127.0.0.1:{port}/");
-    let policy = if mode == MessageSecurityMode::None {
-        SecurityPolicy::None
-    } else {
-        SecurityPolicy::Basic256Sha256
-    };
     let mut limits = opcua_server::Limits::default();
     limits.operational.max_nodes_per_browse = 1;
     let (server, server_handle) = ServerBuilder::new(
@@ -652,17 +647,39 @@ ng_gateway_runtime::admission::ByteBudget::try_new(root.checked_add(opcua_types:
 #[tokio::test]
 async fn real_tcp_none_enforces_queue_cancellation_deadline_and_token_renewal() -> anyhow::Result<()>
 {
-    exercise(MessageSecurityMode::None).await
+    exercise(MessageSecurityMode::None, SecurityPolicy::None).await
 }
 #[tokio::test]
 async fn real_tcp_sign_enforces_queue_cancellation_deadline_and_token_renewal() -> anyhow::Result<()>
 {
-    exercise(MessageSecurityMode::Sign).await
+    exercise(MessageSecurityMode::Sign, SecurityPolicy::Basic256Sha256).await
 }
 #[tokio::test]
 async fn real_tcp_sign_and_encrypt_enforces_queue_cancellation_deadline_and_token_renewal(
 ) -> anyhow::Result<()> {
-    exercise(MessageSecurityMode::SignAndEncrypt).await
+    exercise(
+        MessageSecurityMode::SignAndEncrypt,
+        SecurityPolicy::Basic256Sha256,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn real_tcp_aes128_sha256_rsa_oaep_activates_writes_and_renews() -> anyhow::Result<()> {
+    exercise(
+        MessageSecurityMode::SignAndEncrypt,
+        SecurityPolicy::Aes128Sha256RsaOaep,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn real_tcp_aes256_sha256_rsa_pss_activates_writes_and_renews() -> anyhow::Result<()> {
+    exercise(
+        MessageSecurityMode::SignAndEncrypt,
+        SecurityPolicy::Aes256Sha256RsaPss,
+    )
+    .await
 }
 
 /// Exercise real service and Publish boundaries independently of queue-saturation timing.
@@ -2510,8 +2527,7 @@ async fn cancelled_real_publish_keeps_original_ack_until_a_definite_correlated_r
         .product_uri(CLIENT_URI)
         .client()
         .map_err(|errors| anyhow::anyhow!(errors.join("; ")))?;
-    let endpoint =
-        DecodeScope::new(&budget).finish(EndpointDescription::from("opc.tcp://127.0.0.1:4840/"));
+    let endpoint = client.anonymous_session_endpoint("opc.tcp://127.0.0.1:4840/")?;
     let (session, event_loop) = client
         .session_builder()
         .connect_to_endpoint_directly(endpoint)?
@@ -2689,8 +2705,7 @@ async fn actual_modify_subscription_keeps_exact_revision_and_invalid_reply_prese
             .product_uri(CLIENT_URI)
             .client()
             .map_err(|errors| anyhow::anyhow!(errors.join("; ")))?;
-        let endpoint = DecodeScope::new(&budget)
-            .finish(EndpointDescription::from("opc.tcp://127.0.0.1:4840/"));
+        let endpoint = client.anonymous_session_endpoint("opc.tcp://127.0.0.1:4840/")?;
         let (session, event_loop) = client
             .session_builder()
             .connect_to_endpoint_directly(endpoint)?

@@ -1,71 +1,64 @@
 use opcua_crypto::SecurityPolicy;
-use opcua_types::{ByteString, MessageSecurityMode};
+use opcua_types::{ByteString, MessageSecurityMode, StatusCode};
 
 use crate::comms::secure_channel::*;
 
 #[test]
-fn secure_channel_nonce_basic128rsa15() {
-    let mut sc =
-        SecureChannel::new_no_certificate_store(crate::comms::secure_channel::Role::Server);
-    sc.set_security_mode(MessageSecurityMode::SignAndEncrypt);
-    sc.set_security_policy(SecurityPolicy::Basic128Rsa15);
-    // Nonce which is not 32 bytes long is an error
-    assert!(sc
-        .validate_secure_channel_nonce_length(&ByteString::null())
-        .is_err());
-    assert!(sc
-        .validate_secure_channel_nonce_length(&ByteString::from(b""))
-        .is_err());
-    assert!(sc
-        .validate_secure_channel_nonce_length(&ByteString::from(b"1"))
-        .is_err());
-    assert!(sc
-        .validate_secure_channel_nonce_length(&ByteString::from(b"012345678901234"))
-        .is_err());
-    assert!(sc
-        .validate_secure_channel_nonce_length(&ByteString::from(b"01234567890123456"))
-        .is_err());
-    assert!(sc
-        .validate_secure_channel_nonce_length(&ByteString::from(
-            b"01234567890123456789012345678901".as_ref()
-        ))
-        .is_err());
-    // Nonce which is 16 bytes long is good
-    assert!(sc
-        .validate_secure_channel_nonce_length(&ByteString::from(b"0123456789012345"))
-        .is_ok());
+fn deprecated_channel_policies_reject_nonce_setup() {
+    for policy in [SecurityPolicy::Basic128Rsa15, SecurityPolicy::Basic256] {
+        let mut channel = SecureChannel::new_no_certificate_store(Role::Server);
+        channel.set_security_mode(MessageSecurityMode::SignAndEncrypt);
+        channel.set_security_policy(policy);
+        let nonce = ByteString::from(vec![0; policy.secure_channel_nonce_length()]);
+        assert_eq!(
+            channel.create_random_nonce(),
+            Err(StatusCode::BadSecurityPolicyRejected)
+        );
+        assert_eq!(
+            channel
+                .validate_secure_channel_nonce_length(&nonce)
+                .err()
+                .map(|e| e.status()),
+            Some(StatusCode::BadSecurityPolicyRejected)
+        );
+        assert_eq!(
+            channel.set_local_nonce(nonce.as_ref()),
+            Err(StatusCode::BadSecurityPolicyRejected)
+        );
+        assert_eq!(
+            channel.set_remote_nonce(nonce.as_ref()),
+            Err(StatusCode::BadSecurityPolicyRejected)
+        );
+        assert!(channel.local_nonce().is_empty() && channel.remote_nonce().is_empty());
+    }
 }
 
 #[test]
-fn secure_channel_nonce_basic256() {
-    let mut sc =
-        SecureChannel::new_no_certificate_store(crate::comms::secure_channel::Role::Server);
-    sc.set_security_mode(MessageSecurityMode::SignAndEncrypt);
-    sc.set_security_policy(SecurityPolicy::Basic256);
-    // Nonce which is not 32 bytes long is an error
-    assert!(sc
-        .validate_secure_channel_nonce_length(&ByteString::null())
-        .is_err());
-    assert!(sc
-        .validate_secure_channel_nonce_length(&ByteString::from(b""))
-        .is_err());
-    assert!(sc
-        .validate_secure_channel_nonce_length(&ByteString::from(b"1"))
-        .is_err());
-    assert!(sc
-        .validate_secure_channel_nonce_length(&ByteString::from(b"0123456789012345678901234567890"))
-        .is_err());
-    assert!(sc
-        .validate_secure_channel_nonce_length(&ByteString::from(
-            b"012345678901234567890123456789012".as_ref()
-        ))
-        .is_err());
-    // Nonce which is 32 bytes long is good
-    assert!(sc
-        .validate_secure_channel_nonce_length(&ByteString::from(
-            b"01234567890123456789012345678901"
-        ))
-        .is_ok());
+fn modern_channel_policies_require_32_byte_nonces() -> Result<(), StatusCode> {
+    for policy in [
+        SecurityPolicy::Basic256Sha256,
+        SecurityPolicy::Aes128Sha256RsaOaep,
+        SecurityPolicy::Aes256Sha256RsaPss,
+    ] {
+        let mut channel = SecureChannel::new_no_certificate_store(Role::Server);
+        channel.set_security_mode(MessageSecurityMode::SignAndEncrypt);
+        channel.set_security_policy(policy);
+        for nonce in std::iter::once(ByteString::null()).chain(
+            [0, 1, 15, 16, 17, 31, 33]
+                .into_iter()
+                .map(|len| ByteString::from(vec![0; len])),
+        ) {
+            assert_eq!(
+                channel
+                    .validate_secure_channel_nonce_length(&nonce)
+                    .err()
+                    .map(|e| e.status()),
+                Some(StatusCode::BadNonceInvalid)
+            );
+        }
+        channel.validate_secure_channel_nonce_length(&ByteString::from(vec![0; 32]))?;
+    }
+    Ok(())
 }
 
 #[test]

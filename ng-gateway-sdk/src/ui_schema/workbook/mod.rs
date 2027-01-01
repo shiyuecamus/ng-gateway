@@ -641,7 +641,7 @@ pub(super) fn range<R: Read + Seek, F: FnMut() -> Result<(), DriverError>>(
         return Err(invalid("duplicate worksheet cell"));
     }
     check()?;
-    Ok(Range::from_sparse(cells))
+    Range::from_sparse(cells).map_err(|_| limit("workbook dense cells"))
 }
 
 #[cfg(test)]

@@ -47,12 +47,14 @@ path = "src/lib.rs"
 
 [dependencies.aes]
 version = "^0.8"
+features = ["zeroize"]
 
 [dependencies.async-opcua-types]
 version = "0.19.0"
 
 [dependencies.cbc]
 version = "^0.1"
+features = ["zeroize"]
 
 [dependencies.chrono]
 version = "^0.4"
@@ -107,7 +109,7 @@ workspace = true
 
 [dependencies.aws-lc-rs]
 workspace = true
-features = ["non-fips", "legacy-rsa"]
+features = ["non-fips"]
 
 [dependencies.pkcs1]
 version = "0.7.5"

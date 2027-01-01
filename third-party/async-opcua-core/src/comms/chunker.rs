@@ -28,7 +28,6 @@ use crate::{
     Message,
 };
 
-use opcua_crypto::SecurityPolicy;
 use opcua_types::{
     encoding::BinaryEncodable, node_id::NodeId, status_code::StatusCode, BinaryDecodable,
     EncodingResult, Error, ObjectId,
@@ -326,12 +325,6 @@ impl ChunkStorage {
         secure_channel
             .validate_security()
             .map_err(|status| Error::new(status, "outbound security settings are inconsistent"))?;
-        if secure_channel.security_policy() == SecurityPolicy::Unknown {
-            return Err(Error::new(
-                StatusCode::BadSecurityPolicyRejected,
-                "security policy is unknown",
-            ));
-        }
         let ctx_id = Some(request_id);
         let handle = supported_message.request_handle();
         let ctx_handle = if handle > 0 { Some(handle) } else { None };

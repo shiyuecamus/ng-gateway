@@ -297,7 +297,6 @@ fn test_asymmetric_encrypt_decrypt(
         } else {
             make_test_cert_2048()
         };
-        //    let (our_cert, our_key) = make_test_cert_1024();
         let (their_cert, their_key) = if i == 0 {
             make_test_cert_2048()
         } else {
@@ -367,31 +366,31 @@ fn test_asymmetric_encrypt_decrypt(
 
 #[test]
 #[cfg(not(coverage))]
-fn asymmetric_sign_and_encrypt_message_chunk_basic128rsa15() {
+fn asymmetric_sign_and_encrypt_message_chunk_aes128_sha256_rsa_oaep() {
     use crate::ResponseMessage;
 
     let _ = Test::setup();
-    error!("asymmetric_sign_and_encrypt_message_chunk_basic128rsa15");
+    error!("asymmetric_sign_and_encrypt_message_chunk_aes128_sha256_rsa_oaep");
     let m: ResponseMessage = make_open_secure_channel_response().into();
     test_asymmetric_encrypt_decrypt(
         m,
         MessageSecurityMode::SignAndEncrypt,
-        SecurityPolicy::Basic128Rsa15,
+        SecurityPolicy::Aes128Sha256RsaOaep,
     );
 }
 
 #[test]
 #[cfg(not(coverage))]
-fn asymmetric_sign_and_encrypt_message_chunk_basic256() {
+fn asymmetric_sign_and_encrypt_message_chunk_aes256_sha256_rsa_pss() {
     use crate::ResponseMessage;
 
     let _ = Test::setup();
-    error!("asymmetric_sign_and_encrypt_message_chunk_basic256");
+    error!("asymmetric_sign_and_encrypt_message_chunk_aes256_sha256_rsa_pss");
     let m: ResponseMessage = make_open_secure_channel_response().into();
     test_asymmetric_encrypt_decrypt(
         m,
         MessageSecurityMode::SignAndEncrypt,
-        SecurityPolicy::Basic256,
+        SecurityPolicy::Aes256Sha256RsaPss,
     );
 }
 
@@ -412,24 +411,24 @@ fn asymmetric_sign_and_encrypt_message_chunk_basic256sha256() {
 
 /// Create a message, encode it to a chunk, sign the chunk, verify the signature and decode back to message
 #[test]
-fn symmetric_sign_message_chunk_basic128rsa15() {
+fn symmetric_sign_message_chunk_aes128_sha256_rsa_oaep() {
     let _ = Test::setup();
-    error!("symmetric_sign_message_chunk_basic128rsa15");
+    error!("symmetric_sign_message_chunk_aes128_sha256_rsa_oaep");
     test_symmetric_encrypt_decrypt(
         make_sample_message(),
         MessageSecurityMode::Sign,
-        SecurityPolicy::Basic128Rsa15,
+        SecurityPolicy::Aes128Sha256RsaOaep,
     );
 }
 
 #[test]
-fn symmetric_sign_message_chunk_basic256() {
+fn symmetric_sign_message_chunk_aes256_sha256_rsa_pss() {
     let _ = Test::setup();
-    error!("symmetric_sign_message_chunk_basic256");
+    error!("symmetric_sign_message_chunk_aes256_sha256_rsa_pss");
     test_symmetric_encrypt_decrypt(
         make_sample_message(),
         MessageSecurityMode::Sign,
-        SecurityPolicy::Basic256,
+        SecurityPolicy::Aes256Sha256RsaPss,
     );
 }
 
@@ -446,25 +445,25 @@ fn symmetric_sign_message_chunk_basic256sha256() {
 
 /// Create a message, encode it to a chunk, sign the chunk, encrypt, decrypt, verify the signature and decode back to message
 #[test]
-fn symmetric_sign_and_encrypt_message_chunk_basic128rsa15() {
+fn symmetric_sign_and_encrypt_message_chunk_aes128_sha256_rsa_oaep() {
     let _ = Test::setup();
-    error!("symmetric_sign_and_encrypt_message_chunk_basic128rsa15");
+    error!("symmetric_sign_and_encrypt_message_chunk_aes128_sha256_rsa_oaep");
     test_symmetric_encrypt_decrypt(
         make_sample_message(),
         MessageSecurityMode::SignAndEncrypt,
-        SecurityPolicy::Basic128Rsa15,
+        SecurityPolicy::Aes128Sha256RsaOaep,
     );
 }
 
 /// Create a message, encode it to a chunk, sign the chunk, encrypt, decrypt, verify the signature and decode back to message
 #[test]
-fn symmetric_sign_and_encrypt_message_chunk_basic256() {
+fn symmetric_sign_and_encrypt_message_chunk_aes256_sha256_rsa_pss() {
     let _ = Test::setup();
-    error!("symmetric_sign_and_encrypt_message_chunk_basic256");
+    error!("symmetric_sign_and_encrypt_message_chunk_aes256_sha256_rsa_pss");
     test_symmetric_encrypt_decrypt(
         make_sample_message(),
         MessageSecurityMode::SignAndEncrypt,
-        SecurityPolicy::Basic256,
+        SecurityPolicy::Aes256Sha256RsaPss,
     );
 }
 

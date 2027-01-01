@@ -1,6 +1,67 @@
 use std::str::FromStr;
 
 use crate::SecurityPolicy;
+use opcua_types::{MessageSecurityMode, StatusCode, UserTokenType};
+
+#[test]
+fn token_policy_resolution_distinguishes_inheritance_from_explicit_none(
+) -> Result<(), opcua_types::Error> {
+    let basic = SecurityPolicy::Basic256Sha256;
+    let pss = SecurityPolicy::Aes256Sha256RsaPss;
+    let none = SecurityPolicy::None;
+    let sign = MessageSecurityMode::Sign;
+    let encrypted = MessageSecurityMode::SignAndEncrypt;
+    let plain = MessageSecurityMode::None;
+    for kind in [UserTokenType::UserName, UserTokenType::IssuedToken] {
+        assert_eq!(basic.resolve_user_token(sign, kind, "")?, basic);
+        assert_eq!(basic.resolve_user_token(sign, kind, pss.to_uri())?, pss);
+        assert_eq!(
+            basic.resolve_user_token(encrypted, kind, none.to_uri())?,
+            none
+        );
+        assert_eq!(none.resolve_user_token(plain, kind, "")?, none);
+        assert_eq!(none.resolve_user_token(plain, kind, basic.to_uri())?, basic);
+        assert_eq!(
+            basic
+                .resolve_user_token(sign, kind, none.to_uri())
+                .unwrap_err()
+                .status(),
+            StatusCode::BadSecurityPolicyRejected
+        );
+    }
+    for (channel, mode, uri) in [(none, plain, ""), (basic, encrypted, none.to_uri())] {
+        assert_eq!(
+            channel
+                .resolve_user_token(mode, UserTokenType::Certificate, uri)
+                .unwrap_err()
+                .status(),
+            StatusCode::BadSecurityPolicyRejected
+        );
+    }
+    assert_eq!(
+        none.resolve_user_token(plain, UserTokenType::Certificate, pss.to_uri())?,
+        pss
+    );
+    assert_eq!(
+        none.resolve_user_token(plain, UserTokenType::Anonymous, "")?,
+        none
+    );
+    for (channel, mode) in [
+        (none, sign),
+        (none, encrypted),
+        (basic, plain),
+        (pss, MessageSecurityMode::Invalid),
+    ] {
+        assert_eq!(
+            channel
+                .resolve_user_token(mode, UserTokenType::Anonymous, "")
+                .unwrap_err()
+                .status(),
+            StatusCode::BadSecurityModeRejected
+        );
+    }
+    Ok(())
+}
 
 #[test]
 fn is_deprecated() {
@@ -125,15 +186,16 @@ fn to_uri() {
 
 #[test]
 fn is_valid_keylength() {
-    assert!(SecurityPolicy::Basic128Rsa15.is_valid_keylength(1024));
-    assert!(SecurityPolicy::Basic128Rsa15.is_valid_keylength(2048));
-    assert!(!SecurityPolicy::Basic128Rsa15.is_valid_keylength(4096));
-    assert!(!SecurityPolicy::Basic128Rsa15.is_valid_keylength(512));
-
-    assert!(SecurityPolicy::Basic256.is_valid_keylength(1024));
-    assert!(SecurityPolicy::Basic256.is_valid_keylength(2048));
-    assert!(!SecurityPolicy::Basic256.is_valid_keylength(4096));
-    assert!(!SecurityPolicy::Basic256.is_valid_keylength(512));
+    for policy in [
+        SecurityPolicy::Basic128Rsa15,
+        SecurityPolicy::Basic256,
+        SecurityPolicy::Unknown,
+    ] {
+        assert!(!policy.is_supported());
+        for bits in [512, 1024, 2048, 4096] {
+            assert!(!policy.is_valid_keylength(bits));
+        }
+    }
 
     assert!(SecurityPolicy::Basic256Sha256.is_valid_keylength(2048));
     assert!(SecurityPolicy::Basic256Sha256.is_valid_keylength(4096));

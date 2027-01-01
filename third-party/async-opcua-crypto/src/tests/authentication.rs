@@ -1,13 +1,16 @@
-use crate::tests::fixture_scope;
 use opcua_types::{
     admission::{DecodeScope, Decoded},
     extension_object::{body::ExtensionBody, ExtensionObject},
-    ByteString, MessageSecurityMode, UAString, UserNameIdentityToken, UserTokenType,
+    ByteString, MessageSecurityMode, StatusCode, UAString, UserNameIdentityToken, UserTokenType,
 };
 use std::mem::size_of;
 
 use crate::{
-    self as crypto, legacy_decrypt_secret, random, tests::*, LegacyEncryptedSecret, SecurityPolicy,
+    algorithms::{ENC_RSA_15, ENC_RSA_OAEP, ENC_RSA_OAEP_SHA256},
+    legacy_decrypt_secret, random,
+    rsa_key::{PrivateKey, RsaEncryptionAlgorithm, RsaSignatureAlgorithm},
+    tests::{fixture_scope, make_test_cert_2048},
+    LegacyEncryptedSecret, SecurityPolicy,
 };
 
 fn encrypted_legacy_fixture(
@@ -41,10 +44,7 @@ fn legacy_secret_payload_short_nonce_frame_returns_typed_error(
         .map_err(|_| "legacy payload parser panicked")?
         .err()
         .ok_or("nonce-less encrypted payload was accepted")?;
-    assert_eq!(
-        failure.status(),
-        opcua_types::StatusCode::BadIdentityTokenInvalid
-    );
+    assert_eq!(failure.status(), StatusCode::BadIdentityTokenInvalid);
     Ok(())
 }
 
@@ -77,7 +77,7 @@ fn legacy_secret_payload_malformed_fields_have_uniform_identity_status(
             .ok_or("malformed encrypted payload was accepted")?;
         assert_eq!(
             failure.status(),
-            opcua_types::StatusCode::BadIdentityTokenInvalid,
+            StatusCode::BadIdentityTokenInvalid,
             "identity token failures must be uniform"
         );
     }
@@ -141,7 +141,7 @@ fn identity_token_body_unique_extraction_keeps_real_box_backing_and_original_cre
     let failure = Decoded::<Box<UserNameIdentityToken>>::try_from(body)
         .err()
         .ok_or("shared identity body unexpectedly allowed unique extraction")?;
-    assert_eq!(failure.status(), opcua_types::StatusCode::BadInvalidState);
+    assert_eq!(failure.status(), StatusCode::BadInvalidState);
     assert_eq!(observer.password.as_ref(), PASSWORD);
     assert_eq!(budget.used_bytes(), original_credit);
     let body = observer;
@@ -167,94 +167,60 @@ fn identity_token_body_unique_extraction_keeps_real_box_backing_and_original_cre
 }
 
 #[test]
-fn aws_lc_explicit_legacy_profile_preserves_normal_key_rejection_and_required_primitives(
-) -> Result<(), Box<dyn std::error::Error>> {
-    let (_, fixture) = make_test_cert_1024();
-    let temporary = fixture_scope();
-    let encoded = fixture.pkcs8_der(&temporary)?;
-    let der = encoded.as_slice();
-    assert!(aws_lc_rs::signature::RsaKeyPair::from_pkcs8(der).is_err());
-    assert!(aws_lc_rs::rsa::PrivateDecryptingKey::from_pkcs8(der).is_err());
-    let signing = aws_lc_rs::signature::RsaKeyPair::from_legacy_pkcs8(der)
-        .map_err(|_| "explicit legacy signing import failed")?;
-    let decrypting = aws_lc_rs::rsa::PrivateDecryptingKey::from_legacy_pkcs8(der)
-        .map_err(|_| "explicit legacy decrypting import failed")?;
-    assert_eq!(signing.public_modulus_len(), 128);
-    let public = decrypting.public_key();
-    let public_der =
-        aws_lc_rs::encoding::AsDer::<aws_lc_rs::encoding::PublicKeyX509Der>::as_der(&public)
-            .map_err(|_| "legacy SPKI encoding failed")?;
-    assert!(aws_lc_rs::rsa::PublicEncryptingKey::from_der(public_der.as_ref()).is_err());
-    let public = aws_lc_rs::rsa::PublicEncryptingKey::from_legacy_der(public_der.as_ref())
-        .map_err(|_| "explicit legacy public import failed")?;
-    let message = b"explicit deprecated OPC RSA profile";
-    let mut signature = vec![0; signing.public_modulus_len()];
-    signing
-        .sign(
-            &aws_lc_rs::signature::RSA_PKCS1_SHA1_FOR_LEGACY_USE_ONLY,
-            &aws_lc_rs::rand::SystemRandom::new(),
-            message,
-            &mut signature,
-        )
-        .map_err(|_| "legacy SHA1 signing failed")?;
-    let verifier = aws_lc_rs::signature::UnparsedPublicKey::new(
-        &aws_lc_rs::signature::RSA_PKCS1_1024_8192_SHA1_FOR_LEGACY_USE_ONLY,
-        aws_lc_rs::signature::KeyPair::public_key(&signing).as_ref(),
-    );
-    verifier
-        .verify(message, &signature)
-        .map_err(|_| "legacy SHA1 signature rejected")?;
-    signature[0] ^= 1;
-    assert!(verifier.verify(message, &signature).is_err());
-    let encrypting = aws_lc_rs::rsa::Pkcs1PublicEncryptingKey::new(public.clone())
-        .map_err(|_| "legacy PKCS1 encryption setup failed")?;
-    let decrypt = aws_lc_rs::rsa::Pkcs1PrivateDecryptingKey::new(decrypting.clone())
-        .map_err(|_| "legacy PKCS1 decryption setup failed")?;
-    let mut ciphertext = vec![0; encrypting.ciphertext_size()];
-    let ciphertext = encrypting
-        .encrypt(message, &mut ciphertext)
-        .map_err(|_| "legacy PKCS1 encryption failed")?;
-    let mut plaintext = vec![0; decrypt.min_output_size()];
-    assert_eq!(
-        decrypt
-            .decrypt(ciphertext, &mut plaintext)
-            .map_err(|_| "legacy PKCS1 decryption failed")?,
-        message
-    );
-    let encrypting = aws_lc_rs::rsa::OaepPublicEncryptingKey::new(public)
-        .map_err(|_| "legacy OAEP setup failed")?;
-    assert_eq!(
-        encrypting.max_plaintext_size(&aws_lc_rs::rsa::OAEP_SHA512_MGF1SHA512),
-        0,
-        "too-small legacy OAEP key must not underflow"
-    );
-    let decrypt = aws_lc_rs::rsa::OaepPrivateDecryptingKey::new(decrypting)
-        .map_err(|_| "legacy OAEP decrypt setup failed")?;
-    for algorithm in [
-        &aws_lc_rs::rsa::OAEP_SHA1_MGF1SHA1,
-        &aws_lc_rs::rsa::OAEP_SHA256_MGF1SHA256,
-    ] {
-        let mut ciphertext = vec![0; encrypting.ciphertext_size()];
-        let ciphertext = encrypting
-            .encrypt(algorithm, message, &mut ciphertext, None)
-            .map_err(|_| "legacy OAEP encryption failed")?;
-        let mut plaintext = vec![0; decrypt.min_output_size()];
+fn rsa_rejects_sha1_signatures_and_preserves_encryption() -> Result<(), Box<dyn std::error::Error>>
+{
+    let (cert, key) = make_test_cert_2048();
+    let public = cert.public_key(fixture_scope())?;
+    let message = b"OPC UA signature and encryption";
+    let mut signature = vec![0xa5; key.size()];
+    for length in [0, key.size()] {
         assert_eq!(
-            decrypt
-                .decrypt(algorithm, ciphertext, &mut plaintext, None)
-                .map_err(|_| "legacy OAEP decryption failed")?,
-            message
+            key.sign(
+                RsaSignatureAlgorithm::Pkcs1Sha1,
+                message,
+                &mut signature[..length]
+            )
+            .err()
+            .map(|error| error.status()),
+            Some(StatusCode::BadSecurityPolicyRejected)
         );
+        assert!(signature.iter().all(|byte| *byte == 0xa5));
+    }
+    for algorithm in [
+        RsaSignatureAlgorithm::Pkcs1Sha256,
+        RsaSignatureAlgorithm::PssSha256,
+    ] {
+        assert_eq!(key.sign(algorithm, message, &mut signature)?, key.size());
+        assert!(public.verify(algorithm, message, &signature));
+        assert!(!public.verify(RsaSignatureAlgorithm::Pkcs1Sha1, message, &signature));
+        signature[0] ^= 1;
+        assert!(!public.verify(algorithm, message, &signature));
+    }
+    for algorithm in [
+        RsaEncryptionAlgorithm::Pkcs1v15,
+        RsaEncryptionAlgorithm::OaepSha1,
+        RsaEncryptionAlgorithm::OaepSha256,
+    ] {
+        let mut cipher = vec![0; key.size()];
+        let mut plain = [0; 64];
+        assert_eq!(public.encrypt(algorithm, message, &mut cipher)?, key.size());
+        let written = key.decrypt(algorithm, &cipher, &mut plain)?;
+        assert_eq!(&plain[..written], message);
     }
     Ok(())
 }
 
 #[test]
-fn aws_lc_explicit_legacy_generation_does_not_change_normal_generation(
+fn rsa_generation_rejects_weak_keys_and_preserves_modern_signatures(
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let legacy = aws_lc_rs::signature::RsaKeyPair::generate_legacy(1024)
-        .map_err(|_| "explicit legacy generation failed")?;
-    assert_eq!(legacy.public_modulus_len(), 128);
+    for bits in [1024, 1536, 2047] {
+        assert_eq!(
+            PrivateKey::generate(bits, fixture_scope())
+                .err()
+                .map(|error| error.status()),
+            Some(StatusCode::BadSecurityPolicyRejected)
+        );
+    }
     let modern = aws_lc_rs::signature::RsaKeyPair::generate(aws_lc_rs::rsa::KeySize::Rsa2048)
         .map_err(|_| "modern generation failed")?;
     assert_eq!(modern.public_modulus_len(), 256);
@@ -306,154 +272,85 @@ fn user_name_identity_token_valid() {
 }
 
 #[test]
-fn user_name_identity_token_encrypted() {
-    let password = String::from("abcdef123456");
-    let nonce = random::byte_string(20);
-    let (cert, pkey) = make_test_cert_1024();
+fn user_name_identity_token_encrypted() -> Result<(), Box<dyn std::error::Error>> {
+    let password = b"abcdef123456";
+    let nonce = random::byte_string(32);
+    let (cert, pkey) = make_test_cert_2048();
     let cert = Some(cert);
-
-    let mut user_token_policy = opcua_types::UserTokenPolicy {
-        policy_id: UAString::from("x"),
-        token_type: UserTokenType::UserName,
-        issued_token_type: UAString::null(),
-        issuer_endpoint_url: UAString::null(),
-        security_policy_uri: UAString::null(),
+    let encrypt = |channel: SecurityPolicy, token: Option<SecurityPolicy>| {
+        let mode = if channel == SecurityPolicy::None {
+            MessageSecurityMode::None
+        } else {
+            MessageSecurityMode::SignAndEncrypt
+        };
+        let user_token_policy = opcua_types::UserTokenPolicy {
+            policy_id: UAString::from("x"),
+            token_type: UserTokenType::UserName,
+            issued_token_type: UAString::null(),
+            issuer_endpoint_url: UAString::null(),
+            security_policy_uri: token
+                .map_or_else(UAString::null, |policy| UAString::from(policy.to_uri())),
+        };
+        LegacyEncryptedSecret::encrypt(
+            &fixture_scope(),
+            channel,
+            mode,
+            &user_token_policy,
+            nonce.as_ref(),
+            &cert,
+            password,
+        )
     };
 
-    // These tests correspond to rows in OPC UA Part 4, table 179. Using various combinations
-    // of secure channel security policy and user token security policy, we expect plaintext,
-    // or the correct encryption to happen.
+    // A missing token policy inherits the channel policy. Explicit None does not.
+    let unsecured = SecurityPolicy::None;
+    let basic = SecurityPolicy::Basic256Sha256;
+    let oaep = SecurityPolicy::Aes128Sha256RsaOaep;
+    let pss = SecurityPolicy::Aes256Sha256RsaPss;
+    for (channel, policy, encryption) in [
+        (unsecured, None, None),
+        (unsecured, Some(unsecured), None),
+        (unsecured, Some(basic), Some(ENC_RSA_OAEP)),
+        (oaep, None, Some(ENC_RSA_OAEP)),
+        (pss, Some(basic), Some(ENC_RSA_OAEP)),
+        (basic, Some(pss), Some(ENC_RSA_OAEP_SHA256)),
+        (basic, Some(unsecured), None),
+    ] {
+        let token = encrypt(channel, policy)?;
+        if let Some(algorithm) = encryption {
+            assert_eq!(token.encryption_algorithm.as_ref(), algorithm);
+            assert_ne!(token.secret.as_ref(), password);
+        } else {
+            assert!(token.encryption_algorithm.is_null());
+            assert_eq!(token.secret.as_ref(), password);
+        }
+        let secret = legacy_decrypt_secret(&token, fixture_scope(), nonce.as_ref(), &pkey)?;
+        assert_eq!(secret.as_slice(), password);
+    }
 
-    // #1 This should be plaintext since channel security policy is none, token policy is empty
-    let scope = fixture_scope();
-    let token = LegacyEncryptedSecret::encrypt(
-        &scope,
-        SecurityPolicy::None,
-        MessageSecurityMode::None,
-        &user_token_policy,
-        nonce.as_ref(),
-        &cert,
-        password.as_bytes(),
-    )
-    .unwrap();
-    assert!(token.encryption_algorithm.is_null());
-    assert_eq!(token.secret.as_ref(), password.as_bytes());
-    let password1 = legacy_decrypt_secret(&token, fixture_scope(), nonce.as_ref(), &pkey).unwrap();
-    assert_eq!(password, std::str::from_utf8(password1.as_slice()).unwrap());
-
-    // #2 This should be plaintext since channel security policy is none, token policy is none
-    user_token_policy.security_policy_uri = UAString::from(SecurityPolicy::None.to_uri());
-    let scope = fixture_scope();
-    let token = LegacyEncryptedSecret::encrypt(
-        &scope,
-        SecurityPolicy::None,
-        MessageSecurityMode::None,
-        &user_token_policy,
-        nonce.as_ref(),
-        &cert,
-        password.as_bytes(),
-    )
-    .unwrap();
-    assert!(token.encryption_algorithm.is_null());
-    assert_eq!(token.secret.as_ref(), password.as_bytes());
-    let password1 = legacy_decrypt_secret(&token, fixture_scope(), nonce.as_ref(), &pkey).unwrap();
-    assert_eq!(password, std::str::from_utf8(password1.as_slice()).unwrap());
-
-    // #3 This should be Rsa15 since channel security policy is none, token policy is Rsa15
-    user_token_policy.security_policy_uri = UAString::from(SecurityPolicy::Basic128Rsa15.to_uri());
-    let scope = fixture_scope();
-    let token = LegacyEncryptedSecret::encrypt(
-        &scope,
-        SecurityPolicy::None,
-        MessageSecurityMode::None,
-        &user_token_policy,
-        nonce.as_ref(),
-        &cert,
-        password.as_bytes(),
-    )
-    .unwrap();
+    let mut retired_token = encrypt(unsecured, Some(basic))?;
+    retired_token.encryption_algorithm = UAString::from(ENC_RSA_15);
     assert_eq!(
-        token.encryption_algorithm.as_ref(),
-        crypto::algorithms::ENC_RSA_15
+        legacy_decrypt_secret(&retired_token, fixture_scope(), nonce.as_ref(), &pkey)
+            .err()
+            .map(|error| error.status()),
+        Some(StatusCode::BadSecurityPolicyRejected)
     );
-    let password1 = legacy_decrypt_secret(&token, fixture_scope(), nonce.as_ref(), &pkey).unwrap();
-    assert_eq!(password, std::str::from_utf8(password1.as_slice()).unwrap());
 
-    // #4 This should be Rsa-15 since channel security policy is Rsa15, token policy is empty
-    user_token_policy.security_policy_uri = UAString::null();
-    let scope = fixture_scope();
-    let token = LegacyEncryptedSecret::encrypt(
-        &scope,
-        SecurityPolicy::Basic128Rsa15,
-        MessageSecurityMode::SignAndEncrypt,
-        &user_token_policy,
-        nonce.as_ref(),
-        &cert,
-        password.as_bytes(),
-    )
-    .unwrap();
-    assert_eq!(
-        token.encryption_algorithm.as_ref(),
-        crypto::algorithms::ENC_RSA_15
-    );
-    let password1 = legacy_decrypt_secret(&token, fixture_scope(), nonce.as_ref(), &pkey).unwrap();
-    assert_eq!(password, std::str::from_utf8(password1.as_slice()).unwrap());
-
-    // #5 This should be Rsa-OAEP since channel security policy is Rsa-15, token policy is Rsa-OAEP
-    user_token_policy.security_policy_uri = UAString::from(SecurityPolicy::Basic256Sha256.to_uri());
-    let scope = fixture_scope();
-    let token = LegacyEncryptedSecret::encrypt(
-        &scope,
-        SecurityPolicy::Basic128Rsa15,
-        MessageSecurityMode::SignAndEncrypt,
-        &user_token_policy,
-        nonce.as_ref(),
-        &cert,
-        password.as_bytes(),
-    )
-    .unwrap();
-    assert_eq!(
-        token.encryption_algorithm.as_ref(),
-        crypto::algorithms::ENC_RSA_OAEP
-    );
-    let password1 = legacy_decrypt_secret(&token, fixture_scope(), nonce.as_ref(), &pkey).unwrap();
-    assert_eq!(password, std::str::from_utf8(password1.as_slice()).unwrap());
-
-    // #6 This should be Rsa-OAEP since channel security policy is Rsa-OAEP,  token policy is Rsa-OAEP
-    user_token_policy.security_policy_uri =
-        UAString::from(SecurityPolicy::Aes256Sha256RsaPss.to_uri());
-    let scope = fixture_scope();
-    let token = LegacyEncryptedSecret::encrypt(
-        &scope,
-        SecurityPolicy::Basic256Sha256,
-        MessageSecurityMode::SignAndEncrypt,
-        &user_token_policy,
-        nonce.as_ref(),
-        &cert,
-        password.as_bytes(),
-    )
-    .unwrap();
-    assert_eq!(
-        token.encryption_algorithm.as_ref(),
-        crypto::algorithms::ENC_RSA_OAEP_SHA256
-    );
-    let password1 = legacy_decrypt_secret(&token, fixture_scope(), nonce.as_ref(), &pkey).unwrap();
-    assert_eq!(password, std::str::from_utf8(password1.as_slice()).unwrap());
-
-    // #7 This should be None since channel security policy is Rsa-15, token policy is None
-    user_token_policy.security_policy_uri = UAString::from(SecurityPolicy::None.to_uri());
-    let scope = fixture_scope();
-    let token = LegacyEncryptedSecret::encrypt(
-        &scope,
-        SecurityPolicy::Basic128Rsa15,
-        MessageSecurityMode::SignAndEncrypt,
-        &user_token_policy,
-        nonce.as_ref(),
-        &cert,
-        password.as_bytes(),
-    )
-    .unwrap();
-    assert!(token.encryption_algorithm.is_empty());
-    let password1 = legacy_decrypt_secret(&token, fixture_scope(), nonce.as_ref(), &pkey).unwrap();
-    assert_eq!(password, std::str::from_utf8(password1.as_slice()).unwrap());
+    for retired in [SecurityPolicy::Basic128Rsa15, SecurityPolicy::Basic256] {
+        for (channel, policy) in [
+            (unsecured, Some(retired)),
+            (basic, Some(retired)),
+            (retired, None),
+            (retired, Some(basic)),
+            (retired, Some(unsecured)),
+        ] {
+            assert_eq!(
+                encrypt(channel, policy).err().map(|error| error.status()),
+                Some(StatusCode::BadSecurityPolicyRejected),
+                "channel={channel:?}, token={policy:?}",
+            );
+        }
+    }
+    Ok(())
 }

@@ -19,11 +19,9 @@ use tracing::warn;
 
 use opcua_core::config::Config;
 use opcua_crypto::SecurityPolicy;
-use opcua_types::{
-    ApplicationType, EndpointDescription, Error, MessageSecurityMode, StatusCode, UAString,
-};
+use opcua_types::{ApplicationType, Error, MessageSecurityMode, StatusCode, UAString};
 
-use crate::{Client, IdentityToken, SessionRetryPolicy};
+use crate::{IdentityToken, SessionRetryPolicy};
 
 /// Token ID of the anonymous user token.
 pub const ANONYMOUS_USER_TOKEN_ID: &str = "ANONYMOUS";
@@ -144,6 +142,16 @@ impl ClientEndpoint {
     /// Returns the security policy for this endpoint.
     pub fn security_policy(&self) -> SecurityPolicy {
         SecurityPolicy::from_str(&self.security_policy).unwrap_or(SecurityPolicy::Unknown)
+    }
+
+    /// Validate the pair before discovery or loading identity material.
+    pub(crate) fn security_settings(
+        &self,
+    ) -> Result<(SecurityPolicy, MessageSecurityMode), StatusCode> {
+        let policy = self.security_policy();
+        let mode = MessageSecurityMode::from(self.security_mode.as_ref());
+        policy.ensure_mode(mode)?;
+        Ok((policy, mode))
     }
 }
 
@@ -369,22 +377,13 @@ impl Config for ClientConfig {
             }
             // Check for invalid security policy and modes in endpoints
             self.endpoints.iter().for_each(|(id, e)| {
-                if SecurityPolicy::from_str(&e.security_policy).unwrap_or(SecurityPolicy::Unknown)
-                    != SecurityPolicy::Unknown
-                {
-                    if MessageSecurityMode::Invalid
-                        == MessageSecurityMode::from(e.security_mode.as_ref())
-                    {
-                        errors.push(format!(
-                            "Endpoint {} security mode {} is invalid",
-                            id, e.security_mode
-                        ));
-                    }
-                } else {
-                    errors.push(format!(
-                        "Endpoint {} security policy {} is invalid",
-                        id, e.security_policy
-                    ));
+                if let Err(status) = e.security_settings() {
+                    let (field, value) = if status == StatusCode::BadSecurityPolicyRejected {
+                        ("policy", &e.security_policy)
+                    } else {
+                        ("mode", &e.security_mode)
+                    };
+                    errors.push(format!("Endpoint {id} security {field} {value} is invalid"));
                 }
             });
         }
@@ -464,51 +463,6 @@ impl ClientConfig {
                 ))
             }
         }
-    }
-
-    /// Creates a [`EndpointDescription`](EndpointDescription) information from the supplied client endpoint.
-    pub(super) fn endpoint_description_for_client_endpoint(
-        &self,
-        client_endpoint: &ClientEndpoint,
-        endpoints: &[EndpointDescription],
-    ) -> Result<EndpointDescription, Error> {
-        let security_policy =
-            SecurityPolicy::from_str(&client_endpoint.security_policy).map_err(|_| {
-                Error::new(
-                    StatusCode::BadSecurityPolicyRejected,
-                    format!(
-                        "Endpoint {} security policy {} is invalid",
-                        client_endpoint.url, client_endpoint.security_policy
-                    ),
-                )
-            })?;
-        let security_mode = MessageSecurityMode::from(client_endpoint.security_mode.as_ref());
-        if security_mode == MessageSecurityMode::Invalid {
-            return Err(Error::new(
-                StatusCode::BadSecurityModeRejected,
-                format!(
-                    "Endpoint {} security mode {} is invalid",
-                    client_endpoint.url, client_endpoint.security_mode
-                ),
-            ));
-        }
-        let endpoint_url = client_endpoint.url.clone();
-        let endpoint = Client::find_matching_endpoint(
-            endpoints,
-            &endpoint_url,
-            security_policy,
-            security_mode,
-        )
-        .ok_or_else(|| {
-            Error::new(
-                StatusCode::BadTcpEndpointUrlInvalid,
-                format!(
-                    "Endpoint {endpoint_url}, {security_policy:?} / {security_mode:?} does not match any supplied by the server"
-                ),
-            )
-        })?;
-
-        Ok(endpoint)
     }
 }
 
@@ -698,19 +652,19 @@ mod tests {
                 },
             ),
             (
-                "sample_basic128rsa15",
+                "sample_aes128sha256rsaoaep",
                 ClientEndpoint {
                     url: String::from("opc.tcp://127.0.0.1:4855/"),
-                    security_policy: String::from(SecurityPolicy::Basic128Rsa15.to_str()),
+                    security_policy: String::from(SecurityPolicy::Aes128Sha256RsaOaep.to_str()),
                     security_mode: String::from(MessageSecurityMode::SignAndEncrypt),
                     user_token_id: ANONYMOUS_USER_TOKEN_ID.to_string(),
                 },
             ),
             (
-                "sample_basic256",
+                "sample_aes256sha256rsapss",
                 ClientEndpoint {
                     url: String::from("opc.tcp://127.0.0.1:4855/"),
-                    security_policy: String::from(SecurityPolicy::Basic256.to_str()),
+                    security_policy: String::from(SecurityPolicy::Aes256Sha256RsaPss.to_str()),
                     security_mode: String::from(MessageSecurityMode::SignAndEncrypt),
                     user_token_id: ANONYMOUS_USER_TOKEN_ID.to_string(),
                 },
@@ -818,6 +772,50 @@ mod tests {
     }
 
     #[test]
+    fn client_deprecated_security_policy_is_recognized_but_rejected() {
+        for policy in [SecurityPolicy::Basic128Rsa15, SecurityPolicy::Basic256] {
+            for name in [policy.to_str(), policy.to_uri()] {
+                let mut config = default_sample_config();
+                let endpoint = config
+                    .endpoints
+                    .get_mut("sample_none")
+                    .expect("sample endpoint");
+                endpoint.security_policy = name.into();
+                endpoint.security_mode = MessageSecurityMode::SignAndEncrypt.into();
+                assert_eq!(endpoint.security_policy(), policy);
+                assert_eq!(
+                    config.validate().expect_err("deprecated policy"),
+                    [format!(
+                        "Endpoint sample_none security policy {name} is invalid"
+                    )]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn client_rejects_mismatched_security_policy_and_mode() {
+        for (policy, mode) in [
+            (SecurityPolicy::None, MessageSecurityMode::Sign),
+            (SecurityPolicy::Basic256Sha256, MessageSecurityMode::None),
+        ] {
+            let mut config = default_sample_config();
+            let endpoint = config
+                .endpoints
+                .get_mut("sample_none")
+                .expect("sample endpoint");
+            endpoint.security_policy = policy.to_uri().into();
+            endpoint.security_mode = mode.into();
+            assert_eq!(
+                config.validate().expect_err("invalid mode pair"),
+                [format!(
+                    "Endpoint sample_none security mode {mode} is invalid"
+                )]
+            );
+        }
+    }
+
+    #[test]
     fn client_invalid_security_mode_config() {
         let mut config = default_sample_config();
         // Message security mode is wrong
@@ -826,7 +824,7 @@ mod tests {
             String::from("sample_none"),
             ClientEndpoint {
                 url: String::from("opc.tcp://127.0.0.1:4855"),
-                security_policy: String::from(SecurityPolicy::Basic128Rsa15.to_uri()),
+                security_policy: String::from(SecurityPolicy::Basic256Sha256.to_uri()),
                 security_mode: String::from("SingAndEncrypt"),
                 user_token_id: ANONYMOUS_USER_TOKEN_ID.to_string(),
             },

@@ -89,22 +89,6 @@ impl SecurityHeader {
         if is_open_secure_channel {
             let security_header = AsymmetricSecurityHeader::decode(stream, decoding_options)?;
 
-            let security_policy = if security_header.security_policy_uri.is_empty() {
-                SecurityPolicy::None
-            } else {
-                SecurityPolicy::from_uri(security_header.security_policy_uri.as_ref())
-            };
-
-            if security_policy == SecurityPolicy::Unknown {
-                return Err(Error::new(
-                    StatusCode::BadSecurityPolicyRejected,
-                    format!(
-                        "Security policy of chunk is unknown, policy = {:?}",
-                        security_header.security_policy_uri
-                    ),
-                ));
-            }
-
             Ok(SecurityHeader::Asymmetric(security_header))
         } else {
             let security_header = SymmetricSecurityHeader::decode(stream, decoding_options)?;
@@ -174,6 +158,9 @@ impl SimpleBinaryDecodable for AsymmetricSecurityHeader {
         decoding_options: &DecodingOptions,
     ) -> EncodingResult<Self> {
         let security_policy_uri = UAString::decode(stream, decoding_options)?;
+        if !security_policy_uri.is_empty() {
+            SecurityPolicy::from_uri(security_policy_uri.as_ref()).ensure_supported()?;
+        }
         let sender_certificate = ByteString::decode(stream, decoding_options)?;
         let receiver_certificate_thumbprint = ByteString::decode(stream, decoding_options)?;
 

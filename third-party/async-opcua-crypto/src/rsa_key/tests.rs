@@ -184,15 +184,41 @@ fn openssl_independent_rsa_and_certificate_interoperability() -> Result<(), Box<
     assert_eq!(peer2056.bit_length(), 2056);
     let peer_pem = Zeroizing::new(fs::read(directory.path().join("peer.pem"))?);
     let peer = PrivateKey::from_pem(&peer_pem, DecodeScope::new(&budget))?;
+    for bits in [1024, 1536] {
+        openssl(
+            directory.path(),
+            &[
+                "genpkey",
+                "-algorithm",
+                "RSA",
+                "-pkeyopt",
+                &format!("rsa_keygen_bits:{bits}"),
+                "-out",
+                "weak.pem",
+            ],
+        )?;
+        let pem = Zeroizing::new(fs::read(directory.path().join("weak.pem"))?);
+        assert_eq!(
+            PrivateKey::from_pem(&pem, DecodeScope::new(&budget))
+                .err()
+                .map(|error| error.status()),
+            Some(StatusCode::BadCertificateInvalid)
+        );
+        openssl(
+            directory.path(),
+            &[
+                "pkey", "-in", "weak.pem", "-pubout", "-outform", "DER", "-out", "weak.der",
+            ],
+        )?;
+        let spki = fs::read(directory.path().join("weak.der"))?;
+        assert_eq!(
+            PublicKey::from_spki(&spki, DecodeScope::new(&budget))
+                .err()
+                .map(|error| error.status()),
+            Some(StatusCode::BadCertificateInvalid)
+        );
+    }
     for (label, key) in [
-        (
-            "aws-legacy-1024",
-            PrivateKey::generate(1024, DecodeScope::new(&budget))?,
-        ),
-        (
-            "aws-legacy-1536",
-            PrivateKey::generate(1536, DecodeScope::new(&budget))?,
-        ),
         (
             "aws-modern-2048",
             PrivateKey::generate(2048, DecodeScope::new(&budget))?,
@@ -277,20 +303,30 @@ fn openssl_independent_rsa_and_certificate_interoperability() -> Result<(), Box<
                 .is_err());
             println!("{label}: bidirectional {algorithm:?} PASS");
         }
-        for (algorithm, digest, pss) in [
-            (RsaSignatureAlgorithm::Pkcs1Sha1, "-sha1", false),
-            (RsaSignatureAlgorithm::Pkcs1Sha256, "-sha256", false),
-            (RsaSignatureAlgorithm::PssSha256, "-sha256", true),
+        openssl(
+            directory.path(),
+            &[
+                "dgst",
+                "-sha1",
+                "-sign",
+                "key.pem",
+                "-out",
+                "signature.bin",
+                "message.bin",
+            ],
+        )?;
+        let sha1 = fs::read(directory.path().join("signature.bin"))?;
+        assert!(!public.verify(RsaSignatureAlgorithm::Pkcs1Sha1, message, &sha1));
+        for (algorithm, pss) in [
+            (RsaSignatureAlgorithm::Pkcs1Sha256, false),
+            (RsaSignatureAlgorithm::PssSha256, true),
         ] {
-            if pss && key.bit_length() < 2048 {
-                continue;
-            }
             let mut signature = vec![0; key.size()];
             key.sign(algorithm, message, &mut signature)?;
             fs::write(directory.path().join("signature.bin"), &signature)?;
             let mut verify = vec![
                 "dgst",
-                digest,
+                "-sha256",
                 "-verify",
                 "public.pem",
                 "-signature",
@@ -306,7 +342,14 @@ fn openssl_independent_rsa_and_certificate_interoperability() -> Result<(), Box<
             }
             verify.push("message.bin");
             openssl(directory.path(), &verify)?;
-            let mut sign = vec!["dgst", digest, "-sign", "key.pem", "-out", "signature.bin"];
+            let mut sign = vec![
+                "dgst",
+                "-sha256",
+                "-sign",
+                "key.pem",
+                "-out",
+                "signature.bin",
+            ];
             if pss {
                 sign.extend([
                     "-sigopt",
@@ -344,8 +387,6 @@ fn openssl_independent_rsa_and_certificate_interoperability() -> Result<(), Box<
             directory.path(),
             &[
                 "verify",
-                "-auth_level",
-                "0",
                 "-check_ss_sig",
                 "-CAfile",
                 "certificate.pem",
@@ -358,12 +399,11 @@ fn openssl_independent_rsa_and_certificate_interoperability() -> Result<(), Box<
 }
 
 #[test]
-fn rsa_historical_strength_range_survives_native_generation_and_import(
-) -> Result<(), Box<dyn StdError>> {
+fn rsa_key_generation_and_import_enforce_strength_limits() -> Result<(), Box<dyn StdError>> {
     let root159 = ByteBudget::control_bytes().expect("test root layout");
     let budget = ByteBudget::try_new(root159.checked_add(1024 * 1024).expect("test quota total"))
         .expect("test budget admission");
-    for bits in [1536, 2176] {
+    for bits in [2048, 3072, 4096] {
         let key = PrivateKey::generate(bits, DecodeScope::new(&budget))?;
         assert_eq!(key.bit_length(), bits as usize);
         let temporary = DecodeScope::new(&budget);
@@ -371,23 +411,27 @@ fn rsa_historical_strength_range_survives_native_generation_and_import(
         let imported = PrivateKey::from_pem(&pem, DecodeScope::new(&budget))?;
         assert_eq!(imported.public_key_der(), key.public_key_der());
         let mut signature = vec![0; key.size()];
-        imported.sign(
-            RsaSignatureAlgorithm::Pkcs1Sha1,
-            b"historical strength",
-            &mut signature,
-        )?;
-        assert_eq!(signature.len(), (bits as usize).div_ceil(8));
+        assert_eq!(
+            imported.sign(
+                RsaSignatureAlgorithm::Pkcs1Sha256,
+                b"strength",
+                &mut signature
+            )?,
+            (bits as usize).div_ceil(8)
+        );
     }
-    assert_eq!(
-        PrivateKey::generate(2056, DecodeScope::new(&budget))
-            .err()
-            .map(|e| e.status()),
-        Some(StatusCode::BadNotSupported)
-    );
-    assert!(PrivateKey::generate(4097, DecodeScope::new(&budget)).is_err());
-    assert!(public_parts(&[0x80; 513], &[1, 0, 1]).is_err());
-    assert!(public_parts(&[0x80; 128], &[2, 0, 0, 0, 0]).is_err());
-    assert!(public_parts(&[0x80; 128], &[0]).is_err());
+    for bits in [2056, 2176, 4097, 8192] {
+        assert_eq!(
+            PrivateKey::generate(bits, DecodeScope::new(&budget))
+                .err()
+                .map(|e| e.status()),
+            Some(StatusCode::BadNotSupported)
+        );
+    }
+    assert!(validate_public_parts(&[0x80; 513], &[1, 0, 1]).is_err());
+    assert!(validate_public_parts(&[0x7f; 256], &[1, 0, 1]).is_err());
+    assert!(validate_public_parts(&[0x80; 256], &[2, 0, 0, 0, 0]).is_err());
+    assert!(validate_public_parts(&[0x80; 256], &[0]).is_err());
     Ok(())
 }
 
@@ -425,8 +469,6 @@ fn rsa_current_provider_latency_profile() -> EncodingResult<()> {
     )
     .expect("test budget admission");
     for (policy, bits) in [
-        (crate::SecurityPolicy::Basic128Rsa15, 1024),
-        (crate::SecurityPolicy::Basic256, 1536),
         (crate::SecurityPolicy::Basic256Sha256, 2048),
         (crate::SecurityPolicy::Aes128Sha256RsaOaep, 2048),
         (crate::SecurityPolicy::Aes256Sha256RsaPss, 4096),

@@ -16,6 +16,14 @@ use zeroize::Zeroizing;
 
 mod kdf;
 
+// pkcs5 delegates AES-CBC to these types. The caller's DER cleanup cannot erase their state.
+const _: () = {
+    const fn require_erasure<T: zeroize::ZeroizeOnDrop>() {}
+    require_erasure::<cbc::Decryptor<aes::Aes128Dec>>();
+    require_erasure::<cbc::Decryptor<aes::Aes192Dec>>();
+    require_erasure::<cbc::Decryptor<aes::Aes256Dec>>();
+};
+
 const CERTIFICATE_FILE_BYTES: usize = 1024 * 1024;
 const CERTIFICATE_DER_BYTES: usize = 64 * 1024;
 const KEY_FILE_BYTES: usize = 128 * 1024;

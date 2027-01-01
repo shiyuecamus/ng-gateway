@@ -187,6 +187,28 @@ fn workbook(data_rows: &[(u32, &str, &str)]) -> TestResult<Vec<u8>> {
 }
 
 #[test]
+fn reader_dense_limit_preserves_the_workbook_resource_error() -> TestResult {
+    let mut book = rust_xlsxwriter::Workbook::new();
+    let sheet = book.add_worksheet();
+    sheet.set_name("Sparse")?;
+    sheet.write_number(0, 0, 1)?;
+    sheet.write_number(100_000, 999, 2)?;
+    let mut reader = Xlsx::new(Cursor::new(book.save_to_buffer()?))?;
+    // Let the reader enforce its own ceiling after the application bounds have passed.
+    let limits = TemplateReadLimits {
+        max_columns: 1_000,
+        max_cells: 100_001_000,
+        ..Default::default()
+    };
+    assert!(limits.max_cells > calamine::MAX_CELLS);
+    let result = super::range(&mut reader, "Sparse", &limits, &mut || Ok(()));
+    assert!(
+        matches!(result, Err(DriverError::ResourceExhausted { resource }) if resource == "workbook dense cells")
+    );
+    Ok(())
+}
+
+#[test]
 fn sparse_dense_and_cell_bytes_are_checked_before_range_and_physical_rows_survive_gaps(
 ) -> TestResult {
     let schema = DriverSchemas::default();

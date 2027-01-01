@@ -617,6 +617,7 @@ impl AesSecurityPolicy for Basic256 {
 #[cfg(test)]
 mod tests {
     use crate::{from_hex, random, AesDerivedKeys, AesKey, SecurityPolicy};
+    use opcua_types::StatusCode;
     use zeroize::Zeroizing;
 
     #[test]
@@ -688,7 +689,7 @@ mod tests {
             initialization_vector: Zeroizing::new(iv),
         };
 
-        let policy = SecurityPolicy::Basic128Rsa15;
+        let policy = SecurityPolicy::Aes128Sha256RsaOaep;
 
         let plaintext = b"01234567890123450123456789012345";
         let buf_size = plaintext.len() + policy.plain_block_size();
@@ -733,61 +734,28 @@ mod tests {
             0x3c, 0x3d, 0x3e, 0x3f,
         ];
 
-        // Create a security policy Basic128Rsa15 policy
-        //
-        // a) SigningKeyLength = 16
-        // b) EncryptingKeyLength = 16
-        // c) EncryptingBlockSize = 16
-        let security_policy = SecurityPolicy::Basic128Rsa15;
-        let keys = security_policy
-            .make_secure_channel_keys(&nonce1, &nonce2)
-            .expect("Supported fixture derivation");
-        assert_eq!(keys.signing_key().len(), 16);
-        assert_eq!(keys.encryption_key.value().len(), 16);
-        assert_eq!(keys.initialization_vector.len(), 16);
-
-        // Create a security policy Basic256 policy
-        //
-        // a) SigningKeyLength = 24
-        // b) EncryptingKeyLength = 32
-        // c) EncryptingBlockSize = 16
-        let security_policy = SecurityPolicy::Basic256;
-        let keys = security_policy
-            .make_secure_channel_keys(&nonce1, &nonce2)
-            .expect("Supported fixture derivation");
-        assert_eq!(keys.signing_key().len(), 24);
-        assert_eq!(keys.encryption_key.value().len(), 32);
-        assert_eq!(keys.initialization_vector.len(), 16);
-
-        // Create a security policy Basic256Sha256 policy
-        //
-        // a) SigningKeyLength = 32
-        // b) EncryptingKeyLength = 32
-        // c) EncryptingBlockSize = 16
-        let security_policy = SecurityPolicy::Basic256Sha256;
-        let keys = security_policy
-            .make_secure_channel_keys(&nonce1, &nonce2)
-            .expect("Supported fixture derivation");
-        assert_eq!(keys.signing_key().len(), 32);
-        assert_eq!(keys.encryption_key.value().len(), 32);
-        assert_eq!(keys.initialization_vector.len(), 16);
-
-        // Create a security policy Aes128Sha256RsaOaep policy
-        //
-        // a) SigningKeyLength = 32
-        // b) EncryptingKeyLength = 32
-        // c) EncryptingBlockSize = 16
-        let security_policy = SecurityPolicy::Aes128Sha256RsaOaep;
-        let keys = security_policy
-            .make_secure_channel_keys(&nonce1, &nonce2)
-            .expect("Supported fixture derivation");
-        assert_eq!(keys.signing_key().len(), 32);
-        assert_eq!(keys.encryption_key.value().len(), 16);
-        assert_eq!(keys.initialization_vector.len(), 16);
+        for (policy, key_bytes) in [
+            (SecurityPolicy::Basic256Sha256, 32),
+            (SecurityPolicy::Aes128Sha256RsaOaep, 16),
+            (SecurityPolicy::Aes256Sha256RsaPss, 32),
+        ] {
+            let keys = policy
+                .make_secure_channel_keys(&nonce1, &nonce2)
+                .expect("Supported fixture derivation");
+            assert_eq!(keys.signing_key().len(), 32);
+            assert_eq!(keys.encryption_key.value().len(), key_bytes);
+            assert_eq!(keys.initialization_vector.len(), 16);
+        }
+        for policy in [SecurityPolicy::Basic128Rsa15, SecurityPolicy::Basic256] {
+            let error = policy
+                .make_secure_channel_keys(&nonce1, &nonce2)
+                .expect_err("retired policy must not derive channel keys");
+            assert_eq!(error.status(), StatusCode::BadSecurityPolicyRejected);
+        }
     }
 
     #[test]
-    fn derive_keys_from_nonce_basic128rsa15() {
+    fn rejects_historical_basic128rsa15_nonces() {
         let security_policy = SecurityPolicy::Basic128Rsa15;
 
         // This test takes two nonces generated from a real client / server session
@@ -800,55 +768,11 @@ mod tests {
             0xcc, 0xb1,
         ];
 
-        // Expected local keys
-        let local_signing_key: Vec<u8> = vec![
-            0x66, 0x58, 0xa5, 0xa7, 0x8c, 0x7d, 0xa8, 0x4e, 0x57, 0xd3, 0x9b, 0x4d, 0x6b, 0xdc,
-            0x93, 0xad,
-        ];
-        let local_encrypting_key: Vec<u8> = vec![
-            0x44, 0x8f, 0x0d, 0x7d, 0x2e, 0x08, 0x99, 0xdd, 0x5b, 0x56, 0x8d, 0xaf, 0x70, 0xc2,
-            0x26, 0xfc,
-        ];
-        let local_iv = vec![
-            0x6c, 0x83, 0x7c, 0xd1, 0xa8, 0x61, 0xb9, 0xd7, 0xae, 0xdf, 0x2d, 0xe4, 0x85, 0x26,
-            0x81, 0x89,
-        ];
-
-        // Expected remote keys
-        let remote_signing_key: Vec<u8> = vec![
-            0x27, 0x23, 0x92, 0xb7, 0x47, 0xad, 0x48, 0xf6, 0xae, 0x20, 0x30, 0x2f, 0x88, 0x4f,
-            0x96, 0x40,
-        ];
-        let remote_encrypting_key: Vec<u8> = vec![
-            0x85, 0x84, 0x1c, 0xcc, 0xcb, 0x3c, 0x39, 0xd4, 0x14, 0x11, 0xa4, 0xfe, 0x01, 0x5a,
-            0x0a, 0xcf,
-        ];
-        let remote_iv = vec![
-            0xab, 0xc6, 0x26, 0x78, 0xb9, 0xa4, 0xe6, 0x93, 0x21, 0x9e, 0xc1, 0x7e, 0xd5, 0x8b,
-            0x0e, 0xf2,
-        ];
-
-        // Make the keys using the two nonce values
-        let local_keys = security_policy
-            .make_secure_channel_keys(&remote_nonce, &local_nonce)
-            .expect("Supported fixture derivation");
-        let remote_keys = security_policy
-            .make_secure_channel_keys(&local_nonce, &remote_nonce)
-            .expect("Supported fixture derivation");
-
-        // Compare the keys we received against the expected
-        assert_eq!(local_keys.signing_key(), local_signing_key.as_slice());
-        assert_eq!(
-            local_keys.encryption_key.value().to_vec(),
-            local_encrypting_key
-        );
-        assert_eq!(&local_keys.initialization_vector[..], local_iv.as_slice());
-
-        assert_eq!(remote_keys.signing_key(), remote_signing_key.as_slice());
-        assert_eq!(
-            remote_keys.encryption_key.value().to_vec(),
-            remote_encrypting_key
-        );
-        assert_eq!(&remote_keys.initialization_vector[..], remote_iv.as_slice());
+        for (secret, seed) in [(&local_nonce, &remote_nonce), (&remote_nonce, &local_nonce)] {
+            let error = security_policy
+                .make_secure_channel_keys(secret, seed)
+                .expect_err("historical nonces must not enable a retired policy");
+            assert_eq!(error.status(), StatusCode::BadSecurityPolicyRejected);
+        }
     }
 }

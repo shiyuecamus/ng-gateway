@@ -113,7 +113,7 @@ pub enum Role {
     Server,
 }
 
-/// A channel policy nonce is at most32 octets; None carries no nonce.
+/// Supported secure policies use 32 octets. None carries no nonce.
 #[derive(Default)]
 struct ChannelNonce {
     bytes: Zeroizing<[u8; 32]>,
@@ -124,7 +124,7 @@ impl ChannelNonce {
         if required == 0 {
             return Ok(Self::default());
         }
-        if value.len() != required || !matches!(required, 16 | 32) {
+        if value.len() != required || required != 32 {
             return Err(StatusCode::BadNonceInvalid);
         }
         let mut nonce = Self {
@@ -183,16 +183,7 @@ impl fmt::Debug for SecureChannel {
 impl SecureChannel {
     /// Reject inconsistent channel settings before message allocation or crypto work.
     pub(crate) fn validate_security(&self) -> Result<(), StatusCode> {
-        if self.security_policy == SecurityPolicy::Unknown {
-            return Err(StatusCode::BadSecurityPolicyRejected);
-        }
-        if self.security_mode == MessageSecurityMode::Invalid
-            || ((self.security_policy == SecurityPolicy::None)
-                != (self.security_mode == MessageSecurityMode::None))
-        {
-            return Err(StatusCode::BadSecurityModeRejected);
-        }
-        Ok(())
+        self.security_policy.ensure_mode(self.security_mode)
     }
 
     /// For testing purposes only
@@ -331,8 +322,8 @@ impl SecureChannel {
         token: ChannelSecurityToken,
         remote_nonce: &ByteString,
     ) -> Result<(), StatusCode> {
-        self.incarnation()?;
         self.validate_security()?;
+        self.incarnation()?;
         if token.channel_id == 0 || token.token_id == 0 || token.revised_lifetime == 0 {
             return Err(StatusCode::BadSecureChannelTokenUnknown);
         }
@@ -425,6 +416,7 @@ impl SecureChannel {
         message_type: MessageChunkType,
         budget: &ByteBudget,
     ) -> Result<PreparedSecurityHeader, Error> {
+        self.validate_security()?;
         let incarnation = self
             .incarnation()
             .map_err(|status| Error::new(status, "Native association identity is unavailable"))?;
@@ -682,6 +674,7 @@ impl SecureChannel {
 
     /// For secure channel requests, validate that the nonce has the correct length.
     pub fn validate_secure_channel_nonce_length(&self, nonce: &ByteString) -> Result<(), Error> {
+        self.security_policy.ensure_supported()?;
         if self.security_policy != SecurityPolicy::None
             && nonce.len() != self.security_policy.secure_channel_nonce_length()
         {
@@ -702,11 +695,7 @@ impl SecureChannel {
 
     /// Set their nonce which should be the same as the symmetric key
     pub fn set_remote_nonce_from_byte_string(&mut self, value: &ByteString) -> Result<(), Error> {
-        self.remote_nonce = ChannelNonce::from_slice(
-            value.as_ref(),
-            self.security_policy.secure_channel_nonce_length(),
-        )?;
-        Ok(())
+        self.set_remote_nonce(value.as_ref()).map_err(Error::from)
     }
 
     /// Part 6
@@ -1128,47 +1117,11 @@ impl SecureChannel {
     fn decrypt_open_secure_channel(
         &self,
         src: Vec<u8>,
-        security_header: &SecurityHeader,
+        security_header: &AsymmetricSecurityHeader,
+        security_policy: SecurityPolicy,
         encrypted_range: Range<usize>,
-    ) -> Result<(MessageChunk, SecurityPolicy), Error> {
-        // The OpenSecureChannel is the first thing we receive so we must examine
-        // the security policy and use it to determine if the packet must be decrypted.
-
+    ) -> Result<MessageChunk, Error> {
         trace!("Decrypting OpenSecureChannel");
-
-        // Asymmetric decrypt and verify
-
-        let security_header = match security_header {
-            SecurityHeader::Asymmetric(security_header) => security_header,
-            _ => {
-                return Err(Error::new(
-                    StatusCode::BadUnexpectedError,
-                    format!("Expected asymmetric security header, got {security_header:?}"),
-                ));
-            }
-        };
-
-        // The security policy dictates the encryption / signature algorithms used by the request
-        let security_policy_uri = security_header.security_policy_uri.as_ref();
-        let security_policy = SecurityPolicy::from_uri(security_policy_uri);
-        match security_policy {
-            SecurityPolicy::Unknown => {
-                return Err(Error::new(
-                    StatusCode::BadSecurityPolicyRejected,
-                    format!(
-                        "Security policy \"{security_policy_uri}\" provided by client is unknown so it is has been rejected"
-                    ),
-                ));
-            }
-            SecurityPolicy::None => {
-                // Nothing to do
-                return Ok((MessageChunk { data: src }, security_policy));
-            }
-            _ => {}
-        }
-
-        // Asymmetric decrypt and verify
-
         // The OpenSecureChannel Messages are always signed and encrypted if the SecurityMode
         // is not None. Even if the SecurityMode is Sign and not SignAndEncrypt.
 
@@ -1217,9 +1170,9 @@ impl SecureChannel {
             &mut decrypted_data,
         )?;
 
-        let msg = Self::update_message_size_and_truncate(decrypted_data, decrypted_size)?;
-
-        Ok((MessageChunk { data: msg }, security_policy))
+        Ok(MessageChunk {
+            data: Self::update_message_size_and_truncate(decrypted_data, decrypted_size)?,
+        })
     }
 
     fn decrypt_chunk(
@@ -1336,37 +1289,23 @@ impl SecureChannel {
             ));
         }
         let (header, security, offset) = self.decode_message_header(&received.chunk.data)?;
-        let policy = if header.message_type.is_open_secure_channel() {
-            match security.as_ref() {
-                SecurityHeader::Asymmetric(header) => Some(SecurityPolicy::from_uri(
-                    header.security_policy_uri.as_ref(),
-                )),
-                _ => {
-                    return Err(Error::new(
-                        StatusCode::BadSecurityChecksFailed,
-                        "OPN has no asymmetric security header",
-                    ))
-                }
+        let open = match security.as_ref() {
+            SecurityHeader::Asymmetric(header) => {
+                let policy = SecurityPolicy::from_uri(header.security_policy_uri.as_ref());
+                policy.ensure_supported()?;
+                Some((header, policy))
             }
-        } else {
-            None
+            SecurityHeader::Symmetric(header) => {
+                self.validate_security()?;
+                self.tokens
+                    .receive(header.token_id, &self.role, Instant::now())?;
+                None
+            }
         };
-        if policy == Some(SecurityPolicy::Unknown) {
-            return Err(Error::new(
-                StatusCode::BadSecurityPolicyRejected,
-                "unrecognized incoming security policy",
-            ));
-        }
-        if policy.is_none() {
-            self.validate_security()
-                .map_err(|status| Error::new(status, "Invalid incoming channel configuration"))?;
-        }
-        if let SecurityHeader::Symmetric(header) = security.as_ref() {
-            self.tokens
-                .receive(header.token_id, &self.role, Instant::now())?;
-        }
-        let encrypted = policy.is_some_and(|policy| policy != SecurityPolicy::None)
-            || (policy.is_none() && self.is_secure_connection());
+        let encrypted = open.map_or_else(
+            || self.is_secure_connection(),
+            |(_, p)| p != SecurityPolicy::None,
+        );
         if encrypted && !received.lease.grow(received.chunk.data.len()) {
             return Err(Error::new(
                 StatusCode::BadEncodingLimitsExceeded,
@@ -1375,22 +1314,20 @@ impl SecureChannel {
         }
         let data = std::mem::take(&mut received.chunk.data);
         let size = header.message_size as usize;
-        let chunk = if header.message_type.is_open_secure_channel() {
-            self.decrypt_open_secure_channel(data, security.as_ref(), offset..size)?
-                .0
-        } else if self.is_secure_connection() {
-            self.decrypt_chunk(data, security.as_ref(), offset)?
-        } else {
+        received.chunk = if !encrypted {
             MessageChunk { data }
+        } else if let Some((asymmetric, policy)) = open {
+            self.decrypt_open_secure_channel(data, asymmetric, policy, offset..size)?
+        } else {
+            self.decrypt_chunk(data, security.as_ref(), offset)?
         };
-        received.chunk = chunk;
         if !received.lease.shrink_to(received.chunk.data.capacity()) {
             return Err(Error::new(
                 StatusCode::BadInternalError,
                 "incoming crypto backing exceeds admitted peak",
             ));
         }
-        Ok((received, policy))
+        Ok((received, open.map(|(_, policy)| policy)))
     }
 
     /// Use the security policy to asymmetric encrypt and sign the specified chunk of data.
@@ -1539,16 +1476,6 @@ impl SecureChannel {
         encrypted_range: Range<usize>,
         dst: &mut [u8],
     ) -> Result<usize, Error> {
-        // Asymmetric encrypt requires the caller supply the security policy
-        if !security_policy.is_supported() {
-            return Err(Error::new(
-                StatusCode::BadSecurityPolicyRejected,
-                format!(
-                    "Security policy {security_policy} is not supported by asymmetric_decrypt_and_verify and has been rejected"
-                ),
-            ));
-        }
-
         // Unlike decrypt_symmetric, this code always decrypts and verifies regardless
         // of security mode. This is part of the OpenSecureChannel request on a sign / signencrypt
         // mode connection.
@@ -1645,6 +1572,7 @@ impl SecureChannel {
 
     /// Set the local nonce.
     pub fn set_local_nonce(&mut self, value: &[u8]) -> Result<(), StatusCode> {
+        self.security_policy.ensure_supported()?;
         self.local_nonce =
             ChannelNonce::from_slice(value, self.security_policy.secure_channel_nonce_length())?;
         Ok(())
@@ -1666,6 +1594,7 @@ impl SecureChannel {
 
     /// Replace an inline policy-exact peer nonce.
     pub fn set_remote_nonce(&mut self, value: &[u8]) -> Result<(), StatusCode> {
+        self.security_policy.ensure_supported()?;
         self.remote_nonce =
             ChannelNonce::from_slice(value, self.security_policy.secure_channel_nonce_length())?;
         Ok(())

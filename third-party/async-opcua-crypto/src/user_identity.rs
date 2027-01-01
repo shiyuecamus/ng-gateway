@@ -13,11 +13,11 @@ use opcua_types::{
     ByteString, UAString,
     {SignatureData, UserNameIdentityToken, UserTokenPolicy, X509IdentityToken},
 };
-use opcua_types::{Error, IssuedIdentityToken, MessageSecurityMode};
+use opcua_types::{Error, IssuedIdentityToken, MessageSecurityMode, UserTokenType};
 use tracing::{error, warn};
 use zeroize::Zeroizing;
 
-use crate::policy::aes::{AesAsymmetricEncryptionAlgorithm, OaepSha1, OaepSha256, Pkcs1v15};
+use crate::policy::aes::{AesAsymmetricEncryptionAlgorithm, OaepSha1, OaepSha256};
 
 use super::{SecurityPolicy, X509};
 use crate::rsa_key::PrivateKey;
@@ -75,12 +75,10 @@ pub fn legacy_decrypt_secret(
         // Determine the padding from the algorithm.
         let encryption_algorithm = secret.encryption_algorithm().as_ref();
         match encryption_algorithm {
-            super::algorithms::ENC_RSA_15 => legacy_secret_decrypt::<Pkcs1v15>(
-                secret.raw_secret(),
-                server_nonce,
-                server_key,
-                scope,
-            ),
+            super::algorithms::ENC_RSA_15 => Err(Error::new(
+                StatusCode::BadSecurityPolicyRejected,
+                "RSA 1.5 identity encryption is no longer supported",
+            )),
             super::algorithms::ENC_RSA_OAEP => legacy_secret_decrypt::<OaepSha1>(
                 secret.raw_secret(),
                 server_nonce,
@@ -112,11 +110,6 @@ pub struct LegacyEncryptedSecret {
     pub secret: ByteString,
     /// The encryption algorithm used to encrypt the secret.
     pub encryption_algorithm: UAString,
-}
-
-enum EncryptionMode {
-    None,
-    AsymmetricFor(SecurityPolicy),
 }
 
 /// A validated borrowed view of the actual decrypted legacy token, excluding nonce and padding.
@@ -177,70 +170,23 @@ impl LegacyEncryptedSecret {
         cert: &Option<X509>,
         secret_to_encrypt: &[u8],
     ) -> Result<LegacyEncryptedSecret, Error> {
-        let token_security_policy = if user_token_policy.security_policy_uri.is_empty() {
-            None
-        } else {
-            Some(SecurityPolicy::from_uri(
-                user_token_policy.security_policy_uri.as_ref(),
-            ))
-        };
-
-        // This is an implementation of Table 193 in OPC-UA Part 4, 7.41
-        let encryption_mode = match (
-            channel_security_policy,
-            channel_security_mode,
-            token_security_policy,
+        if !matches!(
+            user_token_policy.token_type,
+            UserTokenType::UserName | UserTokenType::IssuedToken
         ) {
-            // Check for unknown security policies
-            (_, _, Some(SecurityPolicy::Unknown)) | (SecurityPolicy::Unknown, _, _) => {
-                // Unknown security policy is not allowed
-                return Err(Error::new(
-                    StatusCode::BadSecurityPolicyRejected,
-                    "Unknown user token security policy",
-                ));
-            }
-
-            // Table implementation begins here
-            (
-                SecurityPolicy::None,
-                MessageSecurityMode::None,
-                Some(SecurityPolicy::None) | None,
-            ) => EncryptionMode::None,
-            (SecurityPolicy::None, MessageSecurityMode::None, Some(p)) => {
-                EncryptionMode::AsymmetricFor(p)
-            }
-            (p, MessageSecurityMode::Sign | MessageSecurityMode::SignAndEncrypt, None) => {
-                EncryptionMode::AsymmetricFor(p)
-            }
-            (_, MessageSecurityMode::SignAndEncrypt, Some(SecurityPolicy::None)) => {
-                EncryptionMode::None
-            }
-            (_, MessageSecurityMode::Sign, Some(SecurityPolicy::None)) => {
-                return Err(Error::new(
-                    StatusCode::BadSecurityPolicyRejected,
-                    "User token policy security policy is None but message security mode is Sign",
-                ))
-            }
-            (_, MessageSecurityMode::Sign | MessageSecurityMode::SignAndEncrypt, Some(p)) => {
-                EncryptionMode::AsymmetricFor(p)
-            }
-            // Check for invalid message security modes
-            (_, MessageSecurityMode::None | MessageSecurityMode::Invalid, _) => {
-                return Err(Error::new(
-                    StatusCode::BadSecurityChecksFailed,
-                    "Invalid message security mode",
-                ));
-            }
-        };
-
-        match encryption_mode {
-            EncryptionMode::None => {
-                if matches!(channel_security_policy, SecurityPolicy::None)
-                    || matches!(
-                        channel_security_mode,
-                        MessageSecurityMode::None | MessageSecurityMode::Sign
-                    )
-                {
+            return Err(Error::new(
+                StatusCode::BadIdentityTokenInvalid,
+                "Only username and issued tokens carry an encrypted secret",
+            ));
+        }
+        let policy = channel_security_policy.resolve_user_token(
+            channel_security_mode,
+            user_token_policy.token_type,
+            user_token_policy.security_policy_uri.as_ref(),
+        )?;
+        match policy {
+            SecurityPolicy::None => {
+                if channel_security_mode == MessageSecurityMode::None {
                     warn!("A user identity's password is being sent over the network in plain text. This could be a serious security issue");
                 }
                 Ok(LegacyEncryptedSecret {
@@ -253,7 +199,7 @@ impl LegacyEncryptedSecret {
                     policy: user_token_policy.policy_id.try_clone(scope)?,
                 })
             }
-            EncryptionMode::AsymmetricFor(security_policy) => {
+            security_policy => {
                 let password = legacy_secret_encrypt(
                     secret_to_encrypt,
                     nonce,
@@ -384,18 +330,13 @@ pub fn verify_x509_identity_token(
     server_cert: &X509,
     server_nonce: &[u8],
 ) -> Result<(), Error> {
-    // Since it is not obvious at all from the spec what the user token signature is supposed to be, I looked
-    // at the internet for clues:
-    //
-    // https://stackoverflow.com/questions/46683342/securing-opensecurechannel-messages-and-x509identitytoken
-    // https://forum.prosysopc.com/forum/opc-ua/clarification-on-opensecurechannel-messages-and-x509identitytoken-specifications/
-    //
-    // These suggest that the signature is produced by appending the server nonce to the server certificate
-    // and signing with the user certificate's private key.
-    //
-    // This is the same as the standard handshake between client and server but using the identity cert. It would have been nice
-    // if the spec actually said this.
-
+    if security_policy == SecurityPolicy::None {
+        return Err(Error::new(
+            StatusCode::BadSecurityPolicyRejected,
+            "X.509 identity requires a signature policy",
+        ));
+    }
+    security_policy.ensure_supported()?;
     let signing_cert =
         super::x509::X509::from_byte_string(&token.certificate_data, scope.child()?)?;
     certificate_store.validate_user_identity_cert(&signing_cert, security_policy)?;
