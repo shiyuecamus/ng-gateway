@@ -1,0 +1,48 @@
+{
+  "repository": "https://github.com/ottowayi/pycomm3",
+  "tag": "v1.2.14",
+  "commit": "ebcc58a0e7d4782ebf2b95d8f229801cc1635b9c",
+  "scope": "Unmodified native STRING/SHORT_STRING encoder; counted ISO-8859-1 bytes",
+  "vectors": [
+    {
+      "type": 208,
+      "text": "",
+      "payload": "0000"
+    },
+    {
+      "type": 208,
+      "text": "PLC",
+      "payload": "0300504c43"
+    },
+    {
+      "type": 208,
+      "text": "caf\u00e9",
+      "payload": "0400636166e9"
+    },
+    {
+      "type": 208,
+      "text": "\u00ff\u0000Z",
+      "payload": "0300ff005a"
+    },
+    {
+      "type": 218,
+      "text": "",
+      "payload": "00"
+    },
+    {
+      "type": 218,
+      "text": "PLC",
+      "payload": "03504c43"
+    },
+    {
+      "type": 218,
+      "text": "caf\u00e9",
+      "payload": "04636166e9"
+    },
+    {
+      "type": 218,
+      "text": "\u00ff\u0000Z",
+      "payload": "03ff005a"
+    }
+  ]
+}

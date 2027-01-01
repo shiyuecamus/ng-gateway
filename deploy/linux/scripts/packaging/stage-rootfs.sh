@@ -35,7 +35,7 @@ fi
 
 
 # CI supplies an immutable public tree. Verify its complete identity before building.
-cargo xtask verify-ui --dir ng-gateway-web/ui-dist
+cargo xtask stage-ui --check --out-dir ng-gateway-web/ui-dist
 
 echo "=========================================="
 echo "Linux staging rootfs"

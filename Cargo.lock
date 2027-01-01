@@ -2214,12 +2214,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "embassy-futures"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc2d050bdc5c21e0862a89256ed8029ae6c290a93aecefc73084b3002cdebb01"
-
-[[package]]
 name = "embedded-io"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2230,21 +2224,6 @@ name = "embedded-io"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
-
-[[package]]
-name = "embedded-io"
-version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9eb1aa714776b75c7e67e1da744b81a129b3ff919c8712b5e1b32252c1f07cc7"
-
-[[package]]
-name = "embedded-io-async"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2564b9f813c544241430e147d8bc454815ef9ac998878d30cc3055449f7fd4c0"
-dependencies = [
- "embedded-io 0.7.1",
-]
 
 [[package]]
 name = "ena"
@@ -2555,16 +2534,6 @@ name = "futures-io"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "53c0fa8157de1303bfffdaa1cc2a673bfffb60102f76b0ef4441659124373fed"
-
-[[package]]
-name = "futures-lite"
-version = "2.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28aadd44bf60a243dd4f49b467a5ff30fee9e4dbaed326795d433ffa8a561730"
-dependencies = [
- "futures-core",
- "pin-project-lite",
-]
 
 [[package]]
 name = "futures-macro"
@@ -3867,21 +3836,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mqtt-proto"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6dbb3a8c2336da4aa6c6215adf46de3b1dd561a53de713bb3456f7349a1ebd20"
-dependencies = [
- "bytes",
- "embassy-futures",
- "embedded-io 0.7.1",
- "embedded-io-async",
- "futures-lite",
- "simdutf8",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "mqttbytes-core-next"
 version = "0.34.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4724,14 +4678,20 @@ dependencies = [
 name = "ng-gateway-test-support"
 version = "0.4.0-rc.1"
 dependencies = [
+ "anyhow",
  "async-trait",
  "hex",
+ "libc",
  "ng-gateway-domain",
  "ng-gateway-models",
  "ng-gateway-repository",
  "ng-gateway-runtime",
  "ng-gateway-sdk",
  "ng-gateway-storage",
+ "quick-xml",
+ "rusqlite",
+ "rust_xlsxwriter",
+ "rustix 1.1.6",
  "sea-orm",
  "serde",
  "serde_json",
@@ -4739,6 +4699,7 @@ dependencies = [
  "tempfile",
  "tokio-util",
  "uuid",
+ "zip",
 ]
 
 [[package]]
@@ -4782,34 +4743,6 @@ dependencies = [
  "tempfile",
  "time",
  "tokio",
- "zip",
-]
-
-[[package]]
-name = "ng-gateway-verification-peer"
-version = "0.4.0-rc.1"
-dependencies = [
- "anyhow",
- "bytes",
- "flate2",
- "hex",
- "http-body",
- "httparse",
- "libc",
- "mqtt-proto",
- "nix 0.31.3",
- "quick-xml",
- "reqwest",
- "rusqlite",
- "rust_xlsxwriter",
- "rustix 1.1.6",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "signal-hook",
- "tempfile",
- "tokio",
- "uuid",
  "zip",
 ]
 
@@ -4903,19 +4836,14 @@ name = "ng-gateway-xtask"
 version = "0.4.0-rc.1"
 dependencies = [
  "anyhow",
- "base64 0.23.1",
  "cap-fs-ext",
  "cap-std",
- "chrono",
  "clap",
  "flate2",
  "goblin",
  "hex",
  "libc",
  "ng-gateway-ui-artifact",
- "ng-gateway-ui-manifest",
- "proc-macro2",
- "quick-xml",
  "rustix 1.1.6",
  "scroll",
  "semver",
@@ -4923,13 +4851,10 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "sha2 0.11.1",
- "signal-hook",
- "syn 3.0.9",
  "tar",
  "tempfile",
+ "thiserror 2.0.21",
  "toml_edit 0.25.17+spec-1.1.0",
- "uuid",
- "zip",
 ]
 
 [[package]]
@@ -7072,6 +6997,10 @@ name = "semver"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d767eb0aabc880b29956c35734170f26ed551a859dbd361d140cdbeca61ab1e2"
+dependencies = [
+ "serde",
+ "serde_core",
+]
 
 [[package]]
 name = "serde"

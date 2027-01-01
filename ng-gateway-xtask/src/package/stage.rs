@@ -1,33 +1,29 @@
 //! Stage precisely the images selected by one completed release build.
 use super::{
-    directory,
+    digest, directory,
     native::{ImageKind, Target},
     regular, retired,
-    version::GatewayVersion,
+    version::{sdk_version, GatewayVersion},
     write_file, HOST,
 };
 use crate::{
-    build_artifacts::{is_sha256, open_regular, read_options, BuildManifest},
-    build_cohort::{CohortKind, PackageCohort},
-    build_inputs::BuildInputs,
-    sdk::contract::{Contract, SdkVersion},
-    verify::{
-        abi::digest,
-        execution::RunContext,
-        schema_probe::SchemaProbe,
-        system::{DRIVERS, PLUGINS},
+    build::{
+        artifacts::{is_sha256, open_regular, read_options, BuildManifest},
+        cohort::{CohortKind, PackageCohort},
+        inputs::BuildInputs,
     },
     workspace_root,
 };
-use anyhow::{ensure, Context, Result as AnyhowResult};
+use anyhow::{ensure, Context};
 use clap::{Args, ValueEnum};
 use ng_gateway_ui_artifact::{UiArtifactStore, UiBuildLimits};
 use rustix::fs::{renameat_with, RenameFlags};
+use semver::Version;
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
     fs::{self, File, OpenOptions, Permissions},
-    io::ErrorKind as StdErrorKind,
+    io::ErrorKind,
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{self, Path, PathBuf},
 };
@@ -35,10 +31,27 @@ use tempfile::Builder;
 
 const CHECKSUMS: &str = "ng-plugin-build-payload.sha256";
 
+// The installation scripts verify these ten drivers and four plugins as a single payload.
+const DRIVERS: [&str; 10] = [
+    "cjt188",
+    "dlt645",
+    "dnp3",
+    "ethernet-ip",
+    "iec104",
+    "iec61850",
+    "mc",
+    "modbus",
+    "opcua",
+    "s7",
+];
+const PLUGINS: [&str; 4] = ["kafka", "opcua-server", "pulsar", "thingsboard"];
+
 /// Host-only builds have no packaging representation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum Kind {
+    /// Ship the host with all ten drivers and four plugins.
     Full,
+    /// Ship the embedded UI host with Modbus and ThingsBoard.
     SdkReference,
 }
 
@@ -51,28 +64,33 @@ impl From<Kind> for CohortKind {
     }
 }
 
-/// All inputs are explicit. The current selection pointer has no role in staging.
+/// Only an explicit immutable build may be staged, regardless of the current selection.
 #[derive(Args)]
 pub(crate) struct Stage {
+    /// Directory published by the selected build.
     #[arg(long)]
     cohort: PathBuf,
+    /// Required set of modules and host capabilities.
     #[arg(long, value_enum)]
     kind: Kind,
+    /// Triple used to validate each executable and library.
     #[arg(long, value_enum)]
     target: Target,
+    /// New directory to publish once all files have been verified.
     #[arg(long)]
     output: PathBuf,
+    /// Required for the SDK reference image only.
     #[arg(long, required_if_eq("kind", "sdk-reference"))]
-    sdk_version: Option<SdkVersion>,
+    sdk_version: Option<Version>,
 }
 
 impl Kind {
-    /// Cross-check actual package names with the independent system catalogue.
-    pub(crate) fn files(
+    /// Bind the selected output names and roles to this release manifest.
+    fn files(
         self,
         manifest: &BuildManifest,
         target: Target,
-    ) -> AnyhowResult<BTreeMap<String, PathBuf>> {
+    ) -> anyhow::Result<BTreeMap<String, PathBuf>> {
         manifest.validate()?;
         let delivery = manifest
             .package
@@ -98,11 +116,11 @@ impl Kind {
         Ok(names)
     }
 
-    /// These are also the installed image names when the standalone IEC lab has no UI.
+    /// Map each Cargo target to its installed path and its package name.
     pub(crate) fn members(
         self,
         target: Target,
-    ) -> AnyhowResult<(BTreeMap<String, PathBuf>, BTreeSet<String>)> {
+    ) -> anyhow::Result<(BTreeMap<String, PathBuf>, BTreeSet<String>)> {
         let suffix = if target.linux() { "so" } else { "dylib" };
         let mut names = BTreeMap::from([(HOST.to_owned(), Path::new("bin").join(HOST))]);
         let mut packages = BTreeSet::from([HOST.to_owned()]);
@@ -112,7 +130,7 @@ impl Kind {
         };
         for (role, selected) in [("driver", drivers), ("plugin", plugins)] {
             for protocol in selected {
-                let package = format!("ng-{role}-{}", protocol.replace('_', "-"));
+                let package = format!("ng-{role}-{protocol}");
                 let filename = format!("lib{}.{suffix}", package.replace('-', "_"));
                 let path = PathBuf::from(format!("{role}s/builtin")).join(&filename);
                 ensure!(
@@ -127,15 +145,15 @@ impl Kind {
 
 impl Stage {
     /// Bind the release to its source lock, UI object, selected target and SDK version.
-    fn inputs(&self, root: &Path) -> AnyhowResult<(PathBuf, PackageCohort)> {
+    fn inputs(&self, root: &Path) -> anyhow::Result<(PathBuf, PackageCohort)> {
         ensure!(
             (self.kind == Kind::SdkReference) == self.sdk_version.is_some(),
             "--sdk-version is required only for sdk-reference"
         );
-        let sdk = Contract::read(root)?;
+        let sdk = sdk_version(root)?;
         if let Some(expected) = &self.sdk_version {
             ensure!(
-                sdk.version == *expected,
+                sdk == *expected,
                 "SDK version does not match the release manifest"
             );
         }
@@ -152,7 +170,7 @@ impl Stage {
             .as_ref()
             .context("Missing package origin")?;
         ensure!(
-            sdk.version == delivery.sdk_version
+            sdk == delivery.sdk_version
                 && delivery.gateway_version == GatewayVersion::declared(root)?
                 && delivery.cargo_lock_sha256 == digest(&root.join("Cargo.lock"))?,
             "Changed product, SDK or Cargo lock since cohort publication"
@@ -178,7 +196,7 @@ impl Stage {
     }
 
     /// Copy and verify inside a new private directory on the destination volume.
-    pub(super) fn publish(self, run: &RunContext) -> AnyhowResult<()> {
+    pub(super) fn publish(self) -> anyhow::Result<()> {
         let root = workspace_root()?;
         let output = path::absolute(&self.output)?;
         let name = output.file_name().context("Missing package output name")?;
@@ -190,7 +208,7 @@ impl Stage {
         );
         let parent = directory(output.parent().context("Missing package parent")?)?;
         ensure!(
-            matches!(output.symlink_metadata(),Err(error) if error.kind()==StdErrorKind::NotFound),
+            matches!(output.symlink_metadata(),Err(error) if error.kind()==ErrorKind::NotFound),
             "Package output already exists or is inaccessible"
         );
         let owner = File::open(&parent)?;
@@ -199,7 +217,7 @@ impl Stage {
             .permissions(Permissions::from_mode(0o700))
             .tempdir_in(&parent)?;
         let prepared = work.path().join("payload");
-        let result = (|| -> AnyhowResult<()> {
+        let result = (|| -> anyhow::Result<()> {
             let mut sums = BTreeMap::new();
             for dir in ["bin", "drivers/builtin", "plugins/builtin", "libexec"] {
                 fs::create_dir_all(prepared.join(dir))?;
@@ -234,19 +252,6 @@ impl Stage {
                 .map(|(p, sum)| format!("{sum}  {}\n", p.display()))
                 .collect::<String>();
             write_file(&exec.join(CHECKSUMS), checksums.as_bytes(), 0o644)?;
-            if self.target.native() {
-                let host = Path::new("bin").join(HOST);
-                let selected = sums
-                    .get(&host)
-                    .context("Gateway missing from staged package")?;
-                SchemaProbe::capture(
-                    run,
-                    &work.path().join("schema-probe"),
-                    &prepared.join(&host),
-                    self.target,
-                )?
-                .verify(selected, self.target)?;
-            }
             cohort.verify_selection()?;
             for (path, sum) in sums {
                 let file = prepared.join(path);
@@ -280,7 +285,6 @@ impl Stage {
                 (location.dev(), location.ino()) == (opened.dev(), opened.ino()),
                 "Package parent replaced"
             );
-            run.check_active()?;
             renameat_with(
                 File::open(work.path())?,
                 "payload",
@@ -307,8 +311,7 @@ impl Stage {
 #[cfg(test)]
 mod tests {
     use super::{Kind, Target, HOST};
-    use crate::build_artifacts::{ArtifactReceipt, BuildManifest, PackageInputs};
-    use anyhow::Result as AnyhowResult;
+    use crate::build::artifacts::{ArtifactReceipt, BuildManifest, PackageInputs};
 
     /// Independent fixture for the ten drivers and four plugins, including Cargo hyphen conversion.
     fn full() -> BuildManifest {
@@ -366,7 +369,7 @@ mod tests {
 
     /// Equal counts cannot replace a registered protocol, the host or its handoff.
     #[test]
-    fn exact_package_selection_rejects_substitution_and_mixed_roles() -> AnyhowResult<()> {
+    fn exact_package_selection_rejects_substitution_and_mixed_roles() -> anyhow::Result<()> {
         let target = Target::LinuxArm;
         let mut manifest = full();
         let files = Kind::Full.files(&manifest, target)?;
@@ -381,7 +384,7 @@ mod tests {
             "libng_driver_unknown.so",
             "libng_driver_modbus.so",
             "../ng-gateway-bin",
-            "ng-gateway-verification-peer",
+            "unregistered-binary",
         ] {
             let mut changed = full();
             changed.artifacts[1].filename = wrong.to_owned();

@@ -5,15 +5,8 @@ edition = "2021"
 publish = false
 rust-version = { workspace = true }
 
-# xtask is a helper binary, not a library
-[[bin]]
-name = "ng-gateway-xtask"
-path = "src/main.rs"
-
 [dependencies]
-base64 = "=0.23.1"
 hex = { workspace = true }
-chrono = { workspace = true, features = ["serde"] }
 anyhow = "1.0.104"
 cap-fs-ext = { workspace = true }
 cap-std = { workspace = true }
@@ -21,26 +14,18 @@ clap = { version = "4.6.7", features = ["derive"] }
 flate2 = { version = "=1.1.10", default-features = false, features = ["rust_backend"] }
 goblin = { version = "=0.10.7", default-features = false, features = ["std", "elf32", "elf64", "mach32", "mach64", "endian_fd"] }
 scroll = "=0.13.0"
-semver = "=1.0.27"
+semver = { version = "=1.0.27", features = ["serde"] }
 tar = { version = "=0.4.46", default-features = false }
-quick-xml = { workspace = true }
-zip = { version = "=9.0.5", default-features = false, features = ["deflate-flate2"] }
 ng-gateway-ui-artifact = { workspace = true }
-ng-gateway-ui-manifest = { workspace = true }
-proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
 serde.workspace = true
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 serde-saphyr = { version = "2.0.0", default-features = false, features = ["deserialize"] }
 sha2 = "0.11.1"
-syn = { version = "3.0.9", features = ["full", "visit"] }
 tempfile = { workspace = true }
 toml_edit = { workspace = true, features = ["serde"] }
-uuid = { workspace = true }
-
-[target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
-rustix = { workspace = true, features = ["event", "fs", "process", "time"] }
-signal-hook = { workspace = true }
+rustix = { workspace = true, features = ["fs"] }
+thiserror.workspace = true
 
 [lints]
 workspace = true

@@ -1,0 +1,23 @@
+{
+  "commit": "7712ed7f1ee05ba0ebfca641b3f5c43da52a66ed",
+  "identity": {
+    "vendorId": 1,
+    "deviceType": 14,
+    "productCode": 4660,
+    "revisionMajor": 32,
+    "revisionMinor": 2,
+    "serialNumber": 1985229328
+  },
+  "patches": {
+    "identity.patch": "35b69e64d38d6df93e711a087b05a7098162dcc033f5b982579ba465968f3ef5",
+    "counted.patch": "d25a087dabb3a2bd1a0c876d9fdca943b6bdccd9cef60379d5747120497b6fb8",
+    "direct.patch": "3ce3d6e17118e48a499cb254e2002d55d184389ef9b19dd10af5373976d7dae9",
+    "packed.patch": "76ea9d6a30e276459f28f81d51cdfcd81b0386269c820ee90b02d26ccc2e7ea5",
+    "direct-identity.patch": "ec03c7b6a6abbd2cce4942ab6e37d7b7957edd46811383a96654d730252597c6"
+  },
+  "original_files": {
+    "src/tools/ab_server/cip.c": "bfa47d1d4bf02292cd12ca8bc3ec7a87c432c6289956bdfdcde0fa34c8968ecb",
+    "src/tools/ab_server/main.c": "df88dc7a81eaaabcbedd7521e6a8e053e478177268dee15901900caf38d450fa"
+  },
+  "scope": "Owned counted-format reference. Standard read-only Identity is synthetic and fixed; native tag codecs/storage and original unsupported direct entry remain separately qualified. No hardware-family claim."
+}

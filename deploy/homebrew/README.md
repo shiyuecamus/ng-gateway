@@ -184,7 +184,7 @@ tail -n 200 "$(brew --prefix)/var/log/ng-gateway.error.log"
 
 ## IEC 61850 原件校验
 
-`ng-gateway-bin` 内置 Rust XSD 引擎和 SCL、NSD 规则，校验时启动同一可执行文件的短生命周期子进程。`cargo xtask package stage` 核对宿主与模块，并在当前平台可执行时用七套正反样本检查宿主。打包脚本支持用 `OUT_DIR` 选择私有输出目录，拒绝覆盖已有归档或校验文件。
+`ng-gateway-bin` 内置 Rust XSD 引擎和 SCL、NSD 规则，校验时启动同一可执行文件的短生命周期子进程。`cargo xtask package stage` 核对宿主与模块。七组 XML 正反样本由 `cargo test --locked -p ng-proto-iec61850 --test schema_smoke -j 2` 独立执行。打包脚本支持用 `OUT_DIR` 选择私有输出目录，拒绝覆盖已有归档或校验文件。
 
 首次安装时 Formula 直接复制默认配置。执行 `ng-gateway --check-config` 检查配置。正常启动后可在 IEC 工程页面查看导入可用性和失败原因。
 

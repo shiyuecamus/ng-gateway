@@ -1,7 +1,0 @@
-[package]
-name = "fixture-models"
-version = "0.0.0"
-edition = "2024"
-
-[dependencies]
-database = { package = "fixture-store", path = "../store" }

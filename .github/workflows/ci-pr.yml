@@ -151,7 +151,9 @@ jobs:
           tool: cargo-nextest@0.9.154
       - run: |
           cargo nextest run --locked --profile ci-pr --lib \
-            -p ng-gateway-models -p ng-gateway-contracts -p ng-gateway-runtime
+            -p ng-gateway-models -p ng-gateway-contracts -p ng-gateway-runtime \
+            -p ng-gateway-xtask
+      - run: cargo test --locked -p ng-proto-iec61850 --test schema_smoke
 
   # S4.5–S4.6 openapi-check requires the exporter and generated UI contract.
   # S4.7 require cargo clippy --workspace --all-targets -- -D warnings after Rust 2024.

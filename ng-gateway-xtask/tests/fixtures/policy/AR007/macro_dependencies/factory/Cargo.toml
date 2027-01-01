@@ -1,7 +1,0 @@
-[package]
-name = "fixture-factory"
-version = "0.0.0"
-edition = "2024"
-
-[dependencies]
-support = { package = "fixture-support", path = "../support" }

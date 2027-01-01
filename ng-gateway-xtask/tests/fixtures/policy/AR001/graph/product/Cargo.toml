@@ -1,7 +1,0 @@
-[package]
-name = "ng-gateway-core"
-version = "0.0.0"
-edition = "2021"
-
-[dependencies]
-profile = { package = "ng-gateway-bench", path = "../bench", optional = true }

@@ -1,25 +1,25 @@
-//! Test-only binding for the verifier's independently built external program.
+//! Bind independently built test processes to their expected executable and digest.
 
 use sha2::{Digest, Sha256};
 use std::{
     env,
-    error::Error as StdError,
+    error::Error,
     fs::{self, File, Permissions},
-    io::{self, Error as IoError, Read, Result as StdResult},
+    io::{self, Read},
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Command,
 };
 
 /// Hash the opened file and refuse a path that changes identity while it is being read.
-pub fn file_sha256(program: &Path) -> StdResult<String> {
+pub fn file_sha256(program: &Path) -> io::Result<String> {
     if program.canonicalize()? != program {
-        return Err(IoError::other("Redirected peer input"));
+        return Err(io::Error::other("Redirected peer input"));
     }
     let mut file = File::open(program)?;
     let identity = file.metadata()?;
     if !identity.is_file() {
-        return Err(IoError::other("Expected regular peer input"));
+        return Err(io::Error::other("Expected regular peer input"));
     }
     let mut hash = Sha256::new();
     let mut buffer = [0_u8; 65_536];
@@ -32,25 +32,24 @@ pub fn file_sha256(program: &Path) -> StdResult<String> {
     }
     let current = program.symlink_metadata()?;
     if !current.is_file() || current.ino() != identity.ino() || current.dev() != identity.dev() {
-        return Err(IoError::other("Peer input identity changed"));
+        return Err(io::Error::other("Peer input identity changed"));
     }
     Ok(hex::encode(hash.finalize()))
 }
 
-fn check(program: &Path, expected: &str) -> Result<(), Box<dyn StdError>> {
+fn check(program: &Path, expected: &str) -> Result<(), Box<dyn Error>> {
     if file_sha256(program)? != expected || program.metadata()?.permissions().mode() & 0o111 == 0 {
-        return Err("Verification peer identity changed".into());
+        return Err("Test executable identity changed".into());
     }
     Ok(())
 }
 
-/// An explicit same-build path and digest are mandatory, including in direct libtest invocations.
-pub fn executable() -> Result<PathBuf, Box<dyn StdError>> {
+/// Select the gateway-fixture example by absolute path and SHA-256 digest.
+pub fn executable() -> Result<PathBuf, Box<dyn Error>> {
     let path = PathBuf::from(
-        env::var_os("NG_GATEWAY_VERIFICATION_PEER")
-            .ok_or("Missing NG_GATEWAY_VERIFICATION_PEER")?,
+        env::var_os("NG_GATEWAY_TEST_FIXTURE").ok_or("Missing NG_GATEWAY_TEST_FIXTURE")?,
     );
-    let expected = env::var("NG_GATEWAY_VERIFICATION_PEER_SHA256")?;
+    let expected = env::var("NG_GATEWAY_TEST_FIXTURE_SHA256")?;
     check(&path, &expected)?;
     Ok(path)
 }
@@ -73,7 +72,7 @@ pub enum ValidatorFault {
 
 impl ValidatorFault {
     /// Publish a separate immutable image for each fault in the caller's own disposable directory.
-    pub fn install(self, dir: &Path) -> Result<PathBuf, Box<dyn StdError>> {
+    pub fn install(self, dir: &Path) -> Result<PathBuf, Box<dyn Error>> {
         let name = match self {
             Self::RejectWhitespace => "reject-whitespace",
             Self::WrongRejection => "wrong-rejection",
@@ -89,12 +88,12 @@ impl ValidatorFault {
         output.set_permissions(Permissions::from_mode(0o500))?;
         output.sync_all()?;
         drop(output);
-        check(&target, &env::var("NG_GATEWAY_VERIFICATION_PEER_SHA256")?)?;
+        check(&target, &env::var("NG_GATEWAY_TEST_FIXTURE_SHA256")?)?;
         Ok(target)
     }
 }
 
-/// The native transport server and the verification bridge are independently built products.
+/// The TCP server and PTY bridge have separate executable identities.
 pub enum Modbus {
     /// The reference implementation owns a loopback TCP socket.
     Tcp,
@@ -104,7 +103,7 @@ pub enum Modbus {
 
 impl Modbus {
     /// Build the command only after verifying the complete caller-selected peer identity.
-    pub fn command(self) -> Result<Command, Box<dyn StdError>> {
+    pub fn command(self) -> Result<Command, Box<dyn Error>> {
         let native = PathBuf::from(
             env::var_os("NG_MODBUS_REFERENCE_PEER").ok_or("Missing native Modbus peer")?,
         );
@@ -113,7 +112,11 @@ impl Modbus {
         let mut command = match self {
             Self::Tcp => Command::new(native),
             Self::Rtu => {
-                let mut bridge = Command::new(executable()?);
+                let path = PathBuf::from(
+                    env::var_os("NG_MODBUS_RTU_BRIDGE").ok_or("Missing NG_MODBUS_RTU_BRIDGE")?,
+                );
+                check(&path, &env::var("NG_MODBUS_RTU_BRIDGE_SHA256")?)?;
+                let mut bridge = Command::new(path);
                 bridge.arg("rtu").arg(native).arg(sha);
                 bridge
             }
@@ -136,7 +139,7 @@ pub enum ScriptPeer {
 
 impl ScriptPeer {
     /// Verify the venv entry and this crate's own script. Never replace the venv path with its base binary.
-    pub fn command(self, manifest_dir: &str) -> StdResult<Command> {
+    pub fn command(self, manifest_dir: &str) -> io::Result<Command> {
         let (variable, filename) = match self {
             Self::Cjt188 => ("NG_CJT188_REFERENCE_PEER", "manual_peer.py"),
             Self::Dlt645 => ("NG_DLT645_REFERENCE_PEER", "manual_peer.py"),
@@ -151,12 +154,12 @@ impl ScriptPeer {
         };
         let python = PathBuf::from(
             env::var_os(interpreter)
-                .ok_or_else(|| IoError::other("Missing isolated reference interpreter"))?,
+                .ok_or_else(|| io::Error::other("Missing isolated reference interpreter"))?,
         );
         let config = python
             .parent()
             .and_then(Path::parent)
-            .ok_or_else(|| IoError::other("Missing virtual environment"))?
+            .ok_or_else(|| io::Error::other("Missing virtual environment"))?
             .join("pyvenv.cfg");
         if !python.is_absolute()
             || !python.is_file()
@@ -167,7 +170,7 @@ impl ScriptPeer {
             || env::var_os(variable).as_deref() != Some(fixture.as_os_str())
             || fixture.canonicalize()? != fixture
         {
-            return Err(IoError::other("Unbound protocol reference program"));
+            return Err(io::Error::other("Unbound protocol reference program"));
         }
         let mut command = Command::new(python);
         command.env_clear().args(["-I", "-B", "-u"]).arg(fixture);

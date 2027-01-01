@@ -1,5 +1,0 @@
-[package]
-name = "fixture-host-tool"
-version = "0.0.0"
-edition = "2021"
-publish = false

@@ -4,8 +4,7 @@ use super::{
     native::{ImageKind, Target},
     regular, retired,
 };
-use crate::verify::execution::{CommandSpec, RunContext};
-use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
+use anyhow::{ensure, Context};
 use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
 use std::{
@@ -13,7 +12,7 @@ use std::{
     io::{self, Read},
     os::unix::fs::PermissionsExt,
     path::Path,
-    time::Duration,
+    process::Command,
 };
 use tar::Archive;
 use tempfile::NamedTempFile;
@@ -30,9 +29,9 @@ struct Distribution {
 }
 
 impl TryFrom<Target> for Distribution {
-    type Error = AnyhowError;
+    type Error = anyhow::Error;
 
-    fn try_from(host: Target) -> AnyhowResult<Self> {
+    fn try_from(host: Target) -> anyhow::Result<Self> {
         let (arch, sha256) = match host {
             Target::LinuxArm => (
                 "arm64",
@@ -51,7 +50,7 @@ impl TryFrom<Target> for Distribution {
 
 impl Distribution {
     /// Authenticate the same bounded bytes that the gzip reader consumes.
-    fn archive(&self, path: &Path) -> AnyhowResult<Vec<u8>> {
+    fn archive(&self, path: &Path) -> anyhow::Result<Vec<u8>> {
         let file = regular(path)?;
         let size = file.metadata()?.len();
         ensure!(
@@ -69,37 +68,43 @@ impl Distribution {
         Ok(bytes)
     }
 
-    fn download(&self, run: &RunContext, work: &Path) -> AnyhowResult<Vec<u8>> {
-        let mut curl = CommandSpec::tool("curl", work, Duration::from_secs(95))?;
-        curl.limit_output(ARCHIVE_LIMIT)?;
-        curl.command().args([
-            "--disable",
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--location",
-            "--max-redirs",
-            "3",
-            "--connect-timeout",
-            "10",
-            "--max-time",
-            "90",
-            "--max-filesize",
-            &ARCHIVE_LIMIT.to_string(),
-            &self.url,
-        ]);
-        let result = curl.run(run, &work.join("download"), &[])?;
-        result
-            .require_success()
+    fn download(&self, work: &Path) -> anyhow::Result<Vec<u8>> {
+        let file = work.join("nfpm.tar.gz");
+        let status = Command::new("curl")
+            .current_dir(work)
+            .args([
+                "--disable",
+                "--fail",
+                "--silent",
+                "--show-error",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--location",
+                "--max-redirs",
+                "3",
+                "--connect-timeout",
+                "10",
+                "--max-time",
+                "90",
+                "--max-filesize",
+                &ARCHIVE_LIMIT.to_string(),
+                "--output",
+                "nfpm.tar.gz",
+                &self.url,
+            ])
+            .status()
             .with_context(|| format!("Download {}", self.url))?;
-        self.archive(&result.log.context("Missing nFPM download")?.path)
+        ensure!(
+            status.success(),
+            "Download {} failed with {status}",
+            self.url
+        );
+        self.archive(&file)
     }
 
-    fn stage(&self, bytes: &[u8], output: &Path) -> AnyhowResult<()> {
+    fn stage(&self, bytes: &[u8], output: &Path) -> anyhow::Result<()> {
         let mut package = Archive::new(GzDecoder::new(bytes).take(EXPANDED_LIMIT));
         let mut tool = NamedTempFile::new_in(output)?;
         let mut found = false;
@@ -131,7 +136,8 @@ impl Distribution {
     }
 }
 
-pub(super) fn install(run: &RunContext, output: &Path, source: Option<&Path>) -> AnyhowResult<()> {
+/// Install the pinned tool for the current Linux build host into a fresh directory.
+pub(super) fn install(output: &Path, source: Option<&Path>) -> anyhow::Result<()> {
     let release = Distribution::try_from(Target::host()?)?;
     let output = directory(output)?;
     ensure!(
@@ -139,17 +145,15 @@ pub(super) fn install(run: &RunContext, output: &Path, source: Option<&Path>) ->
         "Expected an empty nFPM directory"
     );
     let work = tempfile::tempdir_in(&output)?;
-    let result = (|| -> AnyhowResult<()> {
+    let result = (|| -> anyhow::Result<()> {
         let data = match source {
             Some(path) => release.archive(path)?,
-            None => release.download(run, work.path())?,
+            None => release.download(work.path())?,
         };
-        run.check_active()?;
         release.stage(&data, &output)
     })();
     retired(result, work.close())
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/packager_selection.rs"]
 mod tests;

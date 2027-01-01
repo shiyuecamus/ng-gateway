@@ -334,16 +334,12 @@ Helm Chart 中提供了 4 类可观测性资源（可选，通过 values 开关�
 ### 网关 + UI（统一用 cargo xtask）
 
 ```bash
-# 1) 构建网关（含 drivers/plugins 部署）并构建 UI（会生成 dist + immutable ui-dist tree）
-#    说明：需要本机具备 Node + pnpm（用于 UI build）
-cargo xtask build
-
-# 如当前环境没有 Node/pnpm，或只想构建后端，可显式跳过 UI：
-# cargo xtask build --without-ui
-
-# 2) 运行
-cohort="$(cargo xtask cohort-dir --profile debug)" &&
-  "$cohort/ng-gateway-bin"
+# 使用新文件接收本次构建的不可变产物目录。
+workdir="$(mktemp -d)"
+cargo xtask build --with-ui --cohort-path-file "$workdir/cohort"
+# 仅构建后端时，将上面的 --with-ui 换成 --without-ui。
+IFS= read -r cohort < "$workdir/cohort"
+"$cohort/ng-gateway-bin"
 ```
 
 ### UI dev server（更快的前端开发体验）

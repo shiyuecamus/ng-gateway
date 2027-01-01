@@ -289,7 +289,7 @@ sudo bash deploy/linux/scripts/factory/flash-image.sh \
 
 ## IEC 61850 原件校验
 
-`ng-gateway-bin` 内置 Rust XSD 引擎和七套 SCL、NSD 规则。每次校验由同一宿主程序启动一次性子进程。Linux 通过 `util-linux` 提供的 `/usr/bin/prlimit` 设置地址空间、CPU 和文件限制。交叉构建产物须在对应目标上重新核对宿主摘要，并运行各版本的合法和非法样本。
+`ng-gateway-bin` 内置 Rust XSD 引擎和七套 SCL、NSD 规则。每次校验由同一宿主程序启动一次性子进程。Linux 通过 `util-linux` 提供的 `/usr/bin/prlimit` 设置地址空间、CPU 和文件限制。打包时核对制品和宿主摘要。七组 XML 正反样本由 `cargo test --locked -p ng-proto-iec61850 --test schema_smoke -j 2` 独立执行。
 
 执行 `--check-config` 检查配置。通过 `[general.engineering]` 设置 `prlimit_path` 及任务、超时、诊断、堆和地址空间额度。原件仍存放于运行目录的 `data/engineering`，按原始字节 SHA-256 命名。文件和目录完成同步后，数据库才能引用它。
 

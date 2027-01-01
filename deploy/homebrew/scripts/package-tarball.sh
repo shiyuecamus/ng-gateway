@@ -68,7 +68,7 @@ without_ui="${WITHOUT_UI:-}"
 xtask_args=(build --profile release --no-deploy)
 if [[ "$without_ui" == "1" || "$without_ui" == "true" || "$without_ui" == "yes" ]]; then
   # A directory's presence is insufficient: verify the selected bytes and file set.
-  (cd "$REPO_ROOT" && cargo xtask verify-ui --dir ng-gateway-web/ui-dist)
+  (cd "$REPO_ROOT" && cargo xtask stage-ui --check --out-dir ng-gateway-web/ui-dist)
   xtask_args+=(--without-ui)
   echo "[build] cargo xtask build (release, ui-embedded, --without-ui)"
 else

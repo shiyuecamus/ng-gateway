@@ -1,0 +1,18 @@
+{
+  "authority": "https://literature.rockwellautomation.com/idc/groups/literature/documents/pm/1756-pm020_-en-p.pdf",
+  "edition": "1756-PM020I-EN-P September 2025",
+  "scope": "Published STRUCT_B example passed through the unmodified Python parser; no controller or network metadata claim",
+  "instance": 745,
+  "get_attributes_request": "0303206c2500e90204000400050002000100",
+  "get_attributes_reply": "830000000400040000001e000000050000002000000002000000040001000000cd9e",
+  "read_template_request": "4c03206c2500e902000000006100",
+  "definition": "0000c200000000000000c100000000000c00c320040000000000ca001c0000005354525543545f423b6e4542454345414841005a5a5a5a5a5a5a5a5a5a5354525543545f42300070696c6f745f6f6e00686f75726c79436f756e74007261746500",
+  "template": {
+    "object_definition_size": 30,
+    "structure_size": 32,
+    "member_count": 4,
+    "structure_handle": 40653
+  },
+  "reference_repository": "https://github.com/ottowayi/pycomm3",
+  "reference_commit": "ebcc58a0e7d4782ebf2b95d8f229801cc1635b9c"
+}

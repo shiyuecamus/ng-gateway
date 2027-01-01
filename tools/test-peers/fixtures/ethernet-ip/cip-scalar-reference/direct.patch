@@ -1,0 +1,91 @@
+diff --git a/src/tools/ab_server/cip.c b/src/tools/ab_server/cip.c
+index 3b42008..1d8702b 100644
+--- a/src/tools/ab_server/cip.c
++++ b/src/tools/ab_server/cip.c
+@@ -174,6 +174,12 @@ slice_s cip_dispatch_unconnected_request(slice_s input, slice_s output, plc_s *p
+ 
+         case CIP_SRV_PCCC_EXECUTE: return dispatch_pccc_request(input, output, plc); break;
+ 
++        /* Qualification adapter: route direct tag services to the unchanged native handlers. */
++        case CIP_SRV_READ_NAMED_TAG:
++        case CIP_SRV_WRITE_NAMED_TAG:
++        case CIP_SRV_MULTI:
++            return cip_dispatch_request(input, output, plc);
++
+         case CIP_SRV_UNCONNECTED_SEND:
+             /* we've stripped off the CM part, but there is a byte count of the remaining data that we need. */
+             embedded_cip_service_length = slice_get_uint16_le(cip_service_payload, 2);
+@@ -829,6 +835,8 @@ slice_s handle_read_request(uint8_t cip_service, slice_s cip_service_path, slice
+         min_data_element_size = tag->elem_size;
+     }
+ 
++    if(tag->tag_type == TAG_CIP_TYPE_STRING || tag->tag_type == TAG_CIP_TYPE_SHORT_STRING) { min_data_element_size = 1; }
++
+     /* check the payload space.  */
+     if(slice_len(output) < (CIP_RESPONSE_HEADER_SIZE + tag->type_info_size + min_data_element_size)) {
+         log_info("Insufficient space in the output buffer for the response!");
+@@ -873,6 +881,20 @@ slice_s handle_read_request(uint8_t cip_service, slice_s cip_service_path, slice
+ 
+     /* copy the data into the response payload. */
+     critical_block(tag->data_mutex) {
++        /* Storage slots have fixed capacity; one counted string has variable wire length. */
++        if(tag->tag_type == TAG_CIP_TYPE_STRING || tag->tag_type == TAG_CIP_TYPE_SHORT_STRING) {
++            if(request_element_count != 1) { cip_err = CIP_ERR_UNSUPPORTED; break; }
++            size_t prefix = tag->tag_type == TAG_CIP_TYPE_SHORT_STRING ? 1 : 2;
++            size_t base = request_start_byte_offset - request_fragment_start_byte_offset;
++            size_t characters = tag->data[base];
++            if(prefix == 2) { characters |= ((size_t)tag->data[base + 1]) << 8; }
++            if(characters > tag->elem_size - prefix) { cip_err = CIP_ERR_INVALID_PARAM; break; }
++            request_end_byte_offset = base + prefix + characters;
++            if(request_start_byte_offset > request_end_byte_offset) { cip_err = CIP_ERR_INVALID_PARAM; break; }
++            if(copy_size > request_end_byte_offset - request_start_byte_offset) {
++                copy_size = request_end_byte_offset - request_start_byte_offset;
++            }
++        }
+         if(!slice_copy_data_in(cip_response_payload_slice, tag->data + request_start_byte_offset, copy_size)) {
+             log_info("Unable to copy the data into the response payload!");
+             // FIXME - need other error.
+@@ -1024,6 +1046,20 @@ slice_s handle_write_request(uint8_t cip_service, slice_s cip_service_path, slic
+         return make_cip_log_error(output, cip_service, CIP_ERR_INVALID_PARAM, false, 0);
+     }
+ 
++    if(tag->tag_type == TAG_CIP_TYPE_STRING || tag->tag_type == TAG_CIP_TYPE_SHORT_STRING) {
++        /* This scalar fixture accepts complete writes only; never partial count/data updates. */
++        size_t prefix = tag->tag_type == TAG_CIP_TYPE_SHORT_STRING ? 1 : 2;
++        if(cip_service == CIP_SRV_WRITE_NAMED_TAG_FRAG || request_element_count != 1
++           || slice_len(write_request_payload_slice) < prefix) {
++            return make_cip_log_error(output, cip_service, CIP_ERR_INVALID_PARAM, false, 0);
++        }
++        size_t characters = slice_get_uint8(write_request_payload_slice, 0);
++        if(prefix == 2) { characters = slice_get_uint16_le(write_request_payload_slice, 0); }
++        if(prefix + characters != slice_len(write_request_payload_slice)) {
++            return make_cip_log_error(output, cip_service, CIP_ERR_INVALID_PARAM, false, 0);
++        }
++    }
++
+     /* what is the actual starting byte offset for this specific request which might be a fragment. */
+     request_start_byte_offset += request_fragment_start_byte_offset;
+ 
+diff --git a/src/tools/ab_server/main.c b/src/tools/ab_server/main.c
+index c45f4a6..36e0818 100644
+--- a/src/tools/ab_server/main.c
++++ b/src/tools/ab_server/main.c
+@@ -851,6 +851,18 @@ void parse_cip_tag(const char *tag_str, plc_s *plc) {
+     } else if(str_cmp_i(type_str, "LREAL") == 0) {
+         tag->tag_type = TAG_CIP_TYPE_LREAL;
+         tag->elem_size = 8;
++    } else if(str_cmp_i(type_str, "USINT") == 0) {
++        tag->tag_type = TAG_CIP_TYPE_USINT;
++        tag->elem_size = 1;
++    } else if(str_cmp_i(type_str, "UINT") == 0) {
++        tag->tag_type = TAG_CIP_TYPE_UINT;
++        tag->elem_size = 2;
++    } else if(str_cmp_i(type_str, "UDINT") == 0) {
++        tag->tag_type = TAG_CIP_TYPE_UDINT;
++        tag->elem_size = 4;
++    } else if(str_cmp_i(type_str, "ULINT") == 0) {
++        tag->tag_type = TAG_CIP_TYPE_ULINT;
++        tag->elem_size = 8;
+     } else if(str_cmp_i(type_str, "STRING") == 0) {
+         /*
+          * "STRING" means a different thing on each PLC family, so this needs the PLC type to

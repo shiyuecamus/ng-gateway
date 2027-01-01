@@ -1,0 +1,55 @@
+{
+  "repository": "https://github.com/ottowayi/pycomm3",
+  "commit": "ebcc58a0e7d4782ebf2b95d8f229801cc1635b9c",
+  "source_method": "LogixDriver._parse_tag_request(rw=w) and tag_request_path, given native DWORD tag metadata",
+  "vectors": [
+    {
+      "logical_index": 0,
+      "native_write_target": "Flags[0]",
+      "native_bit": 0,
+      "native_request_path": "059105466c616773002800"
+    },
+    {
+      "logical_index": 31,
+      "native_write_target": "Flags[0]",
+      "native_bit": 31,
+      "native_request_path": "059105466c616773002800"
+    },
+    {
+      "logical_index": 32,
+      "native_write_target": "Flags[1]",
+      "native_bit": 0,
+      "native_request_path": "059105466c616773002801"
+    },
+    {
+      "logical_index": 63,
+      "native_write_target": "Flags[1]",
+      "native_bit": 31,
+      "native_request_path": "059105466c616773002801"
+    },
+    {
+      "logical_index": 64,
+      "native_write_target": "Flags[2]",
+      "native_bit": 0,
+      "native_request_path": "059105466c616773002802"
+    },
+    {
+      "logical_index": 255,
+      "native_write_target": "Flags[7]",
+      "native_bit": 31,
+      "native_request_path": "059105466c616773002807"
+    },
+    {
+      "logical_index": 256,
+      "native_write_target": "Flags[8]",
+      "native_bit": 0,
+      "native_request_path": "059105466c616773002808"
+    },
+    {
+      "logical_index": 65535,
+      "native_write_target": "Flags[2047]",
+      "native_bit": 31,
+      "native_request_path": "069105466c616773002900ff07"
+    }
+  ]
+}

@@ -170,7 +170,7 @@ jobs:
           cache-on-failure: true
 
       - name: Verify complete UI tree
-        run: cargo xtask verify-ui --dir ng-gateway-web/ui-dist
+        run: cargo xtask stage-ui --check --out-dir ng-gateway-web/ui-dist
 
       - name: Install native build dependencies
         run: brew install protobuf cyrus-sasl pkg-config cmake
@@ -330,7 +330,7 @@ jobs:
           cache-on-failure: true
 
       - name: Verify complete UI tree
-        run: cargo xtask verify-ui --dir ng-gateway-web/ui-dist
+        run: cargo xtask stage-ui --check --out-dir ng-gateway-web/ui-dist
 
       - name: Install Linux packaging dependencies
         env:

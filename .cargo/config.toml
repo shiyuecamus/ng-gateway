@@ -6,7 +6,6 @@ xtask = "run --package ng-gateway-xtask --"
 # Optional: explicit alias matching the crate name.
 ng-gateway-xtask = "run --package ng-gateway-xtask --"
 build-with-drivers = "xtask build --profile release"
-deploy-drivers = "xtask deploy --profile release"
 
 # Bench aliases (best practice):
 # Hide feature toggles needed to avoid release+LTO duplicate symbols when benchmarking different drivers.

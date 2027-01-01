@@ -1,0 +1,48 @@
+--- a/subscription.c
++++ b/subscription.c
+@@ -3,6 +3,7 @@
+ #include <open62541/server.h>
+ #include <open62541/server_config_default.h>
+ #include <open62541/util.h>
++#include "common.h"
+ #include <errno.h>
+ #include <inttypes.h>
+ #include <poll.h>
+@@ -312,13 +313,35 @@
+ }
+ int main(int argc, char **argv) {
+     unsigned port;
+-    if (argc != 5 || !number(argv[1], 1025, 65535, &port) ||
++    if (argc != 9 || !number(argv[1], 1025, 65535, &port) ||
+         !number(argv[2], 1000, WIDTH, &count) || (count != 1000 && count != WIDTH) ||
+         !number(argv[3], 0, 9, &lane) || !number(argv[4], 0, 1, &edition))
+         return 2;
+     UA_ServerConfig config;
+     memset(&config, 0, sizeof(config));
+-    if (UA_ServerConfig_setMinimal(&config, (UA_UInt16)port, NULL) != UA_STATUSCODE_GOOD)
++    UA_ByteString cert = loadFile(argv[5]);
++    UA_ByteString key = loadFile(argv[6]);
++    UA_ByteString ca = loadFile(argv[7]);
++    UA_ByteString crl = loadFile(argv[8]);
++    if (!cert.length || !key.length || !ca.length || !crl.length)
++        return 3;
++    UA_StatusCode status = UA_ServerConfig_setDefaultWithSecurityPolicies(
++        &config, (UA_UInt16)port, &cert, &key, &ca, 1, NULL, 0, &crl, 1);
++    UA_ByteString_clear(&cert);
++    UA_ByteString_clear(&key);
++    UA_ByteString_clear(&ca);
++    UA_ByteString_clear(&crl);
++    if (status != UA_STATUSCODE_GOOD)
++        return 3;
++    const UA_String policy = UA_STRING("http://opcfoundation.org/UA/SecurityPolicy#Basic256Sha256");
++    bool encrypted = false;
++    for (size_t i = 0; i < config.endpointsSize; i++) {
++        const UA_EndpointDescription *endpoint = &config.endpoints[i];
++        if (endpoint->securityMode == UA_MESSAGESECURITYMODE_SIGNANDENCRYPT &&
++            UA_String_equal(&endpoint->securityPolicyUri, &policy))
++            encrypted = true;
++    }
++    if (!encrypted)
+         return 3;
+     char local[64];
+     int n = snprintf(local, sizeof(local), "opc.tcp://127.0.0.1:%u/", port);

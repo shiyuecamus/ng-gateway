@@ -65,8 +65,7 @@ ng-gateway-helm-offline-*.zip
 # Build artifacts
 /ng-gateway-web/ui-dist/
 dist/
-/ng-gateway-xtask/**/__pycache__/
-/ng-gateway-xtask/verification/results/
+/tools/test-peers/**/__pycache__/
 
 # Backup files
 *.bak
@@ -78,10 +77,6 @@ dist/
 /docs/**
 !/docs/architecture/
 !/docs/architecture/*.md
-!/docs/design/
-!/docs/design/*.md
-!/docs/release/
-!/docs/release/*.md
 !/docs/adr/
 !/docs/adr/*.md
 !/docs/development/

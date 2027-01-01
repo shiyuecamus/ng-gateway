@@ -1,5 +1,5 @@
 //! Closed packaging target set and bounded checks of the loader-visible image.
-use anyhow::{ensure, Context, Result as AnyhowResult};
+use anyhow::{ensure, Context};
 use clap::{builder::PossibleValue, ValueEnum};
 use goblin::{
     elf::{
@@ -24,7 +24,6 @@ use goblin::{
     },
 };
 use scroll::{Pread, LE};
-use serde::{de::Error as DeserializeError, Deserialize, Deserializer, Serialize, Serializer};
 use std::{
     env::consts::{ARCH, OS},
     io::{Read, Seek, SeekFrom},
@@ -37,19 +36,6 @@ pub(crate) enum Target {
     MacIntel,
     LinuxArm,
     LinuxIntel,
-}
-
-impl Serialize for Target {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.triple())
-    }
-}
-
-impl<'de> Deserialize<'de> for Target {
-    fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
-        let triple = String::deserialize(input)?;
-        Self::from_str(&triple, false).map_err(DeserializeError::custom)
-    }
 }
 
 /// A PIE executable and a plugin can both be ET_DYN.
@@ -80,19 +66,6 @@ impl Target {
         Self::LinuxIntel,
     ];
 
-    /// Only the two independently installed Linux targets belong to an OCI index.
-    pub(crate) const LINUX: [Self; 2] = [Self::LinuxIntel, Self::LinuxArm];
-
-    pub(crate) fn platform(self) -> AnyhowResult<&'static str> {
-        match self {
-            Self::LinuxArm => Ok("linux/arm64"),
-            Self::LinuxIntel => Ok("linux/amd64"),
-            Self::MacArm | Self::MacIntel => {
-                anyhow::bail!("Linux installation on another platform")
-            }
-        }
-    }
-
     /// Debian, OCI and Homebrew use the distribution spelling of an architecture.
     pub(crate) const fn package_arch(self) -> &'static str {
         match self {
@@ -101,11 +74,7 @@ impl Target {
         }
     }
 
-    pub(crate) fn architecture(self) -> AnyhowResult<&'static str> {
-        ensure!(self.linux(), "Missing Linux architecture");
-        Ok(self.package_arch())
-    }
-
+    /// Machine identifier used by RPM artifact names.
     pub(crate) fn machine(self) -> &'static str {
         match self {
             Self::LinuxArm => "aarch64",
@@ -114,21 +83,8 @@ impl Target {
         }
     }
 
-    /// Select the unique Cargo host from the original verbose compiler output.
-    pub(crate) fn compiler_host(version: &str) -> AnyhowResult<Self> {
-        let mut hosts = version
-            .lines()
-            .filter_map(|line| line.strip_prefix("host: "));
-        let triple = hosts.next().context("No compiler host")?;
-        ensure!(hosts.next().is_none(), "Ambiguous compiler host");
-        Self::ALL
-            .into_iter()
-            .find(|t| t.triple() == triple)
-            .context("Unsupported compiler host")
-    }
-
     /// Require exactly one supported native loader for a host-side program.
-    pub(crate) fn host() -> AnyhowResult<Self> {
+    pub(crate) fn host() -> anyhow::Result<Self> {
         Self::ALL
             .into_iter()
             .find(|target| target.native())
@@ -150,7 +106,7 @@ impl Target {
         matches!(self, Self::LinuxArm | Self::LinuxIntel)
     }
 
-    /// A cross build must provide independent execution evidence on the requested target.
+    /// Whether the artifact is executable on this build host.
     pub(crate) fn native(self) -> bool {
         matches!(
             (self, OS, ARCH),
@@ -162,7 +118,11 @@ impl Target {
     }
 
     /// Check the same opened file that the caller will hash and copy.
-    pub(crate) fn verify(self, file: &mut (impl Read + Seek), kind: ImageKind) -> AnyhowResult<()> {
+    pub(crate) fn verify(
+        self,
+        file: &mut (impl Read + Seek),
+        kind: ImageKind,
+    ) -> anyhow::Result<()> {
         let len = file.seek(SeekFrom::End(0))?;
         ensure!(len >= 64, "Truncated {} image", self.triple());
         file.rewind()?;
@@ -186,7 +146,7 @@ fn region(
     len: u64,
     offset: u64,
     size: u64,
-) -> AnyhowResult<Vec<u8>> {
+) -> anyhow::Result<Vec<u8>> {
     ensure!(
         (1..=TABLE_LIMIT).contains(&size) && offset.checked_add(size).is_some_and(|n| n <= len),
         "Invalid native metadata range"
@@ -205,7 +165,7 @@ fn elf(
     bytes: &[u8],
     machine: u16,
     kind: ImageKind,
-) -> AnyhowResult<()> {
+) -> anyhow::Result<()> {
     ensure!(
         bytes.starts_with(b"\x7fELF\x02\x01\x01")
             && matches!(bytes[7], ELFOSABI_LINUX | ELFOSABI_NONE),
@@ -317,7 +277,7 @@ fn mach(
     bytes: &[u8],
     cpu: u32,
     kind: ImageKind,
-) -> AnyhowResult<()> {
+) -> anyhow::Result<()> {
     let header: Header64 = bytes.pread_with(0, LE)?;
     ensure!(
         header.magic == MH_MAGIC_64
@@ -427,5 +387,4 @@ fn mach(
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/package_formats.rs"]
 mod tests;

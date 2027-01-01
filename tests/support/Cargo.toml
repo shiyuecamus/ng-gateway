@@ -32,5 +32,17 @@ tempfile = { workspace = true, optional = true }
 sea-orm = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 
+[dev-dependencies]
+anyhow.workspace = true
+libc.workspace = true
+quick-xml.workspace = true
+rusqlite = { version = "=0.41.1", default-features = false, features = ["bundled"] }
+rust_xlsxwriter = { version = "=0.100.0", features = ["constant_memory"] }
+serde.workspace = true
+zip = { version = "=9.0.5", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { workspace = true, features = ["process"] }
+
 [lints]
 workspace = true

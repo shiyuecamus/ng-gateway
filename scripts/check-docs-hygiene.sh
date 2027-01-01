@@ -31,9 +31,10 @@ active = {
 }
 
 # Rule 2b applies only to live product docs. Rules and ADRs name the bans.
-live_docs = set()
-# Stage 1 (S1.1) 启用
-# live_docs.update(Path("docs/architecture").glob("*.md"))
+live_docs = set(Path("docs/architecture").glob("*.md"))
+live_docs.update(Path("docs/development").glob("*.md"))
+# Drop native-abi.md exclusion at S4.4
+live_docs.discard(Path("docs/architecture/native-abi.md"))
 # Stage 6 (S6.1) 启用
 # live_docs.update(Path(".").glob("README*.md"))
 active.update(live_docs)
@@ -44,7 +45,7 @@ legacy_terms = re.compile(
 
 retired = re.compile(
     r"docs/archive\b|ng-gateway-xtask/verification\b|roadmap/(?:evidence|recovery)\b|"
-    r"docs/architecture/(?:engineering|versions-and-digests|native-abi|build-artifacts)\.md|"
+    r"docs/architecture/(?:build-artifacts|collection|delivery|engineering|runtime|versions-and-digests|native-abi)\.md|"
     r"docs/release/qualification\.md"
 )
 

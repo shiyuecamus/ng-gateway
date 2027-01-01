@@ -1,8 +1,0 @@
-[package]
-name = "fixture-helper"
-version = "0.0.0"
-edition = "2021"
-
-[dependencies]
-runtime_alias = { package = "fixture-runtime", path = "../runtime" }
-measurement = { package = "ng-gateway-bench", path = "../bench", optional = true }

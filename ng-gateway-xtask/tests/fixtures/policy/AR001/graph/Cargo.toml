@@ -1,3 +1,0 @@
-[workspace]
-members = ["model", "helper", "runtime", "macro", "host", "tool", "peer", "bench", "product"]
-resolver = "2"

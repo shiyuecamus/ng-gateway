@@ -1,0 +1,48 @@
+[modbus]
+version = "3.2.0"
+url = "https://github.com/stephane/libmodbus/releases/download/v3.2.0/libmodbus-3.2.0.tar.gz"
+sha256 = "72239f319b9b8483e3d393c5a60865d734fcff18a8abbb2486e389834a2f6ef1"
+license_sha256 = "dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551"
+
+[iec104]
+version = "2.4.1"
+url = "https://github.com/mz-automation/lib60870.git"
+commit = "7a388e3e133999e1ca77ba7521d55d074b7cd2bc"
+license_sha256 = "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903"
+
+[s7]
+version = "1.4.2"
+url = "https://downloads.sourceforge.net/project/snap7/1.4.2/snap7-full-1.4.2.7z"
+sha256 = "1f4270cde8684957770a10a1d311c226e670d9589c69841a9012e818f7b9f80e"
+license_sha256 = "ea7d049c7705dc13afc202dd18e1827f3484f8212fd3fa7b82fc4a0c363432c9"
+
+[dnp3]
+version = "3.1.2"
+url = "https://github.com/dnp3/opendnp3.git"
+commit = "26b4c01e4839bbbda8866655e086471c4917ee53"
+license_sha256 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+
+[dnp3.headers]
+asio = { url = "https://github.com/chriskohlhoff/asio/archive/asio-1-16-0.zip", sha256 = "18883c350558eadf91218ae5ce9a8f8f85099c2f036c1c8579fb639092e928c5" }
+exe4cpp = { url = "https://github.com/automatak/exe4cpp/archive/fb878a4de598ba9d6e4338afebf83f96e03af1b8.zip", sha256 = "2a8a2c7d9982f54858b92c03cff91ef433907472039f8e61ff7c9f9b3d48db6c" }
+ser4cpp = { url = "https://github.com/automatak/ser4cpp/archive/3c449734dc530a8f465eb0982de29165cc4e23d5.zip", sha256 = "5a78f83de2d70bdf4be2ab607bc4416c6866ce64a257a8f19948cf5746762f6e" }
+
+[iec61850]
+repository = "https://github.com/mz-automation/libiec61850.git"
+commit = "a13961110b8238d2d8ea577c1fb7592ba3017ad8"
+tls_repository = "https://github.com/Mbed-TLS/mbedtls.git"
+tls_commit = "2ca6c285a0dd3f33982dd57299012dacab1ff206"
+tls_version = "3.6.0"
+
+[opcua]
+repository = "https://github.com/open62541/open62541.git"
+commit = "0efcedd79fde32de822acac48d1fc38007cea9ea"
+
+[ethernet-ip]
+cip_commit = "7712ed7f1ee05ba0ebfca641b3f5c43da52a66ed"
+logix_commit = "2e0b6bb25991c48945bf8642ff03c5bc78f77228"
+dotnet_sdk = "8.0.426"
+
+[mc]
+commit = "0b0e021b95453586954c3b29f3a332366a256916"
+lock_sha256 = "6872098321d6b8b24d6d570323701dad7f65df1db2d0cba43a6fe3d8d4018c40"

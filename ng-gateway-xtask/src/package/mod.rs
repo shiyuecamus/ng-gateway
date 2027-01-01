@@ -1,11 +1,11 @@
 //! Build target-specific artifacts without publishing them.
 use self::{native::Target, stage::Stage, version::GatewayVersion};
-use crate::verify::execution::RunContext;
-use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
+use anyhow::{ensure, Context};
 use clap::Subcommand;
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions, Permissions},
-    io::{self, ErrorKind as StdErrorKind, Read, Result as StdResult, Write},
+    io::{self, ErrorKind, Read, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{self, Component, Path, PathBuf},
 };
@@ -17,43 +17,22 @@ pub(crate) mod version;
 
 const HOST: &str = "ng-gateway-bin";
 
-/// Prevent a random private source directory in `__FILE__` diagnostics.
-/// Clang takes one argument. CMake requires one quoted compiler word.
-#[derive(Clone, Copy)]
-pub(crate) struct MacroPrefix<'a>(&'a str);
-
-impl<'a> TryFrom<&'a Path> for MacroPrefix<'a> {
-    type Error = AnyhowError;
-
-    fn try_from(work: &'a Path) -> AnyhowResult<Self> {
-        let path = work.to_str().context("Invalid native compilation path")?;
-        // This argument is a quoted compiler word in both CMake and the generated
-        // build files. It may contain spaces but cannot introduce expansions.
-        ensure!(
-            work.is_absolute()
-                && work.file_name().is_some()
-                && work
-                    .components()
-                    .all(|p| matches!(p, Component::RootDir | Component::Normal(_)))
-                && !path.chars().any(char::is_control)
-                && !path.contains(['"', '\\', '$', '`', '#', ';', '=']),
-            "Invalid native compiler prefix"
-        );
-
-        Ok(Self(path))
+/// Calculate the digest of an ordinary file without following a final symlink.
+pub(crate) fn digest(path: &Path) -> anyhow::Result<String> {
+    let mut hash = Sha256::new();
+    let mut file = regular(path)?;
+    let mut block = [0u8; 65536];
+    loop {
+        let len = file.read(&mut block)?;
+        if len == 0 {
+            break;
+        }
+        hash.update(&block[..len]);
     }
+    Ok(hex::encode(hash.finalize()))
 }
 
-impl MacroPrefix<'_> {
-    pub(crate) fn compiler(self) -> String {
-        format!("-fmacro-prefix-map={}=.", self.0)
-    }
-
-    pub(crate) fn cmake(self) -> String {
-        format!("-DCMAKE_C_FLAGS_INIT=\"{}\"", self.compiler())
-    }
-}
-
+/// Select the artifact operation independently of the build host.
 #[derive(Subcommand)]
 pub(crate) enum Action {
     /// Print the selected gateway's distribution identities without publishing them.
@@ -69,6 +48,7 @@ pub(crate) enum Action {
     Stage(Stage),
     /// Prepare the verified Linux host packager in a private directory.
     Nfpm {
+        /// Empty destination for the authenticated Linux executable.
         #[arg(long)]
         output: PathBuf,
         /// Use an offline copy of the official archive for this build host.
@@ -79,32 +59,31 @@ pub(crate) enum Action {
 
 impl Action {
     /// Resolve the selected role before staging files or executing a program.
-    pub(super) fn run(self) -> AnyhowResult<()> {
-        let run = RunContext::install()?;
+    pub(crate) fn run(self) -> anyhow::Result<()> {
         match self {
             Self::Version {
                 release_tag,
                 target,
             } => {
                 let root = crate::workspace_root()?.canonicalize()?;
-                let selected = GatewayVersion::resolve(&root, &run)?;
+                let selected = GatewayVersion::resolve(&root)?;
                 if let Some(tag) = release_tag {
                     selected.verify_tag(&root, &tag)?;
                 }
                 println!("{}", serde_json::to_string(&selected.distribution(target))?);
                 Ok(())
             }
-            Self::Stage(stage) => stage.publish(&run),
+            Self::Stage(stage) => stage.publish(),
             Self::Nfpm {
                 output,
                 source_archive,
-            } => nfpm::install(&run, &output, source_archive.as_deref()),
+            } => nfpm::install(&output, source_archive.as_deref()),
         }
     }
 }
 
 /// Refuse redirected ancestors before creating any missing directory.
-fn directory(path: &Path) -> AnyhowResult<PathBuf> {
+fn directory(path: &Path) -> anyhow::Result<PathBuf> {
     let full = path::absolute(path)?;
     let mut at = PathBuf::new();
     for part in full.components() {
@@ -122,10 +101,10 @@ fn directory(path: &Path) -> AnyhowResult<PathBuf> {
                 "Redirected or non-directory path: {}",
                 at.display()
             ),
-            Err(error) if error.kind() == StdErrorKind::NotFound => {
+            Err(error) if error.kind() == ErrorKind::NotFound => {
                 match fs::create_dir(&at) {
                     Ok(()) => {}
-                    Err(err) if err.kind() == StdErrorKind::AlreadyExists => {}
+                    Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
                     Err(err) => return Err(err.into()),
                 }
                 ensure!(
@@ -141,7 +120,7 @@ fn directory(path: &Path) -> AnyhowResult<PathBuf> {
 }
 
 /// Open one input without following a symlink or blocking on an unexpected FIFO.
-fn regular(path: &Path) -> AnyhowResult<File> {
+fn regular(path: &Path) -> anyhow::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
@@ -156,7 +135,7 @@ fn regular(path: &Path) -> AnyhowResult<File> {
 }
 
 /// Publish only fully flushed files. Respect the payload's explicit mode under any umask.
-fn write_file(path: &Path, mut source: impl Read, mode: u32) -> AnyhowResult<()> {
+fn write_file(path: &Path, mut source: impl Read, mode: u32) -> anyhow::Result<()> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -170,7 +149,7 @@ fn write_file(path: &Path, mut source: impl Read, mode: u32) -> AnyhowResult<()>
 }
 
 /// A build failure and a scratch retirement failure are independent facts.
-fn retired<T>(result: AnyhowResult<T>, cleanup: StdResult<()>) -> AnyhowResult<T> {
+fn retired<T>(result: anyhow::Result<T>, cleanup: io::Result<()>) -> anyhow::Result<T> {
     match (result, cleanup) {
         (result, Ok(())) => result,
         (Ok(_), Err(e)) => Err(e).context("Remove temporary package inputs"),
@@ -182,36 +161,8 @@ fn retired<T>(result: AnyhowResult<T>, cleanup: StdResult<()>) -> AnyhowResult<T
 
 #[cfg(test)]
 mod tests {
-    use super::MacroPrefix;
     use crate::Cli;
-    use anyhow::Result as AnyhowResult;
     use clap::Parser;
-    use std::path::Path;
-
-    /// The independent reference stations still use both compiler flag encodings.
-    #[test]
-    fn station_compilation_maps_one_private_path_without_cmake_overrides() -> AnyhowResult<()> {
-        let root = MacroPrefix::try_from(Path::new("/private/peer with spaces"))?;
-        assert_eq!(
-            root.compiler(),
-            "-fmacro-prefix-map=/private/peer with spaces=."
-        );
-        assert_eq!(
-            root.cmake(),
-            r#"-DCMAKE_C_FLAGS_INIT="-fmacro-prefix-map=/private/peer with spaces=.""#
-        );
-        for bad in [
-            "../peer",
-            "/private/../peer",
-            "/private/peer=/other",
-            "/private/peer\" -O0",
-            "/private/peer;extra",
-            "/private/$peer",
-        ] {
-            assert!(MacroPrefix::try_from(Path::new(bad)).is_err(), "{bad}");
-        }
-        Ok(())
-    }
 
     #[test]
     fn staging_takes_the_host_from_the_selected_cohort_only() {
@@ -232,15 +183,5 @@ mod tests {
         for option in ["--source-archive", "--cache-dir", "--cmake-toolchain"] {
             assert!(Cli::try_parse_from(stage.into_iter().chain([option, "/other"])).is_err());
         }
-        assert!(Cli::try_parse_from([
-            "xtask",
-            "package",
-            "xsd",
-            "--target",
-            "aarch64-apple-darwin",
-            "--output",
-            "/payload"
-        ])
-        .is_err());
     }
 }

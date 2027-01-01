@@ -1,3 +1,0 @@
-[workspace]
-members = ["store", "repository", "consumer"]
-resolver = "2"

@@ -54,10 +54,10 @@
 
 | 序号 | 精确路径（目录 / 文件） | 当前规模 / 占用 | 处置动作与原因 |
 |---:|---|---:|---|
-| 1 | [`ng-gateway-xtask/verification/results/`](../../../ng-gateway-xtask/verification/results) | 101 目录 / 154 文件 / **124.63 MB** | **立即 `rm -rf` 物理删除**（含 383,494 条 SHA-256，突破了 [`build-artifacts.md`](../../../docs/architecture/build-artifacts.md#L19) 上限） |
+| 1 | `ng-gateway-xtask/verification/results/` | 154 个本地文件 | 与 `docs/archive/` 一起在仓外私有目录归档。按文档 16 §3.3 试恢复并逐文件核验通过后才能删除。 |
 | 2 | [`ng-gateway-xtask/verification/`](../../../ng-gateway-xtask/verification)（其余全部目录与文件：`browser-cases*.json` v1..v11、`architecture/native-abi-v3..v5-lp64.json`、`architecture/resource-contracts*.json` 8 份、`architecture/semantic.toml`、`architecture/native-cases.toml`、`architecture/vendor-provenance.json`、`contracts/page_contract_codegen.mjs`、`fixture-cases.json`、`isolation.Dockerfile`、`performance/`、`system/locks/*.json`、`README.md` 417 行） | 62 文件 / **~7.6 MB**（git tracked） | **先提取后 `git rm -rf` 删除**：删除前必须先将 [`performance/commissioning-events/subscription.c`](../../../ng-gateway-xtask/verification/performance/commissioning-events/subscription.c)（`open62541` 唯一 C 服务端源码）、[`performance/commissioning-events/reports.c`](../../../ng-gateway-xtask/verification/performance/commissioning-events/reports.c)（IEC 61850 URCB 事件源）及 [`system/locks/{melsec,opcua,mms,broker}.json`](../../../ng-gateway-xtask/verification/system/locks/melsec.json) 版本锁抽入 `tools/test-peers/`；`verification/README.md` 由 `docs/development/testing.md`（<120 行）替代 |
-| 3 | [`docs/archive/governance/`](../../../docs/archive/governance) | 59 文件 / **1.53 MB** | **立即 `rm -rf` 删除**（残留旧 `check.py`、988 KB `ledger.json` 与 2,621 条历史 SHA-256） |
-| 4 | [`.github/workflows/check-build.yml`](../../../.github/workflows/check-build.yml) & [`.github/workflows/release-publish.yml`](../../../.github/workflows/release-publish.yml) | 1,621 行 YAML | **整体替换**为三层标准流水线 `ci-pr.yml`、`ci-nightly.yml`、`release.yml`（合计 ~480 行） |
+| 3 | `docs/archive/`（含 `governance/`） | 98 个本地文件 | 在对端和 XML 样本核验通过后创建本地附注标签。标签不包含 Git 忽略的文件，同样执行仓外归档和试恢复。 |
+| 4 | `.github/workflows/check-build.yml` & [`.github/workflows/release-publish.yml`](../../../.github/workflows/release-publish.yml) | 1,621 行 YAML | `S1.1` 迁移现有发布工作流的 UI 校验调用。`S5.4` 切换正式发版工作流后，完成整体替换，目标为三层标准流水线 `ci-pr.yml`、`ci-nightly.yml`、`release.yml`（合计 ~480 行） |
 | 5 | [`ng-gateway-repository/src/persistence/installation/mod.rs`](../../../ng-gateway-repository/src/persistence/installation/mod.rs#L27-L32) 中 `EXPECTED_SCHEMA_HASH` 与 `CATALOG_LIMIT = 292 + 1` | 生产运行时僵死校验 | **废除**，替换为标准 `sea-orm-migration` 增量迁移与 L2 SQLite 回归测试 |
 | 6 | [`ng-gateway-sdk/abi/ng_gateway_plugin_v5.h`](../../../ng-gateway-sdk/Cargo.toml#L18-L35) 与 `build_identity/`、`build.rs` 字节指纹 | 旧 C ABI v5 契约 | 随外部插件切向 gRPC-UDS（`.proto` + `ng-gateway-plugin-sdk`）**彻底归档删除** |
 | 7 | `deploy/linux/scripts/runtime/verify-builtin.sh` 与 [`package.sh`](../../../deploy/linux/scripts/packaging/package.sh#L67-L94) 中 `sha256sum` 重复自检循环 | 旧 `cdylib` 验签壳子 | **Stage 5.4 (`S5.4`) 新版打包体系切换时删除**：Stage 1–4 过渡期保留 `ng-gateway-xtask/src/package/version/mod.rs`（235 LOC）与最小兼容打包入口衔接现网 `deploy/{linux,homebrew,docker}`，待 Stage 4 组合根静态化（`S4.4`，协同 `S2.8` `ng-netd` + `S2.9` `ng-iec61850-lint`）及 Stage 5.4 (`S5.4`) 完成后统一切换到新 `xtask package linux/macos` 并清除旧 `verify-builtin.sh` |
@@ -148,7 +148,7 @@ flowchart LR
     CLI --> R["peers<br/>拉取/构建 7 大真实协议对端镜像<br/>启停 compose.interop.yml"]
 ```
 
-1. **`cargo xtask build` — 预设 Feature 静态构建（取代旧 `cohort` / `deploy` / 14 个 `cdylib` 编译）**
+1. **`cargo xtask build` — 预设 Feature 静态构建目标（过渡期的 `cohort` 交接见下文第 4 项）**
    - **背景**：新架构下 14 个内置南向驱动（`modbus`/`s7`/`iec104`/`iec61850`/`opcua`/`mc`/`dlt645`/`dnp3`/`cjt188`/`ethernet-ip`）与北向插件（`thingsboard`/`kafka`/`pulsar`/`opcua-server`）全部静态编入 `ng-gateway-bin`，彻底取消 `drivers/builtin/*.so` 动态扫描与部署目录。
    - **预设 Feature 矩阵（定义于 `ng-gateway-bin/Cargo.toml` 并由 `xtask/src/build/presets.rs` 统一驱动）**：
      | Preset 名称 | 包含静态编译模块 | 典型适用场景 | 预估增量编译耗时 |
@@ -170,8 +170,9 @@ flowchart LR
 
 2. **`cargo xtask stage-ui` — 确定性前端产物装配（仅锁定 `@vben/web-antd`）**
    - 仅构建和装配 [`ng-gateway-ui/apps/web-antd`](../../../ng-gateway-ui/apps/web-antd/package.json)，**绝不扫描、安装或构建** 6 个闲置 Vben 模板壳体（`web-ele`/`web-naive`/`web-tdesign`/`backend-mock`/`playground`/`docs`）。
-   - 支持 `--dist-dir <path>`（复用 CI 上游单次构建的 `dist` 产物，消除 Docker 与打包流程重复构建 UI）或 `--build`（本地自动调 `pnpm --dir ng-gateway-ui run build:antd`）。
-   - 输出至 `ng-gateway-web/ui-dist/`（清理旧目录 → 拷贝静态文件 → 生成静态资产预压缩 `.gz`/`.br` → 写入轻量 `manifest.json` 含文件数与总字节，**废弃原 `UiArtifactStore` 追加式对象仓与 `CURRENT` 软链复杂度**）。
+   - 使用 `--dist-dir <path>` 复用 CI 的 `dist` 产物，或用 `--build` 构建 `@vben/web-antd`。用 `--out-dir <path>` 指定产物目录，默认 `ng-gateway-web/ui-dist/`。
+   - `S1.1` 保留 Web 嵌入与运行时依赖的 `UiArtifactStore`、`CURRENT`、`manifests/` 和 `objects/`。等 Web 消费方同步迁移后，再改用扁平目录与静态资源清单。
+   - 发布工作流和 Dockerfile 各两处、Linux 和 Homebrew 打包脚本各一处，统一改为 `cargo xtask stage-ui --check --out-dir ng-gateway-web/ui-dist`。该模式只读校验当前选中的 UI 产物，缺失或损坏时失败。删除独立的 `verify-ui` 命令。
 
 3. **`cargo xtask openapi export` / `cargo xtask openapi check` — OpenAPI 3.1 单一事实来源与前后端契约防漂移**
    - 彻底取代原 4,000+ LOC 的 `verify/contract_codegen/`、`page_contract_codegen.mjs` 与 179 个手工 `.d.ts`（同时与文档 11 完全统一子命令、进程隔离架构与落盘路径）。
@@ -184,7 +185,8 @@ flowchart LR
      5. **Git Submodule 双仓协同规范**：因 `ng-gateway-ui` 为独立子模块（`.gitmodules`），改动 Rust Web API 的 PR 须先在 `ng-gateway-ui` 的 `refactor/v1` 分支提交更新后的 `packages/types/src/generated/openapi.d.ts` 并 push，再在主仓 PR 更新 `docs/api/openapi.v1.json` 与 `ng-gateway-ui` gitlink 指针，确保 `actions/checkout (submodules: recursive)` 可拉取对应 commit。
 
 4. **`cargo xtask package` — 跨平台发行包装配（Linux DEB/RPM + macOS Homebrew，含 Stage 1–4 过渡兼容）**
-   - **Stage 1–4 最小打包过渡兼容承诺**：复用现有 [`ng-gateway-xtask/src/package/version/mod.rs`](../../../ng-gateway-xtask/src/package/version/mod.rs)（235 LOC SemVer 与 `~rc.1` 映射），并在 Stage 1–4 保留最小打包过渡入口衔接现网 `deploy/{linux,homebrew,docker}` 脚本，避免静态化与新版打包体系完成前全平台打包与本地 E2E 失能；待 Stage 4 组合根静态化（`S4.4`，协同 `S2.8` `ng-netd` + `S2.9` `ng-iec61850-lint`）及 Stage 5.4 (`S5.4`) 完成后切至下述终态子命令并清理旧过渡胶水。
+   - **过渡打包保留至 `S5.4`。** Linux、Homebrew 和 Docker 通过 `build --cohort-path-file` 将本次构建产物路径交给 `package stage --cohort`。保留 `package version`、`package nfpm`、SDK 参考镜像及制品校验。删除旧验证专用的 `systemd-probe-builder` 和 `systemd-verification` 镜像阶段。
+   - 按 [ADR-005](../../adr/ADR-005.md) 分离 XML 校验职责。`S1.1` 删除 `SchemaProbe`，原生打包不再启动主网关执行 XML 探针。四组 SCL 和三组 NSD 正反样本只在 [schema_smoke.rs](../../../ng-gateway-protocols/iec61850/tests/schema_smoke.rs) 中运行。用 `cargo test --locked -p ng-proto-iec61850 --test schema_smoke -j 2` 验证七个正例和七个负例的预期结果。`S2.9` 将测试随 XSD 引擎迁入 `ng-iec61850-lint`。
    - `cargo xtask package version [--release-tag vX.Y.Z] [--target <triple>]`：解析根 [`Cargo.toml`](../../../Cargo.toml) 版本、映射 Debian/RPM 合法预发布版本号（如 `0.4.0-rc.1` → `0.4.0~rc.1`），并校验 [`deploy/helm/ng-gateway/Chart.yaml`](../../../deploy/helm/ng-gateway/Chart.yaml) `appVersion` 一致。
    - `cargo xtask package linux --target <x86_64|aarch64>-unknown-linux-gnu --format deb|rpm|both --out-dir deploy/linux/dist`：
      - 统一打包 3 个独立发行包（或组合组件）：
@@ -717,43 +719,47 @@ L2 聚焦**真实边界、零伪造、进程内或轻量本地 IPC 闭环**，�
 
 #### ① 预构多架构对端镜像：`ghcr.io/shiyuecamus/ng-test-peers`（覆盖全部 7 大真实协议对端 + `VirtualMelsecR`）
 
-将全部 **7 大真实第三方协议栈（含补漏的 EtherNet/IP）+ 三菱 MC `VirtualMelsecR`** 及其仓内实证参考夹具一次性预构建为轻量多架构镜像（`linux/amd64` + `linux/arm64`），推送至 GHCR，版本由 `tools/test-peers/peers.toml` 声明管理（仅当夹具或上游版本升级时由独立轻量 workflow 重建，**日常 PR/Nightly 零 C/C++/C#/Cython 编译耗时**）：
+[build.py](../../../tools/test-peers/build.py) 与各协议配方读取 [peers.toml](../../../tools/test-peers/peers.toml) 和 [locks/](../../../tools/test-peers/locks/)，在本机和 [Dockerfile](../../../tools/test-peers/Dockerfile) 中使用同一套 [构建配方](../../../tools/test-peers/recipes/)。`S1.1` 保留七个协议家族和三菱 MC 的本机测试产物，另由 Compose 提供网络服务。后续发布流程按夹具或上游版本的变化预构 `linux/amd64` 和 `linux/arm64` 镜像，上传 GHCR 后供日常 PR 和 Nightly 拉取。
 
-| 协议家族 | 第三方真实参考协议栈 | 锁定版本 / Commit（沿用仓内已验证基线） | 仓内实证参考夹具与待提取构建源码坐标 | 暴露测试服务与端口 |
+| 协议家族 | 第三方真实参考协议栈 | 锁定版本 / Commit（沿用仓内已验证基线） | 已提取的夹具与构建输入 | 暴露测试服务与端口 |
 |---|---|---|---|---|
-| **Modbus TCP** | `stephane/libmodbus` | `v3.2.0` | [`ng-gateway-southward/modbus/tests/fixtures/reference_peer.c`](../../../ng-gateway-southward/modbus/tests/fixtures/reference_peer.c) + 提取 [`ng-gateway-xtask/tests/fixtures/peers/modbus_tcp.c`](../../../ng-gateway-xtask/tests/fixtures/peers/modbus_tcp.c) 与 [`verify/peers/modbus.rs`](../../../ng-gateway-xtask/src/verify/peers/modbus.rs) | TCP `15020`（保持/输入寄存器 + 线圈 + 异常码） |
-| **IEC 60870-5-104** | `mz-automation/lib60870` | `7a388e3e` (`v2.4.1`) | [`ng-gateway-protocols/iec104/tests/fixtures/`](../../../ng-gateway-protocols/iec104/tests/fixtures)（`reference_peer.c` / `interrogation_peer.c` / `cadence_peer.c`）+ 提取 [`verify/peers/native.rs`](../../../ng-gateway-xtask/src/verify/peers/native.rs) 配方 | TCP `12404` / `12405`（总召唤、突发、控制与时标） |
-| **IEC 61850 MMS/GOOSE** | `mz-automation/libiec61850` + `Mbed-TLS/mbedtls-3.6.0` | `a1396111` + `2ca6c285` | [`ng-gateway-protocols/iec61850/tests/fixtures/`](../../../ng-gateway-protocols/iec61850/tests/fixtures)（`{mms,control,engineering,goose}_peer_driver.c` / `goose_*.c`）+ **提取** [`verification/performance/commissioning-events/reports.c`](../../../ng-gateway-xtask/verification/performance/commissioning-events/reports.c) 与 [`verify/iec61850/build.rs`](../../../ng-gateway-xtask/src/verify/iec61850/build.rs)（含 `-DCONFIG_MMS_SUPPORT_TLS=1`） | TCP `10102`（明文 MMS）+ `10378`（TLS MMS） |
-| **OPC UA** | `open62541/open62541` | `0efcedd7`（提取自 `locks/opcua.json`） | **提取唯一实证源码**：[`verification/performance/commissioning-events/subscription.c`](../../../ng-gateway-xtask/verification/performance/commissioning-events/subscription.c)（迁至 `tools/test-peers/fixtures/opcua/subscription.c`）+ 唯一构建脚本 [`verify/gateway/commissioning/events/build.rs`](../../../ng-gateway-xtask/src/verify/gateway/commissioning/events/build.rs) | TCP `14840`（`None` + `Basic256Sha256`） |
-| **DNP3 (IEEE 1815)** | `dnp3/opendnp3` | `26b4c01e` | [`ng-gateway-southward/dnp3/tests/fixtures/reference_peer.cpp`](../../../ng-gateway-southward/dnp3/tests/fixtures/reference_peer.cpp) + [`verify/peers/native.rs`](../../../ng-gateway-xtask/src/verify/peers/native.rs) | TCP `20000`（Outstation 轮询 + CROB/Analog 控制） |
-| **Siemens S7** | `snap7` | `1.4.2` | [`ng-gateway-southward/s7/tests/fixtures/snap7_peer.c`](../../../ng-gateway-southward/s7/tests/fixtures/snap7_peer.c) + [`verify/peers/native.rs`](../../../ng-gateway-xtask/src/verify/peers/native.rs)（`snap7 1.4.2.7z` 静态库配方） | TCP `11102`（DB/M/I/Q 块读写模拟） |
-| **EtherNet/IP (CIP + Logix)** | `cip-scalar-reference` (C/CMake) + `logix-reference` (C#/.NET) | 锁定于 `verify/ethernet_ip/` | [`ng-gateway-southward/ethernet-ip/tests/fixtures/{cip-scalar-reference/,logix-reference/}`](../../../ng-gateway-southward/ethernet-ip/tests/fixtures)（含 `loopback.cmake`、5 份 `.patch`、`Program.cs`）+ 提取 [`verify/ethernet_ip/{mod.rs,logix/mod.rs}`](../../../ng-gateway-xtask/src/verify/ethernet_ip/mod.rs) 构建配方 | TCP `44818`（CIP Scalar & Logix 符号/标签读写） |
-| **三菱 MC** | `VirtualMelsecR` (Cython) | 锁定于 `locks/melsec.json` (`0b0e021b` + `cython 3.3.2`) | [`ng-gateway-southward/mc/tests/fixtures/vendor_peer.py`](../../../ng-gateway-southward/mc/tests/fixtures/vendor_peer.py) + **提取** [`verification/system/locks/melsec.json`](../../../ng-gateway-xtask/verification/system/locks/melsec.json) 与 [`verify/peers/runtime/melsec.rs`](../../../ng-gateway-xtask/src/verify/peers/runtime/melsec.rs) 预编进镜像独立 builder stage | TCP `15000`（3E/4E 帧读写） |
+| **Modbus TCP / RTU** | `stephane/libmodbus` | `v3.2.0` | [Modbus 夹具](../../../tools/test-peers/fixtures/modbus/) 保留 `reference_peer.c`、`modbus_tcp.c` 和本机串口测试的 PTY 桥。 | TCP `15020` |
+| **IEC 60870-5-104** | `mz-automation/lib60870` | `7a388e3e` (`v2.4.1`) | [IEC 104 夹具](../../../tools/test-peers/fixtures/iec104/) 包含 `reference_peer.c`、`interrogation_peer.c` 和 `cadence_peer.c`。 | TCP `12404` / `12405` |
+| **IEC 61850 MMS/GOOSE** | `mz-automation/libiec61850` + `Mbed-TLS/mbedtls-3.6.0` | `a1396111` + `2ca6c285` | [IEC 61850 夹具](../../../tools/test-peers/fixtures/iec61850/) 保留 MMS、控制、工程及 GOOSE 入口。`reports.c` 副本依次应用 `report-cost.patch`、`report-dispatch.patch` 和 `report-wake.patch`，逐步核验摘要。TLS 版启用 `-DCONFIG_MMS_SUPPORT_TLS=1`。 | TCP `10102`（MMS）和 `10378`（双向 TLS） |
+| **OPC UA** | `open62541/open62541` | `0efcedd7`，取自原事件构建器 `verify/gateway/commissioning/events/build.rs` | [OPC UA 夹具](../../../tools/test-peers/fixtures/opcua/) 对 `subscription.c` 副本应用 `sampling.patch` 并核验摘要。安全版再应用 `security.patch`。[`locks/opcua.json`](../../../tools/test-peers/locks/opcua.json) 单独锁定 Python 的 `asyncua` 及其依赖。 | TCP `14840`（`None` 和 `Basic256Sha256`） |
+| **DNP3 (IEEE 1815)** | `dnp3/opendnp3` | `26b4c01e` | [reference_peer.cpp](../../../tools/test-peers/fixtures/dnp3/reference_peer.cpp) 和 `peers.toml` 锁定的 `asio`、`exe4cpp`、`ser4cpp`。 | TCP `20000` |
+| **Siemens S7** | `snap7` | `1.4.2` | [snap7_peer.c](../../../tools/test-peers/fixtures/s7/snap7_peer.c) 和动态库一起构建。本机测试核验实际加载的库路径，并通过标准输入控制进程。 | TCP `11102` |
+| **EtherNet/IP (CIP + Logix)** | `libplctag` 和 `EthernetIPSharp` | `7712ed7f` 和 `2e0b6bb2` | [EtherNet/IP 夹具](../../../tools/test-peers/fixtures/ethernet-ip/) 保留补丁、CMake、.NET 项目和 SDK 锁。本机产物含 `counted`、`direct`、`packed` 三个 CIP 程序及 `cip-reference.json`，另含 Logix 程序和 `reference-manifest.json`。 | TCP `44818`（CIP）和 `44819`（Logix） |
+| **三菱 MC** | `VirtualMelsecR` | `0b0e021b` 和 Cython `3.3.2` | [vendor_peer.py](../../../tools/test-peers/fixtures/mc/vendor_peer.py) 与 [melsec.json](../../../tools/test-peers/locks/melsec.json) 在隔离环境中构建。核对原主仓与 UI 两份依赖清单后，构建只使用本地锁文件，无需 UI 子模块。 | TCP `15000`（3E）和 `15001`（4E） |
 
 > [!CAUTION]
-> **删除顺序红线（必须先提取后删除）**：`open62541` 的 `subscription.c`、`libiec61850` 的 `reports.c`、`VirtualMelsecR` 的 `melsec.json`/`melsec.rs` 以及 `ethernet_ip` 的构建配方在仓库内**没有第二份副本**。Stage 1 (`S1.1`) 严禁在抽离并打通 `tools/test-peers/Dockerfile` 之前 `git rm -rf` 删除 `ng-gateway-xtask/src/verify/` 与 `ng-gateway-xtask/verification/`！
+> **先提取，再删除。** 核对八行对端的源文件、锁、补丁顺序和摘要，验证本机产物与独立容器构建。确认新配方不再读取旧目录，且七组 XML 测试通过后，才能删除旧验证源码。
 
-#### ② 标准编排文件：`tools/test-peers/compose.interop.yml`
+#### ② 标准编排文件 [compose.interop.yml](../../../tools/test-peers/compose.interop.yml)
 
 ```yaml
 # tools/test-peers/compose.interop.yml
 # 一键拉起全套南向 7 大真实协议对端 (+ VirtualMelsecR) + 北向真实消息 Broker（供 Nightly CI 与开发者按需使用）
 services:
-  c-peers:
+  peers:
     image: ghcr.io/shiyuecamus/ng-test-peers:${NG_PEERS_TAG:-v1}
-    restart: unless-stopped
+    profiles: [southward, all]
+    build: .
     ports:
-      - "15020:15020"   # libmodbus
-      - "12404:12404"   # lib60870 (IEC 104)
-      - "10102:10102"   # libiec61850 MMS
-      - "10378:10378"   # libiec61850 MMS-TLS
-      - "14840:14840"   # open62541 (OPC UA)
-      - "20000:20000"   # opendnp3 (DNP3)
-      - "11102:11102"   # snap7 (S7)
-      - "44818:44818"   # EtherNet/IP (cip-scalar-reference / logix-reference)
-      - "15000:15000"   # VirtualMelsecR (MC 3E/4E)
+      - "127.0.0.1:15020:15020"   # libmodbus
+      - "127.0.0.1:12404:12404"   # lib60870
+      - "127.0.0.1:12405:12405"   # 总召唤
+      - "127.0.0.1:10102:10102"   # libiec61850 MMS
+      - "127.0.0.1:10378:10378"   # libiec61850 MMS-TLS
+      - "127.0.0.1:14840:14840"   # open62541 (OPC UA)
+      - "127.0.0.1:20000:20000"   # opendnp3 (DNP3)
+      - "127.0.0.1:11102:11102"   # snap7 (S7)
+      - "127.0.0.1:44818:44818"   # CIP
+      - "127.0.0.1:44819:44819"   # Logix
+      - "127.0.0.1:15000:15000"   # MC 3E
+      - "127.0.0.1:15001:15001"   # MC 4E
     healthcheck:
-      test: ["CMD", "/usr/local/bin/peers-healthcheck"]
+      test: ["CMD", "python", "-B", "serve.py", "health"]
       interval: 2s
       timeout: 3s
       retries: 15
@@ -762,7 +768,7 @@ services:
     image: eclipse-mosquitto:2.0.22
     profiles: ["all", "northward"]
     ports:
-      - "11883:1883"
+      - "127.0.0.1:11883:1883"
     volumes:
       - ./mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
     healthcheck:
@@ -775,7 +781,7 @@ services:
     image: apache/kafka:3.9.0
     profiles: ["all", "northward"]
     ports:
-      - "19092:9092"
+      - "127.0.0.1:19092:9092"
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
@@ -797,8 +803,8 @@ services:
     profiles: ["all", "northward"]
     command: ["bin/pulsar", "standalone", "--no-functions-worker", "--no-stream-storage"]
     ports:
-      - "16650:6650"
-      - "18080:8080"
+      - "127.0.0.1:16650:6650"
+      - "127.0.0.1:18080:8080"
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:8080/admin/v2/brokers/health"]
       interval: 5s
@@ -807,9 +813,10 @@ services:
 ```
 
 #### ③ Rust 互操作用例规范约定
-- 所有真实对端测试函数统一以 `interop_` 前缀命名并加 `#[ignore = "requires tools/test-peers/compose.interop.yml"]`；
+- `S1.1` 保留现有互操作测试的进程控制和校验要求。需要本机程序时，用 CPython 3.13.13 执行 `python3.13 -B tools/test-peers/build.py --output "$out" all`。`$out` 指向尚不存在的目录。运行 `. "$out/env.sh"` 加载本机测试所需的路径与摘要。使用网络端点的用例连接 Compose 提供的服务。
+- 后续迁移到按地址接入的测试统一以 `interop_` 为前缀，并加 `#[ignore = "requires tools/test-peers/compose.interop.yml"]`。
 - 通过环境变量读取对端地址（带默认本地端口 `127.0.0.1:15020` 等），彻底废除 `NG_GATEWAY_VERIFICATION_PEER_SHA256` 与 `0500` 只读权限拷贝流程；
-- 运行指令极简：`cargo xtask peers up && cargo nextest run --profile interop --run-ignored only`。
+- 按地址接入的用例统一迁移后，运行 `cargo xtask peers up && cargo nextest run --profile interop --run-ignored only`。
 
 ---
 
@@ -1914,13 +1921,13 @@ pnpm --dir ng-gateway-ui/apps/web-antd exec playwright test tests/e2e/authentica
   - 过渡版 `ci-pr.yml` 热缓存端到端耗时 **≤ 10 分钟**，修改文档时 Rust Job **0 秒跳过**。
 
 ### Stage 1（`S1.1`–`S1.3`，M1 Gate）：先提取 7 大协议对端 → 拆除 97% `xtask`/历史垃圾/测量宏与 3 个密码学 Fork
-- [ ] **`S1.1` Step A（强制先提取，严禁先删！）**：在删除 `verify/` 与 `verification/` **之前**，提取全部 **7 大真实协议对端 + `VirtualMelsecR`** 源码与锁配方落盘 `tools/test-peers/{Dockerfile,peers.toml,compose.interop.yml,fixtures/}`：
+- [ ] **`S1.1` Step A（强制先提取，严禁先删！）**：在删除 `verify/` 与 `verification/` **之前**，提取全部 **7 大真实协议对端 + `VirtualMelsecR`** 源码与锁配方落盘 `tools/test-peers/{Dockerfile,build.py,peers.toml,compose.interop.yml,recipes/,fixtures/,locks/}`：
   - `libmodbus`（`modbus_tcp.c` + `verify/peers/modbus.rs`）；`lib60870` / `opendnp3` / `snap7`（`verify/peers/native.rs`）；
   - `libiec61850` + `mbedtls-3.6.0`（`verify/iec61850/build.rs` + **`verification/performance/commissioning-events/reports.c`**）；
   - `open62541`（**`verify/gateway/commissioning/events/build.rs`** + 唯一 C 服务端源码 **`verification/performance/commissioning-events/subscription.c`**）；
   - **补漏第 7 对端 EtherNet/IP**（`ethernet-ip/tests/fixtures/{cip-scalar-reference/,logix-reference/}` + `verify/ethernet_ip/{mod.rs,logix/mod.rs}`）；
   - 三菱 MC `VirtualMelsecR`（**`verification/system/locks/melsec.json`** + **`verify/peers/runtime/melsec.rs`**），并提取 `locks/{opcua,mms,broker}.json` 版本号。
-- [ ] **`S1.1` Step B（暂迁 `schema_probe`、归档清旧文档并重写极简 `xtask`）**：将 `schema_probe/mod.rs` 7 组 XML 样本先暂迁入已存在的 **`ng-gateway-protocols/iec61850/tests/schema_smoke.rs`**（待 `S2.9` 创建 `ng-iec61850-lint` 时再整包迁入 `ng-iec61850-lint/tests/schema_smoke.rs`）；打 `archive/pre-v1-legacy-docs` 标签后物理清空 [`docs/archive/`](../../../docs/archive/governance)（含 1.53 MB `governance/`）与旧 `docs/architecture/`（暂留 `native-abi.md` 至 `S4.4`）；物理删除 124.63 MB [`ng-gateway-xtask/verification/results/`](../../../ng-gateway-xtask/verification/results)、剩余 `verification/`、97% `ng-gateway-xtask`（`semantic/`、`src/architecture/`、`src/verify/`、`src/sdk/`、`peers/`、`tests/unit/`、`tests/fixtures/policy/`）与旧 `gateway_bench.rs`；实现第 1.2 节极简 `ng-gateway-xtask`（`build` / `stage-ui` / `openapi export|check` / `package` / `peers` 5 子命令，并在 **Stage 1–4 过渡期保留 `package/version/mod.rs` 与最小打包过渡入口衔接现网 `deploy/*`**）；搭建 L1 `gungraun` 基准目录骨架，并在 `ci-nightly.yml` 先行激活 7 对端镜像构建与基础 `protocol-interop`/`bench-trend`。
+- [ ] **`S1.1` Step B（暂迁 `schema_probe`、归档清旧文档并重写极简 `xtask`）**：将 `schema_probe/mod.rs` 7 组 XML 样本先暂迁入 **`ng-gateway-protocols/iec61850/tests/schema_smoke.rs`**（待 `S2.9` 创建 `ng-iec61850-lint` 时再整包迁入 `ng-iec61850-lint/tests/schema_smoke.rs`）；按文档 16 §3.3 创建本地附注标签并验证仓外归档后，清空 `docs/archive/`与旧 `docs/architecture/`（暂留 `native-abi.md` 至 `S4.4`）；物理删除 `ng-gateway-xtask/verification/results/`、剩余 `verification/`、97% `ng-gateway-xtask`（`semantic/`、`src/architecture/`、`src/verify/`、`src/sdk/`、`peers/`、`tests/unit/`、`tests/fixtures/policy/`）与旧 `gateway_bench.rs`；实现第 1.2 节极简 `ng-gateway-xtask`（`build` / `stage-ui` / `openapi export|check` / `package` / `peers` 5 子命令，并在 **Stage 1–4 过渡期保留 `package/version/mod.rs` 与最小打包过渡入口衔接现网 `deploy/*`**）；搭建 L1 `gungraun` 基准目录骨架，并在 `ci-nightly.yml` 先行激活 7 对端镜像构建与基础 `protocol-interop`/`bench-trend`。
 - [ ] **`S1.2`（清 53 文件测量宏与解 141 处 `=` 锁死）**：清除 53 个源文件的 `#[cfg(ng_measurement)]` 生产插桩与旧 `.cargo/config.toml` 配置；将根 `Cargo.toml` 141 处非必要 `=` 精确锁松绑为 SemVer 兼容范围（保留 `Cargo.lock` 锁精确快照）。
 - [ ] **`S1.3`（删 3 个密码学 Fork）**：删除 `third-party/{aws-lc-rs,pkcs5,scrypt}`，同步补改 `async-opcua-crypto/src/rsa_key.rs:304`、`tests/authentication.rs`、`opcua/trust.rs`、`sfio-rustls-config/Cargo.toml` 双硬路径与 `dnp3/Cargo.toml:141`，升级上游 `aws-lc-rs >= 1.20.0`。
 - **验收标准（M1 Gate）**：

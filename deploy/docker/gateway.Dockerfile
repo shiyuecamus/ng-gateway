@@ -150,7 +150,7 @@ ENV RUSTFLAGS="-C strip=symbols"
 # Publish the completed frontend through the same canonical host producer.
 COPY --from=ui-builder /app/ng-gateway-ui/apps/web-antd/dist/ /tmp/ng-ui-dist/
 RUN cargo xtask stage-ui --dist-dir /tmp/ng-ui-dist --out-dir ng-gateway-web/ui-dist
-RUN cargo xtask verify-ui --dir ng-gateway-web/ui-dist
+RUN cargo xtask stage-ui --check --out-dir ng-gateway-web/ui-dist
 
 # The image uses the immutable filesystem UI tree from /app/ui.
 RUN workdir="$(mktemp -d)" && \
@@ -184,7 +184,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     test -n "$SDK_VERSION" && \
     workdir="$(mktemp -d)" && trap 'rm -r -- "$workdir"' EXIT && \
     cargo xtask stage-ui --dist-dir /tmp/ng-ui-dist --out-dir ng-gateway-web/ui-dist && \
-    cargo xtask verify-ui --dir ng-gateway-web/ui-dist && \
+    cargo xtask stage-ui --check --out-dir ng-gateway-web/ui-dist && \
     cargo xtask build --sdk-reference --profile release --without-ui --no-deploy \
       --cohort-path-file "$workdir/cohort" -- --locked && \
     IFS= read -r cohort < "$workdir/cohort" && \
@@ -192,19 +192,6 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     case "${TARGETARCH}:${target}" in amd64:x86_64-unknown-linux-gnu|arm64:aarch64-unknown-linux-gnu) ;; *) exit 1 ;; esac && \
     cargo xtask package stage --cohort "$cohort" --kind sdk-reference --sdk-version "$SDK_VERSION" \
       --output /app/sdk-reference-release --target "$target"
-
-# This disposable test output is never inherited by a distribution image.
-FROM sdk-reference-builder AS systemd-probe-builder
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,id=ng-gateway-sdk-reference-${TARGETARCH},target=/app/target,sharing=locked \
-    cargo build --locked -j "$CARGO_BUILD_JOBS" -p ng-gateway-verification-peer --bin ng-gateway-verification-peer && \
-    install -m 0500 target/debug/ng-gateway-verification-peer /app/service-probe
-
-FROM scratch AS systemd-verification
-COPY --from=systemd-probe-builder /app/service-probe /ng-gateway-verification-peer
-COPY --from=sdk-reference-builder /app/sdk-reference-release/bin/ng-gateway-bin /ng-gateway-bin
-COPY deploy/linux/systemd/ng-gateway.service /ng-gateway.service
 
 FROM ${BASE_IMAGE} AS sdk-reference
 ARG SDK_VERSION

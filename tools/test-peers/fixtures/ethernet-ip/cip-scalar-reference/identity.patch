@@ -1,0 +1,31 @@
+--- a/src/tools/ab_server/cip.c
++++ b/src/tools/ab_server/cip.c
+@@ -142,6 +142,19 @@
+                                                     size_t *request_end_byte_offset);
+ 
+ 
++/* Owned reference qualification: standard Identity read only, no tag effects. */
++static slice_s handle_owned_identity(slice_s path, slice_s payload, slice_s output) {
++    static const uint8_t reply[] = {
++        0x81,0,0,0,1,0,14,0,0x34,0x12,32,2,0,0,0x10,0x32,0x54,0x76,22,
++        'O','w','n','e','d',' ','s','c','a','l','a','r',' ','r','e','f','e','r','e','n','c','e'
++    };
++    if(slice_len(path)!=4 || slice_get_uint8(path,0)!=0x20 || slice_get_uint8(path,1)!=1 || slice_get_uint8(path,2)!=0x24 || slice_get_uint8(path,3)!=1 || slice_len(payload)!=0)
++        return make_cip_log_error(output,1,CIP_ERR_PATH_DEST_UNKNOWN,false,0);
++    if(slice_len(output)<sizeof(reply)) return make_cip_log_error(output,1,CIP_ERR_INSUFFICIENT_DATA,false,0);
++    for(size_t i=0;i<sizeof(reply);i++) slice_set_uint8(output,i,reply[i]);
++    return slice_from_slice(output,0,sizeof(reply));
++}
++
+ slice_s cip_dispatch_unconnected_request(slice_s input, slice_s output, plc_s *plc) {
+     uint8_t cip_service = 0;
+     slice_s cip_service_path = {0};
+@@ -213,6 +226,8 @@
+     log_info_slice(cip_service_payload);
+ 
+     switch(cip_service) {
++        case 0x01: return handle_owned_identity(cip_service_path,cip_service_payload,output);
++
+         case CIP_SRV_MULTI: return handle_multi_request(cip_service, cip_service_path, cip_service_payload, output, plc); break;
+ 
+         /*

@@ -50,7 +50,6 @@ members = [
   "ng-gateway-northward/pulsar",
   "ng-gateway-northward/kafka",
   "ng-gateway-xtask",
-  "ng-gateway-xtask/peers",
   "deploy/linux/scripts/factory/device-label",
   "third-party/async-opcua-codegen",
   "third-party/async-opcua-xml",
