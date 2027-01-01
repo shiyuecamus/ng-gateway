@@ -11,7 +11,7 @@ use manual_settings::{SLAVE_ID, SLAVE_IP, SLAVE_PORT};
 use ng_driver_modbus::{connector::ModbusConnector, types::ModbusFunctionCode};
 use ng_gateway_models::{
     collection::{CollectionPlanCacheKey, SessionCapabilities},
-    generation::{ActivationGeneration, SessionGeneration},
+    generation::{ActivationGeneration, ConfigEpoch, SessionEpoch, SessionGeneration},
     value::data_type::DataType,
 };
 use ng_gateway_sdk::{
@@ -185,8 +185,8 @@ fn collection_context(items: &[CollectItem]) -> DriverResult<CollectionContext> 
     CollectionContext::new(
         CollectionIdentity {
             generation: IngressGeneration {
-                config_epoch: 1,
-                session_epoch: 1,
+                config_epoch: ConfigEpoch::initial(),
+                session_epoch: SessionEpoch::initial(),
             },
             attempt: 1,
         },

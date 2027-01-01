@@ -258,7 +258,7 @@ impl Layout {
                         "Duplicate SDK type"
                     );
                 }
-                Item::Type(alias) if alias.ident == "NgPluginEntryV4" => {
+                Item::Type(alias) if alias.ident == "NgPluginEntryV5" => {
                     ensure!(
                         layout.entry.replace(Signature::parse(&alias.ty)?).is_none(),
                         "Repeated SDK entry"
@@ -297,7 +297,7 @@ impl Layout {
 
     fn write_programs(&self, dir: &Path, approved: &Contract) -> AnyhowResult<()> {
         let mut c = String::from(
-            "#include \"ng_gateway_plugin_v4.h\"\n#include <stddef.h>\n#include <stdio.h>\n",
+            "#include \"ng_gateway_plugin_v5.h\"\n#include <stddef.h>\n#include <stdio.h>\n",
         );
         let mut rust=String::from("use ng_gateway_sdk::ffi::abi::*;\nuse std::{ffi::c_void, mem::{size_of,align_of,offset_of}};\nfn main() {\n");
         let entry = self.entry.as_ref().context("Missing SDK entry")?;
@@ -384,7 +384,7 @@ impl Layout {
         let entry = self.entry.as_ref().context("Missing ABI entry")?;
         writeln!(
             rows,
-            "NgPluginEntryV4 {}",
+            "NgPluginEntryV5 {}",
             entry.c.split_ascii_whitespace().collect::<String>()
         )?;
         for (owner, names) in &self.fields {
@@ -438,7 +438,7 @@ pub(super) fn inspect(
     let record =
         Receipt::deserialize(report).context("Missing or malformed native ABI evidence")?;
     let sdk = root.join("ng-gateway-sdk");
-    let header = fs::read_to_string(sdk.join("abi/ng_gateway_plugin_v4.h"))?;
+    let header = fs::read_to_string(sdk.join("abi/ng_gateway_plugin_v5.h"))?;
     let rust = fs::read_to_string(sdk.join("src/ffi/abi.rs"))?;
     let approved = Contract::approved(target)?;
     ensure!(
@@ -468,7 +468,7 @@ pub(super) fn inspect(
             && record.declarations_sha256 == layout.declarations_sha256()?
             && record.layout_sha256
                 == hex::encode(Sha256::digest(approved.measured_rows()?.as_bytes())),
-        "Changed ABI v4 declarations, signatures or measured layout"
+        "Changed ABI v5 declarations, signatures or measured layout"
     );
     Ok(())
 }
@@ -518,7 +518,7 @@ pub(super) fn verify(
 ) -> AnyhowResult<Value> {
     let scope = run.bounded(Duration::from_secs(240))?;
     let sdk = root.join("ng-gateway-sdk");
-    let header = sdk.join("abi/ng_gateway_plugin_v4.h");
+    let header = sdk.join("abi/ng_gateway_plugin_v5.h");
     let abi = sdk.join("src/ffi/abi.rs");
     let deps = target.join("release/deps");
     let initial = digest(events)?;

@@ -10,10 +10,12 @@ use dashmap::DashMap;
 use ng_gateway_common::metrics::{southward::SouthwardChannelMetricHandles, NGMetricsHub};
 use ng_gateway_domain::{
     core::metrics::{ChannelStatsSnapshot, SouthwardManagerMetricsSnapshot},
+    domain::configuration::ConfigurationState,
     error::{NGError, NGResult},
     settings::Southward,
     SouthwardManager,
 };
+use ng_gateway_models::identity::ConfigurationRevision;
 use ng_gateway_native::sample_batch::PendingIngress;
 use ng_gateway_runtime::execution::ProcessMemory;
 use ng_gateway_sdk::{
@@ -139,7 +141,7 @@ impl NGSouthwardManager {
             .index
             .device_actions
             .iter()
-            .map(|entry| entry.value().len() as u64)
+            .map(|entry| entry.entries.len() as u64)
             .sum::<u64>();
         self.metrics_hub.set_southward_total_actions(total_actions);
     }
@@ -193,6 +195,36 @@ impl NGSouthwardManager {
 // Implement the trait for accessing connection states
 #[async_trait::async_trait]
 impl SouthwardManager for NGSouthwardManager {
+    fn activation_state(
+        &self,
+        channel_id: i32,
+        desired: ConfigurationRevision,
+        stored: ConfigurationState,
+    ) -> ConfigurationState {
+        if !matches!(
+            stored,
+            ConfigurationState::Activating
+                | ConfigurationState::Confirming
+                | ConfigurationState::Active
+        ) {
+            return stored;
+        }
+        match self
+            .runtime
+            .index
+            .channels
+            .get(&channel_id)
+            .filter(|channel| channel.configuration_revision == u64::from(desired))
+            .and_then(|channel| channel.confirmation)
+            .filter(|claim| {
+                claim.owner.channel_id == channel_id && claim.owner.revision == u64::from(desired)
+            }) {
+            Some(claim) if claim.retry_required => ConfigurationState::Blocked,
+            Some(_) => ConfigurationState::Confirming,
+            None => stored,
+        }
+    }
+
     fn get_channel_connection_state(&self, channel_id: i32) -> Option<Arc<ConnectionState>> {
         self.runtime
             .index

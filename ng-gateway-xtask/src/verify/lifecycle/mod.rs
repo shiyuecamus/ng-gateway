@@ -1,5 +1,6 @@
 //! Controlled installation and process experiments with independent endpoint and journal reads.
 pub(super) mod abort;
+mod injection;
 pub(super) mod installation;
 pub(super) mod manager;
 mod retention;
@@ -90,18 +91,12 @@ pub(super) fn exercise(job: &SystemRun<'_>, selected: Resolved<'_>) -> AnyhowRes
     let inputs = &job.inputs;
     let work = &job.work;
     let products = Products::open(&job.host.directory)?;
-    let native = installation::exercise(
-        &work.join("installation"),
-        &products,
-        &inputs.validator,
-        &job.peer,
-        job.scope,
-    )?;
+    let native =
+        installation::exercise(&work.join("installation"), &products, &job.peer, job.scope)?;
     let fault = Fault::build(job.root, work, job.scope)?;
     let recovery = abort::exercise(
         &work.join("recovery"),
         &products.host,
-        &inputs.validator,
         &fault,
         &job.peer,
         job.scope,

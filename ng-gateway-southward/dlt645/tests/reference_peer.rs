@@ -7,18 +7,21 @@ mod common;
 use common::{build_init_context, build_versioned_topology, init_tracing};
 use ng_driver_dlt645::{
     connector::Dl645Connector,
-    types::{Dl645Action, Dl645FunctionCode, Dl645Parameter, Dl645Version},
+    types::{BcdFormat, Dl645Action, Dl645FunctionCode, Dl645Parameter, Dl645Version},
 };
 use ng_gateway_models::{
     collection::{CollectionPlanCacheKey, SessionCapabilities},
-    generation::{ActivationGeneration, SessionGeneration},
+    generation::{ActivationGeneration, ConfigEpoch, SessionEpoch, SessionGeneration},
     value::{data_type::DataType, NGValue},
 };
 use ng_gateway_sdk::{
     admission::ByteBudget,
-    collection::{plan::CollectionPlan, CollectionContext, CollectionIdentity, CollectionOutcome},
+    collection::{
+        plan::CollectionPlan, CollectionContext, CollectionIdentity, CollectionOutcome,
+        PointCollectionStatus,
+    },
     control::{ControlBindingRequest, ControlOutcome},
-    error::DriverResult,
+    error::{DriverError, DriverResult},
     ingress::{
         IngressError, IngressGeneration, IngressReceipt, IngressWork, PointPatch, SampleIngress,
         TimedIngressReceipt,
@@ -138,9 +141,7 @@ async fn all_control_families_preserve_edition_reply_and_uncertainty_on_real_tcp
                 max_value: None,
                 min_value: None,
                 transform: Transform::default(),
-                decimals: None,
-                bcd_bytes: None,
-                bcd_signed: false,
+                bcd: None,
                 function_code,
                 di: None,
             };
@@ -230,8 +231,8 @@ impl SampleIngress for FixtureGeneration {
     fn generation(&self) -> Result<IngressGeneration, IngressError> {
         if self.0.load(Ordering::Acquire) {
             Ok(IngressGeneration {
-                config_epoch: 1,
-                session_epoch: 1,
+                config_epoch: ConfigEpoch::initial(),
+                session_epoch: SessionEpoch::initial(),
             })
         } else {
             Err(IngressError::RetirementUnconfirmed)
@@ -240,8 +241,8 @@ impl SampleIngress for FixtureGeneration {
     fn retire_generation(&self, generation: IngressGeneration) -> Result<(), IngressError> {
         if generation
             != (IngressGeneration {
-                config_epoch: 1,
-                session_epoch: 1,
+                config_epoch: ConfigEpoch::initial(),
+                session_epoch: SessionEpoch::initial(),
             })
         {
             return Err(IngressError::RetirementUnconfirmed);
@@ -346,8 +347,8 @@ async fn both_native_editions_keep_alias_collection_writes_actions_and_stop_on_r
             CollectionContext::new(
                 CollectionIdentity {
                     generation: IngressGeneration {
-                        config_epoch: 1,
-                        session_epoch: 1,
+                        config_epoch: ConfigEpoch::initial(),
+                        session_epoch: SessionEpoch::initial(),
                     },
                     attempt,
                 },
@@ -408,9 +409,7 @@ async fn both_native_editions_keep_alias_collection_writes_actions_and_stop_on_r
                 max_value: None,
                 min_value: None,
                 transform: Transform::default(),
-                decimals: Some(2),
-                bcd_bytes: Some(4),
-                bcd_signed: false,
+                bcd: Some(BcdFormat::new(4, 2, false, "1".into()).expect("valid test BCD field")),
                 function_code: Dl645FunctionCode::WriteData,
                 di: Some(u32::from_str_radix(di, 16)?),
             })],
@@ -447,6 +446,86 @@ async fn both_native_editions_keep_alias_collection_writes_actions_and_stop_on_r
             })
             .ok_or("missing actual readback")?;
         assert_eq!(sample.value.as_ref(), Some(&NGValue::Float64(15.0)));
+        // The station returns two fragments per DI and explicitly refuses the all-ones DI.
+        let (low, high, absent) = match version {
+            Dl645Version::V1997 => ("9011", "9012", "FFFF"),
+            Dl645Version::V2007 => ("00000101", "00000102", "FFFFFFFF"),
+        };
+        let (channel, meter, mut sparse) = build_versioned_topology(
+            version,
+            "127.0.0.1",
+            port,
+            "000000000001",
+            &[high, low, absent, low],
+        );
+        for (point, id) in sparse.iter_mut().zip([3, 7, 1, 5]) {
+            point.id = id;
+        }
+        sparse[3].transform.transform_scale = Some(2.0);
+        let (channel2, meter2, mut replaced) = build_versioned_topology(
+            version,
+            "127.0.0.1",
+            port,
+            "000000000001",
+            &[high, low, absent, low],
+        );
+        for (other, point) in replaced.iter_mut().zip(&sparse) {
+            other.id = point.id;
+        }
+        replaced[1].key = "unrelated".into();
+        let (_, meter, sparse) = build_init_context(channel, meter, sparse);
+        let (_, meter2, replaced) = build_init_context(channel2, meter2, replaced);
+        let sparse = [(meter, sparse)];
+        let budget = ByteBudget::try_new(ByteBudget::control_bytes()? + 1024 * 1024)?;
+        let plan = CollectionPlan::from_items(&sparse, budget)?;
+        let context = |attempt| {
+            CollectionContext::new(
+                CollectionIdentity {
+                    generation: after.identity().generation,
+                    attempt,
+                },
+                Arc::clone(&plan),
+                Instant::now() + Duration::from_secs(3),
+                CancellationToken::new(),
+            )
+        };
+        let mismatch = collect_compiled(&driver, &[(meter2, replaced)], context(3)?).await;
+        let result = collect_compiled(&driver, &sparse, context(4)?).await?;
+        let samples = result
+            .data()
+            .iter()
+            .filter_map(|data| match data {
+                NorthwardData::Telemetry(data) => Some(data.values.as_slice()),
+                _ => None,
+            })
+            .flatten()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            samples.iter().map(|p| p.point_id).collect::<Vec<_>>(),
+            [7, 5, 3]
+        );
+        for (sample, (ordinal, value)) in samples.iter().zip([(3, 12.34), (2, 24.68), (1, 12.34)]) {
+            assert!(Arc::ptr_eq(
+                &sample.point_key,
+                &plan.points()[ordinal].point_key
+            ));
+            assert_eq!(sample.value.as_ref(), Some(&NGValue::Float64(value)));
+        }
+        assert_eq!(samples[0].received_time, samples[1].received_time);
+        assert!(!result.fully_observed());
+        assert_eq!(
+            result
+                .coverage()
+                .iter()
+                .map(|entry| (entry.point_id, entry.status))
+                .collect::<Vec<_>>(),
+            [
+                (1, PointCollectionStatus::Missing),
+                (3, PointCollectionStatus::Observed),
+                (5, PointCollectionStatus::Observed),
+                (7, PointCollectionStatus::Observed)
+            ]
+        );
         time::timeout(Duration::from_secs(2), driver.stop()).await??;
         child.start_kill()?;
         child.wait().await?;
@@ -454,14 +533,31 @@ async fn both_native_editions_keep_alias_collection_writes_actions_and_stop_on_r
         while let Some(line) = lines.next_line().await? {
             records.push(serde_json::from_str::<Value>(&line)?);
         }
-        assert_eq!(
+        assert!(
+            matches!(mismatch, Err(DriverError::ConfigurationError(_))),
+            "mismatched compiled key"
+        );
+        let ids = |state: &str| {
             records
                 .iter()
-                .filter(|record| record["state"] == "read")
-                .count(),
-            2,
-            "two aliases must share one original read per collection"
+                .filter(|record| record["state"] == state)
+                .filter_map(|record| record["di"].as_u64())
+                .collect::<Vec<_>>()
+        };
+        let original = u64::from_str_radix(di, 16)?;
+        let expected = [
+            original,
+            original,
+            u64::from_str_radix(low, 16)?,
+            u64::from_str_radix(high, 16)?,
+        ];
+        assert_eq!(
+            ids("read"),
+            expected,
+            "one read per DI and no read for mismatched keys"
         );
+        assert_eq!(ids("continuation"), expected);
+        assert_eq!(ids("rejected"), [u64::from_str_radix(absent, 16)?]);
         assert_eq!(
             records
                 .iter()
@@ -472,7 +568,6 @@ async fn both_native_editions_keep_alias_collection_writes_actions_and_stop_on_r
         assert!(records
             .iter()
             .any(|record| record["state"] == "write" && record["value"] == "00150000"));
-        println!("REFERENCE_EDITION {number} reads=2 continuations=2 writes=2 alias_shared_time=true stop=joined");
     }
     Ok(())
 }
@@ -488,7 +583,7 @@ async fn collect_compiled(
         .unwrap_or_else(SessionCapabilities::static_default);
     let key = CollectionPlanCacheKey {
         activation_generation: ActivationGeneration::initial(),
-        session_generation: SessionGeneration::from_raw(generation.session_epoch)
+        session_generation: SessionGeneration::from_raw(generation.session_epoch.get())
             .unwrap_or_else(SessionGeneration::initial),
         capabilities: caps,
         concurrency_profile: 1,

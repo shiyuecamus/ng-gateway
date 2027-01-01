@@ -9,10 +9,8 @@ use super::{fingerprint::configuration_fingerprint, JsonLimits};
 use crate::control_operation::ControlError;
 use fixture::{without_boot, Fixture, TestResult, CHECKSUM};
 use ng_gateway_domain::{domain::control::ControlCapacity, settings::ControlSettings};
-use ng_gateway_runtime::{
-    admission::{ByteBudget, ByteLease},
-    allocation::BackingOwner,
-};
+use ng_gateway_models::identity::RouteConfigurationFingerprint;
+use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::sdk::SDK_BOOT_CONTRACT;
 use sea_orm::TransactionTrait;
 use sha2::{Digest, Sha256};
@@ -47,10 +45,16 @@ async fn oversized_boot_contract_is_rejected_before_malformed_configuration_deco
         .ok_or("fixture limit overflow")?;
     fixture.project(&"x".repeat(64), channel, device).await?;
     let transaction = fixture.db.begin().await?;
-    let error = configuration_fingerprint(&transaction, 1, 7, &limits(bound), &receiving)
-        .await
-        .err()
-        .ok_or("oversize boot metadata passed")?;
+    let error = configuration_fingerprint(
+        &transaction,
+        1.try_into()?,
+        7.try_into()?,
+        &limits(bound),
+        &receiving,
+    )
+    .await
+    .err()
+    .ok_or("oversize boot metadata passed")?;
     budget_error(&error);
     drop(error);
     transaction.rollback().await?;
@@ -58,10 +62,16 @@ async fn oversized_boot_contract_is_rejected_before_malformed_configuration_deco
     // the boot identity is restored, proving the original precheck wins first.
     fixture.project(SDK_BOOT_CONTRACT, channel, device).await?;
     let transaction = fixture.db.begin().await?;
-    let error = configuration_fingerprint(&transaction, 1, 7, &limits(bound), &receiving)
-        .await
-        .err()
-        .ok_or("malformed configuration accepted")?;
+    let error = configuration_fingerprint(
+        &transaction,
+        1.try_into()?,
+        7.try_into()?,
+        &limits(bound),
+        &receiving,
+    )
+    .await
+    .err()
+    .ok_or("malformed configuration accepted")?;
     assert!(matches!(error, ControlError::Encoding(_)));
     drop(error);
     transaction.rollback().await?;
@@ -85,10 +95,16 @@ async fn boot_contract_precheck_uses_utf8_bytes_and_keeps_inclusive_threshold() 
     // A character-count implementation would allow these two insufficient byte limits.
     for bound in [base + u64::try_from(boot.chars().count())?, boundary - 1] {
         let transaction = fixture.db.begin().await?;
-        let error = configuration_fingerprint(&transaction, 1, 7, &limits(bound), &receiving)
-            .await
-            .err()
-            .ok_or("UTF-8 byte limit was bypassed")?;
+        let error = configuration_fingerprint(
+            &transaction,
+            1.try_into()?,
+            7.try_into()?,
+            &limits(bound),
+            &receiving,
+        )
+        .await
+        .err()
+        .ok_or("UTF-8 byte limit was bypassed")?;
         budget_error(&error);
         drop(error);
         transaction.rollback().await?;
@@ -97,10 +113,16 @@ async fn boot_contract_precheck_uses_utf8_bytes_and_keeps_inclusive_threshold() 
     // unsupported boot token then fails only its normal identity validation.
     for bound in [boundary, boundary + 1] {
         let transaction = fixture.db.begin().await?;
-        let error = configuration_fingerprint(&transaction, 1, 7, &limits(bound), &receiving)
-            .await
-            .err()
-            .ok_or("invalid boot identity accepted")?;
+        let error = configuration_fingerprint(
+            &transaction,
+            1.try_into()?,
+            7.try_into()?,
+            &limits(bound),
+            &receiving,
+        )
+        .await
+        .err()
+        .ok_or("invalid boot identity accepted")?;
         boot_validation_error(&error);
         drop(error);
         transaction.rollback().await?;
@@ -136,7 +158,15 @@ async fn ordinary_canonical_fingerprint_is_stable_in_connection_and_transaction(
     );
     let transaction = fixture.db.begin().await?;
     assert_eq!(
-        *configuration_fingerprint(&transaction, 1, 7, &limits, &receiving).await?,
+        configuration_fingerprint(
+            &transaction,
+            1.try_into()?,
+            7.try_into()?,
+            &limits,
+            &receiving
+        )
+        .await?
+        .to_string(),
         expected
     );
     assert_eq!(
@@ -153,7 +183,15 @@ async fn ordinary_canonical_fingerprint_is_stable_in_connection_and_transaction(
         .await?;
     let transaction = fixture.db.begin().await?;
     assert_eq!(
-        *configuration_fingerprint(&transaction, 1, 7, &limits, &receiving).await?,
+        configuration_fingerprint(
+            &transaction,
+            1.try_into()?,
+            7.try_into()?,
+            &limits,
+            &receiving
+        )
+        .await?
+        .to_string(),
         expected
     );
     transaction.rollback().await?;
@@ -187,10 +225,10 @@ impl ErrorCase {
 fn equivalent(
     label: &str,
     expected: Result<String, ControlError>,
-    actual: Result<BackingOwner<String, ByteLease>, ControlError>,
+    actual: Result<RouteConfigurationFingerprint, ControlError>,
 ) {
     match (expected, actual) {
-        (Ok(expected), Ok(actual)) => assert_eq!(*actual, expected, "{label}"),
+        (Ok(expected), Ok(actual)) => assert_eq!(actual.to_string(), expected, "{label}"),
         (Err(expected), Err(actual)) => {
             assert_eq!(
                 discriminant(&actual),
@@ -335,8 +373,14 @@ async fn fingerprint_preserves_native_eight_field_and_sequential_first_errors() 
         let receiving = fixture.receiving()?;
         let transaction = fixture.db.begin().await?;
         let expected = baseline::fingerprint(&transaction, 1, 7, &limits(16 * 1024)).await;
-        let actual =
-            configuration_fingerprint(&transaction, 1, 7, &limits(16 * 1024), &receiving).await;
+        let actual = configuration_fingerprint(
+            &transaction,
+            1.try_into()?,
+            7.try_into()?,
+            &limits(16 * 1024),
+            &receiving,
+        )
+        .await;
         equivalent(case.label, expected, actual);
         transaction.rollback().await?;
         drop(receiving);
@@ -357,7 +401,14 @@ async fn fingerprint_preserves_native_eight_field_and_sequential_first_errors() 
         equivalent(
             "canonical policy",
             expected,
-            configuration_fingerprint(&transaction, 1, 7, &limit, &receiving).await,
+            configuration_fingerprint(
+                &transaction,
+                1.try_into()?,
+                7.try_into()?,
+                &limit,
+                &receiving,
+            )
+            .await,
         );
         transaction.rollback().await?;
         drop(receiving);
@@ -383,17 +434,33 @@ async fn fingerprint_original_receipt_refuses_recovers_and_retains_hex_and_error
         .original
         .reserve(available)
         .ok_or("fixture pressure reservation")?;
-    let rejected = configuration_fingerprint(&transaction, 1, 7, &limits(4096), &receiving).await;
+    let rejected = configuration_fingerprint(
+        &transaction,
+        1.try_into()?,
+        7.try_into()?,
+        &limits(4096),
+        &receiving,
+    )
+    .await;
     assert!(matches!(rejected, Err(ControlError::ReceivingCapacity)));
     assert_eq!(receiving.bytes(), before);
     drop(pressure);
     // The same transaction and original receipt recover; there is no new domain.
-    let digest = configuration_fingerprint(&transaction, 1, 7, &limits(4096), &receiving).await?;
-    assert_eq!(digest.len(), 64);
-    assert!(digest
+    let digest = configuration_fingerprint(
+        &transaction,
+        1.try_into()?,
+        7.try_into()?,
+        &limits(4096),
+        &receiving,
+    )
+    .await?;
+    assert_eq!(size_of_val(&digest), 32);
+    let rendered = digest.to_string();
+    assert_eq!(rendered.len(), 64);
+    assert!(rendered
         .bytes()
         .all(|value| value.is_ascii_digit() || (b'a'..=b'f').contains(&value)));
-    assert!(digest.retained().bytes() >= digest.capacity());
+    assert_eq!(digest, rendered.parse()?);
     assert_eq!(receiving.bytes(), before);
     transaction.rollback().await?;
     let alias = receiving.clone();
@@ -402,19 +469,25 @@ async fn fingerprint_original_receipt_refuses_recovers_and_retains_hex_and_error
     drop(alias);
     assert!(last.is_admitted_by(&fixture.original));
     assert_eq!(last.bytes(), before);
-    assert!(fixture.original.used_bytes() >= baseline + digest.capacity());
+    assert!(fixture.original.used_bytes() > baseline);
     drop(last);
-    assert!(fixture.original.used_bytes() >= baseline + digest.capacity());
-    drop(digest);
+    // The fixed digest is still usable after every receiving allocation retires.
+    assert_eq!(digest.to_string(), rendered);
     assert_eq!(fixture.original.used_bytes(), baseline);
 
     fixture.project("unsupported-boot", "{}", "{}").await?;
     let receiving = fixture.receiving()?;
     let transaction = fixture.db.begin().await?;
-    let error = configuration_fingerprint(&transaction, 1, 7, &limits(4096), &receiving)
-        .await
-        .err()
-        .ok_or("invalid boot metadata accepted")?;
+    let error = configuration_fingerprint(
+        &transaction,
+        1.try_into()?,
+        7.try_into()?,
+        &limits(4096),
+        &receiving,
+    )
+    .await
+    .err()
+    .ok_or("invalid boot metadata accepted")?;
     boot_validation_error(&error);
     let capacity = match &error {
         ControlError::InvalidInput(text) => text.capacity(),

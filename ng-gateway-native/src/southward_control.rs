@@ -5,7 +5,10 @@ use crate::{
     plugin_identity::resident::ResidentImage,
 };
 use ng_gateway_models::{
-    control::binding::{ControlBinding, PhysicalAuthorityId},
+    control::{
+        binding::{ControlBinding, PhysicalAuthorityId},
+        method::MethodInput,
+    },
     value::NGValue,
 };
 use ng_gateway_runtime::{
@@ -46,7 +49,7 @@ pub enum ControlInvocation<'a> {
     /// One native method with typed values in signature order.
     Method {
         action: &'a NativeObject,
-        arguments: &'a [ng_gateway_models::control::method::MethodInput],
+        arguments: &'a [MethodInput],
     },
     Point {
         point: &'a NativeObject,

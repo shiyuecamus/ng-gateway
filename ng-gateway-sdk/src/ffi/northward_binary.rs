@@ -1,7 +1,7 @@
-//! Pure-safe, fixed-stride, zero-materialization canonical binary framing for ABI v4 (D2).
+//! Pure-safe, fixed-stride, zero-materialization canonical binary framing for ABI v5 (D2).
 //!
-//! Layout (`NGB3` v2):
-//! - Fixed header (`6` bytes prefix + `20` or `48` bytes variant header)
+//! Layout (`NGB3` v3):
+//! - Fixed header (`6` bytes prefix + `20` or `56` bytes variant header)
 //! - Fixed-stride `SampleRecord` table (`80` bytes per sample) enabling O(1) random access
 //! - Fixed-stride `EvidenceRecord` table (`96` bytes per cold evidence record)
 //! - Shared contiguous UTF-8 / binary / metadata blob section addressed by `(offset, len)`
@@ -15,7 +15,7 @@ use crate::{
     delivery_view::{
         BorrowedAttributes, BorrowedDeviceLifecycle, BorrowedMetadata, BorrowedPointSample,
         BorrowedRawQuality, BorrowedSampleOrigin, BorrowedSourceQuality, BorrowedTelemetry,
-        BorrowedTimeQuality, BorrowedValue, DeliveryView, SampleSliceView,
+        BorrowedTimeQuality, BorrowedValue, DeliveryView, SampleSliceView, SampleSource,
     },
     northward::{
         model::{AlarmData, ClientRpcResponse, WritePointResponse},
@@ -24,6 +24,7 @@ use crate::{
 };
 use chrono::{DateTime, Utc};
 use ng_gateway_models::{
+    generation::{ConfigEpoch, SessionEpoch},
     key::SnapshotScope,
     sample::{
         time::{ProtocolTimeKind, ProtocolTimestamp, SourceTimeStatus},
@@ -34,13 +35,14 @@ use ng_gateway_models::{
 };
 use serde::{de::IgnoredAny, Serialize};
 use std::{
+    error::Error as StdError,
     fmt::{Display, Formatter, Result as FmtResult},
     io::{Error as IoError, Result as StdResult, Write},
     str,
 };
 
 const MAGIC: [u8; 4] = *b"NGB3";
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 
 const TAG_DEVICE_CONNECTED: u8 = 1;
 const TAG_DEVICE_DISCONNECTED: u8 = 2;
@@ -52,7 +54,7 @@ const TAG_WRITE_POINT_RESPONSE: u8 = 7;
 
 const PREFIX_LEN: usize = 6;
 const LIFECYCLE_HEADER_LEN: usize = PREFIX_LEN + 20;
-const DATA_HEADER_LEN: usize = PREFIX_LEN + 48;
+const DATA_HEADER_LEN: usize = PREFIX_LEN + 56;
 const JSON_HEADER_LEN: usize = PREFIX_LEN + 4;
 
 /// Fixed byte stride of one encoded sample record.
@@ -89,7 +91,7 @@ const ORIGIN_MASK_ALL: u8 = ORIGIN_HAS_SOURCE_ID
 
 const TAG_ABSENT: u8 = 0xFF;
 
-/// Failure returned while encoding, validating, or reading an ABI v4 binary delivery frame.
+/// Failure returned while encoding, validating, or reading an ABI v5 binary delivery frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BinaryFrameError {
     /// Output exceeded the caller's configured byte ceiling.
@@ -101,6 +103,8 @@ pub enum BinaryFrameError {
     /// Nested JSON metadata or control receipt failed serialization or parsing.
     NestedJson(String),
 }
+
+impl StdError for BinaryFrameError {}
 
 impl Display for BinaryFrameError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
@@ -120,7 +124,7 @@ impl Display for BinaryFrameError {
     }
 }
 
-/// Top-level payload kind carried by an `NGB3` v2 binary frame.
+/// Top-level payload kind carried by an `NGB3` v3 binary frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameKind {
     /// Device connected lifecycle frame (zero-materialization borrowed view).
@@ -187,6 +191,8 @@ pub struct FrameLayout {
     name_len: u32,
     type_or_meta_off: u32,
     type_or_meta_len: u32,
+    channel_len: u32,
+    device_type_len: u32,
     client_or_total_count: usize,
     shared_count: usize,
     server_count: usize,
@@ -197,7 +203,7 @@ pub struct FrameLayout {
     blob_len: usize,
 }
 
-/// Immutable, single-allocation validated ABI v4 delivery frame backing zero-copy [`DeliveryView`]s.
+/// Immutable, single-allocation validated ABI v5 delivery frame backing zero-copy [`DeliveryView`]s.
 #[derive(Clone, Debug)]
 pub struct ValidatedBinaryFrame {
     bytes: Box<[u8]>,
@@ -241,6 +247,7 @@ impl ValidatedBinaryFrame {
                 device_id: layout.device_id,
                 device_name: self.blob_str(layout.name_off, layout.name_len),
                 timestamp: layout.timestamp,
+                source: self.sample_source(),
                 values: SampleSliceView::Frame {
                     frame: self,
                     start: 0,
@@ -262,6 +269,7 @@ impl ValidatedBinaryFrame {
                     device_id: layout.device_id,
                     device_name: self.blob_str(layout.name_off, layout.name_len),
                     timestamp: layout.timestamp,
+                    source: self.sample_source(),
                     client_attributes: SampleSliceView::Frame {
                         frame: self,
                         start: 0,
@@ -358,6 +366,17 @@ impl ValidatedBinaryFrame {
             state_changed_at,
             origin: evidence.origin,
             update_kind: flags.update_kind(),
+        })
+    }
+
+    fn sample_source(&self) -> Option<SampleSource<'_>> {
+        let h = &self.layout;
+        if h.channel_len == 0 && h.device_type_len == 0 {
+            return None;
+        }
+        Some(SampleSource {
+            channel_name: self.blob_str(h.name_len, h.channel_len),
+            device_type: self.blob_str(h.name_len + h.channel_len, h.device_type_len),
         })
     }
 
@@ -481,12 +500,12 @@ impl ValidatedBinaryFrame {
                 None
             };
             let config_epoch = if origin_mask & ORIGIN_HAS_CONFIG_EPOCH != 0 {
-                Some(read_u64_at(rec, 68)?)
+                Some(ConfigEpoch::from_raw(read_u64_at(rec, 68)?)?)
             } else {
                 None
             };
             let session_epoch = if origin_mask & ORIGIN_HAS_SESSION_EPOCH != 0 {
-                Some(read_u64_at(rec, 76)?)
+                Some(SessionEpoch::from_raw(read_u64_at(rec, 76)?)?)
             } else {
                 None
             };
@@ -521,7 +540,7 @@ struct BorrowedEvidence<'a> {
     origin: BorrowedSampleOrigin<'a>,
 }
 
-/// Validate a hot-path `NGB3` v2 binary frame in-place with **zero heap allocations**.
+/// Validate a hot-path `NGB3` v3 binary frame in-place with **zero heap allocations**.
 pub fn validate_slice(input: &[u8]) -> Result<FrameLayout, BinaryFrameError> {
     let kind = peek_kind(input)?;
     match kind {
@@ -545,6 +564,8 @@ pub fn validate_slice(input: &[u8]) -> Result<FrameLayout, BinaryFrameError> {
                 name_len,
                 type_or_meta_off: type_off,
                 type_or_meta_len: type_len,
+                channel_len: 0,
+                device_type_len: 0,
                 client_or_total_count: 0,
                 shared_count: 0,
                 server_count: 0,
@@ -589,6 +610,8 @@ pub fn validate_slice(input: &[u8]) -> Result<FrameLayout, BinaryFrameError> {
                     shared_count: 0,
                     server_count: 0,
                     evidence_count,
+                    channel_len: read_u32_at(input, 54).ok_or(BinaryFrameError::Truncated)?,
+                    device_type_len: read_u32_at(input, 58).ok_or(BinaryFrameError::Truncated)?,
                     sample_table_offset: DATA_HEADER_LEN,
                     evidence_table_offset: 0,
                     blob_offset: 0,
@@ -642,6 +665,8 @@ pub fn validate_slice(input: &[u8]) -> Result<FrameLayout, BinaryFrameError> {
                     shared_count,
                     server_count,
                     evidence_count,
+                    channel_len: read_u32_at(input, 54).ok_or(BinaryFrameError::Truncated)?,
+                    device_type_len: read_u32_at(input, 58).ok_or(BinaryFrameError::Truncated)?,
                     sample_table_offset: DATA_HEADER_LEN,
                     evidence_table_offset: 0,
                     blob_offset: 0,
@@ -692,7 +717,18 @@ fn validate_sections(
     layout.blob_offset = blob_offset;
 
     let blob = &input[blob_offset..blob_offset + layout.blob_len];
+    if layout.name_off != 0 {
+        return Err(BinaryFrameError::InvalidFormat(
+            "noncanonical device identity offset",
+        ));
+    }
     validate_utf8_span(blob, layout.name_off, layout.name_len)?;
+    let device_type_offset = layout
+        .name_len
+        .checked_add(layout.channel_len)
+        .ok_or(BinaryFrameError::Truncated)?;
+    validate_utf8_span(blob, layout.name_len, layout.channel_len)?;
+    validate_utf8_span(blob, device_type_offset, layout.device_type_len)?;
 
     // Validate every cold evidence record once.
     for ev_idx in 0..layout.evidence_count {
@@ -887,24 +923,10 @@ fn validate_sample_record(
     Ok(())
 }
 
-/// Decode one control-reply or alarm `NGB3` v2 binary frame (`Alarm`/`RpcResponse`/`WritePointResponse`).
+/// Decode one control-reply or alarm `NGB3` v3 binary frame (`Alarm`/`RpcResponse`/`WritePointResponse`).
 pub fn decode_control_or_alarm(input: &[u8]) -> Result<NorthwardData, BinaryFrameError> {
     let kind = peek_kind(input)?;
-    if input.len() < JSON_HEADER_LEN {
-        return Err(BinaryFrameError::Truncated);
-    }
-    let json_len = read_u32_at(input, 6).ok_or(BinaryFrameError::Truncated)? as usize;
-    let end = JSON_HEADER_LEN
-        .checked_add(json_len)
-        .ok_or(BinaryFrameError::Truncated)?;
-    if end != input.len() {
-        return Err(if end > input.len() {
-            BinaryFrameError::Truncated
-        } else {
-            BinaryFrameError::InvalidFormat("trailing bytes after control frame")
-        });
-    }
-    let slice = &input[JSON_HEADER_LEN..end];
+    let slice = control_body(input)?;
     match kind {
         FrameKind::Alarm => serde_json::from_slice::<AlarmData>(slice)
             .map(NorthwardData::Alarm)
@@ -921,7 +943,31 @@ pub fn decode_control_or_alarm(input: &[u8]) -> Result<NorthwardData, BinaryFram
     }
 }
 
-/// Decode any `NGB3` v2 binary frame into owned [`NorthwardData`] (tests/diagnostics only).
+/// Borrow exactly the nested JSON body for pre-decode storage admission.
+pub fn control_body(input: &[u8]) -> Result<&[u8], BinaryFrameError> {
+    if peek_kind(input)?.is_borrowed_hot_path() {
+        return Err(BinaryFrameError::InvalidFormat(
+            "expected control or alarm frame",
+        ));
+    }
+    if input.len() < JSON_HEADER_LEN {
+        return Err(BinaryFrameError::Truncated);
+    }
+    let json_len = read_u32_at(input, 6).ok_or(BinaryFrameError::Truncated)? as usize;
+    let end = JSON_HEADER_LEN
+        .checked_add(json_len)
+        .ok_or(BinaryFrameError::Truncated)?;
+    if end != input.len() {
+        return Err(if end > input.len() {
+            BinaryFrameError::Truncated
+        } else {
+            BinaryFrameError::InvalidFormat("trailing bytes after control frame")
+        });
+    }
+    Ok(&input[JSON_HEADER_LEN..end])
+}
+
+/// Decode any `NGB3` v3 binary frame into owned [`NorthwardData`] (tests/diagnostics only).
 pub fn decode_owned(input: &[u8]) -> Result<NorthwardData, BinaryFrameError> {
     let kind = peek_kind(input)?;
     if kind.is_borrowed_hot_path() {
@@ -935,7 +981,44 @@ pub fn decode_owned(input: &[u8]) -> Result<NorthwardData, BinaryFrameError> {
     }
 }
 
-/// Measure exact encoded `NGB3` v2 binary frame byte length without allocating an output vector.
+/// The immutable source precedes the sample blob. Both lengths count
+/// UTF-8 bytes and are covered by the same frame limit as the samples.
+fn source_len(name: &str, source: Option<SampleSource<'_>>) -> Result<usize, BinaryFrameError> {
+    let Some(source) = source else {
+        return Ok(name.len());
+    };
+    name.len()
+        .checked_add(source.channel_name.len())
+        .and_then(|n| n.checked_add(source.device_type.len()))
+        .ok_or(BinaryFrameError::LimitExceeded)
+}
+fn write_source(
+    head: &mut [u8],
+    blob: &mut [u8],
+    name: &str,
+    source: Option<SampleSource<'_>>,
+) -> Result<usize, BinaryFrameError> {
+    let (channel, device_type) = source.map_or(("", ""), |s| (s.channel_name, s.device_type));
+    write_u32_at(
+        head,
+        54,
+        u32::try_from(channel.len()).map_err(|_| BinaryFrameError::LimitExceeded)?,
+    );
+    write_u32_at(
+        head,
+        58,
+        u32::try_from(device_type.len()).map_err(|_| BinaryFrameError::LimitExceeded)?,
+    );
+    let mut cursor = 0;
+    for text in [name, channel, device_type] {
+        let end = cursor + text.len();
+        blob[cursor..end].copy_from_slice(text.as_bytes());
+        cursor = end;
+    }
+    Ok(cursor)
+}
+
+/// Measure exact encoded `NGB3` v3 binary frame byte length without allocating an output vector.
 pub fn encoded_len(view: DeliveryView<'_>, limit: usize) -> Result<usize, BinaryFrameError> {
     let total = match view {
         DeliveryView::DeviceConnected(d) | DeliveryView::DeviceDisconnected(d) => {
@@ -945,7 +1028,7 @@ pub fn encoded_len(view: DeliveryView<'_>, limit: usize) -> Result<usize, Binary
                 .ok_or(BinaryFrameError::LimitExceeded)?
         }
         DeliveryView::Telemetry(t) => {
-            let mut blob_len = t.device_name.len();
+            let mut blob_len = source_len(t.device_name, t.source)?;
             let mut evidence_count = 0usize;
             for sample in t.values.iter() {
                 add_sample_blob_sizes(&sample, &mut blob_len, &mut evidence_count, limit)?;
@@ -959,7 +1042,7 @@ pub fn encoded_len(view: DeliveryView<'_>, limit: usize) -> Result<usize, Binary
             compute_data_frame_len(t.values.len(), evidence_count, blob_len)?
         }
         DeliveryView::Attributes(a) => {
-            let mut blob_len = a.device_name.len();
+            let mut blob_len = source_len(a.device_name, a.source)?;
             let mut evidence_count = 0usize;
             let total_samples = a
                 .client_attributes
@@ -1025,7 +1108,7 @@ pub fn encode_into(
             output.extend_from_slice(d.device_type.as_bytes());
         }
         DeliveryView::Telemetry(t) => {
-            let mut blob_len = t.device_name.len();
+            let mut blob_len = source_len(t.device_name, t.source)?;
             let mut evidence_count = 0usize;
             for sample in t.values.iter() {
                 add_sample_blob_sizes(&sample, &mut blob_len, &mut evidence_count, limit)?;
@@ -1076,8 +1159,7 @@ pub fn encode_into(
             let blob_base = evidence_base + evidence_count * EVIDENCE_RECORD_STRIDE;
 
             let (tables_and_hdr, blob) = buf.split_at_mut(blob_base);
-            blob[0..t.device_name.len()].copy_from_slice(t.device_name.as_bytes());
-            let mut blob_cursor = t.device_name.len();
+            let mut blob_cursor = write_source(tables_and_hdr, blob, t.device_name, t.source)?;
             let mut ev_cursor = 0usize;
 
             for (idx, sample) in t.values.iter().enumerate() {
@@ -1097,7 +1179,7 @@ pub fn encode_into(
             }
         }
         DeliveryView::Attributes(a) => {
-            let mut blob_len = a.device_name.len();
+            let mut blob_len = source_len(a.device_name, a.source)?;
             let mut evidence_count = 0usize;
             let total_samples = a
                 .client_attributes
@@ -1145,8 +1227,7 @@ pub fn encode_into(
             let blob_base = evidence_base + evidence_count * EVIDENCE_RECORD_STRIDE;
 
             let (tables_and_hdr, blob) = buf.split_at_mut(blob_base);
-            blob[0..a.device_name.len()].copy_from_slice(a.device_name.as_bytes());
-            let mut blob_cursor = a.device_name.len();
+            let mut blob_cursor = write_source(tables_and_hdr, blob, a.device_name, a.source)?;
             let mut ev_cursor = 0usize;
 
             for (idx, sample) in a.iter_all().enumerate() {
@@ -1435,11 +1516,11 @@ fn write_sample_and_evidence(
             }
             if let Some(epoch) = sample.origin.config_epoch {
                 origin_mask |= ORIGIN_HAS_CONFIG_EPOCH;
-                write_u64_at(ev, 68, epoch);
+                write_u64_at(ev, 68, epoch.get());
             }
             if let Some(epoch) = sample.origin.session_epoch {
                 origin_mask |= ORIGIN_HAS_SESSION_EPOCH;
-                write_u64_at(ev, 76, epoch);
+                write_u64_at(ev, 76, epoch.get());
             }
             if let Some(epoch) = sample.origin.source_epoch {
                 origin_mask |= ORIGIN_HAS_SOURCE_EPOCH;
@@ -1813,12 +1894,13 @@ fn pack_flags_u16(flags: SlotStateFlags) -> u16 {
     let u = match flags.update_kind() {
         SampleUpdateKind::Observation => 0u16,
         SampleUpdateKind::Freshness => 1,
+        SampleUpdateKind::SourceGap => 2,
     };
     v | (f << 2) | (t << 4) | (s << 7) | (u << 9)
 }
 
 fn unpack_flags_u16(raw: u16) -> Result<SlotStateFlags, BinaryFrameError> {
-    if raw & !0x03FF != 0 {
+    if raw & !0x07FF != 0 {
         return Err(BinaryFrameError::InvalidFormat("reserved slot flags set"));
     }
     let validity = match raw & 0b11 {
@@ -1855,9 +1937,10 @@ fn unpack_flags_u16(raw: u16) -> Result<SlotStateFlags, BinaryFrameError> {
         2 => Some(true),
         _ => return Err(BinaryFrameError::InvalidFormat("invalid source test bits")),
     };
-    let update_kind = match (raw >> 9) & 0b1 {
+    let update_kind = match (raw >> 9) & 0b11 {
         0 => SampleUpdateKind::Observation,
         1 => SampleUpdateKind::Freshness,
+        2 if freshness == Freshness::Stale => SampleUpdateKind::SourceGap,
         _ => return Err(BinaryFrameError::InvalidFormat("invalid update kind")),
     };
     Ok(SlotStateFlags::pack(
@@ -1875,11 +1958,12 @@ fn unpack_flags_u16(raw: u16) -> Result<SlotStateFlags, BinaryFrameError> {
 mod tests {
     use super::{decode_owned, encode_into, encoded_len, validate_slice, ValidatedBinaryFrame};
     use crate::{
-        delivery_view::{BorrowedValue, DeliveryView},
+        delivery_view::{BorrowedValue, DeliveryView, SampleSource},
         northward::{model::TelemetryData, NorthwardData},
     };
     use chrono::Utc;
     use ng_gateway_models::{
+        generation::{ConfigEpoch, SessionEpoch},
         sample::{
             time::{ProtocolTimeKind, ProtocolTimestamp, SourceTimeStatus},
             Freshness, PointSample, QualityValidity, RawQuality, RetainedBacking, SampleOrigin,
@@ -1887,7 +1971,55 @@ mod tests {
         },
         value::{binary::BinaryValue, data_type::DataType, NGValue},
     };
-    use std::{collections::HashMap, sync::Arc, time::Instant};
+    use std::{collections::HashMap, error::Error as StdError, sync::Arc, time::Instant};
+
+    #[test]
+    fn frozen_route_identity_crosses_the_native_boundary_without_changing_measurements(
+    ) -> Result<(), Box<dyn StdError>> {
+        let event = NorthwardData::Telemetry(TelemetryData::new(
+            7,
+            "meter",
+            vec![PointSample::observed(
+                19,
+                Arc::from("P"),
+                NGValue::Boolean(true),
+                Utc::now(),
+            )],
+        ));
+        let DeliveryView::Telemetry(mut data) = DeliveryView::from_data(&event) else {
+            return Err("telemetry expected".into());
+        };
+        let empty = encoded_len(DeliveryView::Telemetry(data), 8192)?;
+        let origin = SampleSource {
+            channel_name: "机架-7",
+            device_type: "仪表",
+        };
+        data.source = Some(origin);
+        let view = DeliveryView::Telemetry(data);
+        let length = empty + "机架-7仪表".len();
+        assert_eq!(encoded_len(view, length)?, length);
+        assert!(encoded_len(view, length - 1).is_err());
+        let mut bytes = Vec::new();
+        encode_into(view, length, &mut bytes)?;
+        assert_eq!(bytes.len(), length);
+        assert_eq!(&bytes[..6], b"NGB3\x03\x03");
+        assert_eq!(&bytes[54..62], &[8, 0, 0, 0, 6, 0, 0, 0]);
+        let frame = ValidatedBinaryFrame::parse(bytes.clone().into_boxed_slice())?;
+        let DeliveryView::Telemetry(observed) = frame.view() else {
+            return Err("missing samples".into());
+        };
+        assert_eq!(observed.source, Some(origin));
+        assert_eq!(observed.values.get(0).ok_or("missing sample")?.point_id, 19);
+        assert_eq!(serde_json::to_vec(&observed)?, serde_json::to_vec(&data)?);
+        bytes[4] = 2;
+        assert!(validate_slice(&bytes).is_err());
+        bytes[4] = 3;
+        bytes[54] = 1;
+        assert!(validate_slice(&bytes).is_err());
+        bytes[54..58].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(validate_slice(&bytes).is_err());
+        Ok(())
+    }
 
     #[test]
     fn borrowed_view_and_owned_serialize_byte_for_byte_identically() {
@@ -1933,8 +2065,8 @@ mod tests {
                 state_changed_at: now,
                 origin: SampleOrigin {
                     source_id: Some(Arc::from("rcb-1")),
-                    config_epoch: Some(7),
-                    session_epoch: Some(0),
+                    config_epoch: ConfigEpoch::from_raw(7),
+                    session_epoch: SessionEpoch::from_raw(1),
                     source_epoch: Some(u64::MAX),
                 },
                 update_kind: SampleUpdateKind::Observation,
@@ -2010,7 +2142,13 @@ mod tests {
         let NorthwardData::Telemetry(decoded_t) = decoded else {
             panic!("expected telemetry");
         };
-        assert_eq!(decoded_t.values[0].origin.session_epoch, Some(0));
+        assert_eq!(
+            decoded_t.values[0]
+                .origin
+                .session_epoch
+                .map(SessionEpoch::get),
+            Some(1)
+        );
         assert_eq!(decoded_t.values[0].origin.source_epoch, Some(u64::MAX));
     }
 

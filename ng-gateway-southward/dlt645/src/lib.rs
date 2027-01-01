@@ -5,6 +5,7 @@
 // `ng-gateway` project. It follows the same dynamic loading and
 // metadata conventions as other built-in southward drivers (e.g. Modbus, S7, MC).
 
+mod bindings;
 mod bus;
 pub mod connector;
 mod control;

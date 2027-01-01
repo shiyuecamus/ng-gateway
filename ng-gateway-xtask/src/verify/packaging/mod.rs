@@ -3,7 +3,7 @@ use self::payload::Payload;
 use super::{
     abi::digest,
     ci::{self, Toolchain},
-    evidence::{read_json, valid_hash, Fingerprint},
+    evidence::{read_json, valid_hash, Fingerprint, Transcript},
     execution::{self, storage::Scratch, CommandSpec, RunContext},
     receipts,
 };
@@ -13,6 +13,7 @@ use crate::{
     workspace_root,
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
+use linux::GuestWorker;
 use ng_gateway_ui_artifact::{UiArtifactStore, UiBuildLimits};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -27,6 +28,13 @@ use std::{
 mod homebrew;
 mod linux;
 mod payload;
+
+/// Platform reports bind embedded schema observations to the actual Gateway binary.
+const REPORT_VERSION: u32 = 2;
+// The aggregate owns the product commitment. Per-platform reports retain
+// their own validation evidence and can only enter through the full replay.
+const MATRIX_VERSION: u32 = 3;
+
 #[cfg(test)]
 #[path = "../../../tests/unit/platform_delivery.rs"]
 mod tests;
@@ -49,6 +57,24 @@ struct Package {
     bytes: u64,
     payload: Payload,
     validation: Value,
+}
+
+impl Package {
+    /// The validated manifest binds the SDK ID and each executable. Separate
+    /// the actual delivered bytes from validation results and execution times.
+    fn product(&self, target: Target, ui: &str) -> AnyhowResult<String> {
+        Transcript::compact(&(
+            "installed-product-v1",
+            target.triple(),
+            self.format,
+            &self.filename,
+            self.bytes,
+            &self.sha256,
+            ui,
+            &self.payload.build_manifest,
+            &self.payload.files,
+        ))
+    }
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -77,8 +103,6 @@ fn packager(root: &Path, work: &Path) -> AnyhowResult<CommandSpec> {
         "RUSTUP_TOOLCHAIN",
         "CARGO_NET_OFFLINE",
         "NFPM_SOURCE_ARCHIVE",
-        "XSD_VALIDATOR_SOURCE_ARCHIVE",
-        "XSD_VALIDATOR_CMAKE_TOOLCHAIN",
         "PROTOC",
         "PKG_CONFIG_PATH",
         "SDKROOT",
@@ -175,6 +199,8 @@ enum Boot {
 #[serde(deny_unknown_fields)]
 struct Session<'a> {
     role: Boot,
+    #[serde(borrow)]
+    container: Option<Fingerprint<'a>>,
     ready: u16,
     exit_code: i32,
     database: [u64; 2],
@@ -194,6 +220,7 @@ struct Startup<'a> {
     #[serde(borrow)]
     peer_sha256: Option<Fingerprint<'a>>,
     binary_version: &'a str,
+    guest_worker: Option<GuestWorker>,
 }
 
 fn check_startup(
@@ -201,6 +228,7 @@ fn check_startup(
     index: &str,
     version: &GatewayVersion,
     kind: Artifact,
+    host_sha256: &str,
 ) -> AnyhowResult<()> {
     let observed = Startup::deserialize(value).context("Missing private startup evidence")?;
     ensure!(
@@ -208,6 +236,11 @@ fn check_startup(
             && observed.peer_sha256.is_some() == (kind == Artifact::Homebrew),
         "Different installed Gateway --version or startup peer"
     );
+    match (kind, &observed.guest_worker) {
+        (Artifact::Homebrew, None) => {}
+        (_, Some(worker)) => worker.verify(kind, host_sha256)?,
+        _ => anyhow::bail!("Missing guest IEC execution"),
+    }
     for (session, role) in observed
         .sessions
         .iter()
@@ -215,6 +248,11 @@ fn check_startup(
     {
         ensure!(
             session.role == role
+                && session.container.map(<&str>::from)
+                    == observed
+                        .guest_worker
+                        .as_ref()
+                        .map(|worker| worker.container.as_str())
                 && session.ready == 200
                 && session.exit_code == 0
                 && <&str>::from(session.index_sha256) == index
@@ -235,7 +273,7 @@ impl Report {
     fn verify(&self, root: &Path, identity: &Value, target: Target) -> AnyhowResult<()> {
         same_checkout(identity, &self.identity, target)?;
         ensure!(
-            self.schema_version == 1
+            self.schema_version == REPORT_VERSION
                 && self.target == target
                 && self.gateway_version == GatewayVersion::declared(root)?
                 && self.uname == host_name(target)
@@ -248,6 +286,7 @@ impl Report {
         );
         let mut remaining = filenames(target, &self.gateway_version);
         let mut hashes = BTreeSet::new();
+        let mut guests = BTreeSet::new();
         let mut shared: Option<&Payload> = None;
         for package in &self.packages {
             ensure!(
@@ -266,7 +305,22 @@ impl Report {
                 &self.ui_index_sha256,
                 &self.gateway_version,
                 package.format,
+                &package
+                    .payload
+                    .files
+                    .get(payload::BOOT)
+                    .context("Missing installed host")?
+                    .sha256,
             )?;
+            if target.linux() {
+                let id = proof["startup"]["guest_worker"]["container"]
+                    .as_str()
+                    .context("Missing packaging container")?;
+                ensure!(
+                    guests.insert(id),
+                    "Reused guest across distinct installed formats"
+                );
+            }
             match package.format {
                 Artifact::Homebrew => {
                     ensure!(
@@ -339,19 +393,30 @@ pub(super) fn aggregate(root: &Path, identity: &Value, directory: &Path) -> Anyh
             "Repeated or replaced package result"
         );
     }
-    let report = json!({"schema_version":1,"targets":records});
-    verify(root, identity, &report)?;
+    let mut report = json!({"schema_version":MATRIX_VERSION,"targets":records});
+    report["production_sha256"] = Value::String(review_products(root, identity, &report)?);
     Ok(report)
 }
 
 /// Replay the inner platform evidence even if every outer hash has been recomputed.
 pub(super) fn verify(root: &Path, identity: &Value, value: &Value) -> AnyhowResult<()> {
+    let verified = review_products(root, identity, value)?;
+    ensure!(
+        value.as_object().is_some_and(|fields| fields.len() == 3)
+            && value["production_sha256"] == verified,
+        "Different installed product identities"
+    );
+    Ok(())
+}
+
+fn review_products(root: &Path, identity: &Value, value: &Value) -> AnyhowResult<String> {
     let targets = value["targets"].as_object().context("No platform data")?;
     ensure!(
-        value["schema_version"] == 1 && targets.len() == Target::ALL.len(),
+        value["schema_version"] == MATRIX_VERSION && targets.len() == Target::ALL.len(),
         "All four platform results are required"
     );
     let mut archives = BTreeSet::new();
+    let mut products = BTreeMap::new();
     let mut ui = None;
     for target in Target::ALL {
         let entry = targets
@@ -364,6 +429,13 @@ pub(super) fn verify(root: &Path, identity: &Value, value: &Value) -> AnyhowResu
             "Platform source bytes changed"
         );
         report.verify(root, identity, target)?;
+        for package in &report.packages {
+            let product = package.product(target, &report.ui_tree)?;
+            ensure!(
+                products.insert(package.filename.clone(), product).is_none(),
+                "Repeated product filename across platforms"
+            );
+        }
         let binding = (report.ui_tree, report.ui_index_sha256);
         if let Some(expected) = &ui {
             ensure!(expected == &binding, "Platforms used different UI assets");
@@ -378,7 +450,7 @@ pub(super) fn verify(root: &Path, identity: &Value, value: &Value) -> AnyhowResu
         }
     }
     ensure!(archives.len() == 8, "Incomplete installation matrix");
-    Ok(())
+    Transcript::compact(&("installed-products-v1", products))
 }
 
 /// A build cannot self-certify cross execution. Each native worker uses an empty receipt directory.
@@ -457,7 +529,7 @@ fn capture(
             )?]
         };
         Ok(Report {
-            schema_version: 1,
+            schema_version: REPORT_VERSION,
             identity: identity.clone(),
             target,
             gateway_version: product,

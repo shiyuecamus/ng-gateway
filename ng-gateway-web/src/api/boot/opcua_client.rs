@@ -24,7 +24,10 @@ use actix_web::{
 use bytes::Bytes;
 use header::HeaderName;
 use ng_gateway_domain::{
-    domain::{capability::CapabilityTarget, common::PathId, configuration::ConfigurationRevision},
+    domain::{
+        capability::{CapabilityInstallation, CapabilityTarget},
+        common::PathId,
+    },
     enums::common::{EntityType, Operation},
     error::{rbac::RBACError, NGError},
     ports::{
@@ -35,6 +38,7 @@ use ng_gateway_domain::{
     web::input::RequestInput,
     PermChecker,
 };
+use ng_gateway_models::identity::ConfigurationRevision;
 use ng_gateway_sdk::southward::opcua_client::{ClientIdentity, CAPABILITY_PUBLIC_CERTIFICATE_BOOT};
 use serde::{Serialize, Serializer};
 use std::sync::Arc;
@@ -192,11 +196,14 @@ async fn load_public_certificate(
         .as_ref()
         .ok_or(WebError::ServiceUnavailable)?
         .desired_revision
-        .parse()
-        .map_err(WebError::from)?;
+        .parse::<ConfigurationRevision>()
+        .map_err(|reason| WebError::from(NGError::ConfigurationError(reason.into())))?;
     drop(validated);
+    let selected = channel_id
+        .try_into()
+        .map_err(|_| WebError::BadRequest("invalid channel".into()))?;
     let inventory = authority
-        .inventory(CapabilityTarget::Channel(channel_id), observation.clone())
+        .inventory(CapabilityTarget::Channel(selected), observation.clone())
         .await
         .map_err(WebError::from)?;
     if inventory.configuration_revision != u64::from(revision) {
@@ -207,9 +214,8 @@ async fn load_public_certificate(
     drop(inventory);
     let invocation = authority
         .admit(
-            CapabilityTarget::Channel(channel_id),
+            CapabilityInstallation::Channel(selected, revision),
             CAPABILITY_PUBLIC_CERTIFICATE_BOOT.into(),
-            revision,
             observation,
         )
         .await

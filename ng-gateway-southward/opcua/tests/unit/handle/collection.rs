@@ -5,7 +5,7 @@ use crate::handle::control_tests::native_peer::ControlPeer;
 use ::anyhow::Result as AnyhowResult;
 use ng_gateway_models::{
     collection::{CollectionPlanCacheKey, SessionCapabilities},
-    generation::{ActivationGeneration, SessionGeneration},
+    generation::{ActivationGeneration, ConfigEpoch, SessionEpoch, SessionGeneration},
     sample::{Freshness, QualityValidity},
 };
 use ng_gateway_sdk::{
@@ -46,8 +46,8 @@ async fn polling_alias_result_retains_credit_through_host_disposition_and_recove
         CollectionContext::new(
             CollectionIdentity {
                 generation: IngressGeneration {
-                    config_epoch: 1,
-                    session_epoch: 2,
+                    config_epoch: ConfigEpoch::initial(),
+                    session_epoch: SessionEpoch::from_raw(2).expect("nonzero test epoch"),
                 },
                 attempt,
             },

@@ -77,8 +77,6 @@ pub(crate) struct Stage {
     pub(super) host: String,
     #[arg(long,value_parser=path)]
     pub(super) modbus_peer: String,
-    #[arg(long,value_parser=path)]
-    pub(super) validator: String,
     #[arg(long,value_parser=image)]
     pub(super) broker_image: String,
 }

@@ -1,6 +1,12 @@
 use super::common::SortParams;
 use crate::enums::common::{AccessMode, DataPointType};
-use ng_gateway_models::{query::PageWindow, value::data_type::DataType};
+use ng_gateway_models::{
+    query::PageWindow,
+    value::{
+        data_type::DataType,
+        range::{NumericBound, TypedRange},
+    },
+};
 use ng_gateway_sdk::{
     error::DriverError,
     ui_schema::{FromValidatedRow, RowMappingContext, ValidatedRow},
@@ -48,9 +54,9 @@ pub struct NewPoint {
     /// Unit
     pub unit: Option<String>,
     /// Min value
-    pub min_value: Option<f64>,
+    pub min_value: Option<NumericBound>,
     /// Max value
-    pub max_value: Option<f64>,
+    pub max_value: Option<NumericBound>,
     /// Logical data type for transform (optional).
     pub transform_data_type: Option<DataType>,
     /// Transform scale factor (optional).
@@ -134,14 +140,32 @@ impl FromValidatedRow for NewPoint {
             .get("unit")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
-        let min_value = row.values.get("min_value").and_then(|v| v.as_f64());
-        let max_value = row.values.get("max_value").and_then(|v| v.as_f64());
         let transform_data_type = row
             .values
             .get("transform_data_type")
             .and_then(|v| v.as_i64())
             .and_then(|n| i16::try_from(n).ok())
             .and_then(|n| DataType::try_from(n).ok());
+        let logical = transform_data_type.unwrap_or(data_type);
+        let limit = |key: &str| {
+            row.values
+                .get(key)
+                .filter(|cell| !cell.is_null())
+                .map(|cell| {
+                    NumericBound::from_cell(logical, cell).map_err(|cause| {
+                        DriverError::ValidationError(format!(
+                            "row {}: invalid {key}: {cause}",
+                            row.row_index
+                        ))
+                    })
+                })
+                .transpose()
+        };
+        let min_value = limit("min_value")?;
+        let max_value = limit("max_value")?;
+        TypedRange::new(logical, min_value, max_value).map_err(|cause| {
+            DriverError::ValidationError(format!("row {}: {cause}", row.row_index))
+        })?;
         let transform_scale = row.values.get("transform_scale").and_then(|v| v.as_f64());
         let transform_offset = row.values.get("transform_offset").and_then(|v| v.as_f64());
         let transform_negate = row
@@ -206,14 +230,14 @@ pub struct UpdatePoint {
         skip_serializing_if = "Option::is_none",
         with = "serde_with::rust::double_option"
     )]
-    pub min_value: Option<Option<f64>>,
+    pub min_value: Option<Option<NumericBound>>,
     /// Max value (use Some(None) to clear)
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         with = "serde_with::rust::double_option"
     )]
-    pub max_value: Option<Option<f64>>,
+    pub max_value: Option<Option<NumericBound>>,
     /// Logical data type change, including an explicit clear.
     #[serde(
         default,

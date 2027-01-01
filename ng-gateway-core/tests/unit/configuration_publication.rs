@@ -40,7 +40,7 @@ use ng_gateway_sdk::{
 };
 use ng_gateway_test_support::{sqlite::database_cause, sqlite_rows::ActionRow};
 use sea_orm::{DbErr, RuntimeErr};
-use std::{env, error::Error as StdError, fs, path::PathBuf, time::Duration as TimeDuration};
+use std::{error::Error as StdError, fs, time::Duration as TimeDuration};
 use tokio::{
     runtime::Handle,
     time::{self, Instant},
@@ -271,9 +271,6 @@ impl PublicationFixture {
         let directory = tempfile::tempdir()?;
         let settings = EngineeringSettings {
             max_jobs: jobs,
-            validator_path: env::var_os("NG__GENERAL__ENGINEERING__VALIDATOR_PATH")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| EngineeringSettings::default().validator_path),
             asset_dir: directory.path().join("assets"),
             ..EngineeringSettings::default()
         };

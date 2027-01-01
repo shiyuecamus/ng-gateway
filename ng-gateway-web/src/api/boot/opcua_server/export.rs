@@ -320,15 +320,14 @@ pub(super) fn check_cells(
         ] {
             text(value.len(), value.chars().count())?;
         }
-        if [
-            row.min_value,
-            row.max_value,
-            row.transform_scale,
-            row.transform_offset,
-        ]
-        .into_iter()
-        .flatten()
-        .any(|n| !n.is_finite())
+        for bound in [row.min_value, row.max_value].into_iter().flatten() {
+            let value = bound.to_string();
+            text(value.len(), value.len())?;
+        }
+        if [row.transform_scale, row.transform_offset]
+            .into_iter()
+            .flatten()
+            .any(|n| !n.is_finite())
         {
             return Err(limit("non-finite numeric cell"));
         }

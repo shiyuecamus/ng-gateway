@@ -213,7 +213,9 @@ impl HostSampleWork {
         let Some(owner) = (unsafe { owned::borrow::<Self>(raw) }) else {
             return NG_STATUS_INVALID_BUFFER;
         };
-        let generation = IngressGeneration::from(generation);
+        let Ok(generation) = IngressGeneration::try_from(generation) else {
+            return NG_STATUS_INVALID_BUFFER;
+        };
         if owner.generation != generation {
             return NG_STATUS_RESOURCE_RETIRED;
         }

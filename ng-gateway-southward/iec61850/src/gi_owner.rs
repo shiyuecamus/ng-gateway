@@ -106,6 +106,9 @@ impl GiEvidence {
         let elapsed_ms = u64::try_from(elapsed.as_millis())
             .map_err(|_| error("GI host admission duration overflow"))?;
         gate.host_accepted(true, elapsed_ms).map_err(error)?;
+        if let Some(entry) = assembler.baseline_entry() {
+            catalog.reports[source_index].record_entry(generation, Some(entry))?;
+        }
         Ok(ActiveSource {
             source_index,
             source_epoch,
@@ -466,13 +469,17 @@ impl GiOwner<'_> {
                         Some(segment_due.map_or(deadline, |current| current.min(deadline)));
                 }
             }
+            // Do not let the last segment of a historical GI serve as this
+            // request's evidence. Existing segment and request deadlines still apply.
+            let may_write =
+                !written && (pending.started() || runtime.assembler.pending_count() == 0);
             let event = tokio::select! {
                 biased;
                 _ = self.cancel.cancelled() => return Err(DriverError::ServiceUnavailable),
                 _ = tokio_time::sleep_until(deadline.into()) => return Err(error("GI request deadline elapsed")),
                 _ = wait_for_segment(segment_due) => GiEvent::SegmentDeadline,
                 received = self.link.receive_payload() => GiEvent::Received(received),
-                progress = self.writer.advance(&mut pending), if !written => GiEvent::Written(progress),
+                progress = self.writer.advance(&mut pending), if may_write => GiEvent::Written(progress),
             };
             let now_ms = elapsed_ms(start)?;
             runtime.expire(now_ms)?;

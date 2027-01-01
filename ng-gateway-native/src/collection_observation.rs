@@ -2,17 +2,76 @@
 
 use ng_gateway_sdk::{collection::CollectionIdentity, measurement::ingress_output};
 use std::{
+    cell::Cell,
     env,
     fs::OpenOptions,
     io::{BufWriter, Error as IoError, Result as StdResult, Write},
     path::PathBuf,
-    sync::{Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex, OnceLock,
+    },
     time::Instant,
 };
 
 const OUTPUT_ENV: &str = "NG_MEASURE_NATIVE_ABI_TRACE";
 const MAX_ROWS: usize = 32_768;
 static CAPTURE: OnceLock<Option<Capture>> = OnceLock::new();
+
+/// Synchronous preparation crossings in this measurement scope.
+#[derive(Clone, Copy, Default)]
+pub struct Preparation {
+    /// The reader rejects repeated crossings and successes without a crossing.
+    pub calls: u64,
+    /// Image allocation row for the first crossing, when image tracing is enabled.
+    pub ordinal: Option<u64>,
+}
+
+thread_local! {
+    static PREPARATION: Cell<Option<Preparation>> = const { Cell::new(None) };
+}
+
+impl Preparation {
+    /// Capture only work on this stack, restoring any enclosing scope on unwind.
+    pub fn observe<T>(work: impl FnOnce() -> T) -> (T, Option<Self>) {
+        struct Restore(Option<Preparation>);
+
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                PREPARATION.set(self.0);
+            }
+        }
+
+        let _restore = Restore(PREPARATION.replace(Some(Self::default())));
+        let result = work();
+        (result, PREPARATION.get())
+    }
+}
+
+/// The driver counts *all* C entries, including those outside marked host phases.
+pub(crate) fn preparing() {
+    static IMAGE_TRACE: OnceLock<bool> = OnceLock::new();
+    static ORDINAL: AtomicU64 = AtomicU64::new(0);
+    let ordinal =
+        if *IMAGE_TRACE.get_or_init(|| env::var_os("NG_MEASURE_COLLECTION_IMAGE_TSV").is_some()) {
+            ORDINAL
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |previous| {
+                    previous.checked_add(1)
+                })
+                .ok()
+                .map(|previous| previous + 1)
+        } else {
+            None
+        };
+    if let Some(mut call) = PREPARATION.get() {
+        call.calls = call.calls.saturating_add(1);
+        if call.calls == 1 {
+            call.ordinal = ordinal;
+        }
+        PREPARATION.set(Some(call));
+    }
+}
+
 /// Copy-byte accounting serves both the ingress trace and the native ABI trace.
 pub(crate) fn measure_copies() -> bool {
     ingress_output().is_some() || enabled()
@@ -133,8 +192,8 @@ pub fn write() -> StdResult<()> {
         .open(&capture.path)?;
     let mut output = BufWriter::new(file);
     for (at, identity, event) in &rows.entries {
-        let config = identity.generation.config_epoch;
-        let session = identity.generation.session_epoch;
+        let config = identity.generation.config_epoch.get();
+        let session = identity.generation.session_epoch.get();
         let attempt = identity.attempt;
         match event {
             Event::Entry { ns, status } => writeln!(output, "entry\t{at}\t{config}\t{session}\t{attempt}\t{ns}\t{status}")?,
@@ -148,4 +207,27 @@ pub fn write() -> StdResult<()> {
         }
     }
     output.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{preparing, Preparation, PREPARATION};
+    use std::panic::catch_unwind;
+
+    #[test]
+    fn synchronous_callbacks_preserve_nested_counts_and_retire_on_unwind() {
+        let ((), outer) = Preparation::observe(|| {
+            preparing();
+            let ((), empty) = Preparation::observe(|| {});
+            assert_eq!(empty.map(|call| call.calls), Some(0));
+            let ((), repeated) = Preparation::observe(|| {
+                preparing();
+                preparing();
+            });
+            assert_eq!(repeated.map(|call| call.calls), Some(2));
+            assert!(catch_unwind(|| Preparation::observe(|| panic!("interrupted"))).is_err());
+        });
+        assert_eq!(outer.map(|call| call.calls), Some(1));
+        assert!(PREPARATION.get().is_none());
+    }
 }

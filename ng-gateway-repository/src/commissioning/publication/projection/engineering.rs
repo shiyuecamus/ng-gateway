@@ -5,7 +5,10 @@ use super::{domain, Projection, Selected};
 use crate::{
     channel_configuration::identifiers::Table,
     commissioning::conflict,
-    persistence::{channel, device, integer_enum::Status},
+    persistence::{
+        channel::ActiveModel as ChannelActiveModel, device::Model as DeviceModel,
+        integer_enum::Status,
+    },
 };
 use ng_gateway_domain::{
     domain::{
@@ -71,7 +74,7 @@ impl Projection {
                     ));
                 }
                 let position = self.topology.devices.len();
-                let row = device::Model {
+                let row = DeviceModel {
                     id: self.next.next(Table::Device)?,
                     channel_id: self.topology.channel.id,
                     device_name: name,
@@ -79,7 +82,7 @@ impl Projection {
                     status: Status::Enabled,
                     driver_config: Some(serde_json::json!({"logicalDevice":logical.domain})),
                 };
-                self.delta.devices.push(row.clone());
+                self.delta.members.devices.push(row.clone());
                 self.topology.devices.push((row, Vec::new(), Vec::new()));
                 self.impact.new_devices += 1;
                 by_domain.insert(logical.domain.clone(), position);
@@ -195,7 +198,7 @@ impl Projection {
             channel.period = None;
         }
         channel.driver_config = configuration;
-        let mut row = channel::ActiveModel::try_from(channel).map_err(StorageError::database)?;
+        let mut row = ChannelActiveModel::try_from(channel).map_err(StorageError::database)?;
         row.id = Set(prior.id);
         let next = row.try_into_model().map_err(StorageError::database)?;
         self.impact.channel_changed = draft.channel_id.is_some() && prior != &next;

@@ -422,13 +422,12 @@ pub unsafe extern "C" fn schedule(
 /// The host retains all models and lends the context and publish callback exclusively
 /// on this thread until return. The callback publishes a complete host root or rejects it.
 pub unsafe extern "C" fn extend_reads(raw: NgNativeObject, input: NgReadExtension) -> u32 {
-    if input.context.is_null()
-        || input.device_count == 0
-        || input.expected.session_epoch == 0
-        || input.expected.config_epoch == 0
-    {
+    if input.context.is_null() || input.device_count == 0 {
         return NG_STATUS_INVALID_BUFFER;
     }
+    let Ok(expected) = input.expected.try_into() else {
+        return NG_STATUS_INVALID_BUFFER;
+    };
     let Some(publish) = input.publish else {
         return NG_STATUS_INVALID_BUFFER;
     };
@@ -454,7 +453,7 @@ pub unsafe extern "C" fn extend_reads(raw: NgNativeObject, input: NgReadExtensio
         };
         let mut published = None;
         let extension = ReadExtension {
-            expected: input.expected.into(),
+            expected,
             channel: models.channel.as_ref(),
             devices: &models.devices,
             points: &models.points,
@@ -501,10 +500,12 @@ pub unsafe extern "C" fn capabilities(
         || !output.is_aligned()
         || raw.kind != NG_OBJECT_SOUTHWARD_INSTANCE
         || raw.reserved != 0
-        || expected_generation.session_epoch == 0
     {
         return NG_STATUS_INVALID_BUFFER;
     }
+    let Ok(expected_generation) = expected_generation.try_into() else {
+        return NG_STATUS_INVALID_BUFFER;
+    };
     // SAFETY: The host exclusively lends the result through this synchronous query.
     unsafe { output.write(NgSessionCapabilities::default()) };
     // SAFETY: This issuing table stores the exact typed driver behind the retained handle.
@@ -515,10 +516,7 @@ pub unsafe extern "C" fn capabilities(
         return NG_STATUS_RESOURCE_RETIRED;
     }
     let result = catch_unwind(AssertUnwindSafe(|| {
-        match instance
-            .driver
-            .session_capabilities(expected_generation.into())
-        {
+        match instance.driver.session_capabilities(expected_generation) {
             Ok(Some(caps)) => Ok(NgSessionCapabilities {
                 version: caps.version.get(),
                 namespace_version: caps.namespace_version,

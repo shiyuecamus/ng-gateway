@@ -97,7 +97,6 @@ impl RenderContext<'_> {
             self.device_type
                 .map(|value| ("device_type", PropertyValue::Text(value))),
             self.channel_name
-                .as_deref()
                 .map(|value| ("channel_name", PropertyValue::Text(value))),
         ];
         let mut bytes = 0usize;
@@ -147,7 +146,7 @@ mod tests {
             device_id: -9,
             device_name: "device",
             device_type: Some(""),
-            channel_name: Some("通道".into()),
+            channel_name: Some("通道"),
         };
         let expected = context.message_properties(16384)?;
         let bytes = expected

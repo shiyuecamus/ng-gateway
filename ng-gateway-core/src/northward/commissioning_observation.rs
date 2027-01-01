@@ -161,8 +161,18 @@ impl Handoff {
             if rows.data.len() > MAX_BYTES - RECORD_BYTES
                 || point.device_name.as_ref() != "RTU_0_0"
                 || point.device_id <= 0
-                || point.token.origin.config_epoch != Some(1)
-                || point.token.origin.session_epoch != Some(1)
+                || point
+                    .token
+                    .origin
+                    .config_epoch
+                    .map(ng_gateway_models::generation::ConfigEpoch::get)
+                    != Some(1)
+                || point
+                    .token
+                    .origin
+                    .session_epoch
+                    .map(ng_gateway_models::generation::SessionEpoch::get)
+                    != Some(1)
             {
                 rows.failed = true;
                 return 0..0;

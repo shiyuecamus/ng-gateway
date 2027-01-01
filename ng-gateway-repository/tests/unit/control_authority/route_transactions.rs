@@ -13,12 +13,15 @@ use ng_gateway_domain::{
     domain::control::{feedback::Dispatch, ControlRouteProposal},
     error::NGError,
 };
-use ng_gateway_models::control::{
-    binding::PhysicalAuthorityId, phase::ControlSendPhase as Phase,
-    state::ControlOperationState as State,
+use ng_gateway_models::{
+    control::{
+        binding::PhysicalAuthorityId, phase::ControlSendPhase as Phase,
+        state::ControlOperationState as State,
+    },
+    identity::{ChannelId, ConfigurationRevision},
 };
 use ng_gateway_runtime::{admission::DataLease, allocation::Shared};
-use ng_gateway_test_support::sqlite::control_registration;
+use ng_gateway_test_support::sqlite::{control_registration, resolution};
 use sea_orm::{DatabaseConnection, TransactionTrait};
 use serde_json::{json, Value};
 use std::error::Error;
@@ -31,7 +34,7 @@ async fn remove_channel_one(
     let transaction = db.begin().await?;
     Authorities::remove_routes(
         &transaction,
-        &[7],
+        &[7.try_into()?],
         "engineer:1",
         "Remove the disconnected test route",
         &limits(),
@@ -159,11 +162,15 @@ async fn idempotent_result_survives_deleted_target_and_expired_server_resolution
         .await?
         .is_none());
     let mut retry = original;
-    retry.operation_id = Uuid::new_v4();
+    retry.operation_id = Uuid::new_v4().try_into()?;
     retry.deadline = Utc::now() - Duration::days(1);
-    retry.channel_id = -1;
-    retry.configuration_revision = 0;
-    retry.target_snapshot = Value::Null;
+    assert!(ChannelId::try_from(-1).is_err());
+    assert!(ConfigurationRevision::try_from(0_u64).is_err());
+    // Replay still precedes resolution: even a well-formed but unrelated live
+    // channel and revision cannot supersede the already stored original.
+    retry.channel_id = 999.try_into()?;
+    retry.configuration_revision = 999_u64.try_into()?;
+    retry.target_snapshot = resolution(999, 999, "unrelated runtime");
     assert!(
         matches!(store.register(control_registration(&retry, &receiving)?, &limits(), &receiving).await?, RegistrationOutcome::Existing(operation)
         if operation.operation_id == registered.operation_id)
@@ -215,7 +222,7 @@ async fn unknown_on_one_route_freezes_engineering_changes_through_every_alias(
     );
     assert!(matches!(
         authorities.invalidate(authority_id(),
-            2,
+            2_i64.try_into()?,
             verification(),
             &limits(),
             &receiving
@@ -224,15 +231,15 @@ async fn unknown_on_one_route_freezes_engineering_changes_through_every_alias(
         Err(NGError::ConfigurationConflict(message)) if message == frozen
     ));
     assert!(matches!(
-        authorities.verify_route(8, 2, verification(), &limits(), &receiving).await,
+        authorities.verify_route(8.try_into()?, 2_i64.try_into()?, verification(), &limits(), &receiving).await,
         Err(NGError::ConfigurationConflict(message)) if message == frozen
     ));
     assert!(matches!(
         authorities.propose_route(ControlRouteProposal {
                 authority_id: authority_id(),
-                channel_id: 2,
-                device_id: 8,
-                expected_revision: Some(2),
+                channel_id: 2.try_into()?,
+                device_id: 8.try_into()?,
+                expected_revision: Some(2_i64.try_into()?),
                 route_snapshot: json!({"newAlias":"other-name"})
             },
             "engineer:1",
@@ -256,9 +263,9 @@ async fn unknown_on_one_route_freezes_engineering_changes_through_every_alias(
     assert!(matches!(
         authorities.propose_route(ControlRouteProposal {
                 authority_id: other,
-                channel_id: 2,
-                device_id: 8,
-                expected_revision: Some(2),
+                channel_id: 2.try_into()?,
+                device_id: 8.try_into()?,
+                expected_revision: Some(2_i64.try_into()?),
                 route_snapshot: json!({"newAuthority":true})
             },
             "engineer:1",
@@ -273,7 +280,7 @@ async fn unknown_on_one_route_freezes_engineering_changes_through_every_alias(
     assert!(matches!(
         Authorities::remove_routes(
             &transaction,
-            &[8],
+            &[8.try_into()?],
             "engineer:1",
             "Remove alias",
             &limits(),
@@ -330,19 +337,19 @@ async fn verification_and_footprint_history_are_immutable_and_capacity_is_not_fr
     let mut invalid_verification = verification();
     invalid_verification.evidence = Value::Null;
     assert!(matches!(
-        authorities.verify_route(7, 2, invalid_verification, &limits(), &receiving).await,
+        authorities.verify_route(7.try_into()?, 2_i64.try_into()?, invalid_verification, &limits(), &receiving).await,
         Err(NGError::ConfigurationError(message))
             if message == "invalid control input: engineering verification evidence is required"
     ));
     assert!(matches!(
-        authorities.verify_route(7, 1, verification(), &limits(), &receiving).await,
+        authorities.verify_route(7.try_into()?, 1_i64.try_into()?, verification(), &limits(), &receiving).await,
         Err(NGError::ConfigurationConflict(message))
             if message == "engineering control revision changed: expected 1, actual 2"
     ));
     let transaction = db.begin().await?;
     Authorities::remove_routes(
         &transaction,
-        &[7],
+        &[7.try_into()?],
         "engineer:1",
         "Retire route after all controls finished",
         &limits(),
@@ -351,7 +358,7 @@ async fn verification_and_footprint_history_are_immutable_and_capacity_is_not_fr
     .await?;
     transaction.commit().await?;
     assert!(authorities
-        .retained_route(7, &fixture.receiving)
+        .retained_route(7.try_into()?, &fixture.receiving)
         .await?
         .is_none());
     assert_eq!(
@@ -381,7 +388,7 @@ async fn removing_and_recreating_a_route_never_reuses_its_old_verification_revis
     let transaction = db.begin().await?;
     Authorities::remove_routes(
         &transaction,
-        &[7],
+        &[7.try_into()?],
         "engineer:1",
         "Detach the old route",
         &limits(),
@@ -393,8 +400,8 @@ async fn removing_and_recreating_a_route_never_reuses_its_old_verification_revis
         .propose_route(
             ControlRouteProposal {
                 authority_id: authority_id(),
-                channel_id: 1,
-                device_id: 7,
+                channel_id: 1.try_into()?,
+                device_id: 7.try_into()?,
                 expected_revision: None,
                 route_snapshot: json!({"newRouteProof":true}),
             },
@@ -404,11 +411,17 @@ async fn removing_and_recreating_a_route_never_reuses_its_old_verification_revis
             &receiving,
         )
         .await?;
-    assert_eq!(proposed.revision, 3);
+    assert_eq!(u64::from(proposed.revision), 3);
     let verified = authorities
-        .verify_route(7, 3, verification(), &limits(), &receiving)
+        .verify_route(
+            7.try_into()?,
+            3_i64.try_into()?,
+            verification(),
+            &limits(),
+            &receiving,
+        )
         .await?;
-    assert_eq!(verified.revision, 4);
+    assert_eq!(u64::from(verified.revision), 4);
     assert!(matches!(
         store
             .register(
@@ -423,7 +436,7 @@ async fn removing_and_recreating_a_route_never_reuses_its_old_verification_revis
         })
     ));
     let mut current = request("current-route-grant", "object");
-    current.authority_binding_revision = 4;
+    current.authority_binding_revision = 4_u64.try_into()?;
     store
         .register(
             control_registration(&current, &receiving)?,

@@ -45,10 +45,16 @@ fn render_default() {
 /// Unicode limits count wire bytes; exact and one-byte-short bounds remain distinct.
 #[test]
 fn exact_utf8_byte_limit_and_missing_optional_fields() -> Result<(), Box<dyn Error>> {
-    let ctx = context("界&/");
+    let mut ctx = context("界&/");
     let template = "{{ app_id }}.{{device_name}}.{{device_type}}.{{channel_name}}";
+    assert!(matches!(
+        ctx.render_stream_routing(template, 64),
+        Err(RoutingError::Missing("device_type"))
+    ));
+    ctx.device_type = Some("meter");
+    ctx.channel_name = Some("机架");
     let rendered = ctx.render_stream_routing(template, 64)?;
-    assert_eq!(rendered, "-7.界&/..");
+    assert_eq!(rendered, "-7.界&/.meter.机架");
     assert_eq!(
         ctx.render_stream_routing(template, rendered.len())?,
         rendered
@@ -88,5 +94,46 @@ fn malformed_or_unstable_templates_fail_before_length_admission() {
             ctx.render_stream_routing(template, 0),
             Err(RoutingError::InvalidTemplate(_))
         ));
+    }
+}
+
+#[test]
+fn missing_or_empty_routing_identity_cannot_create_a_valid_prefixed_destination(
+) -> Result<(), Box<dyn Error>> {
+    let mut ctx = context("station");
+    let mut wrong = Vec::new();
+    for (var, wire) in [
+        ("channel_name", "plant.{{channel_name}}.telemetry"),
+        ("device_type", "key:{{device_type}}:fixed"),
+    ] {
+        if let Ok(destination) = ctx.render_stream_routing(wire, 128) {
+            wrong.push((var, destination));
+        }
+    }
+    ctx.device_type = Some(" ");
+    if let Ok(destination) = ctx.render_stream_routing("x{{device_type}}", 128) {
+        wrong.push(("empty", destination));
+    }
+    ctx.device_type = Some("meter");
+    ctx.channel_name = Some("L1");
+    assert_eq!(
+        ctx.render_stream_routing("plant.{{channel_name}}.{{device_type}}", 128)?,
+        "plant.L1.meter"
+    );
+    assert!(wrong.is_empty());
+    Ok(())
+}
+
+#[test]
+fn incompatible_lifecycle_fields_are_rejected_at_activation() {
+    for kind in [
+        UplinkEventKind::DeviceConnected,
+        UplinkEventKind::DeviceDisconnected,
+    ] {
+        assert!(matches!(
+            CompiledRoutingTemplate::compile("a.{{channel_name}}.b", kind),
+            Err(RoutingError::InvalidTemplate(_))
+        ));
+        assert!(CompiledRoutingTemplate::compile("a.{{device_type}}.b", kind).is_ok());
     }
 }

@@ -5,6 +5,7 @@
 //! physical `ByteBudget` leases, and hierarchical dirty-bitmap scan counts.
 
 use super::{
+    directory::SlotMutation,
     dirty::DirtyQueue,
     slots::{ChannelActivationInput, DeviceActivationInput, SlotDirectory},
     ChannelStateStore, StagedSlotUpdate,
@@ -15,7 +16,7 @@ use chrono::Utc;
 use ng_gateway_domain::settings::SouthwardRetainedStateLimits;
 use ng_gateway_models::{
     sample::PointSample,
-    value::{binary::BinaryValue, data_type::DataType, NGValue},
+    value::{binary::BinaryValue, data_type::DataType, range::NumericBound, NGValue},
 };
 use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
@@ -108,11 +109,11 @@ impl RuntimePoint for ProfilePoint {
         None
     }
 
-    fn min_value(&self) -> Option<f64> {
+    fn min_value(&self) -> Option<NumericBound> {
         None
     }
 
-    fn max_value(&self) -> Option<f64> {
+    fn max_value(&self) -> Option<NumericBound> {
         None
     }
 
@@ -265,11 +266,12 @@ fn commit_slot_range(
             tick,
         )?;
         updates.push(StagedSlotUpdate {
-            local_slot,
-            local_device_idx: meta.local_device_idx,
+            mutation: SlotMutation {
+                local_slot,
+                state: next_state,
+            },
             #[cfg(ng_measurement)]
             point_id: meta.point_id,
-            next_state,
             old_logical_bytes,
             new_logical_bytes: logical_bytes,
             semantic_changed,
@@ -638,11 +640,12 @@ fn run_config_churn_concurrent_readers(run_idx: usize) -> Result<(), Box<dyn Err
                 gen_idx,
             )?;
             updates.push(StagedSlotUpdate {
-                local_slot,
-                local_device_idx: meta.local_device_idx,
+                mutation: SlotMutation {
+                    local_slot,
+                    state: next_state,
+                },
                 #[cfg(ng_measurement)]
                 point_id: meta.point_id,
-                next_state,
                 old_logical_bytes: old_bytes,
                 new_logical_bytes: 128,
                 semantic_changed: changed,

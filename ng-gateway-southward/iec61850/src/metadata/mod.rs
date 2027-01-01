@@ -6,8 +6,8 @@ mod import_tests;
 
 use ng_gateway_sdk::{
     ui_schema::{
-        DriverSchemas, EnumItem, Field, Node, Operator, RuleValue, Rules, UiDataType, UiProps,
-        UiText, Union, UnionCase, When, WhenEffect,
+        ControlRestriction, DriverSchemas, EnumItem, Field, Node, Operator, RuleValue, Rules,
+        UiDataType, UiProps, UiText, Union, UnionCase, When, WhenEffect,
     },
     ui_text,
 };
@@ -569,5 +569,6 @@ pub(super) fn build_metadata() -> DriverSchemas {
         device: vec![logical_device],
         point,
         action: Vec::new(),
+        control_restriction: Some(ControlRestriction::PointsOnly),
     }
 }

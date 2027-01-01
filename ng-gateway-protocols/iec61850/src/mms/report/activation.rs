@@ -71,6 +71,8 @@ pub enum Issue {
     EntryId,
     #[error("RCB reservation, anchor, GI trigger or enable write was rejected")]
     WriteRejected,
+    #[error("the IED rejected the last host-accepted BRCB EntryID")]
+    ResumeRejected,
     #[error("BRCB EntryID readback differs from the requested anchor")]
     AnchorReadback,
     #[error("RCB state readback does not confirm this client's use sequence")]
@@ -87,6 +89,7 @@ pub struct Activation {
     binding: Arc<Binding>,
     policy: Policy,
     anchor: Option<[u8; 8]>,
+    resuming: bool,
     desired_triggers: Option<Triggers>,
     trigger_configured: bool,
     phase: Phase,
@@ -145,6 +148,7 @@ impl Activation {
             binding,
             policy,
             anchor,
+            resuming: false,
             desired_triggers: None,
             trigger_configured: false,
             phase,
@@ -154,6 +158,28 @@ impl Activation {
 
     pub fn binding(&self) -> &Binding {
         &self.binding
+    }
+
+    /// Replace the station's current position with the last locally admitted
+    /// position before issuing the first write. Reservation and readback still apply.
+    pub fn resume_from(&mut self, entry: [u8; 8]) -> Result<(), Issue> {
+        let initial = match self.policy {
+            Policy::BrImplicitNoReservationField => self.after_reservation(),
+            Policy::BrTimed { .. } | Policy::BrPreconfigured { .. } => Phase::NeedReservation,
+            _ => return Err(self.invalidate(Issue::PolicyMismatch)),
+        };
+        if self.phase != initial || self.resuming || self.trigger_configured {
+            return Err(self.invalidate(Issue::UnexpectedTransition));
+        }
+        if entry == [0; 8] {
+            return Err(self.invalidate(Issue::EntryId));
+        }
+        self.anchor = Some(entry);
+        self.resuming = true;
+        if self.policy == Policy::BrImplicitNoReservationField {
+            self.phase = Phase::NeedAnchor;
+        }
+        Ok(())
     }
 
     pub const fn phase(&self) -> Phase {
@@ -209,6 +235,17 @@ impl Activation {
             _ => return Ok(None),
         };
         Ok(Some(action))
+    }
+
+    /// A positively correlated invalid-value result can retire a saved anchor.
+    /// A generic failure (including a denied or unavailable resource) cannot.
+    pub fn entry_unavailable(&mut self) -> Issue {
+        let cause = match (self.phase, self.resuming) {
+            (Phase::AwaitAnchor, true) => Issue::ResumeRejected,
+            (Phase::AwaitAnchor, false) => Issue::WriteRejected,
+            _ => Issue::UnexpectedTransition,
+        };
+        self.invalidate(cause)
     }
 
     /// Only a correlated, positive MMS write result may advance a phase.

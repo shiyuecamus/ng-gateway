@@ -9,7 +9,10 @@ use crate::{
     web::input::InputRetention,
 };
 use async_trait::async_trait;
-use ng_gateway_models::control::binding::PhysicalAuthorityId;
+use ng_gateway_models::{
+    control::binding::PhysicalAuthorityId,
+    identity::{AuthorityRevision, BindingRevision, DeviceId},
+};
 use ng_gateway_runtime::{
     admission::{ByteLease, DataLease},
     allocation::{BackingOwner, Shared},
@@ -28,7 +31,7 @@ pub trait ControlBindingReader: Send + Sync {
     /// Read the current route bound to this device, or its explicit absence.
     async fn read_route(
         &self,
-        device_id: i32,
+        device_id: DeviceId,
         retention: &InputRetention,
     ) -> NGResult<Option<ControlRouteBinding>>;
 }
@@ -50,7 +53,7 @@ pub trait ControlAuthorityStore: Send + Sync {
     async fn verify(
         &self,
         id: PhysicalAuthorityId,
-        revision: u64,
+        revision: AuthorityRevision,
         verification: ControlVerification,
         limits: &ControlCapacity,
         receiving: &Shared<DataLease>,
@@ -60,7 +63,7 @@ pub trait ControlAuthorityStore: Send + Sync {
     async fn invalidate(
         &self,
         id: PhysicalAuthorityId,
-        revision: u64,
+        revision: AuthorityRevision,
         verification: ControlVerification,
         limits: &ControlCapacity,
         receiving: &Shared<DataLease>,
@@ -79,8 +82,8 @@ pub trait ControlAuthorityStore: Send + Sync {
     /// Verify a route against its proposed revision and current configuration.
     async fn verify_route(
         &self,
-        device_id: i32,
-        revision: u64,
+        device_id: DeviceId,
+        revision: BindingRevision,
         verification: ControlVerification,
         limits: &ControlCapacity,
         receiving: &Shared<DataLease>,
@@ -89,7 +92,7 @@ pub trait ControlAuthorityStore: Send + Sync {
     /// Read a route while retaining its backing separately from the admission receipt.
     async fn retained_route(
         &self,
-        device_id: i32,
+        device_id: DeviceId,
         receiving: &Shared<DataLease>,
     ) -> NGResult<Option<BackingOwner<ControlRouteBinding, ByteLease>>>;
 

@@ -9,6 +9,7 @@ use ng_driver_iec61850::goose::{
     group, receiver,
     runtime::Runtime,
 };
+use ng_gateway_models::generation::{ConfigEpoch, SessionEpoch};
 use ng_gateway_sdk::{
     admission::ByteBudget,
     error::DriverError,
@@ -135,8 +136,8 @@ async fn runtime(
         Context {
             channel_id: 1,
             generation: IngressGeneration {
-                config_epoch: 1,
-                session_epoch: 1,
+                config_epoch: ConfigEpoch::initial(),
+                session_epoch: SessionEpoch::initial(),
             },
             clock_origin: capture.clock_origin(),
             ingress: Arc::clone(host) as Arc<dyn SampleIngress>,

@@ -51,7 +51,6 @@ isolated_targets = []
 
 [general.engineering]
 asset_dir = "data/engineering"
-validator_path = "/app/libexec/xmllint"
 prlimit_path = "/usr/bin/prlimit"
 max_jobs = 2
 max_cached_models = 8
@@ -104,6 +103,17 @@ default_timeout_ms = 10000
 max_timeout_ms = 120000
 persistence_retry_ms = 1000
 persistence_max_attempts = 3
+
+# Stable delivery evidence and durable quarantine are independently bounded.
+[general.control.broker]
+registrations = 100000
+registration_bytes = 134217728
+refusals = 10000
+refusal_bytes = 16777216
+redeliveries = 64
+retention_ms = 604800000
+maximum_age_ms = 86400000
+future_skew_ms = 30000
 
 [general.southward]
 # Ingress memory budgets; changes require a process restart.

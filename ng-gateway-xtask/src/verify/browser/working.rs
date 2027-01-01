@@ -37,6 +37,8 @@ fn exercise(root: &Path, work: &Path, run: &RunContext) -> AnyhowResult<Value> {
     let runtime = Runtime::prepare(root, &stack, run, Audience::Browser)?;
     let nsd = work.join("namespaces");
     namespaces::prepare(root, &nsd, run)?;
+    proof["namespace_probe"] =
+        namespaces::probe(run, &work.join("namespace-probe"), &nsd, &native)?;
     let tls = BrowserReference::prepare(root, &work.join("tls"), run)?;
     let project = work.join("logix");
     fs::create_dir(&project)?;
@@ -48,10 +50,6 @@ fn exercise(root: &Path, work: &Path, run: &RunContext) -> AnyhowResult<Value> {
             .env("NG_TEST_NATIVE_ARTIFACT_DIR", &native.directory)
             .env("NG_UI_ARTIFACT_STORE", &inputs.store)
             .env("NG_UI_ARTIFACT_TREE", inputs.ui.to_string())
-            .env(
-                "NG__GENERAL__ENGINEERING__VALIDATOR_PATH",
-                &inputs.validator,
-            )
             .env("NG_GATEWAY_MODBUS_REFERENCE_PEER", &modbus);
         references.bind_browser(command)?;
         peer.bind(command)?;

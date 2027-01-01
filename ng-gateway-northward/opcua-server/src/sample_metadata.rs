@@ -47,7 +47,6 @@ struct SampleMetadata<'a> {
 /// Actual value and metadata owners retained until the explicit notification commit.
 pub(crate) struct AppliedSample {
     pub value: Decoded<DataValue>,
-    pub metadata_id: Decoded<NodeId>,
     pub metadata: Decoded<DataValue>,
 }
 
@@ -132,11 +131,11 @@ pub(crate) fn metadata_node(
 pub(crate) fn apply_sample(
     space: &mut AddressSpace,
     point: &NodeId,
+    metadata_id: &NodeId,
     sample: &BorrowedPointSample<'_>,
 ) -> EncodingResult<AppliedSample> {
     let budget = space.allocation_budget().clone();
-    let metadata_id = metadata_node_id(point, &budget)?;
-    for id in [point, metadata_id.as_ref()] {
+    for id in [point, metadata_id] {
         if !matches!(space.find_node(id), Some(NodeType::Variable(_))) {
             return Err(Error::new(
                 StatusCode::BadNodeIdUnknown,
@@ -183,16 +182,12 @@ pub(crate) fn apply_sample(
     let value = sample_to_data_value(sample, &budget)?;
     let stored_value = Decoded::cloned(value.as_ref(), DecodeScope::new(&budget))?;
     let stored_metadata = Decoded::cloned(metadata.as_ref(), DecodeScope::new(&budget))?;
-    let [value_target, metadata_target] = space.variables_mut(point, metadata_id.as_ref())?;
+    let [value_target, metadata_target] = space.variables_mut(point, metadata_id)?;
     let value_prepared = value_target.prepare_data_value(stored_value)?;
     let metadata_prepared = metadata_target.prepare_data_value(stored_metadata)?;
     value_prepared.commit();
     metadata_prepared.commit();
-    Ok(AppliedSample {
-        value,
-        metadata_id,
-        metadata,
-    })
+    Ok(AppliedSample { value, metadata })
 }
 
 #[cfg(test)]
@@ -250,10 +245,22 @@ mod tests {
                         .finish(DataValue::value_only(Variant::Boolean(false))),
                 )?;
             assert!(space.insert(point.try_into()?)?);
-            let metadata_id = metadata_node_id(&id, &budget)?;
-            assert!(space.insert(metadata_node(&id, metadata_id.as_ref(), &budget)?)?);
+            let canonical = metadata_node_id(&id, &budget)?;
             assert_eq!(
-                read(&space, metadata_node_id(&id, &budget)?.as_ref())?.status,
+                canonical.as_ref(),
+                &NodeId::new(2, "channel/device/value/SampleMetadata")
+            );
+            // A second installation assigns a numeric target. Reconstructing a
+            // path from the value ID would address a nonexistent property.
+            let assigned = NodeId::new(2, 8102u32);
+            let metadata_id = if bit_len == 13 {
+                canonical.as_ref()
+            } else {
+                &assigned
+            };
+            assert!(space.insert(metadata_node(&id, metadata_id, &budget)?)?);
+            assert_eq!(
+                read(&space, metadata_id)?.status,
                 Some(StatusCode::BadWaitingForInitialData)
             );
             let now = Utc::now();
@@ -285,8 +292,18 @@ mod tests {
                 accuracy: Some(10),
                 raw: None,
             });
-            apply_sample(&mut space, &id, &BorrowedPointSample::from_sample(&sample))?;
-            let metadata = read(&space, metadata_node_id(&id, &budget)?.as_ref())?;
+            for _ in 0..1000 {
+                apply_sample(
+                    &mut space,
+                    &id,
+                    metadata_id,
+                    &BorrowedPointSample::from_sample(&sample),
+                )?;
+            }
+            if bit_len == 14 {
+                assert!(space.find_node(canonical.as_ref()).is_none());
+            }
+            let metadata = read(&space, metadata_id)?;
             let Some(Variant::String(json)) = metadata.value.as_ref() else {
                 return Err("metadata must be JSON string".into());
             };
@@ -335,10 +352,11 @@ mod tests {
                 DecodeScope::new(&budget).finish(DataValue::value_only(Variant::Boolean(false))),
             )?;
         assert!(space.insert(point.try_into()?)?);
+        let metadata_id = metadata_node_id(&id, &budget)?;
         let sample =
             PointSample::observed(1, Arc::from("value"), NGValue::Boolean(true), Utc::now());
         assert!(matches!(
-            apply_sample(&mut space, &id, &BorrowedPointSample::from_sample(&sample)),
+            apply_sample(&mut space,&id,metadata_id.as_ref(), &BorrowedPointSample::from_sample(&sample)),
             Err(error) if error.status() == StatusCode::BadNodeIdUnknown
         ));
         assert_eq!(read(&space, &id)?.value, Some(Variant::Boolean(false)));
@@ -370,7 +388,7 @@ mod tests {
             .reserve(budget.limit() - budget.used_bytes() - 128)
             .ok_or("quota fill failed")?;
         assert!(
-            matches!(apply_sample(&mut space, &id, &BorrowedPointSample::from_sample(&sample)), Err(error) if error.status() == StatusCode::BadEncodingLimitsExceeded)
+            matches!(apply_sample(&mut space,&id,metadata_id.as_ref(), &BorrowedPointSample::from_sample(&sample)), Err(error) if error.status() == StatusCode::BadEncodingLimitsExceeded)
         );
         assert_eq!(read(&space, &id)?.value, Some(Variant::Boolean(false)));
         assert_eq!(
@@ -383,14 +401,19 @@ mod tests {
         };
         variable.set_value_rank(1)?;
         assert!(
-            matches!(apply_sample(&mut space, &id, &BorrowedPointSample::from_sample(&sample)), Err(error) if error.status() == StatusCode::BadTypeMismatch)
+            matches!(apply_sample(&mut space,&id,metadata_id.as_ref(), &BorrowedPointSample::from_sample(&sample)), Err(error) if error.status() == StatusCode::BadTypeMismatch)
         );
         assert_eq!(read(&space, &id)?.value, Some(Variant::Boolean(false)));
         let Some(NodeType::Variable(variable)) = space.find_node_mut(metadata_id.as_ref()) else {
             return Err("metadata variable missing".into());
         };
         variable.set_value_rank(-1)?;
-        let applied = apply_sample(&mut space, &id, &BorrowedPointSample::from_sample(&sample))?;
+        let applied = apply_sample(
+            &mut space,
+            &id,
+            metadata_id.as_ref(),
+            &BorrowedPointSample::from_sample(&sample),
+        )?;
         assert_eq!(read(&space, &id)?.value, Some(Variant::Boolean(true)));
         assert!(
             matches!(space.variables_mut(&id, &id), Err(error) if error.status() == StatusCode::BadInvalidArgument)

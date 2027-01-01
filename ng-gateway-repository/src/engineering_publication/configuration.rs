@@ -5,9 +5,10 @@ use super::{
 };
 use crate::{
     channel_configuration::ChannelConfigurationRepository, configuration_change::ChannelTopology,
-    persistence::driver::Entity,
+    persistence::driver::Entity, writer::fingerprint,
 };
 use async_trait::async_trait;
+use chrono::Utc;
 use ng_gateway_domain::{
     domain::{
         commissioning::{iec61850::Project, publication::ReviewDigest},
@@ -26,7 +27,10 @@ use ng_gateway_domain::{
     settings::EngineeringSettings,
 };
 use ng_gateway_models::commissioning::binding::Iec61850;
-use ng_gateway_sdk::engineering::{declarations::DocumentRole, AssetDigest};
+use ng_gateway_sdk::engineering::{
+    declarations::{DocumentRole, IedContract},
+    AssetDigest,
+};
 use sea_orm::{raw_sql, ConnectionTrait, DatabaseTransaction, EntityTrait, TransactionTrait};
 use serde::Serialize;
 use serde_json::Value;
@@ -58,7 +62,7 @@ impl PublicationSnapshot for StoredSnapshot {
             maximum,
         )?;
         Ok(PublicationReview {
-            binding: crate::writer::fingerprint::bounded_json(
+            binding: fingerprint::bounded_json(
                 &(mapping, request.acquisition.contract()),
                 maximum,
             )?
@@ -304,9 +308,7 @@ pub(crate) async fn restore(
     let contract = original
         .try_get::<String>("", "contract_json")
         .map_err(StorageError::database)?;
-    let contract = serde_json::from_str::<
-        Option<ng_gateway_sdk::engineering::declarations::IedContract>,
-    >(&contract)?;
+    let contract = serde_json::from_str::<Option<IedContract>>(&contract)?;
     let source_digest = original
         .try_get::<String>("", "source_digest")
         .map_err(StorageError::database)?
@@ -330,7 +332,7 @@ pub(crate) async fn restore(
         source_digest,
         preview_digest: digest,
         published_by: format!("user:{owner}"),
-        created_at: chrono::Utc::now(),
+        created_at: Utc::now(),
     };
     let outcome = PublicationSql::insert(
         tx,

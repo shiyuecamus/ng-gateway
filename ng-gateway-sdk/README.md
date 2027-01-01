@@ -3,11 +3,20 @@
 `ng-gateway-sdk` is the official Rust SDK for building **southward drivers** and **northward plugins**
 for NG Gateway.
 
-## Migrating to SDK 0.6.0
+## Migrating to SDK 0.7.0
+
+`DriverSchemas` now accepts an optional `control_restriction`. Rust struct literals should set it to `None` for an unrestricted schema, or use `..DriverSchemas::default()`. Existing registrations that omit the JSON field retain their behavior, including actions with no driver-specific fields. Use `Some(ControlRestriction::ReadOnly)` for observation-only profiles or `Some(ControlRestriction::PointsOnly)` for drivers with point-based commands only. These restrictions narrow configuration choices. The converter must still check physical bindings before publication, and each control still requires its own authorization.
+
+Before exporting a workbook, call `DriverSchemas::check_template` for the selected entity. `parse_template` checks the same capability on import. The native v5 entry point and C layout are unchanged. Rebuild the host and built-in images together.
 
 Rebuild the host, all drivers and all plugins together. The sole entry point is
-`ng_gateway_plugin_v4`. Version 4 adds an independent commissioning session, typed method inputs
-and optional message evidence. A dormant session must never open a socket. Only an admitted
+`ng_gateway_plugin_v5`. ABI 5 uses two 16-byte, little-endian logical endpoints in point metadata.
+Wide integer and millisecond limits use signed 128-bit storage. Narrow numbers use binary64
+in the low half, with zero padding. An absent endpoint has zero bytes and a clear presence bit.
+Use `NumericBound` and validate `TypedRange` against the logical type. Configuration and session
+epochs are independent nonzero types. Binary control values use unprefixed lowercase hex.
+Rebuild every native consumer and use the new entry and header. Prior entry symbols are rejected.
+Commissioning still has its own session, typed Method inputs and optional message evidence. A dormant session must never open a socket. Only an admitted
 isolated operation may contact its configured peer. Production observation stays local. The SDK version and header fingerprint change together.
 Remove dependencies on the former allocation and preparation observation helpers.
 Passive producers use `Tap::offer` for one fact or `Tap::offer_batch` for a bounded input.
@@ -33,7 +42,7 @@ isolated measurement build and is unavailable to consumer code.
   (`NGValue`) to avoid JSON on critical paths.
 - **Product-grade observability**: `tracing` bridge to host, runtime log level governance, and
   structured state snapshots for UI/ops.
-- **Native ABI** uses the `boot` contract, SDK `0.6.0` and one versioned C entry. Built-in components
+- **Native ABI** uses the `boot` contract, SDK `0.7.0` and one versioned C entry. Built-in components
   share the host build fingerprint. Independently built components retain their own artifact identity.
 
 ## UI enum label lookup
@@ -63,16 +72,16 @@ Union selectors reuse their existing typed field and normalize before branch fie
 
 Declare each attribute's fixed namespace through `RuntimePoint::snapshot_scope()`. Read incoming northward samples through `DeliveryRequest.data.view()`. Snapshots and delta batches can share immutable sample storage across destinations until an encoder writes the transport representation.
 
-Signal `UnsentPayloadTooLarge` only when encoding exceeded the delivery limit and every transport or local action is still unsubmitted. The ABI v4 status is `NG_STATUS_DELIVERY_UNSENT_TOO_LARGE`. The host can then issue smaller point batches under the original destination and source fences. A single irreducible point waits for a repaired revision. Confirmations and failures after external submission retain their original delivery outcome.
+Signal `UnsentPayloadTooLarge` only when encoding exceeded the delivery limit and every transport or local action is still unsubmitted. The ABI v5 status is `NG_STATUS_DELIVERY_UNSENT_TOO_LARGE`. The host can then issue smaller point batches under the original destination and source fences. A single irreducible point waits for a repaired revision. Confirmations and failures after external submission retain their original delivery outcome.
 
 ## Native runtime resource ownership
 
-Both factory macros export `ng_gateway_plugin_v4`. The host reads the descriptor and verifies the
+Both factory macros export `ng_gateway_plugin_v5`. The host reads the descriptor and verifies the
 component kind, target platform, SDK version, ABI fingerprint and artifact checksum before
 construction. Built-in components must belong to the exact host build cohort. Independently built
 components are installed through the authorized Custom driver or plugin path using their own
 validated artifact identity. The published header defines the entry point, handles and callback
-tables. [Native ABI header](abi/ng_gateway_plugin_v4.h)
+tables. [Native ABI header](abi/ng_gateway_plugin_v5.h)
 
 The host lends the allocation domain and its configured worker count through the native bootstrap
 table. The issuing image constructs and owns its runtime and Rust objects. Callbacks borrow data
@@ -153,6 +162,36 @@ by each sample's derived data time.
 
 ## Build inputs
 
+The workspace SDK build ID identifies the selected native product. The
+`native-product-v3` calculation starts at the host and selected libraries,
+follows normal and active build dependencies for the target, and records the
+resolved features, package origins and checksums. The publisher compares the
+selection with Cargo's actual compiler events. A missing or extra package or a
+different feature set prevents publication. The profile, compiler, target,
+build flags, UI selection, SDK sources, ABI header, embedded IEC rules and
+declared generator inputs still participate. Development-only dependencies
+and separate test suites do not enter the production graph. Rust syntax
+determines which modules and inline declarations belong only to tests or
+measurement. The ordinary identity hashes the original bytes of active
+declarations in order. A shared module stays bound when any ordinary caller
+uses it. Unknown feature predicates retain their inputs. A measurement build
+also binds its active measurement sources. Verification records the separate
+method inputs and the complete release records both identities. The SDK
+archive carries the same build logic for independent consumers.
+
+Build the host and its built-in libraries together when changing identity
+versions. A previous built-in library cannot be mixed with the new host.
+Rollback selects the previous complete installation. Independent plugins
+retain their separate SDK and ABI v5 checks and exact image digests.
+Qualification records the full lockfiles and the identity of the tools and
+checks separately. An unchanged SDK build ID alone cannot authorize reuse
+of an earlier qualification result.
+
+Cargo target runners (`CARGO_TARGET_<TRIPLE>_RUNNER`) launch an already built
+program. Record the selected runner and its digest with the execution evidence.
+Moving that runner leaves the SDK identity unchanged. Target linkers, compiler
+flags, profiles, features and compiler wrappers remain build inputs.
+
 A product build uses the host workspace inputs. That workspace declares
 `workspace.metadata.ng-plugin-build.inputs` in its
 `Cargo.toml`. These are distinct relative paths to existing, mandatory files or
@@ -183,16 +222,16 @@ declared value is rejected without logging its content. Ordinary Cargo's
 environment watcher can treat that value as absent, so build.rs validation
 alone cannot establish this preflight guarantee.
 
-Every local package directory is watched so creating or deleting an optional
-`build.rs`, `build_identity/mod.rs`, `boot-contract`, `src`, `assets` or a package's
-declared build inputs invalidates the
-identity. Existing production files in those roots are hashed. Cargo output must
+Each selected local package directory is watched so creating or deleting an optional
+`build.rs`, `boot-contract`, `src`, `assets` or a package's declared build inputs
+triggers a fresh calculation. The SDK also includes its build-identity modules.
+Existing production files in those roots are hashed. Cargo output must
 be outside every watched package or declared input directory. The workspace's
 usual `target/` satisfies this when packages are subdirectories. Native tool
 binaries and installed libraries need separately pinned source or artifact evidence.
 
 For an independent extension, use a separate Cargo project, pin the crates published
-at `0.6.0`, keep its own `Cargo.lock` and leave `NG_GATEWAY_BUILD_ROOT` unset.
+at `0.7.0`, keep its own `Cargo.lock` and leave `NG_GATEWAY_BUILD_ROOT` unset.
 The packaged SDK derives its build identity from its own sources, ABI header,
 available package metadata and compiler settings. Build the `cdylib` for the
 host target and install it with the SHA-256 of that exact image.
@@ -222,7 +261,7 @@ Declare the library output and pin the SDK.
 crate-type = ["cdylib"]
 
 [dependencies]
-ng-gateway-sdk = "=0.6.0"
+ng-gateway-sdk = "=0.7.0"
 ```
 
 Export a driver factory via macro:
@@ -249,7 +288,7 @@ Declare the library output and pin the SDK.
 crate-type = ["cdylib"]
 
 [dependencies]
-ng-gateway-sdk = "=0.6.0"
+ng-gateway-sdk = "=0.7.0"
 ```
 
 Export a plugin factory via macro:

@@ -40,7 +40,7 @@ fn handoff_retirement() -> Result<(), Box<dyn Error>> {
     let mut old = fixture.manager.subscribe_observations(1, 2, 64 * 1024)?;
     assert!(old.recv().now_or_never().is_none());
     fixture.accept(vec![sample(7, NGValue::Int32(19))])?;
-    fixture.sync_state_store()?;
+    fixture.sync_state_store(&fixture.manager.runtime.retained_memory)?;
     let Some(Some(ObservationEvent::Batch(held))) = old.recv().now_or_never() else {
         return Err("retirement lost the accepted observation".into());
     };
@@ -151,7 +151,9 @@ fn queued_polling_publication_rechecks_its_deadline_and_cancellation() -> Result
         let cancellation = CancellationToken::new();
         let attempt = fixture.ingress.begin_collection(
             fixture.ingress.generation()?,
-            two_device_plan(&fixture)?,
+            fixture
+                .ingress
+                .bind_collection(two_device_plan(&fixture)?)?,
             deadline,
             cancellation.clone(),
         )?;
@@ -200,7 +202,9 @@ fn reader_holding_prior_version_never_blocks_concurrent_publication() -> Result<
 
     let attempt = fixture.ingress.begin_collection(
         fixture.ingress.generation()?,
-        fixture.coverage(fixture.manager.runtime.pending_ingress.sdk().clone())?,
+        fixture.ingress.bind_collection(
+            fixture.coverage(fixture.manager.runtime.pending_ingress.sdk().clone())?,
+        )?,
         Instant::now() + Duration::from_secs(5),
         CancellationToken::new(),
     )?;
@@ -258,7 +262,9 @@ fn abandoned_attempt_publishes_one_group_of_stale_points() -> Result<(), Box<dyn
     seed_pair(&fixture)?;
     let attempt = fixture.ingress.begin_collection(
         fixture.ingress.generation()?,
-        two_device_plan(&fixture)?,
+        fixture
+            .ingress
+            .bind_collection(two_device_plan(&fixture)?)?,
         Instant::now() + Duration::from_secs(5),
         CancellationToken::new(),
     )?;
@@ -333,7 +339,9 @@ fn exhausted_revision_retires_authority_without_publishing_a_stale_prefix(
     let fixture = Fixture::new(DataType::Int32, Southward::default())?;
     fixture.register_second_device()?;
     seed_pair(&fixture)?;
-    let plan = two_device_plan(&fixture)?;
+    let plan = fixture
+        .ingress
+        .bind_collection(two_device_plan(&fixture)?)?;
     let attempt = fixture.ingress.begin_collection(
         fixture.ingress.generation()?,
         plan,
@@ -354,7 +362,14 @@ fn exhausted_revision_retires_authority_without_publishing_a_stale_prefix(
         .lock()
         .map_err(|_| "poisoned session")?;
     for (device, point) in [(10, 7), (11, 9)] {
-        assert!(!session.collections.is_current(point, authority.attempt));
+        let local = fixture
+            .ingress
+            .require_state_store()?
+            .load()
+            .topology
+            .local_slot_by_id(point)
+            .ok_or("registered point")?;
+        assert!(!session.collections.is_current(local, authority.attempt));
         let snapshot = fixture
             .manager
             .get_device_snapshot(device)
@@ -373,7 +388,9 @@ fn retired_session_completion_cannot_stale_new_session_snapshots() -> Result<(),
     fixture.register_second_device()?;
     let attempt = fixture.ingress.begin_collection(
         fixture.ingress.generation()?,
-        two_device_plan(&fixture)?,
+        fixture
+            .ingress
+            .bind_collection(two_device_plan(&fixture)?)?,
         Instant::now() + Duration::from_secs(5),
         CancellationToken::new(),
     )?;
@@ -418,22 +435,19 @@ fn admitted_pair_can_finish_after_its_deadline_and_cancellation() -> Result<(), 
     let cancel = CancellationToken::new();
     let attempt = fixture.ingress.begin_collection(
         fixture.ingress.generation()?,
-        two_device_plan(&fixture)?,
+        fixture
+            .ingress
+            .bind_collection(two_device_plan(&fixture)?)?,
         deadline,
         cancel.clone(),
     )?;
     let outcome = observed_pair(attempt.context())?;
-    let pause = Arc::new(CommitPause::new());
-    fixture
-        .ingress
-        .commit_pause
-        .set(Arc::clone(&pause))
-        .map_err(|_| "commit pause already attached")?;
+    let observation = PendingRead::register(&fixture)?;
     let writer = thread::spawn(move || attempt.finish(outcome));
-    pause.entered.wait();
+    let release = observation.accepted(&[(10, 7), (11, 9)])?;
     cancel.cancel();
     thread::sleep(deadline.saturating_duration_since(Instant::now()));
-    pause.release.wait();
+    release.send(())?;
     let receipt = writer.join().map_err(|_| "polling writer panicked")??;
     assert_eq!(receipt.accepted_samples, 2);
     for (device, point) in [(10, 7), (11, 9)] {

@@ -14,6 +14,7 @@ use ng_gateway_domain::{
 use ng_gateway_native::{
     bin_inspect::inspect_binary, plugin_identity::resident::NativeImageRegistry,
 };
+use ng_gateway_runtime::execution::ProcessMemory;
 use ng_gateway_sdk::{
     ffi::abi::{NG_PLUGIN_NORTHWARD, NG_PLUGIN_SOUTHWARD},
     sdk::{SDK_BOOT_CONTRACT, SDK_BUILD_ID, SDK_VERSION},
@@ -34,7 +35,7 @@ async fn loaders_reject_incompatible_plugins_before_logging_and_runtime(
             max_image_bytes: 32 * 1024 * 1024,
             max_concurrent_loads: 1,
         },
-        &ng_gateway_runtime::execution::ProcessMemory::from(native_budget::original()),
+        &ProcessMemory::from(native_budget::original()),
         Default::default(),
         &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;

@@ -1,20 +1,24 @@
 //! Control progress fixtures for unit and explicitly invoked protocol tests only.
-use ng_gateway_models::control::{
-    binding::{ControlBinding, PhysicalAuthorityId},
-    phase::ControlSendPhase,
+use ng_gateway_models::{
+    control::{
+        binding::{ControlBinding, PhysicalAuthorityId},
+        phase::ControlSendPhase,
+    },
+    generation::{ConfigEpoch, SessionEpoch},
+    identity::OperationId,
 };
 use ng_gateway_sdk::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::Shared,
     control::{
-        ControlContext, ControlIdentity, ControlOutcome, ControlProgress, ControlTarget,
+        self, ControlContext, ControlIdentity, ControlOutcome, ControlProgress, ControlTarget,
         ProtocolCompletion,
     },
     error::{DriverError, DriverResult},
     ingress::IngressGeneration,
     southward::RuntimeDevice,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -25,6 +29,31 @@ use std::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+/// Check the protocol portion of batch admission independently against the
+/// serialized terminal outcome, including byte escapes and every nested value.
+pub fn assert_batch_fits(bound: Value, outcome: &ControlOutcome) {
+    fn shape(value: &Value) -> (usize, usize) {
+        let visit = |(count, depth): (usize, usize), child| {
+            let (nodes, height) = shape(child);
+            (count + nodes, depth.max(height + 1))
+        };
+        match value {
+            Value::Object(fields) => fields.values().fold((1, 1), visit),
+            Value::Array(items) => items.iter().fold((1, 1), visit),
+            _ => (1, 1),
+        }
+    }
+    let envelope = json!({"driverCompletion":{
+        "kind":"partialProtocolCompletion","evidence":bound,
+        "reason":"x".repeat(control::DIAGNOSTIC_BYTES)
+    }});
+    let actual = json!({"driverCompletion":outcome});
+    let (nodes, depth) = shape(&actual);
+    let (admitted_nodes, admitted_depth) = shape(&envelope);
+    assert!(nodes <= admitted_nodes && depth <= admitted_depth);
+    assert!(actual.to_string().len() <= envelope.to_string().len());
+}
+
 pub struct JournalProbe {
     pub dispatches: AtomicUsize,
     pub preflights: AtomicUsize,
@@ -34,7 +63,7 @@ pub struct JournalProbe {
 
 impl Default for JournalProbe {
     fn default() -> Self {
-        Self::new(None)
+        Self::new(Some(16 * 1024))
     }
 }
 
@@ -131,23 +160,30 @@ impl Input {
         timeout: Duration,
         journal: Option<Arc<JournalProbe>>,
     ) -> ControlContext {
-        let operation_id = Uuid::new_v4();
+        let operation_id = OperationId::try_from(Uuid::new_v4()).expect("fixture operation");
         ControlContext::new(
             ControlIdentity {
                 operation_id,
                 principal: Arc::from("protocol-test"),
                 scope: Arc::from("isolated-fixture"),
-                idempotency_key: Arc::from(operation_id.to_string()),
+                idempotency_key: operation_id.to_string().parse().expect("fixture key"),
             },
             ControlTarget {
-                channel_id: device.channel_id(),
-                device_id: device.id(),
+                channel_id: device
+                    .channel_id()
+                    .try_into()
+                    .expect("valid fixture channel_id"),
+                device_id: device.id().try_into().expect("valid fixture device_id"),
                 binding,
-                authority_binding_revision: 1,
-                configuration_revision: 1,
+                authority_binding_revision: 1u64
+                    .try_into()
+                    .expect("valid fixture authority_binding_revision"),
+                configuration_revision: 1u64
+                    .try_into()
+                    .expect("valid fixture configuration_revision"),
                 generation: IngressGeneration {
-                    config_epoch: 1,
-                    session_epoch: 1,
+                    config_epoch: ConfigEpoch::initial(),
+                    session_epoch: SessionEpoch::initial(),
                 },
             },
             Instant::now() + timeout,

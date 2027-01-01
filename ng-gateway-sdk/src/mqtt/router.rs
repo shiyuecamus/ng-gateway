@@ -1,4 +1,5 @@
 use crate::{admission::DataLease, allocation::Shared, error::NorthwardResult};
+use ng_gateway_models::broker::BrokerPosition;
 
 use std::{cmp::Reverse, future::Future, pin::Pin, sync::Arc, time::Instant};
 use tokio::sync::RwLock;
@@ -9,6 +10,10 @@ pub type HandlerResult = NorthwardResult<()>;
 /// Explicit original receiving context for one actual MQTT callback and its result.
 #[derive(Clone)]
 pub struct MessageContext {
+    /// Original transport witness, present only for a qualified broker delivery.
+    pub position: Option<BrokerPosition>,
+    /// A retained publication is a previous observation, never a fresh command.
+    pub retained: bool,
     /// Original decoded/raw work capacity supplied by the protocol owner before copying.
     pub receiving: Shared<DataLease>,
     /// Monotonic ingress instant retained through handler and queue waits.

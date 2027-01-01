@@ -12,8 +12,10 @@ use super::super::{
     control::{ControlBindingRequest, ControlContext, ControlOutcome},
     error::{DriverError, DriverResult},
     southward::{
-        commissioning, concurrency::CollectorConcurrencyProfile, CollectItem, CollectionGroupKey,
-        Driver, RuntimeAction, RuntimeDevice, RuntimeParameter, RuntimePoint,
+        commissioning::{ObservationScope, ReadExtension, Session},
+        concurrency::CollectorConcurrencyProfile,
+        CollectItem, CollectionGroupKey, Driver, RuntimeAction, RuntimeDevice, RuntimeParameter,
+        RuntimePoint,
     },
     supervision::{
         protocol::Connector,
@@ -54,7 +56,7 @@ pub trait SouthwardHandle: DowncastSync + Send + Sync + 'static {
     /// On success the driver must call publish once at the receive boundary. All other drivers refuse.
     fn extend_reads(
         &self,
-        _: commissioning::ReadExtension<'_>,
+        _: ReadExtension<'_>,
         _: &mut dyn FnMut() -> DriverResult<()>,
     ) -> DriverResult<()> {
         Err(DriverError::CapabilityNotSupported {
@@ -63,10 +65,7 @@ pub trait SouthwardHandle: DowncastSync + Send + Sync + 'static {
     }
 
     /// Prepare an observation over the current native session. No data is collected until Open.
-    fn prepare_observation(
-        &self,
-        _: commissioning::ObservationScope,
-    ) -> DriverResult<Arc<dyn commissioning::Session>> {
+    fn prepare_observation(&self, _: ObservationScope) -> DriverResult<Arc<dyn Session>> {
         Err(DriverError::CapabilityNotSupported {
             capability_id: "commissioning.observe".into(),
         })
@@ -211,16 +210,13 @@ where
 {
     fn extend_reads(
         &self,
-        input: commissioning::ReadExtension<'_>,
+        input: ReadExtension<'_>,
         publish: &mut dyn FnMut() -> DriverResult<()>,
     ) -> DriverResult<()> {
         self.load_handle()?.extend_reads(input, publish)
     }
 
-    fn prepare_observation(
-        &self,
-        scope: commissioning::ObservationScope,
-    ) -> DriverResult<Arc<dyn commissioning::Session>> {
+    fn prepare_observation(&self, scope: ObservationScope) -> DriverResult<Arc<dyn Session>> {
         self.load_handle()?.prepare_observation(scope)
     }
 
@@ -314,7 +310,7 @@ where
         plan_key: CollectionPlanCacheKey,
         budget: &ByteBudget,
     ) -> DriverResult<Arc<dyn CompiledProtocolPlan>> {
-        if plan_key.session_generation.get() != expected_generation.session_epoch {
+        if plan_key.session_generation.get() != expected_generation.session_epoch.get() {
             return Err(DriverError::ServiceUnavailable);
         }
         let h = self
@@ -339,7 +335,7 @@ where
         context: CollectionContext,
     ) -> DriverResult<CollectionOutcome> {
         let generation = context.identity().generation;
-        if plan.cache_key().session_generation.get() != generation.session_epoch {
+        if plan.cache_key().session_generation.get() != generation.session_epoch.get() {
             return Err(DriverError::ServiceUnavailable);
         }
         let h = self

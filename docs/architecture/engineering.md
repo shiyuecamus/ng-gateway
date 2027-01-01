@@ -30,7 +30,7 @@ Rust 模块头按实际来源合并导入，使用点保留短类型名。重名
 构建与证据遵循 [留存规则](build-artifacts.md)。历史授权和产品发行范围见 [发行资格](../release/qualification.md)。
 
 
-另见 [运行恢复](runtime.md)、[采集状态](collection.md)、[投递与监控](delivery.md)、[通信及运维](../design/operations.md) 与 [产品需求和待验边界](../design/product-requirements.md)。
+另见 [运行恢复](runtime.md)、[采集状态](collection.md)、[投递与监控](delivery.md) 与 [现场及硬件额定边界](../release/qualification.md#现场与额定验收)。
 
 ## IEC 源文件身份
 

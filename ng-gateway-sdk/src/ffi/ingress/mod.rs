@@ -1,12 +1,13 @@
 //! Native business ingress preserves original timing and the host's real durable receipt.
 
+mod receipt;
+
 use super::{
     abi::{
-        NgByteSlice, NgHostNorthwardIngress, NgNorthwardSubmission, NgOperationHandle,
-        NgOperationKey, NgOperationRequest, NgReservedNorthwardSubmission,
-        NG_HOST_NORTHWARD_RESERVE, NG_HOST_NORTHWARD_SUBMIT, NG_INGRESS_DURABLE_RECEIPT,
-        NG_OBJECT_INGRESS_RESERVATION, NG_STATUS_CONTROL_RECEIPT_MISSING, NG_STATUS_EXPIRED,
-        NG_STATUS_INVALID_BUFFER, NG_STATUS_OK, NG_STATUS_RESOURCE_LIMIT,
+        NgByteSlice, NgHostNorthwardIngress, NgIngressReceipt, NgNorthwardSubmission,
+        NgOperationHandle, NgOperationKey, NgOperationRequest, NgReservedNorthwardSubmission,
+        NG_HOST_NORTHWARD_RESERVE, NG_HOST_NORTHWARD_SUBMIT, NG_OBJECT_INGRESS_RESERVATION,
+        NG_STATUS_EXPIRED, NG_STATUS_INVALID_BUFFER, NG_STATUS_OK, NG_STATUS_RESOURCE_LIMIT,
         NG_STATUS_RESOURCE_RETIRED,
     },
     client::{Call, Controls, Expectation, HostObject, ReleaseObject},
@@ -16,18 +17,18 @@ use super::{
 use crate::{
     admission::ByteBudget,
     error::{NorthwardError, NorthwardResult},
-    northward::{NorthwardEvent, NorthwardIngress},
+    northward::{model::WritePoint, NorthwardEvent, NorthwardInput},
 };
 
 use bytes::Bytes;
+use ng_gateway_models::broker::IngressReceipt;
 use std::{
     ffi::c_void,
     io::ErrorKind as StdErrorKind,
     num::NonZeroU64,
     sync::atomic::{AtomicU64, Ordering},
-    time::Instant,
+    time::{Duration, Instant},
 };
-use uuid::Uuid;
 
 type Now = unsafe extern "C" fn(*mut c_void, *mut u64) -> u32;
 type Submit =
@@ -107,27 +108,27 @@ impl NativeNorthwardIngress {
         status != NG_STATUS_OK
     }
 
-    /// Transfer the event and complete its local waiter only from the original host receipt.
-    pub async fn forward(&self, ingress: NorthwardIngress) -> NorthwardResult<()> {
-        let (event, receipt, transport) = ingress.into_parts();
-        let call = self.dispatch(&event, receipt.is_some())?;
-        drop(event);
-        drop(transport);
-        let outcome = call.payload().await.map_err(transport_error)?;
-        match (receipt, outcome) {
-            (None, None) => Ok(()),
-            (Some(receipt), Some(bytes)) => {
-                let operation = Uuid::from_slice(&bytes)
-                    .map_err(|_| transport_error(NG_STATUS_INVALID_BUFFER))?;
-                let _ = receipt.send(operation);
-                Ok(())
-            }
-            _ => Err(transport_error(NG_STATUS_INVALID_BUFFER)),
+    /// Only the complete tagged journal outcome can acknowledge a broker control.
+    pub async fn forward(&self, input: NorthwardInput) -> NorthwardResult<IngressReceipt> {
+        let durable = input.requires_receipt();
+        let call = self.dispatch(&input)?;
+        drop(input);
+        let bytes = call
+            .payload()
+            .await
+            .map_err(transport_error)?
+            .ok_or_else(|| transport_error(NG_STATUS_INVALID_BUFFER))?;
+        let receipt = NgIngressReceipt::try_from(bytes.as_ref())
+            .and_then(IngressReceipt::try_from)
+            .map_err(transport_error)?;
+        if matches!(receipt, IngressReceipt::Queued) == durable {
+            return Err(transport_error(NG_STATUS_INVALID_BUFFER));
         }
+        Ok(receipt)
     }
 
-    /// Reserve one actual host queue slot ahead of a timed native publication.
-    pub async fn reserve(&self) -> NorthwardResult<NativeIngressReservation<'_>> {
+    /// Reserve an original native queue slot for response-owned dispatch.
+    pub async fn reserve_write(&self) -> NorthwardResult<NativeIngressReservation<'_>> {
         let call = Call::dispatch(
             &self.original,
             self.next_key()?,
@@ -151,7 +152,7 @@ impl NativeNorthwardIngress {
         })
     }
 
-    fn dispatch(&self, event: &NorthwardEvent, durable: bool) -> NorthwardResult<Call> {
+    fn dispatch(&self, event: &NorthwardInput) -> NorthwardResult<Call> {
         let key = self.next_key()?;
         let (bytes, received_ns) = self.encode(event)?;
         Call::dispatch(
@@ -169,11 +170,7 @@ impl NativeNorthwardIngress {
                         NgNorthwardSubmission {
                             request,
                             received_ns,
-                            flags: if durable {
-                                NG_INGRESS_DURABLE_RECEIPT
-                            } else {
-                                0
-                            },
+                            flags: 0,
                             reserved: 0,
                         },
                         output,
@@ -194,7 +191,7 @@ impl NativeNorthwardIngress {
         })
     }
 
-    fn encode(&self, event: &NorthwardEvent) -> NorthwardResult<(Bytes, u64)> {
+    fn encode(&self, event: &NorthwardInput) -> NorthwardResult<(Bytes, u64)> {
         let bytes = wire::json(&self.original, event).map_err(|error| match error.kind() {
             StdErrorKind::OutOfMemory => transport_error(NG_STATUS_RESOURCE_LIMIT),
             _ => NorthwardError::SerializationError {
@@ -207,10 +204,10 @@ impl NativeNorthwardIngress {
         if status != NG_STATUS_OK {
             return Err(transport_error(status));
         }
-        let received = match event {
-            NorthwardEvent::WritePoint(request) => Some(request.received_at),
-            NorthwardEvent::CommandReceived(command) => Some(command.received_at),
-            NorthwardEvent::RpcResponseReceived(_) => None,
+        let received = match &event.event {
+            Ok(NorthwardEvent::WritePoint(request)) => Some(request.received_at),
+            Ok(NorthwardEvent::CommandReceived(command)) => Some(command.received_at),
+            Ok(NorthwardEvent::RpcResponseReceived(_)) | Err(_) => None,
         };
         let received_ns = match received {
             Some(received) => receipt_tick(self.installed_at, received, now, Instant::now())?,
@@ -236,7 +233,7 @@ fn receipt_tick(
     let age = after
         .checked_duration_since(received)
         .ok_or_else(|| transport_error(NG_STATUS_INVALID_BUFFER))?;
-    let nanos = |duration: std::time::Duration| {
+    let nanos = |duration: Duration| {
         u64::try_from(duration.as_nanos()).map_err(|_| transport_error(NG_STATUS_INVALID_BUFFER))
     };
     let earliest = nanos(since_install)?;
@@ -258,13 +255,10 @@ pub struct NativeIngressReservation<'ingress> {
 
 impl NativeIngressReservation<'_> {
     /// Publish through the original slot without adding another queue wait.
-    pub fn send(self, event: NorthwardEvent) -> NorthwardResult<()> {
-        let timeout_ms = match &event {
-            NorthwardEvent::WritePoint(request) => request.timeout_ms,
-            NorthwardEvent::CommandReceived(command) => command.timeout_ms,
-            NorthwardEvent::RpcResponseReceived(_) => None,
-        };
-        let (bytes, received_ns) = self.ingress.encode(&event)?;
+    pub fn submit(self, request: WritePoint) -> NorthwardResult<()> {
+        let timeout_ms = request.timeout_ms;
+        let event = NorthwardEvent::WritePoint(request);
+        let (bytes, received_ns) = self.ingress.encode(&event.into())?;
         let submission = NgReservedNorthwardSubmission {
             reservation: self.slot.into_raw(),
             received_ns,
@@ -293,7 +287,6 @@ fn transport_error(status: u32) -> NorthwardError {
             resource: "native northward ingress".into(),
         },
         NG_STATUS_RESOURCE_RETIRED => NorthwardError::NotConnected,
-        NG_STATUS_CONTROL_RECEIPT_MISSING => NorthwardError::ControlReceiptMissing,
         code => NorthwardError::RuntimeError {
             reason: format!("Native northward ingress returned status {code}"),
         },

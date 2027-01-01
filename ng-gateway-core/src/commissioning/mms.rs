@@ -8,13 +8,11 @@ use crate::{
 use async_trait::async_trait;
 use bytes::Bytes;
 use ng_gateway_domain::{
-    domain::{
-        commissioning::{invalid, task::Phase, Draft},
-        configuration::ConfigurationRevision,
-    },
+    domain::commissioning::{invalid, task::Phase, Draft},
     error::{engineering::EngineeringError, NGError, NGResult},
     ports::engineering_publication::CaptureBinding,
 };
+use ng_gateway_models::identity::ConfigurationRevision;
 use ng_gateway_sdk::southward::commissioning::{Command, MmsService, Setup};
 use std::{net::IpAddr, sync::Arc, time::Instant};
 use tokio_util::sync::CancellationToken;

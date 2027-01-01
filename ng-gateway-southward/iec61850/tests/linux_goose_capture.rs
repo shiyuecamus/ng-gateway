@@ -386,10 +386,12 @@ async fn physical_lease_is_exclusive_until_native_close_and_loopback_is_denied()
     capture.close()?;
     let mut loopback = policy()?;
     loopback.interface = "lo".into();
-    assert!(matches!(
-        open(loopback, &first, &registry, &meter).await,
-        Err(DriverError::ConfigurationError(_))
-    ));
+    match open(loopback, &first, &registry, &meter).await {
+        Err(DriverError::ConfigurationError(reason)) => assert!(reason.contains("loopback")),
+        Err(error) => anyhow::bail!("unexpected loopback failure: {error}"),
+        Ok(_) => anyhow::bail!("loopback capture was admitted"),
+    }
+    assert_eq!(registry.reserved_bytes()?, 0);
     // An unsuccessful native activation cannot poison the next real interface open.
     open(policy()?, &first, &registry, &meter).await?.close()?;
     first.shutdown().await?;
@@ -607,8 +609,8 @@ async fn independent_linux_capture_projects_complete_owned_samples_and_expires_w
             source_index: 0,
             source_id: Arc::from("live-driver-fixture"),
             generation: IngressGeneration {
-                config_epoch: 1,
-                session_epoch: 1,
+                config_epoch: ng_gateway_models::generation::ConfigEpoch::initial(),
+                session_epoch: ng_gateway_models::generation::SessionEpoch::initial(),
             },
             clock_origin: capture.clock_origin(),
             ingress: Arc::clone(&host) as Arc<dyn SampleIngress>,
@@ -828,8 +830,8 @@ async fn independent_publishers_drive_one_retained_runtime_with_isolated_source_
         GroupContext {
             channel_id: 1,
             generation: IngressGeneration {
-                config_epoch: 1,
-                session_epoch: 1,
+                config_epoch: ng_gateway_models::generation::ConfigEpoch::initial(),
+                session_epoch: ng_gateway_models::generation::SessionEpoch::initial(),
             },
             clock_origin: capture.clock_origin(),
             ingress: Arc::clone(&host) as Arc<dyn SampleIngress>,

@@ -1,6 +1,8 @@
 //! DNP3 control inputs shared by the action and TCP peer tests.
 
-use ng_driver_dnp3::types::{Dnp3Action, Dnp3CommandType, Dnp3ControlMode, Dnp3Parameter};
+use ng_driver_dnp3::types::{
+    Command, CrobTiming, Dnp3Action, Dnp3ControlMode, Dnp3Parameter, Output, OutputCommand,
+};
 use ng_gateway_models::value::data_type::DataType;
 use ng_gateway_sdk::transform::Transform;
 use std::sync::Arc;
@@ -21,13 +23,11 @@ pub fn build_test_actions(device_id: i32) -> Vec<Dnp3Action> {
                 max_value: None,
                 min_value: None,
                 transform: Transform::default(),
-                group: Dnp3CommandType::CROB,
                 index: 0,
-                control_mode: Some(Dnp3ControlMode::SelectBeforeOperate),
-                // CROB-only fields. Tests keep them empty so driver defaults are exercised.
-                crob_count: None,
-                crob_on_time_ms: None,
-                crob_off_time_ms: None,
+                command: Command::Output(OutputCommand {
+                    mode: Dnp3ControlMode::SelectBeforeOperate,
+                    output: Output::Relay(CrobTiming::default()),
+                }),
             })],
         },
         Dnp3Action {
@@ -44,13 +44,11 @@ pub fn build_test_actions(device_id: i32) -> Vec<Dnp3Action> {
                 max_value: None,
                 min_value: None,
                 transform: Transform::default(),
-                group: Dnp3CommandType::AnalogOutputCommand,
                 index: 0,
-                control_mode: Some(Dnp3ControlMode::SelectBeforeOperate),
-                // CROB-only fields. Not applicable for analog outputs.
-                crob_count: None,
-                crob_on_time_ms: None,
-                crob_off_time_ms: None,
+                command: Command::Output(OutputCommand {
+                    mode: Dnp3ControlMode::SelectBeforeOperate,
+                    output: Output::Analog,
+                }),
             })],
         },
     ]

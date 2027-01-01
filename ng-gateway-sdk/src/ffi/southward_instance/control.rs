@@ -143,9 +143,17 @@ impl ControlInputs {
                         if key != expected.name.as_bytes() {
                             return Err(NG_STATUS_CONFIGURATION);
                         }
-                        if !value_credit.grow(data.len().saturating_add(key.len())) {
+                        if !value_credit.grow(
+                            data.len()
+                                .saturating_add(key.len())
+                                .saturating_add(2 * size_of::<usize>()),
+                        ) {
                             return Err(NG_STATUS_RESOURCE_LIMIT);
                         }
+                        // Deserializing an Arc<RawValue> temporarily owns the original Box.
+                        let _scratch = receiving
+                            .reserve(data.len())
+                            .ok_or(NG_STATUS_RESOURCE_LIMIT)?;
                         let value =
                             serde_json::from_slice(data).map_err(|_| NG_STATUS_INVALID_BUFFER)?;
                         values
@@ -384,15 +392,15 @@ impl NgControlOrigin {
             len: value.len() as u64,
         };
         Self {
-            operation_id: *identity.operation_id.as_bytes(),
+            operation_id: *Uuid::from(identity.operation_id).as_bytes(),
             principal: text(&identity.principal),
             scope: text(&identity.scope),
-            idempotency_key: text(&identity.idempotency_key),
+            idempotency_key: text(identity.idempotency_key.as_ref()),
             generation: target.generation.into(),
-            channel_id: target.channel_id,
-            device_id: target.device_id,
-            configuration_revision: target.configuration_revision,
-            authority_binding_revision: target.authority_binding_revision,
+            channel_id: target.channel_id.into(),
+            device_id: target.device_id.into(),
+            configuration_revision: target.configuration_revision.into(),
+            authority_binding_revision: target.authority_binding_revision.into(),
         }
     }
 }
@@ -507,14 +515,16 @@ unsafe fn receive_control(
         return Err(NG_STATUS_EXPIRED);
     }
     let origin = request.origin;
-    let operation_id = Uuid::from_bytes(origin.operation_id);
+    let operation_id = Uuid::from_bytes(origin.operation_id)
+        .try_into()
+        .map_err(|_| NG_STATUS_INVALID_BUFFER)?;
     let maximum =
         usize::try_from(request.max_terminal_bytes).map_err(|_| NG_STATUS_INVALID_BUFFER)?;
     let max_footprints =
         usize::try_from(request.max_footprints).map_err(|_| NG_STATUS_INVALID_BUFFER)?;
     let max_binding_bytes =
         usize::try_from(request.max_binding_bytes).map_err(|_| NG_STATUS_INVALID_BUFFER)?;
-    if operation_id.is_nil() || maximum == 0 {
+    if maximum == 0 {
         return Err(NG_STATUS_INVALID_BUFFER);
     }
     // SAFETY: The host publishes its original receiving owner through the initial retain.
@@ -541,7 +551,9 @@ unsafe fn receive_control(
             operation_id,
             principal: receive_text(origin.principal, &receiving)?,
             scope: receive_text(origin.scope, &receiving)?,
-            idempotency_key: receive_text(origin.idempotency_key, &receiving)?,
+            idempotency_key: receive_text(origin.idempotency_key, &receiving)?
+                .try_into()
+                .map_err(|_| NG_STATUS_INVALID_BUFFER)?,
         }
     };
     super::reserve_arc::<NativeControlProgress>(&receiving)?;
@@ -551,12 +563,27 @@ unsafe fn receive_control(
         .transfer(&receiving)
         .map_err(|_| NG_STATUS_RESOURCE_LIMIT)?;
     let target = ControlTarget {
-        channel_id: origin.channel_id,
-        device_id: origin.device_id,
+        channel_id: origin
+            .channel_id
+            .try_into()
+            .map_err(|_| NG_STATUS_INVALID_BUFFER)?,
+        device_id: origin
+            .device_id
+            .try_into()
+            .map_err(|_| NG_STATUS_INVALID_BUFFER)?,
         binding,
-        authority_binding_revision: origin.authority_binding_revision,
-        configuration_revision: origin.configuration_revision,
-        generation: origin.generation.into(),
+        authority_binding_revision: origin
+            .authority_binding_revision
+            .try_into()
+            .map_err(|_| NG_STATUS_INVALID_BUFFER)?,
+        configuration_revision: origin
+            .configuration_revision
+            .try_into()
+            .map_err(|_| NG_STATUS_INVALID_BUFFER)?,
+        generation: origin
+            .generation
+            .try_into()
+            .map_err(|_| NG_STATUS_INVALID_BUFFER)?,
     };
     let context = ControlContext::new(
         identity,

@@ -7,7 +7,7 @@ use common::{build_init_context, build_profile_topology, init_tracing};
 use ng_driver_cjt188::{connector::Cjt188Connector, types::Cjt188Profile};
 use ng_gateway_models::{
     collection::{CollectionPlanCacheKey, SessionCapabilities},
-    generation::{ActivationGeneration, SessionGeneration},
+    generation::{ActivationGeneration, ConfigEpoch, SessionEpoch, SessionGeneration},
     sample::QualityValidity,
     value::{data_type::DataType, NGValue},
 };
@@ -52,8 +52,8 @@ impl SampleIngress for Generation {
     fn generation(&self) -> Result<IngressGeneration, IngressError> {
         if self.0.load(Ordering::Acquire) {
             Ok(IngressGeneration {
-                config_epoch: 1,
-                session_epoch: 1,
+                config_epoch: ConfigEpoch::initial(),
+                session_epoch: SessionEpoch::initial(),
             })
         } else {
             Err(IngressError::RetirementUnconfirmed)
@@ -62,8 +62,8 @@ impl SampleIngress for Generation {
     fn retire_generation(&self, generation: IngressGeneration) -> Result<(), IngressError> {
         if generation
             != (IngressGeneration {
-                config_epoch: 1,
-                session_epoch: 1,
+                config_epoch: ConfigEpoch::initial(),
+                session_epoch: SessionEpoch::initial(),
             })
         {
             return Err(IngressError::RetirementUnconfirmed);
@@ -117,8 +117,8 @@ fn context(items: &[CollectItem], attempt: u64) -> DriverResult<CollectionContex
     CollectionContext::new(
         CollectionIdentity {
             generation: IngressGeneration {
-                config_epoch: 1,
-                session_epoch: 1,
+                config_epoch: ConfigEpoch::initial(),
+                session_epoch: SessionEpoch::initial(),
             },
             attempt,
         },
@@ -143,7 +143,7 @@ async fn collect_compiled(
         .unwrap_or_else(SessionCapabilities::static_default);
     let key = CollectionPlanCacheKey {
         activation_generation: ActivationGeneration::initial(),
-        session_generation: SessionGeneration::from_raw(generation.session_epoch)
+        session_generation: SessionGeneration::from_raw(generation.session_epoch.get())
             .unwrap_or_else(SessionGeneration::initial),
         capabilities: caps,
         concurrency_profile: 1,

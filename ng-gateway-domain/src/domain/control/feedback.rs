@@ -1,6 +1,6 @@
 //! A feedback condition describes a fresh observed state, never an execution receipt.
 
-use super::access::Subject;
+use super::{access::Subject, target::ResolvedControlTarget};
 use crate::{
     authentication::DispatchAuthorization,
     domain::action::Parameter,
@@ -8,6 +8,8 @@ use crate::{
 };
 use ng_gateway_models::{
     control::method::ActionTarget,
+    identity::PointId,
+    sample::FeedbackBasis,
     value::{data_type::DataType, NGValue},
 };
 use serde::{Deserialize, Serialize};
@@ -70,6 +72,8 @@ pub struct Rule {
     pub point_key: String,
     /// Explicit source for the expected logical state.
     pub expected: Expected,
+    /// Required source proof, never inferred from a missing validity bit.
+    pub basis: FeedbackBasis,
     /// Absolute tolerance in logical units. Accepted only for float points.
     pub tolerance: Option<f64>,
     /// A pre-existing match alone never constitutes a change.
@@ -80,12 +84,22 @@ pub struct Rule {
     pub timeout_ms: u32,
 }
 
+/// Frozen proof requirement checked against the exact native point at review
+/// and again against the converted model on activation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Requirement {
+    /// Permanent point identity in this topology.
+    pub point_id: PointId,
+    /// The proof explicitly required by its feedback rule.
+    pub basis: FeedbackBasis,
+}
+
 /// A stored declarative rule bound to an immutable production point and type.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Binding {
     /// Actual database identifier of the read point.
-    pub point_id: i32,
+    pub point_id: PointId,
     /// Logical type of the observed point after transformations.
     pub data_type: DataType,
     /// The reviewed rule.
@@ -134,9 +148,8 @@ impl Rule {
 impl Binding {
     /// Validate an exact control input or a literal against the final feedback type.
     pub fn check(&self, subject: Subject, input_type: Option<DataType>) -> NGResult<()> {
-        if self.point_id <= 0
-            || self.rule.tolerance.is_some()
-                && !matches!(self.data_type, DataType::Float32 | DataType::Float64)
+        if self.rule.tolerance.is_some()
+            && !matches!(self.data_type, DataType::Float32 | DataType::Float64)
         {
             return Err(invalid());
         }
@@ -161,30 +174,24 @@ impl Binding {
     }
 
     /// Resolve the registered logical request. Never compare a raw wire number with a logical value.
-    pub fn expected(&self, snapshot: &Value) -> NGResult<NGValue> {
-        let value = match &self.rule.expected {
-            Expected::Written => snapshot.get("requestedValue"),
-            Expected::Argument { key } => {
-                let mut entries = snapshot
-                    .get("arguments")
-                    .or_else(|| snapshot.get("parameters"))
-                    .and_then(Value::as_array)
-                    .ok_or_else(invalid)?
-                    .iter()
-                    .filter(|item| item["key"] == *key);
-                let input = entries.next().ok_or_else(invalid)?;
-                if entries.next().is_some() {
-                    return Err(invalid());
-                }
-                input.get("value").or_else(|| input.get("logicalValue"))
+    pub fn expected(&self, target: &ResolvedControlTarget) -> NGResult<NGValue> {
+        let logical = match &self.rule.expected {
+            Expected::Written => match target {
+                ResolvedControlTarget::Point { logical, .. } => logical.as_ref(),
+                _ => return Err(invalid()),
+            },
+            Expected::Argument { key } => target.argument(key).ok_or_else(invalid)?,
+            Expected::Constant { value } => {
+                return NGValue::try_from_json_scalar(self.data_type, value).ok_or_else(invalid)
             }
-            Expected::Constant { value } => Some(value),
-        }
-        .ok_or_else(invalid)?;
-        if value.as_str().is_some_and(|v| v.len() > 512) {
+        };
+        if logical.data_type() != self.data_type
+            || matches!(logical, NGValue::String(v) if v.len() > 512)
+            || matches!(logical, NGValue::Binary(v) if v.len() > 256)
+        {
             return Err(invalid());
         }
-        NGValue::try_from_json_scalar(self.data_type, value).ok_or_else(invalid)
+        Ok(logical.clone())
     }
 }
 
@@ -192,7 +199,7 @@ impl Binding {
 #[derive(Debug)]
 pub struct Baseline {
     /// Bound production read point.
-    pub point_id: i32,
+    pub point_id: PointId,
     /// Original baseline value, version, quality and generation.
     pub original: Box<RawValue>,
     /// Deadline of the passive feedback observation.
@@ -250,7 +257,7 @@ impl Verdict {
 #[derive(Clone, Debug, Serialize)]
 pub struct Evidence {
     /// Stable feedback identity.
-    pub point_id: i32,
+    pub point_id: PointId,
     /// Reviewed predicate for this specific operation.
     pub condition: Box<RawValue>,
     /// Actual original before executing, including an explicitly absent baseline.

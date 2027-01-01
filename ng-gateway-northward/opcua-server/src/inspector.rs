@@ -448,8 +448,8 @@ mod tests {
             point_type: DataPointType::Telemetry,
             access_mode: AccessMode::ReadWrite,
             unit: Some("℃".into()),
-            min_value: Some(-40.0),
-            max_value: Some(120.0),
+            min_value: Some((-40.0_f64).try_into().expect("finite fixture bound")),
+            max_value: Some((120.0_f64).try_into().expect("finite fixture bound")),
             transform: Transform {
                 transform_scale: Some(2.0),
                 transform_offset: Some(0.5),

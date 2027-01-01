@@ -1,10 +1,13 @@
 //! Commissioning HTTP contracts. Every identifier is local to one installation.
 
+#[cfg(test)]
+use schemars::{Schema, SchemaGenerator};
+use std::collections::BTreeMap;
 mod observation;
 
 use super::{
     channel::{ChannelConnectionPolicyView, ChannelCreateRequest},
-    connection::DecimalU64,
+    connection::{ConfigurationStateView, DecimalU64},
     control::ControlKind,
 };
 use ng_gateway_models::{
@@ -522,7 +525,7 @@ pub struct ChannelOutcome {
     /// Most recently applied version.
     pub applied: Option<DecimalU64>,
     /// Activation state.
-    pub state: Option<String>,
+    pub state: Option<ConfigurationStateView>,
     /// Failure cause, when available.
     pub diagnostic: Option<String>,
     /// Latest observation window on this exact change.
@@ -752,7 +755,7 @@ pub struct ReviewView {
     pub base_revision: Option<DecimalU64>,
     /// Totals for all available categories in the comparison.
     #[cfg_attr(test, schemars(schema_with = "comparison_counts"))]
-    pub breakdown: std::collections::BTreeMap<ComparisonClass, u32>,
+    pub breakdown: BTreeMap<ComparisonClass, u32>,
     /// Identifies this reviewed submission.
     #[cfg_attr(test, schemars(with = "String"))]
     pub preview_id: Uuid,
@@ -1186,30 +1189,30 @@ pub struct ControlAddress {
 }
 
 #[cfg(test)]
-fn verification_state(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+fn verification_state(_: &mut SchemaGenerator) -> Schema {
     schemars::json_schema!({"type":"string","enum":["active","complete","partial","interrupted"]})
 }
 
 #[cfg(test)]
-fn destination_kind(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+fn destination_kind(_: &mut SchemaGenerator) -> Schema {
     schemars::json_schema!({"type":"string","enum":["delivery","observed","conflict","gap"]})
 }
 
 #[cfg(test)]
-fn inspection_finding(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+fn inspection_finding(_: &mut SchemaGenerator) -> Schema {
     schemars::json_schema!({"type":"string","enum":["matched","original_only","conflict","unconfigured","not_found","superseded","ambiguous","forbidden","unavailable"]})
 }
 
 #[cfg(test)]
-fn protocol_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+fn protocol_schema(_: &mut SchemaGenerator) -> Schema {
     schemars::json_schema!({"type":"string","enum":["iec104","opcua","iec61850"]})
 }
 #[cfg(test)]
-fn entry_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+fn entry_schema(_: &mut SchemaGenerator) -> Schema {
     schemars::json_schema!({"type":"string","enum":["device","service","branch","point","action"]})
 }
 #[cfg(test)]
-fn source_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+fn source_schema(_: &mut SchemaGenerator) -> Schema {
     schemars::json_schema!({"type":"string","enum":["manual","workbook","engineering","scl","mms","observation","isolated","revision"]})
 }
 #[cfg(test)]
@@ -1240,7 +1243,7 @@ pub struct ComparisonQuery {
 }
 
 #[cfg(test)]
-fn comparison_counts(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+fn comparison_counts(_: &mut SchemaGenerator) -> Schema {
     schemars::json_schema!({
         "type":"object","additionalProperties":false,
         "properties":{
@@ -1253,7 +1256,7 @@ fn comparison_counts(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
 }
 
 #[cfg(test)]
-fn inventory_counts(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+fn inventory_counts(_: &mut SchemaGenerator) -> Schema {
     schemars::json_schema!({
         "type":"object","additionalProperties":false,
         "properties":{
@@ -1266,7 +1269,7 @@ fn inventory_counts(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
 }
 
 #[cfg(test)]
-fn comparison_class(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+fn comparison_class(_: &mut SchemaGenerator) -> Schema {
     schemars::json_schema!({"type":"string","enum":["added","changed","retained","outside","unseen","removed","conflict","scope"]})
 }
 
@@ -1353,7 +1356,7 @@ pub struct InventoryView {
     pub unseen: usize,
     /// Complete disjoint counts.
     #[cfg_attr(test, schemars(schema_with = "inventory_counts"))]
-    pub counts: std::collections::BTreeMap<Disposition, u32>,
+    pub counts: BTreeMap<Disposition, u32>,
     /// Wall clock upper bound on the lifetime of this derived comparison.
     pub expires_ms: DecimalU64,
 }
@@ -1372,11 +1375,11 @@ pub struct Assessment {
 }
 
 #[cfg(test)]
-fn disposition_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+fn disposition_schema(_: &mut SchemaGenerator) -> Schema {
     schemars::json_schema!({"type":"string","enum":["new","same","site","changed","conflict","unavailable","outside"]})
 }
 #[cfg(test)]
-fn inventory_partition(g: &mut schemars::SchemaGenerator) -> schemars::Schema {
+fn inventory_partition(g: &mut SchemaGenerator) -> Schema {
     schemars::json_schema!({"anyOf":[disposition_schema(g),{"type":"null"}]})
 }
 

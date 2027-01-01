@@ -96,6 +96,25 @@ pub enum DecodeError {
     Mapping(#[from] MappingError),
 }
 
+impl DecodeError {
+    /// Only an intrinsic payload failure may be presented for durable
+    /// quarantine. Cancellation, quota pressure and lost deadlines stay open.
+    pub fn permanent(&self) -> bool {
+        matches!(
+            self,
+            Self::Json(_)
+                | Self::Payload(_)
+                | Self::Schema(_)
+                | Self::Mapping(
+                    MappingError::InputJson(_)
+                        | MappingError::Limit(_)
+                        | MappingError::Eval { .. }
+                        | MappingError::OutPath { .. }
+                )
+        )
+    }
+}
+
 /// Encode a borrowed [`DeliveryView`] directly into `output` for a specific uplink format.
 ///
 /// Streams JSON straight from borrowed sample records with zero `Arc<str>` allocation,
@@ -437,7 +456,7 @@ mod control_schema_tests {
         let request = WritePoint {
             received_at: Instant::now(),
             request_id: "business-1".into(),
-            idempotency_key: "intent-1".into(),
+            idempotency_key: "intent-1".parse().expect("fixture key"),
             point_id: 7,
             value: NGValue::UInt64(u64::MAX),
             timestamp: Utc::now(),
@@ -502,7 +521,7 @@ mod control_schema_tests {
     {
         let command = Command::new(
             "1".into(),
-            Some("operator-intent-1".into()),
+            Some("operator-intent-1".parse()?),
             "restart".into(),
             TargetType::SubDevice,
             7,
@@ -525,7 +544,7 @@ mod control_schema_tests {
         };
         assert_eq!(decoded.correlation_id, "1");
         assert_eq!(
-            decoded.idempotency_key.as_deref(),
+            decoded.idempotency_key.as_ref().map(AsRef::as_ref),
             Some("operator-intent-1")
         );
         Ok(())

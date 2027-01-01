@@ -135,8 +135,6 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM build-base AS builder
 ARG TARGETARCH
 ARG CARGO_BUILD_JOBS=2
-ARG XSD_VALIDATOR_SOURCE_ARCHIVE
-ARG XSD_VALIDATOR_CMAKE_TOOLCHAIN
 WORKDIR /app
 
 # Copy entire workspace (stable + simple).
@@ -166,11 +164,8 @@ RUN workdir="$(mktemp -d)" && \
     IFS= read -r cohort < "$workdir/cohort" && \
     target="$(rustc -vV | sed -n 's/^host: //p')" && \
     case "${TARGETARCH}:${target}" in amd64:x86_64-unknown-linux-gnu|arm64:aarch64-unknown-linux-gnu) ;; *) exit 1 ;; esac && \
-    set -- package stage --cohort "$cohort" --kind full \
-      --output /app/gateway-release --target "$target" --cache-dir "/app/target/xsd-validator/$target/build" && \
-    if [ -n "$XSD_VALIDATOR_SOURCE_ARCHIVE" ]; then set -- "$@" --source-archive "$XSD_VALIDATOR_SOURCE_ARCHIVE"; fi && \
-    if [ -n "$XSD_VALIDATOR_CMAKE_TOOLCHAIN" ]; then set -- "$@" --cmake-toolchain "$XSD_VALIDATOR_CMAKE_TOOLCHAIN"; fi && \
-    cargo xtask "$@" && \
+    cargo xtask package stage --cohort "$cohort" --kind full \
+      --output /app/gateway-release --target "$target" && \
     /bin/bash deploy/linux/scripts/runtime/verify-builtin.sh --package-only /app/gateway-release
 
 # Build the SDK reference independently so only its two modules enter its release cohort.
@@ -178,8 +173,6 @@ FROM build-base AS sdk-reference-builder
 ARG TARGETARCH
 ARG SDK_VERSION
 ARG CARGO_BUILD_JOBS=2
-ARG XSD_VALIDATOR_SOURCE_ARCHIVE
-ARG XSD_VALIDATOR_CMAKE_TOOLCHAIN
 WORKDIR /app
 COPY . .
 COPY --from=ui-builder /app/ng-gateway-ui/apps/web-antd/dist/ /tmp/ng-ui-dist/
@@ -197,11 +190,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     IFS= read -r cohort < "$workdir/cohort" && \
     target="$(rustc -vV | sed -n 's/^host: //p')" && \
     case "${TARGETARCH}:${target}" in amd64:x86_64-unknown-linux-gnu|arm64:aarch64-unknown-linux-gnu) ;; *) exit 1 ;; esac && \
-    set -- package stage --cohort "$cohort" --kind sdk-reference --sdk-version "$SDK_VERSION" \
-      --output /app/sdk-reference-release --target "$target" --cache-dir "/app/target/xsd-validator/$target/build" && \
-    if [ -n "$XSD_VALIDATOR_SOURCE_ARCHIVE" ]; then set -- "$@" --source-archive "$XSD_VALIDATOR_SOURCE_ARCHIVE"; fi && \
-    if [ -n "$XSD_VALIDATOR_CMAKE_TOOLCHAIN" ]; then set -- "$@" --cmake-toolchain "$XSD_VALIDATOR_CMAKE_TOOLCHAIN"; fi && \
-    cargo xtask "$@"
+    cargo xtask package stage --cohort "$cohort" --kind sdk-reference --sdk-version "$SDK_VERSION" \
+      --output /app/sdk-reference-release --target "$target"
 
 # This disposable test output is never inherited by a distribution image.
 FROM sdk-reference-builder AS systemd-probe-builder
@@ -214,7 +204,6 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM scratch AS systemd-verification
 COPY --from=systemd-probe-builder /app/service-probe /ng-gateway-verification-peer
 COPY --from=sdk-reference-builder /app/sdk-reference-release/bin/ng-gateway-bin /ng-gateway-bin
-COPY --from=sdk-reference-builder /app/sdk-reference-release/libexec/xmllint /xmllint
 COPY deploy/linux/systemd/ng-gateway.service /ng-gateway.service
 
 FROM ${BASE_IMAGE} AS sdk-reference

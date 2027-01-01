@@ -1,11 +1,11 @@
-use chrono::{DateTime, Utc};
-use serde_json::{Number, Value};
+use serde_json::Value;
 pub mod binary;
 pub mod data_type;
+mod decimal;
+pub mod range;
 pub mod text;
 
 use self::{binary::BinaryValue, data_type::DataType};
-use base64::{engine::general_purpose, Engine as _};
 use bytes::Bytes;
 use serde::{Serialize, Serializer};
 use std::{
@@ -37,8 +37,8 @@ pub enum NGValueCastError {
         actual: DataType,
     },
     /// String/Binary value cannot be parsed into the target numeric type.
-    #[error("failed to parse {target} from string: {value}")]
-    ParseError { target: &'static str, value: String },
+    #[error("failed to parse {target} from text")]
+    ParseError { target: &'static str },
     /// Binary value cannot be interpreted as UTF-8 for parsing/formatting.
     #[error("binary value is not valid UTF-8 for {target}")]
     InvalidUtf8 { target: &'static str },
@@ -59,45 +59,6 @@ impl NGValueCastError {
             len,
         }
     }
-}
-
-/// JSON encoding strategy for binary values.
-///
-/// This only affects `NGValue::Binary`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum BinaryJsonEncoding {
-    /// Encode binary as Base64 string.
-    Base64,
-    /// Encode binary as hex string.
-    ///
-    /// This is the **global default** encoding.
-    #[default]
-    Hex,
-}
-
-/// JSON encoding strategy for timestamp values.
-///
-/// This only affects `NGValue::Timestamp`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum TimestampJsonEncoding {
-    /// Encode timestamp as Unix milliseconds (number).
-    #[default]
-    UnixMs,
-    /// Encode timestamp as RFC3339 string (UTC).
-    ///
-    /// NOTE: This requires conversion to `chrono::DateTime<Utc>` at encoding time.
-    Rfc3339Utc,
-}
-
-/// JSON encoding options for `NGValue`.
-///
-/// This is intentionally lightweight and copyable so callers can keep it on stack.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct NGValueJsonOptions {
-    /// Binary encoding strategy.
-    pub binary: BinaryJsonEncoding,
-    /// Timestamp encoding strategy.
-    pub timestamp: TimestampJsonEncoding,
 }
 
 /// A strongly-typed runtime value for telemetry/attributes.
@@ -134,10 +95,10 @@ pub enum NGValue {
 /// Serialize `NGValue` into JSON with **default** encoding semantics.
 ///
 /// # Semantics (must be stable)
-/// This implementation is intentionally aligned with `NGValue::to_json_value(NGValueJsonOptions::default())`:
+/// First-party scalar JSON has one representation per declared type.
 /// - `Binary` is encoded as **hex** string
 /// - `Int64`, `UInt64` and `Int128` are canonical decimal strings requiring declared type metadata
-/// - `Timestamp` is encoded as **Unix milliseconds** number
+/// - `Timestamp` is encoded as **Unix milliseconds** as signed decimal text
 /// - Non-finite floats (NaN/Inf) are encoded as **null**
 ///
 /// # Why
@@ -161,14 +122,21 @@ impl Serialize for NGValue {
             NGValue::Int128(v) => serializer.collect_str(v),
             NGValue::UInt64(v) => serializer.collect_str(v),
             NGValue::Float32(v) => {
-                if v.is_finite() {
+                if v.is_finite() && v.abs() >= 16_777_216.0 && serializer.is_human_readable() {
+                    decimal::serialize_integer(f64::from(*v), serializer)
+                } else if v.is_finite() {
                     serializer.serialize_f32(*v)
                 } else {
                     serializer.serialize_unit()
                 }
             }
             NGValue::Float64(v) => {
-                if v.is_finite() {
+                if v.is_finite()
+                    && v.abs() >= 9_007_199_254_740_992.0
+                    && serializer.is_human_readable()
+                {
+                    decimal::serialize_integer(*v, serializer)
+                } else if v.is_finite() {
                     serializer.serialize_f64(*v)
                 } else {
                     serializer.serialize_unit()
@@ -176,7 +144,7 @@ impl Serialize for NGValue {
             }
             NGValue::String(v) => serializer.serialize_str(v.as_ref()),
             NGValue::Binary(v) => serializer.collect_str(&HexOctets(v)),
-            NGValue::Timestamp(v) => serializer.serialize_i64(*v),
+            NGValue::Timestamp(v) => serializer.collect_str(v),
         }
     }
 }
@@ -265,45 +233,6 @@ impl NGValue {
         self.data_type() == expected
     }
 
-    /// Convert this typed value into a `serde_json::Value` for northbound protocols.
-    ///
-    /// This conversion is intended for encoding stage (northbound plugins) and
-    /// should not be used on the hot path inside collectors/snapshots.
-    pub fn to_json_value(&self, opts: NGValueJsonOptions) -> Value {
-        match self {
-            NGValue::Boolean(v) => Value::Bool(*v),
-            NGValue::Int8(v) => Value::Number((*v as i64).into()),
-            NGValue::UInt8(v) => Value::Number((*v as u64).into()),
-            NGValue::Int16(v) => Value::Number((*v as i64).into()),
-            NGValue::UInt16(v) => Value::Number((*v as u64).into()),
-            NGValue::Int32(v) => Value::Number((*v as i64).into()),
-            NGValue::UInt32(v) => Value::Number((*v as u64).into()),
-            NGValue::Int64(v) => Value::String(v.to_string()),
-            NGValue::Int128(v) => Value::String(v.to_string()),
-            NGValue::UInt64(v) => Value::String(v.to_string()),
-            NGValue::Float32(v) => Number::from_f64(*v as f64).map_or(Value::Null, Into::into),
-            NGValue::Float64(v) => Number::from_f64(*v).map_or(Value::Null, Into::into),
-            NGValue::String(v) => Value::String(v.to_string()),
-            NGValue::Binary(v) => {
-                let s = match opts.binary {
-                    BinaryJsonEncoding::Base64 => general_purpose::STANDARD.encode(v.as_ref()),
-                    BinaryJsonEncoding::Hex => hex::encode(v.as_ref()),
-                };
-                Value::String(s)
-            }
-            NGValue::Timestamp(v) => match opts.timestamp {
-                TimestampJsonEncoding::UnixMs => Value::Number((*v).into()),
-                TimestampJsonEncoding::Rfc3339Utc => {
-                    // Avoid panicking on out-of-range timestamp by falling back to number.
-                    match DateTime::<Utc>::from_timestamp_millis(*v) {
-                        Some(dt) => Value::String(dt.to_rfc3339()),
-                        None => Value::Number((*v).into()),
-                    }
-                }
-            },
-        }
-    }
-
     /// Try to convert a JSON scalar into a strongly-typed `NGValue` with an expected `DataType`.
     ///
     /// JSON ingress uses this conversion only at its typed encoding boundary.
@@ -312,9 +241,10 @@ impl NGValue {
     /// - Strict: no implicit allocations for non-string inputs (e.g. a number will NOT be
     ///   converted into `NGValue::String`)
     /// - Strict: arrays/objects are rejected (return `None`)
+    /// - Binary is canonical lowercase hexadecimal with no prefix or padding
     /// - Numeric conversions perform range checks for the target integer width
     /// - Boolean requires a literal JSON Boolean; numeric truthiness is forbidden
-    /// - Numeric timestamps must fit signed Unix milliseconds without wrapping
+    /// - Timestamps require canonical signed decimal text in milliseconds
     ///
     /// # Performance
     /// - Intended to be used on the encoding boundary only (not inside core snapshot/update hot loops)
@@ -322,70 +252,32 @@ impl NGValue {
     pub fn try_from_json_scalar(expected: DataType, v: &Value) -> Option<Self> {
         match expected {
             DataType::Boolean => v.as_bool().map(NGValue::Boolean),
-            DataType::Int8 => v
-                .as_i64()
-                .and_then(|n| i8::try_from(n).ok())
+            DataType::Int8 => i8::try_from(decimal::integer(v.as_number()?)?)
+                .ok()
                 .map(NGValue::Int8),
-            DataType::UInt8 => v
-                .as_u64()
-                .and_then(|n| u8::try_from(n).ok())
+            DataType::UInt8 => u8::try_from(decimal::integer(v.as_number()?)?)
+                .ok()
                 .map(NGValue::UInt8),
-            DataType::Int16 => v
-                .as_i64()
-                .and_then(|n| i16::try_from(n).ok())
+            DataType::Int16 => i16::try_from(decimal::integer(v.as_number()?)?)
+                .ok()
                 .map(NGValue::Int16),
-            DataType::UInt16 => v
-                .as_u64()
-                .and_then(|n| u16::try_from(n).ok())
+            DataType::UInt16 => u16::try_from(decimal::integer(v.as_number()?)?)
+                .ok()
                 .map(NGValue::UInt16),
-            DataType::Int32 => v
-                .as_i64()
-                .and_then(|n| i32::try_from(n).ok())
+            DataType::Int32 => i32::try_from(decimal::integer(v.as_number()?)?)
+                .ok()
                 .map(NGValue::Int32),
-            DataType::UInt32 => v
-                .as_u64()
-                .and_then(|n| u32::try_from(n).ok())
+            DataType::UInt32 => u32::try_from(decimal::integer(v.as_number()?)?)
+                .ok()
                 .map(NGValue::UInt32),
             DataType::Int64 => canonical_decimal(v).map(NGValue::Int64),
             DataType::Int128 => canonical_decimal(v).map(NGValue::Int128),
             DataType::UInt64 => canonical_decimal(v).map(NGValue::UInt64),
-            DataType::Float32 => v.as_f64().and_then(|number| {
-                let value = number as f32;
-                value.is_finite().then_some(NGValue::Float32(value))
-            }),
-            DataType::Float64 => v.as_f64().map(NGValue::Float64),
+            DataType::Float32 => decimal::single(v.as_number()?).map(Self::Float32),
+            DataType::Float64 => decimal::double(v.as_number()?).map(Self::Float64),
             DataType::String => v.as_str().map(|s| NGValue::String(Arc::<str>::from(s))),
-            DataType::Binary => {
-                let s = v.as_str()?;
-                let st = s.trim();
-                // Prefer hex with 0x prefix (common in industrial drivers).
-                let bytes = if st.starts_with("0x") || st.starts_with("0X") {
-                    let hex = &st[2..];
-                    if hex.is_empty() {
-                        Vec::new()
-                    } else {
-                        hex::decode(hex).ok()?
-                    }
-                } else {
-                    // Fallback: base64
-                    general_purpose::STANDARD.decode(st).ok()?
-                };
-                Some(NGValue::Binary(BinaryValue::from(bytes)))
-            }
-            DataType::Timestamp => {
-                if let Some(i) = v.as_i64() {
-                    return Some(NGValue::Timestamp(i));
-                }
-                if let Some(u) = v.as_u64() {
-                    return i64::try_from(u).ok().map(NGValue::Timestamp);
-                }
-                if let Some(s) = v.as_str() {
-                    if let Ok(dt) = DateTime::parse_from_rfc3339(s.trim()) {
-                        return Some(NGValue::Timestamp(dt.timestamp_millis()));
-                    }
-                }
-                None
-            }
+            DataType::Binary => v.as_str()?.parse().ok().map(NGValue::Binary),
+            DataType::Timestamp => canonical_decimal(v).map(NGValue::Timestamp),
         }
     }
 }
@@ -400,7 +292,7 @@ fn canonical_decimal<T: FromStr + Display>(value: &Value) -> Option<T> {
 // === Best-practice cast APIs for protocol codecs ===
 //
 // Policy:
-// - Integer targets accept integer/float inputs; floats are rounded (`round()`).
+// - Integer targets require an integral, finite and exactly representable source.
 // - Boolean is strict: only `NGValue::Boolean` is accepted (no implicit numeric mapping).
 fn parse_bool_from_str(s: &str) -> Option<bool> {
     let st = s.trim().to_ascii_lowercase();
@@ -411,206 +303,70 @@ fn parse_bool_from_str(s: &str) -> Option<bool> {
     }
 }
 
-fn binary_to_u8(b: &[u8], target: &'static str) -> Result<u8, NGValueCastError> {
-    if !b.is_empty() {
-        Ok(b[0])
-    } else {
-        Err(NGValueCastError::invalid_binary_length(
-            target,
-            "1",
-            b.len(),
-        ))
-    }
-}
-
-fn binary_to_i8(b: &[u8], target: &'static str) -> Result<i8, NGValueCastError> {
-    if !b.is_empty() {
-        Ok(i8::from_be_bytes([b[0]]))
-    } else {
-        Err(NGValueCastError::invalid_binary_length(
-            target,
-            "1",
-            b.len(),
-        ))
-    }
-}
-
-fn binary_to_i16_be(b: &[u8], target: &'static str) -> Result<i16, NGValueCastError> {
-    if b.len() >= 2 {
-        Ok(i16::from_be_bytes([b[0], b[1]]))
-    } else {
-        Err(NGValueCastError::invalid_binary_length(
-            target,
-            "2",
-            b.len(),
-        ))
-    }
-}
-
-fn binary_to_i32_be(b: &[u8], target: &'static str) -> Result<i32, NGValueCastError> {
-    if b.len() >= 4 {
-        Ok(i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
-    } else {
-        Err(NGValueCastError::invalid_binary_length(
-            target,
-            "4",
-            b.len(),
-        ))
-    }
-}
-
-fn binary_to_i64_be(b: &[u8], target: &'static str) -> Result<i64, NGValueCastError> {
-    if b.len() >= 8 {
-        Ok(i64::from_be_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
-    } else {
-        Err(NGValueCastError::invalid_binary_length(
-            target,
-            "8",
-            b.len(),
-        ))
-    }
-}
-
-fn binary_to_u16_be(b: &[u8], target: &'static str) -> Result<u16, NGValueCastError> {
-    if b.len() >= 2 {
-        Ok(u16::from_be_bytes([b[0], b[1]]))
-    } else {
-        Err(NGValueCastError::invalid_binary_length(
-            target,
-            "2",
-            b.len(),
-        ))
-    }
-}
-
-fn binary_to_u32_be(b: &[u8], target: &'static str) -> Result<u32, NGValueCastError> {
-    if b.len() >= 4 {
-        Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
-    } else {
-        Err(NGValueCastError::invalid_binary_length(
-            target,
-            "4",
-            b.len(),
-        ))
-    }
-}
-
-fn binary_to_u64_be(b: &[u8], target: &'static str) -> Result<u64, NGValueCastError> {
-    if b.len() >= 8 {
-        Ok(u64::from_be_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
-    } else {
-        Err(NGValueCastError::invalid_binary_length(
-            target,
-            "8",
-            b.len(),
-        ))
-    }
-}
-
-fn parse_f64_from_str(target: &'static str, s: &str) -> Result<f64, NGValueCastError> {
-    let st = s.trim();
-    if st.is_empty() {
-        return Err(NGValueCastError::ParseError {
-            target,
-            value: st.to_string(),
-        });
-    }
-
-    // Support common "0x..." hex integers (e.g. configs / PLC parameters).
-    let parsed = if let Some(hex) = st.strip_prefix("0x").or(st.strip_prefix("0X")) {
-        let n = u64::from_str_radix(hex.trim(), 16).map_err(|_| NGValueCastError::ParseError {
-            target,
-            value: st.to_string(),
-        })?;
-        n as f64
-    } else {
-        st.parse::<f64>()
-            .map_err(|_| NGValueCastError::ParseError {
-                target,
-                value: st.to_string(),
-            })?
+/// Signed magnitudes are checked before converting to a native integer.
+/// Decimal strings never take an intermediate floating-point path.
+fn parse_integer(target: &'static str, text: &str) -> Result<i128, NGValueCastError> {
+    let text = text.trim();
+    let (negative, digits) = match text.as_bytes().first() {
+        Some(b'-') => (true, &text[1..]),
+        Some(b'+') => (false, &text[1..]),
+        _ => (false, text),
     };
+    if let Some(hex) = digits
+        .strip_prefix("0x")
+        .or_else(|| digits.strip_prefix("0X"))
+    {
+        let magnitude =
+            u64::from_str_radix(hex, 16).map_err(|_| NGValueCastError::ParseError { target })?;
+        let wide = i128::from(magnitude);
+        return Ok(if negative { -wide } else { wide });
+    }
+    text.parse::<i128>()
+        .map_err(|_| NGValueCastError::ParseError { target })
+}
 
-    if !parsed.is_finite() {
+/// An intermediate wider than every supported float-to-integer destination.
+/// The upper bound is exclusive: u64::MAX rounds UP to 2^64 in binary64.
+fn integral_float(value: f64, target: &'static str) -> Result<i128, NGValueCastError> {
+    if !value.is_finite() {
         return Err(NGValueCastError::NotFinite);
     }
-    Ok(parsed)
+    if !(i64::MIN as f64..(1_u128 << 64) as f64).contains(&value) || value.fract() != 0.0 {
+        return Err(NGValueCastError::OutOfRange { target });
+    }
+    Ok(value as i128)
 }
 
-fn parse_i64_from_str(target: &'static str, s: &str) -> Result<i64, NGValueCastError> {
-    let st = s.trim();
-    if st.is_empty() {
-        return Err(NGValueCastError::ParseError {
-            target,
-            value: st.to_string(),
-        });
-    }
-
-    // Fast path: decimal integer.
-    if let Ok(n) = st.parse::<i64>() {
-        return Ok(n);
-    }
-
-    // Hex integer, allow +/-0x...
-    let (sign, rest) = match st.as_bytes().first().copied() {
-        Some(b'+') => (1i128, &st[1..]),
-        Some(b'-') => (-1i128, &st[1..]),
-        _ => (1i128, st),
-    };
-    if let Some(hex) = rest.strip_prefix("0x").or(rest.strip_prefix("0X")) {
-        let u = u64::from_str_radix(hex.trim(), 16).map_err(|_| NGValueCastError::ParseError {
-            target,
-            value: st.to_string(),
-        })? as i128;
-        let signed = sign * u;
-        if signed < i64::MIN as i128 || signed > i64::MAX as i128 {
-            return Err(NGValueCastError::OutOfRange { target });
+impl NGValue {
+    /// Convert a scalar to the declared numeric representation without rounding
+    /// or saturation. Engineering transforms and display rounding are separate.
+    pub fn exact_number(&self, target: DataType) -> Result<Self, NGValueCastError> {
+        match target {
+            DataType::Int8 => i8::try_from(self).map(Self::Int8),
+            DataType::UInt8 => u8::try_from(self).map(Self::UInt8),
+            DataType::Int16 => i16::try_from(self).map(Self::Int16),
+            DataType::UInt16 => u16::try_from(self).map(Self::UInt16),
+            DataType::Int32 => i32::try_from(self).map(Self::Int32),
+            DataType::UInt32 => u32::try_from(self).map(Self::UInt32),
+            DataType::Int64 => i64::try_from(self).map(Self::Int64),
+            DataType::UInt64 => u64::try_from(self).map(Self::UInt64),
+            DataType::Int128 => i128::try_from(self).map(Self::Int128),
+            DataType::Float32 => f32::try_from(self).map(Self::Float32),
+            DataType::Float64 => f64::try_from(self).map(Self::Float64),
+            actual => Err(NGValueCastError::NotNumeric { actual }),
         }
-        return Ok(signed as i64);
     }
 
-    // Fallback: parse float then apply the same rounding policy as float->int casts.
-    let f = parse_f64_from_str(target, st)?;
-    let r = f.round();
-    if r < i64::MIN as f64 || r > i64::MAX as f64 {
-        return Err(NGValueCastError::OutOfRange { target });
+    fn integer(&self, target: &'static str) -> Result<i128, NGValueCastError> {
+        match self {
+            Self::Float32(n) => integral_float(f64::from(*n), target),
+            Self::Float64(n) => integral_float(*n, target),
+            Self::Boolean(b) => Ok(i128::from(*b)),
+            Self::Timestamp(ms) => Ok(i128::from(*ms)),
+            Self::String(text) => parse_integer(target, text),
+            _ => i128::try_from(self),
+        }
     }
-    Ok(r as i64)
-}
-
-fn parse_u64_from_str(target: &'static str, s: &str) -> Result<u64, NGValueCastError> {
-    let st = s.trim();
-    if st.is_empty() {
-        return Err(NGValueCastError::ParseError {
-            target,
-            value: st.to_string(),
-        });
-    }
-
-    // Fast path: decimal integer.
-    if let Ok(n) = st.parse::<u64>() {
-        return Ok(n);
-    }
-
-    // Hex integer (no sign for u64).
-    if let Some(hex) = st.strip_prefix("0x").or(st.strip_prefix("0X")) {
-        return u64::from_str_radix(hex.trim(), 16).map_err(|_| NGValueCastError::ParseError {
-            target,
-            value: st.to_string(),
-        });
-    }
-
-    // Fallback: parse float then apply rounding.
-    let f = parse_f64_from_str(target, st)?;
-    let r = f.round();
-    if r < 0.0 || r > u64::MAX as f64 {
-        return Err(NGValueCastError::OutOfRange { target });
-    }
-    Ok(r as u64)
 }
 
 impl TryFrom<&NGValue> for bool {
@@ -643,12 +399,8 @@ impl TryFrom<&NGValue> for bool {
                 Ok(*x != 0.0)
             }
             NGValue::Timestamp(ms) => Ok(*ms != 0),
-            NGValue::String(s) => {
-                parse_bool_from_str(s.as_ref()).ok_or(NGValueCastError::ParseError {
-                    target: "bool",
-                    value: s.to_string(),
-                })
-            }
+            NGValue::String(s) => parse_bool_from_str(s.as_ref())
+                .ok_or(NGValueCastError::ParseError { target: "bool" }),
             // Binary: treat as raw bytes, not UTF-8 digits.
             // - empty => false
             // - any non-zero byte => true
@@ -657,510 +409,42 @@ impl TryFrom<&NGValue> for bool {
     }
 }
 
-impl TryFrom<&NGValue> for i8 {
-    type Error = NGValueCastError;
+// Decode binary inputs at exactly the destination width. Numeric sources
+// share one range check before the final fallible narrowing.
+macro_rules! integer_conversion {
+    ($($ty:ty => $width:literal),+ $(,)?) => {
+        $(
+            impl TryFrom<&NGValue> for $ty {
+                type Error = NGValueCastError;
 
-    fn try_from(v: &NGValue) -> Result<Self, Self::Error> {
-        match v {
-            NGValue::Int128(x) => {
-                i8::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "i8" })
-            }
-            NGValue::Boolean(x) => Ok(if *x { 1 } else { 0 }),
-            NGValue::Int8(x) => Ok(*x),
-            NGValue::UInt8(x) => {
-                i8::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "i8" })
-            }
-            NGValue::Int16(x) => {
-                i8::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "i8" })
-            }
-            NGValue::UInt16(x) => {
-                i8::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "i8" })
-            }
-            NGValue::Int32(x) => {
-                i8::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "i8" })
-            }
-            NGValue::UInt32(x) => {
-                i8::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "i8" })
-            }
-            NGValue::Int64(x) => {
-                i8::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "i8" })
-            }
-            NGValue::UInt64(x) => {
-                i8::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "i8" })
-            }
-            NGValue::Float32(x) => {
-                let r = (*x as f64).round();
-                if !r.is_finite() {
-                    return Err(NGValueCastError::NotFinite);
-                }
-                if r >= i8::MIN as f64 && r <= i8::MAX as f64 {
-                    Ok(r as i8)
-                } else {
-                    Err(NGValueCastError::OutOfRange { target: "i8" })
+                fn try_from(value: &NGValue) -> Result<Self, Self::Error> {
+                    const TARGET: &str = stringify!($ty);
+                    if let NGValue::Binary(bytes) = value {
+                        let raw = bytes.as_ref().try_into()
+                            .map_err(|_| NGValueCastError::invalid_binary_length(TARGET, $width, bytes.len()))?;
+                        return Ok(Self::from_be_bytes(raw));
+                    }
+                    Self::try_from(value.integer(TARGET)?)
+                        .map_err(|_| NGValueCastError::OutOfRange { target: TARGET })
                 }
             }
-            NGValue::Float64(x) => {
-                let r = x.round();
-                if !r.is_finite() {
-                    return Err(NGValueCastError::NotFinite);
-                }
-                if r >= i8::MIN as f64 && r <= i8::MAX as f64 {
-                    Ok(r as i8)
-                } else {
-                    Err(NGValueCastError::OutOfRange { target: "i8" })
-                }
-            }
-            NGValue::Timestamp(ms) => {
-                i8::try_from(*ms).map_err(|_| NGValueCastError::OutOfRange { target: "i8" })
-            }
-            NGValue::String(s) => {
-                let n = parse_i64_from_str("i8", s.as_ref())?;
-                i8::try_from(n).map_err(|_| NGValueCastError::OutOfRange { target: "i8" })
-            }
-            NGValue::Binary(b) => binary_to_i8(b, "i8"),
-        }
-    }
+        )+
+    };
 }
 
-impl TryFrom<&NGValue> for u8 {
-    type Error = NGValueCastError;
+integer_conversion!(i8 => "1", u8 => "1", i16 => "2", u16 => "2", i32 => "4", u32 => "4", i64 => "8", u64 => "8");
 
-    fn try_from(v: &NGValue) -> Result<Self, Self::Error> {
-        match v {
-            NGValue::Int128(x) => {
-                u8::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "u8" })
-            }
-            NGValue::Boolean(x) => {
-                if *x {
-                    Ok(1)
-                } else {
-                    Ok(0)
-                }
-            }
-            NGValue::UInt8(x) => Ok(*x),
-            NGValue::Int8(x) => {
-                u8::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "u8" })
-            }
-            NGValue::UInt16(x) => {
-                u8::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "u8" })
-            }
-            NGValue::Int16(x) => {
-                u8::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "u8" })
-            }
-            NGValue::UInt32(x) => {
-                u8::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "u8" })
-            }
-            NGValue::Int32(x) => {
-                u8::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "u8" })
-            }
-            NGValue::UInt64(x) => {
-                u8::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "u8" })
-            }
-            NGValue::Int64(x) => {
-                u8::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "u8" })
-            }
-            NGValue::Float32(x) => {
-                let r = (*x as f64).round();
-                if !r.is_finite() {
-                    return Err(NGValueCastError::NotFinite);
-                }
-                if r >= 0.0 && r <= u8::MAX as f64 {
-                    Ok(r as u8)
-                } else {
-                    Err(NGValueCastError::OutOfRange { target: "u8" })
-                }
-            }
-            NGValue::Float64(x) => {
-                let r = x.round();
-                if !r.is_finite() {
-                    return Err(NGValueCastError::NotFinite);
-                }
-                if r >= 0.0 && r <= u8::MAX as f64 {
-                    Ok(r as u8)
-                } else {
-                    Err(NGValueCastError::OutOfRange { target: "u8" })
-                }
-            }
-            NGValue::Timestamp(ms) => {
-                u8::try_from(*ms).map_err(|_| NGValueCastError::OutOfRange { target: "u8" })
-            }
-            NGValue::String(s) => {
-                let n = parse_u64_from_str("u8", s.as_ref())?;
-                u8::try_from(n).map_err(|_| NGValueCastError::OutOfRange { target: "u8" })
-            }
-            NGValue::Binary(b) => binary_to_u8(b, "u8"),
-        }
+/// Check the number of significant
+/// bits instead of casting back through a saturating float-to-integer conversion.
+fn exact_double(n: i128) -> Result<f64, NGValueCastError> {
+    let magnitude = n.unsigned_abs();
+    if magnitude != 0
+        && u128::BITS - magnitude.leading_zeros() - magnitude.trailing_zeros()
+            > f64::MANTISSA_DIGITS
+    {
+        return Err(NGValueCastError::OutOfRange { target: "f64" });
     }
-}
-
-impl TryFrom<&NGValue> for u16 {
-    type Error = NGValueCastError;
-
-    fn try_from(v: &NGValue) -> Result<Self, Self::Error> {
-        match v {
-            NGValue::Int128(x) => {
-                u16::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "u16" })
-            }
-            NGValue::Boolean(x) => Ok(if *x { 1 } else { 0 }),
-            NGValue::UInt16(x) => Ok(*x),
-            NGValue::UInt8(x) => Ok(*x as u16),
-            NGValue::Int8(x) => {
-                u16::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "u16" })
-            }
-            NGValue::Int16(x) => {
-                u16::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "u16" })
-            }
-            NGValue::Int32(x) => {
-                u16::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "u16" })
-            }
-            NGValue::UInt32(x) => {
-                u16::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "u16" })
-            }
-            NGValue::Int64(x) => {
-                u16::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "u16" })
-            }
-            NGValue::UInt64(x) => {
-                u16::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "u16" })
-            }
-            NGValue::Float32(x) => {
-                let r = (*x as f64).round();
-                if !r.is_finite() {
-                    return Err(NGValueCastError::NotFinite);
-                }
-                if r >= 0.0 && r <= u16::MAX as f64 {
-                    Ok(r as u16)
-                } else {
-                    Err(NGValueCastError::OutOfRange { target: "u16" })
-                }
-            }
-            NGValue::Float64(x) => {
-                let r = x.round();
-                if !r.is_finite() {
-                    return Err(NGValueCastError::NotFinite);
-                }
-                if r >= 0.0 && r <= u16::MAX as f64 {
-                    Ok(r as u16)
-                } else {
-                    Err(NGValueCastError::OutOfRange { target: "u16" })
-                }
-            }
-            NGValue::Timestamp(ms) => {
-                u16::try_from(*ms).map_err(|_| NGValueCastError::OutOfRange { target: "u16" })
-            }
-            NGValue::String(s) => {
-                let n = parse_u64_from_str("u16", s.as_ref())?;
-                u16::try_from(n).map_err(|_| NGValueCastError::OutOfRange { target: "u16" })
-            }
-            NGValue::Binary(b) => binary_to_u16_be(b, "u16"),
-        }
-    }
-}
-
-impl TryFrom<&NGValue> for i16 {
-    type Error = NGValueCastError;
-
-    fn try_from(v: &NGValue) -> Result<Self, Self::Error> {
-        match v {
-            NGValue::Int128(x) => {
-                i16::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "i16" })
-            }
-            NGValue::Boolean(x) => {
-                if *x {
-                    Ok(1)
-                } else {
-                    Ok(0)
-                }
-            }
-            NGValue::Int16(x) => Ok(*x),
-            NGValue::Int8(x) => Ok(*x as i16),
-            NGValue::UInt8(x) => Ok(*x as i16),
-            NGValue::UInt16(x) => {
-                i16::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "i16" })
-            }
-            NGValue::Int32(x) => {
-                i16::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "i16" })
-            }
-            NGValue::UInt32(x) => {
-                i16::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "i16" })
-            }
-            NGValue::Int64(x) => {
-                i16::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "i16" })
-            }
-            NGValue::UInt64(x) => {
-                i16::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "i16" })
-            }
-            NGValue::Float32(x) => {
-                let r = (*x as f64).round();
-                if !r.is_finite() {
-                    return Err(NGValueCastError::NotFinite);
-                }
-                if r >= i16::MIN as f64 && r <= i16::MAX as f64 {
-                    Ok(r as i16)
-                } else {
-                    Err(NGValueCastError::OutOfRange { target: "i16" })
-                }
-            }
-            NGValue::Float64(x) => {
-                let r = x.round();
-                if !r.is_finite() {
-                    return Err(NGValueCastError::NotFinite);
-                }
-                if r >= i16::MIN as f64 && r <= i16::MAX as f64 {
-                    Ok(r as i16)
-                } else {
-                    Err(NGValueCastError::OutOfRange { target: "i16" })
-                }
-            }
-            NGValue::Timestamp(ms) => {
-                i16::try_from(*ms).map_err(|_| NGValueCastError::OutOfRange { target: "i16" })
-            }
-            NGValue::String(s) => {
-                let n = parse_i64_from_str("i16", s.as_ref())?;
-                i16::try_from(n).map_err(|_| NGValueCastError::OutOfRange { target: "i16" })
-            }
-            NGValue::Binary(b) => binary_to_i16_be(b, "i16"),
-        }
-    }
-}
-
-impl TryFrom<&NGValue> for i32 {
-    type Error = NGValueCastError;
-
-    fn try_from(v: &NGValue) -> Result<Self, Self::Error> {
-        match v {
-            NGValue::Int128(x) => {
-                i32::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "i32" })
-            }
-            NGValue::Boolean(x) => {
-                if *x {
-                    Ok(1)
-                } else {
-                    Ok(0)
-                }
-            }
-            NGValue::Int32(x) => Ok(*x),
-            NGValue::Int16(x) => Ok(*x as i32),
-            NGValue::Int8(x) => Ok(*x as i32),
-            NGValue::UInt8(x) => Ok(*x as i32),
-            NGValue::UInt16(x) => Ok(*x as i32),
-            NGValue::UInt32(x) => {
-                i32::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "i32" })
-            }
-            NGValue::Int64(x) => {
-                i32::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "i32" })
-            }
-            NGValue::UInt64(x) => {
-                i32::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "i32" })
-            }
-            NGValue::Float32(x) => {
-                let r = (*x as f64).round();
-                if !r.is_finite() {
-                    return Err(NGValueCastError::NotFinite);
-                }
-                if r >= i32::MIN as f64 && r <= i32::MAX as f64 {
-                    Ok(r as i32)
-                } else {
-                    Err(NGValueCastError::OutOfRange { target: "i32" })
-                }
-            }
-            NGValue::Float64(x) => {
-                let r = x.round();
-                if !r.is_finite() {
-                    return Err(NGValueCastError::NotFinite);
-                }
-                if r >= i32::MIN as f64 && r <= i32::MAX as f64 {
-                    Ok(r as i32)
-                } else {
-                    Err(NGValueCastError::OutOfRange { target: "i32" })
-                }
-            }
-            NGValue::Timestamp(ms) => {
-                i32::try_from(*ms).map_err(|_| NGValueCastError::OutOfRange { target: "i32" })
-            }
-            NGValue::String(s) => {
-                let n = parse_i64_from_str("i32", s.as_ref())?;
-                i32::try_from(n).map_err(|_| NGValueCastError::OutOfRange { target: "i32" })
-            }
-            NGValue::Binary(b) => binary_to_i32_be(b, "i32"),
-        }
-    }
-}
-
-impl TryFrom<&NGValue> for u32 {
-    type Error = NGValueCastError;
-
-    fn try_from(v: &NGValue) -> Result<Self, Self::Error> {
-        match v {
-            NGValue::Int128(x) => {
-                u32::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "u32" })
-            }
-            NGValue::Boolean(x) => Ok(if *x { 1 } else { 0 }),
-            NGValue::UInt32(x) => Ok(*x),
-            NGValue::UInt16(x) => Ok(*x as u32),
-            NGValue::UInt8(x) => Ok(*x as u32),
-            NGValue::Int8(x) => {
-                u32::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "u32" })
-            }
-            NGValue::Int16(x) => {
-                u32::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "u32" })
-            }
-            NGValue::Int32(x) => {
-                u32::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "u32" })
-            }
-            NGValue::Int64(x) => {
-                u32::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "u32" })
-            }
-            NGValue::UInt64(x) => {
-                u32::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "u32" })
-            }
-            NGValue::Float32(x) => {
-                let r = (*x as f64).round();
-                if !r.is_finite() {
-                    return Err(NGValueCastError::NotFinite);
-                }
-                if r >= 0.0 && r <= u32::MAX as f64 {
-                    Ok(r as u32)
-                } else {
-                    Err(NGValueCastError::OutOfRange { target: "u32" })
-                }
-            }
-            NGValue::Float64(x) => {
-                let r = x.round();
-                if !r.is_finite() {
-                    return Err(NGValueCastError::NotFinite);
-                }
-                if r >= 0.0 && r <= u32::MAX as f64 {
-                    Ok(r as u32)
-                } else {
-                    Err(NGValueCastError::OutOfRange { target: "u32" })
-                }
-            }
-            NGValue::Timestamp(ms) => {
-                u32::try_from(*ms).map_err(|_| NGValueCastError::OutOfRange { target: "u32" })
-            }
-            NGValue::String(s) => {
-                let n = parse_u64_from_str("u32", s.as_ref())?;
-                u32::try_from(n).map_err(|_| NGValueCastError::OutOfRange { target: "u32" })
-            }
-            NGValue::Binary(b) => binary_to_u32_be(b, "u32"),
-        }
-    }
-}
-
-impl TryFrom<&NGValue> for i64 {
-    type Error = NGValueCastError;
-
-    fn try_from(v: &NGValue) -> Result<Self, Self::Error> {
-        match v {
-            NGValue::Int128(x) => {
-                i64::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "i64" })
-            }
-            NGValue::Boolean(x) => {
-                if *x {
-                    Ok(1)
-                } else {
-                    Ok(0)
-                }
-            }
-            NGValue::Int64(x) => Ok(*x),
-            NGValue::Int32(x) => Ok(*x as i64),
-            NGValue::Int16(x) => Ok(*x as i64),
-            NGValue::Int8(x) => Ok(*x as i64),
-            NGValue::UInt8(x) => Ok(*x as i64),
-            NGValue::UInt16(x) => Ok(*x as i64),
-            NGValue::UInt32(x) => Ok(*x as i64),
-            NGValue::UInt64(x) => {
-                i64::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "i64" })
-            }
-            NGValue::Float32(x) => {
-                let r = (*x as f64).round();
-                if !r.is_finite() {
-                    return Err(NGValueCastError::NotFinite);
-                }
-                if r >= i64::MIN as f64 && r <= i64::MAX as f64 {
-                    Ok(r as i64)
-                } else {
-                    Err(NGValueCastError::OutOfRange { target: "i64" })
-                }
-            }
-            NGValue::Float64(x) => {
-                let r = x.round();
-                if !r.is_finite() {
-                    return Err(NGValueCastError::NotFinite);
-                }
-                if r >= i64::MIN as f64 && r <= i64::MAX as f64 {
-                    Ok(r as i64)
-                } else {
-                    Err(NGValueCastError::OutOfRange { target: "i64" })
-                }
-            }
-            NGValue::Timestamp(ms) => Ok(*ms),
-            NGValue::String(s) => parse_i64_from_str("i64", s.as_ref()),
-            NGValue::Binary(b) => binary_to_i64_be(b, "i64"),
-        }
-    }
-}
-
-impl TryFrom<&NGValue> for u64 {
-    type Error = NGValueCastError;
-
-    fn try_from(v: &NGValue) -> Result<Self, Self::Error> {
-        match v {
-            NGValue::Int128(x) => {
-                u64::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "u64" })
-            }
-            NGValue::Boolean(x) => {
-                if *x {
-                    Ok(1)
-                } else {
-                    Ok(0)
-                }
-            }
-            NGValue::UInt64(x) => Ok(*x),
-            NGValue::UInt32(x) => Ok(*x as u64),
-            NGValue::UInt16(x) => Ok(*x as u64),
-            NGValue::UInt8(x) => Ok(*x as u64),
-            NGValue::Int8(x) => {
-                u64::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "u64" })
-            }
-            NGValue::Int16(x) => {
-                u64::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "u64" })
-            }
-            NGValue::Int32(x) => {
-                u64::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "u64" })
-            }
-            NGValue::Int64(x) => {
-                u64::try_from(*x).map_err(|_| NGValueCastError::OutOfRange { target: "u64" })
-            }
-            NGValue::Float32(x) => {
-                let r = (*x as f64).round();
-                if !r.is_finite() {
-                    return Err(NGValueCastError::NotFinite);
-                }
-                if r >= 0.0 && r <= u64::MAX as f64 {
-                    Ok(r as u64)
-                } else {
-                    Err(NGValueCastError::OutOfRange { target: "u64" })
-                }
-            }
-            NGValue::Float64(x) => {
-                let r = x.round();
-                if !r.is_finite() {
-                    return Err(NGValueCastError::NotFinite);
-                }
-                if r >= 0.0 && r <= u64::MAX as f64 {
-                    Ok(r as u64)
-                } else {
-                    Err(NGValueCastError::OutOfRange { target: "u64" })
-                }
-            }
-            NGValue::Timestamp(ms) => {
-                u64::try_from(*ms).map_err(|_| NGValueCastError::OutOfRange { target: "u64" })
-            }
-            NGValue::String(s) => parse_u64_from_str("u64", s.as_ref()),
-            NGValue::Binary(b) => binary_to_u64_be(b, "u64"),
-        }
-    }
+    Ok(n as f64)
 }
 
 impl TryFrom<&NGValue> for f64 {
@@ -1168,31 +452,34 @@ impl TryFrom<&NGValue> for f64 {
 
     fn try_from(v: &NGValue) -> Result<Self, Self::Error> {
         let f = match v {
-            NGValue::Boolean(x) => {
-                if *x {
-                    1.0
-                } else {
-                    0.0
-                }
-            }
-            NGValue::Int8(x) => *x as f64,
-            NGValue::UInt8(x) => *x as f64,
-            NGValue::Int16(x) => *x as f64,
-            NGValue::UInt16(x) => *x as f64,
-            NGValue::Int32(x) => *x as f64,
-            NGValue::UInt32(x) => *x as f64,
-            NGValue::Int64(x) => *x as f64,
             NGValue::Int128(_) => {
                 return Err(NGValueCastError::TypeMismatch {
                     expected: DataType::Float64,
-                    actual: DataType::Int128,
+                    actual: v.data_type(),
                 })
             }
-            NGValue::UInt64(x) => *x as f64,
-            NGValue::Float32(x) => *x as f64,
+            NGValue::Float32(x) => f64::from(*x),
             NGValue::Float64(x) => *x,
-            NGValue::Timestamp(ms) => *ms as f64,
-            NGValue::String(s) => parse_f64_from_str("f64", s.as_ref())?,
+            NGValue::String(s) => {
+                let text = s.trim();
+                if let Ok(n) = parse_integer("f64", text) {
+                    return exact_double(n);
+                }
+                if !text.contains(['.', 'e', 'E']) {
+                    return Err(NGValueCastError::ParseError { target: "f64" });
+                }
+                text.parse::<f64>()
+                    .map_err(|_| NGValueCastError::ParseError { target: "f64" })?
+            }
+            NGValue::Boolean(b) => f64::from(u8::from(*b)),
+            NGValue::Int8(n) => f64::from(*n),
+            NGValue::UInt8(n) => f64::from(*n),
+            NGValue::Int16(n) => f64::from(*n),
+            NGValue::UInt16(n) => f64::from(*n),
+            NGValue::Int32(n) => f64::from(*n),
+            NGValue::UInt32(n) => f64::from(*n),
+            NGValue::Int64(n) | NGValue::Timestamp(n) => return exact_double(i128::from(*n)),
+            NGValue::UInt64(n) => return exact_double(i128::from(*n)),
             NGValue::Binary(b) => match b.len() {
                 4 => {
                     let f = f32::from_be_bytes([b[0], b[1], b[2], b[3]]);
@@ -1219,11 +506,11 @@ impl TryFrom<&NGValue> for f32 {
 
     fn try_from(v: &NGValue) -> Result<Self, Self::Error> {
         let f = f64::try_from(v)?;
-        // f64::try_from already checks NotFinite
-        if f < f32::MIN as f64 || f > f32::MAX as f64 {
+        let narrowed = f as f32;
+        if f64::from(narrowed) != f {
             return Err(NGValueCastError::OutOfRange { target: "f32" });
         }
-        Ok(f as f32)
+        Ok(narrowed)
     }
 }
 
@@ -1233,11 +520,8 @@ impl TryFrom<&NGValue> for String {
     fn try_from(v: &NGValue) -> Result<Self, Self::Error> {
         match v {
             NGValue::String(s) => Ok(s.to_string()),
-            NGValue::Binary(b) => Ok(general_purpose::STANDARD.encode(b.as_ref())),
-            NGValue::Timestamp(ms) => match DateTime::<Utc>::from_timestamp_millis(*ms) {
-                Some(dt) => Ok(dt.to_rfc3339()),
-                None => Ok(ms.to_string()),
-            },
+            NGValue::Binary(b) => Ok(hex::encode(b.as_ref())),
+            NGValue::Timestamp(ms) => Ok(ms.to_string()),
             NGValue::Boolean(b) => Ok(b.to_string()),
             NGValue::Int8(n) => Ok(n.to_string()),
             NGValue::UInt8(n) => Ok(n.to_string()),
@@ -1264,11 +548,8 @@ impl<'a> TryFrom<&'a NGValue> for Cow<'a, str> {
     fn try_from(v: &'a NGValue) -> Result<Self, Self::Error> {
         Ok(match v {
             NGValue::String(s) => Cow::Borrowed(s.as_ref()),
-            NGValue::Binary(b) => Cow::Owned(general_purpose::STANDARD.encode(b.as_ref())),
-            NGValue::Timestamp(ms) => match DateTime::<Utc>::from_timestamp_millis(*ms) {
-                Some(dt) => Cow::Owned(dt.to_rfc3339()),
-                None => Cow::Owned(ms.to_string()),
-            },
+            NGValue::Binary(b) => Cow::Owned(hex::encode(b.as_ref())),
+            NGValue::Timestamp(ms) => Cow::Owned(ms.to_string()),
             NGValue::Boolean(b) => Cow::Owned(b.to_string()),
             NGValue::Int8(n) => Cow::Owned(n.to_string()),
             NGValue::UInt8(n) => Cow::Owned(n.to_string()),
@@ -1405,10 +686,9 @@ impl TryFrom<&NGValue> for i128 {
             NGValue::UInt32(v) => Ok(i128::from(*v)),
             NGValue::Int64(v) => Ok(i128::from(*v)),
             NGValue::UInt64(v) => Ok(i128::from(*v)),
-            NGValue::String(v) => v.parse().map_err(|_| NGValueCastError::ParseError {
-                target: "i128",
-                value: v.to_string(),
-            }),
+            NGValue::String(v) => v
+                .parse()
+                .map_err(|_| NGValueCastError::ParseError { target: "i128" }),
             NGValue::Binary(v) => {
                 let bytes: [u8; 16] =
                     v.as_ref()
@@ -1436,6 +716,34 @@ mod binary_json_tests {
         error::Error,
         io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult, Write},
     };
+
+    #[test]
+    fn declared_binary_has_one_canonical_representation_even_when_also_base64(
+    ) -> Result<(), Box<dyn Error>> {
+        for (raw, encoded) in [
+            (&[][..], ""),
+            (&[0xab][..], "ab"),
+            (&[0xab, 0xcd][..], "abcd"),
+            (&[0, 0xab, 0xff][..], "00abff"),
+            (&[0, 1, 2, 3][..], "00010203"),
+        ] {
+            let expected = NGValue::Binary(BinaryValue::from(raw));
+            assert_eq!(serde_json::to_value(&expected)?, encoded);
+            assert_eq!(
+                NGValue::try_from_json_scalar(DataType::Binary, &Value::from(encoded)),
+                Some(expected)
+            );
+        }
+        for input in [
+            "a", "0xab", "ABCD", " abcd", "abcd ", "AAEC/w==", "AQID", "É",
+        ] {
+            assert!(
+                NGValue::try_from_json_scalar(DataType::Binary, &Value::from(input)).is_none(),
+                "{input}"
+            );
+        }
+        Ok(())
+    }
 
     struct LimitedWriter {
         bytes: Vec<u8>,
@@ -1472,7 +780,7 @@ mod binary_json_tests {
                 assert_eq!(serde_json::to_value(&value)?, Value::String(expected));
                 assert_eq!(
                     serde_json::to_value(&value)?,
-                    value.to_json_value(NGValueJsonOptions::default())
+                    serde_json::from_slice::<Value>(&serde_json::to_vec(&value)?)?
                 );
             }
         }
@@ -1533,7 +841,7 @@ mod binary_json_tests {
 
 #[cfg(test)]
 mod wide_integer_tests {
-    use super::{DataType, NGValue, NGValueJsonOptions};
+    use super::{DataType, NGValue};
     use serde_json::{Error, Value};
     use std::sync::Arc;
 
@@ -1543,7 +851,10 @@ mod wide_integer_tests {
             let value = NGValue::Int128(number);
             let json = Value::String(number.to_string());
             assert_eq!(serde_json::to_value(&value)?, json);
-            assert_eq!(value.to_json_value(NGValueJsonOptions::default()), json);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&serde_json::to_vec(&value)?)?,
+                json
+            );
             assert_eq!(
                 NGValue::try_from_json_scalar(DataType::Int128, &json),
                 Some(value.clone())
@@ -1571,7 +882,10 @@ mod wide_integer_tests {
         ] {
             let encoded = serde_json::to_value(&value)?;
             assert!(encoded.is_string());
-            assert_eq!(encoded, value.to_json_value(NGValueJsonOptions::default()));
+            assert_eq!(
+                encoded,
+                serde_json::from_slice::<Value>(&serde_json::to_vec(&value)?)?
+            );
             assert_eq!(
                 NGValue::try_from_json_scalar(value.data_type(), &encoded),
                 Some(value)
@@ -1651,16 +965,27 @@ mod scalar_json_tests {
     fn timestamp_json_rejects_unsigned_overflow_without_wrapping_the_epoch() {
         for value in [i64::MIN, -1, 0, 1, i64::MAX] {
             assert_eq!(
-                NGValue::try_from_json_scalar(DataType::Timestamp, &json!(value)),
+                NGValue::try_from_json_scalar(DataType::Timestamp, &json!(value.to_string())),
                 Some(NGValue::Timestamp(value))
             );
         }
         let maximum = i64::MAX as u64;
         assert_eq!(
-            NGValue::try_from_json_scalar(DataType::Timestamp, &json!(maximum)),
+            NGValue::try_from_json_scalar(DataType::Timestamp, &json!(maximum.to_string())),
             Some(NGValue::Timestamp(i64::MAX))
         );
+        for value in [i64::MIN, -1, 0, 1, i64::MAX] {
+            assert!(NGValue::try_from_json_scalar(DataType::Timestamp, &json!(value)).is_none());
+            assert_eq!(
+                serde_json::to_value(NGValue::Timestamp(value)).ok(),
+                Some(json!(value.to_string()))
+            );
+        }
         for value in [maximum + 1, u64::MAX] {
+            assert!(
+                NGValue::try_from_json_scalar(DataType::Timestamp, &json!(value.to_string()))
+                    .is_none()
+            );
             assert!(
                 NGValue::try_from_json_scalar(DataType::Timestamp, &json!(value)).is_none(),
                 "unsigned timestamp wrapped into a signed epoch"

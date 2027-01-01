@@ -8,6 +8,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
+use uuid::Uuid;
 
 #[derive(Deserialize)]
 struct Readback {
@@ -27,6 +28,124 @@ struct Batch {
     bytes: u64,
     value: Option<u64>,
     received_ns: String,
+    evidence: Option<Fragment>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Fragment {
+    activation_generation: String,
+    subscription_id: Uuid,
+    transfer_id: Uuid,
+    part: u32,
+    total: u32,
+    offset: u32,
+    entries: u32,
+    state: String,
+    base_version: Option<String>,
+    version: String,
+}
+
+struct Applied {
+    subscription: Uuid,
+    transfer: Uuid,
+    part: u32,
+    state: String,
+    generation: u64,
+    version: u64,
+}
+
+#[derive(PartialEq)]
+struct Position {
+    transfer: Uuid,
+    base: Option<u64>,
+    target: u64,
+    total: u32,
+    part: u32,
+    offset: u32,
+}
+#[derive(Default)]
+struct Coverage {
+    selection: Option<(Uuid, u64)>,
+    transfers: BTreeSet<Uuid>,
+    pending: Option<Position>,
+    applied: Option<u64>,
+}
+impl Coverage {
+    fn check(&mut self, source: &Fragment, ack: &Applied, has_value: bool) -> AnyhowResult<()> {
+        let generation = number(&source.activation_generation)?;
+        let target = number(&source.version)?;
+        let base = source.base_version.as_deref().map(number).transpose()?;
+        ensure!(
+            generation.to_string() == source.activation_generation
+                && target.to_string() == source.version
+                && base.map(|v| v.to_string()) == source.base_version,
+            "Noncanonical monitor version"
+        );
+        let position = Position {
+            transfer: source.transfer_id,
+            base,
+            target,
+            total: source.total,
+            part: source.part,
+            offset: source.offset,
+        };
+        let subscription = (source.subscription_id, generation);
+        ensure!(
+            generation > 0
+                && self.selection.get_or_insert(subscription) == &subscription
+                && base.is_none_or(|base| Some(base) == self.applied)
+                && self.applied.is_none_or(|old| target > old)
+                && source.total <= 100_000
+                && source.part < 4096
+                && (source.entries != 0 || source.total == 0 && source.part == 0 && base.is_none()),
+            "Monitor range, generation or applied version changed"
+        );
+        if self.pending.is_none() {
+            ensure!(
+                self.transfers.insert(source.transfer_id) && source.offset == 0 && source.part == 0,
+                "Reused or incomplete monitor transfer"
+            );
+        } else {
+            ensure!(
+                self.pending.as_ref() == Some(&position),
+                "Monitor continuation does not cover its predecessor"
+            );
+        }
+        let end = source
+            .offset
+            .checked_add(source.entries)
+            .context("Monitor coverage overflow")?;
+        ensure!(end <= source.total, "Excessive monitor coverage");
+        if end == source.total {
+            ensure!(
+                source.state == "applied",
+                "Complete transfer lacks application receipt"
+            );
+            self.applied = Some(target);
+            self.pending = None;
+        } else {
+            ensure!(
+                source.state == "staged" && !has_value,
+                "Partial transfer published a value"
+            );
+            self.pending = Some(Position {
+                part: source.part + 1,
+                offset: end,
+                ..position
+            });
+        }
+        ensure!(
+            ack.subscription == source.subscription_id
+                && ack.transfer == source.transfer_id
+                && ack.part == source.part
+                && ack.state == source.state
+                && (ack.generation, ack.version)
+                    == self.applied.map_or((0, 0), |v| (generation, v)),
+            "Independent browser and Host applied cursors disagree"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -53,6 +172,7 @@ pub(super) struct Body {
     size: u64,
     capacity: u64,
     ack: Option<u64>,
+    receipt: Option<Applied>,
     pub(super) value: Option<u64>,
 }
 
@@ -63,7 +183,7 @@ pub(super) fn clients(directory: &Path, role: Role, count: usize) -> AnyhowResul
     records(&directory.join("monitor-transport.tsv"), |_, row| {
         let mut columns = row.split('\t');
         let event = columns.next().context("Missing monitor event")?;
-        let fields = columns.take(9).collect::<Vec<_>>();
+        let fields = columns.take(12).collect::<Vec<_>>();
         ensure!(fields.len() >= 4, "Incomplete monitor observation row");
         let at = number(fields[0])?;
         let id: usize = number(fields[1])?.try_into()?;
@@ -105,6 +225,7 @@ pub(super) fn clients(directory: &Path, role: Role, count: usize) -> AnyhowResul
                     size,
                     capacity,
                     ack: None,
+                    receipt: None,
                     value: None,
                 });
             }
@@ -114,9 +235,21 @@ pub(super) fn clients(directory: &Path, role: Role, count: usize) -> AnyhowResul
                     .get_mut(seq.checked_sub(1).context("Zero ACK")?)
                     .context("Unknown monitor ACK")?;
                 ensure!(
-                    fields.len() == 5 && body.ack.replace(at).is_none() && body.at <= at,
+                    fields.len() == if role == Role::Baseline { 5 } else { 11 }
+                        && body.ack.replace(at).is_none()
+                        && body.at <= at,
                     "Duplicate or invalid ACK"
                 );
+                if role == Role::Candidate {
+                    body.receipt = Some(Applied {
+                        subscription: fields[5].parse()?,
+                        transfer: fields[6].parse()?,
+                        part: number(fields[7])?.try_into()?,
+                        state: fields[8].into(),
+                        generation: number(fields[9])?,
+                        version: number(fields[10])?,
+                    });
+                }
             }
             "closed" => {
                 ensure!(
@@ -151,6 +284,7 @@ pub(super) fn clients(directory: &Path, role: Role, count: usize) -> AnyhowResul
         );
         let mut previous = 0;
         let received = reader.batches.len();
+        let mut coverage = Coverage::default();
         for (n, (batch, body)) in reader
             .batches
             .into_iter()
@@ -165,9 +299,21 @@ pub(super) fn clients(directory: &Path, role: Role, count: usize) -> AnyhowResul
                     && body.ack.is_some(),
                 "Independent client bytes or ACK do not match their original encoded sequence"
             );
+            match (role, batch.evidence, body.receipt.as_ref()) {
+                (Role::Candidate, Some(fragment), Some(ack)) => {
+                    ensure!(body.size <= 1048576, "Monitor application limit exceeded");
+                    coverage.check(&fragment, ack, batch.value.is_some())?;
+                }
+                (Role::Baseline, None, None) => {}
+                _ => anyhow::bail!("Incomplete independent application evidence"),
+            }
             previous = now;
             body.value = batch.value;
         }
+        ensure!(
+            coverage.pending.is_none(),
+            "Reader retired with an outstanding transfer"
+        );
         result.push(Reader {
             generation: session.generation.context("Missing subscription")?.0,
             received,
@@ -393,4 +539,50 @@ pub(super) fn verify_summary(observed: &Value, count: usize) -> AnyhowResult<()>
         "WebSocket client contributions do not match the accepted total"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn original_transport_and_application_must_match_at_each_continuation() -> AnyhowResult<()> {
+        let dir = tempfile::tempdir()?;
+        let subscription = Uuid::from_u128(700);
+        let transfer = Uuid::from_u128(902);
+        let records=format!("subscribed\t1\t0\t7\t9\nencoded\t2\t0\t7\t9\t1\t1\t500\t512\nacked\t4\t0\t7\t9\t1\t{subscription}\t{transfer}\t0\tstaged\t0\t0\nencoded\t5\t0\t7\t9\t2\t1\t400\t512\nacked\t7\t0\t7\t9\t2\t{subscription}\t{transfer}\t1\tapplied\t1\t10\nclosed\t8\t0\t7\t9\t2\tfalse\ttrue\n");
+        let evidence = |part: u32, state: &str| json!({"subscription_id":subscription,"transfer_id":transfer,"part":part,"offset":part,"entries":1,"total":2,"state":state,"version":"10","base_version":null,"activation_generation":"1"});
+        let observations = json!([{"number":0,"id":"foundation-0","sequence":"2","subscribed":true,"unsubscribed":true,"error":null,"close":1000,"batches":[
+            {"sequence":"1","bytes":500,"value":null,"received_ns":"3","evidence":evidence(0,"staged")},
+            {"sequence":"2","bytes":400,"value":17,"received_ns":"6","evidence":evidence(1,"applied")}
+        ]}]);
+        let transport = dir.path().join("monitor-transport.tsv");
+        let readback = dir.path().join("monitor-clients.json");
+        fs::write(&readback, serde_json::to_vec(&observations)?)?;
+        for corrupt in [
+            records.replace("staged\t0\t0", "staged\t1\t10"),
+            records.replace("applied\t1\t10", "applied\t1\t9"),
+            records.replace("\t1\tapplied", "\t0\tapplied"),
+            records.replace(&transfer.to_string(), &Uuid::from_u128(903).to_string()),
+        ] {
+            fs::write(&transport, corrupt)?;
+            assert!(clients(dir.path(), Role::Candidate, 1).is_err());
+        }
+        fs::write(transport, records)?;
+        assert_eq!(clients(dir.path(), Role::Candidate, 1)?[0].acknowledged, 2);
+        for (field, value) in [
+            ("version", json!("010")),
+            ("offset", json!(2)),
+            ("total", json!(3)),
+            ("part", json!(0)),
+            ("state", json!("staged")),
+        ] {
+            let mut actual = observations.clone();
+            actual[0]["batches"][1]["evidence"][field] = value;
+            fs::write(&readback, serde_json::to_vec(&actual)?)?;
+            assert!(clients(dir.path(), Role::Candidate, 1).is_err());
+        }
+        Ok(())
+    }
 }

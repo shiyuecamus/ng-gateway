@@ -4,7 +4,7 @@
 use ng_gateway_sdk::{
     capability::Context,
     delivery::readback::{unavailable, Locator, Observation, Request},
-    error::NorthwardResult,
+    error::{NorthwardError, NorthwardResult},
 };
 use reqwest::{header::HeaderValue, redirect::Policy, Certificate, Client, StatusCode, Url};
 use serde::Deserialize;
@@ -106,7 +106,7 @@ pub(super) async fn read(query: Request, context: &Context) -> NorthwardResult<O
         let encoded = Zeroizing::new(format!("ApiKey {key}"));
         let mut header = HeaderValue::from_str(&encoded).map_err(|_| unavailable())?;
         header.set_sensitive(true);
-        Ok::<_, ng_gateway_sdk::error::NorthwardError>((header, anchor))
+        Ok::<_, NorthwardError>((header, anchor))
     })?;
     let client = Client::builder()
         .no_proxy()

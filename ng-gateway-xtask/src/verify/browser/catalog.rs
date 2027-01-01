@@ -11,16 +11,69 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs, iter,
     path::Path,
     str::from_utf8,
 };
 
-const FILE: &str = "ng-gateway-xtask/verification/browser-cases.v2.json";
-const ORIGINAL: &[u8] = include_bytes!("../../../verification/browser-cases.v2.json");
+const FILE: &str = "ng-gateway-xtask/verification/browser-cases.v11.json";
+const ORIGINAL: &[u8] = include_bytes!("../../../verification/browser-cases.v11.json");
+const TENTH: &[u8] = include_bytes!("../../../verification/browser-cases.v10.json");
+const NINTH: &[u8] = include_bytes!("../../../verification/browser-cases.v9.json");
+const EIGHTH: &[u8] = include_bytes!("../../../verification/browser-cases.v8.json");
+const SEVENTH: &[u8] = include_bytes!("../../../verification/browser-cases.v7.json");
+const SIXTH: &[u8] = include_bytes!("../../../verification/browser-cases.v6.json");
 const FROZEN: &[u8] = include_bytes!("../../../verification/browser-cases.json");
 const BASELINE: &str = "3c7e423016efbd9565ddbca837494ca9339c5b06a88c4b774d35341473f0335a";
+const HISTORY: &[(&str, &[u8], &str)] = &[
+    (
+        "browser-cases.v2.json",
+        include_bytes!("../../../verification/browser-cases.v2.json"),
+        "e8c1986c15e576b0519c84fa263c58aabf3745095511113f5bbde387c8a543c4",
+    ),
+    (
+        "browser-cases.v3.json",
+        include_bytes!("../../../verification/browser-cases.v3.json"),
+        "bc19744bfe12a99a383d89774e8eaa7a78caf39cb3f4adf64388791cf0883874",
+    ),
+    (
+        "browser-cases.v4.json",
+        include_bytes!("../../../verification/browser-cases.v4.json"),
+        "be6826735d571ea7064ea56c44e989fef5bed719901681a5f7d50c0e735437a0",
+    ),
+    (
+        "browser-cases.v5.json",
+        include_bytes!("../../../verification/browser-cases.v5.json"),
+        "227d5134106a832081862ba0c24a9ee108e49cad41ce7342c82d2639705c5756",
+    ),
+    (
+        "browser-cases.v6.json",
+        SIXTH,
+        "16b86d1fa93ad70866ecaa3ea5cf5ae633977cbf52f9a12f242a8574773aa308",
+    ),
+    (
+        "browser-cases.v7.json",
+        SEVENTH,
+        "7496d93973c3bb3a33858073d692192f4e7211707ba6e7da85ab74f8411f7fd9",
+    ),
+    (
+        "browser-cases.v8.json",
+        EIGHTH,
+        "30ea60fe0673a30befbebed7941cb88e06c532b7e2ad8622cc41b60ce096d040",
+    ),
+    (
+        "browser-cases.v9.json",
+        NINTH,
+        "af6e4306654ce7cd8f98a8f29f3f775d21e92db62a668c632b95933cf0caa4bd",
+    ),
+    (
+        "browser-cases.v10.json",
+        TENTH,
+        "979be911a68ae91cd27f53e85343d44b284cae7270042530da69fb5b8c29c6e5",
+    ),
+];
 // The tested listing, test runner and submitted result cannot approve replacements.
-const APPROVED: &str = "e8c1986c15e576b0519c84fa263c58aabf3745095511113f5bbde387c8a543c4";
+const APPROVED: &str = "c25ef72f01474d68a07ed2f23ca9c75c11b94b1c2011a4a520dfbc2d0287e055";
 
 fn authorize(bytes: &[u8]) -> AnyhowResult<Registration> {
     ensure!(
@@ -29,8 +82,64 @@ fn authorize(bytes: &[u8]) -> AnyhowResult<Registration> {
     );
     let source: Registration = decode(bytes)?;
     ensure!(
-        source.previous_sha256 == BASELINE && hex::encode(Sha256::digest(FROZEN)) == BASELINE,
-        "Different historical browser inventory"
+        hex::encode(Sha256::digest(FROZEN)) == BASELINE,
+        "Changed first browser inventory"
+    );
+    let mut predecessor = BASELINE;
+    for (version, &(name, original, digest)) in (2..).zip(HISTORY) {
+        let prior: Registration = decode(original)?;
+        ensure!(
+            hex::encode(Sha256::digest(original)) == digest
+                && prior.version == version
+                && prior.previous_sha256 == predecessor,
+            "Different historical browser inventory {name}"
+        );
+        if version >= 3 {
+            ensure!(
+                source.journeys.keys().eq(prior.journeys.keys()),
+                "The reviewed migration must preserve every journey from {name}"
+            );
+        }
+        if version == 5 {
+            let sixth: Registration = decode(SIXTH)?;
+            sixth.verify_support_edit(&prior)?;
+        }
+        if version == 6 {
+            let seventh: Registration = decode(SEVENTH)?;
+            seventh.verify_case_edits(&prior)?;
+        }
+        if version == 7 {
+            let eighth: Registration = decode(EIGHTH)?;
+            eighth.verify_case_edits(&prior)?;
+        }
+        if version == 8 {
+            let ninth: Registration = decode(NINTH)?;
+            ninth.verify_case_edits(&prior)?;
+        }
+        if version == 9 {
+            let tenth: Registration = decode(TENTH)?;
+            tenth.verify_support_edit(&prior)?;
+        }
+        if version == 10 {
+            source.verify_case_edits(&prior)?;
+        }
+        for (id, item) in prior.journeys {
+            ensure!(
+                source
+                    .journeys
+                    .get(&id)
+                    .is_some_and(|case| case.file == item.file
+                        && case.title == item.title
+                        && case.project_id == item.project_id
+                        && case.project_name == item.project_name),
+                "Retired or substituted browser journey {id}"
+            );
+        }
+        predecessor = digest;
+    }
+    ensure!(
+        source.previous_sha256 == predecessor,
+        "Wrong browser inventory predecessor"
     );
     Ok(source)
 }
@@ -58,6 +167,104 @@ pub(super) struct Registration {
     previous_sha256: String,
     support: BTreeMap<String, String>,
     pub(super) journeys: BTreeMap<String, Case>,
+}
+
+impl Registration {
+    /// Support-only changes must not move a test, its declaration or its tools.
+    fn verify_support_edit(&self, prior: &Self) -> AnyhowResult<()> {
+        let owner = match (prior.version, self.version) {
+            (5, 6) => "gateway.ts",
+            (9, 10) => "commissioning-workspace.ts",
+            _ => anyhow::bail!("Unreviewed browser helper transition"),
+        };
+        ensure!(
+            prior.journeys == self.journeys
+                && prior.files == self.files
+                && prior.config_sha256 == self.config_sha256
+                && prior.lock_sha256 == self.lock_sha256
+                && prior.playwright == self.playwright
+                && prior.manager == self.manager
+                && prior.support.contains_key(owner)
+                && prior.support.keys().eq(self.support.keys())
+                && prior.support.iter().all(|(file, hash)| {
+                    (file == owner) != (self.support.get(file) == Some(hash))
+                }),
+            "Changed browser inputs outside the approved helper {owner}"
+        );
+        Ok(())
+    }
+
+    /// Bind each reviewed edit to the changed files and exact declaration
+    /// positions. Multiple cases may share one declaration inside a loop.
+    fn verify_case_edits(&self, prior: &Self) -> AnyhowResult<()> {
+        let (files, moved, shifts) = match (prior.version, self.version) {
+            (6, 7) => (
+                &["monitor-delta-recovery.spec.ts", "modbus-kernel.spec.ts"][..],
+                "monitor-delta-recovery.spec.ts",
+                &[("20d1f72b7e16eb1d5a33-a0ad06e39fb65c337f18", 773, 768)][..],
+            ),
+            (7, 8) => (
+                &["point-constraints.spec.ts"][..],
+                "point-constraints.spec.ts",
+                &[
+                    ("f33733e6f9347e060fbb-3e292ab7a47f0bf6eba5", 729, 673),
+                    ("f33733e6f9347e060fbb-4260c9481b1c2f75e4b3", 729, 673),
+                    ("f33733e6f9347e060fbb-6349c483bb6d08e2a4ec", 729, 673),
+                    ("f33733e6f9347e060fbb-8e520c5f83ea88c91290", 729, 673),
+                ][..],
+            ),
+            (8, 9) => (
+                &["iec61850-publication.spec.ts"][..],
+                "iec61850-publication.spec.ts",
+                &[
+                    ("41a90a2d5b7cee94ab01-6210533e5f237fadf8cf", 3124, 3132),
+                    ("41a90a2d5b7cee94ab01-a9690014cbb2436c6c99", 3124, 3132),
+                    ("41a90a2d5b7cee94ab01-821446e8d8b32f6540c9", 3270, 3278),
+                    ("41a90a2d5b7cee94ab01-ff42b5f11bdbe4451855", 3270, 3278),
+                ][..],
+            ),
+            (10, 11) => (
+                &["cjt188-kernel.spec.ts"][..],
+                "cjt188-kernel.spec.ts",
+                &[][..],
+            ),
+            _ => anyhow::bail!("Unreviewed browser inventory transition"),
+        };
+        ensure!(
+            prior.config_sha256 == self.config_sha256
+                && prior.lock_sha256 == self.lock_sha256
+                && prior.playwright == self.playwright
+                && prior.manager == self.manager
+                && prior.support == self.support
+                && prior.files.keys().eq(self.files.keys())
+                && files.iter().all(|name| prior.files.contains_key(*name))
+                && prior.files.iter().all(|(file, hash)| {
+                    files.contains(&file.as_str()) != (self.files.get(file) == Some(hash))
+                })
+                && prior.journeys.keys().eq(self.journeys.keys())
+                && shifts
+                    .iter()
+                    .all(|(id, _, _)| prior.journeys.contains_key(*id)),
+            "Changed browser inputs outside the reviewed edits"
+        );
+        for (id, old) in &prior.journeys {
+            let next = self.journeys.get(id).context("Lost browser case")?;
+            let valid = if let Some(&(_, from, to)) = shifts.iter().find(|(key, _, _)| *key == id) {
+                old.file == moved
+                    && old.line == from
+                    && next.line == to
+                    && old.column == next.column
+                    && old.file == next.file
+                    && old.title == next.title
+                    && old.project_id == next.project_id
+                    && old.project_name == next.project_name
+            } else {
+                next == old
+            };
+            ensure!(valid, "Unreviewed declaration shift for {id}");
+        }
+        Ok(())
+    }
 }
 
 impl Case {
@@ -291,7 +498,7 @@ impl Selection {
     pub(super) fn registered(self) -> AnyhowResult<Registration> {
         let mut source = authorize(ORIGINAL)?;
         ensure!(
-            source.version == 2
+            source.version == 11
                 && !source.support.is_empty()
                 && !source.files.is_empty()
                 && source
@@ -359,14 +566,19 @@ impl Selection {
             "Unbound Playwright version, source or selection policy"
         );
         let selected = &source.journeys;
-        let prior = root.join("ng-gateway-xtask/verification/browser-cases.json");
-        ensure!(
-            prior.canonicalize()? == prior && bounded_bytes(&prior, FROZEN.len() as u64)? == FROZEN,
-            "Replaced historical Playwright inventory"
-        );
+        for &(name, bytes, _) in
+            iter::once(&("browser-cases.json", FROZEN, BASELINE)).chain(HISTORY)
+        {
+            let prior = root.join("ng-gateway-xtask/verification").join(name);
+            ensure!(
+                prior.canonicalize()? == prior
+                    && bounded_bytes(&prior, bytes.len() as u64)? == bytes,
+                "Replaced historical Playwright inventory {name}"
+            );
+        }
         let helpers = root.join(APP).join("tests/e2e");
         let mut names = BTreeSet::new();
-        for entry in std::fs::read_dir(&helpers)? {
+        for entry in fs::read_dir(&helpers)? {
             let entry = entry?;
             let name = entry
                 .file_name()
@@ -545,6 +757,140 @@ mod tests {
                 "Changed reviewed journey {id}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn removing_logs_does_not_allow_another_declaration_or_helper_to_move() -> AnyhowResult<()> {
+        for (old, new, file, line) in [
+            (SIXTH, SEVENTH, "monitor-delta-recovery.spec.ts", 768),
+            (SEVENTH, EIGHTH, "point-constraints.spec.ts", 673),
+        ] {
+            let prior: Registration = decode(old)?;
+            let mut altered: Registration = decode(new)?;
+            altered.verify_case_edits(&prior)?;
+            let item = altered
+                .journeys
+                .values_mut()
+                .find(|v| v.file == file && v.line == line)
+                .context("moved browser journey")?;
+            item.line += 1;
+            assert!(altered.verify_case_edits(&prior).is_err());
+            let mut helper: Registration = decode(new)?;
+            helper
+                .support
+                .remove("gateway.ts")
+                .context("gateway fixture")?;
+            assert!(helper.verify_case_edits(&prior).is_err());
+            let mut unchanged: Registration = decode(new)?;
+            unchanged.files = prior.files.clone();
+            assert!(unchanged.verify_case_edits(&prior).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn namespace_panel_wait_keeps_both_publication_loops_and_every_other_case() -> AnyhowResult<()>
+    {
+        let prior: Registration = decode(EIGHTH)?;
+        let reviewed: Registration = decode(NINTH)?;
+        reviewed.verify_case_edits(&prior)?;
+        let file = "iec61850-publication.spec.ts";
+        let mut moved = BTreeMap::new();
+        for (id, old) in &prior.journeys {
+            let next = reviewed.journeys.get(id).context("Missing journey")?;
+            if old.file == file && matches!(old.line, 3124 | 3270) {
+                assert_eq!(next.line, old.line + 8);
+                *moved.entry(old.line).or_insert(0) += 1;
+                let mut partial: Registration = decode(NINTH)?;
+                partial.journeys.get_mut(id).context("Loop member")?.line = old.line;
+                assert!(partial.verify_case_edits(&prior).is_err());
+            } else {
+                assert_eq!(old, next);
+            }
+        }
+        assert_eq!(moved, BTreeMap::from([(3124, 2), (3270, 2)]));
+        let mut unrelated: Registration = decode(NINTH)?;
+        unrelated
+            .files
+            .get_mut("iec61850-goose-publication.spec.ts")
+            .context("GOOSE publication source")?
+            .clear();
+        assert!(unrelated.verify_case_edits(&prior).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn engineering_readiness_changes_only_the_reviewed_workspace_helper() -> AnyhowResult<()> {
+        let prior: Registration = decode(NINTH)?;
+        let current: Registration = decode(TENTH)?;
+        current.verify_support_edit(&prior)?;
+        for fault in [
+            "unrelated",
+            "unchanged",
+            "missing",
+            "moved",
+            "runner",
+            "case",
+        ] {
+            let mut altered: Registration = decode(TENTH)?;
+            match fault {
+                "unrelated" => altered
+                    .support
+                    .get_mut("gateway.ts")
+                    .context("Gateway launcher")?
+                    .clear(),
+                "unchanged" => altered.support = prior.support.clone(),
+                "missing" => {
+                    altered
+                        .support
+                        .remove("commissioning-workspace.ts")
+                        .context("workspace")?;
+                }
+                "moved" => {
+                    altered
+                        .journeys
+                        .values_mut()
+                        .next()
+                        .context("journey")?
+                        .line += 1;
+                }
+                "runner" => altered.config_sha256.clear(),
+                _ => altered
+                    .files
+                    .get_mut("iec61850-engineering.spec.ts")
+                    .context("engineering spec")?
+                    .clear(),
+            }
+            assert!(altered.verify_support_edit(&prior).is_err(), "{fault}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn meter_admission_keeps_every_journey_and_all_other_inputs() -> AnyhowResult<()> {
+        let prior: Registration = decode(TENTH)?;
+        let reviewed = authorize(ORIGINAL)?;
+        let meter = "cjt188-kernel.spec.ts";
+        assert_eq!(reviewed.journeys, prior.journeys);
+        assert_eq!(reviewed.support, prior.support);
+        for (id, case) in &prior.journeys {
+            if case.file == meter {
+                let mut moved: Registration = decode(ORIGINAL)?;
+                moved.journeys.get_mut(id).context("Meter case")?.line += 1;
+                assert!(moved.verify_case_edits(&prior).is_err());
+            }
+        }
+        let mut stale: Registration = decode(ORIGINAL)?;
+        stale.files.clone_from(&prior.files);
+        assert!(stale.verify_case_edits(&prior).is_err());
+        let mut other: Registration = decode(ORIGINAL)?;
+        other
+            .files
+            .get_mut("point-constraints.spec.ts")
+            .context("Other meter checks")?
+            .clear();
+        assert!(other.verify_case_edits(&prior).is_err());
         Ok(())
     }
 

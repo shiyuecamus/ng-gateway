@@ -13,7 +13,7 @@ use crate::{commissioning::Station, query::Target};
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     southward::{
-        commissioning::{self, Features, IsolatedTarget},
+        commissioning::{Context, Features, IsolatedTarget, Session as CommissioningSession},
         model::SouthwardInitContext,
     },
     supervision::{
@@ -89,8 +89,8 @@ impl Connector for Iec104Connector {
 
     fn prepare_isolated(
         target: IsolatedTarget,
-        _: &commissioning::Context,
-    ) -> DriverResult<Arc<dyn commissioning::Session>> {
+        _: &Context,
+    ) -> DriverResult<Arc<dyn CommissioningSession>> {
         Station::prepare(target)
     }
 

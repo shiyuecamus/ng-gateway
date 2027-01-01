@@ -2,6 +2,9 @@
 
 pub(crate) mod fingerprint;
 pub(crate) mod input;
+#[cfg(test)]
+#[path = "../../tests/unit/control_queries.rs"]
+pub(crate) mod observation;
 mod queue;
 mod witness;
 
@@ -20,7 +23,10 @@ use std::{
 };
 use tokio::{
     runtime::Handle,
-    sync::{oneshot, Mutex},
+    sync::{
+        oneshot::{self, Receiver},
+        Mutex,
+    },
     task::JoinHandle,
     time::Instant as TimeInstant,
 };
@@ -160,6 +166,36 @@ impl SqliteWriter {
         admission: WriteAdmission,
         make: impl FnOnce() -> Result<C, C::Error>,
     ) -> Result<C::Output, C::Error> {
+        self.prepare(admission, make)?.enqueue().await
+    }
+
+    /// Reserve a future completion before any external side effect. The held
+    /// slot is charged to ordinary work so it cannot consume the emergency
+    /// reserve needed by already dispatched controls. It waits outside SQL.
+    pub(crate) fn reserve_completion<C: WriteCommand>(
+        &self,
+        bytes: usize,
+        work: usize,
+        make: impl FnOnce() -> Result<C, C::Error>,
+    ) -> Result<PreparedWrite<C::Output, C::Error>, C::Error> {
+        let mut prepared = self.prepare(
+            WriteAdmission {
+                class: WriteClass::Control,
+                bytes,
+                work,
+                deadline: None,
+            },
+            make,
+        )?;
+        prepared.class = WriteClass::Completion;
+        Ok(prepared)
+    }
+
+    fn prepare<C: WriteCommand>(
+        &self,
+        admission: WriteAdmission,
+        make: impl FnOnce() -> Result<C, C::Error>,
+    ) -> Result<PreparedWrite<C::Output, C::Error>, C::Error> {
         let active = self.active.as_ref().ok_or(WriterError::Unavailable)?;
         let grant = active.dispatch.reserve(admission)?;
         let response_credit = active
@@ -185,10 +221,8 @@ impl SqliteWriter {
             } else if admission.deadline.is_some_and(|end| Instant::now() >= end) {
                 (Err(WriterError::Expired.into()), Ok(()))
             } else {
-                match AssertUnwindSafe(command.execute(&database, commit))
-                    .catch_unwind()
-                    .await
-                {
+                let execution = command.execute(&database, commit);
+                match AssertUnwindSafe(execution).catch_unwind().await {
                     Ok(outcome) => (outcome, Ok(())),
                     Err(_) => (
                         Err(WriterError::CommitUnknown {
@@ -210,12 +244,13 @@ impl SqliteWriter {
             health
         })
         .ok_or(WriterError::Capacity)?;
-        active.dispatch.enqueue(admission.class, accepted)?;
-        let (result, _credit) = receiver.await.map_err(|cause| WriterError::CommitUnknown {
+        Ok(PreparedWrite {
+            class: admission.class,
+            dispatch: Arc::clone(&active.dispatch),
+            job: accepted,
             operation_id,
-            cause: Arc::new(cause),
-        })?;
-        result
+            receiver,
+        })
     }
 
     /// Fence submissions and retain the same join handle across waiter cancellation.
@@ -232,6 +267,32 @@ impl SqliteWriter {
         let result = handle.await.unwrap_or(Err(WriterError::Unavailable));
         let _ = active.terminal.set(result.clone());
         worker.take();
+        result
+    }
+}
+
+/// A bounded single-use command. Dropping an unsubmitted command releases
+/// its grant. Once submitted the actual writer owns it through completion.
+pub(crate) struct PreparedWrite<T, E> {
+    class: WriteClass,
+    dispatch: Arc<Dispatch>,
+    job: Job,
+    operation_id: Uuid,
+    receiver: Receiver<(Result<T, E>, ByteLease)>,
+}
+
+impl<T, E: From<WriterError>> PreparedWrite<T, E> {
+    /// Enqueue only when all input is available. Never suspend the writer
+    /// waiting for a device, a deadline or an observation.
+    pub(crate) async fn enqueue(self) -> Result<T, E> {
+        self.dispatch.enqueue(self.class, self.job)?;
+        let (result, _credit) =
+            self.receiver
+                .await
+                .map_err(|cause| WriterError::CommitUnknown {
+                    operation_id: self.operation_id,
+                    cause: Arc::new(cause),
+                })?;
         result
     }
 }

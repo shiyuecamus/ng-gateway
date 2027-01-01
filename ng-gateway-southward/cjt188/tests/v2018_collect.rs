@@ -8,7 +8,7 @@ use common::{build_init_context, build_profile_topology, init_tracing};
 use ng_driver_cjt188::{connector::Cjt188Connector, types::Cjt188Profile};
 use ng_gateway_models::{
     collection::{CollectionPlanCacheKey, SessionCapabilities},
-    generation::{ActivationGeneration, SessionGeneration},
+    generation::{ActivationGeneration, ConfigEpoch, SessionEpoch, SessionGeneration},
 };
 use ng_gateway_sdk::{
     admission::ByteBudget,
@@ -134,8 +134,8 @@ fn collection_context(items: &[CollectItem]) -> DriverResult<CollectionContext> 
     CollectionContext::new(
         CollectionIdentity {
             generation: IngressGeneration {
-                config_epoch: 1,
-                session_epoch: 1,
+                config_epoch: ConfigEpoch::initial(),
+                session_epoch: SessionEpoch::initial(),
             },
             attempt: 1,
         },

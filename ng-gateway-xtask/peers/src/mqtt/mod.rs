@@ -1,6 +1,7 @@
 //! Transparent MQTT 3.1.1 observation. A connection never shares its packet table with a reconnect.
 mod frame;
 mod observe;
+mod replay;
 
 use self::{
     frame::Packet,
@@ -287,6 +288,7 @@ async fn monitor(port: u16, stop: &AtomicBool) -> AnyhowResult<()> {
 pub(super) enum Role {
     Hold,
     Observe,
+    Replay,
 }
 
 pub(super) fn serve(role: Role) -> AnyhowResult<()> {
@@ -315,6 +317,9 @@ pub(super) fn serve(role: Role) -> AnyhowResult<()> {
             && !Path::new(RELEASE).try_exists()?,
         "Stale relay markers or invalid broker"
     );
+    if matches!(role, Role::Replay) {
+        return local.block_on(&runtime, replay::run(input.broker_port));
+    }
     local.block_on(&runtime, monitor(input.broker_port, &stop))
 }
 

@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+use ng_gateway_models::identity::ConfigurationRevision;
 use uuid::Uuid;
 pub mod authentication;
 pub mod core;
@@ -17,6 +18,7 @@ use crate::{
     domain::{
         app::{ChangeAppStatus, NewApp, UpdateApp},
         app_sub::{AppSubUpdate, NewAppSub},
+        configuration::{ActivateRequest, ConfigurationState},
         native_artifact::{DriverProbeInfo, NorthwardProbeInfo},
         resource_alarm::{AppAlarmClock, QuotaAlarmHealth, QuotaAlarmResource},
         resource_quota::{
@@ -114,6 +116,15 @@ pub trait PermChecker: Send + Sync + 'static {
 /// Trait for accessing southward channel state and driver-owned capabilities.
 #[async_trait]
 pub trait SouthwardManager: Send + Sync + 'static {
+    /// Combine a durable fact with the still-installed owner of this exact
+    /// revision. A live confirmation must not expose an ungranted Active view.
+    fn activation_state(
+        &self,
+        channel_id: i32,
+        desired: ConfigurationRevision,
+        stored: ConfigurationState,
+    ) -> ConfigurationState;
+
     /// Get the connection state for a channel
     ///
     /// Returns `None` if the channel is not found in the runtime manager.
@@ -169,7 +180,7 @@ pub trait NorthwardManager: Send + Sync + 'static {
 #[async_trait::async_trait]
 pub trait ChannelRuntimeCmd: Send + Sync + 'static {
     /// Reapply exactly the desired revision observed by the operator.
-    async fn activate_channel(&self, channel_id: i32, expected_revision: u64) -> NGResult<()>;
+    async fn activate_channel(&self, channel_id: i32, request: ActivateRequest) -> NGResult<()>;
 }
 
 #[async_trait::async_trait]

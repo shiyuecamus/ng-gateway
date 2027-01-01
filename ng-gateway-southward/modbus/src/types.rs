@@ -3,7 +3,11 @@ use crate::{
     planner::{Function, Input, Limits},
     value_codec,
 };
-use ng_gateway_models::value::data_type::DataType;
+use ng_gateway_models::{
+    control::method::ActionTarget,
+    sample::FeedbackBasis,
+    value::{data_type::DataType, range::NumericBound},
+};
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     southward::{
@@ -275,8 +279,8 @@ pub struct ModbusPoint {
     pub data_type: DataType,
     pub access_mode: AccessMode,
     pub unit: Option<String>,
-    pub min_value: Option<f64>,
-    pub max_value: Option<f64>,
+    pub min_value: Option<NumericBound>,
+    pub max_value: Option<NumericBound>,
     #[serde(default)]
     pub transform: Transform,
     pub function_code: ModbusFunctionCode,
@@ -285,6 +289,10 @@ pub struct ModbusPoint {
 }
 
 impl RuntimePoint for ModbusPoint {
+    fn feedback_basis(&self) -> Option<FeedbackBasis> {
+        self.readable().then_some(FeedbackBasis::CompleteRead)
+    }
+
     fn id(&self) -> i32 {
         self.id
     }
@@ -317,11 +325,11 @@ impl RuntimePoint for ModbusPoint {
         self.unit.as_deref()
     }
 
-    fn min_value(&self) -> Option<f64> {
+    fn min_value(&self) -> Option<NumericBound> {
         self.min_value
     }
 
-    fn max_value(&self) -> Option<f64> {
+    fn max_value(&self) -> Option<NumericBound> {
         self.max_value
     }
 
@@ -402,8 +410,8 @@ pub struct ModbusParameter {
     pub data_type: DataType,
     pub required: bool,
     pub default_value: Option<Value>,
-    pub max_value: Option<f64>,
-    pub min_value: Option<f64>,
+    pub max_value: Option<NumericBound>,
+    pub min_value: Option<NumericBound>,
     #[serde(default)]
     pub transform: Transform,
     pub function_code: ModbusFunctionCode,
@@ -432,11 +440,11 @@ impl RuntimeParameter for ModbusParameter {
         self.default_value.as_ref()
     }
 
-    fn max_value(&self) -> Option<f64> {
+    fn max_value(&self) -> Option<NumericBound> {
         self.max_value
     }
 
-    fn min_value(&self) -> Option<f64> {
+    fn min_value(&self) -> Option<NumericBound> {
         self.min_value
     }
 
@@ -493,8 +501,8 @@ pub struct ModbusAction {
 }
 
 impl RuntimeAction for ModbusAction {
-    fn target(&self) -> &ng_gateway_models::control::method::ActionTarget {
-        &ng_gateway_models::control::method::ActionTarget::Parameters
+    fn target(&self) -> &ActionTarget {
+        &ActionTarget::Parameters
     }
 
     fn id(&self) -> i32 {

@@ -146,7 +146,7 @@ impl Fixture {
     }
     pub(super) async fn seed(&self, row: Seed<'_>) -> TestResult {
         let result=sqlx::query("INSERT INTO main.point(id,device_id,name,key,type,data_type,access_mode,unit,min_value,max_value,transform_data_type,transform_scale,transform_offset,transform_negate,driver_config) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
-            .bind(row.id).bind(row.device_id).bind(row.name).bind(row.key).bind(row.kind).bind(row.data_type).bind(row.access).bind(row.unit).bind(row.min).bind(row.max).bind(row.transform_type).bind(row.scale).bind(row.offset).bind(row.negate).bind(row.config)
+            .bind(row.id).bind(row.device_id).bind(row.name).bind(row.key).bind(row.kind).bind(row.data_type).bind(row.access).bind(row.unit).bind(row.min.map(|v|format!("f:{:016x}",v.to_bits()))).bind(row.max.map(|v|format!("f:{:016x}",v.to_bits()))).bind(row.transform_type).bind(row.scale).bind(row.offset).bind(row.negate).bind(row.config)
             .execute(self.seed_db.get_sqlite_connection_pool()).await?;
         assert_eq!(result.rows_affected(), 1);
         Ok(())

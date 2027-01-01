@@ -16,7 +16,7 @@ async fn distinct_authenticated_principals_own_independent_business_request_keys
     let mut second = request("1", "actuator:second");
     second.principal = "app:2".into();
     second.scope = first.scope.clone();
-    second.client_request = json!({"actionId":8,"value":false});
+    second.client_request = sqlite::intent(&json!({"actionId":8,"value":false}));
     let capacity = limits();
     let (one, two) = tokio::join!(
         store.register(
@@ -53,8 +53,8 @@ async fn distinct_authenticated_principals_own_independent_business_request_keys
         .get_by_idempotency(
             "app:3",
             "deviceAction",
-            "1",
-            &json!({}),
+            &"1".parse()?,
+            &sqlite::intent(&json!({})),
             &capacity,
             &receiving,
         )
@@ -85,7 +85,7 @@ async fn identical_key_across_principals_never_bypasses_global_physical_exclusio
             .await?,
     );
     let mut other = first.clone();
-    other.operation_id = Uuid::new_v4();
+    other.operation_id = Uuid::new_v4().try_into()?;
     other.principal = "app:2".into();
     assert!(
         matches!(store.register(sqlite::control_registration(&other, &receiving)?,&limits(), &receiving).await,
@@ -131,8 +131,8 @@ async fn same_principal_namespace_and_key_conflict_on_changed_intent_but_namespa
             .await?,
     );
     let mut changed = first.clone();
-    changed.operation_id = Uuid::new_v4();
-    changed.client_request = json!({"pointId":999,"value":false});
+    changed.operation_id = Uuid::new_v4().try_into()?;
+    changed.client_request = sqlite::intent(&json!({"pointId":999,"value":false}));
     assert!(matches!(
         store
             .register(

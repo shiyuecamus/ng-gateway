@@ -6,7 +6,7 @@
 
 use super::log_retirement::{Callback as LogCallback, CallbackBatch, LogRetirement};
 use crate::{
-    artifact_abi::{ArtifactApi, ENTRY_V4},
+    artifact_abi::{ArtifactApi, ENTRY_V5},
     bin_inspect::{check_platform_bytes, inspect_binary},
     plugin_identity::PluginBuildIdentity,
 };
@@ -1104,9 +1104,9 @@ fn remove_stale_directory(directory: &Path) -> Result<(), NativeImageError> {
 fn validate_mapped_origin(library: &Library, snapshot: &Path) -> Result<(), NativeImageError> {
     let expected = snapshot.canonicalize()?;
     // SAFETY: The retained library owns the entry and the lookup only reads its address.
-    let pointer = *unsafe { library.get::<*const c_void>(ENTRY_V4) }.map_err(|error| {
+    let pointer = *unsafe { library.get::<*const c_void>(ENTRY_V5) }.map_err(|error| {
         NativeImageError::Identity(format!(
-            "Missing native export ng_gateway_plugin_v4: {error}"
+            "Missing native export ng_gateway_plugin_v5: {error}"
         ))
     })?;
     verify_address_origin(pointer, &expected)

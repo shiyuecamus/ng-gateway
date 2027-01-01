@@ -1,4 +1,8 @@
-use ng_gateway_models::value::data_type::DataType;
+use ng_gateway_models::{
+    control::method::ActionTarget,
+    sample::FeedbackBasis,
+    value::{data_type::DataType, range::NumericBound},
+};
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     southward::{
@@ -27,6 +31,7 @@ use dnp3::{
 use serde::{Deserialize, Serialize};
 use serde_repr::{Deserialize_repr, Serialize_repr};
 use std::{
+    num::NonZeroU8,
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
@@ -784,6 +789,31 @@ pub enum Dnp3PointGroup {
     OctetString = 110,
 }
 
+impl Dnp3PointGroup {
+    /// Status and command representations are different wire services.
+    pub(crate) fn representations(self, mode: AccessMode) -> &'static [DataType] {
+        match (self, mode) {
+            (Self::BinaryInput | Self::BinaryOutput, AccessMode::Read) => &[DataType::Boolean],
+            (Self::DoubleBitBinaryInput, AccessMode::Read)
+            | (Self::BinaryOutput, AccessMode::Write) => &[DataType::UInt8],
+            (Self::Counter | Self::FrozenCounter, AccessMode::Read) => &[
+                DataType::UInt32,
+                DataType::UInt64,
+                DataType::Int64,
+                DataType::Float64,
+            ],
+            (Self::OctetString, AccessMode::Read) => &[DataType::String, DataType::Binary],
+            (Self::AnalogInput, AccessMode::Read) | (Self::AnalogOutput, _) => &[
+                DataType::Int16,
+                DataType::Int32,
+                DataType::Float32,
+                DataType::Float64,
+            ],
+            _ => &[],
+        }
+    }
+}
+
 /// DNP3 Command Type (Group)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize_repr, Deserialize_repr)]
 #[repr(u8)]
@@ -796,6 +826,19 @@ pub enum Dnp3CommandType {
     WarmRestart = 200,
     /// Cold restart of the outstation (no DNP3 object group, mapped to `AssociationHandle::cold_restart`)
     ColdRestart = 201,
+}
+
+impl Dnp3CommandType {
+    /// Native wire inputs shared by the action editor and the model converter.
+    pub(crate) fn representations(self) -> &'static [DataType] {
+        match self {
+            Self::CROB => Dnp3PointGroup::BinaryOutput.representations(AccessMode::Write),
+            Self::AnalogOutputCommand => {
+                Dnp3PointGroup::AnalogOutput.representations(AccessMode::Write)
+            }
+            Self::WarmRestart | Self::ColdRestart => &[DataType::Boolean],
+        }
+    }
 }
 
 /// Explicit wire procedure for one native output command.
@@ -890,6 +933,57 @@ impl RuntimeDevice for Dnp3Device {
 }
 
 /// DNP3 Point Runtime Object
+/// Group 12 Variation 1 parameters, validated before native dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CrobTiming {
+    /// Number of repetitions. Zero is never meaningful.
+    pub count: NonZeroU8,
+    /// On duration, in milliseconds.
+    pub on_time_ms: u32,
+    /// Off duration, in milliseconds.
+    pub off_time_ms: u32,
+}
+
+impl Default for CrobTiming {
+    fn default() -> Self {
+        Self {
+            count: NonZeroU8::MIN,
+            on_time_ms: 0,
+            off_time_ms: 0,
+        }
+    }
+}
+
+/// Physical outputs are separate from status measurements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Output {
+    /// Group 12 Variation 1. The input is a verified control-code byte.
+    Relay(CrobTiming),
+    /// Group 41. The native variation follows the verified wire type.
+    Analog,
+}
+
+/// Validated control procedure and the physical output it governs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputCommand {
+    /// Explicit Direct Operate or Select Before Operate.
+    pub mode: Dnp3ControlMode,
+    /// Output family.
+    pub output: Output,
+}
+
+/// Restarts have no output control mode, count, duration or variation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Command {
+    /// A single binary or analog output.
+    Output(OutputCommand),
+    /// Association-wide warm restart.
+    WarmRestart,
+    /// Association-wide cold restart.
+    ColdRestart,
+}
+
+/// DNP3 runtime point.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Dnp3Point {
@@ -901,8 +995,8 @@ pub struct Dnp3Point {
     pub data_type: DataType,
     pub access_mode: AccessMode,
     pub unit: Option<String>,
-    pub min_value: Option<f64>,
-    pub max_value: Option<f64>,
+    pub min_value: Option<NumericBound>,
+    pub max_value: Option<NumericBound>,
     #[serde(default)]
     pub transform: Transform,
 
@@ -910,10 +1004,17 @@ pub struct Dnp3Point {
     pub group: Dnp3PointGroup,
     pub index: u16,
     /// Required for a writable output point; absent on observations.
-    pub control_mode: Option<Dnp3ControlMode>,
+    pub command: Option<OutputCommand>,
 }
 
 impl RuntimePoint for Dnp3Point {
+    fn feedback_basis(&self) -> Option<FeedbackBasis> {
+        // Group 110 has no flags. Its bytes alone do not prove Good quality
+        // and an unsolicited fragment is not a complete polling read either.
+        (self.readable() && self.group != Dnp3PointGroup::OctetString)
+            .then_some(FeedbackBasis::SourceGood)
+    }
+
     fn id(&self) -> i32 {
         self.id
     }
@@ -938,10 +1039,10 @@ impl RuntimePoint for Dnp3Point {
     fn unit(&self) -> Option<&str> {
         self.unit.as_deref()
     }
-    fn min_value(&self) -> Option<f64> {
+    fn min_value(&self) -> Option<NumericBound> {
         self.min_value
     }
-    fn max_value(&self) -> Option<f64> {
+    fn max_value(&self) -> Option<NumericBound> {
         self.max_value
     }
     fn transform(&self) -> &Transform {
@@ -960,8 +1061,8 @@ pub struct Dnp3Action {
 }
 
 impl RuntimeAction for Dnp3Action {
-    fn target(&self) -> &ng_gateway_models::control::method::ActionTarget {
-        &ng_gateway_models::control::method::ActionTarget::Parameters
+    fn target(&self) -> &ActionTarget {
+        &ActionTarget::Parameters
     }
 
     fn id(&self) -> i32 {
@@ -990,39 +1091,15 @@ pub struct Dnp3Parameter {
     pub data_type: DataType,
     pub required: bool,
     pub default_value: Option<Value>,
-    pub max_value: Option<f64>,
-    pub min_value: Option<f64>,
+    pub max_value: Option<NumericBound>,
+    pub min_value: Option<NumericBound>,
     #[serde(default)]
     pub transform: Transform,
 
-    // DNP3 specific for control
-    pub group: Dnp3CommandType,
+    /// Original output index, including index zero.
     pub index: u16,
-    /// Required for an output command; absent for restart confirmation.
-    pub control_mode: Option<Dnp3ControlMode>,
-
-    /// CROB (Group 12 Var 1) repetition count.
-    ///
-    /// - Applies only when `group = CROB`.
-    /// - If omitted, driver uses a sensible default (usually 1).
-    #[serde(default)]
-    pub crob_count: Option<u8>,
-
-    /// CROB "on time" in milliseconds.
-    ///
-    /// - Applies only when `group = CROB`.
-    /// - The underlying DNP3 master library represents this as an unsigned integer (`u32`).
-    ///   Keep values reasonable for your outstation implementation.
-    #[serde(default)]
-    pub crob_on_time_ms: Option<u32>,
-
-    /// CROB "off time" in milliseconds.
-    ///
-    /// - Applies only when `group = CROB`.
-    /// - The underlying DNP3 master library represents this as an unsigned integer (`u32`).
-    ///   Keep values reasonable for your outstation implementation.
-    #[serde(default)]
-    pub crob_off_time_ms: Option<u32>,
+    /// Already validated action semantics.
+    pub command: Command,
 }
 
 impl RuntimeParameter for Dnp3Parameter {
@@ -1041,10 +1118,10 @@ impl RuntimeParameter for Dnp3Parameter {
     fn default_value(&self) -> Option<&Value> {
         self.default_value.as_ref()
     }
-    fn max_value(&self) -> Option<f64> {
+    fn max_value(&self) -> Option<NumericBound> {
         self.max_value
     }
-    fn min_value(&self) -> Option<f64> {
+    fn min_value(&self) -> Option<NumericBound> {
         self.min_value
     }
 

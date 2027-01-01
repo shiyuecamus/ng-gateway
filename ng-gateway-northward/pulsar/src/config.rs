@@ -1,6 +1,6 @@
 use ng_gateway_northward_codec::{
-    downlink::EventDownlink, payload::UplinkPayloadConfig,
-    template::validate_stream_routing_template,
+    downlink::EventDownlink, payload::UplinkEventKind, payload::UplinkPayloadConfig,
+    template::compiled::CompiledRoutingTemplate,
 };
 use ng_gateway_sdk::{
     error::{NorthwardError, NorthwardResult},
@@ -48,11 +48,17 @@ impl PulsarPluginConfig {
                 message: "Pulsar native task capacities must be positive".into(),
             });
         }
-        for mapping in [
-            &self.uplink.device_connected,
-            &self.uplink.device_disconnected,
-            &self.uplink.telemetry,
-            &self.uplink.attributes,
+        for (mapping, kind) in [
+            (
+                &self.uplink.device_connected,
+                UplinkEventKind::DeviceConnected,
+            ),
+            (
+                &self.uplink.device_disconnected,
+                UplinkEventKind::DeviceDisconnected,
+            ),
+            (&self.uplink.telemetry, UplinkEventKind::Telemetry),
+            (&self.uplink.attributes, UplinkEventKind::Attributes),
         ] {
             if mapping.enabled {
                 if let UplinkPayloadConfig::MappedJson { config, limits } = &mapping.payload {
@@ -67,10 +73,8 @@ impl PulsarPluginConfig {
                         });
                     }
                 }
-                validate_stream_routing_template(&mapping.topic)
-                    .map_err(|message| NorthwardError::ConfigurationError { message })?;
-                validate_stream_routing_template(&mapping.key)
-                    .map_err(|message| NorthwardError::ConfigurationError { message })?;
+                CompiledRoutingTemplate::compile(&mapping.topic, kind)?;
+                CompiledRoutingTemplate::compile(&mapping.key, kind)?;
             }
         }
         Ok(())

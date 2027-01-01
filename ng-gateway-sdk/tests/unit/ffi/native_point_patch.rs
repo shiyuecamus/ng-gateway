@@ -3,11 +3,13 @@
 use super::{NgPointPatch, NG_STATUS_INVALID_BUFFER};
 use crate::{
     admission::{ByteBudget, ByteLease},
+    ffi::abi,
     ingress::{PointPatch, SourceTimeUpdate, SourceTimestamp},
 };
 
 use chrono::{DateTime, Utc};
 use ng_gateway_models::{
+    generation::{ConfigEpoch, SessionEpoch},
     sample::{
         time::{ProtocolTimeKind, ProtocolTimestamp, SourceTimeStatus},
         QualityValidity, SampleOrigin, SourceQuality, TimeQuality,
@@ -33,8 +35,8 @@ fn native_point_patch_keeps_unchanged_reported_and_unavailable_evidence(
         received_time: time,
         origin: SampleOrigin {
             source_id: Some(Arc::from("report")),
-            config_epoch: Some(u64::MAX),
-            session_epoch: Some(0),
+            config_epoch: ConfigEpoch::from_raw(u64::MAX),
+            session_epoch: SessionEpoch::from_raw(1),
             source_epoch: None,
         },
     };
@@ -124,16 +126,21 @@ fn native_point_patch_refuses_inconsistent_presence_without_charge() -> Result<(
         received_time: DateTime::<Utc>::UNIX_EPOCH,
         origin: SampleOrigin::default(),
     };
-    let mut raw = NgPointPatch::borrow(&source);
-    raw.source_time.present = 1;
-    let mut credit = ByteLease::new(original.clone());
-    // SAFETY: Only the fixed presence tag differs; all source references stay valid.
-    assert!(matches!(
-        // SAFETY: The patch fixtures own their nested buffers throughout this synchronous rejection.
-        unsafe { raw.receive_into(&mut credit) },
-        Err(NG_STATUS_INVALID_BUFFER)
-    ));
-    assert_eq!(credit.bytes(), 0);
-    assert_eq!(original.used_bytes(), before);
+    // A present zero host session and a source time without its matching
+    // presence flag must each fail on a fresh input with independent credit.
+    for (flags, present) in [(abi::NG_SAMPLE_ORIGIN_SESSION, 0), (0, 1)] {
+        let mut raw = NgPointPatch::borrow(&source);
+        let mut credit = ByteLease::new(original.clone());
+        raw.origin.flags = flags;
+        raw.source_time.present = present;
+        assert!(matches!(
+            // SAFETY: Only fixed presence bits differ. The source owns all borrowed buffers.
+            unsafe { raw.receive_into(&mut credit) },
+            Err(NG_STATUS_INVALID_BUFFER)
+        ));
+        assert_eq!(credit.bytes(), 0);
+        drop(credit);
+        assert_eq!(original.used_bytes(), before);
+    }
     Ok(())
 }

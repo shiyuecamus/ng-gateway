@@ -1008,7 +1008,8 @@ fn build_downlink_event_group(group_key: &str, label: UiText, order: i32) -> Nod
                 path: ack_policy_path.clone(),
                 label: ui_text!(en = "Ack Policy", zh = "Ack 策略"),
                 data_type: UiDataType::Enum {
-                    items: vec![
+                    items: if group_key == "rpcResponseReceived" {
+                        vec![
                         EnumItem {
                             key: json!("on_success"),
                             label: ui_text!(en = "On Success", zh = "成功才 Ack"),
@@ -1021,7 +1022,10 @@ fn build_downlink_event_group(group_key: &str, label: UiText, order: i32) -> Nod
                             key: json!("never"),
                             label: ui_text!(en = "Never", zh = "从不 Ack"),
                         },
-                    ],
+                    ]
+                    } else {
+                        vec![EnumItem { key: json!("on_success"), label: ui_text!(en="After registration or durable refusal",zh="登记或拒绝落库后确认") }]
+                    },
                 },
                 default_value: Some(json!("on_success")),
                 order: Some(5),
@@ -1067,7 +1071,8 @@ fn build_downlink_event_group(group_key: &str, label: UiText, order: i32) -> Nod
                 path: failure_policy_path.clone(),
                 label: ui_text!(en = "Failure Policy", zh = "失败策略"),
                 data_type: UiDataType::Enum {
-                    items: vec![
+                    items: if group_key == "rpcResponseReceived" {
+                        vec![
                         EnumItem {
                             key: json!("drop"),
                             label: ui_text!(en = "Drop", zh = "丢弃"),
@@ -1076,14 +1081,17 @@ fn build_downlink_event_group(group_key: &str, label: UiText, order: i32) -> Nod
                             key: json!("error"),
                             label: ui_text!(en = "Error", zh = "报错"),
                         },
-                    ],
+                    ]
+                    } else {
+                        vec![EnumItem { key: json!("error"), label: ui_text!(en="Keep unresolved control deliveries pending",zh="未确认的控制保留待处理") }]
+                    },
                 },
-                default_value: Some(json!("drop")),
+                default_value: Some(json!("error")),
                 order: Some(6),
                 ui: Some(UiProps {
                     help: Some(ui_text!(
-                        en = "How to handle decode/forward failures.",
-                        zh = "解码/转发失败时的处理方式。"
+                        en = "Control failures remain pending until registered or durably quarantined.",
+                        zh = "控制消息须登记或持久隔离后才能确认，临时故障保留待处理。"
                     )),
                     ..Default::default()
                 }),
@@ -1135,8 +1143,8 @@ fn build_uplink_event_group(group_key: &str, label: UiText, order: i32) -> Node 
     let allow_kv_ts_rows = matches!(group_key, "telemetry" | "attributes");
 
     let placeholder_help = ui_text!(
-        en = "Stable route fields only: {{app_id}} {{app_name}} {{plugin_type}} {{event_kind}} {{device_id}} {{device_name}} {{device_type}} {{channel_name}}",
-        zh = "路由仅支持固定标识字段：{{app_id}} {{app_name}} {{plugin_type}} {{event_kind}} {{device_id}} {{device_name}} {{device_type}} {{channel_name}}"
+        en = "Stable route fields only: {{app_id}} {{app_name}} {{plugin_type}} {{event_kind}} {{device_id}} {{device_name}} {{device_type}} {{channel_name}} (telemetry and attributes only)",
+        zh = "路由仅支持固定标识字段：{{app_id}} {{app_name}} {{plugin_type}} {{event_kind}} {{device_id}} {{device_name}} {{device_type}} {{channel_name}}（通道名仅用于遥测和属性）"
     );
 
     let mut payload_mode_items: Vec<EnumItem> = vec![EnumItem {

@@ -12,8 +12,8 @@ use chrono::{DateTime, Utc};
 use ng_gateway_models::{
     key::SnapshotScope,
     sample::{
-        time::ProtocolTimestamp, Freshness, PointSample, RawQuality, RetainedBacking, SampleOrigin,
-        SampleUpdateKind, SourceQuality, TimeQuality,
+        time::ProtocolTimestamp, FeedbackBasis, Freshness, PointSample, QualityValidity,
+        RawQuality, RetainedBacking, SampleOrigin, SampleUpdateKind, SourceQuality, TimeQuality,
     },
     snapshot::{OriginEpochs, RevisionPair, SlotStateFlags},
     value::{binary::BinaryValue, NGValue},
@@ -28,6 +28,7 @@ use std::{
     array,
     io::{ErrorKind as StdErrorKind, Result as StdResult},
     mem::{align_of, size_of},
+    ops::ControlFlow,
     ptr,
     sync::Arc,
 };
@@ -384,6 +385,8 @@ pub(crate) struct SlotState {
     pub(crate) state_changed_at: DateTime<Utc>,
     /// Monotonic local millisecond clock of the most recent source observation.
     pub(crate) last_observed_ms: u64,
+    /// Only the admitted polling path can supply this proof.
+    pub(crate) complete_read: bool,
     /// Independent semantic and observation revision counters.
     pub(crate) revisions: RevisionPair,
     /// Compact inline origin generation epochs (`0` = absent).
@@ -405,6 +408,36 @@ impl Default for SlotState {
 }
 
 impl SlotState {
+    /// Only current, finite observations with the explicitly requested
+    /// quality proof can establish a feedback or commissioning fact.
+    pub(crate) fn qualifies(&self, basis: FeedbackBasis) -> bool {
+        if self.flags.update_kind() != SampleUpdateKind::Observation
+            || self.flags.freshness() != Freshness::Current
+            || self.flags.source_test() == Some(true)
+            || self.received_time.is_none()
+        {
+            return false;
+        }
+        let usable = match self.value {
+            SlotValue::None => false,
+            SlotValue::Float32(bits) => f32::from_bits(bits).is_finite(),
+            SlotValue::Float64(bits) => f64::from_bits(bits).is_finite(),
+            _ => true,
+        };
+        usable
+            && match basis {
+                FeedbackBasis::SourceGood => self.flags.validity() == QualityValidity::Good,
+                FeedbackBasis::CompleteRead => {
+                    self.complete_read
+                        && self.flags.validity() == QualityValidity::Unknown
+                        && self
+                            .evidence
+                            .as_ref()
+                            .is_none_or(|original| original.raw_quality.is_none())
+                }
+            }
+    }
+
     /// Construct an empty unpopulated slot placeholder.
     pub(crate) fn empty() -> Self {
         Self {
@@ -415,6 +448,7 @@ impl SlotState {
             received_time: None,
             state_changed_at: DateTime::<Utc>::UNIX_EPOCH,
             last_observed_ms: 0,
+            complete_read: false,
             revisions: RevisionPair::default(),
             origin_epochs: OriginEpochs::default(),
             last_channel_version: 0,
@@ -442,11 +476,7 @@ impl SlotState {
             scope,
             sample.value_type.is_some(),
         );
-        let origin_epochs = OriginEpochs::from_options(
-            sample.origin.config_epoch,
-            sample.origin.session_epoch,
-            sample.origin.source_epoch,
-        );
+        let origin_epochs = OriginEpochs::from(&sample.origin);
         Ok(Self {
             value,
             flags,
@@ -455,6 +485,7 @@ impl SlotState {
             received_time: sample.received_time,
             state_changed_at: sample.state_changed_at,
             last_observed_ms: if observation { now_ms } else { 0 },
+            complete_read: false,
             revisions: RevisionPair {
                 semantic: 1,
                 observation: u64::from(observation),
@@ -477,11 +508,7 @@ impl SlotState {
         logical_bytes: usize,
         now_ms: u64,
     ) -> Result<StdResult<(Self, bool)>, SampleRejection> {
-        let incoming_epochs = OriginEpochs::from_options(
-            incoming.origin.config_epoch,
-            incoming.origin.session_epoch,
-            incoming.origin.source_epoch,
-        );
+        let incoming_epochs = OriginEpochs::from(&incoming.origin);
         let current_source_id = self.source_id();
         validate_origin(
             self.origin_epochs,
@@ -524,25 +551,39 @@ impl SlotState {
                     received_time: incoming.received_time,
                     state_changed_at: incoming.state_changed_at,
                     last_observed_ms: self.last_observed_ms,
+                    complete_read: false,
                     revisions: self.revisions,
                     origin_epochs: incoming_epochs,
                     last_channel_version: self.last_channel_version,
                     evidence,
                 }
             }
-            SampleUpdateKind::Freshness => {
+            SampleUpdateKind::SourceGap | SampleUpdateKind::Freshness => {
+                if (incoming.update_kind == SampleUpdateKind::SourceGap
+                    && incoming.freshness != Freshness::Stale)
+                    || (self.flags.update_kind() == SampleUpdateKind::SourceGap
+                        && incoming.freshness == Freshness::Current)
+                {
+                    return Err(SampleRejection::FreshnessSourceMismatch);
+                }
                 let same_observation_origin = self.origin_epochs == incoming_epochs
                     && current_source_id == incoming.origin.source_id.as_deref();
                 let same_source_in_new_session = incoming.freshness != Freshness::Current
-                    && incoming_epochs.config_option() == self.origin_epochs.config_option()
+                    && incoming_epochs.config_epoch == self.origin_epochs.config_epoch
                     && current_source_id == incoming.origin.source_id.as_deref()
-                    && incoming_epochs.source_option() == self.origin_epochs.source_option()
-                    && incoming_epochs.session_option() > self.origin_epochs.session_option();
+                    && incoming_epochs.source_epoch == self.origin_epochs.source_epoch
+                    && incoming_epochs.session_epoch > self.origin_epochs.session_epoch;
                 if !same_observation_origin && !same_source_in_new_session {
                     return Err(SampleRejection::FreshnessSourceMismatch);
                 }
                 let mut next = self.clone();
-                if next.flags.freshness() != incoming.freshness {
+                if incoming.update_kind == SampleUpdateKind::SourceGap {
+                    next.flags = next.flags.with_gap();
+                    next.state_changed_at = incoming.state_changed_at;
+                    next.complete_read = false;
+                } else if next.flags.update_kind() != SampleUpdateKind::SourceGap
+                    && next.flags.freshness() != incoming.freshness
+                {
                     next.flags = next.flags.with_freshness(incoming.freshness);
                     next.state_changed_at = incoming.state_changed_at;
                 }
@@ -587,7 +628,13 @@ impl SlotState {
         freshness: Freshness,
         changed_at: DateTime<Utc>,
     ) -> Result<(Self, bool), SampleRejection> {
-        if self.flags.freshness() == freshness {
+        if self.flags.update_kind() == SampleUpdateKind::SourceGap
+            && freshness == Freshness::Current
+        {
+            return Err(SampleRejection::FreshnessSourceMismatch);
+        }
+        if self.flags.with_freshness(freshness) == self.flags || self.flags.freshness() == freshness
+        {
             return Ok((self.clone(), false));
         }
         let semantic = self
@@ -661,9 +708,9 @@ impl SlotState {
             state_changed_at: self.state_changed_at,
             origin: SampleOrigin {
                 source_id,
-                config_epoch: self.origin_epochs.config_option(),
-                session_epoch: self.origin_epochs.session_option(),
-                source_epoch: self.origin_epochs.source_option(),
+                config_epoch: self.origin_epochs.config_epoch,
+                session_epoch: self.origin_epochs.session_epoch,
+                source_epoch: self.origin_epochs.source_epoch,
             },
             update_kind: self.flags.update_kind(),
             retained_backing,
@@ -681,6 +728,8 @@ pub(crate) struct StatePage<const P: usize = DEFAULT_PAGE_SIZE> {
     pub(crate) present_mask: u64,
     pub(crate) populated: [u32; SnapshotScope::COUNT],
     pub(crate) max_version: u64,
+    /// Per-slot retirement cuts share the leaf's admission and immutable lifetime.
+    pub(crate) last_loss: [u64; P],
     /// Batch-shared acceptance wall-clock timestamp (Unix nanoseconds).
     pub(crate) last_batch_accepted_ns: i64,
     /// Dense inline slot storage.
@@ -694,6 +743,7 @@ impl<const P: usize> StatePage<P> {
             present_mask: 0,
             populated: [0; SnapshotScope::COUNT],
             max_version: 0,
+            last_loss: [0; P],
             last_batch_accepted_ns: 0,
             slots: array::from_fn(|_| SlotState::empty()),
         }
@@ -717,6 +767,11 @@ impl<const P: usize> StatePage<P> {
     pub(crate) fn set(&mut self, offset: usize, state: SlotState) {
         if let Some(target) = self.slots.get_mut(offset) {
             if self.present_mask & (1u64 << offset) != 0 {
+                if target.flags.freshness() == Freshness::Current
+                    && state.flags.freshness() != Freshness::Current
+                {
+                    self.last_loss[offset] = state.last_channel_version;
+                }
                 self.populated[target.flags.scope().index()] -= 1;
             }
             self.populated[state.flags.scope().index()] += 1;
@@ -747,16 +802,17 @@ impl<const P: usize> StatePage<P> {
         &self,
         start_offset: usize,
         end_offset: usize,
-        mut visit: impl FnMut(usize, &SlotState),
-    ) {
+        mut visit: impl FnMut(usize, &SlotState) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
         let mut mask = self.present_mask & Self::window_mask(start_offset, end_offset);
         while mask != 0 {
             let offset = mask.trailing_zeros() as usize;
             if let Some(slot) = self.slots.get(offset) {
-                visit(offset, slot);
+                visit(offset, slot)?;
             }
             mask &= mask - 1;
         }
+        ControlFlow::Continue(())
     }
 }
 
@@ -857,10 +913,11 @@ mod tests {
     use bytes::Bytes;
     use chrono::{Duration, Utc};
     use ng_gateway_models::{
+        generation::{ConfigEpoch, SessionEpoch},
         key::{PointKey, SnapshotScope},
         sample::{
             time::{ProtocolTimeKind, ProtocolTimestamp, SourceTimeStatus},
-            PointSample, QualityValidity, RawQuality, TimeQuality,
+            FeedbackBasis, PointSample, QualityValidity, RawQuality, TimeQuality,
         },
         value::{binary::BinaryValue, data_type::DataType, NGValue},
     };
@@ -868,6 +925,7 @@ mod tests {
     use ng_gateway_sdk::southward::types::DataPointType;
     use std::{
         num::NonZeroU32,
+        ops::ControlFlow,
         sync::{
             atomic::{AtomicBool, Ordering},
             Arc,
@@ -891,6 +949,42 @@ mod tests {
             point_type: DataPointType::Telemetry,
             fixed_scope: SnapshotScope::Telemetry,
             logical_data_type: data_type,
+            feedback_basis: None,
+        }
+    }
+
+    #[test]
+    fn only_a_complete_poll_can_supply_the_explicit_no_quality_feedback_policy() {
+        let budget = test_budget(64 * 1024);
+        for (validity, native_read, good) in [
+            (QualityValidity::Unknown, true, false),
+            (QualityValidity::Good, false, true),
+            (QualityValidity::Questionable, false, false),
+            (QualityValidity::Invalid, false, false),
+        ] {
+            let now = Utc::now();
+            let mut sample = PointSample::observed(7, Arc::from("p-7"), NGValue::UInt16(42), now);
+            sample.source_quality.validity = validity;
+            let mut slot =
+                SlotState::try_initial(&budget, SnapshotScope::Telemetry, &sample, 16, 1)
+                    .expect("complete slot");
+            assert!(!slot.qualifies(FeedbackBasis::CompleteRead));
+            slot.complete_read = true;
+            assert_eq!(slot.qualifies(FeedbackBasis::CompleteRead), native_read);
+            assert_eq!(slot.qualifies(FeedbackBasis::SourceGood), good);
+            assert_eq!(
+                slot.to_point_sample(&stub_meta(DataType::UInt16))
+                    .source_quality
+                    .validity,
+                validity
+            );
+            sample.source_quality.test = Some(true);
+            let mut test =
+                SlotState::try_initial(&budget, SnapshotScope::Telemetry, &sample, 16, 1)
+                    .expect("test slot");
+            test.complete_read = true;
+            assert!(!test.qualifies(FeedbackBasis::CompleteRead));
+            assert!(!test.qualifies(FeedbackBasis::SourceGood));
         }
     }
 
@@ -939,8 +1033,8 @@ mod tests {
                 kind: ProtocolTimeKind::ReportCreated,
                 time: now,
             });
-            sample.origin.config_epoch = Some(1);
-            sample.origin.session_epoch = Some(2);
+            sample.origin.config_epoch = ConfigEpoch::from_raw(1);
+            sample.origin.session_epoch = SessionEpoch::from_raw(2);
             sample.origin.source_epoch = Some(3);
             sample.origin.source_id = Some(Arc::from("rcb-1"));
 
@@ -1018,8 +1112,8 @@ mod tests {
         let budget = test_budget(16 * 1024);
         let now = Utc::now();
         let mut s1 = PointSample::observed(7, Arc::from("f"), NGValue::Float64(0.0), now);
-        s1.origin.config_epoch = Some(1);
-        s1.origin.session_epoch = Some(2);
+        s1.origin.config_epoch = ConfigEpoch::from_raw(1);
+        s1.origin.session_epoch = SessionEpoch::from_raw(2);
         let slot =
             SlotState::try_initial(&budget, SnapshotScope::Telemetry, &s1, 64, 1).expect("initial");
 
@@ -1033,7 +1127,7 @@ mod tests {
         assert_eq!(next.revisions.semantic, 2);
 
         let mut old = s1.clone();
-        old.origin.session_epoch = Some(1);
+        old.origin.session_epoch = SessionEpoch::from_raw(1);
         assert!(matches!(
             next.project_sample(&budget, SnapshotScope::Telemetry, &old, 64, 3),
             Err(SampleRejection::ObsoleteGeneration)
@@ -1044,7 +1138,12 @@ mod tests {
         let mut page = StatePage::<64>::empty();
         page.set(5, next);
         let mut seen = Vec::new();
-        page.visit_window(0, 64, |off, _| seen.push(off));
+        assert!(page
+            .visit_window(0, 64, |off, _| {
+                seen.push(off);
+                ControlFlow::Continue(())
+            })
+            .is_continue());
         assert_eq!(seen, vec![5]);
     }
 
@@ -1065,6 +1164,7 @@ mod tests {
             point_type: DataPointType::Telemetry,
             fixed_scope: SnapshotScope::Telemetry,
             logical_data_type: DataType::String,
+            feedback_basis: None,
         };
         let long_str = "S".repeat(32 * 1024);
         let text_sample = PointSample::observed(
@@ -1097,6 +1197,7 @@ mod tests {
             point_id: 2,
             point_key: Arc::from("long_bin"),
             logical_data_type: DataType::Binary,
+            feedback_basis: None,
             ..text_meta
         };
         let bin_sample = PointSample::observed(

@@ -82,6 +82,7 @@ fn original(left: u8, right: u8, reverse_wait: bool) -> AnyhowResult<(Value, His
         interpreter_attempts: 0,
         interpreter_execs: 0,
         inspected: 2,
+        iec_worker: None,
         programs: BTreeMap::from([
             ("commissioning".to_owned(), 1),
             ("ng-gateway-device-label".to_owned(), count),

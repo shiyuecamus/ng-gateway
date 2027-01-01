@@ -120,11 +120,15 @@ impl Api<'_> {
     fn receive(&self, broker: &Session<'_>, app: i64, expected: u16) -> AnyhowResult<Delivery> {
         let (owner, revision, before) = self.queue(app)?;
         let messages = broker.sample(self.run, self.destination.topic())?;
+        let logical = match self.destination {
+            Destination::Host => json!(f64::from(expected)),
+            Destination::Linux { .. } => json!(expected),
+        };
         let matched = messages
             .iter()
             .filter_map(|m| m.get("Telemetry")?.get("values")?.as_array())
             .flatten()
-            .filter(|m| m["pointKey"] == self.destination.key() && m["value"] == expected)
+            .filter(|m| m["pointKey"] == self.destination.key() && m["value"] == logical)
             .count() as u64;
         ensure!(
             matched > 0,
@@ -258,7 +262,17 @@ impl Api<'_> {
         }
         let mut invalid = input.clone();
         invalid["minValue"] = json!(13);
-        self.reject_point(channel_id, invalid)?;
+        self.reject_point(channel_id, invalid, 400)?;
+        if matches!(self.destination, Destination::Host) {
+            // The original limits belong to the engineering value, never to a raw UInt16.
+            self.reject_point(channel_id, input.clone(), 422)?;
+            for (field, bound) in [("min_value", 1.0), ("max_value", 1024.0)] {
+                let mut partial = input.clone();
+                partial[field] = json!(bound);
+                self.reject_point(channel_id, partial, 422)?;
+            }
+            input["transform_data_type"] = json!(10);
+        }
         self.publish(Setup::Point(channel_id), input.clone())?;
         let point = self.point(&input)?;
         self.call("POST","/northward-app",json!({"pluginId":plugin["id"],"name":"staged-sdk-mqtt","description":"Independent SDK MQTT",
@@ -419,6 +433,10 @@ impl Api<'_> {
             input["name"] = json!(format!("SDK {scope}"));
             input["key"] = json!(format!("scope-{scope}"));
             input["type"] = json!(0);
+            // Keep these independently witnessed attributes on the direct UInt16 path.
+            input["transform_data_type"] = Value::Null;
+            input["min_value"] = json!(1.0);
+            input["max_value"] = json!(1024.0);
             input["driver_config"] =
                 json!({"address":address,"scope":format!("{scope}_attribute")});
             self.publish(Setup::Point(number(&installed.channel)?), input)?;

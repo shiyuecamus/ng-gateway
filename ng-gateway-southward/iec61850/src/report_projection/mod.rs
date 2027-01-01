@@ -123,6 +123,9 @@ impl ReportProjection {
             })
             .ok_or_else(|| config_error("report projection byte charge overflow"))?;
         for (point_slot, binding) in engineering.points.iter().enumerate() {
+            if binding.point_index >= catalog.points.len() {
+                return Err(config_error("report projection point catalog changed"));
+            }
             points.push(PointTarget {
                 point_index: binding.point_index,
                 quality_required: binding.quality.is_some(),
@@ -220,13 +223,6 @@ impl ReportProjection {
             return Err(config_error(format!("report projection exceeds schema byte quota (source {}, catalog {}, previous {}, projection {}, limit {})",engineering.source_index,catalog.metadata_bytes,*charged,bytes,limits.max_schema_bytes)));
         }
         *charged = total;
-        if points.len() != engineering.points.len()
-            || points
-                .iter()
-                .any(|target| target.point_index >= catalog.points.len())
-        {
-            return Err(config_error("report projection point catalog changed"));
-        }
         Ok(Self {
             member_shapes,
             by_member,

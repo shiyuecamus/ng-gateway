@@ -1,16 +1,18 @@
 //! Run a single registered host comparison in one private workspace.
 use super::{
-    cohort::Cohort, coverage, matrix::Matrix, review, rounds::Experiment, sdk_mapping, thermal,
-    trials::Physical, workbook::Batch,
+    assembly::Product, cohort::Cohort, coverage, matrix::Matrix, review, rounds::Experiment,
+    sdk_mapping, thermal, trials::Physical, workbook::Batch,
 };
 use crate::{
-    package::{native::Target, xsd::Manifest},
+    package::native::Target,
     verify::{
         abi::digest,
         evidence::{read_json, valid_hash, UiManifest},
+        execution::RunContext,
         peer::Peer,
         performance::runner::{self, Invocation},
         qualification::Coverage,
+        schema_probe::SchemaProbe,
         system::inputs::ContextInputs,
         terminal::TerminalState,
         Comparison,
@@ -21,29 +23,47 @@ use anyhow::{ensure, Context, Result as AnyhowResult};
 use ng_gateway_ui_manifest::UiTreeId;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{fs, path::Path};
+use std::{collections::BTreeMap, fs, path::Path};
 
 const MODE: &str = "gateway";
+/// Version of the original paired gateway report shared with engineering review.
+pub(in crate::verify) const SCHEMA_VERSION: u32 = 4;
 
 /// Keep the verified, path-independent originals needed to review an off-host measurement.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct External {
     ui_manifest: UiManifest,
-    validator: Manifest,
+    iec_schema_probes: BTreeMap<String, SchemaProbe>,
     modbus_peer_sha256: String,
 }
 
 impl External {
-    fn capture(inputs: &ContextInputs) -> AnyhowResult<Self> {
+    fn capture(
+        inputs: &ContextInputs,
+        matrix: &Matrix,
+        cohort: &Cohort,
+        work: &Path,
+        run: &RunContext,
+    ) -> AnyhowResult<Self> {
+        let target = Target::host()?;
+        let mut iec_schema_probes = BTreeMap::new();
+        for &graph in &matrix.graphs {
+            let assembly = cohort.candidate(graph)?;
+            assembly.verify()?;
+            let host = assembly.get(Product::Host)?;
+            let probe = SchemaProbe::capture(
+                run,
+                &work.join(format!("iec-probe-{}", graph.name())),
+                &host.path,
+                target,
+            )?;
+            probe.verify(&host.sha256, target)?;
+            iec_schema_probes.insert(graph.name().to_owned(), probe);
+        }
         Ok(Self {
             ui_manifest: UiManifest::read(&inputs.store, inputs.ui_tree.parse()?)?,
-            validator: Manifest::read(
-                inputs
-                    .validator
-                    .parent()
-                    .context("No validator generation")?,
-            )?,
+            iec_schema_probes,
             modbus_peer_sha256: digest(&inputs.modbus)?,
         })
     }
@@ -52,10 +72,29 @@ impl External {
         self.ui_manifest
             .verify(UiTreeId::deserialize(&report["ui_tree"])?)?;
         ensure!(
-            self.validator.executed(target)? == report["xsd_validator_sha256"]
-                && self.modbus_peer_sha256 == report["modbus_peer_sha256"],
+            self.modbus_peer_sha256 == report["modbus_peer_sha256"],
             "Changed input artifact or runtime role"
         );
+        let products = report["assembly"]["candidate"]
+            .as_object()
+            .context("Missing candidate assembly")?;
+        ensure!(
+            !products.is_empty() && products.len() == self.iec_schema_probes.len(),
+            "Unmatched candidate probe set"
+        );
+        for (graph, candidate) in products {
+            let host = candidate["products"]["host"]
+                .as_str()
+                .context("Missing candidate host")?;
+            ensure!(
+                host != self.modbus_peer_sha256,
+                "Modbus peer cannot be the measured host"
+            );
+            self.iec_schema_probes
+                .get(graph)
+                .with_context(|| format!("Missing IEC probe for {graph}"))?
+                .verify(host, target)?;
+        }
         Ok(())
     }
 }
@@ -74,13 +113,10 @@ fn execute(job: &Invocation<'_>, suite: Comparison) -> AnyhowResult<Value> {
         resources.source == *job.inputs,
         "Changed host build or external input"
     );
-    let mut report = json!({"schema_version":3,"domain":suite,"suite":MODE,"profile":"release",
+    let mut report = json!({"schema_version":SCHEMA_VERSION,"domain":suite,"suite":MODE,"profile":"release",
         "coverage":"incomplete","remaining":[suite.name()],"thermal":thermal::capture(job.root,&work,job.run)?});
     resources.identify(&mut report)?;
     job.identify(&mut report)?;
-    let originals = External::capture(&resources)?;
-    originals.verify(&report, Target::host()?)?;
-    report["external_inputs"] = serde_json::to_value(originals)?;
     let target = job.root.join("target");
     let peer = Peer::build(job.root, &work, job.run)?;
     report["observer_sha256"] = json!(peer.sha256);
@@ -100,13 +136,7 @@ fn execute(job: &Invocation<'_>, suite: Comparison) -> AnyhowResult<Value> {
         compiler,
         job.run,
     )?;
-    let physical = Physical::open(
-        job.root,
-        &batch,
-        job.run,
-        &resources.modbus,
-        &resources.validator,
-    )?;
+    let physical = Physical::open(job.root, &batch, job.run, &resources.modbus)?;
     let cohort = Cohort::build(
         job.root,
         &work.join("assembly"),
@@ -116,7 +146,10 @@ fn execute(job: &Invocation<'_>, suite: Comparison) -> AnyhowResult<Value> {
         &matrix,
         job.run,
     )?;
-    let original = cohort.proof()?;
+    let originals = External::capture(&resources, &matrix, &cohort, &work, job.run)?;
+    report["assembly"] = cohort.proof()?;
+    originals.verify(&report, Target::host()?)?;
+    report["external_inputs"] = serde_json::to_value(originals)?;
     resources.verify(job.root, job.run)?;
     let host = Experiment {
         physical: &physical,
@@ -132,11 +165,10 @@ fn execute(job: &Invocation<'_>, suite: Comparison) -> AnyhowResult<Value> {
         batch.channels(input)?;
     }
     ensure!(
-        original == cohort.proof()?,
+        report["assembly"] == cohort.proof()?,
         "Observed products or frozen sources changed"
     );
     report["workbooks"] = batch.proof;
-    report["assembly"] = original;
     report["host_measurements"] = samples;
     let verdict =
         coverage::verify(job.root, &matrix, &report["host_measurements"]).and_then(|groups| {
@@ -165,7 +197,7 @@ pub(in crate::verify) fn inspect(
 ) -> AnyhowResult<()> {
     ensure!(
         report["suite"] == MODE
-            && report["schema_version"] == 3
+            && report["schema_version"] == SCHEMA_VERSION
             && report["profile"] == "release"
             && Comparison::deserialize(&report["domain"])? == suite
             && TerminalState::deserialize(&report["state"])? == TerminalState::Passed
@@ -186,7 +218,6 @@ pub(in crate::verify) fn inspect(
                 "cargo_lock_sha256",
                 "observer_sha256",
                 "modbus_peer_sha256",
-                "xsd_validator_sha256",
                 "ui_tree",
                 "verifier_sha256"
             ]

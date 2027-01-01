@@ -5,8 +5,8 @@
 //! - This module intentionally mirrors the shape of `ng-plugin-pulsar` for consistent UX.
 
 use ng_gateway_northward_codec::{
-    downlink::EventDownlink, payload::UplinkPayloadConfig,
-    template::validate_stream_routing_template,
+    downlink::EventDownlink, payload::UplinkEventKind, payload::UplinkPayloadConfig,
+    template::compiled::CompiledRoutingTemplate,
 };
 use ng_gateway_sdk::{
     error::{NorthwardError, NorthwardResult},
@@ -35,11 +35,18 @@ impl KafkaPluginConfig {
     pub(crate) fn validate(&self) -> NorthwardResult<()> {
         self.uplink.producer.validate()?;
         self.downlink.header_limits.validate()?;
-        for mapping in [
-            &self.uplink.device_connected,
-            &self.uplink.device_disconnected,
-            &self.uplink.telemetry,
-            &self.uplink.attributes,
+        self.downlink.admission.validate()?;
+        for (mapping, kind) in [
+            (
+                &self.uplink.device_connected,
+                UplinkEventKind::DeviceConnected,
+            ),
+            (
+                &self.uplink.device_disconnected,
+                UplinkEventKind::DeviceDisconnected,
+            ),
+            (&self.uplink.telemetry, UplinkEventKind::Telemetry),
+            (&self.uplink.attributes, UplinkEventKind::Attributes),
         ] {
             if mapping.enabled {
                 if let UplinkPayloadConfig::MappedJson { config, limits } = &mapping.payload {
@@ -54,10 +61,8 @@ impl KafkaPluginConfig {
                         });
                     }
                 }
-                validate_stream_routing_template(&mapping.topic)
-                    .map_err(|message| NorthwardError::ConfigurationError { message })?;
-                validate_stream_routing_template(&mapping.key)
-                    .map_err(|message| NorthwardError::ConfigurationError { message })?;
+                CompiledRoutingTemplate::compile(&mapping.topic, kind)?;
+                CompiledRoutingTemplate::compile(&mapping.key, kind)?;
             }
         }
         Ok(())
@@ -66,8 +71,7 @@ impl KafkaPluginConfig {
 
 #[cfg(test)]
 mod ordering_tests {
-    use super::KafkaProducerConfig;
-    use ng_gateway_northward_codec::template::validate_stream_routing_template;
+    use super::{CompiledRoutingTemplate, KafkaProducerConfig, UplinkEventKind};
 
     #[test]
     fn time_dependent_or_ambiguous_stream_routing_is_rejected() {
@@ -82,7 +86,7 @@ mod ordering_tests {
             "{{device_id",
         ] {
             assert!(
-                validate_stream_routing_template(template).is_err(),
+                CompiledRoutingTemplate::compile(template, UplinkEventKind::Telemetry).is_err(),
                 "accepted {template:?}"
             );
         }
@@ -92,7 +96,7 @@ mod ordering_tests {
             "ng.{{event_kind}}.{{device_name}}",
         ] {
             assert!(
-                validate_stream_routing_template(template).is_ok(),
+                CompiledRoutingTemplate::compile(template, UplinkEventKind::Telemetry).is_ok(),
                 "rejected {template:?}"
             );
         }
@@ -433,6 +437,9 @@ pub struct DownlinkConfig {
     /// Cumulative native header limits before any SDK routing work.
     #[serde(default)]
     pub header_limits: KafkaHeaderLimits,
+    /// Original host receipt waiters and transport byte capacity.
+    #[serde(default)]
+    pub admission: ConsumerLimits,
     /// Downlink mappings (Kafka -> Gateway), by `NorthwardEvent` kind.
     #[serde(default = "DownlinkConfig::default_write_point")]
     pub write_point: EventDownlink,
@@ -447,10 +454,51 @@ impl Default for DownlinkConfig {
         Self {
             enabled: true,
             header_limits: KafkaHeaderLimits::default(),
+            admission: ConsumerLimits::default(),
             write_point: DownlinkConfig::default_write_point(),
             command_received: DownlinkConfig::default_command_received(),
             rpc_response_received: DownlinkConfig::default_rpc_response_received(),
         }
+    }
+}
+
+/// One assigned partition may own one control waiter. The aggregate limits
+/// are independent of the outbound producer and its callback queue.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct ConsumerLimits {
+    pub max_records: usize,
+    pub max_bytes: usize,
+    pub registration_ms: usize,
+    pub assignment_ms: usize,
+}
+
+impl Default for ConsumerLimits {
+    fn default() -> Self {
+        Self {
+            max_records: 32,
+            max_bytes: 16 * 1024 * 1024,
+            registration_ms: 120_000,
+            assignment_ms: 30_000,
+        }
+    }
+}
+
+impl ConsumerLimits {
+    pub(crate) const MAX_RECORDS: usize = 4096;
+    pub(crate) const MAX_BYTES: usize = 256 * 1024 * 1024;
+    pub(crate) const MAX_WAIT_MS: usize = 240_000;
+    fn validate(self) -> NorthwardResult<()> {
+        if !(1..=Self::MAX_RECORDS).contains(&self.max_records)
+            || !(1024..=Self::MAX_BYTES).contains(&self.max_bytes)
+            || !(1..=Self::MAX_WAIT_MS).contains(&self.registration_ms)
+            || !(1..=Self::MAX_WAIT_MS).contains(&self.assignment_ms)
+        {
+            return Err(NorthwardError::ConfigurationError {
+                message: "invalid consumer receipt or assignment limits".into(),
+            });
+        }
+        Ok(())
     }
 }
 

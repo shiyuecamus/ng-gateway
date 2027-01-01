@@ -14,6 +14,11 @@
 
 static volatile sig_atomic_t stopping = 0;
 static unsigned char memory[4096];
+/* Each independent window contains exactly one DWORD more than a reply
+   with 240, 480 or 960 octets can return without splitting a scalar. */
+static const struct { unsigned first; unsigned last; } windows[] = {
+    {1024, 1244}, {1408, 1868}, {2048, 2988}
+};
 
 static void stop_requested(int signal_number) {
     (void)signal_number;
@@ -23,6 +28,23 @@ static void stop_requested(int signal_number) {
 static void S7API event(void *unused, PSrvEvent fact, int bytes) {
     (void)unused;
     (void)bytes;
+    /* Each successful read in this independent window advances the last DWORD
+       from 65535 to 65536 or back. Neither complete image contains zero. */
+    if (fact->EvtCode == evcDataRead && fact->EvtRetCode == 0 && fact->EvtParam2 == 1) {
+        const unsigned start = fact->EvtParam3;
+        if (start == 3500) printf("ALIAS %u %u\n", start, fact->EvtParam4);
+        for (size_t i = 0; i < sizeof(windows) / sizeof(windows[0]); ++i) {
+            const unsigned last = windows[i].last;
+            if (start < windows[i].first || start >= last + 4) continue;
+            unsigned char next[4] = {0, 1, 0, 0};
+            if (memory[last + 1] != 0) {
+                next[1] = 0;
+                next[2] = next[3] = 0xff;
+            }
+            memcpy(memory + last, next, sizeof(next));
+            printf("DYNAMIC %u %u\n", start, fact->EvtParam4);
+        }
+    }
     if (fact->EvtCode == evcDataRead || fact->EvtCode == evcDataWrite || fact->EvtCode == evcNegotiatePDU) {
         printf("EVENT %u %u %u %u %u %u\n", fact->EvtCode, fact->EvtRetCode,
             fact->EvtParam1, fact->EvtParam2, fact->EvtParam3, fact->EvtParam4);
@@ -50,6 +72,10 @@ int main(int argc, char **argv) {
     memory[64] = 254; memory[65] = 3; memcpy(memory + 66, "abc", 3);
     memory[512] = 0; memory[513] = 254; memory[514] = 0; memory[515] = 2;
     memory[516] = 0xd8; memory[517] = 0x3d; memory[518] = 0xde; memory[519] = 0;
+    for (size_t i = 0; i < sizeof(windows) / sizeof(windows[0]); ++i) {
+        memory[windows[i].last + 2] = memory[windows[i].last + 3] = 0xff;
+    }
+    memory[3500] = 0x12; memory[3501] = 0x34;
     S7Object server = Srv_Create();
     if (!server) return 4;
     if (Srv_SetParam(server, p_u16_LocalPort, &port) ||

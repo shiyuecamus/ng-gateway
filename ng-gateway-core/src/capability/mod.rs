@@ -14,7 +14,6 @@ mod preview;
 mod quota;
 
 use crate::{
-    allocation_observation::Attribution,
     capability::preview::Publication as PreviewPublication,
     northward::{actor::AppActor, manager::NGNorthwardManager},
     southward::{native_driver::RuntimeDriver, NGSouthwardManager},
@@ -28,10 +27,9 @@ use ng_gateway_domain::{
     },
     domain::{
         capability::{
-            preview as capability_preview, CapabilityDefinition, CapabilityInventory,
-            CapabilityResourcePermission, CapabilityTarget,
+            preview as capability_preview, CapabilityDefinition, CapabilityInstallation,
+            CapabilityInventory, CapabilityResourcePermission, CapabilityTarget,
         },
-        configuration::ConfigurationRevision,
         resource_quota::{capability_admission::CapabilityAdmissionQuotaSnapshot, QuotaAmount},
     },
     enums::common::OsType,
@@ -313,7 +311,7 @@ impl CapabilityOwner {
                     .runtime
                     .index
                     .channels
-                    .get(&id)
+                    .get(&i32::from(id))
                     .ok_or_else(|| invalid("channel has no installed runtime"))?;
                 let boot_certificate = match &channel.boot_certificate {
                     Some(certificate)
@@ -337,7 +335,7 @@ impl CapabilityOwner {
             CapabilityTarget::App(id) => {
                 let actor = self
                     .northward
-                    .get_app(id)
+                    .get_app(id.into())
                     .ok_or_else(|| invalid("app has no installed runtime"))?;
                 Target {
                     revision: actor.configuration_revision(),
@@ -368,7 +366,7 @@ impl CapabilityOwner {
         channel_id: i32,
         revision: u64,
     ) -> NGResult<()> {
-        let resource = CapabilityTarget::Channel(channel_id);
+        let resource = CapabilityTarget::Channel(channel_id.try_into()?);
         let target = self.target(resource)?;
         let Some(definition) = target
             .definitions
@@ -423,13 +421,13 @@ impl CapabilityOwner {
                 .runtime
                 .index
                 .channels
-                .get(&id)
+                .get(&i32::from(id))
                 .is_some_and(|entry| {
                     entry.configuration_revision == target.revision
                         && entry.driver.same_instance(driver)
                 }),
             (CapabilityTarget::App(id), NativeTarget::App(actor)) => {
-                self.northward.get_app(id).is_some_and(|entry| {
+                self.northward.get_app(id.into()).is_some_and(|entry| {
                     entry.configuration_revision() == target.revision
                         && Arc::ptr_eq(&entry, actor)
                         && !actor.control_cancellation().is_cancelled()
@@ -446,7 +444,6 @@ impl CapabilityOwner {
         }
     }
     fn permission(definition: &BorrowedDefinition<'_>) -> Permission {
-        let _phase = Attribution::enter("Core.permission");
         let mut alternatives = vec![
             Permission::AnyRole(vec![SYSTEM_ADMIN_ROLE_CODE.into()]),
             Permission::Scope(definition.permission_scope.into()),
@@ -490,7 +487,6 @@ impl CapabilityOwner {
         request_bytes: usize,
         response_bytes: usize,
     ) -> NGResult<Arc<dyn ResponseReservation>> {
-        let _phase = Attribution::enter("Core.reserve");
         if let Ok(mut tasks) = self.tasks.try_lock() {
             self.reap_completed(&mut tasks);
         }
@@ -629,12 +625,6 @@ impl CapabilityOwner {
         (self.count.available_permits(), self.bytes.used_bytes())
     }
 
-    /// Borrow the actual domain for the disposable physical-allocation observer.
-    #[cfg(all(test, target_os = "macos"))]
-    pub(crate) fn observed_allocation_budget(&self) -> &ByteBudget {
-        &self.bytes
-    }
-
     pub(crate) async fn shutdown(&self) -> NGResult<()> {
         self.stopping.store(true, Ordering::Release);
         self.stopped.cancel();
@@ -766,9 +756,8 @@ impl Capabilities for CapabilityOwner {
     }
     async fn bind(
         &self,
-        resource: CapabilityTarget,
+        installation: CapabilityInstallation,
         capability_ids: Vec<String>,
-        expected_revision: ConfigurationRevision,
         principal: AuthenticatedPrincipal,
         deadline: Instant,
         cancelled: CancellationToken,
@@ -781,8 +770,9 @@ impl Capabilities for CapabilityOwner {
                 "captured capability set exceeds registration policy",
             ));
         }
+        let resource = CapabilityTarget::from(installation);
         let target = self.target(resource)?;
-        if target.revision != u64::from(expected_revision) {
+        if !installation.matches(target.revision) {
             return Err(NGError::ConfigurationConflict(
                 "captured capability revision changed".into(),
             ));
@@ -832,16 +822,16 @@ impl Capabilities for CapabilityOwner {
     }
     async fn admit(
         &self,
-        resource: CapabilityTarget,
+        installation: CapabilityInstallation,
         capability_id: String,
-        expected_revision: ConfigurationRevision,
         observation: Observation,
     ) -> NGResult<Box<dyn CapabilityInvocation>> {
         if Sink::private(&capability_id) {
             return Err(AuthError::Forbidden.into());
         }
+        let resource = CapabilityTarget::from(installation);
         let target = self.target(resource)?;
-        if target.revision != u64::from(expected_revision) {
+        if !installation.matches(target.revision) {
             return Err(NGError::ConfigurationConflict(
                 "capability inventory revision changed".into(),
             ));
@@ -1079,15 +1069,9 @@ impl CapabilityInvocation for PreparedCapability {
             return Err(capacity("capability input bytes"));
         }
         self.owner.fence(self.resource, &self.target)?;
-        let (sender, receiver) = {
-            let _phase = Attribution::enter("Core.reply-channel");
-            oneshot::channel()
-        };
+        let (sender, receiver) = oneshot::channel();
         {
-            let _phase_guard;
-            let mut tasks =
-                Attribution::during("Core.registry-lock", self.owner.tasks.lock()).await;
-            _phase_guard = Attribution::enter("Core.registry-spawn-and-release");
+            let mut tasks = self.owner.tasks.lock().await;
             self.owner.reap_completed(&mut tasks);
             if self.owner.stopping.load(Ordering::Acquire) {
                 return Err(NGError::ServiceUnavailable);

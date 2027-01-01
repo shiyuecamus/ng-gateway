@@ -11,6 +11,7 @@ use super::{
     trust,
     types::{OpcUaChannel, OpcUaChannelConfig, SecurityMode},
 };
+use crate::commissioning::Station;
 use base64::{display::Base64Display, engine::general_purpose};
 use bytes::Bytes;
 use chrono::Utc;
@@ -21,7 +22,10 @@ use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     installation::InstallationRoot,
     southward::{
-        commissioning::{self, Features, IsolatedTarget},
+        commissioning::{
+            Context as CommissioningContext, Features, IsolatedTarget,
+            Session as CommissioningSession,
+        },
         model::SouthwardInitContext,
         opcua_client::{
             Authentication, ClientIdentity, CAPABILITY_PUBLIC_CERTIFICATE_BOOT,
@@ -769,9 +773,9 @@ impl NgConnector for OpcUaConnector {
 
     fn prepare_isolated(
         target: IsolatedTarget,
-        _: &commissioning::Context,
-    ) -> DriverResult<Arc<dyn commissioning::Session>> {
-        crate::commissioning::Station::prepare(target)
+        _: &CommissioningContext,
+    ) -> DriverResult<Arc<dyn CommissioningSession>> {
+        Station::prepare(target)
     }
 
     fn driver_capabilities() -> &'static [Definition] {

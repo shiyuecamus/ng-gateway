@@ -25,7 +25,8 @@ type TestResult = Result<(), Box<dyn StdError>>;
 fn config(pdu: u16) -> PlannerConfig {
     PlannerConfig {
         s7_pdu_len: pdu,
-        maximum_items: 4096,
+        maximum_logical_items: 100_000,
+        maximum_group_items: 4096,
         maximum_result_bytes: 8 * 1024 * 1024,
         maximum_batches: 4096,
         gap_bytes: None,
@@ -36,6 +37,46 @@ fn config(pdu: u16) -> PlannerConfig {
 
 fn variable(address: &str) -> Result<Variable, Error> {
     Variable::try_from(&address.parse::<Address>()?)
+}
+
+/// Independent AckData bodies from an image that changes between ReadVar requests.
+#[test]
+fn dynamic_dwords_come_from_one_response_at_every_negotiated_boundary() -> TestResult {
+    for (pdu, count) in [(240, 56usize), (480, 116), (960, 236)] {
+        let inputs = (0..count)
+            .map(|i| variable(&format!("DB1.DWORD{}", i * 4)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let plan = ReadPlan::new(&config(pdu), &inputs)?;
+        for versions in [[65_535u32, 65_536], [65_536, 65_535], [65_535, 65_535]] {
+            let mut responses = Vec::new();
+            for (number, batch) in plan.batches.iter().enumerate() {
+                assert!(read_request(batch)?.len() <= usize::from(pdu));
+                let mut image = vec![0; count * 4];
+                image[(count - 1) * 4..].copy_from_slice(&versions[number % 2].to_be_bytes());
+                let mut raw = Vec::new();
+                for item in batch {
+                    let start = item.byte_address as usize;
+                    let len = item.byte_len();
+                    raw.extend_from_slice(&[0xff, 4]);
+                    raw.extend_from_slice(&u16::try_from(len * 8)?.to_be_bytes());
+                    raw.extend_from_slice(&image[start..start + len]);
+                }
+                assert!(raw.len() + 14 <= usize::from(pdu));
+                responses.push(ReadBatch::Payload(raw.into()));
+            }
+            let observations = plan.merge_typed(&responses, |item, sources| {
+                (item, sources.batches().collect::<Vec<_>>())
+            });
+            let (item, sources) = observations.iter().last().ok_or("no observations")?;
+            assert!(
+                matches!(item.value, Some(Value::DWord(65_535 | 65_536))),
+                "PDU {pdu}: {item:?}"
+            );
+            assert_eq!(sources.len(), 1);
+            assert_eq!(item.value, Some(Value::DWord(versions[sources[0] % 2])));
+        }
+    }
+    Ok(())
 }
 
 /// Independent AckData fixture, excluding transport.
@@ -201,7 +242,7 @@ fn same_address_aliases_share_one_planned_observation() -> TestResult {
     assert_eq!(first.0.value, Some(Value::Word(7)));
     assert_eq!(first.1, [0]);
     assert!(merged.iter().all(|alias| ptr::eq(first, alias)));
-    limits.maximum_items = 20;
+    limits.maximum_logical_items = 20;
     assert!(matches!(
         ReadPlan::new(&limits, &originals),
         Err(Error::Capacity {
@@ -209,7 +250,7 @@ fn same_address_aliases_share_one_planned_observation() -> TestResult {
             ..
         })
     ));
-    limits.maximum_items = 21;
+    limits.maximum_logical_items = 21;
     limits.maximum_result_bytes = 41;
     assert!(matches!(
         ReadPlan::new(&limits, &originals),
@@ -279,7 +320,8 @@ fn overlapping_reads_and_split_aliases_keep_exact_projection() -> TestResult {
     let decoded = plan.clone().merge_typed(&responses, |item, _| item);
     assert!(decoded
         .iter()
-        .all(|item| item.value == Some(Value::WString("😀".into()))));
+        .all(|item| item.value == Some(Value::WString("😀".into()))
+            && item.status == ReadStatus::Segmented));
     responses.pop();
     let missing = plan.merge_typed(&responses, |item, _| item);
     assert!(missing
@@ -439,5 +481,59 @@ fn offers_and_wire_mutations_fail_closed_without_cross_frame_consumption() -> Te
     };
     assert!(end);
     assert_eq!(payload, request);
+    Ok(())
+}
+
+#[test]
+fn native_group_capacity_applies_after_global_alias_projection() -> TestResult {
+    let mut bounds = config(240);
+    let original = variable("DB1.DWORD0")?;
+    for count in [4095, 4096, 4097, 10_000, 100_000] {
+        let aliases = vec![original; count];
+        let plan = ReadPlan::new(&bounds, &aliases)?;
+        assert_eq!(plan.batches.len(), 1);
+        assert_eq!(plan.batches[0].len(), 1);
+        assert_eq!(plan.batches[0][0].byte_len(), 4);
+        let bytes = Bytes::from_static(&[0xff, 4, 0, 32, 0, 1, 0, 0]);
+        let result = plan.merge_typed(&[ReadBatch::Payload(bytes)], |value, _| value);
+        let first = result.iter().next().ok_or("no alias")?;
+        assert_eq!(result.iter().len(), count);
+        assert_eq!(first.value, Some(Value::DWord(65_536)));
+        assert!(result.iter().all(|item| ptr::eq(item, first)));
+    }
+    let sparse = (0..10_000)
+        .map(|i| Variable {
+            byte_address: i * 8,
+            ..original
+        })
+        .collect::<Vec<_>>();
+    for (count, frames) in [(4095, 216), (4096, 216), (4097, 217), (10_000, 528)] {
+        let plan = ReadPlan::new(&bounds, &sparse[..count])?;
+        assert_eq!(plan.batches.len(), frames);
+        for batch in &plan.batches {
+            let group = batch[0].byte_address / (4096 * 8);
+            assert!(batch
+                .iter()
+                .all(|item| item.byte_address / (4096 * 8) == group));
+            assert!(read_request(batch)?.len() <= 240);
+        }
+        assert_eq!(plan.batches.iter().map(Vec::len).sum::<usize>(), count);
+    }
+    bounds.maximum_batches = 216;
+    assert!(matches!(
+        ReadPlan::new(&bounds, &sparse[..4097]),
+        Err(Error::Capacity {
+            resource: "read batches",
+            ..
+        })
+    ));
+    bounds.maximum_logical_items = 4096;
+    assert!(matches!(
+        ReadPlan::new(&bounds, &vec![original; 4097]),
+        Err(Error::Capacity {
+            resource: "operation variables",
+            ..
+        })
+    ));
     Ok(())
 }

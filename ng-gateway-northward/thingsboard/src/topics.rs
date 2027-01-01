@@ -40,9 +40,8 @@ impl Topics {
         format!("{}{}", BASE_GATEWAY_API_TOPIC, ATTRIBUTES)
     }
 
-    pub fn gateway_rpc() -> String {
-        format!("{}{}", BASE_GATEWAY_API_TOPIC, RPC)
-    }
+    /// The gateway uses one direction-shared topic for sub-device RPC.
+    pub const GATEWAY_RPC: &'static str = "v1/gateway/rpc";
 
     pub fn device_provision_request() -> String {
         format!("{}{}", PROVISION, REQUEST)
@@ -158,7 +157,7 @@ mod tests {
             .topic,
             "v1/gateway/disconnect"
         );
-        assert_eq!(Topics::gateway_rpc(), "v1/gateway/rpc");
+        assert_eq!(Topics::GATEWAY_RPC, "v1/gateway/rpc");
         assert_eq!(
             Topics::gateway_attributes_request(),
             "v1/gateway/attributes/request"

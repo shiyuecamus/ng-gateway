@@ -1,6 +1,7 @@
 [workspace]
 members = [
   "ng-gateway-bin",
+  "ng-gateway-xsd",
   "ng-gateway-app",
   "ng-gateway-storage",
   "ng-gateway-error",
@@ -93,7 +94,7 @@ inputs = ["Cargo.lock", "Cargo.toml", "rust-toolchain.toml", "Cross.toml", ".car
 env = ["CC", "CXX", "AR", "CFLAGS", "CXXFLAGS", "LDFLAGS", "PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR", "PKG_CONFIG_SYSROOT_DIR"]
 
 [workspace.lints.rust]
-unexpected_cfgs = { level = "deny", check-cfg = ["cfg(ng_measurement)", "cfg(ng_abort_test)"] }
+unexpected_cfgs = { level = "deny", check-cfg = ["cfg(ng_measurement)"] }
 
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "deny"
@@ -176,16 +177,16 @@ pkcs5 = { path = "./third-party/pkcs5" }
 path = "./ng-gateway-storage"
 [workspace.dependencies.ng-gateway-error]
 path = "./ng-gateway-error"
-version = "=0.6.0"
+version = "=0.7.0"
 [workspace.dependencies.ng-gateway-utils]
 path = "./ng-gateway-utils"
 [workspace.dependencies.ng-gateway-models]
 path = "./ng-gateway-models"
-version = "=0.6.0"
+version = "=0.7.0"
 
 [workspace.dependencies.ng-gateway-plugin-wire]
 path = "./ng-gateway-plugin-wire"
-version = "=0.6.0"
+version = "=0.7.0"
 
 [workspace.dependencies.ng-gateway-plugin-runtime]
 path = "./ng-gateway-plugin-runtime"
@@ -207,6 +208,15 @@ path = "./ng-gateway-app"
 path = "./ng-gateway-repository"
 [workspace.dependencies.ng-gateway-core]
 path = "./ng-gateway-core"
+[workspace.dependencies.ng-gateway-xsd]
+path = "./ng-gateway-xsd"
+
+# The xsd11 build supplies XML Schema regular expressions. Runtime semantics stay at 1.0.
+[workspace.dependencies.xsd-schema]
+version = "=0.4.1"
+default-features = false
+features = ["xsd11"]
+
 [workspace.dependencies.ng-gateway-native]
 path = "./ng-gateway-native"
 [workspace.dependencies.ng-gateway-northward-codec]
@@ -224,7 +234,7 @@ default-features = false
 
 [workspace.dependencies.ng-gateway-sdk]
 path = "./ng-gateway-sdk"
-version = "=0.6.0"
+version = "=0.7.0"
 
 # SCL tokenization uses an audited, already resolved XML reader without async/serde.
 [workspace.dependencies.quick-xml]

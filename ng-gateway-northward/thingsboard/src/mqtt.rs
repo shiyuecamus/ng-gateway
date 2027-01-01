@@ -8,7 +8,7 @@ use super::{
 use crate::config::ConnectionConfig;
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
 use ng_gateway_sdk::error::{NorthwardError, NorthwardResult};
-use rumqttc::{AsyncClient, ConnectionError, EventLoop, MqttOptions, SessionStore};
+use rumqttc::{AckMode, AsyncClient, ConnectionError, EventLoop, MqttOptions, SessionStore};
 use sha2::{Digest, Sha256};
 use std::{
     io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult, Write},
@@ -84,6 +84,7 @@ pub(super) fn connect_mqtt_client(
     // Set MQTT options from communication config
     mqtt_options.set_keep_alive(config.communication.keep_alive);
     mqtt_options.set_clean_session(config.communication.clean_session);
+    mqtt_options.set_ack_mode(AckMode::Manual);
 
     config.communication.validate()?;
     let limits = PublishLimits::try_from(&config.communication)?;

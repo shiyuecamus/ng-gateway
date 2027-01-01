@@ -2,7 +2,7 @@
 
 use super::{client, local, local_port, LOGIN, MAX_RESPONSE};
 use anyhow::{ensure, Context as _, Result as AnyhowResult};
-use reqwest::{Client, RequestBuilder, Response};
+use reqwest::{header, Client, RequestBuilder, Response};
 use serde_json::{json, Value};
 use std::{
     fs::OpenOptions,
@@ -33,11 +33,9 @@ pub(super) async fn response(mut answer: Response) -> AnyhowResult<(u16, Vec<u8>
 pub(super) async fn json_response(answer: Response) -> AnyhowResult<(u16, Value)> {
     let json = answer
         .headers()
-        .get(reqwest::header::CONTENT_TYPE)
+        .get(header::CONTENT_TYPE)
         .is_some_and(|h| h.as_bytes().starts_with(b"application/json"));
-    let encoded = answer
-        .headers()
-        .contains_key(reqwest::header::CONTENT_ENCODING);
+    let encoded = answer.headers().contains_key(header::CONTENT_ENCODING);
     let (status, bytes) = response(answer).await?;
     let data = if bytes.is_empty() {
         Value::Null

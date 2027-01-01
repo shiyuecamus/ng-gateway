@@ -8,7 +8,7 @@ use crate::{
 use serde::Serialize;
 use serde_json::Value;
 
-use ng_gateway_models::value::{data_type::DataType, NGValue};
+use ng_gateway_models::value::{data_type::DataType, range::TypedRange, NGValue};
 use std::{
     alloc::Layout,
     any,
@@ -376,50 +376,20 @@ impl<'a> ActionInputs<'a> {
                         Err(_) => DriverError::DataAdmission,
                     }
                 })?;
-            // Numeric range checks (only when declared on the parameter).
-            let need_range = param.min_value().is_some() || param.max_value().is_some();
-            if need_range {
-                if matches!(
-                    ng,
-                    NGValue::Int64(_) | NGValue::UInt64(_) | NGValue::Int128(_)
-                ) {
-                    return Err(match receiving.format(format_args!(
-                        "Parameter '{key}' cannot use floating-point range bounds with a wide integer"
-                    )) { Ok(message) => DriverError::ConfigurationError(message), Err(_) => DriverError::DataAdmission });
-                }
-                let numeric_value: Option<f64> = match &ng {
-                    NGValue::Int8(v) => Some(*v as f64),
-                    NGValue::UInt8(v) => Some(*v as f64),
-                    NGValue::Int16(v) => Some(*v as f64),
-                    NGValue::UInt16(v) => Some(*v as f64),
-                    NGValue::Int32(v) => Some(*v as f64),
-                    NGValue::UInt32(v) => Some(*v as f64),
-                    NGValue::Float32(v) => Some(*v as f64),
-                    NGValue::Float64(v) => Some(*v),
-                    NGValue::Timestamp(ms) => Some(*ms as f64),
-                    _ => None,
-                };
-
-                if let Some(v) = numeric_value {
-                    if let Some(min) = param.min_value() {
-                        if v < min {
-                            range_errors.push(
-                                receiving
-                                    .format_staged(format_args!("{key} < min_value ({min})"))
-                                    .map_err(|_| DriverError::DataAdmission)?,
-                            );
-                        }
-                    }
-                    if let Some(max) = param.max_value() {
-                        if v > max {
-                            range_errors.push(
-                                receiving
-                                    .format_staged(format_args!("{key} > max_value ({max})"))
-                                    .map_err(|_| DriverError::DataAdmission)?,
-                            );
-                        }
-                    }
-                }
+            let range = TypedRange::new(expected, param.min_value(), param.max_value()).map_err(
+                |cause| {
+                    receiving
+                        .format(format_args!("Parameter '{key}': {cause}"))
+                        .map(DriverError::ConfigurationError)
+                        .unwrap_or(DriverError::DataAdmission)
+                },
+            )?;
+            if let Err(cause) = range.check(&ng) {
+                range_errors.push(
+                    receiving
+                        .format_staged(format_args!("{key}: {cause}"))
+                        .map_err(|_| DriverError::DataAdmission)?,
+                );
             }
 
             out.push((Arc::clone(param), ng));
@@ -527,7 +497,7 @@ mod tests {
     };
     use std::ptr;
 
-    use ng_gateway_models::value::data_type::DataType;
+    use ng_gateway_models::value::{data_type::DataType, range::NumericBound};
     use serde_json::{json, Value};
 
     /// One genuine original domain belongs to this pure codec fixture.
@@ -552,8 +522,8 @@ mod tests {
         required: bool,
         default_value: Option<Value>,
         data_type: DataType,
-        minimum: Option<f64>,
-        maximum: Option<f64>,
+        minimum: Option<NumericBound>,
+        maximum: Option<NumericBound>,
         transform: Transform,
     }
 
@@ -564,8 +534,8 @@ mod tests {
                 required: true,
                 default_value: None,
                 data_type,
-                minimum,
-                maximum,
+                minimum: minimum.map(|n| n.try_into().expect("finite fixture minimum")),
+                maximum: maximum.map(|n| n.try_into().expect("finite fixture maximum")),
                 transform: Transform::default(),
             }
         }
@@ -587,10 +557,10 @@ mod tests {
         fn default_value(&self) -> Option<&Value> {
             self.default_value.as_ref()
         }
-        fn min_value(&self) -> Option<f64> {
+        fn min_value(&self) -> Option<NumericBound> {
             self.minimum
         }
-        fn max_value(&self) -> Option<f64> {
+        fn max_value(&self) -> Option<NumericBound> {
             self.maximum
         }
         fn transform(&self) -> &Transform {
@@ -663,6 +633,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn adjacent_decimal_endpoints_control_exact_values() -> DriverResult<()> {
+        let fixture = InputsFixture::new().expect("action input fixture");
+        let mut input = Parameter::new(DataType::UInt64, None, None);
+        input.minimum = Some(9007199254740993_i128.into());
+        input.maximum = Some(9007199254740995_i128.into());
+        let parameters = [Arc::new(input) as Arc<dyn RuntimeParameter>];
+        for n in 9007199254740992_u64..=9007199254740996 {
+            let params = json!({"setpoint":n.to_string()});
+            let resolved = ActionInputs::new(
+                &parameters,
+                Some(&params),
+                ActionInputLimits::new(64, 65536)?,
+            )?
+            .resolve(&fixture.receiving);
+            if (9007199254740993..=9007199254740995).contains(&n) {
+                assert_eq!(
+                    resolved?.iter().next().map(|(_, v)| v.clone()),
+                    Some(NGValue::UInt64(n))
+                );
+            } else {
+                assert!(matches!(resolved, Err(DriverError::ValidationError(_))));
+            }
+        }
+        Ok(())
     }
 
     #[test]

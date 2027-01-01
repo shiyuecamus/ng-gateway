@@ -15,6 +15,7 @@ pub(super) struct ConsumerOwner<Exe: Executor> {
 }
 
 pub(super) struct ConsumerAssociation<Exe: Executor> {
+    pub(super) generation: u64,
     pub(super) connection: Arc<Connection<Exe>>,
     pub(super) proof: Arc<AtomicBool>,
 }

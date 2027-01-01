@@ -1,10 +1,12 @@
 //! Native plugin actor stop ownership and terminal failure propagation.
 
-use super::{PluginShutdown, RuntimeAwarePlugin};
+use super::{PluginDelivery, PluginShutdown, RuntimeAwarePlugin};
 use crate::{
     admission::ByteBudget,
     allocation::{Buffer, Shared},
-    delivery::{DeliveryFencing, DeliveryRequest, DeliveryTicket},
+    delivery::{
+        DeliveryCompletion, DeliveryConfirmation, DeliveryFencing, DeliveryRequest, DeliveryTicket,
+    },
     error::{NorthwardError, NorthwardResult},
     northward::{model::DeviceConnectedData, NorthwardData, Plugin},
     supervision::state::{ConnectionState, Phase},
@@ -19,14 +21,19 @@ use std::{
 };
 use tokio::{
     runtime::{Builder, Handle},
-    sync::{mpsc, watch, Mutex as SyncMutex, Notify},
-    time::timeout,
+    sync::{
+        mpsc::{self, Sender},
+        oneshot, watch, Mutex as SyncMutex, Notify,
+    },
+    time::{self, timeout},
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use watch::Receiver;
 
 struct StopProbe {
+    submissions: Option<Sender<DeliveryCompletion>>,
+    return_ticket: Arc<Notify>,
     start_gate: Option<(Arc<Notify>, Arc<Notify>)>,
     entered: Arc<Notify>,
     release: Arc<Notify>,
@@ -84,8 +91,16 @@ impl Plugin for StopProbe {
         }
         Ok(())
     }
-    async fn submit_delivery(&self, _: DeliveryRequest) -> NorthwardResult<DeliveryTicket> {
-        Err(NorthwardError::NotConnected)
+    async fn submit_delivery(&self, request: DeliveryRequest) -> NorthwardResult<DeliveryTicket> {
+        let Some(submissions) = &self.submissions else {
+            return Err(NorthwardError::NotConnected);
+        };
+        let (ticket, completion) = DeliveryTicket::pair(request.delivery_id, None);
+        submissions
+            .try_send(completion)
+            .map_err(|_| NorthwardError::QueueFull)?;
+        self.return_ticket.notified().await;
+        Ok(ticket)
     }
     fn subscribe_connection_state(&self) -> Receiver<Arc<ConnectionState>> {
         self.state.clone()
@@ -108,12 +123,24 @@ fn fixture(
     start_gate: Option<(Arc<Notify>, Arc<Notify>)>,
     original: ByteBudget,
 ) -> NorthwardResult<(Arc<RuntimeAwarePlugin>, Arc<Notify>, Arc<Notify>)> {
+    instrumented_fixture(failure, start_gate, original, None, Arc::new(Notify::new()))
+}
+
+fn instrumented_fixture(
+    failure: bool,
+    start_gate: Option<(Arc<Notify>, Arc<Notify>)>,
+    original: ByteBudget,
+    submissions: Option<Sender<DeliveryCompletion>>,
+    return_ticket: Arc<Notify>,
+) -> NorthwardResult<(Arc<RuntimeAwarePlugin>, Arc<Notify>, Arc<Notify>)> {
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let (_, state) = watch::channel(ConnectionState::arc_now(Phase::Disconnected, 0));
     let (tx, rx) = mpsc::channel(1);
     let plugin = RuntimeAwarePlugin {
         inner: Shared::try_new(&original, || StopProbe {
+            submissions,
+            return_ticket,
             start_gate,
             entered: Arc::clone(&entered),
             release: Arc::clone(&release),
@@ -133,6 +160,121 @@ fn fixture(
         actor_shutdown: SyncMutex::new(PluginShutdown::default()),
     };
     Ok((Arc::new(plugin), entered, release))
+}
+
+fn admission_request(deadline: Instant) -> DeliveryRequest {
+    DeliveryRequest {
+        delivery_id: Uuid::new_v4(),
+        fencing: DeliveryFencing::initial(1),
+        data: Arc::new(NorthwardData::DeviceConnected(DeviceConnectedData {
+            device_id: 1,
+            device_name: "fixture".into(),
+            device_type: "fixture".into(),
+        }))
+        .into(),
+        deadline,
+        max_payload_bytes: 1024,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Interruption {
+    ExpiredBeforeStart,
+    ExpiredAfterStart,
+    StoppedAfterStart,
+    LateConfirmation,
+}
+
+#[tokio::test]
+async fn expired_mailbox_entry_never_reaches_plugin() -> Result<(), Box<dyn StdError>> {
+    interrupt_admission(Interruption::ExpiredBeforeStart).await
+}
+
+#[tokio::test]
+async fn incomplete_plugin_handoff_is_unknown_after_deadline() -> Result<(), Box<dyn StdError>> {
+    interrupt_admission(Interruption::ExpiredAfterStart).await
+}
+
+#[tokio::test]
+async fn incomplete_plugin_handoff_is_unknown_after_stop() -> Result<(), Box<dyn StdError>> {
+    interrupt_admission(Interruption::StoppedAfterStart).await
+}
+
+#[tokio::test]
+async fn original_plugin_ticket_can_complete_after_deadline() -> Result<(), Box<dyn StdError>> {
+    interrupt_admission(Interruption::LateConfirmation).await
+}
+
+async fn interrupt_admission(case: Interruption) -> Result<(), Box<dyn StdError>> {
+    let original = ByteBudget::try_new(ByteBudget::control_bytes()? + 1024 * 1024)?;
+    let baseline = original.used_bytes();
+    let (send, mut submitted) = mpsc::channel(2);
+    let unlock = Arc::new(Notify::new());
+    let (plugin, _, release) = instrumented_fixture(
+        false,
+        None,
+        original.clone(),
+        Some(send),
+        Arc::clone(&unlock),
+    )?;
+    plugin.start().await?;
+    release.notify_one();
+    let now = Instant::now();
+    let deadline = match case {
+        Interruption::ExpiredBeforeStart => now,
+        Interruption::StoppedAfterStart => now + Duration::from_secs(3),
+        _ => now + Duration::from_millis(60),
+    };
+    let request = admission_request(deadline);
+    let id = request.delivery_id;
+    if case == Interruption::ExpiredBeforeStart {
+        let (reply, outcome) = oneshot::channel();
+        plugin
+            .tx
+            .try_send(PluginDelivery { request, reply })
+            .map_err(|_| "mailbox not available")?;
+        let outcome = timeout(Duration::from_secs(1), outcome).await??;
+        plugin.stop().await?;
+        assert!(matches!(outcome, Err(NorthwardError::Timeout { .. })));
+        assert!(
+            submitted.try_recv().is_err(),
+            "expired call reached the transport owner"
+        );
+    } else {
+        let mut pending = plugin.submit_delivery(request);
+        let completion = tokio::select! {
+            result=pending.as_mut()=>return Err(format!("no handoff: {result:?}").into()),
+            observed=timeout(Duration::from_secs(1),submitted.recv())=>observed?.ok_or("no submitted delivery")?,
+        };
+        if case == Interruption::LateConfirmation {
+            unlock.notify_one();
+            let ticket = pending.as_mut().await?;
+            assert_eq!(ticket.delivery_id, id);
+            time::sleep_until((deadline + Duration::from_millis(5)).into()).await;
+            completion.complete(Ok(DeliveryConfirmation::BrokerAcknowledged));
+            let receipt = ticket.wait().await?;
+            assert_eq!(receipt.delivery_id, id);
+            assert_eq!(
+                receipt.confirmation,
+                DeliveryConfirmation::BrokerAcknowledged
+            );
+        } else {
+            if case == Interruption::StoppedAfterStart {
+                plugin.stop().await?;
+            }
+            let outcome = timeout(Duration::from_secs(1), pending.as_mut()).await?;
+            completion.complete(Ok(DeliveryConfirmation::BrokerAcknowledged));
+            assert!(
+                matches!(outcome, Err(NorthwardError::DeliveryOutcomeUnknown)),
+                "unresolved plugin handoff classified as retryable: {outcome:?}"
+            );
+        }
+        plugin.stop().await?;
+        assert!(submitted.try_recv().is_err());
+    }
+    drop(plugin);
+    assert_eq!(original.used_bytes(), baseline);
+    Ok(())
 }
 
 #[tokio::test]

@@ -14,6 +14,7 @@ use std::{
 };
 
 pub(super) mod catalog;
+pub(super) mod mms;
 pub(super) mod tree;
 
 #[cfg(test)]

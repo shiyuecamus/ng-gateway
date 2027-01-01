@@ -12,6 +12,7 @@ use super::{
     canonical_batch::CanonicalSampleBatch,
     latest_delivery::{
         is_lifecycle, CompletionOutcome, DeliveryFailure, EventQueueRefusal, LatestDelivery,
+        QueuedEvent,
     },
     native::AppInstance,
     observer::{ConnectionStateCell, ObservedSession},
@@ -24,6 +25,7 @@ use crate::{
     southward::state::slots::SlotDirectorySnapshot,
 };
 use chrono::{DateTime, Utc};
+use dashmap::try_result::TryResult;
 use ng_gateway_common::metrics::{
     channel::{bounded, InstrumentedReceiver, InstrumentedSender, QueueObserver},
     northward::NorthwardAppMetricHandles,
@@ -41,7 +43,7 @@ use ng_gateway_domain::{
     error::{NGError, NGResult},
 };
 use ng_gateway_models::{
-    generation::{RouteGeneration, SessionGeneration},
+    generation::{ActivationGeneration, RouteGeneration, SessionGeneration},
     key::DeviceKey,
     lifecycle::DeliveryDrain,
 };
@@ -73,9 +75,10 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     future,
     num::NonZeroU64,
+    ops::Range,
     sync::{
-        atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, Ordering},
-        Arc, Mutex, OnceLock, Weak,
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
+        Arc, Mutex, OnceLock, TryLockError, Weak,
     },
     time::{Duration, Instant},
 };
@@ -98,49 +101,118 @@ use uuid::Uuid;
 
 pub(crate) type BufferQueue = Arc<BufferedEvents>;
 
-/// Notifications can coalesce. Keep the lost device independently, without
-/// waiting on the contended ledger or retaining a second copy of its samples.
-/// Several distinct devices require a bounded sweep of the current route.
-#[derive(Default)]
-struct ContendedDevice(AtomicI32);
+/// A contended offer carries no payload. Resolve the affected offsets against
+/// a single topology and recheck its incarnation before using them.
+#[derive(Debug, PartialEq, Eq)]
+struct RepairSpan {
+    device: DeviceKey,
+    generation: ActivationGeneration,
+    offsets: Range<u32>,
+}
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+impl RepairSpan {
+    fn capture(slots: &SlotDirectorySnapshot, batch: &CanonicalSampleBatch) -> Option<Self> {
+        let device = batch.entries.first()?.device_key;
+        let binding = slots.resolve_device(device)?;
+        if binding.device_id != batch.device_id
+            || batch.entries.len() == binding.point_count as usize
+        {
+            return None;
+        }
+        let state = slots.channel_store(binding.channel_id)?.load();
+        let meta = state.topology.device(binding.local_device_idx)?;
+        if meta.key != device || state.activation_generation != binding.activation_generation {
+            return None;
+        }
+        let mut first = u32::MAX;
+        let mut end = 0;
+        for entry in &batch.entries {
+            let point = slots.resolve_point(entry.point_key)?;
+            if point.device_key != device
+                || point.activation_generation != binding.activation_generation
+            {
+                return None;
+            }
+            let offset = meta.relative_offset(point.local_slot)?;
+            first = first.min(offset);
+            end = end.max(offset.checked_add(1)?);
+        }
+        Some(Self {
+            device,
+            generation: binding.activation_generation,
+            offsets: first..end,
+        })
+    }
+
+    fn merge(mut self, other: Self) -> Option<Self> {
+        if self.device != other.device || self.generation != other.generation {
+            return None;
+        }
+        self.offsets.start = self.offsets.start.min(other.offsets.start);
+        self.offsets.end = self.offsets.end.max(other.offsets.end);
+        Some(self)
+    }
+
+    fn current(self, slots: &SlotDirectorySnapshot, id: i32) -> Option<Range<u32>> {
+        let entry = slots.resolve_device(self.device)?;
+        (entry.device_id == id && entry.activation_generation == self.generation)
+            .then_some(self.offsets)
+    }
+}
+
+/// Only the small range descriptor is shared with the forwarder. Never wait
+/// for a destination lock or retain a second copy of a point value.
+#[derive(Default)]
+struct ContendedDevice {
+    request: ParkingLotMutex<Option<RepairRequest>>,
+    sweep: AtomicBool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 enum RepairRequest {
-    Device(i32),
+    Device(i32, Option<RepairSpan>),
     Sweep,
 }
 
 impl ContendedDevice {
-    const EMPTY: i32 = 0;
-    const SWEEP: i32 = -1;
-
-    fn request(&self, id: i32) {
-        self.0
-            .update(Ordering::AcqRel, Ordering::Acquire, |pending| {
-                if id > 0 && (pending == Self::EMPTY || pending == id) {
-                    id
-                } else {
-                    Self::SWEEP
-                }
-            });
+    fn request(&self, id: i32, span: Option<RepairSpan>) {
+        let Some(mut pending) = self.request.try_lock() else {
+            self.sweep.store(true, Ordering::Release);
+            return;
+        };
+        *pending = Some(match pending.take() {
+            None if id > 0 => RepairRequest::Device(id, span),
+            Some(RepairRequest::Device(old, prior)) if old == id => {
+                let combined = prior.zip(span).and_then(|(a, b)| a.merge(b));
+                RepairRequest::Device(id, combined)
+            }
+            _ => RepairRequest::Sweep,
+        });
     }
 
     fn take(&self) -> Option<RepairRequest> {
-        match self.0.swap(Self::EMPTY, Ordering::AcqRel) {
-            Self::EMPTY => None,
-            Self::SWEEP => Some(RepairRequest::Sweep),
-            id => Some(RepairRequest::Device(id)),
+        // A racing publisher notifies us after releasing its descriptor.
+        let mut guard = self.request.try_lock()?;
+        let pending = guard.take();
+        if self.sweep.swap(false, Ordering::AcqRel) {
+            Some(RepairRequest::Sweep)
+        } else {
+            pending
         }
     }
 
     fn pending(&self) -> bool {
-        self.0.load(Ordering::Acquire) != Self::EMPTY
+        self.sweep.load(Ordering::Acquire)
+            || self
+                .request
+                .try_lock()
+                .is_none_or(|pending| pending.is_some())
     }
 }
 
 /// The disconnected event queue shares its byte reservations with the delivery ledger.
 pub(crate) struct BufferedEvents {
-    queue: Mutex<VecDeque<(Arc<NorthwardData>, Instant)>>,
+    queue: Mutex<VecDeque<(QueuedEvent, Instant)>>,
     ledger: Arc<Mutex<LatestDelivery>>,
     sync_requested: AtomicBool,
     contended: ContendedDevice,
@@ -196,12 +268,12 @@ pub struct AppIo {
     /// Strictly monotonic host incarnation identifier for this application instance.
     pub(crate) app_instance_id: NonZeroU64,
     pub prom: Arc<NorthwardAppMetricHandles>,
-    pub data_tx: InstrumentedSender<Arc<NorthwardData>>,
-    pub data_rx: InstrumentedReceiver<Arc<NorthwardData>>,
+    pub(crate) data_tx: InstrumentedSender<QueuedEvent>,
+    pub(crate) data_rx: InstrumentedReceiver<QueuedEvent>,
     /// Independent reply mailbox; ordinary backlog cannot consume it.
-    pub reply_tx: InstrumentedSender<Arc<NorthwardData>>,
+    pub(crate) reply_tx: InstrumentedSender<QueuedEvent>,
     /// Sole worker receiver for the dedicated reply mailbox.
-    pub reply_rx: InstrumentedReceiver<Arc<NorthwardData>>,
+    pub(crate) reply_rx: InstrumentedReceiver<QueuedEvent>,
     pub(crate) buffer_queue: BufferQueue,
     pub buffer_observer: QueueObserver,
     pub(crate) conn_state: Arc<ConnectionStateCell>,
@@ -282,12 +354,12 @@ pub struct AppActor {
     plugin: AppInstance,
     pub(crate) conn_state: Arc<ConnectionStateCell>,
     queue_policy: QueuePolicy,
-    data_tx: InstrumentedSender<Arc<NorthwardData>>,
-    data_rx: Mutex<Option<InstrumentedReceiver<Arc<NorthwardData>>>>,
+    data_tx: InstrumentedSender<QueuedEvent>,
+    data_rx: Mutex<Option<InstrumentedReceiver<QueuedEvent>>>,
     /// Reply admission cannot queue behind ordinary work.
-    reply_tx: InstrumentedSender<Arc<NorthwardData>>,
+    reply_tx: InstrumentedSender<QueuedEvent>,
     /// Start transfers this exact receiver to the worker; shutdown drains it.
-    reply_rx: Mutex<Option<InstrumentedReceiver<Arc<NorthwardData>>>>,
+    reply_rx: Mutex<Option<InstrumentedReceiver<QueuedEvent>>>,
     events_rx: Mutex<Option<Receiver<NorthwardIngress>>>,
     shutdown_token: CancellationToken,
     state: Arc<AtomicU8>,
@@ -408,7 +480,7 @@ impl AppActor {
         }
         let policy = self.queue_policy;
         let now = Instant::now();
-        let mailbox = |sender: &InstrumentedSender<Arc<NorthwardData>>| {
+        let mailbox = |sender: &InstrumentedSender<QueuedEvent>| {
             let (limit, available) = sender.mailbox_slots();
             AppQueueMailboxUsage {
                 limit: limit.into(),
@@ -512,8 +584,8 @@ impl AppActor {
         self.buffer_queue.notify.notify_one();
     }
 
-    /// The shared forwarder never queues behind a destination ledger. Contention
-    /// coalesces into a bounded per-sink sweep of authorized devices.
+    /// The shared forwarder never queues behind a destination ledger. A missed
+    /// offer wakes only this destination to reread the affected source range.
     pub(super) fn offer_snapshot(
         &self,
         manager: &NGNorthwardManager,
@@ -523,9 +595,14 @@ impl AppActor {
         if self.ensure_running().is_err() {
             return false;
         }
-        let Ok(mut ledger) = self.buffer_queue.ledger.try_lock() else {
-            self.buffer_queue.contended.request(batch.device_id);
+        let defer = || {
+            let slots = manager.southward_manager.runtime.slot_directory.load();
+            let span = RepairSpan::capture(&slots, batch);
+            self.buffer_queue.contended.request(batch.device_id, span);
             self.buffer_queue.notify.notify_one();
+        };
+        let Ok(mut ledger) = self.buffer_queue.ledger.try_lock() else {
+            defer();
             return false;
         };
         if self.ensure_running().is_err() {
@@ -533,7 +610,18 @@ impl AppActor {
         }
         let accepted = manager.admit_snapshot(self.app_id, route, batch, &mut ledger);
         match accepted {
-            SnapshotAdmission::Deferred => ledger.mark_repair_device(batch.device_id),
+            SnapshotAdmission::Admitted if ledger.has_unindexed_refusal(batch.device_id) => {
+                ledger.mark_repair_device(batch.device_id)
+            }
+            SnapshotAdmission::Deferred => {
+                drop(ledger);
+                defer();
+                return false;
+            }
+            SnapshotAdmission::Capacity | SnapshotAdmission::Split => {
+                ledger.mark_repair_device(batch.device_id)
+            }
+            SnapshotAdmission::Oversized | SnapshotAdmission::Superseded => {}
             SnapshotAdmission::AwaitingAnnouncement => {
                 if !ledger.defer_announcement(batch.device_id) {
                     self.buffer_queue
@@ -652,6 +740,7 @@ impl AppActor {
                                 }
                             };
                             let Some(actor) = source.upgrade() else { break; };
+                            let Some(event) = event else { continue; };
                             let response = match actor.rejected_event_response(event, reason) {
                                 Ok(Some(response)) => response,
                                 Ok(None) => continue,
@@ -701,16 +790,16 @@ impl AppActor {
             self.prom.record_uplink_dropped();
             return Ok(false);
         }
-        if !self
+        let Some(queued) = self
             .buffer_queue
             .ledger
             .lock()
             .map_err(|_| poisoned())?
-            .reserve_event(&data)?
-        {
+            .queue_event(&data)?
+        else {
             self.prom.record_uplink_dropped();
             return Ok(false);
-        }
+        };
         let mut reservation = EventReservation {
             buffer: Arc::clone(&self.buffer_queue),
             data: Arc::clone(&data),
@@ -729,7 +818,7 @@ impl AppActor {
                 Err(NGError::InvalidStateError("app is stopping".into()))
             } else if queue
                 .iter()
-                .filter(|(queued, _)| queued.is_reply() == reply)
+                .filter(|(queued, _)| queued.data.is_reply() == reply)
                 .count()
                 >= capacity
             {
@@ -737,13 +826,13 @@ impl AppActor {
                 reservation.refusal = Some(EventQueueRefusal::DisconnectedBufferFull);
                 Ok(false)
             } else {
-                queue.push_back((Arc::clone(&data), Instant::now()));
+                queue.push_back((queued, Instant::now()));
                 self.buffer_observer.inc();
                 Ok(true)
             }
         } else {
             let sender = if reply { &self.reply_tx } else { &self.data_tx };
-            match sender.try_send(Arc::clone(&data)) {
+            match sender.try_send(queued) {
                 Ok(()) => Ok(true),
                 Err(TrySendError::Full(_)) => {
                     reservation.refusal = Some(EventQueueRefusal::MailboxFull);
@@ -866,16 +955,16 @@ impl AppActor {
                 self.prom.record_uplink_dropped();
                 return Ok(false);
             }
-            if !self
+            let Some(queued) = self
                 .buffer_queue
                 .ledger
                 .lock()
                 .map_err(|_| poisoned())?
-                .reserve_event(&data)?
-            {
+                .queue_event(&data)?
+            else {
                 self.prom.record_uplink_dropped();
                 return Ok(false);
-            }
+            };
             let mut reservation = EventReservation {
                 buffer: Arc::clone(&self.buffer_queue),
                 data: Arc::clone(&data),
@@ -892,19 +981,19 @@ impl AppActor {
                 } as usize;
                 if self.shutdown_token.is_cancelled() {
                     Err(NGError::InvalidStateError("app is stopping".into()))
-                } else if queue.iter().filter(|(queued, _)| queued.is_reply() == reply).count() >= capacity {
+                } else if queue.iter().filter(|(queued, _)| queued.data.is_reply() == reply).count() >= capacity {
                     self.buffer_observer.dropped(DropReason::BufferFull);
                     reservation.refusal = Some(EventQueueRefusal::DisconnectedBufferFull);
                     Ok(false)
                 } else {
-                    queue.push_back((Arc::clone(&data), Instant::now()));
+                    queue.push_back((queued, Instant::now()));
                     self.buffer_observer.inc();
                     Ok(true)
                 }
             } else {
                 let sender = if reply { &self.reply_tx } else { &self.data_tx };
                 match self.queue_policy.drop_policy {
-                    DropPolicy::Discard => match sender.try_send(Arc::clone(&data)) {
+                    DropPolicy::Discard => match sender.try_send(queued) {
                         Ok(()) => Ok(true),
                         Err(TrySendError::Full(_)) => {
                             reservation.refusal = Some(EventQueueRefusal::MailboxFull);
@@ -917,7 +1006,7 @@ impl AppActor {
                     DropPolicy::Block => tokio::select! {
                         biased;
                         _ = self.shutdown_token.cancelled() => Err(NGError::InvalidStateError("app is stopping".into())),
-                        result = sender.send_timeout(Arc::clone(&data), Duration::from_millis(self.queue_policy.block_duration)) => match result {
+                        result = sender.send_timeout(queued, Duration::from_millis(self.queue_policy.block_duration)) => match result {
                             Ok(()) => Ok(true),
                             Err(SendTimeoutError::Timeout(_)) => {
                                 reservation.refusal = Some(EventQueueRefusal::MailboxWaitElapsed);
@@ -985,8 +1074,8 @@ impl AppActor {
     /// Flush each bounded class without letting a full ordinary head block admitted replies.
     pub(crate) fn flush_buffer(
         buffer_queue: &BufferQueue,
-        data_tx: &InstrumentedSender<Arc<NorthwardData>>,
-        reply_tx: &InstrumentedSender<Arc<NorthwardData>>,
+        data_tx: &InstrumentedSender<QueuedEvent>,
+        reply_tx: &InstrumentedSender<QueuedEvent>,
         policy: QueuePolicy,
         app_id: i32,
         prom: &Arc<NorthwardAppMetricHandles>,
@@ -999,11 +1088,11 @@ impl AppActor {
         let mut reply_blocked = false;
         let mut failure = None;
         for _ in 0..count {
-            let Some((data, received)) = queue.pop_front() else {
+            let Some((queued, received)) = queue.pop_front() else {
                 break;
             };
             observer.dec();
-            if !is_lifecycle(&data)
+            if !is_lifecycle(&queued.data)
                 && policy.buffer_expire_ms > 0
                 && received.elapsed() > Duration::from_millis(policy.buffer_expire_ms)
             {
@@ -1011,24 +1100,24 @@ impl AppActor {
                     .ledger
                     .lock()
                     .map_err(|_| poisoned())?
-                    .release_event(&data, false)?;
+                    .release_event(&queued.data, false)?;
                 observer.dropped(DropReason::Expired);
                 prom.record_uplink_dropped();
                 continue;
             }
-            let reply = data.is_reply();
+            let reply = queued.data.is_reply();
             let blocked = if reply {
                 &mut reply_blocked
             } else {
                 &mut ordinary_blocked
             };
             if *blocked {
-                queue.push_back((data, received));
+                queue.push_back((queued, received));
                 observer.inc();
                 continue;
             }
             let sender = if reply { reply_tx } else { data_tx };
-            match sender.try_send(data) {
+            match sender.try_send(queued) {
                 Ok(()) => flushed += 1,
                 Err(TrySendError::Full(data)) => {
                     *blocked = true;
@@ -1345,12 +1434,18 @@ impl AppActor {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EventState {
+    Pending(Instant),
+    Submitted(Uuid, DeliveryFencing),
+    Rejected,
+    Unconfirmed,
+}
+
 struct PendingEvent {
     id: Uuid,
     data: Arc<NorthwardData>,
-    in_flight: Option<(Uuid, DeliveryFencing)>,
-    retry_at: Instant,
-    blocked: bool,
+    state: EventState,
 }
 
 impl PendingEvent {
@@ -1358,9 +1453,7 @@ impl PendingEvent {
         Self {
             id: Uuid::new_v4(),
             data,
-            in_flight: None,
-            retry_at: Instant::now(),
-            blocked: false,
+            state: EventState::Pending(Instant::now()),
         }
     }
 }
@@ -1381,6 +1474,66 @@ struct AttemptOwner {
     started: Instant,
 }
 
+/// The same remaining slots authorize work and its next timer. Replies have
+/// independent capacity. An ordinary window reserves one place for each class.
+struct SendWindow {
+    ordinary: usize,
+    latest: usize,
+    events: usize,
+    replies: usize,
+    event_due: Option<Instant>,
+    reply_due: Option<Instant>,
+}
+
+impl SendWindow {
+    fn remaining(policy: QueuePolicy, owners: &HashMap<Id, AttemptOwner>) -> Self {
+        let total = policy.delivery_max_in_flight as usize;
+        let mut slots = Self {
+            ordinary: total,
+            latest: total.saturating_sub(1),
+            events: total.saturating_sub(1),
+            replies: policy.reply_max_in_flight as usize,
+            event_due: None,
+            reply_due: None,
+        };
+        for owner in owners.values() {
+            slots.take(owner.kind);
+        }
+        slots
+    }
+
+    fn take(&mut self, kind: AttemptKind) {
+        match kind {
+            AttemptKind::Reply(_) => self.replies -= 1,
+            AttemptKind::Latest => {
+                self.ordinary -= 1;
+                self.latest -= 1;
+            }
+            AttemptKind::Event(_) => {
+                self.ordinary -= 1;
+                self.events -= 1;
+            }
+        }
+    }
+
+    fn latest_available(&self) -> bool {
+        self.ordinary > 0 && self.latest > 0
+    }
+
+    fn due(&self, latest: Option<Instant>) -> Option<Instant> {
+        [
+            (self.replies > 0).then_some(self.reply_due).flatten(),
+            (self.ordinary > 0 && self.events > 0)
+                .then_some(self.event_due)
+                .flatten(),
+            self.latest_available().then_some(latest).flatten(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+}
+
 struct Worker {
     app_id: i32,
     app_instance_id: NonZeroU64,
@@ -1388,11 +1541,11 @@ struct Worker {
     prom: Arc<NorthwardAppMetricHandles>,
     policy: QueuePolicy,
     retirement: Arc<ParkingLotMutex<DeliveryDrain>>,
-    receiver: InstrumentedReceiver<Arc<NorthwardData>>,
+    receiver: InstrumentedReceiver<QueuedEvent>,
     /// Independent bounded receiver for already admitted replies.
-    reply_receiver: InstrumentedReceiver<Arc<NorthwardData>>,
-    data_tx: InstrumentedSender<Arc<NorthwardData>>,
-    reply_tx: InstrumentedSender<Arc<NorthwardData>>,
+    reply_receiver: InstrumentedReceiver<QueuedEvent>,
+    data_tx: InstrumentedSender<QueuedEvent>,
+    reply_tx: InstrumentedSender<QueuedEvent>,
     buffer: BufferQueue,
     buffer_observer: QueueObserver,
     manager: Option<Weak<NGNorthwardManager>>,
@@ -1404,37 +1557,56 @@ struct Worker {
 const REPAIR_CURSOR_BATCH_LIMIT: usize = 16;
 
 impl Worker {
-    async fn repair_deferred_devices(&self) -> bool {
+    async fn repair_deferred_devices(&self, window: &SendWindow) -> bool {
         let Some(manager) = self.manager.as_ref().and_then(Weak::upgrade) else {
             return false;
         };
-        let count = {
+        let (count, displaced) = {
             let slots = manager.southward_manager.runtime.slot_directory.load();
             let routes = manager.router.load_table();
             let Ok(mut ledger) = self.buffer.ledger.lock() else {
                 return false;
             };
-            match self.buffer.contended.take() {
-                Some(RepairRequest::Device(id)) if routes.permits(self.app_id, id) => {
-                    ledger.mark_repair_device(id)
+            let displaced = match self.buffer.contended.take() {
+                Some(RepairRequest::Device(id, span)) if routes.permits(self.app_id, id) => {
+                    let offsets = span.and_then(|hint| hint.current(&slots, id));
+                    ledger.mark_repair_range(id, offsets);
+                    true
                 }
-                Some(RepairRequest::Sweep) => ledger.request_sweep(),
-                Some(RepairRequest::Device(_)) | None => {}
-            }
+                Some(RepairRequest::Sweep) => {
+                    ledger.request_sweep();
+                    true
+                }
+                Some(RepairRequest::Device(..)) | None => false,
+            };
             ledger.refill_repairs(slots.device_slot_count(), |index| {
                 let id = slots.device_at(index)?.device_id;
                 routes.permits(self.app_id, id).then_some(id)
             });
-            ledger.repair_count().min(REPAIR_CURSOR_BATCH_LIMIT)
+            (
+                ledger.repair_count().min(REPAIR_CURSOR_BATCH_LIMIT),
+                displaced,
+            )
         };
         if count == 0 {
             return false;
         }
         let mut backpressured = false;
+        let mut progressed = false;
+        // A fresh offer that missed the ledger must be admitted even while an
+        // earlier send owns the last ticket. Consume this wake once, under the
+        // same per-turn bound and the ledger's normal slot and byte limits.
+        // Without a new offer, only send capacity can drive further repairs.
+        let mut available = if displaced {
+            REPAIR_CURSOR_BATCH_LIMIT
+        } else {
+            window.latest.min(window.ordinary)
+        };
         // Continue a progressing cursor in the same bounded turn. Do not add a
         // timer per 64 points or spin on a refused destination.
         for visit in 0..REPAIR_CURSOR_BATCH_LIMIT {
-            if backpressured && visit >= count {
+            // Taking a position advances the round-robin cursor.
+            if available == 0 || (backpressured && visit >= count) {
                 break;
             }
             let position = {
@@ -1446,21 +1618,31 @@ impl Worker {
                 };
                 position
             };
+            if position.retry_at.is_some_and(|due| Instant::now() < due) {
+                backpressured = true;
+                continue;
+            }
             if position.lifecycle {
-                match manager
+                let deferred = match manager
                     .retry_device_announcement(self.app_id, position.device_id)
                     .await
                 {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        backpressured = true;
-                        continue;
-                    }
+                    Ok(true) => None,
+                    Ok(false) => Some(SnapshotAdmission::Capacity),
                     Err(error) => {
                         warn!(app_id = self.app_id, %error, "Device announcement deferred");
-                        backpressured = true;
-                        continue;
+                        Some(SnapshotAdmission::Deferred)
                     }
+                };
+                if let Some(outcome) = deferred {
+                    // The subscription path can notify this worker itself.
+                    // Keep the original cursor parked across that wakeup.
+                    let Ok(mut ledger) = self.buffer.ledger.lock() else {
+                        break;
+                    };
+                    ledger.finish_repair(position, None, outcome);
+                    backpressured = true;
+                    continue;
                 }
             }
             let fragment = manager.southward_manager.snapshot_fragment(
@@ -1474,50 +1656,62 @@ impl Worker {
             if ledger.route_generation() != position.route {
                 continue;
             }
-            let (mut next, outcome) = if !manager.router.permits(self.app_id, position.device_id) {
+            let (next, outcome) = if !manager.router.permits(self.app_id, position.device_id) {
                 (None, SnapshotAdmission::Obsolete)
-            } else if let Some((batch, next)) = fragment {
+            } else if let Ok(Some(fragment)) = fragment {
                 (
-                    next,
-                    batch.as_ref().map_or(SnapshotAdmission::Admitted, |batch| {
-                        manager.admit_snapshot(self.app_id, position.route, batch, &mut ledger)
-                    }),
+                    fragment.next,
+                    fragment
+                        .batch
+                        .as_ref()
+                        .map_or(SnapshotAdmission::Admitted, |batch| {
+                            let outcome = manager.admit_snapshot(
+                                self.app_id,
+                                position.route,
+                                batch,
+                                &mut ledger,
+                            );
+                            if outcome == SnapshotAdmission::Admitted {
+                                available -= 1;
+                            }
+                            outcome
+                        }),
                 )
+            } else if fragment.is_err() {
+                (None, SnapshotAdmission::Deferred)
             } else {
                 (None, SnapshotAdmission::Obsolete)
             };
-            // An unannounced incarnation will schedule full repair when its lifecycle
-            // event is admitted. It cannot occupy a bounded marker indefinitely.
-            if matches!(
+            ledger.finish_repair(position, next, outcome);
+            let delayed = matches!(
                 outcome,
-                SnapshotAdmission::AwaitingAnnouncement | SnapshotAdmission::Obsolete
-            ) {
-                next = None;
-            }
-            let accepted = outcome != SnapshotAdmission::Deferred;
-            ledger.finish_repair(position, next, accepted);
-            backpressured |= !accepted;
+                SnapshotAdmission::Deferred | SnapshotAdmission::Capacity
+            );
+            backpressured |= delayed;
+            progressed |= !delayed;
         }
-        backpressured
+        // Do not delay a progressing device merely because a sibling waits.
+        // Once only waiting jobs remain their own absolute deadlines apply.
+        backpressured && !progressed
     }
 
     async fn run(mut self) {
         let mut tickets = JoinSet::new();
         let mut owners: HashMap<Id, AttemptOwner> = HashMap::new();
         let mut events: VecDeque<PendingEvent> = VecDeque::new();
+        let mut devices = HashSet::new();
         let mut applied_session: Option<Option<SessionGeneration>> = None;
         let mut sync_due: Option<Instant> = None;
+        let mut first_retiring = None;
         while !self.token.is_cancelled() {
             let current_session = self.sessions.borrow_and_update().active;
             if Some(current_session) != applied_session {
                 for event in &mut events {
-                    // Lifecycle state must reach this session before its point replay. A late
-                    // receipt for the old ID still owns its ticket but cannot release this barrier.
-                    if is_lifecycle(&event.data) {
-                        event.in_flight = None;
+                    // A new session cannot release a native owner or silently
+                    // redeliver an operation whose previous effect is unknown.
+                    if matches!(event.state, EventState::Rejected | EventState::Pending(_)) {
+                        event.state = EventState::Pending(Instant::now());
                     }
-                    event.blocked = false;
-                    event.retry_at = Instant::now();
                 }
                 match self.buffer.ledger.lock() {
                     Ok(mut ledger) => ledger.set_session(current_session, Instant::now()),
@@ -1551,7 +1745,11 @@ impl Worker {
                     }
                 }
             }
+            if self.token.is_cancelled() {
+                break;
+            }
             let mut repair_backpressured = false;
+            let mut window = SendWindow::remaining(self.policy, &owners);
             if current_session.is_some() {
                 if let Err(error) = AppActor::flush_buffer(
                     &self.buffer,
@@ -1578,21 +1776,19 @@ impl Worker {
                         }
                     }
                 }
-                repair_backpressured = self.repair_deferred_devices().await;
-                self.schedule_events(&mut events, &mut tickets, &mut owners);
-                // Always reserve one completion slot for independent events.
-                let latest_limit = self.policy.delivery_max_in_flight.saturating_sub(1) as usize;
-                let mut latest_count = owners
-                    .values()
-                    .filter(|owner| matches!(owner.kind, AttemptKind::Latest))
-                    .count();
-                let mut ordinary_count = owners
-                    .values()
-                    .filter(|owner| !matches!(owner.kind, AttemptKind::Reply(_)))
-                    .count();
-                while ordinary_count < self.policy.delivery_max_in_flight as usize
-                    && latest_count < latest_limit
-                {
+                repair_backpressured = self.repair_deferred_devices(&window).await;
+                if self.token.is_cancelled() {
+                    break;
+                }
+                devices.clear();
+                self.schedule_events(
+                    &mut events,
+                    &mut tickets,
+                    &mut owners,
+                    &mut window,
+                    &mut devices,
+                );
+                while window.latest_available() {
                     let request = match self.buffer.ledger.lock() {
                         Ok(mut ledger) => ledger.next_attempt(Instant::now()),
                         Err(_) => {
@@ -1609,6 +1805,7 @@ impl Worker {
                         self.plugin.clone(),
                         request,
                         AttemptKind::Latest,
+                        self.submission(None),
                     );
                     #[cfg(ng_measurement)]
                     if let Some(observed) = observed {
@@ -1620,8 +1817,7 @@ impl Worker {
                         }
                         .submitted(self.app_id, observed);
                     }
-                    latest_count += 1;
-                    ordinary_count += 1;
+                    window.take(AttemptKind::Latest);
                 }
             }
             let next_deadline = if current_session.is_some() {
@@ -1629,12 +1825,7 @@ impl Worker {
                     Ok(ledger) => (ledger.next_retry_deadline(), ledger.has_repair_devices()),
                     Err(_) => (None, false),
                 };
-                let event_due = events
-                    .iter()
-                    .filter(|event| event.in_flight.is_none() && !event.blocked)
-                    .map(|event| event.retry_at)
-                    .min();
-                let repair_due = if more_repairs {
+                let repair_due = if more_repairs && window.latest_available() {
                     if repair_backpressured {
                         Some(Instant::now() + Duration::from_millis(self.policy.delivery_retry_ms))
                     } else {
@@ -1643,7 +1834,7 @@ impl Worker {
                 } else {
                     None
                 };
-                [ledger_due, event_due, repair_due]
+                [window.due(ledger_due), repair_due]
                     .into_iter()
                     .flatten()
                     .min()
@@ -1663,38 +1854,49 @@ impl Worker {
                 _ = timer => {},
                 incoming = self.receiver.recv() => match incoming {
                     Some(data) => {
-                        let result = self.buffer.ledger.lock().map_err(|_| poisoned()).and_then(|mut ledger| ledger.received_event(&data));
-                        if let Err(error) = result { error!(app_id = self.app_id, %error, "Event reservation transfer failed"); break; }
-                        events.push_back(PendingEvent::new(data));
+                        match self.buffer.ledger.lock().map_err(|_| poisoned()).and_then(|mut ledger| ledger.receive_queued(data)) {
+                            Ok(Some(data)) => events.push_back(PendingEvent::new(data)),
+                            Ok(None) => {}
+                            Err(error) => { error!(app_id = self.app_id, %error, "Event reservation transfer failed"); break; }
+                        }
                     },
                     None => break,
                 },
                 incoming = self.reply_receiver.recv() => match incoming {
                     Some(data) => {
-                        let result = self.buffer.ledger.lock().map_err(|_| poisoned()).and_then(|mut ledger| ledger.received_event(&data));
-                        if let Err(error) = result { error!(app_id = self.app_id, %error, "Event reservation transfer failed"); break; }
-                        events.push_back(PendingEvent::new(data));
+                        match self.buffer.ledger.lock().map_err(|_| poisoned()).and_then(|mut ledger| ledger.receive_queued(data)) {
+                            Ok(Some(data)) => events.push_back(PendingEvent::new(data)),
+                            Ok(None) => {}
+                            Err(error) => { error!(app_id = self.app_id, %error, "Event reservation transfer failed"); break; }
+                        }
                     },
                     None => break,
                 },
                 completed = tickets.join_next_with_id(), if !tickets.is_empty() => {
-                    if let Some(completed) = completed {
-                        self.joined(completed, &mut owners, &mut events, false);
-                        // Retire receipts already available before selecting the next latest batch.
-                        // A session change or shutdown advances through its original owner first.
-                        while !self.token.is_cancelled()
-                            && matches!(self.sessions.has_changed(), Ok(false))
-                        {
-                            let Some(completed) = tickets.try_join_next_with_id() else { break };
-                            self.joined(completed, &mut owners, &mut events, false);
+                    let mut ready = completed;
+                    while let Some(result) = ready {
+                        // Both branches can become ready on the same poll. Include a receipt
+                        // that crossed the cutoff in the original set before removing its owner.
+                        if self.token.is_cancelled() {
+                            first_retiring = Some(result);
+                            break;
                         }
+                        self.joined(result, &mut owners, &mut events, false);
+                        if !matches!(self.sessions.has_changed(), Ok(false)) {
+                            break;
+                        }
+                        ready = tickets.try_join_next_with_id();
                     }
                 }
             }
         }
         self.receiver.close();
         self.reply_receiver.close();
+        // Until join proves a host veto, every outstanding selection is a potential issue.
         self.retirement.lock().captured = owners.len() as u64;
+        if let Some(result) = first_retiring {
+            self.joined(result, &mut owners, &mut events, true);
+        }
         while let Some(completed) = tickets.join_next_with_id().await {
             self.joined(completed, &mut owners, &mut events, true);
         }
@@ -1735,10 +1937,10 @@ impl Worker {
     ) {
         let (task_id, result) = match completed {
             Ok((task_id, result)) => (task_id, result),
-            Err(error) => (
-                error.id(),
-                Err(DeliveryError::Transient(format!("delivery task failed: {error}")).into()),
-            ),
+            Err(error) => {
+                warn!(%error, "Delivery worker exited without a transport receipt");
+                (error.id(), Err(DeliveryError::OutcomeUnknown.into()))
+            }
         };
         if let Some(owner) = owners.remove(&task_id) {
             #[cfg(ng_measurement)]
@@ -1753,19 +1955,47 @@ impl Worker {
             }
             if draining {
                 let mut drain = self.retirement.lock();
-                let counter = match &result {
+                match &result {
+                    Ok(receipt) if receipt.delivery_id != owner.id => drain.unconfirmed += 1,
                     Ok(receipt) => match receipt.confirmation {
-                        DeliveryConfirmation::BrokerAcknowledged => &mut drain.broker_acknowledged,
-                        DeliveryConfirmation::TransportFlushed => &mut drain.transport_flushed,
-                        DeliveryConfirmation::AppliedLocally => &mut drain.applied_locally,
-                        DeliveryConfirmation::NotApplicable => &mut drain.not_applicable,
+                        DeliveryConfirmation::BrokerAcknowledged => drain.broker_acknowledged += 1,
+                        DeliveryConfirmation::TransportFlushed => drain.transport_flushed += 1,
+                        DeliveryConfirmation::AppliedLocally => drain.applied_locally += 1,
+                        DeliveryConfirmation::NotApplicable => drain.not_applicable += 1,
                     },
-                    Err(failure) if failure.error.is_rejected() => &mut drain.rejected,
-                    Err(_) => &mut drain.unconfirmed,
-                };
-                *counter += 1;
+                    Err(failure) if failure.withdrawn_before_issue => {
+                        // A single removed owner can retract just its own provisional claim.
+                        // No confirmation, rejection or delivery credit is manufactured.
+                        drain.captured -= 1;
+                        info!(app_id = self.app_id, delivery_id = %owner.id, fencing = ?owner.fencing,
+                            "Host withdrew delivery before plugin submission");
+                    }
+                    Err(failure) if failure.error.is_rejected() => drain.rejected += 1,
+                    Err(_) => drain.unconfirmed += 1,
+                }
             }
             self.complete(owner, result, events);
+        }
+    }
+
+    /// Every attempt observes shutdown at issue. Only snapshots and connect
+    /// announcements also need a live route and the original source identity.
+    fn submission(&self, event: Option<&Arc<NorthwardData>>) -> Submission {
+        match (&self.manager, event) {
+            (Some(manager), None) => Submission::Latest {
+                app_id: self.app_id,
+                manager: manager.clone(),
+            },
+            (Some(manager), Some(data))
+                if matches!(data.as_ref(), NorthwardData::DeviceConnected(_)) =>
+            {
+                Submission::Connect {
+                    app_id: self.app_id,
+                    manager: manager.clone(),
+                    image: Arc::clone(data),
+                }
+            }
+            _ => Submission::Active(self.token.clone()),
         }
     }
 
@@ -1774,9 +2004,36 @@ impl Worker {
         events: &mut VecDeque<PendingEvent>,
         tickets: &mut JoinSet<Result<DeliveryReceipt, DeliveryFailure>>,
         owners: &mut HashMap<Id, AttemptOwner>,
+        window: &mut SendWindow,
+        seen_devices: &mut HashSet<i32>,
     ) {
         let Some(fencing) = (match self.buffer.ledger.lock() {
-            Ok(ledger) => ledger.current_fencing(),
+            Ok(mut ledger) => {
+                // An already submitted ticket retains its own barrier until
+                // completion. Disconnects remain deliverable after revocation.
+                events.retain(|event| {
+                    if matches!(event.state, EventState::Submitted(..))
+                        || !matches!(event.data.as_ref(), NorthwardData::DeviceConnected(_))
+                    {
+                        return true;
+                    }
+                    if ledger.owns_connection(&event.data)
+                        && self.manager.as_ref().is_none_or(|manager| {
+                            manager.upgrade().is_some_and(|current| {
+                                current.router.permits(self.app_id, event.data.device_id())
+                            })
+                        })
+                    {
+                        return true;
+                    }
+                    if let Err(error) = ledger.retire_connection(&event.data) {
+                        error!(%error,"Retired connection reservation release failed");
+                        return true;
+                    }
+                    false
+                });
+                ledger.current_fencing()
+            }
             Err(_) => {
                 error!(
                     app_id = self.app_id,
@@ -1789,60 +2046,55 @@ impl Worker {
             return;
         };
         let now = Instant::now();
-        let mut replies = owners
-            .values()
-            .filter(|owner| matches!(owner.kind, AttemptKind::Reply(_)))
-            .count();
-        let mut ordinary = owners.len().saturating_sub(replies);
-        let mut ordinary_events = owners
-            .values()
-            .filter(|owner| matches!(owner.kind, AttemptKind::Event(_)))
-            .count();
-        let mut seen_devices = HashSet::new();
-        // Replies bypass only the ordinary device barrier. Their own deadline,
-        // retry, identity and bounded retained/in-flight counts stay unchanged.
-        for reply in [true, false] {
-            for event in events
-                .iter_mut()
-                .filter(|event| event.data.is_reply() == reply)
+        // A blocked or submitted head still owns its device position. Only
+        // an eligible head can contribute a timer, never an expired suffix.
+        for event in events {
+            let reply = event.data.is_reply();
+            if reply {
+                if window.replies == 0 {
+                    continue;
+                }
+            } else if window.ordinary == 0
+                || window.events == 0
+                || !seen_devices.insert(event.data.device_id())
             {
-                if !reply && !seen_devices.insert(event.data.device_id()) {
-                    continue;
-                }
-                if event.in_flight.is_some() || event.blocked || event.retry_at > now {
-                    continue;
-                }
-                if reply {
-                    if replies >= self.policy.reply_max_in_flight as usize {
-                        break;
-                    }
-                } else if ordinary >= self.policy.delivery_max_in_flight as usize
-                    || ordinary_events
-                        >= self.policy.delivery_max_in_flight.saturating_sub(1) as usize
-                {
-                    break;
-                }
-                let request = DeliveryRequest {
-                    delivery_id: Uuid::new_v4(),
-                    data: Arc::clone(&event.data).into(),
-                    deadline: now + Duration::from_millis(self.policy.delivery_timeout_ms),
-                    max_payload_bytes: self.policy.delivery_max_payload_bytes as usize,
-                    fencing,
-                };
-                event.in_flight = Some((request.delivery_id, fencing));
-                let kind = if reply {
-                    AttemptKind::Reply(event.id)
-                } else {
-                    AttemptKind::Event(event.id)
-                };
-                spawn_attempt(tickets, owners, self.plugin.clone(), request, kind);
-                if reply {
-                    replies += 1;
-                } else {
-                    ordinary += 1;
-                    ordinary_events += 1;
-                }
+                continue;
             }
+            let EventState::Pending(due) = event.state else {
+                continue;
+            };
+            if due > now {
+                let at = if reply {
+                    &mut window.reply_due
+                } else {
+                    &mut window.event_due
+                };
+                *at = Some(at.map_or(due, |previous| previous.min(due)));
+                continue;
+            }
+            let request = DeliveryRequest {
+                delivery_id: Uuid::new_v4(),
+                data: Arc::clone(&event.data).into(),
+                deadline: now + Duration::from_millis(self.policy.delivery_timeout_ms),
+                max_payload_bytes: self.policy.delivery_max_payload_bytes as usize,
+                fencing,
+            };
+            event.state = EventState::Submitted(request.delivery_id, fencing);
+            let kind = if reply {
+                AttemptKind::Reply(event.id)
+            } else {
+                AttemptKind::Event(event.id)
+            };
+            let submission = self.submission(Some(&event.data));
+            spawn_attempt(
+                tickets,
+                owners,
+                self.plugin.clone(),
+                request,
+                kind,
+                submission,
+            );
+            window.take(kind);
         }
     }
 
@@ -1867,7 +2119,8 @@ impl Worker {
             },
             AttemptKind::Event(event_id) | AttemptKind::Reply(event_id) => {
                 let Some(index) = events.iter().position(|event| {
-                    event.id == event_id && event.in_flight == Some((owner.id, owner.fencing))
+                    event.id == event_id
+                        && event.state == EventState::Submitted(owner.id, owner.fencing)
                 }) else {
                     return;
                 };
@@ -1880,8 +2133,12 @@ impl Worker {
                 });
                 if stale_lifecycle {
                     if let Some(event) = events.get_mut(index) {
-                        event.in_flight = None;
-                        event.retry_at = completed_at;
+                        event.state = if matches!(&result,Err(failure) if failure.error==DeliveryError::OutcomeUnknown)
+                        {
+                            EventState::Unconfirmed
+                        } else {
+                            EventState::Pending(completed_at)
+                        };
                     }
                     return;
                 }
@@ -1917,12 +2174,16 @@ impl Worker {
                     }
                     Err(error) => {
                         if let Some(event) = events.get_mut(index) {
-                            event.in_flight = None;
-                            event.blocked = error.error.is_rejected();
-                            event.retry_at =
-                                completed_at + Duration::from_millis(self.policy.delivery_retry_ms);
+                            event.state = match &error.error {
+                                DeliveryError::OutcomeUnknown => EventState::Unconfirmed,
+                                failure if failure.is_rejected() => EventState::Rejected,
+                                _ => EventState::Pending(
+                                    completed_at
+                                        + Duration::from_millis(self.policy.delivery_retry_ms),
+                                ),
+                            };
                         }
-                        if error.error.is_rejected() {
+                        if error.error.blocks_retry() {
                             CompletionOutcome::Blocked
                         } else {
                             CompletionOutcome::Retry
@@ -1971,12 +2232,149 @@ impl Worker {
     }
 }
 
+/// Final synchronous host decision. No route, directory or ledger lock
+/// crosses encoding, the transport call or the wait for its receipt.
+enum Submission {
+    Active(CancellationToken),
+    Latest {
+        app_id: i32,
+        manager: Weak<NGNorthwardManager>,
+    },
+    Connect {
+        app_id: i32,
+        manager: Weak<NGNorthwardManager>,
+        image: Arc<NorthwardData>,
+    },
+}
+
+impl Submission {
+    /// None means a short-lived conflict, never admission. No borrowed guard
+    /// survives this call or the wait before the next full validation.
+    fn check(&self, id: Uuid, fencing: DeliveryFencing) -> Option<bool> {
+        let (app_id, manager, connection) = match self {
+            Self::Active(token) => return Some(!token.is_cancelled()),
+            Self::Latest { app_id, manager } => (*app_id, manager, None),
+            Self::Connect {
+                app_id,
+                manager,
+                image,
+            } => (*app_id, manager, Some(image)),
+        };
+        let Some(manager) = manager.upgrade() else {
+            return Some(false);
+        };
+        let actor = match manager.app_actors.try_get(&app_id) {
+            TryResult::Present(actor) => Arc::clone(actor.value()),
+            TryResult::Locked => return None,
+            TryResult::Absent => return Some(false),
+        };
+        if actor.app_instance_id.get() != fencing.app_instance_id
+            || actor.shutdown_token.is_cancelled()
+            || !actor.conn_state.is_active(fencing.sink_session_generation)
+        {
+            return Some(false);
+        }
+        let mut ledger = match actor.buffer_queue.ledger.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => return None,
+            Err(TryLockError::Poisoned(_)) => return Some(false),
+        };
+        if let Some(connection) = connection {
+            if ledger.current_fencing() != Some(fencing) || !ledger.owns_connection(connection) {
+                return Some(false);
+            }
+            let device_id = connection.device_id();
+            if let Some(allowed) =
+                manager
+                    .router
+                    .try_admit(app_id, device_id, fencing.route_generation, || {
+                        !actor.shutdown_token.is_cancelled()
+                            && actor.conn_state.is_active(fencing.sink_session_generation)
+                    })
+            {
+                return Some(allowed);
+            }
+            let table = manager.router.load_table();
+            return (table.app_route_generation(app_id) != fencing.route_generation
+                || !table.permits(app_id, device_id))
+            .then_some(false);
+        }
+        let Some(selected) = ledger.pending_selection(id, fencing) else {
+            return Some(false);
+        };
+        let first = &selected.context;
+        let device_id = first.device_id;
+        let result = manager
+            .router
+            .try_admit(app_id, device_id, fencing.route_generation, || {
+                manager
+                    .southward_manager
+                    .runtime
+                    .slot_directory
+                    .try_at_publication(|root| {
+                        let Some(device) = root.resolve_device(first.device_key) else {
+                            return Some(false);
+                        };
+                        let Some(store) = root.channel_store(device.channel_id) else {
+                            return Some(false);
+                        };
+                        let active = store.connected_source.load();
+                        Some(
+                            device.device_id == device_id
+                                && ledger.is_announced(
+                                    device_id,
+                                    device.key,
+                                    active.as_deref().copied(),
+                                )
+                                && store.try_admit_points(root, &selected.entries)?
+                                && !actor.shutdown_token.is_cancelled()
+                                && actor.conn_state.is_active(fencing.sink_session_generation),
+                        )
+                    })
+                    .flatten()
+            });
+        let Some(allowed) = result else {
+            // The snapshot may distinguish a retired route from a busy
+            // publication lock. Only try_admit itself may authorize the send.
+            let table = manager.router.load_table();
+            if table.app_route_generation(app_id) != fencing.route_generation
+                || !table.permits(app_id, device_id)
+            {
+                return Some(false);
+            }
+            return None;
+        };
+        let allowed = allowed?;
+        if !allowed && manager.router.permits(app_id, device_id) {
+            ledger.mark_repair_device(device_id);
+        }
+        Some(allowed)
+    }
+
+    /// A contended final check retains the original selection, its byte credit,
+    /// and the in-flight slot. It never schedules a second ledger selection.
+    async fn permits(&self, id: Uuid, fencing: DeliveryFencing, deadline: Instant) -> bool {
+        let mut wait = Duration::from_millis(1);
+        loop {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            if let Some(verdict) = self.check(id, fencing) {
+                return verdict;
+            }
+            sleep_until(TimeInstant::from_std((Instant::now() + wait).min(deadline))).await;
+            wait = (wait * 2).min(Duration::from_millis(8));
+        }
+    }
+}
+
 fn spawn_attempt(
     tickets: &mut JoinSet<Result<DeliveryReceipt, DeliveryFailure>>,
     owners: &mut HashMap<Id, AttemptOwner>,
     plugin: AppInstance,
     request: DeliveryRequest,
     kind: AttemptKind,
+    submission: Submission,
 ) {
     let owner = AttemptOwner {
         id: request.delivery_id,
@@ -1984,23 +2382,50 @@ fn spawn_attempt(
         kind,
         started: Instant::now(),
     };
-    let task = tickets.spawn(await_delivery(plugin, request));
+    let task = tickets.spawn(await_delivery(plugin, request, submission));
     owners.insert(task.id(), owner);
 }
 
 async fn await_delivery(
     plugin: AppInstance,
     request: DeliveryRequest,
+    submission: Submission,
 ) -> Result<DeliveryReceipt, DeliveryFailure> {
     // The destination owns the request deadline. An expired caller-side timer cannot
     // retire a submitted native operation or release its slot before its actual receipt.
     if Instant::now() >= request.deadline {
         return Err(DeliveryError::TimedOut.into());
     }
+    let id = request.delivery_id;
+    let fencing = request.fencing;
+    let deadline = request.deadline;
+    // Keep this decision on the same future as the encoded payload. A native status
+    // alone cannot distinguish a veto from cancellation after the plugin took ownership.
+    let mut vetoed = false;
+    let permits = async {
+        let allowed = submission.permits(id, fencing, deadline).await;
+        vetoed = !allowed;
+        allowed
+    };
     match plugin.backend() {
-        ComponentBackend::Native(instance) => instance.deliver(request).await,
+        ComponentBackend::Native(instance) => {
+            let result = instance.deliver(request, permits).await;
+            result.map_err(|mut failure| {
+                failure.withdrawn_before_issue =
+                    vetoed && failure.error == DeliveryError::Cancelled;
+                failure
+            })
+        }
         ComponentBackend::Fixture(instance) => {
-            let id = request.delivery_id;
+            let allowed = permits.await;
+            if Instant::now() >= deadline {
+                return Err(DeliveryError::TimedOut.into());
+            }
+            if !allowed {
+                let mut failure = DeliveryFailure::from(DeliveryError::Cancelled);
+                failure.withdrawn_before_issue = true;
+                return Err(failure);
+            }
             let ticket = instance
                 .submit_delivery(request)
                 .await
@@ -2025,6 +2450,8 @@ async fn await_delivery(
 
 fn classify_admission(error: NorthwardError) -> DeliveryFailure {
     match error {
+        NorthwardError::DeliveryOutcomeUnknown => DeliveryError::OutcomeUnknown.into(),
+        NorthwardError::DeliveryCancelled => DeliveryError::Cancelled.into(),
         NorthwardError::UnsentPayloadTooLarge => DeliveryError::UnsentPayloadTooLarge.into(),
         NorthwardError::MemoryAdmission { kind } => {
             DeliveryError::ReceivingCapacity { kind }.into()

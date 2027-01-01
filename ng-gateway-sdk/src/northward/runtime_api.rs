@@ -8,7 +8,7 @@ use crate::{
         abi::{NG_STATUS_RESOURCE_LIMIT, NG_STATUS_RESOURCE_RETIRED},
         runtime_changes::NativeRuntimeChanges,
     },
-    northward::model::PointSnapshot,
+    northward::model::{PointMeta, PointSnapshot},
     southward::{RuntimeDelta, RuntimePoint},
 };
 
@@ -146,6 +146,14 @@ pub(crate) fn callback_error(status: u32) -> NorthwardError {
 pub trait NorthwardRuntimeApi: Send + Sync {
     /// Get metadata only while the current app subscribes to the point's device.
     fn get_point_meta(&self, point_id: i32) -> NorthwardResult<Option<PointSnapshot>>;
+
+    /// Recheck authorization and all fields of an already materialized point.
+    /// Native receivers compare the host's borrowed row without copying strings.
+    fn point_is_current(&self, expected: &PointMeta) -> NorthwardResult<bool> {
+        Ok(self
+            .get_point_meta(expected.point_id)?
+            .is_some_and(|point| point.as_ref() == expected))
+    }
 
     /// Resolve a path only within this app's current scope.
     fn get_point_meta_by_path(

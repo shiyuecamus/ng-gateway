@@ -151,6 +151,14 @@ impl Message {
                 ..
             }
             | BaseCommand {
+                ack_response:
+                    Some(CommandAckResponse {
+                        request_id: Some(request_id),
+                        ..
+                    }),
+                ..
+            }
+            | BaseCommand {
                 success: Some(CommandSuccess { request_id, .. }),
                 ..
             }

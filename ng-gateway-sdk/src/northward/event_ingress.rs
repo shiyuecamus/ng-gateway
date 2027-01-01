@@ -1,12 +1,13 @@
 //! Local and installed native publishers for the same application ingress.
 
-use super::{NorthwardEvent, NorthwardIngress};
+use super::{model::WritePoint, NorthwardEvent, NorthwardIngress, NorthwardInput};
 use crate::{
     allocation::Shared,
     error::{NorthwardError, NorthwardResult},
     ffi::ingress::{NativeIngressReservation, NativeNorthwardIngress},
 };
 use mpsc::{Permit, Sender};
+use ng_gateway_models::broker::IngressReceipt;
 
 use tokio::sync::mpsc;
 
@@ -24,33 +25,37 @@ impl From<Sender<NorthwardIngress>> for NorthwardEventSender {
 }
 
 impl NorthwardEventSender {
-    /// Transfer an event to the installed app. Its optional receipt confirms durable registration.
-    pub async fn send(&self, ingress: NorthwardIngress) -> NorthwardResult<()> {
+    /// Await the host decision for a control. A closed receipt is always
+    /// ambiguous, even if the local queue successfully accepted its payload.
+    pub async fn forward(&self, input: NorthwardInput) -> NorthwardResult<IngressReceipt> {
         match self {
-            Self::Local(sender) => sender
-                .send(ingress)
-                .await
-                .map_err(|_| NorthwardError::NotConnected),
-            Self::Native(sender) => {
-                let durable = ingress.receipt.is_some();
-                match sender.forward(ingress).await {
-                    // The queue accepted the event. The separate durable waiter has already closed.
-                    Err(NorthwardError::ControlReceiptMissing) if durable => Ok(()),
-                    result => result,
-                }
+            Self::Local(sender) => {
+                let (ingress, wait) = NorthwardIngress::open(input);
+                sender
+                    .send(ingress)
+                    .await
+                    .map_err(|_| NorthwardError::NotConnected)?;
+                Ok(match wait {
+                    Some(wait) => wait.await.unwrap_or(IngressReceipt::Unknown),
+                    None => IngressReceipt::Queued,
+                })
             }
+            Self::Native(sender) => sender.forward(input).await,
         }
     }
 
     /// Wait only for one actual queue slot; the caller rechecks cancellation before publish.
-    pub async fn reserve(&self) -> NorthwardResult<NorthwardEventPermit<'_>> {
+    pub async fn reserve_write(&self) -> NorthwardResult<WriteResponsePermit<'_>> {
         match self {
             Self::Local(sender) => sender
                 .reserve()
                 .await
-                .map(NorthwardEventPermit::Local)
+                .map(WriteResponsePermit::Local)
                 .map_err(|_| NorthwardError::NotConnected),
-            Self::Native(sender) => sender.reserve().await.map(NorthwardEventPermit::Native),
+            Self::Native(sender) => sender
+                .reserve_write()
+                .await
+                .map(WriteResponsePermit::Native),
         }
     }
 
@@ -63,21 +68,21 @@ impl NorthwardEventSender {
     }
 }
 
-/// One exclusive slot in the originating application's queue.
-pub enum NorthwardEventPermit<'sender> {
+/// One reserved write whose terminal service response has a separate waiting owner.
+pub enum WriteResponsePermit<'sender> {
     Local(Permit<'sender, NorthwardIngress>),
     Native(NativeIngressReservation<'sender>),
 }
 
-impl NorthwardEventPermit<'_> {
+impl WriteResponsePermit<'_> {
     /// Consume the original held slot in one synchronous publication.
-    pub fn send(self, event: NorthwardEvent) -> NorthwardResult<()> {
+    pub fn submit(self, request: WritePoint) -> NorthwardResult<()> {
         match self {
             Self::Local(permit) => {
-                permit.send(event.into());
+                permit.send(NorthwardEvent::WritePoint(request).into());
                 Ok(())
             }
-            Self::Native(permit) => permit.send(event),
+            Self::Native(permit) => permit.submit(request),
         }
     }
 }

@@ -7,7 +7,7 @@ use ng_gateway_domain::{
     },
     error::{engineering::EngineeringError, storage::StorageError, NGError, NGResult},
 };
-use sea_orm::{raw_sql, DatabaseTransaction, FromQueryResult};
+use sea_orm::{raw_sql, DatabaseBackend, DatabaseTransaction, FromQueryResult, Statement};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Activity {
@@ -284,14 +284,13 @@ impl Storage {
     /// This is a single integer-key lookup, even when all previous changes
     /// still reference their original immutable acquisitions.
     pub(super) async fn read(tx: &DatabaseTransaction) -> NGResult<Self> {
-        Self::find_by_statement(sea_orm::Statement::from_string(
-            sea_orm::DatabaseBackend::Sqlite,
-            CURRENT,
-        ))
-        .one(tx)
-        .await
-        .map_err(StorageError::database)?
-        .ok_or_else(|| EngineeringError::Integrity("missing commissioning storage owner").into())
+        Self::find_by_statement(Statement::from_string(DatabaseBackend::Sqlite, CURRENT))
+            .one(tx)
+            .await
+            .map_err(StorageError::database)?
+            .ok_or_else(|| {
+                EngineeringError::Integrity("missing commissioning storage owner").into()
+            })
     }
 
     /// The forecast is computed from the stored proposal in the same writer

@@ -1,9 +1,6 @@
 //! Shared application and browser inputs, resolved once for the installed production UI.
 use super::cohort::Native;
-use crate::{
-    package::{native::Target, xsd},
-    verify::{abi::digest, execution::RunContext, release::inputs::Inputs},
-};
+use crate::verify::{abi::digest, execution::RunContext, release::inputs::Inputs};
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde_json::{json, Value};
 use std::{
@@ -15,7 +12,6 @@ pub(in crate::verify) struct ContextInputs {
     pub(in crate::verify) source: Inputs,
     pub(in crate::verify) store: PathBuf,
     pub(in crate::verify) ui_tree: String,
-    pub(in crate::verify) validator: PathBuf,
     pub(in crate::verify) modbus: PathBuf,
 }
 
@@ -32,29 +28,15 @@ impl ContextInputs {
             .as_str()
             .context("No qualified UI tree")?
             .to_owned();
-        let validator = PathBuf::from(
-            original["validator"]["path"]
-                .as_str()
-                .context("Missing selected validator")?,
-        );
         let modbus = PathBuf::from(
             original["modbus_peer"]["path"]
                 .as_str()
                 .context("Missing selected Modbus reference")?,
         );
-        ensure!(
-            validator.file_name().is_some_and(|name| name == "xmllint"),
-            "Unknown XSD command"
-        );
-        xsd::validate(
-            validator.parent().context("No XSD installation")?,
-            Target::host()?,
-        )?;
         Ok(Self {
             source,
             store,
             ui_tree,
-            validator,
             modbus,
         })
     }
@@ -74,15 +56,13 @@ impl ContextInputs {
     ) -> AnyhowResult<()> {
         native.verify()?;
         ensure!(
-            digest(&self.validator)? == self.source.external["xsd_validator_sha256"]
-                && digest(&self.modbus)? == self.source.external["modbus_peer"]["sha256"],
+            digest(&self.modbus)? == self.source.external["modbus_peer"]["sha256"],
             "Changed system peer"
         );
         command
             .env("NG_TEST_NATIVE_ARTIFACT_DIR", &native.directory)
             .env("NG_UI_ARTIFACT_STORE", &self.store)
             .env("NG_UI_ARTIFACT_TREE", &self.ui_tree)
-            .env("NG__GENERAL__ENGINEERING__VALIDATOR_PATH", &self.validator)
             .env("NG_GATEWAY_MODBUS_REFERENCE_PEER", &self.modbus);
         Ok(())
     }
@@ -100,7 +80,6 @@ impl ContextInputs {
         record["toolchain"] = origin["toolchain"].clone();
         record["verifier_sha256"] = origin["verifier_sha256"].clone();
         record["ui_tree"] = json!(self.ui_tree);
-        record["xsd_validator_sha256"] = self.source.external["xsd_validator_sha256"].clone();
         record["modbus_peer_sha256"] = self.source.external["modbus_peer"]["sha256"].clone();
         Ok(())
     }

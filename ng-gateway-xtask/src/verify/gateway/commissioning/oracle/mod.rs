@@ -1,11 +1,16 @@
 //! Independent IEC 104 and Modbus source-to-commit reconciliation, including the warmup.
 //! Repeated, stale and late values never replace absent point/round pairs.
 
+use polling::Outside;
+use timeline::{Ack, Commits, Issue};
 mod controls;
 mod cutover;
 mod polling;
+mod timeline;
 use self::{controls::Controls, cutover::Extension};
 use super::{
+    super::queues::commissioning,
+    delivery::Acks,
     trace::{Commit, Observation, Trace},
     Coordinate, Mode, CHANNELS, WIDTH,
 };
@@ -16,6 +21,7 @@ use crate::verify::{
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde_json::{json, Value};
 use std::{
+    array,
     collections::{HashMap, HashSet},
     path::Path,
     str,
@@ -130,9 +136,11 @@ fn time(raw: &[u8]) -> AnyhowResult<u64> {
 
 struct Source {
     schedule: u64,
+    issues: Vec<Issue>,
+    acks: Vec<Option<Ack>>,
     sent: Vec<u64>,
     phase: Vec<u64>,
-    outside: Vec<polling::Outside>,
+    outside: Vec<Outside>,
     wire_bytes: usize,
     timing: Value,
 }
@@ -141,9 +149,11 @@ impl Source {
     fn new(config: Coordinate, origin: u64) -> Self {
         Self {
             schedule: origin,
+            issues: Vec::new(),
+            acks: Vec::new(),
             phase: vec![0; config.points() / SERIES],
             outside: (0..config.points() / polling::WORDS)
-                .map(|_| polling::Outside::default())
+                .map(|_| Outside::default())
                 .collect(),
             sent: vec![0; TOTAL / SERIES],
             wire_bytes: 0,
@@ -196,7 +206,10 @@ impl Source {
                         due <= at && at <= until && until < due + period,
                         "Source missed a round"
                     );
-                    physical.push(at);
+                    physical.push(Issue {
+                        start: at,
+                        end: until,
+                    });
                     issue_delay.push(at - due);
                 }
                 ["station", c, "1", "1", commands, sent] if physical.len() == rounds as usize => {
@@ -258,7 +271,7 @@ impl Source {
                     && usize::from(word(&apdu[12..14])?) == 1 + offset,
                 "Wire CA or IOA mismatch"
             );
-            let issued = *physical.get(turn).context("Extra source turn")?;
+            let issued = physical.get(turn).context("Extra source turn")?.start;
             let due = origin + turn as u64 * period;
             let deadline = due + period;
             ensure!(
@@ -296,6 +309,7 @@ impl Source {
             "Missing wire frame"
         );
         source.wire_bytes = wire.len() / WIRE * FRAME;
+        source.issues = physical;
         source.timing = json!({"scheduled_to_issue_ns":quantiles(issue_delay),"issue_to_wire_ns":quantiles(times),
             "spontaneous_channels":config.events,"iec104_apdu_bytes":source.wire_bytes});
         Ok(source)
@@ -395,6 +409,7 @@ impl BurstRate {
 
 #[derive(Default)]
 struct Burst {
+    stations: [Commits; CHANNELS],
     delivered: usize,
     minimum_slack: Option<u64>,
     completed: u64,
@@ -489,7 +504,7 @@ pub(super) struct Sample {
 
 pub(super) struct Measurement {
     pub subscribed: Vec<Sample>,
-    pub broker: Option<super::delivery::Acks>,
+    pub broker: Option<Acks>,
     pub rate: Option<BurstRate>,
     pub valid: bool,
     pub points: u64,
@@ -505,7 +520,7 @@ fn published(
     delta: Option<Extension>,
 ) -> AnyhowResult<Measurement> {
     let mut trace = Trace::new(host, config.points() / CHANNELS)?;
-    let mut lanes: [Lane; CHANNELS] = std::array::from_fn(|_| Lane::default());
+    let mut lanes: [Lane; CHANNELS] = array::from_fn(|_| Lane::default());
     let mut present = vec![false; TOTAL];
     let mut outside = vec![(0usize, 0usize); config.points()];
     let mut last = vec![(0usize, 0u64); config.points()];
@@ -617,6 +632,9 @@ fn published(
                 lane.cycle.push(committed.saturating_sub(prior));
             }
             let burst = &mut steady[turn - warmup as usize];
+            if !polled {
+                burst.stations[position.lane].observe(wire, start, committed);
+            }
             burst.delivered += 1;
             burst.minimum_slack = Some(
                 burst
@@ -695,6 +713,7 @@ fn published(
         commit_p99,
         facts: json!({"channels":channels,"missing":missing,
         "schedule":source.timing,"application_wire_bytes":source.wire_bytes,"burst_service":service.facts,
+        "station_rounds":source.station_rounds(config, &steady)?,
         "uncommitted_drain_words":uncommitted_drain,
         "steady_samples_per_wall_second":throughput as f64 / 20.0,"steady_commit_ns":all_commit,"slack_ns":quantiles(slack)}),
     })
@@ -755,13 +774,20 @@ pub(super) fn verify(
         let log = bounded_bytes(&dir.join("station.stdout"), 128 * 1024)?;
         let commands = bounded_bytes(&dir.join("commands.bin"), 32 * 1024)?;
         let mut controls = Controls::read(config, mode, &timed, &directory, &commands)?;
-        let source = Source::read(
+        let mut source = Source::read(
             config,
             origin,
             &frames,
             str::from_utf8(&log)?,
             &mut controls,
         )?;
+        let link = dir.join("station-ack.bin");
+        source.supervisory(
+            config,
+            &bounded_bytes(&link, 35 * 50_000)?,
+            controls.count(),
+        )?;
+        hashes["supervisory"] = json!(digest(&link)?);
         hashes["commands"] = json!(digest(&dir.join("commands.bin"))?);
         hashes["station"] = json!(digest(&dir.join("station.bin"))?);
         hashes["traffic"] = json!(digest(&dir.join("station.stdout"))?);
@@ -789,8 +815,7 @@ pub(super) fn verify(
         } else {
             25_000 * MS
         };
-    super::super::queues::commissioning::verify(&timed, origin, cutoff)
-        .context("Unverified queue or resource owner")?;
+    commissioning::verify(&timed, origin, cutoff).context("Unverified queue or resource owner")?;
     output.facts["control"] = control;
     output.facts["input_sha256"] = hashes;
     if mode == Mode::Polling {
@@ -927,6 +952,7 @@ mod tests {
             delivered: config.points(),
             minimum_slack: None,
             completed: base + (50 + n) * 100 * MS + latency,
+            ..Burst::default()
         };
         let baseline =
             Service::measure(config, &source, &[deliver(0, 19 * MS), deliver(1, 19 * MS)])?;

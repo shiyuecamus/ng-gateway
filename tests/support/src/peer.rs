@@ -59,6 +59,12 @@ pub fn executable() -> Result<PathBuf, Box<dyn StdError>> {
 pub enum ValidatorFault {
     /// Reject an accepted unsigned whitespace probe after passing the classic probes.
     RejectWhitespace,
+    /// Claim the supplied UUID is missing instead of the omitted Header id.
+    WrongRejection,
+    /// Return a success exit code without the required complete verdict.
+    MissingVerdict,
+    /// Return a valid marker with a refusal exit code.
+    WrongVerdict,
     /// Keep a diagnostic writer alive after the consumer has closed the pipe.
     DiagnosticFlood,
     /// Keep the owner waiting until the production deadline.
@@ -70,6 +76,9 @@ impl ValidatorFault {
     pub fn install(self, dir: &Path) -> Result<PathBuf, Box<dyn StdError>> {
         let name = match self {
             Self::RejectWhitespace => "reject-whitespace",
+            Self::WrongRejection => "wrong-rejection",
+            Self::MissingVerdict => "missing-verdict",
+            Self::WrongVerdict => "wrong-verdict",
             Self::DiagnosticFlood => "diagnostic-flood",
             Self::Deadline => "deadline",
         };

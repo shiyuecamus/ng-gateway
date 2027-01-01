@@ -3,9 +3,12 @@ use crate::framing::Codec;
 use anyhow::{Error as AnyhowError, Result as AnyhowResult};
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
-use ng_gateway_models::control::{
-    binding::{ControlBinding, ControlFootprint},
-    phase::ControlSendPhase,
+use ng_gateway_models::{
+    control::{
+        binding::{ControlBinding, ControlFootprint},
+        phase::ControlSendPhase,
+    },
+    generation::{ConfigEpoch, SessionEpoch},
 };
 use ng_gateway_sdk::{
     admission::{ByteBudget, ByteLease, DataLease},
@@ -229,22 +232,26 @@ fn context(audit: &Arc<Audit>, deadline: Instant) -> AnyhowResult<ControlContext
             operation_id: "00000000-0000-0000-0000-000000000001".parse()?,
             principal: Arc::from("operator"),
             scope: Arc::from("test"),
-            idempotency_key: Arc::from("intent"),
+            idempotency_key: "intent".parse().expect("fixture key"),
         },
         ControlTarget {
-            channel_id: 1,
-            device_id: 2,
+            channel_id: 1i32.try_into().expect("valid fixture channel_id"),
+            device_id: 2i32.try_into().expect("valid fixture device_id"),
             binding: ControlBinding {
                 authority_id: "00000000-0000-0000-0000-000000000002".parse()?,
                 footprints: vec![ControlFootprint::WholeAuthority],
                 requires_termination: true,
                 requires_release: false,
             },
-            authority_binding_revision: 1,
-            configuration_revision: 1,
+            authority_binding_revision: 1u64
+                .try_into()
+                .expect("valid fixture authority_binding_revision"),
+            configuration_revision: 1u64
+                .try_into()
+                .expect("valid fixture configuration_revision"),
             generation: IngressGeneration {
-                config_epoch: 3,
-                session_epoch: 5,
+                config_epoch: ConfigEpoch::from_raw(3).expect("nonzero test epoch"),
+                session_epoch: SessionEpoch::from_raw(5).expect("nonzero test epoch"),
             },
         },
         deadline,

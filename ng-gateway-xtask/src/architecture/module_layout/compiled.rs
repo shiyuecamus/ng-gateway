@@ -2,6 +2,7 @@
 
 use super::{
     super::{
+        semantic_layout::OBSERVER,
         semantic_receipt::{Assembly, Receipt},
         workspace::Workspace,
     },
@@ -144,6 +145,18 @@ impl Report {
                         &context.cfg_values
                     )),
                     "Repeated compiled module layout crate context"
+                );
+                ensure!(
+                    !context
+                        .cfg_flags
+                        .iter()
+                        .any(|flag| flag == "ng_measurement")
+                        && context.modules.iter().all(|module| {
+                            module.physical_file.as_ref().is_none_or(|file| {
+                                file.strip_prefix(root).ok() != Some(Path::new(OBSERVER))
+                            })
+                        }),
+                    "Ordinary or test layout includes the measurement-only observer"
                 );
                 let is_test = context.cfg_flags.iter().any(|flag| flag == "test");
                 if let Some(units) = test_units {

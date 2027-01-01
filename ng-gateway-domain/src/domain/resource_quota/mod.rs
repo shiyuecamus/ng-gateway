@@ -282,7 +282,7 @@ pub struct GatewayQuotaSnapshot {
     pub engineering_admission: Option<EngineeringAdmissionQuotaSnapshot>,
     /// Durable charges of the original engineering publication writer.
     pub engineering_publication: EngineeringPublicationQuotaSnapshot,
-    /// Original native validator policy and independent startup readiness.
+    /// Isolated XSD worker policy and independent startup readiness.
     pub engineering_validator: EngineeringValidatorQuotaSnapshot,
     /// Original Web authentication and password CPU admission.
     pub auth_admission: AuthAdmissionQuotaSnapshot,

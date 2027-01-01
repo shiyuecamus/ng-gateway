@@ -1,6 +1,6 @@
 //! Atomic startup recovery over the repository's installed SQLite pool.
 
-use super::{append, begin_write, required, statement, ControlError};
+use super::{append, begin_write, journal::Journal, required, statement, ControlError};
 use crate::writer::{SqliteWriter, WriteAdmission, WriteClass, WriteCommand, WriteCommit};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -124,7 +124,7 @@ impl WriteCommand for Recover {
             };
             append(
                 &transaction,
-                &stored,
+                &Journal::from(&stored),
                 ControlTransition {
                     state,
                     reason: "Process restarted; no automatic control retransmission".into(),

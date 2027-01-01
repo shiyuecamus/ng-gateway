@@ -1,4 +1,4 @@
-use super::{commissioning::Table, preflight, TemplateReadLimits};
+use super::{commissioning::Table, preflight, Purpose, TemplateReadLimits};
 use crate::{
     error::DriverError,
     ui_schema::{
@@ -34,7 +34,7 @@ fn accepts(bytes: &[u8], limits: &TemplateReadLimits) -> Result<(), DriverError>
     preflight(
         &mut Cursor::new(bytes),
         limits,
-        super::Purpose::Template,
+        Purpose::Template,
         &mut || Ok(()),
     )
 }
@@ -263,7 +263,7 @@ fn callback_cancellation_is_observed_during_the_actual_workbook_consumer() -> Te
     let result = preflight(
         &mut Cursor::new(bytes),
         &TemplateReadLimits::default(),
-        super::Purpose::Template,
+        Purpose::Template,
         &mut || {
             calls += 1;
             if calls >= 5 {

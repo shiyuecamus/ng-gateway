@@ -18,6 +18,11 @@ workspace = true
 workspace = true
 [dependencies.ng-gateway-runtime]
 workspace = true
+[dependencies.ng-gateway-native]
+workspace = true
+[dependencies.ng-gateway-xsd]
+workspace = true
+features = ["engine"]
 [dependencies.ng-gateway-sdk]
 workspace = true
 

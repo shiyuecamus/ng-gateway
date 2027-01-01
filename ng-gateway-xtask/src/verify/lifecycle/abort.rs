@@ -1,5 +1,8 @@
 //! Compare two ordinary Release sessions around one isolated, observed SIGABRT.
-use super::{Retirement, Slot};
+use super::{
+    injection::{FaultInput, Staged},
+    Retirement, Slot,
+};
 use crate::{
     build_artifacts::is_sha256,
     package::native::{ImageKind, Target},
@@ -33,6 +36,7 @@ pub(super) struct Fault {
     path: PathBuf,
     hash: String,
     events: String,
+    input: FaultInput,
 }
 
 impl Fault {
@@ -65,17 +69,21 @@ impl Fault {
             "--bin",
             "ng-gateway-bin",
             "--message-format=json-render-diagnostics",
-            "--",
-            "--cfg",
-            "ng_abort_test",
         ]);
+        let staged = Staged::prepare(root, &mut command)?;
         let outcome = command.run(run, &dir.join("fault-compiler"), &[])?;
         outcome.require_success()?;
         let log = outcome.log.context("Fault build produced no events")?;
-        Self::inspect(root, &roots.products, &log.path)
+        let input = staged.finish(root)?;
+        Self::inspect(root, &roots.products, &log.path, input)
     }
 
-    fn inspect(root: &Path, product: &Path, events: &Path) -> AnyhowResult<Self> {
+    fn inspect(
+        root: &Path,
+        product: &Path,
+        events: &Path,
+        input: FaultInput,
+    ) -> AnyhowResult<Self> {
         let sha = digest(events)?;
         let list = cargo::events(events)?;
         let mut targets = list.iter().filter(|r| {
@@ -90,6 +98,9 @@ impl Fault {
                 && record["executable"] == json!(path)
                 && record["manifest_path"] == json!(root.join("ng-gateway-bin/Cargo.toml"))
                 && record["profile"]["test"] == false
+                && record["profile"]["debug_assertions"] == false
+                && record["profile"]["opt_level"] == "s"
+                && record["features"] == json!([])
                 && record["target"]["src_path"] == json!(root.join("ng-gateway-bin/src/main.rs"))
                 && record["target"]["kind"] == json!(["bin"])
                 && record["filenames"] == json!([path])
@@ -103,6 +114,7 @@ impl Fault {
             path,
             hash,
             events: sha,
+            input,
         })
     }
 }
@@ -238,11 +250,13 @@ struct Sessions<'a> {
 
 /// Only the original binary may recover the unconfirmed run. A normal exit 6 is not a signal.
 pub(in crate::verify) fn verify(record: &Value, host: &str) -> AnyhowResult<()> {
+    let input = FaultInput::deserialize(&record["fault_input"])?;
+    input.verify(&crate::workspace_root()?.canonicalize()?)?;
     u64::deserialize(&record["db_device"])?;
     ensure!(
         u64::deserialize(&record["db_inode"])? > 0
             && is_sha256(host)
-            && ["config_sha256", "validator_sha256", "cargo_events_sha256"]
+            && ["config_sha256", "cargo_events_sha256"]
                 .iter()
                 .all(|&k| evidence::valid_hash(&record[k])),
         "Missing lifecycle inputs"
@@ -302,14 +316,12 @@ pub(in crate::verify) fn verify(record: &Value, host: &str) -> AnyhowResult<()> 
 pub(super) fn exercise(
     dir: &Path,
     host: &Path,
-    validator: &Path,
     fault: &Fault,
     peer: &Peer,
     run: &RunContext,
 ) -> AnyhowResult<Value> {
     let budget = run.bounded(Duration::from_secs(240))?;
     let host_sha = digest(host)?;
-    let validator_sha = digest(validator)?;
     ensure!(
         host_sha != fault.hash && fault.hash == digest(&fault.path)?,
         "Untrusted fault host"
@@ -317,8 +329,8 @@ pub(super) fn exercise(
     fs::create_dir(dir)?;
     let port = peer.select_port(dir, &budget)?;
     let config = dir.join("gateway.toml");
-    fs::write(&config,format!("[general]\nruntime_dir={}\n[general.engineering]\nvalidator_path={}\n[web]\nhost=\"127.0.0.1\"\nport={port}\n[web.ui]\nenabled=false\n",
-        serde_json::to_string(dir)?,serde_json::to_string(validator)?))?;
+    fs::write(&config,format!("[general]\nruntime_dir={}\n[web]\nhost=\"127.0.0.1\"\nport={port}\n[web.ui]\nenabled=false\n",
+        serde_json::to_string(dir)?))?;
     let sha256 = digest(&config)?;
     let mut init = CommandSpec::new(host, dir, Duration::from_secs(35))?;
     init.command()
@@ -357,13 +369,12 @@ pub(super) fn exercise(
     ensure!(
         identity.is_file()
             && (identity.dev(), identity.ino()) == experiment.file_id
-            && digest(validator)? == validator_sha
             && host_sha == digest(host)?
             && fault.hash == digest(&fault.path)?,
         "Lifecycle inputs changed"
     );
     let report = json!({"db_inode":meta.ino(),"db_device":meta.dev(),"config_sha256":experiment.sha256,
-        "cargo_events_sha256":fault.events,"validator_sha256":validator_sha,"original_exit":exit,
+        "cargo_events_sha256":fault.events,"fault_input":fault.input,"original_exit":exit,
         "processes":{"original":original,"aborted":aborted,"recovered":recovered},"final_exit":final_exit});
     verify(&report, &host_sha)?;
     budget.check_active()?;
@@ -372,7 +383,7 @@ pub(super) fn exercise(
 
 #[cfg(test)]
 mod tests {
-    use super::verify;
+    use super::{super::injection::tests, verify};
     use anyhow::{Context, Result as AnyhowResult};
     use serde_json::json;
     use uuid::Uuid;
@@ -390,7 +401,8 @@ mod tests {
                     "cleanup_error":null,"environment_stop":null,"termination_signal":abort.then_some(libc::SIGABRT),
                     "external_signal":null,"unretired_group_members_after_leader_exit":[]}})
         };
-        let record = json!({"db_inode":9,"db_device":8,"config_sha256":hash,"validator_sha256":hash,
+        let input = tests::example()?;
+        let record = json!({"db_inode":9,"db_device":8,"config_sha256":hash,"fault_input":input,
             "cargo_events_sha256":hash,
             "original_exit":{"run_id":first,"outcome":"clean","deliveries":null},
             "final_exit":{"run_id":last,"outcome":"clean","deliveries":{"captured":1,
@@ -403,6 +415,10 @@ mod tests {
         verify(&record, &host)?;
         let mut accepted = Vec::new();
         for (field, value) in [
+            ("/fault_input", json!(null)),
+            ("/fault_input/staged_sha256", json!(hash)),
+            ("/fault_input/module_sha256", json!(hash)),
+            ("/fault_input/arguments/1", json!("ng_driver_iec61850")),
             ("/final_exit/run_id", json!(fault)),
             ("/final_exit/deliveries/unconfirmed", json!(1)),
             ("/original_exit/deliveries", json!([])),

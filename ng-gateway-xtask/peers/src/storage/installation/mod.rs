@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use std::{
     env::{self, consts},
     fs::{self, File},
-    io::{ErrorKind as StdErrorKind, Read, Write},
+    io::{BufWriter, ErrorKind as StdErrorKind, Read, Write},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -316,7 +316,7 @@ impl Installation {
                 inode: self.id.inode,
             },
         )?;
-        let mut file = std::io::BufWriter::new(File::create_new(file)?);
+        let mut file = BufWriter::new(File::create_new(file)?);
         let mut statement=db.prepare("
             SELECT c.id,d.id,p.id,c.driver_config ->> '$.port',d.driver_config ->> '$.ca',
                    p.driver_config ->> '$.ioa',p.driver_config ->> '$.typeId',

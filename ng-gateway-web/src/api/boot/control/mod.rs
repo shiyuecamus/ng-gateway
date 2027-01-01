@@ -48,7 +48,10 @@ use ng_gateway_domain::{
     web::input::RequestInput,
     PermChecker,
 };
-use ng_gateway_models::control::binding::PhysicalAuthorityId;
+use ng_gateway_models::{
+    control::binding::PhysicalAuthorityId,
+    identity::{BusinessKey, OperationId},
+};
 use ng_gateway_runtime::{
     admission::{ByteLease, DataLease},
     allocation::BackingOwner,
@@ -274,33 +277,28 @@ async fn submit(
     if let Err(error) = permission {
         return input.map(|_| Err(error));
     }
+    let retained = input.storage_credit().clone();
     let command = input.map(|payload| {
-        if payload.target_id <= 0
-            || payload.expected_device_id <= 0
-            || payload.expected_channel_id <= 0
-        {
-            return Err(WebError::BadRequest(
-                "a positive target, device and channel are required".into(),
-            ));
-        }
+        let invalid_id =
+            |_| WebError::BadRequest("a positive target, device and channel are required".into());
         let caller = caller(
             context,
             "control",
-            payload.idempotency_key,
+            admit_key(&payload.idempotency_key, &retained)?,
             payload.timeout_ms.map(u64::from),
             Some(payload.expected_configuration_revision),
             ControlTargetExpectation {
-                channel_id: Some(payload.expected_channel_id),
-                device_id: Some(payload.expected_device_id),
+                channel_id: Some(payload.expected_channel_id.try_into().map_err(invalid_id)?),
+                device_id: Some(payload.expected_device_id.try_into().map_err(invalid_id)?),
             },
         )?;
         let request = match payload.operation {
             ControlKind::PointWrite => ControlRequest::PointWrite {
-                point_id: payload.target_id,
+                point_id: payload.target_id.try_into().map_err(invalid_id)?,
                 value: ControlValue::Json(payload.input),
             },
             ControlKind::Action => ControlRequest::Action {
-                action_id: payload.target_id,
+                action_id: payload.target_id.try_into().map_err(invalid_id)?,
                 params: payload.input,
             },
         };
@@ -312,11 +310,22 @@ async fn submit(
     }
 }
 
+/// The decoded request string stays live while the shared business key is allocated.
+fn admit_key(text: &str, retained: &DataLease) -> WebResult<BusinessKey> {
+    let bytes = BusinessKey::required_backing(text)
+        .map_err(|_| WebError::BadRequest("invalid control business key".into()))?;
+    retained
+        .grow(bytes)
+        .map_err(|_| WebError::TooManyRequests)?;
+    text.parse()
+        .map_err(|_| WebError::BadRequest("invalid control business key".into()))
+}
+
 /// Build authority from authenticated claims, never from client-supplied principal fields.
 fn caller(
     context: RequestContext,
     scope: &str,
-    key: String,
+    key: BusinessKey,
     timeout_ms: Option<u64>,
     expected_revision: Option<String>,
     expected_target: ControlTargetExpectation,
@@ -324,6 +333,7 @@ fn caller(
     let received_at = context.received_at;
     let user = context.principal.ok_or(WebError::Unauthorized)?;
     Ok(ControlCaller {
+        broker: None,
         principal: format!("user:{}", user.user_id),
         user: Some(user),
         scope: scope.into(),
@@ -331,7 +341,11 @@ fn caller(
         timeout_ms,
         expected_configuration_revision: expected_revision
             .as_deref()
-            .map(|value| positive_decimal(value, "Revision"))
+            .map(|value| {
+                value
+                    .parse()
+                    .map_err(|_| WebError::BadRequest("invalid configuration revision".into()))
+            })
             .transpose()?,
         received_at,
         expected_target,
@@ -398,7 +412,7 @@ async fn details(
 
 /// Accepted intent never promises an Operate rollback or a remote Cancel confirmation.
 async fn cancel(
-    path: Path<Uuid>,
+    path: Path<OperationId>,
     context: RequestContext,
     body: RequestJson<ControlCancelRequest>,
     state: Data<ManagementServices>,
@@ -408,11 +422,20 @@ async fn cancel(
         Some(value) => value,
         None => return input.map(|_| Err(WebError::Unauthorized)),
     };
-    let input = input.map(|body| CancelControlRequest {
-        idempotency_key: body.idempotency_key,
-        expected_fingerprint: body.expected_fingerprint,
-        reason: body.reason,
-    });
+    let retained = input.storage_credit().clone();
+    let input = match input
+        .map(|body| {
+            Ok::<_, WebError>(CancelControlRequest {
+                idempotency_key: admit_key(&body.idempotency_key, &retained)?,
+                expected_fingerprint: body.expected_fingerprint,
+                reason: body.reason,
+            })
+        })
+        .transpose()
+    {
+        Ok(input) => input,
+        Err(error) => return error.map(Err),
+    };
     state
         .control_operations
         .cancel_control_operation(path.into_inner(), input, principal)
@@ -691,7 +714,7 @@ async fn list_operations(
 fn history_record(row: ControlHistoryRow) -> ControlHistoryRecord {
     ControlHistoryRecord {
         record_sequence: row.record_sequence,
-        operation_id: row.operation_id,
+        operation_id: row.operation_id.into(),
         principal: row.principal,
         scope: row.scope,
         channel_id: row.channel_id,
@@ -704,7 +727,7 @@ fn history_record(row: ControlHistoryRow) -> ControlHistoryRecord {
 }
 
 async fn reconcile(
-    path: Path<Uuid>,
+    path: Path<OperationId>,
     body: RequestJson<ControlReconcileRequest>,
     context: RequestContext,
     state: Data<ManagementServices>,
@@ -829,7 +852,12 @@ async fn route(
             }
             let binding = state
                 .control_bindings
-                .read_route(device_id, &retention)
+                .read_route(
+                    device_id.try_into().map_err(|_| {
+                        WebError::BadRequest("positive route device required".into())
+                    })?,
+                    &retention,
+                )
                 .await?;
             Ok(WebResponse::ok(binding))
         })
@@ -855,9 +883,16 @@ async fn propose_route(
         Some(value) => value,
         None => return input.map(|_| Err(WebError::Unauthorized)),
     };
+    let Ok(device_id) = path.into_inner().try_into() else {
+        return input.map(|_| {
+            Err(WebError::BadRequest(
+                "positive route device required".into(),
+            ))
+        });
+    };
     state
         .control_operations
-        .propose_control_route(path.into_inner(), input, principal)
+        .propose_control_route(device_id, input, principal)
         .await
         .map(|result| result.map(WebResponse::ok).map_err(WebError::from))
 }
@@ -876,9 +911,16 @@ async fn verify_route(
         Some(value) => value,
         None => return input.map(|_| Err(WebError::Unauthorized)),
     };
+    let Ok(device_id) = path.into_inner().try_into() else {
+        return input.map(|_| {
+            Err(WebError::BadRequest(
+                "positive route device required".into(),
+            ))
+        });
+    };
     state
         .control_operations
-        .verify_control_route(path.into_inner(), input, principal)
+        .verify_control_route(device_id, input, principal)
         .await
         .map(|result| result.map(WebResponse::ok).map_err(WebError::from))
 }
@@ -952,9 +994,13 @@ async fn find_by_key(
         Ok(value) => value,
         Err(error) => return input.map(|_| Err(error)),
     };
+    let key = match admit_key(&input.idempotency_key, input.storage_credit()) {
+        Ok(key) => key,
+        Err(error) => return input.map(|_| Err(error)),
+    };
     state
         .control_operations
-        .find_control_operation(input.map(|query| (owner, query.idempotency_key)))
+        .find_control_operation(input.map(|_| (owner, key)))
         .await
         .map(|result| {
             result
@@ -970,10 +1016,43 @@ mod ingress_time_tests {
         authentication::AuthenticatedPrincipal,
         domain::{auth::Claims, control_request::ControlTargetExpectation},
     };
+    use ng_gateway_runtime::admission::ByteBudget;
     use std::{
         error::Error as StdError,
         time::{Duration, Instant},
     };
+
+    #[test]
+    fn business_keys_require_the_shared_layout_while_the_original_is_retained(
+    ) -> Result<(), Box<dyn StdError>> {
+        let original = ByteBudget::try_new(4096)?;
+        let baseline = original.used_bytes();
+        let key = "键".repeat(85) + "x";
+        let receipt = DataLease::from(original.reserve(key.capacity()).ok_or("input")?);
+        let bytes = (2 * size_of::<usize>() + key.len()).next_multiple_of(align_of::<usize>());
+        let pressure = original
+            .reserve(original.limit() - original.used_bytes() - bytes + 1)
+            .ok_or("pressure")?;
+        assert!(matches!(
+            admit_key(&key, &receipt),
+            Err(WebError::TooManyRequests)
+        ));
+        assert_eq!(receipt.bytes(), key.capacity());
+        drop(pressure);
+        let shared = admit_key(&key, &receipt)?;
+        assert_eq!(shared.as_ref(), key);
+        assert_eq!(receipt.bytes(), key.capacity() + bytes);
+        let last = shared.clone();
+        drop(shared);
+        assert!(matches!(
+            admit_key(" ", &receipt),
+            Err(WebError::BadRequest(_))
+        ));
+        assert_eq!(receipt.bytes(), key.capacity() + bytes);
+        drop((last, key, receipt));
+        assert_eq!(original.used_bytes(), baseline);
+        Ok(())
+    }
 
     #[test]
     fn control_caller_keeps_original_time_after_body_and_authentication(
@@ -1002,7 +1081,7 @@ mod ingress_time_tests {
         let caller = caller(
             context,
             "control",
-            "test-key".into(),
+            "test-key".parse()?,
             Some(1000),
             None,
             ControlTargetExpectation {

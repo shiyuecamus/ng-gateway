@@ -13,7 +13,7 @@ use crate::{
     admission::ByteBudget,
     error::NorthwardResult,
     northward::{
-        model::PointSnapshot,
+        model::{PointMeta, PointSnapshot},
         runtime_api::{callback_error, NorthwardRuntimeApi, PointChanges, PointList, ScopeChanges},
     },
 };
@@ -84,6 +84,10 @@ impl NativeRuntimeApi {
 impl NorthwardRuntimeApi for NativeRuntimeApi {
     fn get_point_meta(&self, point_id: i32) -> NorthwardResult<Option<PointSnapshot>> {
         self.metadata.by_id(point_id).map_err(callback_error)
+    }
+
+    fn point_is_current(&self, expected: &PointMeta) -> NorthwardResult<bool> {
+        self.metadata.matches(expected).map_err(callback_error)
     }
 
     fn get_point_meta_by_path(

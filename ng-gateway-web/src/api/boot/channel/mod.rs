@@ -1201,12 +1201,11 @@ pub async fn activate(
     body: ValidatedJson<ActivateRequest>,
     state: Data<ManagementServices>,
 ) -> WebResult<RequestInput<WebResult<WebResponse<ConfigurationView>>>> {
-    let body = body.into_inner();
-    let revision = u64::from(body.expected_revision);
-    let receiving = body.into_parts().retention;
+    let body = body.into_inner().into_parts();
+    let receiving = body.retention;
     state
         .channel_commands
-        .activate_channel(params.id, revision)
+        .activate_channel(params.id, body.value)
         .await?;
     let reader = state.topology.reader()?;
     let snapshot = receiver::load(reader, ChannelRead::Detail(params.id), &receiving).await?;

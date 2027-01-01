@@ -17,8 +17,41 @@ pub struct ObservationCursor {
     pub version: u64,
 }
 
-/// Callback visiting borrowed `(point_key, PointSample)` pairs outside any state critical section.
-pub type ObservedSampleVisitor<'a> = dyn FnMut(&Arc<str>, &PointSample) -> ControlFlow<()> + 'a;
+/// A subscription selects all points, a bounded page of stable names or
+/// explicit persistent point identities. Page offsets count matched bindings.
+#[derive(Clone, Copy, Debug)]
+pub enum ObservationFilter<'a> {
+    All,
+    Page {
+        offset: u32,
+        limit: u16,
+        query: &'a str,
+        scope: Option<SnapshotScope>,
+    },
+    Points(&'a [i32]),
+}
+
+/// Slot positions are relative to the device in one immutable topology.
+#[derive(Clone, Debug)]
+pub enum ObservationSlots {
+    All,
+    Selected(Arc<[u32]>),
+}
+
+/// The immutable selection is invalid after replacement of its activation.
+#[derive(Clone, Debug)]
+pub struct DeviceProjection {
+    pub device_id: i32,
+    pub channel_id: i32,
+    pub activation_generation: u64,
+    pub matched: u32,
+    pub selected: u32,
+    pub slots: ObservationSlots,
+}
+
+/// Visit one stable device-relative slot and its original scope, outside all data locks.
+pub type ObservedSampleVisitor<'a> =
+    dyn FnMut(u32, SnapshotScope, &PointSample) -> ControlFlow<()> + 'a;
 
 /// Detached immutable device state snapshot or delta view backed directly by `ChannelStateVersion`.
 ///
@@ -42,8 +75,9 @@ pub trait ObservedDeviceState: Send + Sync {
     fn version_header_bytes(&self) -> Option<usize>;
     /// Number of entries emitted in `scope` for this observation (full snapshot or delta).
     fn scope_count(&self, scope: SnapshotScope) -> usize;
-    /// Visit entries in `scope` in deterministic slot order, stopping immediately on `Break`.
-    fn visit_scope(&self, scope: SnapshotScope, visit: &mut ObservedSampleVisitor<'_>);
+    /// Visit the inclusive slot suffix. A break must stop the tree walk, not
+    /// just suppress callbacks. Return the number of inspected leaf entries.
+    fn visit_from(&self, start: u32, visit: &mut ObservedSampleVisitor<'_>) -> usize;
 }
 
 /// Outcome of observing one device relative to a subscriber's last acknowledged cursor.
@@ -64,10 +98,28 @@ pub enum DeviceObservation {
 }
 
 /// Topology binding captured before assembling one resource's data.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum ObservationBinding {
-    Device { id: i32, generation: u64 },
-    Channel { id: i32, generation: u64 },
+    /// The subscription is still installed, independent of individual gaps.
+    DeviceTopology {
+        id: i32,
+        generation: u64,
+    },
+    Device {
+        id: i32,
+        generation: u64,
+    },
+    /// A data fragment or receipt pinned to one immutable device version.
+    FrozenDevice {
+        id: i32,
+        generation: u64,
+        version: u64,
+        slots: ObservationSlots,
+    },
+    Channel {
+        id: i32,
+        generation: u64,
+    },
 }
 
 /// Read-only observation port returning detached immutable device state and delta views.
@@ -78,15 +130,17 @@ pub trait RuntimeObservationPort: Send + Sync {
     /// Run an enqueue synchronously while these source generations are still published.
     fn admit_current(&self, bindings: &[ObservationBinding], commit: &mut dyn FnMut()) -> bool;
 
-    /// Resolve the installed runtime's current device-to-channel identity.
-    fn device_channel_id(&self, device_id: i32) -> Option<i32>;
-
-    /// Observe `device_id` relative to the subscriber's last acknowledged cursor.
-    ///
-    /// Returns `None` if the device is not registered in the current runtime.
-    fn observe_device(
+    /// Resolve a bounded point selection after the device permission check.
+    fn select_device(
         &self,
         device_id: i32,
+        filter: ObservationFilter<'_>,
+    ) -> Option<DeviceProjection>;
+
+    /// Observe exactly this topology and filter. A retired projection returns None.
+    fn observe_device(
+        &self,
+        projection: &DeviceProjection,
         since: Option<ObservationCursor>,
     ) -> Option<DeviceObservation>;
 }

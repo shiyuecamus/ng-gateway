@@ -1,9 +1,9 @@
 //! Build the exact production graph under the separate measurement profile.
 //! The editable checkout receives a local measurement, never a release signature.
 pub(super) mod frozen;
-use super::super::staging::catalog;
+use super::super::staging::{catalog, mms::Staged};
 use crate::{
-    package::{native::Target, xsd::Manifest},
+    package::native::Target,
     verify::{
         cargo, checkout,
         evidence::{bounded_bytes, regular_digest, UiManifest},
@@ -11,6 +11,7 @@ use crate::{
         native_build,
         peer::Peer,
         peers::prepare,
+        schema_probe::SchemaProbe,
     },
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
@@ -43,8 +44,6 @@ pub(in crate::verify) struct Inputs {
     station_sha256: String,
     station_index: String,
     pub(super) polling: Option<PollingStation>,
-    pub validator: PathBuf,
-    xsd: Manifest,
     pub store: PathBuf,
     pub ui: UiTreeId,
     ui_manifest: String,
@@ -146,12 +145,6 @@ impl Inputs {
         let store = variable("NG_UI_ARTIFACT_STORE")?;
         let ui = env::var("NG_UI_ARTIFACT_TREE")?.parse()?;
         let ui_manifest = selected_ui(&store, ui)?;
-        let validator = variable("NG__GENERAL__ENGINEERING__VALIDATOR_PATH")?;
-        let xsd = Manifest::read(validator.parent().context("Missing XSD generation")?)?;
-        ensure!(
-            xsd.executed(Target::host()?)? == regular_digest(&validator, u64::MAX)?,
-            "Mismatched validator"
-        );
         let deadline = Duration::from_secs(10);
         let mut rustc = CommandSpec::tool("rustc", root, deadline)?;
         rustc.inherit(&["HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"]);
@@ -172,8 +165,6 @@ impl Inputs {
             station_sha256,
             station_index,
             polling,
-            validator,
-            xsd,
             store,
             ui,
             ui_manifest,
@@ -225,8 +216,42 @@ const BUILD_ARGS: &[&str] = &[
     "ng-driver-modbus",
     "-p",
     "ng-plugin-thingsboard",
-    "--message-format=json-render-diagnostics",
 ];
+
+/// Only report measurements require a separate IEC receive witness. Every
+/// workload still binds the complete product set, SDK and original checkout.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum DriverInput {
+    Workspace,
+    MmsReceipts,
+}
+
+impl DriverInput {
+    fn arguments(self) -> impl Iterator<Item = &'static str> {
+        let observer: &[&str] = match self {
+            Self::Workspace => &[],
+            Self::MmsReceipts => &["--features", "nix/time"],
+        };
+        BUILD_ARGS
+            .iter()
+            .chain(observer)
+            .copied()
+            .chain(["--message-format=json-render-diagnostics"])
+    }
+
+    fn verify_command(self, argv: &[String], has_receipts: bool) -> AnyhowResult<()> {
+        ensure!(
+            argv.first()
+                .and_then(|program| Path::new(program).file_name())
+                .is_some_and(|name| name == "cargo")
+                && argv.iter().skip(1).map(String::as_str).eq(self.arguments())
+                && has_receipts == (self == Self::MmsReceipts),
+            "Measurement driver source, compiler arguments and receipt disagree"
+        );
+        Ok(())
+    }
+}
 
 const LIBRARIES: [&str; 5] = [
     "ng_driver_iec104",
@@ -250,7 +275,12 @@ impl<'a> Images<'a> {
         artifacts
     }
 
-    pub(super) fn build(inputs: &'a Inputs, work: &Path, run: &RunContext) -> AnyhowResult<Self> {
+    pub(super) fn build(
+        inputs: &'a Inputs,
+        work: &Path,
+        run: &RunContext,
+        driver_input: DriverInput,
+    ) -> AnyhowResult<Self> {
         let root = &inputs.root;
         let artifacts = Self::paths(root);
         let host = artifacts["ng-gateway-bin"].clone();
@@ -258,9 +288,23 @@ impl<'a> Images<'a> {
         let mut spec = CommandSpec::cargo(root, Duration::from_secs(3600))?;
         spec.command()
             .env("RUSTFLAGS", "--cfg ng_measurement")
-            .args(BUILD_ARGS);
+            .args(driver_input.arguments());
+        let observer = match driver_input {
+            DriverInput::Workspace => None,
+            DriverInput::MmsReceipts => Some(Staged::prepare(
+                root,
+                &inputs.verifier,
+                &inputs.verifier_sha256,
+                run,
+                &mut spec,
+            )?),
+        };
         let output = spec.run(run, &work.join("assembly"), &[])?;
         output.require_success()?;
+        let mms_receipts = observer
+            .map(|stage| stage.finish(root, &inputs.verifier_sha256))
+            .transpose()?;
+        driver_input.verify_command(&output.argv, mms_receipts.is_some())?;
         let rows = cargo::events(&output.log.context("Missing compiler events")?.path)?;
         let mut products = BTreeMap::new();
         for (name, file) in artifacts {
@@ -286,10 +330,14 @@ impl<'a> Images<'a> {
             products.insert(name, (file, hash));
         }
         let sdk = native_build::measurement_identity(root, &rows)?;
+        let target = Target::host()?;
+        let probe = SchemaProbe::capture(run, &work.join("iec-probe"), &host, target)?;
+        probe.verify(&products["ng-gateway-bin"].1, target)?;
         let identity = json!({
             "host":products["ng-gateway-bin"].1,"driver":products["ng_driver_iec104"].1,
             "native":products,"sdk_build":sdk,"ui":inputs.ui,
-            "validator":inputs.xsd.binary_sha256,"station":inputs.station_sha256,
+            "driver_input":driver_input,"mms_receipts":mms_receipts,
+            "iec_schema_probe":probe,"station":inputs.station_sha256,
             "station_index":inputs.station_index,"polling_station":inputs.polling,"cargo_lock":inputs.cargo_lock,
             "ui_lock":inputs.ui_lock,"compiler":inputs.compiler,
             "host_checkout":inputs.host_checkout,"ui_checkout":inputs.ui_checkout,
@@ -320,7 +368,40 @@ impl<'a> Images<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use std::{fs, iter};
+
+    #[test]
+    fn only_report_workloads_can_select_the_measured_driver() -> AnyhowResult<()> {
+        let command = |driver: DriverInput| {
+            iter::once("/toolchain/cargo")
+                .chain(driver.arguments())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let original = DriverInput::Workspace;
+        let reports = DriverInput::MmsReceipts;
+        let plain = command(original);
+        let measured = command(reports);
+        assert!(!plain
+            .iter()
+            .any(|arg| arg == "--features" || arg == "nix/time"));
+        assert!(measured
+            .windows(2)
+            .any(|args| args == ["--features", "nix/time"]));
+        original.verify_command(&plain, false)?;
+        reports.verify_command(&measured, true)?;
+        for proof in [false, true] {
+            assert!(original.verify_command(&measured, proof).is_err());
+            assert!(reports.verify_command(&plain, proof).is_err());
+        }
+        assert!(original.verify_command(&plain, true).is_err());
+        assert!(reports.verify_command(&measured, false).is_err());
+        for (source, mut args, proof) in [(original, plain, false), (reports, measured, true)] {
+            args.extend(["--", "--cfg", "ng_abort_test"].map(str::to_owned));
+            assert!(source.verify_command(&args, proof).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn unchanged_ui_pointer_and_manifest_cannot_mask_substituted_payload() -> AnyhowResult<()> {

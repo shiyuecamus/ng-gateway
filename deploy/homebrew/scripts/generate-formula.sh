@@ -40,11 +40,11 @@ if [[ ! -f "$tmpl" ]]; then
 fi
 
 export VERSION URL_ARM64 SHA256_ARM64 URL_AMD64 SHA256_AMD64
-ruby - "$tmpl" "$out" "$SCRIPT_DIR/gateway_config.rb" <<'RUBY'
+ruby - "$tmpl" "$out" <<'RUBY'
 # encoding: UTF-8
 require "tempfile"
 
-template_path, output, renderer_path = ARGV
+template_path, output = ARGV
 %w[SHA256_ARM64 SHA256_AMD64].each do |key|
   unless /\A[0-9a-f]{64}\z/i.match?(ENV.fetch(key))
     abort "错误: #{key} 需要 64 位十六进制 SHA256"
@@ -59,10 +59,7 @@ pattern = Regexp.union(fields.keys)
 unless source.scan(pattern).sort == fields.keys.sort
   abort "错误: Formula 模板缺少或重复了发布字段"
 end
-marker = "{{CONFIGURATION_RENDERER}}"
-abort "错误: Formula 模板缺少或重复了配置渲染器" unless source.scan(marker).length == 1
-renderer = File.read(renderer_path, encoding: "UTF-8")
-rendered = source.gsub(pattern, fields).sub(marker) { renderer }
+rendered = source.gsub(pattern, fields)
 
 Tempfile.create([".ng-gateway-formula-", ".rb"], File.dirname(output)) do |file|
   file.binmode

@@ -14,11 +14,12 @@ use crate::{
     error::NGError,
 };
 use chrono::{DateTime, Utc};
-use serde::{de::Error as DeserializeError, Deserialize, Deserializer, Serialize, Serializer};
-use std::{
-    fmt::{Display, Formatter, Result as FmtResult},
-    str::FromStr,
+use ng_gateway_models::{
+    generation::{ConfigEpoch, SessionEpoch},
+    identity::{ChannelId, ConfigurationRevision},
 };
+use ng_gateway_sdk::ingress::IngressGeneration;
+use serde::{Deserialize, Serialize};
 use validator::Validate;
 
 /// The admitted topology change and its complete requested objects.
@@ -66,7 +67,7 @@ pub enum InvalidStoredConfiguration {
     MissingAppliedRevision,
     #[error("failed configuration requires a bounded nonempty diagnostic")]
     InvalidFailureDiagnostic,
-    #[error("only failed configuration may carry a diagnostic")]
+    #[error("only a failed or blocked configuration may carry a diagnostic")]
     UnexpectedDiagnostic,
 }
 
@@ -76,63 +77,72 @@ pub enum InvalidStoredConfiguration {
 pub struct ActivateRequest {
     /// Canonical positive decimal revision; never a JavaScript number.
     pub expected_revision: ConfigurationRevision,
+    /// A receipt retry never permits physical activation.
+    pub recovery: ActivationRecovery,
 }
 
-/// Canonical positive revision encoded as a decimal string on management boundaries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ConfigurationRevision(i64);
+/// Explicit operator decision for an installed or failed channel.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ActivationRecovery {
+    /// Retry the original installation receipt without invoking the driver.
+    Confirm,
+    /// Authorize installation of the saved configuration including a new session.
+    Reconnect,
+}
 
-impl TryFrom<i64> for ConfigurationRevision {
-    type Error = InvalidStoredConfiguration;
+/// Captured from a single installed channel under its connection fence.
+/// An offline channel still has a configuration epoch and no active connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct InstalledProjection {
+    channel: ChannelId,
+    revision: ConfigurationRevision,
+    config_epoch: ConfigEpoch,
+    session_epoch: Option<SessionEpoch>,
+}
 
-    fn try_from(value: i64) -> Result<Self, Self::Error> {
-        if value <= 0 {
-            return Err(InvalidStoredConfiguration::Revision);
+impl InstalledProjection {
+    /// All four coordinates belong to one installed instance.
+    pub fn new(
+        channel: ChannelId,
+        revision: ConfigurationRevision,
+        config_epoch: ConfigEpoch,
+        session_epoch: Option<SessionEpoch>,
+    ) -> Self {
+        Self {
+            channel,
+            revision,
+            config_epoch,
+            session_epoch,
         }
-        Ok(Self(value))
     }
-}
 
-impl FromStr for ConfigurationRevision {
-    type Err = NGError;
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        value
-            .parse::<i64>()
-            .ok()
-            .filter(|revision| *revision > 0 && revision.to_string() == value)
-            .map(Self)
-            .ok_or_else(|| {
-                NGError::ConfigurationError(
-                    "revision must be a canonical positive decimal SQLite integer".into(),
-                )
-            })
+    /// Whether a connection attempt is still live.
+    pub fn has_session(self) -> bool {
+        self.session_epoch.is_some()
     }
-}
-impl Display for ConfigurationRevision {
-    fn fmt(&self, output: &mut Formatter<'_>) -> FmtResult {
-        self.0.fmt(output)
-    }
-}
-impl From<ConfigurationRevision> for i64 {
-    fn from(revision: ConfigurationRevision) -> Self {
-        revision.0
-    }
-}
-impl From<ConfigurationRevision> for u64 {
-    fn from(revision: ConfigurationRevision) -> Self {
-        revision.0 as u64
-    }
-}
-impl Serialize for ConfigurationRevision {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(self)
-    }
-}
-impl<'de> Deserialize<'de> for ConfigurationRevision {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        String::deserialize(deserializer)?
-            .parse()
-            .map_err(D::Error::custom)
+
+    /// Validate both the selected channel and the ordering of the incoming revision.
+    pub fn extending(
+        self,
+        channel: ChannelId,
+        next: ConfigurationRevision,
+    ) -> Result<(ConfigurationRevision, IngressGeneration), NGError> {
+        if self.channel != channel || self.revision >= next {
+            return Err(NGError::ConfigurationConflict(
+                "extension belongs to another channel or revision".into(),
+            ));
+        }
+        let session_epoch = self
+            .session_epoch
+            .ok_or_else(|| NGError::ConfigurationConflict("installed session closed".into()))?;
+        Ok((
+            self.revision,
+            IngressGeneration {
+                config_epoch: self.config_epoch,
+                session_epoch,
+            },
+        ))
     }
 }
 
@@ -144,6 +154,10 @@ pub enum ConfigurationState {
     Pending,
     /// An activation attempt is in progress for the desired revision.
     Activating,
+    /// Runtime installation completed and its original owner is confirming the revision.
+    Confirming,
+    /// Automatic confirmation stopped. Only the original owner can finish this installation.
+    Blocked,
     /// The desired enabled configuration was successfully installed.
     Active,
     /// The desired disabled configuration was successfully applied.
@@ -153,6 +167,11 @@ pub enum ConfigurationState {
 }
 
 impl ConfigurationState {
+    /// An original in-memory confirmation can require operator recovery even
+    /// when the database could not accept its blocked diagnostic.
+    pub const UNPUBLISHED: &'static str =
+        "Installed revision awaits confirmation and grant publication";
+
     /// Validate persisted state together with the revisions and failure diagnostic it governs.
     pub fn validate_stored(
         self,
@@ -160,8 +179,12 @@ impl ConfigurationState {
         applied: Option<i64>,
         diagnostic: Option<&str>,
     ) -> Result<(), InvalidStoredConfiguration> {
-        let desired = ConfigurationRevision::try_from(desired)?;
-        let applied = applied.map(ConfigurationRevision::try_from).transpose()?;
+        let desired = ConfigurationRevision::try_from(desired)
+            .map_err(|_| InvalidStoredConfiguration::Revision)?;
+        let applied = applied
+            .map(ConfigurationRevision::try_from)
+            .transpose()
+            .map_err(|_| InvalidStoredConfiguration::Revision)?;
         if applied.is_some_and(|revision| i64::from(revision) > i64::from(desired)) {
             return Err(InvalidStoredConfiguration::FutureAppliedRevision);
         }
@@ -169,12 +192,14 @@ impl ConfigurationState {
             return Err(InvalidStoredConfiguration::MissingAppliedRevision);
         }
         match (self, diagnostic) {
-            (Self::Failed, Some(error))
+            (Self::Failed | Self::Blocked, Some(error))
                 if !error.trim().is_empty() && error.len() <= MAX_ACTIVATION_ERROR_BYTES =>
             {
                 Ok(())
             }
-            (Self::Failed, _) => Err(InvalidStoredConfiguration::InvalidFailureDiagnostic),
+            (Self::Failed | Self::Blocked, _) => {
+                Err(InvalidStoredConfiguration::InvalidFailureDiagnostic)
+            }
             (_, None) => Ok(()),
             (_, Some(_)) => Err(InvalidStoredConfiguration::UnexpectedDiagnostic),
         }

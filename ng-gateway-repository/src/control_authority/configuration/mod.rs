@@ -3,8 +3,7 @@
 use super::{fingerprint, read::decode::Receiving, ControlAuthorityRepository, JsonLimits};
 use crate::{
     control_operation::{
-        integer, invalid, native::AuditArguments, uuid, validate_limits, validate_text,
-        ControlError,
+        invalid, native::AuditArguments, uuid, validate_limits, validate_text, ControlError,
     },
     native_text::{self, TextError},
 };
@@ -15,7 +14,7 @@ use ng_gateway_domain::{
     },
     json_copy::{self, Source},
 };
-use ng_gateway_models::control::binding::PhysicalAuthorityId;
+use ng_gateway_models::{control::binding::PhysicalAuthorityId, identity::DeviceId};
 use ng_gateway_runtime::{
     admission::{ByteLease, DataLease},
     allocation::{Buffer, Shared},
@@ -185,19 +184,19 @@ impl ControlAuthorityRepository {
                 continue;
             };
             route.consume(|mut route| async move {
-                if route.revision != previous.revision { return Err(ControlError::EngineeringConflict { expected:previous.revision, actual:route.revision }); }
+                if route.revision != previous.revision { return Err(ControlError::EngineeringConflict { expected:previous.revision.into(), actual:route.revision.into() }); }
                 let fingerprint = fingerprint::configuration_fingerprint(transaction,route.channel_id,route.device_id,&JsonLimits::from(limits),receiving).await?;
-                if *fingerprint == route.configuration_fingerprint { return Ok(()); }
+                if fingerprint == route.configuration_fingerprint { return Ok(()); }
                 ensure_unoccupied(transaction,route.authority_id,receiving).await?;
-                route.revision = super::next_revision(route.revision)?;
+                route.revision = route.revision.checked_next().ok_or_else(super::revision_exhausted)?;
                 route.state = ControlVerificationState::Unverified; route.authority_revision = None;
-                route.configuration_fingerprint = fingerprint.transfer(receiving).map_err(|_| ControlError::ReceivingCapacity)?;
+                route.configuration_fingerprint = fingerprint;
                 route.verified_by = None; route.verified_at = None; route.verification_evidence = None; route.updated_at = Utc::now();
                 json_copy::to_value(receiving,Source::Route(&route))?.consume(|received_snapshot| async {
                     let event = ControlAuthorityEvent { id:0, authority_id:route.authority_id, device_id:Some(route.device_id), kind:"routeProposed".into(), principal:receiving.format(format_args!("{principal}")).map_err(|_| ControlError::ReceivingCapacity)?, reason:"Topology changed the route configuration; explicit engineering verification is required".into(), snapshot:received_snapshot, evidence:None, recorded_at:route.updated_at };
                     super::append_event(transaction,event,limits,receiving).await
                 }).await?;
-                let mut args=AuditArguments::new(receiving)?;args.long(integer(route.revision)?)?;args.text(&route.configuration_fingerprint)?;args.timestamp(route.updated_at)?;args.int(route.device_id)?;args.long(integer(previous.revision)?)?;
+                let mut args=AuditArguments::new(receiving)?;args.long(i64::from(route.revision))?;args.display(format_args!("{}",route.configuration_fingerprint))?;args.timestamp(route.updated_at)?;args.int(i32::from(route.device_id))?;args.long(i64::from(previous.revision))?;
                 let changed=args.execute(transaction,"UPDATE control_authority_route_binding SET revision=?,state='unverified',authority_revision=NULL,configuration_fingerprint=?,verified_by=NULL,verified_at=NULL,verification_evidence=NULL,updated_at=? WHERE device_id=? AND revision=?").await?;
                 if changed!=1 { return Err(invalid("route changed inside the configuration writer transaction")); }
                 Ok(())
@@ -209,7 +208,7 @@ impl ControlAuthorityRepository {
     /// Detach in the original writer only after the complete snapshot and audit are retained.
     pub(crate) async fn remove_routes(
         transaction: &DatabaseTransaction,
-        device_ids: &[i32],
+        device_ids: &[DeviceId],
         principal: &str,
         reason: &str,
         limits: &ControlCapacity,
@@ -231,7 +230,7 @@ impl ControlAuthorityRepository {
                             let event = ControlAuthorityEvent {
                                 id: 0,
                                 authority_id: binding.authority_id,
-                                device_id: Some(*id),
+                                device_id: Some(binding.device_id),
                                 kind: "routeRemoved".into(),
                                 principal: receiving
                                     .format(format_args!("{principal}"))
@@ -247,7 +246,7 @@ impl ControlAuthorityRepository {
                         })
                         .await?;
                     let mut args = AuditArguments::new(receiving)?;
-                    args.int(*id)?;
+                    args.int(i32::from(*id))?;
                     args.execute(
                         transaction,
                         "DELETE FROM control_authority_route_binding WHERE device_id=?",

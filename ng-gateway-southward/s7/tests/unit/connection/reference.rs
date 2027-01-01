@@ -7,10 +7,10 @@ use ng_proto_s7::{address::Address, planner::ReadStatus, scalar::ReturnCode, val
 use std::{
     env::{self, VarError},
     error::Error,
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Read, Result as StdResult, Write},
     net::{IpAddr, Ipv4Addr, TcpListener},
     process::{Child, ChildStdout, Command, Stdio},
-    ptr,
+    ptr, slice,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -21,7 +21,7 @@ use tracing::{subscriber, Level};
 type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
 
 /// Own this fixture's exact process/container; unrelated services are never touched.
-struct Peer {
+pub(super) struct Peer {
     child: Child,
     port: u16,
     host: IpAddr,
@@ -30,7 +30,7 @@ struct Peer {
 }
 
 impl Peer {
-    fn start() -> Result<Self, Box<dyn Error + Send + Sync>> {
+    pub(super) fn start() -> Result<Self, Box<dyn Error + Send + Sync>> {
         let executable = env::var("NG_S7_REFERENCE_PEER")?;
         let host = match env::var("NG_S7_PEER_HOST") {
             Ok(host) => host.parse()?,
@@ -70,7 +70,12 @@ impl Peer {
         })
     }
 
-    fn stop(&mut self) -> Result<String, Box<dyn Error + Send + Sync>> {
+    /// The supervised child has already reported its exact IPv4 loopback port.
+    pub(super) async fn connect(&self) -> StdResult<TcpStream> {
+        TcpStream::connect((self.host, self.port)).await
+    }
+
+    pub(super) fn stop(&mut self) -> Result<String, Box<dyn Error + Send + Sync>> {
         self.child
             .stdin
             .take()
@@ -114,7 +119,7 @@ async fn snap7_real_collection_and_actions_preserve_native_memory_and_rejection(
         .with_max_level(Level::WARN);
     let _diagnostics = subscriber::set_default(diagnostics.finish());
     let mut peer = Peer::start()?;
-    let stream = TcpStream::connect((peer.host, peer.port)).await?;
+    let stream = peer.connect().await?;
     let config = Arc::new(ConnectionConfig {
         preferred_pdu_size: Some(240),
         preferred_amq_caller: Some(2),
@@ -161,6 +166,8 @@ async fn snap7_real_collection_and_actions_preserve_native_memory_and_rejection(
     );
     assert_eq!(results[5].item.value, Some(Value::String("abc".into())));
     assert_eq!(results[6].item.value, Some(Value::WString("😀".into())));
+    assert_eq!(results[5].item.status, ReadStatus::Segmented);
+    assert_eq!(results[6].item.status, ReadStatus::Segmented);
     assert!(matches!(
         results[7].item.status,
         ReadStatus::Peer(
@@ -224,7 +231,89 @@ async fn snap7_real_collection_and_actions_preserve_native_memory_and_rejection(
     ));
     session.shutdown().await;
     time::timeout(Duration::from_secs(3), owner).await??;
+    for (pdu, start, count) in [(240, 1024, 56), (480, 1408, 116), (960, 2048, 236)] {
+        let stream = peer.connect().await?;
+        let (session, owner) = Connection::with_stream(
+            Arc::new(ConnectionConfig {
+                preferred_pdu_size: Some(pdu),
+                preferred_amq_caller: Some(1),
+                tsap_dst: 0x0301,
+                maximum_items_per_request: 1,
+                ..ConnectionConfig::default()
+            }),
+            stream,
+        );
+        let owner = owner.spawn();
+        assert!(time::timeout(Duration::from_secs(5), session.wait_for_active()).await?);
+        assert_eq!(
+            session
+                .negotiated_setup()
+                .ok_or("missing native setup")?
+                .pdu_len,
+            pdu
+        );
+        let addresses = (0..count)
+            .map(|i| format!("DB1.DWORD{}", start + 4 * i).parse::<Address>())
+            .collect::<Result<Vec<_>, _>>()?;
+        let window = addresses.iter().collect::<Vec<_>>();
+        let tail = window.last().ok_or("no changing scalar")?;
+        // The peer flips its own native memory after every accepted request.
+        // A single extra read reverses the direction for the second full pass.
+        for (input, expected) in [
+            (window.as_slice(), 65_536),
+            (slice::from_ref(tail), 65_535),
+            (window.as_slice(), 65_535),
+        ] {
+            let result = session
+                .read_addresses_typed(
+                    input,
+                    Instant::now() + Duration::from_secs(3),
+                    CancellationToken::new(),
+                )
+                .await?;
+            assert_eq!(result.iter().len(), input.len());
+            let item = result.iter().last().ok_or("missing observation")?;
+            assert_eq!(item.item.status, ReadStatus::Peer(ReturnCode::Success));
+            assert_eq!(item.item.value, Some(Value::DWord(expected)));
+        }
+        let alias: Address = "DB1.DBW3500".parse()?;
+        let count = match pdu {
+            240 => 4095,
+            480 => 4096,
+            _ => 4097,
+        };
+        let repeated = vec![&alias; count];
+        let aliases = session
+            .read_addresses_typed(
+                &repeated,
+                Instant::now() + Duration::from_secs(3),
+                CancellationToken::new(),
+            )
+            .await?;
+        assert_eq!(aliases.iter().len(), count);
+        let first = aliases.iter().next().ok_or("missing repeated scalar")?;
+        assert_eq!(first.item.value, Some(Value::Word(0x1234)));
+        assert!(aliases.iter().all(|alias| ptr::eq(first, alias)));
+        session.shutdown().await;
+        time::timeout(Duration::from_secs(3), owner).await??;
+    }
     let output = peer.stop()?;
+    let boundaries = output
+        .lines()
+        .filter_map(|line| line.strip_prefix("DYNAMIC "))
+        .collect::<Vec<_>>();
+    let aliases = output
+        .lines()
+        .filter_map(|line| line.strip_prefix("ALIAS "))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        boundaries,
+        [
+            "1024 220", "1244 4", "1244 4", "1024 220", "1244 4", "1408 460", "1868 4", "1868 4",
+            "1408 460", "1868 4", "2048 940", "2988 4", "2988 4", "2048 940", "2988 4",
+        ]
+    );
+    assert_eq!(aliases, ["3500 2"; 3]);
     let final_memory = output
         .lines()
         .find_map(|line| line.strip_prefix("FINAL "))

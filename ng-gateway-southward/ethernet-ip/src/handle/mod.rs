@@ -304,11 +304,11 @@ impl SouthwardHandle for EthernetIpHandle {
     fn compile_collection_plan(
         &self,
         items: &[CollectItem],
-        _expected: &Arc<CollectionPlan>,
+        expected: &Arc<CollectionPlan>,
         plan_key: CollectionPlanCacheKey,
         budget: &ByteBudget,
     ) -> DriverResult<Arc<dyn CompiledProtocolPlan>> {
-        self.compile_plan(items, plan_key, budget)
+        self.compile_plan(items, expected, plan_key, budget)
     }
 
     async fn execute_compiled_plan(
@@ -326,8 +326,8 @@ impl SouthwardHandle for EthernetIpHandle {
         parameters: Vec<(Arc<dyn RuntimeParameter>, NGValue)>,
         context: ControlContext,
     ) -> DriverResult<ControlOutcome> {
-        if context.target().channel_id != self.inner.id
-            || context.target().device_id != device.id()
+        if i32::from(context.target().channel_id) != self.inner.id
+            || i32::from(context.target().device_id) != device.id()
             || device.channel_id() != self.inner.id
         {
             return Err(DriverError::InvalidStateError(
@@ -369,8 +369,8 @@ impl SouthwardHandle for EthernetIpHandle {
         value: &NGValue,
         context: ControlContext,
     ) -> DriverResult<ControlOutcome> {
-        if context.target().channel_id != self.inner.id
-            || context.target().device_id != device.id()
+        if i32::from(context.target().channel_id) != self.inner.id
+            || i32::from(context.target().device_id) != device.id()
             || device.channel_id() != self.inner.id
         {
             return Err(DriverError::InvalidStateError(

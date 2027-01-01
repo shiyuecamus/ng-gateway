@@ -23,6 +23,10 @@ use std::{
 };
 use uuid::Uuid;
 
+/// Only application-acknowledged sessions can be restored. The underlying
+/// rumqttc checkpoint still uses its independently defined binary format.
+const MANUAL_ACK_FORMAT: u8 = 2;
+
 /// This live authority is never reconstructed from stored timestamps or numeric quota limits.
 #[derive(Clone)]
 pub(crate) struct ReplayAuthority {
@@ -159,7 +163,7 @@ impl ProtocolJournal {
         serde_json::to_writer(
             &mut buffer,
             &Encoding {
-                version: 1,
+                version: MANUAL_ACK_FORMAT,
                 scope: scope_digest(key),
                 owner,
                 lanes,
@@ -193,7 +197,10 @@ impl ProtocolJournal {
         let raw = raw.transfer(&receiving)?;
         let envelope: Envelope = serde_json::from_slice(&raw)
             .map_err(|_| invalid("invalid MQTT checkpoint envelope"))?;
-        if envelope.version != 1 || envelope.scope != scope_digest(key) {
+        if envelope.version != MANUAL_ACK_FORMAT {
+            return Err(invalid("MQTT checkpoint acknowledgement mode changed. Drain the original session and explicitly reset it before reuse"));
+        }
+        if envelope.scope != scope_digest(key) {
             return Err(invalid("MQTT checkpoint scope mismatch"));
         }
         if let Some(owner) = envelope.owner {

@@ -5,7 +5,9 @@ use ng_gateway_contracts::management::control::{
     ControlOperationView, FeedbackView,
 };
 use ng_gateway_domain::domain::{
-    control::{ControlCancellation, ControlOperation, ControlOperationEvent},
+    control::{
+        target::RegisteredTarget, ControlCancellation, ControlOperation, ControlOperationEvent,
+    },
     control_request::ControlOperationDetails,
 };
 use serde::{Serialize, Serializer};
@@ -33,7 +35,7 @@ impl Serialize for ControlDetailsResponse {
                 .feedback
                 .iter()
                 .map(|entry| FeedbackView {
-                    point_id: entry.point_id,
+                    point_id: entry.point_id.into(),
                     verdict: entry.verdict.as_str(),
                     condition: &entry.condition,
                     baseline: entry.baseline.as_deref(),
@@ -47,22 +49,22 @@ impl Serialize for ControlDetailsResponse {
     }
 }
 
-fn operation_view(operation: &ControlOperation) -> ControlOperationView<'_> {
+fn operation_view(operation: &ControlOperation) -> ControlOperationView<'_, RegisteredTarget> {
     ControlOperationView {
-        operation_id: operation.operation_id,
+        operation_id: operation.operation_id.into(),
         principal: &operation.principal,
         scope: &operation.scope,
-        idempotency_key: &operation.idempotency_key,
-        client_request: &operation.client_request,
-        fingerprint: &operation.fingerprint,
-        completion_fingerprint: operation.completion_fingerprint.as_deref(),
+        idempotency_key: operation.idempotency_key.as_ref(),
+        client_request: operation.client_request.as_ref(),
+        fingerprint: operation.fingerprint,
+        completion_fingerprint: operation.completion_fingerprint,
         cancellation: operation.cancellation.as_ref().map(cancellation_view),
         target_snapshot: &operation.target_snapshot,
-        channel_id: operation.channel_id,
-        device_id: operation.device_id,
-        authority_binding_revision: operation.authority_binding_revision,
+        channel_id: operation.channel_id.into(),
+        device_id: operation.device_id.into(),
+        authority_binding_revision: operation.authority_binding_revision.into(),
         binding: ControlBindingView::from(&operation.binding),
-        configuration_revision: operation.configuration_revision,
+        configuration_revision: operation.configuration_revision.into(),
         deadline: operation.deadline,
         state: operation.state,
         phase: operation.phase,
@@ -77,7 +79,7 @@ fn cancellation_view(cancellation: &ControlCancellation) -> ControlCancellationV
     ControlCancellationView {
         request_id: cancellation.request_id,
         principal: &cancellation.principal,
-        idempotency_key: &cancellation.idempotency_key,
+        idempotency_key: cancellation.idempotency_key.as_ref(),
         reason: &cancellation.reason,
         requested_at: cancellation.requested_at,
     }
@@ -88,9 +90,9 @@ struct ControlEvents<'a>(&'a [ControlOperationEvent]);
 impl Serialize for ControlEvents<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_seq(self.0.iter().map(|event| ControlEventView {
-            operation_id: event.operation_id,
+            operation_id: event.operation_id.into(),
             sequence: event.sequence,
-            completion_fingerprint: event.completion_fingerprint.as_deref(),
+            completion_fingerprint: event.completion_fingerprint,
             cancellation: event.cancellation.as_ref().map(cancellation_view),
             previous_state: event.previous_state,
             state: event.state,

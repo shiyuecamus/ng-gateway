@@ -5,6 +5,7 @@ pub mod snapshot;
 use self::snapshot::{AppStatsView, ChannelStatsView, GatewayStatusView};
 use super::connection::DecimalU64;
 use serde::{Deserialize, Serialize, Serializer};
+use uuid::Uuid;
 
 /// The resource scope of an authenticated metrics subscription.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -103,6 +104,8 @@ pub enum MetricsResponse<'a, DeviceRows> {
     Subscribed {
         /// Request that changed the selection.
         request_id: &'a str,
+        #[cfg_attr(test, schemars(with = "String"))]
+        subscription_id: Uuid,
         /// Affected scope, absent when all selections are removed.
         scope: Option<MetricsScope>,
         /// Selected resource identity when applicable.
@@ -112,6 +115,11 @@ pub enum MetricsResponse<'a, DeviceRows> {
     Snapshot {
         /// Selection that owns this observation.
         request_id: &'a str,
+        #[cfg_attr(test, schemars(with = "String"))]
+        subscription_id: Uuid,
+        /// One independent, fully applied snapshot per transfer.
+        #[cfg_attr(test, schemars(with = "String"))]
+        transfer_id: Uuid,
         /// Gateway observation time as Unix milliseconds.
         ts: DecimalI64,
         /// Scope, resource identity and matching data.
@@ -129,8 +137,12 @@ mod tests {
             SystemInfoView,
         },
         DecimalI64, DecimalU64, MetricsPayload, MetricsRequest, MetricsResponse, MetricsScope,
+        Uuid,
     };
-    use crate::management::{connection::fixtures::state, schema};
+    use crate::management::{
+        connection::{fixtures::state, StreamRequest},
+        schema,
+    };
     use chrono::{DateTime, Duration};
     use schemars::JsonSchema;
     use serde::Serialize;
@@ -237,6 +249,8 @@ mod tests {
         .map(|payload| {
             serde_json::to_value(MetricsResponse::Snapshot {
                 request_id: "metrics",
+                subscription_id: Uuid::from_u128(1),
+                transfer_id: Uuid::from_u128(2),
                 ts: DecimalI64(i64::MIN),
                 payload: &payload,
             })
@@ -279,11 +293,12 @@ mod tests {
         assert_eq!(frames[3]["data"]["rows"][0]["runtime_state"], "active");
         let ack = serde_json::to_value(MetricsResponse::<DeviceRows>::Subscribed {
             request_id: "metrics",
+            subscription_id: Uuid::from_u128(1),
             scope: None,
             id: None,
         })?;
         let (mut input, mut output) =
-            schema::roots::<MetricsRequest, MetricsResponse<'_, DeviceRows>>()?;
+            schema::roots::<StreamRequest<MetricsRequest>, MetricsResponse<'_, DeviceRows>>()?;
         input["title"] = json!("WsMetricsRequest");
         output["title"] = json!("WsMetricsView");
         if let Some(path) = env::var_os("NG_GATEWAY_METRICS_STREAM_SCHEMA_OUTPUT") {

@@ -52,6 +52,20 @@ impl Scenario {
             .collect::<Vec<_>>();
         match (arguments.as_slice(), environment.as_slice()) {
             (["check", "--all-targets"], []) if !self.refusal() => Ok("rustc"),
+            (["rustc", "--", "--cfg", "ng_measurement"], [])
+                if self.other == ["measurement_cfg"]
+                    && self.compiler.is_empty()
+                    && self.clippy.is_empty() =>
+            {
+                Ok("rustc")
+            }
+            (["rustc", "--", "--cfg=ng_abort_test"], [])
+                if self.other == ["fault_injection_cfg"]
+                    && self.compiler.is_empty()
+                    && self.clippy.is_empty() =>
+            {
+                Ok("rustc")
+            }
             (["clippy", "--all-targets", "--", "-D", "warnings"], []) if !self.refusal() => {
                 Ok("clippy-driver")
             }
@@ -119,7 +133,34 @@ fn scenarios(fixture: &Path) -> AnyhowResult<Vec<Scenario>> {
         hex::encode(Sha256::digest(&bytes)) == MATRIX,
         "Unreviewed compiler argument matrix"
     );
-    let scenarios = decode::<Vec<Scenario>>(bytes.as_slice())?;
+    let mut scenarios = decode::<Vec<Scenario>>(bytes.as_slice())?;
+    // Keep the frozen lint matrix intact. The last crate's rustc tail can
+    // activate a private build without changing RUSTFLAGS or Cargo features.
+    for (name, tail, reason) in [
+        (
+            "measurement-tail",
+            &["--cfg", "ng_measurement"][..],
+            "measurement_cfg",
+        ),
+        (
+            "fault-tail",
+            &["--cfg=ng_abort_test"][..],
+            "fault_injection_cfg",
+        ),
+    ] {
+        scenarios.push(Scenario {
+            name: name.into(),
+            argv: ["rustc", "--"]
+                .into_iter()
+                .chain(tail.iter().copied())
+                .map(String::from)
+                .collect(),
+            environment: BTreeMap::new(),
+            compiler: Vec::new(),
+            clippy: Vec::new(),
+            other: vec![reason.into()],
+        });
+    }
     validate(&scenarios)?;
     Ok(scenarios)
 }

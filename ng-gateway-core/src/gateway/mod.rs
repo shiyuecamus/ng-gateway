@@ -9,12 +9,13 @@
 
 use allocation::Shared as AllocationShared;
 use log_control::{LogControlRuntime, SinkRegistration};
+use ng_gateway_error::control::WritePointErrorKind;
 use ng_gateway_native::plugin_identity::resident::NativeImageRegistry;
 use oneshot::Sender;
 use serde_json::Value;
 pub mod persistence;
 
-mod forwarding;
+pub(crate) mod forwarding;
 
 use self::persistence::GatewayPersistence;
 use crate::{
@@ -23,9 +24,7 @@ use crate::{
     capability::CapabilityOwner,
     collector::NGCollector,
     commissioning::{CommissioningContext, CommissioningService},
-    configuration::{
-        ChannelOperationGates, ConfigurationCoordinator, ConfigurationCoordinatorParams,
-    },
+    configuration::{ConfigurationCoordinator, ConfigurationCoordinatorParams},
     control::ControlCoordinator,
     control_runtime::{ControlPersistence, ControlRuntime},
     engineering::service::EngineeringService,
@@ -63,7 +62,11 @@ use ng_gateway_domain::{
     domain::{
         app::{ChangeAppStatus, NewApp, UpdateApp},
         app_sub::{AppSubUpdate, NewAppSub},
-        control::{ControlAuthority, ControlCapacity, ControlOperation, ControlRouteBinding},
+        configuration::{ActivateRequest, ActivationRecovery},
+        control::{
+            target::ResolvedControlTarget, BrokerDelivery, ControlAuthority, ControlCapacity,
+            ControlOperation, ControlRouteBinding,
+        },
         control_request::{
             CancelControlRequest, ControlCaller, ControlOperationDetails, ControlRequest,
             ControlServiceStatus, ControlValue, CreateControlAuthority, ProposeControlRoute,
@@ -148,6 +151,7 @@ use ng_gateway_domain::{
         core::GatewayState,
     },
     error::{
+        auth::AuthError,
         init::InitContextError,
         lifecycle::{GatewayShutdownFailure, ShutdownComponent, ShutdownStageFailure},
         NGError, NGResult,
@@ -177,7 +181,9 @@ use ng_gateway_domain::{
 };
 use ng_gateway_models::{
     artifact_platform::{BinaryArch, BinaryOsType},
+    broker::{IngressReceipt, Refusal},
     control::binding::PhysicalAuthorityId,
+    identity::{BusinessKey, DeviceId, OperationId},
     lifecycle::{BusinessReadiness, DeliveryDrain, ForwardingWatermark, StartupStage, TaskRole},
 };
 use ng_gateway_repository::{
@@ -448,6 +454,65 @@ pub struct NGGateway {
     shutdown_token: CancellationToken,
 }
 
+/// The response slot and journal receipt have different lifetimes. Dispatching
+/// an OPC UA write always retains its final service response independently.
+struct IngressAcknowledgement {
+    key: Option<BusinessKey>,
+    delivery: Option<Arc<BrokerDelivery>>,
+    waiter: Option<Sender<IngressReceipt>>,
+}
+
+impl IngressAcknowledgement {
+    fn complete(self, outcome: IngressReceipt) {
+        if let Some(waiter) = self.waiter {
+            let _observer = waiter.send(outcome);
+        }
+    }
+
+    async fn refuse(self, coordinator: &ControlCoordinator, reason: Refusal) {
+        let result = match &self.delivery {
+            Some(delivery) => {
+                coordinator
+                    .reject_delivery(delivery, reason, self.key.as_ref())
+                    .await
+            }
+            None => IngressReceipt::Unavailable,
+        };
+        self.complete(result);
+    }
+
+    async fn registered(
+        self,
+        coordinator: &ControlCoordinator,
+        result: &NGResult<ControlOperation>,
+    ) {
+        match result {
+            Ok(operation) => self.complete(IngressReceipt::Registered(operation.operation_id)),
+            Err(NGError::BrokerRefused(reason)) => self.refuse(coordinator, *reason).await,
+            Err(NGError::Authentication(AuthError::Forbidden)) => {
+                self.refuse(coordinator, Refusal::PermissionDenied).await
+            }
+            Err(
+                NGError::ControlTargetRejected(_)
+                | NGError::WireWriteValue(_)
+                | NGError::PointWriteRejected {
+                    kind:
+                        WritePointErrorKind::TypeMismatch
+                        | WritePointErrorKind::InvalidRequest
+                        | WritePointErrorKind::OutOfRange,
+                    ..
+                },
+            ) => self.refuse(coordinator, Refusal::InvalidControl).await,
+            Err(
+                NGError::ServiceUnavailable
+                | NGError::ResourceExhausted(_)
+                | NGError::DataAdmission,
+            ) => self.complete(IngressReceipt::Unavailable),
+            Err(_) => self.complete(IngressReceipt::Unknown),
+        }
+    }
+}
+
 struct NorthwardEventHandler {
     northward_manager: Arc<NGNorthwardManager>,
     control: Arc<ControlRuntime>,
@@ -495,7 +560,8 @@ impl NGGateway {
             stage: "gateway preparation",
             cause: Box::new(cause),
         })?;
-        let engineering = EngineeringService::new(
+        let engineering = EngineeringService::prepare(
+            startup,
             settings.general.engineering.clone(),
             persistence.engineering_assets,
             persistence.engineering_capture,
@@ -719,7 +785,6 @@ impl NGGateway {
             CancellationToken::new(),
             host_runtime.clone(),
         ));
-        let channel_gates = Arc::new(ChannelOperationGates::default());
         let configuration = ConfigurationCoordinator::new(ConfigurationCoordinatorParams {
             activation_store: persistence.channel_activation,
             restoration: persistence.channel_restoration,
@@ -730,7 +795,6 @@ impl NGGateway {
             collector: Arc::clone(&collector),
             capabilities: Some(Arc::clone(&capabilities)),
             bus: Arc::clone(&southward_data_bus),
-            gates: Arc::clone(&channel_gates),
             settings: Arc::clone(&southward_cfg),
             engineering: Some(Arc::clone(&engineering)),
             publication_limits: (&settings.general.engineering).into(),
@@ -754,7 +818,6 @@ impl NGGateway {
             },
             Arc::clone(&southward_manager),
             Arc::clone(&northward_manager),
-            Arc::clone(&channel_gates),
         );
         let shutdown_token = CancellationToken::new();
         let app_configuration = AppConfigurationOwner::new(
@@ -1853,7 +1916,7 @@ impl ControlOperations for NGGateway {
 
     async fn control_operation(
         &self,
-        input: RequestInput<Uuid>,
+        input: RequestInput<OperationId>,
     ) -> RequestInput<NGResult<Option<ControlOperationDetails>>> {
         let retention = input.context().into_parts().retention;
         input
@@ -1867,7 +1930,7 @@ impl ControlOperations for NGGateway {
 
     async fn cancel_control_operation(
         &self,
-        id: Uuid,
+        id: OperationId,
         request: RequestInput<CancelControlRequest>,
         principal: AuthenticatedPrincipal,
     ) -> RequestInput<NGResult<ControlOperation>> {
@@ -1876,7 +1939,7 @@ impl ControlOperations for NGGateway {
 
     async fn find_control_operation(
         &self,
-        input: RequestInput<(String, String)>,
+        input: RequestInput<(String, BusinessKey)>,
     ) -> RequestInput<NGResult<Option<ControlOperationDetails>>> {
         let retention = input.context().into_parts().retention;
         input
@@ -1897,7 +1960,7 @@ impl ControlOperations for NGGateway {
 
     async fn reconcile_control(
         &self,
-        id: Uuid,
+        id: OperationId,
         request: RequestInput<ReconcileControlRequest>,
         principal: AuthenticatedPrincipal,
     ) -> RequestInput<NGResult<ControlOperation>> {
@@ -1936,7 +1999,7 @@ impl ControlOperations for NGGateway {
 
     async fn propose_control_route(
         &self,
-        id: i32,
+        id: DeviceId,
         request: RequestInput<ProposeControlRoute>,
         principal: AuthenticatedPrincipal,
     ) -> RequestInput<NGResult<ControlRouteBinding>> {
@@ -1945,7 +2008,7 @@ impl ControlOperations for NGGateway {
 
     async fn verify_control_route(
         &self,
-        id: i32,
+        id: DeviceId,
         request: RequestInput<VerifyControlAuthority>,
         principal: AuthenticatedPrincipal,
     ) -> RequestInput<NGResult<ControlRouteBinding>> {
@@ -2430,10 +2493,14 @@ impl MetricsSource for NGGateway {
 
 #[async_trait]
 impl ChannelRuntimeCmd for NGGateway {
-    async fn activate_channel(&self, channel_id: i32, expected_revision: u64) -> NGResult<()> {
-        self.configuration
-            .reactivate(channel_id, expected_revision)
-            .await
+    async fn activate_channel(&self, channel_id: i32, request: ActivateRequest) -> NGResult<()> {
+        let revision = u64::from(request.expected_revision);
+        match request.recovery {
+            ActivationRecovery::Confirm => self.configuration.confirm(channel_id, revision).await,
+            ActivationRecovery::Reconnect => {
+                self.configuration.reactivate(channel_id, revision).await
+            }
+        }
     }
 }
 
@@ -2718,8 +2785,45 @@ impl NGGateway {
         }
         // Declare the guard first so cancellation retires payload and receipt before admission.
         let _admission = envelope.admission;
-        let event = envelope.event;
-        let control_receipt = envelope.control_receipt;
+        let delivery = if let Some(record) = envelope.input.broker {
+            let (Ok(app), Ok(revision)) = (
+                app_id.try_into(),
+                source.configuration_revision().try_into(),
+            ) else {
+                return;
+            };
+            let issued_at = match &envelope.input.event {
+                Ok(NorthwardEvent::CommandReceived(command)) => command.timestamp,
+                Ok(NorthwardEvent::WritePoint(request)) => Some(request.timestamp),
+                _ => None,
+            };
+            Some(Arc::new(BrokerDelivery {
+                app,
+                revision,
+                record,
+                issued_at,
+                limits: control.coordinator.broker_limits(),
+            }))
+        } else {
+            None
+        };
+        let key = delivery.as_ref().and_then(|_| match &envelope.input.event {
+            Ok(NorthwardEvent::CommandReceived(command)) => command.idempotency_key.clone(),
+            Ok(NorthwardEvent::WritePoint(request)) => Some(request.idempotency_key.clone()),
+            _ => None,
+        });
+        let control_receipt = IngressAcknowledgement {
+            key,
+            delivery,
+            waiter: envelope.control_receipt,
+        };
+        let event = match envelope.input.event {
+            Ok(event) => event,
+            Err(reason) => {
+                control_receipt.refuse(&control.coordinator, reason).await;
+                return;
+            }
+        };
         let received_at = envelope.received_at;
         match event {
             NorthwardEvent::CommandReceived(cmd) => {
@@ -2802,7 +2906,7 @@ impl NGGateway {
         source: &Arc<AppActor>,
         handler: &NorthwardEventHandler,
         received_at: Instant,
-        control_receipt: Option<Sender<Uuid>>,
+        control_receipt: IngressAcknowledgement,
     ) {
         let control = &handler.control;
         let original = &control.coordinator.original;
@@ -2827,6 +2931,7 @@ impl NGGateway {
             return;
         }
         let caller = ControlCaller {
+            broker: control_receipt.delivery.as_ref().map(Arc::clone),
             user: None,
             principal: format!("app:{}", source.app_id()),
             scope: "control".into(),
@@ -2836,13 +2941,21 @@ impl NGGateway {
             expected_target: Default::default(),
             received_at,
         };
-        let result = match control.coordinator.timeout(req.timeout_ms) {
-            Ok(timeout) => {
+        let result = match control
+            .coordinator
+            .timeout(req.timeout_ms)
+            .and_then(|timeout| {
+                req.point_id
+                    .try_into()
+                    .map(|id| (timeout, id))
+                    .map_err(|_| NGError::ConfigurationError("invalid point identity".into()))
+            }) {
+            Ok((timeout, point_id)) => {
                 let deadline = received_at + timeout;
                 control
                     .submit_from_app(
                         ControlRequest::PointWrite {
-                            point_id: req.point_id,
+                            point_id,
                             value: ControlValue::Typed(req.value),
                         },
                         caller,
@@ -2851,10 +2964,10 @@ impl NGGateway {
                     )
                     .await
                     .then(|result| async {
+                        control_receipt
+                            .registered(&control.coordinator, &result)
+                            .await;
                         let operation = result?;
-                        if let Some(receipt) = control_receipt {
-                            let _ = receipt.send(operation.operation_id);
-                        }
                         control
                             .coordinator
                             .wait(operation.operation_id, deadline, &receiving)
@@ -2873,7 +2986,12 @@ impl NGGateway {
                     })
                     .await
             }
-            Err(error) => BackingOwner::new(Err(error), receiving.clone()),
+            Err(error) => {
+                control_receipt
+                    .refuse(&control.coordinator, Refusal::InvalidControl)
+                    .await;
+                BackingOwner::new(Err(error), receiving.clone())
+            }
         };
         let output_receiving = match source.retain_control_reply(receiving.clone()) {
             Ok(receiving) => receiving,
@@ -2892,23 +3010,25 @@ impl NGGateway {
                     let target = WritePointResponseTarget {
                         request_id: req.request_id,
                         point_id: req.point_id,
-                        device_id: operation.device_id,
+                        device_id: operation.device_id.into(),
                         device_name: Self::control_response_label(
-                            operation
-                                .target_snapshot
-                                .get("deviceName")
-                                .and_then(Value::as_str)
-                                .unwrap_or(""),
+                            &operation.target_snapshot.resolution.device_name,
                             &receiving,
                         )?,
-                        point_key: Self::control_response_label(
-                            operation
-                                .target_snapshot
-                                .get("pointKey")
-                                .and_then(Value::as_str)
-                                .unwrap_or(""),
-                            &receiving,
-                        )?,
+                        point_key: match &operation.target_snapshot.resolution.target {
+                            ResolvedControlTarget::Point {
+                                point_id,
+                                point_key,
+                                ..
+                            } if i32::from(*point_id) == req.point_id => {
+                                Self::control_response_label(point_key, &receiving)?
+                            }
+                            _ => {
+                                return Err(NGError::InvalidStateError(
+                                    "registered target differs from the original point".into(),
+                                ))
+                            }
+                        },
                     };
                     WritePointResponse::operation(
                         target,
@@ -3051,14 +3171,18 @@ impl NGGateway {
         source: &Arc<AppActor>,
         received_at: Instant,
         receiving: NgGatewayRuntimeAllocationShared<DataLease>,
-        control_receipt: Option<Sender<Uuid>>,
+        control_receipt: IngressAcknowledgement,
     ) -> BackingOwner<NGResult<ClientRpcResponse>, NgGatewayRuntimeAllocationShared<DataLease>>
     {
-        let Some(idempotency_key) = cmd.idempotency_key else {
+        let Some(idempotency_key) = cmd.idempotency_key.take() else {
+            control_receipt
+                .refuse(&control.coordinator, Refusal::MissingBusinessKey)
+                .await;
             return BackingOwner::new(Ok(ClientRpcResponse::error(cmd.correlation_id,cmd.target_type,cmd.device_id.unwrap_or_default(),cmd.device_name,
                 "A stable business idempotencyKey is required for device controls; correlation identifiers are not execution identities".into())), receiving);
         };
         let caller = ControlCaller {
+            broker: control_receipt.delivery.as_ref().map(Arc::clone),
             user: None,
             principal: format!("app:{}", source.app_id()),
             scope: "control".into(),
@@ -3068,8 +3192,26 @@ impl NGGateway {
             expected_target: Default::default(),
             received_at,
         };
+        let Ok(device_id) = cmd.device_id.map(TryInto::try_into).transpose() else {
+            control_receipt
+                .refuse(&control.coordinator, Refusal::InvalidControl)
+                .await;
+            return BackingOwner::new(
+                Ok(ClientRpcResponse::error(
+                    cmd.correlation_id,
+                    cmd.target_type,
+                    cmd.device_id.unwrap_or_default(),
+                    cmd.device_name,
+                    "Invalid device identity".into(),
+                )),
+                receiving,
+            );
+        };
         let request = if cmd.key == POINT_WRITE_RPC_METHOD {
             let Some(device_name) = cmd.device_name.clone() else {
+                control_receipt
+                    .refuse(&control.coordinator, Refusal::InvalidControl)
+                    .await;
                 return BackingOwner::new(
                     Ok(ClientRpcResponse::error(
                         cmd.correlation_id,
@@ -3085,6 +3227,9 @@ impl NGGateway {
                 match serde_json::from_value(cmd.params.take().unwrap_or_default()) {
                     Ok(point) => point,
                     Err(error) => {
+                        control_receipt
+                            .refuse(&control.coordinator, Refusal::InvalidControl)
+                            .await;
                         return BackingOwner::new(
                             Ok(ClientRpcResponse::error(
                                 cmd.correlation_id,
@@ -3104,6 +3249,9 @@ impl NGGateway {
                     Value::Bool(_) | Value::Number(_) | Value::String(_)
                 )
             {
+                control_receipt
+                    .refuse(&control.coordinator, Refusal::InvalidControl)
+                    .await;
                 return BackingOwner::new(
                     Ok(ClientRpcResponse::error(
                         cmd.correlation_id,
@@ -3116,51 +3264,49 @@ impl NGGateway {
                 );
             }
             ControlRequest::DevicePointWrite {
-                device_id: cmd.device_id,
+                device_id,
                 device_name,
                 point_key: point.point_key,
                 value: ControlValue::Json(point.value),
             }
         } else {
             ControlRequest::DeviceAction {
-                device_id: cmd.device_id,
+                device_id,
                 device_name: cmd.device_name.clone(),
                 command: cmd.key,
                 params: cmd.params,
             }
         };
         let formatting = receiving.clone();
-        control
+        let admitted = control
             .submit_from_app(request, caller, Arc::clone(source), receiving)
-            .await
-            .map(|result| {
-                Ok(match result {
-                    Ok(operation) => {
-                        if let Some(receipt) = control_receipt {
-                            let _ = receipt.send(operation.operation_id);
-                        }
-                        ClientRpcResponse::success(
-                            cmd.correlation_id,
-                            cmd.target_type,
-                            operation.device_id,
-                            cmd.device_name,
-                            serde_json::json!({
-                                "operationId": operation.operation_id,
-                                "state": operation.state,
-                            }),
-                        )
-                    }
-                    Err(error) => ClientRpcResponse::error(
-                        cmd.correlation_id,
-                        cmd.target_type,
-                        cmd.device_id.unwrap_or_default(),
-                        cmd.device_name,
-                        formatting
-                            .format(format_args!("{error}"))
-                            .map_err(|_| NGError::DataAdmission)?,
-                    ),
-                })
+            .await;
+        control_receipt
+            .registered(&control.coordinator, &admitted)
+            .await;
+        admitted.map(|result| {
+            Ok(match result {
+                Ok(operation) => ClientRpcResponse::success(
+                    cmd.correlation_id,
+                    cmd.target_type,
+                    operation.device_id.into(),
+                    cmd.device_name,
+                    serde_json::json!({
+                        "operationId": operation.operation_id,
+                        "state": operation.state,
+                    }),
+                ),
+                Err(error) => ClientRpcResponse::error(
+                    cmd.correlation_id,
+                    cmd.target_type,
+                    cmd.device_id.unwrap_or_default(),
+                    cmd.device_name,
+                    formatting
+                        .format(format_args!("{error}"))
+                        .map_err(|_| NGError::DataAdmission)?,
+                ),
             })
+        })
     }
 
     async fn is_running(&self) -> bool {

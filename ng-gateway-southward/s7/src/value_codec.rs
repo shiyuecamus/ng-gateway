@@ -133,68 +133,47 @@ impl S7Codec {
 
     /// Prepare a fixed-size logical scalar without allocating a variable representation.
     fn scalar(value: &Value, logical_dt: DataType, t: &Transform) -> Option<NGValue> {
-        match value {
-            Value::Bit(b) => ValueCodec::coerce_bool_to_value(*b, logical_dt, t),
-            Value::Byte(v) => ValueCodec::coerce_f64_to_value(*v as f64, logical_dt, t),
-            Value::Word(v) => ValueCodec::coerce_f64_to_value(*v as f64, logical_dt, t),
-            Value::Int(v) => ValueCodec::coerce_f64_to_value(*v as f64, logical_dt, t),
-            Value::DWord(v) => ValueCodec::coerce_f64_to_value(*v as f64, logical_dt, t),
-            Value::DInt(v) => ValueCodec::coerce_f64_to_value(*v as f64, logical_dt, t),
-            Value::Real(v) => ValueCodec::coerce_f64_to_value(*v as f64, logical_dt, t),
-            Value::Counter(v) => ValueCodec::coerce_f64_to_value(*v as f64, logical_dt, t),
-            Value::Char(c) => match logical_dt {
-                DataType::Boolean => Some(NGValue::Boolean(*c != '\0')),
-                _ => ValueCodec::coerce_f64_to_value(((*c as u32).min(0xFF)) as f64, logical_dt, t),
-            },
-            Value::String(s) | Value::WString(s) => match logical_dt {
-                DataType::Timestamp => DateTime::parse_from_rfc3339(s.as_str())
-                    .ok()
-                    .map(|dt| NGValue::Timestamp(dt.timestamp_millis())),
-                _ => s
-                    .trim()
-                    .parse::<f64>()
-                    .ok()
-                    .and_then(|n| ValueCodec::coerce_f64_to_value(n, logical_dt, t)),
-            },
-            Value::Date(d) => match logical_dt {
-                DataType::Timestamp => ValueCodec::date_to_epoch_ms(*d).map(NGValue::Timestamp),
-                _ => None,
-            },
-            Value::DateTime(ndt) | Value::DateTimeLong(ndt) => match logical_dt {
-                DataType::Timestamp => {
-                    Some(NGValue::Timestamp(ValueCodec::datetime_to_epoch_ms(*ndt)))
+        let raw = match value {
+            Value::Bit(b) => NGValue::Boolean(*b),
+            Value::Byte(v) => NGValue::UInt8(*v),
+            Value::Word(v) => NGValue::UInt16(*v),
+            Value::Int(v) => NGValue::Int16(*v),
+            Value::DWord(v) => NGValue::UInt32(*v),
+            Value::DInt(v) | Value::Counter(v) => NGValue::Int32(*v),
+            Value::Real(v) => NGValue::Float32(*v),
+            Value::Char(c) => NGValue::UInt8(u8::try_from(*c).ok()?),
+            Value::String(s) | Value::WString(s) => {
+                if logical_dt == DataType::Timestamp {
+                    return DateTime::parse_from_rfc3339(s)
+                        .ok()
+                        .map(|dt| NGValue::Timestamp(dt.timestamp_millis()));
                 }
-                DataType::UInt64 => {
-                    let ms = ValueCodec::datetime_to_epoch_ms(*ndt);
-                    if ms >= 0 {
-                        Some(NGValue::UInt64(ms as u64))
-                    } else {
-                        None
-                    }
+                let text = s.trim();
+                if let Ok(integer) = text.parse::<i64>() {
+                    NGValue::Int64(integer)
+                } else if let Ok(integer) = text.parse::<u64>() {
+                    NGValue::UInt64(integer)
+                } else if logical_dt.is_integer() {
+                    NGValue::Int128(text.parse().ok()?)
+                } else {
+                    NGValue::Float64(text.parse().ok()?)
                 }
-                DataType::Int64 => Some(NGValue::Int64(ValueCodec::datetime_to_epoch_ms(*ndt))),
-                _ => {
-                    let ms = ValueCodec::datetime_to_epoch_ms(*ndt);
-                    ValueCodec::coerce_f64_to_value(ms as f64, logical_dt, t)
-                }
-            },
-            Value::TimeOfDay(tod) => match logical_dt {
-                DataType::Timestamp => Some(NGValue::Timestamp(
-                    ValueCodec::time_of_day_to_ms(*tod) as i64,
-                )),
-                _ => {
-                    let ms = ValueCodec::time_of_day_to_ms(*tod) as f64;
-                    ValueCodec::coerce_f64_to_value(ms, logical_dt, t)
-                }
-            },
-            Value::Time(dur) | Value::S5Time(dur) | Value::Timer(dur) => match logical_dt {
-                DataType::Timestamp => Some(NGValue::Timestamp(dur.num_milliseconds())),
-                _ => {
-                    let ms = dur.num_milliseconds() as f64;
-                    ValueCodec::coerce_f64_to_value(ms, logical_dt, t)
-                }
-            },
-        }
+            }
+            Value::Date(d) => {
+                return (logical_dt == DataType::Timestamp)
+                    .then(|| ValueCodec::date_to_epoch_ms(*d))
+                    .flatten()
+                    .map(NGValue::Timestamp)
+            }
+            Value::DateTime(ndt) | Value::DateTimeLong(ndt) => {
+                NGValue::Int64(ValueCodec::datetime_to_epoch_ms(*ndt))
+            }
+            Value::TimeOfDay(tod) => NGValue::UInt64(ValueCodec::time_of_day_to_ms(*tod)),
+            Value::Time(dur) | Value::S5Time(dur) | Value::Timer(dur) => {
+                NGValue::Int64(dur.num_milliseconds())
+            }
+        };
+        ValueCodec::project_scalar(&raw, logical_dt, t)
     }
 
     /// Convert a strongly-typed `NGValue` into an S7 typed value according to `ScalarType`.

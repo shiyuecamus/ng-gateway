@@ -2,15 +2,19 @@
 use super::super::*;
 use ::chrono::DateTime;
 use ng_gateway_domain::{domain::control::ControlOperationEvent, settings::Sqlite};
-use ng_gateway_models::control::binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId};
+use ng_gateway_models::{
+    control::binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId},
+    identity::OperationId,
+};
 use ng_gateway_repository::installation::SqliteRepository;
 use ng_gateway_sdk::sdk;
-use ng_gateway_test_support::sqlite::InstalledSqlite;
+use ng_gateway_test_support::sqlite::{self, InstalledSqlite};
 use sea_orm::{sqlx, DatabaseConnection};
 use std::{
     error::Error,
     io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
 };
+use uuid::Uuid;
 
 pub(super) type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 const COLUMNS: &[&str] = &[
@@ -55,7 +59,7 @@ pub(super) struct Fixture {
     pub(super) db: DatabaseConnection,
     pub(super) coordinator: Arc<ControlCoordinator>,
     pub(super) original: ByteBudget,
-    pub(super) id: Uuid,
+    pub(super) id: OperationId,
     seed: ControlOperation,
     rows: ByteBudget,
     installation: SqliteRepository,
@@ -97,30 +101,34 @@ impl Fixture {
         assert!(rows.used_bytes() > baseline);
         drop(probe);
         assert_eq!(rows.used_bytes(), baseline);
-        let id = Uuid::from_u128(153);
+        let id = OperationId::try_from(Uuid::from_u128(153))?;
         let authority = PhysicalAuthorityId::try_from(Uuid::from_u128(1))?;
         let created: DateTime<Utc> = "2026-10-30T00:00:00+00:00".parse()?;
         let deadline: DateTime<Utc> = "2030-01-01T00:00:00+00:00".parse()?;
         let operation = ControlOperation {
             operation_id: id,
-            principal: "fixture:read-only".into(),
+            principal: "app:11".into(),
             scope: "control".into(),
-            idempotency_key: "inert-read153".into(),
-            client_request: serde_json::json!({"array": vec![Value::Null; 128]}),
-            fingerprint: "a".repeat(64),
+            idempotency_key: "inert-read153".parse().expect("fixture key"),
+            client_request: sqlite::intent(&serde_json::json!({"array": vec![Value::Null; 128]})),
+            fingerprint: [0xaa; 32].into(),
             completion_fingerprint: None,
             cancellation: None,
-            target_snapshot: serde_json::json!({"payload": "payload".repeat(1024), "fixture": true}),
-            channel_id: 1,
-            device_id: 2,
-            authority_binding_revision: 1,
+            target_snapshot: sqlite::registered_target("app:11", &"payload".repeat(1024)),
+            channel_id: 1i32.try_into().expect("valid fixture channel_id"),
+            device_id: 2i32.try_into().expect("valid fixture device_id"),
+            authority_binding_revision: 1u64
+                .try_into()
+                .expect("valid fixture authority_binding_revision"),
             binding: ControlBinding {
                 authority_id: authority,
                 footprints: vec![ControlFootprint::WholeAuthority],
                 requires_termination: false,
                 requires_release: false,
             },
-            configuration_revision: 1,
+            configuration_revision: 1u64
+                .try_into()
+                .expect("valid fixture configuration_revision"),
             deadline,
             state: ControlOperationState::Registered,
             phase: None,
@@ -146,9 +154,9 @@ impl Fixture {
         sqlx::query("INSERT INTO control_authority(authority_id,label,state,revision,created_at,updated_at) VALUES(?,'Inert read153 fixture','unverified',1,?,?)")
             .bind(authority.to_string()).bind(created.to_rfc3339()).bind(created.to_rfc3339())
             .execute(&mut *transaction).await?;
-        sqlx::query("INSERT INTO control_operation(operation_id,principal,scope,idempotency_key,client_request,fingerprint,target_snapshot,channel_id,device_id,authority_id,authority_binding_revision,binding_json,max_footprints,max_binding_bytes,configuration_revision,requires_termination,requires_release,deadline,state,phase,phase_mask,event_count,max_events,max_event_bytes,max_json_depth,max_json_nodes,max_request_bytes,retained_bytes,remaining_bytes,created_at,updated_at) VALUES(?,?,?,?,?,?,?,1,2,?,1,?,64,16384,1,0,0,?,'registered',NULL,0,0,32,4096,32,8192,65536,?,131072,?,?)")
-            .bind(id.to_string()).bind(&operation.principal).bind(&operation.scope).bind(&operation.idempotency_key)
-            .bind(serde_json::to_string(&operation.client_request)?).bind(&operation.fingerprint)
+        sqlx::query("INSERT INTO control_operation(operation_id,principal,scope,idempotency_key,client_request,fingerprint,target_snapshot,credential_generation,channel_id,device_id,authority_id,authority_binding_revision,binding_json,max_footprints,max_binding_bytes,configuration_revision,requires_termination,requires_release,deadline,state,phase,phase_mask,event_count,max_events,max_event_bytes,max_json_depth,max_json_nodes,max_request_bytes,retained_bytes,remaining_bytes,created_at,updated_at) VALUES(?,?,?,?,?,?,?,NULL,1,2,?,1,?,64,16384,1,0,0,?,'registered',NULL,0,0,32,4096,32,8192,65536,?,131072,?,?)")
+            .bind(id.to_string()).bind(&operation.principal).bind(&operation.scope).bind(operation.idempotency_key.as_ref())
+            .bind(serde_json::to_string(&operation.client_request)?).bind(operation.fingerprint.to_string())
             .bind(serde_json::to_string(&operation.target_snapshot)?).bind(authority.to_string())
             .bind(serde_json::to_string(&operation.binding)?).bind(deadline.to_rfc3339()).bind(retained)
             .bind(created.to_rfc3339()).bind(created.to_rfc3339()).execute(&mut *transaction).await?;
@@ -172,7 +180,7 @@ impl Fixture {
                 previous_state,
                 state,
                 phase: None,
-                actor: Some("fixture:read-only".into()),
+                actor: Some("app:11".into()),
                 reason: "Offline terminal metadata; no registration or dispatch API".into(),
                 evidence: Some(serde_json::json!({"fixture": true})),
                 recorded_at: created,

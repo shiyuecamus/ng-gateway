@@ -1,6 +1,7 @@
 //! Pure ClientIntent serialization/receiving; no database, authentication or control execution.
-use super::*;
+use super::{tests::bounded_json, *};
 use ng_gateway_domain::domain::control_request::ControlTargetExpectation;
+use serde_json::{json, Value};
 use std::{error::Error, io::Result as StdResult};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
@@ -22,12 +23,13 @@ impl Receiving {
 
 fn caller(revision: Option<u64>) -> ControlCaller {
     ControlCaller {
+        broker: None,
         user: None,
         principal: "app:1".into(),
         scope: "control".into(),
-        idempotency_key: "fixture".into(),
+        idempotency_key: "fixture".parse().expect("fixture key"),
         timeout_ms: Some(5000),
-        expected_configuration_revision: revision,
+        expected_configuration_revision: revision.map(|v| v.try_into().expect("fixture revision")),
         expected_target: ControlTargetExpectation::default(),
         received_at: Instant::now(),
     }
@@ -40,9 +42,7 @@ fn original(request: &ControlRequest, caller: &ControlCaller, maximum: u64) -> N
             request,
             expected_target: &caller.expected_target,
             timeout_ms: caller.timeout_ms,
-            expected_configuration_revision: caller
-                .expected_configuration_revision
-                .map(|revision| revision.to_string()),
+            expected_configuration_revision: caller.expected_configuration_revision,
         },
         maximum,
     )
@@ -72,7 +72,7 @@ fn same_error(expected: NGError, actual: NGError) -> TestResult {
 fn received_client_intents_match_native_variants_decimal_null_and_f32() -> TestResult {
     let requests = [
         ControlRequest::PointWrite {
-            point_id: 33,
+            point_id: 33.try_into()?,
             value: ControlValue::Typed(NGValue::Float32(0.1)),
         },
         ControlRequest::DevicePointWrite {
@@ -82,32 +82,33 @@ fn received_client_intents_match_native_variants_decimal_null_and_f32() -> TestR
             value: ControlValue::Json(json!(u64::MAX)),
         },
         ControlRequest::Action {
-            action_id: 7,
+            action_id: 7.try_into()?,
             params: json!({"array":[null,true,{},[]],"text":"\0中文","wide":u64::MAX}),
         },
         ControlRequest::DeviceAction {
-            device_id: Some(2),
+            device_id: Some(2.try_into()?),
             device_name: None,
             command: "set".into(),
             params: None,
         },
     ];
     for request in &requests {
-        for revision in [None, Some(u64::MAX)] {
+        for revision in [None, Some(i64::MAX as u64)] {
             let receiving = Receiving::new()?;
             let caller = caller(revision);
             let baseline = receiving.original.used_bytes();
             let expected = original(request, &caller, 65536)?;
             let value = ClientIntent::receive(request, &caller, 65536, &receiving.credit)?;
-            assert_eq!(*value, expected);
+            let decoded: Value = serde_json::from_str(value.text())?;
+            assert_eq!(decoded, expected);
             assert_eq!(
-                value["expectedConfigurationRevision"],
+                decoded["expectedConfigurationRevision"],
                 revision
                     .map(|number| json!(number.to_string()))
                     .unwrap_or(Value::Null)
             );
             assert_eq!(
-                value["expectedTarget"],
+                decoded["expectedTarget"],
                 json!({"channelId":null,"deviceId":null})
             );
             if let ControlRequest::PointWrite {
@@ -115,7 +116,7 @@ fn received_client_intents_match_native_variants_decimal_null_and_f32() -> TestR
                 ..
             } = request
             {
-                let received_number = &value["request"]["value"]["value"];
+                let received_number = &decoded["request"]["value"]["value"];
                 assert_eq!(received_number, &json!(0.1_f64));
                 assert_ne!(
                     received_number,
@@ -147,18 +148,19 @@ fn received_wide_and_binary_values_keep_native_encoding_without_full_binary_copy
     for (input, expected_text) in values {
         let receiving = Receiving::new()?;
         let request = ControlRequest::PointWrite {
-            point_id: 33,
+            point_id: 33.try_into()?,
             value: ControlValue::Typed(input),
         };
         let caller = caller(None);
         let value = ClientIntent::receive(&request, &caller, 65536, &receiving.credit)?;
-        assert_eq!(*value, original(&request, &caller, 65536)?);
-        assert_eq!(value["request"]["value"]["encoding"], "typed");
-        assert_eq!(value["request"]["value"]["value"], expected_text);
+        let decoded: Value = serde_json::from_str(value.text())?;
+        assert_eq!(decoded, original(&request, &caller, 65536)?);
+        assert_eq!(decoded["request"]["value"]["encoding"], "typed");
+        assert_eq!(decoded["request"]["value"]["value"], expected_text);
     }
     let receiving = Receiving::new()?;
     let request = ControlRequest::PointWrite {
-        point_id: 33,
+        point_id: 33.try_into()?,
         value: ControlValue::Typed(NGValue::Binary(vec![0xab; 1024 * 1024].into())),
     };
     let caller = caller(None);
@@ -179,7 +181,7 @@ fn received_limit_first_nonfinite_and_parser_recursion_keep_original_errors() ->
         let receiving = Receiving::new()?;
         let caller = caller(None);
         let request = ControlRequest::PointWrite {
-            point_id: 33,
+            point_id: 33.try_into()?,
             value: ControlValue::Typed(NGValue::Float64(f64::NAN)),
         };
         let expected = original(&request, &caller, maximum)
@@ -201,7 +203,7 @@ fn received_limit_first_nonfinite_and_parser_recursion_keep_original_errors() ->
         params = Value::Array(vec![params]);
     }
     let request = ControlRequest::Action {
-        action_id: 7,
+        action_id: 7.try_into()?,
         params,
     };
     let receiving = Receiving::new()?;
@@ -212,8 +214,8 @@ fn received_limit_first_nonfinite_and_parser_recursion_keep_original_errors() ->
     let actual = ClientIntent::receive(&request, &caller, 65536, &receiving.credit)
         .err()
         .ok_or("received parser depth was not enforced")?;
-    assert!(matches!(&actual, NGError::Json(_)));
-    same_error(expected, actual)?;
+    assert!(matches!(expected, NGError::Json(_)));
+    assert!(matches!(&actual, NGError::ResourceExhausted(reason) if reason=="Control JSON depth"));
     assert!(receiving.credit.bytes() > 0);
     Ok(())
 }
@@ -225,10 +227,10 @@ fn received_value_refuses_recovers_and_transfers_once_without_temporary_accumula
     let receiving = Receiving::new()?;
     let baseline = receiving.original.used_bytes();
     let request = ControlRequest::Action {
-        action_id: 7,
+        action_id: 7.try_into()?,
         params: json!({"payload":"界".repeat(1024)}),
     };
-    let caller = caller(Some(u64::MAX));
+    let caller = caller(Some(i64::MAX as u64));
     let pressure = receiving
         .original
         .reserve(receiving.original.limit() - baseline)
@@ -265,7 +267,9 @@ fn received_value_refuses_recovers_and_transfers_once_without_temporary_accumula
     let last = receiving.credit.clone();
     drop(receiving);
     assert_eq!(
-        value["request"]["params"]["payload"].as_str().map(str::len),
+        serde_json::from_str::<Value>(value.text())?["request"]["params"]["payload"]
+            .as_str()
+            .map(str::len),
         Some(3 * 1024)
     );
     drop(value);
@@ -279,7 +283,7 @@ fn received_value_refuses_recovers_and_transfers_once_without_temporary_accumula
 #[test]
 fn received_writer_growth_refusal_and_exact_business_boundary_remain_distinct() -> TestResult {
     let request = ControlRequest::PointWrite {
-        point_id: 33,
+        point_id: 33.try_into()?,
         value: ControlValue::Json(json!(true)),
     };
     let caller = caller(None);
@@ -300,7 +304,7 @@ fn received_writer_growth_refusal_and_exact_business_boundary_remain_distinct() 
         );
         if maximum == expected_bytes.len() {
             assert_eq!(
-                *actual?,
+                serde_json::from_str::<Value>(actual?.text())?,
                 original(&request, &caller, u64::try_from(maximum)?)?
             );
         } else {
@@ -315,7 +319,7 @@ fn received_writer_growth_refusal_and_exact_business_boundary_remain_distinct() 
         .reserve(receiving.original.limit() - receiving.original.used_bytes())
         .ok_or("growth pressure")?;
     assert!(matches!(
-        writer.decode(ControlJson::Client(&intent), &receiving.credit, &mut output),
+        writer.encode(&intent, &receiving.credit, &mut output),
         Err(NGError::DataAdmission)
     ));
     assert_eq!(receiving.credit.bytes(), 0);
@@ -327,7 +331,7 @@ fn received_writer_growth_refusal_and_exact_business_boundary_remain_distinct() 
         .reserve(receiving.original.limit() - receiving.original.used_bytes() - message_bytes)
         .ok_or("business refusal pressure")?;
     let error = writer
-        .decode(ControlJson::Client(&intent), &receiving.credit, &mut output)
+        .encode(&intent, &receiving.credit, &mut output)
         .err()
         .ok_or("zero byte cap succeeded")?;
     assert!(

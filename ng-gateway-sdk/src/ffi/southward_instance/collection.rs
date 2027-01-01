@@ -147,9 +147,7 @@ impl PreparedCollection {
                 .try_push_with(|| (Arc::clone(device), Arc::from(&retained[..])))
                 .map_err(|_| NG_STATUS_RESOURCE_LIMIT)?;
         }
-        let mut specs = Vec::new();
-        specs
-            .try_reserve_exact(expected.len())
+        let mut specs = Buffer::try_with_capacity(budget, expected.len())
             .map_err(|_| NG_STATUS_RESOURCE_LIMIT)?;
         for spec in expected {
             if spec.reserved != [0; 3] {
@@ -166,23 +164,28 @@ impl PreparedCollection {
             // SAFETY: The same original host lends each exact length-delimited key.
             let raw_key = unsafe { view(spec.key.data, spec.key.len, budget.limit()) }?;
             let point_key = str::from_utf8(raw_key).map_err(|_| NG_STATUS_INVALID_BUFFER)?;
-            specs.push(CollectionPointSpec {
-                device_id: spec.device_id,
-                point_id: spec.point_id,
-                key,
-                scope,
-                point_key,
-                kind,
-            });
+            specs
+                .try_push_with(|| CollectionPointSpec {
+                    device_id: spec.device_id,
+                    point_id: spec.point_id,
+                    key,
+                    scope,
+                    point_key,
+                    kind,
+                })
+                .map_err(|_| NG_STATUS_RESOURCE_LIMIT)?;
         }
         let plan =
-            CollectionPlan::new(specs.into_iter(), budget.clone()).map_err(
+            CollectionPlan::new(specs.iter().copied(), budget.clone()).map_err(
                 |error| match error {
                     DriverError::ResourceExhausted { .. } => NG_STATUS_RESOURCE_LIMIT,
                     _ => NG_STATUS_CONFIGURATION,
                 },
             )?;
+        drop(specs);
         // Verify exact 1:1 correspondence between runtime items and host-expected points.
+        let mut seen = Buffer::try_new(budget, plan.points().len(), |_| false)
+            .map_err(|_| NG_STATUS_RESOURCE_LIMIT)?;
         let mut item_point_count = 0usize;
         for (device, points) in items.iter() {
             item_point_count = item_point_count
@@ -193,21 +196,27 @@ impl PreparedCollection {
                     return Err(NG_STATUS_CONFIGURATION);
                 };
                 let actual = &plan.points()[index];
-                if actual.device_id != device.id()
+                if seen[index]
+                    || actual.device_id != device.id()
+                    || actual.scope != point.snapshot_scope()
                     || actual.kind != point.r#type()
                     || actual.point_key.as_ref() != point.key()
                 {
                     return Err(NG_STATUS_CONFIGURATION);
                 }
+                seen[index] = true;
             }
         }
+        drop(seen);
         if item_point_count != plan.points().len() {
             return Err(NG_STATUS_CONFIGURATION);
         }
         let compiled = instance
             .driver
             .compile_collection_plan(
-                raw.ingress_generation.into(),
+                raw.ingress_generation
+                    .try_into()
+                    .map_err(|_| NG_STATUS_INVALID_BUFFER)?,
                 &items,
                 &plan,
                 cache_key,
@@ -331,8 +340,11 @@ pub unsafe extern "C" fn start(
             Ok(None) => return NG_STATUS_INVALID_BUFFER,
             Err(code) => return code,
         };
+        let Ok(generation) = request.identity.generation.try_into() else {
+            return NG_STATUS_INVALID_BUFFER;
+        };
         let identity = CollectionIdentity {
-            generation: request.identity.generation.into(),
+            generation,
             attempt: request.identity.attempt,
         };
         let Ok(storage) = Prepared::<CollectionOutcome>::new(&instance.pending) else {
@@ -377,7 +389,10 @@ pub unsafe extern "C" fn start(
                         return Reply::status(NG_STATUS_CANCELLED);
                     }
                     match outcome {
-                        Ok(outcome) => Reply::offered(OfferedObject::collection(storage, outcome)),
+                        Ok(outcome) if outcome.belongs_to(&context) => {
+                            Reply::offered(OfferedObject::collection(storage, outcome))
+                        }
+                        Ok(_) => Reply::status(NG_STATUS_RESOURCE_RETIRED),
                         Err(error) => collection_failure(error, budget),
                     }
                 },

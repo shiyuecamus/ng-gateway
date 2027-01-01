@@ -175,7 +175,7 @@ apt install ./ng-gateway_*.deb
 
 在主仓运行 `cargo xtask package version --target aarch64-unknown-linux-gnu`，读取产品和发行包的版本。打包器需要 jq。`PKG_VERSION` 只可断言产品版本。以 `0.4.0-rc.1` 为例，DEB 与 RPM 的 Version 为 `0.4.0~rc.1`，RPM Release 为 `1`。用 `dpkg-deb -f` 和 `rpm -qp` 验证实际包头与架构，并在隔离目标上确认 `ng-gateway-bin --version`。协议标识 `boot` 独立维护。详见[升级与恢复](../sdk-release-and-platform-validation.md#产品版本如何升级)。
 
-配置软件包时会先校验宿主、14 个内置模块及包内 XSD 校验器的 SHA-256。XSD 校验范围包括可执行文件、版权和构建清单。运行目录的
+配置软件包时会先核对宿主和 14 个内置模块的 SHA-256。运行目录的
 `drivers/builtin` 和 `plugins/builtin` 指向 `/opt/ng-gateway` 中的软件包目录。
 首次迁移会将旧内置目录保留为相邻的 `builtin.pre-package`。如果迁移中断，
 可重新配置同一个软件包，已有链接和已保留目录可继续使用。系统服务会在
@@ -287,11 +287,15 @@ sudo bash deploy/linux/scripts/factory/flash-image.sh \
 
 烧录后的 rootfs 校验会自动从 manifest 或设备布局中识别 root 分区，不再依赖固定的 `p2`。
 
+## IEC 61850 原件校验
+
+`ng-gateway-bin` 内置 Rust XSD 引擎和七套 SCL、NSD 规则。每次校验由同一宿主程序启动一次性子进程。Linux 通过 `util-linux` 提供的 `/usr/bin/prlimit` 设置地址空间、CPU 和文件限制。交叉构建产物须在对应目标上重新核对宿主摘要，并运行各版本的合法和非法样本。
+
+执行 `--check-config` 检查配置。通过 `[general.engineering]` 设置 `prlimit_path` 及任务、超时、诊断、堆和地址空间额度。原件仍存放于运行目录的 `data/engineering`，按原始字节 SHA-256 命名。文件和目录完成同步后，数据库才能引用它。
+
+正常启动会核对数值空白处理和文档角色等正反样本。探针失败时，工程页面会显示原因并禁用依赖 XSD 的导入。系统不会改写上传文件或跳过校验。
+
 ## 当前终态原则
-
-IEC 61850 离线工程校验使用包内 `/opt/ng-gateway/libexec/xmllint` 和 `util-linux` 提供的 `/usr/bin/prlimit`。独立准备时运行 `cargo xtask package xsd`。Linux 打包由 `cargo xtask package stage --kind full` 同时装配宿主、模块和校验器。两处都核验 libxml2 2.15.4 官方源码的 SHA-256，保留许可与构建清单，并检查 ELF 或 Mach-O 的实际架构。准备固定的 Rust 工具链、CMake 和目标 C 编译器。离线打包用 `XSD_VALIDATOR_SOURCE_ARCHIVE` 指定源包，跨编译用 `XSD_VALIDATOR_CMAKE_TOOLCHAIN` 指定工具链。直接调用 xtask 时分别使用 `--source-archive` 和 `--cmake-toolchain`。交叉产物还须在对应平台运行版本和正反 schema 探针。
-
-`gateway.toml` 的 `[general.engineering]` 定义原始／UTF-8 文档、任务、缓存、诊断输出、进程地址空间／CPU 和持久资产额度；文件存放于运行目录下的 `data/engineering`，源文件按原始字节 SHA-256 命名，数据库只在文件和目录完成同步后引用它。启动必须通过真实 schema 的正／反用例、数值 whitespace 和独立文档角色探针。旧系统 libxml2 2.9.x 的误拒绝不能解释为原件非法；不合格后端会显示校验不可用，不会改写上传文件或降级校验。既有配置需明确将 `validator_path` 改为上述包内路径，也可通过既有 `NG__GENERAL__ENGINEERING__VALIDATOR_PATH` 配置绝对路径；升级不会自动修改用户配置。
 
 这版目录整理后，统一遵循下面的终态原则：
 

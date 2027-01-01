@@ -11,8 +11,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::{
     borrow::Cow,
+    collections::HashMap,
     fmt::{Debug, Formatter, Result as FmtResult},
     io::Result as StdResult,
+    mem,
     sync::{
         atomic::{AtomicBool, Ordering},
         Mutex,
@@ -70,7 +72,7 @@ pub enum Output<'a> {
     /// Original producer headers or properties on the same record.
     Properties {
         event_ms: i64,
-        properties: Cow<'a, std::collections::HashMap<String, String>>,
+        properties: Cow<'a, HashMap<String, String>>,
     },
     /// Exact physical topic chosen by the pulsar producer cache.
     PulsarTopic {
@@ -156,7 +158,7 @@ impl Recorder {
         let gap = state.closed || self.0.gap.load(Ordering::Acquire);
         state.closed = true;
         Originals {
-            frames: std::mem::take(&mut state.frames),
+            frames: mem::take(&mut state.frames),
             gap,
         }
     }

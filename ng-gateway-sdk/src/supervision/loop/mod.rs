@@ -21,6 +21,7 @@ use crate::{
     retry::{RetryController, RetryDecision, RetryPolicy},
 };
 use bytes::Bytes;
+use ng_gateway_models::generation::SessionGeneration;
 use std::{sync::Arc, time::Duration};
 use tokio::{
     sync::{mpsc, watch, Mutex},
@@ -131,6 +132,7 @@ where
 struct PublishedHandle<H> {
     handle: Arc<H>,
     generation: Option<IngressGeneration>,
+    connected: SessionGeneration,
 }
 
 impl<C> SupervisorLoop<C>
@@ -202,6 +204,12 @@ where
         self.handle_cell
             .load()
             .map(|publication| Arc::clone(&publication.handle))
+    }
+
+    /// The delivery session counts successful publications, not dial attempts.
+    pub(crate) fn delivery_handle(&self, expected: SessionGeneration) -> Option<Arc<C::Handle>> {
+        let active = self.handle_cell.load()?;
+        (active.connected == expected).then(|| Arc::clone(&active.handle))
     }
 
     /// Load exactly the association generation captured for this operation.
@@ -311,6 +319,7 @@ where
         let reconnect = ReconnectHandle::new(reconnect_tx);
 
         let mut attempt: u64 = 0;
+        let mut next_connected = Some(SessionGeneration::initial());
 
         loop {
             if self.cancel.is_cancelled() {
@@ -412,10 +421,26 @@ where
             }
 
             // Phase C: connected/ready - publish handle
+            let Some(connected) = next_connected else {
+                self.shutdown_session(&mut session, &ctx, attempt).await?;
+                self.publish_failure_and_state(
+                    Phase::Failed,
+                    attempt,
+                    FailureReport {
+                        phase: FailurePhase::Init,
+                        kind: FailureKind::Fatal,
+                        summary: Arc::from("connected session generation exhausted"),
+                        code: Some(Arc::from("session_generation_exhausted")),
+                    },
+                );
+                return Ok(());
+            };
+            next_connected = connected.checked_next();
             retry.reset();
             self.handle_cell.store(Some(Arc::new(PublishedHandle {
                 handle: Arc::clone(session.handle()),
                 generation,
+                connected,
             })));
             self.publish_state(ConnectionState::arc_now(Phase::Connected, attempt));
 

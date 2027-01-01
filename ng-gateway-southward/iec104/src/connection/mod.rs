@@ -8,7 +8,8 @@ use crate::{
 };
 use broadcast::{Receiver as BroadcastReceiver, Sender as BroadcastSender};
 use bytes::Bytes;
-use mpsc::{Receiver, Sender as MpscSender};
+use monitor::{Receiver as MonitorReceiver, Sender as MonitorSender};
+use mpsc::Sender as MpscSender;
 use ng_gateway_sdk::{cancellation::Cancellation, southward::commissioning::observation::Tap};
 use oneshot::Sender;
 use watch::{Receiver as WatchReceiver, Sender as WatchSender};
@@ -16,6 +17,8 @@ mod application;
 mod confirmation;
 pub mod interrogation;
 mod io;
+/// Ordered application data and recovery boundaries.
+pub mod monitor;
 pub mod state;
 use state::{ConnectionConfig, ConnectionLifecycle, SessionEvent};
 
@@ -195,8 +198,8 @@ pub struct Connection {
     interrogation_budget: Option<InterrogationBudget>,
     sender: Arc<ArcSwapOption<MpscSender<Request>>>,
     events_tx: BroadcastSender<SessionEvent>,
-    asdu_tx: MpscSender<ReceivedAsdu>,
-    asdu_rx: Mutex<Option<Receiver<ReceivedAsdu>>>,
+    asdu_tx: MonitorSender,
+    asdu_rx: Mutex<Option<MonitorReceiver>>,
     asdu_drops: AtomicU64,
     lifecycle_tx: WatchSender<ConnectionLifecycle>,
     lifecycle_rx: WatchReceiver<ConnectionLifecycle>,
@@ -273,7 +276,7 @@ impl Connection {
         self.events_tx.subscribe()
     }
 
-    pub async fn take_asdu_receiver(&self) -> Option<Receiver<ReceivedAsdu>> {
+    pub async fn take_monitoring(&self) -> Option<MonitorReceiver> {
         let mut guard = self.asdu_rx.lock().await;
         guard.take()
     }
@@ -453,7 +456,7 @@ impl Connection {
     ) -> (Arc<Self>, ConnectionTask) {
         let (events_tx, _rx) = broadcast::channel::<SessionEvent>(1024);
         let (lifecycle_tx, lifecycle_rx) = watch::channel(ConnectionLifecycle::Idle);
-        let (asdu_tx, asdu_rx) = mpsc::channel::<ReceivedAsdu>(1024);
+        let (asdu_tx, asdu_rx) = monitor::channel();
         let sender: Arc<ArcSwapOption<MpscSender<Request>>> = Arc::new(ArcSwapOption::from(None));
 
         let session = Arc::new(Connection {

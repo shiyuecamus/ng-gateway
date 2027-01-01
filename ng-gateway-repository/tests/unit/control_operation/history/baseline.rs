@@ -1,20 +1,20 @@
 //! Original retained reads for differential fixtures; no registration/control behavior.
 use crate::control_operation::{
-    load, operation_from_row, positive, statement, uuid, validate_identity, ControlError,
+    self, load, operation_from_row, positive, statement, uuid, validate_identity, ControlError,
 };
 use ng_gateway_domain::domain::control::{
     ControlCapacity, ControlOperation, ControlOperationEvent,
 };
+use ng_gateway_models::identity::OperationId;
 use sea_orm::{ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbErr, QueryResult};
 use serde::de::value::Error as ValueError;
-use uuid::Uuid;
 
 /// The caller owns the original transaction and its later commit/rollback boundary.
 /// load first completes every operation field and the six StoredOperation tail checks.
 /// Only Some then permits the original event query and sequential row conversion.
 pub(super) async fn history(
     transaction: &DatabaseTransaction,
-    id: Uuid,
+    id: OperationId,
 ) -> Result<Option<(ControlOperation, Vec<ControlOperationEvent>)>, ControlError> {
     let operation = load(transaction, id).await?.map(|stored| stored.operation);
     match operation {
@@ -41,7 +41,7 @@ pub(super) async fn identity(
     scope: &str,
     key: &str,
     limits: &ControlCapacity,
-) -> Result<Option<Uuid>, ControlError> {
+) -> Result<Option<OperationId>, ControlError> {
     validate_identity(principal, scope, key, limits)?;
     db.query_one_raw(statement(
         "SELECT * FROM control_operation WHERE principal=? AND scope=? AND idempotency_key=?",
@@ -58,7 +58,11 @@ fn event_from_row(row: QueryResult) -> Result<ControlOperationEvent, ControlErro
     Ok(ControlOperationEvent {
         operation_id: uuid(&row.try_get::<String>("", "operation_id")?)?,
         sequence: positive(row.try_get("", "sequence")?)?,
-        completion_fingerprint: row.try_get("", "completion_fingerprint")?,
+        completion_fingerprint: row
+            .try_get::<Option<String>>("", "completion_fingerprint")?
+            .map(|s| s.parse())
+            .transpose()
+            .map_err(|_| control_operation::invalid("invalid completion fingerprint"))?,
         cancellation: row
             .try_get::<Option<String>>("", "cancellation_json")?
             .map(|value| serde_json::from_str(&value))

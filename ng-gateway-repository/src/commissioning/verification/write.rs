@@ -7,6 +7,7 @@ use super::{
     Enrollment,
 };
 use crate::{
+    commissioning,
     persistence::begin_writer,
     writer::{WriteAdmission, WriteClass, WriteCommand, WriteCommit},
 };
@@ -334,7 +335,7 @@ impl Enrollment {
         .await?
         .map(|row| RunId::try_from(row.id("run_id")?))
         .transpose()?;
-        if crate::commissioning::now_ms() >= self.deadline_ms {
+        if commissioning::now_ms() >= self.deadline_ms {
             return Err(EngineeringError::Deadline.into());
         }
         let Reservation(bytes) = limit
@@ -500,7 +501,7 @@ impl End {
             qualified,
         } = self;
         let id = run.to_string();
-        let now = crate::commissioning::now_ms();
+        let now = commissioning::now_ms();
         let updated=tx.execute_raw(raw_sql!(Sqlite,r#"
             UPDATE verification_run
                SET gaps={gaps},finished_ms={now},state=CASE

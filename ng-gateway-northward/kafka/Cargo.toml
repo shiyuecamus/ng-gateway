@@ -10,10 +10,11 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 bytes.workspace = true
+ng-gateway-models.workspace = true
 ng-gateway-northward-codec.workspace = true
 ng-gateway-plugin-runtime.workspace = true
 ng-gateway-runtime = { workspace = true }
-ng-gateway-sdk = "=0.6.0"
+ng-gateway-sdk = "=0.7.0"
 tokio = { workspace = true, features = ["full", "tracing"] }
 tokio-util = { workspace = true, features = ["rt", "io"] }
 serde = { workspace = true, features = ["derive"] }

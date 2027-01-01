@@ -383,17 +383,31 @@ fn core_inverse_mapping_cannot_round_a_fraction_into_another_command() -> Result
         &[7, 0, 1, 0, 0x40, 0]
     );
     point.write = Some(direct(50));
-    let wire = ValueCodec::logical_to_wire_value(
+    let inexact = ValueCodec::logical_to_wire_value(
         &NGValue::Float64(12.6),
         point.logical_data_type(),
         point.wire_data_type(),
         &point.transform,
     )?;
-    let command = handle.prepare_point_command(&device, &point, &wire)?;
-    assert!(
-        matches!(Message::try_from((command.identifier, command.raw.as_ref()))?.object().value,
-        Value::ShortFloat { bits, .. } if bits == 1.3f32.to_bits())
-    );
+    // The old rounded wire value 1.3f32 could not recover the operator's
+    // binary64 request. Exactly representable single-precision values remain legal.
+    assert!(handle
+        .prepare_point_command(&device, &point, &inexact)
+        .is_err());
+    for expected in [1.25_f32, 1.3_f32] {
+        let logical = 10.0 + 2.0 * f64::from(expected);
+        let wire = ValueCodec::logical_to_wire_value(
+            &NGValue::Float64(logical),
+            point.logical_data_type(),
+            point.wire_data_type(),
+            &point.transform,
+        )?;
+        let command = handle.prepare_point_command(&device, &point, &wire)?;
+        assert!(
+            matches!(Message::try_from((command.identifier, command.raw.as_ref()))?.object().value,
+            Value::ShortFloat { bits, .. } if bits == expected.to_bits())
+        );
+    }
     let parameter = Iec104Parameter {
         name: "double".into(),
         key: "double".into(),

@@ -12,6 +12,7 @@ use ng_gateway_sdk::{
 };
 use rdkafka::{
     consumer::{BaseConsumer, Consumer},
+    error::KafkaError,
     message::Headers,
     Message, Offset, TopicPartitionList,
 };
@@ -120,7 +121,7 @@ fn receive(
         };
         let message = match result {
             Ok(message) => message,
-            Err(rdkafka::error::KafkaError::PartitionEOF(_)) => return Ok(Observation::Absent),
+            Err(KafkaError::PartitionEOF(_)) => return Ok(Observation::Absent),
             Err(_) => return Err(unavailable()),
         };
         if message.partition() != partition

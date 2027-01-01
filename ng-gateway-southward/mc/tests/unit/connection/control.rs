@@ -3,6 +3,7 @@
 use super::*;
 use crate::control;
 use ng_gateway_sdk::control::ControlOutcome;
+use ng_gateway_test_support::control_context::assert_batch_fits;
 use ng_proto_mc::{
     device::{Address, Addressing},
     frame::Format,
@@ -201,19 +202,18 @@ async fn accepted_frame_prefix_survives_rejection_or_missing_reply() -> Result<(
             let (session, event_loop) = Connection::with_stream(config(format), transport)?;
             let runner = event_loop.spawn();
             assert!(session.wait_for_active().await);
+            let prepared = writes(&session, &[100, 200, 300])?;
+            let bound = prepared.completion_bound();
             let operation = tokio::spawn({
                 let session = Arc::clone(&session);
                 async move {
-                    let prepared = writes(&session, &[100, 200, 300])?;
-                    Ok::<_, DriverError>(
-                        session
-                            .send_prepared_writes(
-                                prepared,
-                                Instant::now() + Duration::from_millis(100),
-                                CancellationToken::new(),
-                            )
-                            .await,
-                    )
+                    session
+                        .send_prepared_writes(
+                            prepared,
+                            Instant::now() + Duration::from_millis(100),
+                            CancellationToken::new(),
+                        )
+                        .await
                 }
             });
             let first = request_bytes(&mut peer, format).await?;
@@ -230,7 +230,8 @@ async fn accepted_frame_prefix_survives_rejection_or_missing_reply() -> Result<(
                 ))
                 .await?;
             }
-            let outcome = control::outcome(operation.await??)?;
+            let outcome = control::outcome(operation.await?)?;
+            assert_batch_fits(bound, &outcome);
             let evidence = match outcome {
                 ControlOutcome::PartialServiceAcceptance { evidence } if reject => evidence,
                 ControlOutcome::Indeterminate {

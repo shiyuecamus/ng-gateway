@@ -20,21 +20,23 @@ use ng_gateway_sdk::{
     northward::event_ingress::NorthwardEventSender,
 };
 use prost::Message;
-use proto::{
-    command_lookup_topic_response::LookupType as CommandLookupTopicResponseLookupType,
-    command_partitioned_topic_metadata_response::LookupType, CommandCloseConsumer,
-    CommandCloseProducer, CommandConnected, CommandError, CommandLookupTopicResponse,
-    CommandMessage, CommandPartitionedTopicMetadataResponse, CommandPong, CommandProducerSuccess,
-    CommandReachedEndOfTopic, CommandSendError, CommandSendReceipt, CommandSuccess,
-    CompressionType, MessageIdData, MessageMetadata, ServerError,
-};
 use pulsar::{
     compression::Compression,
     consumer::ExactConsumerBuild,
     error::{ConnectionError, ConsumerError, ProducerError, ServiceDiscoveryError},
     message::{self as pulsar_message, Message as MessageMessage},
     producer::Message as ProducerMessage,
-    proto::{self, base_command::Type, BaseCommand},
+    proto::{
+        base_command::Type,
+        command_lookup_topic_response::LookupType as CommandLookupTopicResponseLookupType,
+        command_partitioned_topic_metadata_response::LookupType, BaseCommand, CommandAck,
+        CommandAckResponse, CommandCloseConsumer, CommandCloseProducer, CommandConnected,
+        CommandError, CommandLookupTopicResponse, CommandMessage,
+        CommandPartitionedTopicMetadataResponse, CommandPong, CommandProducerSuccess,
+        CommandReachedEndOfTopic, CommandRedeliverUnacknowledgedMessages, CommandSendError,
+        CommandSendReceipt, CommandSuccess, CompressionType, MessageIdData, MessageMetadata,
+        ServerError,
+    },
     ConsumerMessageLimits, ConsumerOptions, Error as PulsarError, Payload, ProducerOptions, Pulsar,
     RequestLimits, TokioExecutor,
 };
@@ -48,7 +50,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -63,6 +65,8 @@ type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 
 #[derive(Debug, Default)]
 struct PeerState {
+    /// Hold one fully received native command before releasing the peer's reply.
+    hold_command: Option<(Type, Arc<Notify>, Arc<Notify>)>,
     connect_requests: usize,
     metadata_requests: usize,
     advertised_partitions: Option<u32>,
@@ -71,6 +75,9 @@ struct PeerState {
     consumer_payloads: Vec<Payload>,
     consumer_flows: Vec<u32>,
     consumer_acks: usize,
+    acknowledgements: Vec<CommandAck>,
+    redeliveries: Vec<CommandRedeliverUnacknowledgedMessages>,
+    repeat_entry: Option<Payload>,
     consumer_subscriptions: usize,
     consumer_subscribe_ids: Vec<(String, u64)>,
     consumer_close_ids: Vec<u64>,
@@ -95,6 +102,7 @@ struct PeerState {
     declared_connect_remaining: Option<u32>,
     /// Actual data frames observed before receipt waiters may be abandoned.
     send_requests: usize,
+    original_sends: Vec<(u64, u64)>,
     close_requests: usize,
     wrong_reclaimed_name: bool,
     interrupt_handshakes_after_receipt: usize,
@@ -155,6 +163,22 @@ async fn serve_connection(
     broker_tag: usize,
 ) -> TestResult {
     while let Some(command) = read_command(&mut stream).await? {
+        let gate = {
+            let mut state = state.lock().map_err(|_| "peer state poisoned")?;
+            if state
+                .hold_command
+                .as_ref()
+                .is_some_and(|(stage, ..)| *stage as i32 == command.r#type)
+            {
+                state.hold_command.take()
+            } else {
+                None
+            }
+        };
+        if let Some((_, entered, release)) = gate {
+            entered.notify_one();
+            release.notified().await;
+        }
         if Type::try_from(command.r#type)? == Type::Connect {
             let (declared, hold) = {
                 let mut state = state.lock().map_err(|_| "peer poisoned")?;
@@ -355,6 +379,11 @@ async fn serve_connection(
             }
             Type::Send => {
                 let request = command.send.ok_or("missing send command")?;
+                state
+                    .lock()
+                    .map_err(|_| "peer state poisoned")?
+                    .original_sends
+                    .push((request.producer_id, request.sequence_id));
                 let persistence_error = {
                     let mut state = state.lock().map_err(|_| "peer state poisoned")?;
                     mem::take(&mut state.persistence_error_before_receipt)
@@ -556,7 +585,59 @@ async fn serve_connection(
                 continue;
             }
             Type::Ack => {
-                state.lock().map_err(|_| "peer poisoned")?.consumer_acks += 1;
+                let ack = command.ack.ok_or("missing ack")?;
+                let consumer_id = ack.consumer_id;
+                let request_id = ack.request_id;
+                {
+                    let mut state = state.lock().map_err(|_| "peer poisoned")?;
+                    state.consumer_acks += 1;
+                    state.acknowledgements.push(ack);
+                }
+                if request_id.is_none() {
+                    continue;
+                }
+                BaseCommand {
+                    r#type: Type::AckResponse as i32,
+                    ack_response: Some(CommandAckResponse {
+                        consumer_id,
+                        request_id,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }
+            }
+            Type::RedeliverUnacknowledgedMessages => {
+                let nack = command
+                    .redeliver_unacknowledged_messages
+                    .ok_or("missing nack")?;
+                let consumer_id = nack.consumer_id;
+                let payload = {
+                    let mut state = state.lock().map_err(|_| "peer poisoned")?;
+                    state.redeliveries.push(nack);
+                    state.repeat_entry.take()
+                };
+                if let Some(payload) = payload {
+                    let mut wire = BytesMut::new();
+                    let repeated = MessageMessage {
+                        command: BaseCommand {
+                            r#type: Type::Message as i32,
+                            message: Some(CommandMessage {
+                                consumer_id,
+                                message_id: MessageIdData {
+                                    ledger_id: 1,
+                                    entry_id: 0,
+                                    ..Default::default()
+                                },
+                                redelivery_count: Some(1),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
+                        payload: Some(payload),
+                    };
+                    Encoder::encode(&mut pulsar_message::Codec, repeated, &mut wire)?;
+                    stream.write_all(&wire).await?;
+                }
                 continue;
             }
             Type::CloseConsumer => {
@@ -684,7 +765,7 @@ async fn verify_close_after_transport_loss(scenario: CloseScenario) -> TestResul
             properties: HashMap::new(),
             event_time: Some(123),
         };
-        let receipt = cache.send(topic.into(), message(), None).await
+        let receipt = cache.send(Instant::now()+Duration::from_secs(10),&CancellationToken::new(),topic.into(), message(), None).await
             .map_err(|error| format!("initial send admission failed: {error:?}"))?;
         receipt.await.map_err(|error| format!("initial send receipt failed: {error:?}"))?;
         if matches!(scenario, CloseScenario::MissingAck | CloseScenario::WrongIdentity | CloseScenario::AuthenticationDenied) {
@@ -703,7 +784,7 @@ async fn verify_close_after_transport_loss(scenario: CloseScenario) -> TestResul
             }
             assert_eq!(cache.producers.len(), 1);
             assert!(matches!(
-                cache.send(topic.into(), message(), None).await,
+                cache.send(Instant::now()+Duration::from_secs(10),&CancellationToken::new(),topic.into(), message(), None).await,
                 Err(DeliveryError::Disconnected)
             ));
         } else {
@@ -812,7 +893,16 @@ async fn verify_metadata_race(topic: &str, expected_metadata_requests: usize) ->
                 properties: HashMap::new(),
                 event_time: None,
             };
-            cache.send(topic.into(), message, None).await?.await?;
+            cache
+                .send(
+                    Instant::now() + Duration::from_secs(10),
+                    &CancellationToken::new(),
+                    topic.into(),
+                    message,
+                    None,
+                )
+                .await?
+                .await?;
         }
         assert_eq!(cache.routes.get(topic), Some(&0));
         assert_eq!(cache.producers.len(), 1);
@@ -904,6 +994,8 @@ async fn new_broker_close_ack_never_retires_original_association() -> TestResult
         )?;
         let receipt = cache
             .send(
+                Instant::now() + Duration::from_secs(10),
+                &CancellationToken::new(),
                 "persistent://public/default/original-association".into(),
                 OutboundMessage {
                     data_owner: None,
@@ -995,7 +1087,7 @@ async fn verify_explicit_closure_path(
     let result = time::timeout(Duration::from_secs(10), async {
         let client = Pulsar::builder(address, TokioExecutor).build().await?;
         let mut cache = ProducerCache::new(
-            client,
+            client.clone(),
             PulsarProducerConfig {
                 close_timeout_ms: if retry_missing_ack { 50 } else { 2000 },
                 ..PulsarProducerConfig::default()
@@ -1003,6 +1095,8 @@ async fn verify_explicit_closure_path(
         )?;
         let receipt = cache
             .send(
+                Instant::now() + Duration::from_secs(10),
+                &CancellationToken::new(),
                 "persistent://public/default/explicit-close-proof".into(),
                 OutboundMessage {
                     data_owner: None,
@@ -1015,7 +1109,14 @@ async fn verify_explicit_closure_path(
             )
             .await
             .map_err(|e| format!("initial admission: {e:?}"))?;
-        receipt.await?;
+        if notify_before_receipt {
+            assert!(
+                receipt.await.is_err(),
+                "A producer close is not a SEND receipt"
+            );
+        } else {
+            receipt.await?;
+        }
         if retry_missing_ack {
             assert!(matches!(
                 cache.close().await,
@@ -1026,6 +1127,33 @@ async fn verify_explicit_closure_path(
         }
         cache.close().await?;
         assert!(cache.producers.is_empty());
+        if notify_before_receipt {
+            {
+                let trace = state.lock().map_err(|_| "peer poisoned")?;
+                assert_eq!(trace.original_sends.len(), 1);
+                assert_eq!(trace.producer_names.len(), 1);
+            }
+            // Only a distinct application delivery after confirmed retirement
+            // is allowed to create a new producer and physical send.
+            let mut replacement = ProducerCache::new(client, PulsarProducerConfig::default())?;
+            replacement
+                .send(
+                    Instant::now() + Duration::from_secs(4),
+                    &CancellationToken::new(),
+                    "persistent://public/default/explicit-close-proof".into(),
+                    OutboundMessage {
+                        data_owner: None,
+                        payload: b"new-intent".to_vec(),
+                        partition_key: Some("device".into()),
+                        properties: HashMap::new(),
+                        event_time: None,
+                    },
+                    None,
+                )
+                .await?
+                .await?;
+            replacement.close().await?;
+        }
         TestResult::Ok(())
     })
     .await;
@@ -1035,8 +1163,9 @@ async fn verify_explicit_closure_path(
     let state = state.lock().map_err(|_| "peer state poisoned")?;
     if notify_before_receipt {
         assert_eq!(state.explicit_broker_closures.len(), 1);
+        assert_eq!(state.original_sends.len(), 2);
         assert_eq!(state.producer_names.len(), 2);
-        assert_eq!(state.producer_names[0], state.producer_names[1]);
+        assert_ne!(state.original_sends[0], state.original_sends[1]);
     } else {
         assert_eq!(state.producer_names.len(), 1);
     }
@@ -1093,6 +1222,8 @@ async fn persistence_retry_signal_never_becomes_original_close_confirmation() ->
         )?;
         let receipt = cache
             .send(
+                Instant::now() + Duration::from_secs(10),
+                &CancellationToken::new(),
                 "persistent://public/default/persistence-is-not-close".into(),
                 OutboundMessage {
                     data_owner: None,
@@ -1171,6 +1302,8 @@ async fn native_executor_closes_and_joins_real_peer_tasks_in_original_domain() -
         let mut cache = ProducerCache::new(client, PulsarProducerConfig::default())?;
         let receipt = cache
             .send(
+                Instant::now() + Duration::from_secs(10),
+                &CancellationToken::new(),
                 "persistent://public/default/join-owned-native".into(),
                 OutboundMessage {
                     data_owner: None,
@@ -1271,6 +1404,8 @@ async fn pending_native_data_retains_original_capacity_after_receipt_observer_dr
             ));
             let receipt = cache
                 .send(
+                    Instant::now() + Duration::from_secs(10),
+                    &CancellationToken::new(),
                     "persistent://public/default/pending-owner-partition-3".into(),
                     OutboundMessage {
                         payload,
@@ -1382,6 +1517,8 @@ async fn outgoing_frame_refusal_precedes_native_registration_and_preserves_conne
         let topic = "persistent://public/default/frame-refusal-partition-3";
         let rejected = cache
             .send(
+                Instant::now() + Duration::from_secs(10),
+                &CancellationToken::new(),
                 topic.into(),
                 OutboundMessage {
                     payload,
@@ -1401,6 +1538,8 @@ async fn outgoing_frame_refusal_precedes_native_registration_and_preserves_conne
         let (payload, owner): (Vec<u8>, Bytes) = encoded.into();
         cache
             .send(
+                Instant::now() + Duration::from_secs(10),
+                &CancellationToken::new(),
                 topic.into(),
                 OutboundMessage {
                     payload,
@@ -1560,20 +1699,20 @@ async fn pending_request_capacity_survives_observer_drop_and_control_close_recov
         let message = || OutboundMessage { payload: b"state".to_vec(), partition_key: Some("device".into()),
             properties: HashMap::new(), event_time: None, data_owner: None };
         let topic = "persistent://public/default/request-capacity-partition-3";
-        let receipt = cache.send(topic.into(), message(), None).await?;
+        let receipt = cache.send(Instant::now()+Duration::from_secs(10),&CancellationToken::new(),topic.into(), message(), None).await?;
         loop {
             if state.lock().map_err(|_| "peer poisoned")?.send_requests == 1 { break; }
             tokio_task::yield_now().await;
         }
         drop(receipt);
-        let second = cache.send(topic.into(), message(), None).await;
+        let second = cache.send(Instant::now()+Duration::from_secs(10),&CancellationToken::new(),topic.into(), message(), None).await;
         let refused = matches!(&second, Err(DeliveryError::Transient(reason)) if reason.contains("SlowDown"));
         drop(second);
         cache.close().await?;
         drop(owner);
         state.lock().map_err(|_| "peer poisoned")?.hold_receipt = false;
         let mut next = ProducerCache::new(client.clone(), PulsarProducerConfig::default())?;
-        next.send("persistent://public/default/request-recovery-partition-3".into(), message(), None).await?.await?;
+        next.send(Instant::now()+Duration::from_secs(10),&CancellationToken::new(),"persistent://public/default/request-recovery-partition-3".into(), message(), None).await?.await?;
         next.close().await?;
         drop(next); drop(client);
         attempt.shutdown().await?; drop(attempt);
@@ -2867,5 +3006,92 @@ async fn verify_subscribe_correlation_rounds() -> TestResult {
     peer_result?;
     assert!(first_four_on_origin && replaced_at_limit && exact_closes && restored);
     assert_eq!(late, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn original_deadline_and_cancellation_span_cold_topic_and_physical_producer() -> TestResult {
+    for stage in [Type::PartitionedMetadata, Type::Producer] {
+        for expiry in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let address = format!("pulsar://{}", listener.local_addr()?);
+            let state = Arc::new(Mutex::new(PeerState::default()));
+            let cancel = CancellationToken::new();
+            let peer_cancel = cancel.clone();
+            let peer_state = Arc::clone(&state);
+            let peer_address = address.clone();
+            let peer = tokio::spawn(async move {
+                let mut connections = JoinSet::new();
+                loop {
+                    tokio::select! {
+                        _ = peer_cancel.cancelled() => break,
+                        accepted = listener.accept(), if connections.len() < 8 => {
+                            let (stream, _) = accepted?;
+                            connections.spawn(serve_connection(stream, peer_address.clone(), Arc::clone(&peer_state), 0));
+                        }
+                        Some(result) = connections.join_next(), if !connections.is_empty() => { result??; }
+                    }
+                }
+                connections.abort_all();
+                while connections.join_next().await.is_some() {}
+                TestResult::Ok(())
+            });
+
+            let result = time::timeout(Duration::from_secs(10), async {
+                let client = Pulsar::builder(address, TokioExecutor).build().await?;
+                let mut cache = ProducerCache::new(client, PulsarProducerConfig::default())?;
+                let entered = Arc::new(Notify::new());
+                let release = Arc::new(Notify::new());
+                state.lock().map_err(|_| "peer poisoned")?.hold_command =
+                    Some((stage, Arc::clone(&entered), Arc::clone(&release)));
+                let call = CancellationToken::new();
+                let input = || OutboundMessage {
+                    data_owner: None,
+                    payload: b"state".to_vec(),
+                    partition_key: Some("frozen".into()),
+                    properties: HashMap::new(),
+                    event_time: None,
+                };
+                let topic = "persistent://public/default/deadline";
+                let deadline =
+                    Instant::now() + Duration::from_millis(if expiry { 350 } else { 5000 });
+                let delayed = async {
+                    entered.notified().await;
+                    if expiry {
+                        time::sleep_until(deadline.into()).await;
+                    } else {
+                        call.cancel();
+                    }
+                    release.notify_one();
+                };
+                let (result, ()) = tokio::join!(
+                    cache.send(deadline, &call, topic.into(), input(), None),
+                    delayed
+                );
+                assert!(
+                    matches!(result,Err(DeliveryError::TimedOut) if expiry)
+                        || matches!(result,Err(DeliveryError::Cancelled) if !expiry)
+                );
+                assert_eq!(state.lock().map_err(|_| "peer poisoned")?.send_requests, 0);
+                cache
+                    .send(
+                        Instant::now() + Duration::from_secs(4),
+                        &CancellationToken::new(),
+                        topic.into(),
+                        input(),
+                        None,
+                    )
+                    .await?
+                    .await?;
+                assert_eq!(state.lock().map_err(|_| "peer poisoned")?.send_requests, 1);
+                cache.close().await?;
+                TestResult::Ok(())
+            })
+            .await;
+            cancel.cancel();
+            peer.await??;
+            result??;
+        }
+    }
     Ok(())
 }

@@ -1,10 +1,16 @@
 # Native 安全与 ABI
 
-SDK 当前声明 [ABI v4](../../ng-gateway-sdk/abi/ng_gateway_plugin_v4.h)。宿主和动态库核对版本、目标、角色、指纹与制品摘要。Rust 接口调整与 C ABI 变更独立判断。每次 SDK 更新须重新构建宿主、所有内置驱动和插件。
+SDK 当前声明 [ABI v5](../../ng-gateway-sdk/abi/ng_gateway_plugin_v5.h)。宿主和动态库核对版本、目标、角色、指纹与制品摘要。Rust 接口调整与 C ABI 变更独立判断。每次 SDK 更新须重新构建宿主、所有内置驱动和插件。
 
 原生调用的安全说明靠近实现。每个借用范围必须说明有效期、长度、可变性与对齐。缓冲和句柄由原发行者回收。取消等待不能提前卸载镜像。释放、跨语言回调、错误码、旧代际拒绝和 panic 边界使用行为测试验证。
 
 [源码与行为关联](../../ng-gateway-xtask/verification/architecture/native-cases.toml) 记录具名成员、原生调用范围、依赖输入和真实测试。验证器从当前 AST 计算位置，按源码所有者核对所有关联测试的实际制品与执行结果。成员缺失、位点变化、宏未解析和 ABI 输入漂移均不允许静默通过。不得仅修改预期计数来通过审查。
+
+### SDK 0.7.0 和原生入口 v5
+
+唯一导出入口是 `ng_gateway_plugin_v5`。插件须按同版契约重新构建。原有 v4 载入器、工厂及引导符号全部退出。历史 [v4 评审记录](../../ng-gateway-xtask/verification/architecture/native-abi-v4-lp64.json) 保持冻结。[v5 独立契约](../../ng-gateway-xtask/verification/architecture/native-abi-v5-lp64.json) 的来源是已公开的 0.6.0 原包及 v4 评审记录。
+
+原生点位上下限占用两个 16 字节的小端槽。宽整数及毫秒时间使用有符号 128 位表示并校验声明类型的有效范围。窄数值和浮点值使用低 8 字节的有限 binary64，其余字节必须为零。缺省槽位必须全零。原配置与物理连接代际在有效标记存在时必须非零，协议自有计数允许从零开始。
 
 ### 设备接入与投运核验
 

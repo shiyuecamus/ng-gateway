@@ -3,6 +3,177 @@ use std::error::Error as StdError;
 #[cfg(unix)]
 use std::os::unix::fs as unix_fs;
 
+#[test]
+fn only_an_active_build_step_can_introduce_build_only_dependencies() -> BuildResult<()> {
+    let roots = BTreeSet::from(["host".to_owned()]);
+    let mut metadata = serde_json::json!({
+        "packages":[
+            {"id":"a","name":"host","version":"1","source":null,"targets":[{"kind":["bin"]}]},
+            {"id":"b","name":"bridge","version":"1","source":null,"targets":[{"kind":["lib"]}]},
+            {"id":"c","name":"tool","version":"1","source":null,"targets":[{"kind":["lib"]}]},
+            {"id":"d","name":"leaf","version":"1","source":null,"targets":[{"kind":["lib"]}]}
+        ],
+        "resolve":{"nodes":[
+            {"id":"a","deps":[{"pkg":"b","dep_kinds":[{"kind":null}]},{"pkg":"c","dep_kinds":[{"kind":"dev"}]}]},
+            {"id":"b","deps":[{"pkg":"c","dep_kinds":[{"kind":"build"}]}]},
+            {"id":"c","deps":[{"pkg":"d","dep_kinds":[{"kind":null}]}]},
+            {"id":"d","deps":[]}
+        ]}
+    });
+    let tree = "0|host v1|\n1|bridge v1|\n2|tool v1|\n3|leaf v1|\n1|tool v1| (*)\n";
+    let live = |meta: &Value| -> BuildResult<Vec<String>> {
+        let mut graph = Selection::from_tree(meta, &roots, tree)?;
+        graph.retain_buildable(meta, &roots)?;
+        Ok(graph.packages.into_keys().collect())
+    };
+    let minimal = live(&metadata)?;
+    assert_eq!(minimal, ["bridge@1#workspace", "host@1#workspace"]);
+    metadata["resolve"]["nodes"][0]["deps"][1]["dep_kinds"][0]["kind"] = Value::Null;
+    let shared = live(&metadata)?;
+    assert_eq!(shared.len(), 4);
+    metadata["resolve"]["nodes"][0]["deps"][1]["dep_kinds"][0]["kind"] = Value::from("dev");
+    metadata["packages"][1]["targets"][0]["kind"] = serde_json::json!(["custom-build"]);
+    assert_eq!(live(&metadata)?, shared);
+    Ok(())
+}
+
+#[test]
+fn product_graph_rejects_ambiguous_packages_and_missing_build_roles() -> BuildResult<()> {
+    let metadata = serde_json::json!({"packages":[
+        {"id":"host","name":"gateway","version":"1","source":null},
+        {"id":"local","name":"codec","version":"2","source":null}
+    ]});
+    let roots = BTreeSet::from(["gateway".to_owned()]);
+    let tree = "0|gateway v1 (/checkout)|\n1|codec v2 (/checkout/codec)|float,wire\n";
+    let selected = Selection::from_tree(&metadata, &roots, tree)?.compiler_selection()?;
+    let relocated = tree
+        .replace("/checkout", "/other workspace")
+        .replace("float,wire", "wire,float");
+    assert_eq!(
+        selected,
+        Selection::from_tree(&metadata, &roots, &relocated)?.compiler_selection()?
+    );
+    for invalid in [
+        tree.replace("1|codec", "2|codec"),
+        tree.replace("float,wire", "wire,wire"),
+        format!("{tree}0|gateway v1|\n"),
+    ] {
+        assert!(Selection::from_tree(&metadata, &roots, &invalid).is_err());
+    }
+    let missing = BTreeSet::from(["gateway".to_owned(), "codec".to_owned()]);
+    assert!(Selection::from_tree(&metadata, &missing, tree).is_err());
+    let mut foreign = metadata;
+    foreign["packages"]
+        .as_array_mut()
+        .ok_or("fixture packages")?
+        .push(serde_json::json!({
+            "id":"remote","name":"codec","version":"2","source":"registry+other"
+        }));
+    assert!(Selection::from_tree(&foreign, &roots, tree).is_err());
+    Ok(())
+}
+
+#[test]
+fn product_selection_keeps_generators_and_ignores_unselected_test_dependencies() -> BuildResult<()>
+{
+    let metadata = serde_json::json!({"packages":[
+        {"id":"host","name":"gateway","version":"1","source":null},
+        {"id":"generator","name":"compile-schema","version":"2","source":null},
+        {"id":"helper","name":"verification","version":"3","source":null},
+        {"id":"engine","name":"engine","version":"4","source":"registry+unit"}
+    ]});
+    let roots = BTreeSet::from(["gateway".to_owned()]);
+    let tree = "0|gateway v1 (/app)|\n1|compile-schema v2 (/generator)|\n2|engine v4|schema\n";
+    let lock = format!(
+        r#"version=4
+[[package]]
+name="gateway"
+version="1"
+[[package]]
+name="compile-schema"
+version="2"
+[[package]]
+name="verification"
+version="3"
+[[package]]
+name="engine"
+version="4"
+source="registry+unit"
+checksum="{}"
+"#,
+        "a".repeat(64)
+    );
+    let graph = Selection::from_tree(&metadata, &roots, tree)?;
+    assert!(graph.packages.contains_key("compile-schema@2#workspace"));
+    assert!(!graph.packages.contains_key("verification@3#workspace"));
+    let build = |tree: &str, lock: &str, tool: &str, generator: &str| -> BuildResult<String> {
+        let selected = Selection::from_tree(&metadata, &roots, tree)?;
+        let mut fields=BTreeMap::from([
+            ("package/workspace/Cargo.toml".into(),format!("[workspace]\nmembers=['gateway','{tool}']\n[workspace.dependencies]\n{tool}='3'\nengine='4'").into_bytes()),
+            ("package/workspace/Cargo.lock".into(),lock.as_bytes().to_vec()),
+            ("package/compiled-sdk/Cargo.toml".into(),b"[package]\nname='sdk'".to_vec()),
+            ("package/gateway@1#workspace/Cargo.toml".into(),format!("[dev-dependencies]\n{tool}='3'").into_bytes()),
+            ("package/compile-schema@2#workspace/Cargo.toml".into(),b"[package]\nname='compile-schema'".to_vec()),
+            ("package/compile-schema@2#workspace/src/lib.rs".into(),generator.as_bytes().to_vec()),
+        ]);
+        selected.bind(&mut fields)?;
+        Ok(fingerprint(&fields))
+    };
+    let control = build(tree, &lock, "verification", "first")?;
+    assert_eq!(
+        control,
+        build(
+            tree,
+            &lock.replace("verification", "other"),
+            "other",
+            "first"
+        )?
+    );
+    assert_ne!(control, build(tree, &lock, "verification", "second")?);
+    assert_ne!(
+        control,
+        build(
+            &tree.replace("|schema", "|extra,schema"),
+            &lock,
+            "verification",
+            "first"
+        )?
+    );
+    assert_ne!(
+        control,
+        build(
+            &tree.replace("2|engine", "1|engine"),
+            &lock,
+            "verification",
+            "first"
+        )?
+    );
+    assert_ne!(
+        control,
+        build(
+            tree,
+            &lock.replace(&"a".repeat(64), &"b".repeat(64)),
+            "verification",
+            "first"
+        )?
+    );
+    assert!(build(
+        tree,
+        &lock.replace("compile-schema", "unbound"),
+        "verification",
+        "first"
+    )
+    .is_err());
+    for invalid in [
+        tree.replace("2|engine", "3|engine"),
+        tree.replace("gateway", "unknown"),
+        tree.repeat(2),
+    ] {
+        assert!(Selection::from_tree(&metadata, &roots, &invalid).is_err());
+    }
+    Ok(())
+}
+
 /// Preserve domain framing and lowercase output across digest representation changes.
 #[test]
 fn fingerprint_matches_independent_utf8_binary_vector() {
@@ -182,6 +353,43 @@ fn declared_input_parent_symlinks_escapes_and_output_files_fail_before_read() ->
 }
 
 #[test]
+fn target_execution_paths_do_not_invalidate_compiled_images() -> BuildResult<()> {
+    let bind = |settings: &[(&str, &str)]| -> BuildResult<_> {
+        let mut fields = BTreeMap::new();
+        let mut watched = BTreeSet::new();
+        collect_compiler_environment(
+            settings.iter().map(|&(k, v)| (k.into(), v.into())),
+            &mut fields,
+            &mut watched,
+        )?;
+        Ok((fingerprint(&fields), watched))
+    };
+    let baseline = bind(&[])?;
+    for runner in [
+        "CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER",
+        "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER",
+    ] {
+        for path in ["", "/one/observe", "/two/observe"] {
+            assert_eq!(bind(&[(runner, path)])?, baseline);
+        }
+    }
+    for input in [
+        "CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER",
+        "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
+        "CARGO_CFG_TARGET_FEATURE",
+        "CARGO_FEATURE_RUNNER",
+        "CARGO_PROFILE_RELEASE_LTO",
+        "RUSTC_WORKSPACE_WRAPPER",
+    ] {
+        let (first, watched) = bind(&[(input, "a")])?;
+        assert!(watched.contains(input));
+        assert_ne!(first, baseline.0);
+        assert_ne!(first, bind(&[(input, "b")])?.0);
+    }
+    Ok(())
+}
+
+#[test]
 fn identity_is_order_independent_but_distinguishes_build_conditions() {
     let baseline = BTreeMap::from([
         ("source/sdk".to_owned(), b"source-v1".to_vec()),
@@ -348,5 +556,141 @@ fn symlinked_optional_roots_and_direct_inputs_are_rejected() -> BuildResult<()> 
     )
     .is_err());
     assert!(fields.is_empty() && watched.is_empty());
+    Ok(())
+}
+
+/// A changed verification input cannot invalidate the ordinary ABI cohort.
+/// Conversely a body reached through an ordinary alias stays a product input.
+#[test]
+fn conditional_modules_and_inline_tests_have_distinct_originals() -> BuildResult<()> {
+    let source = r###"
+        //! 工程
+        pub const PRODUCT: &str = "#[cfg(test)]";
+        #[cfg(any(test, ng_measurement))]
+        mod counters;
+        #[cfg(all(test, target_os = "macos"))]
+        mod checks;
+        #[cfg(test)]
+        mod cases {
+            #[test]
+            fn example() { assert_ne!(super::PRODUCT, "坏"); }
+        }
+        #[cfg(any(test, feature = "normal"))]
+        mod shared;
+        #[cfg(test)]
+        mod by_path;
+        #[cfg_attr(feature = "alias", path = "by_path.rs")]
+        mod alternate;
+        #[cfg(test)]
+        #[path = "shared.rs"]
+        mod checks_too;
+        #[cfg(not(test))]
+        fn active() {}
+    "###;
+    let inspect =
+        |body: &str, counters: &[u8], checks: &[u8], shared: &[u8], measured| -> BuildResult<_> {
+            let files = BTreeMap::from([
+                (PathBuf::from("src/lib.rs"), body.as_bytes()),
+                (PathBuf::from("src/counters.rs"), counters),
+                (
+                    PathBuf::from("src/checks/mod.rs"),
+                    b"mod fixture;".as_slice(),
+                ),
+                (PathBuf::from("src/checks/fixture.rs"), checks),
+                (PathBuf::from("src/shared.rs"), shared),
+                (PathBuf::from("src/by_path.rs"), shared),
+            ]);
+            let mut product = BTreeMap::new();
+            let mut methods = BTreeMap::new();
+            source_roles::partition(&files, measured, |path, image, method| {
+                if let Some(value) = image {
+                    product.insert(path.to_path_buf(), value);
+                }
+                if let Some(value) = method {
+                    methods.insert(path.to_path_buf(), value);
+                }
+            })?;
+            Ok((product, methods))
+        };
+    let base = b"fn baseline() {}";
+    let next = b"fn changed() {}";
+    let ordinary = inspect(source, base, base, base, false)?;
+    assert_eq!(
+        ordinary.0.keys().map(PathBuf::as_path).collect::<Vec<_>>(),
+        [
+            Path::new("src/by_path.rs"),
+            Path::new("src/lib.rs"),
+            Path::new("src/shared.rs")
+        ]
+    );
+    for variant in [
+        inspect(source, next, base, base, false)?,
+        inspect(source, base, next, base, false)?,
+        inspect(&source.replace("坏", "已改"), base, base, base, false)?,
+    ] {
+        assert_eq!(variant.0, ordinary.0);
+        assert_ne!(variant.1, ordinary.1);
+    }
+    for changed in [
+        inspect(source, base, base, next, false)?,
+        inspect(
+            &source.replace("fn active()", "fn other()"),
+            base,
+            base,
+            base,
+            false,
+        )?,
+        inspect(
+            &source.replace("\"#[cfg(test)]\"", "\"changed\""),
+            base,
+            base,
+            base,
+            false,
+        )?,
+        inspect(
+            &source.replace("any(test, ng_measurement)", "any(test, feature=\"normal\")"),
+            base,
+            base,
+            base,
+            false,
+        )?,
+    ] {
+        assert_ne!(changed.0, ordinary.0);
+    }
+    let measured = inspect(source, base, base, base, true)?;
+    assert!(measured.0.contains_key(Path::new("src/counters.rs")));
+    assert_ne!(measured.0, inspect(source, next, base, base, true)?.0);
+    assert_eq!(measured.0, inspect(source, base, next, base, true)?.0);
+    Ok(())
+}
+
+#[test]
+fn included_bytes_and_unknown_owners_cannot_be_masked_by_test_declarations() -> BuildResult<()> {
+    let source = br#"
+        #[cfg(test)]
+        mod sample;
+        const BYTES: &[u8] = include_bytes!("./sample.rs");
+    "#;
+    let project = |sample: &[u8]| -> BuildResult<_> {
+        let files = BTreeMap::from([
+            (PathBuf::from("src/lib.rs"), source.as_slice()),
+            (PathBuf::from("src/sample.rs"), sample),
+            (
+                PathBuf::from("src/orphan.rs"),
+                b"fn original(){}".as_slice(),
+            ),
+        ]);
+        let mut retained = BTreeMap::new();
+        source_roles::partition(&files, false, |path, image, _| {
+            if let Some(value) = image {
+                retained.insert(path.to_owned(), value);
+            }
+        })?;
+        Ok(retained)
+    };
+    let original = project(b"#[cfg(test)] fn only() {}")?;
+    assert_eq!(original.len(), 3);
+    assert_ne!(original, project(b"#[cfg(test)] fn other() {}")?);
+    assert!(project(b"mod broken {").is_err());
     Ok(())
 }

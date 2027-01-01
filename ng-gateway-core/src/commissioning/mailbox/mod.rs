@@ -6,7 +6,10 @@ use ng_gateway_runtime::{
     allocation::Shared,
 };
 use std::mem::size_of;
-use tokio::sync::mpsc;
+use tokio::sync::{
+    mpsc::{self, Receiver as MpscReceiver, Sender as MpscSender},
+    Semaphore,
+};
 
 /// Serialized writers hold a single task or state writer lock. Delivery
 /// acknowledgements can race on independent northbound actors.
@@ -17,12 +20,12 @@ pub(super) enum Writers {
 }
 
 pub(super) struct Sender<T> {
-    pub channel: mpsc::Sender<T>,
+    pub channel: MpscSender<T>,
     _storage: Shared<ByteLease>,
 }
 
 pub(super) struct Receiver<T> {
-    pub channel: mpsc::Receiver<T>,
+    pub channel: MpscReceiver<T>,
     _storage: Shared<ByteLease>,
 }
 
@@ -60,7 +63,7 @@ impl Writers {
     ) -> NGResult<(Sender<T>, Receiver<T>)> {
         let credit = self
             .storage::<T>(depth)
-            .filter(|_| (1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&depth))
+            .filter(|_| (1..=Semaphore::MAX_PERMITS).contains(&depth))
             .and_then(|bytes| budget.reserve(bytes))
             .ok_or(EngineeringError::Capacity("commissioning mailbox"))?;
         let storage = Shared::try_new(budget, || credit)?;

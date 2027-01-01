@@ -237,7 +237,7 @@ impl LiveStore {
             Topics::gateway_attributes(),
             Topics::device_attributes(),
             Topics::device_rpc_request_sub(),
-            Topics::gateway_rpc(),
+            Topics::GATEWAY_RPC.to_owned(),
         ];
         let mut subscription = None;
         for request in &native.replay {

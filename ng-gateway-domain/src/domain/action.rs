@@ -1,6 +1,11 @@
 use super::common::SortParams;
 use ng_gateway_models::{
-    control::method::ActionTarget, query::PageWindow, value::data_type::DataType,
+    control::method::ActionTarget,
+    query::PageWindow,
+    value::{
+        data_type::DataType,
+        range::{NumericBound, TypedRange},
+    },
 };
 use ng_gateway_sdk::{
     error::DriverError,
@@ -45,9 +50,9 @@ pub struct Parameter {
     /// Default value
     pub default_value: Option<Json>,
     /// Max value
-    pub max_value: Option<f64>,
+    pub max_value: Option<NumericBound>,
     /// Min value
-    pub min_value: Option<f64>,
+    pub min_value: Option<NumericBound>,
     /// Optional logical data type. When `None`, logical type follows wire type.
     pub transform_data_type: Option<DataType>,
     /// Optional scale factor \(s\). When `None`, defaults to \(1.0\).
@@ -176,14 +181,32 @@ impl FromValidatedRow for NewAction {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         let default_value = row.values.get("param_default_value").cloned();
-        let min_value = row.values.get("param_min_value").and_then(|v| v.as_f64());
-        let max_value = row.values.get("param_max_value").and_then(|v| v.as_f64());
         let transform_data_type = row
             .values
             .get("param_transform_data_type")
             .and_then(|v| v.as_i64())
             .and_then(|n| i16::try_from(n).ok())
             .and_then(|n| DataType::try_from(n).ok());
+        let logical = transform_data_type.unwrap_or(data_type);
+        let limit = |key: &str| {
+            row.values
+                .get(key)
+                .filter(|cell| !cell.is_null())
+                .map(|cell| {
+                    NumericBound::from_cell(logical, cell).map_err(|cause| {
+                        DriverError::ValidationError(format!(
+                            "row {}: invalid {key}: {cause}",
+                            row.row_index
+                        ))
+                    })
+                })
+                .transpose()
+        };
+        let min_value = limit("param_min_value")?;
+        let max_value = limit("param_max_value")?;
+        TypedRange::new(logical, min_value, max_value).map_err(|cause| {
+            DriverError::ValidationError(format!("row {}: {cause}", row.row_index))
+        })?;
         let transform_scale = row
             .values
             .get("param_transform_scale")

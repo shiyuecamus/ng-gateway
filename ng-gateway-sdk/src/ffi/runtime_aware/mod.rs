@@ -47,7 +47,10 @@ use crate::{
     ingress::IngressGeneration,
     northward::{NorthwardInitContext, Plugin, PluginConfig, PluginFactory},
     southward::{
-        commissioning,
+        commissioning::{
+            Context as CommissioningContext, Features, IsolatedTarget, ObservationScope,
+            ReadExtension, Session,
+        },
         concurrency::CollectorConcurrencyProfile,
         model::{ActionModel, ChannelModel, DeviceModel, PointModel, SouthwardInitContext},
         preparation::{Context, Resources},
@@ -58,22 +61,22 @@ use crate::{
 };
 use bytes::Bytes;
 use mpsc::{error::TrySendError, Receiver, Sender as MpscSender};
-use oneshot::{Receiver as OneshotReceiver, Sender};
-use serde_json::Value;
-use uuid::Uuid;
-
 use ng_gateway_models::{
     collection::{CollectionPlanCacheKey, SessionCapabilities},
     control::{
         binding::{ControlBinding, PhysicalAuthorityId},
         method::MethodInput,
     },
+    identity::OperationId,
     value::NGValue,
 };
+use oneshot::{Receiver as OneshotReceiver, Sender};
+use serde_json::Value;
+
 use std::{
     io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     runtime::Handle,
@@ -147,15 +150,15 @@ impl RuntimeAwareDriverFactory {
 
 #[async_trait::async_trait]
 impl DriverFactory for RuntimeAwareDriverFactory {
-    fn commissioning_features(&self) -> commissioning::Features {
+    fn commissioning_features(&self) -> Features {
         self.inner.commissioning_features()
     }
 
     fn prepare_isolated(
         &self,
-        target: commissioning::IsolatedTarget,
-        context: &commissioning::Context,
-    ) -> DriverResult<Arc<dyn commissioning::Session>> {
+        target: IsolatedTarget,
+        context: &CommissioningContext,
+    ) -> DriverResult<Arc<dyn Session>> {
         // The commissioning operation already runs on this factory's library runtime.
         self.inner.prepare_isolated(target, context)
     }
@@ -385,16 +388,13 @@ impl RuntimeAwareDriver {
 impl Driver for RuntimeAwareDriver {
     fn extend_reads(
         &self,
-        input: commissioning::ReadExtension<'_>,
+        input: ReadExtension<'_>,
         publish: &mut dyn FnMut() -> DriverResult<()>,
     ) -> DriverResult<()> {
         self.inner.extend_reads(input, publish)
     }
 
-    fn prepare_observation(
-        &self,
-        scope: commissioning::ObservationScope,
-    ) -> DriverResult<Arc<dyn commissioning::Session>> {
+    fn prepare_observation(&self, scope: ObservationScope) -> DriverResult<Arc<dyn Session>> {
         self.inner.prepare_observation(scope)
     }
 
@@ -438,12 +438,12 @@ impl Driver for RuntimeAwareDriver {
                     "collection registry admission refused: {error}"
                 ))
             })?;
-        let mut controls = TaskSet::<DriverResult<Uuid>>::new(&self.original, max_inflight)
+        let mut controls = TaskSet::<DriverResult<OperationId>>::new(&self.original, max_inflight)
             .map_err(|error| {
                 DriverError::ExecutionError(format!("control registry admission refused: {error}"))
             })?;
         let mut control_cancellations = Buffer::try_new(&self.original, max_inflight, |_| {
-            None::<(Uuid, CancellationToken)>
+            None::<(OperationId, CancellationToken)>
         })
         .map_err(|error| {
             DriverError::ExecutionError(format!("control metadata admission refused: {error}"))
@@ -890,6 +890,43 @@ struct PluginDelivery {
     reply: Sender<NorthwardResult<DeliveryTicket>>,
 }
 
+impl PluginDelivery {
+    fn check(request: &DeliveryRequest) -> NorthwardResult<()> {
+        if request.data.admission_cancelled() {
+            return Err(NorthwardError::DeliveryCancelled);
+        }
+        if Instant::now() >= request.deadline {
+            return Err(NorthwardError::Timeout {
+                timeout_ms: 0,
+                operation: "delivery admission".into(),
+            });
+        }
+        Ok(())
+    }
+
+    async fn submit(self, inner: &dyn Plugin, stop: &CancellationToken) {
+        if self.reply.is_closed() {
+            return;
+        }
+        let deadline = self.request.deadline;
+        let result = if stop.is_cancelled() {
+            Err(NorthwardError::NotConnected)
+        } else if let Err(error) = Self::check(&self.request) {
+            Err(error)
+        } else {
+            // Poll a ready ticket before shutdown. Once the plugin is
+            // entered, a timeout or cancellation cannot prove non-delivery.
+            tokio::select! {
+                biased;
+                result = time::timeout_at(deadline.into(),inner.submit_delivery(self.request)) =>
+                    result.unwrap_or(Err(NorthwardError::DeliveryOutcomeUnknown)),
+                _ = stop.cancelled()=>Err(NorthwardError::DeliveryOutcomeUnknown),
+            }
+        };
+        drop(self.reply.send(result));
+    }
+}
+
 /// Cancellation-safe ownership of the native actor and its terminal stop result.
 #[derive(Default)]
 struct PluginShutdown {
@@ -929,12 +966,24 @@ impl Plugin for RuntimeAwarePlugin {
         let actor_span = info_span!("plugin-actor", app_id = i64::from(app_id));
         let actor_join = AdmittedFuture::new(&self.original, || {
             // Taking the receiver happens only after actual future storage is admitted.
-            let receiver = self.rx.lock().map_err(|_| NorthwardError::RuntimeError { reason: "Plugin runtime mutex poisoned".into() })
-                .and_then(|mut guard| guard.take().ok_or(NorthwardError::RuntimeError { reason: "Plugin already started".into() }));
+            let receiver = self
+                .rx
+                .lock()
+                .map_err(|_| NorthwardError::RuntimeError {
+                    reason: "Plugin runtime mutex poisoned".into(),
+                })
+                .and_then(|mut guard| {
+                    guard.take().ok_or(NorthwardError::RuntimeError {
+                        reason: "Plugin already started".into(),
+                    })
+                });
             async move {
                 let mut rx = match receiver {
                     Ok(receiver) => receiver,
-                    Err(error) => { drop(tx_res.send(Err(error))); return inner.stop().await; },
+                    Err(error) => {
+                        drop(tx_res.send(Err(error)));
+                        return inner.stop().await;
+                    }
                 };
                 if let Err(error) = inner.start().await {
                     drop(tx_res.send(Err(error)));
@@ -946,22 +995,23 @@ impl Plugin for RuntimeAwarePlugin {
                         _ = cancel_token.cancelled() => break,
                         message = rx.recv() => {
                             let Some(message) = message else { break; };
-                            if message.reply.is_closed() { continue; }
-                            let deadline = message.request.deadline;
-                            let result = tokio::select! {
-                                _ = cancel_token.cancelled() => Err(NorthwardError::NotConnected),
-                                result = time::timeout_at(deadline.into(), inner.submit_delivery(message.request)) => result
-                                    .unwrap_or(Err(NorthwardError::Timeout { timeout_ms: 0, operation: "delivery admission".into() })),
-                            };
-                            drop(message.reply.send(result));
+                            message.submit(&*inner,&cancel_token).await;
                         }
                     }
                 }
                 rx.close();
-                while let Ok(message) = rx.try_recv() { drop(message.reply.send(Err(NorthwardError::NotConnected))); }
+                while let Ok(message) = rx.try_recv() {
+                    drop(message.reply.send(Err(NorthwardError::NotConnected)));
+                }
                 inner.stop().await
-            }.instrument(actor_span)
-        }).ok_or_else(|| IoError::from(StdErrorKind::OutOfMemory)).map(|future| handle.spawn(future)).map_err(|error| NorthwardError::RuntimeError { reason: format!("plugin actor task admission refused: {error}") })?;
+            }
+            .instrument(actor_span)
+        })
+        .ok_or_else(|| IoError::from(StdErrorKind::OutOfMemory))
+        .map(|future| handle.spawn(future))
+        .map_err(|error| NorthwardError::RuntimeError {
+            reason: format!("plugin actor task admission refused: {error}"),
+        })?;
         shutdown.join = Some(actor_join);
         drop(shutdown);
         rx_res.await.map_err(|_| NorthwardError::RuntimeError {
@@ -973,7 +1023,7 @@ impl Plugin for RuntimeAwarePlugin {
         let handle = self.rt_handle.clone();
         TokioContext::new(
             async {
-                let deadline = request.deadline;
+                PluginDelivery::check(&request)?;
                 let (reply, result) = oneshot::channel();
                 self.tx
                     .try_send(PluginDelivery { request, reply })
@@ -981,13 +1031,11 @@ impl Plugin for RuntimeAwarePlugin {
                         TrySendError::Full(_) => NorthwardError::QueueFull,
                         TrySendError::Closed(_) => NorthwardError::NotConnected,
                     })?;
-                time::timeout_at(deadline.into(), result)
+                // Only the bounded actor can distinguish expired queued work
+                // from an interrupted handoff or a ready original ticket.
+                result
                     .await
-                    .map_err(|_| NorthwardError::Timeout {
-                        timeout_ms: 0,
-                        operation: "delivery admission".to_string(),
-                    })?
-                    .map_err(|_| NorthwardError::NotConnected)?
+                    .map_err(|_| NorthwardError::DeliveryOutcomeUnknown)?
             },
             handle,
         )

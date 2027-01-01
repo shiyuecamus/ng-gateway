@@ -73,7 +73,7 @@ impl SouthwardModelConverter for EthernetIpConverter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ng_gateway_models::value::data_type::DataType;
+    use ng_gateway_models::{control::method::ActionTarget, value::data_type::DataType};
     use ng_gateway_sdk::{
         southward::{
             model::{ConnectionPolicy, Parameter},
@@ -229,7 +229,7 @@ mod tests {
         .collect();
         assert!(EthernetIpConverter
             .convert_runtime_action(ActionModel {
-                target: ng_gateway_models::control::method::ActionTarget::Parameters,
+                target: ActionTarget::Parameters,
                 id: 1,
                 device_id: 1,
                 name: "write setpoints".into(),

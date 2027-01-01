@@ -1,7 +1,11 @@
 use ng_driver_dlt645::types::{
-    Dl645Channel, Dl645ChannelConfig, Dl645Connection, Dl645Device, Dl645Point, Dl645Version,
+    BcdFormat, Dl645Channel, Dl645ChannelConfig, Dl645Connection, Dl645Device, Dl645Point,
+    Dl645Version,
 };
-use ng_gateway_models::value::data_type::DataType;
+use ng_gateway_models::{
+    generation::{ConfigEpoch, SessionEpoch},
+    value::data_type::DataType,
+};
 use ng_gateway_sdk::{
     admission::ByteBudget,
     ingress::{
@@ -20,7 +24,7 @@ use ng_gateway_sdk::{
     supervision::observer::NoopObserverFactory,
     transform::Transform,
 };
-use ng_proto_dlt645::{address::Address, di::Di};
+use ng_proto_dlt645::{address::Address, di::Di, request::Security};
 use std::{
     collections::HashMap,
     env,
@@ -44,8 +48,8 @@ impl SampleIngress for TestIngress {
 
     fn generation(&self) -> Result<IngressGeneration, IngressError> {
         Ok(IngressGeneration {
-            config_epoch: 1,
-            session_epoch: 1,
+            config_epoch: ConfigEpoch::initial(),
+            session_epoch: SessionEpoch::initial(),
         })
     }
     fn accept(
@@ -176,8 +180,10 @@ pub fn build_versioned_topology(
         address: device_address
             .parse::<Address>()
             .expect("valid meter fixture address"),
-        password: "00000000".to_string(),
-        operator_code: None,
+        security: Security {
+            password: [0; 4],
+            operator: [0; 4],
+        },
     };
 
     // Build one point per DI, assigning sequential IDs and using simple
@@ -206,9 +212,7 @@ pub fn build_versioned_topology(
                 max_value: None,
                 transform: Transform::default(),
                 di: di_parsed,
-                decimals: Some(2),
-                bcd_bytes: Some(4),
-                bcd_signed: false,
+                bcd: Some(BcdFormat::new(4, 2, false, "1".into()).expect("valid test BCD field")),
             }
         })
         .collect();

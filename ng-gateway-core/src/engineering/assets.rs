@@ -1,6 +1,6 @@
 //! Digest-addressed sources with file-before-catalog durability and owned GC.
 
-use super::{input::Source, validator::Dialect};
+use super::input::Source;
 use ng_gateway_domain::{
     domain::engineering::AssetInfo,
     error::engineering::EngineeringError,
@@ -14,7 +14,7 @@ use std::{
     collections::BTreeSet,
     fs::{self, File, OpenOptions, Permissions},
     io::{ErrorKind as StdErrorKind, Read, Write},
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 use tempfile::Builder;
 
@@ -61,11 +61,6 @@ impl Assets {
         let assets = Self { directory, lock };
         assets.recover(catalog, maximum_entries)?;
         Ok(assets)
-    }
-
-    /// Borrow the private root for transient trusted schema include graphs.
-    pub fn directory(&self) -> &Path {
-        &self.directory
     }
 
     /// Durably publish original bytes before the caller opens its catalog transaction.
@@ -172,16 +167,6 @@ impl Assets {
             if digest.is_some() || name.starts_with("asset-staging-") {
                 fs::remove_file(entry.path())
                     .map_err(|error| EngineeringError::io("collect source orphan", error))?;
-            } else if name.starts_with("schemas-boot-") {
-                let kind = entry
-                    .file_type()
-                    .map_err(|error| EngineeringError::io("inspect schema orphan", error))?;
-                if kind.is_dir() {
-                    self.collect_schema_orphan(&entry.path())?;
-                } else {
-                    fs::remove_file(entry.path())
-                        .map_err(|error| EngineeringError::io("collect schema link", error))?;
-                }
             } else {
                 return Err(EngineeringError::Integrity(
                     "unexpected entry in private engineering directory",
@@ -189,71 +174,6 @@ impl Assets {
             }
         }
         self.sync_directory()
-    }
-
-    /// Reclaim only the same fixed schema layout that the actual validator materializes.
-    fn collect_schema_orphan(&self, root: &Path) -> Result<(), EngineeringError> {
-        for (index, profile) in fs::read_dir(root)
-            .map_err(|error| EngineeringError::io("scan schema orphan", error))?
-            .enumerate()
-        {
-            if index >= Dialect::ALL.len() {
-                return Err(EngineeringError::Integrity(
-                    "schema orphan has too many profiles",
-                ));
-            }
-            let profile = profile
-                .map_err(|error| EngineeringError::io("read schema orphan profile", error))?;
-            let name = profile.file_name();
-            let dialect = Dialect::try_from(name.to_str().ok_or(EngineeringError::Integrity(
-                "schema orphan profile name is not UTF-8",
-            ))?)?;
-            if !profile
-                .file_type()
-                .map_err(|error| EngineeringError::io("inspect schema orphan profile", error))?
-                .is_dir()
-            {
-                return Err(EngineeringError::Integrity(
-                    "schema orphan has an unexpected profile entry",
-                ));
-            }
-            for (file_index, file) in fs::read_dir(profile.path())
-                .map_err(|error| EngineeringError::io("scan schema orphan files", error))?
-                .enumerate()
-            {
-                if file_index >= dialect.max_files() {
-                    return Err(EngineeringError::Integrity(
-                        "schema orphan exceeds its file budget",
-                    ));
-                }
-                let file =
-                    file.map_err(|error| EngineeringError::io("read schema orphan file", error))?;
-                if !file
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| dialect.permits_file(name))
-                {
-                    return Err(EngineeringError::Integrity(
-                        "schema orphan contains an unexpected file",
-                    ));
-                }
-                if !file
-                    .file_type()
-                    .map_err(|error| EngineeringError::io("inspect schema orphan file", error))?
-                    .is_file()
-                {
-                    return Err(EngineeringError::Integrity(
-                        "schema orphan contains a non-file",
-                    ));
-                }
-                fs::remove_file(file.path())
-                    .map_err(|error| EngineeringError::io("collect schema orphan file", error))?;
-            }
-            fs::remove_dir(profile.path())
-                .map_err(|error| EngineeringError::io("collect schema orphan profile", error))?;
-        }
-        fs::remove_dir(root)
-            .map_err(|error| EngineeringError::io("collect schema orphan root", error))
     }
 
     /// Hash names never carry client filenames or path separators.

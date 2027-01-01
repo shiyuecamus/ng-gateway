@@ -2,6 +2,7 @@
 
 use mpsc::{Receiver as MpscReceiver, Sender as MpscSender};
 use oneshot::Sender;
+use serde_json::Value;
 use watch::{Receiver, Sender as WatchSender};
 mod io;
 mod write_guard;
@@ -12,6 +13,7 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use ng_gateway_sdk::{
     cancellation::Cancellation,
+    control,
     error::{DriverError, DriverResult},
 };
 
@@ -159,6 +161,24 @@ pub struct PreparedWrites {
     requests: Vec<Prepared>,
 }
 
+impl PreparedWrites {
+    /// Transmission stops at the first error. A complete acknowledged prefix,
+    /// unsent suffix and one maximal rejection dominate each outcome.
+    pub(crate) fn completion_bound(&self) -> Value {
+        let count = self.requests.len();
+        let mut frames = Vec::with_capacity(count + 1);
+        frames.extend((0..count).map(|_| WriteFrameResult::Acknowledged));
+        frames.push(WriteFrameResult::Rejected {
+            end_code: u16::MAX,
+            abnormal_code: Some(u8::MAX),
+            error_information: Bytes::from(vec![u8::MAX; write_report::ERROR_PREFIX]),
+            information_bytes: usize::MAX,
+        });
+        serde_json::json!({"protocol":"mc","acceptedRequests":count,"rejectedRequests":count,
+            "indeterminateRequests":count,"notAttemptedRequests":count,"frames":frames})
+    }
+}
+
 /// Published association handle. Transport mutation remains exclusively in its event loop.
 pub struct Connection {
     config: Arc<ConnectionConfig>,
@@ -275,10 +295,13 @@ impl Connection {
                 Ok(reply) => WriteFrameResult::Rejected {
                     end_code: reply.status.code,
                     abnormal_code: reply.status.abnormal,
-                    error_information: reply.payload,
+                    information_bytes: reply.payload.len(),
+                    error_information: Bytes::copy_from_slice(
+                        &reply.payload[..reply.payload.len().min(write_report::ERROR_PREFIX)],
+                    ),
                 },
                 Err(failure) if failure.attempted => WriteFrameResult::Indeterminate {
-                    reason: failure.reason,
+                    reason: control::control_diagnostic(failure.reason),
                 },
                 Err(_) => WriteFrameResult::NotAttempted,
             };

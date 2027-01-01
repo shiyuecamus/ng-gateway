@@ -9,7 +9,7 @@ use ng_gateway_domain::{
     error::{NGError, NGResult},
     settings::NorthwardEventQuotaLimits,
 };
-use ng_gateway_sdk::{admission::DataLease, allocation::Shared};
+use ng_gateway_sdk::northward::IngressStorage;
 use parking_lot::Mutex;
 use std::sync::Arc;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
@@ -325,7 +325,7 @@ impl Drop for EventQueuePause {
 pub(crate) struct EventAdmission {
     owner: Arc<EventCapacity>,
     bytes: usize,
-    pub(super) transport: Option<Shared<DataLease>>,
+    pub(super) transport: Option<IngressStorage>,
 }
 
 impl Drop for EventAdmission {

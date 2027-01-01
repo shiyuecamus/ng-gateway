@@ -1,11 +1,13 @@
 //! A single disposable Modbus channel driven exclusively by a verified local station.
 //! A relay removes the TCP path once. The gateway and its applications stay up.
 use super::{
-    super::host::response, accounting, api, clock, delivery, id, identity, install, post, publish,
-    Artifact, Goal, Host, Installation, Prepared,
+    super::host::response,
+    accounting, api, clock,
+    delivery::{self, Routes, Subscriber},
+    id, identity, install, post, publish, Artifact, Goal, Host, Installation, Prepared,
 };
 use crate::storage::request;
-use anyhow::{ensure, Context, Result as AnyhowResult};
+use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -14,6 +16,7 @@ use std::{
     io::Write,
     net::Ipv4Addr,
     path::Path,
+    str,
     time::Duration,
 };
 use tokio::{
@@ -21,7 +24,7 @@ use tokio::{
     net::{TcpSocket, TcpStream},
     runtime::Builder,
     task::JoinHandle,
-    time::{sleep, Instant},
+    time::{self, sleep, Instant},
 };
 use uuid::Uuid;
 
@@ -37,7 +40,7 @@ struct Input {
     station: u16,
     seconds: u64,
     driver: String,
-    routes: delivery::Routes,
+    routes: Routes,
 }
 
 /// No requests are generated or changed here. Dropping the only pipe also
@@ -445,10 +448,10 @@ async fn collectors(host: &Host) -> AnyhowResult<u64> {
         status == 200,
         "Collector task measurement unavailable ({status})"
     );
-    task_sample(std::str::from_utf8(&body)?)
+    task_sample(str::from_utf8(&body)?)
 }
 
-async fn meter(host: &Host, apps: &[delivery::Subscriber; 2]) -> AnyhowResult<Meter> {
+async fn meter(host: &Host, apps: &[Subscriber; 2]) -> AnyhowResult<Meter> {
     let mut totals = accounting(host, Some(apps)).await?;
     let [mut normal, mut delayed]: [Value; 2] = serde_json::from_value(totals["queues"].take())?;
     Ok(Meter {
@@ -587,7 +590,10 @@ async fn exercise(input: Input) -> AnyhowResult<Value> {
     let end = clock();
     let closing = accounting(&host, Some(&apps)).await?;
     let disabled = station.status(&host, false).await?;
-    let drained = delivery::drain(&host, &apps).await?;
+    let acquisition_end = origin
+        .checked_add(u64::try_from(span.as_nanos())?)
+        .context("Stability deadline overflow")?;
+    let drained = delivery::drain(&host, &apps, acquisition_end).await?;
     let retired_tasks = collectors(&host).await?;
     link.stop().await?;
     Ok(
@@ -620,7 +626,7 @@ pub(crate) fn run() -> AnyhowResult<()> {
     Builder::new_current_thread().enable_all().build()?.block_on(async {
         let stop=async {
             while !Path::new("operator-retire").try_exists()?{sleep(Duration::from_millis(100)).await;}
-            Ok::<_,anyhow::Error>(())
+            Ok::<_,AnyhowError>(())
         };
         tokio::pin!(stop);
         let value=tokio::select!{
@@ -629,7 +635,7 @@ pub(crate) fn run() -> AnyhowResult<()> {
         };
         println!("{value}");
         File::create_new("operator-done")?;
-        tokio::time::timeout(Duration::from_secs(20),stop).await??;
+        time::timeout(Duration::from_secs(20),stop).await??;
         Ok(())
     })
 }

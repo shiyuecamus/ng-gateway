@@ -3,11 +3,16 @@
 
 use super::{
     super::{conflict, required},
+    projection,
     rows::Selected,
 };
 use crate::{
+    commissioning::archive::Decoder,
     configuration_change::ChannelTopology,
-    persistence::{action, channel, device, point},
+    persistence::{
+        action::Model as ActionModel, channel::Model as ChannelModel, device::Model as DeviceModel,
+        point::Model as PointModel,
+    },
     writer::fingerprint::Transcript,
 };
 use ng_gateway_domain::{
@@ -126,10 +131,10 @@ type Members<'a> = (&'a RawValue, Vec<&'a RawValue>, Vec<&'a RawValue>);
 /// Every baseline item remains bound to its business identity, even after removal.
 pub(super) struct Baseline {
     head: i64,
-    pub channel: channel::Model,
-    pub devices: HashMap<i32, device::Model>,
-    pub points: HashMap<i32, point::Model>,
-    pub actions: HashMap<i32, action::Model>,
+    pub channel: ChannelModel,
+    pub devices: HashMap<i32, DeviceModel>,
+    pub points: HashMap<i32, PointModel>,
+    pub actions: HashMap<i32, ActionModel>,
     addresses: HashSet<(i32, String)>,
     _storage: ByteLease,
 }
@@ -164,11 +169,8 @@ impl Original {
             return Err(EngineeringError::Deadline.into());
         }
         let budget = self._storage.budget();
-        let original = crate::commissioning::archive::Decoder::new(budget).original(
-            self.body,
-            identity.bytes,
-            identity.content,
-        )?;
+        let original =
+            Decoder::new(budget).original(self.body, identity.bytes, identity.content)?;
         let _index = budget
             .reserve(identity.bytes.saturating_add(4096))
             .ok_or(EngineeringError::Capacity("archived row offsets"))?;
@@ -193,7 +195,7 @@ impl Original {
             return Err(conflict("original topology fingerprint changed"));
         }
         let mut storage = ByteLease::new(budget.clone());
-        let original: channel::Model = decode(body.channel, &mut storage, deadline)?;
+        let original: ChannelModel = decode(body.channel, &mut storage, deadline)?;
         let installed = &channel.channel;
         if original.id != identity.channel
             || original.id != installed.id
@@ -212,20 +214,18 @@ impl Original {
         let mut actions = HashMap::new();
         let mut addresses = HashSet::new();
         for (raw, measurements, commands) in body.devices {
-            let device: device::Model = decode(raw, &mut storage, deadline)?;
+            let device: DeviceModel = decode(raw, &mut storage, deadline)?;
             let id = device.id;
             let parent = match draft.protocol {
-                Protocol::Iec104 => super::projection::station(device.driver_config.as_ref())?,
-                Protocol::Iec61850 => {
-                    super::projection::domain(device.driver_config.as_ref())?.to_owned()
-                }
+                Protocol::Iec104 => projection::station(device.driver_config.as_ref())?,
+                Protocol::Iec61850 => projection::domain(device.driver_config.as_ref())?.to_owned(),
                 Protocol::OpcUa => String::new(),
             };
             if device.channel_id != installed.id || devices.insert(id, device).is_some() {
                 return Err(conflict("ambiguous original device"));
             }
             for raw in measurements {
-                let point: point::Model = decode(raw, &mut storage, deadline)?;
+                let point: PointModel = decode(raw, &mut storage, deadline)?;
                 let native = coordinate(draft.protocol, &parent, &point.driver_config)?;
                 if !storage.grow(128 + native.capacity()) {
                     return Err(EngineeringError::Capacity("baseline address index").into());
@@ -236,7 +236,7 @@ impl Original {
                 }
             }
             for raw in commands {
-                let action: action::Model = decode(raw, &mut storage, deadline)?;
+                let action: ActionModel = decode(raw, &mut storage, deadline)?;
                 if action.device_id != id || actions.insert(action.id, action).is_some() {
                     return Err(conflict("ambiguous original action"));
                 }
@@ -314,7 +314,7 @@ impl Baseline {
         &self,
         row: &Selected,
         location: &(i32, String),
-        current: Option<&point::Model>,
+        current: Option<&PointModel>,
     ) -> bool {
         let device = location.0;
         let Some(installed) = current else {
@@ -345,8 +345,8 @@ impl Baseline {
     pub(super) fn overlaps(
         &self,
         row: &Selected,
-        installed: &point::Model,
-        next: &point::Model,
+        installed: &PointModel,
+        next: &PointModel,
     ) -> Vec<SiteField> {
         let Some(old) = self.points.get(&installed.id) else {
             return Vec::new();

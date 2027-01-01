@@ -8,6 +8,7 @@ use std::{
     fmt::{Formatter, Result as FmtResult},
     sync::Arc,
 };
+use uuid::Uuid;
 
 /// A lossless unsigned 64-bit integer on the management wire.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -171,6 +172,10 @@ pub enum ConfigurationStateView {
     Pending,
     /// An application attempt is in progress.
     Activating,
+    /// Runtime installation completed and its original owner is confirming the revision.
+    Confirming,
+    /// Automatic confirmation stopped. Only the original owner can finish this installation.
+    Blocked,
     /// The enabled revision was successfully applied.
     Active,
     /// The disabled revision was successfully applied.
@@ -218,5 +223,82 @@ pub(super) mod fixtures {
             multiplier: 2.0,
             max_elapsed_time_ms: Some(DecimalU64(u64::MAX)),
         }
+    }
+}
+
+/// The sole management WebSocket subprotocol.
+pub const STREAM_PROTOCOL: &str = "ng-gateway-stream.v2";
+
+/// Largest encoded server message a v2 client accepts, even under a larger local quota.
+pub const STREAM_MESSAGE_BYTES: usize = 1024 * 1024;
+
+/// An application fragment can release flow credit independently of installing a cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ApplicationState {
+    /// Buffered and validated. This fragment cannot advance the applied cursor.
+    Staged,
+    /// An entire transfer reached the observable view.
+    Applied,
+}
+
+/// Receipt for one exact fragment in a batch, in delivery order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct StreamReceipt {
+    /// Server-issued immutable transfer identity, unique across connections.
+    #[cfg_attr(test, schemars(with = "String"))]
+    pub transfer_id: Uuid,
+    /// Contiguous zero-based part number.
+    pub part: u32,
+    /// A final fragment requires Applied and an intermediate one requires Staged.
+    pub state: ApplicationState,
+}
+
+/// Application-level credit on an authenticated connection.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum StreamControl {
+    /// Release the one current batch only after every member has a receipt.
+    Ack {
+        sequence: DecimalU64,
+        receipts: Vec<StreamReceipt>,
+    },
+    /// Echo a client wall clock for the UI heartbeat.
+    Ping { ts: i64 },
+}
+
+/// One complete client message. Both stream endpoints share exactly the same control grammar.
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(untagged)]
+pub enum StreamRequest<T> {
+    Control(StreamControl),
+    Selection(T),
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::{ApplicationState, StreamControl, StreamRequest};
+    use crate::management::monitor::MonitorRequest;
+    use serde_json::{from_value, json};
+    #[test]
+    fn acknowledgement_requires_complete_typed_receipts_and_canonical_sequence() {
+        let value = json!({"type":"ack","sequence":"18446744073709551615","receipts":[{"transfer_id":"2437479d-d046-40d9-86d9-c0194483aafd","part":1,"state":"staged"}]});
+        assert!(
+            matches!(from_value::<StreamRequest<MonitorRequest>>(value.clone()),Ok(StreamRequest::Control(StreamControl::Ack{sequence,receipts}))if sequence.0==u64::MAX && receipts[0].state==ApplicationState::Staged)
+        );
+        for sequence in [json!("01"), json!("18446744073709551616"), json!(1)] {
+            let mut malformed = value.clone();
+            malformed["sequence"] = sequence;
+            assert!(from_value::<StreamRequest<MonitorRequest>>(malformed).is_err());
+        }
+        assert!(
+            from_value::<StreamRequest<MonitorRequest>>(json!({"type":"ack","sequence":"1"}))
+                .is_err()
+        );
     }
 }

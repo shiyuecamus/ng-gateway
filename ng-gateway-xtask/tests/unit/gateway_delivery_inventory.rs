@@ -1,13 +1,14 @@
 //! Independent compact inventory for the delivery CI and signoff counterexamples.
 use super::{tests as ci_tests, Job};
 use crate::{
-    package::xsd::tests as xsd_tests,
+    package::native::Target,
     verify::{
         evidence,
         gateway::{
             driver, mapping::round::verify_revisions, windows::binding,
             workbook::tests as workbook_tests,
         },
+        schema_probe::SchemaProbe,
         Comparison,
     },
 };
@@ -160,7 +161,7 @@ pub(super) fn bind(root: &Path, report: &mut Value) -> AnyhowResult<()> {
     }
     report["toolchain"] = json!(COMPILER);
     report["git_head"] = state["head"].take();
-    report["schema_version"] = json!(3);
+    report["schema_version"] = json!(4);
     report["state"] = json!("PASSED");
     let output = format!("{THERMAL}\n");
     report["thermal"] = json!({"state":THERMAL,"sha256":hex::encode(Sha256::digest(&output)),"platform":"linux","arch":"x86_64",
@@ -172,11 +173,10 @@ pub(super) fn bind(root: &Path, report: &mut Value) -> AnyhowResult<()> {
         ("source_sha256", 22),
         ("observer_sha256", 11),
         ("modbus_peer_sha256", 13),
-        ("xsd_validator_sha256", 14),
     ] {
         report[name] = json!(hash(n));
     }
-    // Construct an independently framed one-file UI and a native validator receipt.
+    // Construct an independently framed one-file UI and one worker receipt per candidate.
     let page = Sha256::digest(b"ok");
     let mut tree = Sha256::new();
     tree.update(b"ng-gateway-public-ui-tree-v1\0");
@@ -188,8 +188,9 @@ pub(super) fn bind(root: &Path, report: &mut Value) -> AnyhowResult<()> {
     report["ui_tree"] = json!(hex::encode(tree.finalize()));
     let header = json!({"schema":2,"tree_id":report["ui_tree"],"files":1,"bytes":2});
     let entry = json!({"path":"index.html","bytes":2,"sha256":hex::encode(page)});
-    let validator = xsd_tests::approved_validator("x86_64-unknown-linux-gnu", &hash(14));
-    report["external_inputs"] = json!({"ui_manifest":format!("{header}\n{entry}\n"),"validator":validator,"modbus_peer_sha256":hash(13)});
+    let probe = |id| SchemaProbe::example(&hash(id), Target::LinuxIntel);
+    let probes = json!({"collector":probe(100), "mapping":probe(110), "mqtt":probe(120)});
+    report["external_inputs"] = json!({"ui_manifest":format!("{header}\n{entry}\n"),"iec_schema_probes":probes,"modbus_peer_sha256":hash(13)});
     report["workbooks"] = workbook_tests::inventory(COMPILER, false)?;
     let build = json!({"candidate":{"collector":product(100,None,None),"mapping":product(110,Some("kafka"),None),"mqtt":product(120,Some("thingsboard"),None)},
         "baseline":{"zero":product(200,None,Some("e42848416ac95520b09db4c67a8bf3900eb5a9b7086ec5a0562fdb4ba877464d")),
@@ -537,7 +538,7 @@ fn rewriting_a_receipt_and_its_outer_digest_does_not_hide_an_unowned_delivery() 
         "null window error",
         "failure on success",
         "different ui",
-        "different validator",
+        "different worker",
         "compile reused as run",
     ] {
         let mut changed = original.clone();
@@ -583,7 +584,10 @@ fn rewriting_a_receipt_and_its_outer_digest_does_not_hide_an_unowned_delivery() 
             }
             "failure on success" => changed["error"] = json!("still failed"),
             "different ui" => changed["ui_tree"] = json!(hash(890)),
-            "different validator" => changed["xsd_validator_sha256"] = json!(hash(891)),
+            "different worker" => {
+                changed["external_inputs"]["iec_schema_probes"]["mqtt"]["host_sha256"] =
+                    json!(hash(891))
+            }
             "compile reused as run" => {
                 window["execution"]["terminal_sha256"] =
                     original["assembly"]["candidate"]["collector"]["terminal_sha256"].clone()
@@ -616,18 +620,12 @@ fn rewriting_a_receipt_and_its_outer_digest_does_not_hide_an_unowned_delivery() 
         "a single short station with a consistent channel sum",
     )?;
     let mut changed = original.clone();
-    let execution = &mut changed["external_inputs"]["validator"];
-    execution["actual_native_version_output"] = Value::Null;
-    execution["target_execution_required"] = json!(true);
-    execution["toolchain_sha256"] = json!(hash(5));
-    execution["cmake_options"]
-        .as_array_mut()
-        .context("No flags")?
-        .push(json!("-DCMAKE_TOOLCHAIN_FILE=/build/cross.cmake"));
+    let probes = &mut changed["external_inputs"]["iec_schema_probes"];
+    probes["mqtt"] = probes["mapping"].clone();
     check(
         &changed,
         false,
-        "native measurement with pending cross execution",
+        "reused worker evidence from another candidate",
     )?;
     let mut changed = original.clone();
     let manifest = changed["external_inputs"]["ui_manifest"]
@@ -636,12 +634,85 @@ fn rewriting_a_receipt_and_its_outer_digest_does_not_hide_an_unowned_delivery() 
         .replace("index.html", "admin.html");
     changed["external_inputs"]["ui_manifest"] = json!(manifest);
     check(&changed, false, "same UI header over substituted file")?;
+    let mut incomplete = original.clone();
+    incomplete["external_inputs"]["iec_schema_probes"]
+        .as_object_mut()
+        .context("No schema probe map")?
+        .remove("mqtt");
+    check(&incomplete, false, "missing MQTT host worker")?;
+    let mut stale = original.clone();
+    stale["schema_version"] = json!(3);
+    check(&stale, false, "earlier detached process inventory")?;
+    // Reject the obsolete flat layout separately. Mutations of the current
+    // layout must deserialize and reach the independent semantic check.
+    let mut flat = original.clone();
+    flat["external_inputs"]["iec_schema_probes"]["mapping"]["cases"][3]["rejected"]["code"] =
+        json!(0);
+    check(&flat, false, "additional result outside its assessment")?;
+
+    let mapping = &original["external_inputs"]["iec_schema_probes"]["mapping"];
+    let original_cases = mapping["cases"].as_array().context("Missing IEC cases")?;
+    let mut shortened = original_cases.clone();
+    shortened.remove(3);
+    for (path, replacement, reason) in [
+        ("/cases/3/rejected/result/code", json!(0), "negative probe"),
+        ("/cases/3/rejected/result/code", json!(80), "negative probe"),
+        (
+            "/cases/3/rejected/result/marker",
+            json!("V"),
+            "negative probe",
+        ),
+        (
+            "/cases/3/rejected/diagnostic_sha256",
+            json!(hex::encode(Sha256::digest(
+                b"cvc-complex-type.4 Header/1/1 @uuid"
+            ))),
+            "Schema diagnostic does not match",
+        ),
+        ("/cases/3/profile", json!("2007B"), "Expected schema"),
+        ("/cases/3", original_cases[1].clone(), "Expected schema"),
+        (
+            "/cases",
+            Value::Array(shortened),
+            "Incomplete schema probes",
+        ),
+        (
+            "/cases/3/accepted/result/input_sha256",
+            original_cases[1]["accepted"]["result"]["input_sha256"].clone(),
+            "positive probe",
+        ),
+        (
+            "/host_sha256",
+            json!(hash(120)),
+            "Schema execution does not match",
+        ),
+        (
+            "/target",
+            json!(Target::LinuxArm),
+            "Schema execution does not match",
+        ),
+    ] {
+        let mut changed = original.clone();
+        let evidence = &mut changed["external_inputs"]["iec_schema_probes"]["mapping"];
+        let field = evidence
+            .pointer_mut(path)
+            .context("Missing IEC observation")?;
+        assert_ne!(*field, replacement, "{path}");
+        *field = replacement;
+        let probe: SchemaProbe = serde_json::from_value(evidence.clone())?;
+        let cause = probe
+            .verify(&hash(110), Target::LinuxIntel)
+            .err()
+            .context("Altered IEC observation was accepted")?;
+        assert!(format!("{cause:#}").contains(reason), "{path} {cause:#}");
+        check(&changed, false, path)?;
+    }
     for (pointer,value) in [
       ("/host_measurements/zero_rules/scales/0/complete",json!(false)),
       ("/host_measurements/zero_rules/scales/0/workbook_sha256/0",json!(hash(781))),
       ("/host_measurements/delivery/observations/0/pairs/0/results/candidate/window_ns",json!(1)),
       ("/host_measurements/delivery/observations/1/pairs/0/results/candidate/mqtt/observation/relay_terminal_sha256",original["assembly"]["candidate"]["mqtt"]["terminal_sha256"].clone()),
-      ("/external_inputs/validator/target",json!("aarch64-unknown-linux-gnu")),
+      ("/external_inputs/iec_schema_probes/collector/target",json!("aarch64-unknown-linux-gnu")),
       ("/thermal/online_after",json!("0-2\n")),
       ("/thermal/arch",json!("aarch64")),
       ("/host_measurements/zero_rules/scales/2/pairs/0/measured/candidate/real_modbus_reads/2/channel_id",json!(51)),

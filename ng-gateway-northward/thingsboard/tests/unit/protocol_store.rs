@@ -610,7 +610,7 @@ async fn forged_canonical_collection_count_fails_before_native_vector_allocation
     assert!(DecodeLayout::inspect(&raw).is_err());
     let encoded = STANDARD_NO_PAD.encode(raw);
     let bytes = serde_json::to_vec(&Encoding {
-        version: 1,
+        version: 2,
         scope: super::scope_digest(&key()),
         owner: None,
         lanes: &[],
@@ -709,5 +709,35 @@ async fn retired_chunks_obey_key_budget() -> TestResult {
     let values = backend.values.lock().await;
     assert_eq!(values.len(), 1);
     assert!(values.contains_key("mqtt.protocol.v1.root"));
+    Ok(())
+}
+
+/// An old automatic-ACK checkpoint must not be silently resumed under the
+/// new policy, even when its outer journal digest and client scope are valid.
+#[tokio::test]
+async fn automatic_ack_checkpoint_requires_explicit_retirement(
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let original = ByteBudget::try_new(64 * 1024 * 1024)?;
+    let backend = Arc::new(Backend::default());
+    let journal = ProtocolJournal::new(original, backend.erased(), 1024 * 1024)?;
+    let mut native = snapshot(1);
+    native.replay.clear();
+    native.incoming_qos2.clear();
+    let encoded = STANDARD_NO_PAD.encode(native.encode()?);
+    let bytes = serde_json::to_vec(&Encoding {
+        version: 1,
+        scope: super::scope_digest(&key()),
+        owner: None,
+        lanes: &[],
+        native: &encoded,
+    })?;
+    journal.journal.publish(&bytes, false).await?;
+    let failure = journal
+        .load(&key(), None)
+        .await
+        .err()
+        .ok_or("automatic session resumed")?;
+    assert!(failure.to_string().contains("acknowledgement mode"));
+    assert!(journal.journal.read().await?.is_some());
     Ok(())
 }

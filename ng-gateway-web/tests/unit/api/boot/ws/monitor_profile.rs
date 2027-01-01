@@ -3,24 +3,20 @@
 
 use super::{
     common::Batch,
-    monitor::encode_shared_body,
-    shared_cache::{SharedWsBodyCache, SharedWsBodyKey},
+    shared_cache::SharedWsBodyCache,
+    transfer::{Audience, Transfer},
 };
 use crate::streams::traffic::StreamTraffic;
 use chrono::{DateTime, Utc};
-use ng_gateway_domain::ports::observation::{ObservedDeviceState, ObservedSampleVisitor};
+use ng_gateway_domain::{
+    authentication::EffectivePermissionProjection,
+    ports::observation::{ObservedDeviceState, ObservedSampleVisitor},
+};
 use ng_gateway_models::{key::SnapshotScope, sample::PointSample, value::NGValue};
 use ng_gateway_runtime::admission::ByteBudget;
 use serde_json::{json, Value as JsonValue};
-use std::{
-    env,
-    error::Error,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    },
-    time::Instant,
-};
+use std::{env, error::Error, str, sync::Arc, time::Instant};
+use uuid::Uuid;
 
 struct ProfileObservedState {
     device_id: i32,
@@ -96,15 +92,15 @@ impl ObservedDeviceState for ProfileObservedState {
         }
     }
 
-    fn visit_scope(&self, scope: SnapshotScope, visit: &mut ObservedSampleVisitor<'_>) {
-        if scope != SnapshotScope::Telemetry {
-            return;
-        }
-        for (key, sample) in &self.telemetry {
-            if visit(key, sample).is_break() {
+    fn visit_from(&self, start: u32, visit: &mut ObservedSampleVisitor<'_>) -> usize {
+        let mut inspected = 0;
+        for (index, (_, sample)) in self.telemetry.iter().enumerate().skip(start as usize) {
+            inspected += 1;
+            if visit(index as u32, SnapshotScope::Telemetry, sample).is_break() {
                 break;
             }
         }
+        inspected
     }
 }
 
@@ -165,49 +161,62 @@ async fn profile_ws_subscriber_scale(
     }
 
     let ticks = 120usize;
-    let encode_calls = AtomicUsize::new(0);
     let mut tick_latencies = Vec::with_capacity(ticks);
     let mut body_bytes = 0usize;
     let mut peak_retained = 0usize;
-    let kind = if is_delta { "delta" } else { "snapshot" };
 
     let wall_start = Instant::now();
     for tick in 0..ticks {
         let version = 10 + u64::try_from(tick * 2 + 2)?;
         let base_version = is_delta.then_some(version - 2);
-        let state = ProfileObservedState::new(point_count, version)?;
-        let key = SharedWsBodyKey {
-            cache_projection_key: [0x5A; 32],
-            policy_generation: 1_i64.try_into()?,
-            activation_generation: 1,
-            device_id: state.device_id(),
-            base_version,
-            version,
-            format_version: 2,
-        };
-
+        let state: Arc<dyn ObservedDeviceState> =
+            Arc::new(ProfileObservedState::new(point_count, version)?);
         let t0 = Instant::now();
         for (idx, req_id) in request_ids.iter().enumerate() {
-            let shared = cache
-                .get_or_encode(key, 1024 * 1024, |out| {
-                    encode_calls.fetch_add(1, Ordering::Relaxed);
-                    encode_shared_body(out, &state, base_version)
-                })
-                .await?;
-            body_bytes = shared.as_str().len();
-            let mut batch =
-                Batch::new(u64::try_from(tick + 1)?, 1024 * 1024, Arc::clone(&traffic))?;
-            batch.push_shared_monitor_item(kind, req_id, shared.as_str())?;
+            let mut transfer = Transfer::new(Arc::clone(&state), base_version)?;
+            let mut batch = Batch::new(
+                u64::try_from(tick + 1)?,
+                1024 * 1024,
+                Arc::clone(&traffic),
+                &budget,
+            )?;
+            let advance = transfer
+                .append(
+                    &mut batch,
+                    &cache,
+                    Audience {
+                        request_id: req_id,
+                        subscription_id: Uuid::new_v4(),
+                        selection: [0; 32],
+                        single_part: false,
+                        permission: EffectivePermissionProjection {
+                            allowed: true,
+                            policy_generation: 1_i64.try_into()?,
+                            cache_projection_key: [0x5a; 32],
+                        },
+                    },
+                    4096,
+                )
+                .await?
+                .ok_or("missing fragment")?;
             let frame = batch.finish()?;
+            body_bytes = frame.bytes.len();
             if idx == 0 {
-                assert!(frame.contains(req_id));
+                assert!(str::from_utf8(&frame.bytes)?.contains(req_id));
             }
+            assert_eq!(
+                transfer
+                    .acknowledge(advance)
+                    .ok_or("incomplete transfer")?
+                    .version,
+                version
+            );
         }
         tick_latencies.push(u64::try_from(t0.elapsed().as_nanos())?);
         peak_retained = peak_retained.max(budget.used_bytes().saturating_sub(baseline));
     }
     let wall_ns = u64::try_from(wall_start.elapsed().as_nanos())?;
-    let total_serializations = encode_calls.load(Ordering::Relaxed);
+    let total_serializations = usize::try_from(cache.stats().misses)?;
     let stats = cache.stats();
 
     let expected_serializations = if subscribers == 0 { 0 } else { ticks };
@@ -265,8 +274,8 @@ async fn profile_policy_churn_and_projection_isolation(
         guards.push(cache.register_subscriber());
     }
 
-    let state = ProfileObservedState::new(32, 100)?;
-    let encode_calls = AtomicUsize::new(0);
+    let state: Arc<dyn ObservedDeviceState> = Arc::new(ProfileObservedState::new(32, 100)?);
+    let traffic = Arc::new(StreamTraffic::default());
     let churn_rounds = 40i64;
     let mut round_lat = Vec::with_capacity(usize::try_from(churn_rounds)?);
     let wall_start = Instant::now();
@@ -276,28 +285,36 @@ async fn profile_policy_churn_and_projection_isolation(
         // 64 subscribers share projection A; 64 subscribers share projection B.
         for sub in 0..128usize {
             let proj = if sub < 64 { [0x11; 32] } else { [0x22; 32] };
-            let key = SharedWsBodyKey {
-                cache_projection_key: proj,
-                policy_generation: policy_gen.try_into()?,
-                activation_generation: 1,
-                device_id: state.device_id(),
-                base_version: Some(98),
-                version: 100,
-                format_version: 2,
-            };
-            let _body = cache
-                .get_or_encode(key, 1024 * 1024, |out| {
-                    encode_calls.fetch_add(1, Ordering::Relaxed);
-                    encode_shared_body(out, &state, Some(98))
-                })
-                .await?;
+            let mut transfer = Transfer::new(Arc::clone(&state), Some(98))?;
+            let mut batch = Batch::new(1, 1024 * 1024, Arc::clone(&traffic), &budget)?;
+            let advance = transfer
+                .append(
+                    &mut batch,
+                    &cache,
+                    Audience {
+                        request_id: "churn",
+                        subscription_id: Uuid::new_v4(),
+                        selection: [0; 32],
+                        single_part: false,
+                        permission: EffectivePermissionProjection {
+                            allowed: true,
+                            policy_generation: policy_gen.try_into()?,
+                            cache_projection_key: proj,
+                        },
+                    },
+                    4096,
+                )
+                .await?
+                .ok_or("missing churn")?;
+            let _frame = batch.finish()?;
+            assert!(transfer.acknowledge(advance).is_some());
         }
         cache.invalidate_for_policy_generation((policy_gen + 1).try_into()?);
         assert_eq!(cache.stats().entries, 0);
         round_lat.push(u64::try_from(t0.elapsed().as_nanos())?);
     }
     let wall_ns = u64::try_from(wall_start.elapsed().as_nanos())?;
-    let total_serializations = encode_calls.load(Ordering::Relaxed);
+    let total_serializations = usize::try_from(cache.stats().misses)?;
     assert_eq!(
         total_serializations,
         usize::try_from(churn_rounds * 2)?,

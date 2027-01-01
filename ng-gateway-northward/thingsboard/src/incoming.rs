@@ -1,5 +1,6 @@
 //! Original-domain admission for one actual ThingsBoard handler input and decoded command.
 
+use ng_gateway_models::broker::BrokerPosition;
 use ng_gateway_sdk::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::Shared,
@@ -13,6 +14,9 @@ use std::{io::ErrorKind as StdErrorKind, mem::size_of, time::Instant};
 
 /// One admitted raw input; its decoded-work reservation transfers to Command and replies.
 pub(crate) struct MessageInput {
+    /// Issued by the session only for an eligible reliable control.
+    pub position: Option<BrokerPosition>,
+    pub retained: bool,
     /// Owned topic, allocated only after complete work admission.
     pub topic: String,
     /// Owned raw body, allocated only after complete work admission.
@@ -78,6 +82,8 @@ impl MessageInput {
             .grow(bytes)
             .map_err(|error| NorthwardError::MemoryAdmission { kind: error.kind() })?;
         Ok(MessageContext {
+            position: None,
+            retained: false,
             receiving,
             received_at,
         })
@@ -100,6 +106,8 @@ impl MessageInput {
             })?;
         payload.extend_from_slice(bytes);
         Ok(Self {
+            position: context.position,
+            retained: context.retained,
             topic: owned_topic,
             payload,
             received_at: context.received_at,

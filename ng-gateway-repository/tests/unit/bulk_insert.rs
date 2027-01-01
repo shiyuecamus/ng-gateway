@@ -1,37 +1,62 @@
 //! Actual SQLite bulk mutations use explicit transactions and exact declared footprints.
 
 use crate::{
-    action::ActionRepository,
-    channel_configuration::identifiers::TopologyIds,
-    configuration_change::ConfigurationMutation,
-    device::DeviceRepository,
+    channel_configuration::{identifiers::TopologyIds, projection::Draft},
+    configuration_change::{load_channels, ConfigurationMutation},
+    control_operation::feedback::PendingCursor,
     persistence::{
         action::{
             self, ActiveModel as ActionActiveModel, Column as ActionColumn, Entity as ActionEntity,
         },
+        begin_writer,
         channel::Entity as ChannelEntity,
         device::{ActiveModel, Column, Entity},
         integer_enum::{AccessMode, DataPointType, DataType, Status},
-        point::{ActiveModel as PointActiveModel, Entity as PointEntity},
+        point::{
+            ActiveModel as PointActiveModel, Column as PointColumn, Entity as PointEntity,
+            Model as PointModel,
+        },
+        topology::{Batch, Edit},
     },
-    point::PointRepository,
+    registration_database,
+    writer::{WriteAdmission, WriteClass, WriteCommand, WriteCommit},
 };
+use async_trait::async_trait;
+use chrono::Utc;
+use futures_util::future::join_all;
 use ng_gateway_domain::{
     domain::{
         action::{self as domain_action, NewAction, UpdateAction},
         configuration::ConfigurationChange,
+        control::feedback::{Baseline, Dispatch, Verdict},
     },
-    error::{storage::StorageError, StorageResult},
+    error::{
+        storage::{StorageError, WriterError},
+        NGError, NGResult, StorageResult,
+    },
+    json_copy,
+    settings::ControlSettings,
+};
+use ng_gateway_models::control::{
+    method::ActionTarget, phase::ControlSendPhase as Phase, state::ControlOperationState as State,
 };
 use ng_gateway_sdk::sdk;
-use ng_gateway_test_support::sqlite::{database_cause, InstalledSqlite};
+use ng_gateway_test_support::sqlite::{control_registration, database_cause, InstalledSqlite};
 use sea_orm::{
     ActiveValue::Set, ColumnTrait, ConnectOptions, ConnectionTrait, Database, DatabaseBackend,
     DatabaseConnection, DatabaseTransaction, DbErr, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, QuerySelect, RuntimeErr, Statement, TransactionTrait,
+    QueryOrder, QuerySelect, RuntimeErr, Statement, TransactionTrait, TryIntoModel,
 };
-use serde_json::Value;
-use std::error::Error as StdError;
+use serde_json::{value::to_raw_value, Value};
+use std::{
+    error::Error as StdError,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::oneshot::{self, Sender};
 
 type TestResult = Result<(), Box<dyn StdError>>;
 
@@ -76,22 +101,28 @@ async fn empty_and_multi_batch_mutations_preserve_exact_stored_content() -> Test
     let (_installed, db) = database().await?;
     let transaction = db.begin().await?;
     assert_eq!(
-        DeviceRepository::create_many(Vec::new(), &transaction).await?,
+        batch(&transaction)
+            .await?
+            .insert(Vec::<ActiveModel>::new())
+            .await?,
         0
     );
     assert_eq!(
-        PointRepository::create_many(Vec::new(), &transaction).await?,
+        batch(&transaction)
+            .await?
+            .insert(Vec::<PointActiveModel>::new())
+            .await?,
         0
     );
     assert_eq!(
-        ActionRepository::create_many(Vec::new(), &transaction).await?,
+        batch(&transaction)
+            .await?
+            .insert(Vec::<ActionActiveModel>::new())
+            .await?,
         0
     );
     let devices = (0..201).map(|index| device_row(index, 1_000)).collect();
-    assert_eq!(
-        DeviceRepository::create_many(devices, &transaction).await?,
-        201
-    );
+    assert_eq!(batch(&transaction).await?.insert(devices).await?, 201);
     let points = (0..201)
         .map(|index| {
             let mut model = PointActiveModel {
@@ -113,15 +144,10 @@ async fn empty_and_multi_batch_mutations_preserve_exact_stored_content() -> Test
             model
         })
         .collect();
-    assert_eq!(
-        PointRepository::create_many(points, &transaction).await?,
-        201
-    );
+    assert_eq!(batch(&transaction).await?.insert(points).await?, 201);
     let actions = (0..201)
         .map(|index| ActionActiveModel {
-            target: Set(action::Target(
-                ng_gateway_models::control::method::ActionTarget::Parameters,
-            )),
+            target: Set(action::Target(ActionTarget::Parameters)),
             id: Set(3_000 + index),
             device_id: Set(1_000 + index),
             name: Set(format!("action-{index}")),
@@ -129,10 +155,7 @@ async fn empty_and_multi_batch_mutations_preserve_exact_stored_content() -> Test
             inputs: Set(action::Parameters(Vec::new())),
         })
         .collect();
-    assert_eq!(
-        ActionRepository::create_many(actions, &transaction).await?,
-        201
-    );
+    assert_eq!(batch(&transaction).await?.insert(actions).await?, 201);
     transaction.commit().await?;
     for index in 0..201 {
         let device = Entity::find_by_id(1_000 + index)
@@ -188,7 +211,9 @@ async fn ignored_row_rejects_the_footprint_and_rolls_back_prior_batches() -> Tes
             row
         })
         .collect();
-    let error = DeviceRepository::create_many(rows, &transaction)
+    let error = batch(&transaction)
+        .await?
+        .insert(rows)
         .await
         .expect_err("an ignored declared row cannot be accepted as a complete mutation");
     match error {
@@ -239,7 +264,10 @@ async fn action_json_survives_transaction() -> TestResult {
     let (_installed, db) = database().await?;
     let transaction = db.begin().await?;
     assert_eq!(
-        DeviceRepository::create_many(vec![device_row(0, 1_000)], &transaction).await?,
+        batch(&transaction)
+            .await?
+            .insert(vec![device_row(0, 1_000)])
+            .await?,
         1
     );
     let action = serde_json::from_str::<NewAction>(
@@ -264,7 +292,7 @@ async fn action_json_survives_transaction() -> TestResult {
     transaction.commit().await?;
 
     let updated = UpdateAction {
-        target: ng_gateway_models::control::method::ActionTarget::Parameters,
+        target: ActionTarget::Parameters,
         id,
         device_id: 1_000,
         name: "fixture".into(),
@@ -317,7 +345,6 @@ async fn action_deletes_roll_back() -> TestResult {
         count: i32,
         trigger: &'static str,
         cause: &'static str,
-        uses_returning: bool,
         keeps_last_target: bool,
         keeps_device: bool,
         keeps_channel: bool,
@@ -330,7 +357,6 @@ async fn action_deletes_roll_back() -> TestResult {
             trigger: "CREATE TRIGGER late_action_chunk BEFORE DELETE ON action
                       WHEN OLD.id = 3900 BEGIN SELECT RAISE(ABORT, 'late action chunk'); END",
             cause: "late action chunk",
-            uses_returning: true,
             keeps_last_target: true,
             keeps_device: true,
             keeps_channel: true,
@@ -345,7 +371,6 @@ async fn action_deletes_roll_back() -> TestResult {
                         SELECT RAISE(ABORT, 'late action device');
                       END",
             cause: "late action device",
-            uses_returning: true,
             keeps_last_target: false,
             keeps_device: false,
             keeps_channel: true,
@@ -356,7 +381,6 @@ async fn action_deletes_roll_back() -> TestResult {
             trigger: "CREATE TRIGGER late_action_channel BEFORE DELETE ON channel
                       WHEN OLD.id = 1 BEGIN SELECT RAISE(ABORT, 'late action channel'); END",
             cause: "late action channel",
-            uses_returning: false,
             keeps_last_target: false,
             keeps_device: false,
             keeps_channel: false,
@@ -378,15 +402,10 @@ async fn action_deletes_roll_back() -> TestResult {
             channel_id: Set(2),
             ..device_row(0, 1001)
         };
-        assert_eq!(
-            DeviceRepository::create_many(vec![target, outside], &setup).await?,
-            2
-        );
+        assert_eq!(batch(&setup).await?.insert(vec![target, outside]).await?, 2);
         let mut actions: Vec<_> = (3000..3000 + case.count)
             .map(|id| ActionActiveModel {
-                target: Set(action::Target(
-                    ng_gateway_models::control::method::ActionTarget::Parameters,
-                )),
+                target: Set(action::Target(ActionTarget::Parameters)),
                 id: Set(id),
                 device_id: Set(1000),
                 name: Set(format!("action-{id}")),
@@ -395,9 +414,7 @@ async fn action_deletes_roll_back() -> TestResult {
             })
             .collect();
         actions.push(ActionActiveModel {
-            target: Set(action::Target(
-                ng_gateway_models::control::method::ActionTarget::Parameters,
-            )),
+            target: Set(action::Target(ActionTarget::Parameters)),
             id: Set(2999),
             device_id: Set(1001),
             name: Set("outside".into()),
@@ -405,10 +422,7 @@ async fn action_deletes_roll_back() -> TestResult {
             inputs: Set(action::Parameters(Vec::new())),
         });
         let expected = u64::try_from(actions.len())?;
-        assert_eq!(
-            ActionRepository::create_many(actions, &setup).await?,
-            expected
-        );
+        assert_eq!(batch(&setup).await?.insert(actions).await?, expected);
         setup
             .execute_raw(Statement::from_string(
                 DatabaseBackend::Sqlite,
@@ -433,9 +447,11 @@ async fn action_deletes_roll_back() -> TestResult {
         let error = stage((case.change)(), &transaction)
             .await
             .expect_err("the original late SQLite trigger must refuse the action deletion");
-        let cause = match (case.uses_returning, database_cause(&error)) {
-            (true, Some(DbErr::Query(RuntimeErr::SqlxError(cause))))
-            | (false, Some(DbErr::Exec(RuntimeErr::SqlxError(cause)))) => cause,
+        let NGError::StorageError(error) = error else {
+            return Err(format!("Unexpected action deletion error: {error:?}").into());
+        };
+        let cause = match database_cause(&error) {
+            Some(DbErr::Exec(RuntimeErr::SqlxError(cause))) => cause,
             _ => {
                 return Err(format!("Unexpected SQLite operation error: {error:?}").into());
             }
@@ -474,12 +490,557 @@ async fn action_deletes_roll_back() -> TestResult {
     Ok(())
 }
 
+async fn batch(tx: &DatabaseTransaction) -> StorageResult<Batch<'_>> {
+    Batch::new(tx, 4 * 1024 * 1024, 10_000).await
+}
+
 async fn stage(
     change: ConfigurationChange,
     db: &DatabaseTransaction,
-) -> StorageResult<ConfigurationMutation> {
+) -> NGResult<ConfigurationMutation> {
     let ids = TopologyIds::projected(db, &change)
         .await
         .map_err(StorageError::database)?;
-    ConfigurationMutation::stage(change, db, ids).await
+    let scope = ConfigurationMutation::affected_channels(&change, db).await?;
+    let prior = load_channels(db, &scope).await?;
+    let (_, rows) = Draft::from(prior).apply(&change, ids)?;
+    rows.write(&batch(db).await?).await
+}
+
+fn numbered_point(index: i32) -> PointActiveModel {
+    PointActiveModel {
+        id: Set(100_000 + index),
+        device_id: Set(1_000),
+        name: Set(format!("label-{}", index % 3)),
+        key: Set(format!("stable-{index}")),
+        r#type: Set(DataPointType::Telemetry),
+        data_type: Set(DataType::Int32),
+        access_mode: Set(AccessMode::ReadWrite),
+        unit: Set(Some("kPa".into())),
+        transform_negate: Set(false),
+        driver_config: Set(serde_json::json!({"index": index})),
+        ..Default::default()
+    }
+}
+
+/// A FAIL trigger leaves the affected row visible in the issuing transaction.
+/// Prove that the intended mutation occurred before checking the rollback.
+async fn verify_interrupted_pages(db: &DatabaseConnection, original: &[PointModel]) -> TestResult {
+    let ids = original.iter().map(|row| row.id).collect::<Vec<_>>();
+    for id in [ids[0], ids[ids.len() / 2], ids[ids.len() - 1]] {
+        for operation in ["UPDATE OF name", "DELETE"] {
+            let tx = db.begin().await?;
+            let witness = format!("after {operation} of {id}");
+            tx.execute_unprepared(&format!(
+                "CREATE TEMP TRIGGER interrupt_point AFTER {operation} ON point WHEN OLD.id={id}
+                 BEGIN SELECT RAISE(FAIL, '{witness}'); END"
+            ))
+            .await?;
+            let page = batch(&tx).await?;
+            let attempted = if operation == "DELETE" {
+                page.remove(&ids, &[], &[]).await
+            } else {
+                let edits = original
+                    .iter()
+                    .map(|before| {
+                        let mut next = before.clone();
+                        next.name = format!("replacement-{}", before.id);
+                        next.edit(before)
+                    })
+                    .collect();
+                page.update("point", edits, Edit::<PointModel>::active)
+                    .await
+                    .map_err(NGError::StorageError)
+            };
+            let Err(NGError::StorageError(failure)) = attempted else {
+                return Err(format!("did not reach {witness}: {attempted:?}").into());
+            };
+            let Some(DbErr::Exec(RuntimeErr::SqlxError(error))) = database_cause(&failure) else {
+                return Err(format!("wrong failure at {witness}: {failure:?}").into());
+            };
+            assert!(error
+                .as_database_error()
+                .is_some_and(
+                    |cause| cause.code().as_deref() == Some("1811") && cause.message() == witness
+                ));
+            let staged = PointEntity::find_by_id(id).one(&tx).await?;
+            if operation == "DELETE" {
+                assert!(staged.is_none());
+            } else {
+                assert_eq!(
+                    staged.ok_or("missing staged point")?.name,
+                    format!("replacement-{id}")
+                );
+            }
+            tx.rollback().await?;
+            let restored = PointEntity::find()
+                .order_by_asc(PointColumn::Id)
+                .all(db)
+                .await?;
+            assert!(
+                restored == original,
+                "changed point after rollback at {witness}"
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn exercise_renames(count: i32) -> TestResult {
+    let (_installed, mut db) = database().await?;
+    let statements = Arc::new(AtomicUsize::new(0));
+    let writes = Arc::clone(&statements);
+    db.set_metric_callback(move |info| {
+        let sql = &info.statement.sql;
+        if sql.starts_with("INSERT INTO \"point\"")
+            || sql.starts_with("WITH patch(")
+            || sql.starts_with("UPDATE \"point\"")
+            || sql.starts_with("DELETE FROM \"point\"")
+        {
+            writes.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    let tx = db.begin().await?;
+    let page = Batch::new(&tx, 8 * 1024 * 1024, 150_000).await?;
+    page.insert(vec![device_row(0, 1_000)]).await?;
+    let seed = (0..count).map(numbered_point).collect::<Vec<_>>();
+    assert_eq!(page.insert(seed).await?, count as u64);
+    tx.commit().await?;
+    let rows = PointEntity::find()
+        .order_by_asc(PointColumn::Id)
+        .all(&db)
+        .await?;
+    assert_eq!(rows.len(), count as usize);
+    // The small rows here fit the byte and work budgets. Each page has
+    // 900 parameters, and the installed point schema has fifteen columns.
+    let total = rows.len();
+    let inserts = statements.swap(0, Ordering::Relaxed);
+    assert!(
+        (1..=total.div_ceil(900 / 15)).contains(&inserts),
+        "{inserts} point inserts"
+    );
+    verify_interrupted_pages(&db, &rows).await?;
+    statements.store(0, Ordering::Relaxed);
+    let changes = rows
+        .into_iter()
+        .map(|prior| {
+            let mut row = prior.clone();
+            let n = row.id - 100_000;
+            // A two-way swap followed by three-cycles. Group zero clears a
+            // nullable unit and a single row is deliberately unchanged.
+            if n != count - 1 {
+                row.name = format!("label-{}", if n < 2 { 1 - n } else { (n + 1) % 3 });
+                if n % 5 == 0 {
+                    row.unit = None;
+                }
+            }
+            row.edit(&prior)
+        })
+        .collect::<Vec<_>>();
+    let tx = db.begin().await?;
+    tx.execute_raw(Statement::from_string(DatabaseBackend::Sqlite,
+        "CREATE TRIGGER unused_column BEFORE UPDATE OF device_id,key,driver_config,data_type,min_value,max_value ON point
+         BEGIN SELECT RAISE(ABORT, 'unapproved SET column'); END")).await?;
+    tx.execute_raw(Statement::from_string(
+        DatabaseBackend::Sqlite,
+        format!(
+            "CREATE TRIGGER unchanged_row BEFORE UPDATE ON point WHEN old.id={}
+         BEGIN SELECT RAISE(ABORT, 'unnecessary UPDATE'); END",
+            99_999 + count
+        ),
+    ))
+    .await?;
+    let page = Batch::new(&tx, 8 * 1024 * 1024, 150_000).await?;
+    page.update("point", changes, Edit::<PointModel>::active)
+        .await?;
+    tx.commit().await?;
+    let verification = db
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            format!(
+        "SELECT count(*) AS correct FROM point WHERE device_id=1000 AND key='stable-'||(id-100000)
+         AND json_extract(driver_config,'$.index')=id-100000
+         AND name='label-'||CASE WHEN id={last} THEN (id-100000)%3
+               WHEN id=100000 THEN 1 WHEN id=100001 THEN 0 ELSE (id-99999)%3 END
+         AND unit IS (CASE WHEN (id-100000)%5=0 AND id!={last} THEN NULL ELSE 'kPa' END)",
+         last=99_999+count),
+        ))
+        .await?
+        .ok_or("missing verification")?;
+    assert_eq!(verification.try_get::<i32>("", "correct")?, count);
+    // The unchanged last row is excluded. Each changed row binds its
+    // identity and label, and each fifth row also clears its unit.
+    let edited = total - 1;
+    let cleared = edited.div_ceil(5);
+    let pages = cleared.div_ceil(900 / 3) + (edited - cleared).div_ceil(900 / 2);
+    let updates = statements.swap(0, Ordering::Relaxed);
+    assert!((1..=pages).contains(&updates), "{updates} point updates");
+    let tx = db.begin().await?;
+    let page = batch(&tx).await?;
+    let key_conflict = page
+        .insert(vec![PointActiveModel {
+            id: Set(400_000),
+            ..numbered_point(0)
+        }])
+        .await;
+    assert!(key_conflict.is_err(), "duplicate business key was accepted");
+    tx.rollback().await?;
+    let ids = (100_000..100_000 + count).collect::<Vec<_>>();
+    let tx = db.begin().await?;
+    batch(&tx).await?.remove(&ids, &[], &[]).await?;
+    assert_eq!(PointEntity::find().count(&tx).await?, 0);
+    tx.rollback().await?;
+    assert_eq!(PointEntity::find().count(&db).await?, count as u64);
+    statements.store(0, Ordering::Relaxed);
+    let tx = db.begin().await?;
+    batch(&tx).await?.remove(&ids, &[], &[]).await?;
+    tx.commit().await?;
+    assert_eq!(PointEntity::find().count(&db).await?, 0);
+    let deletes = statements.load(Ordering::Relaxed);
+    assert!(
+        (1..=total.div_ceil(900)).contains(&deletes),
+        "{deletes} point deletes"
+    );
+    db.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn same_device_display_labels_are_not_identity_and_only_changed_columns_are_written(
+) -> TestResult {
+    exercise_renames(1_907).await
+}
+
+#[tokio::test]
+#[ignore = "explicit file-backed 100k-row mutation profile"]
+async fn file_topology_at_one_hundred_thousand_points() -> TestResult {
+    exercise_renames(100_000).await
+}
+
+#[tokio::test]
+async fn one_oversized_row_is_refused_before_first_sql_and_work_splits_smaller_pages() -> TestResult
+{
+    let (_installed, db) = database().await?;
+    let tx = db.begin().await?;
+    let small = Batch::new(&tx, 128, 2).await?;
+    let mut huge = device_row(0, 1_000);
+    huge.device_type = Set("大".repeat(512));
+    assert!(matches!(
+        small.insert(vec![huge]).await,
+        Err(StorageError::Writer(WriterError::TooLarge))
+    ));
+    assert_eq!(Entity::find().count(&tx).await?, 0);
+    let rows = (0..9).map(|index| device_row(index, 1_000)).collect();
+    assert_eq!(small.insert(rows).await?, 9);
+    let mut count = 0;
+    let error = small.remove(&[], &[], &[1_000, 1_001, 9_000]).await;
+    if let Err(NGError::StorageError(StorageError::UnexpectedMutationCount {
+        expected,
+        affected,
+        ..
+    })) = error
+    {
+        assert_eq!((expected, affected), (1, 0));
+        count = Entity::find().count(&tx).await?;
+    }
+    assert_eq!(count, 7);
+    tx.rollback().await?;
+    assert_eq!(Entity::find().count(&db).await?, 0);
+    Ok(())
+}
+/// The publisher owns a bounded source iterator. The first completed page
+/// signals the control cohort without waiting for any observer inside SQL.
+struct TopologyLoad {
+    profile: Load,
+    running: Sender<Instant>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Load {
+    Seed,
+    Grow,
+    Rename,
+    Remove,
+    Repopulate,
+}
+
+#[async_trait]
+impl WriteCommand for TopologyLoad {
+    type Output = ();
+    type Error = NGError;
+
+    async fn execute(self, db: &DatabaseConnection, commit: WriteCommit) -> NGResult<()> {
+        let tx = begin_writer(db).await?;
+        let mut signal = Some(self.running);
+        let result: NGResult<()> = async {
+            let pages = match self.profile {
+                Load::Seed => 0..1,
+                Load::Grow => 1..100,
+                _ => 0..100,
+            };
+            let batch = Batch::new(&tx, 4 * 1024 * 1024, 100_000).await?;
+            for page in pages {
+                let span = page * 1000..(page + 1) * 1000;
+                match self.profile {
+                    Load::Seed | Load::Grow | Load::Repopulate => {
+                        batch.insert(span.map(numbered_point).collect()).await?;
+                    }
+                    Load::Rename => {
+                        let changes = span
+                            .map(|n| {
+                                let row = numbered_point(n);
+                                let mut complete = row;
+                                complete.min_value = Set(None);
+                                complete.max_value = Set(None);
+                                complete.transform_data_type = Set(None);
+                                complete.transform_scale = Set(None);
+                                complete.transform_offset = Set(None);
+                                let prior: PointModel =
+                                    complete.try_into_model().map_err(StorageError::database)?;
+                                let mut next = prior.clone();
+                                next.name = format!("moved-{}", (n + 1) % 3);
+                                Ok(next.edit(&prior))
+                            })
+                            .collect::<StorageResult<Vec<_>>>()?;
+                        batch
+                            .update("point", changes, Edit::<PointModel>::active)
+                            .await?;
+                    }
+                    Load::Remove => {
+                        let ids = span.map(|n| n + 100_000).collect::<Vec<_>>();
+                        batch.remove(&ids, &[], &[]).await?;
+                    }
+                }
+                if let Some(sender) = signal.take() {
+                    sender
+                        .send(Instant::now())
+                        .map_err(|_| NGError::ServiceUnavailable)?;
+                }
+            }
+            Ok(())
+        }
+        .await;
+        commit.conclude(tx, result).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "explicit shared writer and 100k-point control completion profile"]
+async fn admitted_control_results_survive_a_hundred_thousand_row_writer() -> TestResult {
+    let fixture = registration_database::database().await?;
+    let db = fixture.connection();
+    let tx = db.begin().await?;
+    let mut device = device_row(0, 1000);
+    device.channel_id = Set(2);
+    batch(&tx).await?.insert(vec![device]).await?;
+    tx.commit().await?;
+    let api = fixture.installed.control_operations();
+    let writer = &fixture.installed.writer;
+    let input = &fixture.receiving;
+    let timeout = Duration::from_millis(ControlSettings::default().default_timeout_ms);
+    let mut expected_total = 0_i64;
+    for profile in [
+        Load::Seed,
+        Load::Grow,
+        Load::Rename,
+        Load::Remove,
+        Load::Repopulate,
+    ] {
+        let mut ids = Vec::new();
+        for n in 0..12 {
+            let key = format!("cohort-{profile:?}-{n}");
+            let mut request = registration_database::request(&key, &key);
+            request.binding.requires_termination = false;
+            let id = registration_database::operation(
+                api.register(
+                    control_registration(&request, input)?,
+                    &registration_database::limits(),
+                    input,
+                )
+                .await?,
+            )
+            .operation_id;
+            api.record_dispatch(
+                id,
+                State::Registered,
+                None,
+                Phase::Operate,
+                Dispatch::default(),
+                input,
+            )
+            .await?;
+            ids.push(id);
+        }
+        let (running, entered) = oneshot::channel();
+        let admitted = WriteAdmission {
+            class: WriteClass::Application,
+            bytes: 4 * 1024 * 1024,
+            work: 100_000,
+            deadline: None,
+        };
+        let publishing = writer.submit(admitted, || Ok(TopologyLoad { profile, running }));
+        let outcomes = async {
+            let announced = entered.await?;
+            let mut elapsed = Vec::new();
+            let results = join_all(ids.iter().map(|id| async {
+                let completed = api
+                    .record_transition(
+                        *id,
+                        State::Dispatching,
+                        Some(Phase::Operate),
+                        registration_database::evidence(State::ProtocolSucceeded),
+                        input,
+                    )
+                    .await?;
+                assert_eq!(completed.operation_id, *id);
+                assert_eq!(completed.state, State::ProtocolSucceeded);
+                // The terminal protocol transition and its final driver report
+                // occupy distinct audit slots. Both must be durably settled.
+                let report = api
+                    .prepare_completion(
+                        *id,
+                        json_copy::copy_value(
+                            input,
+                            &(serde_json::json!({
+                                "outcome":"protocolSucceeded","acknowledged":true,
+                            })),
+                        )?,
+                        input,
+                    )?
+                    .persist()
+                    .await?;
+                assert_eq!(report.state, State::ProtocolSucceeded);
+                assert!(report.completion_fingerprint.is_some());
+                Ok::<_, Box<dyn StdError>>(announced.elapsed())
+            }))
+            .await;
+            for result in results {
+                elapsed.push(result?);
+            }
+            elapsed.sort_unstable();
+            Ok::<_, Box<dyn StdError>>(elapsed)
+        };
+        let (published, results) = tokio::join!(publishing, outcomes);
+        published?;
+        let elapsed = results?;
+        expected_total += i64::try_from(ids.len())?;
+        assert_eq!(elapsed.len(), ids.len());
+        let p99 = elapsed[(elapsed.len() * 99).div_ceil(100) - 1];
+        let max = *elapsed.last().ok_or("no completed operations")?;
+        let expired = elapsed.iter().filter(|t| **t >= timeout).count();
+        let confirmed = registration_database::number(&db,
+            "SELECT COUNT(*) AS n FROM control_operation WHERE state='protocolSucceeded' AND completion_fingerprint IS NOT NULL AND remaining_bytes=0", "n").await?;
+        assert_eq!(confirmed, expected_total);
+        assert!(!registration_database::channel_occupied(&db, 1).await?);
+        let expected_points = match profile {
+            Load::Seed => 1000,
+            Load::Remove => 0,
+            _ => 100_000,
+        };
+        assert_eq!(PointEntity::find().count(&db).await?, expected_points);
+        assert_eq!(
+            expired, 0,
+            "{profile:?} exceeded {timeout:?}, p99 {p99:?}, max {max:?}"
+        );
+    }
+    fixture.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_feedback_is_recovered_online_without_releasing_physical_occupancy() -> TestResult {
+    let fixture = registration_database::database().await?;
+    let db = fixture.connection();
+    let tx = db.begin().await?;
+    let mut point = numbered_point(0);
+    point.device_id = Set(7);
+    batch(&tx).await?.insert(vec![point]).await?;
+    tx.commit().await?;
+    let api = fixture.installed.control_operations();
+    let input = &fixture.receiving;
+    let until = Utc::now().timestamp_millis() + 60_000;
+    let baseline = |activation: u64| -> Result<Baseline, Box<dyn StdError>> {
+        Ok(Baseline {
+            point_id: 100_000.try_into()?,
+            original: to_raw_value(
+                &serde_json::json!({"activation":activation.to_string(),"point_key":7}),
+            )?,
+            deadline_ms: until,
+        })
+    };
+    let mut cursor = PendingCursor::default();
+    for (attempt, key) in ["orphan", "successor"].into_iter().enumerate() {
+        let request = registration_database::request(key, key);
+        let id = registration_database::operation(
+            api.register(
+                control_registration(&request, input)?,
+                &registration_database::limits(),
+                input,
+            )
+            .await?,
+        )
+        .operation_id;
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "INSERT INTO operation_feedback(operation_id,point_id,condition,verdict)
+             VALUES(?,100000,'{}','waiting')",
+            [id.to_string().into()],
+        ))
+        .await?;
+        let check_protected = async || -> TestResult {
+            let tx = db.begin().await?;
+            let batch = batch(&tx).await?;
+            assert!(matches!(
+                batch.remove(&[100_000], &[], &[]).await,
+                Err(NGError::ConfigurationConflict(_))
+            ));
+            assert!(matches!(
+                batch.remove(&[], &[], &[7]).await,
+                Err(NGError::ConfigurationConflict(_))
+            ));
+            assert!(matches!(
+                batch.remove_channel_children(1).await,
+                Err(NGError::ConfigurationConflict(_))
+            ));
+            tx.rollback().await?;
+            Ok(())
+        };
+        check_protected().await?;
+        let original = baseline(4)?;
+        let mut owner = api.reserve_feedback(id, &original)?;
+        assert!(api.reserve_feedback(id, &original).is_err());
+        api.record_dispatch(
+            id,
+            State::Registered,
+            None,
+            Phase::Operate,
+            Dispatch {
+                authorization: None,
+                baselines: vec![original],
+            },
+            input,
+        )
+        .await?;
+        check_protected().await?;
+        assert_eq!(api.recover_feedback_page(&mut cursor).await?, 0);
+        if attempt == 0 {
+            let mut stale = api.reserve_feedback(id, &baseline(3)?)?;
+            drop(owner);
+            assert_eq!(api.recover_feedback_page(&mut cursor).await?, 1);
+            assert_eq!(api.recover_feedback_page(&mut cursor).await?, 0);
+            assert!(stale.persist().await.is_err());
+            assert!(registration_database::channel_occupied(&db, 1).await?);
+        } else {
+            owner.record(Verdict::Satisfied, to_raw_value(&"fresh")?)?;
+            owner.persist().await?;
+        }
+    }
+    for verdict in ["satisfied", "uncertain"] {
+        let count = registration_database::number(&db, &format!(
+            "SELECT count(*) AS n FROM operation_feedback WHERE point_id=100000 AND verdict='{verdict}'"),"n").await?;
+        assert_eq!(count, 1);
+    }
+    assert!(registration_database::channel_occupied(&db, 1).await?);
+    fixture.close().await?;
+    Ok(())
 }

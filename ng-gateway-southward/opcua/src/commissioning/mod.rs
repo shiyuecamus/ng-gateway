@@ -1,6 +1,7 @@
 //! Discovery owns a separate endpoint catalogue, PKI directory and optional
 //! session. It has no channel identity, collection scheduler or subscription.
 
+use browse::OperationLimits;
 mod browse;
 pub(crate) mod observation;
 mod transport;
@@ -19,11 +20,12 @@ use ng_gateway_models::commissioning::{Entry, EntryKind, Problem, Protocol};
 use ng_gateway_plugin_runtime::budget::native_budget;
 use ng_gateway_runtime::admission::{future::AdmittedFuture, ByteBudget};
 use ng_gateway_sdk::{
+    engineering::AssetDigest,
     error::{DriverError, DriverResult},
-    southward::commissioning::{
-        directory::Directory, Command, Context, IsolatedTarget, Page, Session,
+    southward::{
+        commissioning::{directory::Directory, Command, Context, IsolatedTarget, Page, Session},
+        opcua_client::ClientIdentity,
     },
-    southward::opcua_client::ClientIdentity,
 };
 use ng_gateway_southward_transport::isolated;
 use opcua_client::{Client, ClientBuilder, Session as UaSession};
@@ -35,11 +37,11 @@ use opcua_types::{
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::{sync::Arc, time::Duration};
-use tempfile::TempDir;
+use std::{future::Future, sync::Arc, time::Duration};
+use tempfile::{Builder, TempDir};
 use tokio::{
     runtime::{Handle, RuntimeFlavor},
-    sync::Mutex,
+    sync::{oneshot, Mutex},
     task, time,
 };
 use tokio_util::sync::CancellationToken;
@@ -67,7 +69,7 @@ struct Connection {
     session: SharedDecoded<UaSession>,
     owner: OwnedTask,
     server: String,
-    limits: browse::OperationLimits,
+    limits: OperationLimits,
 }
 
 fn invalid(reason: &'static str) -> DriverError {
@@ -122,7 +124,7 @@ fn phase(problem: Problem) -> impl FnOnce(DriverError) -> DriverError {
 /// Await one finite operation; any in-flight dedicated transport belongs to this job.
 async fn exchange<T>(
     context: &Context,
-    future: impl std::future::Future<Output = Result<T, UaError>>,
+    future: impl Future<Output = Result<T, UaError>>,
 ) -> DriverResult<T> {
     let remaining = context.remaining()?;
     tokio::select! {
@@ -177,7 +179,7 @@ impl Station {
             return Err(DriverError::ServiceUnavailable);
         }
         let (pki, client, client_identity) = task::block_in_place(|| {
-            let pki = tempfile::Builder::new()
+            let pki = Builder::new()
                 .prefix("gateway-opcua-")
                 .tempdir()
                 .map_err(|_| invalid("cannot isolate OPC UA trust storage"))?;
@@ -332,7 +334,7 @@ impl Station {
             let expected = match state.client_identity.as_deref() {
                 Some(ClientIdentity::Secure { sha256_hex, .. }) => Some(
                     sha256_hex
-                        .parse::<ng_gateway_sdk::engineering::AssetDigest>()
+                        .parse::<AssetDigest>()
                         .map(<[u8; 32]>::from)
                         .map_err(|_| invalid("invalid stored client identity"))?,
                 ),
@@ -387,7 +389,7 @@ impl Station {
             .map_err(service)?;
         let cancel = CancellationToken::new();
         let stopped = cancel.clone();
-        let (end, mut ended) = tokio::sync::oneshot::channel();
+        let (end, mut ended) = oneshot::channel();
         let task = AdmittedFuture::new(&state.budget, move || async move {
             tokio::select! {
                 biased;
@@ -419,11 +421,11 @@ impl Station {
             session,
             owner,
             server,
-            limits: browse::OperationLimits::default(),
+            limits: OperationLimits::default(),
         };
         let initialized = async {
             load_namespace_map(&connection.session, context.deadline).await?;
-            browse::OperationLimits::read(&connection.session, context).await
+            OperationLimits::read(&connection.session, context).await
         }
         .await;
         match initialized {

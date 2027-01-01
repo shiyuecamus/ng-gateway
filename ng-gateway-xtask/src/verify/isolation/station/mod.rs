@@ -2,7 +2,8 @@
 //! Never run it in the unprivileged compiler or against a developer installation.
 use self::journey::Journey;
 use super::{
-    experiment::{self, Environment},
+    experiment::Environment,
+    invocation::Invocation,
     origin::{Captured, Phase},
     trace::{self, Scope},
 };
@@ -161,7 +162,7 @@ impl Record {
     }
 }
 
-pub(super) fn execute(environment: Environment) -> AnyhowResult<Value> {
+pub(super) fn execute(environment: Environment, batch: &Invocation) -> AnyhowResult<Value> {
     let dir = Path::new("/tool");
     ensure!(
         cfg!(target_os = "linux")
@@ -220,8 +221,8 @@ pub(super) fn execute(environment: Environment) -> AnyhowResult<Value> {
     let journey = Journey::capture(&traces, &stderr.path, &trace.history)?;
     let proof = Record {
         environment,
-        run: env::var(experiment::RUN)?,
-        attempt: env::var(experiment::ATTEMPT)?,
+        run: batch.run.clone(),
+        attempt: batch.attempt.clone(),
         selection,
         command: arguments().into_iter().map(str::to_owned).collect(),
         process: observed.facts,

@@ -64,18 +64,8 @@ cargo xtask build \
   --features ng-gateway-bin/ui-embedded
 IFS= read -r cohort < "${staging_dir}/cohort"
 
-target_dir="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
 opt_dir="${staging_dir}/ng-gateway"
-# Stage native images and the pinned validator into one exclusively published payload.
-stage=(package stage --cohort "$cohort" --kind full --target "${TARGET_TRIPLE}" --output "${opt_dir}"
-  --cache-dir "${target_dir}/xsd-validator/${TARGET_TRIPLE}/build")
-if [[ -n "${XSD_VALIDATOR_SOURCE_ARCHIVE:-}" ]]; then
-  stage+=(--source-archive "${XSD_VALIDATOR_SOURCE_ARCHIVE}")
-fi
-if [[ -n "${XSD_VALIDATOR_CMAKE_TOOLCHAIN:-}" ]]; then
-  stage+=(--cmake-toolchain "${XSD_VALIDATOR_CMAKE_TOOLCHAIN}")
-fi
-cargo xtask "${stage[@]}"
+cargo xtask package stage --cohort "$cohort" --kind full --target "$TARGET_TRIPLE" --output "$opt_dir"
 bash "${REPO_ROOT}/deploy/linux/scripts/runtime/verify-builtin.sh" --package-only "${opt_dir}"
 mkdir -p "${opt_dir}/data"
 

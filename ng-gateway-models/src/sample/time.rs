@@ -111,6 +111,9 @@ pub struct DataTimestamp {
 impl PointSample {
     /// Validate clock evidence before admitting or deserializing a complete sample.
     pub fn validate_time(&self) -> Result<(), &'static str> {
+        if self.update_kind == SampleUpdateKind::SourceGap && self.freshness != Freshness::Stale {
+            return Err("a source gap must be stale");
+        }
         if (self.source_time_status == SourceTimeStatus::Provided) != self.source_time.is_some() {
             return Err("source timestamp and availability disagree");
         }
@@ -133,7 +136,7 @@ impl PointSample {
     /// Select the output clock without modifying source evidence or synthesizing initialization.
     pub fn data_time(&self) -> Option<DataTimestamp> {
         let received = self.received_time?;
-        if self.update_kind == SampleUpdateKind::Freshness {
+        if self.update_kind != SampleUpdateKind::Observation {
             return Some(DataTimestamp {
                 time: self.state_changed_at,
                 origin: DataTimeOrigin::GatewayStateChanged,
@@ -175,7 +178,7 @@ impl PointSample {
     /// Time the gateway received a value or learned its current freshness status.
     pub fn gateway_time(&self) -> Option<DateTime<Utc>> {
         self.received_time.map(|received| {
-            if self.update_kind == SampleUpdateKind::Freshness {
+            if self.update_kind != SampleUpdateKind::Observation {
                 self.state_changed_at
             } else {
                 received

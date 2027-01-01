@@ -5,6 +5,7 @@ use crate::{
     verify::{
         abi::digest,
         execution::{CommandSpec, RunContext},
+        schema_probe::{SchemaProbe, SAMPLES},
     },
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
@@ -20,6 +21,51 @@ use std::{
 };
 
 const LINE: u64 = 4 * 1024 * 1024;
+const HOST: &str = "/work/target/debug/ng-gateway-bin";
+const RETIRED_PROGRAM: &str = "xmllint";
+
+/// Keep only the arguments of the fixed, isolated worker probes. XML stays on stdin.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WorkerTrace {
+    host_sha256: String,
+    arguments: Vec<[String; 7]>,
+}
+
+impl WorkerTrace {
+    fn arguments(line: &str) -> AnyhowResult<[String; 7]> {
+        let (_, tail) = line.split_once("\", [").context("Missing worker argv")?;
+        let (argv, _) = tail.split_once("], ").context("Truncated worker argv")?;
+        serde_json::from_str(&format!("[{argv}]")).context("Invalid worker argument vector")
+    }
+
+    pub(super) fn verify(&self, host: &str) -> AnyhowResult<()> {
+        ensure!(
+            build_artifacts::is_sha256(host) && self.host_sha256 == host,
+            "The traced schema worker was not the selected host"
+        );
+        let mut expected = Vec::new();
+        for sample in SAMPLES {
+            for bytes in [sample.valid, sample.invalid] {
+                expected.push([
+                    HOST.into(),
+                    "--iec-xsd-v1".into(),
+                    sample.profile.into(),
+                    bytes.len().to_string(),
+                    "16777216".into(),
+                    "134217728".into(),
+                    "16384".into(),
+                ]);
+            }
+        }
+        expected.sort_unstable();
+        ensure!(
+            self.arguments == expected,
+            "Changed, missing or repeated schema worker invocation"
+        );
+        Ok(())
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,6 +78,8 @@ pub(super) struct History {
     pub(super) interpreter_execs: u64,
     pub(super) inspected: u64,
     pub(super) programs: BTreeMap<String, u64>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub(super) iec_worker: Option<WorkerTrace>,
     pub(super) original_sha256: String,
     pub(super) links_sha256: String,
     pub(super) images_sha256: String,
@@ -73,12 +121,24 @@ impl History {
                 .all(|s| build_artifacts::is_sha256(s)),
             "Inconsistent process, trace or executable counts"
         );
+        if let Some(trace) = &self.iec_worker {
+            ensure!(
+                scope == Scope::Core
+                    && self
+                        .programs
+                        .get("ng-gateway-bin")
+                        .is_some_and(|n| *n >= SchemaProbe::EXECUTIONS),
+                "Missing isolated gateway executions"
+            );
+            trace.verify(&trace.host_sha256)?;
+        }
         let mut executions = 0;
         for (name, count) in &self.programs {
             let path = Path::new(name);
             ensure!(
                 *count > 0
                     && path.file_name().and_then(|s| s.to_str()) == Some(name.as_str())
+                    && !name.eq_ignore_ascii_case(RETIRED_PROGRAM)
                     && !name.chars().any(char::is_whitespace),
                 "Invalid process name or count"
             );
@@ -163,6 +223,13 @@ pub(super) fn invocation(line: &str) -> AnyhowResult<Option<(&str, bool)>> {
             && !tail.contains("<unfinished ...>"),
         "Truncated or ambiguous execve event"
     );
+    ensure!(
+        !Path::new(entry)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(RETIRED_PROGRAM)),
+        "A retired XML executable was attempted: {entry}"
+    );
     let (_, status) = tail.rsplit_once(" = ").context("Missing exec result")?;
     ensure!(
         status == "0" || status.starts_with("-1 "),
@@ -171,10 +238,34 @@ pub(super) fn invocation(line: &str) -> AnyhowResult<Option<(&str, bool)>> {
     Ok(Some((entry, status == "0")))
 }
 
+/// System build tools can have unrelated native dependencies. The two project
+/// executables must have no direct dynamic dependency on the retired backend.
+fn project_links(path: &Path, info: &str) -> AnyhowResult<()> {
+    if matches!(
+        path.file_name().and_then(|name| name.to_str()),
+        Some("ng-gateway-bin" | "ng-gateway-xtask")
+    ) {
+        ensure!(
+            !info
+                .lines()
+                .any(|line| line.contains("(NEEDED)")
+                    && line.to_ascii_lowercase().contains("libxml2")),
+            "A project executable links the retired XML library: {}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 fn image(path: &Path, run: &RunContext, work: &Path, ordinal: usize) -> AnyhowResult<String> {
     let actual = path.canonicalize()?;
     ensure!(
-        !interpreter(&actual) && actual.is_file(),
+        !interpreter(&actual)
+            && actual.is_file()
+            && !actual
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(RETIRED_PROGRAM)),
         "Interpreter alias selected by {}",
         path.display()
     );
@@ -190,6 +281,7 @@ fn image(path: &Path, run: &RunContext, work: &Path, ordinal: usize) -> AnyhowRe
             !info.to_lowercase().contains("libpython"),
             "Native executable linked a Python runtime"
         );
+        project_links(path, &info)?;
         Ok(hash(info))
     } else {
         ensure!(
@@ -206,6 +298,7 @@ pub(super) fn read(dir: &Path, scope: Scope, run: &RunContext) -> AnyhowResult<H
     let mut files = BTreeMap::new();
     let mut parents = BTreeMap::new();
     let mut programs = BTreeMap::<String, u64>::new();
+    let mut worker_calls = Vec::new();
     let mut attempted = 0u64;
     let mut completed = 0u64;
     let mut interpreter_attempts = 0;
@@ -256,6 +349,13 @@ pub(super) fn read(dir: &Path, scope: Scope, run: &RunContext) -> AnyhowResult<H
                 attempted += 1;
                 traced.insert(pid);
                 let original = PathBuf::from(file);
+                if file == HOST && line.contains("\"--iec-xsd-v1\"") {
+                    ensure!(
+                        ok && u64::try_from(worker_calls.len())? < SchemaProbe::EXECUTIONS,
+                        "Unexpected worker attempt"
+                    );
+                    worker_calls.push(WorkerTrace::arguments(line)?);
+                }
                 if interpreter(&original) {
                     interpreter_attempts += 1;
                     interpreter_execs += u64::from(ok);
@@ -325,6 +425,20 @@ pub(super) fn read(dir: &Path, scope: Scope, run: &RunContext) -> AnyhowResult<H
         "Disconnected process lineage"
     );
     temp.close()?;
+    let iec_worker = if worker_calls.is_empty() {
+        None
+    } else {
+        let host = Path::new(HOST);
+        ensure!(
+            host.canonicalize()? == host && images.contains_key(host),
+            "Uninspected worker program"
+        );
+        worker_calls.sort_unstable();
+        Some(WorkerTrace {
+            host_sha256: digest(host)?,
+            arguments: worker_calls,
+        })
+    };
     let result = History {
         traces: files.len(),
         processes: traced.len(),
@@ -334,6 +448,7 @@ pub(super) fn read(dir: &Path, scope: Scope, run: &RunContext) -> AnyhowResult<H
         interpreter_execs,
         inspected: images.len() as u64,
         programs,
+        iec_worker,
         original_sha256: hash(serde_json::to_vec(&files)?),
         links_sha256: hash(serde_json::to_vec(&parents)?),
         images_sha256: hash(serde_json::to_vec(&images)?),

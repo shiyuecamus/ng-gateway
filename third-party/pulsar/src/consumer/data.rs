@@ -8,7 +8,12 @@ use crate::{
     Error, Executor, Payload,
 };
 
-pub type MessageIdDataReceiver = mpsc::Receiver<Result<(MessageIdData, Payload), Error>>;
+pub(crate) struct Delivery {
+    pub(super) id: MessageIdData,
+    pub(super) payload: Payload,
+    pub(super) source: super::message::DeliverySource,
+}
+pub(crate) type MessageIdDataReceiver = mpsc::Receiver<Result<Delivery, Error>>;
 
 pub enum EngineEvent<Exe: Executor> {
     Message(Option<RawMessage>),

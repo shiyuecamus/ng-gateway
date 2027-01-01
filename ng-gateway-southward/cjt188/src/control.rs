@@ -38,7 +38,9 @@ mod tests {
             device_type: "water".into(),
             status: Status::Enabled,
             meter_type: MeterType::COLD_WATER,
-            address: "00000000000001".into(),
+            address: "00000000000001"
+                .parse()
+                .expect("valid CJ/T188 fixture address"),
         };
         let point = Cjt188Point {
             id: 1,

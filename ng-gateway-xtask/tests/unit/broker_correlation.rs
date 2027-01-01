@@ -270,21 +270,33 @@ fn gateway_acceptance_cannot_replace_completion_or_smuggle_a_second_operation() 
         {"id":rejected,"state":"protocolRejected"}]});
     let build = |change: &str| -> AnyhowResult<Vec<Route>> {
         let mut rows = Vec::new();
-        for id in 10u32..=15 {
+        // Keep the independently authored application transcript separate
+        // from the verifier's expected request order.
+        for id in [10u32, 16, 17, 18, 11, 12, 13, 14, 15] {
             let device = if id == 15 {
                 "Unknown IED"
             } else {
                 "TB IEC IED"
             };
-            let key = Uuid::from_u128(
-                if (11..=13).contains(&id) || (id == 10 && change == "pre-grant key reused") {
-                    11
-                } else {
-                    id.into()
-                },
-            );
+            let key = Uuid::from_u128(match (id, change) {
+                (10 | 16, "pre-grant key reused") => 11,
+                (16, "different denied key") => 160,
+                (16, _) => 10,
+                (11..=13, _) => 11,
+                _ => id.into(),
+            });
+            let issued = match (id, change) {
+                (16, "changed denial time") | (12, "changed replay time") => "2026-12-01T00:00:01Z",
+                _ => "2026-12-01T00:00:00Z",
+            };
+            let value = match (id, change) {
+                (17, "coerced text") | (18, "coerced number") => json!(true),
+                (17, _) => json!("true"),
+                (18, _) => json!(1),
+                _ => json!(matches!(id, 10 | 11 | 12 | 15 | 16)),
+            };
             let request = json!({"device":device,"data":{"method":"ng.point.write","id":id,
-                "params":{"pointKey":"trip","value":matches!(id,10|11|12|15),"idempotencyKey":key}}});
+                "params":{"pointKey":"trip","value":value,"idempotencyKey":key,"issuedAt":issued}}});
             let mut data = match id {
                 10 => json!({"accepted":false,"error":"permission denied"}),
                 11 | 12 | 14 => {
@@ -328,9 +340,17 @@ fn gateway_acceptance_cannot_replace_completion_or_smuggle_a_second_operation() 
     let original = build("")?;
     verify(&original, &control)?;
     assert!(verify(&original[2..], &control).is_err());
+    let mut reordered = build("")?;
+    reordered[2..6].rotate_left(2);
+    assert!(verify(&reordered, &control).is_err());
     let mut accepted = Vec::new();
     for issue in [
         "pre-grant key reused",
+        "different denied key",
+        "changed denial time",
+        "changed replay time",
+        "coerced text",
+        "coerced number",
         "pre-grant acceptance",
         "pre-grant operation",
         "unrelated denial",
@@ -356,15 +376,15 @@ fn gateway_acceptance_cannot_replace_completion_or_smuggle_a_second_operation() 
 }
 
 #[test]
-fn broker_schedule_requires_the_denial_and_both_directions_of_all_six_exchanges() -> AnyhowResult<()>
-{
+fn broker_schedule_requires_the_denial_and_both_directions_of_all_nine_exchanges(
+) -> AnyhowResult<()> {
     let mut logs = String::from("mosquitto version 2.0.22 running\n");
     logs.push_str(CONNECT);
     logs.push_str("tb-iec-e2e 1 v1/gateway/rpc\ntb-iec-e2e 1 v1/devices/me/rpc/request/+\n");
     let header = logs.len();
     let mut after_denial = 0;
-    for number in 10..=15 {
-        if number == 11 {
+    for number in [10, 16, 17, 18, 11, 12, 13, 14, 15] {
+        if number == 16 {
             after_denial = logs.len();
         }
         for direction in [0, 1] {
@@ -385,14 +405,14 @@ fn broker_schedule_requires_the_denial_and_both_directions_of_all_six_exchanges(
     }
     let check = |text: &str| review_logs(Purpose::GatewayRpc, text);
     let valid = check(&logs)?;
-    assert_eq!(valid["published"].as_array().map(Vec::len), Some(6));
+    assert_eq!(valid["published"].as_array().map(Vec::len), Some(9));
     assert_eq!(
         valid["application_received"].as_array().map(Vec::len),
-        Some(12)
+        Some(18)
     );
     assert_eq!(
         valid["observer_received"].as_array().map(Vec::len),
-        Some(12)
+        Some(18)
     );
     let missing = format!("{}{}", &logs[..header], &logs[after_denial..]);
     assert!(check(&missing).is_err_and(|e| e.to_string().contains("pre-grant denial")));

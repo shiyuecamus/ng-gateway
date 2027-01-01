@@ -16,7 +16,6 @@ use crate::{
         goose_publication_fixture::{self, Fixture as GoosePublicationFixtureFixture},
         namespace::{Input as NamespaceInput, Planner as NamespacePlanner},
         observed as engineering_observed,
-        tests::Validator,
     },
     request_input_fixture,
     southward::ingress::tests::{goose, native_driver::native_material},
@@ -49,6 +48,7 @@ use ng_engineering_iec61850::{mms_capture::Archive, mms_input};
 use ng_gateway_domain::{
     authentication::{AuthenticationAuthority, Permission},
     domain::{
+        commissioning::publication,
         engineering::{AssetInfo, AssetSelection, AssetSource, ComparisonStatus, XmlEncoding},
         engineering_goose::SourceRequest,
         engineering_goose_publication::{
@@ -246,7 +246,6 @@ async fn goose_publication_compiler_preserves_positions_and_complete_source_evid
     let directory = tempfile::tempdir()?;
     let auth = Fixture::new().await?;
     let settings = EngineeringSettings {
-        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         ..EngineeringSettings::default()
     };
@@ -411,7 +410,6 @@ async fn goose_source_plan_uses_persisted_provenance_and_retains_body_admission_
     let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let settings = EngineeringSettings {
-        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         max_jobs: 1,
         ..EngineeringSettings::default()
@@ -633,8 +631,7 @@ fn captured_source_applicability_keeps_recorded_domain_conflicts_and_rejects_sub
                     desired_revision: "3".into(),
                     base_revision: Some("2".into()),
                     source_digest: declared_info.digest,
-                    preview_digest:
-                        ng_gateway_domain::domain::commissioning::publication::ReviewDigest([2; 32]),
+                    preview_digest: publication::ReviewDigest([2; 32]),
                     published_by: "user:1".into(),
                     created_at: Utc::now(),
                 },
@@ -789,12 +786,10 @@ fn goose_preflight_fences_source_roles_selection_budgets_and_late_interruption(
         .is_err());
     for policy in [
         EngineeringSettings {
-            validator_path: Validator::from_environment()?.path,
             max_source_work: 1,
             ..settings.clone()
         },
         EngineeringSettings {
-            validator_path: Validator::from_environment()?.path,
             max_source_bytes: 4096,
             ..settings.clone()
         },
@@ -843,7 +838,6 @@ async fn native_goose_catalog_uses_host_compiled_graphs_and_rejects_source_role_
     let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let settings = EngineeringSettings {
-        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         ..EngineeringSettings::default()
     };
@@ -1105,7 +1099,6 @@ async fn pinned_namespace_originals_join_source_preflight_and_replay_without_inf
     let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let settings = EngineeringSettings {
-        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         ..EngineeringSettings::default()
     };
@@ -1459,7 +1452,6 @@ async fn native_source_retains_complete_captured_declarations_and_reverifies_ori
     let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let settings = EngineeringSettings {
-        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         ..EngineeringSettings::default()
     };
@@ -1526,9 +1518,7 @@ async fn native_source_retains_complete_captured_declarations_and_reverifies_ori
                 desired_revision: "3".into(),
                 base_revision: Some("2".into()),
                 source_digest: declaration.digest,
-                preview_digest: ng_gateway_domain::domain::commissioning::publication::ReviewDigest(
-                    [7; 32],
-                ),
+                preview_digest: publication::ReviewDigest([7; 32]),
                 published_by: "user:1".into(),
                 created_at: Utc::now(),
             },
@@ -1926,7 +1916,6 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
     let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let settings = EngineeringSettings {
-        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         max_jobs: 1,
         ..EngineeringSettings::default()
@@ -1973,9 +1962,7 @@ async fn native_goose_preparation_requires_actual_whole_namespace_and_exact_part
                 desired_revision: "3".into(),
                 base_revision: Some("2".into()),
                 source_digest: declaration.digest,
-                preview_digest: ng_gateway_domain::domain::commissioning::publication::ReviewDigest(
-                    [3; 32],
-                ),
+                preview_digest: publication::ReviewDigest([3; 32]),
                 published_by: "user:1".into(),
                 created_at: Utc::now(),
             },

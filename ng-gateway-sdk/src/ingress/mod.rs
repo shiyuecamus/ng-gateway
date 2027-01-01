@@ -14,6 +14,7 @@ use crate::{
 
 use chrono::{DateTime, Utc};
 use ng_gateway_models::{
+    generation::{ConfigEpoch, SessionEpoch},
     sample::{
         time::{ProtocolTimestamp, SourceTimeStatus},
         SampleOrigin, SourceQuality, TimeQuality,
@@ -144,12 +145,13 @@ impl IngressWork {
 }
 
 /// Host-issued fence captured once when a connection attempt starts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct IngressGeneration {
     /// Host configuration binding, changed when the channel instance is replaced.
-    pub config_epoch: u64,
+    pub config_epoch: ConfigEpoch,
     /// Connection attempt, changed before `Connector::connect` is called.
-    pub session_epoch: u64,
+    pub session_epoch: SessionEpoch,
 }
 
 /// Receipt for an atomic update to the host's latest-state store.

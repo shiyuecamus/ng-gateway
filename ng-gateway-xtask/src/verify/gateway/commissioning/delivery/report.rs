@@ -14,6 +14,7 @@ use crate::verify::{
     broker::routing::{self, Event, Route, Subject},
     evidence::{bounded_records, decode, records},
     execution::SUBSCRIBER_BYTES,
+    gateway::queues::commissioning,
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use chrono::DateTime;
@@ -24,6 +25,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
     path::{Path, PathBuf},
+    vec::IntoIter,
 };
 
 #[derive(Deserialize)]
@@ -71,8 +73,9 @@ pub(super) fn reconcile(
     retired: &Retired,
     captured: &Measurement,
     config: Coordinate,
-    origin: u64,
+    acquisition: Range<u64>,
 ) -> AnyhowResult<ResultSet> {
+    let origin = acquisition.start;
     let events_path = dir.join("ng-audit.stdout");
     let checksum = digest(&events_path)?;
     let capacity = retired
@@ -88,7 +91,7 @@ pub(super) fn reconcile(
     );
     let client = &captured.facts["client"];
     let subscriptions = <[Subscription; 2]>::deserialize(&client["subscribers"])?;
-    let drained = crate::verify::gateway::queues::commissioning::quiescent(client)?;
+    let drained = commissioning::quiescent(client, acquisition.end)?;
     let handoff = Trace::read(dir, &captured.subscribed, &subscriptions)?;
     let mut opened = Vec::new();
     for (i, lane) in retired.lanes.iter().enumerate() {
@@ -418,7 +421,7 @@ pub(super) struct Relay<'a> {
     issued: &'a Lane,
     lane: usize,
     delay: u64,
-    receipts: std::vec::IntoIter<Receipt>,
+    receipts: IntoIter<Receipt>,
     prior: BTreeMap<u16, u64>,
     last: Option<(u64, u64)>,
     wire: Sha256,
@@ -610,7 +613,11 @@ impl<'a> Inspection<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        super::{super::CHANNELS, retention},
+        *,
+    };
+    use std::fs;
 
     #[test]
     fn actual_subscriber_coordinates_exclude_warmup_drain_and_same_value_substitution(
@@ -630,7 +637,7 @@ mod tests {
             origin,
             device: &submitted,
             config: Coordinate {
-                events: super::super::super::CHANNELS,
+                events: CHANNELS,
                 devices: 10,
                 period_ms: 1000,
             },
@@ -825,7 +832,7 @@ mod tests {
         }
         let dir = tempfile::tempdir()?;
         let file = dir.path().join("handoff.bin");
-        std::fs::write(&file, &raw)?;
+        fs::write(&file, &raw)?;
         let trace = Trace::read(dir.path(), &source, &targets)?;
         if fault == Omission::None {
             // A valid record length and a freshly recomputed file digest must
@@ -834,15 +841,15 @@ mod tests {
             // Rewinding the second route behind selection on the first is invalid.
             let mut reverse = raw.clone();
             reverse.copy_within(8..16, 60);
-            std::fs::write(&file, &reverse)?;
+            fs::write(&file, &reverse)?;
             assert!(Trace::read(dir.path(), &source, &targets).is_err());
             let end = raw.len();
             raw[end - 28..end - 26].copy_from_slice(&100_i16.to_le_bytes());
-            std::fs::write(&file, &raw)?;
+            fs::write(&file, &raw)?;
             assert!(Trace::read(dir.path(), &source, &targets).is_err());
             raw[end - 28..end - 26].copy_from_slice(&((23 * 127 + 999) as i16).to_le_bytes());
             raw[7] = b'1';
-            std::fs::write(&file, &raw)?;
+            fs::write(&file, &raw)?;
             assert!(Trace::read(dir.path(), &source, &targets).is_err());
         }
         let mut results = Vec::new();
@@ -902,7 +909,7 @@ mod tests {
     ) -> AnyhowResult<()> {
         let good = exercise(Omission::None)?;
         assert!(good.complete());
-        assert!(super::super::retention([Some(good), Some(good)]).valid);
+        assert!(retention([Some(good), Some(good)]).valid);
         for fault in [
             Omission::SelectedLast,
             Omission::LastRound,
@@ -914,7 +921,7 @@ mod tests {
             let missing = exercise(fault)?;
             assert!(!missing.complete(), "{fault:?}");
             for pair in [[good, missing], [missing, good], [missing, missing]] {
-                assert!(!super::super::retention(pair.map(Some)).valid, "{fault:?}");
+                assert!(!retention(pair.map(Some)).valid, "{fault:?}");
             }
         }
         Ok(())

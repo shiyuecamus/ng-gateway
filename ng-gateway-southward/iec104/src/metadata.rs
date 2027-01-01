@@ -20,6 +20,7 @@ pub(super) fn build_metadata() -> DriverSchemas {
         device: build_device_nodes(),
         point: build_point_nodes(),
         action: build_action_nodes(),
+        control_restriction: None,
     }
 }
 

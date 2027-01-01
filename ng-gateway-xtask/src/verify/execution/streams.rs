@@ -301,7 +301,7 @@ impl<'a> Streams<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AnyhowResult, Command, Duration, Output, Streams};
+    use super::{super::POLL, AnyhowResult, Command, Duration, Output, Streams};
 
     #[test]
     fn final_pipe_closure_is_progress_before_waiting_for_the_leader() -> AnyhowResult<()> {
@@ -322,7 +322,7 @@ mod tests {
         for _ in 0..12 {
             streams.ready(Duration::ZERO)?;
         }
-        assert_eq!(streams.after_eof, super::super::POLL);
+        assert_eq!(streams.after_eof, POLL);
         streams.drain()?;
         for log in streams.finish() {
             assert_eq!(log?.map(|l| l.bytes), Some(0));

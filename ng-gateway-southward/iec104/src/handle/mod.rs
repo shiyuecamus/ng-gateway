@@ -7,7 +7,10 @@ use super::{
     },
 };
 use crate::{
-    connection::ReceivedAsdu,
+    connection::{
+        monitor::{Gap, Scope},
+        ReceivedAsdu,
+    },
     control,
     query::Target,
     session::Schedule,
@@ -24,8 +27,8 @@ use ng_gateway_models::{
         phase::ControlSendPhase,
     },
     sample::{
-        time::SourceTimeStatus, PointSample, QualityValidity, RawQuality, SourceQuality,
-        TimeQuality,
+        time::SourceTimeStatus, Freshness, PointSample, QualityValidity, RawQuality,
+        SampleUpdateKind, SourceQuality, TimeQuality,
     },
     value::{data_type::DataType, NGValue, NGValueCastError},
 };
@@ -70,6 +73,7 @@ use ng_proto_iec104::{
 use parking_lot::RwLock;
 use std::{
     collections::HashMap,
+    mem,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, OnceLock,
@@ -621,53 +625,23 @@ impl Iec104Handle {
                 push_unmatched_ioa(&mut stats, object.address);
                 continue;
             };
-            let value = match object.value {
-                Value::Single(point) => ValueCodec::coerce_bool_to_value(
-                    point.state(),
-                    meta.logical_data_type(),
-                    &meta.transform,
-                ),
-                Value::Double(point) => ValueCodec::coerce_u64_to_value(
-                    u64::from(u8::from(point.state())),
-                    meta.data_type,
-                    &meta.transform,
-                ),
-                Value::Step { position, .. } => ValueCodec::coerce_i64_to_value(
-                    i64::from(position.position()),
-                    meta.data_type,
-                    &meta.transform,
-                ),
-                Value::Bitstring { bits, .. } => ValueCodec::coerce_u64_to_value(
-                    u64::from(bits),
-                    meta.data_type,
-                    &meta.transform,
-                ),
-                Value::Normalized { value, .. } => ValueCodec::coerce_f64_to_value(
-                    f64::from(value),
-                    meta.logical_data_type(),
-                    &meta.transform,
-                ),
-                Value::Scaled { value, .. } => ValueCodec::coerce_f64_to_value(
-                    f64::from(value),
-                    meta.logical_data_type(),
-                    &meta.transform,
-                ),
-                Value::ShortFloat { bits, .. } => ValueCodec::coerce_f64_to_value(
-                    f64::from(f32::from_bits(bits)),
-                    meta.logical_data_type(),
-                    &meta.transform,
-                ),
-                Value::Integrated(counter) => ValueCodec::coerce_i64_to_value(
-                    i64::from(counter.value()),
-                    meta.logical_data_type(),
-                    &meta.transform,
-                ),
+            let raw = match object.value {
+                Value::Single(point) => NGValue::Boolean(point.state()),
+                Value::Double(point) => NGValue::UInt8(u8::from(point.state())),
+                Value::Step { position, .. } => NGValue::Int8(position.position()),
+                Value::Bitstring { bits, .. } => NGValue::UInt32(bits),
+                Value::Normalized { value, .. } => NGValue::Float64(f64::from(value)),
+                Value::Scaled { value, .. } => NGValue::Int16(value),
+                Value::ShortFloat { bits, .. } => NGValue::Float32(f32::from_bits(bits)),
+                Value::Integrated(counter) => NGValue::Int32(counter.value()),
                 Value::ProtectionSingle { .. }
                 | Value::ProtectionStart { .. }
                 | Value::ProtectionOutput { .. }
                 | Value::PackedStatus { .. } => continue,
             };
-            let Some(value) = value else {
+            let Some(value) =
+                ValueCodec::project_scalar(&raw, meta.logical_data_type(), &meta.transform)
+            else {
                 continue;
             };
             push_point_value(
@@ -684,6 +658,123 @@ impl Iec104Handle {
             stats.matched_infos += 1;
         }
         Ok((per_device, stats))
+    }
+
+    fn envelopes(per_device: DeviceValuesMap, now: DateTime<Utc>) -> Vec<NorthwardData> {
+        let mut batch = Vec::new();
+        for (device_id, (device_name, telemetry_values, attribute_values)) in per_device {
+            if !telemetry_values.is_empty() {
+                batch.push(NorthwardData::Telemetry(TelemetryData::new_with_ts(
+                    device_id,
+                    device_name.to_string(),
+                    now,
+                    telemetry_values,
+                )));
+            }
+
+            if !attribute_values.is_empty() {
+                batch.push(NorthwardData::Attributes(
+                    AttributeData::new_client_attributes_with_ts(
+                        device_id,
+                        device_name.to_string(),
+                        now,
+                        attribute_values,
+                    ),
+                ));
+            }
+        }
+        batch
+    }
+
+    /// Publish only the proven loss scope, in bounded chunks. This is an invalidation,
+    /// never a replacement observation or a synthesized source-quality value.
+    pub(crate) fn invalidate_gap(
+        &self,
+        generation: IngressGeneration,
+        gap: Gap,
+    ) -> DriverResult<()> {
+        tracing::warn!(channel_id=self.inner.id,config_epoch=%generation.config_epoch,
+            session_epoch=%generation.session_epoch, first_ordinal=gap.first,last_ordinal=gap.last,
+            first_send=gap.first_send,last_send=gap.last_send,missing=gap.count(),scope=?gap.scope,
+            "IEC104 monitoring gap");
+        let mapping = self.mapping.read();
+        let mut affected = DeviceValuesMap::new();
+        let mut count = 0usize;
+        let mut stage = |meta: &PointMeta| -> DriverResult<()> {
+            if meta
+                .since
+                .as_ref()
+                .is_some_and(|stamp| stamp.get().is_none_or(|time| *time > gap.received_at))
+            {
+                return Ok(());
+            }
+            let mut sample = PointSample::uninitialized(
+                meta.point_id,
+                Arc::clone(&meta.point_key),
+                gap.received_time,
+            );
+            sample.update_kind = SampleUpdateKind::SourceGap;
+            sample.freshness = Freshness::Stale;
+            let entry = affected
+                .entry(meta.device_id)
+                .or_insert_with(|| (Arc::clone(&meta.device_name), Vec::new(), Vec::new()));
+            match meta.kind {
+                DataPointType::Telemetry => entry.1.push(sample),
+                DataPointType::Attribute => entry.2.push(sample),
+            }
+            count += 1;
+            if count == 128 {
+                self.submit_gap(generation, mem::take(&mut affected), gap.received_time)?;
+                count = 0;
+            }
+            Ok(())
+        };
+        match gap.scope {
+            Scope::Point {
+                station,
+                address,
+                type_id,
+            } => {
+                if let Some(meta) = mapping
+                    .stations
+                    .get(&station)
+                    .and_then(|s| s.points.get(&pack_key(address, type_id)))
+                {
+                    stage(meta)?;
+                }
+            }
+            Scope::Station(station) => {
+                if let Some(snapshot) = mapping.stations.get(&station) {
+                    for meta in snapshot.points.values() {
+                        stage(meta)?;
+                    }
+                }
+            }
+            Scope::Association => {
+                for snapshot in mapping.stations.values() {
+                    for meta in snapshot.points.values() {
+                        stage(meta)?;
+                    }
+                }
+            }
+        }
+        if !affected.is_empty() {
+            self.submit_gap(generation, affected, gap.received_time)?;
+        }
+        Ok(())
+    }
+
+    fn submit_gap(
+        &self,
+        generation: IngressGeneration,
+        affected: DeviceValuesMap,
+        when: DateTime<Utc>,
+    ) -> DriverResult<()> {
+        let batch = Self::envelopes(affected, when);
+        self.ingress.accept(generation, &batch).map_err(|cause| {
+            DriverError::InvalidStateError(format!("IEC104 gap could not be committed: {cause}"))
+        })?;
+        Ok(())
     }
 
     /// Process a single incoming ASDU and publish northward data.
@@ -760,28 +851,7 @@ impl Iec104Handle {
         }
 
         let now = received.received_time;
-        let mut batch = Vec::new();
-        for (device_id, (device_name, telemetry_values, attribute_values)) in per_device {
-            if !telemetry_values.is_empty() {
-                batch.push(NorthwardData::Telemetry(TelemetryData::new_with_ts(
-                    device_id,
-                    device_name.to_string(),
-                    now,
-                    telemetry_values,
-                )));
-            }
-
-            if !attribute_values.is_empty() {
-                batch.push(NorthwardData::Attributes(
-                    AttributeData::new_client_attributes_with_ts(
-                        device_id,
-                        device_name.to_string(),
-                        now,
-                        attribute_values,
-                    ),
-                ));
-            }
-        }
+        let batch = Self::envelopes(per_device, now);
         if !batch.is_empty() {
             self.total_requests.fetch_add(1, Ordering::Relaxed);
             match self.ingress.accept(generation, &batch) {
@@ -1207,7 +1277,9 @@ impl SouthwardHandle for Iec104Handle {
 
 #[cfg(test)]
 mod sample_quality_tests {
-    use super::{descriptor_quality, pack_key, qds_quality, Iec104Handle, PointMeta, PointsMap};
+    use super::{
+        descriptor_quality, pack_key, qds_quality, CaSnapshot, Iec104Handle, PointMeta, PointsMap,
+    };
     use crate::types::TimeInterpretation;
     use bytes::Bytes;
     use chrono::{DateTime, Utc};
@@ -1419,7 +1491,7 @@ mod sample_quality_tests {
             assert_eq!(samples[1].point_id, 2);
             assert_eq!(samples[0].value, Some(NGValue::Boolean(false)));
             assert_eq!(samples[1].value, Some(NGValue::Boolean(true)));
-            let mut snapshot = super::CaSnapshot::default();
+            let mut snapshot = CaSnapshot::default();
             for (key, point) in points {
                 snapshot.insert(key, point)?;
             }
@@ -1515,10 +1587,20 @@ mod source_reception_tests {
     use super::{
         pack_key, CaSnapshot, Iec104Handle, Mapping, PointMeta, PointsMap, SourceActivity,
     };
-    use crate::{connection::ReceivedAsdu, types::Iec104Channel};
+    use crate::{
+        connection::{
+            monitor::{Gap, Scope},
+            ReceivedAsdu,
+        },
+        types::Iec104Channel,
+    };
     use bytes::Bytes;
     use chrono::{DateTime, Utc};
-    use ng_gateway_models::value::{data_type::DataType, NGValue};
+    use ng_gateway_models::{
+        generation::{ConfigEpoch, SessionEpoch},
+        sample::{Freshness, SampleUpdateKind},
+        value::{data_type::DataType, NGValue},
+    };
     use ng_gateway_sdk::{
         admission::ByteBudget,
         ingress::{
@@ -1541,8 +1623,8 @@ mod source_reception_tests {
     };
 
     const GENERATION: IngressGeneration = IngressGeneration {
-        config_epoch: 1,
-        session_epoch: 8,
+        config_epoch: ConfigEpoch::initial(),
+        session_epoch: SessionEpoch::from_raw(8).expect("nonzero test epoch"),
     };
 
     /// Observe the driver-to-host admission boundary with one bounded sample slot.
@@ -1735,6 +1817,44 @@ mod source_reception_tests {
         assert_eq!(sample.received_time, Some(received_time));
         assert_eq!(sample.value, Some(NGValue::Boolean(true)));
         assert_eq!(sample.point_id, 1);
+        let gap = Gap {
+            first: 1025,
+            last: 1026,
+            first_send: 1024,
+            last_send: 1025,
+            scope: Scope::Point {
+                station: 1,
+                address: Address::from([7, 0, 1]),
+                type_id: 1,
+            },
+            received_at: Instant::now(),
+            received_time: Utc::now(),
+        };
+        handle.invalidate_gap(GENERATION, gap)?;
+        let (generation, lost) = probe
+            .0
+            .lock()
+            .map_err(|_| "gap probe poisoned")?
+            .take()
+            .ok_or("gap was not delivered")?;
+        assert_eq!(generation, GENERATION);
+        let [lost] = lost.values.as_slice() else {
+            return Err("one mapped gap required".into());
+        };
+        assert_eq!(lost.point_id, 1);
+        assert_eq!(lost.value, None);
+        assert_eq!(lost.freshness, Freshness::Stale);
+        assert_eq!(lost.update_kind, SampleUpdateKind::SourceGap);
+        let other = Gap {
+            scope: Scope::Station(2),
+            ..gap
+        };
+        handle.invalidate_gap(GENERATION, other)?;
+        assert!(probe
+            .0
+            .lock()
+            .map_err(|_| "unexpected admission")?
+            .is_none());
         Ok(())
     }
 }

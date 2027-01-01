@@ -24,7 +24,7 @@ use ng_proto_iec61850::{
     ber::BitString,
     mms::{
         codec as mms,
-        data::{AccessResult, Data},
+        data::{AccessError, AccessResult, Data},
         owner::{ReceiveOutcome, UnconfirmedFrame, WriteCompletion},
         report::{
             self,
@@ -89,6 +89,11 @@ impl ReportActivation {
                 let [result] = results.as_slice() else {
                     return Err(error("RCB write result count differs from request"));
                 };
+                if matches!(action, Action::WriteEntryId(_))
+                    && matches!(result, WriteResult::Failure(AccessError::ValueInvalid))
+                {
+                    return Err(error(self.activation.entry_unavailable()));
+                }
                 self.activation
                     .write_result(matches!(result, WriteResult::Success))
                     .map_err(error)

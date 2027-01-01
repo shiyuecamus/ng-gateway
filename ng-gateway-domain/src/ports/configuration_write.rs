@@ -8,10 +8,11 @@ use crate::{
     domain::{
         commissioning::{
             limits::{Assessed, EditLimits},
+            publication::{Confirmation, DependencyDigest, IntentDigest},
             Authority,
         },
         configuration::{
-            edit::{Approved, Basis, Review, RuntimeBinding},
+            edit::{Basis, EditDigest, Intent, Review, RuntimeBinding, Submission},
             ConfigurationChange,
         },
         control::ControlCapacity,
@@ -21,7 +22,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use ng_gateway_runtime::{
-    admission::{ByteBudget, DataLease},
+    admission::{ByteBudget, ByteLease, DataLease},
     allocation::Shared,
 };
 use std::{
@@ -29,6 +30,58 @@ use std::{
     io::ErrorKind as StdErrorKind,
 };
 use tokio_util::sync::CancellationToken;
+
+/// A confirmed proposal retains its already decoded command until the actual writer retires.
+pub struct Approved {
+    /// Aggregate resident and archived engineering bytes.
+    pub max_source_bytes: usize,
+    pub authority: Authority,
+    pub review: Review,
+    pub confirmation: Confirmation,
+    pub edit_digest: EditDigest,
+    pub intent_digest: IntentDigest,
+    pub dependencies: DependencyDigest,
+    pub basis: Basis,
+    pub storage: ByteLease,
+}
+
+/// Verified content retrieved under the original account. The credit survives queueing.
+pub struct Pending {
+    /// Host installation ceiling, captured from local settings.
+    pub max_source_bytes: usize,
+    pub intent: Intent,
+    pub review: Review,
+    pub digest: EditDigest,
+    pub dependencies: DependencyDigest,
+    pub storage: ByteLease,
+}
+
+impl Pending {
+    /// Build a single-use write after the original change and preview are matched.
+    pub fn approve(
+        self,
+        authority: Authority,
+        confirmation: Confirmation,
+        intent_digest: IntentDigest,
+        now_ms: i64,
+    ) -> NGResult<Submission> {
+        self.review.check(&confirmation, now_ms)?;
+        Ok(Submission {
+            change: self.intent.change,
+            approval: Box::new(Approved {
+                max_source_bytes: self.max_source_bytes,
+                authority,
+                confirmation,
+                intent_digest,
+                basis: self.intent.basis,
+                review: self.review,
+                edit_digest: self.digest,
+                storage: self.storage,
+                dependencies: self.dependencies,
+            }),
+        })
+    }
+}
 
 /// Preview is a draft-only transaction. A publication always requires an existing approval.
 pub enum EditPhase {

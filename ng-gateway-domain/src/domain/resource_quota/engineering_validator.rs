@@ -1,4 +1,4 @@
-//! Managed startup limits of the original engineering XML validator.
+//! Managed startup limits of the isolated engineering XML validator.
 
 use super::{
     GlobalQuotaKey, GlobalQuotaPatch, GlobalQuotaResource, QuotaAmount, QuotaEffectMode, QuotaUnit,
@@ -11,17 +11,17 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// The original engineering deadline and native validator bounds.
+/// The engineering deadline and isolated XSD worker bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EngineeringValidatorQuotaKey {
     /// Absolute lifetime covering the complete engineering request.
     RequestTimeoutMs,
-    /// Ceiling on the native validator child lifetime.
+    /// Ceiling on the XSD worker lifetime.
     ValidatorTimeoutMs,
     /// Combined limit on captured validator diagnostics.
     MaxDiagnosticBytes,
-    /// Allocation limit passed to the native validator.
+    /// Allocation limit passed to the XSD worker.
     ValidatorHeapBytes,
     /// Address-space limit applied by the Linux launcher.
     #[cfg(target_os = "linux")]
@@ -84,7 +84,7 @@ impl GlobalQuotaKey for EngineeringValidatorQuotaKey {
                 EngineeringValidatorQuotaLimits::MAX_DIAGNOSTIC_BYTES.into()
             }
             Self::ValidatorHeapBytes => {
-                QuotaAmount(EngineeringValidatorQuotaLimits::MAX_EDITABLE_HEAP_BYTES)
+                QuotaAmount(EngineeringValidatorQuotaLimits::MAX_HEAP_BYTES)
             }
             #[cfg(target_os = "linux")]
             Self::ValidatorAddressSpaceBytes => QuotaAmount(i64::MAX as u64),
@@ -110,11 +110,11 @@ impl GlobalQuotaKey for EngineeringValidatorQuotaKey {
 pub struct EngineeringValidatorQuotaPatch {
     /// Desired lifetime of a complete engineering request.
     pub request_timeout_ms: Option<QuotaAmount>,
-    /// Desired validator child lifetime.
+    /// Desired worker lifetime.
     pub validator_timeout_ms: Option<QuotaAmount>,
     /// Desired bound on combined subprocess diagnostics.
     pub max_diagnostic_bytes: Option<QuotaAmount>,
-    /// Desired native validator heap ceiling.
+    /// Desired XSD worker heap ceiling.
     pub validator_heap_bytes: Option<QuotaAmount>,
     /// Desired Linux subprocess address-space ceiling.
     #[cfg(target_os = "linux")]
@@ -187,7 +187,7 @@ impl GlobalQuotaPatch for EngineeringValidatorQuotaPatch {
     }
 }
 
-/// Startup quota witness and observed outcomes of the actual native validator.
+/// Startup quota witness and observed outcomes of the actual XSD worker.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineeringValidatorQuotaSnapshot {
@@ -199,7 +199,7 @@ pub struct EngineeringValidatorQuotaSnapshot {
     pub sampled_at: DateTime<Utc>,
     /// The engineering owner remains open for configuration recovery.
     pub accepting: bool,
-    /// Native schema probes accepted the configured validator.
+    /// All embedded dialect probes passed in the worker process.
     pub validator_ready: bool,
     /// Installed engineering request lifetime.
     pub request_timeout_ms: QuotaAmount,
@@ -207,7 +207,7 @@ pub struct EngineeringValidatorQuotaSnapshot {
     pub validator_timeout_ms: QuotaAmount,
     /// Installed diagnostic capture ceiling.
     pub max_diagnostic_bytes: QuotaAmount,
-    /// Configured native heap ceiling.
+    /// Configured worker heap ceiling.
     pub validator_heap_bytes: QuotaAmount,
     /// Installed Linux process address-space limit.
     #[cfg(target_os = "linux")]
@@ -215,9 +215,9 @@ pub struct EngineeringValidatorQuotaSnapshot {
     /// Unavailable on platforms that do not apply the process address-space limit.
     #[cfg(not(target_os = "linux"))]
     pub validator_address_space_bytes: Option<QuotaAmount>,
-    /// Native allocator reported the configured heap ceiling.
+    /// The worker reported the configured heap ceiling.
     pub refused_validator_heap: QuotaAmount,
-    /// Native allocation failed without an exact configured-heap diagnostic.
+    /// The worker explicitly reported an allocation failure unrelated to the heap ceiling.
     pub refused_validator_native_memory: QuotaAmount,
     /// Actual captured diagnostics exhausted their shared byte bound.
     pub refused_validator_diagnostics: QuotaAmount,
@@ -239,7 +239,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validator_policy_preserves_legacy_recovery_and_checks_native_bounds() -> NGResult<()> {
+    fn validator_startup_and_edit_share_heap_and_deadline_bounds() -> NGResult<()> {
         let defaults = EngineeringValidatorQuotaPatch::defaults();
         let previous = EngineeringValidatorQuotaLimits {
             validator_heap_bytes: 2 * 1024 * 1024 * 1024,
@@ -247,8 +247,20 @@ mod tests {
             ..defaults
         };
         previous.validate()?;
-        assert!(EngineeringValidatorQuotaPatch {
+        let at_limit = EngineeringValidatorQuotaPatch {
             validator_heap_bytes: Some(QuotaAmount(previous.validator_heap_bytes)),
+            ..Default::default()
+        }
+        .desired(previous)?;
+        assert_eq!(at_limit, previous);
+        let overflow = EngineeringValidatorQuotaLimits {
+            validator_heap_bytes: previous.validator_heap_bytes + 1,
+            validator_address_space_bytes: previous.validator_heap_bytes + 1,
+            ..previous
+        };
+        assert!(overflow.validate().is_err());
+        assert!(EngineeringValidatorQuotaPatch {
+            validator_heap_bytes: Some(QuotaAmount(overflow.validator_heap_bytes)),
             ..Default::default()
         }
         .desired(previous)

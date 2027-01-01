@@ -1,7 +1,11 @@
 //! Independent XSD whitespace and literal identity facts must match bounded kernel semantics.
 
+use ng_gateway_xsd::{
+    dialect::Dialect,
+    engine::{Assessment, Schema},
+};
 use ng_proto_iec61850::nsd::{schema::Format, Document, Error, Identity, Kind, Limits, Role};
-use std::{env, error::Error as StdError, fs, process::Command};
+use std::error::Error as StdError;
 
 /// Each original supplies its own grammar tuple; no root component chooses a schema.
 fn source(format: Format, role: Role, attributes: &str, body: &str) -> String {
@@ -300,18 +304,10 @@ fn facet_allocations_work_and_final_cancellation_are_bounded() -> Result<(), Box
 
 /// Original embedded schema independently accepts/rejects the exact tested source bytes.
 #[test]
-#[ignore = "requires independent xmllint; semantic assertions also run without external tools"]
 fn original_xsd_and_kernel_agree_on_whitespace_and_deprecation_vectors(
 ) -> Result<(), Box<dyn StdError>> {
-    let directory = tempfile::tempdir()?;
-    let validator =
-        env::var_os("NG__GENERAL__ENGINEERING__VALIDATOR_PATH").unwrap_or_else(|| "xmllint".into());
     for format in Format::ALL {
-        let schemas = directory.path().join(format.identifier());
-        fs::create_dir(&schemas)?;
-        for (name, bytes) in format.files() {
-            fs::write(schemas.join(name), bytes)?;
-        }
+        let schema = Schema::try_from(Dialect::Nsd(format))?;
         for (role, attributes, body) in [
             (
                 Role::Service,
@@ -325,18 +321,11 @@ fn original_xsd_and_kernel_agree_on_whitespace_and_deprecation_vectors(
             ),
         ] {
             let xml = source(format, role, attributes, body);
-            let file = schemas.join(format!("{role:?}.xml"));
-            fs::write(&file, &xml)?;
-            let output = Command::new(&validator)
-                .args(["--nonet", "--noout", "--schema"])
-                .arg(schemas.join("NSD.xsd"))
-                .arg(&file)
-                .output()?;
-            assert!(
-                output.status.success(),
-                "{} {role:?}: {}",
-                format.identifier(),
-                String::from_utf8_lossy(&output.stderr)
+            assert_eq!(
+                schema.assess(xml.as_bytes(), xml.len()),
+                Assessment::Valid,
+                "{} {role:?}",
+                format.identifier()
             );
             Document::parse(xml.as_bytes(), role, Limits::default(), &mut || Ok(()))?;
         }
@@ -365,21 +354,16 @@ fn original_xsd_and_kernel_agree_on_whitespace_and_deprecation_vectors(
                     r#"<Enumerations><Enumeration name="State" titleID="StateTitle">{body}</Enumeration></Enumerations>"#
                 ),
             );
-            let file = schemas.join(format!("{name}.nsd"));
-            fs::write(&file, &xml)?;
-            let schema = schemas.join("NSD.xsd");
-            let output = Command::new(&validator)
-                .args(["--nonet", "--noout", "--schema"])
-                .arg(&schema)
-                .arg(&file)
-                .output()?;
-            assert_eq!(
-                output.status.success(),
-                accepted,
-                "{} {name}: {}",
-                format.identifier(),
-                String::from_utf8_lossy(&output.stderr)
-            );
+            let verdict = schema.assess(xml.as_bytes(), xml.len());
+            if accepted {
+                assert_eq!(verdict, Assessment::Valid, "{} {name}", format.identifier());
+            } else {
+                assert!(
+                    matches!(verdict, Assessment::Rejected(_)),
+                    "{} {name}: {verdict:?}",
+                    format.identifier()
+                );
+            }
             assert_eq!(
                 Document::parse(
                     xml.as_bytes(),

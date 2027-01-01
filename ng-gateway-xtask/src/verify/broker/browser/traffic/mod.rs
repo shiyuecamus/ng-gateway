@@ -12,6 +12,7 @@ use crate::{
     workspace_root,
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -22,7 +23,7 @@ use uuid::Uuid;
 
 /// Independent fixture schedule. The first request precedes the write grant.
 /// The following five retain their original identities and business semantics.
-pub(super) const GATEWAY_IDS: [u32; 6] = [10, 11, 12, 13, 14, 15];
+pub(super) const GATEWAY_IDS: [u32; 9] = [10, 16, 17, 18, 11, 12, 13, 14, 15];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -71,8 +72,9 @@ fn correlate(role: Purpose, traces: &mut [Route], consumer: &[Event]) -> AnyhowR
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PointWrite {
     idempotency_key: Uuid,
+    issued_at: DateTime<Utc>,
     point_key: String,
-    value: bool,
+    value: Value,
 }
 
 #[derive(Deserialize)]
@@ -284,6 +286,7 @@ fn application(role: Purpose, events: &[Route], controls: &Value) -> AnyhowResul
     };
     ensure!(events.len() == ids.len() * 2, "RPC count mismatch");
     let mut replay_key = None;
+    let mut denied_key = None;
     let mut operation = None;
     let mut rejected = None;
     let mut distinct = BTreeSet::new();
@@ -339,21 +342,37 @@ fn application(role: Purpose, events: &[Route], controls: &Value) -> AnyhowResul
                 && command.data.id == id
                 && command.data.method == "ng.point.write"
                 && params.point_key == "trip"
-                && params.value == matches!(id, 10 | 11 | 12 | 15)
+                && params.value
+                    == match id {
+                        17 => json!("true"),
+                        18 => json!(1),
+                        _ => json!(matches!(id, 10 | 11 | 12 | 15 | 16)),
+                    }
                 && !key.is_nil()
                 && response.client == "tb-iec-e2e",
             "Wrong device, direction or control request"
         );
-        if matches!(id, 12 | 13) {
-            ensure!(replay_key == Some(key), "Changed replay identity");
+        if id == 16 {
+            ensure!(
+                denied_key == Some((key, params.issued_at)),
+                "The application reused a different key or time after the grant"
+            );
+        } else if matches!(id, 12 | 13) {
+            ensure!(
+                replay_key == Some((key, params.issued_at)),
+                "Changed replay identity or issuance time"
+            );
         } else {
             ensure!(distinct.insert(key), "Reused distinct operation identity");
+            if id == 10 {
+                denied_key = Some((key, params.issued_at));
+            }
             if id == 11 {
-                replay_key = Some(key);
+                replay_key = Some((key, params.issued_at));
             }
         }
         // Acceptance is the committed registration. Only request 12 is a replay of a completed write.
-        if matches!(id, 10 | 13 | 15) {
+        if matches!(id, 10 | 13 | 15..=18) {
             let denial: GatewayReply<Refused> = decode(response.event.payload.as_bytes())?;
             ensure!(
                 denial.device == device

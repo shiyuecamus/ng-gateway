@@ -1,4 +1,8 @@
 #![forbid(unsafe_code)]
+#[cfg(test)]
+#[path = "../tests/unit/publication.rs"]
+mod publication_tests;
+
 mod bus;
 pub mod connector;
 mod control;

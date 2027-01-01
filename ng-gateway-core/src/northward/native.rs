@@ -20,15 +20,16 @@ use ng_gateway_sdk::{
     ffi::abi::{
         NG_STATUS_CANCELLED, NG_STATUS_CAPABILITY_UNSUPPORTED, NG_STATUS_CONFIGURATION,
         NG_STATUS_DELIVERY_CAPACITY_INPUT, NG_STATUS_DELIVERY_CAPACITY_OTHER,
-        NG_STATUS_DELIVERY_DISCONNECTED, NG_STATUS_DELIVERY_PAYLOAD,
+        NG_STATUS_DELIVERY_DISCONNECTED, NG_STATUS_DELIVERY_PAYLOAD, NG_STATUS_DELIVERY_UNKNOWN,
         NG_STATUS_DELIVERY_UNSENT_TOO_LARGE, NG_STATUS_EXPIRED, NG_STATUS_INVALID_BUFFER,
-        NG_STATUS_OK, NG_STATUS_RESOURCE_LIMIT, NG_STATUS_RESOURCE_RETIRED,
-        NG_STATUS_SHUTDOWN_INCOMPLETE,
+        NG_STATUS_OK, NG_STATUS_PLUGIN_FAILURE, NG_STATUS_RESOURCE_LIMIT,
+        NG_STATUS_RESOURCE_RETIRED, NG_STATUS_SHUTDOWN_INCOMPLETE,
     },
     northward::Plugin,
 };
 use serde_json::Value;
 use std::{
+    future::Future,
     io::{Error as IoError, ErrorKind as StdErrorKind},
     str as std_str,
     time::Instant,
@@ -126,6 +127,7 @@ impl NativeApp {
     pub(super) async fn deliver(
         &self,
         request: DeliveryRequest,
+        permits: impl Future<Output = bool>,
     ) -> Result<DeliveryReceipt, DeliveryFailure> {
         if request.fencing.app_instance_id == 0 {
             return Err(DeliveryError::ConfigurationRejected(
@@ -144,22 +146,16 @@ impl NativeApp {
             "Submitting native northward delivery"
         );
         let key = self.scope.key().map_err(|_| DeliveryError::Cancelled)?;
-        let submit = NativeOperation::submit_northward_delivery(
+        let delivery = NativeOperation::deliver(
             self.object.clone(),
             key,
             &request,
             self.original.limit(),
+            permits,
         )
+        .await
         .map_err(|error| self.delivery_start_failure(error))?;
-        let outcome = self.delivery_outcome(submit.outcome().await)?;
-        let ticket = outcome.object.ok_or_else(|| {
-            DeliveryError::ConfigurationRejected("native admission returned no ticket".into())
-        })?;
-        drop(submit);
-        let key = self.scope.key().map_err(|_| DeliveryError::Cancelled)?;
-        let wait = NativeOperation::wait_for_northward_delivery(ticket, key)
-            .map_err(|error| self.delivery_start_failure(error))?;
-        let outcome = self.delivery_outcome(wait.outcome().await)?;
+        let outcome = self.delivery_outcome(delivery.outcome().await)?;
         let receipt = outcome
             .confirmation
             .filter(|receipt| receipt.delivery_id == id)
@@ -175,7 +171,7 @@ impl NativeApp {
             route_generation = fencing.route_generation.get(),
             repair_generation = fencing.repair_generation.get(),
             confirmation = ?receipt.confirmation,
-            "Native northward delivery ticket confirmed"
+            "Native northward delivery confirmed"
         );
         Ok(receipt)
     }
@@ -222,6 +218,7 @@ impl NativeApp {
                 kind: StdErrorKind::Other,
             },
             NG_STATUS_DELIVERY_UNSENT_TOO_LARGE => DeliveryError::UnsentPayloadTooLarge,
+            NG_STATUS_DELIVERY_UNKNOWN | NG_STATUS_PLUGIN_FAILURE => DeliveryError::OutcomeUnknown,
             NG_STATUS_DELIVERY_DISCONNECTED | NG_STATUS_RESOURCE_RETIRED => {
                 DeliveryError::Disconnected
             }

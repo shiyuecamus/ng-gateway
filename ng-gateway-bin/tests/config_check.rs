@@ -33,7 +33,9 @@ fn deployed_templates_use_the_startup_loader() -> TestResult {
     for relative in [
         "gateway.toml",
         "deploy/docker/resources/gateway.toml",
+        "deploy/docker/resources/sdk-reference.toml",
         "deploy/linux/resources/gateway.toml",
+        "deploy/homebrew/resources/gateway.toml",
     ] {
         let output = checker(&workspace.join(relative), runtime.path()).output()?;
         assert!(
@@ -66,44 +68,25 @@ fn deployed_templates_use_the_startup_loader() -> TestResult {
 }
 
 #[test]
-fn homebrew_checks_the_formula_rendered_configuration() -> TestResult {
-    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .ok_or("Gateway workspace parent is missing")?;
+fn deployed_configuration_rejects_an_external_schema_program() -> TestResult {
     let runtime = tempdir()?;
-    let template = workspace.join("deploy/homebrew/resources/gateway.toml");
-    let raw = checker(&template, runtime.path()).output()?;
-    assert!(!raw.status.success());
-    assert!(String::from_utf8(raw.stderr)?.contains("invalid general.engineering"));
-
-    let validator = runtime
-        .path()
-        .join("Package \"with spaces\"\\")
-        .join("xmllint");
-    let rendered = Command::new("ruby")
-        .arg("-r")
-        .arg(workspace.join("deploy/homebrew/scripts/gateway_config.rb"))
-        .args([
-            "-e",
-            "print NgGatewayHomebrewConfig.render(File.read(ARGV.fetch(0)), ARGV.fetch(1))",
-        ])
-        .arg(template)
-        .arg(validator)
-        .output()?;
-    assert!(
-        rendered.status.success(),
-        "Homebrew configuration render failed: {}",
-        String::from_utf8_lossy(&rendered.stderr)
-    );
     let path = runtime.path().join("gateway.toml");
-    fs::write(&path, rendered.stdout)?;
-    let output = checker(&path, runtime.path()).output()?;
-    assert!(
-        output.status.success(),
-        "Rendered Homebrew configuration failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(output.stdout, b"Configuration is valid\n");
+    fs::write(
+        &path,
+        "[general.engineering]\nvalidator_path = '/tmp/external-worker'\n",
+    )?;
+    let from_file = checker(&path, runtime.path()).output()?;
+    fs::write(&path, "[general.engineering]\n")?;
+    let from_env = checker(&path, runtime.path())
+        .env(
+            "NG__GENERAL__ENGINEERING__VALIDATOR_PATH",
+            "/tmp/external-worker",
+        )
+        .output()?;
+    for rejected in [from_file, from_env] {
+        assert!(!rejected.status.success() && rejected.stdout.is_empty());
+        assert!(String::from_utf8(rejected.stderr)?.contains("unknown field"));
+    }
     assert_eq!(fs::read_dir(runtime.path())?.count(), 1);
     Ok(())
 }

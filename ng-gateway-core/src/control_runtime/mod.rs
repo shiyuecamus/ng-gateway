@@ -1,21 +1,31 @@
 //! Resolve authenticated intent against one runtime generation before durable dispatch.
 
-#[cfg(test)]
-use crate::request_input_fixture;
-use json_copy::Source;
+use ng_gateway_models::{
+    broker::Refusal,
+    control::{
+        binding::{ControlFootprint, PhysicalAuthorityId},
+        method::{ActionTarget, MethodInput},
+    },
+    identity::{
+        AuthorityRevision, BindingRevision, ConfigurationRevision, DeviceId, OperationId, PointId,
+    },
+    value::{range::TypedRange, NGValue},
+};
 mod resolution;
-use resolution::{ActionStorage, ControlJson, PointBacking, PointLogical, TargetSnapshot};
+use resolution::{method_arguments, ActionStorage, PointBacking, PointLogical};
 
 use crate::{
-    configuration::ChannelOperationGates,
     control::{
         admission::ControlAdmission, ControlCoordinator, ControlExecution, ControlLaunch,
         ControlUserAuthorization,
     },
     native_operation::ComponentBackend,
     northward::{actor::AppActor, manager::NGNorthwardManager},
-    southward::native_driver::{driver_failure, RuntimeDriver},
-    southward::NGSouthwardManager,
+    southward::{
+        index::ActionLookup,
+        native_driver::{driver_failure, RuntimeDriver},
+        NGSouthwardManager,
+    },
 };
 
 use chrono::{Duration as ChronoDuration, Utc};
@@ -25,9 +35,10 @@ use ng_gateway_domain::{
         AuthenticatedPrincipal, AuthenticationAuthority, ControlRegistrationSession, Permission,
     },
     domain::{
-        configuration::ConfigurationRevision,
         control::{
-            access::{Grant, Subject},
+            access::Grant,
+            intent::{OriginalIntent, Structure},
+            target::{Parameter, Resolution, ResolvedControlTarget},
             ControlAuthority, ControlCapacity, ControlOperation, ControlRegistration,
             ControlRouteBinding, ControlRouteProposal, ControlVerification,
             ControlVerificationState,
@@ -40,7 +51,6 @@ use ng_gateway_domain::{
     },
     enums::common::{EntityType, Operation},
     error::{auth::AuthError, NGError, NGResult},
-    json_copy::{self, CopyError},
     ports::{
         control_binding::ControlAuthorityStore,
         control_history::{ControlHistoryReader, ControlHistorySnapshot},
@@ -50,13 +60,6 @@ use ng_gateway_domain::{
     web::input::{InputRetention, RequestInput},
 };
 use ng_gateway_error::control::WritePointErrorKind;
-use ng_gateway_models::{
-    control::{
-        binding::{ControlFootprint, PhysicalAuthorityId},
-        method::{ActionTarget, MethodBinding, MethodInput},
-    },
-    value::{data_type::DataType, NGValue},
-};
 use ng_gateway_native::{
     budget::HostBudgetProvider, control_progress::HostControlContext, factory::FactoryError,
     operation::NativeOperation, southward_control::ControlAuthority as NativeControlAuthority,
@@ -86,14 +89,11 @@ use ng_gateway_sdk::{
     },
 };
 use serde::Serialize;
-#[cfg(test)]
-use serde_json::json;
-use serde_json::Value;
 use std::{
     alloc::Layout,
     future::Future,
     io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult, Write},
-    sync::Arc,
+    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 use tokio::time::{timeout_at, Instant as TokioInstant};
@@ -109,7 +109,6 @@ pub(crate) struct ControlRuntime {
     activation: SqliteChannelActivationReader,
     southward: Arc<NGSouthwardManager>,
     northward: Arc<NGNorthwardManager>,
-    gates: Arc<ChannelOperationGates>,
 }
 
 /// The installed capabilities used by control resolution, with transaction ownership in storage.
@@ -286,7 +285,7 @@ impl ControlRuntime {
     /// Only the original human operator can request cancellation on its retained owner.
     pub(crate) async fn cancel_operation(
         &self,
-        id: Uuid,
+        id: OperationId,
         request: RequestInput<CancelControlRequest>,
         principal: AuthenticatedPrincipal,
     ) -> RequestInput<NGResult<ControlOperation>> {
@@ -301,25 +300,10 @@ impl ControlRuntime {
         let checked = async {
             request.validate()?;
             let admission = self.coordinator.admit_preflight(request.storage_credit())?;
-            let operation = self
+            let requested = self
                 .coordinator
-                .get(id, request.storage_credit())
-                .await?
-                .ok_or_else(|| {
-                    request
-                        .storage_credit()
-                        .format(format_args!("Original control operation is absent"))
-                        .map(NGError::ConfigurationError)
-                        .unwrap_or(NGError::DataAdmission)
-                })?;
-            let expected_principal = request
-                .storage_credit()
-                .budget()
-                .format(format_args!("user:{}", principal.user_id))
-                .map_err(|_| NGError::DataAdmission)?;
-            if operation.principal != *expected_principal {
-                return Err(AuthError::Forbidden.into());
-            }
+                .cancellation_requested(id, principal.user_id, request.storage_credit())
+                .await?;
             let decision = self
                 .authentication
                 .authorize(
@@ -336,13 +320,13 @@ impl ControlRuntime {
                 return Err(AuthError::Forbidden.into());
             }
             admission.release();
-            Ok::<_, NGError>(decision.policy_revision)
+            Ok::<_, NGError>((decision.policy_revision, requested))
         }
         .await;
         match checked {
-            Ok(revision) => {
+            Ok((revision, requested)) => {
                 self.coordinator
-                    .request_cancellation(id, request, principal, revision)
+                    .request_cancellation(requested, request, principal, revision)
                     .await
             }
             Err(error) => request.map(|_| Err(error)),
@@ -354,7 +338,6 @@ impl ControlRuntime {
         persistence: ControlPersistence,
         southward: Arc<NGSouthwardManager>,
         northward: Arc<NGNorthwardManager>,
-        gates: Arc<ChannelOperationGates>,
     ) -> Arc<Self> {
         Arc::new(Self {
             authentication,
@@ -365,7 +348,6 @@ impl ControlRuntime {
             activation: persistence.activation,
             southward,
             northward,
-            gates,
         })
     }
 
@@ -461,7 +443,7 @@ impl ControlRuntime {
     /// Durable operator reconciliation runs under the original typed request owner.
     pub(crate) async fn reconcile(
         &self,
-        id: Uuid,
+        id: OperationId,
         input: RequestInput<ReconcileControlRequest>,
         principal: AuthenticatedPrincipal,
     ) -> RequestInput<NGResult<ControlOperation>> {
@@ -525,8 +507,10 @@ impl ControlRuntime {
             principal,
             "control:engineer",
             move |request, principal, owner, context| async move {
-                let revision =
-                    u64::from(request.expected_revision.parse::<ConfigurationRevision>()?);
+                let revision = request
+                    .expected_revision
+                    .parse::<AuthorityRevision>()
+                    .map_err(|reason| NGError::ConfigurationError(reason.into()))?;
                 let verification = ControlVerification {
                     principal,
                     reason: request.reason,
@@ -551,7 +535,7 @@ impl ControlRuntime {
     /// Persist a route proposal after current authorization and canonical revision validation.
     pub(crate) async fn propose_route(
         &self,
-        id: i32,
+        id: DeviceId,
         input: RequestInput<ProposeControlRoute>,
         principal: AuthenticatedPrincipal,
     ) -> RequestInput<NGResult<ControlRouteBinding>> {
@@ -564,12 +548,14 @@ impl ControlRuntime {
                 let revision = request
                     .expected_revision
                     .as_deref()
-                    .map(str::parse::<ConfigurationRevision>)
-                    .transpose()?
-                    .map(u64::from);
+                    .map(str::parse::<BindingRevision>)
+                    .transpose()
+                    .map_err(|reason| NGError::ConfigurationError(reason.into()))?;
                 let proposal = ControlRouteProposal {
                     authority_id: request.authority_id,
-                    channel_id: request.channel_id,
+                    channel_id: request.channel_id.try_into().map_err(|_| {
+                        NGError::ConfigurationError("positive route channel required".into())
+                    })?,
                     device_id: id,
                     expected_revision: revision,
                     route_snapshot: request.route_snapshot,
@@ -591,7 +577,7 @@ impl ControlRuntime {
     /// Verify a route without releasing its input while the database task remains accepted.
     pub(crate) async fn verify_route(
         &self,
-        id: i32,
+        id: DeviceId,
         input: RequestInput<VerifyControlAuthority>,
         principal: AuthenticatedPrincipal,
     ) -> RequestInput<NGResult<ControlRouteBinding>> {
@@ -601,8 +587,10 @@ impl ControlRuntime {
             principal,
             "control:engineer",
             move |request, principal, owner, context| async move {
-                let revision =
-                    u64::from(request.expected_revision.parse::<ConfigurationRevision>()?);
+                let revision = request
+                    .expected_revision
+                    .parse::<BindingRevision>()
+                    .map_err(|reason| NGError::ConfigurationError(reason.into()))?;
                 let verification = ControlVerification {
                     principal,
                     reason: request.reason,
@@ -631,6 +619,17 @@ impl ControlRuntime {
         input_credit: Shared<DataLease>,
     ) -> NGResult<ControlOperation> {
         let preflight = self.coordinator.admit_preflight(&input_credit)?;
+        if let Some(delivery) = &caller.broker {
+            if !source.as_ref().is_some_and(|source| {
+                source.app_id() == i32::from(delivery.app)
+                    && source.configuration_revision() == u64::from(delivery.revision)
+            }) {
+                return Err(NGError::ServiceUnavailable);
+            }
+            input_credit
+                .grow(delivery.backing())
+                .map_err(|_| NGError::DataAdmission)?;
+        }
         let client_request = ClientIntent::receive(
             &request,
             &caller,
@@ -644,6 +643,7 @@ impl ControlRuntime {
                 &caller.scope,
                 &caller.idempotency_key,
                 &client_request,
+                caller.broker.as_deref(),
                 &input_credit,
             )
             .await?
@@ -651,6 +651,13 @@ impl ControlRuntime {
             return existing
                 .transfer(&input_credit)
                 .map_err(|_| NGError::DataAdmission);
+        }
+        if caller
+            .broker
+            .as_ref()
+            .is_some_and(|source| !source.timely(Utc::now()))
+        {
+            return Err(NGError::BrokerRefused(Refusal::Expired));
         }
         self.authentication.refresh().await?;
         if !self.authentication.control_ready() {
@@ -683,7 +690,7 @@ impl ControlRuntime {
             .received_at
             .checked_add(timeout)
             .ok_or_else(|| NGError::ConfigurationError("Control deadline overflow".into()))?;
-        // This actual Value now enters the retained resolution/invocation input.
+        // Transfer the canonical original once. Business resolution borrows the typed request.
         // Earlier misses/refusals retire its temporary owner without accumulation.
         let client_request = client_request
             .transfer(&input_credit)
@@ -711,7 +718,7 @@ impl ControlRuntime {
         request: ControlRequest,
         caller: ControlCaller,
         ingress: ControlIngress,
-        client_request: Value,
+        client_request: OriginalIntent,
         deadline: Instant,
         admission: ControlAdmission,
     ) -> NGResult<ControlOperation> {
@@ -744,16 +751,12 @@ impl ControlRuntime {
                 _admission: admission,
             }
         };
-        let device_id = self.resolve_device(&request, &input_credit).await?;
-        let device = self
-            .southward
-            .get_device(device_id)
-            .ok_or_else(|| NGError::ConfigurationError("Control device is unavailable".into()))?;
-        let channel_id = device.config.channel_id();
+        let (device_id, selected) = self.resolve_device(&request, &input_credit).await?;
+        let channel_id = selected.channel_id();
         if caller
             .expected_target
             .channel_id
-            .is_some_and(|expected| expected != channel_id)
+            .is_some_and(|expected| i32::from(expected) != channel_id)
             || caller
                 .expected_target
                 .device_id
@@ -764,14 +767,25 @@ impl ControlRuntime {
             ));
         }
         // Readers may control unrelated objects concurrently; configuration replaces the whole owner.
-        let permit = self.gates.lock_for(channel_id).read_owned().await;
-        let device = self
+        let permit = self
             .southward
-            .get_device(device_id)
-            .filter(|device| device.config.channel_id() == channel_id)
-            .ok_or_else(|| {
-                NGError::ConfigurationConflict("Device moved during resolution".into())
-            })?;
+            .runtime
+            .index
+            .channel_gate(channel_id)
+            .read_owned()
+            .await;
+        // Keep the configuration permit through resolution and release the index shards.
+        // A disconnect updates those shards while holding the ingress fence.
+        let requested_name = match &request {
+            ControlRequest::DevicePointWrite { device_name, .. } => Some(device_name.as_str()),
+            ControlRequest::DeviceAction { device_name, .. } => device_name.as_deref(),
+            ControlRequest::Action { .. } | ControlRequest::PointWrite { .. } => None,
+        };
+        let driver =
+            self.southward
+                .runtime_index()
+                .control_driver(device_id, &selected, requested_name)?;
+        let device = selected;
         let channel = self
             .southward
             .get_channel(channel_id)
@@ -779,12 +793,22 @@ impl ControlRuntime {
             .ok_or(NGError::ServiceUnavailable)?;
         if caller
             .expected_configuration_revision
-            .is_some_and(|expected| expected != channel.configuration_revision)
+            .is_some_and(|expected| u64::from(expected) != channel.configuration_revision)
         {
             return Err(NGError::ConfigurationConflict(
                 "Control configuration revision changed".into(),
             ));
         }
+        let generation = channel
+            .ingress
+            .installed_association()?
+            .ok_or(NGError::ServiceUnavailable)?;
+        let channel_config = Arc::clone(&channel.config);
+        let registration = Arc::clone(&channel.registration);
+        let ingress = Arc::clone(&channel.ingress);
+        let driver_label = Arc::clone(&channel.driver_label);
+        let configuration_revision = channel.configuration_revision;
+        drop(channel);
         let activation = self
             .activation
             .read(channel_id, &input_credit)
@@ -801,7 +825,7 @@ impl ControlRuntime {
             .ok_or_else(|| {
                 NGError::ConfigurationConflict("Control channel has no activation evidence".into())
             })?;
-        if !activation.active_at(channel.configuration_revision)? {
+        if !activation.active_at(configuration_revision)? {
             return Err(NGError::ConfigurationConflict("The desired configuration must be fully active before a new control can be resolved".into()));
         }
         drop(activation);
@@ -810,50 +834,41 @@ impl ControlRuntime {
             identity: desired_artifact,
         } = self
             .driver_artifacts
-            .driver_installation(channel.config.driver_id(), &input_credit)
+            .driver_installation(channel_config.driver_id(), &input_credit)
             .await?
             .ok_or_else(|| {
                 NGError::ConfigurationConflict("The control driver registration was removed".into())
             })?;
         drop(record);
-        if *desired_artifact != *channel.registration.identity() {
+        if *desired_artifact != *registration.identity() {
             return Err(NGError::ConfigurationConflict(
                 "The active driver image differs from the verified registration".into(),
             ));
         }
         drop(desired_artifact);
-        let generation = channel.ingress.generation().map_err(|error| {
-            input_credit
-                .format(format_args!("{error}"))
-                .map(NGError::InvalidStateError)
-                .unwrap_or(NGError::DataAdmission)
-        })?;
         let (invocation, target_snapshot) =
             self.resolve_invocation(&request, device_id, &input_credit)?;
-        let grant = source.as_ref().map(|app| {
-            let (subject, target_id) = match &invocation {
-                Invocation::Point { point, .. } => (Subject::Point, point.id()),
-                Invocation::Action { action, .. } | Invocation::Method { action, .. } => {
-                    (Subject::Action, action.id())
-                }
-            };
-            Grant {
-                app_id: app.app_id(),
-                app_revision: app.configuration_revision(),
-                device_id,
-                subject,
-                target_id,
-            }
-        });
+        let grant = source
+            .as_ref()
+            .map(|app| -> NGResult<Grant> {
+                Ok(Grant {
+                    app_id: app.app_id().try_into()?,
+                    app_revision: app.configuration_revision().try_into()?,
+                    device_id,
+                    target: target_snapshot.object(),
+                })
+            })
+            .transpose()?;
         let manager = Arc::clone(&self.southward);
-        let revision = channel.configuration_revision;
-        let ingress = Arc::clone(&channel.ingress);
+        let revision = ConfigurationRevision::try_from(configuration_revision)
+            .map_err(|_| NGError::InvalidStateError("invalid control revision".into()))?;
+        let live = Arc::clone(&ingress);
         let northward = Arc::clone(&self.northward);
         let source_cancel = source.as_ref().map(|source| source.control_cancellation());
         let generation_receiving = input_credit.clone();
         let check_authority: Arc<dyn Fn() -> DriverResult<()> + Send + Sync> =
             Arc::new(move || {
-                if ingress.generation().map_err(|error| {
+                if live.generation().map_err(|error| {
                     generation_receiving
                         .format(format_args!("{error}"))
                         .map(DriverError::InvalidStateError)
@@ -864,13 +879,11 @@ impl ControlRuntime {
                         "Control association generation changed".into(),
                     ));
                 }
-                if source
-                    .as_ref()
-                    .is_some_and(|source| !northward.permits_device_control(source, device_id))
-                    || grant.is_some_and(|item| {
-                        !manager.runtime.index.authorized(channel_id, revision, item)
-                    })
-                {
+                if source.as_ref().is_some_and(|source| {
+                    !northward.permits_device_control(source, device_id.into())
+                }) || grant.is_some_and(|item| {
+                    !manager.runtime.index.authorized(channel_id, revision, item)
+                }) {
                     return Err(DriverError::ControlAuthorityRevoked);
                 }
                 Ok(())
@@ -887,8 +900,8 @@ impl ControlRuntime {
             .ok_or(NGError::ControlRouteUnavailable)?;
         let limits = *self.coordinator.capacity();
         let binding_bytes = usize::try_from(limits.max_binding_bytes)?;
-        let request = invocation.binding_request(device.config.as_ref());
-        let resolved: DriverResult<_> = (|| match device.driver.backend() {
+        let request = invocation.binding_request(device.as_ref());
+        let resolved: DriverResult<_> = (|| match driver.backend() {
             ComponentBackend::Native(driver) => {
                 let request = driver.control_request(request, &input_credit)?;
                 let binding = driver
@@ -917,7 +930,7 @@ impl ControlRuntime {
                 driver.resolve_control_binding(route.authority_id, request)
             }
         })();
-        let mut binding = resolved
+        let binding = resolved
             .map_err(|error| driver_error(error, &input_credit))?
             .normalize(limits.max_footprints, binding_bytes)
             .map_err(|error| {
@@ -926,45 +939,67 @@ impl ControlRuntime {
                     .map(NGError::ConfigurationError)
                     .unwrap_or(NGError::DataAdmission)
             })?;
-        if self
+        let mixed = self
             .authorities
             .requires_whole_authority(route.authority_id, &input_credit)
             .await?
-        {
-            // Different driver address spaces cannot prove physical disjointness without an alias model.
-            binding.footprints = vec![ControlFootprint::WholeAuthority];
+            && !matches!(
+                binding.footprints.as_slice(),
+                [ControlFootprint::WholeAuthority]
+            );
+        let mut exclusion = binding.clone();
+        if mixed {
+            // A cross-protocol exclusion cannot replace the driver's real node table.
+            exclusion.footprints = vec![ControlFootprint::WholeAuthority];
         }
-        let target_snapshot = target_snapshot.enrich(
-            Source::ResolutionMetadata {
-                artifact: channel.registration.identity(),
-                config_epoch: generation.config_epoch,
-                session_epoch: generation.session_epoch,
-                device_name: device.config.device_name(),
-                channel_name: channel.config.name(),
-                channel_id,
-            },
-            &input_credit,
+        let artifact = registration.identity();
+        input_credit.grow(
+            [
+                artifact.checksum.len(),
+                artifact.driver_type.len(),
+                artifact.version.len(),
+                artifact.boot_contract.len(),
+                artifact.sdk_version.len(),
+                size_of::<Resolution>() + 2 * size_of::<usize>(),
+            ]
+            .into_iter()
+            .try_fold(0usize, usize::checked_add)
+            .ok_or(NGError::DataAdmission)?,
         )?;
+        let target_snapshot = Arc::new(Resolution {
+            driver_artifact: artifact.clone(),
+            association: generation,
+            channel_id: channel_id.try_into()?,
+            device_id,
+            device_name: input_credit.format(format_args!("{}", device.device_name()))?,
+            channel_name: input_credit.format(format_args!("{}", channel_config.name()))?,
+            protocol_binding: mixed.then(|| binding.clone()),
+            target: target_snapshot,
+        });
         let remaining = deadline
             .checked_duration_since(Instant::now())
             .ok_or(NGError::Timeout(Duration::ZERO))?;
+        let binding_revision = route.revision;
         let registration = ControlRegistration {
+            broker: caller.broker,
             session: caller
                 .user
                 .as_ref()
                 .map(ControlRegistrationSession::try_from)
                 .transpose()?,
-            operation_id: Uuid::new_v4(),
+            operation_id: Uuid::new_v4()
+                .try_into()
+                .map_err(|_| NGError::ServiceUnavailable)?,
             principal: caller.principal,
             scope: caller.scope,
             idempotency_key: caller.idempotency_key,
             client_request,
-            target_snapshot: target_snapshot.transfer(&input_credit)?,
-            channel_id,
-            device_id,
-            authority_binding_revision: route.revision,
-            binding: binding.clone(),
-            configuration_revision: channel.configuration_revision,
+            channel_id: target_snapshot.channel_id,
+            device_id: target_snapshot.device_id,
+            target_snapshot,
+            authority_binding_revision: binding_revision,
+            binding: exclusion,
+            configuration_revision: revision,
             deadline: Utc::now()
                 + ChronoDuration::from_std(remaining).map_err(|error| {
                     input_credit
@@ -974,11 +1009,11 @@ impl ControlRuntime {
                 })?,
         };
         let target = ControlTarget {
-            channel_id,
-            device_id,
+            channel_id: registration.channel_id,
+            device_id: registration.device_id,
             binding,
-            authority_binding_revision: route.revision,
-            configuration_revision: channel.configuration_revision,
+            authority_binding_revision: binding_revision,
+            configuration_revision: revision,
             generation,
         };
         let is_point_write = matches!(invocation, Invocation::Point { .. });
@@ -986,7 +1021,7 @@ impl ControlRuntime {
         let control_metrics = match self
             .southward
             .metrics_hub
-            .register_control_channel_metrics(channel_id, Arc::clone(&channel.driver_label))
+            .register_control_channel_metrics(channel_id, driver_label)
         {
             Ok(metrics) => Some(metrics),
             Err(error) => {
@@ -994,17 +1029,14 @@ impl ControlRuntime {
                 None
             }
         };
-        let driver = device.driver.clone();
-        let device = Arc::clone(&device.config);
         let execution_check = Arc::clone(&check_authority);
         self.coordinator
             .launch(
                 ControlLaunch {
-                    feedback_store: channel
-                        .ingress
+                    feedback_store: ingress
                         .require_state_store()
                         .ok()
-                        .map_or_else(std::sync::Weak::new, |store| Arc::downgrade(&store)),
+                        .map_or_else(Weak::new, |store| Arc::downgrade(&store)),
                     input_credit,
                     source_cancel: execution.authorization_cancellation().or(source_cancel),
                     execution,
@@ -1057,229 +1089,187 @@ impl ControlRuntime {
         &self,
         request: &ControlRequest,
         receiving: &Shared<DataLease>,
-    ) -> NGResult<i32> {
+    ) -> NGResult<(DeviceId, Arc<dyn RuntimeDevice>)> {
+        let index = self.southward.runtime_index();
+        let selected = |id: DeviceId| {
+            let device = index
+                .devices
+                .get(&i32::from(id))
+                .filter(|entry| entry.config.id() == i32::from(id))
+                .ok_or_else(|| {
+                    NGError::ConfigurationError("Control device is unavailable".into())
+                })?;
+            Ok((id, Arc::clone(&device.config)))
+        };
         match request {
-            ControlRequest::PointWrite { point_id, .. } => self
-                .southward
-                .get_runtime_point(*point_id)
-                .map(|point| point.device_id())
-                .ok_or(NGError::PointWriteRejected {
-                    kind: WritePointErrorKind::NotFound,
-                    reason: "Control point is unavailable",
-                }),
-            ControlRequest::Action { action_id, .. } => self
-                .actions
-                .control_device_id(*action_id, receiving)
-                .await
-                .map_err(|error| match error {
-                    ActionReadError::Storage(error) => NGError::from(error),
-                    ActionReadError::Capacity => NGError::DataAdmission,
-                    ActionReadError::PageCount(cause) => {
-                        NGError::InvalidStateError(cause.to_string())
-                    }
-                })?
-                .ok_or_else(|| NGError::ConfigurationError("Control action does not exist".into())),
+            ControlRequest::PointWrite { point_id, .. } => index.select_control_device(|| {
+                let point = self
+                    .southward
+                    .get_runtime_point(i32::from(*point_id))
+                    .ok_or(NGError::PointWriteRejected {
+                        kind: WritePointErrorKind::NotFound,
+                        reason: "Control point is unavailable",
+                    })?;
+                if point.id() != i32::from(*point_id) {
+                    return Err(NGError::ConfigurationConflict(
+                        "Control point identity changed".into(),
+                    ));
+                }
+                selected(point.device_id().try_into()?)
+            }),
+            ControlRequest::Action { action_id, .. } => {
+                // Resolve durable ownership without holding any runtime guard across SQL.
+                let id = self
+                    .actions
+                    .control_device_id(*action_id, receiving)
+                    .await
+                    .map_err(|error| match error {
+                        ActionReadError::Storage(error) => NGError::from(error),
+                        ActionReadError::Capacity => NGError::DataAdmission,
+                        ActionReadError::PageCount(cause) => {
+                            NGError::InvalidStateError(cause.to_string())
+                        }
+                    })?
+                    .ok_or_else(|| {
+                        NGError::ConfigurationError("Control action does not exist".into())
+                    })?;
+                index.select_control_device(|| selected(id))
+            }
             ControlRequest::DevicePointWrite {
                 device_id,
                 device_name,
                 ..
-            } => self.resolve_device_identity(*device_id, Some(device_name)),
+            } => index.resolve_device_identity(*device_id, Some(device_name)),
             ControlRequest::DeviceAction {
                 device_id,
                 device_name,
                 ..
-            } => self.resolve_device_identity(*device_id, device_name.as_deref()),
-        }
-    }
-
-    fn resolve_device_identity(
-        &self,
-        device_id: Option<i32>,
-        device_name: Option<&str>,
-    ) -> NGResult<i32> {
-        let index = self.southward.runtime_index();
-        let mut matches = index
-            .devices
-            .iter()
-            .filter(|device| {
-                device_id.is_none_or(|id| id == device.config.id())
-                    && device_name.is_none_or(|name| name == device.config.device_name())
-            })
-            .map(|device| device.config.id());
-        let first = matches.next();
-        if let Some(first) = first
-            .filter(|_| (device_id.is_some() || device_name.is_some()) && matches.next().is_none())
-        {
-            Ok(first)
-        } else {
-            Err(NGError::ConfigurationError(
-                "Device target is absent, inconsistent or ambiguous".into(),
-            ))
+            } => index.resolve_device_identity(*device_id, device_name.as_deref()),
         }
     }
 
     fn resolve_invocation(
         &self,
         request: &ControlRequest,
-        device_id: i32,
+        device_id: DeviceId,
         receiving: &Shared<DataLease>,
-    ) -> NGResult<(Invocation, TargetSnapshot)> {
-        match request {
+    ) -> NGResult<(Invocation, ResolvedControlTarget)> {
+        let (key, params) = match request {
             ControlRequest::PointWrite { point_id, value } => {
-                self.resolve_point_invocation(*point_id, value, device_id, receiving)
+                return self.resolve_point_invocation(*point_id, value, device_id, receiving)
             }
             ControlRequest::DevicePointWrite {
                 point_key, value, ..
             } => {
-                let points = self.southward.get_device_points(device_id);
-                let mut matches = points.iter().filter(|point| point.key() == point_key);
-                let point_id = matches
-                    .next()
-                    .ok_or_else(|| {
-                        NGError::ConfigurationError("Control point key is unavailable".into())
-                    })?
-                    .id();
-                if matches.next().is_some() {
-                    return Err(NGError::ConfigurationError(
-                        "Control point key is ambiguous".into(),
-                    ));
-                }
-                self.resolve_point_invocation(point_id, value, device_id, receiving)
-            }
-            ControlRequest::Action { .. } | ControlRequest::DeviceAction { .. } => {
-                let actions = self.southward.get_device_actions(device_id);
-                let mut matches = actions.iter().filter(|action| match request {
-                    ControlRequest::Action { action_id, .. } => action.id() == *action_id,
-                    ControlRequest::DeviceAction { command, .. } => action.command() == command,
-                    _ => false,
-                });
-                let action = matches.next().cloned().ok_or_else(|| {
-                    NGError::ConfigurationError("Control action is unavailable".into())
-                })?;
-                if matches.next().is_some() {
-                    return Err(NGError::ConfigurationError(
-                        "Control command is ambiguous".into(),
-                    ));
-                }
-                let params = match request {
-                    ControlRequest::Action { params, .. } => Some(params),
-                    ControlRequest::DeviceAction { params, .. } => params.as_ref(),
-                    _ => None,
-                };
-                let maximum = usize::try_from(self.coordinator.capacity().max_request_bytes)?;
-                if let ActionTarget::OpcuaMethod(binding) = action.target() {
-                    let arguments = method_arguments(binding, params, maximum, receiving)?;
-                    let snapshot = TargetSnapshot::receive(
-                        ControlJson::Method(&MethodSnapshot {
-                            action_id: action.id(),
-                            device_id,
-                            command: action.command(),
-                            binding,
-                            arguments: &arguments,
-                        }),
-                        self.coordinator.capacity().max_request_bytes,
-                        receiving,
-                    )?;
-                    return Ok((Invocation::Method { action, arguments }, snapshot));
-                }
-                let limits =
-                    ActionInputLimits::new(self.coordinator.capacity().max_json_nodes, maximum)
-                        .map_err(|error| driver_error(error, receiving))?;
-                let logical = ActionInputs::new(action.input_parameters(), params, limits)
-                    .map_err(|error| driver_error(error, receiving))?
-                    .resolve(&ActionStorage(receiving))
-                    .map_err(|error| driver_error(error, receiving))?;
-                let wire_slots = Layout::array::<NGValue>(logical.len())
-                    .map_err(|_| NGError::DataAdmission)?
-                    .size();
-                let _wire_credit = receiving
-                    .budget()
-                    .reserve(wire_slots)
-                    .ok_or(NGError::DataAdmission)?;
-                let mut wire_values = Vec::new();
-                wire_values
-                    .try_reserve_exact(logical.len())
-                    .map_err(|_| NGError::DataAdmission)?;
-                if wire_values.capacity() != logical.len() {
-                    return Err(NGError::DataAdmission);
-                }
-                let mut wire_payload = 0usize;
-                for (parameter, value) in logical.iter() {
-                    let wire = ValueCodec::logical_to_wire_value(
-                        value,
-                        parameter.logical_data_type(),
-                        parameter.wire_data_type(),
-                        parameter.transform(),
-                    )?;
-                    // One conversion is bounded by its already admitted scalar source.
-                    // Refuse aggregate variable ownership before retaining another value.
-                    let bytes = match &wire {
-                        NGValue::String(text) => text.len(),
-                        NGValue::Binary(bytes) => bytes.len(),
-                        _ => 0,
-                    };
-                    wire_payload = wire_payload
-                        .checked_add(bytes)
-                        .filter(|sum| *sum <= maximum)
-                        .ok_or_else(|| {
-                            NGError::ResourceExhausted("Resolved control wire payload bytes".into())
-                        })?;
-                    wire_values.push(wire);
-                }
-                let evidence_slots = Layout::array::<ParameterSnapshot<'_>>(logical.len())
-                    .map_err(|_| NGError::DataAdmission)?
-                    .size();
-                let _evidence_credit = receiving
-                    .budget()
-                    .reserve(evidence_slots)
-                    .ok_or(NGError::DataAdmission)?;
-                let mut evidence = Vec::new();
-                evidence
-                    .try_reserve_exact(logical.len())
-                    .map_err(|_| NGError::DataAdmission)?;
-                if evidence.capacity() != logical.len() {
-                    return Err(NGError::DataAdmission);
-                }
-                evidence.extend(logical.iter().zip(&wire_values).map(
-                    |((parameter, value), wire)| ParameterSnapshot {
-                        key: parameter.key(),
-                        logical_type: value.data_type(),
-                        logical_value: value,
-                        wire_type: wire.data_type(),
-                        wire_value: wire,
-                    },
-                ));
-                let snapshot = TargetSnapshot::receive(
-                    ControlJson::Action(&ActionSnapshot {
-                        action_id: action.id(),
-                        device_id,
-                        action_name: action.name(),
-                        command: action.command(),
-                        parameters: &evidence,
-                    }),
-                    self.coordinator.capacity().max_request_bytes,
+                let entry = self
+                    .southward
+                    .runtime_index()
+                    .control_point(device_id, point_key)
+                    .ok_or(NGError::ControlTargetRejected(
+                        "Control point key is unavailable",
+                    ))?;
+                return self.resolve_point_invocation(
+                    entry.meta.point_id.try_into()?,
+                    value,
+                    device_id,
                     receiving,
-                )?;
-                drop(evidence);
-                let parameters = logical
-                    .apply_wire(&mut wire_values)
-                    .map_err(|error| driver_error(error, receiving))?;
-                Ok((Invocation::Action { action, parameters }, snapshot))
+                );
             }
+            ControlRequest::Action { action_id, params } => {
+                (ActionLookup::Id(*action_id), Some(params))
+            }
+            ControlRequest::DeviceAction {
+                command, params, ..
+            } => (ActionLookup::Command(command), params.as_ref()),
+        };
+        let action = self
+            .southward
+            .runtime_index()
+            .control_action(device_id, key)?;
+        let maximum = usize::try_from(self.coordinator.capacity().max_request_bytes)?;
+        if let ActionTarget::OpcuaMethod(binding) = action.target() {
+            let (arguments, evidence) = method_arguments(binding, params, maximum, receiving)?;
+            receiving.grow(binding.retained_bytes())?;
+            let snapshot = ResolvedControlTarget::Method {
+                action_id: action.id().try_into()?,
+                action_name: receiving.format(format_args!("{}", action.name()))?,
+                command: receiving.format(format_args!("{}", action.command()))?,
+                binding: binding.clone(),
+                arguments: evidence,
+            };
+            return Ok((Invocation::Method { action, arguments }, snapshot));
         }
+        let limits = ActionInputLimits::new(self.coordinator.capacity().max_json_nodes, maximum)
+            .map_err(|error| driver_error(error, receiving))?;
+        let logical = ActionInputs::new(action.input_parameters(), params, limits)
+            .map_err(|error| driver_error(error, receiving))?
+            .resolve(&ActionStorage(receiving))
+            .map_err(|error| driver_error(error, receiving))?;
+        let wire_slots = Layout::array::<NGValue>(logical.len())
+            .map_err(|_| NGError::DataAdmission)?
+            .size();
+        let _wire_credit = receiving
+            .budget()
+            .reserve(wire_slots)
+            .ok_or(NGError::DataAdmission)?;
+        let mut wire_values = Vec::new();
+        wire_values
+            .try_reserve_exact(logical.len())
+            .map_err(|_| NGError::DataAdmission)?;
+        if wire_values.capacity() != logical.len() {
+            return Err(NGError::DataAdmission);
+        }
+        // The combined intent and document limit belongs to registration.
+        let mut payload_bytes = 0;
+        for (parameter, value) in logical.iter() {
+            let wire = ValueCodec::logical_to_wire_value(
+                value,
+                parameter.logical_data_type(),
+                parameter.wire_data_type(),
+                parameter.transform(),
+            )?;
+            payload_bytes = action_payload_bytes(payload_bytes, value, &wire, maximum)?;
+            wire_values.push(wire);
+        }
+        receiving.grow(
+            Layout::array::<Parameter>(logical.len())
+                .map_err(|_| NGError::DataAdmission)?
+                .size(),
+        )?;
+        let mut parameters = Vec::new();
+        parameters
+            .try_reserve_exact(logical.len())
+            .map_err(|_| NGError::DataAdmission)?;
+        for ((parameter, value), wire) in logical.iter().zip(&wire_values) {
+            parameters.push(Parameter {
+                key: receiving.format(format_args!("{}", parameter.key()))?,
+                logical: value.clone().try_into()?,
+                wire: wire.clone().try_into()?,
+            });
+        }
+        let snapshot = ResolvedControlTarget::ParameterAction {
+            action_id: action.id().try_into()?,
+            action_name: receiving.format(format_args!("{}", action.name()))?,
+            command: receiving.format(format_args!("{}", action.command()))?,
+            parameters,
+        };
+        let parameters = logical
+            .apply_wire(&mut wire_values)
+            .map_err(|error| driver_error(error, receiving))?;
+        Ok((Invocation::Action { action, parameters }, snapshot))
     }
 
     fn resolve_point_invocation(
         &self,
-        point_id: i32,
+        point_id: PointId,
         value: &ControlValue,
-        device_id: i32,
+        device_id: DeviceId,
         receiving: &Shared<DataLease>,
-    ) -> NGResult<(Invocation, TargetSnapshot)> {
+    ) -> NGResult<(Invocation, ResolvedControlTarget)> {
         let (meta, point) = self
             .southward
-            .get_point_entry(point_id)
-            .filter(|(meta, _)| meta.device_id == device_id)
+            .get_point_entry(point_id.into())
+            .filter(|(meta, _)| meta.device_id == i32::from(device_id))
             .ok_or_else(|| {
                 NGError::ConfigurationConflict("Control point changed during resolution".into())
             })?;
@@ -1293,11 +1283,7 @@ impl ControlRuntime {
             ControlValue::Json(value) => PointLogical::receive(
                 JsonScalar::new(meta.logical_data_type(), value),
                 receiving.budget(),
-            )
-            .map_err(|_| NGError::DataAdmission)?
-            .ok_or_else(|| {
-                NGError::ConfigurationError("Value cannot be represented by the point type".into())
-            })?,
+            )?,
             ControlValue::Typed(value) => PointLogical::Incoming(value),
         };
         validate_value(logical.value(), point.as_ref())?;
@@ -1310,21 +1296,13 @@ impl ControlRuntime {
         if !logical.value().shares_backing(&wire_value) {
             return Err(NGError::DataAdmission);
         }
-        let snapshot = TargetSnapshot::receive(
-            ControlJson::Point(&PointSnapshot {
-                point_id,
-                device_id,
-                point_key: &meta.point_key,
-                point_name: &meta.point_name,
-                device_name: &meta.device_name,
-                value_type: logical.value().data_type(),
-                requested_value: logical.value(),
-                wire_type: wire_value.data_type(),
-                wire_value: &wire_value,
-            }),
-            self.coordinator.capacity().max_request_bytes,
-            receiving,
-        )?;
+        let snapshot = ResolvedControlTarget::Point {
+            point_id,
+            point_key: receiving.format(format_args!("{}", meta.point_key))?,
+            point_name: receiving.format(format_args!("{}", meta.point_name))?,
+            logical: logical.value().clone().try_into()?,
+            wire: wire_value.clone().try_into()?,
+        };
         Ok((
             Invocation::Point {
                 point,
@@ -1339,7 +1317,7 @@ impl ControlRuntime {
     pub(crate) async fn details(
         &self,
         history: &dyn ControlHistoryReader,
-        id: Uuid,
+        id: OperationId,
         retention: &InputRetention,
     ) -> NGResult<Option<ControlOperationDetails>> {
         let receiving = retention.storage_credit();
@@ -1351,47 +1329,58 @@ impl ControlRuntime {
         else {
             return Ok(None);
         };
-        let point_id = operation
-            .target_snapshot
-            .get("pointId")
-            .and_then(Value::as_i64)
-            .and_then(|value| i32::try_from(value).ok());
+        let resolution = &operation.target_snapshot.resolution;
+        let point_id = match &resolution.target {
+            ResolvedControlTarget::Point { point_id, .. } => Some(i32::from(*point_id)),
+            _ => None,
+        };
         let current_observation = point_id
             .map(|point_id| {
-                // Keep the original channel-generation guard and eligibility order.
-                let Ok(binding_guard) = self.gates.lock_for(operation.channel_id).try_read_owned()
+                // Do not wait on ingress while holding the channel index.
+                // The durable history remains readable across a session switch.
+                let Ok(binding_guard) = self
+                    .southward
+                    .runtime
+                    .index
+                    .channel_gate(i32::from(operation.channel_id))
+                    .try_read_owned()
                 else {
                     return Ok(None);
                 };
-                let Some(channel) = self.southward.get_channel(operation.channel_id) else {
-                    return Ok(None);
-                };
-                let Some(expected_image) = operation
-                    .target_snapshot
-                    .get("driverArtifact")
-                    .and_then(|artifact| artifact.get("checksum"))
-                    .and_then(Value::as_str)
+                let Some(channel) = self.southward.get_channel(i32::from(operation.channel_id))
                 else {
                     return Ok(None);
                 };
-                if channel.configuration_revision != operation.configuration_revision
-                    || channel.registration.identity().checksum != expected_image
+                if channel.configuration_revision != u64::from(operation.configuration_revision)
+                    || channel.registration.identity() != &resolution.driver_artifact
+                    || channel.ingress.installed_association().ok().flatten()
+                        != Some(resolution.association)
                 {
                     return Ok(None);
                 }
+                let ingress = Arc::clone(&channel.ingress);
+                drop(channel);
                 let Some(meta) = self.southward.get_point_meta(point_id) else {
                     return Ok(None);
                 };
-                if meta.channel_id != operation.channel_id || meta.device_id != operation.device_id
+                if meta.channel_id != i32::from(operation.channel_id)
+                    || meta.device_id != i32::from(operation.device_id)
                 {
                     return Ok(None);
                 }
-                // Receive one complete sample from the latest immutable state version without locking.
-                let observation =
-                    self.southward
-                        .receive_point(operation.device_id, point_id, receiving);
+                let observation = self.southward.receive_point(
+                    i32::from(operation.device_id),
+                    point_id,
+                    receiving,
+                )?;
+                let current = observation.filter(|sample| {
+                    sample.origin.config_epoch == Some(resolution.association.config_epoch)
+                        && sample.origin.session_epoch == Some(resolution.association.session_epoch)
+                        && ingress.installed_association().ok().flatten()
+                            == Some(resolution.association)
+                });
                 drop(binding_guard);
-                observation
+                Ok::<_, NGError>(current)
             })
             .transpose()?
             .flatten();
@@ -1401,7 +1390,11 @@ impl ControlRuntime {
                 && operation
                     .state
                     .permits_operator_cancel(operation.phase, operation.phase_mask)
-                && operation.binding.supports_operator_cancellation()
+                && operation
+                    .target_snapshot
+                    .resolution
+                    .protocol(&operation.binding)
+                    .supports_operator_cancellation()
                 && self.coordinator.has_live_owner(id),
             operation,
             events,
@@ -1409,6 +1402,30 @@ impl ControlRuntime {
             current_observation,
         }))
     }
+}
+
+/// Reject impossible evidence before entering a driver. Logical and wire values
+/// can share storage but both occur in the persisted document. This lower bound
+/// counts their text and hex payloads without encoding either value a second time.
+/// The repository still checks the complete escaped document and envelope.
+fn action_payload_bytes(
+    used: usize,
+    logical: &NGValue,
+    wire: &NGValue,
+    limit: usize,
+) -> NGResult<usize> {
+    [logical, wire]
+        .into_iter()
+        .try_fold(used, |total, value| {
+            let bytes = match value {
+                NGValue::String(text) => text.len(),
+                NGValue::Binary(data) => data.len().checked_mul(2)?,
+                _ => 0,
+            };
+            total.checked_add(bytes)
+        })
+        .filter(|total| *total <= limit)
+        .ok_or_else(|| NGError::ResourceExhausted("Resolved action evidence bytes".into()))
 }
 
 /// Reject lossy bounds and non-finite input before any control claim is acquired.
@@ -1427,26 +1444,13 @@ fn validate_value(value: &NGValue, point: &dyn RuntimePoint) -> NGResult<()> {
             reason: "Non-finite control values are forbidden",
         });
     }
-    if point.min_value().is_none() && point.max_value().is_none() {
-        return Ok(());
-    }
-    if matches!(
-        value,
-        NGValue::Int128(_) | NGValue::Int64(_) | NGValue::UInt64(_)
-    ) {
-        return Err(NGError::ConfigurationError(
-            "Wide integer controls cannot use floating-point bounds".into(),
-        ));
-    }
-    let number =
-        f64::try_from(value).map_err(|error| NGError::ConfigurationError(error.to_string()))?;
-    if point
-        .min_value()
-        .is_some_and(|min| !min.is_finite() || number < min)
-        || point
-            .max_value()
-            .is_some_and(|max| !max.is_finite() || number > max)
-    {
+    let range = TypedRange::new(
+        point.logical_data_type(),
+        point.min_value(),
+        point.max_value(),
+    )
+    .map_err(|cause| NGError::ConfigurationError(cause.to_string()))?;
+    if range.check(value).is_err() {
         return Err(NGError::PointWriteRejected {
             kind: WritePointErrorKind::OutOfRange,
             reason: "Control value is outside its configured range",
@@ -1517,7 +1521,7 @@ impl Write for RequestBytes {
         Ok(())
     }
 }
-/// All three closed native producers retain serialized bytes through their actual parser consumer.
+/// A bounded producer for the immutable original intent.
 struct ControlJsonBytes {
     writer: RequestBytes,
     admission_refused: bool,
@@ -1551,13 +1555,13 @@ impl ControlJsonBytes {
     }
 
     /// Map the original native writer outcome while keeping its live message owner.
-    fn decode(
+    fn encode(
         mut self,
-        source: ControlJson<'_>,
+        source: &ClientIntent<'_>,
         receiving: &Shared<DataLease>,
         output: &mut ByteLease,
-    ) -> NGResult<Value> {
-        let serialized = serde_json::to_writer(&mut self, &source);
+    ) -> NGResult<OriginalIntent> {
+        let serialized = serde_json::to_writer(&mut self, source);
         match serialized {
             Err(error) if self.admission_refused => {
                 drop(error);
@@ -1578,14 +1582,24 @@ impl ControlJsonBytes {
                 Err(NGError::ConfigurationError(text))
             }
             Ok(()) => {
-                // Serialized bytes remain owned while the original from_slice
-                // parser constructs its separately admitted Value graph.
-                json_copy::parse_slice_into(receiving, &self.writer.bytes, output).map_err(
-                    |error| match error {
-                        CopyError::Capacity => NGError::DataAdmission,
-                        CopyError::Json(error) => NGError::Json(error),
-                    },
-                )
+                let mut structure = Structure::default();
+                if !structure.observe(&self.writer.bytes, 64, usize::MAX) || !structure.complete() {
+                    return Err(NGError::ResourceExhausted(
+                        receiving.format(format_args!("Control JSON depth"))?,
+                    ));
+                }
+                let bytes = self
+                    .writer
+                    .bytes
+                    .len()
+                    .checked_add(4 * size_of::<usize>())
+                    .ok_or(NGError::DataAdmission)?;
+                if !output.grow(bytes) {
+                    return Err(NGError::DataAdmission);
+                }
+                let text =
+                    String::from_utf8(self.writer.bytes).map_err(|_| NGError::DataAdmission)?;
+                OriginalIntent::try_from(text).map_err(NGError::Json)
             }
         }
     }
@@ -1619,123 +1633,6 @@ impl Write for ControlJsonBytes {
     }
 }
 
-#[cfg(test)]
-fn bounded_json(value: &impl Serialize, maximum: u64) -> NGResult<Value> {
-    let mut writer = RequestBytes {
-        bytes: Vec::new(),
-        limit: usize::try_from(maximum)?,
-        exhausted: false,
-    };
-    serde_json::to_writer(&mut writer, value).map_err(|error| {
-        if writer.exhausted {
-            NGError::ResourceExhausted("Control JSON bytes".into())
-        } else {
-            NGError::ConfigurationError(error.to_string())
-        }
-    })?;
-    Ok(serde_json::from_slice(&writer.bytes)?)
-}
-
-/// Order by the immutable native signature. Unknown names, missing required
-/// fields and omissions before a supplied optional field are configuration errors.
-fn method_arguments(
-    binding: &MethodBinding,
-    params: Option<&Value>,
-    limit: usize,
-    receiving: &DataLease,
-) -> NGResult<Vec<MethodInput>> {
-    let fields = match params {
-        None => None,
-        Some(Value::Object(values)) => Some(values),
-        _ => {
-            return Err(NGError::ConfigurationError(
-                "Method arguments must be a named object".into(),
-            ))
-        }
-    };
-    let supplied = fields.map_or(0, |map| map.len());
-    let declared = &binding.signature.inputs;
-    if supplied > declared.len() || declared[supplied..].iter().any(|arg| !arg.optional) {
-        return Err(NGError::ConfigurationError(
-            "Method requires the declared arguments and permits only trailing omissions".into(),
-        ));
-    }
-    let bytes = Layout::array::<MethodInput>(supplied)
-        .map_err(|_| NGError::DataAdmission)?
-        .size();
-    receiving.grow(bytes)?;
-    let mut arguments = Vec::new();
-    arguments
-        .try_reserve_exact(supplied)
-        .map_err(|_| NGError::DataAdmission)?;
-    let mut available = limit;
-    for arg in &declared[..supplied] {
-        let value = fields
-            .and_then(|values| values.get(&arg.name))
-            .ok_or_else(|| {
-                NGError::ConfigurationError(format!("missing ordered method argument {}", arg.name))
-            })?;
-        let length = ng_gateway_sdk::ffi::wire::encoded_len(available, value)
-            .map_err(|_| NGError::DataAdmission)?;
-        available = available
-            .checked_sub(length)
-            .ok_or(NGError::DataAdmission)?;
-        let _scratch = receiving
-            .budget()
-            .reserve(length.saturating_mul(2) + 128)
-            .ok_or(NGError::DataAdmission)?;
-        receiving.grow(arg.name.len() + length)?;
-        arguments.push(MethodInput {
-            key: arg.name.clone(),
-            value: serde_json::value::to_raw_value(value)?,
-        });
-    }
-    Ok(arguments)
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct MethodSnapshot<'a> {
-    action_id: i32,
-    device_id: i32,
-    command: &'a str,
-    binding: &'a MethodBinding,
-    arguments: &'a [MethodInput],
-}
-
-/// Borrowed resolution evidence is admitted before JSON/native payload copies.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ParameterSnapshot<'a> {
-    key: &'a str,
-    logical_type: DataType,
-    logical_value: &'a NGValue,
-    wire_type: DataType,
-    wire_value: &'a NGValue,
-}
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ActionSnapshot<'a> {
-    action_id: i32,
-    device_id: i32,
-    action_name: &'a str,
-    command: &'a str,
-    parameters: &'a [ParameterSnapshot<'a>],
-}
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct PointSnapshot<'a> {
-    point_id: i32,
-    device_id: i32,
-    point_key: &'a str,
-    point_name: &'a str,
-    device_name: &'a str,
-    value_type: DataType,
-    requested_value: &'a NGValue,
-    wire_type: DataType,
-    wire_value: &'a NGValue,
-}
-
 /// Borrow the request while encoding so budget checks precede copying variable payloads.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1743,7 +1640,7 @@ struct ClientIntent<'a> {
     expected_target: &'a ControlTargetExpectation,
     request: &'a ControlRequest,
     timeout_ms: Option<u64>,
-    expected_configuration_revision: Option<String>,
+    expected_configuration_revision: Option<ConfigurationRevision>,
 }
 
 impl<'a> ClientIntent<'a> {
@@ -1753,357 +1650,24 @@ impl<'a> ClientIntent<'a> {
         caller: &'a ControlCaller,
         maximum: u64,
         receiving: &Shared<DataLease>,
-    ) -> NGResult<BackingOwner<Value, ByteLease>> {
-        let mut revision_work = ByteLease::new(receiving.budget().clone());
-        if caller.expected_configuration_revision.is_some() {
-            // u64::MAX has20 decimal digits; H20 covers native String growth.
-            const DIGITS: usize = 20;
-            if !revision_work.grow(DIGITS + (2 * DIGITS).max(8)) {
-                return Err(NGError::DataAdmission);
-            }
-        }
+    ) -> NGResult<BackingOwner<OriginalIntent, ByteLease>> {
         let intent = Self {
             request,
             timeout_ms: caller.timeout_ms,
             expected_target: &caller.expected_target,
-            expected_configuration_revision: caller
-                .expected_configuration_revision
-                .map(|revision| revision.to_string()),
+            expected_configuration_revision: caller.expected_configuration_revision,
         };
-        let capacity = intent
-            .expected_configuration_revision
-            .as_ref()
-            .map_or(0, String::capacity);
-        if !revision_work.shrink_to(capacity) {
-            drop(intent);
-            return Err(NGError::DataAdmission);
-        }
         let mut output = ByteLease::new(receiving.budget().clone());
         let bytes = ControlJsonBytes::new(receiving.budget(), usize::try_from(maximum)?)?;
-        let result = bytes
-            .decode(ControlJson::Client(&intent), receiving, &mut output)
-            .map(|value| BackingOwner::new(value, output));
-        drop(intent);
-        drop(revision_work);
-        result
+        bytes
+            .encode(&intent, receiving, &mut output)
+            .map(|value| BackingOwner::new(value, output))
     }
 }
 
 #[cfg(test)]
-impl ControlRuntime {
-    /// Bind the existing cancellation behavior fixture to the actual typed HTTP boundary.
-    pub(crate) async fn cancel_operation_fixture(
-        &self,
-        id: Uuid,
-        request: CancelControlRequest,
-        principal: AuthenticatedPrincipal,
-    ) -> NGResult<ControlOperation> {
-        let input = request_input_fixture::input(&self.coordinator.original, || request)
-            .map_err(|_| NGError::ServiceUnavailable)?;
-        self.cancel_operation(id, input, principal)
-            .await
-            .into_parts()
-            .value
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        auth::tests::Fixture as TestsFixture, control::tests::Fixture, request_input_fixture,
-    };
-    use dashmap::DashMap;
-    use ng_gateway_common::metrics::NGMetricsHub;
-    use ng_gateway_domain::{
-        domain::control_request::ControlTargetExpectation,
-        settings::{ControlSettings, Southward},
-    };
-    use ng_gateway_models::control::phase::ControlSendPhase;
-    use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
-    use ng_gateway_sdk::{engineering, revocation};
-    use sea_orm::ConnectionTrait;
-    use std::{error::Error, io::Result as StdResult};
-    use tempfile::TempDir;
-    use tokio::{runtime::Handle, sync::oneshot};
-
-    #[test]
-    fn typed_binary_intent_keeps_its_projection_and_original_json_quota() -> NGResult<()> {
-        let expected_target = ControlTargetExpectation::default();
-        let oversized = ControlRequest::PointWrite {
-            point_id: 33,
-            value: ControlValue::Typed(NGValue::Binary(vec![0xab; 1024 * 1024].into())),
-        };
-        let intent = ClientIntent {
-            request: &oversized,
-            timeout_ms: None,
-            expected_configuration_revision: None,
-            expected_target: &expected_target,
-        };
-        assert!(matches!(
-            bounded_json(&intent, 65536),
-            Err(NGError::ResourceExhausted(_))
-        ));
-        let request = ControlRequest::PointWrite {
-            point_id: 33,
-            value: ControlValue::Typed(NGValue::Binary(vec![0, 0xab, 0xff].into())),
-        };
-        let intent = ClientIntent {
-            request: &request,
-            ..intent
-        };
-        let projected = bounded_json(&intent, 65536)?;
-        assert_eq!(projected["request"]["value"]["encoding"], "typed");
-        assert_eq!(projected["request"]["value"]["value"], "00abff");
-        Ok(())
-    }
-
-    #[test]
-    fn borrowed_snapshot_keeps_projection_and_denies_logical_wire_expansion() -> NGResult<()> {
-        let logical = NGValue::String(Arc::from("\0中文"));
-        let wire = logical.clone();
-        let parameters = [ParameterSnapshot {
-            key: "text",
-            logical_type: logical.data_type(),
-            logical_value: &logical,
-            wire_type: wire.data_type(),
-            wire_value: &wire,
-        }];
-        let snapshot = ActionSnapshot {
-            action_id: 7,
-            device_id: 3,
-            action_name: "Bounded action",
-            command: "set",
-            parameters: &parameters,
-        };
-        let expected = json!({"actionId":7,"deviceId":3,"actionName":"Bounded action",
-            "command":"set","parameters":[{"key":"text","logicalType":logical.data_type(),
-            "logicalValue":"\0中文","wireType":wire.data_type(),"wireValue":"\0中文"}]});
-        let exact = u64::try_from(serde_json::to_vec(&expected)?.len())?;
-        assert_eq!(bounded_json(&snapshot, exact)?, expected);
-        assert!(matches!(
-            bounded_json(&snapshot, exact - 1),
-            Err(NGError::ResourceExhausted(_))
-        ));
-        let expanded = NGValue::String(Arc::from("x".repeat(48 * 1024)));
-        let parameters = [ParameterSnapshot {
-            key: "text",
-            logical_type: expanded.data_type(),
-            logical_value: &expanded,
-            wire_type: expanded.data_type(),
-            wire_value: &expanded,
-        }];
-        let snapshot = ActionSnapshot {
-            parameters: &parameters,
-            ..snapshot
-        };
-        assert!(matches!(
-            bounded_json(&snapshot, 65536),
-            Err(NGError::ResourceExhausted(_))
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn request_writer_rejects_before_append_and_caps_growth() -> StdResult<()> {
-        let mut writer = RequestBytes {
-            bytes: Vec::new(),
-            limit: 13,
-            exhausted: false,
-        };
-        for _ in 0..13 {
-            writer.write_all(b"x")?;
-            assert!(writer.bytes.capacity() <= writer.limit);
-        }
-        assert!(writer.write_all(b"x").is_err());
-        assert_eq!(writer.bytes, b"xxxxxxxxxxxxx");
-        assert!(writer.exhausted);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn resolves_persisted_action_device() -> Result<(), Box<dyn Error>> {
-        let auth = TestsFixture::new().await?;
-        let fixture = Fixture::with_database(
-            ControlSettings::default(),
-            TempDir::new()?,
-            auth.repository(),
-            auth.db.clone(),
-            auth.original_runtime.clone(),
-        )
-        .await?;
-        let db = fixture.database();
-        db.execute_unprepared(
-            "INSERT INTO action(id,device_id,name,command,inputs,target) VALUES(41,7,'fixture','set','[]',json_object('kind','parameters'))",
-        )
-        .await?;
-
-        let metrics = Arc::new(NGMetricsHub::new()?);
-        let handle = Handle::current();
-        let southward = Arc::new(NGSouthwardManager::new(
-            Default::default(),
-            Arc::clone(&metrics),
-            Arc::new(Southward::default()),
-            Arc::new(revocation::Unavailable),
-            Arc::new(engineering::Unavailable),
-            auth.original_runtime.clone().into(),
-            handle.clone(),
-        )?);
-        let northward = NGNorthwardManager::new(
-            Default::default(),
-            metrics,
-            Arc::clone(&southward),
-            auth.repository().app_extensions(),
-            handle,
-            Default::default(),
-        )?;
-        let authority = Arc::clone(&auth.service);
-        let runtime = ControlRuntime::new(
-            authority,
-            Arc::clone(&fixture.coordinator),
-            ControlPersistence {
-                authorities: fixture.repository().control_authority(),
-                driver_artifacts: fixture.repository().driver_artifacts(),
-                actions: fixture.repository().control_actions(),
-                activation: fixture.repository().channel_activation(),
-            },
-            southward,
-            northward,
-            Arc::new(ChannelOperationGates::default()),
-        );
-        let request = |action_id| {
-            request_input_fixture::input(&fixture.coordinator.original, || ControlRequest::Action {
-                action_id,
-                params: Value::Null,
-            })
-        };
-        let present = request(41)?;
-        assert_eq!(
-            runtime
-                .resolve_device(&present, present.storage_credit())
-                .await?,
-            7
-        );
-        let absent = request(42)?;
-        assert!(matches!(
-            runtime.resolve_device(&absent, absent.storage_credit()).await,
-            Err(NGError::ConfigurationError(reason)) if reason == "Control action does not exist"
-        ));
-
-        fixture.coordinator.shutdown().await?;
-        auth.service.stop().await?;
-        auth.close_database().await?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn duplicate_is_queryable_while_the_only_execution_slot_is_occupied_and_runtime_is_offline(
-    ) -> Result<(), Box<dyn Error>> {
-        let fixture = Fixture::with_settings(ControlSettings {
-            max_pending: 1,
-            ..Default::default()
-        })
-        .await?;
-        let metrics = Arc::new(NGMetricsHub::new()?);
-        let southward = Arc::new(NGSouthwardManager::new(
-            Arc::new(DashMap::new()),
-            Arc::clone(&metrics),
-            Arc::new(Southward::default()),
-            Arc::new(revocation::Unavailable),
-            Arc::new(engineering::Unavailable),
-            {
-                let root = ByteBudget::control_bytes().expect("test root layout");
-                ByteBudget::try_new(
-                    root.checked_add(256 * 1024 * 1024)
-                        .expect("test quota total"),
-                )
-                .expect("test budget admission")
-            }
-            .into(),
-            Handle::current(),
-        )?);
-        let northward = NGNorthwardManager::new(
-            Arc::new(DashMap::new()),
-            metrics,
-            Arc::clone(&southward),
-            fixture.repository().app_extensions(),
-            Handle::current(),
-            Default::default(),
-        )?;
-        let auth_fixture = TestsFixture::new().await?;
-        let authority = Arc::clone(&auth_fixture.service);
-        let runtime = ControlRuntime::new(
-            authority,
-            Arc::clone(&fixture.coordinator),
-            ControlPersistence {
-                authorities: fixture.repository().control_authority(),
-                driver_artifacts: fixture.repository().driver_artifacts(),
-                actions: fixture.repository().control_actions(),
-                activation: fixture.repository().channel_activation(),
-            },
-            southward,
-            northward,
-            Arc::new(ChannelOperationGates::default()),
-        );
-        let request = ControlRequest::PointWrite {
-            point_id: 33,
-            value: ControlValue::Json(json!(true)),
-        };
-        let mut launch = fixture.launch("one-slot", false, Duration::from_secs(5));
-        launch.registration.client_request = bounded_json(
-            &ClientIntent {
-                request: &request,
-                timeout_ms: Some(5000),
-                expected_configuration_revision: None,
-                expected_target: &ControlTargetExpectation::default(),
-            },
-            65536,
-        )?;
-        let duplicate_receiving = launch.input_credit.clone();
-        let (release_tx, release_rx) = oneshot::channel();
-        let operation = fixture
-            .coordinator
-            .launch(launch, |context| async move {
-                context
-                    .before_send(ControlSendPhase::ParameterWrite)
-                    .await?;
-                release_rx
-                    .await
-                    .map_err(|_| DriverError::ExecutionError("Fixture owner lost".into()))?;
-                Ok(ControlOutcome::ServiceAccepted { response: None })
-            })
-            .await?;
-        let caller = ControlCaller {
-            user: None,
-            principal: "app:1".into(),
-            scope: "test".into(),
-            idempotency_key: "one-slot".into(),
-            timeout_ms: Some(5000),
-            expected_configuration_revision: None,
-            expected_target: ControlTargetExpectation::default(),
-            received_at: Instant::now(),
-        };
-        let duplicate = runtime
-            .submit_resolved(request, caller, None, duplicate_receiving)
-            .await?;
-        assert_eq!(duplicate.operation_id, operation.operation_id);
-        let status_receiving =
-            DataLease::from(ByteLease::new(fixture.coordinator.original.clone()));
-        assert_eq!(
-            fixture
-                .coordinator
-                .status(&status_receiving)?
-                .active_operations,
-            1
-        );
-        release_tx
-            .send(())
-            .map_err(|_| "Fixture no longer owns execution")?;
-        fixture.coordinator.shutdown().await?;
-        auth_fixture.service.stop().await?;
-        Ok(())
-    }
-}
+#[path = "../../tests/unit/control_runtime.rs"]
+mod tests;
 
 #[cfg(test)]
 #[path = "../../tests/unit/control_runtime/replay_input.rs"]

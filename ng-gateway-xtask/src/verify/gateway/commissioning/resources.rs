@@ -1,5 +1,8 @@
 //! Observe only the privately supervised gateway process. Thermal counters span the window.
-use super::super::thermal::{self, History};
+use super::{
+    super::thermal::{self, History, Probe},
+    Coordinate,
+};
 use crate::{
     package::native::Target,
     verify::{
@@ -37,7 +40,7 @@ pub(super) struct Snapshot {
     pub threads: usize,
     pub file_descriptors: usize,
     cpu_ns: u64,
-    thermal: thermal::Probe,
+    thermal: Probe,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stage: Option<&'static str>,
 }
@@ -139,7 +142,7 @@ pub(super) fn measure(
     pid: u32,
     command: CommandSpec,
     payload: &[u8],
-    config: super::Coordinate,
+    config: Coordinate,
 ) -> AnyhowResult<Value> {
     let end = if config.events == super::CHANNELS {
         25

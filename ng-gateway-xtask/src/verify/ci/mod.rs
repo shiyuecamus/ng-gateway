@@ -45,6 +45,7 @@ use std::{
     time::Duration,
 };
 
+mod batch;
 mod inputs;
 mod upstream;
 
@@ -366,6 +367,7 @@ fn qualification_identity(root: &Path, producer: bool) -> AnyhowResult<Value> {
     let hash = digest(&executable)?;
     current["verifier_sha256"] = json!(hash);
     Selected::try_from(&current)?;
+    current["verification_sha256"] = Value::String(batch::verification(&current)?);
     if env::var_os("GITHUB_ACTIONS").is_none() {
         ensure!(
             current["attempt"] == "local",
@@ -389,7 +391,8 @@ fn qualification_identity(root: &Path, producer: bool) -> AnyhowResult<Value> {
     let (target, toolchain) = Toolchain::read(&current)?;
     let commit = toolchain.commit;
     let authority = RunIdentity::hosted(&current)?;
-    let expected = json!({"schema_version":1,"producer":"engineering","run":authority.run.to_string(),"attempt":authority.attempt.to_string(),
+    let expected = json!({"schema_version":2,"producer":"engineering","run":authority.run.to_string(),"attempt":authority.attempt.to_string(),
+        "verification_sha256":current["verification_sha256"],
         "head":current["head"],"tree":current["tree"],"checkout":current["checkout"],"gitlink":current["gitlink"],
         "cargo_lock":current["cargo_lock"],"semantic_lock":current["semantic_lock"],"ui_lock":current["ui_lock"],
         "workflow":current["workflow"],"release_workflow":current["release_workflow"],"rustc_commit":commit,
@@ -721,7 +724,6 @@ pub(super) fn run(selected: Job, args: &[String]) -> AnyhowResult<()> {
         "NG_GATEWAY_RUSTC_AUDIT_RECEIPTS",
         "NG_GATEWAY_RUSTC_AUDIT_LINTS",
         "NG_GATEWAY_MODBUS_REFERENCE_PEER",
-        "NG__GENERAL__ENGINEERING__VALIDATOR_PATH",
         "NG_UI_ARTIFACT_STORE",
         "NG_UI_ARTIFACT_TREE",
         "GITHUB_ACTIONS",
@@ -920,9 +922,11 @@ impl Envelope<'_> {
 #[derive(Debug)]
 struct Sealed<'a> {
     job: Job,
+    selection: &'a Value,
     arguments: Vec<String>,
     report: &'a Value,
     report_sha256: Fingerprint<'a>,
+    terminal_sha256: String,
 }
 
 impl Sealed<'_> {
@@ -968,9 +972,11 @@ fn sealed<'a>(row: &'a Value, current: &Value) -> AnyhowResult<Sealed<'a>> {
     );
     Ok(Sealed {
         job,
+        selection: &row["identity"],
         arguments: original.arguments,
         report,
         report_sha256: original.report_sha256,
+        terminal_sha256: fingerprint(row)?,
     })
 }
 
@@ -1073,15 +1079,18 @@ pub(super) fn signoff(directory: PathBuf) -> AnyhowResult<()> {
     resume::formal()?;
     let root = workspace_root()?;
     let current = qualification_identity(&root, false)?;
-    let authority = if VerifierSource::deserialize(&current["verifier_source"])?
+    let (authority, prerequisites) = if VerifierSource::deserialize(&current["verifier_source"])?
         == VerifierSource::Engineering
     {
         let data =
             env::var("NG_GATEWAY_QUALIFICATION_NEEDS").context("Missing workflow prerequisites")?;
         let needs = evidence::decode(data.as_bytes())?;
-        Some(Outputs::review(&needs, &current)?)
+        (
+            Some(Outputs::review(&needs, &current)?),
+            Some(fingerprint(&needs)?),
+        )
     } else {
-        None
+        (None, None)
     };
     let rows = terminals(
         &path::absolute(directory)?,
@@ -1144,11 +1153,15 @@ pub(super) fn signoff(directory: PathBuf) -> AnyhowResult<()> {
         current == qualification_identity(&root, false)?,
         "Checkout changed during signoff"
     );
+    let batch = batch::signoff(&current, &reports, prerequisites.as_deref())?;
     println!(
-        "{} jobs verified on {} and UI {}",
+        "{} jobs verified on {} and UI {} (production {}, verification {}, batch {})",
         rows.len(),
         current["head"],
-        current["gitlink"]
+        current["gitlink"],
+        batch.production,
+        batch.verification,
+        batch.identity
     );
     Ok(())
 }

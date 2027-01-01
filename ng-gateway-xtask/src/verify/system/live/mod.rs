@@ -1,6 +1,7 @@
 //! One short-lived owner of the selected case assembly and each live system observation.
 use super::{acquisition, cohort::Native, compiler::compilation, delivery, inputs::ContextInputs};
 use crate::{
+    package::native::Target,
     sdk::staging::Published,
     verify::{
         abi::digest,
@@ -18,6 +19,7 @@ use crate::{
             capture::{ReleaseSet, Selection},
             inputs::Inputs,
         },
+        schema_probe::SchemaProbe,
         terminal::{self, ExitPolicy, TerminalState},
     },
     workspace_root,
@@ -182,6 +184,14 @@ fn exercise(
         Some((&inputs.store, &inputs.ui_tree)),
         run,
     )?;
+    host.verify()?;
+    let probe = SchemaProbe::capture(
+        run,
+        &work.join("iec-probe"),
+        &host.directory.join("ng-gateway-bin"),
+        Target::host()?,
+    )?;
+    host.verify()?;
     let case_owner = run.bounded(CASE_TIMEOUT)?;
     let compiled = scratch.capture("compiled")?;
     let release = ReleaseSet::capture(
@@ -238,13 +248,12 @@ fn exercise(
         "Swapped installed selection"
     );
     report["build_id"] = json!(job.host.build_id);
-    report["external"] =
-        json!({"cohort":job.host.files,"native_manifest":job.host.proof,"verified":verified});
+    report["external"] = json!({"cohort":job.host.files,"native_manifest":job.host.proof,"iec_schema_probe":probe,"verified":verified});
     let remaining = super::evaluate(suite, &report, manager)?;
     ensure!(remaining.is_empty(), "Incomplete {name}: {remaining:?}");
     report["coverage"] = json!("complete");
     report["remaining"] = json!([]);
-    report["schema_version"] = json!(2);
+    report["schema_version"] = json!(super::SYSTEM_VERSION);
     report["state"] = json!(TerminalState::Passed);
     let fields = report.as_object_mut().context("Invalid system result")?;
     fields.remove("cases");
@@ -270,7 +279,7 @@ pub(in crate::verify) fn run(suite: Suite, manager: Option<Manager<'_>>) -> Anyh
         Err(error) => {
             let (state, signal) = TerminalState::failure(&error);
             let reason = format!("{error:#}");
-            let data = json!({"schema_version":2,"suite":name,"state":state,"coverage":"incomplete","remaining":[name],
+            let data = json!({"schema_version":super::SYSTEM_VERSION,"suite":name,"state":state,"coverage":"incomplete","remaining":[name],
                 "external_signal":signal,"diagnostic":reason,"error":reason});
             return match receipts::terminal(&path, &data) {
                 Ok(()) => Err(error),

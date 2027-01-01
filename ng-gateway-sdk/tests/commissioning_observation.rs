@@ -13,6 +13,7 @@ use ng_gateway_sdk::{
 };
 use serde_json::json;
 use std::{
+    cell::Cell,
     error::Error,
     path::Path,
     sync::Arc,
@@ -159,7 +160,7 @@ async fn scoped_batch_never_copies_filtered_or_refused_rows() -> Result<(), Box<
     let initial = ctx.budget.used_bytes();
     tap.offer_batch([1], |_, _| panic!("Unopened batch selected data"), entry);
     window.execute(Command::Open, ctx.clone()).await?;
-    let copied = std::cell::Cell::new(0);
+    let copied = Cell::new(0);
     tap.offer_batch(
         [1, 2, 3, 4, 5, 6, 7],
         |scope, n| {
@@ -243,7 +244,7 @@ async fn quote_work_and_unused_slots_are_bounded_per_frame() -> Result<(), Box<d
     selection.limits.work = 3;
     let reader = tap.prepare(selection)?;
     reader.execute(Command::Open, ctx.clone()).await?;
-    let calls = std::cell::Cell::new(0);
+    let calls = Cell::new(0);
     tap.offer_batch(
         1..,
         |_, n| {
@@ -259,6 +260,60 @@ async fn quote_work_and_unused_slots_are_bounded_per_frame() -> Result<(), Box<d
     assert!(!page.coverage.complete);
     drop(reader);
     assert_eq!(ctx.budget.used_bytes(), initial);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_scoped_frame_checks_the_window_before_decoding_and_charges_only_admitted_facts(
+) -> Result<(), Box<dyn Error>> {
+    #[derive(Clone, Copy)]
+    struct Signal(u32);
+    impl Fact for Signal {
+        fn entry(self) -> DriverResult<Entry> {
+            Ok(entry(self.0))
+        }
+    }
+    let mut scope = scope();
+    scope.device = Some("100".into());
+    scope.limits.items = 2;
+    scope.limits.page = 2;
+    let tap = Arc::new(Tap::<Signal>::default());
+    let reader = tap.prepare(scope)?;
+    let ctx = context(4096)?;
+    let budget = ctx.budget.used_bytes();
+    let prior = Instant::now() - Duration::from_secs(1);
+    reader.execute(Command::Open, ctx.clone()).await?;
+    tap.offer_frame::<[u32; 1]>(prior, |_| panic!("old frame reached a new window"), Signal);
+    tap.offer_frame::<[u32; 1]>(
+        Instant::now(),
+        |s| {
+            assert_eq!(s.device.as_deref(), Some("100"));
+            Ok(None)
+        },
+        |_| panic!("foreign frame built a fact"),
+    );
+    tap.offer_frame::<[u32; 20]>(
+        Instant::now(),
+        |_| Err(DriverError::DataAdmission),
+        |_| panic!("rejected frame built a fact"),
+    );
+    assert_eq!(ctx.budget.used_bytes(), budget);
+    tap.offer_frame(
+        Instant::now(),
+        |_| Ok(Some([2, 3, 4])),
+        |v| {
+            assert!(v < 4, "queue overflow must not build a fact");
+            Signal(v)
+        },
+    );
+    assert!(ctx.budget.used_bytes() > budget);
+    let sealed = reader.execute(Command::Stop, ctx.clone()).await?;
+    assert_eq!(sealed.entries, [entry(2), entry(3)]);
+    assert_eq!(sealed.coverage.gaps, 2);
+    assert_eq!(sealed.coverage.last.as_deref(), Some("2"));
+    assert!(!sealed.coverage.complete);
+    reader.execute(Command::Close, ctx.clone()).await?;
+    assert_eq!(ctx.budget.used_bytes(), budget);
     Ok(())
 }
 

@@ -1,15 +1,12 @@
 //! Immutable, bounded review pages and their authenticated read scope.
 
 use super::{publication::PreviewId, DraftVersion};
-use crate::domain::configuration::ConfigurationRevision;
-use ng_gateway_models::commissioning::{ComparisonClass, EntryKind, ReviewReason, SiteField};
-use ng_gateway_runtime::admission::ByteLease;
+use ng_gateway_models::{
+    commissioning::{ComparisonClass, EntryKind, InvalidTag, ReviewReason, SiteField},
+    identity::ConfigurationRevision,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
-use std::{
-    fmt::{self, Debug, Formatter},
-    mem::size_of,
-};
 use uuid::Uuid;
 
 /// Channel-level impact is distinct from a particular typed member.
@@ -22,7 +19,7 @@ pub enum ReviewTarget {
     Member(EntryKind),
 }
 impl TryFrom<String> for ReviewTarget {
-    type Error = ng_gateway_models::commissioning::InvalidTag;
+    type Error = InvalidTag;
     fn try_from(value: String) -> Result<Self, Self::Error> {
         if value == "channel" {
             return Ok(Self::Channel);
@@ -126,31 +123,6 @@ pub struct Fragment {
     pub digest: [u8; 32],
     /// An immutable JSON array, never supplied by the client.
     pub body: String,
-}
-
-/// The retained byte reservation moves with the pages through write completion.
-pub struct Document {
-    /// Sealed fragments in deterministic order.
-    pub pages: Vec<Fragment>,
-    /// Process memory reservation, distinct from the writer's queue permit.
-    pub credit: ByteLease,
-}
-
-impl Document {
-    /// Actual heap and object size charged to the writer.
-    pub fn bytes(&self) -> usize {
-        self.pages.capacity() * size_of::<Fragment>()
-            + self.pages.iter().map(|p| p.body.capacity()).sum::<usize>()
-    }
-}
-
-impl Debug for Document {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Document")
-            .field("pages", &self.pages.len())
-            .field("bytes", &self.bytes())
-            .finish()
-    }
 }
 
 /// Cursor scope fixes the entire review generation, never just a row number.

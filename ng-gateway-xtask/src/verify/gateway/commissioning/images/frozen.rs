@@ -2,17 +2,19 @@
 //! identity, so rebuilding after a harness correction would change the subject.
 //! Accept an independently pinned, successful original assembly only when its
 //! product sources and the fixed on-disk product paths still match in full.
-use super::{super::PAIRS, Checkout, Images, Inputs, PollingStation, BUILD_ARGS};
+use super::{super::PAIRS, Checkout, DriverInput, Images, Inputs, PollingStation};
 use crate::{
     build_artifacts::is_sha256,
     package::native::Target,
     verify::{
         checkout,
         evidence::{bounded_bytes, decode, regular_digest, valid_hash, Transcript},
+        gateway::staging::mms::Observation,
+        schema_probe::SchemaProbe,
         terminal::{ExitPolicy, ProcessFacts, TerminalState},
     },
 };
-use anyhow::{ensure, Context, Result as AnyhowResult};
+use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
 use ng_gateway_ui_manifest::UiTreeId;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -27,7 +29,7 @@ use std::{
 pub(in crate::verify::gateway::commissioning) struct Assembly(String);
 
 impl FromStr for Assembly {
-    type Err = anyhow::Error;
+    type Err = AnyhowError;
     fn from_str(s: &str) -> AnyhowResult<Self> {
         ensure!(
             is_sha256(s),
@@ -163,7 +165,9 @@ struct Built {
     native: BTreeMap<String, (PathBuf, String)>,
     sdk_build: String,
     ui: UiTreeId,
-    validator: String,
+    iec_schema_probe: SchemaProbe,
+    driver_input: DriverInput,
+    mms_receipts: Option<Observation>,
     station: String,
     station_index: String,
     polling_station: Option<PollingStation>,
@@ -178,24 +182,23 @@ struct Built {
 }
 
 impl Built {
-    fn verify(&self, prior: &Inputs) -> AnyhowResult<()> {
+    fn verify(&self, prior: &Inputs, required: DriverInput) -> AnyhowResult<()> {
+        self.iec_schema_probe.verify(&self.host, Target::host()?)?;
         ensure!(
             self.build_process.verdict(ExitPolicy::Command)? == TerminalState::Passed
-                && self.command.get(1..).is_some_and(|args| args == BUILD_ARGS)
-                && self
-                    .command
-                    .first()
-                    .and_then(|p| Path::new(p).file_name())
-                    .is_some_and(|n| n == "cargo"),
-            "Invalid original measurement command"
+                && self.driver_input == required,
+            "Wrong frozen measurement or driver source"
         );
+        required.verify_command(&self.command, self.mms_receipts.is_some())?;
+        if let Some(receipts) = &self.mms_receipts {
+            receipts.verify(&prior.root, &prior.verifier_sha256)?;
+        }
         ensure!(
             self.target == Target::host()?.triple()
                 && self.host_checkout == prior.host_checkout
                 && self.ui_checkout == prior.ui_checkout
                 && self.ui == prior.ui
                 && self.ui_lock == prior.ui_lock
-                && self.validator == prior.xsd.binary_sha256
                 && self.cargo_lock == prior.cargo_lock
                 && self.compiler == prior.compiler
                 && is_sha256(&self.sdk_build),
@@ -231,10 +234,8 @@ impl Inputs {
                 && self.ui == other.ui
                 && self.ui_lock == other.ui_lock
                 && self.ui_checkout == other.ui_checkout
-                && self.ui_manifest == other.ui_manifest
-                && self.validator == other.validator
-                && self.xsd == other.xsd,
-            "Changed UI or validator"
+                && self.ui_manifest == other.ui_manifest,
+            "Changed UI"
         );
         Ok(())
     }
@@ -265,7 +266,7 @@ impl Assembly {
         Ok(())
     }
 
-    fn receipt(&self, path: &Path) -> AnyhowResult<SourceReceipt> {
+    fn receipt(&self, path: &Path, required: DriverInput) -> AnyhowResult<SourceReceipt> {
         let raw = bounded_bytes(path, 8 * 1024 * 1024)?;
         ensure!(
             hex::encode(Sha256::digest(&raw)) == self.0,
@@ -293,17 +294,18 @@ impl Assembly {
                 && prior.inputs_after_measurement,
             "Original assembly was not independently completed"
         );
-        prior.images.verify(&prior.inputs_before_build)?;
+        prior.images.verify(&prior.inputs_before_build, required)?;
         Ok(prior)
     }
     pub(in crate::verify::gateway::commissioning) fn open<'a>(
         &self,
         inputs: &'a Inputs,
         report: &mut Value,
+        required: DriverInput,
     ) -> AnyhowResult<Images<'a>> {
         let root = &inputs.root;
         let folder = self.folder(root)?;
-        let prior = self.receipt(&folder.join("assembly.json"))?;
+        let prior = self.receipt(&folder.join("assembly.json"), required)?;
         let original = &prior.inputs_before_build;
         inputs.same_product(original)?;
         let material = &original.host_checkout.materialized;

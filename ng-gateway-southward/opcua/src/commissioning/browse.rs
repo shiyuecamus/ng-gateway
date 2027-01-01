@@ -5,12 +5,13 @@ use crate::model::{scalar, value, Model};
 use ng_gateway_models::commissioning::{Entry, EntryKind};
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
+    ffi::wire,
     southward::commissioning::{directory::Directory, opcua_method_identity, Context, Limits},
 };
 use opcua_client::{browser::BrowseFilter, Session};
 use opcua_types::{
-    AttributeId, DataValue, NodeClass, NodeId, ReadValueId, ReferenceDescription, ReferenceTypeId,
-    VariableId, Variant,
+    array::values::Values, AttributeId, DataValue, NodeClass, NodeId, ReadValueId,
+    ReferenceDescription, ReferenceTypeId, VariableId, Variant,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -121,9 +122,7 @@ fn variable(model: &Model<'_>, entry: &mut Entry, attributes: &[&DataValue]) -> 
     };
     let dimensions = match value(attributes[5]) {
         Some(Variant::Array(array)) => match array.values() {
-            opcua_types::array::values::Values::UInt32(axis) if axis.len() <= 16 => {
-                Some(axis.as_slice())
-            }
+            Values::UInt32(axis) if axis.len() <= 16 => Some(axis.as_slice()),
             _ => None,
         },
         _ => None,
@@ -254,7 +253,7 @@ async fn inspect(
         let heap = entry.parent.capacity()
             + entry.native_id.capacity()
             + entry.label.capacity()
-            + ng_gateway_sdk::ffi::wire::encoded_len(131072, &entry.configuration)
+            + wire::encoded_len(131072, &entry.configuration)
                 .map_err(|_| DriverError::DataAdmission)?
                 .saturating_mul(12)
             + 1024;

@@ -42,13 +42,16 @@ async fn writer_reads_match_complete_raw_fields_and_retire_their_own_results() -
             serde_json::to_value(expected)?
         );
         drop(actual);
-        let expected = ControlAuthorityRepository::get_route(&transaction, 2)
+        let expected = ControlAuthorityRepository::get_route(&transaction, 2.try_into()?)
             .await?
             .ok_or("raw route")?;
-        let actual =
-            ControlAuthorityRepository::read_route_transaction(&transaction, 2, &receiving)
-                .await?
-                .ok_or("owned route")?;
+        let actual = ControlAuthorityRepository::read_route_transaction(
+            &transaction,
+            2.try_into()?,
+            &receiving,
+        )
+        .await?
+        .ok_or("owned route")?;
         assert_eq!(
             serde_json::to_value(&*actual)?,
             serde_json::to_value(expected)?
@@ -57,14 +60,17 @@ async fn writer_reads_match_complete_raw_fields_and_retire_their_own_results() -
         assert_eq!(receiving.bytes(), 0);
         assert_eq!(original.used_bytes(), stable);
     }
-    assert!(
-        ControlAuthorityRepository::read_route_transaction(&transaction, 999, &receiving)
+    assert!(ControlAuthorityRepository::read_route_transaction(
+        &transaction,
+        999.try_into()?,
+        &receiving
+    )
+    .await?
+    .is_none());
+    let last =
+        ControlAuthorityRepository::read_route_transaction(&transaction, 2.try_into()?, &receiving)
             .await?
-            .is_none()
-    );
-    let last = ControlAuthorityRepository::read_route_transaction(&transaction, 2, &receiving)
-        .await?
-        .ok_or("last route")?;
+            .ok_or("last route")?;
     drop(receiving);
     transaction.rollback().await?;
     fixture.close().await?;
@@ -94,19 +100,27 @@ async fn writer_read_refusal_recovers_and_keeps_original_complete_field_errors()
             .reserve(original.limit() - original.used_bytes())
             .ok_or("pressure")?;
         assert!(matches!(
-            ControlAuthorityRepository::read_route_transaction(&transaction, 2, &receiving).await,
+            ControlAuthorityRepository::read_route_transaction(
+                &transaction,
+                2.try_into()?,
+                &receiving
+            )
+            .await,
             Err(ControlError::ReceivingCapacity)
         ));
         drop(pressure);
-        let expected = ControlAuthorityRepository::get_route(&transaction, 2)
+        let expected = ControlAuthorityRepository::get_route(&transaction, 2.try_into()?)
             .await
             .err()
             .ok_or("raw route accepted corrupt fields")?;
-        let actual =
-            ControlAuthorityRepository::read_route_transaction(&transaction, 2, &receiving)
-                .await
-                .err()
-                .ok_or("owned route accepted corrupt fields")?;
+        let actual = ControlAuthorityRepository::read_route_transaction(
+            &transaction,
+            2.try_into()?,
+            &receiving,
+        )
+        .await
+        .err()
+        .ok_or("owned route accepted corrupt fields")?;
         assert_eq!(mem::discriminant(&actual), mem::discriminant(&expected));
         assert_eq!(actual.to_string(), expected.to_string());
         transaction.rollback().await?;

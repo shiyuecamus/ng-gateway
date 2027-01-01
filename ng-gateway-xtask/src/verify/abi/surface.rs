@@ -1,4 +1,4 @@
-//! In-process replay of the closed v4 header vocabulary. The producer verifies
+//! In-process replay of the closed v5 header vocabulary. The producer verifies
 //! C semantics with Clang and C11. Replay matches the original declarators and
 //! status literals without running a compiler or accepting caller-defined macros.
 use super::contract::{compare_type, Contract, Structure};
@@ -7,7 +7,7 @@ use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use std::collections::BTreeSet;
 use syn::LitInt;
 
-// v4 uses balanced C declarations composed solely of identifiers, punctuation
+// v5 uses balanced C declarations composed solely of identifiers, punctuation
 // and integer literals. Ignore documentation emitted by the token lexer.
 fn tokens(source: TokenStream) -> Vec<TokenTree> {
     let mut input = source.into_iter().peekable();

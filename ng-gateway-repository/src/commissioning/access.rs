@@ -4,7 +4,11 @@ use super::{
     authorize, change_one, conflict, execute, required, statement, Record, SqliteCommissioning,
 };
 use crate::{
-    persistence::begin_writer,
+    commissioning,
+    persistence::{
+        begin_writer,
+        topology::{Batch, ValuesPage},
+    },
     writer::{fingerprint::bounded_json, WriteAdmission, WriteClass, WriteCommand, WriteCommit},
 };
 use async_trait::async_trait;
@@ -20,20 +24,92 @@ use ng_gateway_domain::{
     },
     error::{engineering::EngineeringError, storage::StorageError, NGError, NGResult},
 };
-use ng_gateway_models::{control::method::ActionTarget, value::data_type::DataType};
-use sea_orm::{ConnectionTrait, DatabaseConnection, DatabaseTransaction, StreamTrait};
+use ng_gateway_models::{
+    control::method::ActionTarget,
+    identity::{ConfigurationRevision, PointId},
+    value::data_type::DataType,
+};
+use ng_gateway_runtime::admission::ByteLease;
+use sea_orm::{ConnectionTrait, DatabaseConnection, DatabaseTransaction, StreamTrait, Value};
+
+#[derive(Clone, Copy)]
+pub(super) struct GrantTarget {
+    pub(super) device: i32,
+    pub(super) role: &'static str,
+    pub(super) id: i32,
+}
+
+/// Both commissioning and single-target review install the same bounded
+/// relations. Callers own deletion semantics and authorization in their transaction.
+#[derive(Default)]
+pub(super) struct GrantRows {
+    pub(super) feedback: Vec<(GrantTarget, PointId, String)>,
+    pub(super) applications: Vec<(GrantTarget, i32, i64)>,
+}
+
+impl GrantRows {
+    /// Verify each application's reviewed revision in the same statement as its grant.
+    pub(super) async fn install(
+        self,
+        batch: &Batch<'_>,
+        revision: i64,
+        digest: &[u8; 32],
+    ) -> NGResult<()> {
+        if !self.feedback.is_empty() {
+            let mut page = ValuesPage::new(batch, 5, 0)?;
+            let mut row = Vec::with_capacity(5);
+            let sql="INSERT INTO feedback_definition(device_id,target_kind,target_id,point_id,condition) VALUES ";
+            for (target, source, condition) in self.feedback {
+                row.extend([
+                    Value::from(target.device),
+                    target.role.into(),
+                    target.id.into(),
+                    i32::from(source).into(),
+                    condition.into(),
+                ]);
+                if !page.can_append(&row)? {
+                    page.execute("feedback_definition", sql, "").await?;
+                }
+                page.append(&mut row);
+            }
+            page.execute("feedback_definition", sql, "").await?;
+        }
+        if !self.applications.is_empty() {
+            let mut page = ValuesPage::new(batch, 7, 0)?;
+            let mut row = Vec::with_capacity(7);
+            let prefix =
+                "WITH approved(device,kind,target,app_id,expected,revision,binding) AS (VALUES ";
+            let suffix =
+                ") INSERT INTO control_exposure(device_id,target_kind,target_id,application_id,
+                     app_revision,revision,binding_digest)
+                     SELECT b.device,b.kind,b.target,a.id,a.desired_revision,b.revision,b.binding
+                     FROM approved b JOIN app a ON a.id=b.app_id AND a.desired_revision=b.expected";
+            for (target, app, expected) in self.applications {
+                row.extend([
+                    Value::from(target.device),
+                    target.role.into(),
+                    target.id.into(),
+                    app.into(),
+                    expected.into(),
+                    revision.into(),
+                    digest.to_vec().into(),
+                ]);
+                if !page.can_append(&row)? {
+                    page.execute("control_exposure", prefix, suffix).await?;
+                }
+                page.append(&mut row);
+            }
+            page.execute("control_exposure", prefix, suffix).await?;
+        }
+        Ok(())
+    }
+}
 
 /// Scope proof includes the prior account-visible choices and original version.
 pub(super) async fn load(tx: &DatabaseTransaction, address: Address) -> NGResult<Access> {
-    let Address {
-        channel_id,
-        device_id,
-        subject,
-        target_id,
-    } = address;
-    if channel_id <= 0 || device_id <= 0 || target_id <= 0 {
-        return Err(invalid("invalid control exposure address"));
-    }
+    let channel_id = i32::from(address.channel_id);
+    let device_id = i32::from(address.device_id);
+    let (subject, target_id) = address.target.coordinate();
     let query = match subject {
         Subject::Action => {
             "SELECT a.name,h.desired_revision FROM action a JOIN device d ON d.id=a.device_id
@@ -52,7 +128,8 @@ pub(super) async fn load(tx: &DatabaseTransaction, address: Address) -> NGResult
         [channel_id.into(), device_id.into(), target_id.into()],
     )
     .await?;
-    let revision = row.field::<i64>("desired_revision")?;
+    let revision = ConfigurationRevision::try_from(row.field::<i64>("desired_revision")?)
+        .map_err(|_| invalid("invalid control grant revision"))?;
     let name = row.field::<String>("name")?;
     let mut rows=tx.stream_raw(statement(
         "SELECT a.id,a.name,a.desired_revision,EXISTS(SELECT 1 FROM control_exposure g
@@ -67,9 +144,9 @@ pub(super) async fn load(tx: &DatabaseTransaction, address: Address) -> NGResult
         }
         let record = Record(item);
         applications.push(Consumer {
-            id: record.field("id")?,
+            id: record.field::<i32>("id")?.try_into()?,
             name: record.field("name")?,
-            revision: record.field("desired_revision")?,
+            revision: record.field::<i64>("desired_revision")?.try_into()?,
             granted: record.field("granted")?,
         });
     }
@@ -129,8 +206,7 @@ pub(super) async fn replace(
     access: Authority,
     request: SetAccess,
 ) -> NGResult<Access> {
-    if request.applications.len() > 128
-        || request.applications.iter().any(|&id| id <= 0)
+    if request.applications.len() > SetAccess::MAX_APPLICATIONS
         || request.applications.windows(2).any(|w| w[0] >= w[1])
         || !valid_text(&request.reason, 512)
     {
@@ -141,11 +217,26 @@ pub(super) async fn replace(
     if let Some(rules) = &request.feedback {
         Rule::validate(rules)?;
     }
+    // The row being prepared can coexist with a full binding page. Each
+    // target kind is a separately owned SQL string in the statement.
+    let rows = request
+        .applications
+        .len()
+        .max(request.feedback.as_ref().map_or(0, Vec::len));
+    let page = if rows == 0 {
+        0
+    } else {
+        let (subject, _) = request.address.target.coordinate();
+        (rows + 1) * (7 * size_of::<Value>() + subject.as_str().len())
+    };
     let bytes = request
         .feedback
         .as_ref()
         .map_or(0, |rules| rules.len() * 8192 + 65536)
         + request.applications.capacity() * size_of::<i32>()
+        + request.applications.len()
+            * (size_of::<(GrantTarget, i32, i64)>() + request.expected.len())
+        + page
         + request.reason.capacity()
         + size_of::<Replace>();
     let credit = store.writer.retain_input(bytes)?;
@@ -161,7 +252,7 @@ pub(super) async fn replace(
             Ok(Replace {
                 access,
                 request,
-                _credit: credit,
+                credit,
             })
         })
         .await
@@ -170,7 +261,7 @@ pub(super) async fn replace(
 struct Replace {
     access: Authority,
     request: SetAccess,
-    _credit: ng_gateway_runtime::admission::ByteLease,
+    credit: ByteLease,
 }
 
 #[async_trait]
@@ -193,20 +284,42 @@ impl Replace {
                 "application list, target or grants changed since review",
             ));
         }
-        let Address {
-            device_id,
-            subject,
-            target_id,
-            ..
-        } = req.address;
+        let device_id = i32::from(req.address.device_id);
+        let (subject, target_id) = req.address.target.coordinate();
         let kind = subject.as_str();
+        let target = GrantTarget {
+            device: device_id,
+            role: kind,
+            id: target_id,
+        };
+        let mut inserts = GrantRows::default();
+        inserts
+            .applications
+            .try_reserve_exact(req.applications.len())
+            .map_err(|_| NGError::DataAdmission)?;
+        for &app in &req.applications {
+            let selected = before
+                .applications
+                .binary_search_by_key(&app, |a| a.id)
+                .map_err(|_| invalid("application is not subscribed to the selected device"))?;
+            inserts.applications.push((
+                target,
+                i32::from(app),
+                i64::from(before.applications[selected].revision),
+            ));
+        }
         let feedback = if let Some(rules) = req.feedback {
             let bindings = resolve(tx, req.address, rules).await?;
             execute(tx,"DELETE FROM feedback_definition WHERE device_id=? AND target_kind=? AND target_id=?",
                 [device_id.into(),kind.into(),target_id.into()]).await?;
+            inserts
+                .feedback
+                .try_reserve_exact(bindings.len())
+                .map_err(|_| NGError::DataAdmission)?;
             for binding in &bindings {
-                change_one(tx,"INSERT INTO feedback_definition(device_id,target_kind,target_id,point_id,condition) VALUES(?,?,?,?,?)",
-                    [device_id.into(),kind.into(),target_id.into(),binding.point_id.into(),serde_json::to_string(binding)?.into()]).await?;
+                inserts
+                    .feedback
+                    .push((target, binding.point_id, serde_json::to_string(binding)?));
             }
             bindings
         } else {
@@ -223,17 +336,16 @@ impl Replace {
             [device_id.into(), kind.into(), target_id.into()],
         )
         .await?;
-        for &app in &req.applications {
-            let selected = before
-                .applications
-                .binary_search_by_key(&app, |a| a.id)
-                .map_err(|_| invalid("application is not subscribed to the selected device"))?;
-            change_one(tx,"INSERT INTO control_exposure(device_id,target_kind,target_id,application_id,app_revision,revision,binding_digest) VALUES (?,?,?,?,?,?,?)",
-                [device_id.into(),kind.into(),target_id.into(),app.into(),before.applications[selected].revision.into(),before.revision.into(),before.digest.to_vec().into()]).await?;
+        let rows = inserts.feedback.len().max(inserts.applications.len());
+        if rows != 0 {
+            let batch = Batch::new(tx, self.credit.bytes(), rows).await?;
+            inserts
+                .install(&batch, i64::from(before.revision), &before.digest)
+                .await?;
         }
         change_one(tx,"INSERT INTO control_exposure_event(device_id,target_kind,target_id,revision,owner,previous_digest,applications,feedback,reason,registered_ms)
-            VALUES (?,?,?,?,?,?,?,?,?,?)",[device_id.into(),kind.into(),target_id.into(),before.revision.into(),self.access.session.user_id.into(),
-            before.digest.to_vec().into(),serde_json::to_string(&req.applications)?.into(),serde_json::to_string(&feedback)?.into(),req.reason.into(),crate::commissioning::now_ms().into()]).await?;
+            VALUES (?,?,?,?,?,?,?,?,?,?)",[device_id.into(),kind.into(),target_id.into(),i64::from(before.revision).into(),self.access.session.user_id.into(),
+            before.digest.to_vec().into(),serde_json::to_string(&req.applications)?.into(),serde_json::to_string(&feedback)?.into(),req.reason.into(),commissioning::now_ms().into()]).await?;
         authorize(tx, self.access).await?;
         load(tx, req.address).await
     }
@@ -247,12 +359,8 @@ async fn resolve(
     if rules.is_empty() {
         return Ok(Vec::new());
     }
-    let Address {
-        device_id,
-        subject,
-        target_id,
-        ..
-    } = address;
+    let device_id = i32::from(address.device_id);
+    let (subject, target_id) = address.target.coordinate();
     let value_type = |row: Record| -> NGResult<DataType> {
         DataType::try_from(row.field::<i16>("logical")?)
             .map_err(|_| invalid("unknown feedback data type"))
@@ -280,22 +388,41 @@ async fn resolve(
             )
         }
     };
+    // json_each exposes the original array ordinal. Drive the per-device
+    // key index from at most MAX_CONDITIONS inputs, without scanning unrelated points.
+    let keys = rules
+        .iter()
+        .map(|rule| rule.point_key.as_str())
+        .collect::<Vec<_>>();
+    let rows = tx
+        .query_all_raw(statement(
+            "SELECT requested.key AS ordinal, p.key AS point_key, p.id,
+                coalesce(p.transform_data_type,p.data_type) AS logical
+         FROM json_each(?) AS requested CROSS JOIN point AS p
+         WHERE p.device_id=? AND p.key=requested.value AND p.access_mode IN (0,2)
+         ORDER BY requested.key",
+            [serde_json::to_string(&keys)?.into(), device_id.into()],
+        ))
+        .await
+        .map_err(StorageError::database)?;
+    if rows.len() != rules.len() {
+        return Err(EngineeringError::NotFound("commissioning record").into());
+    }
     let mut bindings = Vec::with_capacity(rules.len());
-    for rule in rules {
-        let row = required(
-            tx,
-            "SELECT id,coalesce(transform_data_type,data_type) AS logical FROM point
-            WHERE device_id=? AND key=? AND access_mode IN (0,2)",
-            [device_id.into(), rule.point_key.as_str().into()],
-        )
-        .await?;
+    for (ordinal, (rule, raw)) in rules.into_iter().zip(rows).enumerate() {
+        let row = Record(raw);
+        if row.field::<i64>("ordinal")? != ordinal as i64
+            || row.field::<String>("point_key")? != rule.point_key
+        {
+            return Err(invalid("feedback binding differs from the reviewed key"));
+        }
         let input = point_type.or_else(|| {
             action
                 .as_ref()
                 .and_then(|(target, inputs)| rule.expected.action_input(target, &inputs.0))
         });
         let binding = Binding {
-            point_id: row.field("id")?,
+            point_id: row.field::<i32>("id")?.try_into()?,
             data_type: value_type(row)?,
             rule,
         };

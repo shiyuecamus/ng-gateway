@@ -3,9 +3,9 @@
 use super::{
     config_error, error,
     staging::{report_capacity, report_local_capacity},
-    MmsCatalog, ReportProjection, StagedFields,
+    MmsCatalog, PointTarget, ReportProjection, StagedFields,
 };
-use crate::mapping;
+use crate::{mapping, observation::Signal};
 use chrono::Utc;
 use ng_gateway_models::sample::{
     time::{ProtocolTimeKind, ProtocolTimestamp, SourceTimeStatus},
@@ -41,6 +41,8 @@ impl Baseline {
 pub(crate) struct Patches<'a> {
     /// All moved values retire before the staging charge is reset.
     data: Vec<PointPatch>,
+    targets: &'a [PointTarget],
+    catalog: &'a MmsCatalog,
     /// No subsequent report can reuse this scratch while its output is live.
     staged: &'a mut StagedFields,
 }
@@ -49,6 +51,16 @@ impl Patches<'_> {
     /// Inspect patches while their original variable-payload admission is held.
     pub(crate) fn data(&self) -> &[PointPatch] {
         &self.data
+    }
+
+    /// After the receipt, borrow exactly the mapping that built each patch.
+    /// The exclusive staging borrow keeps touched slots in emission order.
+    pub(crate) fn observe(&self) {
+        Signal::reports(
+            &self.catalog.tap,
+            self.data.iter().zip(self.staged.touched.iter().copied()),
+            |slot| &self.catalog.points[self.targets[slot].point_index],
+        );
     }
 }
 
@@ -86,9 +98,9 @@ impl StagedFields {
 impl ReportProjection {
     /// Move observed fields into patches without releasing their backing admission.
     pub(crate) fn take_patches<'a>(
-        &self,
+        &'a self,
         staged: &'a mut StagedFields,
-        catalog: &MmsCatalog,
+        catalog: &'a MmsCatalog,
         generation: IngressGeneration,
         source_epoch: u64,
     ) -> DriverResult<Patches<'a>> {
@@ -104,6 +116,8 @@ impl ReportProjection {
         staged.admit_extra(bytes)?;
         let mut output = Patches {
             data: Vec::new(),
+            targets: &self.points,
+            catalog,
             staged,
         };
         output

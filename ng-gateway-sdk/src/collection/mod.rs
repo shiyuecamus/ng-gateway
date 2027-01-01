@@ -218,7 +218,7 @@ pub struct CollectionOutcome {
     /// Single retained owners for shared String/Binary alias backing.
     _materials: Vec<NGValue>,
     /// Keep canonical key backing alive through final host disposition.
-    _plan_owner: Arc<CollectionPlan>,
+    plan_owner: Arc<CollectionPlan>,
     /// Native byte-domain credit retires after every payload and permit-vector allocation.
     byte_quota: Option<OwnedSemaphorePermit>,
     result_lease: ByteLease,
@@ -245,6 +245,11 @@ impl Debug for CollectionOutcome {
 }
 
 impl CollectionOutcome {
+    /// An identical list of IDs cannot authorize a result from a different plan.
+    pub fn belongs_to(&self, context: &CollectionContext) -> bool {
+        self.identity == context.identity() && Arc::ptr_eq(&self.plan_owner, context.plan())
+    }
+
     /// Output credit held until host disposition; shared plan metadata is charged once separately.
     pub fn retained_bytes(&self) -> usize {
         self.result_lease.bytes()

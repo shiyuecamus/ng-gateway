@@ -1,5 +1,6 @@
 //! Read-mode benchmarks track real session epochs while rejecting unsolicited push writes.
 
+use ng_gateway_models::generation::{ConfigEpoch, SessionEpoch};
 use ng_gateway_sdk::{
     ingress::{
         IngressError, IngressGeneration, IngressReceipt, IngressWork, PointPatch, SampleIngress,
@@ -26,7 +27,7 @@ use std::{
 /// transitions mark the generation inactive until the next session connects.
 #[derive(Debug)]
 pub struct ReadBenchmarkIngress {
-    config_epoch: u64,
+    config_epoch: ConfigEpoch,
     session_epoch: AtomicU64,
     active: AtomicBool,
 }
@@ -41,7 +42,7 @@ impl ReadBenchmarkIngress {
     /// Construct an inactive benchmark ingress starting at `config_epoch = 1`.
     pub fn new() -> Self {
         Self {
-            config_epoch: 1,
+            config_epoch: ConfigEpoch::initial(),
             session_epoch: AtomicU64::new(0),
             active: AtomicBool::new(false),
         }
@@ -94,10 +95,10 @@ impl SampleIngress for ReadBenchmarkIngress {
             return Err(IngressError::ObsoleteGeneration);
         }
         let current = self.session_epoch.load(Ordering::Acquire);
-        if generation.session_epoch == 0 || generation.session_epoch > current {
+        if generation.session_epoch.get() > current {
             return Err(IngressError::ObsoleteGeneration);
         }
-        if generation.session_epoch == current {
+        if generation.session_epoch.get() == current {
             self.active.store(false, Ordering::Release);
         }
         Ok(())
@@ -113,7 +114,7 @@ impl SampleIngress for ReadBenchmarkIngress {
         }
         Ok(IngressGeneration {
             config_epoch: self.config_epoch,
-            session_epoch,
+            session_epoch: SessionEpoch::from_raw(session_epoch).ok_or(IngressError::Inactive)?,
         })
     }
 

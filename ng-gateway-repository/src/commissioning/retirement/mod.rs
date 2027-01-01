@@ -5,7 +5,7 @@ mod expiry;
 #[cfg(test)]
 mod history_cost;
 
-use super::{change_one, execute, find, SqliteCommissioning};
+use super::{change_one, execute, find, prune, SqliteCommissioning};
 use crate::{
     persistence::begin_writer,
     writer::{WriteAdmission, WriteClass, WriteCommand, WriteCommit},
@@ -174,7 +174,7 @@ impl Retirement {
             }
             return Ok(true);
         }
-        super::prune::page(tx, limit, CHANGED_BYTES).await
+        prune::page(tx, limit, CHANGED_BYTES).await
     }
 }
 

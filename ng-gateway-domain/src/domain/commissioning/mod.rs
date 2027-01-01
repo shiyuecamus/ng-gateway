@@ -1,5 +1,10 @@
 //! Device onboarding data. Draft identifiers never address the installed runtime.
 
+use candidate::SelectionChange;
+use comparison::Resolve;
+use history::{Reference, Restore};
+use iec61850::MappingRef;
+use inventory::Mark;
 /// The wire carries UUIDs. Distinguish their semantic owners before any lookup.
 macro_rules! identifier {
     ($(#[$doc:meta])* $id:ident,$error:literal)=>{
@@ -44,7 +49,11 @@ use ng_gateway_models::commissioning::{binding::Sources, Coverage, Entry, Protoc
 use ng_gateway_sdk::engineering::AssetDigest;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::BTreeSet, time::Instant};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Component, Path},
+    time::Instant,
+};
 use uuid::Uuid;
 
 /// A policy decision bound to the session that will be checked inside the writer.
@@ -89,7 +98,7 @@ pub struct Device {
 pub struct Target {
     /// Present only on a read-only reversal, never on a discovery or import draft.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub restoration: Option<history::Reference>,
+    pub restoration: Option<Reference>,
     /// New channels can stay incomplete while an offline source is being reviewed.
     pub channel: Option<NewChannel>,
     /// Each choice can reference a different logical device within the channel.
@@ -100,7 +109,7 @@ pub struct Target {
 #[derive(Clone, Debug, Serialize)]
 pub struct NewDraft {
     /// Create a frozen proposal from an independently identified earlier version.
-    pub restore: Option<history::Restore>,
+    pub restore: Option<Restore>,
     /// Idempotency key for a create request, scoped to owner.
     pub request_id: Uuid,
     /// The selected, explicitly supported protocol.
@@ -129,7 +138,7 @@ pub struct Draft {
     /// Editable settings; a change invalidates any earlier preview.
     pub target: Target,
     /// Reviewed IEC 61850 proposal, independent of ordinary manual selections.
-    pub engineering: Option<iec61850::MappingRef>,
+    pub engineering: Option<MappingRef>,
     /// Published drafts reference one immutable change.
     pub change_id: Option<Uuid>,
     /// Unix milliseconds after which editing is prohibited.
@@ -169,7 +178,7 @@ pub struct CandidatePage {
     /// Last returned ordinal if there is more in this filter.
     pub more_after: Option<u32>,
     /// Positions in a derived index, keyed by source ordinal.
-    pub marks: std::collections::BTreeMap<u32, inventory::Mark>,
+    pub marks: BTreeMap<u32, Mark>,
 }
 
 /// A bounded source lookup. Cursor scope is verified before reaching persistence.
@@ -211,7 +220,7 @@ pub enum Edit {
     Seal(Uuid),
     /// Seal the host-compiled model and its normalized proposal together.
     Map {
-        reference: iec61850::MappingRef,
+        reference: MappingRef,
         request: String,
         target: Target,
     },
@@ -220,9 +229,9 @@ pub enum Edit {
     /// Retire an unpublished temporary source, never a published one.
     Abandon(Uuid),
     /// Add, remove or edit selected entries over a stable snapshot.
-    Select(candidate::SelectionChange),
+    Select(SelectionChange),
     /// Resolve overlapping edits on an immutable comparison fragment.
-    Resolve(comparison::Resolve),
+    Resolve(Resolve),
     /// Discard only unpublished work.
     Close,
 }
@@ -332,12 +341,10 @@ fn visit_config(
                                         && file.get("path").and_then(Value::as_str).is_some_and(
                                             |p| {
                                                 p.len() <= 4096
-                                                    && std::path::Path::new(p).is_absolute()
-                                                    && !std::path::Path::new(p).components().any(
-                                                        |part| {
-                                                            part == std::path::Component::ParentDir
-                                                        },
-                                                    )
+                                                    && Path::new(p).is_absolute()
+                                                    && !Path::new(p)
+                                                        .components()
+                                                        .any(|part| part == Component::ParentDir)
                                             },
                                         )
                                         && file.get("sha256").and_then(Value::as_str).is_some_and(

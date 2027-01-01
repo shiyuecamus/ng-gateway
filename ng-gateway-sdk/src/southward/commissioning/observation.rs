@@ -11,6 +11,7 @@ use async_trait::async_trait;
 use fallible_collections::FallibleBox;
 use ng_gateway_models::commissioning::{Coverage, Entry};
 use std::{
+    iter,
     mem::size_of,
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -19,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::{
-    mpsc::{self, Receiver, Sender},
+    mpsc::{self, Permit, Receiver, Sender},
     OwnedSemaphorePermit, Semaphore,
 };
 
@@ -59,6 +60,7 @@ impl Credit {
 /// Only installed while an operator-owned observation window is open.
 struct Active<T> {
     scope: ObservationScope,
+    opened: Instant,
     end: Instant,
     sender: Sender<Event<T>>,
     budget: ByteBudget,
@@ -77,7 +79,7 @@ impl<T> Active<T> {
         Some(Credit { host, window })
     }
 
-    fn publish(&self, permit: mpsc::Permit<'_, Event<T>>, fact: T, credit: Credit) {
+    fn publish(&self, permit: Permit<'_, Event<T>>, fact: T, credit: Credit) {
         self.sequence.fetch_add(1, Ordering::Relaxed);
         permit.send(Event { fact, credit });
     }
@@ -210,6 +212,43 @@ impl<T: Fact> Tap<T> {
     pub fn offer_batch<I: IntoIterator, S: Copy>(
         &self,
         input: I,
+        select: impl FnMut(&ObservationScope, I::Item) -> DriverResult<Option<(usize, S)>>,
+        build: impl Fn(S) -> T,
+    ) {
+        self.capture(|active| self.admit_batch(active, input, select, build));
+    }
+
+    /// Select one source frame before expanding its fixed-size observations.
+    /// An unrelated frame yields `Ok(None)`. A matching but lost frame yields
+    /// one error and no facts, irrespective of the original object count.
+    /// Frames received before the active window cannot be credited to it.
+    pub fn offer_frame<I: IntoIterator>(
+        &self,
+        received: Instant,
+        select: impl FnOnce(&ObservationScope) -> DriverResult<Option<I>>,
+        build: impl Fn(I::Item) -> T,
+    ) where
+        I::Item: Copy,
+        T: Copy,
+    {
+        self.capture(|active| {
+            if received < active.opened || received >= active.end {
+                return;
+            }
+            match select(&active.scope) {
+                Ok(Some(input)) => {
+                    self.admit_batch(active, input, |_, item| Ok(Some((0, item))), build)
+                }
+                Ok(None) => {}
+                Err(_) => active.lost(),
+            }
+        });
+    }
+
+    fn admit_batch<I: IntoIterator, S: Copy>(
+        &self,
+        active: &Active<T>,
+        input: I,
         mut select: impl FnMut(&ObservationScope, I::Item) -> DriverResult<Option<(usize, S)>>,
         build: impl Fn(S) -> T,
     ) {
@@ -220,32 +259,30 @@ impl<T: Fact> Tap<T> {
                 "Only small borrowed descriptors may be batched"
             );
         }
-        self.capture(|active| {
-            let mut source = input.into_iter();
-            let mut input = source.by_ref().take(active.scope.limits.work as usize);
-            let mut rows = [None; GROUP];
-            while let Some(first) = input.next() {
-                let mut len = 0;
-                for item in std::iter::once(first).chain(input.by_ref().take(GROUP - 1)) {
-                    match select(&active.scope, item) {
-                        Ok(Some((heap, view))) => {
-                            rows[len] = Some((heap.saturating_add(size_of::<Event<T>>()), view));
-                            len += 1;
-                        }
-                        Ok(None) => {}
-                        Err(_) => active.lost(),
+        let mut source = input.into_iter();
+        let mut input = source.by_ref().take(active.scope.limits.work as usize);
+        let mut rows = [None; GROUP];
+        while let Some(first) = input.next() {
+            let mut len = 0;
+            for item in iter::once(first).chain(input.by_ref().take(GROUP - 1)) {
+                match select(&active.scope, item) {
+                    Ok(Some((heap, view))) => {
+                        rows[len] = Some((heap.saturating_add(size_of::<Event<T>>()), view));
+                        len += 1;
                     }
-                }
-                active.publish_batch(&rows[..len], &build);
-                if Instant::now() >= active.end {
-                    self.enabled.store(false, Ordering::Release);
-                    break;
+                    Ok(None) => {}
+                    Err(_) => active.lost(),
                 }
             }
-            if source.next().is_some() {
-                active.lost();
+            active.publish_batch(&rows[..len], &build);
+            if Instant::now() >= active.end {
+                self.enabled.store(false, Ordering::Release);
+                break;
             }
-        });
+        }
+        if source.next().is_some() {
+            active.lost();
+        }
     }
 
     /// Create a dormant observer. The host must accept its handle before Open installs it.
@@ -334,9 +371,11 @@ impl<T: Fact> Window<T> {
         }
         let budget = context.budget.clone();
         let (sender, receiver) = mpsc::channel((scope.limits.items as usize).min(8192));
+        let opened = Instant::now();
         let active = Arc::new(Active {
             scope: scope.clone(),
-            end: Instant::now() + Duration::from_millis(u64::from(scope.duration_ms)),
+            opened,
+            end: opened + Duration::from_millis(u64::from(scope.duration_ms)),
             sender,
             budget,
             bytes: Arc::new(Semaphore::new(scope.limits.bytes as usize)),

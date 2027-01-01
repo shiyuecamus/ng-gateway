@@ -8,7 +8,7 @@ use ng_gateway_models::{
 use ng_gateway_northward_codec::{
     codec::{encode_uplink, NorthwardUplinkFormat},
     mapping::control::MappingControl,
-    payload::{build_context, PayloadBuffer, UplinkEventKind},
+    payload::{PayloadBuffer, RenderContext},
 };
 use ng_gateway_sdk::{
     delivery_view::DeliveryView,
@@ -118,14 +118,11 @@ fn kafka_and_pulsar_encodings_preserve_per_point_time_and_label_batch_clock(
             }
         }
     }
-    let runtime: Arc<dyn NorthwardRuntimeApi> = Arc::new(Runtime);
-    let context = build_context(
+    let context = RenderContext::new(
         1,
         &Arc::from("app"),
         &Arc::from("pulsar"),
-        UplinkEventKind::Telemetry,
         DeliveryView::from_data(&data),
-        &runtime,
         MappingControl::default(),
     )
     .ok_or("missing context")?;

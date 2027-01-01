@@ -11,8 +11,8 @@ use bytes::Bytes;
 use chrono::Utc;
 use futures::StreamExt;
 use futures_util::SinkExt;
-use mpsc::error::TrySendError;
 use ng_proto_iec104::{
+    asdu::Asdu,
     frame::{Apdu, Error as FrameError, Function, Kind, Sequence},
     link::{Due, Error as LinkError},
     window::ReceiveAck,
@@ -311,27 +311,35 @@ pub(super) async fn run_connection_with_stream(
                                     tracing::error!("invalid ack or seq"); break;
                                 }
 
-                                if let Some(mut asdu) = apdu.asdu {
+                                if let Some(asdu) = apdu.asdu {
                                     if !application::receive(&mut applications, &asdu, send, receive, state.window.acknowledged_count(),boundary) {
-                                        // Detach the bounded payload from any larger codec backing buffer.
-                                        asdu.raw = Bytes::copy_from_slice(&asdu.raw);
                                         let received = ReceivedAsdu { asdu, received_at: now, received_time: Utc::now() };
-                                        if session.observation.enabled(){
-                                            commissioning::observe(&session.observation,&received);
+                                        let Some(ordinal)=boundary.enqueued.checked_add(boundary.dropped).and_then(|n|n.checked_add(1)) else {
+                                            tracing::error!("IEC104 source sequence exhausted");
+                                            break;
+                                        };
+                                        // Only the detached payload can remain in the queue.
+                                        // The optional observer borrows the original codec frame.
+                                        let queued = ReceivedAsdu {
+                                            asdu: Asdu {identifier:received.asdu.identifier, raw:Bytes::copy_from_slice(&received.asdu.raw)},
+                                            ..received
+                                        };
+                                        let result = session.asdu_tx.offer(queued,ordinal,u16::from(send));
+                                        if let Some(admitted) = result {
+                                            commissioning::observe(&session.observation,&received,admitted);
                                         }
-                                        match session.asdu_tx.try_send(received) {
-                                            Ok(()) => {
+                                        match result {
+                                            Some(true) => {
                                                 let Some(next)=boundary.enqueued.checked_add(1) else{tracing::error!("IEC104 monitor sequence exhausted");break;};
                                                 boundary.enqueued=next;
                                             },
-                                            Err(TrySendError::Full(_)) => {
-                                                boundary.dropped=boundary.dropped.saturating_add(1);
-                                                session.observation.mark_gap();
+                                            Some(false) => {
+                                                boundary.dropped+=1;
                                                 if session.asdu_drops.try_update(Ordering::AcqRel, Ordering::Acquire, |value|value.checked_add(1)).is_err() {
                                                     tracing::error!("IEC104 inbound loss counter exhausted");break;
                                                 }
                                             },
-                                            Err(TrySendError::Closed(_)) => {
+                                            None => {
                                                 tracing::warn!("IEC104 application consumer closed");break;
                                             }
                                         }

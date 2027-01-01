@@ -10,7 +10,7 @@ use ng_gateway_sdk::{
     northward::{
         model::{PointSnapshot, WritePointError, WritePointResponse, WritePointResponseTarget},
         runtime_api::{PointChanges, PointList, ScopeChanges},
-        NorthwardData, NorthwardIngress,
+        NorthwardData, NorthwardEvent, NorthwardIngress,
     },
     southward::types::{AccessMode, DataPointType},
     transform::Transform,
@@ -225,7 +225,7 @@ fn response(request: WritePoint, state: ControlOperationState) -> WritePointResp
             point_key: "value".into(),
         },
         ControlReceipt {
-            operation_id: Uuid::new_v4(),
+            operation_id: Uuid::new_v4().try_into().expect("fixture operation"),
             state,
             phase: None,
             reason,
@@ -273,8 +273,13 @@ fn response_credit(
 }
 
 fn request(receiver: &mut Receiver<NorthwardIngress>) -> NorthwardResult<WritePoint> {
-    match receiver.try_recv().map(|ingress| ingress.into_parts().0) {
-        Ok(NorthwardEvent::WritePoint(request)) => Ok(request),
+    match receiver.try_recv().map(|ingress| ingress.into_parts()) {
+        Ok((input, None, _)) if input.broker.is_none() => match input.event {
+            Ok(NorthwardEvent::WritePoint(request)) => Ok(request),
+            other => Err(NorthwardError::GatewayError {
+                reason: format!("unexpected reserved event {other:?}"),
+            }),
+        },
         other => Err(NorthwardError::GatewayError {
             reason: format!("expected admitted write, got {other:?}"),
         }),
@@ -386,7 +391,7 @@ async fn admitted_caller_cancellation_retains_bounded_host_ownership_until_late_
     assert_waiting(first.as_mut()).await;
     let admitted = request(&mut receiver)?;
     assert_eq!(admitted.received_at, received);
-    assert_ne!(admitted.request_id, admitted.idempotency_key);
+    assert_ne!(admitted.request_id, admitted.idempotency_key.as_ref());
     drop(first);
     assert!(matches!(
         dispatcher

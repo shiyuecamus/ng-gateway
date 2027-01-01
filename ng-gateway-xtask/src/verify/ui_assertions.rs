@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::ErrorKind as StdErrorKind,
     path::{Component, Path, PathBuf},
 };
 
@@ -109,7 +110,7 @@ pub(super) fn inventory(root: &Path) -> AnyhowResult<BTreeMap<PathBuf, String>> 
         if removed.contains(name) {
             ensure!(
                 path.symlink_metadata()
-                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+                    .is_err_and(|error| error.kind() == StdErrorKind::NotFound),
                 "Retired Vitest path was replaced {name}"
             );
             continue;

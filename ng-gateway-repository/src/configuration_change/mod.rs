@@ -1,40 +1,23 @@
 //! Transactional topology mutations. Runtime activation is deliberately outside this module.
 
+use ng_gateway_models::identity::DeviceId;
 pub(crate) mod history;
 mod snapshot;
 
-use crate::{
-    action::ActionRepository,
-    channel_configuration::identifiers::{Table, TopologyIds},
-    device::DeviceRepository,
-    persistence::{
-        action::{
-            self, ActiveModel as ActionActiveModel, Entity as ActionEntity, Model as ActionModel,
-        },
-        channel::{ActiveModel, Column as ChannelColumn, Entity as ChannelEntity, Model},
-        device::{
-            ActiveModel as DeviceActiveModel, Column, Entity as DeviceEntity, Model as DeviceModel,
-        },
-        integer_enum::DataType as StoredDataType,
-        point::{
-            ActiveModel as PointActiveModel, Column as PointColumn, Entity, Model as PointModel,
-        },
-        policy_error,
-    },
-    point::PointRepository,
+use crate::persistence::{
+    action::{Column as ActionColumn, Entity as ActionEntity, Model as ActionModel},
+    channel::{Column as ChannelColumn, Entity as ChannelEntity, Model},
+    device::{Column, Entity as DeviceEntity, Model as DeviceModel},
+    point::{Column as PointColumn, Entity, Model as PointModel},
 };
 use ng_gateway_domain::{
-    domain::{
-        channel::encoded_connection_policy, configuration::ConfigurationChange,
-        import::ImportedDevicePoints,
-    },
+    domain::configuration::ConfigurationChange,
     enums::common::Status,
     error::{storage::StorageError, NGError, NGResult, StorageResult},
     ports::topology::{ChannelInput, ChannelTopologyInput},
 };
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseTransaction, DbErr,
-    EntityTrait, IntoActiveValue, QueryFilter, QueryOrder, QuerySelect,
+    ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -156,8 +139,8 @@ impl ConfigurationMutation {
                 owners::<ActionEntity>(
                     db,
                     unique_ids(values.iter().map(|v| v.id))?.into_iter(),
-                    action::Column::Id,
-                    action::Column::DeviceId,
+                    ActionColumn::Id,
+                    ActionColumn::DeviceId,
                     |_, id| {
                         devices.insert(id);
                     },
@@ -168,8 +151,8 @@ impl ConfigurationMutation {
                 owners::<ActionEntity>(
                     db,
                     unique_ids(ids.iter().copied())?.into_iter(),
-                    action::Column::Id,
-                    action::Column::DeviceId,
+                    ActionColumn::Id,
+                    ActionColumn::DeviceId,
                     |_, id| {
                         devices.insert(id);
                     },
@@ -218,8 +201,8 @@ impl ConfigurationMutation {
     pub(crate) async fn removed_route_devices<C: ConnectionTrait>(
         change: &ConfigurationChange,
         db: &C,
-    ) -> StorageResult<Vec<i32>> {
-        match change {
+    ) -> StorageResult<Vec<DeviceId>> {
+        let ids = match change {
             ConfigurationChange::DeleteChannel(id) => {
                 let mut removed = Vec::new();
                 let mut after = 0;
@@ -245,10 +228,10 @@ impl ConfigurationMutation {
                         break;
                     }
                 }
-                Ok(removed)
+                removed
             }
             ConfigurationChange::DeleteDevices(ids) => {
-                Ok(unique_ids(ids.iter().copied())?.into_iter().collect())
+                unique_ids(ids.iter().copied())?.into_iter().collect()
             }
             ConfigurationChange::UpdateDevices(values) => {
                 let mut destinations = BTreeMap::new();
@@ -273,220 +256,17 @@ impl ConfigurationMutation {
                     },
                 )
                 .await?;
-                Ok(removed)
+                removed
             }
-            _ => Ok(Vec::new()),
-        }
-    }
-
-    /// Apply all rows; the caller must validate the resulting topology before committing.
-    pub(crate) async fn stage(
-        change: ConfigurationChange,
-        db: &DatabaseTransaction,
-        mut identifiers: TopologyIds,
-    ) -> StorageResult<ConfigurationMutation> {
-        let mut mutation = ConfigurationMutation::default();
-        match change {
-            ConfigurationChange::CreateChannel(value) => {
-                let mut channel: ActiveModel =
-                    (*value).try_into().map_err(StorageError::database)?;
-                channel.id = Set(identifiers.take(Table::Channel)?);
-                mutation
-                    .created_channels
-                    .insert(channel.insert(db).await.map_err(StorageError::database)?.id);
-            }
-            ConfigurationChange::DeleteChannel(id) => {
-                PointRepository::delete_by_channel_id(id, db).await?;
-                ActionRepository::delete_channel_actions(id, db).await?;
-                DeviceRepository::delete_by_channel_id(id, db).await?;
-                if ChannelEntity::delete_by_id(id)
-                    .exec(db)
-                    .await
-                    .map_err(StorageError::database)?
-                    .rows_affected
-                    != 1
-                {
-                    return Err(StorageError::EntityNotFound(format!("channel {id}")));
-                }
-                mutation.deleted_channels.insert(id);
-            }
-            ConfigurationChange::SetChannelStatus(value) => {
-                ActiveModel::from(value)
-                    .update(db)
-                    .await
-                    .map_err(StorageError::database)?;
-            }
-            ConfigurationChange::UpdateChannel(value) => {
-                if !value.retained_driver_fields.is_empty() {
-                    return Err(StorageError::database(DbErr::Custom(
-                        "unresolved driver fields reached the storage boundary".into(),
-                    )));
-                }
-                let connection_policy = encoded_connection_policy(&value.connection_policy)
-                    .map_err(policy_error)
-                    .map_err(StorageError::database)?;
-                ActiveModel {
-                    id: Set(value.id),
-                    name: Set(value.name),
-                    driver_id: Set(value.driver_id),
-                    collection_type: Set(value.collection_type.into()),
-                    period: Set(value.period),
-                    report_type: Set(value.report_type.into()),
-                    connection_policy: Set(connection_policy),
-                    driver_config: Set(value.driver_config),
-                    ..Default::default()
-                }
-                .update(db)
-                .await
-                .map_err(StorageError::database)?;
-            }
-            ConfigurationChange::CreateDevices(values) => {
-                DeviceRepository::create_many(
-                    values
-                        .into_iter()
-                        .map(|value| {
-                            let mut row = DeviceActiveModel::from(value);
-                            row.id = Set(identifiers.take(Table::Device)?);
-                            Ok(row)
-                        })
-                        .collect::<StorageResult<Vec<_>>>()?,
-                    db,
-                )
-                .await?;
-            }
-            ConfigurationChange::ImportDevicePoints(values) => {
-                for ImportedDevicePoints { device, points } in values {
-                    let mut created = DeviceActiveModel::from(device);
-                    created.id = Set(identifiers.take(Table::Device)?);
-                    let device = created.insert(db).await.map_err(StorageError::database)?;
-                    PointRepository::create_many(
-                        points
-                            .into_iter()
-                            .map(|mut point| {
-                                point.device_id = device.id;
-                                let mut row = PointActiveModel::from(point);
-                                row.id = Set(identifiers.take(Table::Point)?);
-                                Ok(row)
-                            })
-                            .collect::<StorageResult<Vec<_>>>()?,
-                        db,
-                    )
-                    .await?;
-                }
-            }
-            ConfigurationChange::UpdateDevices(values) => {
-                unique_ids(values.iter().map(|value| value.id))?;
-                for value in values {
-                    DeviceActiveModel {
-                        id: Set(value.id),
-                        channel_id: Set(value.channel_id),
-                        device_name: Set(value.device_name),
-                        device_type: Set(value.device_type),
-                        driver_config: value.driver_config.into_active_value(),
-                        ..Default::default()
-                    }
-                    .update(db)
-                    .await
-                    .map_err(StorageError::database)?;
-                }
-            }
-            ConfigurationChange::DeleteDevices(ids) => {
-                let ids: Vec<_> = unique_ids(ids.into_iter())?.into_iter().collect();
-                for id in &ids {
-                    PointRepository::delete_by_device_id(*id, db).await?;
-                    ActionRepository::delete_device_actions(*id, db).await?;
-                }
-                DeviceRepository::delete_by_ids(ids, db).await?;
-            }
-            ConfigurationChange::SetDeviceStatus(value) => {
-                DeviceActiveModel::from(value)
-                    .update(db)
-                    .await
-                    .map_err(StorageError::database)?;
-            }
-            ConfigurationChange::CreatePoints(values) => {
-                PointRepository::create_many(
-                    values
-                        .into_iter()
-                        .map(|value| {
-                            let mut row = PointActiveModel::from(value);
-                            row.id = Set(identifiers.take(Table::Point)?);
-                            Ok(row)
-                        })
-                        .collect::<StorageResult<Vec<_>>>()?,
-                    db,
-                )
-                .await?;
-            }
-            ConfigurationChange::UpdatePoints(values) => {
-                for value in values {
-                    PointActiveModel {
-                        id: Set(value.id),
-                        device_id: Set(value.device_id),
-                        name: Set(value.name),
-                        key: Set(value.key),
-                        r#type: Set(value.r#type.into()),
-                        data_type: Set(value.data_type.into()),
-                        access_mode: Set(value.access_mode.into()),
-                        unit: value.unit.into_active_value(),
-                        min_value: value.min_value.into_active_value(),
-                        max_value: value.max_value.into_active_value(),
-                        transform_data_type: value
-                            .transform_data_type
-                            .map(|kind| kind.map(StoredDataType::from))
-                            .into_active_value(),
-                        transform_scale: value.transform_scale.into_active_value(),
-                        transform_offset: value.transform_offset.into_active_value(),
-                        transform_negate: Set(value.transform_negate),
-                        driver_config: Set(value.driver_config),
-                    }
-                    .update(db)
-                    .await
-                    .map_err(StorageError::database)?;
-                }
-            }
-            ConfigurationChange::DeletePoints(ids) => {
-                PointRepository::delete_by_ids(ids, db).await?;
-            }
-            ConfigurationChange::CreateActions(values) => {
-                ActionRepository::create_many(
-                    values
-                        .into_iter()
-                        .map(|value| {
-                            Ok(ActionActiveModel {
-                                id: Set(identifiers.take(Table::Action)?),
-                                device_id: Set(value.device_id),
-                                name: Set(value.name),
-                                command: Set(value.command),
-                                inputs: Set(action::Parameters(value.inputs.0)),
-                                target: Set(action::Target(value.target)),
-                            })
-                        })
-                        .collect::<StorageResult<Vec<_>>>()?,
-                    db,
-                )
-                .await?;
-            }
-            ConfigurationChange::UpdateActions(values) => {
-                for value in values {
-                    ActionActiveModel {
-                        id: Set(value.id),
-                        device_id: Set(value.device_id),
-                        name: Set(value.name),
-                        command: Set(value.command),
-                        inputs: Set(action::Parameters(value.inputs.0)),
-                        target: Set(action::Target(value.target)),
-                    }
-                    .update(db)
-                    .await
-                    .map_err(StorageError::database)?;
-                }
-            }
-            ConfigurationChange::DeleteActions(ids) => {
-                ActionRepository::delete_ids(ids, db).await?;
-            }
-        }
-        Ok(mutation)
+            _ => Vec::new(),
+        };
+        ids.into_iter()
+            .map(|id| {
+                id.try_into().map_err(|_| {
+                    StorageError::database(DbErr::Custom("invalid route device_id".into()))
+                })
+            })
+            .collect()
     }
 }
 

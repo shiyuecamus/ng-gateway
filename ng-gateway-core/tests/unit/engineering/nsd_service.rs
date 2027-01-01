@@ -1,10 +1,7 @@
 //! Real host NSD admission, namespace provenance, cache/reader ownership and restart evidence.
 
 use super::{EngineeringService, Job};
-use crate::{
-    auth::tests::Fixture,
-    engineering::{tests::Validator, validator::Dialect},
-};
+use crate::auth::tests::Fixture;
 use ng_engineering_iec61850::{
     nsd_input, scl_input,
     standard::{StandardOriginal, StandardOwnerInput, StandardOwners},
@@ -71,7 +68,6 @@ async fn native_model_inputs_keep_namespace_roles_and_original_bytes() -> Result
     let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let settings = EngineeringSettings {
-        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         ..EngineeringSettings::default()
     };
@@ -178,7 +174,6 @@ async fn cached_namespace_reads_reject_original_and_provenance_tampering_and_lat
     let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let settings = EngineeringSettings {
-        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         ..EngineeringSettings::default()
     };
@@ -356,7 +351,6 @@ async fn nsd_schema_facets_preserve_original_bytes_and_cache_restart_identity(
     let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let settings = EngineeringSettings {
-        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         ..EngineeringSettings::default()
     };
@@ -469,7 +463,6 @@ async fn service_and_application_originals_replay_exact_role_identity_without_na
     let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let settings = EngineeringSettings {
-        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         ..EngineeringSettings::default()
     };
@@ -593,7 +586,6 @@ async fn nsd_assets_replay_exact_provenance_and_keep_inseparable_graph_admission
     let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let settings = EngineeringSettings {
-        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         max_model_bytes: 8 * 1024 * 1024,
         model_pool_bytes: 16 * 1024 * 1024,
@@ -703,13 +695,14 @@ async fn nsd_assets_replay_exact_provenance_and_keep_inseparable_graph_admission
         settings.model_pool_bytes
     );
     drop(service);
-    // A killed host can leave the complete private validator tree behind.
-    // Recreate its actual fixed layout, including NSD, before real startup replay.
-    let orphan = settings.asset_dir.join("schemas-boot-crashed-owner");
-    fs::create_dir(&orphan)?;
-    for dialect in Dialect::ALL {
-        dialect.materialize(&orphan)?;
-    }
+    // The worker owns no schema files. Restart must recover only the immutable original.
+    let contents = fs::read_dir(&settings.asset_dir)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(contents.len(), 2);
+    assert!(contents.iter().any(|name| name == ".asset-owner.lock"));
+    let retained = format!("{}.source", info.digest);
+    assert!(contents.iter().any(|name| name == retained.as_str()));
     let restored = EngineeringService::new(
         settings.clone(),
         auth.asset_reader(),
@@ -720,7 +713,6 @@ async fn nsd_assets_replay_exact_provenance_and_keep_inseparable_graph_admission
     )
     .await?;
     assert!(restored.status().nsd_import_available);
-    assert!(!orphan.exists());
     let graph = restored
         .inspect_model(
             info.digest,
@@ -753,7 +745,6 @@ async fn nsd_schema_rejection_and_write_authority_are_checked_before_publication
     let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let settings = EngineeringSettings {
-        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         ..EngineeringSettings::default()
     };
@@ -806,7 +797,6 @@ async fn nsd_b5_schema_purpose_and_original_bytes_survive_restart_without_coordi
     let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let settings = EngineeringSettings {
-        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         ..EngineeringSettings::default()
     };
@@ -918,7 +908,6 @@ async fn official_namespace_assets_validate_with_the_real_host_and_close_declare
     let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let tight_settings = EngineeringSettings {
-        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         ..EngineeringSettings::default()
     };

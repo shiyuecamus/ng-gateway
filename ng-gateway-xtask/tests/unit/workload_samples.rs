@@ -123,6 +123,60 @@ fn persistent_plan_does_not_rebuild_steady_state_or_omit_a_reconnect() -> Anyhow
     Ok(())
 }
 
+/// A successful C crossing, the first dispatch and the allocation row must
+/// all belong to one generation. Missing observations cannot act as zeros.
+#[test]
+fn full_preparation_requires_one_matching_callback_per_generation() -> AnyhowResult<()> {
+    let dir = tempfile::tempdir()?;
+    let host = dir.path().join("host.tsv");
+    let image = dir.path().join("image.tsv");
+    let timeline = [
+        phase("initial", 1, 1, 1),
+        phase("reconnect", 2, 1, 2),
+        phase("reconfigured", 3, 2, 1),
+    ]
+    .concat();
+    let samples = "1\t2\t32\n2\t3\t48\n3\t4\t64\n";
+    let inspect = |events: &str, counters: &str| {
+        fs::write(
+            &host,
+            format!("{NATIVE}\n{FIELDS}\tcallback_ordinal\n{events}"),
+        )?;
+        fs::write(&image, format!(
+            "ng-gateway.foundation.collection-image.v1\nordinal\tallocations\tallocated_bytes\n{counters}"
+        ))?;
+        preparation::measure(&json!({
+            "role":"candidate","path":host,"image":image,"persistent":true,"full":true
+        }))
+    };
+    let ok = inspect(&timeline, samples)?;
+    assert_eq!(ok["allocation_complete"], true);
+    for (source, target) in [
+        ("\t-\t-\t1\t2\n", "\t-\t-\t-\t-\n"),
+        ("\t-\t-\t1\t2\n", "\t-\t-\t0\t-\n"),
+        ("\t-\t-\t1\t2\n", "\t-\t-\t2\t2\n"),
+        ("\t-\t-\t1\t2\n", "\t-\t-\t1\t-\n"),
+        ("\t-\t-\t1\t2\n", "\t-\t-\t1\t1\n"),
+        ("\t-\t-\t1\t2\n", "\t-\t-\t1\t18446744073709551616\n"),
+        (
+            "first_use\treconnect\t2\t1\t2",
+            "first_use\treconnect\t2\t1\t1",
+        ),
+    ] {
+        assert_eq!(timeline.matches(source).count(), 1);
+        assert!(inspect(&timeline.replace(source, target), samples).is_err());
+    }
+    for invalid in [
+        samples.replace("2\t3\t48\n", ""),
+        samples.replace("3\t4", "2\t4"),
+        samples.replace("3\t4", "3\t18446744073709551616"),
+        format!("{samples}4\t1\t64\n"),
+    ] {
+        assert!(inspect(&timeline, &invalid).is_err());
+    }
+    Ok(())
+}
+
 /// R069. Reject the wrong role at the header before attempting to process its payload.
 #[test]
 fn preparation_cannot_substitute_the_other_roles_schema() -> AnyhowResult<()> {

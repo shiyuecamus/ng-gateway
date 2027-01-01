@@ -86,16 +86,11 @@ docker run -d --name ng-gateway \
 
 > See [Local Development](https://ng-gateway.com/dev/local-dev) for `cargo xtask`, UI dev server, and proxy setup.
 
-From repo root:
+The Gateway embeds the Rust XSD engine and the IEC 61850 SCL and NSD schemas. Each validation runs in a short-lived process using the same executable. No separate validator build is needed. On Linux, install `util-linux` for `prlimit`.
 
-IEC 61850 source ingestion and its tests require an XSD backend that passes the original-schema capability probes. Use the pinned Rust toolchain, CMake and a target C compiler. This example builds for Apple Silicon. On Linux, select the matching GNU target.
+Only the built-in validator is supported. Unknown configuration keys are rejected.
 
-```bash
-cargo xtask package xsd --target aarch64-apple-darwin --output target/xsd-validator/aarch64-apple-darwin
-export NG__GENERAL__ENGINEERING__VALIDATOR_PATH="$PWD/target/xsd-validator/aarch64-apple-darwin/xmllint"
-```
-
-This is the existing environment override for `[general.engineering].validator_path` and must be absolute. The host and tests execute real positive/negative schema probes; an old system backend cannot substitute for a qualified one. See [Linux packaging](deploy/linux/README.md) for verified offline source archives and explicit cross toolchains.
+Run these commands from the repository root.
 
 ```bash
 # Build backend + drivers/plugins (skip UI build for faster iteration)

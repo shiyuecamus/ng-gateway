@@ -71,12 +71,6 @@ where
             lifecycle: Mutex::new(PluginLifecycle::Idle),
         }
     }
-
-    fn load_handle(&self) -> NorthwardResult<Arc<C::Handle>> {
-        self.supervisor
-            .load_handle()
-            .ok_or(NorthwardError::NotConnected)
-    }
 }
 
 #[async_trait]
@@ -106,8 +100,11 @@ where
     }
 
     async fn submit_delivery(&self, request: DeliveryRequest) -> NorthwardResult<DeliveryTicket> {
-        let h = self.load_handle()?;
-        h.submit_delivery(request).await
+        let active = self
+            .supervisor
+            .delivery_handle(request.fencing.sink_session_generation)
+            .ok_or(NorthwardError::NotConnected)?;
+        active.submit_delivery(request).await
     }
 
     async fn invoke_capability(

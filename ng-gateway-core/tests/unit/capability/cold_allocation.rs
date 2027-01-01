@@ -1,9 +1,12 @@
 //! Physical allocation observations for the actual Core reservation and SDK caller.
 
 use super::{Authority, ByteBudget, Context, CreditMutex, Reservation, Spinlock};
-use crate::{allocation_observation::ALLOCATION_LABELS, capability::quota::Telemetry};
+use crate::{
+    capability::{quota::Telemetry, CapabilityOwner},
+    southward::index::RuntimeIndex,
+};
 use bytes::Bytes;
-use ng_gateway_native::budget::HostBudgetProvider;
+use ng_gateway_native::{budget::HostBudgetProvider, engineering_heap::WorkerAllocator};
 use ng_gateway_sdk::capability::ResponseReservation;
 #[cfg(panic = "unwind")]
 use std::panic;
@@ -12,12 +15,12 @@ use std::{
     cell::{Cell, RefCell},
     error::Error as StdError,
     marker::PhantomData,
-    ptr,
+    mem,
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{RwLock, Semaphore};
 
 #[derive(Clone, Copy)]
 struct Allocation {
@@ -25,7 +28,6 @@ struct Allocation {
     size: usize,
     used: usize,
     freed: bool,
-    operation: &'static str,
 }
 impl Allocation {
     const EMPTY: Self = Self {
@@ -33,14 +35,12 @@ impl Allocation {
         size: 0,
         used: 0,
         freed: false,
-        operation: "unclassified",
     };
 }
 #[derive(Clone, Copy)]
 struct Observation {
     active: bool,
     count: usize,
-    fail: usize,
     filter: usize,
     allocations: [Allocation; 16],
 }
@@ -48,7 +48,6 @@ impl Observation {
     const EMPTY: Self = Self {
         active: false,
         count: 0,
-        fail: 0,
         filter: 0,
         allocations: [Allocation::EMPTY; 16],
     };
@@ -56,25 +55,18 @@ impl Observation {
 thread_local! {
     static OBSERVATION: Cell<Observation> = const { Cell::new(Observation::EMPTY) };
     static ORIGINAL: RefCell<Option<ByteBudget>> = const { RefCell::new(None) };
-    static PHASE: Cell<&'static str> = const { Cell::new("unclassified") };
 }
 
-fn change_label(label: &'static str) -> &'static str {
-    PHASE
-        .try_with(|slot| slot.replace(label))
-        .unwrap_or("phase-unavailable")
-}
-
-struct Observer;
-// SAFETY: Normal requests forward exact System pointer/Layout pairs. Only an
-// explicitly selected request on the disposable probe thread may return NULL.
+pub(crate) struct Observer;
+// SAFETY: The synchronous test observer forwards the original pointer and
+// Layout to System. Its fixed thread-local accounting never allocates.
 unsafe impl GlobalAlloc for Observer {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let (ordinal, fail) = OBSERVATION
+        let ordinal = OBSERVATION
             .try_with(|cell| {
                 let mut state = cell.get();
                 if !state.active || (state.filter != 0 && state.filter != layout.size()) {
-                    return (0, false);
+                    return 0;
                 }
                 state.count = state.count.saturating_add(1);
                 let ordinal = state.count;
@@ -92,17 +84,13 @@ unsafe impl GlobalAlloc for Observer {
                     state.allocations[ordinal - 1] = Allocation {
                         size: layout.size(),
                         used,
-                        operation: PHASE.try_with(Cell::get).unwrap_or("phase-unavailable"),
                         ..Allocation::EMPTY
                     };
                 }
                 cell.set(state);
-                (ordinal, ordinal == state.fail)
+                ordinal
             })
-            .unwrap_or((0, false));
-        if fail {
-            return ptr::null_mut();
-        }
+            .unwrap_or(0);
         // SAFETY: The allocator caller supplies a valid nonzero layout.
         let pointer = unsafe { System.alloc(layout) };
         if ordinal != 0 {
@@ -131,7 +119,7 @@ unsafe impl GlobalAlloc for Observer {
     }
 }
 #[global_allocator]
-static ALLOCATOR: Observer = Observer;
+pub(crate) static ALLOCATOR: WorkerAllocator<Observer> = WorkerAllocator::new(Observer);
 
 /// Retain the pre-admitted response and operation slot through the last SDK byte alias.
 #[test]
@@ -166,7 +154,7 @@ fn real_core_reservation_and_sdk_response_outlive_the_last_alias() -> Result<(),
     let pressure = budget
         .reserve(budget.limit() - budget.used_bytes())
         .ok_or("remaining test capacity refused")?;
-    let observation = Window::open(&budget, 0, 0);
+    let observation = Window::open(&budget, 0);
     let response = context.respond(&());
     observation.pause();
     let bytes = Bytes::from(response?);
@@ -186,22 +174,7 @@ fn real_core_reservation_and_sdk_response_outlive_the_last_alias() -> Result<(),
     assert_eq!(count.available_permits(), 1);
     assert_eq!(budget.used_bytes(), initial_used);
 
-    // Keep the allocation trace for diagnostics without asserting private control-block layout.
-    let observation = observation.finish();
-    for (index, allocation) in observation
-        .allocations
-        .iter()
-        .take(observation.count)
-        .enumerate()
-    {
-        eprintln!(
-            "ACTUAL_CORE_SDK_COLD_ALLOCATION ordinal={} size={} original_used={} freed={}",
-            index + 1,
-            allocation.size,
-            allocation.used,
-            allocation.freed
-        );
-    }
+    observation.verify();
     Ok(())
 }
 
@@ -211,8 +184,7 @@ pub(crate) struct Window {
 }
 
 impl Window {
-    fn open(budget: &ByteBudget, fail: usize, filter: usize) -> Self {
-        ALLOCATION_LABELS.get_or_init(|| change_label);
+    fn open(budget: &ByteBudget, filter: usize) -> Self {
         assert!(
             budget.local_state().is_some(),
             "allocation observation requires a local budget"
@@ -225,7 +197,6 @@ impl Window {
         OBSERVATION.with(|cell| {
             cell.set(Observation {
                 active: true,
-                fail,
                 filter,
                 ..Observation::EMPTY
             });
@@ -247,6 +218,33 @@ impl Window {
     fn finish(self) -> Observation {
         OBSERVATION.with(|cell| cell.replace(Observation::EMPTY))
     }
+
+    /// Observe the original admission domain only on the test executor thread.
+    pub(crate) fn host(owner: &CapabilityOwner) -> Self {
+        Self::open(&owner.bytes, 64)
+    }
+
+    /// Query construction may allocate storage of any layout.
+    pub(crate) fn query(owner: &CapabilityOwner) -> Self {
+        Self::open(&owner.bytes, 0)
+    }
+
+    /// Inspect the recorded requests only after stopping the allocator callbacks.
+    pub(crate) fn verify(self) {
+        let limit = ORIGINAL.with(|root| root.borrow().as_ref().expect("active budget").limit());
+        let state = self.finish();
+        assert!(
+            state.count <= state.allocations.len(),
+            "observer capacity exceeded"
+        );
+        for entry in &state.allocations[..state.count] {
+            assert_ne!(entry.pointer, 0);
+            assert!(entry.size > 0 && entry.used <= limit);
+            if state.filter != 0 {
+                assert_eq!(entry.size, state.filter);
+            }
+        }
+    }
 }
 
 impl Drop for Window {
@@ -257,66 +255,12 @@ impl Drop for Window {
     }
 }
 
-/// Keep observation thread-local; setup and other concurrently running tests are untouched.
-pub(crate) fn begin_host(budget: &ByteBudget, fail: usize) -> Window {
-    Window::open(budget, fail, 64)
-}
-
-/// Inspect only synchronous query-future construction, without filtering layout sizes.
-pub(crate) fn begin_query_factory(budget: &ByteBudget) -> Window {
-    Window::open(budget, 0, 0)
-}
-
-/// Observe actual native future construction without creating erased heap storage.
-pub(crate) fn end_query_factory(window: Window, layout: Layout) -> usize {
-    let state = window.finish();
-    assert!(
-        state.count <= state.allocations.len(),
-        "query factory observer capacity exceeded"
-    );
-    for (index, allocation) in state.allocations.iter().take(state.count).enumerate() {
-        eprintln!(
-            "ACTUAL_QUERY_FACTORY ordinal={} size={} original_used={} operation={}",
-            index + 1,
-            allocation.size,
-            allocation.used,
-            allocation.operation
-        );
-    }
-    eprintln!(
-        "ACTUAL_QUERY_CONCRETE_FUTURE size={} alignment={} factory_allocations={}",
-        layout.size(),
-        layout.align(),
-        state.count
-    );
-    state.count
-}
-
-/// End the actual host window before formatting evidence or retiring fixture infrastructure.
-pub(crate) fn end_host(window: Window, phase: &str) -> usize {
-    let state = window.finish();
-    for (index, allocation) in state.allocations.iter().take(state.count).enumerate() {
-        eprintln!(
-            "ACTUAL_HOST_COLD64 phase={phase} ordinal={} size={} original_used={} operation={}",
-            index + 1,
-            allocation.size,
-            allocation.used,
-            allocation.operation,
-        );
-    }
-    assert!(
-        state.count <= state.allocations.len(),
-        "observer capacity exceeded"
-    );
-    state.count
-}
-
 #[cfg(panic = "unwind")]
 #[test]
 fn observer_retires_on_unwind() -> Result<(), Box<dyn StdError>> {
     let budget = ByteBudget::try_new(4096)?;
     let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-        let _window = begin_host(&budget, 0);
+        let _window = Window::open(&budget, 64);
         panic::resume_unwind(Box::new("retire allocation observer"));
     }));
     // Keep the real original live and reset any stale state before asserting.
@@ -324,7 +268,38 @@ fn observer_retires_on_unwind() -> Result<(), Box<dyn StdError>> {
     assert!(result.is_err());
     assert!(!after.active);
     assert!(ORIGINAL.with(|root| root.borrow().is_none()));
-    let next = begin_query_factory(&budget).finish();
+    let next = Window::open(&budget, 0).finish();
     assert_eq!(next.count, 0);
+    Ok(())
+}
+
+/// Observe actual System deallocations with the existing private probe.
+/// Warm each key first so a retained map bucket is not confused with a gate.
+#[test]
+fn idle_channel_gates_leave_no_owned_allocation_after_the_last_waiter(
+) -> Result<(), Box<dyn StdError>> {
+    let budget = ByteBudget::try_new(1024)?;
+    let index = RuntimeIndex::default();
+    let mut total = 0;
+    for id in 1..=1024 {
+        drop(index.channel_gate(id));
+        let observation = Window::open(&budget, 0);
+        let gate = index.channel_gate(id);
+        let alias = index.channel_gate(id);
+        let held = gate.try_write_owned()?;
+        assert!(alias.try_read().is_err());
+        drop(alias);
+        drop(held);
+        let actual = observation.finish();
+        assert!((1..=actual.allocations.len()).contains(&actual.count));
+        for allocation in &actual.allocations[..actual.count] {
+            assert!(
+                allocation.pointer != 0 && allocation.freed,
+                "retained gate for {id}"
+            );
+            total += allocation.size;
+        }
+    }
+    assert!(total >= 1024 * mem::size_of::<RwLock<()>>());
     Ok(())
 }

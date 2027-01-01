@@ -1,6 +1,9 @@
 //! Typed management projection. These values contain no runtime handles or grants.
 
-use super::super::{channel::connection_settings, page_projection};
+use super::{
+    super::{channel::connection_settings, page_projection},
+    verification,
+};
 use crate::response::{error::WebError, WebResult};
 use ng_gateway_contracts::management::{
     channel::{ChannelCreateRequest, Sha256Digest},
@@ -26,7 +29,6 @@ use ng_gateway_domain::{
             publication::{AuthorizedReceipt, EvidenceAccess as Access},
             Brief, Device, DraftVersion, NewDraft, Source, Target,
         },
-        configuration::ConfigurationState,
     },
     enums::common::{AccessMode, CollectionType, ReportType, Status},
     ports::commissioning::{DraftDetail, Revision},
@@ -456,21 +458,9 @@ pub(super) fn receipt(authorized: AuthorizedReceipt) -> WebResult<ChangeView> {
                 target_revision: decimal(c.target_revision)?,
                 desired: c.desired.map(decimal).transpose()?,
                 applied: c.applied.map(decimal).transpose()?,
-                state: c.state.map(|s| {
-                    match s {
-                        ConfigurationState::Pending => "pending",
-                        ConfigurationState::Activating => "activating",
-                        ConfigurationState::Active => "active",
-                        ConfigurationState::Disabled => "disabled",
-                        ConfigurationState::Failed => "failed",
-                    }
-                    .to_owned()
-                }),
+                state: c.state.map(page_projection::configuration_state),
                 diagnostic: c.diagnostic,
-                verification: c
-                    .verification
-                    .map(super::verification::summary)
-                    .transpose()?,
+                verification: c.verification.map(verification::summary).transpose()?,
             })
         })
         .collect::<WebResult<_>>()?;

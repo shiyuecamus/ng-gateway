@@ -35,6 +35,7 @@ use tempfile::Builder as TempBuilder;
 
 mod catalog;
 pub(super) mod namespaces;
+pub(super) mod originals;
 pub(super) mod working;
 
 const APP: &str = "ng-gateway-ui/apps/web-antd";
@@ -537,6 +538,9 @@ fn exercise(root: &Path, work: &Path, run: &RunContext) -> AnyhowResult<Value> {
     let runtime = Runtime::prepare(root, &stack, run, Audience::Browser)?;
     let nsd = work.join("namespaces");
     namespaces::prepare(root, &nsd, run)?;
+    proof["public_scl"] = originals::capture(root, run, work, &native)?;
+    proof["namespace_probe"] =
+        namespaces::probe(run, &work.join("namespace-probe"), &nsd, &native)?;
     let tls = BrowserReference::prepare(root, &work.join("tls"), run)?;
     let project = work.join("logix");
     fs::create_dir(&project)?;

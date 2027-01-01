@@ -70,6 +70,74 @@ async fn connection(path: &Path, mode: &str) -> Result<DatabaseConnection, DbErr
 }
 
 #[tokio::test]
+async fn deferred_feedback_reserves_a_real_job_without_consuming_the_emergency_lane(
+) -> Result<(), Box<dyn Error>> {
+    let directory = tempdir()?;
+    let path = directory.path().join("deferred-feedback.db");
+    let db = connection(&path, "rwc").await?;
+    db.execute_unprepared("CREATE TABLE gateway_writer_witness(singleton INTEGER PRIMARY KEY,receipt BLOB); INSERT INTO gateway_writer_witness VALUES(1,NULL); CREATE TABLE written(id INTEGER PRIMARY KEY)").await?;
+    let read = connection(&path, "ro").await?;
+    let original = ByteBudget::try_new(8 * 1024 * 1024)?;
+    let writer = SqliteWriter::start(
+        db,
+        read.clone(),
+        SqliteWriterSettings {
+            max_commands: 2,
+            completion_commands: 1,
+            ..SqliteWriterSettings::default()
+        },
+        &original,
+    )?;
+    let before = original.used_bytes();
+    let prepared = writer.reserve_completion(64, 1, || Ok(Insert { key: 7, hold: None }))?;
+    assert!(original.used_bytes() > before);
+    assert!(matches!(
+        writer.reserve_completion(64, 1, || Ok(Insert { key: 8, hold: None })),
+        Err(NGError::StorageError(StorageError::Writer(
+            WriterError::Capacity
+        )))
+    ));
+    // The held feedback slot has not enqueued work or acquired SQL.
+    timeout(
+        Duration::from_secs(2),
+        writer.submit(admission(WriteClass::Completion), || {
+            Ok(Insert { key: 1, hold: None })
+        }),
+    )
+    .await??;
+    assert!(read
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT 1 FROM written WHERE id=7"
+        ))
+        .await?
+        .is_none());
+    let pressure = original
+        .reserve(original.limit() - original.used_bytes())
+        .ok_or("pressure")?;
+    timeout(Duration::from_secs(2), prepared.enqueue()).await??;
+    drop(pressure);
+    let unused = writer.reserve_completion(64, 1, || Ok(Insert { key: 9, hold: None }))?;
+    drop(unused);
+    timeout(Duration::from_secs(2), writer.shutdown()).await??;
+    let observed = read
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT id FROM written ORDER BY id",
+        ))
+        .await?;
+    assert_eq!(
+        observed
+            .iter()
+            .map(|r| r.try_get_by_index::<i32>(0))
+            .collect::<Result<Vec<_>, _>>()?,
+        [1, 7]
+    );
+    read.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn departed_waiter_keeps_its_write_and_completion_can_use_reserved_capacity(
 ) -> Result<(), Box<dyn Error>> {
     let directory = tempdir()?;

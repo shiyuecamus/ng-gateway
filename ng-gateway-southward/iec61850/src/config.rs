@@ -7,12 +7,15 @@ use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     southward::{types::CollectionType, DriverConfig},
 };
-use ng_proto_iec61850::mms::{
-    alternate::Selection,
-    codec::{ObjectName, VariableDefinition},
-    control::layout::{ControlObject, Model},
-    model,
-    report::{activation, rcb},
+use ng_proto_iec61850::{
+    engineering::selection,
+    mms::{
+        alternate::Selection,
+        codec::{ObjectName, VariableDefinition},
+        control::layout::{ControlObject, Model},
+        model,
+        report::{activation, rcb},
+    },
 };
 use rcb::Kind;
 use rustls::pki_types::ServerName;
@@ -897,9 +900,11 @@ impl ParameterWritePointConfig {
         for part in &parts {
             identifier(part)?;
         }
-        if parts.iter().skip(2).any(|component| {
-            !ng_proto_iec61850::engineering::selection::parameter_component(component)
-        }) {
+        if parts
+            .iter()
+            .skip(2)
+            .any(|component| !selection::parameter_component(component))
+        {
             return Err(config_error(
                 "parameter Write path traverses a control or status attribute",
             ));

@@ -13,6 +13,7 @@ use crate::{
 
 use chrono::{DateTime, Utc};
 use ng_gateway_models::{
+    generation::{ConfigEpoch, SessionEpoch},
     sample::{
         time::{ProtocolTimeKind, ProtocolTimestamp, SourceTimeStatus},
         Freshness, PointSample, QualityValidity, RawQuality, RetainedBacking, SampleOrigin,
@@ -54,6 +55,7 @@ sample_tags!(Freshness, freshness_tag, freshness;
 sample_tags!(SampleUpdateKind, update_tag, update;
     SampleUpdateKind::Observation => abi::NG_SAMPLE_OBSERVATION,
     SampleUpdateKind::Freshness => abi::NG_SAMPLE_FRESHNESS_UPDATE,
+    SampleUpdateKind::SourceGap => abi::NG_SAMPLE_SOURCE_GAP,
 );
 sample_tags!(SourceTimeStatus, source_time_tag, source_time_status;
     SourceTimeStatus::NotObserved => abi::NG_SAMPLE_TIME_NOT_OBSERVED,
@@ -553,8 +555,14 @@ impl NgSampleOrigin {
                 .map_or_else(NgByteSlice::absent, |source| {
                     borrow_bytes(source.as_bytes())
                 }),
-            config_epoch: epoch(value.config_epoch, abi::NG_SAMPLE_ORIGIN_CONFIG),
-            session_epoch: epoch(value.session_epoch, abi::NG_SAMPLE_ORIGIN_SESSION),
+            config_epoch: epoch(
+                value.config_epoch.map(ConfigEpoch::get),
+                abi::NG_SAMPLE_ORIGIN_CONFIG,
+            ),
+            session_epoch: epoch(
+                value.session_epoch.map(SessionEpoch::get),
+                abi::NG_SAMPLE_ORIGIN_SESSION,
+            ),
             source_epoch: epoch(value.source_epoch, abi::NG_SAMPLE_ORIGIN_SOURCE),
             flags,
             reserved: 0,
@@ -586,8 +594,12 @@ impl NgSampleOrigin {
                 Err(NG_STATUS_INVALID_BUFFER)
             }
         };
-        let config_epoch = epoch(self.config_epoch, abi::NG_SAMPLE_ORIGIN_CONFIG)?;
-        let session_epoch = epoch(self.session_epoch, abi::NG_SAMPLE_ORIGIN_SESSION)?;
+        let config_epoch = epoch(self.config_epoch, abi::NG_SAMPLE_ORIGIN_CONFIG)?
+            .map(|n| ConfigEpoch::from_raw(n).ok_or(NG_STATUS_INVALID_BUFFER))
+            .transpose()?;
+        let session_epoch = epoch(self.session_epoch, abi::NG_SAMPLE_ORIGIN_SESSION)?
+            .map(|n| SessionEpoch::from_raw(n).ok_or(NG_STATUS_INVALID_BUFFER))
+            .transpose()?;
         let source_epoch = epoch(self.source_epoch, abi::NG_SAMPLE_ORIGIN_SOURCE)?;
         let source_id = if self.source_id.is_absent() {
             None

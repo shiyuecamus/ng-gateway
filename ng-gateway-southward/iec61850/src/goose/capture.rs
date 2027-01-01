@@ -15,9 +15,12 @@ use ng_gateway_sdk::{
     },
 };
 use ng_proto_iec61850::goose::wire::EthernetHeader;
-use nix::net::if_::if_nametoindex;
 #[cfg(target_os = "linux")]
 use nix::sys::socket::{getsockname, SockaddrStorage};
+use nix::{
+    ifaddrs::getifaddrs,
+    net::if_::{if_nametoindex, InterfaceFlags},
+};
 use pcap::{Active, Capture, Direction, Error as PcapError, Linktype};
 use serde::{Deserialize, Serialize};
 use std::{fmt::Display, os::fd::AsRawFd, sync::Arc, time::Instant as TimeInstant};
@@ -265,10 +268,21 @@ impl NativeCapture {
         interface_index: u32,
         lease: EthernetCaptureLease,
     ) -> DriverResult<Self> {
+        // A down loopback can fail activation before libpcap reports its link
+        // type. Check kernel flags in the leased worker, independent of its name.
+        let loopback = getifaddrs().map_err(capture_error)?.any(|address| {
+            address.interface_name == policy.interface
+                && address.flags.contains(InterfaceFlags::IFF_LOOPBACK)
+        });
         let clock = Clock::new(Reading::now(), policy.max_timestamp_error_us)?;
         if if_nametoindex(policy.interface.as_str()).map_err(capture_error)? != interface_index {
             return Err(DriverError::SessionError(
                 "Ethernet interface changed before capture activation".into(),
+            ));
+        }
+        if loopback {
+            return Err(DriverError::ConfigurationError(
+                "GOOSE capture does not support loopback interfaces".into(),
             ));
         }
         let mut capture = Capture::from_device(policy.interface.as_str())

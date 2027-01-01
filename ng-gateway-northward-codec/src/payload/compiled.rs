@@ -208,12 +208,12 @@ impl CompiledUplinkRoute {
         spec: UplinkRouteSpec<'_>,
         budget: &ByteBudget,
     ) -> NorthwardResult<Self> {
-        let topic = CompiledRoutingTemplate::compile(spec.topic)
+        let topic = CompiledRoutingTemplate::compile(spec.topic, spec.event_kind)
             .map_err(NorthwardError::from)?
-            .fold_app_constants(app_id, app_name, plugin_type, spec.event_kind);
-        let key = CompiledRoutingTemplate::compile(spec.key)
+            .fold_app_constants(app_id, app_name, plugin_type, spec.event_kind)?;
+        let key = CompiledRoutingTemplate::compile(spec.key, spec.event_kind)
             .map_err(NorthwardError::from)?
-            .fold_app_constants(app_id, app_name, plugin_type, spec.event_kind);
+            .fold_app_constants(app_id, app_name, plugin_type, spec.event_kind)?;
 
         let estimated_bytes = topic
             .retained_bytes()

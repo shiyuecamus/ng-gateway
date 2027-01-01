@@ -3,16 +3,14 @@
 use super::service::EngineeringService;
 use crate::{
     collector::NGCollector,
-    configuration::{
-        ChannelOperationGates, ConfigurationCoordinator, ConfigurationCoordinatorParams,
-    },
+    configuration::{ConfigurationCoordinator, ConfigurationCoordinatorParams},
     southward::{bus::SouthwardDataBus, loader::SouthwardRegistration, NGSouthwardManager},
 };
 use dashmap::DashMap;
 use ng_driver_iec61850::{converter::Iec61850Converter, dispatch::IecConnector};
 use ng_gateway_common::metrics::NGMetricsHub;
 use ng_gateway_domain::{
-    domain::control::ControlCapacity,
+    domain::{commissioning::limits::CommissioningSettings, control::ControlCapacity},
     error::NGError,
     settings::{Collector, ControlSettings, EngineeringSettings, Southward},
 };
@@ -303,14 +301,12 @@ impl Fixture {
             restoration: repository.channel_restoration(),
             writer: repository.configuration_writer(),
             publication_store: repository.publication_writer(),
-            commissioning: repository.commissioning_store(Arc::new(
-                ng_gateway_domain::domain::commissioning::limits::CommissioningSettings::default(),
-            )),
+            commissioning: repository
+                .commissioning_store(Arc::new(CommissioningSettings::default())),
             runtime,
             collector,
             capabilities: None,
             bus: Arc::new(SouthwardDataBus::default()),
-            gates: Arc::new(ChannelOperationGates::default()),
             settings,
             engineering: Some(engineering),
             publication_limits: (&EngineeringSettings::default()).into(),

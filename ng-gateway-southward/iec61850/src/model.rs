@@ -6,7 +6,10 @@ use crate::config::{
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::goose::configuration::{GooseConfig, PointConfig};
-use ng_gateway_models::value::data_type::DataType;
+use ng_gateway_models::{
+    sample::FeedbackBasis,
+    value::{data_type::DataType, range::NumericBound},
+};
 use ng_gateway_sdk::{
     southward::{
         model::ConnectionPolicy,
@@ -234,8 +237,8 @@ pub(crate) struct Point {
     pub kind: DataPointType,
     pub data_type: DataType,
     pub unit: Option<String>,
-    pub min_value: Option<f64>,
-    pub max_value: Option<f64>,
+    pub min_value: Option<NumericBound>,
+    pub max_value: Option<NumericBound>,
     pub transform: Transform,
     pub config: ReadPointConfig,
     /// Sole physical parameter target for this logical signal. Never inferred from the reader.
@@ -244,6 +247,13 @@ pub(crate) struct Point {
     pub source_id: Arc<str>,
 }
 impl RuntimePoint for Point {
+    fn feedback_basis(&self) -> Option<FeedbackBasis> {
+        self.config
+            .quality_path
+            .as_ref()
+            .map(|_| FeedbackBasis::SourceGood)
+    }
+
     fn retained_backing_bytes(&self) -> Option<usize> {
         let base = self
             .name
@@ -307,10 +317,10 @@ impl RuntimePoint for Point {
     fn unit(&self) -> Option<&str> {
         self.unit.as_deref()
     }
-    fn min_value(&self) -> Option<f64> {
+    fn min_value(&self) -> Option<NumericBound> {
         self.min_value
     }
-    fn max_value(&self) -> Option<f64> {
+    fn max_value(&self) -> Option<NumericBound> {
         self.max_value
     }
     fn transform(&self) -> &Transform {
@@ -328,8 +338,8 @@ pub(crate) struct ParameterPoint {
     pub kind: DataPointType,
     pub data_type: DataType,
     pub unit: Option<String>,
-    pub min_value: Option<f64>,
-    pub max_value: Option<f64>,
+    pub min_value: Option<NumericBound>,
+    pub max_value: Option<NumericBound>,
     pub transform: Transform,
     pub config: ParameterWritePointConfig,
     pub root: RootReference,
@@ -370,10 +380,10 @@ impl RuntimePoint for ParameterPoint {
     fn unit(&self) -> Option<&str> {
         self.unit.as_deref()
     }
-    fn min_value(&self) -> Option<f64> {
+    fn min_value(&self) -> Option<NumericBound> {
         self.min_value
     }
-    fn max_value(&self) -> Option<f64> {
+    fn max_value(&self) -> Option<NumericBound> {
         self.max_value
     }
     fn transform(&self) -> &Transform {
@@ -391,8 +401,8 @@ pub(crate) struct ControlPoint {
     pub kind: DataPointType,
     pub data_type: DataType,
     pub unit: Option<String>,
-    pub min_value: Option<f64>,
-    pub max_value: Option<f64>,
+    pub min_value: Option<NumericBound>,
+    pub max_value: Option<NumericBound>,
     pub transform: Transform,
     pub config: ControlPointConfig,
     pub object: ControlObject,
@@ -433,10 +443,10 @@ impl RuntimePoint for ControlPoint {
     fn unit(&self) -> Option<&str> {
         self.unit.as_deref()
     }
-    fn min_value(&self) -> Option<f64> {
+    fn min_value(&self) -> Option<NumericBound> {
         self.min_value
     }
-    fn max_value(&self) -> Option<f64> {
+    fn max_value(&self) -> Option<NumericBound> {
         self.max_value
     }
     fn transform(&self) -> &Transform {
@@ -498,13 +508,20 @@ pub(crate) struct GoosePoint {
     pub kind: DataPointType,
     pub data_type: DataType,
     pub unit: Option<String>,
-    pub min_value: Option<f64>,
-    pub max_value: Option<f64>,
+    pub min_value: Option<NumericBound>,
+    pub max_value: Option<NumericBound>,
     pub transform: Transform,
     pub config: PointConfig,
 }
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl RuntimePoint for GoosePoint {
+    fn feedback_basis(&self) -> Option<FeedbackBasis> {
+        self.config
+            .quality
+            .as_ref()
+            .map(|_| FeedbackBasis::SourceGood)
+    }
+
     fn retained_backing_bytes(&self) -> Option<usize> {
         let base = self
             .name
@@ -546,10 +563,10 @@ impl RuntimePoint for GoosePoint {
     fn unit(&self) -> Option<&str> {
         self.unit.as_deref()
     }
-    fn min_value(&self) -> Option<f64> {
+    fn min_value(&self) -> Option<NumericBound> {
         self.min_value
     }
-    fn max_value(&self) -> Option<f64> {
+    fn max_value(&self) -> Option<NumericBound> {
         self.max_value
     }
     fn transform(&self) -> &Transform {

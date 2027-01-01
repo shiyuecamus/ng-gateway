@@ -1,7 +1,7 @@
 //! Typed gateway configuration; all wire facts are owned by ng-proto-cjt188.
 
 use crate::bus::Config;
-use ng_gateway_models::value::data_type::DataType;
+use ng_gateway_models::value::{data_type::DataType, range::NumericBound};
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     southward::{
@@ -11,10 +11,7 @@ use ng_gateway_sdk::{
     },
     transform::Transform,
 };
-use ng_proto_cjt188::{
-    error::Error as ErrorError,
-    identity::{Address, MeterType, Profile},
-};
+use ng_proto_cjt188::identity::{Address, MeterType, Profile};
 use serde::{Deserialize, Serialize};
 use serde_repr::{Deserialize_repr, Serialize_repr};
 use std::time::Duration;
@@ -261,8 +258,7 @@ impl RuntimeChannel for Cjt188Channel {
 
 // --- Device ---
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct Cjt188Device {
     pub id: i32,
     pub channel_id: i32,
@@ -273,24 +269,12 @@ pub struct Cjt188Device {
     ///
     /// This value is encoded into each request frame and can also be used
     /// to interpret certain payload units.
-    #[serde(with = "meter_type_serde")]
     pub meter_type: MeterType,
     /// CJ/T 188 address field (A0..A6).
     ///
     /// Format: **14 decimal digits** string representing `A6..A0` bytes (high address first, user-friendly).
     /// The protocol wire format is still `A0..A6` (low byte first) as required by the standard.
-    pub address: String,
-}
-
-impl Cjt188Device {
-    /// Parse and validate a native unicast BCD address before any request is sent.
-    pub fn address_struct(&self) -> DriverResult<Address> {
-        let address: Address = self
-            .address
-            .parse()
-            .map_err(|error: ErrorError| DriverError::ConfigurationError(error.to_string()))?;
-        Ok(address)
-    }
+    pub address: Address,
 }
 
 impl RuntimeDevice for Cjt188Device {
@@ -328,8 +312,8 @@ pub struct Cjt188Point {
     pub data_type: DataType,
     pub access_mode: AccessMode,
     pub unit: Option<String>,
-    pub min_value: Option<f64>,
-    pub max_value: Option<f64>,
+    pub min_value: Option<NumericBound>,
+    pub max_value: Option<NumericBound>,
     #[serde(default)]
     pub transform: Transform,
 
@@ -394,27 +378,15 @@ impl RuntimePoint for Cjt188Point {
         self.unit.as_deref()
     }
 
-    fn min_value(&self) -> Option<f64> {
+    fn min_value(&self) -> Option<NumericBound> {
         self.min_value
     }
 
-    fn max_value(&self) -> Option<f64> {
+    fn max_value(&self) -> Option<NumericBound> {
         self.max_value
     }
 
     fn transform(&self) -> &Transform {
         &self.transform
-    }
-}
-
-/// Serde is a gateway adapter concern; it does not enter the native protocol crate.
-mod meter_type_serde {
-    use ng_proto_cjt188::identity::MeterType;
-    use serde::{de::Error as DeserializeError, Deserialize, Deserializer, Serializer};
-    pub fn serialize<S: Serializer>(value: &MeterType, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_u8(u8::from(*value))
-    }
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<MeterType, D::Error> {
-        MeterType::try_from(u8::deserialize(deserializer)?).map_err(DeserializeError::custom)
     }
 }

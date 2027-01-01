@@ -8,6 +8,7 @@ mod extension;
 
 use super::{
     bus::SouthwardDataBus,
+    index::DeviceActions,
     ingress::{capacity::ChannelRetainedBudget, ChannelSampleIngress},
     loader::SouthwardRegistration,
     material_quota::{MaterialQuotaOwner, MaterialWork},
@@ -32,7 +33,7 @@ use crate::{
     lifecycle::StartPolicy,
     native_operation::{ComponentBackend, OperationScope},
 };
-use ng_gateway_models::value::{data_type::DataType, NGValue};
+use ng_gateway_models::value::{range::TypedRange, NGValue};
 use tokio::{
     sync::watch,
     time::{self, Instant as TimeInstant},
@@ -43,6 +44,7 @@ use chrono::Utc;
 use dashmap::{mapref::entry::Entry, DashMap};
 use ng_gateway_common::metrics::southward::devices::PreparedDeviceMetrics;
 use ng_gateway_domain::{
+    domain::control::feedback::Requirement,
     error::{engineering::EngineeringError, material::MaterialError, NGError, NGResult},
     ports::topology::{ChannelInput, ChannelTopologyInput},
 };
@@ -81,7 +83,7 @@ use std::{
     collections::HashSet,
     env,
     io::{Error as IoError, ErrorKind as StdErrorKind},
-    str as std_str,
+    iter, str as std_str,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -161,7 +163,7 @@ impl Drop for CandidateReservation {
 struct ValidatedDeviceConfiguration {
     device: Arc<dyn RuntimeDevice>,
     points: Vec<Arc<dyn RuntimePoint>>,
-    actions: Vec<Arc<dyn RuntimeAction>>,
+    actions: DeviceActions,
 }
 
 /// Purely converted configuration. No driver has been created or connected.
@@ -175,6 +177,36 @@ pub(crate) struct ValidatedChannelConfiguration {
 }
 
 impl ValidatedChannelConfiguration {
+    /// Reject unsatisfiable conditions before publishing the new topology.
+    pub(crate) fn verify_feedback(&self, requirements: &[Requirement]) -> NGResult<()> {
+        if requirements.is_empty() {
+            return Ok(());
+        }
+        let mut matched = 0;
+        for device in &self.devices {
+            for point in &device.points {
+                let Ok(index) =
+                    requirements.binary_search_by_key(&point.id(), |item| i32::from(item.point_id))
+                else {
+                    continue;
+                };
+                if device.device.status() != Status::Enabled
+                    || !point.readable()
+                    || point.feedback_basis() != Some(requirements[index].basis)
+                {
+                    return Err(invalid(
+                        "feedback source cannot provide the selected quality proof",
+                    ));
+                }
+                matched += 1;
+            }
+        }
+        if matched != requirements.len() {
+            return Err(invalid("feedback source missing after native conversion"));
+        }
+        Ok(())
+    }
+
     /// Attach only resources whose immutable policy exactly matches the converted topology.
     pub(crate) fn attach_materials(
         &mut self,
@@ -410,15 +442,12 @@ impl NGSouthwardManager {
                         "point converter changed its declared type or access mode",
                     ));
                 }
-                if matches!(
+                TypedRange::new(
                     runtime_point.logical_data_type(),
-                    DataType::Int64 | DataType::UInt64 | DataType::Int128
-                ) && (runtime_point.min_value().is_some() || runtime_point.max_value().is_some())
-                {
-                    return Err(invalid(
-                        "Wide integer points cannot use floating-point min/max bounds",
-                    ));
-                }
+                    runtime_point.min_value(),
+                    runtime_point.max_value(),
+                )
+                .map_err(|cause| invalid(&format!("invalid logical point range: {cause}")))?;
                 if !point_keys.insert(runtime_point.key().to_string()) {
                     return Err(invalid("duplicate point key in device"));
                 }
@@ -455,34 +484,72 @@ impl NGSouthwardManager {
                     return Err(invalid("action converter changed its binding"));
                 }
                 for parameter in runtime_action.input_parameters() {
-                    if matches!(
-                        parameter.logical_data_type(),
-                        DataType::Int64 | DataType::UInt64 | DataType::Int128
-                    ) && (parameter.min_value().is_some() || parameter.max_value().is_some())
-                    {
-                        return Err(invalid("Wide integer action parameters cannot use floating-point min/max bounds"));
-                    }
-                    if matches!(
-                        parameter.logical_data_type(),
-                        DataType::Int64 | DataType::UInt64 | DataType::Int128
-                    ) && parameter.default_value().is_some_and(|value| {
-                        NGValue::try_from_json_scalar(parameter.logical_data_type(), value)
-                            .is_none()
-                    }) {
-                        return Err(invalid(
-                            "Wide integer action defaults require canonical decimal strings",
-                        ));
+                    let logical = parameter.logical_data_type();
+                    let range =
+                        TypedRange::new(logical, parameter.min_value(), parameter.max_value())
+                            .map_err(|cause| {
+                                invalid(&format!("invalid action parameter range: {cause}"))
+                            })?;
+                    if let Some(raw) = parameter.default_value() {
+                        let value =
+                            NGValue::try_from_json_scalar(logical, raw).ok_or_else(|| {
+                                invalid("action default does not match its declared logical type")
+                            })?;
+                        range
+                            .check(&value)
+                            .map_err(|_| invalid("action default outside configured range"))?;
                     }
                 }
                 runtime_actions.try_push_with(|| runtime_action)?;
             }
             let points = runtime_points.transfer(&indexes)?;
-            let actions = runtime_actions.transfer(&indexes)?;
+            let actions = DeviceActions::new(runtime_actions.transfer(&indexes)?, original)?;
             devices.try_push_with(|| ValidatedDeviceConfiguration {
                 device: runtime_device,
                 points,
                 actions,
             })?;
+        }
+        if let ComponentBackend::Native(installed) = factory.backend() {
+            let total = devices
+                .iter()
+                .try_fold(1_usize, |size, device| {
+                    size.checked_add(1)?
+                        .checked_add(device.points.len())?
+                        .checked_add(device.actions.entries.len())
+                })
+                .ok_or(NGError::DataAdmission)?;
+            let models = devices.iter().flat_map(|item| {
+                let device = iter::once_with(|| {
+                    item.device
+                        .downcast_ref::<NativeDevice>()
+                        .map(|value| &*value.model.raw)
+                        .ok_or(FactoryError::InvalidOutput)
+                });
+                let points = item.points.iter().map(|point| {
+                    point
+                        .downcast_ref::<NativePoint>()
+                        .map(|value| &*value.model.raw)
+                        .ok_or(FactoryError::InvalidOutput)
+                });
+                let actions = item.actions.entries.iter().map(|action| {
+                    action
+                        .downcast_ref::<NativeAction>()
+                        .map(|value| &*value.model.raw)
+                        .ok_or(FactoryError::InvalidOutput)
+                });
+                device.chain(points).chain(actions)
+            });
+            let channel = iter::once(Ok(&**runtime_channel.raw()?));
+            installed
+                .factory
+                .validate_driver_models(total, channel.chain(models))
+                .map_err(|error| match error {
+                    FactoryError::Status(abi::NG_STATUS_CONFIGURATION) => {
+                        invalid("the driver rejected inconsistent device, point or action bindings")
+                    }
+                    other => factory_error(other),
+                })?;
         }
         Ok(ValidatedChannelConfiguration {
             registration,
@@ -670,8 +737,14 @@ impl NGSouthwardManager {
             validated.devices.iter().map(|device| device.device.id()),
             self.runtime.pending_ingress.host().clone(),
         )?;
-        let empty_state =
-            PreparedEmptyVersion::try_new(&self.runtime.retained_memory, validated.devices.len())?;
+        let points = validated
+            .devices
+            .iter()
+            .try_fold(0usize, |count, device| {
+                count.checked_add(device.points.len())
+            })
+            .ok_or_else(|| invalid("channel point count overflow"))?;
+        let empty_state = PreparedEmptyVersion::try_new(&self.runtime.retained_memory, points)?;
         let ingress = ChannelSampleIngress::new(
             &self.runtime,
             Arc::clone(bus),
@@ -830,6 +903,7 @@ impl NGSouthwardManager {
         };
         let now = Utc::now();
         let instance = ChannelInstance {
+            confirmation: None,
             configuration_revision: desired_revision,
             ingress,
             collection_planner: Arc::new(ChannelCollectionPlanner::new()),
@@ -995,7 +1069,7 @@ impl NGSouthwardManager {
                                 device: Arc::clone(&device.config),
                                 added: Vec::new(),
                                 updated: Vec::new(),
-                                removed: actions.iter().cloned().collect(),
+                                removed: actions.entries.to_vec(),
                             });
                 }
                 removed.push(device.config);
@@ -1339,7 +1413,7 @@ impl NGSouthwardManager {
                         device: Arc::clone(&old.config),
                         added: Vec::new(),
                         updated: Vec::new(),
-                        removed: actions.iter().cloned().collect(),
+                        removed: actions.entries.to_vec(),
                     });
                 }
                 removed_devices.push(old.config);
@@ -1409,12 +1483,12 @@ impl NGSouthwardManager {
                 });
                 additions.push(RuntimeDelta::ActionsChanged {
                     device: Arc::clone(&device.device),
-                    added: device.actions.clone(),
+                    added: device.actions.entries.to_vec(),
                     updated: Vec::new(),
                     removed: Vec::new(),
                 });
                 self.runtime.index.set_device_points(id, device.points);
-                self.runtime.index.set_device_actions(id, device.actions);
+                self.runtime.index.device_actions.insert(id, device.actions);
                 added_devices.push(device.device);
             }
             prepared

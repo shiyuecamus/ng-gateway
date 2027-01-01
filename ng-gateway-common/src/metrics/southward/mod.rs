@@ -941,8 +941,13 @@ impl SouthwardMetricsHub {
     /// - This prevents "zombie" Prometheus series when channels are removed at runtime.
     /// - Removal is best-effort: failures are logged and ignored.
     pub(crate) fn unregister_channel(&self, channel_id: i32, driver: &str) {
-        self.channels
-            .remove(&(channel_id, Arc::<str>::from(driver)));
+        // Registration takes the same shard. Do not expose a vacant key
+        // while the previous label set can still retire a replacement.
+        let Entry::Occupied(registration) =
+            self.channels.entry((channel_id, Arc::<str>::from(driver)))
+        else {
+            return;
+        };
 
         let channel_id_s = channel_id.to_string();
         let base = [channel_id_s.as_str(), driver];
@@ -1009,8 +1014,8 @@ impl SouthwardMetricsHub {
             }
         }
 
-        // (channel_id, driver, result)
-        for result in ["success", "failed", "timeout", "dropped"] {
+        // Mirror the finite outcomes actually created by register_channel.
+        for result in ["success", "failed"] {
             let labels = [base[0], base[1], result];
             if let Err(e) = self.channel_io_total.remove_label_values(&labels) {
                 warn!(
@@ -1022,12 +1027,9 @@ impl SouthwardMetricsHub {
                     "Failed to remove labeled series"
                 );
             }
-            if let Err(e) = self
-                .channel_report_publish_total
-                .remove_label_values(&labels)
-            {
+            if let Err(e) = self.channel_io_latency_seconds.remove_label_values(&labels) {
                 warn!(
-                    metric_name = "southward_report_publish_total",
+                    metric_name = "southward_io_latency_seconds",
                     channel_id,
                     driver,
                     result,
@@ -1035,6 +1037,9 @@ impl SouthwardMetricsHub {
                     "Failed to remove labeled series"
                 );
             }
+        }
+        for result in ["success", "failed", "timeout"] {
+            let labels = [base[0], base[1], result];
             if let Err(e) = self
                 .channel_collect_cycle_seconds
                 .remove_label_values(&labels)
@@ -1058,9 +1063,15 @@ impl SouthwardMetricsHub {
                     "Failed to remove labeled series"
                 );
             }
-            if let Err(e) = self.channel_io_latency_seconds.remove_label_values(&labels) {
+        }
+        for result in ["success", "failed", "dropped"] {
+            let labels = [base[0], base[1], result];
+            if let Err(e) = self
+                .channel_report_publish_total
+                .remove_label_values(&labels)
+            {
                 warn!(
-                    metric_name = "southward_io_latency_seconds",
+                    metric_name = "southward_report_publish_total",
                     channel_id,
                     driver,
                     result,
@@ -1069,6 +1080,7 @@ impl SouthwardMetricsHub {
                 );
             }
         }
+        registration.remove();
     }
 }
 

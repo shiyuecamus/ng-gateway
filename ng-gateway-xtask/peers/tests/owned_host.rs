@@ -42,8 +42,11 @@ fn inspection_never_creates_or_follows_a_replaced_database() -> AnyhowResult<()>
     let file = root.join("data/ng-gateway.db");
     let original = root.join("original");
     let db = Connection::open(&file)?;
-    db.execute_batch(r#"CREATE TABLE point(id INTEGER PRIMARY KEY,unit TEXT,min_value REAL,max_value REAL,driver_config TEXT);
-        INSERT INTO point VALUES(7,'kPa',-13.25,1024.5,'{"address":11}');"#)?;
+    // The independent fixture encodes -13.25 and 1024.5 as IEEE-754 bits.
+    db.execute_batch(r#"CREATE TABLE point(id INTEGER PRIMARY KEY,unit TEXT,min_value TEXT,max_value TEXT,driver_config TEXT);
+        INSERT INTO point VALUES(7,'kPa','f:c02a800000000000','f:4090020000000000','{"address":11}');
+        INSERT INTO point VALUES(8,'kPa','-13.25','1024.5','{"address":11}');
+        INSERT INTO point VALUES(9,'kPa','i:-9007199254740993','i:9007199254740993','{"address":11}');"#)?;
     db.close().map_err(|(_, e)| e)?;
     let before = fs::read(&file)?;
     let meta = file.metadata()?;
@@ -57,6 +60,16 @@ fn inspection_never_creates_or_follows_a_replaced_database() -> AnyhowResult<()>
     assert_eq!(
         serde_json::from_slice::<Value>(&first.stdout)?,
         json!({"unit":"kPa","min_value":-13.25,"max_value":1024.5,"driver_config":{"address":11}})
+    );
+    let mut another = input.clone();
+    another["point"] = json!(8);
+    assert!(!request(root, "inspect-point", &another)?.status.success());
+    another["point"] = json!(9);
+    let wide = request(root, "inspect-point", &another)?;
+    assert!(wide.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&wide.stdout)?,
+        json!({"unit":"kPa","min_value":"-9007199254740993","max_value":"9007199254740993","driver_config":{"address":11}})
     );
     assert_eq!(fs::read(&file)?, before);
     fs::rename(&file, &original)?;

@@ -2,16 +2,31 @@
 
 pub mod access;
 pub mod feedback;
+pub mod intent;
+pub mod target;
 
-use crate::authentication::ControlRegistrationSession;
+use self::{
+    intent::OriginalIntent,
+    target::{RegisteredTarget, Resolution},
+};
+use crate::{authentication::ControlRegistrationSession, settings::BrokerLimits};
 use chrono::{DateTime, Utc};
-use ng_gateway_models::control::{
-    binding::{ControlBinding, PhysicalAuthorityId},
-    phase::ControlSendPhase,
-    state::ControlOperationState,
+use ng_gateway_models::{
+    broker::BrokerRecord,
+    control::{
+        binding::{ControlBinding, PhysicalAuthorityId},
+        phase::ControlSendPhase,
+        state::ControlOperationState,
+    },
+    identity::{
+        AppId, AppRevision, AuthorityRevision, BindingRevision, BusinessKey, ChannelId,
+        CompletionFingerprint, ConfigurationRevision, DeviceId, IntentFingerprint, OperationId,
+        RouteConfigurationFingerprint,
+    },
 };
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
+use std::sync::Arc;
 use uuid::Uuid;
 
 /// Explicit host limits; the repository supplies no service defaults.
@@ -27,21 +42,49 @@ pub struct ControlCapacity {
     pub max_binding_bytes: u64,
 }
 
+/// The live app contributes its own identity and policy. The broker cannot
+/// select the caller, revision or retention limits by changing the payload.
+#[derive(Clone, Debug)]
+pub struct BrokerDelivery {
+    pub app: AppId,
+    pub revision: AppRevision,
+    pub record: BrokerRecord,
+    pub issued_at: Option<DateTime<Utc>>,
+    pub limits: BrokerLimits,
+}
+
+impl BrokerDelivery {
+    /// Only a previously registered intent may be recovered beyond this window.
+    pub fn timely(&self, now: DateTime<Utc>) -> bool {
+        self.issued_at.is_some_and(|issued| {
+            let delta = i128::from(now.timestamp_millis()) - i128::from(issued.timestamp_millis());
+            (-i128::from(self.limits.future_skew_ms)..=i128::from(self.limits.maximum_age_ms))
+                .contains(&delta)
+        })
+    }
+
+    /// Original broker strings and the shared allocation travel with their operation.
+    pub fn backing(&self) -> usize {
+        size_of::<Self>() + 2 * size_of::<usize>() + self.record.position.backing()
+    }
+}
+
 /// Authenticated, resolved input. Only client identity fields determine idempotency.
 #[derive(Debug, Clone)]
 pub struct ControlRegistration {
+    pub broker: Option<Arc<BrokerDelivery>>,
     pub session: Option<ControlRegistrationSession>,
-    pub operation_id: Uuid,
+    pub operation_id: OperationId,
     pub principal: String,
     pub scope: String,
-    pub idempotency_key: String,
-    pub client_request: Value,
-    pub target_snapshot: Value,
-    pub channel_id: i32,
-    pub device_id: i32,
-    pub authority_binding_revision: u64,
+    pub idempotency_key: BusinessKey,
+    pub client_request: OriginalIntent,
+    pub target_snapshot: Arc<Resolution>,
+    pub channel_id: ChannelId,
+    pub device_id: DeviceId,
+    pub authority_binding_revision: BindingRevision,
     pub binding: ControlBinding,
-    pub configuration_revision: u64,
+    pub configuration_revision: ConfigurationRevision,
     pub deadline: DateTime<Utc>,
 }
 
@@ -70,10 +113,6 @@ pub enum ControlReconciliation {
         reason: String,
         evidence: Value,
     },
-    VerifiedRetainedOutcome {
-        reason: String,
-        evidence: Value,
-    },
     VerifiedReleaseResponse {
         state: ControlOperationState,
         reason: String,
@@ -90,24 +129,22 @@ pub enum ControlReconciliation {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ControlOperation {
-    pub operation_id: Uuid,
+    pub operation_id: OperationId,
     pub principal: String,
     pub scope: String,
-    pub idempotency_key: String,
-    pub client_request: Value,
-    pub fingerprint: String,
+    pub idempotency_key: BusinessKey,
+    pub client_request: OriginalIntent,
+    pub fingerprint: IntentFingerprint,
     /// Set once after the owned driver invocation produces its final report.
-    pub completion_fingerprint: Option<String>,
+    pub completion_fingerprint: Option<CompletionFingerprint>,
     /// Immutable operator request; confirmation remains a separate protocol event.
     pub cancellation: Option<ControlCancellation>,
-    pub target_snapshot: Value,
-    pub channel_id: i32,
-    pub device_id: i32,
-    #[serde(serialize_with = "decimal_revision")]
-    pub authority_binding_revision: u64,
+    pub target_snapshot: RegisteredTarget,
+    pub channel_id: ChannelId,
+    pub device_id: DeviceId,
+    pub authority_binding_revision: BindingRevision,
     pub binding: ControlBinding,
-    #[serde(serialize_with = "decimal_revision")]
-    pub configuration_revision: u64,
+    pub configuration_revision: ConfigurationRevision,
     pub deadline: DateTime<Utc>,
     pub state: ControlOperationState,
     pub phase: Option<ControlSendPhase>,
@@ -116,6 +153,39 @@ pub struct ControlOperation {
     pub event_count: u64,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// Scalar projection of a committed operation. The immutable resolution,
+/// client intent and physical claim graph remain with their original owners.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OperationStage {
+    pub cancellation_requested: bool,
+    pub operation_id: OperationId,
+    pub state: ControlOperationState,
+    pub phase: Option<ControlSendPhase>,
+    pub phase_mask: u8,
+    pub event_count: u64,
+    pub completion_fingerprint: Option<CompletionFingerprint>,
+    pub requires_release: bool,
+    pub requires_termination: bool,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl From<&ControlOperation> for OperationStage {
+    fn from(value: &ControlOperation) -> Self {
+        Self {
+            operation_id: value.operation_id,
+            cancellation_requested: value.cancellation.is_some(),
+            state: value.state,
+            phase: value.phase,
+            phase_mask: value.phase_mask,
+            event_count: value.event_count,
+            completion_fingerprint: value.completion_fingerprint,
+            requires_release: value.binding.requires_release,
+            requires_termination: value.binding.requires_termination,
+            updated_at: value.updated_at,
+        }
+    }
 }
 
 /// One authenticated cancellation is retained with its original operation and audit.
@@ -127,7 +197,7 @@ pub struct ControlCancellation {
     /// Stable authenticated original operator identity.
     pub principal: String,
     /// Business deduplication is independent from the original execution key.
-    pub idempotency_key: String,
+    pub idempotency_key: BusinessKey,
     /// Exact operator reason; it is not protocol confirmation.
     pub reason: String,
     /// Accepted intent time, bounded by the original absolute send deadline.
@@ -147,25 +217,15 @@ fn decimal_revision<S: Serializer>(value: &u64, serializer: S) -> Result<S::Ok, 
     DecimalRevision(value).serialize(serializer)
 }
 
-fn optional_decimal_revision<S: Serializer>(
-    value: &Option<u64>,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    match value {
-        Some(value) => serializer.serialize_some(&DecimalRevision(value)),
-        None => serializer.serialize_none(),
-    }
-}
-
 /// Append-only state/phase evidence. The original Indeterminate event remains after resolution.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ControlOperationEvent {
-    pub operation_id: Uuid,
+    pub operation_id: OperationId,
     #[serde(serialize_with = "decimal_revision")]
     pub sequence: u64,
     /// Non-null only for the single state-preserving driver completion evidence event.
-    pub completion_fingerprint: Option<String>,
+    pub completion_fingerprint: Option<CompletionFingerprint>,
     /// Present only on the single authenticated cancellation-intent event.
     pub cancellation: Option<ControlCancellation>,
     pub previous_state: Option<ControlOperationState>,
@@ -175,6 +235,12 @@ pub struct ControlOperationEvent {
     pub reason: String,
     pub evidence: Option<Value>,
     pub recorded_at: DateTime<Utc>,
+}
+
+impl ControlOperationEvent {
+    /// Exact retained reason used to budget the independently fingerprinted completion.
+    pub const COMPLETION_REASON: &'static str =
+        "Owned driver invocation completed; evidence does not alter the durable outcome";
 }
 
 /// Verification is explicit evidence, never inferred from a name or IP address.
@@ -192,8 +258,7 @@ pub struct ControlAuthority {
     pub authority_id: PhysicalAuthorityId,
     pub label: String,
     pub state: ControlVerificationState,
-    #[serde(serialize_with = "decimal_revision")]
-    pub revision: u64,
+    pub revision: AuthorityRevision,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -202,9 +267,9 @@ pub struct ControlAuthority {
 #[derive(Debug, Clone)]
 pub struct ControlRouteProposal {
     pub authority_id: PhysicalAuthorityId,
-    pub channel_id: i32,
-    pub device_id: i32,
-    pub expected_revision: Option<u64>,
+    pub channel_id: ChannelId,
+    pub device_id: DeviceId,
+    pub expected_revision: Option<BindingRevision>,
     pub route_snapshot: Value,
 }
 
@@ -221,15 +286,13 @@ pub struct ControlVerification {
 #[serde(rename_all = "camelCase")]
 pub struct ControlRouteBinding {
     pub authority_id: PhysicalAuthorityId,
-    pub channel_id: i32,
-    pub device_id: i32,
-    #[serde(serialize_with = "decimal_revision")]
-    pub revision: u64,
-    #[serde(serialize_with = "optional_decimal_revision")]
-    pub authority_revision: Option<u64>,
+    pub channel_id: ChannelId,
+    pub device_id: DeviceId,
+    pub revision: BindingRevision,
+    pub authority_revision: Option<AuthorityRevision>,
     pub state: ControlVerificationState,
     pub route_snapshot: Value,
-    pub configuration_fingerprint: String,
+    pub configuration_fingerprint: RouteConfigurationFingerprint,
     pub verified_by: Option<String>,
     pub verified_at: Option<DateTime<Utc>>,
     pub verification_evidence: Option<Value>,
@@ -243,7 +306,7 @@ pub struct ControlAuthorityEvent {
     #[serde(serialize_with = "decimal_revision")]
     pub id: u64,
     pub authority_id: PhysicalAuthorityId,
-    pub device_id: Option<i32>,
+    pub device_id: Option<DeviceId>,
     pub kind: String,
     pub principal: String,
     pub reason: String,

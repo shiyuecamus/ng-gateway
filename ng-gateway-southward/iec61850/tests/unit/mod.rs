@@ -1,5 +1,5 @@
 use crate::{
-    association::{self, Link, RequestDeadlines, WriteStep},
+    association::{self, Link, Purpose, RequestDeadlines, WriteStep},
     config::{
         config_error, ChannelConfig, ControlPointConfig, Limits, MmsConfig, MmsReference,
         ParameterWritePointConfig, PathStep, PointConfig, ReadPointConfig, ReportKind,
@@ -8,7 +8,7 @@ use crate::{
     connector::MmsConnector,
     converter::Iec61850Converter,
     gi_owner::GiOwner,
-    handle::{ControlJob, Live, MmsCatalog, MmsHandle},
+    handle::{unconfirmed, ControlJob, Live, MmsCatalog, MmsHandle},
     mapping::{self, Mapping, MemberType, ScalarCodec},
     metadata,
     model::{ControlPoint, Device, MmsChannel, Point},
@@ -29,7 +29,7 @@ use mpsc::Receiver;
 use ng_gateway_models::{
     collection::{CollectionPlanCacheKey, SessionCapabilities},
     control::{binding::PhysicalAuthorityId, phase::ControlSendPhase},
-    generation::{ActivationGeneration, SessionGeneration},
+    generation::{ActivationGeneration, ConfigEpoch, SessionEpoch, SessionGeneration},
     sample::{Freshness, PointSample, QualityValidity, SampleUpdateKind},
     value::{binary::BinaryValue, data_type::DataType, NGValue},
 };
@@ -38,8 +38,8 @@ use ng_gateway_sdk::{
     allocation::Shared,
     collection::{plan::CollectionPlan, CollectionContext, CollectionIdentity, CollectionOutcome},
     control::{
-        ControlBindingRequest, ControlContext, ControlIdentity, ControlOutcome, ControlProgress,
-        ControlTarget, ProtocolCompletion,
+        self as sdk_control, ControlBindingRequest, ControlContext, ControlIdentity,
+        ControlOutcome, ControlProgress, ControlTarget, ProtocolCompletion,
     },
     error::{DriverError, DriverResult},
     ingress::{
@@ -129,8 +129,8 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const GENERATION: IngressGeneration = IngressGeneration {
-    config_epoch: 7,
-    session_epoch: 9,
+    config_epoch: ConfigEpoch::from_raw(7).expect("nonzero test epoch"),
+    session_epoch: SessionEpoch::from_raw(9).expect("nonzero test epoch"),
 };
 
 #[path = "control_peer.rs"]
@@ -139,6 +139,27 @@ mod control_peer_tests;
 mod query_tests;
 #[path = "report_material.rs"]
 mod report_material_tests;
+
+#[test]
+fn unconfirmed_mms_diagnostics_fit_the_escaped_control_budget() -> AnyhowResult<()> {
+    for raw in [
+        "unknown".to_owned(),
+        "\0".repeat(1024),
+        "界🛰\"\\".repeat(1024),
+    ] {
+        let outcome = unconfirmed(format_args!("MMS: {raw}"));
+        let ControlOutcome::SentWithoutConfirmation { reason } = outcome else {
+            return Err(anyhow!("missing confirmation must preserve uncertainty"));
+        };
+        assert!(format!("MMS: {raw}").starts_with(&reason));
+        assert!(reason.starts_with("MMS: "));
+        assert!(serde_json::to_vec(&reason)?.len() <= sdk_control::DIAGNOSTIC_BYTES + 2);
+        if raw == "unknown" {
+            assert_eq!(reason, "MMS: unknown");
+        }
+    }
+    Ok(())
+}
 
 fn closed_control_queue() -> Receiver<ControlJob> {
     let (sender, receiver) = mpsc::channel(1);
@@ -176,10 +197,16 @@ struct CoProgress {
 
 #[async_trait::async_trait]
 impl ControlProgress for CoProgress {
-    async fn validate_completion_evidence(&self, _: Value) -> DriverResult<()> {
-        Err(DriverError::ValidationError(
-            "unexpected audit-budget preflight".into(),
-        ))
+    async fn validate_completion_evidence(&self, bound: Value) -> DriverResult<()> {
+        let size = serde_json::to_vec(&bound)
+            .map_err(|e| DriverError::ValidationError(e.to_string()))?
+            .len();
+        if size > 16 * 1024 - 512 || !bound["driverCompletion"]["evidence"].is_object() {
+            return Err(DriverError::ValidationError(
+                "invalid IEC audit envelope".into(),
+            ));
+        }
+        Ok(())
     }
     async fn record_dispatch(&self, phase: ControlSendPhase) -> DriverResult<()> {
         if self.deny.load(Ordering::Acquire) {
@@ -277,10 +304,16 @@ impl ControlProgress for CoProgress {
 
 #[async_trait::async_trait]
 impl ControlProgress for ParameterProgress {
-    async fn validate_completion_evidence(&self, _: Value) -> DriverResult<()> {
-        Err(DriverError::ValidationError(
-            "unexpected audit-budget preflight".into(),
-        ))
+    async fn validate_completion_evidence(&self, bound: Value) -> DriverResult<()> {
+        let size = serde_json::to_vec(&bound)
+            .map_err(|e| DriverError::ValidationError(e.to_string()))?
+            .len();
+        if size > 16 * 1024 - 512 || !bound["driverCompletion"]["evidence"].is_object() {
+            return Err(DriverError::ValidationError(
+                "invalid IEC audit envelope".into(),
+            ));
+        }
+        Ok(())
     }
     async fn record_dispatch(&self, phase: ControlSendPhase) -> DriverResult<()> {
         if phase != ControlSendPhase::ParameterWrite || self.deny.load(Ordering::Acquire) {
@@ -3548,17 +3581,21 @@ fn parameter_context(
     })?;
     Ok(ControlContext::new(
         ControlIdentity {
-            operation_id: Uuid::from_u128(2),
+            operation_id: Uuid::from_u128(2).try_into().expect("fixture operation"),
             principal: Arc::from("user:lab"),
             scope: Arc::from("iec61850.parameter"),
-            idempotency_key: Arc::from("lab-intent"),
+            idempotency_key: "lab-intent".parse().expect("fixture key"),
         },
         ControlTarget {
-            channel_id: 1,
-            device_id: 2,
+            channel_id: 1i32.try_into().expect("valid fixture channel_id"),
+            device_id: 2i32.try_into().expect("valid fixture device_id"),
             binding,
-            authority_binding_revision: 1,
-            configuration_revision: 1,
+            authority_binding_revision: 1u64
+                .try_into()
+                .expect("valid fixture authority_binding_revision"),
+            configuration_revision: 1u64
+                .try_into()
+                .expect("valid fixture configuration_revision"),
             generation: GENERATION,
         },
         Instant::now() + Duration::from_secs(3),
@@ -3591,17 +3628,21 @@ fn co_context(
     })?;
     Ok(ControlContext::new(
         ControlIdentity {
-            operation_id: Uuid::new_v4(),
+            operation_id: Uuid::new_v4().try_into().expect("fixture operation"),
             principal: Arc::from("user:lab"),
             scope: Arc::from("iec61850.co"),
-            idempotency_key: Arc::from("lab-co-intent"),
+            idempotency_key: "lab-co-intent".parse().expect("fixture key"),
         },
         ControlTarget {
-            channel_id: 1,
-            device_id: 2,
+            channel_id: 1i32.try_into().expect("valid fixture channel_id"),
+            device_id: 2i32.try_into().expect("valid fixture device_id"),
             binding,
-            authority_binding_revision: 1,
-            configuration_revision: 1,
+            authority_binding_revision: 1u64
+                .try_into()
+                .expect("valid fixture authority_binding_revision"),
+            configuration_revision: 1u64
+                .try_into()
+                .expect("valid fixture configuration_revision"),
             generation: GENERATION,
         },
         Instant::now() + timeout,
@@ -4335,7 +4376,7 @@ fn quality_wire_bits_timestamp_fraction_and_absent_source_fields_are_independent
     assert_eq!(marker.update_kind, SampleUpdateKind::Freshness);
     assert_eq!(marker.freshness, Freshness::Stale);
     assert_eq!(marker.value, None);
-    assert_eq!(marker.origin.session_epoch, Some(9));
+    assert_eq!(marker.origin.session_epoch.map(SessionEpoch::get), Some(9));
     Ok(())
 }
 
@@ -4536,7 +4577,7 @@ async fn reference_peer_negotiated_window_holds_two_real_requests() -> AnyhowRes
     let deadline = Instant::now() + Duration::from_secs(5);
     link.establish(
         &config,
-        crate::association::Purpose::Acquisition(CollectionType::Collection),
+        Purpose::Acquisition(CollectionType::Collection),
         deadline,
         &cancel,
     )
@@ -4654,7 +4695,7 @@ async fn reference_peer_cancelled_partial_send_cannot_reuse_its_association() ->
     let deadline = Instant::now() + Duration::from_secs(5);
     link.establish(
         &config,
-        crate::association::Purpose::Acquisition(CollectionType::Collection),
+        Purpose::Acquisition(CollectionType::Collection),
         deadline,
         &cancel,
     )
@@ -4742,7 +4783,7 @@ async fn reference_peer_reader_observes_close_while_writer_is_backpressured() ->
     let deadline = Instant::now() + Duration::from_secs(5);
     link.establish(
         &config,
-        crate::association::Purpose::Acquisition(CollectionType::Collection),
+        Purpose::Acquisition(CollectionType::Collection),
         deadline,
         &cancel,
     )
@@ -5691,14 +5732,14 @@ async fn report_link(port: u16, handle: &MmsHandle) -> AnyhowResult<(Link, Insta
     let mut link = Link::new(
         MeteredStream::new(stream, Arc::new(NoopSouthwardTransportMeter)),
         &handle.channel.config,
-        GENERATION.session_epoch,
+        GENERATION.session_epoch.get(),
         5000,
     )?;
     let cancel = CancellationToken::new();
     let deadline = Instant::now() + Duration::from_secs(5);
     link.establish(
         &handle.channel.config,
-        crate::association::Purpose::Acquisition(handle.channel.collection_type),
+        Purpose::Acquisition(handle.channel.collection_type),
         deadline,
         &cancel,
     )
@@ -8063,7 +8104,10 @@ async fn reference_peer_association_discovery_types_poll_aliases_and_join() -> A
     assert!(explicit.source_time.is_some());
     assert_eq!(implicit.source_quality.validity, QualityValidity::Unknown);
     assert_eq!(implicit.source_time, None);
-    assert_eq!(implicit.origin.session_epoch, Some(9));
+    assert_eq!(
+        implicit.origin.session_epoch.map(SessionEpoch::get),
+        Some(9)
+    );
     assert!(ingress
         .accepted
         .lock()
@@ -9252,7 +9296,7 @@ async fn reference_peer_report_before_enable_response_keeps_write_correlated() -
     let deadline = Instant::now() + Duration::from_secs(5);
     link.establish(
         &config,
-        crate::association::Purpose::Acquisition(CollectionType::Collection),
+        Purpose::Acquisition(CollectionType::Collection),
         deadline,
         &cancel,
     )

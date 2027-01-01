@@ -20,7 +20,7 @@ pub(super) async fn choose(
         "expected_draft_rev":version.to_string(),"source_id":source,"ordinals":[1],"intent":"add",
         "choice":{"device_ref":"rtu_0","access_mode":2,
                   "write_binding":{"ioa":65001,"typeId":49,"controlMode":"direct"},
-                  "feedback":[{"point_key":KEY,"expected":{"kind":"written"},"require_change":true,
+                  "feedback":[{"point_key":KEY,"expected":{"kind":"written"},"require_change":true,"basis":"source_good",
                                "stable_ms":0,"timeout_ms":3000}]}
     })).await?;
     let expected = (version + 1).to_string();

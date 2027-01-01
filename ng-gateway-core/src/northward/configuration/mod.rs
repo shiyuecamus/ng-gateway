@@ -504,7 +504,7 @@ impl AppConfigurationOwner {
         context: &RequestInput<()>,
     ) -> NGResult<i32> {
         let index = &self.manager.southward_manager.runtime.index;
-        let _cutover = index.publication.lock().await;
+        let _cutover = index.begin_application_change().await?;
         self.check(context)?;
         let affected = match &change {
             SubscriptionChange::Create { input, .. } => Some(input.app_id),
@@ -578,9 +578,8 @@ impl AppConfigurationOwner {
             .southward_manager
             .runtime
             .index
-            .publication
-            .lock()
-            .await;
+            .begin_application_change()
+            .await?;
         self.check(context)?;
         let created = self.configuration.create(create).await?;
         drop(publication);
@@ -630,9 +629,8 @@ impl AppConfigurationOwner {
             .southward_manager
             .runtime
             .index
-            .publication
-            .lock()
-            .await;
+            .begin_application_change()
+            .await?;
         self.check(context)?;
         let updated = self.configuration.update(update, expected).await?;
         drop(publication);
@@ -656,9 +654,8 @@ impl AppConfigurationOwner {
             .southward_manager
             .runtime
             .index
-            .publication
-            .lock()
-            .await;
+            .begin_application_change()
+            .await?;
         self.check(context)?;
         let Some(committed) = self
             .app_queue
@@ -709,9 +706,8 @@ impl AppConfigurationOwner {
             .southward_manager
             .runtime
             .index
-            .publication
-            .lock()
-            .await;
+            .begin_application_change()
+            .await?;
         self.check(context)?;
         let updated = self
             .configuration
@@ -733,9 +729,8 @@ impl AppConfigurationOwner {
             .southward_manager
             .runtime
             .index
-            .publication
-            .lock()
-            .await;
+            .begin_application_change()
+            .await?;
         self.check(context)?;
         let revision = self
             .configuration

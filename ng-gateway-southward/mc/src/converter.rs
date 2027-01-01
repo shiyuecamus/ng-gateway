@@ -7,9 +7,9 @@
 //! - Conversions MUST be deterministic.
 //! - Conversions MUST NOT perform any network or blocking I/O.
 
-use super::types::{
-    McAction, McAddress, McChannel, McChannelConfig, McDevice, McParameter, McPoint,
-};
+use super::types::{McAction, McChannel, McChannelConfig, McDevice, McParameter, McPoint};
+use crate::value_codec::McCodec;
+use ng_gateway_models::value::data_type::DataType;
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     southward::{
@@ -19,20 +19,45 @@ use ng_gateway_sdk::{
     supervision::converter::SouthwardModelConverter,
 };
 use ng_proto_mc::device::Address;
-use std::{str::FromStr, sync::Arc};
-use tracing::info;
+use serde_json::Value;
+use std::{num::NonZeroU16, sync::Arc};
 
 /// Default model converter for the MC driver.
 #[derive(Debug, Clone, Default)]
 pub struct McConverter;
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FieldSpec {
+    address: String,
+    string_len_bytes: Option<NonZeroU16>,
+}
+
+impl FieldSpec {
+    /// Resolve the actual address and width once, before a model can be installed.
+    fn bind(config: Value, ty: DataType) -> DriverResult<(Address, Option<u16>)> {
+        let field: Self = serde_json::from_value(config)
+            .map_err(|e| DriverError::ConfigurationError(format!("invalid MC field: {e}")))?;
+        let address = field
+            .address
+            .parse::<Address>()
+            .map_err(|e| DriverError::ConfigurationError(e.to_string()))?;
+        let width = field.string_len_bytes.map(NonZeroU16::get);
+        if (ty == DataType::String) != width.is_some() {
+            return Err(DriverError::ConfigurationError(
+                "MC stringLenBytes belongs only to String and must be positive".into(),
+            ));
+        }
+        McCodec::value_bytes(address, ty, width)?;
+        Ok((address, width))
+    }
+}
 
 impl SouthwardModelConverter for McConverter {
     fn convert_runtime_channel(
         &self,
         channel: ChannelModel,
     ) -> DriverResult<Arc<dyn RuntimeChannel>> {
-        info!(channel_id = channel.id, "Converting MC channel");
-
         let config: McChannelConfig =
             serde_json::from_value(channel.driver_config).map_err(|e| {
                 DriverError::ConfigurationError(format!(
@@ -56,8 +81,6 @@ impl SouthwardModelConverter for McConverter {
     }
 
     fn convert_runtime_device(&self, device: DeviceModel) -> DriverResult<Arc<dyn RuntimeDevice>> {
-        info!(device_id = device.id, "Converting MC device");
-
         Ok(Arc::new(McDevice {
             id: device.id,
             channel_id: device.channel_id,
@@ -68,24 +91,7 @@ impl SouthwardModelConverter for McConverter {
     }
 
     fn convert_runtime_point(&self, point: PointModel) -> DriverResult<Arc<dyn RuntimePoint>> {
-        info!(point_id = point.id, "Converting MC point");
-
-        let raw_address = point
-            .driver_config
-            .get("address")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-
-        let logical = Address::from_str(&raw_address).map_err(|e| {
-            DriverError::ConfigurationError(format!("Invalid MC address '{raw_address}': {e}"))
-        })?;
-
-        let address = McAddress {
-            raw: raw_address,
-            logical: Some(logical),
-        };
-
+        let (address, string_len_bytes) = FieldSpec::bind(point.driver_config, point.data_type)?;
         Ok(Arc::new(McPoint {
             id: point.id,
             device_id: point.device_id,
@@ -99,56 +105,17 @@ impl SouthwardModelConverter for McConverter {
             max_value: point.max_value,
             transform: point.transform,
             address,
-            string_len_bytes: point
-                .driver_config
-                .get("stringLenBytes")
-                .map(|value| serde_json::from_value::<u16>(value.clone()))
-                .transpose()
-                .map_err(|error| {
-                    DriverError::ConfigurationError(format!("Invalid MC string length: {error}"))
-                })?,
+            string_len_bytes,
         }))
     }
 
     fn convert_runtime_action(&self, action: ActionModel) -> DriverResult<Arc<dyn RuntimeAction>> {
-        info!(action_id = action.id, "Converting MC action");
         let inputs = action
             .inputs
             .into_iter()
             .map(|input| {
-                let raw_address = input
-                    .driver_config
-                    .get("address")
-                    .and_then(|v| v.as_str())
-                    .ok_or(DriverError::ConfigurationError(format!(
-                        "address is required for MC action parameter '{}'",
-                        input.name
-                    )))?
-                    .to_string();
-
-                let logical = Address::from_str(&raw_address).map_err(|e| {
-                    DriverError::ConfigurationError(format!(
-                        "Invalid MC address '{raw_address}' for action parameter '{}': {e}",
-                        input.name
-                    ))
-                })?;
-
-                let address = McAddress {
-                    raw: raw_address,
-                    logical: Some(logical),
-                };
-
-                let string_len_bytes = input
-                    .driver_config
-                    .get("stringLenBytes")
-                    .map(|value| serde_json::from_value::<u16>(value.clone()))
-                    .transpose()
-                    .map_err(|error| {
-                        DriverError::ConfigurationError(format!(
-                            "Invalid MC string length: {error}"
-                        ))
-                    })?;
-
+                let (address, string_len_bytes) =
+                    FieldSpec::bind(input.driver_config, input.data_type)?;
                 Ok(McParameter {
                     name: input.name,
                     key: input.key,

@@ -15,7 +15,6 @@ use ng_gateway_sdk::{
         event_ingress::NorthwardEventSender,
         model::{PointMeta, WritePoint, WritePointResult},
         runtime_api::NorthwardRuntimeApi,
-        NorthwardEvent,
     },
 };
 use oneshot::Sender;
@@ -361,7 +360,11 @@ impl WriteDispatcher {
             received_at,
             request_id,
             // Standard Write supplies no cross-call business identity.
-            idempotency_key: Uuid::new_v4().to_string(),
+            idempotency_key: Uuid::new_v4().to_string().parse().map_err(|_| {
+                NorthwardError::InvalidMessageFormat {
+                    reason: "invalid OPC UA control identity".into(),
+                }
+            })?,
             point_id,
             value,
             timestamp: Utc::now(),
@@ -372,11 +375,11 @@ impl WriteDispatcher {
             biased;
             _ = cancel.cancelled() => return Err(NorthwardError::NotConnected.into()),
             _ = sleep_until(deadline) => return Err(self.timeout_error().into()),
-            result = self.events_tx.reserve() => result?,
+            result = self.events_tx.reserve_write() => result?,
         };
         self.check_admission_time(deadline.into_std(), cancel)?;
         // There is no suspension point between transferring the request and its reservation.
-        permit.send(NorthwardEvent::WritePoint(request))?;
+        permit.submit(request)?;
         registration.submitted = true;
         let response = tokio::select! {
             biased;

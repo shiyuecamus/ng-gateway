@@ -2,9 +2,9 @@
 
 use super::{public, Addressed, Protocol, ACCEPTED};
 use crate::persistence::{
-    device,
+    device::Model as DeviceModel,
     integer_enum::{AccessMode, DataPointType, DataType, Status},
-    point,
+    point::Model as PointModel,
 };
 use futures_util::TryStreamExt;
 use ng_gateway_test_support::sqlite::InstalledSqlite;
@@ -149,7 +149,7 @@ async fn seek_latest_declared_member_for_current_owner_and_role() -> Result<(), 
 #[test]
 fn each_review_column_keeps_its_own_station_scope_and_the_complete_private_binding(
 ) -> Result<(), Box<dyn Error>> {
-    let owner = |ca| device::Model {
+    let owner = |ca| DeviceModel {
         id: 17,
         channel_id: 1,
         device_name: "Breaker A".into(),
@@ -157,7 +157,7 @@ fn each_review_column_keeps_its_own_station_scope_and_the_complete_private_bindi
         status: Status::Enabled,
         driver_config: Some(json!({"ca":ca})),
     };
-    let point = point::Model {
+    let point = PointModel {
         id: 71,
         device_id: 17,
         name: "Position".into(),

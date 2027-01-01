@@ -26,8 +26,8 @@ use sea_orm::{
     StreamTrait, TransactionTrait,
 };
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
-use tokio::sync::OwnedSemaphorePermit;
+use std::{mem, sync::Arc};
+use tokio::{sync::OwnedSemaphorePermit, task};
 
 /// At most one job per installation. A dropped future before submission simply
 /// releases its read snapshot. The writer owns the permit and bytes after submit.
@@ -122,7 +122,7 @@ pub(in crate::commissioning) async fn compact(store: &SqliteCommissioning) -> NG
     let mut decoder = Decoder::new(credit.budget());
     for (index, item) in items.into_iter().enumerate() {
         if index.is_multiple_of(8) {
-            tokio::task::yield_now().await;
+            task::yield_now().await;
         }
         let original_digest: [u8; 32] =
             ContentDigest::try_from(item.content_digest.clone())?.into();
@@ -187,7 +187,7 @@ impl Prepared {
             replacements
                 .table_name("replacement")
                 .columns(["slot", "expected", "mode", "payload"])
-                .values(std::mem::take(&mut self.facts));
+                .values(mem::take(&mut self.facts));
             let mut query = Query::update();
             query
                 .with_cte(replacements)

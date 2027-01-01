@@ -1,5 +1,6 @@
 //! Original-generation working credit across a live source's repeated observations.
 
+use ng_gateway_models::generation::{ConfigEpoch, SessionEpoch};
 use ng_gateway_sdk::{
     admission::ByteBudget,
     ingress::{IngressError, IngressGeneration, IngressWork},
@@ -14,8 +15,8 @@ fn source_reuses_its_high_water_credit_when_the_global_budget_is_full() -> Resul
     let budget = ByteBudget::try_new(root69.checked_add(100).expect("test quota total"))
         .expect("test budget admission");
     let generation = IngressGeneration {
-        config_epoch: 1,
-        session_epoch: 2,
+        config_epoch: ConfigEpoch::initial(),
+        session_epoch: SessionEpoch::from_raw(2).expect("nonzero test epoch"),
     };
     let mut work = IngressWork::new(generation, &budget);
     assert_eq!(budget.used_bytes(), root69);
@@ -54,14 +55,17 @@ fn work_cannot_follow_a_new_generation_or_substitute_another_byte_domain(
     let foreign = ByteBudget::try_new(root71.checked_add(100).expect("test quota total"))
         .expect("test budget admission");
     let generation = IngressGeneration {
-        config_epoch: 1,
-        session_epoch: 2,
+        config_epoch: ConfigEpoch::initial(),
+        session_epoch: SessionEpoch::from_raw(2).expect("nonzero test epoch"),
     };
     let mut work = IngressWork::new(generation, &budget);
     assert!(matches!(
         work.ensure(
             IngressGeneration {
-                session_epoch: 3,
+                session_epoch: generation
+                    .session_epoch
+                    .checked_next()
+                    .expect("test can advance session"),
                 ..generation
             },
             &budget,
@@ -88,8 +92,8 @@ fn rejected_attempt_rolls_back_to_the_original_successful_capacity() -> Result<(
     let budget = ByteBudget::try_new(root72.checked_add(100).expect("test quota total"))
         .expect("test budget admission");
     let generation = IngressGeneration {
-        config_epoch: 1,
-        session_epoch: 2,
+        config_epoch: ConfigEpoch::initial(),
+        session_epoch: SessionEpoch::from_raw(2).expect("nonzero test epoch"),
     };
     let mut work = IngressWork::new(generation, &budget);
     work.ensure(generation, &budget, 20)?;

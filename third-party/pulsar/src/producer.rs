@@ -512,6 +512,40 @@ impl<Exe: Executor> Producer<Exe> {
         }
     }
 
+    /// Submit one application-owned physical message. The original grant
+    /// gates the synchronous enqueue, and the native receipt survives loss
+    /// of its observer. This message never enters the producer resend set.
+    pub async fn submit_once<T: SerializeMessage>(
+        &mut self,
+        message: T,
+        deadline: Instant,
+        permitted: &(dyn Fn() -> bool + Sync),
+    ) -> Result<SendFuture, Error> {
+        let ProducerInner::Single(producer) = &self.inner else {
+            return Err(ProducerError::Custom("one physical producer is required".into()).into());
+        };
+        if producer.closed {
+            return Err(ProducerError::Closed.into());
+        }
+        if producer.options.enabled_batching() || producer.options.block_queue_if_full {
+            return Err(ProducerError::Custom(
+                "direct admission requires a nonblocking unbatched producer".into(),
+            )
+            .into());
+        }
+        let encoded = T::serialize_message(message)?;
+        producer
+            .connection
+            .send(
+                encoded.into(),
+                Some(Admission {
+                    deadline,
+                    permitted,
+                }),
+            )
+            .await
+    }
+
     /// Sends a message
     ///
     /// this function is similar to send_non_blocking then waits the returned `SendFuture`
@@ -854,7 +888,7 @@ impl<Exe: Executor> TopicProducer<Exe> {
                 Ok(SendFuture(rx))
             }
             None if self.options.enabled_batching() => Err(ProducerError::Closed.into()),
-            _ => self.connection.send(message).await,
+            _ => self.connection.send(message, None).await,
         }
     }
 
@@ -979,9 +1013,19 @@ impl Pending {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Admission<'a> {
+    deadline: Instant,
+    permitted: &'a (dyn Fn() -> bool + Sync),
+}
+
 impl<Exe: Executor> ProducerConnection<Exe> {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
-    async fn send(self: &Arc<Self>, message: ProducerMessage) -> Result<SendFuture, Error> {
+    async fn send(
+        self: &Arc<Self>,
+        message: ProducerMessage,
+        once: Option<Admission<'_>>,
+    ) -> Result<SendFuture, Error> {
         #[cfg(any(
             feature = "lz4",
             feature = "flate2",
@@ -993,7 +1037,8 @@ impl<Exe: Executor> ProducerConnection<Exe> {
             self.client.manager.max_frame_bytes,
             self.payload_admission.as_ref(),
         )?;
-        let deadline = Instant::now() + self.client.operation_retry_options.operation_timeout;
+        let timeout = Instant::now() + self.client.operation_retry_options.operation_timeout;
+        let deadline = once.map_or(timeout, |gate| gate.deadline.min(timeout));
         let sequence_id = self.sequence_id.get();
         let admission = self.payload_admission.as_ref();
         let mut message = message
@@ -1031,11 +1076,44 @@ impl<Exe: Executor> ProducerConnection<Exe> {
                         sequence_id,
                         frame,
                         self.options.block_queue_if_full,
+                        once.map(|gate| gate.permitted),
                     )
                     .await
                 {
                     Ok(receipt) => {
                         let (tx, rx) = oneshot::channel();
+                        if once.is_some() {
+                            // Admission has committed. Even an executor refusal now
+                            // reaches the caller through a failed receipt, never as
+                            // an unsubmitted request eligible for another send.
+                            let association = Arc::clone(&state.connection);
+                            let origin = ProducerAssociation {
+                                producer_id: self.id,
+                                connection_id: association.id(),
+                                generation: self.pending.lock().epoch,
+                            };
+                            let task = async move {
+                                let result = receipt.await.map_err(|cause| {
+                                    if association.is_producer_closed(origin.producer_id)
+                                        && !association
+                                            .is_producer_close_confirmed(origin.producer_id)
+                                    {
+                                        Error::Producer(ProducerError::UnconfirmedAssociation(
+                                            origin,
+                                        ))
+                                    } else {
+                                        Error::Producer(ProducerError::Connection(cause))
+                                    }
+                                });
+                                drop(message);
+                                drop(association);
+                                let _observed = tx.send(result);
+                            };
+                            if self.client.executor.spawn(Box::pin(task)).is_err() {
+                                error!("receipt worker unavailable after producer admission");
+                            }
+                            return Ok(SendFuture(rx));
+                        }
                         let epoch = {
                             let mut pending = self.pending.lock();
                             let message = PendingMessage {
@@ -1067,6 +1145,9 @@ impl<Exe: Executor> ProducerConnection<Exe> {
                         return Err(ProducerError::Connection(e).into());
                     }
                 }
+            }
+            if once.is_some() {
+                return Err(ProducerError::Connection(ConnectionError::Disconnected).into());
             }
             // Re-create in the background: waiting for it can time out, while cancelling it
             // midway could leave the connection manager waiting forever on a half-created
@@ -1212,7 +1293,7 @@ impl<Exe: Executor> ProducerConnection<Exe> {
                 Ok(frame) => {
                     connection
                         .sender()
-                        .send(self.id, sequence_id, frame, true)
+                        .send(self.id, sequence_id, frame, true, None)
                         .await
                 }
                 Err(error) => Err(error),
@@ -1412,6 +1493,13 @@ impl<Exe: Executor> ProducerConnection<Exe> {
                     association,
                     connection: Arc::clone(&state.connection),
                 });
+                // A persistence error is not a producer-close notification. Do not
+                // create another producer on behalf of an unconfirmed submission.
+                if state.connection.is_producer_closed(self.id)
+                    && !state.connection.is_producer_close_confirmed(self.id)
+                {
+                    return Err(ProducerError::UnconfirmedAssociation(association).into());
+                }
                 let broker = self.client.lookup_topic_route(&self.topic).await?;
                 let CreatedProducer {
                     name,
@@ -1822,7 +1910,7 @@ async fn message_send_loop<Exe>(
 
                 trace!("sending a batched message of size {}", counter);
 
-                let send = async || connection.send(message).await?.await;
+                let send = async || connection.send(message, None).await?.await;
                 match send().await {
                     Ok(receipt) => {
                         for (batch_index, tx) in receipts.into_iter().enumerate() {

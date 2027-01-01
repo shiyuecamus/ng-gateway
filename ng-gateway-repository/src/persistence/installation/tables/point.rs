@@ -83,12 +83,12 @@ fn create_point_table(_: DatabaseBackend) -> TableCreateStatement {
         )
         .col(
             ColumnDef::new(Point::MinValue)
-                .double()
+                .text()
                 .comment("Minimum value"),
         )
         .col(
             ColumnDef::new(Point::MaxValue)
-                .double()
+                .text()
                 .comment("Maximum value"),
         )
         .col(
@@ -128,13 +128,6 @@ fn create_point_indexes(_: DatabaseBackend) -> Option<Vec<IndexCreateStatement>>
             .name("idx_point_device_id")
             .table(Point::Table)
             .col(Point::DeviceId)
-            .to_owned(),
-        Index::create()
-            .name("ux_point_device_name")
-            .table(Point::Table)
-            .col(Point::DeviceId)
-            .col(Point::Name)
-            .unique()
             .to_owned(),
         Index::create()
             .name("ux_point_device_key")

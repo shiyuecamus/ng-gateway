@@ -49,15 +49,6 @@ if ! (
   exit 1
 fi
 
-if ! (
-  cd "${package_dir}/libexec" || exit 1
-  [[ -x xmllint ]] || exit 1
-  verify_payload xsd-validator-payload.sha256 xmllint libxml2-Copyright xsd-validator-manifest.json
-); then
-  echo "[verify-builtin] Packaged XSD validator checksum verification failed." >&2
-  exit 1
-fi
-
 # Installation verifies the package before preparing runtime links.
 if [[ "$mode" == "--package-only" ]]; then
   exit 0

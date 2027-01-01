@@ -6,13 +6,15 @@ use super::{
         trace::{Observation, Trace},
     },
     monitor::Arrival,
-    source::Timeline,
+    relay::{self, Wave},
+    source::{self, Timeline},
     Client, EventTiming, Family,
 };
 use crate::verify::{abi::digest, evidence::bounded_bytes};
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde_json::json;
 use std::{
+    array,
     collections::{HashMap, HashSet},
     path::Path,
     str,
@@ -157,6 +159,50 @@ fn positions(
     Ok(installed)
 }
 
+/// One entry per host commit containing a full-change sample. Count the
+/// batch once regardless of how many points it carried.
+#[derive(Clone, Copy, serde::Serialize)]
+struct Boundary {
+    version: u64,
+    start_ns: u64,
+    end_ns: u64,
+}
+
+#[derive(Default, Clone, serde::Serialize)]
+struct Batches {
+    count: usize,
+    first: Option<Boundary>,
+    last: Option<Boundary>,
+    longest_idle_ns: Option<u64>,
+    idle_between_versions: Option<[u64; 2]>,
+    overlapping: usize,
+}
+
+impl Batches {
+    fn record(&mut self, next: Boundary) {
+        self.count += 1;
+        if self
+            .first
+            .is_none_or(|prior| next.start_ns < prior.start_ns)
+        {
+            self.first = Some(next);
+        }
+        if let Some(prior) = self.last {
+            if let Some(gap) = next.start_ns.checked_sub(prior.end_ns) {
+                if self.longest_idle_ns.is_none_or(|old| gap > old) {
+                    self.longest_idle_ns = Some(gap);
+                    self.idle_between_versions = Some([prior.version, next.version]);
+                }
+            } else {
+                self.overlapping += 1;
+            }
+        }
+        if self.last.is_none_or(|prior| next.end_ns > prior.end_ns) {
+            self.last = Some(next);
+        }
+    }
+}
+
 pub(super) fn reconcile(
     dir: &Path,
     client: &Client,
@@ -174,11 +220,10 @@ pub(super) fn reconcile(
     let bytes = bounded_bytes(&trace, 32 * 1024 * 1024)?;
     let mut frames = Trace::new(&bytes, width)?;
     let mut previous = HashMap::new();
-    let mut issued: [Vec<u64>; 6] = std::array::from_fn(|_| Vec::new());
+    let mut issued: [Vec<u64>; 6] = array::from_fn(|_| Vec::new());
     let mut latencies = Vec::new();
     let mut received = 0;
-    let mut first_start = vec![u64::MAX; timelines.len()];
-    let mut last_commit = vec![0; timelines.len()];
+    let mut batches = vec![Batches::default(); timelines.len()];
     while let Some(frame) = frames.read()? {
         if let Some((epoch, version)) =
             previous.insert(frame.channel, (frame.generation, frame.version))
@@ -189,6 +234,7 @@ pub(super) fn reconcile(
             );
         }
         latencies.push(frame.committed - frame.start);
+        let mut full_lane = None;
         for raw in frame.samples {
             let sample = Observation::try_from(raw)?;
             let point = positions
@@ -202,12 +248,20 @@ pub(super) fn reconcile(
             )? {
                 issued[wave].push(elapsed);
                 if wave == 2 {
-                    let lane = point.lane;
-                    first_start[lane] = first_start[lane].min(frame.start);
-                    last_commit[lane] = last_commit[lane].max(frame.committed);
+                    ensure!(
+                        *full_lane.get_or_insert(point.lane) == point.lane,
+                        "Mixed full-change lanes"
+                    );
                 }
             }
             received += 1;
+        }
+        if let Some(lane) = full_lane {
+            batches[lane].record(Boundary {
+                version: frame.version,
+                start_ns: frame.start,
+                end_ns: frame.committed,
+            });
         }
     }
     let expected = 2 * client.points + 104 + width;
@@ -223,7 +277,7 @@ pub(super) fn reconcile(
             wave.len() == [1, 100, client.points, 1, 1, 1][i],
             "Missing registered wave"
         );
-        times[super::source::WAVES[i].to_string()] = quantiles(wave);
+        times[source::WAVES[i].to_string()] = quantiles(wave);
     }
     let initial = timelines
         .iter()
@@ -233,8 +287,8 @@ pub(super) fn reconcile(
     let mut boundaries = Vec::with_capacity(timelines.len());
     for (i, source) in timelines.iter().enumerate() {
         let issue = source.issued[2];
-        let first = first_start[i];
-        let last = last_commit[i];
+        let first = batches[i].first.context("No full-change start")?.start_ns;
+        let last = batches[i].last.context("No full-change end")?.end_ns;
         ensure!(
             issue.begin <= first && first <= last && issue.applied <= last,
             "Full change outside station {i} lifetime"
@@ -252,12 +306,13 @@ pub(super) fn reconcile(
             }
             None => None,
         };
-        let inbound = if client.protocol == Family::Iec61850 {
+        let (inbound, relay) = if client.protocol == Family::Iec61850 {
             let frame = bounded_bytes(
                 &dir.join(format!("station-{i}-0.first")),
                 16 + u64::from(u16::MAX),
             )?;
-            let arrival = Arrival::verify(&frame, i, width / 250, issue.applied, first)?;
+            let arrival = Arrival::verify(&frame, i, width / 250, issue.applied, first)
+                .with_context(|| format!("Station {i} first TPKT"))?;
             ensure!(
                 client.bursts[2]
                     .2
@@ -265,25 +320,51 @@ pub(super) fn reconcile(
                     .is_some_and(|held| held >= 3_200_000_000),
                 "Incomplete settlement after first report in lane {i}"
             );
-            Some(arrival)
+            let transfer = relay::inspect(
+                dir,
+                i,
+                client.channels[i].port,
+                width,
+                Wave {
+                    recording: client.channels[i].activated_ns..=client.sealed_ns,
+                    dispatched: client.bursts[2].1,
+                    start: issue.applied,
+                    end: client.bursts[2].2,
+                    health: &source.health,
+                },
+                first..=last,
+                &frame,
+            )
+            .with_context(|| format!("Station {i} downstream transfer"))?;
+            (Some(arrival), Some(transfer))
         } else {
-            None
+            (None, None)
         };
         boundaries.push(
             json!({"lane":i,"issued_ns":issue.begin,"applied_ns":issue.applied,"first_report":inbound,
-            "sampled_ns":sampled,"first_commit_start_ns":first,"last_commit_ns":last}),
+            "relay":relay,
+            "sampled_ns":sampled,"first_commit_start_ns":first,"last_commit_ns":last,
+            "full_change_batches":batches[i]}),
         );
     }
-    let final_burst = last_commit
-        .into_iter()
+    let final_burst = batches
+        .iter()
+        .filter_map(|lane| lane.last.map(|last| last.end_ns))
         .max()
         .context("No event completion")?;
+    let final_lanes = batches
+        .iter()
+        .enumerate()
+        .filter(|(_, lane)| lane.last.is_some_and(|last| last.end_ns == final_burst))
+        .map(|(i, _)| i)
+        .collect::<Vec<_>>();
     ensure!(final_burst > initial, "Invalid event service span");
     let span = final_burst - initial;
     let observations = json!({
         "events":received,"initial":client.points,"restored":width,
         "commits":latencies.len(),"host_commit_ns":quantiles(latencies),
         "issue_to_commit_ns":times,"full_change_span_ns":span,"full_change_stations":boundaries,
+        "full_change_last_lanes":final_lanes,
         "full_change_samples_per_active_second":client.points as f64*1e9/(span as f64),
         "trace_sha256":digest(&trace)?,"coordinates_sha256":digest(&catalog)?
     });
@@ -295,7 +376,8 @@ pub(super) fn reconcile(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::source::Issue, *};
+    use serde_json::Value;
 
     fn sample(value: u32, quality: u8) -> Observation {
         Observation {
@@ -307,9 +389,28 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_batches_do_not_create_idle_time_or_shorten_the_measured_span() {
+        let mut batches = Batches::default();
+        for (version, start_ns, end_ns) in [(1, 8, 30), (2, 10, 20), (4, 39, 40), (7, 41, 42)] {
+            batches.record(Boundary {
+                version,
+                start_ns,
+                end_ns,
+            });
+        }
+        assert_eq!(batches.count, 4);
+        assert_eq!(batches.first.map(|item| item.start_ns), Some(8));
+        assert_eq!(batches.last.map(|item| item.end_ns), Some(42));
+        assert_eq!(batches.overlapping, 1);
+        assert_eq!(batches.longest_idle_ns, Some(9));
+        assert_eq!(batches.idle_between_versions, Some([1, 4]));
+    }
+
+    #[test]
     fn same_value_needs_the_exact_quality_phase_and_clock_before_recovery() -> AnyhowResult<()> {
         let timing = Timeline {
-            issued: [20, 30, 40, 50, 60, 70].map(|begin| super::super::source::Issue {
+            health: Vec::new(),
+            issued: [20, 30, 40, 50, 60, 70].map(|begin| Issue {
                 requested: begin,
                 begin,
                 applied: begin,
@@ -317,7 +418,7 @@ mod tests {
             sampling: None,
             before: 10,
             after: 80,
-            report: serde_json::Value::Null,
+            report: Value::Null,
         };
         let mut point = Point {
             lane: 0,

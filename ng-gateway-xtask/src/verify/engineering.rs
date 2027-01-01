@@ -16,7 +16,7 @@ use super::{
     receipts,
     release::{
         capture::{ReleaseSet, Selection},
-        inputs::Inputs,
+        inputs::{Inputs, Origin},
     },
     retired::Libraries,
     terminal::{self, TerminalState},
@@ -163,7 +163,7 @@ impl Batch<'_> {
             claims.missing.is_empty(),
             "Missing performance observations"
         );
-        report["source_items"] = Value::Array(claims.items);
+        report["source_items"] = serde_json::to_value(claims.items)?;
         report["scope"] = json!("paired_dynamic_host");
         receipts::terminal(&dir.join("report.json"), &report)?;
         Ok(report)
@@ -172,11 +172,9 @@ impl Batch<'_> {
     fn measure(&mut self, gate: Gate, evidence: &Evidence<'_>) -> AnyhowResult<(Value, Original)> {
         self.run.check_active()?;
         let directory = self.base.join(gate.name());
-        ensure!(
-            Inputs::capture(self.root, self.run)? == *self.inputs,
-            "Different inputs before {}",
-            gate.name()
-        );
+        self.inputs
+            .recheck(self.root, self.run)
+            .with_context(|| format!("Different inputs before {}", gate.name()))?;
         let path = directory.join("report.json");
         let (mut report, original) = match gate {
             Gate::Architecture | Gate::Audit => {
@@ -236,6 +234,12 @@ impl Batch<'_> {
         }
         match gate {
             Gate::Architecture | Gate::Audit => {
+                let layout = &report["module_layout"];
+                summary["measurement_layout"] = json!({
+                    "receipt_sha256":layout["compiled_measurement_macros"]["scopes"][0]["receipt_sha256"],
+                    "inference_sha256":layout["measurement_inference_sha256"],
+                    "macro_sites":layout["measurement_macro_coverage"]["resolved"],
+                });
                 for (mode, key) in [
                     ("default", "source_bindings"),
                     ("tests", "test_source_bindings"),
@@ -276,11 +280,9 @@ impl Batch<'_> {
         }
         self.release.verify(&BTreeMap::new())?;
         original.recheck(&path)?;
-        ensure!(
-            *self.inputs == Inputs::capture(self.root, self.run)?,
-            "Changed inputs during {}",
-            gate.name()
-        );
+        self.inputs
+            .recheck(self.root, self.run)
+            .with_context(|| format!("Changed inputs during {}", gate.name()))?;
         receipts::terminal(&directory.join("gate.json"), &summary)?;
         Ok((summary, original))
     }
@@ -420,7 +422,17 @@ fn record(
     let dir = base.join("release");
     fs::create_dir(&dir)?;
     let prepared = QualitySelection::prepare(root, inputs).and_then(|selected| {
-        let release = ReleaseSet::capture(root, &dir, target, run, inputs, Selection::Workspace)?;
+        let selection = match inputs.origin {
+            Origin::Registered => Selection::Workspace,
+            Origin::Worktree { .. } => {
+                ensure!(
+                    scope == Scope::Engineering,
+                    "Invalid scope for editable inputs"
+                );
+                Selection::WorktreeEngineering
+            }
+        };
+        let release = ReleaseSet::capture(root, &dir, target, run, inputs, selection)?;
         Ok((selected, release))
     });
     let (selected, release) = match prepared {
@@ -441,6 +453,9 @@ fn record(
         &release.manifest["compiler_audit"],
     )?;
     report["release"] = workspace;
+    if matches!(inputs.origin, Origin::Worktree { .. }) {
+        report["release"]["worktree_only"] = release.manifest["worktree_only"].clone();
+    }
     if scope != Scope::Architecture {
         report["benchmark_profiles"] = benchmarks::capture(
             root,
@@ -547,27 +562,65 @@ fn record(
     run.check_active()?;
     report["gate_originals"] = serde_json::to_value(originals)?;
     ensure!(verifier == digest(&tool)?, "Changed verifier program");
-    let after = Inputs::capture(root, run)?;
-    if after != *inputs {
+    if let Err(error) = inputs.recheck(root, run) {
         report["input_changes"] = json!(["workspace, method or external inputs"]);
-        anyhow::bail!("Qualification inputs changed");
+        return Err(error).context("Qualification inputs changed");
     }
     Ok(())
 }
 
+/// A working receipt never replaces the registered engineering result.
+pub(super) fn worktree() -> AnyhowResult<()> {
+    let root = crate::workspace_root()?.canonicalize()?;
+    let target = env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), Into::into);
+    let path = target.join("engineering-worktree/current-results.json");
+    capture(&root, &target, Scope::Engineering, &path, true)?;
+    println!(
+        "Local engineering verified: six gates, qualification=false, {}",
+        path.display()
+    );
+    Ok(())
+}
+
 /// Publish failure and success through the same atomic path, after all owned scratch is gone.
-pub(super) fn capture(root: &Path, target: &Path, scope: Scope, path: &Path) -> AnyhowResult<()> {
+pub(super) fn capture(
+    root: &Path,
+    target: &Path,
+    scope: Scope,
+    path: &Path,
+    local: bool,
+) -> AnyhowResult<()> {
     let run = RunContext::install()?;
     let scratch = Scratch::new(target)?;
     let base = scratch.capture("qualification")?;
     fs::create_dir_all(path.parent().context("Missing summary directory")?)?;
     receipts::check_destination(path)?;
-    let inputs = Inputs::capture(root, &run).context("Capture qualification inputs");
+    let inputs = if local {
+        ensure!(
+            scope == Scope::Engineering
+                && path == target.join("engineering-worktree/current-results.json"),
+            "Worktree result cannot occupy a registered slot"
+        );
+        Inputs::worktree(root, &run)
+    } else {
+        Inputs::capture(root, &run)
+    }
+    .context("Capture qualification inputs");
     let mut report = inputs
         .as_ref()
         .map_or_else(|_| json!({}), |inputs| inputs.identity.clone());
     report["schema_version"] = json!(scope.version());
     report["suite"] = json!(scope);
+    if local {
+        report["qualification"] = json!(false);
+        if let Ok(Inputs {
+            origin: Origin::Worktree { removed },
+            ..
+        }) = &inputs
+        {
+            report["worktree_only"] = json!({"deleted":removed});
+        }
+    }
     report["at_utc"] = json!(Utc::now().to_rfc3339());
     report["commands"] = json!(scope
         .gates()
@@ -577,7 +630,7 @@ pub(super) fn capture(root: &Path, target: &Path, scope: Scope, path: &Path) -> 
         .collect::<Vec<_>>());
     let result = inputs.and_then(|inputs| {
         record(&base, root, &run, target, &inputs, scope, &mut report)?;
-        Ok(inputs.identity)
+        Ok(inputs)
     });
     if let Err(error) = &result {
         report["failure"] = failure(error);
@@ -594,8 +647,11 @@ pub(super) fn capture(root: &Path, target: &Path, scope: Scope, path: &Path) -> 
         receipts::terminal(path, &report)?;
         let (raw, published) = ObservedInput::json(path, receipts::SUMMARY_LIMIT)?;
         ensure!(raw == report, "Published summary changed");
-        if let (Ok(identity), Ok(()), Ok(())) = (&result, &cleanup, &interruption) {
-            qualification::verify(root, &raw, identity, scope)?;
+        if let (Ok(selected), Ok(()), Ok(())) = (&result, &cleanup, &interruption) {
+            match selected.origin {
+                Origin::Registered => qualification::verify(root, &raw, &selected.identity, scope)?,
+                Origin::Worktree { .. } => qualification::verify_worktree(root, &raw, selected)?,
+            }
             published.recheck(path)?;
         }
         Ok(())

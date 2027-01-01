@@ -15,9 +15,10 @@ use ng_gateway_domain::{
     domain::driver::DriverArtifactIdentity,
     json_bound::{map_bound, prefix_graph_bound, value_bound_from_slice, ValueBound},
 };
+use ng_gateway_models::identity::{ChannelId, DeviceId, RouteConfigurationFingerprint};
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease, DataLease},
-    allocation::{BackingOwner, Shared},
+    allocation::Shared,
 };
 use sea_orm::{
     sqlx::{self, sqlite::SqliteArguments, Arguments, Either, Executor, Sqlite},
@@ -471,23 +472,28 @@ fn serialization_length(value: &Value) -> Result<usize, ControlError> {
 }
 
 /// Read and hash exactly one original transaction snapshot under its receiving domain.
-/// Returned hex owns an independent result receipt; only live diagnostics transfer outward.
+/// The fixed digest stays inline. Only SQLite materializes its canonical hex form.
 pub(super) async fn configuration_fingerprint(
     transaction: &DatabaseTransaction,
-    channel_id: i32,
-    device_id: i32,
+    channel_id: ChannelId,
+    device_id: DeviceId,
     limits: &JsonLimits,
     receiving: &Shared<DataLease>,
-) -> Result<BackingOwner<String, ByteLease>, ControlError> {
+) -> Result<RouteConfigurationFingerprint, ControlError> {
     let original = receiving.budget();
     let mut diagnostics = reserve(original, diagnostic_peak()?)?;
     // This owner is declared before the async inner scope: every temporary Value,
     // identity String, canonical clone, and serialized String dies before it.
     let mut work = ByteLease::new(original.clone());
     let result = async {
-        let size = one(transaction, SIZE_SQL, &[device_id, channel_id], receiving)
-            .await?
-            .ok_or_else(|| invalid("engineering device does not belong to the channel"))?;
+        let size = one(
+            transaction,
+            SIZE_SQL,
+            &[device_id.into(), channel_id.into()],
+            receiving,
+        )
+        .await?
+        .ok_or_else(|| invalid("engineering device does not belong to the channel"))?;
         let size = nonnegative(size.try_get("", "config_bytes")?)?;
         if size > limits.max_bytes {
             return Err(invalid(
@@ -495,9 +501,14 @@ pub(super) async fn configuration_fingerprint(
             ));
         }
         let size = usize::try_from(size).map_err(|_| ControlError::ReceivingCapacity)?;
-        let row = one(transaction, CONFIG_SQL, &[device_id, channel_id], receiving)
-            .await?
-            .ok_or_else(|| invalid("engineering route disappeared during verification"))?;
+        let row = one(
+            transaction,
+            CONFIG_SQL,
+            &[device_id.into(), channel_id.into()],
+            receiving,
+        )
+        .await?
+        .ok_or_else(|| invalid("engineering route disappeared during verification"))?;
         let channel = parse_value(required_text(&row, "channel_config")?, &mut work, receiving)?;
         let device = match native_text::text(&row, "device_config").map_err(text_error)? {
             Some(text) => parse_value(text, &mut work, receiving)?,
@@ -556,13 +567,9 @@ pub(super) async fn configuration_fingerprint(
         // validate_work -> encoded_size -> normalize -> to_string.
         let canonical =
             canonical_json(&value, limits.max_bytes, limits.max_depth, limits.max_nodes)?;
-        let mut hex_credit = reserve(original, 64)?;
-        let digest = hex::encode(Sha256::digest(canonical.as_bytes()));
-        if !hex_credit.shrink_to(digest.capacity()) {
-            drop(digest);
-            return Err(ControlError::ReceivingCapacity);
-        }
-        Ok(BackingOwner::new(digest, hex_credit))
+        Ok(RouteConfigurationFingerprint::from(<[u8; 32]>::from(
+            Sha256::digest(canonical.as_bytes()),
+        )))
     }
     .await;
     match result {

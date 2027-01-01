@@ -22,10 +22,7 @@ impl WriteCommit {
         E: StdError + Send + Sync + 'static + From<WriterError>,
     {
         match result {
-            Ok(value) => {
-                self.finish(transaction).await?;
-                Ok(value)
-            }
+            Ok(value) => self.finish(transaction, || Ok(value)).await,
             Err(primary) => Err(self.abort(transaction, primary).await?),
         }
     }
@@ -76,8 +73,17 @@ impl WriteCommit {
         }
     }
 
-    /// Record and commit one fixed-size receipt atomically with all business writes.
-    pub(crate) async fn finish(self, transaction: DatabaseTransaction) -> Result<(), WriterError> {
+    /// Record the transaction witness, then make the last synchronous
+    /// authorization decision before submitting COMMIT. A revoked owner
+    /// rolls back the witness and all business writes together.
+    pub(crate) async fn finish<T, E>(
+        self,
+        transaction: DatabaseTransaction,
+        before_commit: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E>
+    where
+        E: StdError + Send + Sync + 'static + From<WriterError>,
+    {
         let stamp = transaction.query_one_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
             "UPDATE gateway_writer_witness SET receipt=? WHERE singleton=1 RETURNING (SELECT CASE WHEN count(*)=1 THEN min(name) END FROM temp.sqlite_schema WHERE type='view' AND name GLOB 'ng_gateway_writer_connection_*')",
@@ -91,13 +97,18 @@ impl WriteCommit {
                 return Err(WriterError::RolledBack {
                     operation_id,
                     cause: Arc::new(cause),
-                });
+                }
+                .into());
             }
         };
-        let Err(cause) = transaction.commit().await else {
-            return Ok(());
+        let value = match before_commit() {
+            Ok(value) => value,
+            Err(primary) => return Err(self.abort(transaction, primary).await?),
         };
-        self.resolve(original, cause).await
+        if let Err(cause) = transaction.commit().await {
+            self.resolve(original, cause).await?;
+        }
+        Ok(value)
     }
 
     pub(super) async fn resolve(

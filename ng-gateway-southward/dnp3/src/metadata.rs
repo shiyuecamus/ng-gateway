@@ -1,8 +1,10 @@
-use crate::types::{Dnp3CommandType, Dnp3PointGroup};
+use crate::types::{CrobTiming, Dnp3CommandType, Dnp3PointGroup};
 use ng_gateway_sdk::{
+    southward::types::AccessMode,
     ui_schema::{
-        DriverSchemas, EnumItem, Field, Group, Node, Operator, RuleValue, Rules, UiDataType,
-        UiProps, UiText, Union, UnionCase, When, WhenEffect,
+        DriverSchemas, EnumItem, Field, Group, Node, Operator, ParameterRole, ParameterVariant,
+        PointVariant, RuleValue, Rules, UiDataType, UiProps, UiText, Union, UnionCase, When,
+        WhenEffect,
     },
     ui_text,
 };
@@ -14,6 +16,7 @@ pub(super) fn build_metadata() -> DriverSchemas {
         device: build_device_nodes(),
         point: build_point_nodes(),
         action: build_action_nodes(),
+        control_restriction: None,
     }
 }
 
@@ -617,238 +620,183 @@ fn build_device_nodes() -> Vec<Node> {
 
 /// Build point-level configuration nodes for the DNP3 driver.
 fn build_point_nodes() -> Vec<Node> {
-    vec![
-        Node::Field(Box::new(Field {
-            path: "group".into(),
-            label: ui_text!(en = "Object Group", zh = "对象组"),
-            data_type: UiDataType::Enum {
-                items: vec![
-                    EnumItem {
-                        key: json!(Dnp3PointGroup::BinaryInput as u8),
-                        label: ui_text!(en = "Binary Input", zh = "开关量输入"),
-                    },
-                    EnumItem {
-                        key: json!(Dnp3PointGroup::DoubleBitBinaryInput as u8),
-                        label: ui_text!(en = "Double Bit Binary Input", zh = "双点开关量输入"),
-                    },
-                    EnumItem {
-                        key: json!(Dnp3PointGroup::BinaryOutput as u8),
-                        label: ui_text!(en = "Binary Output", zh = "开关量输出"),
-                    },
-                    EnumItem {
-                        key: json!(Dnp3PointGroup::Counter as u8),
-                        label: ui_text!(en = "Counter", zh = "计数器"),
-                    },
-                    EnumItem {
-                        key: json!(Dnp3PointGroup::AnalogInput as u8),
-                        label: ui_text!(en = "Analog Input", zh = "模拟量输入"),
-                    },
-                    EnumItem {
-                        key: json!(Dnp3PointGroup::AnalogOutput as u8),
-                        label: ui_text!(en = "Analog Output", zh = "模拟量输出"),
-                    },
-                    EnumItem {
-                        key: json!(Dnp3PointGroup::OctetString as u8),
-                        label: ui_text!(en = "Octet String", zh = "八位字节串"),
-                    },
-                ],
-            },
-            default_value: None,
-            order: Some(1),
-            ui: None,
-            rules: Some(Rules {
-                required: Some(RuleValue::WithMessage {
-                    value: true,
-                    message: Some(ui_text!(en = "Group is required", zh = "对象组是必填项")),
-                }),
-                ..Default::default()
+    let groups = [
+        (
+            Dnp3PointGroup::BinaryInput,
+            ui_text!(en = "Binary Input", zh = "开关量输入"),
+        ),
+        (
+            Dnp3PointGroup::DoubleBitBinaryInput,
+            ui_text!(en = "Double Bit Binary Input", zh = "双点开关量输入"),
+        ),
+        (
+            Dnp3PointGroup::BinaryOutput,
+            ui_text!(en = "Binary Output", zh = "开关量输出"),
+        ),
+        (
+            Dnp3PointGroup::Counter,
+            ui_text!(en = "Counter", zh = "计数器"),
+        ),
+        (
+            Dnp3PointGroup::FrozenCounter,
+            ui_text!(en = "Frozen Counter", zh = "冻结计数器"),
+        ),
+        (
+            Dnp3PointGroup::AnalogInput,
+            ui_text!(en = "Analog Input", zh = "模拟量输入"),
+        ),
+        (
+            Dnp3PointGroup::AnalogOutput,
+            ui_text!(en = "Analog Output", zh = "模拟量输出"),
+        ),
+        (
+            Dnp3PointGroup::OctetString,
+            ui_text!(en = "Octet String", zh = "八位字节串"),
+        ),
+    ];
+    let mut variants = Vec::new();
+    let mut items = Vec::with_capacity(groups.len());
+    for (group, label) in groups {
+        items.push(EnumItem {
+            key: json!(group),
+            label,
+        });
+        for access_mode in [AccessMode::Read, AccessMode::Write, AccessMode::ReadWrite] {
+            let types = group.representations(access_mode);
+            if !types.is_empty() {
+                variants.push(PointVariant {
+                    key: group as u8,
+                    access_mode,
+                    data_types: types.to_vec(),
+                });
+            }
+        }
+    }
+    let mut nodes = vec![Node::Field(Box::new(Field {
+        path: "group".into(),
+        label: ui_text!(en = "Object Group", zh = "对象组"),
+        data_type: UiDataType::Enum { items },
+        default_value: None,
+        order: Some(1),
+        ui: None,
+        rules: Some(Rules {
+            point_variants: Some(variants),
+            required: Some(RuleValue::WithMessage {
+                value: true,
+                message: Some(ui_text!(en = "Group is required", zh = "对象组是必填项")),
             }),
-            when: None,
-        })),
-        Node::Field(Box::new(Field {
-            path: "index".into(),
-            label: ui_text!(en = "Index", zh = "索引"),
-            data_type: UiDataType::Integer,
-            default_value: None,
-            order: Some(2),
-            ui: None,
-            rules: Some(Rules {
-                required: Some(RuleValue::WithMessage {
-                    value: true,
-                    message: Some(ui_text!(en = "Index is required", zh = "索引是必填项")),
-                }),
-                min: Some(RuleValue::WithMessage {
-                    value: 0.0,
-                    message: Some(ui_text!(en = "Min 0", zh = "最小为 0")),
-                }),
-                ..Default::default()
-            }),
-            when: None,
-        })),
-        Node::Field(Box::new(Field {
-            path: "controlMode".into(),
-            label: ui_text!(en = "Output Control Mode", zh = "输出控制模式"),
-            data_type: UiDataType::Enum {
-                items: vec![
-                    EnumItem {
-                        key: json!("selectBeforeOperate"),
-                        label: ui_text!(en = "Select Before Operate", zh = "选择后执行"),
-                    },
-                    EnumItem {
-                        key: json!("directOperate"),
-                        label: ui_text!(en = "Direct Operate", zh = "直接执行"),
-                    },
-                ],
-            },
-            default_value: None,
-            order: Some(3),
-            ui: Some(UiProps {
-                help: Some(ui_text!(
-                    en = "Required when this output point is writable; leave empty for a read-only status point",
-                    zh = "可写输出点必须选择；只读状态点留空"
-                )),
-                ..Default::default()
-            }),
-            rules: None,
-            when: Some(vec![When {
-                target: "group".into(),
-                operator: Operator::In,
-                value: json!([
-                    Dnp3PointGroup::BinaryOutput as u8,
-                    Dnp3PointGroup::AnalogOutput as u8
-                ]),
-                effect: WhenEffect::If,
-            }]),
-        })),
-        // CROB modeling knobs for BinaryOutput points
-        Node::Field(Box::new(Field {
-            path: "crobCount".into(),
-            label: ui_text!(en = "CROB Count", zh = "CROB次数"),
-            data_type: UiDataType::Integer,
-            default_value: Some(json!(1)),
-            order: Some(50),
-            ui: Some(UiProps {
-                placeholder: Some(ui_text!(en = "Default 1", zh = "默认 1")),
-                ..Default::default()
-            }),
-            rules: Some(Rules {
-                min: Some(RuleValue::WithMessage {
-                    value: 1.0,
-                    message: Some(ui_text!(en = "Min 1", zh = "最小为 1")),
-                }),
-                max: Some(RuleValue::WithMessage {
-                    value: 255.0,
-                    message: Some(ui_text!(en = "Max 255", zh = "最大为 255")),
-                }),
-                ..Default::default()
-            }),
-            when: Some(vec![When {
-                target: "group".into(),
-                operator: Operator::Eq,
-                value: json!(Dnp3PointGroup::BinaryOutput as u8),
-                effect: WhenEffect::If,
-            }]),
-        })),
-        Node::Field(Box::new(Field {
-            path: "crobOnTimeMs".into(),
-            label: ui_text!(en = "CROB On Time", zh = "CROB OnTime"),
-            data_type: UiDataType::Integer,
-            default_value: Some(json!(0)),
-            order: Some(51),
-            ui: Some(UiProps {
-                placeholder: Some(ui_text!(en = "Default 0", zh = "默认 0")),
-                ..Default::default()
-            }),
-            rules: Some(Rules {
-                min: Some(RuleValue::WithMessage {
-                    value: 0.0,
-                    message: Some(ui_text!(en = "Min 0", zh = "最小为 0")),
-                }),
-                max: Some(RuleValue::WithMessage {
-                    value: 4_294_967_295.0,
-                    message: Some(ui_text!(en = "Max 4294967295", zh = "最大为 4294967295")),
-                }),
-                ..Default::default()
-            }),
-            when: Some(vec![When {
-                target: "group".into(),
-                operator: Operator::Eq,
-                value: json!(Dnp3PointGroup::BinaryOutput as u8),
-                effect: WhenEffect::If,
-            }]),
-        })),
-        Node::Field(Box::new(Field {
-            path: "crobOffTimeMs".into(),
-            label: ui_text!(en = "CROB Off Time (ms)", zh = "CROB OffTime(ms)"),
-            data_type: UiDataType::Integer,
-            default_value: Some(json!(0)),
-            order: Some(52),
-            ui: Some(UiProps {
-                placeholder: Some(ui_text!(en = "Default 0", zh = "默认 0")),
-                ..Default::default()
-            }),
-            rules: Some(Rules {
-                min: Some(RuleValue::WithMessage {
-                    value: 0.0,
-                    message: Some(ui_text!(en = "Min 0", zh = "最小为 0")),
-                }),
-                max: Some(RuleValue::WithMessage {
-                    value: 4_294_967_295.0,
-                    message: Some(ui_text!(en = "Max 4294967295", zh = "最大为 4294967295")),
-                }),
-                ..Default::default()
-            }),
-            when: Some(vec![When {
-                target: "group".into(),
-                operator: Operator::Eq,
-                value: json!(Dnp3PointGroup::BinaryOutput as u8),
-                effect: WhenEffect::If,
-            }]),
-        })),
-    ]
+            ..Default::default()
+        }),
+        when: None,
+    }))];
+    nodes.extend(output_fields(
+        Dnp3PointGroup::BinaryOutput as u8,
+        Dnp3PointGroup::AnalogOutput as u8,
+        true,
+    ));
+    nodes
 }
 
-/// Build action-level configuration nodes for the DNP3 driver.
+/// Build the fields of a DNP3 action parameter.
 fn build_action_nodes() -> Vec<Node> {
-    vec![
-        Node::Field(Box::new(Field {
-            path: "group".into(),
-            label: ui_text!(en = "Command Type", zh = "指令类型"),
-            data_type: UiDataType::Enum {
-                items: vec![
-                    EnumItem {
-                        key: json!(Dnp3CommandType::CROB as u8),
-                        label: ui_text!(en = "CROB", zh = "控制中继输出块"),
+    let mut nodes = vec![Node::Field(Box::new(Field {
+        path: "group".into(),
+        label: ui_text!(en = "Command Type", zh = "指令类型"),
+        data_type: UiDataType::Enum {
+            items: vec![
+                EnumItem {
+                    key: json!(Dnp3CommandType::CROB as u8),
+                    label: ui_text!(en = "CROB", zh = "控制中继输出块"),
+                },
+                EnumItem {
+                    key: json!(Dnp3CommandType::AnalogOutputCommand as u8),
+                    label: ui_text!(en = "Analog Output Command", zh = "模拟量输出指令"),
+                },
+                EnumItem {
+                    key: json!(Dnp3CommandType::ColdRestart as u8),
+                    label: ui_text!(en = "Cold Restart", zh = "冷重启"),
+                },
+                EnumItem {
+                    key: json!(Dnp3CommandType::WarmRestart as u8),
+                    label: ui_text!(en = "Warm Restart", zh = "热重启"),
+                },
+            ],
+        },
+        default_value: Some(json!(Dnp3CommandType::CROB as u8)),
+        order: Some(1),
+        ui: None,
+        rules: Some(Rules {
+            parameter_variants: Some(
+                [
+                    Dnp3CommandType::CROB,
+                    Dnp3CommandType::AnalogOutputCommand,
+                    Dnp3CommandType::WarmRestart,
+                    Dnp3CommandType::ColdRestart,
+                ]
+                .into_iter()
+                .map(|kind| ParameterVariant {
+                    key: kind as u8,
+                    data_types: kind.representations().to_vec(),
+                    role: match kind {
+                        Dnp3CommandType::CROB | Dnp3CommandType::AnalogOutputCommand => {
+                            ParameterRole::Output {
+                                index: "index".into(),
+                                procedure: "controlMode".into(),
+                            }
+                        }
+                        Dnp3CommandType::ColdRestart | Dnp3CommandType::WarmRestart => {
+                            ParameterRole::Confirmation {
+                                index: "index".into(),
+                            }
+                        }
                     },
-                    EnumItem {
-                        key: json!(Dnp3CommandType::AnalogOutputCommand as u8),
-                        label: ui_text!(en = "Analog Output Command", zh = "模拟量输出指令"),
-                    },
-                    EnumItem {
-                        key: json!(Dnp3CommandType::ColdRestart as u8),
-                        label: ui_text!(en = "Cold Restart", zh = "冷重启"),
-                    },
-                    EnumItem {
-                        key: json!(Dnp3CommandType::WarmRestart as u8),
-                        label: ui_text!(en = "Warm Restart", zh = "热重启"),
-                    },
-                ],
-            },
-            default_value: Some(json!(Dnp3CommandType::CROB as u8)),
-            order: Some(1),
-            ui: None,
-            rules: Some(Rules {
-                required: Some(RuleValue::WithMessage {
-                    value: true,
-                    message: Some(ui_text!(
-                        en = "Command type is required",
-                        zh = "指令类型是必填项"
-                    )),
-                }),
-                ..Default::default()
+                })
+                .collect(),
+            ),
+            required: Some(RuleValue::WithMessage {
+                value: true,
+                message: Some(ui_text!(
+                    en = "Command type is required",
+                    zh = "指令类型是必填项"
+                )),
             }),
-            when: None,
-        })),
+            ..Default::default()
+        }),
+        when: None,
+    }))];
+    nodes.extend(output_fields(
+        Dnp3CommandType::CROB as u8,
+        Dnp3CommandType::AnalogOutputCommand as u8,
+        false,
+    ));
+    nodes
+}
+
+/// Point writes and action outputs use the same field and timing definition.
+fn output_fields(binary: u8, analog: u8, point: bool) -> Vec<Node> {
+    let gate = |relay: bool| {
+        let mut rules = vec![When {
+            target: "group".into(),
+            operator: Operator::In,
+            value: if relay {
+                json!([binary])
+            } else {
+                json!([binary, analog])
+            },
+            effect: WhenEffect::If,
+        }];
+        if point {
+            rules.push(When {
+                target: "access_mode".into(),
+                operator: Operator::In,
+                value: if relay { json!([1]) } else { json!([1, 2]) },
+                effect: WhenEffect::If,
+            });
+        }
+        rules
+    };
+    let defaults = CrobTiming::default();
+    let mut fields = vec![
         Node::Field(Box::new(Field {
             path: "index".into(),
             label: ui_text!(en = "Index", zh = "索引"),
@@ -865,6 +813,7 @@ fn build_action_nodes() -> Vec<Node> {
                     value: 0.0,
                     message: Some(ui_text!(en = "Min 0", zh = "最小为 0")),
                 }),
+                max: Some(RuleValue::Value(f64::from(u16::MAX))),
                 ..Default::default()
             }),
             when: None,
@@ -897,100 +846,46 @@ fn build_action_nodes() -> Vec<Node> {
                 }),
                 ..Default::default()
             }),
-            when: Some(vec![When {
-                target: "group".into(),
-                operator: Operator::In,
-                value: json!([
-                    Dnp3CommandType::CROB as u8,
-                    Dnp3CommandType::AnalogOutputCommand as u8
-                ]),
-                effect: WhenEffect::If,
-            }]),
+            when: Some(gate(false)),
         })),
-        // CROB tuning knobs (per input parameter)
-        Node::Field(Box::new(Field {
-            path: "crobCount".into(),
-            label: ui_text!(en = "CROB Count", zh = "CROB 次数(count)"),
+    ];
+    for (key, label, initial, minimum, maximum) in [
+        (
+            "crobCount",
+            ui_text!(en = "CROB Count", zh = "CROB 次数"),
+            u32::from(defaults.count.get()),
+            1,
+            u32::from(u8::MAX),
+        ),
+        (
+            "crobOnTimeMs",
+            ui_text!(en = "CROB On Time (ms)", zh = "CROB 接通时间（毫秒）"),
+            defaults.on_time_ms,
+            0,
+            u32::MAX,
+        ),
+        (
+            "crobOffTimeMs",
+            ui_text!(en = "CROB Off Time (ms)", zh = "CROB 断开时间（毫秒）"),
+            defaults.off_time_ms,
+            0,
+            u32::MAX,
+        ),
+    ] {
+        fields.push(Node::Field(Box::new(Field {
+            path: key.into(),
+            label,
             data_type: UiDataType::Integer,
-            default_value: Some(json!(1)),
-            order: Some(4),
-            ui: Some(UiProps {
-                placeholder: Some(ui_text!(en = "Default 1", zh = "默认 1")),
-                ..Default::default()
-            }),
+            default_value: Some(json!(initial)),
+            order: Some(fields.len() as i32 + 2),
+            ui: None,
             rules: Some(Rules {
-                min: Some(RuleValue::WithMessage {
-                    value: 1.0,
-                    message: Some(ui_text!(en = "Min 1", zh = "最小为 1")),
-                }),
-                max: Some(RuleValue::WithMessage {
-                    value: 255.0,
-                    message: Some(ui_text!(en = "Max 255", zh = "最大为 255")),
-                }),
+                min: Some(RuleValue::Value(f64::from(minimum))),
+                max: Some(RuleValue::Value(f64::from(maximum))),
                 ..Default::default()
             }),
-            when: Some(vec![When {
-                target: "group".into(),
-                operator: Operator::Eq,
-                value: json!(Dnp3CommandType::CROB as u8),
-                effect: WhenEffect::If,
-            }]),
-        })),
-        Node::Field(Box::new(Field {
-            path: "crobOnTimeMs".into(),
-            label: ui_text!(en = "CROB On Time (ms)", zh = "CROB OnTime(ms)"),
-            data_type: UiDataType::Integer,
-            default_value: Some(json!(0)),
-            order: Some(5),
-            ui: Some(UiProps {
-                placeholder: Some(ui_text!(en = "Default 0", zh = "默认 0")),
-                ..Default::default()
-            }),
-            rules: Some(Rules {
-                min: Some(RuleValue::WithMessage {
-                    value: 0.0,
-                    message: Some(ui_text!(en = "Min 0", zh = "最小为 0")),
-                }),
-                max: Some(RuleValue::WithMessage {
-                    value: 4_294_967_295.0,
-                    message: Some(ui_text!(en = "Max 4294967295", zh = "最大为 4294967295")),
-                }),
-                ..Default::default()
-            }),
-            when: Some(vec![When {
-                target: "group".into(),
-                operator: Operator::Eq,
-                value: json!(Dnp3CommandType::CROB as u8),
-                effect: WhenEffect::If,
-            }]),
-        })),
-        Node::Field(Box::new(Field {
-            path: "crobOffTimeMs".into(),
-            label: ui_text!(en = "CROB Off Time (ms)", zh = "CROB OffTime(ms)"),
-            data_type: UiDataType::Integer,
-            default_value: Some(json!(0)),
-            order: Some(6),
-            ui: Some(UiProps {
-                placeholder: Some(ui_text!(en = "Default 0", zh = "默认 0")),
-                ..Default::default()
-            }),
-            rules: Some(Rules {
-                min: Some(RuleValue::WithMessage {
-                    value: 0.0,
-                    message: Some(ui_text!(en = "Min 0", zh = "最小为 0")),
-                }),
-                max: Some(RuleValue::WithMessage {
-                    value: 4_294_967_295.0,
-                    message: Some(ui_text!(en = "Max 4294967295", zh = "最大为 4294967295")),
-                }),
-                ..Default::default()
-            }),
-            when: Some(vec![When {
-                target: "group".into(),
-                operator: Operator::Eq,
-                value: json!(Dnp3CommandType::CROB as u8),
-                effect: WhenEffect::If,
-            }]),
-        })),
-    ]
+            when: Some(gate(true)),
+        })));
+    }
+    fields
 }

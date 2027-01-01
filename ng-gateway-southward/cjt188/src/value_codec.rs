@@ -274,7 +274,7 @@ impl<'a> PreparedWire<'a> {
                     if wire == DataType::Binary {
                         return Ok(PreparedWire::Binary(integer.to_be_bytes()));
                     }
-                    ValueCodec::coerce_i64_to_value(integer, wire, &identity)
+                    ValueCodec::project_scalar(&NGValue::Int64(integer), wire, &identity)
                         .ok_or_else(|| invalid("native quantity exceeds declared type"))?
                 }
             }
@@ -300,7 +300,7 @@ impl<'a> PreparedWire<'a> {
                 return Ok(PreparedWire::Binary(u64::from(status.0).to_be_bytes()))
             }
             Value::Status(status) => {
-                ValueCodec::coerce_u64_to_value(u64::from(status.0), wire, &identity)
+                ValueCodec::project_scalar(&NGValue::UInt64(u64::from(status.0)), wire, &identity)
                     .ok_or_else(|| invalid("raw ST exceeds declared type"))?
             }
             Value::Octet(value) if wire == DataType::String => {
@@ -313,7 +313,7 @@ impl<'a> PreparedWire<'a> {
                 return Ok(PreparedWire::Binary(u64::from(value).to_be_bytes()))
             }
             Value::Octet(value) => {
-                ValueCodec::coerce_u64_to_value(u64::from(value), wire, &identity)
+                ValueCodec::project_scalar(&NGValue::UInt64(u64::from(value)), wire, &identity)
                     .ok_or_else(|| invalid("native octet exceeds declared type"))?
             }
             Value::Calendar(calendar) => {

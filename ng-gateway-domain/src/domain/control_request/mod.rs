@@ -1,16 +1,22 @@
 //! Authenticated control inputs and operator-facing operation details.
 
-use super::control::{ControlOperation, ControlOperationEvent};
+use super::control::{feedback::Evidence, BrokerDelivery, ControlOperation, ControlOperationEvent};
 use crate::{authentication::AuthenticatedPrincipal, error::NGError};
 use ng_gateway_models::{
-    control::binding::PhysicalAuthorityId, sample::PointSample, value::NGValue,
+    control::binding::PhysicalAuthorityId,
+    identity::{
+        ActionId, BusinessKey, ChannelId, ConfigurationRevision, DeviceId, IntentFingerprint,
+        PointId,
+    },
+    sample::PointSample,
+    value::NGValue,
 };
 use serde::{
     ser::{Error, SerializeMap},
     Serialize, Serializer,
 };
 use serde_json::Value;
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 /// Typed protocol input retains its type when the original client intent is fingerprinted.
 #[derive(Debug, Clone)]
@@ -51,21 +57,21 @@ impl Serialize for ControlValue {
 )]
 pub enum ControlRequest {
     PointWrite {
-        point_id: i32,
+        point_id: PointId,
         value: ControlValue,
     },
     DevicePointWrite {
-        device_id: Option<i32>,
+        device_id: Option<DeviceId>,
         device_name: String,
         point_key: String,
         value: ControlValue,
     },
     Action {
-        action_id: i32,
+        action_id: ActionId,
         params: Value,
     },
     DeviceAction {
-        device_id: Option<i32>,
+        device_id: Option<DeviceId>,
         device_name: Option<String>,
         command: String,
         params: Option<Value>,
@@ -75,13 +81,14 @@ pub enum ControlRequest {
 /// Authority is built by an authenticated entry point and cannot be deserialized from HTTP.
 #[derive(Debug, Clone)]
 pub struct ControlCaller {
+    pub broker: Option<Arc<BrokerDelivery>>,
     /// Present only for an authenticated human entry point; never deserialized.
     pub user: Option<AuthenticatedPrincipal>,
     pub principal: String,
     pub scope: String,
-    pub idempotency_key: String,
+    pub idempotency_key: BusinessKey,
     pub timeout_ms: Option<u64>,
-    pub expected_configuration_revision: Option<u64>,
+    pub expected_configuration_revision: Option<ConfigurationRevision>,
     pub expected_target: ControlTargetExpectation,
     pub received_at: Instant,
 }
@@ -95,16 +102,16 @@ pub struct ControlOperationDetails {
     pub events: Vec<ControlOperationEvent>,
     pub current_observation: Option<PointSample>,
     /// Historical feedback is not replaced by the current observation.
-    pub feedback: Vec<super::control::feedback::Evidence>,
+    pub feedback: Vec<Evidence>,
 }
 
 /// Operator intent addresses an existing immutable operation, not a newly resolved route.
 #[derive(Debug, Clone)]
 pub struct CancelControlRequest {
     /// A separate business identity cannot replay an already requested cancellation.
-    pub idempotency_key: String,
+    pub idempotency_key: BusinessKey,
     /// The exact original operation reviewed by the operator.
-    pub expected_fingerprint: String,
+    pub expected_fingerprint: IntentFingerprint,
     /// Explicit bounded reason, retained in the original audit.
     pub reason: String,
 }
@@ -112,15 +119,7 @@ pub struct CancelControlRequest {
 impl CancelControlRequest {
     /// Reject ambiguous identities and empty operator reasons before admission.
     pub fn validate(&self) -> Result<(), NGError> {
-        if self.idempotency_key.is_empty()
-            || self.idempotency_key.len() > 256
-            || self.idempotency_key.chars().any(char::is_control)
-            || self.expected_fingerprint.len() != 64
-            || !self
-                .expected_fingerprint
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            || self.reason.trim().is_empty()
+        if self.reason.trim().is_empty()
             || self.reason.len() > 512
             || self.reason.chars().any(char::is_control)
         {
@@ -133,7 +132,7 @@ impl CancelControlRequest {
 /// Evidence for a human reconciliation; the original unknown fact remains immutable.
 #[derive(Debug)]
 pub struct ReconcileControlRequest {
-    pub expected_fingerprint: String,
+    pub expected_fingerprint: IntentFingerprint,
     pub reason: String,
     pub evidence: Value,
 }
@@ -205,8 +204,8 @@ impl ControlServiceStatus {
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ControlTargetExpectation {
-    pub channel_id: Option<i32>,
-    pub device_id: Option<i32>,
+    pub channel_id: Option<ChannelId>,
+    pub device_id: Option<DeviceId>,
 }
 
 #[cfg(test)]

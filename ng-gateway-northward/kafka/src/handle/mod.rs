@@ -15,7 +15,7 @@ mod mapping_observer;
 use async_trait::async_trait;
 use ng_gateway_northward_codec::{
     mapping::control::MappingControl,
-    payload::{build_context, compiled::CompiledUplinkPlan, PayloadBuffer},
+    payload::{compiled::CompiledUplinkPlan, PayloadBuffer, RenderContext},
     template::RoutingError,
 };
 use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
@@ -28,7 +28,9 @@ use ng_gateway_sdk::{
     error::{NorthwardError, NorthwardResult},
     northward::{runtime_api::NorthwardRuntimeApi, supervised::NorthwardHandle},
 };
-use std::{collections::HashMap, io::ErrorKind as StdErrorKind, sync::Arc, time::Instant};
+use std::{
+    borrow::Cow, collections::HashMap, io::ErrorKind as StdErrorKind, sync::Arc, time::Instant,
+};
 use tokio::sync::mpsc::{error::TrySendError, Sender};
 
 /// Internal outbound message representation (produced on hot path).
@@ -173,13 +175,11 @@ impl NorthwardHandle for KafkaHandle {
                 TrySendError::Closed(_) => NorthwardError::NotConnected,
             })?;
 
-        let Some(ctx) = build_context(
+        let Some(ctx) = RenderContext::new(
             self.app_id,
             &self.app_name,
             &self.plugin_type,
-            route.event_kind,
             view,
-            &self.runtime,
             MappingControl::for_delivery(deadline, self.cancellation.clone()),
         ) else {
             completion.complete(Ok(DeliveryConfirmation::NotApplicable));
@@ -272,7 +272,7 @@ impl NorthwardHandle for KafkaHandle {
             );
             observer.retain(Output::Properties {
                 event_ms: ts_ms,
-                properties: std::borrow::Cow::Borrowed(&headers),
+                properties: Cow::Borrowed(&headers),
             });
         }
         let publish = OutboundMessage {

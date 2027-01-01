@@ -1,5 +1,6 @@
 //! Transaction-friendly desired/applied channel configuration state.
 
+use uuid::Uuid;
 mod activation;
 
 /// Complete original-domain read receiving, separate from transactional mutations.
@@ -82,7 +83,7 @@ pub(crate) struct ChannelConfigurationRepository;
 pub(crate) struct SqliteChannelConfiguration {
     db: DatabaseConnection,
     writer: Arc<SqliteWriter>,
-    boot: uuid::Uuid,
+    boot: Uuid,
 }
 
 impl SqliteChannelConfiguration {
@@ -90,7 +91,7 @@ impl SqliteChannelConfiguration {
         Self {
             db,
             writer,
-            boot: uuid::Uuid::new_v4(),
+            boot: Uuid::new_v4(),
         }
     }
 }
@@ -229,7 +230,11 @@ impl ChannelConfigurationRepository {
             expected_desired,
             ConfigurationState::Active,
             None,
-            Some(&[ConfigurationState::Activating, ConfigurationState::Active]),
+            Some(&[
+                ConfigurationState::Activating,
+                ConfigurationState::Confirming,
+                ConfigurationState::Active,
+            ]),
         )
         .await
     }
@@ -275,6 +280,8 @@ impl ChannelConfigurationRepository {
             Some(&[
                 ConfigurationState::Pending,
                 ConfigurationState::Activating,
+                ConfigurationState::Confirming,
+                ConfigurationState::Blocked,
                 ConfigurationState::Failed,
             ]),
         )
@@ -357,4 +364,4 @@ async fn finish_update<C: ConnectionTrait>(
     })
 }
 pub(crate) mod identifiers;
-mod projection;
+pub(crate) mod projection;

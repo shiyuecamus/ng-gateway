@@ -4,27 +4,25 @@
 use super::{conflict, DatabaseTransaction, EngineeringError, NGResult, Scope, StorageError};
 use crate::writer::fingerprint::Transcript;
 use futures_util::TryStreamExt;
-use ng_gateway_domain::domain::{
-    commissioning::publication::DependencyDigest, configuration::ConfigurationRevision,
-};
+use ng_gateway_domain::domain::commissioning::publication::DependencyDigest;
+use ng_gateway_models::identity::{AppId, AppRevision};
 use sea_orm::{raw_sql, FromQueryResult, StreamTrait};
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Destination {
-    pub id: i32,
-    pub revision: ConfigurationRevision,
+    pub id: AppId,
+    pub revision: AppRevision,
 }
 
 impl TryFrom<(i32, i64)> for Destination {
     type Error = EngineeringError;
     fn try_from((id, revision): (i32, i64)) -> Result<Self, Self::Error> {
-        if id <= 0 {
-            return Err(EngineeringError::Integrity("invalid destination"));
-        }
         Ok(Self {
-            id,
+            id: id
+                .try_into()
+                .map_err(|_| EngineeringError::Integrity("invalid destination"))?,
             revision: revision
                 .try_into()
                 .map_err(|_| EngineeringError::Integrity("invalid destination revision"))?,
@@ -44,7 +42,11 @@ impl Frozen {
         let snapshot: Self = serde_json::from_str(scope).map_err(StorageError::database)?;
         let filter = Scope {
             points: snapshot.points,
-            applications: snapshot.applications.iter().map(|app| app.id).collect(),
+            applications: snapshot
+                .applications
+                .iter()
+                .map(|app| i32::from(app.id))
+                .collect(),
         };
         filter
             .validate_population()

@@ -23,6 +23,7 @@ use std::{
 use tokio::{
     net::UnixDatagram,
     runtime::Builder,
+    task,
     time::{sleep, timeout},
 };
 use uuid::Uuid;
@@ -326,7 +327,7 @@ async fn next_boundary(previous: u64, now: impl Fn() -> u64) -> AnyhowResult<u64
             return Ok(observed);
         }
         match attempt {
-            0 => tokio::task::yield_now().await,
+            0 => task::yield_now().await,
             1 => sleep(Duration::from_millis(1)).await,
             _ => break,
         }
@@ -427,10 +428,10 @@ async fn exercise(input: Input) -> AnyhowResult<Value> {
     for station in &mut stations {
         station.milestone().await?;
     }
-    let sealed = clock();
     for station in &stations {
         station.seal().await?;
     }
+    let sealed = clock();
     let prior = stations.remove(0);
     let port = prior.port;
     prior.retire().await?;

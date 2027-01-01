@@ -1,5 +1,6 @@
 use chrono::Utc;
 use ng_gateway_models::{
+    generation::{ConfigEpoch, SessionEpoch},
     key::{PointKey, SnapshotScope},
     sample::PointSample,
     value::NGValue,
@@ -34,8 +35,8 @@ fn context(deadline: Instant) -> Result<CollectionContext, DriverError> {
     CollectionContext::new(
         CollectionIdentity {
             generation: IngressGeneration {
-                config_epoch: 1,
-                session_epoch: 2,
+                config_epoch: ConfigEpoch::initial(),
+                session_epoch: SessionEpoch::from_raw(2).expect("nonzero test epoch"),
             },
             attempt: 3,
         },

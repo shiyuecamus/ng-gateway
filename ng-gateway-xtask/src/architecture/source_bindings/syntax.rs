@@ -420,7 +420,7 @@ impl<'a> Source<'a> {
         )
     }
 
-    fn select(&mut self, anchor: Anchor) -> AnyhowResult<()> {
+    fn select(&mut self, anchor: Anchor<'static>) -> AnyhowResult<()> {
         const WEB: &str = "ng-gateway-web/src/lib.rs";
         const DOMAIN: &str = "ng-gateway-domain/src/lib.rs";
         let items = &self.syntax.items;
@@ -776,7 +776,7 @@ impl<'a> Source<'a> {
 pub(super) fn select(
     file: &str,
     text: &str,
-    anchors: &[(&'static str, Anchor)],
+    anchors: &[(&'static str, Anchor<'static>)],
 ) -> AnyhowResult<Vec<Request>> {
     let syntax = syn::parse_file(text)?;
     let mut names = BTreeMap::new();

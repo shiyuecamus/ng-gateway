@@ -130,7 +130,6 @@ impl<'a> Lab<'a> {
     fn prepare(
         work: &Path,
         products: &'a Products,
-        validator: &Path,
         peer: &'a Peer,
         run: &RunContext,
         profile: Option<u16>,
@@ -166,8 +165,8 @@ impl<'a> Lab<'a> {
         } else {
             ""
         };
-        fs::write(&config,format!("[general]\nruntime_dir={}\n[general.engineering]\nvalidator_path={}\n{runtime}[web]\nhost=\"127.0.0.1\"\nport={port}\n{workers}[web.ui]\nenabled=false\n{template}[db.sqlite]\ntimeout=15000\n",
-            serde_json::to_string(&work)?,serde_json::to_string(validator)?))?;
+        fs::write(&config,format!("[general]\nruntime_dir={}\n{runtime}[web]\nhost=\"127.0.0.1\"\nport={port}\n{workers}[web.ui]\nenabled=false\n{template}[db.sqlite]\ntimeout=15000\n",
+            serde_json::to_string(&work)?))?;
         let config_sha = digest(&config)?;
         let mut command = CommandSpec::new(&products.host, &work, Duration::from_secs(60))?;
         command
@@ -345,7 +344,8 @@ impl<'a> Lab<'a> {
             before["reopened_and_removed"] = json!(true);
         }
         let pending = self.interrupt()?;
-        let last = self.exercise(Step::Reconcile)?;
+        let mut last = self.exercise(Step::Reconcile)?;
+        installed["authorization_storage"]["reopened_engineering"] = last["engineering"].take();
         ensure!(
             pending == last["intent"]
                 && last["present_in_catalogue"] == false
@@ -524,7 +524,37 @@ impl<'a> Installed<'a> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Engineering {
+    owner: Uuid,
+    ready: bool,
+    accepting: bool,
+    store: bool,
+    scl: bool,
+    nsd: bool,
+    goose: bool,
+}
+
+impl Engineering {
+    fn verify(&self) -> AnyhowResult<()> {
+        ensure!(
+            self.owner.get_version_num() == 4
+                && self.ready
+                && self.accepting
+                && self.store
+                && self.scl
+                && self.nsd
+                && self.goose,
+            "Unavailable installed IEC schema worker"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Authorization<'a> {
+    engineering: Engineering,
+    reopened_engineering: Engineering,
     case: &'a str,
     before_http: u16,
     identity_during_fault_http: u16,
@@ -541,6 +571,12 @@ struct Authorization<'a> {
 
 impl Authorization<'_> {
     fn verify(&self, terminal: &Terminal) -> AnyhowResult<()> {
+        self.engineering.verify()?;
+        self.reopened_engineering.verify()?;
+        ensure!(
+            self.engineering.owner != self.reopened_engineering.owner,
+            "Reused IEC engineering observation across restart"
+        );
         ensure!(
             self.case == "installed-authorization-storage-recovers"
                 && self.before_http == 200
@@ -686,16 +722,14 @@ fn summary_hash(data: &Value) -> AnyhowResult<String> {
 pub(super) fn exercise(
     work: &Path,
     products: &Products,
-    validator: &Path,
     peer: &Peer,
     run: &RunContext,
 ) -> AnyhowResult<Value> {
     fs::create_dir(work)?;
-    let details = Lab::prepare(work, products, validator, peer, run, None)?.registration()?;
+    let details = Lab::prepare(work, products, peer, run, None)?.registration()?;
     let mut profiles = Vec::new();
     for mib in [64, 512] {
-        let measurement =
-            Lab::prepare(work, products, validator, peer, run, Some(mib))?.retention()?;
+        let measurement = Lab::prepare(work, products, peer, run, Some(mib))?.retention()?;
         profiles.push(json!({"managed_mib":mib,"sha256":summary_hash(&measurement)?,"observation":measurement}));
     }
     products.verify()?;
@@ -789,9 +823,14 @@ mod tests {
         }
         registrations["driver"]["interrupted_submission"] = json!({"operation":Uuid::new_v4(),"phase":"submitting",
         "digest":driver,"exit_signal":"SIGKILL","retained_after_restart":true,"reissued":false});
+        let engineering = || {
+            json!({"owner":Uuid::new_v4(),"ready":true,"accepting":true,
+            "store":true,"scl":true,"nsd":true,"goose":true})
+        };
         json!({"terminal":{"products":{"host":sha,"image":driver,"thingsboard":plugin},"processes":processes,
         "database_device":1,"database_inode":9,"configuration_sha256":sha,"peer_sha256":sha,"managed_mib":null},
         "authorization_storage":{"case":"installed-authorization-storage-recovers","original_policy_revision":3,
+            "engineering":engineering(),"reopened_engineering":engineering(),
             "policy_revision":4,"restored_policy_revision":5,"same_catalogue":true,"before_http":200,
             "identity_during_fault_http":200,"failure_http":503,"restored_http":200,
             "database_device":1,"database_inode":9,"sqlite_error":"invalid_policy_text"},
@@ -807,6 +846,23 @@ mod tests {
         assert!(verify_registration(&changed).is_err());
         let mut accepted = Vec::new();
         for (key, value) in [
+            ("/authorization_storage/engineering/ready", json!(false)),
+            (
+                "/authorization_storage/reopened_engineering/scl",
+                json!(false),
+            ),
+            (
+                "/authorization_storage/reopened_engineering/nsd",
+                json!(false),
+            ),
+            (
+                "/authorization_storage/reopened_engineering/goose",
+                json!(false),
+            ),
+            (
+                "/authorization_storage/reopened_engineering",
+                original["authorization_storage"]["engineering"].clone(),
+            ),
             ("/registrations/driver/row/id", json!(-1)),
             (
                 "/registrations/driver/row/path",

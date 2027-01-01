@@ -1,5 +1,6 @@
 //! Bounded cancellation registration for live control invocations.
 
+use crate::identity::OperationId;
 use std::{
     collections::BTreeMap,
     ptr,
@@ -9,7 +10,6 @@ use std::{
     },
 };
 use thiserror::Error;
-use uuid::Uuid;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct InvocationGeneration(u64);
@@ -23,7 +23,7 @@ struct RegistryState<P> {
     capacity: usize,
     outstanding: usize,
     last_generation: u64,
-    entries: BTreeMap<Uuid, Entry<P>>,
+    entries: BTreeMap<OperationId, Entry<P>>,
 }
 
 /// A refusal to use the live cancellation registry.
@@ -77,7 +77,7 @@ impl<P> LiveControlRegistry<P> {
     /// Replace the current registration and return the unique guard for the new invocation.
     pub fn register(
         self: &Arc<Self>,
-        operation: Uuid,
+        operation: OperationId,
         owner: &Arc<P>,
     ) -> Result<ActiveControl<P>, LiveRegistryError> {
         let mut state = self.open()?;
@@ -110,7 +110,7 @@ impl<P> LiveControlRegistry<P> {
     /// Capture the current invocation for a cancellation lookup.
     pub fn lookup(
         self: &Arc<Self>,
-        operation: Uuid,
+        operation: OperationId,
     ) -> Result<Option<LiveInvocation<P>>, LiveRegistryError> {
         let state = self.open()?;
         Ok(state.entries.get(&operation).and_then(|entry| {
@@ -138,7 +138,7 @@ impl<P> LiveControlRegistry<P> {
 
 /// One live invocation selected for cancellation validation.
 pub struct LiveInvocation<P> {
-    operation: Uuid,
+    operation: OperationId,
     generation: InvocationGeneration,
     owner: Arc<P>,
     registry: Weak<LiveControlRegistry<P>>,
@@ -166,7 +166,7 @@ impl<P> LiveInvocation<P> {
 /// The unique guard holding one invocation's cancellation registration.
 #[must_use = "retain the guard through the original live invocation"]
 pub struct ActiveControl<P> {
-    operation: Uuid,
+    operation: OperationId,
     generation: InvocationGeneration,
     owner: Weak<P>,
     registry: Arc<LiveControlRegistry<P>>,
@@ -195,13 +195,14 @@ impl<P> Drop for ActiveControl<P> {
 mod tests {
     use super::*;
     use std::{error::Error, thread};
+    use uuid::Uuid;
 
     #[test]
     fn old_guards_only_retire_their_own_generation() -> Result<(), Box<dyn Error>> {
         let owner = Arc::new(7);
         for replacement in [Arc::clone(&owner), Arc::new(8)] {
             let registry = Arc::new(LiveControlRegistry::new(2));
-            let id = Uuid::from_u128(1);
+            let id = OperationId::try_from(Uuid::from_u128(1))?;
             let first = registry.register(id, &owner)?;
             let previous = registry.lookup(id)?.ok_or("first invocation missing")?;
             let current = registry.register(id, &replacement)?;
@@ -222,7 +223,7 @@ mod tests {
     fn superseded_guards_hold_slots_until_drop() -> Result<(), Box<dyn Error>> {
         let registry = Arc::new(LiveControlRegistry::new(2));
         let owner = Arc::new(());
-        let id = Uuid::from_u128(1);
+        let id = OperationId::try_from(Uuid::from_u128(1))?;
         let old = registry.register(id, &owner)?;
         let current = registry.register(id, &owner)?;
         assert!(matches!(
@@ -235,9 +236,9 @@ mod tests {
             Err(LiveRegistryError::Capacity)
         ));
         drop(old);
-        let other = registry.register(Uuid::from_u128(2), &owner)?;
+        let other = registry.register(OperationId::try_from(Uuid::from_u128(2))?, &owner)?;
         registry.grow(3)?;
-        let expanded = registry.register(Uuid::from_u128(3), &owner)?;
+        let expanded = registry.register(OperationId::try_from(Uuid::from_u128(3))?, &owner)?;
         assert!(registry.lookup(id)?.is_some());
         drop((current, other, expanded));
         assert!(registry.lookup(id)?.is_none());
@@ -248,7 +249,7 @@ mod tests {
     fn generation_exhaustion_and_poison_withdraw_admission() -> Result<(), Box<dyn Error>> {
         let exhausted = Arc::new(LiveControlRegistry::new(1));
         exhausted.open()?.last_generation = u64::MAX;
-        let id = Uuid::from_u128(1);
+        let id = OperationId::try_from(Uuid::from_u128(1))?;
         let owner = Arc::new(());
         assert!(matches!(
             exhausted.register(id, &owner),

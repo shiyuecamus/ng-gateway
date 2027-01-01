@@ -16,7 +16,7 @@ use self::{
     quota::{AuthPermit, AuthQuota, Lane},
     session_quota::SessionQuota,
 };
-use crate::{allocation_observation::Attribution, auth::rate::LoginAdmission};
+use crate::auth::rate::LoginAdmission;
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use chrono::Utc;
@@ -594,7 +594,7 @@ impl AuthenticationService {
     }
 
     async fn current_policy(&self) -> Result<Arc<PolicySnapshot>, AuthError> {
-        let result = Attribution::during("Auth.policy.load", self.load_policy()).await;
+        let result = self.load_policy().await;
         if result.is_err() {
             self.fail_closed();
         }
@@ -995,13 +995,11 @@ impl AuthenticationAuthority for AuthenticationService {
         let claims = &principal.claims;
         let id = Uuid::parse_str(&claims.jti).map_err(|_| AuthError::InvalidSession)?;
         let user_id = principal_id(claims)?;
-        let session_guard =
-            Attribution::during("Auth.session.gate-lock", self.inner.session_gate.lock()).await;
-        let validation = self
+        let session_guard = self.inner.session_gate.lock().await;
+        let current = self
             .inner
             .store
-            .validate(id, user_id, claims.exp, Utc::now().timestamp());
-        let current = Attribution::during("Auth.session.validate", validation)
+            .validate(id, user_id, claims.exp, Utc::now().timestamp())
             .await?
             .ok_or(AuthError::InvalidSession)?;
         if current.credential_generation != principal.credential_generation
@@ -1009,7 +1007,6 @@ impl AuthenticationAuthority for AuthenticationService {
         {
             return Err(AuthError::InvalidSession);
         }
-        let _phase = Attribution::enter("Auth.session.entries-and-release");
         let mut sessions = self.inner.sessions.lock().map_err(|_| unavailable())?;
         sessions.retain(|_, lease| lease.strong_count() != 0);
         if let Some(lease) = sessions

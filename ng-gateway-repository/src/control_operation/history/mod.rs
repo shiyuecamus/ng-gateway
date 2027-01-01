@@ -15,6 +15,7 @@ use futures_util::StreamExt;
 use ng_gateway_domain::domain::control::{
     ControlCapacity, ControlOperation, ControlOperationEvent,
 };
+use ng_gateway_models::identity::{BusinessKey, OperationId};
 use ng_gateway_runtime::{
     admission::{ByteLease, DataLease},
     allocation::{BackingOwner, Buffer, Shared},
@@ -25,7 +26,6 @@ use sea_orm::{
     QueryResult, RuntimeErr,
 };
 use std::fmt::Arguments as FmtArguments;
-use uuid::Uuid;
 
 // LIMIT 1 preserves the original fetch_optional native row cap while permitting
 // the same-connection result/completion stream to finish before field decoding.
@@ -40,7 +40,7 @@ impl SqliteControlOperations {
     /// the actual result; no successful result backing is merged into `receiving` here.
     pub async fn read_operation(
         &self,
-        operation_id: Uuid,
+        operation_id: OperationId,
         receiving: &Shared<DataLease>,
     ) -> Result<Option<BackingOwner<ControlOperation, ByteLease>>, ControlError> {
         let db = &self.db;
@@ -87,7 +87,7 @@ impl SqliteControlOperations {
     /// keeps `receiving` through the returned data's final consumer.
     pub(super) async fn history(
         transaction: &DatabaseTransaction,
-        operation_id: Uuid,
+        operation_id: OperationId,
         receiving: &Shared<DataLease>,
     ) -> Result<Option<(ControlOperation, Vec<ControlOperationEvent>)>, ControlError> {
         // Result storage precedes all decoded values and retires after them on
@@ -127,16 +127,16 @@ impl SqliteControlOperations {
         db: &DatabaseConnection,
         principal: &str,
         scope: &str,
-        key: &str,
+        key: &BusinessKey,
         limits: &ControlCapacity,
         receiving: &Shared<DataLease>,
     ) -> Result<Option<BackingOwner<ControlOperation, ByteLease>>, ControlError> {
-        received_identity_validation(principal, scope, key, limits, receiving)?;
+        received_identity_validation(principal, scope, key.as_ref(), limits, receiving)?;
         let mut output = ByteLease::new(receiving.budget().clone());
         let mut arguments = HistoryArguments::new(receiving)?;
         arguments.text(principal)?;
         arguments.text(scope)?;
-        arguments.text(key)?;
+        arguments.text(key.as_ref())?;
         if matches!(&db.inner, DatabaseConnectionType::Disconnected) {
             return Err(DbErr::Conn(RuntimeErr::Internal(
                 receiving
@@ -179,10 +179,10 @@ impl SqliteControlHistoryReader {
         &self,
         principal: &str,
         scope: &str,
-        key: &str,
+        key: &BusinessKey,
         limits: &ControlCapacity,
         receiving: &Shared<DataLease>,
-    ) -> Result<Option<Uuid>, ControlError> {
+    ) -> Result<Option<OperationId>, ControlError> {
         let operation = SqliteControlOperations::find_by_identity(
             &self.db, principal, scope, key, limits, receiving,
         )
@@ -249,7 +249,7 @@ impl HistoryArguments {
         Ok(Self { values, owner })
     }
 
-    fn operation(id: Uuid, receiving: &Shared<DataLease>) -> Result<Self, ControlError> {
+    fn operation(id: OperationId, receiving: &Shared<DataLease>) -> Result<Self, ControlError> {
         let mut arguments = Self::new(receiving)?;
         arguments.display(format_args!("{id}"))?;
         Ok(arguments)

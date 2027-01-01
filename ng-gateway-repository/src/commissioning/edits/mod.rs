@@ -1,5 +1,6 @@
 //! Persist short-lived management proposals under the commissioning writer.
 //! Both forms and workbook designs retain their original expected heads.
+use impact::{Analysis, Enrollment, Prior, Scope};
 pub(crate) mod impact;
 
 use super::{
@@ -10,11 +11,12 @@ use super::{
     storage::{Activity, HistoryCharge, Storage},
 };
 use crate::{
-    channel_configuration::identifiers::TopologyIds,
+    channel_configuration::{identifiers::TopologyIds, ChannelConfigurationRepository},
+    commissioning::edits,
     configuration_change::{history::Archive, ChannelTopology, ConfigurationMutation},
     persistence::begin_writer,
     writer::{
-        fingerprint::{bounded_json, Transcript},
+        fingerprint::{bounded_json, Encoded, Transcript},
         SqliteWriter, WriteAdmission, WriteClass, WriteCommand, WriteCommit,
     },
 };
@@ -28,8 +30,8 @@ use ng_gateway_domain::{
         },
         configuration::{
             edit::{
-                Activation, Approved, Basis, Channel, Discard, EditDigest, Impact, Intent, Pending,
-                Review, RuntimeBinding,
+                Activation, Basis, Channel, Discard, EditDigest, Impact, Intent, Review,
+                RuntimeBinding,
             },
             ConfigurationChange,
         },
@@ -39,8 +41,10 @@ use ng_gateway_domain::{
         storage::{StorageError, WriterError},
         NGError, NGResult,
     },
+    json_bound,
+    ports::configuration_write::{Approved, ConfigurationRuntime, Pending},
 };
-use ng_gateway_models::commissioning::Protocol;
+use ng_gateway_models::{commissioning::Protocol, identity::ConfigurationRevision};
 use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
 use sea_orm::{raw_sql, ConnectionTrait, DatabaseConnection, DatabaseTransaction, FromQueryResult};
 use sha2::{Digest, Sha256};
@@ -120,12 +124,14 @@ pub(super) async fn pending(
     .map_err(StorageError::database)?
     .ok_or_else(|| conflict("edit was retired"))?;
     tx.commit().await.map_err(StorageError::database)?;
-    if data.command.len() != bytes
-        || <[u8; 32]>::from(Sha256::digest(&data.command)) != digest(row.content_digest)?
-    {
+    let proof = CommandProof {
+        stored: Sha256::digest(&data.command).into(),
+        bytes,
+    };
+    if data.command.len() != bytes || proof.stored != digest(row.content_digest)? {
         return Err(EngineeringError::Integrity("management command identity").into());
     }
-    let peak = ng_gateway_domain::json_bound::value_bound_from_slice(&data.command, 0)
+    let peak = json_bound::value_bound_from_slice(&data.command, 0)
         .map_err(|_| EngineeringError::Integrity("invalid saved management command"))?
         .peak;
     if !storage.grow(peak) {
@@ -135,8 +141,7 @@ pub(super) async fn pending(
         .map_err(|_| EngineeringError::Integrity("invalid saved management command"))?;
     intent.basis.validate(&intent.change)?;
     let edit_digest = EditDigest(digest(row.request_digest)?);
-    let (actual, _) = bounded_json(&(&intent.basis, &intent.change), limit)?;
-    if actual != edit_digest.0 {
+    if proof.intent() != edit_digest {
         return Err(EngineeringError::Integrity("stored edit intent mismatch").into());
     }
     let review = Review {
@@ -204,11 +209,49 @@ pub(crate) struct Dependencies {
 
 /// Only bounded row fingerprints cross the SQL snapshot boundary.
 pub(crate) struct Snapshot {
-    channels: BTreeMap<i32, impact::Prior>,
+    channels: BTreeMap<i32, Prior>,
     pub(crate) links: Dependencies,
 }
 
+/// The SQLite byte identity and the logical edit belong to separate domains.
+/// Canonical field order is defined by IntentRef, including the original basis.
+#[derive(Clone, Copy)]
+pub(crate) struct CommandProof {
+    stored: [u8; 32],
+    bytes: usize,
+}
+
+impl CommandProof {
+    fn intent(self) -> EditDigest {
+        let mut hash = Sha256::new();
+        hash.update(b"ng-gateway/configuration-edit.1\0");
+        hash.update(self.stored);
+        EditDigest(hash.finalize().into())
+    }
+
+    pub(crate) fn prepare(
+        basis: &Basis,
+        change: &ConfigurationChange,
+        limit: usize,
+        save: Option<&ByteBudget>,
+    ) -> NGResult<(Self, Option<Encoded>)> {
+        let input = IntentRef { basis, change };
+        if let Some(budget) = save {
+            let command = Encoded::json(&input, limit, budget)?;
+            let proof = Self {
+                stored: command.digest(),
+                bytes: command.bytes.len(),
+            };
+            Ok((proof, Some(command)))
+        } else {
+            let (stored, bytes) = bounded_json(&input, limit)?;
+            Ok((Self { stored, bytes }, None))
+        }
+    }
+}
+
 pub(crate) struct Projected<'a> {
+    pub command: CommandProof,
     pub channels: &'a [ChannelTopology],
     pub tracked: &'a BTreeMap<i32, Protocol>,
     pub ids: TopologyIds,
@@ -218,7 +261,7 @@ pub(crate) struct Projected<'a> {
 }
 
 pub(crate) struct Evaluated {
-    pub enrollment: BTreeMap<i32, impact::Enrollment>,
+    pub enrollment: BTreeMap<i32, Enrollment>,
     pub fingerprints: BTreeMap<i32, [u8; 32]>,
     pub work: usize,
     pub impact: Impact,
@@ -245,7 +288,7 @@ impl Snapshot {
                 .channels
                 .get(&id)
                 .ok_or_else(|| conflict("missing original channel version"))?;
-            let current = crate::channel_configuration::ChannelConfigurationRepository::get(tx, id)
+            let current = ChannelConfigurationRepository::get(tx, id)
                 .await?
                 .ok_or_else(|| conflict("channel revision no longer exists"))?;
             if current.desired_revision != i64::from(*expected) {
@@ -253,14 +296,8 @@ impl Snapshot {
                     "a newer channel revision is installed; reopen the editor",
                 ));
             }
-            let applied = current
-                .applied_revision
-                .map(crate::commissioning::edits::revision)
-                .transpose()?;
-            channels.insert(
-                id,
-                impact::Prior::capture(source, *expected, applied, credit)?,
-            );
+            let applied = current.applied_revision.map(edits::revision).transpose()?;
+            channels.insert(id, Prior::capture(source, *expected, applied, credit)?);
         }
         let links = dependencies(
             tx,
@@ -277,9 +314,10 @@ impl Snapshot {
         basis: &Basis,
         change: &ConfigurationChange,
         plan: Projected<'_>,
-        runtime: &dyn ng_gateway_domain::ports::configuration_write::ConfigurationRuntime,
+        runtime: &dyn ConfigurationRuntime,
     ) -> NGResult<Evaluated> {
         let Projected {
+            command,
             channels: projected,
             tracked,
             ids,
@@ -288,8 +326,8 @@ impl Snapshot {
             credit,
         } = plan;
         let mut work = 0usize;
-        let content = EditDigest(bounded_json(&(basis, change), maximum)?.0);
-        let mut scope = impact::Scope {
+        let content = command.intent();
+        let mut scope = Scope {
             prior: self.channels,
             live: BTreeMap::new(),
         };
@@ -314,7 +352,7 @@ impl Snapshot {
             }
         }
         let runtime_proof = bounded_json(&scope.live, maximum)?.0;
-        let impact::Analysis { impact, enrollment } =
+        let Analysis { impact, enrollment } =
             scope.analyze(change, projected, &self.links, tracked, credit)?;
         for targets in enrollment.values() {
             work = work
@@ -350,9 +388,7 @@ impl Snapshot {
     }
 }
 
-fn revision(
-    value: i64,
-) -> NGResult<ng_gateway_domain::domain::configuration::ConfigurationRevision> {
+fn revision(value: i64) -> NGResult<ConfigurationRevision> {
     value
         .try_into()
         .map_err(|_| EngineeringError::Integrity("invalid published revision").into())
@@ -402,7 +438,8 @@ pub(crate) struct Proposal {
     pub history_bytes: usize,
     pub access: Authority,
     pub basis: Basis,
-    pub command: ConfigurationChange,
+    pub command: Encoded,
+    pub proof: CommandProof,
     pub limits: EditLimits,
     pub credit: ByteLease,
     pub result: Evaluated,
@@ -501,30 +538,16 @@ struct Save {
 
 impl Proposal {
     pub(crate) async fn submit(mut self, writer: &SqliteWriter) -> NGResult<Assessed<Review>> {
-        let limit = writer.application_byte_limit();
-        let (identity, bytes) = bounded_json(
-            &IntentRef {
-                basis: &self.basis,
-                change: &self.command,
-            },
-            limit,
-        )?;
-        if !self.credit.grow(bytes.saturating_mul(2) + 262144) {
+        let Encoded {
+            bytes: command,
+            mut credit,
+        } = self.command;
+        let CommandProof {
+            stored: identity,
+            bytes,
+        } = self.proof;
+        if !self.credit.merge(&mut credit) || !self.credit.grow(bytes.saturating_add(262144)) {
             return Err(EngineeringError::Capacity("management draft encoding").into());
-        }
-        let mut command = Vec::new();
-        command
-            .try_reserve_exact(bytes)
-            .map_err(|_| EngineeringError::Capacity("management draft encoding"))?;
-        serde_json::to_writer(
-            &mut command,
-            &IntentRef {
-                basis: &self.basis,
-                change: &self.command,
-            },
-        )?;
-        if command.len() != bytes {
-            return Err(EngineeringError::Integrity("management command size").into());
         }
         let impact = serde_json::to_string(&self.result.impact)?;
         if impact.len() > 262144 {
@@ -762,6 +785,7 @@ impl Evaluated {
 pub(crate) async fn guard(
     tx: &DatabaseTransaction,
     approval: &Approved,
+    proof: CommandProof,
     change: &ConfigurationChange,
     ids: TopologyIds,
     limit: usize,
@@ -795,13 +819,10 @@ pub(crate) async fn guard(
         return Err(conflict("the stored review changed"));
     }
     let id = review.preview_id.to_string();
-    let (content, bytes) = bounded_json(
-        &IntentRef {
-            basis: &approval.basis,
-            change,
-        },
-        limit,
-    )?;
+    let CommandProof {
+        stored: content,
+        bytes,
+    } = proof;
     if usize::try_from(record.field::<i64>("payload_bytes")?)? != bytes
         || record.digest("content_digest")? != content
     {
@@ -860,7 +881,7 @@ pub(crate) async fn finish(
     approval: &Approved,
     available: &BTreeMap<i32, [u8; 32]>,
     deleted: &BTreeSet<i32>,
-    mut enrollment: BTreeMap<i32, impact::Enrollment>,
+    mut enrollment: BTreeMap<i32, Enrollment>,
 ) -> NGResult<()> {
     let now = now_ms();
     let review = &approval.review;

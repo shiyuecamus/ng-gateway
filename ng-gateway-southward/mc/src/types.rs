@@ -1,4 +1,8 @@
-use ng_gateway_models::value::data_type::DataType;
+use ng_gateway_models::{
+    control::method::ActionTarget,
+    sample::FeedbackBasis,
+    value::{data_type::DataType, range::NumericBound},
+};
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     southward::{
@@ -44,6 +48,44 @@ pub enum McFrame {
     /// Modern serial-qualified framing.
     #[serde(rename = "4e")]
     FourE,
+}
+
+impl McSeries {
+    pub(super) const ALL: [Self; 4] = [Self::A, Self::QnA, Self::QL, Self::Iqr];
+
+    /// Both native planning and the channel editor use these wire families.
+    pub(super) fn frames(self) -> &'static [McFrame] {
+        match self {
+            Self::A => &[McFrame::OneE],
+            Self::QnA | Self::QL | Self::Iqr => &[McFrame::ThreeE, McFrame::FourE],
+        }
+    }
+
+    /// Maximum word and bit batch widths, before the configured cap.
+    pub(super) fn widths(self) -> (u16, u16) {
+        match self {
+            Self::A => (256, 256),
+            Self::QnA => (480, 3584),
+            Self::QL | Self::Iqr => (960, 7168),
+        }
+    }
+}
+
+impl McFrame {
+    pub(super) const ALL: [Self; 3] = [Self::OneE, Self::ThreeE, Self::FourE];
+
+    /// Legal network, PC, module I/O and station selectors for this header.
+    pub(super) fn route_ranges(self) -> [&'static [[u32; 2]]; 4] {
+        match self {
+            Self::OneE => [
+                &[[0, 0]],
+                &[[1, 0x40], [0xff, 0xff]],
+                &[[0x03ff, 0x03ff]],
+                &[[0, 0]],
+            ],
+            Self::ThreeE | Self::FourE => [&[[0, 255]], &[[0, 255]], &[[0, 65535]], &[[0, 255]]],
+        }
+    }
 }
 
 impl From<McFrame> for Format {
@@ -140,21 +182,22 @@ impl McChannelConfig {
     /// Validate profile facts and derive native planner limits without opening a socket.
     pub fn limits(&self) -> DriverResult<Limits> {
         let format = Format::from(self.frame);
-        let addressing = match (self.series, format) {
-            (McSeries::A, Format::OneE) => Addressing::Legacy,
-            (McSeries::QnA | McSeries::QL, Format::ThreeE | Format::FourE) => Addressing::Standard,
-            (McSeries::Iqr, Format::ThreeE | Format::FourE) => Addressing::Extended,
-            _ => {
-                return Err(DriverError::ConfigurationError(
-                    "MC frame and PLC device schema are incompatible".into(),
-                ))
-            }
+        if !self
+            .series
+            .frames()
+            .iter()
+            .any(|frame| Format::from(*frame) == format)
+        {
+            return Err(DriverError::ConfigurationError(
+                "MC frame and PLC device schema are incompatible".into(),
+            ));
+        }
+        let addressing = match self.series {
+            McSeries::A => Addressing::Legacy,
+            McSeries::QnA | McSeries::QL => Addressing::Standard,
+            McSeries::Iqr => Addressing::Extended,
         };
-        let (words, bits) = match self.series {
-            McSeries::A => (256, 256),
-            McSeries::QnA => (480, 3584),
-            McSeries::QL | McSeries::Iqr => (960, 7168),
-        };
+        let (words, bits) = self.series.widths();
         let cap = self.max_points_per_batch.unwrap_or(words);
         if cap == 0
             || cap > words
@@ -170,11 +213,20 @@ impl McChannelConfig {
                 "MC profile has invalid service or resource bounds".into(),
             ));
         }
-        if format == Format::OneE
-            && (self.route.network != 0
-                || self.route.station != 0
-                || self.route.module_io != 0x03ff
-                || self.route.pc != 0xff && !(1..=0x40).contains(&self.route.pc))
+        let selectors = [
+            u32::from(self.route.network),
+            u32::from(self.route.pc),
+            u32::from(self.route.module_io),
+            u32::from(self.route.station),
+        ];
+        if selectors
+            .into_iter()
+            .zip(self.frame.route_ranges())
+            .any(|(value, ranges)| {
+                !ranges
+                    .iter()
+                    .any(|[low, high]| (*low..=*high).contains(&value))
+            })
         {
             return Err(DriverError::ConfigurationError(
                 "1E admits only its original PC selector and no modern route".into(),
@@ -361,20 +413,8 @@ impl RuntimeDevice for McDevice {
     }
 }
 
-/// Gateway serialization of a resolved native MC address.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct McAddress {
-    /// Raw address string from configuration (e.g. \"D100\", \"D20.2\", \"X1A0\").
-    pub raw: String,
-    /// Resolved logical address used by protocol layer, populated at runtime.
-    #[serde(skip)]
-    pub logical: Option<Address>,
-}
-
 /// Runtime MC point.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct McPoint {
     pub id: i32,
     pub device_id: i32,
@@ -384,17 +424,20 @@ pub struct McPoint {
     pub data_type: DataType,
     pub access_mode: AccessMode,
     pub unit: Option<String>,
-    pub min_value: Option<f64>,
-    pub max_value: Option<f64>,
-    #[serde(default)]
+    pub min_value: Option<NumericBound>,
+    pub max_value: Option<NumericBound>,
     pub transform: Transform,
     /// MC logical address.
-    pub address: McAddress,
+    pub address: Address,
     /// Optional string length in bytes for string data points.
     pub string_len_bytes: Option<u16>,
 }
 
 impl RuntimePoint for McPoint {
+    fn feedback_basis(&self) -> Option<FeedbackBasis> {
+        self.readable().then_some(FeedbackBasis::CompleteRead)
+    }
+
     fn id(&self) -> i32 {
         self.id
     }
@@ -427,11 +470,11 @@ impl RuntimePoint for McPoint {
         self.unit.as_deref()
     }
 
-    fn min_value(&self) -> Option<f64> {
+    fn min_value(&self) -> Option<NumericBound> {
         self.min_value
     }
 
-    fn max_value(&self) -> Option<f64> {
+    fn max_value(&self) -> Option<NumericBound> {
         self.max_value
     }
     fn transform(&self) -> &Transform {
@@ -440,20 +483,18 @@ impl RuntimePoint for McPoint {
 }
 
 /// Runtime MC action input parameter.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct McParameter {
     pub name: String,
     pub key: String,
     pub data_type: DataType,
     pub required: bool,
     pub default_value: Option<Value>,
-    pub max_value: Option<f64>,
-    pub min_value: Option<f64>,
-    #[serde(default)]
+    pub max_value: Option<NumericBound>,
+    pub min_value: Option<NumericBound>,
     pub transform: Transform,
     /// MC logical address for this parameter when writing.
-    pub address: McAddress,
+    pub address: Address,
     /// Optional string length in bytes for string parameters.
     ///
     /// When `data_type == DataType::String`, MC protocol requires a fixed read/write length
@@ -483,11 +524,11 @@ impl RuntimeParameter for McParameter {
         self.default_value.as_ref()
     }
 
-    fn max_value(&self) -> Option<f64> {
+    fn max_value(&self) -> Option<NumericBound> {
         self.max_value
     }
 
-    fn min_value(&self) -> Option<f64> {
+    fn min_value(&self) -> Option<NumericBound> {
         self.min_value
     }
 
@@ -507,8 +548,8 @@ pub struct McAction {
 }
 
 impl RuntimeAction for McAction {
-    fn target(&self) -> &ng_gateway_models::control::method::ActionTarget {
-        &ng_gateway_models::control::method::ActionTarget::Parameters
+    fn target(&self) -> &ActionTarget {
+        &ActionTarget::Parameters
     }
 
     fn id(&self) -> i32 {

@@ -86,7 +86,7 @@ fn default_enabled_true() -> bool {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EventDownlink {
     #[serde(default)]
     pub enabled: bool,
@@ -113,7 +113,7 @@ impl Default for EventDownlink {
             topic: EventDownlink::default_downlink_topic(),
             payload: DownlinkPayloadConfig::default(),
             ack_policy: AckPolicy::OnSuccess,
-            failure_policy: FailurePolicy::Drop,
+            failure_policy: FailurePolicy::Error,
         }
     }
 }
@@ -197,8 +197,8 @@ pub enum AckPolicy {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum FailurePolicy {
-    #[default]
     Drop,
+    #[default]
     Error,
 }
 
@@ -271,6 +271,14 @@ impl DownlinkRouteTable {
         for &(kind, route) in configured {
             if !route.enabled {
                 continue;
+            }
+            if kind != DownlinkKind::RpcResponseReceived
+                && (route.ack_policy != AckPolicy::OnSuccess
+                    || route.failure_policy != FailurePolicy::Error)
+            {
+                return Err(configuration(
+                    "control topics require on_success acknowledgement and error handling",
+                ));
             }
             if selected.iter().any(|(_, other, _)| *other == kind) {
                 return Err(configuration("duplicate downlink event kind"));
@@ -388,6 +396,14 @@ pub struct DownlinkMessageMeta<'a, F> {
 }
 
 impl DownlinkTopic {
+    /// A topic that can carry any control inherits the durable policy for every
+    /// record, including malformed bytes that cannot identify a route.
+    pub fn reliable(&self) -> bool {
+        self.routes
+            .iter()
+            .any(|route| route.kind != DownlinkKind::RpcResponseReceived)
+    }
+
     /// Try prepared routes in specificity order, preserving the first error if none match.
     pub fn decode(
         &self,
@@ -426,13 +442,17 @@ impl DownlinkTopic {
                         drop(input.take());
                         let parsed = match mapping_input::decode(bytes, limits, control) {
                             Ok(value) => Some(value),
-                            Err(error) => {
-                                first_error.get_or_insert(match error {
-                                    MappingError::InputJson(error) => DecodeError::Json(error),
-                                    other => DecodeError::Mapping(other),
-                                });
+                            Err(MappingError::InputJson(error)) => {
+                                first_error.get_or_insert(DecodeError::Json(error));
                                 None
                             }
+                            Err(error @ MappingError::Limit(_)) => {
+                                // A narrower route may reject this input before another
+                                // route can decode it under its own independent limits.
+                                first_error = Some(DecodeError::Mapping(error));
+                                None
+                            }
+                            Err(error) => return Err(DecodeError::Mapping(error)),
                         };
                         input = Some((limits, parsed));
                     }
@@ -454,6 +474,7 @@ impl DownlinkTopic {
                     return Ok(Some(event));
                 }
                 Ok(None) => {}
+                Err(error) if !error.permanent() => return Err(error),
                 Err(error) => {
                     first_error.get_or_insert(error);
                 }
@@ -544,6 +565,29 @@ mod tests {
     use std::{error::Error as StdError, io::ErrorKind as StdErrorKind};
 
     type TestResult = Result<(), Box<dyn StdError>>;
+
+    #[test]
+    fn no_lossy_control_policy_enters_a_frozen_subscription() -> TestResult {
+        let original = ByteBudget::try_new(128 * 1024)?;
+        for kind in [DownlinkKind::WritePoint, DownlinkKind::CommandReceived] {
+            for ack in [AckPolicy::Always, AckPolicy::Never, AckPolicy::OnSuccess] {
+                for failure in [FailurePolicy::Drop, FailurePolicy::Error] {
+                    let route = EventDownlink {
+                        enabled: true,
+                        ack_policy: ack,
+                        failure_policy: failure,
+                        ..Default::default()
+                    };
+                    let accepted = DownlinkRouteTable::compile(true, &[(kind, &route)], &original);
+                    assert_eq!(
+                        accepted.is_ok(),
+                        ack == AckPolicy::OnSuccess && failure == FailurePolicy::Error
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn downlink_capacity_denial_recovers() -> TestResult {
@@ -665,6 +709,32 @@ mod tests {
         }))?;
         let token = CancellationToken::new();
         let control = MappingControl::for_attempt(Cancellation::from(&token));
+        let mut narrow = accepted.clone();
+        if let DownlinkPayloadConfig::MappedJson { limits, .. } = &mut narrow.payload {
+            limits.max_value_bytes = wire.len();
+        }
+        let constrained =
+            DownlinkRouteTable::compile(true, &[(DownlinkKind::WritePoint, &narrow)], &original)?
+                .ok_or("missing constrained route")?;
+        let sole = constrained.topic("owned").ok_or("missing sole route")?;
+        let mut larger = wire.clone();
+        larger.push(b' ');
+        let rejection = sole
+            .decode(&meta, &larger, &control)
+            .err()
+            .ok_or("one-byte oversize bypassed fixed mapping limit")?;
+        assert!(rejection.permanent());
+        assert!(
+            matches!(sole.decode(&meta,&wire,&control),Ok(Some(NorthwardEvent::WritePoint(point))) if point.point_id==7)
+        );
+        for temporary in [
+            MappingError::Allocation,
+            MappingError::Cancelled,
+            MappingError::DeadlineElapsed,
+        ] {
+            assert!(!DecodeError::Mapping(temporary).permanent());
+        }
+        drop(constrained);
         for _ in 0..3 {
             assert!(
                 matches!(route.decode(&meta, &wire, &control), Ok(Some(NorthwardEvent::WritePoint(point))) if point.point_id == 7)

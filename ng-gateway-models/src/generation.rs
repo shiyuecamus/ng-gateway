@@ -101,6 +101,16 @@ define_generation!(
     RepairGeneration
 );
 
+define_generation!(
+    /// One host-issued channel configuration, retained across a read-only extension.
+    ConfigEpoch
+);
+
+define_generation!(
+    /// One physical connection attempt within one channel configuration.
+    SessionEpoch
+);
+
 impl TryFrom<i64> for PolicyGeneration {
     type Error = TryFromIntError;
 

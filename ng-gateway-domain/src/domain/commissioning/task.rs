@@ -1,6 +1,6 @@
 //! User-initiated, non-resumable discovery work and its public progress.
 
-use super::DraftVersion;
+use super::{limits::Capacity, DraftVersion};
 use ng_gateway_models::commissioning::{Problem, Protocol};
 use serde::Serialize;
 use serde_json::Value;
@@ -216,7 +216,7 @@ pub struct Driver {
 
 /// Non-secret, read-only policy hints. Every actual command is authorized again.
 pub struct Options {
-    pub capacity: super::limits::Capacity,
+    pub capacity: Capacity,
     pub edit: bool,
     pub publish: bool,
     pub controls: bool,

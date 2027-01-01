@@ -71,7 +71,33 @@ fn envelope(data: Value) -> Value {
 }
 fn operation(id: Uuid, state: ControlOperationState) -> Value {
     json!({"operation_id":id,"state":state,"channel_id":2,"device_id":8,"configuration_revision":"9007199254740993",
-        "target_snapshot":{"pointId":73,"deviceId":8}})
+    "target_snapshot":{"format":"resolved-control.1","resolution":{
+        "channelId":2,"deviceId":8,"target":{"kind":"point","input":{"pointId":73}}
+    }}})
+}
+
+#[test]
+fn identical_outer_coordinates_cannot_mask_a_different_resolution() -> AnyhowResult<()> {
+    let target = "2/8/73@9007199254740993".parse()?;
+    let key = Uuid::new_v4();
+    let mut original = operation(Uuid::new_v4(), ControlOperationState::ServiceAccepted);
+    original["idempotency_key"] = json!(key);
+    assert!(serde_json::from_value::<Operation>(original.clone())?.matches(key, target));
+    for (path, replacement) in [
+        ("/format", json!("resolved-control.0")),
+        ("/resolution/channelId", json!(8)),
+        ("/resolution/deviceId", json!(2)),
+        ("/resolution/target/input/pointId", json!(74)),
+    ] {
+        let mut other = original.clone();
+        *other["target_snapshot"]
+            .pointer_mut(path)
+            .ok_or_else(|| anyhow!("missing snapshot field {path}"))? = replacement;
+        assert!(!serde_json::from_value::<Operation>(other)?.matches(key, target));
+    }
+    original["target_snapshot"] = json!({"pointId":73,"deviceId":8});
+    assert!(serde_json::from_value::<Operation>(original).is_err());
+    Ok(())
 }
 
 #[tokio::test]

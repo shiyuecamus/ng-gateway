@@ -128,8 +128,7 @@ fn system_aggregate_replays_its_actual_compiler_and_source_facts() -> AnyhowResu
     let inputs = json!({"toolchain":"compiler","source_sha256":source_hash(&inputs_sha256)?,
         "verification_inputs_sha256":"1".repeat(64),"source_bindings_sha256":"2".repeat(64)});
     let external = json!({"ui_tree":hash,"ui_store":"/ui",
-        "validator":{"path":"/tools/xmllint","sha256":hash},
-        "modbus_peer":{"path":"/tools/modbus","sha256":hash},"xsd_validator_sha256":hash});
+        "modbus_peer":{"path":"/tools/modbus","sha256":hash}});
     let terminal = json!({"program":"/toolchain/cargo","cwd":"/root","target":"/products","cargo_build_dir":"/target",
         "state":"PASSED","argv":argv,"runner_error":null,"cleanup_error":null,"environment_stop":null,
         "exit_code":0,"external_signal":null,"termination_signal":null,"term_sent":false,"kill_sent":false,
@@ -167,14 +166,14 @@ fn system_aggregate_replays_its_actual_compiler_and_source_facts() -> AnyhowResu
     build["receipt_sha256"] = fingerprint(&receipt)?;
     let mut positive = json!({"build":build,"compiler_receipt":receipt,"cargo_lock_sha256":hash,"cargo_events_sha256":hash,"compilation":terminal,
         "toolchain":"compiler","selected_profile":"release","feature_selection":"default","suite":"lifecycle","source_scope":"workspace_rust_and_cargo",
-        "component_cases":observed,"ui_tree":hash,"modbus_peer_sha256":hash,"xsd_validator_sha256":hash});
+        "component_cases":observed,"ui_tree":hash,"modbus_peer_sha256":hash});
     let n = observed.as_object().context("Missing observations")?.len();
     positive["passed"] = json!(n);
     positive["component_passed"] = json!(n);
     positive["failed_cases"] = json!({});
     positive["missing_source_scenarios"] = json!([]);
     positive["state"] = json!("PASSED");
-    positive["schema_version"] = json!(2);
+    positive["schema_version"] = json!(3);
     positive["coverage"] = json!("complete");
     positive["remaining"] = json!([]);
     positive["build_id"] = json!(hash);
@@ -183,6 +182,16 @@ fn system_aggregate_replays_its_actual_compiler_and_source_facts() -> AnyhowResu
         compilation(&root, suite, row, &inputs)
     };
     check(&positive)?;
+    let mut substituted = positive.clone();
+    for owner in ["build", "compiler_receipt"] {
+        substituted[owner]["external_inputs"]["validator"] =
+            json!({"path":"/foreign/tool","sha256":hash});
+    }
+    substituted["build"]["receipt_sha256"] = fingerprint(&substituted["compiler_receipt"])?;
+    assert!(
+        check(&substituted).is_err(),
+        "Stale external program accepted after resealing"
+    );
     let mut serial = positive.clone();
     serial["compilation"]["argv"][5] = json!("1");
     serial["compiler_receipt"]["command"][5] = json!("1");
@@ -213,6 +222,7 @@ fn system_aggregate_replays_its_actual_compiler_and_source_facts() -> AnyhowResu
     }
     for (field, replacement) in [
         ("schema_version", json!(1)),
+        ("schema_version", json!(2)),
         ("state", json!("UNVERIFIED")),
         ("remaining", Value::Null),
         ("remaining", json!(["not run"])),
@@ -271,7 +281,7 @@ fn system_aggregate_replays_its_actual_compiler_and_source_facts() -> AnyhowResu
         ("/build/verification_inputs_sha256", json!("2".repeat(64))),
         ("/build/source_bindings_sha256", json!("3".repeat(64))),
         ("/ui_tree", json!("b".repeat(64))),
-        ("/xsd_validator_sha256", json!("c".repeat(64))),
+        ("/modbus_peer_sha256", json!("c".repeat(64))),
     ] {
         let mut bad = positive.clone();
         *bad.pointer_mut(field).context("Missing test coordinate")? = value;

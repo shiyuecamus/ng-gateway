@@ -1,4 +1,8 @@
-use ng_gateway_models::value::data_type::DataType;
+use ng_gateway_models::{
+    control::method::ActionTarget,
+    sample::FeedbackBasis,
+    value::{data_type::DataType, range::NumericBound},
+};
 use ng_gateway_sdk::{
     error::DriverError,
     southward::{
@@ -387,47 +391,47 @@ impl EthernetIpChannelConfig {
     }
 }
 
-fn default_metadata_bytes() -> usize {
+pub(super) fn default_metadata_bytes() -> usize {
     SchemaLimits::default().max_bytes
 }
-fn default_metadata_entries() -> usize {
+pub(super) fn default_metadata_entries() -> usize {
     SchemaLimits::default().max_entries
 }
-fn default_metadata_exchanges() -> usize {
+pub(super) fn default_metadata_exchanges() -> usize {
     SchemaLimits::default().max_exchanges
 }
 
-fn default_string_bytes() -> usize {
+pub(super) fn default_string_bytes() -> usize {
     255
 }
 
-fn default_batch_size() -> u16 {
+pub(super) fn default_batch_size() -> u16 {
     50
 }
 
-fn default_max_points() -> usize {
+pub(super) fn default_max_points() -> usize {
     4096
 }
-fn default_response_bytes() -> usize {
+pub(super) fn default_response_bytes() -> usize {
     65535
 }
-fn default_variable_bytes() -> usize {
+pub(super) fn default_variable_bytes() -> usize {
     65535
 }
 
-fn default_pending_bytes() -> usize {
+pub(super) fn default_pending_bytes() -> usize {
     8 * 1024 * 1024
 }
 
-fn default_pool_size() -> u8 {
+pub(super) fn default_pool_size() -> u8 {
     1
 }
 
-fn default_port() -> u16 {
+pub(super) fn default_port() -> u16 {
     44818
 }
 
-fn default_timeout() -> u64 {
+pub(super) fn default_timeout() -> u64 {
     2000
 }
 
@@ -519,8 +523,8 @@ pub struct EthernetIpPoint {
     pub(crate) data_type: DataType,
     pub(crate) access_mode: AccessMode,
     pub(crate) unit: Option<String>,
-    pub(crate) min_value: Option<f64>,
-    pub(crate) max_value: Option<f64>,
+    pub(crate) min_value: Option<NumericBound>,
+    pub(crate) max_value: Option<NumericBound>,
     pub(crate) transform: Transform,
     /// Validated immutable native target, compiled before publication.
     pub(crate) target: TagTarget,
@@ -554,6 +558,10 @@ impl TryFrom<PointModel> for EthernetIpPoint {
 }
 
 impl RuntimePoint for EthernetIpPoint {
+    fn feedback_basis(&self) -> Option<FeedbackBasis> {
+        self.readable().then_some(FeedbackBasis::CompleteRead)
+    }
+
     fn id(&self) -> i32 {
         self.id
     }
@@ -586,11 +594,11 @@ impl RuntimePoint for EthernetIpPoint {
         self.unit.as_deref()
     }
 
-    fn min_value(&self) -> Option<f64> {
+    fn min_value(&self) -> Option<NumericBound> {
         self.min_value
     }
 
-    fn max_value(&self) -> Option<f64> {
+    fn max_value(&self) -> Option<NumericBound> {
         self.max_value
     }
     fn transform(&self) -> &Transform {
@@ -629,8 +637,8 @@ impl TryFrom<ActionModel> for EthernetIpAction {
 }
 
 impl RuntimeAction for EthernetIpAction {
-    fn target(&self) -> &ng_gateway_models::control::method::ActionTarget {
-        &ng_gateway_models::control::method::ActionTarget::Parameters
+    fn target(&self) -> &ActionTarget {
+        &ActionTarget::Parameters
     }
 
     fn id(&self) -> i32 {
@@ -662,8 +670,8 @@ pub struct EthernetIpParameter {
     pub(crate) data_type: DataType,
     pub(crate) required: bool,
     pub(crate) default_value: Option<Value>,
-    pub(crate) max_value: Option<f64>,
-    pub(crate) min_value: Option<f64>,
+    pub(crate) max_value: Option<NumericBound>,
+    pub(crate) min_value: Option<NumericBound>,
     pub(crate) transform: Transform,
     /// Validated immutable native target, compiled before publication.
     pub(crate) target: TagTarget,
@@ -708,11 +716,11 @@ impl RuntimeParameter for EthernetIpParameter {
         self.default_value.as_ref()
     }
 
-    fn max_value(&self) -> Option<f64> {
+    fn max_value(&self) -> Option<NumericBound> {
         self.max_value
     }
 
-    fn min_value(&self) -> Option<f64> {
+    fn min_value(&self) -> Option<NumericBound> {
         self.min_value
     }
 

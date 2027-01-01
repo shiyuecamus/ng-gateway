@@ -5,23 +5,29 @@ use oneshot::Sender;
 use watch::{Receiver, Sender as WatchSender};
 mod handshake;
 mod io;
+mod window;
 mod write_guard;
 pub mod write_report;
 
-use self::write_report::{WriteBatchResult, WriteReport};
+use self::{
+    window::{Class, Slot, Window},
+    write_report::{WriteBatchResult, WriteReport},
+};
 use super::error::{Error, Result};
 use arc_swap::ArcSwapOption;
 use bytes::{Bytes, BytesMut};
 use chrono::{DateTime, Utc};
-use futures::future::join_all;
+use futures_util::{stream::FuturesUnordered, StreamExt};
 #[cfg(test)]
 use ng_gateway_sdk::admission::ByteBudget;
-use ng_gateway_sdk::{admission::ByteLease, cancellation::Cancellation};
+use ng_gateway_sdk::{admission::ByteLease, cancellation::Cancellation, control};
 use ng_proto_s7::{
     address::Address,
     error::Error as NativeError,
     negotiation::Setup,
-    planner::{PlannerConfig, ReadBatch, ReadItemTyped, ReadPlan, ReadResults, WritePlan},
+    planner::{
+        PlannerConfig, ReadBatch, ReadItemTyped, ReadOrder, ReadPlan, ReadResults, WritePlan,
+    },
     value::Value,
     variable::{read_request, response, write_request, Variable},
 };
@@ -35,7 +41,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore},
+    sync::{mpsc, oneshot, watch},
     task::JoinHandle,
     time,
 };
@@ -94,8 +100,10 @@ pub struct ConnectionConfig {
     pub max_concurrent_requests: usize,
     /// Maximum transport fragments in one application TSDU.
     pub maximum_fragments: usize,
-    /// Maximum original variables retained by a single read/write plan.
-    pub maximum_operation_items: usize,
+    /// All logical input variables, including aliases, in one collection round.
+    pub maximum_logical_items: usize,
+    /// Unique observations per native read group or write set.
+    pub maximum_group_items: usize,
     /// Maximum native memory result bytes retained by one operation.
     pub maximum_operation_bytes: usize,
     /// Maximum request batches and their bounded projection metadata.
@@ -118,7 +126,8 @@ impl Default for ConnectionConfig {
             send_queue_capacity: 256,
             max_concurrent_requests: 32,
             maximum_fragments: 1024,
-            maximum_operation_items: 4096,
+            maximum_logical_items: 100_000,
+            maximum_group_items: 4096,
             maximum_operation_bytes: 8 * 1024 * 1024,
             maximum_operation_batches: 4096,
             maximum_items_per_request: 20,
@@ -126,12 +135,31 @@ impl Default for ConnectionConfig {
     }
 }
 
+/// Admission is shared by configuration validation and live negotiation.
+/// The caller retains its lease through the last use of the resulting plan.
+pub(crate) fn admitted_read_plan(
+    config: &PlannerConfig,
+    specs: &[Variable],
+    lease: &mut ByteLease,
+) -> Result<ReadPlan> {
+    let projection = ReadOrder::projection_bytes(specs.len()).ok_or(Error::PlanAdmission)?;
+    if !lease.grow(projection) {
+        return Err(Error::PlanAdmission);
+    }
+    let order = ReadOrder::new(config, specs)?;
+    if !lease.grow(order.physical_bytes()) {
+        return Err(Error::PlanAdmission);
+    }
+    Ok(order.try_into()?)
+}
+
 impl ConnectionConfig {
     /// Supply explicit negotiated PDU and operation resource bounds to the native owner.
-    fn planner(&self, pdu_len: u16) -> PlannerConfig {
+    pub(crate) fn planner(&self, pdu_len: u16) -> PlannerConfig {
         PlannerConfig {
             s7_pdu_len: pdu_len,
-            maximum_items: self.maximum_operation_items,
+            maximum_logical_items: self.maximum_logical_items,
+            maximum_group_items: self.maximum_group_items,
             maximum_result_bytes: self.maximum_operation_bytes,
             maximum_batches: self.maximum_operation_batches,
             gap_bytes: None,
@@ -182,7 +210,7 @@ type Transport = Box<dyn S7Stream>;
 /// Fully encoded write with the response item count required for acceptance.
 pub struct PreparedWrite {
     payload: Bytes,
-    expected_items: usize,
+    pub(crate) expected_items: usize,
 }
 
 /// Complete correlated response with the original adapter reception clock.
@@ -207,7 +235,7 @@ pub struct ReadObservation {
 
 /// Request message for the session
 #[derive(Debug)]
-pub struct SessionRequest {
+struct SessionRequest {
     /// Request payload
     pub payload: Bytes,
     /// Absolute deadline retained through queueing and transport send.
@@ -216,13 +244,13 @@ pub struct SessionRequest {
     /// Response channel
     pub response_tx: Sender<Result<ReceivedResponse>>,
     /// Concurrency permit carried across the lifetime of this request
-    pub permit: OwnedSemaphorePermit,
+    pub permit: Slot,
 }
 
 /// Entry stored for each inflight request.
 ///
 /// Holding an instance of this struct implies that one concurrency slot
-/// has been acquired from the session-level `Semaphore`. The slot is
+/// has been acquired from the session window. The slot is
 /// represented by the `_permit` field. When this struct is dropped
 /// (on response, timeout, IO error, or connection teardown), the permit
 /// is released automatically via RAII, ensuring precise back-pressure
@@ -232,7 +260,7 @@ struct InflightEntry {
     /// Response channel bound to the specific PDU reference
     tx: Sender<Result<ReceivedResponse>>,
     /// RAII guard for the concurrency slot acquired at API boundary
-    _permit: OwnedSemaphorePermit,
+    _permit: Slot,
     /// Actual complete transport receipt has reached this owner.
     sent: bool,
     /// One qualified original response can precede its local writer receipt.
@@ -252,8 +280,8 @@ pub struct Connection {
     lifecycle_tx: WatchSender<ConnectionLifecycle>,
     /// Lifecycle watch channel (rx side)
     lifecycle_rx: Receiver<ConnectionLifecycle>,
-    /// Semaphore for controlling concurrent requests (set after handshake)
-    request_semaphore: Arc<ArcSwapOption<Semaphore>>,
+    /// The negotiated AMQ window for this exact association.
+    window: ArcSwapOption<Window>,
     /// Metrics: current inflight requests gauge
     inflight_gauge: Arc<AtomicUsize>,
     /// Metrics: total request timeouts observed
@@ -292,7 +320,6 @@ impl Connection {
             Arc::new(ArcSwapOption::from(None));
         let (lifecycle_tx, lifecycle_rx) = watch::channel(ConnectionLifecycle::Idle);
 
-        let request_semaphore = Arc::new(ArcSwapOption::from(None));
         let inflight_gauge = Arc::new(AtomicUsize::new(0));
         let timeouts_total = Arc::new(AtomicU64::new(0));
         let planner_config = Arc::new(ArcSwapOption::from(None));
@@ -304,7 +331,7 @@ impl Connection {
             cancel: cancel.clone(),
             lifecycle_tx,
             lifecycle_rx,
-            request_semaphore,
+            window: ArcSwapOption::empty(),
             inflight_gauge,
             timeouts_total,
             planner_config,
@@ -315,6 +342,13 @@ impl Connection {
     /// Return the negotiated Setup parameters once handshake completes.
     pub(crate) fn negotiated_setup(&self) -> Option<Setup> {
         self.negotiated_setup.load().as_ref().map(|setup| **setup)
+    }
+
+    /// The adapter can enforce a smaller active window than the PLC.
+    pub(crate) fn window_size(&self, setup: Setup) -> u16 {
+        setup
+            .amq_caller
+            .min(self.config.max_concurrent_requests as u16)
     }
 
     /// Return the configured per-request ReadVar item ceiling.
@@ -342,9 +376,9 @@ impl Connection {
         // Trigger cooperative cancellation for the session state machine
         io::publish_lifecycle(&self.lifecycle_tx, ConnectionLifecycle::Closing);
         self.cancel.cancel();
-        // Close semaphore to wake any pending acquirers
-        if let Some(sem) = self.request_semaphore.load_full() {
-            sem.close();
+        // Refuse waiting work before closing the transport.
+        if let Some(window) = self.window.load().as_ref() {
+            window.close();
         }
     }
 
@@ -384,6 +418,7 @@ impl Connection {
     /// - await the paired response
     async fn send_raw(
         &self,
+        class: Class,
         payload: Bytes,
         deadline: Instant,
         cancel: impl Into<Cancellation>,
@@ -409,14 +444,11 @@ impl Connection {
                     limit: maximum,
                 }));
             }
-            let semaphore = self
-                .request_semaphore
+            let window = self
+                .window
                 .load_full()
                 .ok_or(Error::ErrAssociationUnavailableBeforeDispatch)?;
-            let permit = semaphore
-                .acquire_owned()
-                .await
-                .map_err(|_| Error::ErrAssociationUnavailableBeforeDispatch)?;
+            let permit = window.acquire(class, deadline).await?;
             let sender = self
                 .request_tx
                 .load_full()
@@ -494,10 +526,7 @@ impl Connection {
             .iter()
             .map(|address| Variable::try_from(*address))
             .collect::<GenericResult<_, _>>()?;
-        if !lease.grow(ReadPlan::working_heap_bound(&config, &specs)?) {
-            return Err(refused());
-        }
-        let plan = ReadPlan::new(&config, &specs)?;
+        let plan = admitted_read_plan(&config, &specs, lease)?;
         drop(specs);
         if !lease.shrink_to(
             before
@@ -544,30 +573,55 @@ impl Connection {
         }
         let cancel: Cancellation = cancel.into();
         let deadline = deadline.min(Instant::now() + self.config.read_timeout);
-        let futures = plan
-            .batches
-            .iter()
-            .zip(frames.iter())
-            .map(|(batch, frame)| {
-                let cancel = cancel.clone();
-                let frame = frame.clone();
-                let expected_items = batch.len();
-                async move {
-                    let raw = self.send_raw(frame, deadline, cancel).await?;
-                    let pdu = response(&raw.bytes, 4, expected_items)?;
-                    let offset = raw.bytes.len() - pdu.data().len();
-                    Ok::<_, Error>((
-                        ReadBatch::Payload(raw.bytes.slice(offset..)),
-                        Some((raw.received_monotonic, raw.received_at)),
-                    ))
-                }
-            });
+        let maximum = self
+            .negotiated_setup()
+            .map(|setup| usize::from(self.window_size(setup)))
+            .ok_or(Error::ErrNotActive)?;
+        let mut responses = vec![ReadBatch::Unavailable; frames.len()];
+        let mut received = vec![None; frames.len()];
+        let mut pending = FuturesUnordered::new();
+        let mut next = 0;
         let mut any_response = false;
-        let (responses, received): (Vec<_>, Vec<_>) = join_all(futures).await.into_iter().enumerate().map(|(batch, result)| match result {
-            Ok(bytes) => { any_response = true; bytes }
-            Err(Error::Protocol(NativeError::Rejected { code })) => { any_response = true; (ReadBatch::HeaderRejected(code), None) }
-            Err(error) => { tracing::warn!(batch, %error, "S7 read batch did not obtain a complete accepted response"); (ReadBatch::Unavailable, None) }
-        }).unzip();
+        loop {
+            // Only create a request while a slot may become available. The
+            // original operation deadline also covers every subsequent group.
+            while pending.len() < maximum
+                && next < frames.len()
+                && !cancel.is_cancelled()
+                && Instant::now() < deadline
+                && self.is_active()
+            {
+                let index = next;
+                let call =
+                    self.send_raw(Class::Read, frames[index].clone(), deadline, cancel.clone());
+                pending.push(async move { (index, call.await) });
+                next += 1;
+            }
+            let Some((index, raw)) = pending.next().await else {
+                break;
+            };
+            match raw.and_then(|raw| {
+                let pdu = response(&raw.bytes, 4, plan.batches[index].len())?;
+                let offset = raw.bytes.len() - pdu.data().len();
+                Ok((
+                    raw.bytes.slice(offset..),
+                    (raw.received_monotonic, raw.received_at),
+                ))
+            }) {
+                Ok((bytes, at)) => {
+                    any_response = true;
+                    responses[index] = ReadBatch::Payload(bytes);
+                    received[index] = Some(at);
+                }
+                Err(Error::Protocol(NativeError::Rejected { code })) => {
+                    any_response = true;
+                    responses[index] = ReadBatch::HeaderRejected(code);
+                }
+                Err(error) => {
+                    tracing::warn!(batch=index,%error,"S7 read batch did not obtain a complete accepted response");
+                }
+            }
+        }
         if !any_response && !plan.batches.is_empty() {
             return Err(Error::AllBatchesFailed);
         }
@@ -648,7 +702,7 @@ impl Connection {
             }
             let result = async {
                 let raw = self
-                    .send_raw(write.payload, deadline, cancel.clone())
+                    .send_raw(Class::Control, write.payload, deadline, cancel.clone())
                     .await?;
                 let pdu = response(&raw.bytes, 5, write.expected_items)?;
                 if pdu.data().len() != write.expected_items {
@@ -684,7 +738,7 @@ impl Connection {
                 Err(error) => {
                     report.batches[index] = WriteBatchResult::Indeterminate {
                         item_count: write.expected_items,
-                        reason: error.to_string(),
+                        reason: control::control_diagnostic(error.to_string()),
                     };
                     break;
                 }

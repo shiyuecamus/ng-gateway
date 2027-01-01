@@ -489,7 +489,6 @@ impl CommandSpec {
             "RUSTUP_TOOLCHAIN",
             "NG_UI_ARTIFACT_TREE",
             "NG_UI_ARTIFACT_STORE",
-            "NG__GENERAL__ENGINEERING__VALIDATOR_PATH",
             "NG_GATEWAY_MODBUS_REFERENCE_PEER",
             "NG_TEST_NATIVE_ARTIFACT_DIR",
             "NG_GATEWAY_BUILD_CONTEXT",

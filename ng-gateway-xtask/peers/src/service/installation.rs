@@ -285,12 +285,41 @@ async fn wait<T>(
     }
 }
 
+/// The public readiness endpoint still succeeds when engineering has been
+/// disabled. Check both views through this fixture's existing private session.
+async fn engineering(host: &Host, quotas: &Value) -> AnyhowResult<Value> {
+    let status = api(host.get("/api/engineering/iec61850/status")).await?;
+    let validator = &quotas["engineeringValidator"];
+    let owner = Uuid::parse_str(
+        validator["ownerId"]
+            .as_str()
+            .context("Missing XSD quota owner")?,
+    )?;
+    ensure!(
+        owner.get_version_num() == 4
+            && validator["validatorReady"] == true
+            && validator["accepting"] == true
+            && status["storeAvailable"] == true
+            && status["sclImportAvailable"] == true
+            && status["nsdImportAvailable"] == true
+            && status["gooseSourcePlanAvailable"] == true
+            && status.get("unavailableReason").is_some_and(Value::is_null),
+        "Installed gateway disabled IEC engineering"
+    );
+    Ok(
+        json!({"owner":owner,"ready":validator["validatorReady"],"accepting":validator["accepting"],
+        "store":status["storeAvailable"],"scl":status["sclImportAvailable"],
+        "nsd":status["nsdImportAvailable"],"goose":status["gooseSourcePlanAvailable"]}),
+    )
+}
+
 async fn authorization(host: &Host, db: &Installation, request: &Request) -> AnyhowResult<Value> {
     let ready = api(host.get(QUOTAS)).await?;
     ensure!(
         ready["nativeLibraries"].is_object(),
         "No authenticated resource view"
     );
+    let initial = engineering(host, &ready).await?;
     let fault = db.corrupt()?;
     let prior = fault.prior;
     let revision = fault.changed;
@@ -323,7 +352,7 @@ async fn authorization(host: &Host, db: &Installation, request: &Request) -> Any
     Ok(
         json!({"case":"installed-authorization-storage-recovers","policy_revision":revision,
         "original_policy_revision":prior,"restored_policy_revision":restored,"same_catalogue":true,
-        "before_http":200,"identity_during_fault_http":200,"failure_http":failure,
+        "engineering":initial,"before_http":200,"identity_during_fault_http":200,"failure_http":failure,
         "sqlite_error":"invalid_policy_text","restored_http":200,
         "database_device":request.device,"database_inode":request.inode}),
     )
@@ -620,7 +649,9 @@ async fn exercise(request: Request) -> AnyhowResult<Value> {
                     && number(&loaded["nativeLibraries"]["runtimes"]["used"])? == 0,
                 "Unresolved native submission was reissued or lost"
             );
-            json!({"intent":observed,"runtimes":loaded["nativeLibraries"]["runtimes"],"present_in_catalogue":false})
+            let reopened = engineering(&host, &loaded).await?;
+            json!({"intent":observed,"runtimes":loaded["nativeLibraries"]["runtimes"],"present_in_catalogue":false,
+                "engineering":reopened})
         }
         (Action::Retain, Some(managed @ (64 | 512))) => {
             retain(&host, &db, &request, managed).await?

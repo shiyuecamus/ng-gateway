@@ -131,8 +131,8 @@ impl McHandle {
         context: &ControlContext,
     ) -> DriverResult<()> {
         let target = context.target();
-        if target.channel_id != self.inner.id
-            || target.device_id != device.id()
+        if i32::from(target.channel_id) != self.inner.id
+            || i32::from(target.device_id) != device.id()
             || device.channel_id() != self.inner.id
         {
             return Err(DriverError::InvalidStateError(
@@ -234,9 +234,7 @@ impl SouthwardHandle for McHandle {
                         "MC collection exceeds the operation item budget".into(),
                     ));
                 }
-                let address = point.address.logical.ok_or_else(|| {
-                    DriverError::ConfigurationError("MC point address is unresolved".into())
-                })?;
+                let address = point.address;
                 specs.push(ReadSpec {
                     address,
                     value_bytes: McCodec::value_bytes(
@@ -381,9 +379,7 @@ impl SouthwardHandle for McHandle {
                 let (Some(payload), Some(received_at)) = (result.value, received_at) else {
                     continue;
                 };
-                let address = point.address.logical.ok_or_else(|| {
-                    DriverError::ConfigurationError("MC point address is unresolved".into())
-                })?;
+                let address = point.address;
                 let heap_bytes =
                     McCodec::projection_heap_bytes(point.wire_data_type(), payload.len())?;
                 output.project(point.id, heap_bytes, |expected| {
@@ -446,7 +442,7 @@ impl SouthwardHandle for McHandle {
             .map(|(parameter, value)| {
                 control::prepare(
                     &self.inner.config,
-                    parameter.address.logical.as_ref(),
+                    parameter.address,
                     parameter.wire_data_type(),
                     parameter.string_len_bytes,
                     value,
@@ -455,6 +451,7 @@ impl SouthwardHandle for McHandle {
             .collect::<DriverResult<Vec<_>>>()?;
         let session = self.load_pool()?.pick();
         let prepared = session.prepare_writes(&specs)?;
+        context.preflight_batch(prepared.completion_bound()).await?;
         context.before_send(ControlSendPhase::Action).await?;
         control::outcome(
             session
@@ -484,13 +481,14 @@ impl SouthwardHandle for McHandle {
             .ok_or_else(|| DriverError::ConfigurationError("control point is not MC".into()))?;
         let spec = control::prepare(
             &self.inner.config,
-            point.address.logical.as_ref(),
+            point.address,
             point.wire_data_type(),
             point.string_len_bytes,
             value,
         )?;
         let session = self.load_pool()?.pick();
         let prepared = session.prepare_writes(&[spec])?;
+        context.preflight_batch(prepared.completion_bound()).await?;
         context
             .before_send(ControlSendPhase::ParameterWrite)
             .await?;

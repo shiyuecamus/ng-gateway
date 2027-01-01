@@ -71,7 +71,7 @@ const INVALID_TEMPLATE_MSG: &str = "Stream topic/key must be nonempty and use on
 
 impl CompiledRoutingTemplate {
     /// Validate and compile a stream routing template string once.
-    pub fn compile(template: &str) -> Result<Self, RoutingError> {
+    pub fn compile(template: &str, event: UplinkEventKind) -> Result<Self, RoutingError> {
         if template.trim().is_empty() {
             return Err(RoutingError::InvalidTemplate(
                 INVALID_TEMPLATE_MSG.to_string(),
@@ -96,6 +96,16 @@ impl CompiledRoutingTemplate {
             };
             let var = RoutingVar::parse(field)
                 .ok_or_else(|| RoutingError::InvalidTemplate(INVALID_TEMPLATE_MSG.to_string()))?;
+            if var == RoutingVar::ChannelName
+                && matches!(
+                    event,
+                    UplinkEventKind::DeviceConnected | UplinkEventKind::DeviceDisconnected
+                )
+            {
+                return Err(RoutingError::InvalidTemplate(
+                    "channel_name is unavailable on device lifecycle events".into(),
+                ));
+            }
             segments.push(TemplateSegment::Var(var));
             remaining = tail;
         }
@@ -119,16 +129,18 @@ impl CompiledRoutingTemplate {
         app_name: &str,
         plugin_type: &str,
         event_kind: UplinkEventKind,
-    ) -> Self {
+    ) -> Result<Self, RoutingError> {
         let mut folded: Vec<TemplateSegment> = Vec::with_capacity(self.segments.len());
         let app_id_text = app_id.to_string();
         for segment in self.segments.iter() {
             match segment {
                 TemplateSegment::Literal(lit) => push_literal(&mut folded, lit),
                 TemplateSegment::Var(RoutingVar::AppId) => push_literal(&mut folded, &app_id_text),
-                TemplateSegment::Var(RoutingVar::AppName) => push_literal(&mut folded, app_name),
+                TemplateSegment::Var(RoutingVar::AppName) => {
+                    push_literal(&mut folded, required("app_name", Some(app_name))?)
+                }
                 TemplateSegment::Var(RoutingVar::PluginType) => {
-                    push_literal(&mut folded, plugin_type)
+                    push_literal(&mut folded, required("plugin_type", Some(plugin_type))?)
                 }
                 TemplateSegment::Var(RoutingVar::EventKind) => {
                     push_literal(&mut folded, event_kind.as_str())
@@ -136,9 +148,9 @@ impl CompiledRoutingTemplate {
                 TemplateSegment::Var(dynamic) => folded.push(TemplateSegment::Var(*dynamic)),
             }
         }
-        Self {
+        Ok(Self {
             segments: folded.into_boxed_slice(),
-        }
+        })
     }
 
     /// Returns `true` when no per-device dynamic variables remain (zero-allocation render path).
@@ -177,7 +189,7 @@ impl CompiledRoutingTemplate {
             return Ok(Cow::Borrowed(lit.as_ref()));
         }
         if self.segments.is_empty() {
-            return Ok(Cow::Borrowed(""));
+            return Err(RoutingError::Empty("route"));
         }
 
         // Pass 1: measure exact UTF-8 byte length with zero heap allocation.
@@ -190,10 +202,14 @@ impl CompiledRoutingTemplate {
                 TemplateSegment::Var(RoutingVar::AppName) => ctx.app_name.len(),
                 TemplateSegment::Var(RoutingVar::PluginType) => ctx.plugin_type.len(),
                 TemplateSegment::Var(RoutingVar::EventKind) => ctx.event_kind.as_str().len(),
-                TemplateSegment::Var(RoutingVar::DeviceName) => ctx.device_name.len(),
-                TemplateSegment::Var(RoutingVar::DeviceType) => ctx.device_type.map_or(0, str::len),
+                TemplateSegment::Var(RoutingVar::DeviceName) => {
+                    required("device_name", Some(ctx.device_name))?.len()
+                }
+                TemplateSegment::Var(RoutingVar::DeviceType) => {
+                    required("device_type", ctx.device_type)?.len()
+                }
                 TemplateSegment::Var(RoutingVar::ChannelName) => {
-                    ctx.channel_name.as_deref().map_or(0, str::len)
+                    required("channel_name", ctx.channel_name)?.len()
                 }
             };
             total = total
@@ -221,17 +237,27 @@ impl CompiledRoutingTemplate {
                     bounded.write_str(ctx.event_kind.as_str())
                 }
                 TemplateSegment::Var(RoutingVar::DeviceName) => bounded.write_str(ctx.device_name),
-                TemplateSegment::Var(RoutingVar::DeviceType) => {
-                    bounded.write_str(ctx.device_type.unwrap_or_default())
-                }
-                TemplateSegment::Var(RoutingVar::ChannelName) => {
-                    bounded.write_str(ctx.channel_name.as_deref().unwrap_or_default())
-                }
+                TemplateSegment::Var(RoutingVar::DeviceType) => bounded.write_str(
+                    ctx.device_type
+                        .ok_or(RoutingError::Missing("device_type"))?,
+                ),
+                TemplateSegment::Var(RoutingVar::ChannelName) => bounded.write_str(
+                    ctx.channel_name
+                        .ok_or(RoutingError::Missing("channel_name"))?,
+                ),
             };
             res.map_err(|_| RoutingError::Limit { limit })?;
         }
         Ok(Cow::Owned(bounded.value))
     }
+}
+
+fn required<'a>(name: &'static str, value: Option<&'a str>) -> Result<&'a str, RoutingError> {
+    let text = value.ok_or(RoutingError::Missing(name))?;
+    if text.trim().is_empty() {
+        return Err(RoutingError::Empty(name));
+    }
+    Ok(text)
 }
 
 fn push_literal(segments: &mut Vec<TemplateSegment>, text: &str) {

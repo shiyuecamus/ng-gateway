@@ -35,9 +35,10 @@ use ng_gateway_models::{
     collection::{CollectionPlanCacheKey, SessionCapabilities},
     control::{
         binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId},
+        method::ActionTarget,
         phase::ControlSendPhase,
     },
-    generation::{ActivationGeneration, SessionGeneration},
+    generation::{ActivationGeneration, ConfigEpoch, SessionEpoch, SessionGeneration},
     value::NGValue,
 };
 use std::{
@@ -318,8 +319,8 @@ impl RuntimeDevice for Target {
     }
 }
 impl RuntimeAction for Target {
-    fn target(&self) -> &ng_gateway_models::control::method::ActionTarget {
-        &ng_gateway_models::control::method::ActionTarget::Parameters
+    fn target(&self) -> &ActionTarget {
+        &ActionTarget::Parameters
     }
 
     fn id(&self) -> i32 {
@@ -488,14 +489,14 @@ fn context(duration: Duration, journal: Arc<JournalProbe>) -> ControlContext {
     .expect("fixture control receiving receipt admission");
     ControlContext::new(
         ControlIdentity {
-            operation_id: Uuid::new_v4(),
+            operation_id: Uuid::new_v4().try_into().expect("fixture operation"),
             principal: Arc::from("test"),
             scope: Arc::from("test"),
-            idempotency_key: Arc::from("test"),
+            idempotency_key: "test".parse().expect("fixture key"),
         },
         ControlTarget {
-            channel_id: 1,
-            device_id: 1,
+            channel_id: 1i32.try_into().expect("valid fixture channel_id"),
+            device_id: 1i32.try_into().expect("valid fixture device_id"),
             binding: ControlBinding {
                 authority_id: Uuid::new_v4().try_into().expect("fixture authority"),
                 footprints: vec![ControlFootprint::Object {
@@ -505,11 +506,15 @@ fn context(duration: Duration, journal: Arc<JournalProbe>) -> ControlContext {
                 requires_termination: false,
                 requires_release: false,
             },
-            authority_binding_revision: 1,
-            configuration_revision: 1,
+            authority_binding_revision: 1u64
+                .try_into()
+                .expect("valid fixture authority_binding_revision"),
+            configuration_revision: 1u64
+                .try_into()
+                .expect("valid fixture configuration_revision"),
             generation: IngressGeneration {
-                config_epoch: 1,
-                session_epoch: 1,
+                config_epoch: ConfigEpoch::initial(),
+                session_epoch: SessionEpoch::initial(),
             },
         },
         Instant::now() + duration,
@@ -835,8 +840,8 @@ fn collection_context() -> DriverResult<CollectionContext> {
     CollectionContext::new(
         CollectionIdentity {
             generation: IngressGeneration {
-                config_epoch: 1,
-                session_epoch: 1,
+                config_epoch: ConfigEpoch::initial(),
+                session_epoch: SessionEpoch::initial(),
             },
             attempt: 1,
         },

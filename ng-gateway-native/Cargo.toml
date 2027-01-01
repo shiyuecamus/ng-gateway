@@ -13,6 +13,7 @@ ng-gateway-models.workspace = true
 ng-gateway-plugin-runtime.workspace = true
 ng-gateway-plugin-wire.workspace = true
 ng-gateway-runtime.workspace = true
+ng-gateway-xsd.workspace = true
 ng-gateway-sdk.workspace = true
 async-trait.workspace = true
 bytes.workspace = true

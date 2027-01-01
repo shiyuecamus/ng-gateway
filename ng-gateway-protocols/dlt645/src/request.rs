@@ -20,7 +20,7 @@ pub struct Security {
 
 impl Security {
     /// MAC/cipher permission profiles require services absent from this plaintext implementation.
-    fn validate_plaintext(self) -> Result<(), Error> {
+    pub fn validate_plaintext(self) -> Result<(), Error> {
         if self.password[0] > 9 {
             return Err(Error::Unsupported {
                 service: "MAC/cipher password permission profile",

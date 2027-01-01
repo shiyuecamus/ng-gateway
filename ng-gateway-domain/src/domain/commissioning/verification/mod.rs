@@ -3,12 +3,11 @@
 pub mod record;
 use self::record::{ObservationDigest, ReceiptDigest};
 use super::{comparison::SourceRow, invalid, publication::ChangeId, Authority};
-use crate::{
-    domain::configuration::ConfigurationRevision, error::NGResult,
-    ports::channel_activation::Attempt,
+use crate::{error::NGResult, ports::channel_activation::Attempt};
+use ng_gateway_models::{
+    commissioning::{EvidenceKind, Finding, VerificationState},
+    identity::ConfigurationRevision,
 };
-use ng_gateway_models::commissioning::{EvidenceKind, Finding, VerificationState};
-use ng_gateway_runtime::admission::ByteLease;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use uuid::Uuid;
@@ -77,22 +76,6 @@ pub enum Start {
     Automatic(Attempt),
     /// Registered after the active revision and operator have both been verified.
     Recheck(Authority, Recheck),
-}
-
-/// Frozen set of point identifiers admitted to one channel's real ingress.
-pub struct Window {
-    /// Server-issued identity.
-    pub id: RunId,
-    /// Host-issued owner. Never accepted from an API.
-    pub attempt: Attempt,
-    /// Sorted members of the actual projection.
-    pub points: Vec<i32>,
-    /// Time at which admission ends. The worker uses a monotonic deadline as well.
-    pub deadline_ms: i64,
-    /// Frozen subset of downstream destinations.
-    pub applications: Vec<(i32, i64)>,
-    /// Physical headroom for the projected scope.
-    pub credit: ByteLease,
 }
 
 /// A committed fact. No mutable status flag is accepted from a client.

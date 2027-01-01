@@ -17,7 +17,8 @@ use super::{
     handle::PulsarHandle,
     session::{PulsarSession, PulsarSessionArgs},
 };
-use crate::config::SubscriptionLimits;
+use crate::{config::SubscriptionLimits, readback};
+use bytes::Bytes;
 use ng_gateway_northward_codec::{
     downlink::{DownlinkKind, DownlinkRouteTable},
     payload::{
@@ -163,7 +164,7 @@ impl Connector for PulsarConnector {
     async fn invoke_capability(
         &self,
         id: &str,
-        body: bytes::Bytes,
+        body: Bytes,
         context: Context,
     ) -> NorthwardResult<Reply> {
         if id != Sink::Pulsar.id() {
@@ -173,7 +174,7 @@ impl Connector for PulsarConnector {
         }
         context.check()?;
         let request = Request::decode(&body, Sink::Pulsar, self.app_id)?;
-        let observed = crate::readback::read(
+        let observed = readback::read(
             &self.config,
             self.installation_root.path(),
             request,

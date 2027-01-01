@@ -3,7 +3,7 @@ use crate::northward::router::SubscriptionInfo;
 use dashmap::DashMap;
 use ng_gateway_common::metrics::NGMetricsHub;
 use ng_gateway_domain::settings::Southward;
-use ng_gateway_models::value::data_type::DataType;
+use ng_gateway_models::value::{data_type::DataType, range::NumericBound};
 use ng_gateway_native::{
     budget::HostBudgetProvider, point_metadata::PointMetadataProvider,
     runtime_changes::RuntimeChangeProvider,
@@ -13,8 +13,10 @@ use ng_gateway_sdk::{
     engineering,
     error::NorthwardError,
     ffi::{
-        abi::NG_STATUS_RESOURCE_RETIRED, northward_runtime::NativeRuntimeApi,
-        point_metadata::NativePointMetadata, runtime_changes::NativeRuntimeChanges,
+        abi::{self, NG_STATUS_RESOURCE_RETIRED},
+        northward_runtime::NativeRuntimeApi,
+        point_metadata::NativePointMetadata,
+        runtime_changes::NativeRuntimeChanges,
     },
     northward::runtime_api::{PointChange, ScopeChange},
     revocation,
@@ -90,11 +92,11 @@ impl RuntimePoint for Point {
     fn unit(&self) -> Option<&str> {
         Some("")
     }
-    fn min_value(&self) -> Option<f64> {
-        Some(f64::from_bits(MINIMUM_BITS))
+    fn min_value(&self) -> Option<NumericBound> {
+        Some(i128::MIN.into())
     }
-    fn max_value(&self) -> Option<f64> {
-        Some(-0.0)
+    fn max_value(&self) -> Option<NumericBound> {
+        Some(i128::MAX.into())
     }
     fn transform(&self) -> &Transform {
         &self.transform
@@ -160,15 +162,42 @@ fn native_lookups_recheck_original_app_scope() -> Result<(), Box<dyn Error>> {
         .map_err(lookup_error)?
         .ok_or("visible point missing")?;
     assert_eq!(&*point.device_name, "流量计");
-    assert_eq!(point.min_value.map(f64::to_bits), Some(MINIMUM_BITS));
+    assert!(NumericBound::try_from(f64::from_bits(MINIMUM_BITS)).is_err());
+    assert_eq!(point.min_value, Some(i128::MIN.into()));
+    assert_eq!(point.max_value, Some(i128::MAX.into()));
     assert_eq!(
-        point.max_value.map(f64::to_bits),
+        point.transform.transform_offset.map(f64::to_bits),
         Some((-0.0_f64).to_bits())
     );
     assert_eq!(point.transform.transform_data_type, Some(DataType::Int128));
     assert_eq!(point.transform.transform_scale, Some(f64::INFINITY));
     assert_eq!(point.unit.as_deref(), Some(""));
     assert!(point.description.is_none());
+    // A by-ID materialization is impossible at this limit. A matching row
+    // must still authorize by synchronous borrow without one metadata copy.
+    let current = original.used_bytes();
+    let mut renamed = point.as_ref().clone();
+    renamed.point_name = "changed".into();
+    let mut revoked = point.as_ref().clone();
+    revoked.access_mode = AccessMode::Write;
+    let mut missing_unit = point.as_ref().clone();
+    missing_unit.unit = None;
+    let pin = original
+        .reserve(original.limit() - current)
+        .ok_or("pin metadata domain")?;
+    assert!(matches!(
+        client.by_id(101),
+        Err(abi::NG_STATUS_RESOURCE_LIMIT)
+    ));
+    for _ in 0..1000 {
+        assert!(client.matches(point.as_ref()).map_err(lookup_error)?);
+    }
+    for changed in [&renamed, &revoked, &missing_unit] {
+        assert!(!client.matches(changed).map_err(lookup_error)?);
+    }
+    assert_eq!(original.used_bytes(), original.limit());
+    drop((pin, renamed, revoked, missing_unit));
+    assert_eq!(original.used_bytes(), current);
     let alias = point.device_name.clone();
     drop(point);
     assert!(original.used_bytes() > baseline);
@@ -190,9 +219,43 @@ fn native_lookups_recheck_original_app_scope() -> Result<(), Box<dyn Error>> {
         all.iter().map(|row| row.point_id).collect::<Vec<_>>(),
         [101]
     );
-    drop((by_path, all));
+    drop(all);
+
+    // A renamed point can leave a reader holding the previous path while
+    // the numeric ID now resolves to a different, also permitted entry.
+    router.update(SubscriptionInfo::new(
+        &original,
+        7,
+        false,
+        Some(&[3, 4]),
+        0,
+    )?)?;
+    let directory = manager.runtime_index();
+    let key = directory
+        .point_id_by_path
+        .iter()
+        .find(|item| *item.value() == 101)
+        .ok_or("original reverse binding")?
+        .key()
+        .clone();
+    directory.point_id_by_path.insert(key.clone(), 102);
+    assert_eq!(
+        client
+            .by_path("line", "备用", "temperature")
+            .map_err(lookup_error)?
+            .ok_or("current point")?
+            .point_id,
+        102
+    );
+    assert!(client
+        .by_path("line", "流量计", "temperature")
+        .map_err(lookup_error)?
+        .is_none());
+    directory.point_id_by_path.insert(key, 101);
 
     router.update(SubscriptionInfo::new(&original, 7, false, Some(&[4]), 0)?)?;
+    assert!(!client.matches(by_path.as_ref()).map_err(lookup_error)?);
+    drop(by_path);
     assert!(client.by_id(101).map_err(lookup_error)?.is_none());
     assert!(client
         .by_path("line", "流量计", "temperature")

@@ -435,19 +435,18 @@ impl FrozenRun<'_> {
             plan == expected,
             "Historical command changed its physical input selection"
         );
-        for name in ["peer", "validator"] {
-            if change.is_some() {
-                self.archive.file(&plan[name])?;
-            } else {
-                let tool = File::deserialize(&plan[name])?;
-                ensure!(
-                    tool.path.is_absolute()
-                        && tool.path.canonicalize()? == tool.path
-                        && tool.path.is_file()
-                        && digest(&tool.path)? == tool.sha256,
-                    "Changed original physical executable"
-                );
-            }
+        super::historical_schema_identity(inputs, &plan)?;
+        if change.is_some() {
+            self.archive.file(&plan["peer"])?;
+        } else {
+            let tool = File::deserialize(&plan["peer"])?;
+            ensure!(
+                tool.path.is_absolute()
+                    && tool.path.canonicalize()? == tool.path
+                    && tool.path.is_file()
+                    && digest(&tool.path)? == tool.sha256,
+                "Changed original physical peer"
+            );
         }
         for channel in plan["channels"]
             .as_array()

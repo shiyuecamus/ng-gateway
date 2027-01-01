@@ -3,14 +3,17 @@
 
 mod build;
 mod monitor;
+mod relay;
 mod samples;
 mod sampling;
 mod source;
 
 use self::{build::Issuer, source::Timeline};
 use super::{
-    images::frozen::Assembly, install, registered, resources, Images, Inputs, Mode, TrialHost,
-    PAIRS,
+    images::{frozen::Assembly, DriverInput},
+    install, registered,
+    resources::{self, Snapshot},
+    Images, Inputs, Mode, TrialHost, PAIRS,
 };
 use crate::{
     verify::{
@@ -52,6 +55,13 @@ enum Family {
 }
 
 impl Family {
+    fn driver_input(self) -> DriverInput {
+        match self {
+            Self::Opcua => DriverInput::Workspace,
+            Self::Iec61850 => DriverInput::MmsReceipts,
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Opcua => "opcua",
@@ -533,7 +543,7 @@ fn check_report_release(complete: u64, received: Option<u64>, command: u64) -> A
     Ok(())
 }
 
-fn check_resources(samples: &[resources::Snapshot], client: &Client) -> AnyhowResult<()> {
+fn check_resources(samples: &[Snapshot], client: &Client) -> AnyhowResult<()> {
     ensure!(
         samples.len() == PHASES.len(),
         "Incomplete event resource samples"
@@ -655,9 +665,10 @@ impl Options {
             report["issuer"] = source.proof.clone();
             report["client_sha256"] = json!(digest(peer.verified()?)?);
             report["inputs_after_peer"] = json!(true);
+            let driver_input = self.protocol.driver_input();
             let images = match &self.assembly {
-                Some(assembly) => assembly.open(&inputs, &mut report)?,
-                None => Images::build(&inputs, &work, &run)?,
+                Some(assembly) => assembly.open(&inputs, &mut report, driver_input)?,
+                None => Images::build(&inputs, &work, &run, driver_input)?,
             };
             images.recheck(&run, &peer)?;
             report["inputs_after_assembly"] = json!(true);
@@ -735,6 +746,8 @@ mod tests {
         assert_eq!(retention(95, 100)?, (0.95, true));
         assert!(!retention(94, 100)?.1);
         assert!(retention(0, 100).is_err());
+        assert_eq!(Family::Opcua.driver_input(), DriverInput::Workspace);
+        assert_eq!(Family::Iec61850.driver_input(), DriverInput::MmsReceipts);
         assert_eq!(Family::Opcua.coordinates(100000)?, (10, 10000));
         assert_eq!(Family::Iec61850.coordinates(100000)?, (25, 4000));
         assert!(Family::Opcua.coordinates(99999).is_err());

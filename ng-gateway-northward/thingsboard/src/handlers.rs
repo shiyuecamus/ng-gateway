@@ -6,11 +6,15 @@
 use crate::{
     incoming::MessageInput,
     types::{
-        TbAttributeChanged, TbControlIntent, TbGatewayRpcRequest, TbPointControlIntent,
+        ReceivedReply, TbControlIntent, TbGatewayRpcRequest, TbPointControlIntent,
         TbSubDeviceRpcRequest,
     },
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
+use ng_gateway_models::{
+    broker::{BrokerPosition, IngressReceipt, Refusal},
+    identity::BusinessKey,
+};
 use ng_gateway_sdk::{
     error::NorthwardError,
     mqtt::router::HandlerResult,
@@ -18,12 +22,12 @@ use ng_gateway_sdk::{
     northward::{
         model::{Command, POINT_WRITE_RPC_METHOD},
         types::TargetType,
-        NorthwardEvent,
+        NorthwardEvent, NorthwardInput,
     },
 };
 
-use serde_json::{json, Map, Value};
-use tracing::{debug, info, warn};
+use serde_json::{Map, Value};
+use tracing::{debug, info};
 
 /// Handle sub-device shared attributes changed (Gateway API).
 ///
@@ -32,15 +36,34 @@ use tracing::{debug, info, warn};
 /// Payload shape (ThingsBoard docs):
 /// `{ "device": "<TB device name>", "data": { "k1": "v1", ... } }`
 pub async fn handle_sub_device_attributes(input: MessageInput) -> HandlerResult {
-    let attributes: TbAttributeChanged =
+    let attributes: Map<String, Value> =
         serde_json::from_slice(&input.payload).map_err(|error| {
             NorthwardError::InvalidMessageFormat {
-                reason: format!("Failed to parse sub-device attributes changed: {error}"),
+                reason: format!("Invalid gateway attributes: {error}"),
             }
         })?;
-    warn!(attribute_count=attributes.data.len(), device_name_length=attributes.device.len(),
-        "Shared attributes are observational configuration updates, not field control; no write was emitted. Use action RPC params={{idempotencyKey,parameters}} or ng.point.write params={{idempotencyKey,pointKey,value}} with a caller-owned business key");
-    Ok(())
+    // A broker may deliver both directions of the shared topic. Neither a
+    // notification nor a device-keyed upload has any write authority.
+    if matches!((attributes.get("device"),attributes.get("data")),
+        (Some(Value::String(device)),Some(Value::Object(_))) if !device.is_empty())
+    {
+        debug!("Received observational shared attributes");
+        return Ok(());
+    }
+    if !attributes.is_empty()
+        && attributes
+            .iter()
+            .all(|(device, data)| !device.is_empty() && data.is_object())
+    {
+        debug!(
+            devices = attributes.len(),
+            "Observed gateway attribute publication"
+        );
+        return Ok(());
+    }
+    Err(NorthwardError::InvalidMessageFormat {
+        reason: "Invalid gateway attribute envelope".into(),
+    })
 }
 
 /// Handle gateway device attributes changed (Device API).
@@ -93,8 +116,8 @@ pub async fn handle_device_rpc_request(
     })?;
 
     // Send internal event
-    events_tx
-        .send(
+    let receipt = events_tx
+        .forward(
             NorthwardEvent::CommandReceived(Command {
                 received_at: input.received_at,
                 correlation_id: request_id,
@@ -105,75 +128,96 @@ pub async fn handle_device_rpc_request(
                 device_name: Some("gateway".to_string()),
                 params: rpc_request.params,
                 timeout_ms: None,
-                timestamp: Utc::now(),
+                timestamp: None,
                 receiving: Some(input.receiving.clone()),
             })
             .into(),
         )
-        .await
-        .map_err(|_| NorthwardError::NotConnected)?;
-
-    Ok(())
+        .await?;
+    match receipt {
+        IngressReceipt::Queued => Ok(()),
+        _ => Err(NorthwardError::NotConnected),
+    }
 }
 
-/// Handle gateway RPC (subdevice RPC)
-///
-/// Topic: `v1/gateway/rpc`
+fn parameters(rpc: &TbSubDeviceRpcRequest<'_>) -> Option<(BusinessKey, DateTime<Utc>, Value)> {
+    let source = rpc.data.params?.get();
+    if rpc.data.method == POINT_WRITE_RPC_METHOD {
+        let intent: TbPointControlIntent = serde_json::from_str(source).ok()?;
+        if intent.point_key.trim().is_empty()
+            || intent.point_key.chars().any(char::is_control)
+            || !matches!(
+                intent.value,
+                Value::Bool(_) | Value::Number(_) | Value::String(_)
+            )
+        {
+            return None;
+        }
+        let value = Value::Object(Map::from_iter([
+            ("pointKey".into(), Value::String(intent.point_key)),
+            ("value".into(), intent.value),
+        ]));
+        Some((intent.idempotency_key, intent.issued_at, value))
+    } else {
+        let intent: TbControlIntent = serde_json::from_str(source).ok()?;
+        Some((intent.idempotency_key, intent.issued_at, intent.parameters))
+    }
+}
+
+/// Only a persisted registration or original refusal can release the MQTT message.
+/// Malformed envelopes have no trustworthy RPC correlation.
 pub async fn handle_gateway_rpc(
     input: MessageInput,
     events_tx: &NorthwardEventSender,
 ) -> HandlerResult {
-    debug!("Handling gateway RPC (subdevice RPC)");
-
-    let received_at = input.received_at;
-    let rpc_request: TbSubDeviceRpcRequest =
-        serde_json::from_slice(&input.payload).map_err(|e| {
-            NorthwardError::InvalidMessageFormat {
-                reason: format!("Failed to parse gateway RPC request: {e}"),
-            }
-        })?;
-
-    let intent = if rpc_request.data.method == POINT_WRITE_RPC_METHOD {
-        TbPointControlIntent::try_from(rpc_request.data.params).map(|intent| {
-            (
-                intent.idempotency_key,
-                json!({"pointKey":intent.point_key,"value":intent.value}),
-            )
-        })
-    } else {
-        TbControlIntent::try_from(rpc_request.data.params)
-            .map(|intent| (intent.idempotency_key, intent.parameters))
+    let Some(position @ BrokerPosition::ThingsBoard { .. }) = input.position else {
+        return Err(NorthwardError::InvalidMessageFormat {
+            reason: "sub-device control requires persistent MQTT QoS 1".into(),
+        });
     };
-    let (idempotency_key, parameters) = match intent {
-        Ok((key, parameters)) => (Some(key), Some(parameters)),
-        Err(error) => {
-            // Keep correlation so the host's existing response owner can reject explicitly.
-            // Missing identity never substitutes a sequence number or an empty parameter object.
-            warn!(correlation_id=rpc_request.data.id, %error, "RPC control intent rejected before target resolution");
-            (None, None)
-        }
-    };
-    events_tx
-        .send(
-            NorthwardEvent::CommandReceived(Command {
-                received_at,
-                correlation_id: rpc_request.data.id.to_string(),
+    let event = match serde_json::from_slice::<TbSubDeviceRpcRequest>(&input.payload) {
+        Ok(_) if input.retained => Err(Refusal::InvalidControl),
+        Ok(rpc) => {
+            let (idempotency_key, timestamp, params) = match parameters(&rpc) {
+                Some((key, issued_at, arguments)) => (Some(key), Some(issued_at), Some(arguments)),
+                None => (None, None, None),
+            };
+            Ok(NorthwardEvent::CommandReceived(Command {
+                received_at: input.received_at,
+                correlation_id: rpc.data.id.to_string(),
                 idempotency_key,
-                key: rpc_request.data.method,
+                key: rpc.data.method,
                 target_type: TargetType::SubDevice,
                 device_id: None,
-                device_name: Some(rpc_request.device),
-                params: parameters,
+                device_name: Some(rpc.device),
+                params,
                 timeout_ms: None,
-                timestamp: Utc::now(),
+                timestamp,
                 receiving: Some(input.receiving.clone()),
-            })
-            .into(),
-        )
-        .await
-        .map_err(|_| NorthwardError::NotConnected)?;
-
-    Ok(())
+            }))
+        }
+        Err(_)
+            if !input.retained
+                && serde_json::from_slice::<ReceivedReply>(&input.payload)
+                    .is_ok_and(|reply| reply.complete()) =>
+        {
+            // A validated reply is an observation, not another attempted command.
+            // Unknown or ambiguous payloads still require durable isolation.
+            return Ok(());
+        }
+        Err(_) => Err(Refusal::Malformed),
+    };
+    let ingress = NorthwardInput::broker(position, &input.payload, event)?;
+    match events_tx.forward(ingress).await? {
+        IngressReceipt::Registered(_)
+        | IngressReceipt::Rejected(_)
+        | IngressReceipt::InvalidPayload(_) => Ok(()),
+        IngressReceipt::Unavailable => Err(NorthwardError::QueueFull),
+        IngressReceipt::Unknown => Err(NorthwardError::NotConnected),
+        IngressReceipt::Queued => Err(NorthwardError::RuntimeError {
+            reason: "no durable control receipt".into(),
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -192,6 +236,7 @@ mod tests {
     use std::{
         error::Error as StdError,
         io::ErrorKind as StdErrorKind,
+        num::NonZeroU16,
         sync::Arc,
         time::{Duration, Instant},
     };
@@ -206,11 +251,44 @@ mod tests {
     /// One explicit isolated fixture domain; production always receives the host's original domain.
     fn input(topic: &str, bytes: &[u8]) -> Result<MessageInput, Box<dyn StdError>> {
         let original = ByteBudget::try_new(16 * 1024 * 1024)?;
-        Ok(MessageInput::new(
-            MessageInput::reserve(&original, topic, bytes, 1024 * 1024)?,
-            topic,
-            bytes,
-        )?)
+        let mut context = MessageInput::reserve(&original, topic, bytes, 1024 * 1024)?;
+        if topic == "v1/gateway/rpc" {
+            context.position = Some(packet());
+        }
+        Ok(MessageInput::new(context, topic, bytes)?)
+    }
+
+    fn packet() -> BrokerPosition {
+        BrokerPosition::ThingsBoard {
+            session: "fixture".into(),
+            topic: "v1/gateway/rpc".into(),
+            packet_id: NonZeroU16::MIN,
+        }
+    }
+
+    async fn correlated(input: MessageInput) -> Result<Command, Box<dyn StdError>> {
+        let (sender, mut receiver) = mpsc::channel(1);
+        let sender = NorthwardEventSender::from(sender);
+        let mut waiting = Box::pin(handle_gateway_rpc(input, &sender));
+        assert!(futures::poll!(&mut waiting).is_pending());
+        let (body, reply, _) = receiver.try_recv()?.into_parts();
+        assert_eq!(body.broker.ok_or("missing delivery")?.position, packet());
+        let NorthwardEvent::CommandReceived(command) =
+            body.event.map_err(|_| "missing correlation")?
+        else {
+            return Err("expected command".into());
+        };
+        let proof = if command.idempotency_key.is_some() {
+            IngressReceipt::Registered(Uuid::new_v4().try_into()?)
+        } else {
+            IngressReceipt::Rejected(Uuid::new_v4().try_into()?)
+        };
+        reply
+            .ok_or("no reply slot")?
+            .send(proof)
+            .map_err(|_| "observer dropped")?;
+        waiting.await?;
+        Ok(command)
     }
 
     async fn decode_control(
@@ -218,22 +296,13 @@ mod tests {
         id: i32,
         params: Value,
     ) -> Result<Command, Box<dyn StdError>> {
-        let (tx, mut rx) = mpsc::channel(1);
-        let tx = NorthwardEventSender::from(tx);
-        handle_gateway_rpc(
-            input(
-                "v1/gateway/rpc",
-                &serde_json::to_vec(&json!({
-                    "device": device, "data": {"id": id, "method": "setOutput", "params": params}
-                }))?,
+        correlated(input(
+            "v1/gateway/rpc",
+            &serde_json::to_vec(
+                &json!({"device":device,"data":{"id":id,"method":"setOutput","params":params}}),
             )?,
-            &tx,
-        )
-        .await?;
-        match rx.recv().await.map(|ingress| ingress.into_parts().0) {
-            Some(NorthwardEvent::CommandReceived(command)) => Ok(command),
-            event => Err(format!("expected one correlated command, received {event:?}").into()),
-        }
+        )?)
+        .await
     }
 
     async fn decode_point_control(
@@ -241,18 +310,7 @@ mod tests {
         id: i32,
         params: Value,
     ) -> Result<Command, Box<dyn StdError>> {
-        let (tx, mut rx) = mpsc::channel(1);
-        let tx = NorthwardEventSender::from(tx);
-        handle_gateway_rpc(input("v1/gateway/rpc", &serde_json::to_vec(&json!({
-                "device": device, "data": {"id": id, "method": "ng.point.write", "params": params}
-            }))?)?, &tx)
-        .await?;
-        match rx.recv().await.map(|ingress| ingress.into_parts().0) {
-            Some(NorthwardEvent::CommandReceived(command)) => Ok(command),
-            event => {
-                Err(format!("expected one correlated point command, received {event:?}").into())
-            }
-        }
+        correlated(input("v1/gateway/rpc",&serde_json::to_vec(&json!({"device":device,"data":{"id":id,"method":"ng.point.write","params":params}}))?)?).await
     }
 
     #[tokio::test]
@@ -260,11 +318,15 @@ mod tests {
         let request = decode_point_control(
             "IED A",
             17,
-            json!({"idempotencyKey":"operator-trip-17","pointKey":"trip","value":true}),
+            json!({"issuedAt":"2026-12-27T23:04:05.123Z","idempotencyKey":"operator-trip-17","pointKey":"trip","value":true}),
         )
         .await?;
         assert_eq!(request.correlation_id, "17");
-        assert_eq!(request.idempotency_key.as_deref(), Some("operator-trip-17"));
+        assert_eq!(request.timestamp, Some("2026-12-27T23:04:05.123Z".parse()?));
+        assert_eq!(
+            request.idempotency_key.as_ref().map(BusinessKey::as_ref),
+            Some("operator-trip-17")
+        );
         assert_eq!(request.device_name.as_deref(), Some("IED A"));
         assert_eq!(request.key, "ng.point.write");
         assert_eq!(
@@ -274,7 +336,7 @@ mod tests {
         let replay = decode_point_control(
             "IED A",
             99,
-            json!({"idempotencyKey":"operator-trip-17","pointKey":"trip","value":true}),
+            json!({"issuedAt":"2026-12-27T23:04:05.123Z","idempotencyKey":"operator-trip-17","pointKey":"trip","value":true}),
         )
         .await?;
         assert_ne!(request.correlation_id, replay.correlation_id);
@@ -282,11 +344,11 @@ mod tests {
         assert_eq!(request.params, replay.params);
         for params in [
             json!({"pointKey":"trip","value":true}),
-            json!({"idempotencyKey":"operator-trip-17","pointKey":"trip","value":true,"extra":1}),
-            json!({"idempotencyKey":"operator-trip-17","pointKey":"","value":true}),
-            json!({"idempotencyKey":"operator-trip-17","pointKey":"trip\n","value":true}),
-            json!({"idempotencyKey":"operator-trip-17","pointKey":"trip","value":{"bad":true}}),
-            json!({"idempotencyKey":"operator-trip-17","parameters":{"value":true}}),
+            json!({"issuedAt":"2026-12-27T23:04:05.123Z","idempotencyKey":"operator-trip-17","pointKey":"trip","value":true,"extra":1}),
+            json!({"issuedAt":"2026-12-27T23:04:05.123Z","idempotencyKey":"operator-trip-17","pointKey":"","value":true}),
+            json!({"issuedAt":"2026-12-27T23:04:05.123Z","idempotencyKey":"operator-trip-17","pointKey":"trip\n","value":true}),
+            json!({"issuedAt":"2026-12-27T23:04:05.123Z","idempotencyKey":"operator-trip-17","pointKey":"trip","value":{"bad":true}}),
+            json!({"issuedAt":"2026-12-27T23:04:05.123Z","idempotencyKey":"operator-trip-17","parameters":{"value":true}}),
         ] {
             let rejected = decode_point_control("IED A", 100, params).await?;
             assert_eq!(rejected.correlation_id, "100");
@@ -298,19 +360,19 @@ mod tests {
 
     #[tokio::test]
     async fn correlation_sequence_never_becomes_business_identity() -> TestResult {
-        let original = decode_control("device-a", 1, json!({"idempotencyKey":"operator-intent-a", "parameters":{"value":"18446744073709551615"}})).await?;
-        let retry = decode_control("device-a", 17, json!({"idempotencyKey":"operator-intent-a", "parameters":{"value":"18446744073709551615"}})).await?;
+        let original = decode_control("device-a", 1, json!({"issuedAt":"2026-12-27T23:04:05.123Z","idempotencyKey":"operator-intent-a", "parameters":{"value":"18446744073709551615"}})).await?;
+        let retry = decode_control("device-a", 17, json!({"issuedAt":"2026-12-27T23:04:05.123Z","idempotencyKey":"operator-intent-a", "parameters":{"value":"18446744073709551615"}})).await?;
         let other = decode_control(
             "device-b",
             1,
-            json!({"idempotencyKey":"operator-intent-b", "parameters":{"value":false}}),
+            json!({"issuedAt":"2026-12-27T23:04:05.123Z","idempotencyKey":"operator-intent-b", "parameters":{"value":false}}),
         )
         .await?;
         assert_eq!(original.correlation_id, "1");
         assert_eq!(retry.correlation_id, "17");
         assert_eq!(other.correlation_id, "1");
         assert_eq!(
-            original.idempotency_key.as_deref(),
+            original.idempotency_key.as_ref().map(BusinessKey::as_ref),
             Some("operator-intent-a")
         );
         assert_eq!(original.idempotency_key, retry.idempotency_key);
@@ -327,14 +389,16 @@ mod tests {
     async fn malformed_control_intents_preserve_reply_owner_but_grant_no_identity() -> TestResult {
         for params in [
             Value::Null,
+            json!({"idempotencyKey":"missing-time","parameters":{}}),
+            json!({"idempotencyKey":"bad-time","issuedAt":"tomorrow","parameters":{}}),
             json!({"value":true}),
-            json!({"idempotencyKey":"intent"}),
-            json!({"idempotencyKey":"intent","parameters":{},"extra":1}),
-            json!({"idempotencyKey":"","parameters":{}}),
-            json!({"idempotencyKey":" \t","parameters":{}}),
-            json!({"idempotencyKey":"a\nb","parameters":{}}),
-            json!({"idempotencyKey":"x".repeat(257),"parameters":{}}),
-            json!({"idempotencyKey":1,"parameters":{}}),
+            json!({"issuedAt":"2026-12-27T23:04:05.123Z","idempotencyKey":"intent"}),
+            json!({"issuedAt":"2026-12-27T23:04:05.123Z","idempotencyKey":"intent","parameters":{},"extra":1}),
+            json!({"issuedAt":"2026-12-27T23:04:05.123Z","idempotencyKey":"","parameters":{}}),
+            json!({"issuedAt":"2026-12-27T23:04:05.123Z","idempotencyKey":" \t","parameters":{}}),
+            json!({"issuedAt":"2026-12-27T23:04:05.123Z","idempotencyKey":"a\nb","parameters":{}}),
+            json!({"issuedAt":"2026-12-27T23:04:05.123Z","idempotencyKey":"x".repeat(257),"parameters":{}}),
+            json!({"issuedAt":"2026-12-27T23:04:05.123Z","idempotencyKey":1,"parameters":{}}),
         ] {
             let command = decode_control("device-a", 1, params.clone()).await?;
             assert_eq!(command.correlation_id, "1");
@@ -361,6 +425,11 @@ mod tests {
         )?)
         .await?;
         handle_gateway_device_attributes(input("attributes", br#"{"output":true}"#)?).await?;
+        handle_sub_device_attributes(input(
+            "v1/gateway/attributes",
+            br#"{"Station":{"switch":true},"device":{"status":1}}"#,
+        )?)
+        .await?;
         assert!(
             handle_sub_device_attributes(input("attributes", br#"{"output":true}"#)?)
                 .await
@@ -386,8 +455,10 @@ mod tests {
             &tx,
         )
         .await?;
-        let Some(NorthwardEvent::CommandReceived(command)) =
-            rx.recv().await.map(|ingress| ingress.into_parts().0)
+        let Some(NorthwardEvent::CommandReceived(command)) = rx
+            .recv()
+            .await
+            .and_then(|ingress| ingress.into_parts().0.event.ok())
         else {
             return Err("missing management command".into());
         };
@@ -467,20 +538,14 @@ mod tests {
     ) -> TestResult {
         let original = ByteBudget::try_new(4 * 1024 * 1024)?;
         let baseline = original.used_bytes();
-        let payload=br#"{"device":"meter","data":{"id":17,"method":"setOutput","params":{"idempotencyKey":"operator-a","parameters":{"value":true}}}}"#;
-        let context = MessageInput::reserve(&original, "v1/gateway/rpc", payload, 16384)?;
+        let payload=br#"{"device":"meter","data":{"id":17,"method":"setOutput","params":{"issuedAt":"2026-12-27T23:04:05.123Z","idempotencyKey":"operator-a","parameters":{"value":true}}}}"#;
+        let mut context = MessageInput::reserve(&original, "v1/gateway/rpc", payload, 16384)?;
+        context.position = Some(packet());
         let ingress = context.received_at;
         let input = MessageInput::new(context, "v1/gateway/rpc", payload)?;
-        let (sender, mut receiver) = mpsc::channel(1);
-        let sender = NorthwardEventSender::from(sender);
-        handle_gateway_rpc(input, &sender).await?;
+        let command = correlated(input).await?;
         let held = original.used_bytes();
         assert!(held > baseline);
-        let Some(NorthwardEvent::CommandReceived(command)) =
-            receiver.recv().await.map(|ingress| ingress.into_parts().0)
-        else {
-            return Err("missing admitted command".into());
-        };
         assert_eq!(command.received_at, ingress);
         let receiving = command
             .receiving
@@ -575,22 +640,47 @@ mod tests {
             })
         ));
         drop(pressure);
-        let expected = serde_json::from_slice::<TbSubDeviceRpcRequest>(malformed)
-            .err()
-            .ok_or("expected native parse failure")?
-            .to_string();
-        let message = MessageInput::new(
-            MessageInput::reserve(&original, "v1/gateway/rpc", malformed, 16384)?,
-            "v1/gateway/rpc",
-            malformed,
-        )?;
+        assert!(serde_json::from_slice::<TbSubDeviceRpcRequest>(malformed).is_err());
+        let mut context = MessageInput::reserve(&original, "v1/gateway/rpc", malformed, 16384)?;
+        context.position = Some(packet());
+        let message = MessageInput::new(context, "v1/gateway/rpc", malformed)?;
         let (sender, mut receiver) = mpsc::channel(1);
         let sender = NorthwardEventSender::from(sender);
-        assert!(
-            matches!(handle_gateway_rpc(message,&sender).await,Err(NorthwardError::InvalidMessageFormat {reason}) if reason==format!("Failed to parse gateway RPC request: {expected}"))
+        let mut waiting = Box::pin(handle_gateway_rpc(message, &sender));
+        assert!(futures::poll!(&mut waiting).is_pending());
+        let (body, reply, _) = receiver.try_recv()?.into_parts();
+        assert!(matches!(body.event, Err(Refusal::Malformed)));
+        assert_eq!(
+            body.broker.ok_or("missing original witness")?.length,
+            malformed.len() as u64
         );
+        reply
+            .ok_or("missing quarantine slot")?
+            .send(IngressReceipt::InvalidPayload(Uuid::new_v4().try_into()?))
+            .map_err(|_| "no receipt owner")?;
+        waiting.await?;
         assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
         assert_eq!(original.used_bytes(), baseline);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn own_replies_do_not_consume_the_command_ledger_but_ambiguous_frames_must_be_isolated(
+    ) -> TestResult {
+        let (sender, mut rx) = mpsc::channel(1);
+        let events = NorthwardEventSender::from(sender);
+        for wire in [
+            r#"{"device":"D","id":1,"data":{"accepted":false,"error":"invalid"}}"#,
+            r#"{"device":"D","id":2,"data":{"accepted":true,"operation":{"operationId":"efb3c72a-70b6-421f-8bde-d0016ced4286","state":"queued"}}}"#,
+        ] {
+            handle_gateway_rpc(input("v1/gateway/rpc", wire.as_bytes())?, &events).await?;
+            assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+        }
+        let body=br#"{"device":"D","id":2,"data":{"accepted":false,"method":"ng.point.write","error":"invalid"}}"#;
+        let mut future = Box::pin(handle_gateway_rpc(input("v1/gateway/rpc", body)?, &events));
+        assert!(futures::poll!(&mut future).is_pending());
+        let (attempt, reply, _) = rx.try_recv()?.into_parts();
+        assert!(matches!(attempt.event, Err(Refusal::Malformed)));
+        drop(reply);
         Ok(())
     }
 }

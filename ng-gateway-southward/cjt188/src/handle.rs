@@ -5,8 +5,8 @@ use crate::{
     control,
     error::Error,
     time::project,
-    types::{Cjt188Channel, Cjt188Device, Cjt188Point},
-    value_codec::{self, PreparedSample, RawEvidence},
+    types::{Cjt188Channel, Cjt188Point},
+    value_codec::{PreparedSample, RawEvidence},
 };
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
@@ -34,11 +34,7 @@ use ng_gateway_sdk::{
     supervision::protocol::ReconnectHandle,
 };
 use ng_proto_cjt188::{
-    error::Error as NativeError,
-    identity::{Di, Profile},
-    record::Value,
-    request::Read,
-    value::State,
+    error::Error as NativeError, identity::Profile, record::Value, request::Read, value::State,
 };
 use std::{
     collections::HashMap,
@@ -102,48 +98,14 @@ impl Cjt188Handle {
         points: &HashMap<i32, Vec<Arc<dyn RuntimePoint>>>,
     ) -> DriverResult<()> {
         for runtime in devices {
-            let device = runtime
-                .downcast_ref::<Cjt188Device>()
-                .ok_or_else(|| invalid("device has another driver type"))?;
-            if device.channel_id != channel.id {
-                return Err(invalid("device belongs to another channel"));
-            }
+            let device = channel.meter(runtime.as_ref())?;
             if let Some(points) = points.get(&device.id) {
                 for point in points {
-                    Self::read(channel, device, point.as_ref())?;
+                    channel.bind_read(device, point.as_ref())?;
                 }
-            } else {
-                device.address_struct()?;
             }
         }
         Ok(())
-    }
-    fn read(
-        channel: &Cjt188Channel,
-        device: &Cjt188Device,
-        runtime: &dyn RuntimePoint,
-    ) -> DriverResult<Read> {
-        let point = runtime
-            .downcast_ref::<Cjt188Point>()
-            .ok_or_else(|| invalid("point has another driver type"))?;
-        if point.device_id != device.id {
-            return Err(invalid("point belongs to another device"));
-        }
-        let read = Read::new(
-            channel.config.profile.into(),
-            device.meter_type,
-            device.address_struct()?,
-            Di(point.di),
-        )
-        .map_err(|error| invalid(&error.to_string()))?;
-        let field = read
-            .schema()
-            .fields()
-            .iter()
-            .find(|field| field.key == point.field_key)
-            .ok_or_else(|| invalid("field_key is not in the qualified complete record"))?;
-        value_codec::validate(point, *field, channel.config.source_utc_offset_minutes)?;
-        Ok(read)
     }
 }
 #[derive(Debug)]
@@ -202,9 +164,7 @@ impl SouthwardHandle for Cjt188Handle {
             ));
         }
         let (runtime, points) = &items[0];
-        let device = runtime
-            .downcast_ref::<Cjt188Device>()
-            .ok_or_else(|| invalid("device has another driver type"))?;
+        let device = self.channel.meter(runtime.as_ref())?;
         let count = points.len();
         let fixed = PlanLayout::shared::<CompiledCjt188Plan>()
             .shared_slice::<u8>(runtime.device_name().len())
@@ -214,7 +174,7 @@ impl SouthwardHandle for Cjt188Handle {
         let mut lease = scratch.reserve(budget)?;
         let mut ordered = Vec::with_capacity(count);
         for (ordinal, runtime_point) in points.iter().enumerate() {
-            let read = Self::read(&self.channel, device, runtime_point.as_ref())?;
+            let read = self.channel.bind_read(device, runtime_point.as_ref())?;
             let point = Arc::clone(runtime_point)
                 .downcast_arc::<Cjt188Point>()
                 .map_err(|_| invalid("point has another driver type"))?;

@@ -1,5 +1,5 @@
 use super::*;
-use ng_gateway_domain::domain::control::feedback::Dispatch;
+use ng_gateway_domain::domain::control::{feedback::Dispatch, OperationStage};
 use ng_gateway_test_support::sqlite;
 use serde_json::Value;
 
@@ -34,7 +34,7 @@ async fn protocol_partial_completion_and_late_native_zero_send_are_durable(
             )
             .await?;
         let evidence = json!({"commands":[{"result":"protocolSucceeded","actCon":7,"actTerm":10},{"result":"protocolRejected","actCon":71},{"result":"notSent"}]});
-        let result = if late {
+        let stage = if late {
             store
                 .record_transition(
                     operation.operation_id,
@@ -48,17 +48,19 @@ async fn protocol_partial_completion_and_late_native_zero_send_are_durable(
                     &receiving,
                 )
                 .await?;
-            store
-                .reconcile_unresolved(
-                    operation.operation_id,
-                    ControlReconciliation::VerifiedCompletion {
-                        state: State::PartialProtocolCompleted,
-                        reason: "late original association evidence".into(),
-                        evidence,
-                    },
-                    &receiving,
-                )
-                .await?
+            OperationStage::from(
+                &store
+                    .reconcile_unresolved(
+                        operation.operation_id,
+                        ControlReconciliation::VerifiedCompletion {
+                            state: State::PartialProtocolCompleted,
+                            reason: "late original association evidence".into(),
+                            evidence,
+                        },
+                        &receiving,
+                    )
+                    .await?,
+            )
         } else {
             store
                 .record_transition(
@@ -74,11 +76,16 @@ async fn protocol_partial_completion_and_late_native_zero_send_are_durable(
                 )
                 .await?
         };
+        let result = store
+            .read_operation(operation.operation_id, &receiving)
+            .await?
+            .ok_or("missing committed outcome")?;
+        assert_eq!(stage, OperationStage::from(&*result));
         assert_eq!(result.state, State::PartialProtocolCompleted);
         assert!(result.state.is_terminal());
         assert!(!channel_occupied(&db, 1).await?);
         assert_eq!(
-            serde_json::to_value(result)?["state"],
+            serde_json::to_value(&*result)?["state"],
             "partialProtocolCompleted"
         );
     }
@@ -271,7 +278,12 @@ async fn normal_action_and_parameter_write_partial_results_release_all_definite_
         assert_eq!(finished.state, State::PartialServiceAccepted);
         assert!(finished.state.is_terminal());
         assert_eq!(
-            serde_json::to_value(&finished)?["state"],
+            serde_json::to_value(
+                &*store
+                    .read_operation(finished.operation_id, &receiving)
+                    .await?
+                    .ok_or("missing committed partial service response")?
+            )?["state"],
             "partialServiceAccepted"
         );
         assert!(!channel_occupied(&db, 1).await?);

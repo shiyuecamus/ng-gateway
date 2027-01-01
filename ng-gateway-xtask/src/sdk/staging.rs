@@ -1,6 +1,6 @@
 //! Build independent installation examples using the approved archives and no workspace libraries.
 use super::{
-    archive::Archives,
+    archive::{Archives, Worktree},
     arguments::Stage,
     consumers::{self, Consumer, Product, Role, FIXTURES},
     contract::{self, Contract},
@@ -16,6 +16,7 @@ use crate::{
         evidence::{read_json, Fingerprint},
         execution::{CommandSpec, RunContext},
         peer::Peer,
+        schema_probe::SchemaProbe,
     },
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
@@ -156,6 +157,34 @@ pub(crate) struct Published {
 }
 
 impl Published {
+    /// Local engineering still consumes actual registry archives and checks
+    /// Cargo's dirty markers. It cannot accept prebuilt or committed packages.
+    pub(crate) fn engineering_worktree(
+        root: &Path,
+        directory: &Path,
+        head: &str,
+        materialized: &str,
+        run: &RunContext,
+    ) -> AnyhowResult<(Self, Value)> {
+        run.check_active()?;
+        let input = Worktree::capture(root)?;
+        input.verify_source(head, materialized)?;
+        let (contract, graph) = contract::check(root, run, true)?;
+        fs::create_dir(directory)?;
+        let (archives, invocation) = input.package(root, directory, &contract, &graph, run)?;
+        let staged = archives.stage()?;
+        run.check_active()?;
+        Ok((
+            Self {
+                root: root.to_owned(),
+                contract,
+                staged,
+                commit: head.to_owned(),
+            },
+            invocation,
+        ))
+    }
+
     /// Package only current sources in a new, run-owned Cargo directory.
     pub(crate) fn prepare(
         root: &Path,
@@ -295,7 +324,6 @@ struct ExternalInstall<'a> {
     broker_image: &'a str,
     host: Program,
     modbus: Program,
-    validator: Program,
 }
 
 impl ExternalInstall<'_> {
@@ -309,8 +337,14 @@ impl ExternalInstall<'_> {
             broker_image,
             host,
             modbus,
-            validator,
         } = self;
+        ensure!(
+            host.hash != modbus.hash,
+            "The host cannot serve as its own Modbus peer"
+        );
+        let target = Target::host()?;
+        let probe = SchemaProbe::capture(run, &base.join("iec-probe"), &host.path, target)?;
+        probe.verify(&host.hash, target)?;
         let roles: &[Role] = if budget_contract.is_some() {
             &Role::ALL
         } else {
@@ -352,7 +386,6 @@ impl ExternalInstall<'_> {
             peer,
             &host,
             &modbus,
-            &validator,
             [&built["southward"].1, &built["northward"].1],
             run,
         )?;
@@ -362,6 +395,7 @@ impl ExternalInstall<'_> {
             install.exercise(session, run)
         })?;
         business["broker_image"] = json!(broker_image);
+        business["iec_schema_probe"] = serde_json::to_value(probe)?;
         let mut consumers = BTreeMap::new();
         for (name, (source, product)) in built {
             source.recheck()?;
@@ -371,7 +405,7 @@ impl ExternalInstall<'_> {
             );
             consumers.insert(name, product.proof);
         }
-        for original in [host, modbus, validator] {
+        for original in [host, modbus] {
             original.recheck()?;
         }
         archives.recheck()?;
@@ -389,7 +423,6 @@ impl Published {
         peer: &Peer,
         host: &Path,
         modbus: &Path,
-        validator: &Path,
         run: &RunContext,
     ) -> AnyhowResult<Value> {
         let storage = TempBuilder::new()
@@ -409,7 +442,6 @@ impl Published {
                 broker_image: COLLECTION_BROKER,
                 host: select(host)?,
                 modbus: select(modbus)?,
-                validator: select(validator)?,
             };
             let mut full = installation.run(run, None)?;
             let mut report = full["business"].take();
@@ -504,13 +536,7 @@ impl Stage {
         let result = (|| -> AnyhowResult<Value> {
             let host = Program::open(&self.host)?;
             let modbus = Program::open(&self.modbus_peer)?;
-            let validator = Program::open(&self.validator)?;
-            ensure!(
-                host.hash != modbus.hash
-                    && host.hash != validator.hash
-                    && modbus.hash != validator.hash,
-                "Repeated SDK executable"
-            );
+            ensure!(host.hash != modbus.hash, "Repeated SDK executable");
             let broker = Broker::inspect(&base.join("broker"), &self.broker_image, run)?;
             let peer = Peer::build(root, &base, run)?;
             ExternalInstall {
@@ -522,7 +548,6 @@ impl Stage {
                 broker_image: &self.broker_image,
                 host,
                 modbus,
-                validator,
             }
             .run(run, Some(contract))
         })();

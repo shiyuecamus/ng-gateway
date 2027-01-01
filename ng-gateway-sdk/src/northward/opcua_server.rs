@@ -19,9 +19,12 @@
 //! Capability identifiers use the `:boot` contract. The host and plugin
 //! must share one exact build identity; there is no older payload decoder.
 
-use crate::capability::{Definition, ResourcePermission};
+use crate::{
+    capability::{Definition, ResourcePermission},
+    delivery::readback::Sink,
+};
 use chrono::{DateTime, Utc};
-use ng_gateway_models::artifact_platform::BinaryOsType;
+use ng_gateway_models::{artifact_platform::BinaryOsType, value::range::NumericBound};
 use serde::{Deserialize, Serialize};
 
 /// Boot capability identifier for the OPC UA Server runtime inspector.
@@ -36,7 +39,7 @@ pub const CAPABILITY_PUBLIC_CERTIFICATE_BOOT: &str =
 
 /// Registered native observations; exports keep protocol derivations inside this plugin.
 pub const CAPABILITIES: &[Definition] = &[
-    crate::delivery::readback::Sink::Opcua.definition(),
+    Sink::Opcua.definition(),
     Definition {
         id: CAPABILITY_PUBLIC_CERTIFICATE_BOOT,
         permission_scope: "northward-app:read",
@@ -207,9 +210,9 @@ pub struct MaterializedNode {
     /// Engineering unit, if configured.
     pub unit: Option<String>,
     /// Minimum engineering value, if configured.
-    pub min_value: Option<f64>,
+    pub min_value: Option<NumericBound>,
     /// Maximum engineering value, if configured.
-    pub max_value: Option<f64>,
+    pub max_value: Option<NumericBound>,
 
     // --- Transform parameters --------------------------------------------
     /// Transform scale factor (`None` if identity / unset).
@@ -270,8 +273,8 @@ mod tests {
                 opcua_data_type: "Float".into(),
                 opcua_access_level: "CurrentRead".into(),
                 unit: Some("℃".into()),
-                min_value: Some(-40.0),
-                max_value: Some(120.0),
+                min_value: Some((-40.0_f64).try_into().expect("finite fixture bound")),
+                max_value: Some((120.0_f64).try_into().expect("finite fixture bound")),
                 transform_scale: Some(1.0),
                 transform_offset: Some(0.0),
                 transform_negate: false,

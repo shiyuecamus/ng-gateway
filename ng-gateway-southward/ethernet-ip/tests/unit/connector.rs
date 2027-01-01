@@ -13,7 +13,7 @@ use ::uuid::Uuid;
 use control_context::{Input, JournalProbe};
 use ng_gateway_models::{
     collection::{CollectionPlanCacheKey, SessionCapabilities},
-    generation::{ActivationGeneration, SessionGeneration},
+    generation::{ActivationGeneration, ConfigEpoch, SessionEpoch, SessionGeneration},
     value::{data_type::DataType, NGValue},
 };
 use ng_gateway_sdk::{
@@ -196,14 +196,14 @@ impl SampleIngress for EpochSource {
             return Err(IngressError::ObsoleteGeneration);
         }
         Ok(IngressGeneration {
-            config_epoch: 1,
-            session_epoch: epoch,
+            config_epoch: ConfigEpoch::initial(),
+            session_epoch: SessionEpoch::from_raw(epoch).expect("nonzero test epoch"),
         })
     }
     fn retire_generation(&self, generation: IngressGeneration) -> Result<(), IngressError> {
         self.epoch
             .compare_exchange(
-                generation.session_epoch,
+                generation.session_epoch.get(),
                 0,
                 Ordering::AcqRel,
                 Ordering::Acquire,
@@ -336,8 +336,8 @@ async fn actual_supervisor_reconnects_after_dropped_read_rejects_old_generation_
         CollectionContext::new(
             CollectionIdentity {
                 generation: IngressGeneration {
-                    config_epoch: 1,
-                    session_epoch: epoch,
+                    config_epoch: ConfigEpoch::initial(),
+                    session_epoch: SessionEpoch::from_raw(epoch).expect("nonzero test epoch"),
                 },
                 attempt: epoch,
             },
@@ -444,20 +444,24 @@ async fn actual_supervisor_reconnects_after_dropped_read_rejects_old_generation_
                 let id = Uuid::new_v4();
                 let context = ControlContext::new(
                     ControlIdentity {
-                        operation_id: id,
+                        operation_id: id.try_into().expect("fixture operation"),
                         principal: Arc::from("lifecycle"),
                         scope: Arc::from("isolated"),
-                        idempotency_key: Arc::from(id.to_string()),
+                        idempotency_key: id.to_string().parse().expect("fixture key"),
                     },
                     ControlTarget {
-                        channel_id: 1,
-                        device_id: 1,
+                        channel_id: 1i32.try_into().expect("valid fixture channel_id"),
+                        device_id: 1i32.try_into().expect("valid fixture device_id"),
                         binding,
-                        authority_binding_revision: 1,
-                        configuration_revision: 1,
+                        authority_binding_revision: 1u64
+                            .try_into()
+                            .expect("valid fixture authority_binding_revision"),
+                        configuration_revision: 1u64
+                            .try_into()
+                            .expect("valid fixture configuration_revision"),
                         generation: IngressGeneration {
-                            config_epoch: 1,
-                            session_epoch: 2,
+                            config_epoch: ConfigEpoch::initial(),
+                            session_epoch: SessionEpoch::from_raw(2).expect("nonzero test epoch"),
                         },
                     },
                     Instant::now() + Duration::from_secs(2),
@@ -538,7 +542,7 @@ async fn collect_compiled(
         .unwrap_or_else(SessionCapabilities::static_default);
     let key = CollectionPlanCacheKey {
         activation_generation: ActivationGeneration::initial(),
-        session_generation: SessionGeneration::from_raw(generation.session_epoch)
+        session_generation: SessionGeneration::from_raw(generation.session_epoch.get())
             .unwrap_or_else(SessionGeneration::initial),
         capabilities: caps,
         concurrency_profile: 1,

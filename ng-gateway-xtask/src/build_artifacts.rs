@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
+    array,
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs::File as FsFile,
@@ -105,6 +106,53 @@ pub(super) fn open_regular(
     Ok(file)
 }
 
+/// Development-only inputs, diagnostics and retired runner names that cannot
+/// occur in a published Host, driver or plugin. Package and cohort verification
+/// share the same streaming check, including partial reads.
+const PRIVATE_IMAGE_MARKERS: &[&str] = &[
+    "NG_MEASURE_",
+    "NG_GATEWAY_MAPPING_DELIVERY_TRACE",
+    "NG_GATEWAY_OBSERVATION_STATUS",
+    "NG_GATEWAY_IMAGE_OBSERVATION_VALID",
+    "NG_GATEWAY_ISOLATED_ABORT_TRIGGER",
+    "NG_GATEWAY_TEST_LOCK_TARGET",
+    "NG_GATEWAY_TEST_LOCK_BUSY",
+    "NG_MONITOR_RETIRED",
+    "NGRCB002",
+    "NGCOM001",
+    "NGOUT003",
+    "UA_CHUNK ",
+    "UA_SCAN ",
+    "audit_probe ",
+    "globalThis.gapState",
+    "globalThis.longMonitor",
+    "globalThis.finishGap",
+    "ng_measurement",
+    "ng_abort_test",
+    "Auth.policy.load",
+    "Auth.session.gate-lock",
+    "Auth.session.validate",
+    "Auth.session.entries-and-release",
+    "Core.permission",
+    "Core.reserve",
+    "Core.reply-channel",
+    "Core.registry-lock",
+    "Core.registry-spawn-and-release",
+    "ALLOCATION_LABELS",
+    "NG_COLD64_NULL_ORDINAL",
+    "allocation_observation.rs",
+    "ng-lifecycle-fault-compiler",
+    "ng-mms-receipt-compiler",
+    "controlled Release panic after readiness",
+    "abort_after_ready",
+    "monitor_pause.rs",
+    "CommitPause",
+    "MetadataCounts",
+    "NG__GENERAL__ENGINEERING__VALIDATOR_PATH",
+    "libxml2.",
+    "xmllint",
+];
+
 /// Stream an image through the digest and the optional private publication file.
 pub(crate) fn checksum(
     file: &mut impl Read,
@@ -115,20 +163,17 @@ pub(crate) fn checksum(
     let mut buffer = vec![0u8; 1024 * 1024];
     let mut embedded = build_id.is_none();
     let binding = build_id.unwrap_or_default().as_bytes();
-    // Preserve enough tail bytes to recognize a marker split between two physical reads.
-    const MARKERS: [&[u8]; 4] = [
-        b"NG_MEASURE_",
-        b"NG_GATEWAY_MAPPING_DELIVERY_TRACE",
-        b"NG_GATEWAY_OBSERVATION_STATUS",
-        b"NG_GATEWAY_ISOLATED_ABORT_TRIGGER",
-    ];
-    let overlap = MARKERS
-        .iter()
-        .map(|needle| needle.len())
-        .max()
-        .context("Missing private build markers")?
-        .max(binding.len())
-        - 1;
+    // Index by the actual initial byte, so adding a marker never depends
+    // on also updating a separate character filter.
+    let mut markers: [Vec<&[u8]>; 256] = array::from_fn(|_| Vec::new());
+    let mut longest = binding.len();
+    for marker in PRIVATE_IMAGE_MARKERS {
+        let needle = marker.as_bytes();
+        let first = needle.first().context("Empty private image marker")?;
+        markers[usize::from(*first)].push(needle);
+        longest = longest.max(needle.len());
+    }
+    let overlap = longest.saturating_sub(1);
     let mut tail = 0;
     loop {
         let count = file.read(&mut buffer[tail..])?;
@@ -141,8 +186,9 @@ pub(crate) fn checksum(
             if !embedded && window[start..].starts_with(binding) {
                 embedded = true;
             }
-            if *byte == b'N'
-                && MARKERS
+            let candidates = &markers[usize::from(*byte)];
+            if !candidates.is_empty()
+                && candidates
                     .iter()
                     .any(|marker| window[start..].starts_with(marker))
             {
@@ -338,6 +384,10 @@ impl BuildOutput {
 
 /// An unrelated build script may not substitute an SDK identity, even with the same bytes.
 pub(crate) fn sdk_build_id(script: &Value) -> AnyhowResult<Option<&str>> {
+    sdk_environment(script, "NG_SDK_BUILD_ID")
+}
+
+fn sdk_environment<'a>(script: &'a Value, key: &str) -> AnyhowResult<Option<&'a str>> {
     let mut selected = None;
     for entry in script["env"]
         .as_array()
@@ -350,7 +400,7 @@ pub(crate) fn sdk_build_id(script: &Value) -> AnyhowResult<Option<&str>> {
         else {
             bail!("Invalid Cargo environment pair")
         };
-        if name == "NG_SDK_BUILD_ID" {
+        if name == key {
             let value = value
                 .as_str()
                 .filter(|s| is_sha256(s))
@@ -367,7 +417,8 @@ pub(crate) fn sdk_build_id(script: &Value) -> AnyhowResult<Option<&str>> {
 /// Parsed event state retains provenance only; payload reads happen after the real exit.
 #[derive(Default)]
 struct BuildEvents {
-    sdk: Option<(String, String)>,
+    sdk: Option<(String, String, String)>,
+    units: BTreeMap<String, BTreeSet<Vec<String>>>,
     paths: BTreeMap<String, PathBuf>,
     finished: Option<bool>,
     embedded_ui: bool,
@@ -396,20 +447,38 @@ impl BuildEvents {
         }
         match reason {
             Some("build-script-executed") => {
-                if let Some(id) = sdk_build_id(message)? {
+                let graph = sdk_environment(message, "NG_SDK_PRODUCT_GRAPH_SHA256")?;
+                let identity = sdk_build_id(message)?;
+                ensure!(
+                    identity.is_some() == graph.is_some(),
+                    "Incomplete SDK selection evidence"
+                );
+                if let (Some(id), Some(selection)) = (identity, graph) {
                     let package = message["package_id"]
                         .as_str()
                         .context("Missing SDK build script owner")?;
                     ensure!(
-                        self.sdk.replace((package.into(), id.into())).is_none(),
+                        self.sdk
+                            .replace((package.into(), id.into(), selection.into()))
+                            .is_none(),
                         "Repeated SDK build script"
                     );
                 }
             }
             Some("compiler-artifact") => {
-                let Some(id) = message["package_id"].as_str() else {
-                    return Ok(());
-                };
+                let id = message["package_id"]
+                    .as_str()
+                    .context("Missing Cargo unit identity")?;
+                let mut features = Vec::<String>::deserialize(&message["features"])?;
+                features.sort_unstable();
+                ensure!(
+                    !features.windows(2).any(|pair| pair[0] == pair[1]),
+                    "Duplicate compiled feature"
+                );
+                self.units
+                    .entry(id.to_owned())
+                    .or_default()
+                    .insert(features);
                 let Some(host) = expected.get(id) else {
                     return Ok(());
                 };
@@ -487,10 +556,15 @@ impl BuildEvents {
         if self.finished != Some(true) {
             bail!("Cargo omitted a successful build-finished event");
         }
-        let (script, build_id) = self.sdk.context("Missing SDK build identity")?;
+        let (script, build_id, graph) = self.sdk.context("Missing SDK build identity")?;
         ensure!(
             inputs.package_ids.get("ng-gateway-sdk") == Some(&script),
             "Wrong SDK build script owner"
+        );
+        ensure!(
+            self.units.contains_key(&script)
+                && hex::encode(Sha256::digest(serde_json::to_vec(&self.units)?)) == graph,
+            "Compiled dependency graph differs from the selected product graph"
         );
         if !self.paths.keys().eq(expected.keys()) {
             bail!("Cargo did not report every selected host/module image");
@@ -674,13 +748,19 @@ mod tests {
                 self.directory()
             };
             vec![
-                serde_json::json!({"reason":"build-script-executed","package_id":"sdk-id","env":[["NG_SDK_BUILD_ID","a".repeat(64)]]}),
-                serde_json::json!({"reason":"compiler-artifact","package_id":"host-id",
+                // SHA-256 of the independent three-unit fixture, each with no enabled features.
+                serde_json::json!({"reason":"build-script-executed","package_id":"sdk-id","env":[
+                    ["NG_SDK_BUILD_ID","a".repeat(64)],
+                    ["NG_SDK_PRODUCT_GRAPH_SHA256","528baaaf9251a9a2c62ff2e679a8bc28a5f6cdb3b470baa76e3294d0ad9bd17b"]
+                ]}),
+                serde_json::json!({"reason":"compiler-artifact","package_id":"host-id","features":[],
                     "target":{"name":"ng-gateway-bin","crate_types":["bin"]},
                     "executable":directory.join("ng-gateway-bin"),"filenames":[]}),
-                serde_json::json!({"reason":"compiler-artifact","package_id":"module-id",
+                serde_json::json!({"reason":"compiler-artifact","package_id":"module-id","features":[],
                     "target":{"name":"ng_driver_test","crate_types":["cdylib","rlib"]},
                     "executable":null,"filenames":[directory.join("libng_driver_test.so"),directory.join("libng_driver_test.rlib")]}),
+                serde_json::json!({"reason":"compiler-artifact","package_id":"sdk-id","features":[],
+                    "target":{"name":"ng_gateway_sdk","crate_types":["lib"]}}),
                 serde_json::json!({"reason":"build-finished","success":true}),
             ]
         }
@@ -824,7 +904,7 @@ mod tests {
         let id = &original[0]["env"][0];
         repeated[0]["env"] = serde_json::json!([id, id]);
         let mut late = original.clone();
-        late.swap(0, 3);
+        late.swap(0, 4);
         let mut accepted = Vec::new();
         for (case, input) in [
             ("wrong producer", wrong),
@@ -836,6 +916,41 @@ mod tests {
             }
         }
         assert!(accepted.is_empty(), "Invalid SDK provenance: {accepted:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn real_compiler_units_must_match_the_selected_sdk_graph() -> AnyhowResult<()> {
+        let fixture = Fixture::create()?;
+        fixture.write_images()?;
+        let original = fixture.messages(false);
+        let verify = |events: &[Value]| {
+            fixture
+                .events(events)?
+                .complete(&fixture.inputs, &fixture.expected, false)
+        };
+        verify(&original)?;
+        let mut extra = original.clone();
+        let mut foreign = original[3].clone();
+        foreign["package_id"] = Value::from("unexpected-tool-id");
+        extra.insert(3, foreign.clone());
+        let mut substitution = original.clone();
+        substitution[3] = foreign;
+        let mut features = original.clone();
+        features[2]["features"] = serde_json::json!(["other-feature"]);
+        let mut missing = original.clone();
+        missing[0]["env"]
+            .as_array_mut()
+            .context("missing fixture")?
+            .pop();
+        let mut duplicate = original.clone();
+        duplicate[0]["env"]
+            .as_array_mut()
+            .context("missing fixture")?
+            .push(original[0]["env"][1].clone());
+        for changed in [extra, substitution, features, missing, duplicate] {
+            assert!(verify(&changed).is_err());
+        }
         Ok(())
     }
 
@@ -952,7 +1067,7 @@ mod tests {
         let fixture = Fixture::create()?;
         fixture.write_images()?;
         let original = fixture.messages(true);
-        for index in [0, 1, 2, 3] {
+        for index in 0..original.len() {
             let mut messages = original.clone();
             messages.remove(index);
             assert!(fixture
@@ -961,7 +1076,7 @@ mod tests {
                 .is_err());
         }
         let mut failed = original.clone();
-        failed[3]["success"] = Value::Bool(false);
+        failed[4]["success"] = Value::Bool(false);
         assert!(fixture
             .events(&failed)?
             .complete(&fixture.inputs, &fixture.expected, true)
@@ -986,7 +1101,71 @@ mod tests {
         Ok(())
     }
 
-    /// Container mount prefixes and canonical containment cannot select external payloads.
+    /// A marker can straddle any short read, including the first or last byte.
+    #[test]
+    fn measurement_markers_remain_forbidden_across_physical_read_boundaries() -> AnyhowResult<()> {
+        let identity = "7".repeat(64);
+        for marker in [
+            "NG_MEASURE_IEC104_GAP_GATE",
+            "NG_GATEWAY_OBSERVATION_STATUS",
+            "NG_GATEWAY_MAPPING_DELIVERY_TRACE",
+            "NG_GATEWAY_ISOLATED_ABORT_TRIGGER",
+            "NG_MONITOR_RETIRED",
+            "NGRCB002",
+            "UA_CHUNK app=",
+            "UA_SCAN app=",
+            "audit_probe monitor",
+            "globalThis.gapState",
+            "globalThis.longMonitor",
+            "globalThis.finishGap",
+            "NG_GATEWAY_IMAGE_OBSERVATION_VALID",
+            "NG_GATEWAY_TEST_LOCK_TARGET",
+            "NG_GATEWAY_TEST_LOCK_BUSY",
+            "controlled Release panic after readiness",
+            "ng_measurement",
+            "ng_abort_test",
+            "Auth.policy.load",
+            "Auth.session.gate-lock",
+            "Auth.session.validate",
+            "Auth.session.entries-and-release",
+            "Core.permission",
+            "Core.reserve",
+            "Core.reply-channel",
+            "Core.registry-lock",
+            "Core.registry-spawn-and-release",
+            "ALLOCATION_LABELS",
+            "NG_COLD64_NULL_ORDINAL",
+            "allocation_observation.rs",
+            "NGOUT003",
+            "NGCOM001",
+            "ng-lifecycle-fault-compiler",
+            "ng-mms-receipt-compiler",
+            "abort_after_ready",
+            "CommitPause",
+            "MetadataCounts",
+            "monitor_pause.rs",
+            "NG__GENERAL__ENGINEERING__VALIDATOR_PATH",
+            "libxml2.dylib",
+            "xmllint",
+        ] {
+            for at in [1, marker.len() / 2, marker.len() - 1] {
+                let prefix = format!("{identity}{}", &marker[..at]);
+                let mut parts = prefix.as_bytes().chain(&marker.as_bytes()[at..]);
+                let Err(error) = checksum(&mut parts, None, Some(&identity)) else {
+                    anyhow::bail!("accepted private image marker {marker} split at {at}");
+                };
+                assert!(error.to_string().contains("internal measurement"));
+            }
+        }
+        let normal = format!("NG_GATEWAY_BUILD_CONTEXT {identity} UA server");
+        let mut parts = normal.as_bytes().take(17).chain(&normal.as_bytes()[17..]);
+        assert_eq!(
+            checksum(&mut parts, None, Some(&identity))?,
+            hex::encode(Sha256::digest(normal.as_bytes()))
+        );
+        Ok(())
+    }
+
     #[test]
     fn artifact_paths_reject_escape_wrong_mount_and_native_container_paths() -> AnyhowResult<()> {
         let fixture = Fixture::create()?;

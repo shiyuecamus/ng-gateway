@@ -28,12 +28,13 @@ use ng_gateway_test_support::sqlite::InstalledSqlite;
 use sea_orm::{
     raw_sql, ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement, TransactionTrait,
 };
-use serde_json::{json, value::RawValue};
+use serde_json::{json, value::RawValue, Value};
 use std::{
     error::Error,
     sync::Arc,
     time::{Duration, Instant},
 };
+use tokio::time;
 use uuid::Uuid;
 
 /// Only the independent test connection seeds identities. The port revalidates the actual rows.
@@ -286,14 +287,7 @@ async fn sealed_pages_survive_restart_without_installing_anything() -> Result<()
     );
     assert_eq!(store.sources(actor, selected).await?[0].entries, 3);
     store.edit(actor, selected, Edit::Close).await?;
-    assert!(store
-        .drafts(
-            actor,
-            ng_gateway_domain::domain::commissioning::List::Recent
-        )
-        .await?
-        .items
-        .is_empty());
+    assert!(store.drafts(actor, List::Recent).await?.items.is_empty());
     drop(store);
     resumed.close().await?;
     Ok(())
@@ -445,7 +439,7 @@ async fn six_figure_snapshot_bulk_selection_respects_exclusions_and_single_edits
         device_ref: "station".into(),
     };
     // Abort after admission. A partially traversed source cannot occupy a retained index.
-    assert!(tokio::time::timeout(
+    assert!(time::timeout(
         Duration::from_millis(1),
         store.inventory(actor, inspect(), budget.clone())
     )
@@ -785,12 +779,12 @@ async fn expired_draft_cannot_be_revived_by_an_already_queued_writer() -> Result
     {
         let queued = store.edit(actor, version, Edit::Target(input.target.clone()));
         tokio::pin!(queued);
-        assert!(tokio::time::timeout(Duration::from_millis(30), &mut queued)
+        assert!(time::timeout(Duration::from_millis(30), &mut queued)
             .await
             .is_err());
         let left = expiry - Utc::now().timestamp_millis();
         assert!(left > 0);
-        tokio::time::sleep(Duration::from_millis(u64::try_from(left)? + 5)).await;
+        time::sleep(Duration::from_millis(u64::try_from(left)? + 5)).await;
         lock.commit().await?;
         assert!(matches!(
             queued.await,
@@ -956,7 +950,7 @@ async fn page_lookahead_never_charges_missing_members_or_displaces_an_admitted_d
         .map(production_fact)
         .collect::<Result<Vec<_>, _>>()?;
     for i in 0..4 {
-        let sample = serde_json::from_str::<serde_json::Value>(facts[i].fact.get())?;
+        let sample = serde_json::from_str::<Value>(facts[i].fact.get())?;
         let item = &facts[i];
         let body = json!({
             "application_revision":"1","boundary":"not_applicable","delivery_id":Uuid::new_v4(),

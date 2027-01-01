@@ -1,6 +1,9 @@
 //! Actual complete reads and local wait ownership only; no control execution or Session.
 use super::*;
 use mpsc::Sender;
+use ng_gateway_models::identity::OperationId;
+use serde_json::Value as JsonValue;
+use uuid::Uuid;
 #[path = "../read_inputs.rs"]
 mod fixture;
 use fixture::{Fixture, TestResult};
@@ -78,9 +81,7 @@ async fn wait_keeps_full_snapshot_for_terminal_unknown_deadline_and_cancel() -> 
             serde_json::to_value(&*operation)?,
             serde_json::to_value(expected)?
         );
-        assert!(operation.target_snapshot["payload"]
-            .as_str()
-            .is_some_and(|text| text.len() == 7 * 1024));
+        assert!(operation.target_snapshot.resolution.device_name.len() == 7 * 1024);
         assert!(operation.retained().bytes() > 7 * 1024);
         assert_eq!(
             receiving.bytes(),
@@ -133,7 +134,7 @@ async fn wait_preserves_complete_decode_errors_and_received_missing_diagnostic()
     }
     let fixture = Fixture::new().await?;
     let receiving = fixture.receiving()?;
-    let missing = Uuid::from_u128(999);
+    let missing = OperationId::try_from(Uuid::from_u128(999))?;
     assert!(fixture
         .coordinator
         .get(missing, &receiving)
@@ -205,7 +206,9 @@ async fn repeated_reads_refuse_recover_and_keep_only_the_live_result_owner() -> 
     drop(receiving);
     fixture.close().await?;
     assert_eq!(
-        operation.client_request["array"].as_array().map(Vec::len),
+        serde_json::from_str::<JsonValue>(operation.client_request.text())?["array"]
+            .as_array()
+            .map(Vec::len),
         Some(128)
     );
     assert_eq!(

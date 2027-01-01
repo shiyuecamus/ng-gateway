@@ -106,3 +106,19 @@ fn a_declared_proxy_has_exact_origin_access_but_cannot_replace_the_target(
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn retirement_requires_the_last_connection_and_acknowledgement() -> Result<(), Box<dyn Error>>
+{
+    let streams = Streams::new(Authentication::default(), Duration::from_secs(1))?;
+    assert!(streams.confirm_retirement().is_err());
+    let connection = streams.capacity.try_acquire()?;
+    let pending = streams.traffic.await_acknowledgement();
+    streams.stop().await?;
+    assert!(streams.confirm_retirement().is_err());
+    drop(connection);
+    assert!(streams.confirm_retirement().is_err());
+    drop(pending);
+    streams.confirm_retirement()?;
+    Ok(())
+}

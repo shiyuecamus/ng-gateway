@@ -1,24 +1,25 @@
 //! The host retains each admitted event and confirms durable control only from the real receipt.
 
-use crate::{budget::HostBudgetProvider, endpoint::Endpoint};
+use crate::{budget::HostBudgetProvider, endpoint::Endpoint, northward_instance::decoded_storage};
 use bytes::Bytes;
 use mpsc::Sender;
+use ng_gateway_models::broker::IngressReceipt;
 use ng_gateway_runtime::{admission::ByteBudget, cancellation::Authority};
 use ng_gateway_sdk::{
     admission::{ByteBudget as SdkBudget, DataLease},
     allocation::{BackingOwner, Shared},
     ffi::{
         abi::{
-            NgHostNorthwardIngress, NgNorthwardSubmission, NgOperationHandle, NgOperationRequest,
-            NgReservedNorthwardSubmission, NG_HOST_NORTHWARD_RESERVE, NG_HOST_NORTHWARD_SUBMIT,
-            NG_INGRESS_DURABLE_RECEIPT, NG_STATUS_CANCELLED, NG_STATUS_CONTROL_RECEIPT_MISSING,
+            NgHostNorthwardIngress, NgIngressReceipt, NgNorthwardSubmission, NgOperationHandle,
+            NgOperationRequest, NgReservedNorthwardSubmission, NG_HOST_NORTHWARD_RESERVE,
+            NG_HOST_NORTHWARD_SUBMIT, NG_INGRESS_RECEIPT_SIZE, NG_STATUS_CANCELLED,
             NG_STATUS_EXPIRED, NG_STATUS_INVALID_BUFFER, NG_STATUS_OK, NG_STATUS_PLUGIN_FAILURE,
             NG_STATUS_RESOURCE_LIMIT, NG_STATUS_RESOURCE_RETIRED,
         },
         object::{self, PreparedIngressReservation},
         operation::{self, AcknowledgementMode, Reply},
     },
-    northward::{NorthwardEvent, NorthwardIngress},
+    northward::{IngressStorage, NorthwardEvent, NorthwardIngress, NorthwardInput},
 };
 use std::{
     ffi::c_void,
@@ -147,7 +148,7 @@ unsafe extern "C" fn submit(
         return NG_STATUS_RESOURCE_RETIRED;
     }
     if request.operation != NG_HOST_NORTHWARD_SUBMIT
-        || submission.flags & !NG_INGRESS_DURABLE_RECEIPT != 0
+        || submission.flags != 0
         || submission.reserved != 0
         || request.input.objects.iter().any(|item| !item.is_absent())
     {
@@ -166,7 +167,6 @@ unsafe extern "C" fn submit(
         let events = installed.events.clone();
         let original = installed.original.clone();
         let stop = installed.stop.clone();
-        let durable = submission.flags & NG_INGRESS_DURABLE_RECEIPT != 0;
         // SAFETY: The C caller supplies retained input and receiving contexts.
         unsafe {
             operation::start(
@@ -180,15 +180,7 @@ unsafe extern "C" fn submit(
                         Ok(decoded) => decoded,
                         Err(code) => return Reply::status(code),
                     };
-                    let (ingress, receipt) = if durable {
-                        let (ingress, receipt) = NorthwardIngress::awaiting_durable_control(event);
-                        let Some(receipt) = receipt else {
-                            return Reply::status(NG_STATUS_INVALID_BUFFER);
-                        };
-                        (ingress, Some(receipt))
-                    } else {
-                        (NorthwardIngress::from(event), None)
-                    };
+                    let (ingress, receipt) = NorthwardIngress::open(event);
                     let sent = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => return Reply::status(NG_STATUS_CANCELLED),
@@ -198,24 +190,23 @@ unsafe extern "C" fn submit(
                     if sent.is_err() {
                         return Reply::status(NG_STATUS_RESOURCE_RETIRED);
                     }
-                    let Some(receipt) = receipt else {
-                        return Reply::status(NG_STATUS_OK);
+                    let outcome = match receipt {
+                        None => IngressReceipt::Queued,
+                        Some(wait) => tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return Reply::status(NG_STATUS_CANCELLED),
+                            _ = stop.cancelled() => IngressReceipt::Unknown,
+                            completed = wait => completed.unwrap_or(IngressReceipt::Unknown),
+                        },
                     };
-                    let completed = tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => return Reply::status(NG_STATUS_CANCELLED),
-                        _ = stop.cancelled() => return Reply::status(NG_STATUS_CONTROL_RECEIPT_MISSING),
-                        completed = receipt => completed,
-                    };
-                    let Ok(operation) = completed else {
-                        return Reply::status(NG_STATUS_CONTROL_RECEIPT_MISSING);
-                    };
-                    let Some(credit) = original.reserve(operation.as_bytes().len()) else {
+                    let Some(credit) = original.reserve(NG_INGRESS_RECEIPT_SIZE) else {
                         return Reply::status(NG_STATUS_RESOURCE_LIMIT);
                     };
+                    let bytes =
+                        <[u8; NG_INGRESS_RECEIPT_SIZE]>::from(NgIngressReceipt::from(outcome));
                     Reply::bytes(
                         NG_STATUS_OK,
-                        Bytes::from_owner(BackingOwner::new(*operation.as_bytes(), credit)),
+                        Bytes::from_owner(BackingOwner::new(bytes, credit)),
                     )
                 },
             )
@@ -320,11 +311,17 @@ unsafe extern "C" fn publish_reserved(
         if installed.stop.is_cancelled() || installed.events.is_closed() {
             return NG_STATUS_RESOURCE_RETIRED;
         }
-        let timeout_ms = match &event {
-            NorthwardEvent::WritePoint(request) => request.timeout_ms,
-            NorthwardEvent::CommandReceived(command) => command.timeout_ms,
-            NorthwardEvent::RpcResponseReceived(_) => None,
+        // Reserved service calls require their final WritePointResponse. A broker
+        // input must not use this synchronous path to bypass journal acknowledgement.
+        let NorthwardInput {
+            event: Ok(NorthwardEvent::WritePoint(request)),
+            broker: None,
+        } = event
+        else {
+            return NG_STATUS_INVALID_BUFFER;
         };
+        let timeout_ms = request.timeout_ms;
+        let event = NorthwardEvent::WritePoint(request);
         if let Some(timeout_ms) = timeout_ms {
             let Some(deadline) = received.checked_add(Duration::from_millis(timeout_ms)) else {
                 return NG_STATUS_INVALID_BUFFER;
@@ -350,18 +347,36 @@ fn decode(
     original: &SdkBudget,
     bytes: &[u8],
     received: Instant,
-) -> Result<(NorthwardEvent, Shared<DataLease>), u32> {
-    let credit = original
-        .reserve(bytes.len())
+) -> Result<(NorthwardInput, IngressStorage), u32> {
+    let bound = decoded_storage::<NorthwardInput>(bytes).ok_or(NG_STATUS_RESOURCE_LIMIT)?;
+    let mut credit = original
+        .reserve(bound.peak)
         .ok_or(NG_STATUS_RESOURCE_LIMIT)?;
-    let transport = Shared::try_new(original, || DataLease::from(credit))
-        .map_err(|_| NG_STATUS_RESOURCE_LIMIT)?;
-    let mut event: NorthwardEvent =
+    let mut event: NorthwardInput =
         serde_json::from_slice(bytes).map_err(|_| NG_STATUS_INVALID_BUFFER)?;
-    match &mut event {
-        NorthwardEvent::CommandReceived(command) => command.received_at = received,
-        NorthwardEvent::WritePoint(request) => request.received_at = received,
-        NorthwardEvent::RpcResponseReceived(_) => {}
+    if event
+        .broker
+        .as_ref()
+        .is_some_and(|stamp| !stamp.position.validate())
+        || (event.event.is_err() && event.broker.is_none())
+    {
+        return Err(NG_STATUS_INVALID_BUFFER);
     }
-    Ok((event, transport))
+    match &mut event.event {
+        Ok(NorthwardEvent::CommandReceived(command)) => command.received_at = received,
+        Ok(NorthwardEvent::WritePoint(request)) => request.received_at = received,
+        Ok(NorthwardEvent::RpcResponseReceived(_)) | Err(_) => {}
+    }
+    if !credit.shrink_to(bound.retained) {
+        return Err(NG_STATUS_RESOURCE_LIMIT);
+    }
+    let receiving = Shared::try_new(original, || DataLease::from(credit))
+        .map_err(|_| NG_STATUS_RESOURCE_LIMIT)?;
+    Ok((
+        event,
+        IngressStorage {
+            wire_bytes: bytes.len(),
+            receiving,
+        },
+    ))
 }

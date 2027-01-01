@@ -11,10 +11,9 @@ use super::{
     write_dispatch::WriteDispatcher,
 };
 use async_trait::async_trait;
-use mpsc::Sender;
 use ng_gateway_sdk::{
     delivery::{DeliveryConfirmation, DeliveryRequest, DeliveryTicket},
-    delivery_view::{BorrowedPointSample, DeliveryView},
+    delivery_view::DeliveryView,
     error::{NorthwardError, NorthwardResult},
     northward::{runtime_api::NorthwardRuntimeApi, supervised::NorthwardHandle},
 };
@@ -22,55 +21,31 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::{sync::mpsc, time};
-use uuid::Uuid;
+use tokio::time;
 
 /// OPC UA Server data-plane handle.
 pub struct OpcuaServerHandle {
-    pub(crate) incarnation: Uuid,
     pub(crate) config: Arc<OpcuaServerPluginConfig>,
     pub(crate) runtime: Arc<dyn NorthwardRuntimeApi>,
     pub(crate) node_cache: Arc<NodeCache>,
-    pub(crate) node_build_tx: Sender<i32>,
     pub(crate) update_tx: UpdateQueueTx,
     pub(crate) write_dispatch: Arc<WriteDispatcher>,
 }
 
 impl OpcuaServerHandle {
     pub fn new(
-        incarnation: Uuid,
         config: Arc<OpcuaServerPluginConfig>,
         runtime: Arc<dyn NorthwardRuntimeApi>,
         node_cache: Arc<NodeCache>,
-        node_build_tx: Sender<i32>,
         update_tx: UpdateQueueTx,
         write_dispatch: Arc<WriteDispatcher>,
     ) -> Self {
         Self {
-            incarnation,
             config,
             runtime,
             node_cache,
-            node_build_tx,
             update_tx,
             write_dispatch,
-        }
-    }
-
-    pub(crate) fn schedule_point_nodes<'a>(
-        &self,
-        values: impl Iterator<Item = BorrowedPointSample<'a>>,
-    ) {
-        for pv in values {
-            if self
-                .node_cache
-                .binding(self.incarnation, pv.point_id)
-                .is_some()
-            {
-                continue;
-            }
-            // Best-effort: prefer dropping control-plane work over blocking telemetry hot path.
-            let _ = self.node_build_tx.try_send(pv.point_id);
         }
     }
 
@@ -79,10 +54,14 @@ impl OpcuaServerHandle {
             DropPolicy::BlockWithTimeout => {
                 // Best-effort bounded wait; still keep this short to avoid blocking collection.
                 let tx = self.update_tx.clone();
-                time::timeout(Duration::from_millis(50), tx.enqueue_blocking(batch))
-                    .await
-                    .map_err(|_| NorthwardError::QueueFull)?
-                    .map_err(|_| NorthwardError::NotConnected)?;
+                time::timeout(
+                    Duration::from_millis(50)
+                        .min(batch.deadline.saturating_duration_since(Instant::now())),
+                    tx.enqueue_blocking(batch),
+                )
+                .await
+                .map_err(|_| NorthwardError::QueueFull)?
+                .map_err(|_| NorthwardError::NotConnected)?;
                 Ok(())
             }
             _ => self
@@ -108,10 +87,10 @@ impl NorthwardHandle for OpcuaServerHandle {
             DeliveryView::Telemetry(_) | DeliveryView::Attributes(_) => {
                 let batch = UpdateBatch {
                     payload: request.data,
+                    fencing: request.fencing,
                     completion,
                     deadline: request.deadline,
                 };
-                self.schedule_point_nodes(batch.samples());
                 self.enqueue_batch(batch).await?;
             }
             DeliveryView::WritePointResponse(_) => {

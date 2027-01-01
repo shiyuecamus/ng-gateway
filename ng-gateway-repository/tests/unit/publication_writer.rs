@@ -7,6 +7,7 @@ use crate::{
 use chrono::Utc;
 use ng_gateway_domain::{
     domain::{
+        commissioning::publication,
         engineering::{AssetInfo, AssetSource, XmlEncoding},
         engineering_publication::EngineeringPublicationRecord,
         ied_contract::CapturedDeclarations,
@@ -137,9 +138,7 @@ async fn old_claims_remain_snapshot_evidence_and_cannot_be_substituted_after_rev
         desired_revision: "1".into(),
         base_revision: None,
         source_digest: AssetDigest::from([2; 32]),
-        preview_digest: ng_gateway_domain::domain::commissioning::publication::ReviewDigest(
-            [3; 32],
-        ),
+        preview_digest: publication::ReviewDigest([3; 32]),
         published_by: "user:1".into(),
         created_at: Utc::now(),
     };
@@ -262,9 +261,7 @@ async fn activation_reads_all_originals_in_digest_order() -> Result<(), Box<dyn 
         desired_revision: "1".into(),
         base_revision: None,
         source_digest: AssetDigest::from([2; 32]),
-        preview_digest: ng_gateway_domain::domain::commissioning::publication::ReviewDigest(
-            [3; 32],
-        ),
+        preview_digest: publication::ReviewDigest([3; 32]),
         published_by: "user:1".into(),
         created_at: Utc::now(),
     };
@@ -341,9 +338,7 @@ async fn namespace_citations_remain_standard_only_through_atomic_publication_and
         desired_revision: "1".into(),
         base_revision: None,
         source_digest: AssetDigest::from([2; 32]),
-        preview_digest: ng_gateway_domain::domain::commissioning::publication::ReviewDigest(
-            [3; 32],
-        ),
+        preview_digest: publication::ReviewDigest([3; 32]),
         published_by: "user:1".into(),
         created_at: Utc::now(),
     };

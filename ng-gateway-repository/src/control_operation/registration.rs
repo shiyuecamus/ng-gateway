@@ -1,11 +1,15 @@
 //! Original writer-transaction registration with independent data and native owners.
 
 use super::{
-    append, begin_write, encoded_size,
+    append, begin_write,
+    broker::{Delivery, Outcome},
+    encoded_size,
+    feedback::Conditions,
     history::{decode::Receiving, typed::BindingReceiving},
     integer, invalid,
+    journal::Journal,
     native::AuditArguments,
-    nonnegative, uuid, ControlError, IdentityFingerprint, JsonLimits, RegistrationOutcome,
+    nonnegative, snapshot, uuid, ControlError, FingerprintWriter, JsonLimits, RegistrationOutcome,
     SqliteControlOperations, StoredOperation, WriteClass, WriteCommand, WriteCommit,
 };
 use crate::{
@@ -13,24 +17,25 @@ use crate::{
     native_text::{self, TextError},
 };
 use chrono::Utc;
-use ng_gateway_domain::{
-    domain::control::{
-        maximum_control_events, ControlCapacity, ControlOperation, ControlRegistration,
-        ControlTransition,
-    },
-    json_copy::{self, Source},
+use ng_gateway_domain::domain::control::{
+    intent::Structure,
+    maximum_control_events,
+    target::{Format, RegisteredTarget, UserAuthorization},
+    ControlCapacity, ControlOperation, ControlRegistration, ControlTransition,
 };
-use ng_gateway_models::control::{
-    binding::{ControlFootprint, PhysicalAuthorityId},
-    state::ControlOperationState,
+use ng_gateway_models::{
+    control::{
+        binding::{ControlFootprint, PhysicalAuthorityId},
+        state::ControlOperationState,
+    },
+    identity::OperationId,
 };
 use ng_gateway_runtime::{
     admission::{ByteLease, DataLease},
     allocation::{BackingOwner, Shared},
 };
 use sea_orm::{DatabaseConnection, DatabaseTransaction, DbErr, QueryResult};
-use std::mem;
-use uuid::Uuid;
+use std::{mem, sync::Arc};
 
 impl SqliteControlOperations {
     /// Schedule authenticated registration under its original input and receiving owners.
@@ -44,11 +49,60 @@ impl SqliteControlOperations {
             .principal
             .capacity()
             .saturating_add(registration.scope.capacity())
-            .saturating_add(registration.idempotency_key.capacity());
+            .saturating_add(registration.idempotency_key.backing());
         let mut admission = Self::write_admission(WriteClass::Control, bytes);
+        let delivery = registration
+            .broker
+            .as_deref()
+            .map(|input| Delivery::prepare(&self.writer, input))
+            .transpose()?;
+        if let Some(source) = &delivery {
+            source.check_caller(&registration.principal, &registration.scope)?;
+            admission.charge_bytes(source.backing())?;
+            admission.work = admission
+                .work
+                .checked_add(5)
+                .ok_or(ControlError::CapacityExhausted)?;
+            self.reclaim_deliveries(source, false).await?;
+        }
         let work = self.writer.application_work_limit();
-        admission.charge_json(&registration.client_request, work)?;
-        admission.charge_json(&registration.target_snapshot, work)?;
+        admission.charge_bytes(registration.client_request.backing())?;
+        let mut structure = Structure::default();
+        if !structure.observe(
+            registration.client_request.text().as_bytes(),
+            limits.max_json_depth,
+            limits.max_json_nodes,
+        ) {
+            return Err(invalid("control JSON exceeds depth or node-work budget"));
+        }
+        admission.work = admission
+            .work
+            .checked_add(structure.nodes())
+            .filter(|n| *n <= work)
+            .ok_or(ControlError::CapacityExhausted)?;
+        let target = RegisteredTarget {
+            format: Format::Resolved,
+            resolution: Arc::clone(&registration.target_snapshot),
+            user_authorization: registration
+                .session
+                .map(UserAuthorization::try_from)
+                .transpose()
+                .map_err(|_| invalid("invalid registration credential"))?,
+        };
+        let (target_text, nodes) =
+            snapshot::encode(&target, &JsonLimits::from(limits), receiving.budget())?;
+        admission.charge_bytes(
+            target
+                .resolution
+                .backing()
+                .ok_or(ControlError::ReceivingCapacity)?,
+        )?;
+        admission.charge_bytes(target_text.capacity())?;
+        admission.work = admission
+            .work
+            .checked_add(nodes)
+            .filter(|total| *total <= work)
+            .ok_or(ControlError::CapacityExhausted)?;
         admission.charge_bytes(
             registration
                 .binding
@@ -77,7 +131,10 @@ impl SqliteControlOperations {
         self.writer
             .submit(admission, || {
                 Ok(Register {
+                    delivery,
                     registration,
+                    target,
+                    target_text,
                     limits: *limits,
                     receiving: receiving.clone(),
                 })
@@ -99,7 +156,7 @@ impl SqliteControlOperations {
     /// Keep the exact original by-ID SELECT on this writer, including all stored limit checks.
     async fn registration_operation(
         transaction: &DatabaseTransaction,
-        id: Uuid,
+        id: OperationId,
         receiving: &Shared<DataLease>,
     ) -> Result<Option<BackingOwner<ControlOperation, ByteLease>>, ControlError> {
         let mut arguments = AuditArguments::new(receiving)?;
@@ -116,10 +173,9 @@ impl SqliteControlOperations {
 }
 
 impl AuditArguments {
-    /// Build the original31 parameters in order, with native ownership before every copy.
+    /// Bind the original operation and immutable grant witness, with native ownership before every copy.
     pub(super) fn registration(
         stored: &StoredOperation,
-        client_request: BackingOwner<String, ByteLease>,
         target_snapshot: BackingOwner<String, ByteLease>,
         limits: &ControlCapacity,
         retained_bytes: u64,
@@ -132,18 +188,24 @@ impl AuditArguments {
         args.display(format_args!("{}", operation.operation_id))?;
         args.text(&operation.principal)?;
         args.text(&operation.scope)?;
-        args.text(&operation.idempotency_key)?;
-        args.retained(client_request)?;
-        args.text(&operation.fingerprint)?;
+        args.text(operation.idempotency_key.as_ref())?;
+        args.text(operation.client_request.text())?;
+        args.display(format_args!("{}", operation.fingerprint))?;
         args.retained(target_snapshot)?;
-        args.int(operation.channel_id)?;
-        args.int(operation.device_id)?;
+        args.nullable_long(
+            operation
+                .target_snapshot
+                .user_authorization
+                .map(|proof| i64::from(proof.credential_generation)),
+        )?;
+        args.int(operation.channel_id.into())?;
+        args.int(operation.device_id.into())?;
         args.display(format_args!("{}", operation.binding.authority_id))?;
-        args.long(integer(operation.authority_binding_revision)?)?;
+        args.long(operation.authority_binding_revision.into())?;
         args.binding(&operation.binding, limits.max_binding_bytes)?;
         args.long(limits.max_footprints as i64)?;
         args.long(integer(limits.max_binding_bytes)?)?;
-        args.long(integer(operation.configuration_revision)?)?;
+        args.long(operation.configuration_revision.into())?;
         args.int(i32::from(operation.binding.requires_termination))?;
         args.int(i32::from(operation.binding.requires_release))?;
         args.timestamp(operation.deadline)?;
@@ -215,7 +277,7 @@ impl FootprintColumns<'_> {
         transaction: &DatabaseTransaction,
         authority: PhysicalAuthorityId,
         receiving: &Shared<DataLease>,
-    ) -> Result<Option<Uuid>, ControlError> {
+    ) -> Result<Option<OperationId>, ControlError> {
         let mut args = AuditArguments::new(receiving)?;
         args.display(format_args!("{authority}"))?;
         args.text(self.kind)?;
@@ -268,8 +330,8 @@ impl FootprintColumns<'_> {
         args.display(format_args!("{}", operation.operation_id))?;
         args.int(ordinal as i32)?;
         args.display(format_args!("{}", operation.binding.authority_id))?;
-        args.int(operation.channel_id)?;
-        args.int(operation.device_id)?;
+        args.int(operation.channel_id.into())?;
+        args.int(operation.device_id.into())?;
         args.text(self.kind)?;
         args.nullable_text(self.space)?;
         args.nullable_text(self.key)?;
@@ -284,6 +346,9 @@ impl FootprintColumns<'_> {
 
 /// The already authenticated registration stays owned until its SQLite transaction resolves.
 struct Register {
+    delivery: Option<Delivery>,
+    target: RegisteredTarget,
+    target_text: BackingOwner<String, ByteLease>,
     registration: Shared<ControlRegistration>,
     limits: ControlCapacity,
     receiving: Shared<DataLease>,
@@ -301,10 +366,7 @@ impl WriteCommand for Register {
         let registration = &*self.registration;
         let limits = &self.limits;
         let receiving = &self.receiving;
-        let IdentityFingerprint {
-            client_request,
-            fingerprint,
-        } = IdentityFingerprint::receive(
+        let fingerprint = FingerprintWriter::intent(
             &registration.principal,
             &registration.scope,
             &registration.idempotency_key,
@@ -312,20 +374,17 @@ impl WriteCommand for Register {
             limits,
             receiving,
         )?;
-        if registration.operation_id.is_nil() {
-            return Err(invalid("operation UUID must not be nil"));
-        }
         let transaction = begin_write(db).await?;
         let result: Result<_, ControlError> = async {
         let mut arguments = AuditArguments::new(receiving)?;
         arguments.text(&registration.principal)?;
         arguments.text(&registration.scope)?;
-        arguments.text(&registration.idempotency_key)?;
+        arguments.text(registration.idempotency_key.as_ref())?;
         let existing = arguments.one(&transaction,
             "SELECT * FROM control_operation WHERE principal=? AND scope=? AND idempotency_key=?").await?;
         if let Some(row) = existing {
             let existing = SqliteControlOperations::receive_registration_row(row, receiving)?;
-            if existing.fingerprint != *fingerprint {
+            if existing.fingerprint != fingerprint {
                 return Err(ControlError::IdempotencyConflict);
             }
             if registration.operation_id != existing.operation_id
@@ -340,7 +399,13 @@ impl WriteCommand for Register {
                 return Err(ControlError::OperationIdConflict(registration.operation_id));
             }
 
+            if let Some(source) = &self.delivery {
+                source.record(&transaction, Outcome::Operation(existing.operation_id)).await?;
+            }
             return Ok(RegistrationOutcome::Existing(existing));
+        }
+        if let Some(source)=&self.delivery{
+            source.require_new_intent(&transaction,&registration.idempotency_key).await?;
         }
         if SqliteControlOperations::registration_operation(
             &transaction,
@@ -352,26 +417,13 @@ impl WriteCommand for Register {
         {
             return Err(ControlError::OperationIdConflict(registration.operation_id));
         }
-        if registration.channel_id <= 0
-            || registration.device_id <= 0
-            || registration.authority_binding_revision == 0
-            || registration.configuration_revision == 0
-            || registration.configuration_revision > i64::MAX as u64
-        {
-            return Err(invalid(
-                "channel and configuration revision must be positive signed integers",
-            ));
-        }
-        if !registration.client_request.is_object() || !registration.target_snapshot.is_object() {
-            return Err(invalid(
-                "client request and resolved target snapshot must be objects",
-            ));
-        }
+        registration.target_snapshot.validate(registration.channel_id, registration.device_id, &registration.binding)
+            .map_err(|_| invalid("registered control differs from its resolved target"))?;
         let now = Utc::now();
         if registration.deadline <= now {
             return Err(invalid("new operation deadline has already expired"));
         }
-        let target_snapshot = if let Some(session) = registration.session {
+        if let Some(session) = registration.session {
             let principal = receiving
                 .budget()
                 .format(format_args!("user:{}", session.user_id))
@@ -394,34 +446,11 @@ impl WriteCommand for Register {
                     "login session expired or was revoked before control registration",
                 ));
             }
-            let generation = receiving
-                .budget()
-                .format(format_args!("{}", session.credential_generation))
-                .map_err(|_| ControlError::ReceivingCapacity)?;
-            let session_id = receiving
-                .budget()
-                .format(format_args!("{}", session.session_id))
-                .map_err(|_| ControlError::ReceivingCapacity)?;
-            let target = json_copy::to_value(
-                receiving,
-                Source::RegistrationTarget {
-                    snapshot: &registration.target_snapshot,
-                    user_id: session.user_id,
-                    credential_generation: &generation,
-                    session_id: &session_id,
-                },
-            )?;
-            JsonLimits::from(limits).canonical(&target, receiving)?
-        } else {
-            if !registration.principal.starts_with("app:") {
-                return Err(invalid(
-                    "new human controls require an authenticated login session",
-                ));
-            }
-            JsonLimits::from(limits).canonical(&registration.target_snapshot, receiving)?
-        };
-        if client_request
-            .len()
+        } else if !registration.principal.starts_with("app:") {
+            return Err(invalid("new human controls require an authenticated login session"));
+        }
+        let target_snapshot = self.target_text;
+        if registration.client_request.text().len()
             .checked_add(target_snapshot.len())
             .is_none_or(|size| size as u64 > limits.max_request_bytes)
         {
@@ -443,7 +472,7 @@ impl WriteCommand for Register {
             &transaction,
             registration.channel_id,
             registration.device_id,
-            &binding,
+            (&binding).into(),
             registration.authority_binding_revision,
             &JsonLimits::from(limits),
             receiving,
@@ -482,6 +511,8 @@ impl WriteCommand for Register {
             DataLease::from(ByteLease::new(original.clone()))
         })
         .map_err(|_| ControlError::ReceivingCapacity)?;
+        storage.grow(self.target.resolution.backing().ok_or(ControlError::ReceivingCapacity)?).map_err(|_| ControlError::ReceivingCapacity)?;
+        storage.grow(registration.client_request.backing().saturating_add(registration.idempotency_key.backing())).map_err(|_| ControlError::ReceivingCapacity)?;
         let operation = ControlOperation {
             operation_id: registration.operation_id,
             principal: storage
@@ -490,20 +521,12 @@ impl WriteCommand for Register {
             scope: storage
                 .format(format_args!("{}", registration.scope))
                 .map_err(|_| ControlError::ReceivingCapacity)?,
-            idempotency_key: storage
-                .format(format_args!("{}", registration.idempotency_key))
-                .map_err(|_| ControlError::ReceivingCapacity)?,
-            client_request: json_copy::parse(receiving, &client_request)?
-                .transfer(&storage)
-                .map_err(|_| ControlError::ReceivingCapacity)?,
-            fingerprint: fingerprint
-                .transfer(&storage)
-                .map_err(|_| ControlError::ReceivingCapacity)?,
+            idempotency_key: registration.idempotency_key.clone(),
+            client_request: registration.client_request.clone(),
+            fingerprint,
             completion_fingerprint: None,
             cancellation: None,
-            target_snapshot: json_copy::parse(receiving, &target_snapshot)?
-                .transfer(&storage)
-                .map_err(|_| ControlError::ReceivingCapacity)?,
+            target_snapshot: self.target,
             channel_id: registration.channel_id,
             device_id: registration.device_id,
             authority_binding_revision: registration.authority_binding_revision,
@@ -517,7 +540,7 @@ impl WriteCommand for Register {
             created_at: now,
             updated_at: now,
         };
-        let feedback=super::feedback::Conditions::resolve(&transaction,&operation,receiving).await?;
+        let feedback=Conditions::resolve(&transaction,&operation,receiving).await?;
         let retained_bytes=encoded_size(&operation,limits.max_bytes)?.checked_add(feedback.retained())
             .ok_or(ControlError::CapacityExhausted)?;
         let max_events = u64::try_from(
@@ -557,14 +580,13 @@ impl WriteCommand for Register {
         };
         let arguments = AuditArguments::registration(
             &stored,
-            client_request,
             target_snapshot,
             limits,
             retained_bytes,
             receiving,
         )?;
-        arguments.execute(&transaction, "INSERT INTO control_operation(operation_id,principal,scope,idempotency_key,client_request,fingerprint,target_snapshot,channel_id,device_id,authority_id,authority_binding_revision,binding_json,max_footprints,max_binding_bytes,configuration_revision,requires_termination,requires_release,deadline,state,phase,phase_mask,event_count,max_events,max_event_bytes,max_json_depth,max_json_nodes,max_request_bytes,retained_bytes,remaining_bytes,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)").await?;
-        feedback.register(&transaction,stored.operation.operation_id).await?;
+        arguments.execute(&transaction, "INSERT INTO control_operation(operation_id,principal,scope,idempotency_key,client_request,fingerprint,target_snapshot,credential_generation,channel_id,device_id,authority_id,authority_binding_revision,binding_json,max_footprints,max_binding_bytes,configuration_revision,requires_termination,requires_release,deadline,state,phase,phase_mask,event_count,max_events,max_event_bytes,max_json_depth,max_json_nodes,max_request_bytes,retained_bytes,remaining_bytes,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)").await?;
+        let feedback = feedback.register(&transaction,stored.operation.operation_id).await?;
         for (ordinal, footprint) in stored.operation.binding.footprints.iter().enumerate() {
             FootprintColumns::from(footprint)
                 .insert(&transaction, &stored.operation, ordinal, receiving)
@@ -572,7 +594,7 @@ impl WriteCommand for Register {
         }
         append(
             &transaction,
-            &stored,
+            &Journal::from(&stored),
             ControlTransition {
                 state: ControlOperationState::Registered,
                 reason: "Authenticated control request registered".into(),
@@ -592,9 +614,17 @@ impl WriteCommand for Register {
         .await?
         .ok_or(ControlError::Missing(stored.operation.operation_id))?;
 
+        if let Some(source) = &self.delivery {
+            // A refusal, expired source or quota loss must roll back the initial
+            // operation, occupancy, feedback rows and all transport evidence.
+            if !registration.broker.as_ref().is_some_and(|input| input.timely(Utc::now())) {
+                return Err(invalid("expired control delivery"));
+            }
+            source.record(&transaction, Outcome::Operation(operation.operation_id)).await?;
+        }
         drop(stored);
         drop(storage);
-        Ok(RegistrationOutcome::Created(operation))
+        Ok(RegistrationOutcome::Created {operation,feedback})
         }.await;
         commit.conclude(transaction, result).await
     }

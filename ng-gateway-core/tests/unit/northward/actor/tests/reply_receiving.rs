@@ -54,7 +54,7 @@ fn received_reply(
         point_key: Arc::from("value"),
     };
     let receipt = ControlReceipt {
-        operation_id: Uuid::from_u128(1),
+        operation_id: Uuid::from_u128(1).try_into().expect("fixture operation"),
         state: ControlOperationState::ServiceAccepted,
         phase: None,
         reason: receiving.format(format_args!("retained history reason"))?,
@@ -100,7 +100,8 @@ async fn real_event_queue_retains_received_reply_until_last_arc() -> TestResult 
         .ok_or("fixture receiver missing")?;
     let queued = time::timeout(Duration::from_secs(3), receiver.recv())
         .await?
-        .ok_or("accepted reply was not queued")?;
+        .ok_or("accepted reply was not queued")?
+        .data;
     assert_eq!(Arc::as_ptr(&queued), pointer);
     let last = Arc::clone(&queued);
     drop(queued);

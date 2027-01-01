@@ -14,7 +14,7 @@ thiserror.workspace = true
 quick-xml.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
+ng-gateway-xsd = { workspace = true, features = ["engine"] }
 
 [lints]
 workspace = true

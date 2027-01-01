@@ -115,14 +115,8 @@ fn expand(file: &Path, work: &Path, name: &str) -> AnyhowResult<PathBuf> {
     Ok(root)
 }
 
-/// Use the same relative runtime layout and original validator as the installed formula.
-fn configure(
-    root: &Path,
-    package: &Path,
-    work: &Path,
-    port: u16,
-    run: &RunContext,
-) -> AnyhowResult<PathBuf> {
+/// Use the same packaged configuration and runtime layout as the installed formula.
+fn configure(package: &Path, work: &Path, port: u16, run: &RunContext) -> AnyhowResult<PathBuf> {
     for leaf in [
         "data",
         "certs",
@@ -146,25 +140,9 @@ fn configure(
     verify
         .run(run, &work.join("runtime"), &[])?
         .require_success()?;
-    let mut render = CommandSpec::tool("ruby", work, Duration::from_secs(15))?;
-    render
-        .command()
-        .arg("-r")
-        .arg(root.join("deploy/homebrew/scripts/gateway_config.rb"))
-        .args([
-            "-e",
-            "print NgGatewayHomebrewConfig.render(File.read(ARGV.fetch(0)), ARGV.fetch(1))",
-        ])
-        .arg(package.join("gateway.toml"))
-        .arg(package.join("libexec/xmllint"));
-    let template = render.run(run, &work.join("render"), &[])?;
-    template.require_success()?;
-    let mut config = fs::read_to_string(template.log.context("Missing Homebrew config")?.path)?
-        .parse::<DocumentMut>()?;
+    let mut config = fs::read_to_string(package.join("gateway.toml"))?.parse::<DocumentMut>()?;
     ensure!(
         config["general"]["runtime_dir"].as_str() == Some(".")
-            && config["general"]["engineering"]["validator_path"].as_str()
-                == package.join("libexec/xmllint").to_str()
             && config["web"]["ui"]["mode"].as_str() == Some("embedded"),
         "Wrong packaged defaults"
     );
@@ -219,7 +197,7 @@ fn exercise(
     let binary_version = fs::read_to_string(observed.log.context("No Homebrew version")?.path)?;
     let peer = Peer::build(root, work, run)?;
     let selected = peer.select_port(work, run)?;
-    let config = configure(root, package, work, selected, run)?;
+    let config = configure(package, work, selected, run)?;
     let configured = digest(&config)?;
     let launch = |init: bool| -> AnyhowResult<CommandSpec> {
         let mut host = CommandSpec::new(
@@ -350,7 +328,7 @@ pub(super) fn capture(
         Artifact::Homebrew,
         target,
         tree,
-        &work.join("validator"),
+        &work.join("schema-probe"),
         run,
     )?;
     let test = exercise(root, &unpacked, &work.join("first-install"), index, run)?;

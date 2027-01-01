@@ -5,7 +5,10 @@ use super::{
     target::{Exclusive, Plan},
     CommissioningService, Right,
 };
-use crate::southward::commissioning::{Issuer, Session};
+use crate::{
+    engineering::capture,
+    southward::commissioning::{Issuer, Session},
+};
 use chrono::Utc;
 use ng_gateway_domain::{
     authentication::{AuthenticatedPrincipal, AuthenticatedSessionLease, SessionProof},
@@ -27,7 +30,7 @@ use std::{
 };
 use tokio::{
     runtime::Handle,
-    sync::{watch, OwnedSemaphorePermit},
+    sync::{watch::Receiver as WatchReceiver, OwnedSemaphorePermit},
     time,
 };
 use tokio_util::sync::CancellationToken;
@@ -190,7 +193,7 @@ impl Registry {
         let (command, bytes) = match op {
             Operation::Services if state.services => (Work::Directory(Command::Services), 0),
             Operation::Mms { domains } if state.mms => {
-                crate::engineering::capture::validate(&domains)?;
+                capture::validate(&domains)?;
                 let bytes = domains.capacity() * size_of::<String>()
                     + domains.iter().map(String::capacity).sum::<usize>();
                 (Work::Mms(domains), bytes)
@@ -403,7 +406,7 @@ impl Job {
         mut self,
         issuer: Issuer,
         lease: Arc<AuthenticatedSessionLease>,
-        mut policies: watch::Receiver<i64>,
+        mut policies: WatchReceiver<i64>,
     ) {
         let stop = self.stop.clone();
         let progress = Arc::clone(&self.progress);

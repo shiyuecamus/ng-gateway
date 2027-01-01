@@ -3,6 +3,7 @@
 use super::ChannelTopology;
 use crate::{
     persistence::{
+        self,
         action::Model as ActionModel,
         channel::{Entity, Model as ChannelModel},
         device::Model,
@@ -22,12 +23,8 @@ use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
 use ng_gateway_sdk::southward::model::{
     ActionModel as RuntimeActionModel, Parameter, PointModel as RuntimePointModel,
 };
-use sea_orm::{
-    sqlx::{self, sqlite::SqliteResultLimitError},
-    ConnectionTrait, DatabaseBackend, DbErr, EntityTrait, FromQueryResult, RuntimeErr, Statement,
-};
+use sea_orm::{ConnectionTrait, DatabaseBackend, EntityTrait, FromQueryResult, Statement};
 use serde_json::Value;
-use sqlx::Error as SqlxError;
 
 const PAGE_ROWS: i64 = 64;
 const DEVICES: &str = "SELECT * FROM device WHERE channel_id=?1 AND id>?3 ORDER BY id LIMIT ?4";
@@ -43,23 +40,6 @@ macro_rules! children {
     };
 }
 
-fn smaller_page(cause: &DbErr) -> bool {
-    let DbErr::Query(RuntimeErr::SqlxError(driver)) = cause else {
-        return false;
-    };
-    let SqlxError::Decode(cause) = driver.as_ref() else {
-        return false;
-    };
-    matches!(
-        cause.downcast_ref::<SqliteResultLimitError>(),
-        Some(
-            SqliteResultLimitError::Rows { .. }
-                | SqliteResultLimitError::Bytes { .. }
-                | SqliteResultLimitError::RetainedData { .. }
-        )
-    )
-}
-
 async fn visit_rows<R: FromQueryResult>(
     db: &impl ConnectionTrait,
     channel: i32,
@@ -70,26 +50,20 @@ async fn visit_rows<R: FromQueryResult>(
     let mut cursor = (i64::MIN, i64::MIN);
     let mut maximum = PAGE_ROWS;
     loop {
-        let page = db
-            .query_all_raw(Statement::from_sql_and_values(
+        let rows = persistence::read_page(db, &mut maximum, |count| {
+            Statement::from_sql_and_values(
                 DatabaseBackend::Sqlite,
                 sql,
                 [
                     channel.into(),
                     cursor.0.into(),
                     cursor.1.into(),
-                    maximum.into(),
+                    count.into(),
                 ],
-            ))
-            .await;
-        let rows = match page {
-            Ok(rows) => rows,
-            Err(cause) if maximum > 1 && smaller_page(&cause) => {
-                maximum /= 2;
-                continue;
-            }
-            Err(cause) => return Err(StorageError::database(cause).into()),
-        };
+            )
+        })
+        .await
+        .map_err(StorageError::database)?;
         let complete = rows.len() < maximum as usize;
         for row in rows {
             let value = R::from_query_result(&row, "").map_err(StorageError::database)?;

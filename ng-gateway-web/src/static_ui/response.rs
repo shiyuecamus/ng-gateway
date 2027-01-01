@@ -322,26 +322,53 @@ pub(super) fn serve_before(
     deadline: Instant,
     path: &str,
 ) -> HttpResponse {
-    if !can_publish(service, deadline) {
+    let Some(prepared) = PreparedResponse::new(req, service, deadline, path) else {
         return HttpResponse::ServiceUnavailable().finish();
+    };
+    prepared.publish()
+}
+
+/// Keep a constructed body and its original service deadline together.
+/// Only the final publication check can release the response to Actix.
+pub(super) struct PreparedResponse<'a> {
+    service: &'a UiService,
+    deadline: Instant,
+    response: HttpResponse,
+}
+
+impl<'a> PreparedResponse<'a> {
+    pub(super) fn new(
+        req: &HttpRequest,
+        service: &'a UiService,
+        deadline: Instant,
+        path: &str,
+    ) -> Option<Self> {
+        if !can_publish(service, deadline) {
+            return None;
+        }
+        let started = Instant::now();
+        let response = prepared_response(req, service, deadline, path);
+        service.control.quota.response.observe(
+            ResponseDimension::Deadline,
+            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        );
+        service
+            .control
+            .quota
+            .observe_retained(service.control.budget.used_bytes());
+        Some(Self {
+            service,
+            deadline,
+            response,
+        })
     }
-    let started = Instant::now();
-    let response = prepared_response(req, service, deadline, path);
-    service.control.quota.response.observe(
-        ResponseDimension::Deadline,
-        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-    );
-    service
-        .control
-        .quota
-        .observe_retained(service.control.budget.used_bytes());
-    if let Some(checkpoint) = service.control.before_publication.get() {
-        checkpoint(&service.control);
-    }
-    if can_publish(service, deadline) {
-        response
-    } else {
-        HttpResponse::ServiceUnavailable().finish()
+
+    pub(super) fn publish(self) -> HttpResponse {
+        if can_publish(self.service, self.deadline) {
+            self.response
+        } else {
+            HttpResponse::ServiceUnavailable().finish()
+        }
     }
 }
 

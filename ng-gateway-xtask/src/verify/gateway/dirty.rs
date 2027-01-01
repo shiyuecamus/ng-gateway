@@ -20,6 +20,8 @@ type Published = BTreeMap<Change, u64>;
 enum Kind {
     Observation,
     Freshness,
+    #[serde(rename = "sourceGap")]
+    SourceGap,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Deserialize)]
@@ -54,6 +56,7 @@ impl Sample {
             let kind = match fields.next() {
                 Some("observation") => Kind::Observation,
                 Some("freshness") => Kind::Freshness,
+                Some("sourceGap") => Kind::SourceGap,
                 _ => anyhow::bail!("Missing original sample classification"),
             };
             let freshness = match fields.next() {
@@ -63,6 +66,10 @@ impl Sample {
                 Some("stale") => Freshness::Stale,
                 _ => anyhow::bail!("Unknown original sample classification"),
             };
+            ensure!(
+                kind != Kind::SourceGap || freshness == Freshness::Stale,
+                "A source gap must be stale"
+            );
             (kind, freshness)
         } else {
             (Kind::Observation, Freshness::Current)
@@ -830,7 +837,7 @@ pub(in crate::verify) fn measure(facts: &Value) -> AnyhowResult<Value> {
 #[cfg(test)]
 mod tests {
     use super::{samples, Broker, Published, Trace};
-    use anyhow::Result as AnyhowResult;
+    use anyhow::{Context, Result as AnyhowResult};
     use serde_json::json;
     use std::{collections::BTreeMap, fs};
     use uuid::Uuid;
@@ -967,6 +974,16 @@ mod tests {
         assert!(both
             .confirmed(&dirty, &mut packets(&reordered, reordered.len(), true)?)
             .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn source_gap_preserves_the_stale_value_without_becoming_an_observation() -> AnyhowResult<()> {
+        let supplied = samples(&["9=300:sourceGap:stale"], true)?;
+        let sample = supplied.get(&9).context("missing source gap")?;
+        assert!(!sample.observed());
+        assert_eq!(sample.value, Some(300));
+        assert!(samples(&["9=300:sourceGap:current"], true).is_err());
         Ok(())
     }
 

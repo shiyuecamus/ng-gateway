@@ -24,6 +24,8 @@ use super::{
     tls_transport::{Preparation, PreparedTransport},
     topics::Topics,
 };
+use crate::readback;
+use bytes::Bytes;
 use ng_gateway_sdk::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::{BackingOwner, Shared},
@@ -135,7 +137,7 @@ impl ThingsBoardConnector {
         let events = self.events_tx.clone();
         self.router
             .register(
-                &Topics::gateway_rpc(),
+                Topics::GATEWAY_RPC,
                 Arc::new(move |context, topic, payload| {
                     let input = MessageInput::new(context, topic, payload);
                     let events = events.clone();
@@ -340,7 +342,7 @@ impl Connector for ThingsBoardConnector {
     async fn invoke_capability(
         &self,
         id: &str,
-        body: bytes::Bytes,
+        body: Bytes,
         context: Context,
     ) -> NorthwardResult<Reply> {
         if id != Sink::ThingsBoard.id() {
@@ -350,7 +352,7 @@ impl Connector for ThingsBoardConnector {
         }
         context.check()?;
         let request = Request::decode(&body, Sink::ThingsBoard, self.app_id)?;
-        let observed = crate::readback::read(request, &context).await?;
+        let observed = readback::read(request, &context).await?;
         context.respond(&observed).map_err(Into::into)
     }
 
@@ -613,8 +615,9 @@ mod tests {
                     assert!(body.windows(b"supervisor-token".len()).any(|part|part==b"supervisor-token"),"normal attempt uses confirmed issued credential");
                     stream.write_all(&[0x20,2,0,0]).await?;
                     let (kind,body)=packet(&mut stream).await?;assert_eq!(kind>>4,8);
-                    for topic in ["v1/gateway/rpc","v1/gateway/attributes","v1/devices/me/rpc/request/+","v1/devices/me/attributes"] {assert!(body.windows(topic.len()).any(|part|part==topic.as_bytes()));}
-                    stream.write_all(&[0x90,6,body[0],body[1],1,1,1,1]).await?;
+                    assert!(!body.windows(b"v1/gateway/rpc".len()).any(|part|part==b"v1/gateway/rpc"));
+                    for topic in ["v1/gateway/attributes","v1/devices/me/rpc/request/+","v1/devices/me/attributes"] {assert!(body.windows(topic.len()).any(|part|part==topic.as_bytes()));}
+                    stream.write_all(&[0x90,5,body[0],body[1],1,1,1]).await?;
                     let mut byte=[0;1];assert_eq!(stream.read(&mut byte).await?,0);
                 }
                 Ok::<(),Box<dyn Error+Send+Sync>>(())

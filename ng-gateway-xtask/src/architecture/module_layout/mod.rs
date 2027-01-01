@@ -5,7 +5,7 @@ use crate::{
         module_layout::{
             compiled::Report as CompiledReport,
             generated::SdkLayout,
-            macros::{DefaultCoverage, Report as MacrosReport},
+            macros::{DefaultCoverage, LayoutContext, Report as MacrosReport},
             target_guards::InactiveMacro,
         },
         use_site_policy::Report as UseSitePolicyReport,
@@ -70,6 +70,12 @@ pub(super) struct Report {
     compiled_test_macros: Option<MacrosReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     test_macro_coverage: Option<DefaultCoverage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compiled_measurement_macros: Option<MacrosReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    measurement_inference_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    measurement_macro_coverage: Option<DefaultCoverage>,
     inactive_macros: Vec<InactiveMacro>,
     #[serde(skip_serializing_if = "Option::is_none")]
     generated_sdk: Option<SdkLayout>,
@@ -182,6 +188,21 @@ impl Report {
         if let Some(capture) = evidence.semantic {
             self.source_bindings = capture.source_bindings.review(root, assembly)?;
             self.bind_test_layout(root, workspace, tool_workspace, capture)?;
+            let mut measured = Assembly::for_measurement(
+                root,
+                &capture.measurement,
+                capture.measurement_identity.clone(),
+            )?;
+            self.compiled_measurement_macros = Some(MacrosReport::read_layout(
+                root,
+                workspace,
+                &mut measured,
+                &self.deferred,
+                LayoutContext::Measurement,
+            )?);
+            measured.verify_current(root)?;
+            self.measurement_inference_sha256 =
+                Some(capture.measurement_identity.compiler_run_sha256.clone());
         }
         self.cargo_profiles = evidence
             .profiles
@@ -215,8 +236,15 @@ impl Report {
             self.test_macro_coverage = test_sites
                 .as_ref()
                 .map(|sites| DefaultCoverage::from_sites(&self.deferred, sites));
+            let measured_sites = self
+                .compiled_measurement_macros
+                .as_ref()
+                .map(|report| report.checked_sites(&core));
+            self.measurement_macro_coverage = measured_sites
+                .as_ref()
+                .map(|sites| DefaultCoverage::from_sites(&self.deferred, sites));
             let mut observed = default_sites.unwrap_or_default();
-            for (site, resolved) in test_sites.unwrap_or_default() {
+            for (site, resolved) in test_sites.into_iter().chain(measured_sites).flatten() {
                 observed
                     .entry(site)
                     .and_modify(|previous| *previous &= resolved)
@@ -255,11 +283,12 @@ impl Report {
             &mut assembly,
             Some(&proof.unit_features),
         )?;
-        self.compiled_test_macros = Some(MacrosReport::read_tests(
+        self.compiled_test_macros = Some(MacrosReport::read_layout(
             root,
             workspace,
             &mut assembly,
             &self.deferred,
+            LayoutContext::Tests,
         )?);
         assembly.verify_current(root)
     }
@@ -316,6 +345,9 @@ impl Report {
         if let Some(coverage) = &self.test_macro_coverage {
             coverage.write_text("Workspace test", &mut output)?;
         }
+        if let Some(coverage) = &self.measurement_macro_coverage {
+            coverage.write_text("Measurement", &mut output)?;
+        }
         writeln!(
             output,
             "Module layout {}: {} Cargo roots, {} source files, {} findings, {} deferred contexts, {} unreached sources",
@@ -335,7 +367,12 @@ impl Report {
                     profile.roots, profile.units, profile.authored_sources, profile.generated_sdk_sources)?;
             }
         }
-        if let Some(macros) = &self.compiled_macros {
+        for macros in self
+            .compiled_macros
+            .iter()
+            .chain(&self.compiled_test_macros)
+            .chain(&self.compiled_measurement_macros)
+        {
             macros.write_text(&mut output)?;
         }
         for source in &self.non_module_sources {

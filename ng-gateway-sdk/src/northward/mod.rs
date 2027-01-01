@@ -36,12 +36,13 @@ use model::{
     AlarmData, AttributeData, ClientRpcResponse, Command, DeviceConnectedData,
     DeviceDisconnectedData, ServerRpcResponse, TelemetryData, WritePoint, WritePointResponse,
 };
+use ng_gateway_models::broker::{BrokerPosition, BrokerRecord, IngressReceipt, Refusal};
 use ng_gateway_plugin_wire::envelope::EnvelopeKind;
 use runtime_api::NorthwardRuntimeApi;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{fmt::Debug, sync::Arc};
 use tokio::sync::{broadcast, oneshot, watch};
-use uuid::Uuid;
 
 /// Initialization context for northward plugins
 ///
@@ -380,7 +381,7 @@ macro_rules! ng_plugin_factory {
                 ::serde_json::to_vec(&md).unwrap_or_else(|_| ::std::vec::Vec::new())
             });
 
-        $crate::ng_native_artifact_entry_v4!(
+        $crate::ng_native_artifact_entry_v5!(
             $crate::ffi::abi::NG_PLUGIN_NORTHWARD,
             $plugin_type,
             $name,
@@ -389,7 +390,7 @@ macro_rules! ng_plugin_factory {
             $crate::northward::log::set_log_sink,
             $crate::northward::log::set_max_level,
             $crate::northward::log::poll_log_retirement,
-            ng_gateway_create_factory_v4,
+            ng_gateway_create_factory_v5,
             $crate::ffi::factory::release::<
                 $crate::allocation::Shared<dyn $crate::northward::PluginFactory>,
             >,
@@ -397,6 +398,7 @@ macro_rules! ng_plugin_factory {
             ::core::option::Option::Some($crate::ffi::northward_instance::create),
             ::core::option::Option::Some($crate::ffi::northward_instance::start_operation),
             $crate::ffi::factory::visit_plugin_capabilities,
+            ::core::option::Option::None,
             ::core::option::Option::None,
             ::core::option::Option::None,
             ::core::option::Option::None,
@@ -413,7 +415,7 @@ macro_rules! ng_plugin_factory {
         pub static LIBRARY_RUNTIME: $crate::ffi::runtime::LibraryRuntime =
             $crate::ffi::runtime::LibraryRuntime::new();
 
-        unsafe extern "C" fn ng_gateway_create_factory_v4(
+        unsafe extern "C" fn ng_gateway_create_factory_v5(
             bootstrap: $crate::ffi::abi::NgFactoryBootstrap,
             output: *mut $crate::ffi::abi::NgFactoryResult,
         ) -> u32 {
@@ -456,7 +458,7 @@ impl_downcast!(sync PluginConfig);
 /// # Async runtime semantics
 ///
 /// `create_plugin` is asynchronous. When the host loads a `cdylib` plugin,
-/// the macro-generated entrypoint (`ng_gateway_plugin_v4`) wraps the
+/// the macro-generated entrypoint (`ng_gateway_plugin_v5`) wraps the
 /// concrete factory in [`crate::ffi::runtime_aware::RuntimeAwarePluginFactory`], which:
 ///
 /// - spawns the inner construction future onto the plugin's own
@@ -687,7 +689,7 @@ pub type EventReceiver = BroadcastReceiver<NorthwardEvent>;
 /// **Event Flow**:
 /// ```text
 /// Plugin (business logic)
-///   → events_tx.send(NorthwardEvent::RpcResponseReceived(...).into())
+///   → events_tx.forward(NorthwardEvent::RpcResponseReceived(...).into())
 ///   → AppActor event bridge
 ///   → Gateway observes receipt of the platform response
 /// ```
@@ -723,68 +725,123 @@ pub enum NorthwardEvent {
     WritePoint(WritePoint),
 }
 
-/// Local ingress owns the optional acknowledgement of a durable control registration.
+/// A broker's physical delivery and original message bytes precede decoding.
+/// An invalid message cannot be routed to a device.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NorthwardInput {
+    /// A decoder may request quarantine only with a complete original source.
+    pub event: Result<NorthwardEvent, Refusal>,
+    /// Local OPC UA dispatches have their own response slot instead.
+    pub broker: Option<BrokerRecord>,
+}
+
+impl NorthwardInput {
+    /// Retain bounded correlation evidence, never arbitrary malformed payloads.
+    pub fn broker(
+        position: BrokerPosition,
+        bytes: &[u8],
+        event: Result<NorthwardEvent, Refusal>,
+    ) -> NorthwardResult<Self> {
+        if !position.validate() {
+            return Err(NorthwardError::InvalidMessageFormat {
+                reason: "invalid broker delivery coordinates".into(),
+            });
+        }
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        Ok(Self {
+            event,
+            broker: Some(BrokerRecord {
+                position,
+                digest: digest.into(),
+                length: bytes.len() as u64,
+            }),
+        })
+    }
+
+    /// Only observational and gateway management traffic can finish on queue admission.
+    pub fn requires_receipt(&self) -> bool {
+        !matches!(
+            &self.event,
+            Ok(NorthwardEvent::RpcResponseReceived(_))
+                | Ok(NorthwardEvent::CommandReceived(Command {
+                    target_type: TargetType::Gateway,
+                    ..
+                }))
+        )
+    }
+}
+
+impl From<NorthwardEvent> for NorthwardInput {
+    fn from(event: NorthwardEvent) -> Self {
+        Self {
+            event: Ok(event),
+            broker: None,
+        }
+    }
+}
+
+/// Independently measured original wire length and retained graph storage.
+#[derive(Debug)]
+pub struct IngressStorage {
+    /// Actual admitted transport length used by the event quota.
+    pub wire_bytes: usize,
+    /// Decoded graph allocation retained by the original receiving domain.
+    pub receiving: Shared<DataLease>,
+}
+
+/// Queue ownership is separate from a durable journal reply.
 #[derive(Debug)]
 pub struct NorthwardIngress {
-    event: NorthwardEvent,
-    receipt: Option<Sender<Uuid>>,
-    transport: Option<Shared<DataLease>>,
+    input: NorthwardInput,
+    receipt: Option<Sender<IngressReceipt>>,
+    transport: Option<IngressStorage>,
 }
 
 impl NorthwardIngress {
-    /// Request a journaled operation ID for a point write or sub-device control.
-    /// Rejected, interrupted or unregistered requests close the receipt without success.
-    pub fn awaiting_durable_control(
-        event: NorthwardEvent,
-    ) -> (Self, Option<OneshotReceiver<Uuid>>) {
-        let durable = matches!(
-            &event,
-            NorthwardEvent::WritePoint(_)
-                | NorthwardEvent::CommandReceived(Command {
-                    target_type: TargetType::SubDevice,
-                    ..
-                })
-        );
-        if durable {
-            let (receipt, waiter) = oneshot::channel();
-            (
-                Self {
-                    event,
-                    receipt: Some(receipt),
-                    transport: None,
-                },
-                Some(waiter),
-            )
+    /// Establish a receipt before handing an admitted control to the host.
+    pub fn open(input: NorthwardInput) -> (Self, Option<OneshotReceiver<IngressReceipt>>) {
+        let (receipt, wait) = if input.requires_receipt() {
+            let (sender, wait) = oneshot::channel();
+            (Some(sender), Some(wait))
         } else {
-            (event.into(), None)
-        }
+            (None, None)
+        };
+        (
+            Self {
+                input,
+                receipt,
+                transport: None,
+            },
+            wait,
+        )
     }
 
-    /// Attach the receiving domain before handing the decoded native event to a queue.
-    pub fn with_transport(mut self, transport: Shared<DataLease>) -> Self {
-        if let NorthwardEvent::CommandReceived(command) = &mut self.event {
-            command.receiving = Some(transport.clone());
+    /// Retain the original source allocation until the host has processed it.
+    pub fn with_transport(mut self, transport: IngressStorage) -> Self {
+        if let Ok(NorthwardEvent::CommandReceived(command)) = &mut self.input.event {
+            command.receiving = Some(transport.receiving.clone());
         }
         self.transport = Some(transport);
         self
     }
 
-    /// Transfer the event, durable receipt and receiving domain to the host owner.
+    /// Move the payload with its receipt and transport allocation.
     pub fn into_parts(
         self,
     ) -> (
-        NorthwardEvent,
-        Option<Sender<Uuid>>,
-        Option<Shared<DataLease>>,
+        NorthwardInput,
+        Option<Sender<IngressReceipt>>,
+        Option<IngressStorage>,
     ) {
-        (self.event, self.receipt, self.transport)
+        (self.input, self.receipt, self.transport)
     }
 }
 
 impl From<NorthwardEvent> for NorthwardIngress {
     fn from(event: NorthwardEvent) -> Self {
         Self {
-            event,
+            input: event.into(),
             receipt: None,
             transport: None,
         }

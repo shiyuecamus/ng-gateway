@@ -8,7 +8,7 @@ use crate::{
         evidence::{read_json, read_sealed_summary, regular_digest, Fingerprint, MAX_BYTES},
         execution::{now_ns, streams::Log, Interval, ProcessOutcome, RunContext},
         gateway::{
-            driver::External,
+            driver::{External, SCHEMA_VERSION},
             matrix::Coordinate,
             mqtt::Workload,
             reference::{Scope, Shape},
@@ -168,7 +168,7 @@ impl<'a> Failed<'a> {
     fn read(report: &'a Value) -> AnyhowResult<Self> {
         let proof = Self::deserialize(report)?;
         ensure!(
-            proof.schema_version == 3
+            proof.schema_version == SCHEMA_VERSION
                 && proof.domain == Comparison::Lifecycle
                 && proof.state == TerminalState::Failed
                 && proof.coverage == Coverage::Incomplete
@@ -360,12 +360,13 @@ mod tests {
 
     #[test]
     fn only_the_original_canonical_failure_label_can_select_a_replay() -> AnyhowResult<()> {
-        let original = json!({"schema_version":3,"domain":"lifecycle","suite":"gateway","profile":"release",
+        let original = json!({"schema_version":4,"domain":"lifecycle","suite":"gateway","profile":"release",
             "coverage":"incomplete","state":"FAILED","remaining":["fixed_dirty/1000/100"],
             "git_head":"1".repeat(40),"source_sha256":"a".repeat(64),"verification_inputs_sha256":"b".repeat(64),
             "observer_sha256":"c".repeat(64)});
         Failed::read(&original)?;
         for (key, value) in [
+            ("schema_version", json!(3)),
             ("state", json!("PASSED")),
             ("domain", json!("foundation")),
             ("coverage", json!("complete")),

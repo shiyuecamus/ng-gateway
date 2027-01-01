@@ -1,5 +1,6 @@
 //! Freeze an immutable owner-scoped read set outside the single SQLite writer.
 
+use crate::commissioning;
 pub(super) mod compaction;
 mod destinations;
 pub(super) mod read;
@@ -12,13 +13,13 @@ use ng_gateway_domain::{
     domain::commissioning::{
         invalid,
         publication::ChangeId,
-        verification::{RunId, Scope, Start, Window},
+        verification::{RunId, Scope, Start},
         Authority,
     },
     error::{engineering::EngineeringError, storage::StorageError, NGResult},
-    ports::channel_activation::Attempt,
+    ports::{channel_activation::Attempt, commissioning::Window},
 };
-use ng_gateway_runtime::admission::ByteBudget;
+use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
 use sea_orm::{
     sea_query::{Expr, ExprTrait, Order, Query as SqlQuery, SelectStatement},
     DatabaseTransaction, StreamTrait, TransactionTrait,
@@ -72,7 +73,7 @@ async fn identifiers(
     scope: &Scope,
     deadline: Option<Instant>,
     budget: &ByteBudget,
-) -> NGResult<Option<(Vec<i32>, ng_gateway_runtime::admission::ByteLease)>> {
+) -> NGResult<Option<(Vec<i32>, ByteLease)>> {
     let all = scope.points.is_empty();
     let count = if all {
         let row=required(tx,"SELECT count(*) AS n FROM configuration_member WHERE change_id=? AND channel_id=? AND collect=1",
@@ -188,7 +189,7 @@ pub(super) async fn begin(
     };
     tx.commit().await.map_err(StorageError::database)?;
     let id = RunId::try_from(Uuid::new_v4())?;
-    let started_ms = crate::commissioning::now_ms();
+    let started_ms = commissioning::now_ms();
     let deadline_ms = started_ms + i64::from(store.limits.verification_secs) * 1000;
     write::open(
         store,

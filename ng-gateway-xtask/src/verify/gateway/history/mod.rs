@@ -36,6 +36,31 @@ struct File {
     sha256: String,
 }
 
+/// The diagnostic reader cross-checks the retired role in the sealed recipe,
+/// each actual command and its artifact inventory. Its path is never opened.
+fn historical_schema_identity(recipe: &Value, schedule: &Value) -> AnyhowResult<()> {
+    let selected = &schedule["validator"];
+    let archived = File::deserialize(selected)?;
+    ensure!(
+        *selected == recipe["validator"]
+            && archived
+                .path
+                .to_str()
+                .and_then(|path| path.strip_prefix('/'))
+                .is_some_and(tree::safe)
+            && valid_hash(&selected["sha256"]),
+        "Missing, changed or malformed historical schema identity"
+    );
+    for role in ["peer", "host", "image"] {
+        let other = &schedule[role];
+        ensure!(
+            other["path"] != selected["path"] && other["sha256"] != selected["sha256"],
+            "Repeated historical schema identity in {role}"
+        );
+    }
+    Ok(())
+}
+
 pub(super) struct Archive<'a> {
     pub(super) root: &'a Path,
     pub(super) inputs: &'a Inputs,
@@ -85,20 +110,19 @@ impl Archive<'_> {
         Ok((path, value))
     }
 
-    fn executable(&self, item: &Value, key: &str) -> AnyhowResult<PathBuf> {
-        let expected = &self.inputs.external[key];
-        let reference = File::deserialize(item)?;
-        let path = reference.path;
+    fn preparation_peer(&self, item: &Value) -> AnyhowResult<()> {
+        let peer = File::deserialize(item)?;
+        let path = peer.path;
         ensure!(
-            *item == *expected
+            *item == self.inputs.external["modbus_peer"]
                 && path.is_absolute()
                 && path.canonicalize()? == path
                 && path.is_file()
                 && path.metadata()?.permissions().mode() & 0o111 != 0
-                && digest(&path)? == reference.sha256,
-            "Unrelated external measurement executable"
+                && digest(&path)? == peer.sha256,
+            "Unrelated measurement peer"
         );
-        Ok(path)
+        Ok(())
     }
 
     fn sources(&self, authored: &Value) -> AnyhowResult<()> {
@@ -843,13 +867,39 @@ mod tests {
         evidence::Fingerprint,
         execution::RunContext,
         gateway::{assembly::Product, Role},
-        release::inputs::Inputs,
+        release::inputs::{Inputs, Origin},
         terminal::TerminalState,
     };
     use anyhow::{Context, Result as AnyhowResult};
     use serde::Deserialize;
     use serde_json::{json, Value};
     use std::{collections::BTreeSet, fs, os::unix::fs::MetadataExt, path::Path, slice};
+
+    #[test]
+    fn retired_program_is_only_checked_as_an_archived_identity() -> AnyhowResult<()> {
+        let pin = |name: &str, byte: &str| json!({"path":format!("/retired/{name}"), "sha256":byte.repeat(64)});
+        let plan = json!({"peer":pin("reference","1"), "host":pin("host","2"), "image":pin("image","3"), "validator":pin("schema","4")});
+        let recipe = json!({"validator":plan["validator"]});
+        super::historical_schema_identity(&recipe, &plan)?;
+        for replacement in [
+            Value::Null,
+            plan["peer"].clone(),
+            plan["host"].clone(),
+            plan["image"].clone(),
+            pin("reference", "4"),
+            pin("other", "2"),
+            pin("schema", "?"),
+            pin("../alias", "4"),
+        ] {
+            let mut changed = plan.clone();
+            changed["validator"] = replacement;
+            assert!(super::historical_schema_identity(&changed, &changed).is_err());
+        }
+        let mut changed = plan.clone();
+        changed["validator"] = pin("other", "5");
+        assert!(super::historical_schema_identity(&recipe, &changed).is_err());
+        Ok(())
+    }
 
     #[test]
     fn independent_equal_bytes_still_need_distinct_pins_and_roles() -> AnyhowResult<()> {
@@ -998,7 +1048,7 @@ mod tests {
         let cohort = root.join("cohort");
         fs::create_dir(&cohort)?;
         let inputs = Inputs {
-            origin: crate::verify::release::inputs::Origin::Registered,
+            origin: Origin::Registered,
             identity: Value::Null,
             hashes: Value::Null,
             external: Value::Null,

@@ -14,31 +14,34 @@ mod syntax;
 mod workflow;
 
 /// A registered source must own an item or a concrete operation in a named routine.
-#[derive(Clone, Copy, Serialize)]
-pub(crate) struct Site {
-    pub(crate) path: &'static str,
-    pub(crate) anchor: Anchor,
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Site<'a> {
+    pub(crate) path: &'a str,
+    #[serde(borrow)]
+    pub(crate) anchor: Anchor<'a>,
 }
 
 /// Names select syntax. The compiled resolution, not the spelling, establishes the destination.
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Anchor {
-    PublicEnum(&'static str),
-    PublicStruct(&'static str),
-    CrateStruct(&'static str),
-    Module(&'static str),
-    Function(&'static str),
-    AsyncFunction(&'static str),
+pub(crate) enum Anchor<'a> {
+    PublicEnum(&'a str),
+    PublicStruct(&'a str),
+    CrateStruct(&'a str),
+    Module(&'a str),
+    Function(&'a str),
+    AsyncFunction(&'a str),
     Call {
-        within: &'static str,
-        root: &'static str,
-        symbol: &'static str,
+        within: &'a str,
+        root: &'a str,
+        symbol: &'a str,
     },
     Method {
-        within: &'static str,
-        root: &'static str,
-        symbol: &'static str,
+        within: &'a str,
+        root: &'a str,
+        symbol: &'a str,
     },
     ValueCodec,
     ControlDrop,
@@ -142,7 +145,7 @@ pub(crate) struct Selection {
 impl Selection {
     pub(crate) fn read(
         root: &Path,
-        sites: impl Iterator<Item = (&'static str, Site)>,
+        sites: impl Iterator<Item = (&'static str, Site<'static>)>,
     ) -> AnyhowResult<Self> {
         let mut files = BTreeMap::<_, Vec<_>>::new();
         for (id, site) in sites {

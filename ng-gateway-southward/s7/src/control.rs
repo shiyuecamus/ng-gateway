@@ -1,7 +1,10 @@
 //! Pure S7 physical byte/bit exclusion, independent from session availability.
 
 use crate::{
-    connection::write_report::{WriteBatchResult, WriteReport},
+    connection::{
+        write_report::{WriteBatchResult, WriteReport},
+        PreparedWrite,
+    },
     types::{S7Action, S7Device, S7Parameter, S7Point},
     value_codec::S7Codec,
 };
@@ -11,7 +14,7 @@ use ng_gateway_models::{
     value::NGValue,
 };
 use ng_gateway_sdk::{
-    control::{ControlBindingRequest, ControlOutcome},
+    control::{self, ControlBindingRequest, ControlOutcome},
     error::{DriverError, DriverResult},
     southward::types::AccessMode,
 };
@@ -20,6 +23,7 @@ use ng_proto_s7::{
     scalar::{Area, ScalarType},
     variable::Variable,
 };
+use serde_json::Value;
 
 pub(crate) fn resolve(
     authority_id: PhysicalAuthorityId,
@@ -144,6 +148,22 @@ fn footprint(address: &Address, value: &NGValue) -> DriverResult<ControlFootprin
 
 fn invalid(message: &str) -> DriverError {
     DriverError::ValidationError(format!("S7 control: {message}"))
+}
+
+/// Cover every per-item return code and one possible failing batch. Transmission
+/// stops on the first failure, so a single extra diagnostic dominates the suffix.
+pub(crate) fn completion_bound(writes: &[PreparedWrite]) -> Value {
+    let total: usize = writes.iter().map(|batch| batch.expected_items).sum();
+    let mut batches = Vec::with_capacity(writes.len() + 1);
+    batches.extend(writes.iter().map(|batch| WriteBatchResult::Acknowledged {
+        return_codes: vec![u8::MAX; batch.expected_items],
+    }));
+    batches.push(WriteBatchResult::Indeterminate {
+        item_count: total,
+        reason: "x".repeat(control::DIAGNOSTIC_BYTES),
+    });
+    serde_json::json!({"protocol":"s7","acceptedItems":total,"rejectedItems":total,
+        "indeterminateItems":total,"notAttemptedItems":total,"batches":batches})
 }
 
 /// Convert exact native batch evidence without upgrading service acceptance to execution.

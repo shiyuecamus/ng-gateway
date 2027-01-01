@@ -42,7 +42,7 @@ async fn driver_artifact_update_invalidates_all_route_proofs_in_the_same_transac
     let store = fixture.installed.control_operations();
     let authorities = fixture.installed.control_authority();
     let before = authorities
-        .retained_route(7, &fixture.receiving)
+        .retained_route(7.try_into()?, &fixture.receiving)
         .await?
         .ok_or("route")?;
     let transaction = db.begin().await?;
@@ -50,18 +50,18 @@ async fn driver_artifact_update_invalidates_all_route_proofs_in_the_same_transac
     transaction.commit().await?;
     for device_id in [7, 8] {
         let route = authorities
-            .retained_route(device_id, &fixture.receiving)
+            .retained_route(device_id.try_into()?, &fixture.receiving)
             .await?
             .ok_or("route")?;
         assert_eq!(route.state, ControlVerificationState::Unverified);
-        assert_eq!(route.revision, 3);
+        assert_eq!(u64::from(route.revision), 3);
         assert_ne!(
             route.configuration_fingerprint,
             before.configuration_fingerprint
         );
     }
     let mut candidate = request("replaced-artifact", "output");
-    candidate.authority_binding_revision = 3;
+    candidate.authority_binding_revision = 3_u64.try_into()?;
     assert!(matches!(
         store
             .register(
@@ -70,12 +70,18 @@ async fn driver_artifact_update_invalidates_all_route_proofs_in_the_same_transac
                 &receiving
             )
             .await,
-        Err(ControlError::RouteBindingUnverified(7))
+        Err(ControlError::RouteBindingUnverified(device)) if i32::from(device)==7
     ));
     authorities
-        .verify_route(7, 3, verification(), &limits(), &receiving)
+        .verify_route(
+            7.try_into()?,
+            3_i64.try_into()?,
+            verification(),
+            &limits(),
+            &receiving,
+        )
         .await?;
-    candidate.authority_binding_revision = 4;
+    candidate.authority_binding_revision = 4_u64.try_into()?;
     store
         .register(
             control_registration(&candidate, &receiving)?,
@@ -99,9 +105,9 @@ async fn artifact_mutation_freezes_through_an_unresolved_alias_on_another_driver
         .propose_route(
             ControlRouteProposal {
                 authority_id: authority_id(),
-                channel_id: 2,
-                device_id: 8,
-                expected_revision: Some(2),
+                channel_id: 2.try_into()?,
+                device_id: 8.try_into()?,
+                expected_revision: Some(2_i64.try_into()?),
                 route_snapshot: json!({"protocol":"alternate"}),
             },
             "engineer:1",
@@ -111,7 +117,13 @@ async fn artifact_mutation_freezes_through_an_unresolved_alias_on_another_driver
         )
         .await?;
     authorities
-        .verify_route(8, 3, verification(), &limits(), &receiving)
+        .verify_route(
+            8.try_into()?,
+            3_i64.try_into()?,
+            verification(),
+            &limits(),
+            &receiving,
+        )
         .await?;
     let mut candidate = request("unknown-before-upgrade", "unused");
     candidate.binding.footprints = vec![ControlFootprint::WholeAuthority];
@@ -221,7 +233,7 @@ async fn invalid_or_missing_artifact_identity_cannot_authorize_a_route(
         Err(ControlError::InvalidInput(_))
     ));
     assert!(matches!(
-        authorities.verify_route(7, 2, verification(), &limits(), &receiving).await,
+        authorities.verify_route(7.try_into()?, 2_i64.try_into()?, verification(), &limits(), &receiving).await,
         Err(NGError::ConfigurationError(message)) if message.starts_with("invalid control input: ")
     ));
     Ok(())
@@ -236,7 +248,7 @@ async fn failed_route_audit_rolls_back_artifact_metadata_and_all_verifications(
     let authorities = fixture.installed.control_authority();
     let original = Entity::find_by_id(1).one(&db).await?.ok_or("driver")?;
     let before = authorities
-        .retained_route(7, &fixture.receiving)
+        .retained_route(7.try_into()?, &fixture.receiving)
         .await?
         .ok_or("route")?;
     execute(&db,"CREATE TRIGGER reject_artifact_audit BEFORE INSERT ON control_authority_event BEGIN SELECT RAISE(ABORT,'fixture full audit store'); END").await?;
@@ -256,7 +268,7 @@ async fn failed_route_audit_rolls_back_artifact_metadata_and_all_verifications(
         original.checksum
     );
     let route = authorities
-        .retained_route(7, &fixture.receiving)
+        .retained_route(7.try_into()?, &fixture.receiving)
         .await?
         .ok_or("route")?;
     assert_eq!(route.revision, before.revision);

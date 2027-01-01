@@ -14,7 +14,7 @@ use futures_util::StreamExt;
 #[cfg(test)]
 use ng_gateway_domain::domain::control::ControlAuthorityEvent;
 use ng_gateway_domain::domain::control::{ControlAuthority, ControlRouteBinding};
-use ng_gateway_models::control::binding::PhysicalAuthorityId;
+use ng_gateway_models::{control::binding::PhysicalAuthorityId, identity::DeviceId};
 #[cfg(test)]
 use ng_gateway_runtime::allocation::Buffer;
 use ng_gateway_runtime::{
@@ -60,12 +60,12 @@ impl ControlAuthorityRepository {
     /// Preserve the full original route decoder and its own temporary result responsibility.
     pub(super) async fn read_route_transaction(
         transaction: &DatabaseTransaction,
-        device_id: i32,
+        device_id: DeviceId,
         receiving: &Shared<DataLease>,
     ) -> Result<Option<BackingOwner<ControlRouteBinding, ByteLease>>, ControlError> {
         let mut output = ByteLease::new(receiving.budget().clone());
         let mut arguments = AuditArguments::new(receiving)?;
-        arguments.int(device_id)?;
+        arguments.int(device_id.into())?;
         let Some(row) = arguments
             .one(
                 transaction,
@@ -170,12 +170,12 @@ impl ControlAuthorityRepository {
     /// `device_id` is decoded before `channel_id`; absence remains `Ok(None)`.
     pub(crate) async fn read_route(
         db: &DatabaseConnection,
-        device_id: i32,
+        device_id: DeviceId,
         receiving: &Shared<DataLease>,
     ) -> Result<Option<BackingOwner<ControlRouteBinding, ByteLease>>, ControlError> {
         let mut output = ByteLease::new(receiving.budget().clone());
         let mut arguments = ReadArguments::new(receiving)?;
-        arguments.device(device_id)?;
+        arguments.device(device_id.into())?;
         let Some(row) = arguments.one(db, ROUTE, receiving).await? else {
             return Ok(None);
         };

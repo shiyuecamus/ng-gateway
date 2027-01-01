@@ -3,7 +3,10 @@ use super::{
     aggregate, check_startup, filenames, linux::verify_runtime, same_checkout, Artifact, Package,
     Target,
 };
-use crate::verify::receipts;
+use crate::verify::{
+    receipts,
+    schema_probe::{SchemaProbe, LINUX_PAIR},
+};
 use anyhow::{Context, Result as AnyhowResult};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -197,17 +200,112 @@ fn linux_architecture_names_and_compiler_hosts_are_not_exchangeable() -> AnyhowR
     Ok(())
 }
 
+fn restricted_worker(host: &str) -> Value {
+    let id = "c".repeat(64);
+    let assessment = |accepted: bool| {
+        let (xml, stem, verdict, code, state, start) = if accepted {
+            (LINUX_PAIR.valid, "iec-accepted", "V", 0, "PASSED", 1_u64)
+        } else {
+            (LINUX_PAIR.invalid, "iec-rejected", "R", 3, "FAILED", 3_u64)
+        };
+        let length = xml.len().to_string();
+        let argv = [
+            "/usr/bin/docker",
+            "--host",
+            "unix:///var/run/docker.sock",
+            "exec",
+            "--interactive",
+            &id,
+            "/usr/bin/env",
+            "-i",
+            "/usr/bin/timeout",
+            "--kill-after=2s",
+            "8s",
+            "/usr/bin/prlimit",
+            "--as=268435456:268435456",
+            "--cpu=9:9",
+            "--core=0:0",
+            "--fsize=0:0",
+            "--nofile=64:64",
+            "--nproc=1:1",
+            "--",
+            "/opt/ng-gateway/bin/ng-gateway-bin",
+            "--iec-xsd-v1",
+            "2017B6",
+            &length,
+            "16777216",
+            "134217728",
+            "16384",
+        ];
+        let stream = |extension: &str, data: &str| {
+            json!({
+            "path":format!("/lab/{stem}.{extension}"),
+            "sha256":hex::encode(Sha256::digest(data)), "bytes":data.len()})
+        };
+        json!({"input_sha256":hex::encode(Sha256::digest(xml)),"process":{
+            "argv":argv,"cwd":"/lab/engine","at_utc":"2026-12-01T00:00:00Z",
+            "monotonic_ns":{"start":start*1_000_000_000,"end":(start+1)*1_000_000_000},
+            "elapsed_seconds":1.0,"free_bytes_at_start":null,"minimum_free_bytes":null,
+            "state":state,"exit_code":code,"termination_signal":null,"external_signal":null,
+            "environment_stop":null,"runner_error":null,"cleanup_error":null,"term_sent":false,
+            "kill_sent":false,"unretired_group_members_after_leader_exit":[],
+            "log":stream("stdout",verdict),"stderr":stream("stderr",if accepted { "" } else { "cvc-datatype-valid @version/1" })}})
+    };
+    json!({"container":id,"before_sha256":host,"after_sha256":host,
+        "accepted":assessment(true),"rejected":assessment(false)})
+}
+
 #[test]
 fn a_fresh_database_or_unready_restart_cannot_replace_reopening() -> AnyhowResult<()> {
     let index = "d".repeat(64);
-    let first = json!({"role":"installed","ready":200,"exit_code":0,"index_sha256":index,
+    let first = json!({"role":"installed","container":"c".repeat(64),"ready":200,"exit_code":0,"index_sha256":index,
         "database":[12,34],"configuration_sha256":"b".repeat(64),"log_sha256":"a".repeat(64)});
     let mut second = first.clone();
     second["role"] = json!("reopened");
     let product = "1.2.3".parse()?;
-    let valid = json!({"sessions":[first,second],"binary_version":"ng-gateway 1.2.3"});
-    let check = |row: &Value| check_startup(row, &index, &product, Artifact::Deb);
+    let host = "f".repeat(64);
+    let mut valid = json!({"sessions":[first,second],"binary_version":"ng-gateway 1.2.3"});
+    let check = |row: &Value| check_startup(row, &index, &product, Artifact::Deb, &host);
+    assert!(
+        check(&valid).is_err(),
+        "health does not establish the installed IEC worker"
+    );
+    valid["guest_worker"] = restricted_worker(&host);
     check(&valid)?;
+    assert!(check_startup(&valid, &index, &product, Artifact::Runtime, &host).is_err());
+    for (field, replacement) in [
+        ("/guest_worker/container", json!("e".repeat(64))),
+        ("/guest_worker/after_sha256", json!("e".repeat(64))),
+        ("/guest_worker/rejected/input_sha256", json!("e".repeat(64))),
+        (
+            "/guest_worker/rejected/process/argv/12",
+            json!("--as=unlimited"),
+        ),
+        (
+            "/guest_worker/accepted/process/argv/19",
+            json!("/tmp/other-host"),
+        ),
+        ("/guest_worker/rejected/process/exit_code", json!(80)),
+        ("/guest_worker/rejected/process/stderr/bytes", json!(0)),
+        (
+            "/guest_worker/rejected/process/stderr/sha256",
+            json!(hex::encode(Sha256::digest("cvc-datatype-valid @release/1"))),
+        ),
+        ("/guest_worker/accepted/process/stderr/bytes", json!(1)),
+        (
+            "/guest_worker/rejected/process/log/sha256",
+            json!(hex::encode(Sha256::digest(b"V"))),
+        ),
+        (
+            "/guest_worker/rejected/process/cleanup_error",
+            json!("unretired"),
+        ),
+        ("/guest_worker/accepted/process/log/bytes", json!(0)),
+    ] {
+        let mut changed = valid.clone();
+        *changed.pointer_mut(field).context("Missing worker fact")? = replacement;
+        assert!(check(&changed).is_err(), "{field}");
+    }
     for version in [
         "1.2.3",
         "ng-gateway 1.2.30",
@@ -219,6 +317,7 @@ fn a_fresh_database_or_unready_restart_cannot_replace_reopening() -> AnyhowResul
         assert!(check(&changed).is_err(), "{version}");
     }
     for (key, invalid) in [
+        ("container", json!("e".repeat(64))),
         ("database", json!([12, 35])),
         ("index_sha256", json!("e".repeat(64))),
         ("configuration_sha256", json!("c".repeat(64))),
@@ -264,9 +363,25 @@ fn runtime(indexed: bool) -> AnyhowResult<Package> {
         "buildx_sha256":sha("engine"),"metadata_sha256":sha(&meta),"ui_tree":sha("ui"),"startup":{}});
     Ok(serde_json::from_value(
         json!({"format":"runtime","filename":"ng-gateway-1.2.3-linux-arm64.oci.tar","sha256":sha("archive"),"bytes":1,
-        "payload":{"files":{},"build_manifest":"","validator_manifest":"","xsd":{"target":Target::LinuxArm,
-            "sha256":sha("validator"),"version":"","valid":"","refused":""}},"validation":detail}),
+        "payload":{"files":{},"build_manifest":"","schema_probe":SchemaProbe::example(&sha("gateway"),Target::LinuxArm)},"validation":detail}),
     )?)
+}
+
+#[test]
+fn product_changes_with_physical_payload_or_platform_but_not_probe_output() -> AnyhowResult<()> {
+    let mut package = runtime(true)?;
+    let ui = "a".repeat(64);
+    let product = package.product(Target::LinuxArm, &ui)?;
+    package.validation = Value::Null;
+    assert_eq!(product, package.product(Target::LinuxArm, &ui)?);
+    assert_ne!(product, package.product(Target::LinuxIntel, &ui)?);
+    assert_ne!(product, package.product(Target::LinuxArm, &"b".repeat(64))?);
+    package.payload.build_manifest.push(' ');
+    assert_ne!(product, package.product(Target::LinuxArm, &ui)?);
+    package.payload.build_manifest.pop();
+    package.sha256 = "d".repeat(64);
+    assert_ne!(product, package.product(Target::LinuxArm, &ui)?);
+    Ok(())
 }
 
 #[test]

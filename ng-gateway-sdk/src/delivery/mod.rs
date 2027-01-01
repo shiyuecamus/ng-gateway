@@ -7,6 +7,7 @@ use self::output::Recorder;
 use crate::{
     admission::DataLease,
     allocation::{BackingOwner, Shared},
+    cancellation::Authority,
     delivery_view::{DeliverySelection, DeliveryView},
     ffi::northward_binary::ValidatedBinaryFrame,
     northward::NorthwardData,
@@ -29,22 +30,41 @@ enum PayloadOwner {
     Original(Arc<NorthwardData>),
     Selection(Arc<dyn DeliverySelection>),
     /// Cross-FFI zero-materialization validated binary frame (`Telemetry`/`Attributes`/`Device*`).
-    CanonicalFrame(Shared<BackingOwner<ValidatedBinaryFrame, Shared<DataLease>>>),
+    CanonicalFrame(
+        Shared<BackingOwner<ValidatedBinaryFrame, Shared<DataLease>>>,
+        Authority,
+    ),
     /// Cross-FFI owned control/alarm payload (`WritePointResponse`/`RpcResponse`/`Alarm`).
-    ReceivedOwned(Shared<BackingOwner<NorthwardData, Shared<DataLease>>>),
+    ReceivedOwned(
+        Shared<BackingOwner<NorthwardData, Shared<DataLease>>>,
+        Authority,
+    ),
 }
 
 impl DeliveryPayload {
     pub(crate) fn received_frame(
         value: Shared<BackingOwner<ValidatedBinaryFrame, Shared<DataLease>>>,
+        cancellation: Authority,
     ) -> Self {
-        Self(PayloadOwner::CanonicalFrame(value), None)
+        Self(PayloadOwner::CanonicalFrame(value, cancellation), None)
     }
 
     pub(crate) fn received_owned(
         value: Shared<BackingOwner<NorthwardData, Shared<DataLease>>>,
+        cancellation: Authority,
     ) -> Self {
-        Self(PayloadOwner::ReceivedOwned(value), None)
+        Self(PayloadOwner::ReceivedOwned(value, cancellation), None)
+    }
+
+    /// Check the original native operation only up to the plugin handoff.
+    /// After that point the ticket alone determines the outcome.
+    pub(crate) fn admission_cancelled(&self) -> bool {
+        match &self.0 {
+            PayloadOwner::CanonicalFrame(_, cancel) | PayloadOwner::ReceivedOwned(_, cancel) => {
+                cancel.is_cancelled()
+            }
+            PayloadOwner::Original(_) | PayloadOwner::Selection(_) => false,
+        }
     }
 
     /// Attach the private per-attempt observer, independent of the selected business view.
@@ -58,13 +78,13 @@ impl DeliveryPayload {
     }
 
     /// Borrow a zero-allocation [`DeliveryView`] regardless of whether this payload
-    /// originated in-process or crossed the ABI v4 native boundary.
+    /// originated in-process or crossed the ABI v5 native boundary.
     pub fn view(&self) -> DeliveryView<'_> {
         match &self.0 {
             PayloadOwner::Selection(selection) => selection.view(),
             PayloadOwner::Original(data) => DeliveryView::from_data(data),
-            PayloadOwner::CanonicalFrame(frame) => frame.view(),
-            PayloadOwner::ReceivedOwned(data) => DeliveryView::from_data(data),
+            PayloadOwner::CanonicalFrame(frame, _) => frame.view(),
+            PayloadOwner::ReceivedOwned(data, _) => DeliveryView::from_data(data),
         }
     }
 }
@@ -168,12 +188,20 @@ pub enum DeliveryError {
     /// Configuration, credentials or policy must be explicitly repaired before retrying.
     #[error("delivery configuration rejected: {0}")]
     ConfigurationRejected(String),
-    /// The owner ended without producing a terminal receipt.
-    #[error("delivery completion cancelled")]
+    /// The request did not reach the transport before cancellation.
+    #[error("delivery cancelled before submission")]
     Cancelled,
+    /// Accepted by a transport whose final effect cannot be proven.
+    #[error("delivery outcome unknown")]
+    OutcomeUnknown,
 }
 
 impl DeliveryError {
+    /// Unknown deliveries cannot be retried as known failures.
+    pub fn blocks_retry(&self) -> bool {
+        self.is_rejected() || matches!(self, Self::OutcomeUnknown)
+    }
+
     /// A content or configuration rejection is terminal for the matching repair scope.
     pub fn is_rejected(&self) -> bool {
         matches!(
@@ -212,7 +240,7 @@ impl DeliveryTicket {
     pub async fn wait(self) -> Result<DeliveryReceipt, DeliveryError> {
         self.completion
             .await
-            .map_err(|_| DeliveryError::Cancelled)?
+            .map_err(|_| DeliveryError::OutcomeUnknown)?
     }
 }
 
@@ -242,6 +270,7 @@ mod tests {
     use crate::{
         admission::{ByteBudget, DataLease},
         allocation::{BackingOwner, Shared},
+        cancellation::Authority,
         delivery_view::DeliveryView,
         ffi::northward_binary::{encode_into, ValidatedBinaryFrame},
         northward::{model::DeviceConnectedData, NorthwardData},
@@ -259,7 +288,7 @@ mod tests {
         assert!(matches!(result, Ok(receipt) if receipt.delivery_id == id));
         let (ticket, completion) = DeliveryTicket::pair(Uuid::new_v4(), None);
         drop(completion);
-        assert_eq!(ticket.wait().await, Err(DeliveryError::Cancelled));
+        assert_eq!(ticket.wait().await, Err(DeliveryError::OutcomeUnknown));
     }
 
     #[test]
@@ -279,8 +308,13 @@ mod tests {
         let frame = ValidatedBinaryFrame::parse(wire.into_boxed_slice())
             .map_err(|_| StdErrorKind::InvalidData)?;
         let owned = Shared::try_new(&original, || BackingOwner::new(frame, receiving))?;
-        let payload = DeliveryPayload::received_frame(owned);
+        let cancel = Authority::new(original.clone()).map_err(|_| StdErrorKind::OutOfMemory)?;
+        let payload = DeliveryPayload::received_frame(owned, cancel.clone());
         let alias = payload.clone();
+        assert!(!payload.admission_cancelled());
+        cancel.cancel();
+        assert!(alias.admission_cancelled());
+        drop(cancel);
         let published = original.used_bytes();
         assert!(published >= initial + 1024);
         drop(payload);

@@ -1,8 +1,7 @@
 //! Bounded comparison fragments. A stale draft, replacement review or caller cannot reuse a page.
 
 use super::{conflict, read, required, statement, Record};
-use crate::writer::fingerprint::Transcript;
-use futures_util::TryStreamExt;
+use crate::{persistence, writer::fingerprint::Transcript};
 use ng_gateway_domain::{
     domain::commissioning::{
         comparison::{Page, Query},
@@ -12,7 +11,7 @@ use ng_gateway_domain::{
     error::{engineering::EngineeringError, storage::StorageError, NGResult},
 };
 use ng_gateway_models::commissioning::ComparisonClass;
-use sea_orm::{DatabaseTransaction, StreamTrait};
+use sea_orm::DatabaseTransaction;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
@@ -83,35 +82,51 @@ pub(super) async fn verify(
     impact: &Impact,
     limit: usize,
 ) -> NGResult<()> {
-    let mut stream = tx
-        .stream_raw(statement(
-            "SELECT category,start,items,digest,body FROM commissioning_comparison
-         WHERE preview_id=? ORDER BY category,start",
-            [preview.to_string().into()],
-        ))
-        .await
-        .map_err(StorageError::database)?;
+    let mut after = ("", 0u32);
+    let mut maximum = 64i64;
     let mut proof = Transcript::new(limit);
     let mut total = BTreeMap::<ComparisonClass, u32>::new();
     let mut remaining = limit;
-    while let Some(row) = stream.try_next().await.map_err(StorageError::database)? {
-        let row = Record(row);
-        let category = row.tag::<ComparisonClass>("category")?;
-        let ordinal = row.field::<u32>("start")?;
-        let count = row.field::<u32>("items")?;
-        let digest = row.digest("digest")?;
-        let body = row.field::<String>("body")?;
-        remaining = remaining
-            .checked_sub(body.len())
-            .ok_or(EngineeringError::Capacity("comparison bytes"))?;
-        let current = total.entry(category).or_default();
-        if *current != ordinal || digest != <[u8; 32]>::from(Sha256::digest(body.as_bytes())) {
-            return Err(conflict("comparison evidence changed"));
+    loop {
+        let rows = persistence::read_page(tx, &mut maximum, |count| {
+            statement(
+                "SELECT category,start,items,digest,body FROM commissioning_comparison
+             WHERE preview_id=?1 AND (category,start)>(?2,?3)
+             ORDER BY category,start LIMIT ?4",
+                [
+                    preview.to_string().into(),
+                    after.0.into(),
+                    after.1.into(),
+                    count.into(),
+                ],
+            )
+        })
+        .await
+        .map_err(StorageError::database)?;
+        let complete = rows.len() < maximum as usize;
+        for row in rows {
+            let row = Record(row);
+            let category = row.tag::<ComparisonClass>("category")?;
+            let ordinal = row.field::<u32>("start")?;
+            let count = row.field::<u32>("items")?;
+            let digest = row.digest("digest")?;
+            let body = row.field::<String>("body")?;
+            remaining = remaining
+                .checked_sub(body.len())
+                .ok_or(EngineeringError::Capacity("comparison bytes"))?;
+            let current = total.entry(category).or_default();
+            if *current != ordinal || digest != <[u8; 32]>::from(Sha256::digest(body.as_bytes())) {
+                return Err(conflict("comparison evidence changed"));
+            }
+            *current = current
+                .checked_add(count)
+                .ok_or(EngineeringError::Integrity("comparison length"))?;
+            proof.row(0, &(category, ordinal, count, digest))?;
+            after = (category.as_str(), ordinal);
         }
-        *current = current
-            .checked_add(count)
-            .ok_or(EngineeringError::Integrity("comparison length"))?;
-        proof.row(0, &(category, ordinal, count, digest))?;
+        if complete {
+            break;
+        }
     }
     if total != impact.breakdown || proof.finish().0 != impact.comparison_digest {
         return Err(conflict("comparison scope changed"));

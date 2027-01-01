@@ -11,7 +11,7 @@ use std::{
     future::Future,
     io::{ErrorKind as StdErrorKind, Result as StdResult},
     mem,
-    ops::{Deref, DerefMut},
+    ops::{Deref, DerefMut, Range},
     sync::atomic::AtomicUsize,
     vec::IntoIter,
 };
@@ -479,6 +479,16 @@ impl<T> Buffer<T> {
         self.values.retain(keep);
     }
 
+    /// Remove an exact contiguous span without visiting its prefix or reducing
+    /// the charge for the still-allocated backing. Reject invalid bounds before mutation.
+    pub fn try_remove_range(&mut self, range: Range<usize>) -> StdResult<()> {
+        if range.start > range.end || range.end > self.values.len() {
+            return Err(StdErrorKind::InvalidInput.into());
+        }
+        drop(self.values.drain(range));
+        Ok(())
+    }
+
     /// Invoke the factory only within admitted storage; never grow or retry it.
     pub fn try_push_with(&mut self, make: impl FnOnce() -> T) -> StdResult<()> {
         if self.values.len() >= self.limit {
@@ -544,6 +554,24 @@ mod buffer_growth_tests {
         io::{ErrorKind as StdErrorKind, Result as StdResult},
         mem,
     };
+
+    #[test]
+    fn removing_a_range_keeps_order_and_charge_and_rejects_invalid_bounds() -> StdResult<()> {
+        let original = ByteBudget::try_new(1024)?;
+        let initial = original.used_bytes();
+        let mut rows = Buffer::try_new(&original, 5, |position| position)?;
+        let charge = original.used_bytes();
+        assert!(rows.try_remove_range(1..6).is_err());
+        let start = rows.len();
+        assert!(rows.try_remove_range(start..2).is_err());
+        assert_eq!(&*rows, &[0, 1, 2, 3, 4]);
+        rows.try_remove_range(1..4)?;
+        assert_eq!(&*rows, &[0, 4]);
+        assert_eq!(charge, original.used_bytes());
+        drop(rows);
+        assert_eq!(initial, original.used_bytes());
+        Ok(())
+    }
 
     /// Replacement refusal preserves old values and credit, then exact same-domain growth recovers.
     #[test]

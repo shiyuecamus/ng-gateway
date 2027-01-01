@@ -8,6 +8,7 @@ use ng_gateway_domain::{
     lifecycle::installation::RuntimePaths,
 };
 use ng_gateway_native::plugin_identity::resident::{ExpectedImage, NativeImageRegistry};
+use ng_gateway_runtime::execution::ProcessMemory;
 use ng_gateway_sdk::{
     ffi::abi::{NG_PLUGIN_SOUTHWARD, NG_STATUS_INVALID_BUFFER, NG_STATUS_OK},
     sdk::{SDK_BOOT_CONTRACT, SDK_BUILD_ID, SDK_VERSION},
@@ -74,7 +75,7 @@ fn source_mutation_probe_rejection_cancellation_and_registration_preserve_one_bu
             assert!(matches!(
                 NativeImageRegistry::process(
                     oversized_policy.clone(),
-                    &ng_gateway_runtime::execution::ProcessMemory::from(native_budget::original()),
+                    &ProcessMemory::from(native_budget::original()),
                     PluginRuntimeLimits {
                         worker_threads: 0,
                         ..Default::default()
@@ -85,7 +86,7 @@ fn source_mutation_probe_rejection_cancellation_and_registration_preserve_one_bu
             ));
             let images = NativeImageRegistry::process(
                 oversized_policy.clone(),
-                &ng_gateway_runtime::execution::ProcessMemory::from(native_budget::original()),
+                &ProcessMemory::from(native_budget::original()),
                 Default::default(),
                 &RuntimePaths::capture(".").expect("absolute test installation root"),
             )?;
@@ -212,7 +213,7 @@ fn source_mutation_probe_rejection_cancellation_and_registration_preserve_one_bu
             assert!(matches!(
                 NativeImageRegistry::process(
                     oversized_policy.clone(),
-                    &ng_gateway_runtime::execution::ProcessMemory::from(native_budget::original()),
+                    &ProcessMemory::from(native_budget::original()),
                     PluginRuntimeLimits {
                         max_blocking_threads: 3,
                         ..Default::default()
@@ -225,7 +226,7 @@ fn source_mutation_probe_rejection_cancellation_and_registration_preserve_one_bu
             changed.max_images = 3;
             assert!(NativeImageRegistry::process(
                 changed,
-                &ng_gateway_runtime::execution::ProcessMemory::from(native_budget::original()),
+                &ProcessMemory::from(native_budget::original()),
                 Default::default(),
                 &RuntimePaths::capture(".").expect("absolute test installation root")
             )

@@ -1,8 +1,8 @@
 //! One factory discriminates complete MMS and Ethernet acquisition lifecycles.
 
 use crate::{
-    config::config_error, connector::MmsConnector, handle::MmsHandle, model::MmsChannel, query,
-    session::MmsSession,
+    commissioning::Association, config::config_error, connector::MmsConnector, handle::MmsHandle,
+    model::MmsChannel, query, session::MmsSession,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::{
@@ -24,7 +24,10 @@ use ng_gateway_sdk::{
     control::{ControlBindingRequest, ControlContext, ControlOutcome},
     error::{DriverError, DriverResult},
     southward::{
-        commissioning,
+        commissioning::{
+            Context as CommissioningContext, Features, IsolatedTarget, ObservationScope,
+            Session as CommissioningSession,
+        },
         concurrency::CollectorConcurrencyProfile,
         model::SouthwardInitContext,
         preparation::{Context, Resources},
@@ -56,8 +59,8 @@ pub enum Handle {
 impl SouthwardHandle for Handle {
     fn prepare_observation(
         &self,
-        scope: commissioning::ObservationScope,
-    ) -> DriverResult<Arc<dyn commissioning::Session>> {
+        scope: ObservationScope,
+    ) -> DriverResult<Arc<dyn CommissioningSession>> {
         match self {
             Self::Mms(handle) => handle.prepare_observation(scope),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -264,17 +267,17 @@ impl Connector for IecConnector {
             }
         }
     }
-    fn commissioning_features() -> commissioning::Features {
-        commissioning::Features::OBSERVE
-            .with(commissioning::Features::CONNECT)
-            .with(commissioning::Features::SERVICES)
-            .with(commissioning::Features::MMS)
+    fn commissioning_features() -> Features {
+        Features::OBSERVE
+            .with(Features::CONNECT)
+            .with(Features::SERVICES)
+            .with(Features::MMS)
     }
     fn prepare_isolated(
-        target: commissioning::IsolatedTarget,
-        context: &commissioning::Context,
-    ) -> DriverResult<Arc<dyn commissioning::Session>> {
-        crate::commissioning::Association::prepare(target, context)
+        target: IsolatedTarget,
+        context: &CommissioningContext,
+    ) -> DriverResult<Arc<dyn CommissioningSession>> {
+        Association::prepare(target, context)
     }
     fn driver_capabilities() -> &'static [Definition] {
         query::DEFINITIONS

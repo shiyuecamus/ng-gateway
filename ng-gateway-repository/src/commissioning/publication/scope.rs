@@ -85,7 +85,13 @@ impl Head {
         id: i32,
         evidence: &mut Transcript,
     ) -> NGResult<()> {
-        if matches!(self.state, StoredState::Activating | StoredState::Pending) {
+        if matches!(
+            self.state,
+            StoredState::Activating
+                | StoredState::Pending
+                | StoredState::Confirming
+                | StoredState::Blocked
+        ) {
             return Err(conflict(
                 "wait for the previous activation before reviewing this channel",
             ));

@@ -60,6 +60,8 @@ use opcua_types::{
     admission::shared::SharedDecoded, constants::MAX_ARRAY_LENGTH, NodeId, StatusCode,
     WriteResponse, WriteValue,
 };
+use serde::Serialize;
+use serde_json::{json, Value as JsonValue};
 use std::{
     collections::{HashMap, HashSet},
     sync::{
@@ -79,6 +81,50 @@ struct ResolvedWrite {
 struct WriteTarget {
     reference: OpcUaNodeRef,
     node_id: NodeId,
+}
+
+/// A request position points to the immutable normalized physical binding.
+/// The namespace index belongs to this particular session, not to node identity.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WritePosition {
+    binding_index: usize,
+    namespace_index: u16,
+}
+
+impl WritePosition {
+    fn resolve(target: &WriteTarget, binding: &ControlBinding) -> DriverResult<Self> {
+        let footprint = target.reference.footprint()?;
+        let binding_index = binding.footprints.binary_search(&footprint).map_err(|_| {
+            DriverError::InvalidStateError("OPC UA node has no recorded physical binding".into())
+        })?;
+        Ok(Self {
+            binding_index,
+            namespace_index: target.node_id.namespace,
+        })
+    }
+
+    fn result(self, index: usize, code: u32) -> JsonValue {
+        json!({"index": index, "bindingIndex": self.binding_index, "namespaceIndex": self.namespace_index, "statusCode": code})
+    }
+}
+
+/// The largest correlated result, failure diagnostic and field widths are
+/// checked by the host inside the actual completion event before any send.
+fn write_completion_bound(positions: &[WritePosition]) -> JsonValue {
+    let results = positions
+        .iter()
+        .enumerate()
+        .map(|(index, position)| position.result(index, u32::MAX))
+        .collect::<Vec<_>>();
+    json!({"driverCompletion":{
+        "kind":"partialServiceAcceptance",
+        "reason":"x".repeat(192),
+        "evidence":{"requestHandle":u32::MAX,"responseHandle":u32::MAX,
+            "serviceStatus":u32::MAX,"expectedResults":positions.len(),
+            "returnedResults":u64::MAX,"results":results,
+            "nativeSubmission":"preparedNotEnqueued","nativeErrorCode":u32::MAX}
+    }})
 }
 
 /// OPC UA data-plane handle.
@@ -543,10 +589,13 @@ impl OpcUaHandle {
             })
             .unzip();
         self.validate_write_session(&session, &binding, &targets, &context)?;
-        let identities = targets
+        let positions = targets
             .iter()
-            .map(|target| (target.reference.to_string(), target.node_id.to_string()))
-            .collect::<Vec<_>>();
+            .map(|target| WritePosition::resolve(target, &context.target().binding))
+            .collect::<DriverResult<Vec<_>>>()?;
+        context
+            .validate_completion_evidence(write_completion_bound(&positions))
+            .await?;
         let request = Write::new(&session)
             .nodes_to_write(values)
             .deadline(context.deadline());
@@ -573,10 +622,18 @@ impl OpcUaHandle {
             // The consuming native submission has not run. The exact request
             // remains owned here and cannot be present in a writer queue.
             return Ok(ControlOutcome::NotSent {
-                reason: error.to_string(),
-                evidence: serde_json::json!({
+                reason: match error {
+                    DriverError::InvalidStateError(message)
+                        if message.len() <= 96
+                            && message.bytes().all(|byte| (32..=126).contains(&byte)) =>
+                    {
+                        message
+                    }
+                    _ => "OPC UA write permission unavailable before submission".into(),
+                },
+                evidence: json!({
                     "requestHandle": request_handle,
-                    "nodes": identities,
+                    "nodes": positions,
                     "nativeSubmission": "preparedNotEnqueued",
                 }),
             });
@@ -587,11 +644,11 @@ impl OpcUaHandle {
             response = prepared.send() => response,
         };
         Ok(match response {
-            Ok(response) => classify_write_response(&identities, request_handle, &response),
+            Ok(response) => classify_write_response(&positions, request_handle, &response),
             Err(error) => ControlOutcome::Indeterminate {
                 reason: "OPC UA ended without a complete correlated WriteResponse".into(),
                 evidence: Some(
-                    serde_json::json!({"requestHandle":request_handle,"nodes":identities,"nativeErrorCode":error.status().bits(),"nativeError":error.to_string(),"nativeRequestContext":error.full_context()}),
+                    json!({"requestHandle":request_handle,"nodes":positions,"nativeErrorCode":error.status().bits()}),
                 ),
             },
         })
@@ -753,46 +810,51 @@ impl SouthwardHandle for OpcUaHandle {
 
 /// Operation results preserve ordering and cardinality from the exact Write request.
 fn classify_write_response(
-    identities: &[(String, String)],
+    positions: &[WritePosition],
     request_handle: u32,
     response: &WriteResponse,
 ) -> ControlOutcome {
+    // A peer returning more statuses than requested cannot expand the audit.
+    // Record its actual count and only positions for which a request exists.
     let results = response.results.as_ref().map(|statuses| {
-        statuses
+        positions
             .iter()
+            .zip(statuses)
             .enumerate()
-            .map(|(index, status)| {
-                serde_json::json!({
-                    "index": index, "nodeId": identities.get(index).map(|item| &item.0),
-                    "wireNodeId": identities.get(index).map(|item| &item.1),
-                    "statusCode": status.bits(), "status": status.to_string(),
-                })
-            })
+            .map(|(index, (position, status))| position.result(index, status.bits()))
             .collect::<Vec<_>>()
     });
-    let evidence = serde_json::json!({"requestHandle":request_handle,"responseHandle":response.response_header.request_handle,
-        "serviceStatus":response.response_header.service_result.bits(),"expectedResults":identities.len(),"results":results});
-    let unresolved = |reason: &str| ControlOutcome::Indeterminate {
+    let evidence = json!({"requestHandle":request_handle,"responseHandle":response.response_header.request_handle,
+        "serviceStatus":response.response_header.service_result.bits(),"expectedResults":positions.len(),
+        "returnedResults":response.results.as_ref().map(Vec::len),"results":results});
+    let unresolved = |evidence: JsonValue, reason: &str| ControlOutcome::Indeterminate {
         reason: reason.into(),
-        evidence: Some(evidence.clone()),
+        evidence: Some(evidence),
     };
     if response.response_header.request_handle != request_handle
         || !response.response_header.service_result.is_good()
     {
         return unresolved(
+            evidence,
             "OPC UA WriteResponse header does not establish a matching successful service response",
         );
     }
     let Some(statuses) = response.results.as_ref() else {
-        return unresolved("OPC UA WriteResponse omitted per-node results");
+        return unresolved(evidence, "OPC UA WriteResponse omitted per-node results");
     };
-    if identities.is_empty() || statuses.len() != identities.len() {
-        return unresolved("OPC UA WriteResponse result count differs from the request");
+    if positions.is_empty() || statuses.len() != positions.len() {
+        return unresolved(
+            evidence,
+            "OPC UA WriteResponse result count differs from the request",
+        );
     }
     let good = statuses.iter().filter(|status| status.is_good()).count();
     let bad = statuses.iter().filter(|status| status.is_bad()).count();
     if good + bad != statuses.len() {
-        return unresolved("OPC UA returned an uncertain or reserved per-node status");
+        return unresolved(
+            evidence,
+            "OPC UA returned an uncertain or reserved per-node status",
+        );
     }
     if good == statuses.len() {
         ControlOutcome::ServiceAccepted {
@@ -809,6 +871,7 @@ fn classify_write_response(
 mod write_result_tests {
     use super::*;
     use opcua_types::{ResponseHeader, StatusCode};
+    use std::error::Error as StdError;
 
     fn response(handle: u32, results: Option<Vec<StatusCode>>) -> WriteResponse {
         WriteResponse {
@@ -821,11 +884,67 @@ mod write_result_tests {
             diagnostic_infos: None,
         }
     }
-    fn identities() -> Vec<(String, String)> {
-        vec![
-            ("nsu=urn:device;s=a".into(), "ns=2;s=a".into()),
-            ("nsu=urn:device;s=b".into(), "ns=2;s=b".into()),
+    fn identities() -> [WritePosition; 2] {
+        [
+            WritePosition {
+                binding_index: 1,
+                namespace_index: 3,
+            },
+            WritePosition {
+                binding_index: 0,
+                namespace_index: 2,
+            },
         ]
+    }
+
+    #[test]
+    fn long_identifiers_are_retained_once_and_the_original_order_is_recoverable(
+    ) -> Result<(), Box<dyn StdError>> {
+        let targets = (0..20)
+            .rev()
+            .map(|i| {
+                let id = format!("{i:02}{}", "x".repeat(355));
+                Ok(WriteTarget {
+                    reference: format!("nsu=urn:line;s={id}").parse()?,
+                    node_id: NodeId::new(2, id),
+                })
+            })
+            .collect::<DriverResult<Vec<_>>>()?;
+        let binding = ControlBinding {
+            authority_id: "00000000-0000-4000-8000-000000000001".parse()?,
+            footprints: targets
+                .iter()
+                .map(|target| target.reference.footprint())
+                .collect::<DriverResult<_>>()?,
+            requires_termination: false,
+            requires_release: false,
+        }
+        .normalize(64, 16_384)?;
+        let positions = targets
+            .iter()
+            .map(|target| WritePosition::resolve(target, &binding))
+            .collect::<DriverResult<Vec<_>>>()?;
+        let proof = write_completion_bound(&positions);
+        let bound = serde_json::to_vec(&proof)?.len();
+        assert!(bound < 16_384);
+        for statuses in [
+            vec![StatusCode::Good; 20],
+            vec![StatusCode::BadNotWritable; 20],
+            vec![StatusCode::Uncertain; 20],
+            vec![StatusCode::Good; 21],
+            vec![StatusCode::Good; 19],
+        ] {
+            let outcome = classify_write_response(&positions, 1, &response(1, Some(statuses)));
+            assert!(serde_json::to_vec(&json!({"driverCompletion":outcome}))?.len() <= bound);
+        }
+        for (i, position) in positions.iter().enumerate() {
+            assert_eq!(position.binding_index, 19 - i);
+            assert_eq!(
+                binding.footprints[position.binding_index],
+                targets[i].reference.footprint()?
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -869,8 +988,9 @@ mod write_result_tests {
         let ControlOutcome::PartialServiceAcceptance { evidence } = outcome else {
             panic!("mixed confirmed results must remain partial");
         };
-        assert_eq!(evidence["results"][0]["nodeId"], ids[0].0);
-        assert_eq!(evidence["results"][1]["wireNodeId"], ids[1].1);
+        assert_eq!(evidence["results"][0]["bindingIndex"], 1);
+        assert_eq!(evidence["results"][1]["bindingIndex"], 0);
+        assert_eq!(evidence["results"][1]["namespaceIndex"], 2);
         assert_eq!(
             evidence["results"][1]["statusCode"],
             StatusCode::BadNotWritable.bits()

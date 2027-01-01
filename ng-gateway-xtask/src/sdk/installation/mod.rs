@@ -37,7 +37,6 @@ pub(super) struct Installation<'a> {
     endpoint: &'a Peer,
     host: &'a Program,
     modbus: &'a Program,
-    validator: &'a Program,
     modules: [PathBuf; 2],
     hashes: [String; 2],
     next: Cell<u32>,
@@ -50,17 +49,16 @@ impl<'a> Installation<'a> {
         endpoint: &'a Peer,
         host: &'a Program,
         modbus: &'a Program,
-        validator: &'a Program,
         products: [&Product; 2],
         run: &RunContext,
     ) -> AnyhowResult<Self> {
         fs::create_dir(work)?;
-        for program in [host, modbus, validator] {
+        for program in [host, modbus] {
             program.recheck()?;
         }
         let selected = endpoint.select_port(work, run)?;
-        let config=format!("[general]\nruntime_dir = {}\n[general.engineering]\nvalidator_path = {}\n[web]\nhost = \"127.0.0.1\"\nport = {selected}\n[web.ui]\nenabled = false\n",
-            serde_json::to_string(work)?,serde_json::to_string(&validator.path)?);
+        let config=format!("[general]\nruntime_dir = {}\n[web]\nhost = \"127.0.0.1\"\nport = {selected}\n[web.ui]\nenabled = false\n",
+            serde_json::to_string(work)?);
         File::create_new(work.join("gateway.toml"))?.write_all(config.as_bytes())?;
         let modules = ["southward", "northward"].map(|name| {
             work.join(format!(
@@ -88,7 +86,6 @@ impl<'a> Installation<'a> {
             endpoint,
             host,
             modbus,
-            validator,
             modules,
             hashes,
             next: Cell::new(0),
@@ -97,7 +94,6 @@ impl<'a> Installation<'a> {
 
     fn gateway(&self, init: bool) -> AnyhowResult<CommandSpec> {
         self.host.recheck()?;
-        self.validator.recheck()?;
         let mut spec = CommandSpec::new(
             &self.host.path,
             &self.work,

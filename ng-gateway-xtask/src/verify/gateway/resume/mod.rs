@@ -350,7 +350,7 @@ fn held(root: &Path, original: &Path, fresh: &Path, scope: &RunContext) -> Anyho
             .context("No retained toolchain")?,
     )?;
     let cohort = Cohort::retained(root, &held.join("assembly"), &matrix, &report["assembly"])?;
-    let fixed = Physical::open(root, &input, scope, &runtime.modbus, &runtime.validator)?;
+    let fixed = Physical::open(root, &input, scope, &runtime.modbus)?;
     let controller = Experiment {
         physical: &fixed,
         peer: &original.peer,

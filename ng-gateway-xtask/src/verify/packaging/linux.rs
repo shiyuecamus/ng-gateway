@@ -1,5 +1,9 @@
 //! Linux distribution managers and a locally exported OCI image on the selected architecture.
-use super::{filenames, payload::Payload, Artifact, GatewayVersion, Package};
+use super::{
+    filenames,
+    payload::{self, Payload},
+    Artifact, GatewayVersion, Package,
+};
 use crate::{
     build_artifacts::is_sha256,
     package::native::Target,
@@ -7,9 +11,10 @@ use crate::{
     verify::{
         abi::digest,
         docker::{Engine, Guest, LoadedImage},
-        evidence::{decode, valid_hash},
-        execution::{self, RunContext},
-        terminal::TerminalState,
+        evidence::{bounded_bytes, decode, valid_hash},
+        execution::{self, ProcessOutcome, RunContext},
+        schema_probe::LINUX_PAIR,
+        terminal::{ExitPolicy, TerminalState},
     },
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
@@ -270,11 +275,195 @@ fn boot(
         );
         let db = database(guest, directory)?;
         Ok(
-            json!({"role":role,"index_sha256":html,"ready":200,"exit_code":outcome.facts.exit_code,"database":db,
+            json!({"role":role,"container":guest.id,"index_sha256":html,"ready":200,"exit_code":outcome.facts.exit_code,"database":db,
             "configuration_sha256":guest_digest(guest,"/tmp/qualification.toml")?,
             "log_sha256":outcome.log.context("Missing service output")?.sha256}),
         )
     })
+}
+
+/// The package must pass inside its disconnected container too. The ordinary
+/// health endpoint deliberately stays ready on an engineering-only failure.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct GuestWorker {
+    pub(super) container: String,
+    before_sha256: String,
+    after_sha256: String,
+    accepted: Assessment,
+    rejected: Assessment,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Assessment {
+    input_sha256: String,
+    process: ProcessOutcome,
+}
+
+impl GuestWorker {
+    fn executable(kind: Artifact) -> &'static str {
+        if kind == Artifact::Runtime {
+            "/app/ng-gateway-bin"
+        } else {
+            "/opt/ng-gateway/bin/ng-gateway-bin"
+        }
+    }
+
+    /// The independently selected package policy mirrors the configured host
+    /// ceilings. A timed-out Docker client must not leave an unbounded worker.
+    fn arguments<'a>(id: &'a str, kind: Artifact, length: &'a str) -> [&'a str; 23] {
+        [
+            "exec",
+            "--interactive",
+            id,
+            "/usr/bin/env",
+            "-i",
+            "/usr/bin/timeout",
+            "--kill-after=2s",
+            "8s",
+            "/usr/bin/prlimit",
+            "--as=268435456:268435456",
+            "--cpu=9:9",
+            "--core=0:0",
+            "--fsize=0:0",
+            "--nofile=64:64",
+            "--nproc=1:1",
+            "--",
+            Self::executable(kind),
+            "--iec-xsd-v1",
+            LINUX_PAIR.profile,
+            length,
+            "16777216",
+            "134217728",
+            "16384",
+        ]
+    }
+
+    fn capture(
+        guest: &Guest<'_>,
+        work: &Path,
+        kind: Artifact,
+        expected_host: &str,
+        config: &DocumentMut,
+    ) -> AnyhowResult<Self> {
+        let policy = config
+            .get("general")
+            .and_then(|value| value.get("engineering"))
+            .context("Missing installed IEC policy")?;
+        let limit = |key: &str| policy.get(key).and_then(Item::as_integer);
+        ensure!(
+            policy.get("prlimit_path").and_then(Item::as_str) == Some("/usr/bin/prlimit")
+                && limit("validator_address_space_bytes") == Some(268435456)
+                && limit("validator_timeout_ms") == Some(8000)
+                && limit("max_input_bytes") == Some(16777216)
+                && limit("validator_heap_bytes") == Some(134217728)
+                && limit("max_diagnostic_bytes") == Some(16384),
+            "Installed IEC resource policy differs from the package probe"
+        );
+        let binary = Self::executable(kind);
+        let identity = || -> AnyhowResult<String> {
+            ensure!(
+                guest.exec(&["readlink", "-e", binary], 10)? == binary,
+                "Redirected installed IEC program"
+            );
+            let hash = guest_digest(guest, binary)?;
+            ensure!(
+                hash == expected_host,
+                "Installed IEC program differs from the payload"
+            );
+            Ok(hash)
+        };
+        let assess = |stem: &str, xml: &str| -> AnyhowResult<Assessment> {
+            let (mut spec, _) = guest.engine.command(15)?;
+            spec.limit_output(16_384)?;
+            spec.command()
+                .args(Self::arguments(guest.id, kind, &xml.len().to_string()));
+            let path = work.join(stem);
+            let process = spec.run(guest.run, &path, xml.as_bytes())?;
+            let (_, diagnostics) = process.original_logs(&path)?;
+            let detail = String::from_utf8(bounded_bytes(&diagnostics.path, 16_384)?)?;
+            ensure!(
+                detail
+                    == if xml == LINUX_PAIR.invalid {
+                        LINUX_PAIR.rejection
+                    } else {
+                        ""
+                    },
+                "Invalid installed IEC diagnostics"
+            );
+            Ok(Assessment {
+                input_sha256: hex::encode(Sha256::digest(xml)),
+                process,
+            })
+        };
+        let probe = Self {
+            container: guest.id.to_owned(),
+            before_sha256: identity()?,
+            accepted: assess("iec-accepted", LINUX_PAIR.valid)?,
+            rejected: assess("iec-rejected", LINUX_PAIR.invalid)?,
+            after_sha256: identity()?,
+        };
+        probe.verify(kind, expected_host)?;
+        Ok(probe)
+    }
+
+    /// Replay the original exit, marker and exact rule at the tested location.
+    pub(super) fn verify(&self, kind: Artifact, expected_host: &str) -> AnyhowResult<()> {
+        let first = &self.accepted.process;
+        let last = &self.rejected.process;
+        ensure!(
+            kind != Artifact::Homebrew
+                && is_sha256(&self.container)
+                && is_sha256(expected_host)
+                && self.before_sha256 == expected_host
+                && self.after_sha256 == expected_host
+                && first.monotonic_ns.end <= last.monotonic_ns.start
+                && first.cwd == last.cwd
+                && first.argv.get(..3) == last.argv.get(..3),
+            "Unbound installed IEC process pair"
+        );
+        for (assessment, stem, xml, marker) in [
+            (&self.accepted, "iec-accepted", LINUX_PAIR.valid, b"V"),
+            (&self.rejected, "iec-rejected", LINUX_PAIR.invalid, b"R"),
+        ] {
+            let process = &assessment.process;
+            let [docker, flag, endpoint, args @ ..] = process.argv.as_slice() else {
+                anyhow::bail!("Missing installed IEC command")
+            };
+            ensure!(
+                Path::new(docker).is_absolute()
+                    && Path::new(docker)
+                        .file_name()
+                        .is_some_and(|name| name == "docker")
+                    && flag == "--host"
+                    && endpoint.starts_with("unix:///")
+                    && args == Self::arguments(&self.container, kind, &xml.len().to_string())
+                    && assessment.input_sha256 == hex::encode(Sha256::digest(xml)),
+                "Changed IEC sample, limits, host or container"
+            );
+            if marker == b"V" {
+                process.confirmed_exit(Path::new(stem), ExitPolicy::Command)?;
+            } else {
+                process.confirmed_refusal(Path::new(stem), 3)?;
+            }
+            let stdout = process.log.as_ref().context("Missing IEC verdict")?;
+            let stderr = process.stderr.as_ref().context("Missing IEC diagnostics")?;
+            let expected = if marker == b"V" {
+                ""
+            } else {
+                LINUX_PAIR.rejection
+            };
+            ensure!(
+                stdout.bytes == 1
+                    && stdout.sha256 == hex::encode(Sha256::digest(marker))
+                    && stderr.bytes == expected.len() as u64
+                    && stderr.sha256 == hex::encode(Sha256::digest(expected)),
+                "Invalid IEC verdict or diagnostics"
+            );
+        }
+        Ok(())
+    }
 }
 
 fn application(
@@ -285,11 +474,12 @@ fn application(
     index: &str,
 ) -> AnyhowResult<Value> {
     let runtime = kind == Artifact::Runtime;
-    let (directory, binary) = if runtime {
-        ("/app", "/app/ng-gateway-bin")
+    let directory = if runtime {
+        "/app"
     } else {
-        ("/var/lib/ng-gateway", "/opt/ng-gateway/bin/ng-gateway-bin")
+        "/var/lib/ng-gateway"
     };
+    let binary = GuestWorker::executable(kind);
     let binary_version = guest.exec(&[binary, "--version"], 15)?;
     let mut config = fs::read_to_string(base.join("gateway.toml"))?.parse::<DocumentMut>()?;
     ensure!(
@@ -302,6 +492,12 @@ fn application(
     config["web"]["port"] = value(18189);
     config["web"]["tls"] = Item::Table(Table::new());
     config["web"]["tls"]["mode"] = value("disabled");
+    let selected = base.join(if runtime {
+        "ng-gateway-bin"
+    } else {
+        payload::BOOT
+    });
+    let worker = GuestWorker::capture(guest, work, kind, &digest(&selected)?, &config)?;
     let private = work.join("qualification.toml");
     File::create_new(&private)?.write_all(config.to_string().as_bytes())?;
     guest.write(&private, "/tmp/qualification.toml")?;
@@ -330,7 +526,9 @@ fn application(
         );
         sessions.push(result);
     }
-    Ok(json!({"sessions":sessions,"binary_version":binary_version.trim_end()}))
+    Ok(
+        json!({"sessions":sessions,"binary_version":binary_version.trim_end(),"guest_worker":worker}),
+    )
 }
 
 fn inspect_meta(guest: &Guest<'_>, kind: Artifact) -> AnyhowResult<(String, String)> {
@@ -447,7 +645,7 @@ impl Linux<'_> {
                     kind,
                     target,
                     tree,
-                    &dir.join("validator"),
+                    &dir.join("schema-probe"),
                     guest.run,
                 )?;
                 let actual = "/var/lib/ng-gateway/config/gateway.toml";
@@ -690,7 +888,7 @@ impl Linux<'_> {
                 let checked=UiArtifactStore::new(actual.join("ui"),UiBuildLimits::from_environment()?)?
                     .current()?.context("No runtime UI")?;
                 ensure!(checked.id.to_string()==tree,"Runtime OCI used a different UI");
-                let payload=Payload::inspect(root,&actual,Artifact::Runtime,self.target,tree,&work.join("runtime-validator"),run)?;
+                let payload=Payload::inspect(root,&actual,Artifact::Runtime,self.target,tree,&work.join("runtime-schema-probe"),run)?;
                 let startup=application(guest,work,&actual,Artifact::Runtime,index)?;
                 payload.unchanged(&actual,Artifact::Runtime)?;
                 Ok(Package{format:Artifact::Runtime,filename,sha256,bytes:path.metadata()?.len(),payload,

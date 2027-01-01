@@ -884,7 +884,7 @@ mod builtin_sync_tests {
         ControlAuthorityRepository::verify(
             &setup_tx,
             authority,
-            1,
+            1_i64.try_into()?,
             verification(),
             &limits,
             &receiving,
@@ -894,8 +894,8 @@ mod builtin_sync_tests {
             &setup_tx,
             ControlRouteProposal {
                 authority_id: authority,
-                channel_id: 1,
-                device_id: 7,
+                channel_id: 1.try_into()?,
+                device_id: 7.try_into()?,
                 expected_revision: None,
                 route_snapshot: serde_json::json!({"fixture":true}),
             },
@@ -907,8 +907,8 @@ mod builtin_sync_tests {
         .await?;
         let before = ControlAuthorityRepository::verify_route(
             &setup_tx,
-            7,
-            1,
+            7.try_into()?,
+            1_i64.try_into()?,
             verification(),
             &limits,
             &receiving,
@@ -919,7 +919,7 @@ mod builtin_sync_tests {
         updated.checksum = "b".repeat(64);
         SqliteRepository::sync_records(&database, vec![updated], vec![], &limits, &receiving)
             .await?;
-        let after = ControlAuthorityRepository::read_route(&database, 7, &receiving)
+        let after = ControlAuthorityRepository::read_route(&database, 7.try_into()?, &receiving)
             .await?
             .ok_or("missing route")?;
         assert_eq!(after.state, ControlVerificationState::Unverified);

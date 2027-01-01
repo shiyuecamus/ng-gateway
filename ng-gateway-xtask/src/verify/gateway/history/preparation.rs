@@ -341,6 +341,7 @@ impl Archive<'_> {
             observation["image_allocations"] = json!(true);
             observation["persistent_plan"] = json!(true);
         }
+        super::historical_schema_identity(recipe, &planned)?;
         let input = &planned["channels"][0];
         ensure!(
             Role::deserialize(&planned["role"])? == role
@@ -349,7 +350,6 @@ impl Archive<'_> {
                 && planned["host"] == manifest["host"]
                 && planned["image"] == manifest["driver"]
                 && planned["peer"] == recipe["peer"]
-                && planned["validator"] == recipe["validator"]
                 && planned["preparation"] == observation
                 && planned["align_peer_start"] == true
                 && planned["channels"].as_array().is_some_and(|v| v.len() == 1)
@@ -437,8 +437,7 @@ impl Archive<'_> {
             );
         }
         self.file(&schedule["workbook"])?;
-        self.executable(&schedule["peer"], "modbus_peer")?;
-        self.executable(&schedule["validator"], "validator")?;
+        self.preparation_peer(&schedule["peer"])?;
         let mut manifests = BTreeMap::new();
         let mut products = BTreeSet::new();
         for role in [Role::Baseline, Role::Candidate] {

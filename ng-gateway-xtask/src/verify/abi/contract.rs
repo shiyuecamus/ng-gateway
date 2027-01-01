@@ -1,4 +1,4 @@
-//! Independent LP64 declarations with the original public parent and reviewed v4 changes.
+//! Independent LP64 declarations with the original public parent and reviewed v5 changes.
 use super::Layout;
 use crate::{
     build_artifacts::{is_git_commit, is_sha256},
@@ -16,12 +16,11 @@ use std::{
 };
 
 const APPROVED: &[u8] =
-    include_bytes!("../../../verification/architecture/native-abi-v4-lp64.json");
+    include_bytes!("../../../verification/architecture/native-abi-v5-lp64.json");
 const PUBLIC_BASIS: &[u8] =
-    include_bytes!("../../../verification/architecture/native-abi-v3-lp64.json");
+    include_bytes!("../../../verification/architecture/native-abi-v4-lp64.json");
 
-/// The v4 contract predates public distribution. Only its unchanged basis has
-/// archive provenance. The declared changes are not inferred from a candidate.
+/// Immutable release provenance is separate from the target-specific layout review.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Revision {
@@ -101,7 +100,7 @@ pub(super) struct Contract {
     pub(super) status: BTreeMap<String, u32>,
 }
 
-/// C identifiers include one C++ keyword escape in the public v4 header.
+/// C identifiers include one C++ keyword escape in the public v5 header.
 pub(super) fn c_name<'a>(owner: &str, field: &'a str) -> &'a str {
     match (owner, field) {
         ("NgNsdOriginalIdentity", "namespace") => "namespace_",
@@ -147,10 +146,19 @@ impl Contract {
         ensure!(
             data.format == 2
                 && data.model == "LP64"
-                && data.abi_major == 4
+                && data.abi_major == 5
                 && Version::parse(&data.origin.sdk).is_ok()
                 && data.origin.basis_sha256 == hex::encode(Sha256::digest(PUBLIC_BASIS))
-                && base["origin"] == decode::<Value>(APPROVED)?["origin"]["basis"]
+                && base["abi_major"] == 4
+                && base["origin"]["sdk"] == source.version
+                && source.version == "0.6.0"
+                && source.archive_sha256
+                    == "51e3d28f35453525a804df59283f83392613065520c706d7b4f2f92aebd0124a"
+                && source.commit == "7f6fbf07baf7d178a6e5c6b302a084dc9c67d3f5"
+                && source.header_sha256
+                    == "8716be70f382a9a08ce3fac9c3a5b6a253b644f2635428e0d56e2a310f07019e"
+                && source.rust_sha256
+                    == "98adb7cb04d110258548a4579605d02a51c0b57cde3f9c2c7b2e7900f5a29eed"
                 && !data.origin.delta.is_empty()
                 && data
                     .origin

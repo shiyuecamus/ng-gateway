@@ -54,6 +54,8 @@ pub(super) fn configuration_state(state: ConfigurationState) -> ConfigurationSta
     match state {
         ConfigurationState::Pending => ConfigurationStateView::Pending,
         ConfigurationState::Activating => ConfigurationStateView::Activating,
+        ConfigurationState::Confirming => ConfigurationStateView::Confirming,
+        ConfigurationState::Blocked => ConfigurationStateView::Blocked,
         ConfigurationState::Active => ConfigurationStateView::Active,
         ConfigurationState::Disabled => ConfigurationStateView::Disabled,
         ConfigurationState::Failed => ConfigurationStateView::Failed,

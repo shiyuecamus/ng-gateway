@@ -3,6 +3,8 @@
 use super::connection::DecimalU64;
 use chrono::{DateTime, Utc};
 use ng_gateway_models::{
+    generation::{ConfigEpoch, SessionEpoch},
+    key::SnapshotScope,
     sample::{
         time::{DataTimestamp, ProtocolTimestamp, SourceTimeStatus},
         Freshness, PointSample, QualityValidity, RawQuality, SampleUpdateKind, SampleValue,
@@ -11,6 +13,7 @@ use ng_gateway_models::{
     value::data_type::DataType,
 };
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 /// Change the selected devices on an authenticated monitor connection.
 #[derive(Deserialize)]
@@ -25,6 +28,8 @@ pub enum MonitorRequest {
         channel_id: Option<i32>,
         /// Devices requested by the authenticated caller.
         device_ids: Vec<i32>,
+        /// A topology-stable selection, evaluated by the server before observation.
+        selection: MonitorSelection,
     },
     /// Clear the current selection.
     Unsubscribe {
@@ -45,89 +50,170 @@ pub struct MonitorDeviceView<'a> {
     pub device_name: &'a str,
 }
 
-/// The published groups of device attributes.
-#[derive(Serialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
-pub struct MonitorAttributes<Points> {
-    /// Device-owned client attributes.
-    pub client: Points,
-    /// Shared attributes.
-    pub shared: Points,
-    /// Server-owned attributes.
-    pub server: Points,
+/// A page uses the configured point order, independent of live values.
+#[derive(Deserialize, Serialize, Debug, Clone)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MonitorSelection {
+    /// Observe every point in the device.
+    All,
+    /// A filtered window over the stable device directory.
+    Page {
+        offset: u32,
+        limit: u16,
+        query: String,
+        scope: Option<MonitorScope>,
+    },
+    /// Select persistent point identities. Unknown or duplicate points fail closed.
+    Points { point_ids: Vec<i32> },
 }
 
-/// Removed attribute point keys grouped by attribute scope inside one delta frame.
-#[derive(Serialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
-pub struct MonitorRemovedAttributes<'a> {
-    /// Removed client attribute point keys.
-    pub client: &'a [&'a str],
-    /// Removed shared attribute point keys.
-    pub shared: &'a [&'a str],
-    /// Removed server attribute point keys.
-    pub server: &'a [&'a str],
+/// Stable wire namespaces.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum MonitorScope {
+    Telemetry,
+    Client,
+    Shared,
+    Server,
 }
 
-/// Typed monitor messages while their original point backing remains live.
+impl From<SnapshotScope> for MonitorScope {
+    fn from(value: SnapshotScope) -> Self {
+        match value {
+            SnapshotScope::Telemetry => Self::Telemetry,
+            SnapshotScope::ClientAttribute => Self::Client,
+            SnapshotScope::SharedAttribute => Self::Shared,
+            SnapshotScope::ServerAttribute => Self::Server,
+        }
+    }
+}
+impl From<MonitorScope> for SnapshotScope {
+    fn from(value: MonitorScope) -> Self {
+        match value {
+            MonitorScope::Telemetry => Self::Telemetry,
+            MonitorScope::Client => Self::ClientAttribute,
+            MonitorScope::Shared => Self::SharedAttribute,
+            MonitorScope::Server => Self::ServerAttribute,
+        }
+    }
+}
+
+/// The server resolves and authorizes each device before accepting the selection.
+#[derive(Serialize, Debug, Clone, Copy)]
+#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
+pub struct MonitorWindow {
+    pub device_id: i32,
+    pub channel_id: i32,
+    pub activation_generation: DecimalU64,
+    /// Configured matches before taking the page.
+    pub matched: u32,
+    /// Bound slots, including those still waiting for their first observation.
+    pub selected: u32,
+}
+
+/// One frozen version is used for the entire transfer, including a full fallback.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TransferKind {
+    Snapshot,
+    Delta { base_version: DecimalU64 },
+}
+
+/// Every upsert and removal counts towards its own namespace.
+#[derive(Serialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
+pub struct MonitorCounts {
+    pub telemetry: u32,
+    pub client: u32,
+    pub shared: u32,
+    pub server: u32,
+}
+
+/// Stable transfer context. Sequence and fragment number are independent.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
-#[serde(tag = "type", rename_all = "camelCase")]
-pub enum MonitorResponse<'a, Points> {
-    /// Acknowledge the authorized selection in identifier order.
+pub struct FragmentHeader<'a> {
+    pub request_id: &'a str,
+    #[cfg_attr(test, schemars(with = "String"))]
+    pub subscription_id: Uuid,
+    #[cfg_attr(test, schemars(with = "String"))]
+    pub transfer_id: Uuid,
+    pub part: u32,
+    /// Number of accepted entries preceding this fragment.
+    pub offset: u32,
+    pub transfer: TransferKind,
+    pub activation_generation: DecimalU64,
+    pub version: DecimalU64,
+    pub meta: MonitorDeviceView<'a>,
+    pub totals: MonitorCounts,
+    #[cfg_attr(test, schemars(with = "Option<String>"))]
+    pub last_update: Option<DateTime<Utc>>,
+}
+
+/// Stable relative slot order permits continuation without revisiting a prefix.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum MonitorChange<'a> {
+    Upsert {
+        slot: u32,
+        scope: MonitorScope,
+        sample: &'a MonitorSample<'a>,
+    },
+    Remove {
+        slot: u32,
+        scope: MonitorScope,
+        point_id: i32,
+        point_key: &'a str,
+    },
+}
+
+/// Equal-length tags make the exact final byte count independent of the next sample.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum FragmentBoundary {
+    More,
+    Last,
+}
+
+/// A coverage gap withdraws only this device until its next complete snapshot. Other failures require a new selection.
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum MonitorFailure {
+    CoverageGap,
+    ItemTooLarge,
+    TransferLimit,
+    TransferExpired,
+}
+
+/// The published monitor contract. No whole-device side channel exists.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MonitorResponse<'a> {
+    DeviceError {
+        request_id: &'a str,
+        #[cfg_attr(test, schemars(with = "String"))]
+        subscription_id: Uuid,
+        device_id: i32,
+        activation_generation: DecimalU64,
+        code: MonitorFailure,
+    },
     Subscribed {
-        /// Request identity of the accepted selection.
         request_id: &'a str,
-        /// Device identities authorized for this connection.
-        device_ids: &'a [i32],
+        #[cfg_attr(test, schemars(with = "String"))]
+        subscription_id: Uuid,
+        devices: &'a [MonitorWindow],
     },
-    /// Publish one complete device state at `(activation_generation, version)`.
-    Snapshot {
-        /// Selection identity owning this snapshot.
-        request_id: &'a str,
-        /// Monotonic channel activation generation owning this topology.
-        #[cfg_attr(test, schemars(schema_with = "super::schema::count_schema"))]
-        activation_generation: DecimalU64,
-        /// Monotonic device state version represented by this snapshot.
-        #[cfg_attr(test, schemars(schema_with = "super::schema::count_schema"))]
-        version: DecimalU64,
-        /// Current device metadata.
-        meta: MonitorDeviceView<'a>,
-        /// Current telemetry keyed by its stable point key.
-        telemetry: Points,
-        /// Current attribute maps for all three scopes.
-        attributes: MonitorAttributes<Points>,
-        /// Last gateway update, absent for an empty baseline.
-        #[cfg_attr(test, schemars(with = "Option<String>"))]
-        last_update: Option<DateTime<Utc>>,
-    },
-    /// Publish an exact multi-version delta from `base_version` to `version` within the same
-    /// `activation_generation`.
-    Delta {
-        /// Selection identity owning this delta.
-        request_id: &'a str,
-        /// Monotonic channel activation generation matching the client's accepted baseline.
-        #[cfg_attr(test, schemars(schema_with = "super::schema::count_schema"))]
-        activation_generation: DecimalU64,
-        /// Last client-acknowledged version from which this delta applies cleanly.
-        #[cfg_attr(test, schemars(schema_with = "super::schema::count_schema"))]
-        base_version: DecimalU64,
-        /// Resulting device state version after applying this delta atomically.
-        #[cfg_attr(test, schemars(schema_with = "super::schema::count_schema"))]
-        version: DecimalU64,
-        /// Current device metadata.
-        meta: MonitorDeviceView<'a>,
-        /// Telemetry points created or updated strictly after `base_version`.
-        telemetry_upserts: Points,
-        /// Attribute points created or updated strictly after `base_version`.
-        attributes_upserts: MonitorAttributes<Points>,
-        /// Telemetry keys removed within the same activation generation.
-        removed_telemetry: &'a [&'a str],
-        /// Attribute keys removed within the same activation generation.
-        removed_attributes: MonitorRemovedAttributes<'a>,
-        /// Last gateway update timestamp for this delta.
-        #[cfg_attr(test, schemars(with = "Option<String>"))]
-        last_update: Option<DateTime<Utc>>,
+    Fragment {
+        header: FragmentHeader<'a>,
+        changes: &'a [MonitorChange<'a>],
+        boundary: FragmentBoundary,
     },
 }
 
@@ -176,8 +262,8 @@ impl<'a> TryFrom<&'a PointSample> for MonitorSample<'a> {
             data_time: sample.data_time(),
             origin: SampleOriginView {
                 source_id: sample.origin.source_id.as_deref(),
-                config_epoch: sample.origin.config_epoch.map(DecimalU64),
-                session_epoch: sample.origin.session_epoch.map(DecimalU64),
+                config_epoch: sample.origin.config_epoch,
+                session_epoch: sample.origin.session_epoch,
                 source_epoch: sample.origin.source_epoch.map(DecimalU64),
             },
             update_kind: sample.update_kind,
@@ -243,20 +329,22 @@ impl<'a> From<&'a TimeQuality> for TimeQualityView<'a> {
 #[derive(Serialize)]
 struct SampleOriginView<'a> {
     source_id: Option<&'a str>,
-    config_epoch: Option<DecimalU64>,
-    session_epoch: Option<DecimalU64>,
+    config_epoch: Option<ConfigEpoch>,
+    session_epoch: Option<SessionEpoch>,
     source_epoch: Option<DecimalU64>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        DecimalU64, MonitorAttributes, MonitorDeviceView, MonitorRemovedAttributes, MonitorRequest,
-        MonitorResponse, MonitorSample,
+        DecimalU64, FragmentBoundary, FragmentHeader, MonitorChange, MonitorCounts,
+        MonitorDeviceView, MonitorRequest, MonitorResponse, MonitorSample, MonitorScope,
+        MonitorSelection, MonitorWindow, TransferKind, Uuid,
     };
-    use crate::management::schema;
+    use crate::management::{connection::StreamRequest, schema};
     use chrono::DateTime;
     use ng_gateway_models::{
+        generation::{ConfigEpoch, SessionEpoch},
         sample::{PointSample, QualityValidity, RawQuality, SampleOrigin, TimeQuality},
         value::{data_type::DataType, NGValue},
     };
@@ -458,7 +546,10 @@ mod tests {
                         ("source_epoch", epoch),
                     ]),
                 ),
-                ("update_kind", names(&["observation", "freshness"])),
+                (
+                    "update_kind",
+                    names(&["observation", "freshness", "sourceGap"]),
+                ),
             ];
             let required = fields.iter().map(|(name, _)| *name).collect::<Vec<_>>();
             let properties = fields.into_iter().collect::<BTreeMap<_, _>>();
@@ -472,10 +563,10 @@ mod tests {
     #[test]
     fn selection_uses_named_fields() -> Result<(), JsonError> {
         let request = serde_json::from_value::<MonitorRequest>(json!({
-            "type": "subscribe", "request_id": "selection", "device_ids": [7, 9]
+            "type": "subscribe", "request_id": "selection", "device_ids": [7, 9],"selection":{"kind":"all"}
         }))?;
         assert!(matches!(request, MonitorRequest::Subscribe {
-            request_id, channel_id: None, device_ids
+            request_id, channel_id: None, device_ids,selection:MonitorSelection::All
         } if request_id == "selection" && device_ids == [7, 9]));
         for invalid in [
             json!({"type": "subscribe", "requestId": "legacy", "deviceIds": [7]}),
@@ -494,16 +585,22 @@ mod tests {
         let mut sample =
             PointSample::observed(9, Arc::from("clock"), NGValue::Timestamp(i64::MAX), now);
         sample.origin = SampleOrigin {
-            config_epoch: Some(u64::MAX),
-            session_epoch: Some(9_007_199_254_740_993),
+            config_epoch: ConfigEpoch::from_raw(u64::MAX),
+            session_epoch: SessionEpoch::from_raw(9_007_199_254_740_993),
             ..SampleOrigin::default()
         };
         let mut historical = serde_json::to_value(&sample)?;
         assert_eq!(historical["value"], i64::MAX.to_string());
         assert_eq!(historical["origin"]["configEpoch"], u64::MAX.to_string());
+        assert_eq!(
+            serde_json::from_value::<PointSample>(historical.clone())?,
+            sample
+        );
         historical["origin"]["configEpoch"] = json!(u64::MAX);
+        assert!(serde_json::from_value::<PointSample>(historical.clone()).is_err());
+        historical["origin"]["configEpoch"] = json!(u64::MAX.to_string());
         historical["value"] = json!(i64::MAX);
-        assert_eq!(serde_json::from_value::<PointSample>(historical)?, sample);
+        assert!(serde_json::from_value::<PointSample>(historical).is_err());
         sample.source_quality.raw = Some(RawQuality {
             protocol: Arc::from("fixture"),
             bytes: Arc::from([0b1010_0000]),
@@ -525,78 +622,92 @@ mod tests {
             NGValue::Float32(f32::from_bits(0x7fc0_0001)),
             now,
         );
-        let snapshot = MonitorResponse::Snapshot {
+        let subscription_id = Uuid::from_u128(7);
+        let header = |transfer, version| FragmentHeader {
             request_id: "selection",
+            subscription_id,
+            transfer_id: Uuid::from_u128(u128::from(version)),
+            part: 0,
+            offset: 0,
             activation_generation: DecimalU64(1),
-            version: DecimalU64(10),
+            version: DecimalU64(version),
+            transfer,
             meta: MonitorDeviceView {
                 id: 7,
                 channel_id: 3,
                 device_name: "meter",
             },
-            telemetry: BTreeMap::from([
-                ("clock", MonitorSample::try_from(&sample)?),
-                ("floating", MonitorSample::try_from(&floating)?),
-            ]),
-            attributes: MonitorAttributes {
-                client: BTreeMap::new(),
-                shared: BTreeMap::new(),
-                server: BTreeMap::new(),
+            totals: MonitorCounts {
+                telemetry: if transfer == TransferKind::Snapshot {
+                    2
+                } else {
+                    1
+                },
+                ..Default::default()
             },
             last_update: Some(now),
         };
-        let view = serde_json::to_value(&snapshot)?;
-        assert_eq!(view["request_id"], "selection");
-        assert_eq!(view["activation_generation"], "1");
-        assert_eq!(view["version"], "10");
-        assert_eq!(view["meta"]["channel_id"], 3);
-        let delta = MonitorResponse::Delta {
-            request_id: "selection",
-            activation_generation: DecimalU64(1),
-            base_version: DecimalU64(10),
-            version: DecimalU64(12),
-            meta: MonitorDeviceView {
-                id: 7,
-                channel_id: 3,
-                device_name: "meter",
+        let changes = [
+            MonitorChange::Upsert {
+                slot: 0,
+                scope: MonitorScope::Telemetry,
+                sample: &MonitorSample::try_from(&sample)?,
             },
-            telemetry_upserts: BTreeMap::from([("clock", MonitorSample::try_from(&sample)?)]),
-            attributes_upserts: MonitorAttributes {
-                client: BTreeMap::new(),
-                shared: BTreeMap::new(),
-                server: BTreeMap::new(),
+            MonitorChange::Upsert {
+                slot: 1,
+                scope: MonitorScope::Telemetry,
+                sample: &MonitorSample::try_from(&floating)?,
             },
-            removed_telemetry: &[],
-            removed_attributes: MonitorRemovedAttributes {
-                client: &[],
-                shared: &[],
-                server: &[],
-            },
-            last_update: Some(now),
-        };
-        let delta_view = serde_json::to_value(&delta)?;
-        assert_eq!(delta_view["type"], "delta");
-        assert_eq!(delta_view["base_version"], "10");
-        assert_eq!(delta_view["version"], "12");
-        let clock = &view["telemetry"]["clock"];
+        ];
+        let view = serde_json::to_value(MonitorResponse::Fragment {
+            header: header(TransferKind::Snapshot, 10),
+            changes: &changes,
+            boundary: FragmentBoundary::Last,
+        })?;
+        assert_eq!(view["header"]["request_id"], "selection");
+        assert_eq!(view["header"]["activation_generation"], "1");
+        assert_eq!(view["header"]["version"], "10");
+        assert_eq!(view["header"]["meta"]["channel_id"], 3);
+        let delta_view = serde_json::to_value(MonitorResponse::Fragment {
+            header: header(
+                TransferKind::Delta {
+                    base_version: DecimalU64(10),
+                },
+                12,
+            ),
+            changes: &changes[..1],
+            boundary: FragmentBoundary::Last,
+        })?;
+        assert_eq!(delta_view["type"], "fragment");
+        assert_eq!(delta_view["header"]["transfer"]["kind"], "delta");
+        assert_eq!(delta_view["header"]["transfer"]["base_version"], "10");
+        assert_eq!(delta_view["header"]["version"], "12");
+        let clock = &view["changes"][0]["sample"];
         assert_eq!(clock["origin"]["session_epoch"], "9007199254740993");
         assert_eq!(clock["source_quality"]["raw"]["bit_len"], 4);
         assert_eq!(clock["time_quality"]["clock_failure"], true);
         assert_eq!(
-            view["telemetry"]["floating"]["value"]["ieee754_bits"],
+            view["changes"][1]["sample"]["value"]["ieee754_bits"],
             "7fc00001"
         );
-        let ack = serde_json::to_value(MonitorResponse::<()>::Subscribed {
+        let windows = [MonitorWindow {
+            device_id: 7,
+            channel_id: 3,
+            activation_generation: DecimalU64(1),
+            matched: 2,
+            selected: 2,
+        }];
+        let ack = serde_json::to_value(MonitorResponse::Subscribed {
             request_id: "selection",
-            device_ids: &[7],
+            subscription_id,
+            devices: &windows,
         })?;
         assert_eq!(
             ack,
-            json!({"type":"subscribed","request_id":"selection","device_ids":[7]})
+            json!({"type":"subscribed","request_id":"selection","subscription_id":subscription_id,"devices":windows})
         );
         let (mut input, mut output) =
-            schema::roots::<MonitorRequest, MonitorResponse<'_, BTreeMap<String, MonitorSample>>>(
-            )?;
+            schema::roots::<StreamRequest<MonitorRequest>, MonitorResponse<'_>>()?;
         input["title"] = json!("WsMonitorRequest");
         output["title"] = json!("WsMonitorView");
         if let Some(path) = env::var_os("NG_GATEWAY_MONITOR_STREAM_SCHEMA_OUTPUT") {

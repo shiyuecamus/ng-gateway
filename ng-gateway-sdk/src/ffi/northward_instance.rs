@@ -3,10 +3,10 @@
 use super::{
     abi::{
         NgFactoryHandle, NgNativeObject, NgNorthwardInstanceRequest, NgNorthwardOperationRequest,
-        NgOperationHandle, NG_FACTORY_CREATE_NORTHWARD, NG_NORTHWARD_START, NG_NORTHWARD_STOP,
-        NG_NORTHWARD_SUBMIT_DELIVERY, NG_NORTHWARD_WAIT_DELIVERY, NG_OBJECT_NORTHWARD_INSTANCE,
-        NG_STATUS_CONFIGURATION, NG_STATUS_INVALID_BUFFER, NG_STATUS_OK, NG_STATUS_PLUGIN_FAILURE,
-        NG_STATUS_RESOURCE_LIMIT, NG_STATUS_RESOURCE_RETIRED, NG_STATUS_SHUTDOWN_INCOMPLETE,
+        NgOperationHandle, NG_FACTORY_CREATE_NORTHWARD, NG_NORTHWARD_DELIVER, NG_NORTHWARD_START,
+        NG_NORTHWARD_STOP, NG_OBJECT_NORTHWARD_INSTANCE, NG_STATUS_CONFIGURATION,
+        NG_STATUS_INVALID_BUFFER, NG_STATUS_OK, NG_STATUS_PLUGIN_FAILURE, NG_STATUS_RESOURCE_LIMIT,
+        NG_STATUS_RESOURCE_RETIRED, NG_STATUS_SHUTDOWN_INCOMPLETE,
     },
     extension::NativeExtensionStore,
     factory::{northward_error, Factory},
@@ -288,8 +288,9 @@ pub unsafe extern "C" fn start_operation(
         return NG_STATUS_INVALID_BUFFER;
     }
     let opcode = request.request.operation;
-    if opcode != NG_NORTHWARD_SUBMIT_DELIVERY
-        && (request.receiving_bytes != 0
+    if opcode != NG_NORTHWARD_DELIVER
+        && (request.record_output.is_some()
+            || request.receiving_bytes != 0
             || request.retained_bytes != 0
             || request.max_payload_bytes != 0
             || request.remaining_ns.is_some()
@@ -298,12 +299,6 @@ pub unsafe extern "C" fn start_operation(
             || !request.request.input.bytes.data.is_null())
     {
         return NG_STATUS_INVALID_BUFFER;
-    }
-    if opcode == NG_NORTHWARD_WAIT_DELIVERY {
-        // SAFETY: The original peer keeps its exact issued ticket alive through admission.
-        return unsafe {
-            northward_delivery::wait(raw, request.request, request.record_output, output)
-        };
     }
     if raw.kind != NG_OBJECT_NORTHWARD_INSTANCE {
         return NG_STATUS_INVALID_BUFFER;
@@ -315,9 +310,9 @@ pub unsafe extern "C" fn start_operation(
     if request.request.key.generation != instance.generation {
         return NG_STATUS_RESOURCE_RETIRED;
     }
-    if opcode == NG_NORTHWARD_SUBMIT_DELIVERY {
+    if opcode == NG_NORTHWARD_DELIVER {
         // SAFETY: The input and deadline callback belong to the original installing host.
-        return unsafe { northward_delivery::submit(instance, request, output) };
+        return unsafe { northward_delivery::deliver(instance, request, output) };
     }
     if !matches!(opcode, NG_NORTHWARD_START | NG_NORTHWARD_STOP) {
         return NG_STATUS_INVALID_BUFFER;

@@ -7,10 +7,12 @@ use crate::{
     sample::{SampleOrigin, SourceQuality},
     value::data_type::DataType,
 };
-use serde::{Deserialize, Serialize};
+use serde::{de::Error as _, Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::{
+    cmp::Ordering,
     fmt::{Display, Formatter, Result as FmtResult},
+    net::SocketAddr,
     str::FromStr,
 };
 use thiserror::Error;
@@ -18,23 +20,23 @@ use thiserror::Error;
 // Review transcripts use SQLite's binary ordering of the stored tags.
 // Variant declaration order must not change their durable byte sequence.
 impl Ord for ComparisonClass {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+    fn cmp(&self, other: &Self) -> Ordering {
         self.as_str().cmp(other.as_str())
     }
 }
 impl PartialOrd for ComparisonClass {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
 impl Ord for Disposition {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+    fn cmp(&self, other: &Self) -> Ordering {
         self.as_str().cmp(other.as_str())
     }
 }
 impl PartialOrd for Disposition {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
@@ -180,8 +182,8 @@ pub struct Entry {
 
 /// Acquisition facts are part of one observation, never a writable point setting.
 /// A revised publishing interval is not evidence of notification frequency.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Acquisition {
     /// A direct UA Read from the installed collector.
     OpcuaRead,
@@ -217,6 +219,101 @@ pub enum Acquisition {
     MmsReport,
     /// An accepted frame for an installed GOOSE binding.
     Goose,
+}
+
+// Internally tagged deserialization buffers numbers through deserialize_any.
+// With arbitrary_precision that turns decimal intervals into maps. Decode each
+// field at its declared type before matching the tag, including when it is last.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcquisitionFields {
+    kind: String,
+    #[serde(default, deserialize_with = "present")]
+    requested_sampling_ms: Option<u32>,
+    #[serde(default, deserialize_with = "present")]
+    requested_publishing_ms: Option<u32>,
+    #[serde(default, deserialize_with = "present")]
+    requested_queue_size: Option<u32>,
+    #[serde(default, deserialize_with = "present")]
+    revised_sampling_ms: Option<f64>,
+    #[serde(default, deserialize_with = "present")]
+    revised_publishing_ms: Option<f64>,
+    #[serde(default, deserialize_with = "present")]
+    revised_queue_size: Option<u32>,
+    #[serde(default, deserialize_with = "present")]
+    discard_oldest: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
+    cause: Option<u8>,
+    #[serde(default, deserialize_with = "present")]
+    originator: Option<u8>,
+    #[serde(default, deserialize_with = "present")]
+    negative: Option<bool>,
+}
+
+/// A present field must have a value. Null cannot mean that a foreign field was absent.
+fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    decoder: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(decoder).map(Some)
+}
+
+impl<'de> Deserialize<'de> for Acquisition {
+    fn deserialize<D: Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        let input = AcquisitionFields::deserialize(decoder)?;
+        let subscription = (
+            input.requested_sampling_ms,
+            input.requested_publishing_ms,
+            input.requested_queue_size,
+            input.revised_sampling_ms,
+            input.revised_publishing_ms,
+            input.revised_queue_size,
+            input.discard_oldest,
+        );
+        let asdu = (input.cause, input.originator, input.negative);
+        let empty = subscription == Default::default() && asdu == Default::default();
+        match input.kind.as_str() {
+            "opcua_read" if empty => Ok(Self::OpcuaRead),
+            "mms_read" if empty => Ok(Self::MmsRead),
+            "mms_report" if empty => Ok(Self::MmsReport),
+            "goose" if empty => Ok(Self::Goose),
+            "iec104" if subscription == Default::default() => {
+                let (Some(cause), Some(originator), Some(negative)) = asdu else {
+                    return Err(D::Error::custom("incomplete IEC 104 acquisition"));
+                };
+                Ok(Self::Iec104 {
+                    cause,
+                    originator,
+                    negative,
+                })
+            }
+            "opcua_subscription" if asdu == Default::default() => {
+                let (
+                    Some(requested_sampling_ms),
+                    Some(requested_publishing_ms),
+                    Some(requested_queue_size),
+                    Some(revised_sampling_ms),
+                    Some(revised_publishing_ms),
+                    Some(revised_queue_size),
+                    Some(discard_oldest),
+                ) = subscription
+                else {
+                    return Err(D::Error::custom("incomplete OPC UA subscription"));
+                };
+                Ok(Self::OpcuaSubscription {
+                    requested_sampling_ms,
+                    requested_publishing_ms,
+                    requested_queue_size,
+                    revised_sampling_ms,
+                    revised_publishing_ms,
+                    revised_queue_size,
+                    discard_oldest,
+                })
+            }
+            _ => Err(D::Error::custom(
+                "acquisition fields do not match the protocol",
+            )),
+        }
+    }
 }
 
 impl Acquisition {
@@ -269,7 +366,7 @@ pub struct Coverage {
     pub last: Option<String>,
     /// Deployment-approved isolated destination, stamped by the host and never supplied by a browser.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub endpoint: Option<std::net::SocketAddr>,
+    pub endpoint: Option<SocketAddr>,
     /// Wire facts tied to this one isolated interrogation, including negative ACTCON.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interrogation: Option<Interrogation>,
@@ -568,5 +665,63 @@ impl From<Finding> for EvidenceKind {
             | Finding::Forbidden
             | Finding::Unavailable => Self::Gap,
         }
+    }
+}
+
+#[cfg(test)]
+mod acquisition_tests {
+    use super::Acquisition;
+    use std::error::Error;
+
+    #[test]
+    fn subscription_intervals_are_typed_numbers_inside_the_tagged_acquisition(
+    ) -> Result<(), Box<dyn Error>> {
+        let base = r#"{"requested_sampling_ms":75,"requested_publishing_ms":250,"requested_queue_size":4,"revised_sampling_ms":0.5,"revised_publishing_ms":250.0,"revised_queue_size":4,"discard_oldest":true,"kind":"opcua_subscription"}"#;
+        let expected = Acquisition::OpcuaSubscription {
+            requested_sampling_ms: 75,
+            requested_publishing_ms: 250,
+            requested_queue_size: 4,
+            revised_sampling_ms: 0.5,
+            revised_publishing_ms: 250.0,
+            revised_queue_size: 4,
+            discard_oldest: true,
+        };
+        assert_eq!(serde_json::from_str::<Acquisition>(base)?, expected);
+        assert_eq!(
+            serde_json::from_slice::<Acquisition>(&serde_json::to_vec(&expected)?)?,
+            expected
+        );
+        for invalid in [
+            base.replace("0.5", r#""0.5""#),
+            base.replace("0.5", r#"{"$serde_json::private::Number":"0.5"}"#),
+            base.replace("0.5", "null"),
+            base.replace("0.5", "1e999"),
+            base.replace("0.5", r#"0.5,"revised_sampling_ms":1.0"#),
+            base.replace("opcua_subscription", "opcua_read"),
+            base.replace(r#""discard_oldest":true,"#, ""),
+            base.replace(r#""kind":"#, r#""extra":null,"kind":"#),
+        ] {
+            assert!(
+                serde_json::from_str::<Acquisition>(&invalid).is_err(),
+                "{invalid}"
+            );
+        }
+        for value in [
+            Acquisition::MmsRead,
+            Acquisition::MmsReport,
+            Acquisition::Goose,
+            Acquisition::OpcuaRead,
+            Acquisition::Iec104 {
+                cause: 3,
+                originator: 1,
+                negative: false,
+            },
+        ] {
+            assert_eq!(
+                serde_json::from_slice::<Acquisition>(&serde_json::to_vec(&value)?)?,
+                value
+            );
+        }
+        Ok(())
     }
 }

@@ -23,6 +23,7 @@ use ng_gateway_runtime::{
     admission::{ByteBudget, DataLease},
     allocation::Shared,
 };
+use ng_gateway_test_support::sqlite;
 use serde_json::{json, Value};
 use std::{io::Error as IoError, iter, mem::size_of, time::Duration};
 use test::TestRequest;
@@ -131,26 +132,25 @@ fn operation(receiving: &Shared<DataLease>) -> TestResult<ControlOperation> {
     }
     footprints.push(ControlFootprint::WholeAuthority);
     Ok(ControlOperation {
-        operation_id: Uuid::from_u128(2),
+        operation_id: Uuid::from_u128(2).try_into().expect("fixture operation"),
         principal: receiving.format(format_args!("user:17"))?,
         scope: receiving.format(format_args!("control"))?,
-        idempotency_key: receiving.format(format_args!("response-only-key"))?,
-        client_request: json_copy::parse_slice(receiving, br#"{"text":"\u754c\n","same":1}"#)?
-            .transfer(receiving)?,
-        fingerprint: receiving.format(format_args!("{:064x}", 1))?,
+        idempotency_key: "response-only-key".parse()?,
+        client_request: sqlite::intent(&json!({"text":"界\n","same":1})),
+        fingerprint: format!("{:064x}", 1).parse()?,
         completion_fingerprint: None,
         cancellation: None,
-        target_snapshot: Value::Null,
-        channel_id: 1,
-        device_id: 2,
-        authority_binding_revision: i64::MAX as u64,
+        target_snapshot: sqlite::registered_target("user:17", "field"),
+        channel_id: 1i32.try_into().expect("valid fixture channel_id"),
+        device_id: 2i32.try_into().expect("valid fixture device_id"),
+        authority_binding_revision: i64::MAX.try_into().expect("positive revision"),
         binding: ControlBinding {
             authority_id: PhysicalAuthorityId::try_from(Uuid::from_u128(1))?,
             footprints,
             requires_termination: false,
             requires_release: false,
         },
-        configuration_revision: i64::MAX as u64,
+        configuration_revision: i64::MAX.try_into().expect("positive revision"),
         deadline: timestamp,
         state: ControlOperationState::FailedBeforeDispatch,
         phase: None,
@@ -204,7 +204,8 @@ async fn submit_preserves_other_mappings_and_complete_operation_wire() -> TestRe
         "fingerprint": format!("{:064x}", 1),
         "completion_fingerprint": null,
         "cancellation": null,
-        "target_snapshot": null,
+        "target_snapshot": {"format":"resolved-control.1","resolution":value.target_snapshot.resolution,
+            "userAuthorization":{"userId":17, "sessionId":Uuid::from_u128(7), "credentialGeneration":"1"}},
         "channel_id": 1,
         "device_id": 2,
         "authority_binding_revision": "9223372036854775807",

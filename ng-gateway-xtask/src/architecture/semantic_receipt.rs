@@ -162,6 +162,7 @@ pub(super) struct Assembly {
 enum CompilationMode {
     Default,
     WorkspaceTests(Vec<String>),
+    Measurement(Identity),
 }
 
 impl<Query: DeserializeOwned> Receipt<Query> {
@@ -275,7 +276,7 @@ impl<Query: DeserializeOwned> Receipt<Query> {
 impl<Query> SemanticReport<Query> {
     fn require_context(&self, mode: &CompilationMode) -> AnyhowResult<()> {
         let matches = match mode {
-            CompilationMode::Default => {
+            CompilationMode::Default | CompilationMode::Measurement(_) => {
                 self.features.is_empty() && !self.all_targets && !self.test_cfg
             }
             CompilationMode::WorkspaceTests(features) => {
@@ -397,6 +398,17 @@ impl Assembly {
         })
     }
 
+    /// Measurement uses the default Cargo features but a distinct compiler process and cfg.
+    pub(super) fn for_measurement(
+        root: &Path,
+        directory: &Path,
+        expected: Identity,
+    ) -> AnyhowResult<Self> {
+        let mut assembly = Self::discover(root, Some(directory))?;
+        assembly.mode = CompilationMode::Measurement(expected);
+        Ok(assembly)
+    }
+
     fn bind(&mut self, root: &Path, envelope: &Envelope) -> AnyhowResult<()> {
         let path = checked_path(root, &envelope.compiler_run_path)?;
         let executable = checked_path(root, &envelope.semantic_executable_path)?;
@@ -406,6 +418,12 @@ impl Assembly {
             semantic_executable_sha256: envelope.semantic_executable_sha256.clone(),
             source_manifest_sha256: envelope.source_manifest_sha256.clone(),
         };
+        if let CompilationMode::Measurement(expected) = &self.mode {
+            ensure!(
+                expected == &identity,
+                "Measurement layout came from another compiler run"
+            );
+        }
         if let Some(prior) = &self.run {
             ensure!(
                 prior.path == path

@@ -1,12 +1,16 @@
 #[cfg(unix)]
 use bytes::Bytes;
 use ng_driver_iec104::connection::{
+    monitor::{Event, Receiver},
     state::{ConnectionConfig, ConnectionLifecycle},
-    Connection, ConnectionTask,
+    Connection, ConnectionTask, ReceivedAsdu,
 };
-use ng_gateway_models::control::{
-    binding::{ControlBinding, ControlFootprint},
-    phase::ControlSendPhase,
+use ng_gateway_models::{
+    control::{
+        binding::{ControlBinding, ControlFootprint},
+        phase::ControlSendPhase,
+    },
+    generation::{ConfigEpoch, SessionEpoch},
 };
 use ng_gateway_sdk::{
     admission::{ByteBudget, ByteLease, DataLease},
@@ -139,22 +143,26 @@ fn control_context(deny_operate: bool) -> Result<ControlContext, Box<dyn Error>>
             operation_id: "00000000-0000-0000-0000-000000000001".parse()?,
             principal: Arc::from("independent-reference"),
             scope: Arc::from("lab"),
-            idempotency_key: Arc::from("native-vector"),
+            idempotency_key: "native-vector".parse().expect("fixture key"),
         },
         ControlTarget {
-            channel_id: 1,
-            device_id: 2,
+            channel_id: 1i32.try_into().expect("valid fixture channel_id"),
+            device_id: 2i32.try_into().expect("valid fixture device_id"),
             binding: ControlBinding {
                 authority_id: "00000000-0000-0000-0000-000000000002".parse()?,
                 footprints: vec![ControlFootprint::WholeAuthority],
                 requires_termination: true,
                 requires_release: false,
             },
-            authority_binding_revision: 1,
-            configuration_revision: 1,
+            authority_binding_revision: 1u64
+                .try_into()
+                .expect("valid fixture authority_binding_revision"),
+            configuration_revision: 1u64
+                .try_into()
+                .expect("valid fixture configuration_revision"),
             generation: IngressGeneration {
-                config_epoch: 1,
-                session_epoch: 1,
+                config_epoch: ConfigEpoch::initial(),
+                session_epoch: SessionEpoch::initial(),
             },
         },
         Instant::now() + Duration::from_secs(3),
@@ -203,10 +211,10 @@ async fn independent_lib60870_starts_transfers_and_closes_owned_runtime(
                     .await?
                 );
                 let mut receiver = session
-                    .take_asdu_receiver()
+                    .take_monitoring()
                     .await
                     .ok_or("ASDU receiver missing")?;
-                let asdu = timeout(Duration::from_secs(3), receiver.recv())
+                let asdu = timeout(Duration::from_secs(3), next_record(&mut receiver))
                     .await?
                     .ok_or("ASDU channel closed")?
                     .asdu;
@@ -225,7 +233,7 @@ async fn independent_lib60870_starts_transfers_and_closes_owned_runtime(
                 assert_eq!(u8::from(point), 1);
                 for (position, base) in [(-64, 0x40), (-1, 0x7f), (0, 0), (63, 0x3f)] {
                     for transient in [false, true] {
-                        let step = timeout(Duration::from_secs(3), receiver.recv())
+                        let step = timeout(Duration::from_secs(3), next_record(&mut receiver))
                             .await?
                             .ok_or("step ASDU absent")?
                             .asdu;
@@ -254,7 +262,7 @@ async fn independent_lib60870_starts_transfers_and_closes_owned_runtime(
                         assert_eq!(u8::from(qds), quality);
                     }
                 }
-                let timed = timeout(Duration::from_secs(3), receiver.recv())
+                let timed = timeout(Duration::from_secs(3), next_record(&mut receiver))
                     .await?
                     .ok_or("timed ASDU absent")?
                     .asdu;
@@ -273,7 +281,7 @@ async fn independent_lib60870_starts_transfers_and_closes_owned_runtime(
                     time.fields().invalid && time.fields().substituted && time.fields().summer_time
                 );
                 for type_id in (1..=21u8).chain(30..=40) {
-                    let asdu = timeout(Duration::from_secs(3), receiver.recv())
+                    let asdu = timeout(Duration::from_secs(3), next_record(&mut receiver))
                         .await?
                         .ok_or("monitoring ASDU absent")?
                         .asdu;
@@ -371,7 +379,7 @@ async fn independent_interrogation_preserves_monitoring_and_control_progress(
                 .await?
             );
             let mut incoming = session
-                .take_asdu_receiver()
+                .take_monitoring()
                 .await
                 .ok_or("reception source absent")?;
             let request =
@@ -395,10 +403,10 @@ async fn independent_interrogation_preserves_monitoring_and_control_progress(
                 Err("GI was not held".into())
             })
             .await??;
-            let first = timeout(Duration::from_secs(2), incoming.recv())
+            let first = timeout(Duration::from_secs(2), next_record(&mut incoming))
                 .await?
                 .ok_or("first source observation absent")?;
-            let second = timeout(Duration::from_secs(2), incoming.recv())
+            let second = timeout(Duration::from_secs(2), next_record(&mut incoming))
                 .await?
                 .ok_or("second source observation absent")?;
             assert_eq!(first.asdu.identifier.common_address, 0x1234);
@@ -737,13 +745,10 @@ async fn it_connects_and_subscribes_asdu_and_sends_single_cmd() -> Result<(), Bo
                     )
                     .await?
                 );
-                let mut receiver = session
-                    .take_asdu_receiver()
-                    .await
-                    .ok_or("receiver absent")?;
+                let mut receiver = session.take_monitoring().await.ok_or("receiver absent")?;
                 // The existing source/VTI/time baseline is independently checked by the monitoring journey.
                 for _ in 0..10 {
-                    timeout(Duration::from_secs(3), receiver.recv())
+                    timeout(Duration::from_secs(3), next_record(&mut receiver))
                         .await?
                         .ok_or("baseline absent")?;
                 }
@@ -754,7 +759,7 @@ async fn it_connects_and_subscribes_asdu_and_sends_single_cmd() -> Result<(), Bo
                     .collect::<Vec<_>>();
                 for &type_id in &types {
                     let expected = ExpectedCommand::try_from(type_id)?;
-                    let asdu = timeout(Duration::from_secs(3), receiver.recv())
+                    let asdu = timeout(Duration::from_secs(3), next_record(&mut receiver))
                         .await?
                         .ok_or("command vector absent")?
                         .asdu;
@@ -856,7 +861,7 @@ async fn it_connects_and_subscribes_asdu_and_sends_single_cmd() -> Result<(), Bo
                             )
                             .await?;
                         for cause in [Cause::ActivationCon, Cause::ActivationTerm] {
-                            let reply = timeout(Duration::from_secs(3), receiver.recv())
+                            let reply = timeout(Duration::from_secs(3), next_record(&mut receiver))
                                 .await?
                                 .ok_or("application response absent")?
                                 .asdu;
@@ -1030,12 +1035,9 @@ async fn independent_extension_objects_preserve_complete_wire_fields() -> Result
                     )
                     .await?
                 );
-                let mut rx = session
-                    .take_asdu_receiver()
-                    .await
-                    .ok_or("receiver missing")?;
+                let mut rx = session.take_monitoring().await.ok_or("receiver missing")?;
                 for _ in 0..10 {
-                    timeout(Duration::from_secs(3), rx.recv())
+                    timeout(Duration::from_secs(3), next_record(&mut rx))
                         .await?
                         .ok_or("baseline absent")?;
                 }
@@ -1043,7 +1045,7 @@ async fn independent_extension_objects_preserve_complete_wire_fields() -> Result
                 for kind in [
                     41, 110, 111, 112, 113, 120, 121, 122, 123, 124, 125, 126, 127,
                 ] {
-                    let asdu = timeout(Duration::from_secs(3), rx.recv())
+                    let asdu = timeout(Duration::from_secs(3), next_record(&mut rx))
                         .await?
                         .ok_or("extension absent")?
                         .asdu;
@@ -1207,4 +1209,12 @@ async fn connect_owned(
     let stream = tokio_time::timeout(Duration::from_secs(5), TcpStream::connect(address)).await??;
     stream.set_nodelay(true)?;
     Ok(Connection::with_stream(ConnectionConfig::default(), stream))
+}
+
+/// An unexpected gap invalidates this independent wire comparison.
+async fn next_record(stream: &mut Receiver) -> Option<ReceivedAsdu> {
+    match stream.recv().await? {
+        Event::Frame(record) => Some(record),
+        Event::Gap(_) => None,
+    }
 }

@@ -85,7 +85,7 @@ pub(super) fn inputs(root: &Path, roots: &Roots) -> AnyhowResult<BTreeMap<PathBu
             "ng-gateway-contracts/src/management/engineering/request.rs",
             "ng-gateway-contracts/src/management/engineering/asset.rs",
             "ng-gateway-sdk/src/engineering/declarations.rs",
-            "ng-gateway-sdk/src/engineering/namespaces.rs",
+            "ng-gateway-sdk/src/engineering/namespaces/mod.rs",
             "ng-gateway-domain/src/domain/engineering_goose.rs",
         ]
         .map(PathBuf::from),

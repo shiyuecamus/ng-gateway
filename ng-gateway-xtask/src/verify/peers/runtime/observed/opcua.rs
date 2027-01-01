@@ -2,8 +2,9 @@
 use crate::verify::evidence::{decode, records};
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use chrono::{DateTime, Utc};
+use serde::{de::value::StrDeserializer, Deserialize, Serialize};
+use serde_json::{Error as JsonError, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, path::Path, slice};
 
@@ -122,7 +123,7 @@ struct Notification {
     subscription: u32,
     sequence: u32,
     handle: u32,
-    source: chrono::DateTime<chrono::Utc>,
+    source: DateTime<Utc>,
     status: u32,
     r#type: String,
     value: i32,
@@ -557,7 +558,7 @@ impl Service {
                         matches!(attribute, 14..=19),
                         "An unrelated attribute entered the variable discovery trace"
                     );
-                    self.nodes(std::slice::from_ref(&node))?;
+                    self.nodes(slice::from_ref(&node))?;
                     self.attributes.insert((node, attribute));
                 }
                 ensure!(
@@ -948,11 +949,10 @@ impl Readbacks {
         let [url, namespace, target, mode] = args else {
             anyhow::bail!("Expected commissioning readback arguments")
         };
-        let stage =
-            Stage::deserialize(serde::de::value::StrDeserializer::<serde_json::Error>::new(
-                mode.strip_prefix("commission-")
-                    .context("Missing commissioning mode")?,
-            ))?;
+        let stage = Stage::deserialize(StrDeserializer::<JsonError>::new(
+            mode.strip_prefix("commission-")
+                .context("Missing commissioning mode")?,
+        ))?;
         let (node, expected) = match stage {
             Stage::Restricted | Stage::Resubscribed | Stage::Revoked => ("setpoint", [29, 1, 1]),
             Stage::Granted | Stage::Regranted => ("setpoint", [29, 3, 3]),

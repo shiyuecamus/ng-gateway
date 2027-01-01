@@ -13,6 +13,7 @@ use crate::{
     },
     package::native::Target,
     verify::{
+        abi::public_abi,
         benchmarks,
         bindings::{self, Gate},
         cases::{self, Suite},
@@ -122,12 +123,13 @@ fn sample(root: &Path) -> AnyhowResult<(Value, Value)> {
             row["cases"] = json!({"passed":observations.len(),"registered":observations.len(),"observations":observations});
         }
         if gate == Gate::System {
-            row["native_abi_layout"] = crate::verify::abi::public_abi::reviewed_receipt(
-                root,
-                &sha,
-                vec![sdk_hash.clone(), sdk_hash.clone()],
-            )?;
+            row["native_abi_layout"] =
+                public_abi::reviewed_receipt(root, &sha, vec![sdk_hash.clone(), sdk_hash.clone()])?;
             row["retired_paths"] = consumers.clone();
+        }
+        if matches!(gate, Gate::Architecture | Gate::Audit) {
+            row["measurement_layout"] = json!({"inference_sha256":"6".repeat(64),
+                "receipt_sha256":"8".repeat(64), "macro_sites":1});
         }
         if gate == Gate::Architecture {
             let sites = resolved_sites(root)?;
@@ -215,6 +217,8 @@ fn sample(root: &Path) -> AnyhowResult<(Value, Value)> {
          "build_finished_success":true, "test_stdout_start_bytes":16,"command_state":"PASSED","command_exit_code":0
     }))?);
     report["semantic_scopes"] = json!({"state":"PASSED","exit_code":0,"fixture_qualification_exit":0,"inference_sha256":sha,"cargo_events_sha256":sha,
+        "measurement_layout":{"state":"PASSED","exit_code":0,"rustflags":"--cfg ng_measurement",
+            "files":1,"macro_sites":1,"inference_sha256":"6".repeat(64),"receipt_sha256":"8".repeat(64)},
         "test_layout":{"state":"PASSED","exit_code":0,"inference_sha256":"d".repeat(64)}});
     report["cargo_profiles"] = json!({"state":"PASSED","profiles":{}});
     let selected = report["release"]["units"]
@@ -410,7 +414,7 @@ fn recomputed_wrapper_cannot_certify_a_different_engineering_inventory() -> Anyh
                 | "missing structure count"
                 | "missing measured offsets" => "Missing or malformed native ABI evidence",
                 "same-count ABI substitution" | "extra callback" | "wrong entry point" => {
-                    "Changed ABI v4 declarations"
+                    "Changed ABI v5 declarations"
                 }
                 "other ABI definition" | "unobserved SDK variant" => {
                     "Native ABI sources or selected SDK libraries differ"
@@ -518,6 +522,12 @@ fn recomputed_wrapper_cannot_certify_a_different_engineering_inventory() -> Anyh
         ("replaced dispatch", "/commands/0/source_bindings/tests/resolved/ng-gateway-xtask~1src~1verify~1mod.rs/2/symbol",json!("verify::different::run")),
         ("replaced span", "/commands/0/source_bindings/default/resolved/ng-gateway-sdk~1src~1southward~1codec.rs/1/span/start",json!(1)),
         ("reused input", "/commands/0/source_bindings/tests/inference_sha256", report["semantic_scopes"]["inference_sha256"].clone()),
+        ("measurement run as ordinary", "/semantic_scopes/measurement_layout/inference_sha256",report["semantic_scopes"]["inference_sha256"].clone()),
+        ("missing measured site", "/semantic_scopes/measurement_layout/macro_sites",json!(0)),
+        ("wrong measurement flags", "/semantic_scopes/measurement_layout/rustflags",json!("--cfg test")),
+        ("replaced layout receipt", "/commands/0/measurement_layout/receipt_sha256",json!("f".repeat(64))),
+        ("foreign layout audit", "/commands/1/measurement_layout/inference_sha256",json!("1".repeat(64))),
+        ("wrong layout count", "/commands/1/measurement_layout/macro_sites",json!(2)),
         ("test facts used as default", "/commands/1/source_bindings/default", report["commands"][1]["source_bindings"]["tests"].clone()),
     ] {
         let mut altered = report.clone();

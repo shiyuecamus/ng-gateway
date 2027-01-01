@@ -3,7 +3,7 @@ use super::{
     semantic_fixtures,
     semantic_layout::Layout,
     semantic_queries::{self, Queries, REGISTRY, TOOL},
-    semantic_receipt::{SourceManifest, Span},
+    semantic_receipt::{Identity, SourceManifest, Span},
     source_bindings::Selection,
     workspace::Workspace,
 };
@@ -396,11 +396,21 @@ fn verify_exchange(request: &Value, report: &Value) -> AnyhowResult<()> {
 #[path = "../../../tests/unit/semantic_exchange.rs"]
 mod exchange;
 
-/// The analyzer, both compiler modes and the shared Release travel together.
+enum Invocation {
+    Ordinary,
+    Tests(Value),
+    Measurement,
+}
+
+const MEASUREMENT_FLAGS: &str = "--cfg ng_measurement";
+
+/// The analyzer and all compiler contexts travel with one Release input manifest.
 pub(crate) struct Capture {
     pub(super) analyzer: Analyzer,
     pub(super) directory: PathBuf,
     pub(super) tests: PathBuf,
+    pub(super) measurement: PathBuf,
+    pub(super) measurement_identity: Identity,
     pub(super) layout: Layout,
     pub(super) source_bindings: Selection,
     pub(crate) summary: Value,
@@ -443,11 +453,20 @@ impl Analyzer {
         run: &RunContext,
         output: &Path,
         registry: Value,
-        mode: Value,
+        invocation: Invocation,
     ) -> AnyhowResult<Value> {
         let Material { root, release, .. } = *work;
         let inputs = &release.manifest["inputs_sha256"];
         let plan = Queries::select(root, registry)?;
+        let mut spec = self.workspace(root, &release.roots.intermediates)?;
+        let mode = match &invocation {
+            Invocation::Ordinary => json!({}),
+            Invocation::Tests(mode) => mode.clone(),
+            Invocation::Measurement => {
+                spec.command().env("RUSTFLAGS", MEASUREMENT_FLAGS);
+                json!({})
+            }
+        };
         let request = plan.request(root, inputs, mode)?;
         let manifest = output.join("workspace-inputs.json");
         let selection = json!({"suite":"foundation","source_scope":"workspace_rust_and_cargo","inputs_sha256":inputs});
@@ -456,7 +475,6 @@ impl Analyzer {
         source.verify(root)?;
         let request_path = output.join("request.json");
         receipts::terminal(&request_path, &request)?;
-        let spec = self.workspace(root, &release.roots.intermediates)?;
         let report = self.analyze(
             run,
             spec,
@@ -485,7 +503,7 @@ impl Analyzer {
             "semantic_executable_path":self.executable.strip_prefix(root)?,"semantic_executable_sha256":self.sha256,
             "source_manifest_path":manifest.strip_prefix(root)?,"source_manifest_sha256":digest(&manifest)?});
         plan.publish(root, output, inputs, &identity, &report)?;
-        if !selected.test_cfg {
+        if matches!(invocation, Invocation::Ordinary) {
             semantic_fixtures::qualify(root, run, self, release, output, &identity)?;
         }
         source.verify(root)?;
@@ -523,7 +541,7 @@ fn counts(directory: &Path, name: &str, skip: usize) -> AnyhowResult<(usize, usi
 }
 
 impl Capture {
-    /// Compile and qualify the default and test scopes against a single current Release.
+    /// Resolve each compiler context against the same current Release inputs.
     pub(crate) fn collect(
         root: &Path,
         run: &RunContext,
@@ -537,8 +555,10 @@ impl Capture {
         let analyzer = Analyzer::build(root, &release.roots.intermediates, base, run)?;
         let directory = base.join("compiled-scopes");
         let tests = base.join("compiled-test-layout");
+        let measurement = base.join("compiled-measurement-layout");
         fs::create_dir(&directory)?;
         fs::create_dir(&tests)?;
+        fs::create_dir(&measurement)?;
         let workspace = Workspace::capture(root, run, &base.join("product-members"))?;
         let tools = Workspace::capture(&root.join(TOOL), run, &base.join("tool-members"))?;
         let work = Material { root, release };
@@ -555,7 +575,7 @@ impl Capture {
             &run.bounded(Duration::from_secs(2050))?,
             &directory,
             configuration,
-            json!({}),
+            Invocation::Ordinary,
         )?;
         let (_, calls) = counts(&directory, "function-callers.json", 0)?;
         let mut layout = Layout::select(root, &workspace, release)?;
@@ -574,12 +594,24 @@ impl Capture {
             &run.bounded(Duration::from_secs(870))?,
             &tests,
             cases,
-            layout.identity["mode"].clone(),
+            Invocation::Tests(layout.identity["mode"].clone()),
         )?;
         layout.verify(root, &tests)?;
         let (files, sites) = counts(&tests, "layout-in-tests.json", 1)?;
+        let measured = analyzer.capture(
+            &work,
+            &run.bounded(Duration::from_secs(870))?,
+            &measurement,
+            layout.measurement.take(),
+            Invocation::Measurement,
+        )?;
+        let (observers, measured_sites) = counts(&measurement, "layout-in-measurement.json", 1)?;
+        let measurement_identity: Identity = serde_json::from_value(measured)?;
         let summary = json!({"state":"PASSED","exit_code":0,"inference_sha256":primary["compiler_run_sha256"],
             "cargo_events_sha256":analyzer.events_sha256,"reviewed_call_sites":calls,"fixture_qualification_exit":0,
+            "measurement_layout":{"state":"PASSED","exit_code":0,"files":observers,"rustflags":MEASUREMENT_FLAGS,
+                "macro_sites":measured_sites,"inference_sha256":measurement_identity.compiler_run_sha256,
+                "receipt_sha256":digest(&measurement.join("layout-in-measurement.json"))?},
             "test_layout":{"state":"PASSED","exit_code":0,"files":files,"cargo_test_roots":layout.unit_features.len(),
                 "macro_sites":sites,"inference_sha256":compiled["compiler_run_sha256"]}});
         run.check_active()?;
@@ -593,6 +625,8 @@ impl Capture {
             analyzer,
             directory,
             tests,
+            measurement,
+            measurement_identity,
             layout,
             source_bindings,
             summary,

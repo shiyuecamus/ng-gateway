@@ -41,7 +41,12 @@ use actix_web::{
 use bytes::Bytes;
 use header::HeaderName;
 use ng_gateway_domain::{
-    domain::{app::AppInfo, capability::CapabilityTarget, common::PathId, plugin::PluginInfo},
+    domain::{
+        app::AppInfo,
+        capability::{CapabilityInstallation, CapabilityTarget},
+        common::PathId,
+        plugin::PluginInfo,
+    },
     enums::common::{EntityType, Operation},
     error::{rbac::RBACError, NGError},
     ports::{
@@ -510,17 +515,24 @@ async fn observe(
     id: &str,
     observation: Observation,
 ) -> WebResult<CapabilityResult> {
+    let selected = app_id
+        .try_into()
+        .map_err(|_| WebError::BadRequest("invalid application".into()))?;
     let inventory = authority
-        .inventory(CapabilityTarget::App(app_id), observation.clone())
+        .inventory(CapabilityTarget::App(selected), observation.clone())
         .await
         .map_err(WebError::from)?;
     let revision = inventory.configuration_revision;
     drop(inventory);
     let invocation = authority
         .admit(
-            CapabilityTarget::App(app_id),
+            CapabilityInstallation::App(
+                selected,
+                revision
+                    .try_into()
+                    .map_err(|_| WebError::ServiceUnavailable)?,
+            ),
             id.into(),
-            revision.to_string().parse().map_err(WebError::from)?,
             observation,
         )
         .await
@@ -745,12 +757,12 @@ fn write_points_sheet(
         }
         if let Some(min_value) = row.min_value {
             worksheet
-                .write(excel_row, 15, min_value)
+                .write_string(excel_row, 15, min_value.to_string())
                 .map_err(export::xlsx_error)?;
         }
         if let Some(max_value) = row.max_value {
             worksheet
-                .write(excel_row, 16, max_value)
+                .write_string(excel_row, 16, max_value.to_string())
                 .map_err(export::xlsx_error)?;
         }
         if let Some(scale) = row.transform_scale {
@@ -839,8 +851,8 @@ mod tests {
             opcua_data_type: "Float".to_string(),
             opcua_access_level: "CurrentRead".to_string(),
             unit: Some("℃".to_string()),
-            min_value: Some(-40.0),
-            max_value: Some(120.0),
+            min_value: Some((-40.0_f64).try_into().expect("finite fixture bound")),
+            max_value: Some((120.0_f64).try_into().expect("finite fixture bound")),
             transform_scale: Some(1.0),
             transform_offset: Some(0.0),
             transform_negate: false,

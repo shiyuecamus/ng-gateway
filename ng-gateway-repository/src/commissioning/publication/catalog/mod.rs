@@ -10,11 +10,15 @@ use super::{
         statement, Record,
     },
     baseline::Baseline,
+    projection,
     rows::Selected,
 };
 use crate::{
     configuration_change::ChannelTopology,
-    persistence::{action, channel, device, point},
+    persistence::{
+        action::Model as ActionModel, channel::Model as ChannelModel, device::Model as DeviceModel,
+        integer_enum::AccessMode, point::Model as PointModel,
+    },
     writer::fingerprint::{bounded_json, Transcript},
 };
 use futures_util::TryStreamExt;
@@ -22,12 +26,13 @@ use ng_gateway_domain::{
     domain::commissioning::{
         candidate::{coordinate, validate_entry},
         check_public_config,
-        comparison::{Document, Fragment, Item, ReviewTarget, SourceRow},
+        comparison::{Fragment, Item, ReviewTarget, SourceRow},
         publication::Impact,
         published_sources, Draft,
     },
     error::{engineering::EngineeringError, storage::StorageError, NGResult},
     json_bound::value_bound_from_slice,
+    ports::commissioning::Document,
 };
 use ng_gateway_models::{
     commissioning::{
@@ -71,6 +76,9 @@ FROM installed t CROSS JOIN configuration_member m ON m.channel_id=?1 AND m.kind
            AND last.target_id=t.id AND last.source_id IS NOT NULL ORDER BY last.revision DESC LIMIT 1)
 CROSS JOIN commissioning_candidate c ON c.source_id=m.source_id AND c.ordinal=m.ordinal";
 
+// Existing members and new control targets use the selected and dependency indexes.
+const MEMBER_INDEX_BYTES: usize = 96;
+
 /// Only index the presence of source addresses. Labels and live values do not establish identity.
 pub(super) struct Catalogue {
     pub(super) baseline: Option<Baseline>,
@@ -82,7 +90,7 @@ pub(super) struct Catalogue {
     restored_devices: HashSet<i32>,
     protocol: Protocol,
     device: Option<i32>,
-    original_channel: Option<channel::Model>,
+    original_channel: Option<ChannelModel>,
     drafts: BTreeMap<ComparisonClass, Vec<Fragment>>,
     counts: BTreeMap<ComparisonClass, u32>,
     credit: ByteLease,
@@ -99,17 +107,17 @@ pub(super) struct Addressed<'a, T> {
     record: &'a T,
 }
 
-impl<'a> Addressed<'a, point::Model> {
+impl<'a> Addressed<'a, PointModel> {
     pub(super) fn point(
         protocol: Protocol,
-        owner: &device::Model,
-        point: &'a point::Model,
+        owner: &DeviceModel,
+        point: &'a PointModel,
     ) -> NGResult<Self> {
         if owner.id != point.device_id {
             return Err(EngineeringError::Integrity("comparison point owner").into());
         }
         let parent = if protocol == Protocol::Iec104 {
-            super::projection::station(owner.driver_config.as_ref())?
+            projection::station(owner.driver_config.as_ref())?
         } else {
             String::new()
         };
@@ -120,8 +128,8 @@ impl<'a> Addressed<'a, point::Model> {
     }
 }
 
-impl<'a> From<&'a action::Model> for Addressed<'a, action::Model> {
-    fn from(record: &'a action::Model) -> Self {
+impl<'a> From<&'a ActionModel> for Addressed<'a, ActionModel> {
+    fn from(record: &'a ActionModel) -> Self {
         let native_id = match &record.target.0 {
             ActionTarget::OpcuaMethod(method) => {
                 let sig = &method.signature;
@@ -351,7 +359,7 @@ impl Catalogue {
         reason: ReviewReason,
     ) -> NGResult<Item> {
         let (previous, adopted) = if let Some(id) = id {
-            self.retain(96)?;
+            self.retain(MEMBER_INDEX_BYTES)?;
             self.selected.insert((kind, id));
             self.previous(kind, device, id)?
         } else {
@@ -407,9 +415,9 @@ impl Catalogue {
     pub(super) fn conflict(
         &mut self,
         row: &Selected,
-        owner: &device::Model,
-        prior: &point::Model,
-        proposal: &point::Model,
+        owner: &DeviceModel,
+        prior: &PointModel,
+        proposal: &PointModel,
         overlaps: Vec<SiteField>,
     ) -> NGResult<()> {
         let mut item = self.base_row(
@@ -465,22 +473,29 @@ impl Catalogue {
     pub(super) fn point(
         &mut self,
         row: &Selected,
-        owner: &device::Model,
-        prior: Option<&point::Model>,
-        next: Option<&point::Model>,
+        owner: &DeviceModel,
+        prior: Option<&PointModel>,
+        next: Option<&PointModel>,
         reason: ReviewReason,
     ) -> NGResult<()> {
         let target = next
             .or(prior)
             .ok_or(EngineeringError::Integrity("missing reviewed point"))?;
-        if let Some(previous) =
-            prior.filter(|p| next.is_none_or(|point| p.binding() != point.binding()))
-        {
-            if previous.access_mode != crate::persistence::integer_enum::AccessMode::Read {
-                self.changed_controls
-                    .insert((EntryKind::Point, previous.id));
+        if prior.map(PointModel::binding) != next.map(PointModel::binding) {
+            if let Some(previous) = prior {
+                self.changed_inputs.insert(previous.id);
             }
-            self.changed_inputs.insert(previous.id);
+            // Control review follows the binding, including new writers without grants.
+            if prior
+                .into_iter()
+                .chain(next)
+                .any(|point| point.access_mode != AccessMode::Read)
+            {
+                if prior.is_none() {
+                    self.retain(MEMBER_INDEX_BYTES)?;
+                }
+                self.changed_controls.insert((EntryKind::Point, target.id));
+            }
         }
         let mut item = self.base_row(
             EntryKind::Point,
@@ -490,8 +505,7 @@ impl Catalogue {
             reason,
         )?;
         Self::selected(&mut item, row)?;
-        let actual =
-            |member: &point::Model| public(&Addressed::point(self.protocol, owner, member)?);
+        let actual = |member: &PointModel| public(&Addressed::point(self.protocol, owner, member)?);
         item.current = prior.map(actual).transpose()?;
         item.proposed = next.map(actual).transpose()?;
         item.proposed_id = next.map(|p| p.id);
@@ -516,7 +530,7 @@ impl Catalogue {
     pub(super) fn action(
         &mut self,
         row: &Selected,
-        target: &action::Model,
+        target: &ActionModel,
         class: ComparisonClass,
     ) -> NGResult<()> {
         let existing = class == ComparisonClass::Retained;
@@ -535,6 +549,9 @@ impl Catalogue {
         let actual = public(&Addressed::from(target))?;
         if existing {
             item.current = Some(actual.clone());
+        } else {
+            self.retain(MEMBER_INDEX_BYTES)?;
+            self.changed_controls.insert((EntryKind::Action, target.id));
         }
         item.proposed_id = Some(target.id);
         item.proposed = Some(actual);
@@ -565,8 +582,8 @@ impl Catalogue {
 
     pub(super) fn restored_device(
         &mut self,
-        current: Option<&device::Model>,
-        next: Option<&device::Model>,
+        current: Option<&DeviceModel>,
+        next: Option<&DeviceModel>,
     ) -> NGResult<()> {
         let record = next
             .or(current)
@@ -621,7 +638,7 @@ impl Catalogue {
     /// A scope row can hold three channel versions. Large report/GOOSE lists
     /// remain in the reviewed worksheet and immutable version. Bind their
     /// ordering and content here without cloning a complete native JSON tree.
-    fn channel_view(&self, channel: &channel::Model) -> NGResult<Box<RawValue>> {
+    fn channel_view(&self, channel: &ChannelModel) -> NGResult<Box<RawValue>> {
         let raw = &channel.driver_config;
         let sources = match published_sources(self.protocol, raw) {
             Err(_) => return Ok(to_raw_value(&json!({"redacted":true}))?),
@@ -655,7 +672,7 @@ impl Catalogue {
     pub(super) fn finish(
         mut self,
         topology: &ChannelTopology,
-        added: &[device::Model],
+        added: &[DeviceModel],
         impact: &mut Impact,
     ) -> NGResult<Document> {
         let channel = &topology.channel;
@@ -714,10 +731,8 @@ impl Catalogue {
             self.push(ComparisonClass::Scope, item)?;
             let outside = self.device.is_some_and(|id| id != row.id);
             let parent = match self.protocol {
-                Protocol::Iec104 => super::projection::station(row.driver_config.as_ref())?,
-                Protocol::Iec61850 => {
-                    super::projection::domain(row.driver_config.as_ref())?.to_owned()
-                }
+                Protocol::Iec104 => projection::station(row.driver_config.as_ref())?,
+                Protocol::Iec61850 => projection::domain(row.driver_config.as_ref())?.to_owned(),
                 Protocol::OpcUa => String::new(),
             };
             for point in points {

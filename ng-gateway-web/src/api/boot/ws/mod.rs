@@ -12,6 +12,7 @@ mod monitor;
 #[path = "../../../../tests/unit/api/boot/ws/monitor_profile.rs"]
 mod performance_profile;
 pub(crate) mod shared_cache;
+mod transfer;
 
 use actix_web::web;
 

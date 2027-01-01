@@ -58,7 +58,7 @@ fn cancellation_receiving_preserves_native_grammar_errors_and_actual_capacities(
             (Ok(actual), Ok(expected)) => {
                 assert_eq!(actual, expected);
                 let retained = actual.principal.capacity()
-                    + actual.idempotency_key.capacity()
+                    + actual.idempotency_key.backing()
                     + actual.reason.capacity();
                 assert_eq!(output.bytes(), retained);
                 assert_eq!(receiving.bytes(), 0);

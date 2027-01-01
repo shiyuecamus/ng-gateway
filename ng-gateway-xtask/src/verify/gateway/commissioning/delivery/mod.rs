@@ -14,6 +14,7 @@ use crate::verify::{
     },
     evidence::{bounded_bytes, decode, read_json},
     execution::{RunContext, ServiceExit},
+    gateway::queues::commissioning,
     peer::Peer,
     peers::{await_file, NATIVE_BROKER},
 };
@@ -188,7 +189,12 @@ pub(super) fn serve(
     let origin = captured.value.facts["client"]["origin_ns"]
         .as_u64()
         .context("Missing client clock")?;
-    captured.covered(origin, origin + 26_000_000_000)?;
+    // The cadence registry fixes 5 s warmup, 20 s measurement, then
+    // exactly 1 s for acquisition drain. No client poll defines this boundary.
+    let acquisition_end = origin
+        .checked_add(26_000_000_000)
+        .context("Cadence deadline overflow")?;
+    captured.covered(origin, acquisition_end)?;
     let mut measured = captured.value;
     let route = report::reconcile(
         dir,
@@ -197,7 +203,7 @@ pub(super) fn serve(
         &captured.retired,
         &measured,
         config,
-        origin,
+        origin..acquisition_end,
     )?;
     measured.broker = Some(route.confirmations);
     measured.facts["delivery"] = captured.evidence;
@@ -211,15 +217,22 @@ pub(super) fn stability(
     run: &RunContext,
     dir: &Path,
     peer: &Peer,
-    timeout: Duration,
+    window: Duration,
     launch: impl FnOnce(&RunContext, &Destination) -> AnyhowResult<Value>,
 ) -> AnyhowResult<Value> {
+    let timeout = window
+        .checked_add(Duration::from_secs(240))
+        .context("Stability timeout overflow")?;
     let captured = capture(run, dir, peer, Scenario::Stability(timeout), launch)?;
     let client = &captured.value["client"];
     let start = client["start"].as_u64().context("No stability start")?;
     let end = client["end"].as_u64().context("No stability finish")?;
+    let acquisition_end = start
+        .checked_add(u64::try_from(window.as_nanos())?)
+        .context("Stability deadline overflow")?;
+    ensure!(end >= acquisition_end, "Premature stability cutoff");
     captured.covered(start, end)?;
-    crate::verify::gateway::queues::commissioning::verify(client, start, end)?;
+    commissioning::verify(client, start, end)?;
     let mut result = captured.value;
     result["delivery"] = captured.evidence;
     result["delivery"]["evidence"] = continuity::reconcile(
@@ -228,6 +241,7 @@ pub(super) fn stability(
         &captured.retired,
         &captured.registered,
         &result,
+        acquisition_end,
     )?;
     Ok(result)
 }

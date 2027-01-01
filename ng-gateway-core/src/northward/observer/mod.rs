@@ -12,6 +12,7 @@
 use super::{
     super::observer::{CompositeObserver, CoreObserverFactory},
     actor::{AppActor, AppIo, BufferQueue},
+    latest_delivery::QueuedEvent,
 };
 use arc_swap::ArcSwap;
 use ng_gateway_common::metrics::{
@@ -20,7 +21,7 @@ use ng_gateway_common::metrics::{
 };
 use ng_gateway_models::generation::SessionGeneration;
 use ng_gateway_sdk::{
-    northward::{model::QueuePolicy, NorthwardData},
+    northward::model::QueuePolicy,
     supervision::{
         observer::{NorthwardObserverLabels, Observer, ObserverFactory},
         state::{ConnectionState, FailureReport, Phase, RetryBudgetSnapshot},
@@ -123,6 +124,11 @@ impl ConnectionStateCell {
         self.updates.subscribe()
     }
 
+    /// Check the observed session even before the worker processes its wake.
+    pub(super) fn is_active(&self, generation: SessionGeneration) -> bool {
+        self.sessions.borrow().active == Some(generation)
+    }
+
     /// Subscribe to monotonic sink session generation transitions without coalescing reconnects.
     pub(crate) fn subscribe_session(&self) -> Receiver<ObservedSession> {
         self.sessions.subscribe()
@@ -137,9 +143,9 @@ pub(crate) struct NorthwardAppObserverFactory {
     queue_policy: QueuePolicy,
     buffer_queue: BufferQueue,
     buffer_observer: QueueObserver,
-    data_tx: InstrumentedSender<Arc<NorthwardData>>,
+    data_tx: InstrumentedSender<QueuedEvent>,
     /// Dedicated reply mailbox remains independent during reconnect buffer flush.
-    reply_tx: InstrumentedSender<Arc<NorthwardData>>,
+    reply_tx: InstrumentedSender<QueuedEvent>,
     conn_state: Arc<ConnectionStateCell>,
 }
 
@@ -192,9 +198,9 @@ struct NorthwardAppObserver {
     queue_policy: QueuePolicy,
     buffer_queue: BufferQueue,
     buffer_observer: QueueObserver,
-    data_tx: InstrumentedSender<Arc<NorthwardData>>,
+    data_tx: InstrumentedSender<QueuedEvent>,
     /// Dedicated reply mailbox remains independent during reconnect buffer flush.
-    reply_tx: InstrumentedSender<Arc<NorthwardData>>,
+    reply_tx: InstrumentedSender<QueuedEvent>,
     conn_state: Arc<ConnectionStateCell>,
     last_phase: AtomicU8,
 }

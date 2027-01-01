@@ -24,7 +24,10 @@ use ng_gateway_domain::{
 };
 use ng_gateway_models::{
     collection::{CollectionPlanCacheKey, SessionCapabilities},
-    control::binding::{ControlFootprint, PhysicalAuthorityId},
+    control::{
+        binding::{ControlFootprint, PhysicalAuthorityId},
+        method::ActionTarget,
+    },
     generation::SessionGeneration,
     sample::Freshness,
     value::{data_type::DataType, NGValue},
@@ -35,7 +38,7 @@ use ng_gateway_native::{
     factory::{DriverConfiguration, FactoryError, NativeFactory},
     observer::ObserverProvider,
     operation::{
-        CollectionPrepareCall, LifecycleAction, NativeCollectionPlan, NativeObject, NativeOperation,
+        collection_plan::NativeCollectionPlan, LifecycleAction, NativeObject, NativeOperation,
     },
     plugin_identity::resident::{ExpectedImage, NativeImageRegistry},
     revocation::RevocationProvider,
@@ -49,6 +52,7 @@ use ng_gateway_repository::installation::SqliteRepository;
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::{Buffer, Shared},
+    execution::ProcessMemory,
 };
 use ng_gateway_sdk::{
     collection::plan::{CollectionPlan, CollectionPointSpec},
@@ -95,6 +99,8 @@ mod control_execution;
 
 #[path = "../native_material.rs"]
 pub(crate) mod native_material;
+
+mod projection;
 
 fn operation(id: u64) -> NgOperationKey {
     NgOperationKey { id, generation: 1 }
@@ -176,7 +182,7 @@ async fn actual_modbus_lifecycle_joins_independent_tcp_peer() -> Result<(), Box<
             max_image_bytes: size,
             max_concurrent_loads: 1,
         },
-        &ng_gateway_runtime::execution::ProcessMemory::from(original.clone()),
+        &ProcessMemory::from(original.clone()),
         Default::default(),
         &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;
@@ -319,7 +325,7 @@ async fn actual_modbus_lifecycle_joins_independent_tcp_peer() -> Result<(), Box<
         ..point_model
     };
     let action_model = ActionModel {
-        target: ng_gateway_models::control::method::ActionTarget::Parameters,
+        target: ActionTarget::Parameters,
         id: 17,
         device_id: 10,
         name: "write-registers".into(),
@@ -416,8 +422,8 @@ async fn actual_modbus_lifecycle_joins_independent_tcp_peer() -> Result<(), Box<
             &instance,
             &device,
             [&writable, &action],
-            &path,
-            image.checksum(),
+            (&writable_model, &action_model),
+            &image,
             &mut peer,
         )
         .await?;
@@ -617,56 +623,53 @@ async fn verify_collection(
     let (profile, _) = instance.southward_collection_schedule(1, None)?;
     let plan_key = CollectionPlanCacheKey {
         activation_generation: version.activation_generation,
-        session_generation: SessionGeneration::from_raw(ingress_generation.session_epoch)
+        session_generation: SessionGeneration::from_raw(ingress_generation.session_epoch.get())
             .ok_or("invalid connected Modbus session generation")?,
         capabilities,
         concurrency_profile: u16::try_from(profile.get())?,
     };
     let stale_capabilities = SessionCapabilities::static_default();
     assert_ne!(capabilities, stale_capabilities);
-    let mut obsolete_callback = CollectionPrepareCall::default();
+    let prepare = |key, plan| {
+        let invoke = || {
+            NativeCollectionPlan::prepare(
+                instance.clone(),
+                1,
+                ingress_generation,
+                key,
+                devices,
+                plan,
+            )
+        };
+        #[cfg(ng_measurement)]
+        {
+            let (result, trace) =
+                ng_gateway_native::collection_observation::Preparation::observe(invoke);
+            assert_eq!(trace.map(|event| event.calls), Some(1));
+            result
+        }
+        #[cfg(not(ng_measurement))]
+        invoke()
+    };
+    // On the actual driver a stale session and a foreign point key have
+    // distinct wire statuses. Only the original binding can be executed.
     assert!(matches!(
-        NativeCollectionPlan::prepare(
-            instance.clone(),
-            1,
-            ingress_generation,
+        prepare(
             CollectionPlanCacheKey {
                 capabilities: stale_capabilities,
                 ..plan_key
             },
-            devices,
             Arc::clone(&expected),
-            &mut obsolete_callback,
         ),
         Err(FactoryError::Status(NG_STATUS_SAMPLE_UNAVAILABLE))
     ));
-    assert!(obsolete_callback.entered);
-    let mut rejected_callback = CollectionPrepareCall::default();
     assert!(matches!(
-        NativeCollectionPlan::prepare(
-            instance.clone(),
-            1,
-            ingress_generation,
-            plan_key,
-            devices,
-            wrong,
-            &mut rejected_callback,
-        ),
+        prepare(plan_key, wrong),
         Err(FactoryError::Status(NG_STATUS_CONFIGURATION))
     ));
-    assert!(rejected_callback.entered);
-    let mut accepted_callback = CollectionPrepareCall::default();
-    let plan = NativeCollectionPlan::prepare(
-        instance.clone(),
-        1,
-        ingress_generation,
-        plan_key,
-        devices,
-        Arc::clone(&expected),
-        &mut accepted_callback,
-    )?;
-    assert!(accepted_callback.entered);
+    let plan = prepare(plan_key, Arc::clone(&expected))?;
     let expiry = Duration::from_secs(6);
+    let expected = fixture.ingress.bind_collection(expected)?;
     let expired = fixture.ingress.begin_collection(
         fixture.ingress.generation()?,
         Arc::clone(&expected),
@@ -821,7 +824,7 @@ async fn actual_core_southward_collector_owns_native_channel_and_transported_val
             max_image_bytes: size,
             max_concurrent_loads: 1,
         },
-        &ng_gateway_runtime::execution::ProcessMemory::from(original.clone()),
+        &ProcessMemory::from(original.clone()),
         Default::default(),
         &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;

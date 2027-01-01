@@ -1,0 +1,21 @@
+[package]
+name = "ng-gateway-xsd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Single-request IEC 61850 schema worker and its private host protocol"
+
+[features]
+dialect = ["dep:ng-proto-iec61850"]
+engine = ["dialect", "dep:xsd-schema", "dep:iri-string", "dep:percent-encoding"]
+
+[dependencies]
+iri-string = { version = "=0.7.14", optional = true }
+percent-encoding = { workspace = true, optional = true }
+ng-proto-iec61850 = { path = "../ng-gateway-protocols/iec61850", optional = true }
+xsd-schema = { workspace = true, optional = true }
+
+[lints]
+workspace = true

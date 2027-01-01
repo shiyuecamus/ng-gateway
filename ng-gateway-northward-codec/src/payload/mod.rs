@@ -9,13 +9,12 @@ mod performance_profile;
 mod properties;
 
 use crate::{
-    codec::{rendering_metadata, EncodeError},
+    codec::EncodeError,
     mapping::{control::MappingControl, MappingLimits},
 };
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use ng_gateway_sdk::{
     delivery_view::{DeliveryView, SampleSliceView},
-    northward::{model::MetadataText, runtime_api::NorthwardRuntimeApi},
     sdk,
 };
 use serde::{
@@ -214,7 +213,7 @@ pub struct RenderContext<'a> {
     /// Optional borrowed device type slice.
     pub device_type: Option<&'a str>,
     /// Optional channel name metadata text.
-    pub channel_name: Option<MetadataText>,
+    pub channel_name: Option<&'a str>,
     /// Original execution control, never serialized as business metadata.
     pub control: MappingControl,
 }
@@ -235,7 +234,7 @@ impl Serialize for RenderContext<'_> {
             map.serialize_entry("device_type", dt)?;
         }
         if let Some(ch) = &self.channel_name {
-            map.serialize_entry("channel_name", ch.as_ref())?;
+            map.serialize_entry("channel_name", ch)?;
         }
         map.serialize_entry("yyyy", &format!("{:04}", self.ts.year()))?;
         map.serialize_entry("MM", &format!("{:02}", self.ts.month()))?;
@@ -245,79 +244,63 @@ impl Serialize for RenderContext<'_> {
     }
 }
 
-/// Build a borrowed render context directly from a [`DeliveryView`].
-pub fn build_context<'a>(
-    app_id: i32,
-    app_name: &Arc<str>,
-    plugin_type: &Arc<str>,
-    event_kind: UplinkEventKind,
-    view: DeliveryView<'a>,
-    runtime: &Arc<dyn NorthwardRuntimeApi>,
-    control: MappingControl,
-) -> Option<RenderContext<'a>> {
-    match view {
-        DeliveryView::DeviceConnected(d) => Some(RenderContext {
+impl<'a> RenderContext<'a> {
+    /// Use only the identities carried by this delivery. A retry never
+    /// queries a different revision through a point ID or mutable directory.
+    pub fn new(
+        app_id: i32,
+        app_name: &Arc<str>,
+        plugin_type: &Arc<str>,
+        view: DeliveryView<'a>,
+        control: MappingControl,
+    ) -> Option<Self> {
+        let (event_kind, ts, device_id, device_name, device_type, channel_name) = match view {
+            DeliveryView::DeviceConnected(d) => (
+                UplinkEventKind::DeviceConnected,
+                Utc::now(),
+                d.device_id,
+                d.device_name,
+                Some(d.device_type),
+                None,
+            ),
+            DeliveryView::DeviceDisconnected(d) => (
+                UplinkEventKind::DeviceDisconnected,
+                Utc::now(),
+                d.device_id,
+                d.device_name,
+                Some(d.device_type),
+                None,
+            ),
+            DeliveryView::Telemetry(data) => (
+                UplinkEventKind::Telemetry,
+                data.timestamp,
+                data.device_id,
+                data.device_name,
+                data.source.map(|s| s.device_type),
+                data.source.map(|s| s.channel_name),
+            ),
+            DeliveryView::Attributes(data) => (
+                UplinkEventKind::Attributes,
+                data.timestamp,
+                data.device_id,
+                data.device_name,
+                data.source.map(|s| s.device_type),
+                data.source.map(|s| s.channel_name),
+            ),
+            _ => return None,
+        };
+        Some(Self {
             app_id,
             app_name: Arc::clone(app_name),
             plugin_type: Arc::clone(plugin_type),
             event_kind,
-            ts: Utc::now(),
-            device_id: d.device_id,
-            device_name: d.device_name,
-            device_type: Some(d.device_type),
-            channel_name: None,
+            ts,
+            device_id,
+            device_name,
+            device_type,
+            channel_name,
             control,
-        }),
-        DeliveryView::DeviceDisconnected(d) => Some(RenderContext {
-            app_id,
-            app_name: Arc::clone(app_name),
-            plugin_type: Arc::clone(plugin_type),
-            event_kind,
-            ts: Utc::now(),
-            device_id: d.device_id,
-            device_name: d.device_name,
-            device_type: Some(d.device_type),
-            channel_name: None,
-            control,
-        }),
-        DeliveryView::Telemetry(t) => {
-            let ch = t
-                .values
-                .get(0)
-                .and_then(|pv| rendering_metadata(runtime.as_ref(), pv.point_id))
-                .map(|m| m.channel_name.clone());
-            Some(RenderContext {
-                app_id,
-                app_name: Arc::clone(app_name),
-                plugin_type: Arc::clone(plugin_type),
-                event_kind,
-                ts: t.timestamp,
-                device_id: t.device_id,
-                device_name: t.device_name,
-                device_type: None,
-                channel_name: ch,
-                control,
-            })
-        }
-        DeliveryView::Attributes(a) => {
-            let ch = a
-                .first_sample()
-                .and_then(|pv| rendering_metadata(runtime.as_ref(), pv.point_id))
-                .map(|m| m.channel_name.clone());
-            Some(RenderContext {
-                app_id,
-                app_name: Arc::clone(app_name),
-                plugin_type: Arc::clone(plugin_type),
-                event_kind,
-                ts: a.timestamp,
-                device_id: a.device_id,
-                device_name: a.device_name,
-                device_type: None,
-                channel_name: ch,
-                control,
-            })
-        }
-        _ => None,
+        })
     }
 }
 

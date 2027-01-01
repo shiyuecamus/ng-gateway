@@ -79,6 +79,7 @@ async fn history_identity_arguments_survive_waiter_abort_until_actual_native_res
     // not a SQL statement; no SQL is submitted between arming and this real identity query.
     let database = fixture.db.clone();
     let submitted = receiving.clone();
+    let identity_key = identity_key.parse()?;
     let mut waiter = tokio::spawn(async move {
         let limits = ControlCapacity {
             max_operations: 16,

@@ -8,7 +8,7 @@ use super::types::{
     CommandTarget, Iec104Action, Iec104Channel, Iec104ChannelConfig, Iec104Device, Iec104Parameter,
     Iec104Point, Monitoring,
 };
-use ng_gateway_models::commissioning::binding::{ControlMode, Information, StationPoint};
+use ng_gateway_models::commissioning::binding::{Command, ControlMode, Information, StationPoint};
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     southward::{
@@ -20,7 +20,7 @@ use ng_gateway_sdk::{
 };
 use ng_proto_iec104::asdu::{Address, TypeId};
 use serde_json::Value;
-use std::sync::Arc;
+use std::{num::NonZeroU16, sync::Arc};
 
 /// IEC104 default model converter.
 #[derive(Debug, Clone, Default)]
@@ -55,7 +55,7 @@ impl SouthwardModelConverter for Iec104Converter {
         let driver_config = device.driver_config.ok_or(DriverError::ConfigurationError(
             "Driver config is required for IEC104 device".to_string(),
         ))?;
-        let ca = checked_ca(&driver_config)?;
+        let ca = Station::try_from(driver_config)?.ca.get();
         Ok(Arc::new(Iec104Device {
             id: device.id,
             channel_id: device.channel_id,
@@ -156,9 +156,10 @@ impl SouthwardModelConverter for Iec104Converter {
             .inputs
             .into_iter()
             .map(|input| {
-                let driver_config = input.driver_config;
-                let ioa = checked_ioa(&driver_config)?;
-                let type_id = checked_type_id(&driver_config)?;
+                let (address, control_mode) = Command::try_from(&input.driver_config)
+                    .map_err(|cause| DriverError::ConfigurationError(cause.to_string()))?
+                    .parts();
+                let (ioa, type_id) = coordinate(address)?;
                 if !Iec104Parameter::COMMAND_TYPES.contains(&type_id) {
                     return Err(DriverError::ConfigurationError(format!(
                         "IEC104 Action input typeId {} is not a supported process command",
@@ -176,12 +177,7 @@ impl SouthwardModelConverter for Iec104Converter {
                     transform: input.transform,
                     ioa,
                     type_id: u8::from(type_id),
-                    control_mode: driver_config
-                        .get("controlMode")
-                        .map(ControlMode::try_from)
-                        .transpose()
-                        .map_err(|e| DriverError::ConfigurationError(e.to_string()))?
-                        .unwrap_or_default(),
+                    control_mode,
                 })
             })
             .collect::<DriverResult<Vec<Iec104Parameter>>>()?;
@@ -206,40 +202,22 @@ fn coordinate(address: Information) -> DriverResult<(Address, TypeId)> {
     Ok((ioa, kind))
 }
 
-/// Preserve the independently bounded common address without truncating input.
-fn checked_ca(config: &Value) -> DriverResult<u16> {
-    config
-        .get("ca")
-        .and_then(Value::as_u64)
-        .and_then(|value| u16::try_from(value).ok())
-        .filter(|value| *value != 0)
-        .ok_or_else(|| {
+/// Common addresses are nonzero at the configured device boundary.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Station {
+    ca: NonZeroU16,
+}
+
+impl TryFrom<Value> for Station {
+    type Error = DriverError;
+    fn try_from(config: Value) -> DriverResult<Self> {
+        serde_json::from_value(config).map_err(|_| {
             DriverError::ConfigurationError(
-                "IEC104 configured CA must be an unsigned integer in 1..65535".into(),
+                "IEC104 requires a single common address in 1..=65535".into(),
             )
         })
-}
-
-fn checked_ioa(config: &Value) -> DriverResult<Address> {
-    let value = config
-        .get("ioa")
-        .and_then(Value::as_u64)
-        .and_then(|value| u32::try_from(value).ok())
-        .ok_or_else(|| {
-            DriverError::ConfigurationError("IEC104 IOA must be an unsigned 24-bit integer".into())
-        })?;
-    Address::try_from(value).map_err(|error| DriverError::ConfigurationError(error.to_string()))
-}
-
-fn checked_type_id(config: &Value) -> DriverResult<TypeId> {
-    let value = config
-        .get("typeId")
-        .and_then(Value::as_u64)
-        .and_then(|value| u8::try_from(value).ok())
-        .ok_or_else(|| {
-            DriverError::ConfigurationError("IEC104 typeId must be an unsigned octet".into())
-        })?;
-    TypeId::try_from(value).map_err(|error| DriverError::ConfigurationError(error.to_string()))
+    }
 }
 
 #[cfg(test)]
@@ -250,9 +228,18 @@ mod address_tests {
     use std::error::Error as StdError;
     #[test]
     fn address_and_type_overflow_never_alias_a_valid_target() -> DriverResult<()> {
+        let native = |ioa: Value, kind: Value| -> DriverResult<_> {
+            let raw = serde_json::json!({"ioa":ioa,"typeId":kind,"controlMode":"direct"});
+            coordinate(
+                Command::try_from(&raw)
+                    .map_err(|cause| DriverError::ConfigurationError(cause.to_string()))?
+                    .parts()
+                    .0,
+            )
+        };
         for value in [0, 65_535, 65_536, 16_777_215] {
             assert_eq!(
-                u32::from(checked_ioa(&serde_json::json!({"ioa":value}))?),
+                u32::from(native(serde_json::json!(value), serde_json::json!(45))?.0),
                 value
             );
         }
@@ -263,24 +250,17 @@ mod address_tests {
             serde_json::json!(u64::MAX),
         ] {
             assert!(matches!(
-                checked_ioa(&serde_json::json!({"ioa":value})),
+                native(value, serde_json::json!(45)),
                 Err(DriverError::ConfigurationError(_))
             ));
         }
-        assert!(matches!(
-            checked_ca(&serde_json::json!({"ca":65536})),
-            Err(DriverError::ConfigurationError(_))
-        ));
-        for value in 52..=57 {
+        assert!(Station::try_from(serde_json::json!({"ca":65536})).is_err());
+        for value in (52..=57).chain([256]) {
             assert!(matches!(
-                checked_type_id(&serde_json::json!({"typeId":value})),
+                native(serde_json::json!(0), serde_json::json!(value)),
                 Err(DriverError::ConfigurationError(_))
             ));
         }
-        assert!(matches!(
-            checked_type_id(&serde_json::json!({"typeId":256})),
-            Err(DriverError::ConfigurationError(_))
-        ));
         Ok(())
     }
 
@@ -321,7 +301,7 @@ mod address_tests {
                 Err(error) => return Err(error.into()),
             }
         }
-        assert!(checked_ca(&serde_json::json!({})).is_err());
+        assert!(Station::try_from(serde_json::json!({})).is_err());
         Ok(())
     }
 }
@@ -330,7 +310,7 @@ mod address_tests {
 mod runtime_type_admission_tests {
     use super::*;
     use crate::metadata;
-    use ng_gateway_models::value::data_type::DataType;
+    use ng_gateway_models::{control::method::ActionTarget, value::data_type::DataType};
     use ng_gateway_sdk::{
         southward::{model::Parameter, types::DataPointType},
         transform::Transform,
@@ -428,7 +408,7 @@ mod runtime_type_admission_tests {
         let mut accepted = 0;
         for type_id in 0..=u8::MAX {
             let model = ActionModel {
-                target: ng_gateway_models::control::method::ActionTarget::Parameters,
+                target: ActionTarget::Parameters,
                 id: 1,
                 device_id: 2,
                 name: "admission".into(),
@@ -442,7 +422,7 @@ mod runtime_type_admission_tests {
                     min_value: None,
                     max_value: None,
                     transform: Transform::default(),
-                    driver_config: serde_json::json!({"ioa":65543,"typeId":type_id}),
+                    driver_config: serde_json::json!({"ioa":65543,"typeId":type_id,"controlMode":"direct"}),
                 }],
             };
             match converter.convert_runtime_action(model) {

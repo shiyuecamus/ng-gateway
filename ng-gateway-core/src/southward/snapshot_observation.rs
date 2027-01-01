@@ -87,8 +87,8 @@ pub(crate) fn published(
         }
         entries.rows.push(Publication {
             started_ns: owner.origin.elapsed().as_nanos(),
-            config: identity.generation.config_epoch,
-            session: identity.generation.session_epoch,
+            config: identity.generation.config_epoch.get(),
+            session: identity.generation.session_epoch.get(),
             attempt: identity.attempt,
             samples: [
                 (first.device_id, first.point_id, left),

@@ -762,11 +762,7 @@ pub(super) fn standalone(selected: Gate, worktree: bool) -> AnyhowResult<()> {
         };
         let inputs = capture(&root, &run)?;
         if let Origin::Worktree { removed } = &inputs.origin {
-            println!(
-                "Local preflight only, no release receipt. {} {}",
-                inputs.identity,
-                json!({"deleted":removed})
-            );
+            println!("{}", Inputs::local_statement(&inputs.identity, removed));
         }
         let release = ReleaseSet::capture(
             &root,
@@ -825,12 +821,14 @@ mod tests {
     use super::{
         checked, invoke, passed, test_declarations, RunContext, Suite, Target, TerminalState,
     };
+    use crate::{architecture::resource_policy, workspace_root};
     use anyhow::{ensure, Result as AnyhowResult};
     use serde_json::json;
     use std::{
         collections::BTreeSet,
         env,
         fs::{self, File},
+        mem,
         path::Path,
         process::{self, Command},
         thread,
@@ -926,8 +924,7 @@ mod tests {
 
     #[test]
     fn suite_inventory_preserves_behavior() -> AnyhowResult<()> {
-        let mailbox =
-            crate::architecture::resource_policy::mailbox_cases(&crate::workspace_root()?)?;
+        let mailbox = resource_policy::mailbox_cases(&workspace_root()?)?;
         let mut retained = BTreeSet::new();
         let mut added = BTreeSet::new();
         for (suite, count) in [
@@ -981,8 +978,7 @@ mod tests {
             .iter()
             .position(|case| case.groups == ["CT007"])
             .ok_or_else(|| anyhow::anyhow!("No retained CT007 contract"))?;
-        let original =
-            std::mem::replace(&mut contracts[index].id, "substitute-wire-case".to_owned());
+        let original = mem::replace(&mut contracts[index].id, "substitute-wire-case".to_owned());
         assert!(super::obligations(Suite::Contracts, &contracts).is_err());
         contracts[index].id = original;
         let other = contracts

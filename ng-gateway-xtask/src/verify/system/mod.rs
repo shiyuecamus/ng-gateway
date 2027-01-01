@@ -2,7 +2,7 @@
 use super::{
     abi::digest,
     broker,
-    browser::{namespaces, Selection},
+    browser::{namespaces, originals, Selection},
     cases::{self, CaseState, Suite},
     evidence::valid_hash,
     foundation,
@@ -15,7 +15,9 @@ use super::{
     qualification::Coverage,
     terminal::TerminalState,
 };
-use crate::sdk::qualification::Delivery;
+use crate::{
+    package::native::Target, sdk::qualification::Delivery, verify::schema_probe::SchemaProbe,
+};
 use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -31,6 +33,8 @@ pub(super) mod compiler;
 pub(super) mod delivery;
 pub(super) mod inputs;
 pub(super) mod live;
+
+const SYSTEM_VERSION: u8 = 3;
 
 pub(crate) const DRIVERS: [&str; 10] = [
     "cjt188",
@@ -124,6 +128,12 @@ fn collection(root: &Path, verified: &Value, files: &Value) -> AnyhowResult<()> 
             "peer_sha256",
         ],
     )?;
+    SchemaProbe::deserialize(&external["iec_schema_probe"])?.verify(
+        external["host_sha256"]
+            .as_str()
+            .context("Missing SDK host")?,
+        Target::host()?,
+    )?;
     let samples = &external["readback_samples"];
     let counts = [
         &samples["initial"],
@@ -171,7 +181,7 @@ impl Completion {
     fn verify(report: &Value) -> AnyhowResult<()> {
         let result = Self::deserialize(report).context("Missing system terminal")?;
         ensure!(
-            result.schema_version == 2
+            result.schema_version == SYSTEM_VERSION
                 && result.state == TerminalState::Passed
                 && result.coverage == Coverage::Complete
                 && result.remaining.is_empty()
@@ -237,6 +247,16 @@ fn external(
         &report["build_id"],
         Some(report["ui_tree"].as_str().context("Missing UI tree")?),
     )?;
+    SchemaProbe::deserialize(&raw["iec_schema_probe"])?.verify(
+        raw["cohort"]["ng-gateway-bin"]
+            .as_str()
+            .context("Missing installed host")?,
+        Target::host()?,
+    )?;
+    ensure!(
+        raw["cohort"]["ng-gateway-bin"] != report["modbus_peer_sha256"],
+        "The host cannot serve as the Modbus peer"
+    );
     match suite {
         Suite::Collection => {
             collection(root, verified, &raw["cohort"])?;
@@ -290,19 +310,12 @@ fn external(
                 host: members["ng-gateway-bin"]
                     .as_str()
                     .context("Missing lifecycle host")?,
-                validator: report["xsd_validator_sha256"]
-                    .as_str()
-                    .context("Missing lifecycle validator")?,
                 runner: report["verification_peer_sha256"]
                     .as_str()
                     .filter(|_| valid_hash(&report["verification_peer_sha256"]))
                     .context("Missing lifecycle peer")?,
             };
             abort::verify(&verified["abort_recovery"], installation.host)?;
-            ensure!(
-                verified["abort_recovery"]["validator_sha256"] == installation.validator,
-                "Abort recovery used a different validator"
-            );
             manager::verify(root, &verified["systemd"], installation)?;
         }
         Suite::Contracts | Suite::Schema | Suite::Foundation => {
@@ -350,6 +363,11 @@ pub(super) fn journeys_receipt(root: &Path, data: &Value) -> AnyhowResult<()> {
             && valid_hash(&data["iec_tls"]["openssl_sha256"]),
         "Missing browser, namespace or independent programme evidence"
     );
+    let host = data["cohort"]["ng-gateway-bin"]
+        .as_str()
+        .context("Missing browser host")?;
+    namespaces::review_probe(&data["namespace_probe"], host)?;
+    originals::review(root, &data["public_scl"], host)?;
     observed::verify(root, Audience::Browser, data, false)
 }
 

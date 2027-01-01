@@ -19,12 +19,13 @@ use self::{
     directory::SlotMutation,
     dirty::DirtyQueue,
     pages::{SampleRejection, SlotState},
-    slots::ChannelTopologySnapshot,
+    slots::{ChannelTopologySnapshot, SlotDirectorySnapshot},
     snapshot::{DefaultStateVersion, PreparedEmptyVersion, SlotView},
 };
 #[cfg(all(ng_measurement, unix))]
 use super::commissioning_observation::Start;
 use super::{
+    bus::SouthwardDataBus,
     ingress::capacity::{BatchReservation, ChannelRetainedBudget, RetainedStateQuotaOwner},
     observations::ObservationQueue,
 };
@@ -33,47 +34,97 @@ use crate::northward::mapped_delivery_observation::MappingDeliveryTrace;
 use crate::{
     commissioning::verification::{capture::Recorder, output::Routes},
     control::feedback::tracking::{Watch, Watches},
+    northward::canonical_batch::CanonicalPointEntry,
 };
 use arc_swap::{ArcSwap, ArcSwapOption, Guard};
 use chrono::{DateTime, Utc};
-use ng_gateway_domain::domain::commissioning::verification::RunId;
+use ng_gateway_domain::{
+    domain::commissioning::verification::RunId, ports::observation::ObservationSlots,
+};
 use ng_gateway_models::{
+    identity::OperationId,
     key::SnapshotScope,
     sample::{Freshness, PointSample},
 };
-use ng_gateway_runtime::admission::ByteBudget;
+use ng_gateway_runtime::{admission::ByteBudget, allocation::Buffer};
 use ng_gateway_sdk::ingress::{IngressError, IngressGeneration};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use std::{
+    borrow::{Borrow, BorrowMut},
     fmt::{Debug, Formatter, Result as FmtResult},
     io::{ErrorKind as StdErrorKind, Result as StdResult},
     mem,
+    ops::Range,
     sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc, Weak,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        Arc, OnceLock, Weak,
     },
     time::Instant,
 };
-use uuid::Uuid;
 
 /// Staged validated slot update awaiting atomic publication into [`ChannelStateStore`].
 #[derive(Debug)]
 pub(crate) struct StagedSlotUpdate {
-    /// Channel-local dense slot offset.
-    pub(crate) local_slot: u32,
-    /// Channel-local dense device offset.
-    pub(crate) local_device_idx: u32,
+    /// The same update backing is consumed by the CoW page builder.
+    pub(crate) mutation: SlotMutation,
     /// Database point identifier.
     #[cfg(ng_measurement)]
     pub(crate) point_id: i32,
-    /// Fully projected replacement slot state.
-    pub(crate) next_state: SlotState,
     /// Previously charged logical bytes in the current version (`0` if newly populated).
     pub(crate) old_logical_bytes: usize,
     /// Newly charged logical bytes for `next_state`.
     pub(crate) new_logical_bytes: usize,
     /// True if semantic state changed compared to the previous version.
     pub(crate) semantic_changed: bool,
+}
+
+impl StagedSlotUpdate {
+    /// Missing points without a predecessor reserve staging capacity but have
+    /// no mutation. Use only those paid positions after producer-order capture.
+    fn compact_cold_span(updates: &mut Vec<Self>) -> Result<(), IngressError> {
+        if updates.len() == updates.capacity()
+            || updates.is_sorted_by_key(|item| item.mutation.local_slot)
+        {
+            return Ok(());
+        }
+        let (first, last) = updates.iter().fold((u32::MAX, 0), |(lo, hi), update| {
+            let local = update.mutation.local_slot;
+            (lo.min(local), hi.max(local))
+        });
+        if last == u32::MAX {
+            return Err(IngressError::ObsoleteCollection);
+        }
+        let width = (last - first) as usize + 1;
+        if width <= updates.len() || width > updates.capacity() {
+            return Ok(());
+        }
+        updates.resize_with(width, || Self {
+            mutation: SlotMutation {
+                local_slot: u32::MAX,
+                state: SlotState::empty(),
+            },
+            #[cfg(ng_measurement)]
+            point_id: 0,
+            old_logical_bytes: 0,
+            new_logical_bytes: 0,
+            semantic_changed: false,
+        });
+        SlotMutation::place(updates, first).map_err(|_| IngressError::ObsoleteCollection)?;
+        updates.retain(|item| item.mutation.local_slot != u32::MAX);
+        Ok(())
+    }
+}
+
+impl Borrow<SlotMutation> for StagedSlotUpdate {
+    fn borrow(&self) -> &SlotMutation {
+        &self.mutation
+    }
+}
+
+impl BorrowMut<SlotMutation> for StagedSlotUpdate {
+    fn borrow_mut(&mut self) -> &mut SlotMutation {
+        &mut self.mutation
+    }
 }
 
 /// Per-point change summary returned by an atomic commit for observability traces.
@@ -95,14 +146,91 @@ pub(crate) struct StateCommitReceipt {
     pub(crate) changed_samples: usize,
     /// Semantic change records emitted during publication.
     #[cfg(ng_measurement)]
-    pub(crate) changes: Vec<CommittedChangeRecord>,
+    pub(crate) changes: Buffer<CommittedChangeRecord>,
 }
 
 #[derive(Default)]
 struct Consumers {
+    lost_count: usize,
     external: Weak<ObservationQueue>,
     commissioning: Option<Recorder>,
     feedback: Watches,
+}
+
+/// One pre-admitted bit per Slot. A failed CoW commit leaves the exact
+/// selection here, without borrowing more bytes from the exhausted domain.
+#[derive(Default)]
+struct LostSlots {
+    words: Buffer<AtomicU64>,
+}
+
+impl LostSlots {
+    fn new(memory: &ByteBudget, points: usize) -> StdResult<Self> {
+        Ok(Self {
+            words: Buffer::try_new(memory, points.div_ceil(64), |_| AtomicU64::new(0))?,
+        })
+    }
+
+    fn contains(&self, local: u32) -> bool {
+        self.words
+            .get(local as usize / 64)
+            .is_some_and(|word| word.load(Ordering::Acquire) & (1 << (local % 64)) != 0)
+    }
+
+    fn intersects(&self, range: Range<u32>) -> bool {
+        if range.is_empty() {
+            return false;
+        }
+        let first = range.start as usize / 64;
+        let last = (range.end - 1) as usize / 64;
+        (first..=last).any(|index| {
+            let lo = if index == first {
+                u64::MAX << (range.start % 64)
+            } else {
+                u64::MAX
+            };
+            let hi = if index == last {
+                u64::MAX >> (63 - (range.end - 1) % 64)
+            } else {
+                u64::MAX
+            };
+            self.words
+                .get(index)
+                .is_none_or(|word| word.load(Ordering::Acquire) & lo & hi != 0)
+        })
+    }
+
+    fn clear(&self) {
+        for word in self.words.iter() {
+            word.store(0, Ordering::Release);
+        }
+    }
+}
+
+/// Selection and repair share one exclusive writer. During a pending gap,
+/// new loss bits may only narrow the visible selection until publication.
+pub(super) struct FreshnessTargets<'a> {
+    writer: MutexGuard<'a, Consumers>,
+    lost: &'a LostSlots,
+}
+
+impl FreshnessTargets<'_> {
+    /// Merge repeated loss reports without charging a second selection array.
+    pub(super) fn insert(&mut self, slot: u32) -> Result<(), IngressError> {
+        let word = self
+            .lost
+            .words
+            .get(slot as usize / 64)
+            .ok_or(IngressError::ObsoleteGeneration)?;
+        let mask = 1u64 << (slot % 64);
+        // The writer is exclusive. Readers only observe the published loss mask.
+        let old = word.load(Ordering::Relaxed);
+        if old & mask == 0 {
+            self.writer.lost_count += 1;
+            word.store(old | mask, Ordering::Release);
+        }
+        Ok(())
+    }
 }
 
 /// Authoritative per-channel state store owning structural-sharing snapshots.
@@ -116,6 +244,9 @@ pub(crate) struct ChannelStateStore {
     current: ArcSwap<DefaultStateVersion>,
     pub(crate) connected_source: ArcSwapOption<IngressGeneration>,
     write_lock: Mutex<Consumers>,
+    lost: LostSlots,
+    pending_loss: AtomicBool,
+    repair_bus: OnceLock<Weak<SouthwardDataBus>>,
     dirty_queue: Arc<DirtyQueue>,
     logical_bytes: AtomicUsize,
     global_logical_bytes: Arc<AtomicUsize>,
@@ -155,7 +286,9 @@ impl ChannelStateStore {
         if let Some(route) = self.current.load().topology.output.swap(None) {
             route.close();
         }
-        if let Some(queue) = mem::take(&mut *owner).external.upgrade() {
+        owner.feedback = Watches::default();
+        owner.commissioning = None;
+        if let Some(queue) = mem::take(&mut owner.external).upgrade() {
             queue.close();
         }
     }
@@ -163,14 +296,25 @@ impl ChannelStateStore {
     /// Enroll all requested feedback paths just before the effective operation.
     pub(crate) fn begin_feedback(&self, watches: Vec<Watch>) -> bool {
         let mut owner = self.write_lock.lock();
-        owner.feedback.arm(&self.current.load(), watches)
+        !self.has_pending_loss() && owner.feedback.arm(&self.current.load(), watches)
     }
 
-    pub(crate) fn holds_feedback(&self, operation: Uuid, slot: u32) -> bool {
+    /// Disarm an interrupted worker without touching another observer or
+    /// deciding the outcome of its separately journaled physical control.
+    pub(crate) fn retire_feedback(&self, operation: OperationId) {
+        self.write_lock.lock().feedback.retire(operation);
+    }
+
+    pub(crate) fn holds_feedback(&self, operation: OperationId, slot: u32) -> bool {
         self.write_lock.lock().feedback.has(operation, slot)
     }
 
-    pub(crate) fn take_feedback(&self, operation: Uuid, slot: u32, forced: bool) -> Option<Watch> {
+    pub(crate) fn take_feedback(
+        &self,
+        operation: OperationId,
+        slot: u32,
+        forced: bool,
+    ) -> Option<Watch> {
         self.write_lock
             .lock()
             .feedback
@@ -180,7 +324,7 @@ impl ChannelStateStore {
     /// Installing a window and publishing a sample share the exact same boundary.
     pub(crate) fn arm(&self, recorder: Recorder, routes: Option<Arc<Routes>>) -> bool {
         let mut writer = self.write_lock.lock();
-        if writer.commissioning.is_some() {
+        if self.has_pending_loss() || writer.commissioning.is_some() {
             return false;
         }
         if let Some(routes) = routes {
@@ -220,6 +364,8 @@ impl ChannelStateStore {
     /// Prepare a new slot domain with the same live association. The old root stays
     /// valid and owns the logical charge until directory publication commits.
     pub(super) fn extended(&self, topology: Arc<ChannelTopologySnapshot>) -> StdResult<Self> {
+        self.repair_loss().map_err(|_| StdErrorKind::WouldBlock)?;
+        let lost = LostSlots::new(&self.memory, topology.point_count())?;
         let version = self.current.load().extend(topology, &self.memory)?;
         Ok(Self {
             channel_id: self.channel_id,
@@ -227,6 +373,9 @@ impl ChannelStateStore {
             current: ArcSwap::from(version),
             connected_source: ArcSwapOption::new(self.connected_source.load_full()),
             write_lock: Mutex::new(Consumers::default()),
+            lost,
+            pending_loss: AtomicBool::new(false),
+            repair_bus: OnceLock::new(),
             dirty_queue: Arc::clone(&self.dirty_queue),
             logical_bytes: AtomicUsize::new(0),
             global_logical_bytes: Arc::clone(&self.global_logical_bytes),
@@ -244,13 +393,17 @@ impl ChannelStateStore {
         channel_retained_budget: Arc<ChannelRetainedBudget>,
     ) -> StdResult<Self> {
         let channel_id = topology.channel_id;
-        let initial = prepared.into_version(topology)?;
+        let (initial, words) = prepared.into_version(topology)?;
+        let lost = LostSlots { words };
         Ok(Self {
             channel_id,
             memory,
             current: ArcSwap::from(initial),
             connected_source: ArcSwapOption::empty(),
             write_lock: Mutex::new(Consumers::default()),
+            lost,
+            pending_loss: AtomicBool::new(false),
+            repair_bus: OnceLock::new(),
             dirty_queue,
             logical_bytes: AtomicUsize::new(0),
             global_logical_bytes,
@@ -268,6 +421,7 @@ impl ChannelStateStore {
         channel_retained_budget: Arc<ChannelRetainedBudget>,
     ) -> StdResult<Self> {
         let channel_id = topology.channel_id;
+        let lost = LostSlots::new(&memory, topology.point_count())?;
         let initial = ChannelStateVersion::try_empty(topology, &memory)?;
         Ok(Self {
             channel_id,
@@ -275,6 +429,9 @@ impl ChannelStateStore {
             current: ArcSwap::from(initial),
             connected_source: ArcSwapOption::empty(),
             write_lock: Mutex::new(Consumers::default()),
+            lost,
+            pending_loss: AtomicBool::new(false),
+            repair_bus: OnceLock::new(),
             dirty_queue,
             logical_bytes: AtomicUsize::new(0),
             global_logical_bytes,
@@ -341,13 +498,16 @@ impl ChannelStateStore {
         #[cfg(all(ng_measurement, unix))]
         let observation = Start::capture(self.channel_id);
         let mut writer = self.write_lock.lock();
+        if self.has_pending_loss() {
+            return Err(IngressError::Unavailable);
+        }
         if updates.is_empty() {
             admit_check()?;
             return Ok(StateCommitReceipt {
                 accepted_samples: 0,
                 changed_samples: 0,
                 #[cfg(ng_measurement)]
-                changes: Vec::new(),
+                changes: Buffer::default(),
             });
         }
 
@@ -376,58 +536,83 @@ impl ChannelStateStore {
 
         let commit_now = Utc::now();
         let accepted_samples = updates.len();
-        let mut touched_devices: Vec<u32> = Vec::with_capacity(accepted_samples);
-        let mut mutations = Vec::with_capacity(accepted_samples);
+        let capacity = |_| IngressError::BudgetExceeded {
+            scope: "process",
+            limit: self.memory.limit(),
+        };
+        // Retain original ordinals only for consumers that need them after page construction.
+        let needs_ordinals = writer.commissioning.is_some();
+        #[cfg(ng_measurement)]
+        let mapping = MappingDeliveryTrace::active();
+        #[cfg(ng_measurement)]
+        let needs_ordinals = needs_ordinals || mapping.is_some();
+        #[cfg(all(ng_measurement, unix))]
+        let needs_ordinals = needs_ordinals || observation.is_some();
+        let mut ordinals = if needs_ordinals {
+            Buffer::try_with_capacity(&self.memory, accepted_samples).map_err(capacity)?
+        } else {
+            Buffer::default()
+        };
         #[cfg(ng_measurement)]
         let mut changes = if record_changes {
-            Vec::with_capacity(changed_samples)
+            Buffer::try_with_capacity(&self.memory, changed_samples).map_err(capacity)?
         } else {
-            Vec::new()
+            Buffer::default()
         };
 
-        // Group dirty relative offsets by local_device_idx for O(dirty) DirtyQueue updates.
-        let mut dirty_pairs: Vec<(u32, u32)> = Vec::with_capacity(accepted_samples);
-
-        for mut item in updates.drain(..) {
+        // Preserve original observation and commissioning ordinals. Only the
+        // subsequent page builder may reorder the admitted mutation array.
+        for item in &mut updates {
             if item.semantic_changed {
-                item.next_state.state_changed_at = commit_now;
+                item.mutation.state.state_changed_at = commit_now;
                 #[cfg(ng_measurement)]
                 if record_changes {
-                    let uint16_value = match item.next_state.value {
+                    let uint16_value = match item.mutation.state.value {
                         SlotValue::UInt16(v) => Some(v),
                         _ => None,
                     };
-                    changes.push(CommittedChangeRecord {
-                        point_id: item.point_id,
-                        uint16_value,
-                    });
+                    changes
+                        .try_push_with(|| CommittedChangeRecord {
+                            point_id: item.point_id,
+                            uint16_value,
+                        })
+                        .map_err(capacity)?;
                 }
             }
-            touched_devices.push(item.local_device_idx);
-            if let Some(dev_meta) = current.topology.device(item.local_device_idx) {
-                if let Some(rel) = dev_meta.relative_offset(item.local_slot) {
-                    dirty_pairs.push((item.local_device_idx, rel));
-                }
+            if needs_ordinals {
+                let local = item.mutation.local_slot;
+                let device = current
+                    .topology
+                    .point(local)
+                    .ok_or(IngressError::ObsoleteGeneration)?
+                    .local_device_idx;
+                let relative = current
+                    .topology
+                    .device(device)
+                    .and_then(|meta| meta.relative_offset(local))
+                    .ok_or(IngressError::ObsoleteGeneration)?;
+                ordinals
+                    .try_push_with(|| (device, relative))
+                    .map_err(capacity)?;
             }
-            mutations.push(SlotMutation {
-                local_slot: item.local_slot,
-                state: item.next_state,
-            });
         }
-        touched_devices.sort_unstable();
-        touched_devices.dedup();
 
         let target = writer.external.upgrade();
         let frame = target.as_ref().map(|queue| {
             (
                 queue,
-                queue.prepare(&current.topology, &mutations, new_bytes),
+                queue.prepare(
+                    &current.topology,
+                    updates.iter().map(|item| &item.mutation),
+                    new_bytes,
+                ),
             )
         });
 
+        StagedSlotUpdate::compact_cold_span(&mut updates)?;
         // Perform all fallible CoW page allocations BEFORE final deadline/cancel admission.
         let next_version = current
-            .try_next(&self.memory, mutations, &touched_devices, commit_now)
+            .try_next(&self.memory, &mut updates, commit_now)
             .map_err(|_| IngressError::BudgetExceeded {
                 scope: "process",
                 limit: self.memory.limit(),
@@ -436,7 +621,7 @@ impl ChannelStateStore {
         // Final authority recheck right before visibility: expiry/cancellation drops
         // `next_version` and `reservation` with zero observable mutation.
         #[cfg(ng_measurement)]
-        let trace = MappingDeliveryTrace::active().map(MappingDeliveryTrace::publication);
+        let trace = mapping.map(MappingDeliveryTrace::publication);
         admit_check()?;
 
         // Single atomic publication point: readers never observe a partial cross-device update.
@@ -444,14 +629,14 @@ impl ChannelStateStore {
         self.current.store(Arc::clone(&next_version));
         #[cfg(all(ng_measurement, unix))]
         if let Some(capture) = observation {
-            capture.committed(&next_version, &dirty_pairs, accepted_samples);
+            capture.committed(&next_version, &ordinals, accepted_samples);
         }
         #[cfg(ng_measurement)]
         if let Some(mut trace) = trace {
             trace.published(
                 &current,
                 &next_version,
-                &dirty_pairs,
+                &ordinals,
                 commit_now.timestamp_millis(),
             );
         }
@@ -472,13 +657,16 @@ impl ChannelStateStore {
             self.logical_bytes
                 .fetch_sub(old_bytes - new_bytes, Ordering::AcqRel);
         }
-        writer.feedback.publish(&next_version, &dirty_pairs);
+        writer.feedback.publish(
+            &next_version,
+            updates.iter().map(|item| item.mutation.local_slot),
+        );
         if let Some(proof) = writer.commissioning.as_mut() {
-            proof.publish(&next_version, &dirty_pairs, commit_now.timestamp_millis());
+            proof.publish(&next_version, &ordinals, commit_now.timestamp_millis());
         }
         drop(writer);
 
-        self.notify_dirty_pairs(&next_version.topology, &mut dirty_pairs);
+        self.notify_updates(&next_version.topology, &updates);
 
         Ok(StateCommitReceipt {
             accepted_samples,
@@ -488,168 +676,292 @@ impl ChannelStateStore {
         })
     }
 
-    /// Atomically apply a freshness transition across selected slots matching `predicate`.
-    ///
-    /// Fails closed if any matched slot would overflow its semantic revision counter or
-    /// if physical memory cannot admit the replacement CoW pages.
+    /// Bind to the owning forwarder without keeping a retired gateway alive.
+    pub(super) fn bind_repair_bus(&self, bus: &Arc<SouthwardDataBus>) {
+        self.repair_bus.get_or_init(|| Arc::downgrade(bus));
+    }
+
+    /// The pre-admitted mask keeps unrelated selections readable under writer
+    /// contention. An overlapping loss still denies the complete frozen view.
+    fn visible_version<T>(
+        &self,
+        index: u32,
+        slots: &ObservationSlots,
+        read: impl FnOnce(&Arc<DefaultStateVersion>) -> T,
+    ) -> Option<T> {
+        if self.has_pending_loss() {
+            let current = self.current.load();
+            let range = &current.topology.device(index)?.point_range;
+            let unavailable = match slots {
+                ObservationSlots::All => self.lost.intersects(range.clone()),
+                ObservationSlots::Selected(offsets) => offsets.iter().any(|offset| {
+                    range
+                        .start
+                        .checked_add(*offset)
+                        .is_none_or(|local| local >= range.end || self.lost.contains(local))
+                }),
+            };
+            if unavailable {
+                return None;
+            }
+        }
+        // A repair publishes the replacement before clearing its bit. Load after
+        // the acquire above so the old Current page cannot follow a cleared bit.
+        let current = self.current.load();
+        Some(read(&current))
+    }
+
+    /// Verify the frozen selection against the published point keys and state.
+    /// Semantic revision distinguishes a restored equal value from its pre-gap copy.
+    /// A normal observation of the same semantic value can still complete in order.
+    /// A busy writer or a concurrent loss transition needs another full
+    /// validation. Only a stable result may admit or reject the selection.
+    pub(crate) fn try_admit_points(
+        &self,
+        root: &SlotDirectorySnapshot,
+        entries: &[Arc<CanonicalPointEntry>],
+    ) -> Option<bool> {
+        let writer = if self.has_pending_loss() {
+            Some(self.write_lock.try_lock()?)
+        } else {
+            None
+        };
+        let current = self.current.load();
+        let connected = self.connected_source.load();
+        let Some(first) = entries.first() else {
+            return Some(false);
+        };
+        let Some(device) = root.resolve_device(first.device_key) else {
+            return Some(false);
+        };
+        let summary = |version: &DefaultStateVersion| {
+            version
+                .device_summary(device.local_device_idx as usize)
+                .map(|s| s.last_loss_version)
+        };
+        let Some(loss) = summary(&current) else {
+            return Some(false);
+        };
+        let valid = entries.iter().all(|entry| {
+            let Some(point) = root.resolve_point(entry.point_key) else {
+                return false;
+            };
+            if entry.device_key != device.key
+                || point.device_key != entry.device_key
+                || point.device_id != entry.device_id
+                || point.point_id != entry.sample.point_id
+                || point.channel_id != self.channel_id
+                || point.activation_generation != current.activation_generation
+                || point.fixed_scope != entry.scope
+                || (writer.is_some() && self.lost.contains(point.local_slot))
+            {
+                return false;
+            }
+            let Some(slot) = current.tree.get(point.local_slot) else {
+                return false;
+            };
+            let origin = slot.origin_epochs;
+            (entry.context.last_loss_version == loss
+                || current.tree.last_loss(point.local_slot) <= entry.context.last_loss_version)
+                && slot.flags.freshness() == entry.sample.freshness
+                && origin == (&entry.token.origin).into()
+                && (entry.sample.freshness != Freshness::Current
+                    || connected.as_ref().is_some_and(|source| {
+                        origin.config_epoch == Some(source.config_epoch)
+                            && origin.session_epoch == Some(source.session_epoch)
+                    }))
+        });
+        if !valid || connected.as_deref() != self.connected_source.load().as_deref() {
+            return Some(false);
+        }
+        if (writer.is_none() && self.has_pending_loss())
+            || summary(&self.current.load()) != Some(loss)
+        {
+            return None;
+        }
+        Some(true)
+    }
+
+    /// A quarantined version is still valid for an earlier pinned reader, but
+    /// cannot authorize a new projection, feedback decision, or northward send.
+    pub(crate) fn has_pending_loss(&self) -> bool {
+        self.pending_loss.load(Ordering::Acquire)
+    }
+
+    /// Retry from the forwarder or a new read or ingress boundary. Never wait behind a producer
+    /// while holding a directory or route guard and never spin under pressure.
+    pub(crate) fn repair_loss(&self) -> Result<(), IngressError> {
+        if !self.has_pending_loss() {
+            return Ok(());
+        }
+        let writer = self
+            .write_lock
+            .try_lock()
+            .ok_or(IngressError::Unavailable)?;
+        if self.has_pending_loss() {
+            self.commit_freshness(
+                FreshnessTargets {
+                    writer,
+                    lost: &self.lost,
+                },
+                Freshness::Stale,
+                Utc::now(),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Serialize loss registration with the observations it supersedes.
+    pub(super) fn freshness_targets(&self) -> FreshnessTargets<'_> {
+        FreshnessTargets {
+            writer: self.write_lock.lock(),
+            lost: &self.lost,
+        }
+    }
+
+    /// Apply a session-wide transition to populated slots in one immutable version.
     pub(crate) fn apply_freshness_where(
         &self,
         freshness: Freshness,
         now: DateTime<Utc>,
         mut predicate: impl FnMut(SlotView<'_>) -> bool,
     ) -> Result<usize, IngressError> {
-        let mut writer = self.write_lock.lock();
-        let current = self.current.load_full();
-        let point_count = current.topology.point_count() as u32;
-        let mut mutations = Vec::new();
-        let mut touched_devices: Vec<u32> = Vec::new();
-        let mut dirty_pairs: Vec<(u32, u32)> = Vec::new();
-        let mut rejection = None;
-
-        current
-            .tree
-            .for_each_in_range(0..point_count, |local_slot, slot| {
-                if rejection.is_some() {
+        let mut targets = self.freshness_targets();
+        let current = self.current.load();
+        let mut result = Ok(());
+        current.tree.for_each_in_range(
+            0..current.topology.point_count() as u32,
+            |local_slot, slot| {
+                if result.is_err() {
                     return;
                 }
-                let Some(meta) = current.topology.point(local_slot) else {
-                    return;
-                };
-                let view = SlotView { meta, slot };
-                if !predicate(view) {
-                    return;
-                }
-                match slot.project_freshness(freshness, now) {
-                    Ok((next_state, changed)) => {
-                        if changed {
-                            touched_devices.push(meta.local_device_idx);
-                            if let Some(dev) = current.topology.device(meta.local_device_idx) {
-                                if let Some(rel) = dev.relative_offset(local_slot) {
-                                    dirty_pairs.push((meta.local_device_idx, rel));
-                                }
-                            }
-                            mutations.push(SlotMutation {
-                                local_slot,
-                                state: next_state,
-                            });
-                        }
-                    }
-                    Err(err) => {
-                        rejection = Some(err);
+                if let Some(meta) = current.topology.point(local_slot) {
+                    if predicate(SlotView { meta, slot }) && slot.flags.freshness() != freshness {
+                        result = targets.insert(local_slot);
                     }
                 }
-            });
-
-        if let Some(err) = rejection {
-            return Err(map_sample_rejection(err));
-        }
-        if mutations.is_empty() {
-            return Ok(0);
-        }
-
-        touched_devices.sort_unstable();
-        touched_devices.dedup();
-        let changed = mutations.len();
-        let next_version = current
-            .try_next(&self.memory, mutations, &touched_devices, now)
-            .map_err(|_| IngressError::BudgetExceeded {
-                scope: "process",
-                limit: self.memory.limit(),
-            })?;
-        self.current.store(Arc::clone(&next_version));
-        writer.feedback.publish(&next_version, &dirty_pairs);
-        drop(writer);
-
-        self.notify_dirty_pairs(&next_version.topology, &mut dirty_pairs);
-        Ok(changed)
+            },
+        );
+        result?;
+        let disposition = if self.has_pending_loss() {
+            Freshness::Stale
+        } else {
+            freshness
+        };
+        self.commit_freshness(targets, disposition, now)
     }
 
-    /// Atomically mark a specific list of `local_slot`s stale if their current state matches.
-    pub(crate) fn mark_slots_stale(
+    /// Repeated identities are set members only in the rejection path.
+    pub(super) fn mark_slots_stale(
         &self,
-        local_slots: &[u32],
+        targets: FreshnessTargets<'_>,
         now: DateTime<Utc>,
-        mut filter: impl FnMut(SlotView<'_>) -> bool,
     ) -> Result<usize, IngressError> {
-        if local_slots.is_empty() {
-            return Ok(0);
-        }
-        let mut writer = self.write_lock.lock();
-        let current = self.current.load_full();
-        let mut mutations = Vec::new();
-        let mut touched_devices: Vec<u32> = Vec::new();
-        let mut dirty_pairs: Vec<(u32, u32)> = Vec::new();
-
-        for &local_slot in local_slots {
-            let Some(view) = current.slot_by_local(local_slot) else {
-                continue;
-            };
-            if !filter(view) {
-                continue;
-            }
-            let (next_state, changed) = view
-                .slot
-                .project_freshness(Freshness::Stale, now)
-                .map_err(map_sample_rejection)?;
-            if changed {
-                let dev_idx = view.meta.local_device_idx;
-                touched_devices.push(dev_idx);
-                if let Some(dev) = current.topology.device(dev_idx) {
-                    if let Some(rel) = dev.relative_offset(local_slot) {
-                        dirty_pairs.push((dev_idx, rel));
-                    }
-                }
-                mutations.push(SlotMutation {
-                    local_slot,
-                    state: next_state,
-                });
-            }
-        }
-
-        if mutations.is_empty() {
-            return Ok(0);
-        }
-
-        touched_devices.sort_unstable();
-        touched_devices.dedup();
-        let changed = mutations.len();
-        let next_version = current
-            .try_next(&self.memory, mutations, &touched_devices, now)
-            .map_err(|_| IngressError::BudgetExceeded {
-                scope: "process",
-                limit: self.memory.limit(),
-            })?;
-        self.current.store(Arc::clone(&next_version));
-        writer.feedback.publish(&next_version, &dirty_pairs);
-        drop(writer);
-
-        self.notify_dirty_pairs(&next_version.topology, &mut dirty_pairs);
-        Ok(changed)
+        self.commit_freshness(targets, Freshness::Stale, now)
     }
 
-    /// Notify [`DirtyQueue`] per touched device with sorted, deduplicated relative point offsets.
-    fn notify_dirty_pairs(
+    fn commit_freshness(
+        &self,
+        targets: FreshnessTargets<'_>,
+        freshness: Freshness,
+        now: DateTime<Utc>,
+    ) -> Result<usize, IngressError> {
+        let mut writer = targets.writer;
+        if writer.lost_count == 0 {
+            return Ok(0);
+        }
+        let current = self.current.load();
+        let capacity = |_| IngressError::BudgetExceeded {
+            scope: "process",
+            limit: self.memory.limit(),
+        };
+        let build = || {
+            let mut mutations =
+                Buffer::try_with_capacity(&self.memory, writer.lost_count).map_err(capacity)?;
+            for (index, word) in self.lost.words.iter().enumerate() {
+                let mut bits = word.load(Ordering::Relaxed);
+                while bits != 0 {
+                    let local_slot = (index * 64 + bits.trailing_zeros() as usize) as u32;
+                    bits &= bits - 1;
+                    let Some(slot) = current.tree.get(local_slot) else {
+                        continue;
+                    };
+                    let (state, changed) = slot
+                        .project_freshness(freshness, now)
+                        .map_err(map_sample_rejection)?;
+                    if changed {
+                        mutations
+                            .try_push_with(|| SlotMutation { local_slot, state })
+                            .map_err(capacity)?;
+                    }
+                }
+            }
+            let next = if mutations.is_empty() {
+                None
+            } else {
+                Some(
+                    current
+                        .try_next(&self.memory, &mut mutations, now)
+                        .map_err(capacity)?,
+                )
+            };
+            Ok::<_, IngressError>((mutations, next))
+        };
+        let (mutations, next) = match build() {
+            Ok(commit) => commit,
+            Err(error) => {
+                let first = !self.pending_loss.swap(true, Ordering::AcqRel);
+                writer.feedback.lost(|local| self.lost.contains(local));
+                if first {
+                    if let Some(bus) = self.repair_bus.get().and_then(Weak::upgrade) {
+                        bus.request_repair();
+                    }
+                    if let Some(queue) = writer.external.upgrade() {
+                        queue.record_gap();
+                    }
+                }
+                return Err(error);
+            }
+        };
+        if let Some(next) = &next {
+            self.current.store(Arc::clone(next));
+            writer
+                .feedback
+                .publish(next, mutations.iter().map(|item| item.local_slot));
+        }
+        self.lost.clear();
+        writer.lost_count = 0;
+        let repaired = self.pending_loss.swap(false, Ordering::AcqRel);
+        drop(writer);
+        if let Some(next) = next {
+            self.notify_updates(&next.topology, &mutations);
+        }
+        if repaired {
+            if let Some(bus) = self.repair_bus.get().and_then(Weak::upgrade) {
+                bus.notify();
+            }
+        }
+        Ok(mutations.len())
+    }
+
+    /// The page builder has already checked and ordered these descriptors.
+    /// Feed their device-relative offsets directly into the existing dirty bitmaps.
+    fn notify_updates<T: Borrow<SlotMutation>>(
         &self,
         topology: &ChannelTopologySnapshot,
-        dirty_pairs: &mut Vec<(u32, u32)>,
+        mut updates: &[T],
     ) {
-        if dirty_pairs.is_empty() {
-            return;
-        }
-        dirty_pairs.sort_unstable();
-        dirty_pairs.dedup();
-        let mut cursor = 0usize;
-        let mut offsets_buf = Vec::new();
-        while cursor < dirty_pairs.len() {
-            let dev_idx = dirty_pairs[cursor].0;
-            offsets_buf.clear();
-            while cursor < dirty_pairs.len() && dirty_pairs[cursor].0 == dev_idx {
-                offsets_buf.push(dirty_pairs[cursor].1);
-                cursor += 1;
-            }
-            if let Some(dev_meta) = topology.device(dev_idx) {
-                self.dirty_queue.mark_dirty(dev_meta.key, &offsets_buf);
-            }
+        while let Some(first) = updates.first() {
+            let device = &topology.devices
+                [topology.points[first.borrow().local_slot as usize].local_device_idx as usize];
+            let end = SlotMutation::device_prefix(updates, device.point_range.end);
+            self.dirty_queue.mark_dirty(
+                device.key,
+                updates[..end]
+                    .iter()
+                    .map(|item| item.borrow().local_slot - device.point_range.start),
+            );
+            updates = &updates[end..];
         }
     }
 
@@ -685,11 +997,10 @@ impl ChannelStateStore {
         let next = current
             .try_next(
                 &self.memory,
-                vec![SlotMutation {
+                &mut [SlotMutation {
                     local_slot: view.meta.local_slot,
                     state: next_state,
                 }],
-                &[view.meta.local_device_idx],
                 Utc::now(),
             )
             .map_err(|_| "failed to allocate test version")?;

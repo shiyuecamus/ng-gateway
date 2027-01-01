@@ -10,7 +10,10 @@ use super::{
 use crate::response::error::WebError;
 use chrono::Utc;
 use ng_gateway_domain::{
-    domain::{common::SortOrder, engineering_publication::EngineeringPublicationRecord},
+    domain::{
+        commissioning::publication, common::SortOrder,
+        engineering_publication::EngineeringPublicationRecord,
+    },
     settings::EngineeringSettings,
 };
 use ng_gateway_sdk::engineering::AssetDigest;
@@ -33,9 +36,7 @@ async fn publish(
         desired_revision: desired_revision.to_string(),
         base_revision: base_revision.map(|revision| revision.to_string()),
         source_digest,
-        preview_digest: ng_gateway_domain::domain::commissioning::publication::ReviewDigest(
-            [3; 32],
-        ),
+        preview_digest: publication::ReviewDigest([3; 32]),
         published_by: "user:1".into(),
         created_at: Utc::now(),
     };
@@ -54,9 +55,7 @@ async fn insert_sqlite_valid_but_undecodable_date(
         desired_revision: "1".into(),
         base_revision: None,
         source_digest,
-        preview_digest: ng_gateway_domain::domain::commissioning::publication::ReviewDigest(
-            [4; 32],
-        ),
+        preview_digest: publication::ReviewDigest([4; 32]),
         published_by: "user:1".into(),
         created_at: Utc::now(),
     };
@@ -83,13 +82,9 @@ async fn seed_publication(
     let maximum_bytes = i64::try_from(settings.max_publication_bytes)?;
     let maximum_count = i64::try_from(settings.max_publications)?;
     let transaction = db.begin().await?;
-    let worksheet = ng_gateway_test_support::sqlite_rows::seal_worksheet(
-        &transaction,
-        record.source_digest,
-        "{}",
-    )
-    .await?
-    .to_string();
+    let worksheet = sqlite_rows::seal_worksheet(&transaction, record.source_digest, "{}")
+        .await?
+        .to_string();
     let capacity = transaction
         .execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,

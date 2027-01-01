@@ -29,13 +29,15 @@ use ng_gateway_sdk::{
 use opcua_client::IdentityToken;
 use opcua_crypto::{rsa_key::PrivateKey, secret::SecretBytes, X509};
 use opcua_types::{admission::DecodeScope, EndpointDescription, UserTokenType};
+use rustix::{fs::OFlags, process};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::{io::Read, sync::Arc};
+use std::{io::Read, sync::Arc, time::Duration};
 use tokio::{
     runtime::{Handle, RuntimeFlavor},
     task, time,
 };
+use url::Url;
 use zeroize::Zeroizing;
 
 /// At most one file is processed in the driver trust lane. The host also accounts for
@@ -100,7 +102,7 @@ fn read(root: &InstallationRoot, reference: AssetDigest) -> DriverResult<Zeroizi
     let mut options = OpenOptions::new();
     options.read(true).follow(FollowSymlinks::No);
     #[cfg(unix)]
-    options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    options.custom_flags(OFlags::NONBLOCK.bits() as i32);
     let file = directory
         .open_with(format!("{reference}.json"), &options)
         .map_err(|_| denied())?;
@@ -127,7 +129,7 @@ fn read(root: &InstallationRoot, reference: AssetDigest) -> DriverResult<Zeroizi
 
 #[cfg(unix)]
 fn owned(uid: u32) -> bool {
-    uid == 0 || uid == rustix::process::geteuid().as_raw()
+    uid == 0 || uid == process::geteuid().as_raw()
 }
 
 impl Envelope {
@@ -160,7 +162,7 @@ impl Envelope {
         certificate
             .validate_application_uri(&self.server_uri)
             .map_err(|_| denied())?;
-        let url = url::Url::parse(&self.url).map_err(|_| denied())?;
+        let url = Url::parse(&self.url).map_err(|_| denied())?;
         let host = url
             .host_str()
             .ok_or_else(denied)?
@@ -305,7 +307,7 @@ impl Resources for Policy {
         let _permit = tokio::select! {
             biased;
             _=context.cancel.cancelled()=>return Err(DriverError::ServiceUnavailable),
-            _=time::sleep_until(context.deadline.into())=>return Err(DriverError::Timeout(std::time::Duration::ZERO)),
+            _=time::sleep_until(context.deadline.into())=>return Err(DriverError::Timeout(Duration::ZERO)),
             result=TRUST_PREPARATION.acquire()=>result.map_err(|_|DriverError::ServiceUnavailable)?,
         };
         if !matches!(

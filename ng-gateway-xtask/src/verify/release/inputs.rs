@@ -1,14 +1,18 @@
 //! Bind physical inputs, Git identities and the verification method separately.
 use super::source_hash;
-use crate::verify::{
-    abi::digest,
-    bindings, checkout, contract_codegen, contracts,
-    evidence::{valid_hash, Transcript},
-    execution::{CommandSpec, RunContext},
+use crate::{
+    source_roles,
+    verify::{
+        abi::digest,
+        bindings, checkout, contract_codegen, contracts,
+        evidence::{valid_hash, Transcript},
+        execution::{CommandSpec, RunContext},
+    },
 };
-use anyhow::{ensure, Context, Result as AnyhowResult};
+use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
 use ng_gateway_ui_artifact::{UiArtifactStore, UiBuildLimits};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     env, fs,
@@ -23,6 +27,23 @@ pub(crate) const REQUIRED: &[&str] = &[
     "Cargo.lock",
     "ng-gateway-xtask/semantic/Cargo.lock",
     "ng-gateway-xtask/src/main.rs",
+    "ng-gateway-xtask/src/verify/schema_probe/mod.rs",
+    "ng-gateway-xtask/src/verify/browser/originals.rs",
+    "ng-gateway-xtask/verification/system/locks/iec-scl-v1.json",
+    "ng-gateway-xsd/Cargo.toml",
+    "ng-gateway-xsd/src/lib.rs",
+    "ng-gateway-xsd/src/engine.rs",
+    "ng-gateway-xsd/src/wire.rs",
+    "ng-gateway-xsd/src/dialect.rs",
+    "ng-gateway-xsd/src/request.rs",
+    "ng-gateway-xsd/tests/embedded.rs",
+    "ng-gateway-native/src/engineering_heap.rs",
+    "ng-gateway-bin/tests/iec_xsd.rs",
+    "ng-gateway-xtask/src/isolated_compiler.rs",
+    "ng-gateway-xtask/src/verify/lifecycle/injection.rs",
+    "ng-gateway-xtask/tests/fixtures/abort_after_ready.rs",
+    "ng-gateway-xtask/tests/fixtures/monitor-window.mjs",
+    "ng-gateway-native/tests/worker_heap.rs",
     "ng-gateway-xtask/peers/src/main.rs",
     "ng-gateway-xtask/verification/system/requirements.txt",
     "ng-gateway-xtask/verification/system/locks/broker.json",
@@ -31,6 +52,15 @@ pub(crate) const REQUIRED: &[&str] = &[
     "ng-gateway-xtask/verification/fixture-cases.json",
     "ng-gateway-xtask/verification/browser-cases.json",
     "ng-gateway-xtask/verification/browser-cases.v2.json",
+    "ng-gateway-xtask/verification/browser-cases.v3.json",
+    "ng-gateway-xtask/verification/browser-cases.v4.json",
+    "ng-gateway-xtask/verification/browser-cases.v5.json",
+    "ng-gateway-xtask/verification/browser-cases.v6.json",
+    "ng-gateway-xtask/verification/browser-cases.v7.json",
+    "ng-gateway-xtask/verification/browser-cases.v8.json",
+    "ng-gateway-xtask/verification/browser-cases.v9.json",
+    "ng-gateway-xtask/verification/browser-cases.v10.json",
+    "ng-gateway-xtask/verification/browser-cases.v11.json",
     ".github/workflows/check-build.yml",
     "scripts/seal-engineering.sh",
     ".github/workflows/release-publish.yml",
@@ -47,11 +77,22 @@ pub(crate) const REQUIRED: &[&str] = &[
     "ng-gateway-ui/apps/web-antd/tests/e2e/fixtures/broker-time-requirements.txt",
     "ng-gateway-protocols/iec61850/tests/fixtures/run_named_type_proxy.py",
     "ng-gateway-protocols/iec61850/tests/fixtures/generate_named_type_vectors.py",
-    "ng-gateway-sdk/abi/ng_gateway_plugin_v4.h",
+    "ng-gateway-sdk/abi/ng_gateway_plugin_v5.h",
     "ng-gateway-sdk/boot-contract",
+    "ng-gateway-sdk/build_identity/source_roles.rs",
     "ng-gateway-xtask/verification/architecture/semantic.toml",
     "ng-gateway-xtask/verification/architecture/native-cases.toml",
     "ng-gateway-xtask/verification/architecture/native-abi-v4-lp64.json",
+    "ng-gateway-xtask/verification/architecture/native-abi-v5-lp64.json",
+    "ng-gateway-xtask/verification/architecture/resource-contracts.json",
+    "ng-gateway-xtask/verification/architecture/resource-contracts.iec-worker.json",
+    "ng-gateway-xtask/verification/architecture/resource-contracts.replay-source.json",
+    "ng-gateway-xtask/verification/architecture/resource-contracts.ingress-handoff.json",
+    "ng-gateway-xtask/verification/architecture/resource-contracts.production-selection.json",
+    "ng-gateway-xtask/verification/architecture/resource-contracts.source-roles.json",
+    "ng-gateway-xtask/verification/architecture/resource-contracts.test-isolation.json",
+    "ng-gateway-xtask/verification/architecture/resource-contracts.use-sites.json",
+    "ng-gateway-xtask/verification/architecture/resource-contracts.runtime-owners.json",
     "ng-gateway-xtask/verification/architecture/vendor-provenance.json",
     "ng-gateway-xtask/src/verify/native_cases/mod.rs",
     "ng-gateway-xtask/src/architecture/semantic_capture/mod.rs",
@@ -61,12 +102,13 @@ pub(crate) const REQUIRED: &[&str] = &[
     "ng-gateway-xtask/peers/src/mqtt/mod.rs",
     "ng-gateway-xtask/peers/src/mqtt/frame.rs",
     "ng-gateway-xtask/peers/src/mqtt/observe.rs",
+    "ng-gateway-xtask/peers/src/mqtt/replay.rs",
     "ng-gateway-xtask/src/verify/broker/routing.rs",
     "ng-gateway-xtask/src/verify/broker/observer.rs",
     "deploy/docker/gateway.Dockerfile",
 ];
 
-/// Working snapshots cannot supply the workspace or a deployment qualification.
+/// An editable snapshot cannot supply a registered qualification or deployment.
 #[derive(PartialEq)]
 pub(in crate::verify) enum Origin {
     Registered,
@@ -85,11 +127,17 @@ pub(in crate::verify) struct Inputs {
 fn verification_file(name: &str) -> bool {
     name.starts_with("ng-gateway-xtask/")
         || name.starts_with("ng-gateway-bench/")
+        || name == "ng-gateway-sdk/build_identity/source_roles.rs"
         || name.starts_with("deploy/")
         || name.starts_with(".github/workflows/")
         || name.starts_with("scripts/")
         || name.starts_with("tests/")
         || name.contains("/tests/")
+        || name.starts_with("benches/")
+        || name.contains("/benches/")
+        // Test targets, harness settings and dev-dependency features are
+        // resolved by their owning package, even without a lockfile change.
+        || name.ends_with("/Cargo.toml")
         || matches!(
             name,
             "Cargo.toml"
@@ -103,13 +151,85 @@ fn verification_file(name: &str) -> bool {
         )
 }
 
-fn verification_hash(entries: &BTreeMap<String, Value>) -> AnyhowResult<String> {
+/// Bind the verification side of conditional Rust sources without treating
+/// changes to ordinary declarations as changes to a test oracle.
+fn rust_methods(
+    root: &Path,
+    entries: &BTreeMap<String, Value>,
+) -> AnyhowResult<BTreeMap<PathBuf, String>> {
+    let mut files = BTreeMap::new();
+    for (name, entry) in entries {
+        if !name.ends_with(".rs")
+            || !name.contains("/src/")
+            || verification_file(name)
+            || entry["deleted"] == true
+        {
+            continue;
+        }
+        let source = root.join(name);
+        ensure!(
+            entry.get("link").is_none() && source.canonicalize()? == source,
+            "Redirected Rust method: {name}"
+        );
+        let bytes = fs::read(source)?;
+        ensure!(
+            entry["sha256"] == hex::encode(Sha256::digest(&bytes)),
+            "Rust method changed during verification: {name}"
+        );
+        files.insert(PathBuf::from(name), bytes);
+    }
+    let sources = files
+        .iter()
+        .map(|(path, bytes)| (path.clone(), bytes.as_slice()))
+        .collect();
+    let mut methods = BTreeMap::new();
+    source_roles::partition(&sources, false, |path, _, method| {
+        if let Some(digest) = method {
+            methods.insert(path.to_owned(), hex::encode(digest));
+        }
+    })
+    .map_err(AnyhowError::msg)?;
+    Ok(methods)
+}
+
+fn verification_hash(
+    root: &Path,
+    entries: &BTreeMap<String, Value>,
+    ui_files: &BTreeMap<String, Value>,
+) -> AnyhowResult<String> {
     let selected = entries
         .iter()
         .filter(|(name, _)| verification_file(name))
         .collect::<BTreeMap<_, _>>();
     ensure!(!selected.is_empty(), "No verified method inputs");
-    Transcript::compact(&selected)
+    let browser = ui_files
+        .iter()
+        .filter(|(path, _)| {
+            path.starts_with("tests/")
+                || path.contains("/tests/")
+                || path.starts_with("scripts/")
+                || path
+                    .split('/')
+                    .any(|part| matches!(part, "__tests__" | "__snapshots__" | "__mocks__"))
+                || path.rsplit_once('.').is_some_and(|(name, extension)| {
+                    matches!(extension, "ts" | "tsx" | "js" | "mjs" | "mts")
+                        && (name.ends_with(".test") || name.ends_with(".spec"))
+                })
+                || path.ends_with("playwright.config.ts")
+                || path.ends_with("vitest.config.ts")
+                || path.ends_with("package.json")
+                || matches!(
+                    path.as_str(),
+                    "pnpm-lock.yaml" | "pnpm-workspace.yaml" | "turbo.json"
+                )
+        })
+        .collect::<BTreeMap<_, _>>();
+    ensure!(
+        browser.values().all(|item| item.get("link").is_none()),
+        "Redirected browser method"
+    );
+    let rust = rust_methods(root, entries)?;
+    Transcript::compact(&("verification-inputs-v3", selected, browser, rust))
 }
 
 fn executable(variable: &str) -> AnyhowResult<Value> {
@@ -128,6 +248,15 @@ fn executable(variable: &str) -> AnyhowResult<Value> {
 }
 
 impl Inputs {
+    /// The isolated reader reconstructs this line from its own source inventory.
+    pub(in crate::verify) fn local_statement(identity: &Value, removed: &[String]) -> String {
+        format!(
+            "Local preflight only, no release receipt. {} {}",
+            identity,
+            json!({"deleted":removed})
+        )
+    }
+
     /// Compute portable identities from filesystem bytes and Git, independently of any report.
     pub(in crate::verify) fn provenance(
         root: &Path,
@@ -140,7 +269,7 @@ impl Inputs {
         Self::inspect(root, run, material, ui_files)
     }
 
-    /// Only for disposable standalone case execution. A materialized deletion
+    /// For local verification only. A materialized deletion
     /// remains part of the identity and is never treated as a file digest.
     pub(in crate::verify) fn worktree(root: &Path, run: &RunContext) -> AnyhowResult<Self> {
         run.check_active()?;
@@ -166,7 +295,7 @@ impl Inputs {
         material: BTreeMap<String, Value>,
         ui_files: BTreeMap<String, Value>,
     ) -> AnyhowResult<(Value, Value)> {
-        let methods = verification_hash(&material)?;
+        let methods = verification_hash(root, &material, &ui_files)?;
         let materialized = Transcript::compact(&material)?;
         let mut files = BTreeMap::new();
         for (key, mut record) in material {
@@ -267,10 +396,8 @@ impl Inputs {
         run: &RunContext,
         origin: Origin,
     ) -> AnyhowResult<Self> {
-        let validator = executable("NG__GENERAL__ENGINEERING__VALIDATOR_PATH")?;
         let peer = executable("NG_GATEWAY_MODBUS_REFERENCE_PEER")?;
-        let mut external = json!({"xsd_validator_sha256":validator["sha256"],"validator":validator,
-            "modbus_peer":peer,"ui_tree":null,"ui_store":null});
+        let mut external = json!({"modbus_peer":peer,"ui_tree":null,"ui_store":null});
         match (
             env::var_os("NG_UI_ARTIFACT_STORE"),
             env::var_os("NG_UI_ARTIFACT_TREE"),
@@ -303,8 +430,8 @@ mod tests {
     use super::{verification_hash, Inputs, Origin, RunContext};
     use crate::workspace_root;
     use anyhow::Result as AnyhowResult;
-    use serde_json::json;
-    use std::collections::BTreeMap;
+    use serde_json::{json, Value};
+    use std::{collections::BTreeMap, fs};
 
     #[test]
     fn local_recheck_binds_tombstones_and_does_not_ignore_an_altered_approval() -> AnyhowResult<()>
@@ -325,16 +452,21 @@ mod tests {
 
     #[test]
     fn both_new_rust_owners_and_execution_modes_invalidate_the_method() -> AnyhowResult<()> {
+        let root = workspace_root()?.canonicalize()?;
         let mut inputs = BTreeMap::from([(
             "Cargo.lock".to_owned(),
             json!({"sha256":"a".repeat(64),"executable":false}),
         )]);
-        let base = verification_hash(&inputs)?;
+        let mut ui = BTreeMap::new();
+        let base = verification_hash(&root, &inputs, &ui)?;
         for key in [
             "ng-gateway-xtask/peers/src/registry/mod.rs",
             "ng-gateway-xtask/src/verify/release/mod.rs",
             "ng-gateway-bench/src/bin/gateway_workload.rs",
             "ng-gateway-xtask/verification/system/requirements.txt",
+            "ng-gateway-core/Cargo.toml",
+            "ng-gateway-sdk/tests/support/sdk_build_identity.rs",
+            "ng-gateway-southward/ethernet-ip/benches/scalar.rs",
             ".github/workflows/release-publish.yml",
             "deploy/linux/path with space/tool",
         ] {
@@ -342,15 +474,85 @@ mod tests {
                 key.into(),
                 json!({"sha256":"b".repeat(64),"executable":false}),
             );
-            let changed = verification_hash(&inputs)?;
+            let changed = verification_hash(&root, &inputs, &ui)?;
             assert_ne!(changed, base);
             let row = inputs
                 .get_mut(key)
                 .ok_or_else(|| anyhow::anyhow!("Unknown input"))?;
             row["executable"] = json!(true);
-            assert_ne!(verification_hash(&inputs)?, changed);
+            assert_ne!(verification_hash(&root, &inputs, &ui)?, changed);
             inputs.remove(key);
         }
+        ui.insert(
+            "apps/web-antd/src/views/editor.vue".into(),
+            json!({"sha256":"2".repeat(64)}),
+        );
+        assert_eq!(verification_hash(&root, &inputs, &ui)?, base);
+        for support in [
+            "packages/@core/preferences/__tests__/__snapshots__/config.test.ts.snap",
+            "playground/__tests__/e2e/common/auth.ts",
+            "apps/web-antd/src/__mocks__/socket.ts",
+            "apps/web-antd/src/monitor.spec.tsx",
+            "apps/web-antd/src/server.test.mjs",
+        ] {
+            ui.insert(support.into(), json!({"sha256":"5".repeat(64)}));
+            let present = verification_hash(&root, &inputs, &ui)?;
+            assert_ne!(present, base, "{support}");
+            ui.insert(support.into(), json!({"deleted":true}));
+            let removed = verification_hash(&root, &inputs, &ui)?;
+            assert_ne!(present, removed);
+            assert_ne!(removed, base);
+            ui.insert(support.into(), json!({"link":"other"}));
+            assert!(verification_hash(&root, &inputs, &ui).is_err());
+            ui.remove(support);
+        }
+        let probe = "apps/web-antd/tests/e2e/iec61850-publication.spec.ts";
+        ui.insert(probe.into(), json!({"sha256":"3".repeat(64)}));
+        let changed = verification_hash(&root, &inputs, &ui)?;
+        assert_ne!(base, changed);
+        ui.insert(probe.into(), json!({"sha256":"4".repeat(64)}));
+        assert_ne!(verification_hash(&root, &inputs, &ui)?, changed);
+        ui.insert(probe.into(), json!({"link":"elsewhere"}));
+        assert!(verification_hash(&root, &inputs, &ui).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn actual_inline_roles_invalidate_methods_without_silently_reading_another_version(
+    ) -> AnyhowResult<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let src = root.join("gateway/src");
+        fs::create_dir_all(&src)?;
+        let main = "gateway/src/lib.rs";
+        let observer = "gateway/src/observe.rs";
+        let ordinary = "#[cfg(ng_measurement)] mod observe;\nfn app() {}\n#[cfg(test)] mod tests { fn check() {} }";
+        let mut entries =
+            BTreeMap::from([("Cargo.lock".to_owned(), json!({"sha256":"a".repeat(64)}))]);
+        let browser = BTreeMap::new();
+        let write =
+            |name: &str, body: &str, entries: &mut BTreeMap<String, Value>| -> AnyhowResult<()> {
+                let file = root.join(name);
+                fs::write(&file, body)?;
+                entries.insert(name.into(), json!({"sha256":super::digest(&file)?}));
+                Ok(())
+            };
+        write(main, ordinary, &mut entries)?;
+        write(observer, "fn record() {}", &mut entries)?;
+        let original = verification_hash(&root, &entries, &browser)?;
+        write(main, &ordinary.replace("app()", "app_v2()"), &mut entries)?;
+        assert_eq!(verification_hash(&root, &entries, &browser)?, original);
+        write(
+            main,
+            &ordinary.replace("check()", "check_more()"),
+            &mut entries,
+        )?;
+        assert_ne!(verification_hash(&root, &entries, &browser)?, original);
+        write(main, ordinary, &mut entries)?;
+        fs::write(root.join(observer), "fn changed() {}")?;
+        assert!(verification_hash(&root, &entries, &browser).is_err());
+        write(observer, "fn changed() {}", &mut entries)?;
+        assert_ne!(verification_hash(&root, &entries, &browser)?, original);
         Ok(())
     }
 }

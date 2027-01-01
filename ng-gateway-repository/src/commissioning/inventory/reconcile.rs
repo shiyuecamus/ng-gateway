@@ -11,7 +11,9 @@ use super::super::{
 };
 use crate::{
     configuration_change::ChannelTopology,
-    persistence::{action, integer_enum::AccessMode, point},
+    persistence::{
+        action::Model as ActionModel, integer_enum::AccessMode, point::Model as PointModel,
+    },
 };
 use futures_util::TryStreamExt;
 use ng_gateway_domain::{
@@ -48,8 +50,8 @@ pub(super) struct Directory {
     device: Option<i32>,
     server: Option<String>,
     unverified: bool,
-    points: HashMap<i32, point::Model>,
-    actions: HashMap<i32, action::Model>,
+    points: HashMap<i32, PointModel>,
+    actions: HashMap<i32, ActionModel>,
     keys: HashMap<Address, i32>,
     native: HashMap<Address, Vec<i32>>,
     earlier: HashMap<Object, String>,

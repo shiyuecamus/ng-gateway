@@ -25,15 +25,13 @@ reqwest = { version = "=0.13.5", default-features = false, features = ["json", "
 # The workspace SQLx patch imports the product runtime. Use the same native SQLite link independently.
 rusqlite = { version = "=0.41.1", default-features = false, features = ["bundled"] }
 rustix = { workspace = true, features = ["process", "event", "time", "mount", "fs"] }
+tempfile = { workspace = true }
 tokio = { version = "=1.53.3", default-features = false, features = ["rt", "net", "time", "io-util", "macros", "sync"] }
 uuid = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 signal-hook = { workspace = true }
-
-[dev-dependencies]
-tempfile = { workspace = true }
 
 [lints]
 workspace = true

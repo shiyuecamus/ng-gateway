@@ -437,6 +437,47 @@ fn independent_editions_require_exact_reservation_anchor_and_enable_sequence(
 }
 
 #[test]
+fn resume_uses_the_receipt_after_reservation_and_distinguishes_refusals(
+) -> Result<(), Box<dyn Error>> {
+    let attrs = vector("rcb_attributes_ed2_response");
+    let Pdu::Response {
+        service: Response::GetVariableAccessAttributes { specification, .. },
+        ..
+    } = decode(&attrs)?
+    else {
+        return Err("missing buffered schema".into());
+    };
+    let layout = Layout::from_type(Kind::Buffered, &specification)?;
+    let initial = vector("rcb_lifecycle_initial_ed2_response");
+    let raw = read_value(&initial)?;
+    let state = layout.read(&raw)?;
+    let source = binding(true, "LLN0$RP$brcbEV1")?;
+    let make = || Activation::new(Arc::clone(&source), &state, Policy::BrTimed { seconds: 60 });
+    let saved = [0x21; 8];
+    assert_ne!(state.entry_id, Some(saved.as_slice()));
+    assert_eq!(make()?.resume_from([0; 8]), Err(Issue::EntryId));
+    for bad_value in [true, false] {
+        let mut activation = make()?;
+        activation.resume_from(saved)?;
+        assert_eq!(activation.next_action()?, Some(Action::WriteResvTms(60)));
+        activation.write_result(true)?;
+        assert_eq!(activation.next_action()?, Some(Action::WriteEntryId(saved)));
+        let failure = if bad_value {
+            assert_eq!(activation.entry_unavailable(), Issue::ResumeRejected);
+            Issue::ResumeRejected
+        } else {
+            assert_eq!(activation.write_result(false), Err(Issue::WriteRejected));
+            Issue::WriteRejected
+        };
+        assert_eq!(activation.next_action(), Err(failure));
+    }
+    let mut started = make()?;
+    started.next_action()?;
+    assert_eq!(started.resume_from(saved), Err(Issue::UnexpectedTransition));
+    Ok(())
+}
+
+#[test]
 fn rejected_use_policy_and_stale_anchor_never_advance_to_enabled() -> Result<(), Box<dyn Error>> {
     let attributes = vector("rcb_attributes_ed2_response");
     let Pdu::Response {

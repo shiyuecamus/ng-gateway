@@ -13,6 +13,10 @@ pub enum ConfigurationState {
     Pending,
     #[sea_orm(string_value = "activating")]
     Activating,
+    #[sea_orm(string_value = "confirming")]
+    Confirming,
+    #[sea_orm(string_value = "blocked")]
+    Blocked,
     #[sea_orm(string_value = "active")]
     Active,
     #[sea_orm(string_value = "disabled")]
@@ -26,6 +30,8 @@ impl From<ConfigurationState> for DomainState {
         match value {
             ConfigurationState::Pending => Self::Pending,
             ConfigurationState::Activating => Self::Activating,
+            ConfigurationState::Confirming => Self::Confirming,
+            ConfigurationState::Blocked => Self::Blocked,
             ConfigurationState::Active => Self::Active,
             ConfigurationState::Disabled => Self::Disabled,
             ConfigurationState::Failed => Self::Failed,

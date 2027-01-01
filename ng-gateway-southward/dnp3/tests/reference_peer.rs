@@ -13,7 +13,8 @@ use control::build_test_actions;
 use ng_driver_dnp3::{
     connector::Dnp3Connector,
     types::{
-        ControlCode, Dnp3Action, Dnp3CommandType, Dnp3ControlMode, Dnp3Parameter, Dnp3PointGroup,
+        Command as ProtocolCommand, ControlCode, CrobTiming, Dnp3Action, Dnp3ControlMode,
+        Dnp3Parameter, Dnp3PointGroup, Output, OutputCommand,
     },
 };
 use ng_gateway_models::{
@@ -160,7 +161,22 @@ async fn independent_cpp_reports_aliases_sbo_direct_control_and_real_stop() -> T
     binary.id = 6;
     binary.key = "bo_status".into();
     binary.group = Dnp3PointGroup::BinaryOutput;
+    let mut relay = binary.clone();
+    relay.id = 9;
+    relay.index = 1;
+    relay.access_mode = AccessMode::Write;
+    relay.data_type = DataType::UInt8;
+    relay.key = "relay_output".into();
+    relay.command = Some(OutputCommand {
+        mode: Dnp3ControlMode::DirectOperate,
+        output: Output::Relay(CrobTiming {
+            count: 3.try_into()?,
+            on_time_ms: 1357,
+            off_time_ms: 2468,
+        }),
+    });
     points.push(binary);
+    points.push(relay.clone());
     let mut attribute = points[1].clone();
     attribute.id = 7;
     attribute.key = "ai_attribute".into();
@@ -256,7 +272,10 @@ async fn independent_cpp_reports_aliases_sbo_direct_control_and_real_stop() -> T
             .downcast_ref::<Dnp3Parameter>()
             .ok_or("CROB parameter type changed")?
             .clone();
-        parameter.control_mode = Some(mode);
+        let ProtocolCommand::Output(ref mut output) = parameter.command else {
+            return Err("expected output command".into());
+        };
+        output.mode = mode;
         action.input_parameters[0] = Arc::new(parameter);
         let parameters = normalized_inputs(
             &action,
@@ -303,6 +322,29 @@ async fn independent_cpp_reports_aliases_sbo_direct_control_and_real_stop() -> T
         }
     })
     .await?;
+    let relay_value = NGValue::UInt8(u8::from(ControlCode::PulseOnNul));
+    let binding = driver.resolve_control_binding(
+        authority,
+        ControlBindingRequest::Point {
+            device: device.as_ref(),
+            point: &relay,
+            value: &relay_value,
+        },
+    )?;
+    let audit = Arc::new(Journal::default());
+    let result = driver
+        .write_point(
+            Arc::clone(&device),
+            Arc::new(relay),
+            &relay_value,
+            control_input.context(binding, Arc::clone(&audit)),
+        )
+        .await?;
+    assert!(matches!(result, ControlOutcome::ServiceAccepted { .. }));
+    assert_eq!(
+        *audit.phases.lock().await,
+        vec![ControlSendPhase::ParameterWrite]
+    );
     let mut outcomes = Vec::new();
     let mut analog = build_test_actions(device.id())
         .into_iter()
@@ -334,7 +376,10 @@ async fn independent_cpp_reports_aliases_sbo_direct_control_and_real_stop() -> T
                 .ok_or("Analog parameter type changed")?
                 .clone();
             parameter.data_type = wire;
-            parameter.control_mode = Some(mode);
+            let ProtocolCommand::Output(ref mut output) = parameter.command else {
+                return Err("expected output command".into());
+            };
+            output.mode = mode;
             parameter.transform.transform_data_type = logical;
             parameter.transform.transform_scale = if logical.is_some() { Some(2.0) } else { None };
             analog.input_parameters[0] = Arc::new(parameter);
@@ -390,7 +435,10 @@ async fn independent_cpp_reports_aliases_sbo_direct_control_and_real_stop() -> T
         .ok_or("CROB parameter type changed")?
         .clone();
     parameter.index = 1;
-    parameter.control_mode = Some(Dnp3ControlMode::SelectBeforeOperate);
+    let ProtocolCommand::Output(ref mut output) = parameter.command else {
+        return Err("expected output command".into());
+    };
+    output.mode = Dnp3ControlMode::SelectBeforeOperate;
     action.input_parameters[0] = Arc::new(parameter);
     let parameters = normalized_inputs(
         &action,
@@ -425,7 +473,10 @@ async fn independent_cpp_reports_aliases_sbo_direct_control_and_real_stop() -> T
         .clone();
     parameter.data_type = DataType::Int32;
     parameter.transform = Transform::default();
-    parameter.control_mode = Some(Dnp3ControlMode::DirectOperate);
+    let ProtocolCommand::Output(ref mut output) = parameter.command else {
+        return Err("expected output command".into());
+    };
+    output.mode = Dnp3ControlMode::DirectOperate;
     let mut rejected = parameter.clone();
     analog.input_parameters[0] = Arc::new(parameter);
     rejected.index = 1;
@@ -458,17 +509,16 @@ async fn independent_cpp_reports_aliases_sbo_direct_control_and_real_stop() -> T
         ControlOutcome::PartialServiceAcceptance { .. }
     ));
     for (command, delay) in [
-        (Dnp3CommandType::WarmRestart, "25"),
-        (Dnp3CommandType::ColdRestart, "50"),
+        (ProtocolCommand::WarmRestart, "25"),
+        (ProtocolCommand::ColdRestart, "50"),
     ] {
         let mut parameter = action.input_parameters[0]
             .as_any()
             .downcast_ref::<Dnp3Parameter>()
             .ok_or("CROB parameter type changed")?
             .clone();
-        parameter.group = command;
+        parameter.command = command;
         parameter.data_type = DataType::Boolean;
-        parameter.control_mode = None;
         let restart = Dnp3Action {
             id: 10,
             device_id: device.id(),
@@ -544,7 +594,32 @@ async fn independent_cpp_reports_aliases_sbo_direct_control_and_real_stop() -> T
         .ok_or("native peer final report missing")?;
     assert_eq!(final_record["active"], 0);
     assert_eq!(final_record["selects"], 6);
-    assert_eq!(final_record["operates"], 12);
+    let point_writes = records
+        .iter()
+        .filter(|row| row["stage"] == "operateCrob" && row["index"] == 1)
+        .collect::<Vec<_>>();
+    let [received] = point_writes.as_slice() else {
+        return Err("expected exactly one relay point command at index 1".into());
+    };
+    assert_eq!(received["value"], 1);
+    assert_eq!(received["count"], 3);
+    assert_eq!(received["onTimeMs"], 1357);
+    assert_eq!(received["offTimeMs"], 2468);
+    let originals = records
+        .iter()
+        .filter(|row| row["stage"] == "operateCrob" && row["index"] == 0)
+        .collect::<Vec<_>>();
+    assert_eq!(originals.len(), 2);
+    assert!(originals
+        .iter()
+        .all(|row| row["count"] == 1 && row["onTimeMs"] == 0 && row["offTimeMs"] == 0));
+    assert_eq!(
+        final_record["operates"]
+            .as_u64()
+            .ok_or("operations missing")?
+            - u64::try_from(point_writes.len())?,
+        12
+    );
     assert_eq!(final_record["restarts"], 2);
     eprintln!(
         "independent OpenDNP3 original reports/native controls/stop: {}",

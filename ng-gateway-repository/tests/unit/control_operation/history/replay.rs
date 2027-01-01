@@ -6,7 +6,7 @@ use super::{
 use crate::{
     control_operation::{
         canonical_json, encoded_size, history::baseline, invalid, validate_identity,
-        IdentityFingerprint,
+        FingerprintWriter,
     },
     writer::SqliteWriter,
 };
@@ -15,6 +15,7 @@ use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::{Buffer, Shared},
 };
+use ng_gateway_test_support::sqlite::{intent, registered_target};
 use sea_orm::sqlx;
 use serde_json::Value as JsonValue;
 use sha2::{Digest, Sha256};
@@ -134,20 +135,20 @@ async fn received_fingerprint_keeps_native_bytes_limits_and_first_errors() -> Te
                     _ => {}
                 }
                 let expected = native_fingerprint(principal, scope, key, body, &settings);
-                let actual = IdentityFingerprint::receive(
-                    principal, scope, key, body, &settings, &receiving,
+                let original_body = intent(body);
+                let actual = FingerprintWriter::intent(
+                    principal,
+                    scope,
+                    &key.parse()?,
+                    &original_body,
+                    &settings,
+                    &receiving,
                 );
                 match (expected, actual) {
-                    (
-                        Ok((canonical, hash)),
-                        Ok(IdentityFingerprint {
-                            client_request: actual,
-                            fingerprint: digest,
-                        }),
-                    ) => {
-                        assert_eq!(*actual, canonical);
-                        assert_eq!(*digest, hash);
-                        assert_eq!(digest.len(), 64);
+                    (Ok((canonical, hash)), Ok(digest)) => {
+                        assert_eq!(original_body.text(), canonical);
+                        assert_eq!(digest.to_string(), hash);
+                        assert_eq!(size_of_val(&digest), 32);
                     }
                     (Err(expected), Err(actual)) => {
                         assert_eq!(actual.to_string(), expected.to_string())
@@ -164,10 +165,16 @@ async fn received_fingerprint_keeps_native_bytes_limits_and_first_errors() -> Te
     let expected = native_fingerprint("", "", "", &JsonValue::Null, &invalid_limits)
         .err()
         .ok_or("native accepted invalid limits")?;
-    let actual =
-        IdentityFingerprint::receive("", "", "", &JsonValue::Null, &invalid_limits, &receiving)
-            .err()
-            .ok_or("receiver accepted invalid limits")?;
+    let actual = FingerprintWriter::intent(
+        "",
+        "",
+        &"valid-key".parse()?,
+        &intent(&JsonValue::Null),
+        &invalid_limits,
+        &receiving,
+    )
+    .err()
+    .ok_or("receiver accepted invalid limits")?;
     assert_eq!(actual.to_string(), expected.to_string());
     Ok(())
 }
@@ -181,31 +188,45 @@ async fn fingerprint_work_refuses_recovers_and_outputs_retire_independently() ->
     let body = serde_json::json!({"payload":"z".repeat(32*1024)});
     let pressure = occupy(&original)?;
     assert!(matches!(
-        IdentityFingerprint::receive("user:7", "control", "key", &body, &limits(), &receiving),
+        FingerprintWriter::intent(
+            "user:7",
+            "control",
+            &"key".parse()?,
+            &intent(&body),
+            &limits(),
+            &receiving
+        ),
         Err(ControlError::ReceivingCapacity)
     ));
     drop(pressure);
     for _ in 0..3 {
-        let IdentityFingerprint {
-            client_request: canonical,
-            fingerprint: hash,
-        } = IdentityFingerprint::receive("user:7", "control", "key", &body, &limits(), &receiving)?;
+        let hash = FingerprintWriter::intent(
+            "user:7",
+            "control",
+            &"key".parse()?,
+            &intent(&body),
+            &limits(),
+            &receiving,
+        )?;
         assert_eq!(receiving.bytes(), 0);
-        drop(canonical);
-        assert_eq!(original.used_bytes(), stable + hash.retained().bytes());
-        assert_eq!(hash.len(), 64);
-        drop(hash);
+
+        assert_eq!(original.used_bytes(), stable);
+        assert_eq!(size_of_val(&hash), 32);
         assert_eq!(original.used_bytes(), stable);
     }
-    let IdentityFingerprint {
-        client_request: canonical,
-        fingerprint: hash,
-    } = IdentityFingerprint::receive("user:7", "control", "key", &body, &limits(), &receiving)?;
+    let hash = FingerprintWriter::intent(
+        "user:7",
+        "control",
+        &"key".parse()?,
+        &intent(&body),
+        &limits(),
+        &receiving,
+    )?;
     drop(receiving);
-    assert!(original.used_bytes() > baseline);
-    drop(canonical);
-    assert_eq!(original.used_bytes(), baseline + hash.retained().bytes());
-    drop(hash);
+    assert_eq!(
+        hash.to_string(),
+        native_fingerprint("user:7", "control", "key", &body, &limits())?.1
+    );
     assert_eq!(original.used_bytes(), baseline);
     Ok(())
 }
@@ -236,7 +257,10 @@ async fn saved(body: &JsonValue, changes: &[(&str, &str)]) -> TestResult<Fixture
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pooled_replay_keeps_complete_error_precedence_and_temporary_last_alias() -> TestResult {
     let body = serde_json::json!({"pointId":9,"value":1.25});
-    let target = quoted(&format!("{{\"payload\":\"{}\"}}", "x".repeat(64 * 1024)));
+    let target = quoted(&serde_json::to_string(&registered_target(
+        "user:7",
+        &"x".repeat(64 * 1024),
+    ))?);
     let fixture = saved(&body, &[("target_snapshot", &target)]).await?;
     let original = ByteBudget::try_new(4 * 1024 * 1024)?;
     let baseline = original.used_bytes();
@@ -248,8 +272,8 @@ async fn pooled_replay_keeps_complete_error_precedence_and_temporary_last_alias(
             .get_by_idempotency(
                 "user:7",
                 "control",
-                "saved-key",
-                &body,
+                &"saved-key".parse()?,
+                &intent(&body),
                 &limits(),
                 &receiving
             )
@@ -263,8 +287,8 @@ async fn pooled_replay_keeps_complete_error_precedence_and_temporary_last_alias(
             .get_by_idempotency(
                 "user:7",
                 "control",
-                "saved-key",
-                &body,
+                &"saved-key".parse()?,
+                &intent(&body),
                 &limits(),
                 &receiving
             )
@@ -277,14 +301,17 @@ async fn pooled_replay_keeps_complete_error_precedence_and_temporary_last_alias(
             .get_by_idempotency(
                 "user:7",
                 "control",
-                "saved-key",
-                &body,
+                &"saved-key".parse()?,
+                &intent(&body),
                 &limits(),
                 &receiving,
             )
             .await?
             .ok_or("saved intent absent")?;
-        assert_eq!(result.client_request, body);
+        assert_eq!(
+            serde_json::from_str::<JsonValue>(result.client_request.text())?,
+            body
+        );
         assert!(result.state.is_terminal());
         assert_eq!(receiving.bytes(), 0);
         drop(result);
@@ -294,7 +321,7 @@ async fn pooled_replay_keeps_complete_error_precedence_and_temporary_last_alias(
         &fixture.db,
         "other",
         "control",
-        "saved-key",
+        &"saved-key".parse()?,
         &limits(),
         &receiving
     )
@@ -305,8 +332,8 @@ async fn pooled_replay_keeps_complete_error_precedence_and_temporary_last_alias(
             .get_by_idempotency(
                 "user:7",
                 "control",
-                "saved-key",
-                &serde_json::json!({"different":true}),
+                &"saved-key".parse()?,
+                &intent(&serde_json::json!({"different":true})),
                 &limits(),
                 &receiving
             )
@@ -317,7 +344,7 @@ async fn pooled_replay_keeps_complete_error_precedence_and_temporary_last_alias(
         &fixture.db,
         "user:7",
         "control",
-        "saved-key",
+        &"saved-key".parse()?,
         &limits(),
         &receiving,
     )
@@ -329,8 +356,8 @@ async fn pooled_replay_keeps_complete_error_precedence_and_temporary_last_alias(
     let alias = held.clone();
     drop(held);
     assert_eq!(
-        alias.target_snapshot["payload"].as_str().map(str::len),
-        Some(64 * 1024)
+        alias.target_snapshot.resolution.device_name.len(),
+        64 * 1024
     );
     drop(alias);
     assert_eq!(original.used_bytes(), baseline);
@@ -340,7 +367,17 @@ async fn pooled_replay_keeps_complete_error_precedence_and_temporary_last_alias(
         ("binding_json", "'{'"),
         ("operation_id", "'not-a-uuid'"),
     ] {
-        let fixture = saved(&body, &[(column, value), ("fingerprint", "'mismatch'")]).await?;
+        let fixture = saved(
+            &body,
+            &[
+                (column, value),
+                (
+                    "fingerprint",
+                    "'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'",
+                ),
+            ],
+        )
+        .await?;
         let receiving = make_receiving(&original)?;
         let expected = baseline::identity(&fixture.db, "user:7", "control", "saved-key", &limits())
             .await
@@ -350,8 +387,8 @@ async fn pooled_replay_keeps_complete_error_precedence_and_temporary_last_alias(
             .get_by_idempotency(
                 "user:7",
                 "control",
-                "saved-key",
-                &body,
+                &"saved-key".parse()?,
+                &intent(&body),
                 &limits(),
                 &receiving,
             )
@@ -423,6 +460,7 @@ async fn received_identity_arguments_survive_waiter_abort_until_actual_native_re
     // not a SQL statement; no SQL is submitted between arming and this real identity query.
     let database = fixture.db.clone();
     let submitted = receiving.clone();
+    let identity_key = identity_key.parse()?;
     let mut waiter = tokio::spawn(async move {
         let limits = ControlCapacity {
             max_operations: 16,

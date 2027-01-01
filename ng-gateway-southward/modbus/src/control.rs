@@ -13,11 +13,13 @@ use ng_gateway_models::{
     value::{data_type::DataType, NGValue},
 };
 use ng_gateway_sdk::{
-    control::{ControlBindingRequest, ControlOutcome},
+    control::{self, ControlBindingRequest, ControlOutcome},
     error::{DriverError, DriverResult},
     southward::{types::AccessMode, RuntimeParameter, RuntimePoint},
 };
+use serde_json::Value;
 use std::sync::Arc;
+use tokio_modbus::ExceptionCode;
 
 pub(crate) fn resolve(
     authority_id: PhysicalAuthorityId,
@@ -222,22 +224,106 @@ fn invalid(message: &str) -> DriverError {
     DriverError::ValidationError(format!("Modbus control: {message}"))
 }
 
+/// A matched exception can describe a lost target reply after the write took effect.
+struct WriteException {
+    code: ExceptionCode,
+    unit: u8,
+    function: u8,
+    start: u16,
+    end_exclusive: u32,
+    written: usize,
+}
+
+impl WriteException {
+    /// MODBUS V1.1b3 §7. Only an explicit refusal or unavailable path proves
+    /// that this request was not accepted. In particular 0x05 is not success
+    /// and 0x0B is not evidence of a rejected downstream write.
+    fn rejected(&self) -> bool {
+        matches!(
+            self.code,
+            ExceptionCode::IllegalFunction
+                | ExceptionCode::IllegalDataAddress
+                | ExceptionCode::IllegalDataValue
+                | ExceptionCode::ServerDeviceBusy
+                | ExceptionCode::GatewayPathUnavailable
+        )
+    }
+}
+
 /// The native lease updates this evidence before and after each network request.
 #[derive(Default)]
 pub(crate) struct WriteProgress {
-    pub total: usize,
+    total: usize,
     pub attempted: usize,
     pub accepted: usize,
-    pub rejection: Option<String>,
+    exception: Option<WriteException>,
 }
 
 impl WriteProgress {
+    /// Start a fully prepared batch with no physical effects.
+    pub(super) fn new(total: usize) -> Self {
+        Self {
+            total,
+            ..Self::default()
+        }
+    }
+
+    /// Stop on the first non-acceptance, retaining the full exception address.
+    pub(super) fn completion_bound(&self) -> Value {
+        serde_json::json!({
+            "protocol":"modbus", "acceptedRequests":self.total, "rejectedRequests":1,
+            "indeterminateRequests":1, "notAttemptedRequests":self.total,
+            "exception":{"code":u8::MAX,"requestIndex":self.total,"unit":u8::MAX,
+                "function":u8::MAX,"start":u16::MAX,"endExclusive":65536,"writtenBytes":usize::MAX},
+            "ordering":"encoded-request-prefix"
+        })
+    }
+
+    /// Record the correlated request before returning its native lease.
+    pub(super) fn exception(
+        &mut self,
+        unit: u8,
+        plan: &Write,
+        code: ExceptionCode,
+        written: usize,
+    ) -> DriverResult<()> {
+        let range = plan.range().map_err(|e| invalid(&e.to_string()))?;
+        self.exception = Some(WriteException {
+            code,
+            unit,
+            written,
+            function: plan.request().function_code().value(),
+            start: range.start,
+            end_exclusive: range.end,
+        });
+        Ok(())
+    }
+
     pub fn outcome(&self, reason: Option<String>) -> DriverResult<ControlOutcome> {
-        let rejected = usize::from(self.rejection.is_some());
-        let uncertain = self.attempted.saturating_sub(self.accepted + rejected);
+        let reason = reason.map(control::control_diagnostic);
+        let rejected = usize::from(
+            self.exception
+                .as_ref()
+                .is_some_and(WriteException::rejected),
+        );
+        let uncertain = self
+            .attempted
+            .checked_sub(self.accepted + rejected)
+            .ok_or_else(|| invalid("write response has no corresponding send"))?;
+        let unsent = self
+            .total
+            .checked_sub(self.attempted)
+            .ok_or_else(|| invalid("attempted more requests than were admitted"))?;
+        let exception = self.exception.as_ref().map(|failure| {
+            serde_json::json!({
+                "code":u8::from(failure.code), "requestIndex":self.accepted,
+                "unit":failure.unit, "function":failure.function, "start":failure.start,
+                "endExclusive":failure.end_exclusive, "writtenBytes":failure.written,
+            })
+        });
         let evidence = serde_json::json!({"protocol":"modbus", "acceptedRequests":self.accepted,
-            "rejectedRequests":rejected, "exception":self.rejection, "indeterminateRequests":uncertain,
-            "notAttemptedRequests":self.total.saturating_sub(self.attempted),
+            "rejectedRequests":rejected, "exception":exception, "indeterminateRequests":uncertain,
+            "notAttemptedRequests":unsent,
             "ordering":"encoded-request-prefix"});
         if uncertain > 0 {
             Ok(ControlOutcome::Indeterminate {
@@ -267,6 +353,42 @@ impl WriteProgress {
 mod tests {
     use super::*;
     use ng_gateway_sdk::control::ControlOutcome;
+    use ng_gateway_test_support::control_context::assert_batch_fits;
+
+    #[test]
+    fn only_definitive_write_refusals_close_the_physical_claim() -> DriverResult<()> {
+        let request = Write {
+            address: 65_535,
+            data: Data::Register(123),
+        };
+        for code in [1, 2, 3, 4, 5, 6, 8, 10, 11, 0xe7] {
+            let mut progress = WriteProgress {
+                total: 1,
+                attempted: 1,
+                ..Default::default()
+            };
+            progress.exception(4, &request, ExceptionCode::new(code), 12)?;
+            let outcome = progress.outcome(Some("\0界\\".repeat(128)))?;
+            assert_batch_fits(progress.completion_bound(), &outcome);
+            let evidence = match outcome {
+                ControlOutcome::ProtocolRejected { evidence }
+                    if matches!(code, 1 | 2 | 3 | 6 | 10) =>
+                {
+                    evidence
+                }
+                ControlOutcome::Indeterminate {
+                    evidence: Some(evidence),
+                    ..
+                } if matches!(code, 4 | 5 | 8 | 11 | 0xe7) => evidence,
+                other => panic!("unexpected write classification for {code}: {other:?}"),
+            };
+            assert_eq!(
+                evidence["exception"],
+                serde_json::json!({"code":code,"requestIndex":0,"unit":4,"function":6,"start":65535,"endExclusive":65536,"writtenBytes":12})
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn single_multiple_functions_alias_and_partial_ranges_overlap() -> DriverResult<()> {

@@ -1,11 +1,16 @@
 //! Shared management projection for the original protocol quality and generations.
 
 use super::connection::DecimalU64;
-use ng_gateway_models::sample::{QualityValidity, RawQuality, SampleOrigin, SourceQuality};
+use ng_gateway_models::{
+    generation::{ConfigEpoch, SessionEpoch},
+    sample::{QualityValidity, RawQuality, SampleOrigin, SourceQuality},
+};
+#[cfg(test)]
+use schemars::{Schema, SchemaGenerator};
 use serde::Serialize;
 
 #[cfg(test)]
-fn validity_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+fn validity_schema(_: &mut SchemaGenerator) -> Schema {
     schemars::json_schema!({"type":"string","enum":["unknown","good","questionable","invalid"]})
 }
 
@@ -50,8 +55,10 @@ impl<'a> From<&'a SourceQuality> for SourceQualityView<'a> {
 #[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
 pub(super) struct OriginView<'a> {
     source_id: Option<&'a str>,
-    config_epoch: Option<DecimalU64>,
-    session_epoch: Option<DecimalU64>,
+    #[cfg_attr(test, schemars(with = "Option<DecimalU64>"))]
+    config_epoch: Option<ConfigEpoch>,
+    #[cfg_attr(test, schemars(with = "Option<DecimalU64>"))]
+    session_epoch: Option<SessionEpoch>,
     source_epoch: Option<DecimalU64>,
 }
 
@@ -59,8 +66,8 @@ impl<'a> From<&'a SampleOrigin> for OriginView<'a> {
     fn from(origin: &'a SampleOrigin) -> Self {
         Self {
             source_id: origin.source_id.as_deref(),
-            config_epoch: origin.config_epoch.map(DecimalU64),
-            session_epoch: origin.session_epoch.map(DecimalU64),
+            config_epoch: origin.config_epoch,
+            session_epoch: origin.session_epoch,
             source_epoch: origin.source_epoch.map(DecimalU64),
         }
     }

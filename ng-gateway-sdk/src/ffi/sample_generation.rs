@@ -9,6 +9,7 @@ use super::{
     operation::Retained,
 };
 use crate::ingress::{IngressError, IngressGeneration};
+use ng_gateway_models::generation::{ConfigEpoch, SessionEpoch};
 use std::ffi::c_void;
 
 type Current = unsafe extern "C" fn(*mut c_void, *mut NgSampleGeneration) -> u32;
@@ -45,7 +46,7 @@ impl NativeSampleGeneration {
         // SAFETY: The endpoint and exclusively borrowed output stay live through the call.
         let status = unsafe { (self.current)(self.endpoint.context(), &mut generation) };
         status_result(status)?;
-        Ok(generation.into())
+        generation.try_into()
     }
 
     /// Confirm retirement and withdrawal of the given generation in the original host.
@@ -56,20 +57,24 @@ impl NativeSampleGeneration {
     }
 }
 
-impl From<NgSampleGeneration> for IngressGeneration {
-    fn from(generation: NgSampleGeneration) -> Self {
-        Self {
-            config_epoch: generation.config_epoch,
-            session_epoch: generation.session_epoch,
-        }
+impl TryFrom<NgSampleGeneration> for IngressGeneration {
+    type Error = IngressError;
+
+    fn try_from(generation: NgSampleGeneration) -> Result<Self, Self::Error> {
+        Ok(Self {
+            config_epoch: ConfigEpoch::from_raw(generation.config_epoch)
+                .ok_or(IngressError::ObsoleteGeneration)?,
+            session_epoch: SessionEpoch::from_raw(generation.session_epoch)
+                .ok_or(IngressError::ObsoleteGeneration)?,
+        })
     }
 }
 
 impl From<IngressGeneration> for NgSampleGeneration {
     fn from(generation: IngressGeneration) -> Self {
         Self {
-            config_epoch: generation.config_epoch,
-            session_epoch: generation.session_epoch,
+            config_epoch: generation.config_epoch.get(),
+            session_epoch: generation.session_epoch.get(),
         }
     }
 }

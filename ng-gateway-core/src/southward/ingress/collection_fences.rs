@@ -1,315 +1,186 @@
-//! Session-owned, admitted point-to-attempt authority with reusable descriptor capacity.
+//! Session-owned polling authority indexed by the installation's dense local slots.
 
-use crate::southward::index::{RuntimeIndex, RuntimePointSlice};
-use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
-use ng_gateway_sdk::{collection::CollectionPoint, ingress::IngressError};
-use std::{
-    alloc::Layout,
-    fmt::{Debug, Formatter, Result as FmtResult},
-    mem,
-    sync::Arc,
-};
+use ng_gateway_runtime::{admission::ByteBudget, allocation::Buffer};
+use ng_gateway_sdk::ingress::IngressError;
+use std::ops::Range;
 
-/// Zero means that no queued polling attempt may replace this point.
-#[derive(Clone, Copy)]
-struct Fence {
-    point_id: i32,
-    attempt: u64,
+/// Slot order follows canonical coverage, which need not follow device or page order.
+/// A contiguous group retains only a range. A scattered group pays for every ordinal.
+pub(super) struct BoundSlots {
+    contiguous: Range<u32>,
+    indexed: Buffer<u32>,
+    required: usize,
 }
 
-/// Capacity remains admitted until the session resets or the actual owner drops.
-pub(super) struct CollectionFences {
-    entries: Vec<Fence>,
-    limit: usize,
-    /// Last field: descriptor backing is destroyed before its admission.
-    lease: ByteLease,
-}
-
-impl Debug for CollectionFences {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
-        formatter
-            .debug_struct("CollectionFences")
-            .field("points", &self.entries.len())
-            .field("retained_bytes", &self.lease.bytes())
-            .finish_non_exhaustive()
-    }
-}
-
-/// A rejected replacement dies before temporary allocation credit returns.
-struct PendingFences<'a> {
-    entries: Vec<Fence>,
-    lease: &'a mut ByteLease,
-    before: usize,
-}
-
-impl Drop for PendingFences<'_> {
-    fn drop(&mut self) {
-        drop(mem::take(&mut self.entries));
-        self.lease.shrink_to(self.before);
-    }
-}
-
-impl CollectionFences {
-    /// Capture the real gateway domain without allocating unused descriptors.
-    pub(super) fn new(budget: &ByteBudget) -> Result<Self, IngressError> {
-        Ok(Self {
-            entries: Vec::new(),
+impl BoundSlots {
+    /// Consume validated, unique canonical identities once at binding time.
+    pub(super) fn compile(
+        budget: &ByteBudget,
+        slots: impl ExactSizeIterator<Item = Result<u32, IngressError>>,
+    ) -> Result<Self, IngressError> {
+        let count = slots.len();
+        let capacity = |_| IngressError::BudgetExceeded {
+            scope: "collection metadata",
             limit: budget.limit(),
-            lease: budget.reserve(0).ok_or(IngressError::Unavailable)?,
+        };
+        let mut contiguous = 0..0;
+        let mut indexed = Buffer::default();
+        let mut required = 0;
+        for (ordinal, slot) in slots.enumerate() {
+            let slot = slot?;
+            let end = slot.checked_add(1).ok_or(IngressError::RevisionExhausted)?;
+            required = required.max(end as usize);
+            if ordinal == 0 {
+                contiguous = slot..end;
+            } else if indexed.is_empty() && slot == contiguous.end {
+                contiguous.end = end;
+            } else {
+                if indexed.is_empty() {
+                    indexed = Buffer::try_with_capacity(budget, count).map_err(capacity)?;
+                    for previous in contiguous.by_ref() {
+                        indexed.try_push_with(|| previous).map_err(capacity)?;
+                    }
+                }
+                indexed.try_push_with(|| slot).map_err(capacity)?;
+            }
+        }
+        Ok(Self {
+            contiguous,
+            indexed,
+            required,
         })
     }
 
-    /// Claim canonical sorted points atomically after admitting any new capacity.
-    pub(super) fn register<I, F>(
+    /// Coverage index is independent of the producer's sample ordering.
+    pub(super) fn get(&self, index: usize) -> Option<u32> {
+        if self.indexed.is_empty() {
+            self.contiguous.clone().nth(index)
+        } else {
+            self.indexed.get(index).copied()
+        }
+    }
+
+    /// Visit the exact registered set without rescanning configuration or allocating.
+    pub(super) fn iter(&self) -> impl Iterator<Item = u32> + Clone + '_ {
+        self.contiguous.clone().chain(self.indexed.iter().copied())
+    }
+}
+
+/// Zero is never an issued attempt. Topology publication and session replacement
+/// clear this array under the same fence that governs every slot access.
+#[derive(Debug)]
+pub(super) struct CollectionFences {
+    budget: ByteBudget,
+    attempts: Buffer<u64>,
+}
+
+impl CollectionFences {
+    /// No descriptors are allocated for a channel that never polls.
+    pub(super) fn new(budget: &ByteBudget) -> Self {
+        Self {
+            budget: budget.clone(),
+            attempts: Buffer::default(),
+        }
+    }
+
+    /// A failed allocation preserves every existing claim. The bound maximum
+    /// proves that the subsequent in-place writes are all in range.
+    pub(super) fn register(
         &mut self,
-        points: &[CollectionPoint],
+        slots: &BoundSlots,
         attempt: u64,
-        configured: F,
-    ) -> Result<(), IngressError>
-    where
-        I: Iterator<Item = i32>,
-        F: FnOnce() -> (usize, I),
-    {
-        if attempt == 0
-            || points.first().is_some_and(|point| point.point_id <= 0)
-            || points
-                .windows(2)
-                .any(|pair| pair[0].point_id >= pair[1].point_id)
-        {
+        configured: impl FnOnce() -> usize,
+    ) -> Result<(), IngressError> {
+        if attempt == 0 {
             return Err(IngressError::Unavailable);
         }
-        let mut cursor = 0usize;
-        let mut missing = false;
-        for point in points {
-            match self.locate(cursor, point.point_id) {
-                Ok(index) => cursor = index + 1,
-                Err(_) => {
-                    missing = true;
-                    break;
-                }
+        if slots.required > self.attempts.len() {
+            let count = configured();
+            if count < slots.required {
+                return Err(IngressError::ObsoleteGeneration);
             }
-        }
-        if !missing {
-            let mut cursor = 0usize;
-            for point in points {
-                let index = self
-                    .locate(cursor, point.point_id)
-                    .map_err(|_| IngressError::Unavailable)?;
-                self.entries[index].attempt = attempt;
-                cursor = index + 1;
-            }
-            return Ok(());
-        }
-        // Build the complete channel configuration once. Incrementally copying
-        // a whole table for each small collector group would be quadratic.
-        let (count, configured) = configured();
-        let bytes = Layout::array::<Fence>(count)
-            .map_err(|_| self.capacity())?
-            .size();
-        let before = self.lease.bytes();
-        if !self.lease.grow(bytes) {
-            return Err(self.capacity());
-        }
-        let limit = self.limit;
-        let mut next = PendingFences {
-            entries: Vec::new(),
-            lease: &mut self.lease,
-            before,
-        };
-        next.entries
-            .try_reserve_exact(count)
+            let next = Buffer::try_new(&self.budget, count, |index| {
+                self.attempts.get(index).copied().unwrap_or(0)
+            })
             .map_err(|_| IngressError::BudgetExceeded {
                 scope: "collection fences",
-                limit,
+                limit: self.budget.limit(),
             })?;
-        if next.entries.capacity() != count {
-            return Err(IngressError::Unavailable);
+            self.attempts = next;
         }
-        for point_id in configured {
-            if point_id <= 0 || next.entries.len() == count {
-                return Err(IngressError::Unavailable);
-            }
-            next.entries.push(Fence {
-                point_id,
-                attempt: 0,
-            });
-        }
-        if next.entries.len() != count {
-            return Err(IngressError::Unavailable);
-        }
-        next.entries.sort_unstable_by_key(|entry| entry.point_id);
-        if next
-            .entries
-            .windows(2)
-            .any(|pair| pair[0].point_id == pair[1].point_id)
-        {
-            return Err(IngressError::Unavailable);
-        }
-        let mut existing = self.entries.iter().peekable();
-        for entry in &mut next.entries {
-            while existing
-                .peek()
-                .is_some_and(|old| old.point_id < entry.point_id)
-            {
-                let _ = existing.next();
-            }
-            if let Some(old) = existing.peek().filter(|old| old.point_id == entry.point_id) {
-                entry.attempt = old.attempt;
-            }
-        }
-        let mut cursor = 0usize;
-        for point in points {
-            let offset = next.entries[cursor..]
-                .binary_search_by_key(&point.point_id, |entry| entry.point_id)
-                .map_err(|_| IngressError::Unavailable)?;
-            let index = cursor + offset;
-            next.entries[index].attempt = attempt;
-            cursor = index + 1;
-        }
-        let replacement = mem::take(&mut next.entries);
-        next.before = next.lease.bytes();
-        drop(next);
-        drop(mem::replace(&mut self.entries, replacement));
-        if !self.lease.shrink_to(bytes) {
-            return Err(IngressError::Unavailable);
+        for local in slots.iter() {
+            self.attempts[local as usize] = attempt;
         }
         Ok(())
     }
 
-    /// Adjacent canonical points use a linear cursor; sparse groups use binary lookup.
-    fn locate(&self, cursor: usize, point_id: i32) -> Result<usize, usize> {
-        if self
-            .entries
-            .get(cursor)
-            .is_some_and(|entry| entry.point_id == point_id)
-        {
-            return Ok(cursor);
-        }
-        self.entries[cursor..]
-            .binary_search_by_key(&point_id, |entry| entry.point_id)
-            .map(|index| cursor + index)
-            .map_err(|index| cursor + index)
+    /// A newer attempt, a push or a reset revokes the old writer.
+    pub(super) fn is_current(&self, local: u32, attempt: u64) -> bool {
+        attempt != 0 && self.attempts.get(local as usize) == Some(&attempt)
     }
 
-    /// Old completions cannot regain authority after a newer attempt or push.
-    pub(super) fn is_current(&self, point_id: i32, attempt: u64) -> bool {
-        attempt != 0
-            && self
-                .entries
-                .binary_search_by_key(&point_id, |entry| entry.point_id)
-                .ok()
-                .is_some_and(|index| self.entries[index].attempt == attempt)
+    /// A rejection that began before this claim cannot revoke it.
+    pub(super) fn issued_after(&self, local: u32, watermark: u64) -> bool {
+        self.attempts
+            .get(local as usize)
+            .is_some_and(|id| *id > watermark)
     }
 
-    /// Retire authority while retaining already admitted reusable capacity.
-    pub(super) fn invalidate(&mut self, point_id: i32) {
-        if let Ok(index) = self
-            .entries
-            .binary_search_by_key(&point_id, |entry| entry.point_id)
-        {
-            self.entries[index].attempt = 0;
+    /// Keep capacity until the actual owner retires.
+    pub(super) fn invalidate(&mut self, local: u32) {
+        if let Some(entry) = self.attempts.get_mut(local as usize) {
+            *entry = 0;
         }
     }
 
-    /// Reset frees actual descriptor storage before returning its entire charge.
+    /// Drop the backing before its admission is returned.
     pub(super) fn clear(&mut self) {
-        drop(mem::take(&mut self.entries));
-        self.lease.shrink_to(0);
-    }
-
-    fn capacity(&self) -> IngressError {
-        IngressError::BudgetExceeded {
-            scope: "collection fences",
-            limit: self.limit,
-        }
-    }
-}
-
-/// Borrow configured Arc slices without allocating an intermediate point catalogue.
-pub(super) struct ConfiguredPointIds<'a> {
-    index: &'a RuntimeIndex,
-    devices: Option<Arc<[i32]>>,
-    device: usize,
-    points: Option<RuntimePointSlice>,
-    point: usize,
-}
-
-impl<'a> ConfiguredPointIds<'a> {
-    /// Capture only this channel's device identity slice.
-    pub(super) fn new(index: &'a RuntimeIndex, channel_id: i32) -> Self {
-        Self {
-            index,
-            devices: index
-                .channel_devices
-                .get(&channel_id)
-                .map(|devices| Arc::clone(devices.value())),
-            device: 0,
-            points: None,
-            point: 0,
-        }
-    }
-}
-
-impl Clone for ConfiguredPointIds<'_> {
-    fn clone(&self) -> Self {
-        Self {
-            index: self.index,
-            devices: self.devices.as_ref().map(Arc::clone),
-            device: self.device,
-            points: self.points.as_ref().map(Arc::clone),
-            point: self.point,
-        }
-    }
-}
-
-impl Iterator for ConfiguredPointIds<'_> {
-    type Item = i32;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if let Some(point) = self
-                .points
-                .as_ref()
-                .and_then(|points| points.get(self.point))
-            {
-                self.point += 1;
-                return Some(point.id());
-            }
-            let device = *self.devices.as_deref()?.get(self.device)?;
-            self.device += 1;
-            self.points = self.index.device_points_slice(device);
-            self.point = 0;
-        }
+        self.attempts = Buffer::default();
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use ng_gateway_models::key::{PointKey, SnapshotScope};
-    use ng_gateway_sdk::{
-        admission::ByteBudget as AdmissionByteBudget,
-        collection::plan::{CollectionPlan, CollectionPointSpec},
-        southward::types::DataPointType,
-    };
-    use std::{cell::Cell, error::Error, iter, num::NonZeroU32};
+    use super::{BoundSlots, CollectionFences};
+    use ng_gateway_runtime::admission::ByteBudget;
+    use ng_gateway_sdk::ingress::IngressError;
+    use std::{cell::Cell, error::Error, mem};
 
-    fn plan(ids: &[i32]) -> Result<Arc<CollectionPlan>, Box<dyn Error>> {
-        Ok(CollectionPlan::new(
-            ids.iter().map(|id| CollectionPointSpec {
-                key: PointKey::new(*id as u32, NonZeroU32::MIN),
-                device_id: 10,
-                point_id: *id,
-                point_key: "point",
-                kind: DataPointType::Telemetry,
-                scope: SnapshotScope::Telemetry,
-            }),
-            {
-                let root = AdmissionByteBudget::control_bytes().expect("test root layout");
-                AdmissionByteBudget::try_new(root.checked_add(8192).expect("test quota total"))
-                    .expect("test budget admission")
-            },
+    fn plan(locals: &[u32]) -> Result<BoundSlots, Box<dyn Error>> {
+        let memory = ByteBudget::try_new(ByteBudget::control_bytes()? + 8192)?;
+        Ok(BoundSlots::compile(
+            &memory,
+            locals.iter().copied().map(Ok),
         )?)
+    }
+
+    #[test]
+    fn canonical_coverage_can_cross_noncontiguous_device_ranges() -> Result<(), Box<dyn Error>> {
+        let budget = ByteBudget::try_new(ByteBudget::control_bytes()? + 1024)?;
+        let base = budget.used_bytes();
+        let contiguous = BoundSlots::compile(&budget, (13..77).map(Ok))?;
+        assert_eq!(budget.used_bytes(), base);
+        assert_eq!(contiguous.get(63), Some(76));
+        assert_eq!(contiguous.get(64), None);
+        let order = [11, 12, 48, 7, 8];
+        let scattered = BoundSlots::compile(&budget, order.into_iter().map(Ok))?;
+        assert_eq!(budget.used_bytes() - base, mem::size_of_val(&order));
+        assert!(scattered.iter().eq(order));
+        for (ordinal, slot) in order.into_iter().enumerate() {
+            assert_eq!(scattered.get(ordinal), Some(slot));
+        }
+        drop(scattered);
+        assert_eq!(budget.used_bytes(), base);
+        let pin = budget
+            .reserve(budget.limit() - base - mem::size_of_val(&order) + 1)
+            .ok_or("pin")?;
+        assert!(matches!(
+            BoundSlots::compile(&budget, order.into_iter().map(Ok)),
+            Err(IngressError::BudgetExceeded { .. })
+        ));
+        drop(pin);
+        assert_eq!(budget.used_bytes(), base);
+        Ok(())
     }
 
     /// A failed merge preserves unrelated claims; admitted capacity remains reusable.
@@ -321,17 +192,14 @@ mod tests {
             ByteBudget::try_new(root.checked_add(1024).expect("test quota total"))
                 .expect("test budget admission")
         };
-        let mut fences = CollectionFences::new(&budget)?;
-        fences.register(plan(&[7, 9])?.points(), 1, || (2, [7, 9].into_iter()))?;
+        let mut fences = CollectionFences::new(&budget);
+        fences.register(&plan(&[7, 9])?, 1, || 10)?;
         let retained = budget.used_bytes();
         let occupied = budget
             .reserve(budget.limit() - retained)
             .ok_or("remaining credit")?;
         assert!(matches!(
-            fences.register(plan(&[8, 9])?.points(), 2, || (
-                4,
-                [7, 8, 9, 11].into_iter()
-            )),
+            fences.register(&plan(&[8, 9, 11])?, 2, || 12),
             Err(IngressError::BudgetExceeded {
                 scope: "collection fences",
                 ..
@@ -340,7 +208,8 @@ mod tests {
         assert!(fences.is_current(7, 1));
         assert!(fences.is_current(9, 1));
         assert!(!fences.is_current(8, 2));
-        fences.register(plan(&[9])?.points(), 3, || (0, iter::empty()))?;
+        assert!(!fences.is_current(11, 2));
+        fences.register(&plan(&[9])?, 3, || 0)?;
         assert!(fences.is_current(7, 1));
         assert!(fences.is_current(9, 3));
         fences.invalidate(9);
@@ -348,9 +217,7 @@ mod tests {
         assert!(!fences.is_current(9, 0));
         assert_eq!(budget.used_bytes(), budget.limit());
         drop(occupied);
-        fences.register(plan(&[8, 9, 11])?.points(), 4, || {
-            (4, [7, 8, 9, 11].into_iter())
-        })?;
+        fences.register(&plan(&[8, 9, 11])?, 4, || 12)?;
         assert!(fences.is_current(7, 1));
         for id in [8, 9, 11] {
             assert!(fences.is_current(id, 4));
@@ -360,7 +227,7 @@ mod tests {
             budget.used_bytes(),
             ByteBudget::control_bytes().expect("root layout")
         );
-        fences.register(plan(&[12])?.points(), 5, || (1, iter::once(12)))?;
+        fences.register(&plan(&[12])?, 5, || 13)?;
         assert!(!fences.is_current(7, 1));
         assert!(fences.is_current(12, 5));
         drop(fences);
@@ -379,18 +246,18 @@ mod tests {
             ByteBudget::try_new(root.checked_add(8192).expect("test quota total"))
                 .expect("test budget admission")
         };
-        let mut fences = CollectionFences::new(&budget)?;
+        let mut fences = CollectionFences::new(&budget);
         let discoveries = Cell::new(0usize);
         let configured = || {
             discoveries.set(discoveries.get() + 1);
-            (128, (1..=128).rev())
+            129
         };
-        fences.register(plan(&[128])?.points(), 1, configured)?;
+        fences.register(&plan(&[128])?, 1, configured)?;
         let occupied = budget
             .reserve(budget.limit() - budget.used_bytes())
             .ok_or("remaining quota")?;
         for id in (1..128).rev() {
-            fences.register(plan(&[id])?.points(), 2, configured)?;
+            fences.register(&plan(&[id])?, 2, configured)?;
             assert!(fences.is_current(id, 2));
             assert_eq!(budget.used_bytes(), budget.limit());
         }

@@ -1,4 +1,5 @@
 //! Native discovery query and actual receiving/output boundaries; no control dispatch.
+use ng_gateway_models::identity::OperationId;
 use sea_orm::{ConnAcquireErr, DbErr};
 use serde_json::Value;
 use test::TestRequest;
@@ -770,21 +771,37 @@ async fn installed_details_keep_receipt() -> TestResult {
         max_footprints: 16,
         max_binding_bytes: 4096,
     };
-    let id = Uuid::from_u128(7);
+    let id = OperationId::try_from(Uuid::from_u128(7))?;
     assert_eq!(
         history
-            .find_identity("user:7", "control", "fixture-7", &limits, &retention)
+            .find_identity(
+                "user:7",
+                "control",
+                &"fixture-7".parse()?,
+                &limits,
+                &retention
+            )
             .await?,
         Some(id)
     );
     assert_eq!(
         history
-            .find_identity("user:8", "control", "fixture-7", &limits, &retention)
+            .find_identity(
+                "user:8",
+                "control",
+                &"fixture-7".parse()?,
+                &limits,
+                &retention
+            )
             .await?,
         None
     );
     assert_eq!(original.bytes(), before);
-    assert!(history.snapshot(Uuid::nil(), &retention).await?.is_none());
+    assert!(OperationId::try_from(Uuid::nil()).is_err());
+    assert!(history
+        .snapshot(Uuid::from_u128(98765).try_into()?, &retention)
+        .await?
+        .is_none());
     assert_eq!(original.bytes(), before);
 
     let details = history
@@ -810,7 +827,7 @@ async fn installed_details_keep_receipt() -> TestResult {
     // Preserve the distinct original error contract on the admitted identity path.
     let original_cause = DbErr::ConnectionAcquire(ConnAcquireErr::ConnectionClosed);
     assert!(matches!(
-        history.find_identity("user:7", "control", "fixture-7", &limits, &retention).await,
+        history.find_identity("user:7", "control", &"fixture-7".parse()?, &limits, &retention).await,
         Err(NGError::Error(message)) if message==original_cause.to_string()
     ));
     assert!(original.bytes() >= retained + original_cause.to_string().len());

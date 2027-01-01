@@ -228,12 +228,12 @@ async fn all_fifteen_fields_native_json_numbers_and_nullable_scalars_match_origi
     drop(reply);
     fixture
         .project(&[
-            ("min_value", "CAST(7 AS REAL)"),
+            ("min_value", "'f:401c000000000000'"),
             ("transform_scale", "CAST(-0.25 AS REAL)"),
         ])
         .await?;
     let reply = detail(&fixture, 1, &owner).await?;
-    assert_eq!(data(&reply)?.min_value, Some(7.0));
+    assert_eq!(data(&reply)?.min_value, Some(7.0_f64.try_into()?));
     assert_eq!(data(&reply)?.transform_scale, Some(-0.25));
     assert_eq!(
         serde_json::to_value(data(&reply)?)?,
@@ -279,6 +279,9 @@ async fn original_db_error_order_and_deferred_required_null_follow_json_last() -
                 ("access_mode", "23"),
                 ("driver_config", "'{bad'"),
             ],
+        },
+        ErrorCase {
+            overrides: vec![("min_value", "CAST(7 AS REAL)")],
         },
         ErrorCase {
             overrides: vec![

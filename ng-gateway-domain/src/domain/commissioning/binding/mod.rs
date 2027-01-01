@@ -5,7 +5,7 @@ use super::candidate::{Intent, Selection};
 use crate::enums::common::AccessMode;
 use ng_gateway_models::{
     commissioning::{
-        binding::{Command, Iec61850, Installed, Native, StationPoint},
+        binding::{Command, Iec61850, Information, Installed, Native, StationPoint},
         Entry, EntryKind, Protocol, ReviewReason,
     },
     control::method::{ActionTarget, Effect, Method, MethodBinding},
@@ -306,7 +306,7 @@ fn station_configuration(
             #[derive(serde::Serialize)]
             struct Pair<'a> {
                 #[serde(flatten)]
-                read: ng_gateway_models::commissioning::binding::Information,
+                read: Information,
                 write: &'a Value,
             }
             serde_json::to_value(Pair {

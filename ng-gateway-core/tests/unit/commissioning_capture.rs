@@ -8,8 +8,8 @@ use crate::{
     southward::state::ChannelStateStore,
 };
 use ng_gateway_domain::{
-    domain::commissioning::verification::{Fact, RunId, Window},
-    ports::channel_activation::Attempt,
+    domain::commissioning::verification::{Fact, RunId},
+    ports::{channel_activation::Attempt, commissioning::Window},
 };
 use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
 use std::{

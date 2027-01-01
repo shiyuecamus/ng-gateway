@@ -25,13 +25,15 @@ use ng_gateway_domain::{
     domain::commissioning::limits::Assessed,
     domain::configuration::{
         edit::{Activation, Basis, Changes, Discard, Review},
-        ConfigurationChange, ConfigurationRevision,
+        ConfigurationChange,
     },
     json_bound,
     ports::commissioning::Operator,
     web::input::RequestInput,
 };
+use ng_gateway_models::identity::ConfigurationRevision;
 use serde::Deserialize;
+use serde_json::Value;
 use std::{
     collections::BTreeMap,
     future::{ready, Ready},
@@ -180,10 +182,7 @@ impl FromRequest for Editor {
                 return Err(WebError::BadRequest("too many original revisions".into()).into());
             }
             const {
-                assert!(
-                    size_of::<(i32, ConfigurationRevision)>()
-                        <= size_of::<(String, serde_json::Value)>()
-                );
+                assert!(size_of::<(i32, ConfigurationRevision)>() <= size_of::<(String, Value)>());
             }
             let cost = json_bound::map_bound(entries).map_err(|_| WebError::TooManyRequests)?;
             query.reserve(cost.peak).map_err(input_error)?;

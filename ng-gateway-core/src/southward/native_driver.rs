@@ -5,12 +5,13 @@ use crate::native_operation::{ComponentBackend, OperationScope};
 use bytes::Bytes;
 use ng_gateway_models::{
     collection::{CollectionPlanCacheKey, SessionCapabilities},
+    control::method::MethodInput,
     value::NGValue,
 };
 use ng_gateway_native::{
     factory::FactoryError,
     operation::{
-        CollectionPrepareCall, LifecycleAction, NativeCollectionPlan, NativeObject, NativeOperation,
+        collection_plan::NativeCollectionPlan, LifecycleAction, NativeObject, NativeOperation,
     },
     southward_control::{ControlInvocation, ControlRequest},
     southward_instance::SouthwardDeviceObjects,
@@ -303,7 +304,6 @@ impl NativeDriver {
         expected: Arc<CollectionPlan>,
         generation: IngressGeneration,
         plan_key: CollectionPlanCacheKey,
-        callback: &mut CollectionPrepareCall,
     ) -> DriverResult<Shared<NativeCollectionPlan>> {
         let original = &self.original;
         let mut devices = Buffer::try_with_capacity(original, items.len())
@@ -336,7 +336,6 @@ impl NativeDriver {
             plan_key,
             &devices,
             expected,
-            callback,
         )
         .map_err(driver_failure)
     }
@@ -396,7 +395,7 @@ pub(crate) struct NativeControlRequest<'a> {
 enum NativeControlTarget<'a> {
     Method {
         object: &'a NativeObject,
-        arguments: &'a [ng_gateway_models::control::method::MethodInput],
+        arguments: &'a [MethodInput],
     },
     Point {
         object: &'a NativeObject,

@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 use std::{
     fs,
     path::{Path, PathBuf},
+    str,
     time::Duration,
 };
 
@@ -117,7 +118,7 @@ impl Issuer {
             &["-1", "--format=%ct", pin.commit],
         )?;
         let raw_epoch = bounded_bytes(&stamp, 32)?;
-        let epoch = std::str::from_utf8(&raw_epoch)?.trim().parse::<u64>()?;
+        let epoch = str::from_utf8(&raw_epoch)?.trim().parse::<u64>()?;
         ensure!(
             epoch > 0 && raw_epoch == format!("{epoch}\n").as_bytes(),
             "Unbound upstream commit time"

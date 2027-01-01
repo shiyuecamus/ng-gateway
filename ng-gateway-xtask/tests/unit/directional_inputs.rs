@@ -53,6 +53,10 @@ fn current_directional_sources_and_import_programs_are_complete() -> AnyhowResul
                 .context("Invalid input path")
         })
         .collect::<AnyhowResult<BTreeSet<_>>>()?;
+    // The namespace producer now owns a module directory. Require the new
+    // path exactly once and project it back to the frozen input inventory.
+    assert!(original.remove("ng-gateway-sdk/src/engineering/namespaces/mod.rs"));
+    assert!(original.insert("ng-gateway-sdk/src/engineering/namespaces.rs".to_owned()));
     for file in [
         "ng-gateway-contracts/src/management/commissioning/mod.rs",
         "ng-gateway-contracts/src/management/commissioning/wire.rs",

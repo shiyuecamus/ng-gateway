@@ -3,7 +3,10 @@ use super::*;
 use crate::static_ui::snapshot::EmbeddedUi;
 use crate::{
     api::{self, public::health},
-    static_ui::{self, response as static_ui_response},
+    static_ui::{
+        self,
+        response::{self as static_ui_response, PreparedResponse},
+    },
     streams::Streams,
     ServerLifecycle, ServerOwner,
 };
@@ -854,26 +857,27 @@ async fn fallible_native_creation_preserves_io_cause_and_retires_reserved_slot(
     let fixture = Fixture::new(b"expected")?;
     let budget = fixture.owner.control.budget.clone();
     let baseline = budget.used_bytes();
-    fixture
-        .owner
-        .control
-        .before_spawn
-        .set(|| {
-            Err(IoError::new(
-                StdErrorKind::WouldBlock,
-                "injected native spawn refusal",
-            ))
-        })
-        .map_err(|_| "native spawn fixture already attached")?;
+    let deadline = fixture.owner.control.startup_deadline;
+    let admission = NativeSupervisor::admit(
+        &fixture.owner.control,
+        Layout::new::<(Arc<UiControl>, Instant)>(),
+    )?;
+    assert!(budget.used_bytes() > baseline);
+    let refusal = IoError::new(StdErrorKind::WouldBlock, "native thread unavailable");
+    let result = admission.start(deadline, Err(refusal));
+    assert_eq!(budget.used_bytes(), baseline);
+    *fixture.owner.state.lock().await = State::from(result);
     let error = fixture
         .owner
         .prepare()
         .await
         .err()
-        .ok_or("injected spawn failure ignored")?;
-    assert!(
-        matches!(&error.cause,UiError::Io{source,..} if source.kind()==StdErrorKind::WouldBlock)
-    );
+        .ok_or("creation failure was not retained")?;
+    assert!(matches!(
+        &error.cause,
+        UiError::Io { operation: "create native preparation worker", source }
+            if source.kind() == StdErrorKind::WouldBlock && source.to_string() == "native thread unavailable"
+    ));
     assert_eq!(budget.used_bytes(), baseline);
     let repeated = fixture
         .owner
@@ -1456,12 +1460,27 @@ async fn cancellation_after_construction_cannot_publish_body_or_not_modified(
             request = request.insert_header((header::IF_NONE_MATCH, tag));
         }
         let request = request.to_http_request();
-        service
-            .control
-            .before_publication
-            .set(|control| control.revoke(Reason::Stopping))
-            .map_err(|_| "UI publication fixture already attached")?;
-        let response = static_ui_response::serve(&request, &service);
+        let healthy = static_ui_response::serve(&request, &service);
+        assert_eq!(
+            healthy.status(),
+            if conditional {
+                StatusCode::NOT_MODIFIED
+            } else {
+                StatusCode::OK
+            }
+        );
+        drop(healthy);
+        let baseline = service.control.budget.used_bytes();
+        let prepared = PreparedResponse::new(
+            &request,
+            &service,
+            Instant::now() + Duration::from_secs(5),
+            request.path(),
+        )
+        .ok_or("request was rejected before construction")?;
+        service.control.revoke(Reason::Stopping);
+        let response = prepared.publish();
+        assert_eq!(service.control.budget.used_bytes(), baseline);
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(to_bytes(response.into_body()).await?.is_empty());
         let sampled = service

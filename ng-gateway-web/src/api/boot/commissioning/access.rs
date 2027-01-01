@@ -13,35 +13,40 @@ use ng_gateway_contracts::management::{
     control::ControlKind,
 };
 use ng_gateway_domain::{
-    domain::control::access::{Access, Address, SetAccess, Subject},
+    domain::control::access::{Access, Address, ControlObject, SetAccess, Subject},
     web::input::RequestInput,
 };
 
-fn address(value: ControlAddress) -> Address {
-    Address {
-        channel_id: value.channel_id,
-        device_id: value.device_id,
-        target_id: value.target_id,
-        subject: match value.operation {
-            ControlKind::Action => Subject::Action,
-            ControlKind::PointWrite => Subject::Point,
+fn address(value: ControlAddress) -> WebResult<Address> {
+    let invalid = |_| WebError::BadRequest("invalid control address".into());
+    Ok(Address {
+        channel_id: value.channel_id.try_into().map_err(invalid)?,
+        device_id: value.device_id.try_into().map_err(invalid)?,
+        target: match value.operation {
+            ControlKind::Action => {
+                ControlObject::Action(value.target_id.try_into().map_err(invalid)?)
+            }
+            ControlKind::PointWrite => {
+                ControlObject::Point(value.target_id.try_into().map_err(invalid)?)
+            }
         },
-    }
+    })
 }
 
 fn project(access: Access) -> WebResult<WebResponse<AccessView>> {
     let target = access.address;
+    let (subject, target_id) = target.target.coordinate();
     Ok(WebResponse::ok(AccessView {
-        channel_id: target.channel_id,
-        device_id: target.device_id,
-        operation: match target.subject {
+        channel_id: target.channel_id.into(),
+        device_id: target.device_id.into(),
+        operation: match subject {
             Subject::Point => "point_write",
             Subject::Action => "action",
         }
         .into(),
-        target_id: target.target_id,
+        target_id,
         name: access.name,
-        revision: decimal(access.revision)?,
+        revision: decimal(access.revision.into())?,
         digest: hex::encode(access.digest),
         feedback: access
             .feedback
@@ -55,9 +60,9 @@ fn project(access: Access) -> WebResult<WebResponse<AccessView>> {
             .into_iter()
             .map(|application| {
                 Ok(ConsumerView {
-                    id: application.id,
+                    id: application.id.into(),
                     name: application.name,
-                    revision: decimal(application.revision)?,
+                    revision: decimal(application.revision.into())?,
                     granted: application.granted,
                 })
             })
@@ -73,7 +78,7 @@ pub(super) async fn read(
     project(
         state
             .commissioning
-            .control_access(operator(context)?, address(target.into_inner()))
+            .control_access(operator(context)?, address(target.into_inner())?)
             .await?,
     )
 }
@@ -94,7 +99,7 @@ pub(super) async fn write(
             device_id: payload.device_id,
             operation: payload.operation,
             target_id: payload.target_id,
-        });
+        })?;
         let mut expected = [0u8; 32];
         hex::decode_to_slice(payload.expected_digest, &mut expected)
             .map_err(|_| WebError::BadRequest("invalid grant proof".into()))?;
@@ -111,7 +116,14 @@ pub(super) async fn write(
         Ok::<_, WebError>(SetAccess {
             address,
             expected,
-            applications: payload.applications,
+            applications: payload
+                .applications
+                .into_iter()
+                .map(|id| {
+                    id.try_into()
+                        .map_err(|_| WebError::BadRequest("invalid application identity".into()))
+                })
+                .collect::<WebResult<_>>()?,
             feedback,
             reason: payload.reason,
         })

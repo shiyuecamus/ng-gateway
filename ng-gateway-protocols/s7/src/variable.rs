@@ -1,7 +1,7 @@
 //! S7ANY requests and exact ReadVar/WriteVar application acknowledgements.
 
 use crate::{
-    address::Address,
+    address::{self, Address},
     error::Error,
     pdu::{Kind, Pdu},
     scalar::{Area, ReturnCode, ScalarType},
@@ -92,7 +92,11 @@ impl Variable {
         } else {
             self.byte_len() as u32
         };
-        let maximum = if indexed { 0x00ff_ffff } else { 0x0020_0000 };
+        let maximum = if indexed {
+            0x00ff_ffff
+        } else {
+            address::BYTE_SPACE
+        };
         if self
             .byte_address
             .checked_add(extent)

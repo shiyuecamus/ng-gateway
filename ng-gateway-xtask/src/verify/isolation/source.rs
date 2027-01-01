@@ -1,7 +1,9 @@
 //! Inspect the bytes that can enter an executable tree, including renamed or generated programs.
-use super::UI;
+use super::{
+    forwarding::{self, Review},
+    UI,
+};
 use crate::{
-    package::xsd,
     sdk::staging::COLLECTION_BROKER,
     verify::{
         browser::Selection,
@@ -55,9 +57,8 @@ pub(super) fn reference(path: &Path) -> AnyhowResult<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Catch declarations in nested macro bodies independently of Rust's expanded release audit.
-fn tokens(name: &str, stream: TokenStream, strings: &mut String) -> AnyhowResult<()> {
-    let mut public = false;
+/// Decode literals independently of the Rust forwarding decision.
+fn collect_literals(name: &str, stream: TokenStream, strings: &mut String) {
     for item in stream {
         match item {
             TokenTree::Group(g) => {
@@ -72,14 +73,7 @@ fn tokens(name: &str, stream: TokenStream, strings: &mut String) -> AnyhowResult
                         continue;
                     }
                 }
-                tokens(name, g.stream(), strings)?;
-            }
-            TokenTree::Ident(id) => {
-                ensure!(
-                    !public || id != "use",
-                    "Public import or macro-generated forwarding"
-                );
-                public = id == "pub";
+                collect_literals(name, g.stream(), strings);
             }
             TokenTree::Literal(value) => {
                 let text = value.to_string();
@@ -95,14 +89,10 @@ fn tokens(name: &str, stream: TokenStream, strings: &mut String) -> AnyhowResult
                         strings.push_str(&String::from_utf8_lossy(&literal.value()));
                     }
                 }
-                public = false;
             }
-            TokenTree::Punct(_) => {
-                public = false;
-            }
+            TokenTree::Ident(_) | TokenTree::Punct(_) => {}
         }
     }
-    Ok(())
 }
 
 /// Charge every level of a nested ZIP to the same total. No member inherits an
@@ -401,7 +391,7 @@ fn restricted(value: &Value) -> AnyhowResult<()> {
                 restricted(item)?;
             }
         }
-        Value::String(text) => executable_text("workflow-scalar", text, true)?,
+        Value::String(text) => executable_text("workflow-scalar", text, true, None)?,
         _ => {}
     }
     Ok(())
@@ -434,7 +424,7 @@ impl Grant<'_> {
             if line.trim() == approved && !found {
                 found = true;
             } else {
-                executable_text("workflow-command", line, true)?;
+                executable_text("workflow-command", line, true, None)?;
             }
         }
         ensure!(
@@ -566,8 +556,6 @@ struct Inputs {
     collection_mqtt_image: String,
     kafka_image: String,
     pulsar_image: String,
-    xsd_source_url: String,
-    xsd_source_sha256: String,
 }
 
 #[derive(Deserialize)]
@@ -582,7 +570,6 @@ struct Service {
 
 impl Inputs {
     fn check(&self, compose: &Compose) -> AnyhowResult<()> {
-        xsd::verify_source(&self.xsd_source_url, &self.xsd_source_sha256)?;
         ensure!(
             self.mqtt_image == NATIVE_BROKER,
             "Unexpected MQTT_IMAGE broker"
@@ -645,7 +632,12 @@ pub(super) fn projections(root: &Path) -> AnyhowResult<()> {
     inputs.env.check(&compose)
 }
 
-fn executable_text(name: &str, text: &str, exec: bool) -> AnyhowResult<()> {
+fn executable_text(
+    name: &str,
+    text: &str,
+    exec: bool,
+    review: Option<&Review>,
+) -> AnyhowResult<()> {
     if name == CHECK_WORKFLOW {
         return workflow_roles(text);
     }
@@ -708,7 +700,8 @@ fn executable_text(name: &str, text: &str, exec: bool) -> AnyhowResult<()> {
             )
         );
     if rust
-        && (owner
+        && (name.starts_with("third-party/")
+            || owner
             || boundary
             || name.ends_with("build.rs")
             || text.contains("\\x")
@@ -717,12 +710,20 @@ fn executable_text(name: &str, text: &str, exec: bool) -> AnyhowResult<()> {
         let stream = TokenStream::from_str(text)
             .map_err(|_| anyhow::anyhow!("Unparseable Rust source {name}"))?;
         let mut literals = String::new();
-        tokens(name, stream, &mut literals)?;
+        collect_literals(name, stream.clone(), &mut literals);
         if !policy && !fixture {
             ensure!(
-                !forbidden(&literals.replace("-DLIBXML2_WITH_PYTHON=OFF", "")),
+                !forbidden(&literals),
                 "Unregistered Rust interpreter literal in {name}"
             );
+        }
+        if let Some(checked) = review {
+            ensure!(
+                checked.admits(name, text.as_bytes()),
+                "Unverified upstream binding input {name}"
+            );
+        } else {
+            forwarding::reject(stream)?;
         }
     }
     if !source {
@@ -792,7 +793,6 @@ fn executable_text(name: &str, text: &str, exec: bool) -> AnyhowResult<()> {
             "ng-gateway-ui/pnpm-lock.yaml"=>matches!(line,"'@cspell/dict-python@4.2.25':"|"'@cspell/dict-python': 4.2.25"),
             "ng-gateway-ui/turbo.json"=>Audience::Browser.roles().iter()
                 .any(|role|line.trim_end_matches(',')==format!("\"{}\"",role.interpreter())),
-            "ng-gateway-xtask/src/package/xsd/mod.rs"|"ng-gateway-xtask/tests/unit/validator_identity.rs" =>!forbidden(&line.replace("-DLIBXML2_WITH_PYTHON=OFF","")),
             "ng-gateway-southward/ethernet-ip/tests/fixtures/native-vectors/rockwell-template.json"=>line==r#""scope": "Published STRUCT_B example passed through the unmodified Python parser; no controller or network metadata claim","#,
             "ng-gateway-xtask/src/verify/gateway/history/frozen.rs" => {
                 line.contains("contract.recorded_runner(&git, \"mqtt_fanout.py\",")
@@ -815,6 +815,19 @@ fn executable_text(name: &str, text: &str, exec: bool) -> AnyhowResult<()> {
         );
     }
     Ok(())
+}
+
+pub(super) fn checked_upstream(
+    name: &str,
+    bytes: &[u8],
+    exec: bool,
+    review: &Review,
+) -> AnyhowResult<()> {
+    ensure!(
+        !bytes.contains(&0) && !shebang(bytes),
+        "Invalid upstream Rust text {name}"
+    );
+    executable_text(name, str::from_utf8(bytes)?, exec, Some(review))
 }
 
 pub(super) fn check(name: &str, bytes: &[u8], exec: bool) -> AnyhowResult<()> {
@@ -848,7 +861,7 @@ fn source_bytes(name: &str, bytes: &[u8], exec: bool) -> AnyhowResult<()> {
         return Ok(());
     }
     match str::from_utf8(bytes) {
-        Ok(text) => executable_text(name, text, exec),
+        Ok(text) => executable_text(name, text, exec, None),
         Err(_) if !exec => Ok(()),
         Err(e) => Err(e).context("Non-UTF-8 executable"),
     }
@@ -936,8 +949,6 @@ mod tests {
                 .image = original;
         }
         env.check(&compose)?;
-        env.xsd_source_sha256 = "b".repeat(64);
-        assert!(env.check(&compose).is_err());
         Ok(())
     }
 }

@@ -2,7 +2,10 @@ use ng_driver_modbus::types::{
     Endianness, ModbusChannel, ModbusChannelConfig, ModbusConnection, ModbusDevice,
     ModbusFunctionCode, ModbusPoint,
 };
-use ng_gateway_models::value::data_type::DataType;
+use ng_gateway_models::{
+    generation::{ConfigEpoch, SessionEpoch},
+    value::data_type::DataType,
+};
 use ng_gateway_sdk::{
     admission::ByteBudget,
     ingress::{
@@ -41,8 +44,8 @@ impl SampleIngress for TestIngress {
 
     fn generation(&self) -> Result<IngressGeneration, IngressError> {
         Ok(IngressGeneration {
-            config_epoch: 1,
-            session_epoch: 1,
+            config_epoch: ConfigEpoch::initial(),
+            session_epoch: SessionEpoch::initial(),
         })
     }
     fn accept(

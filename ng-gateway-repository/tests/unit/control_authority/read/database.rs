@@ -118,7 +118,7 @@ impl Fixture {
         sqlx::query("DROP VIEW IF EXISTS temp.control_authority_route_binding")
             .execute(self.db.get_sqlite_connection_pool())
             .await?;
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE TEMP VIEW control_authority_route_binding AS WITH inert AS (SELECT authority_id,2 AS device_id,1 AS channel_id,1 AS revision,NULL AS authority_revision,'unverified' AS state,'{{}}' AS route_snapshot,'fingerprint' AS configuration_fingerprint,NULL AS verified_by,NULL AS verified_at,NULL AS verification_evidence,updated_at FROM main.control_authority) SELECT {fields} FROM inert")))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE TEMP VIEW control_authority_route_binding AS WITH inert AS (SELECT authority_id,2 AS device_id,1 AS channel_id,1 AS revision,NULL AS authority_revision,'unverified' AS state,'{{}}' AS route_snapshot,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' AS configuration_fingerprint,NULL AS verified_by,NULL AS verified_at,NULL AS verification_evidence,updated_at FROM main.control_authority) SELECT {fields} FROM inert")))
             .execute(self.db.get_sqlite_connection_pool()).await?;
         Ok(())
     }

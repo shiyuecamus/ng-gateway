@@ -3,12 +3,18 @@
 use ng_gateway_domain::{
     domain::{
         channel::{encoded_connection_policy, NewChannel},
-        configuration::{ConfigurationRevision, ConfigurationState},
+        configuration::ConfigurationState,
     },
     enums::common::{AccessMode, CollectionType, DataPointType, ReportType, Status},
     error::PolicyError,
 };
-use ng_gateway_models::value::data_type::DataType;
+use ng_gateway_models::{
+    identity::ConfigurationRevision,
+    value::{
+        data_type::DataType,
+        range::{NumericBound, RangeError},
+    },
+};
 use ng_gateway_sdk::engineering::AssetDigest;
 use sea_orm::{
     entity::prelude::DateTimeUtc, raw_sql, ColIdx, ConnectionTrait, DatabaseBackend,
@@ -18,7 +24,7 @@ use sea_orm::{
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value as Json;
 use sha2::{Digest, Sha256};
-use std::{any, collections::BTreeSet};
+use std::{any, collections::BTreeSet, sync::Arc};
 use uuid::Uuid;
 
 /// Pin the exact SCL proposal once. The publication row owns only its reference.
@@ -73,6 +79,38 @@ pub async fn seal_worksheet(
 /// Build the fixture's real SQLite statement with bound parameters.
 pub fn statement(sql: &str, values: impl IntoIterator<Item = Value>) -> Statement {
     Statement::from_sql_and_values(DatabaseBackend::Sqlite, sql, values)
+}
+
+/// Independent parser for the two durable logical endpoint representations.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct SqliteBound(pub NumericBound);
+
+impl TryGetable for SqliteBound {
+    fn try_get_by<I: ColIdx>(row: &QueryResult, index: I) -> Result<Self, TryGetError> {
+        let raw = String::try_get_by(row, index)?;
+        let invalid = || DbErr::TryIntoErr {
+            from: "String",
+            into: "StoredBound",
+            source: Arc::new(RangeError::InvalidBound),
+        };
+        let value = if let Some(text) = raw.strip_prefix("i:") {
+            let integer = text.parse::<i128>().map_err(|_| invalid())?;
+            if integer.to_string() != text {
+                return Err(invalid().into());
+            }
+            integer.into()
+        } else if let Some(text) = raw.strip_prefix("f:") {
+            let bits = u64::from_str_radix(text, 16).map_err(|_| invalid())?;
+            if format!("{bits:016x}") != text {
+                return Err(invalid().into());
+            }
+            f64::from_bits(bits).try_into().map_err(|_| invalid())?
+        } else {
+            return Err(invalid().into());
+        };
+        Ok(Self(value))
+    }
 }
 
 /// Observe the real SQLite integer independently of the production row adapter.
@@ -231,8 +269,8 @@ pub struct PointRow {
     pub data_type: DataType,
     pub access_mode: AccessMode,
     pub unit: Option<String>,
-    pub min_value: Option<f64>,
-    pub max_value: Option<f64>,
+    pub min_value: Option<NumericBound>,
+    pub max_value: Option<NumericBound>,
     pub transform_data_type: Option<DataType>,
     pub transform_scale: Option<f64>,
     pub transform_offset: Option<f64>,
@@ -251,8 +289,12 @@ impl FromQueryResult for PointRow {
             data_type: integer(row, prefix, "data_type")?,
             access_mode: integer(row, prefix, "access_mode")?,
             unit: row.try_get(prefix, "unit")?,
-            min_value: row.try_get(prefix, "min_value")?,
-            max_value: row.try_get(prefix, "max_value")?,
+            min_value: row
+                .try_get::<Option<SqliteBound>>(prefix, "min_value")?
+                .map(|v| v.0),
+            max_value: row
+                .try_get::<Option<SqliteBound>>(prefix, "max_value")?
+                .map(|v| v.0),
             transform_data_type: row
                 .try_get::<Option<SqliteInteger<DataType>>>(prefix, "transform_data_type")?
                 .map(|value| value.0),
@@ -351,6 +393,8 @@ pub fn configuration_state(
     match row.try_get::<String>(prefix, column)?.as_str() {
         "pending" => Ok(ConfigurationState::Pending),
         "activating" => Ok(ConfigurationState::Activating),
+        "confirming" => Ok(ConfigurationState::Confirming),
+        "blocked" => Ok(ConfigurationState::Blocked),
         "active" => Ok(ConfigurationState::Active),
         "disabled" => Ok(ConfigurationState::Disabled),
         "failed" => Ok(ConfigurationState::Failed),

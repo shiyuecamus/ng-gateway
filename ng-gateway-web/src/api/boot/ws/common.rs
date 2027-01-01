@@ -6,7 +6,7 @@ use crate::{
     response::error::WebError,
     streams::{
         traffic::{AcknowledgementSlot, StreamTraffic, TrafficPeak, TrafficRefusal},
-        Endpoint, StreamAdmission, SUBPROTOCOL,
+        Endpoint, StreamAdmission,
     },
     ManagementServices,
 };
@@ -15,18 +15,29 @@ use actix_ws::{
     AggregatedMessage, AggregatedMessageStream, CloseCode, CloseReason, Message, ProtocolError,
     Session,
 };
+use bytes::Bytes;
 use chrono::Utc;
 use futures_util::Sink;
 use header::HeaderValue;
+use ng_gateway_contracts::management::{
+    connection::{
+        StreamControl, StreamReceipt, StreamRequest, STREAM_MESSAGE_BYTES, STREAM_PROTOCOL,
+    },
+    monitor::{FragmentBoundary, FragmentHeader},
+};
 use ng_gateway_domain::{
     authentication::{AuthenticationAuthority, EffectivePermissionProjection, Permission},
     error::auth::AuthError,
     ports::observation::ObservationBinding,
 };
 use ng_gateway_models::generation::PolicyGeneration;
-use ng_gateway_runtime::{admission::ByteLease, cancellation::Cancellation};
+use ng_gateway_runtime::{
+    admission::{ByteBudget, ByteLease},
+    allocation::BackingOwner,
+    cancellation::Cancellation,
+};
 use oneshot::Receiver as OneshotReceiver;
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Serialize};
 use std::{
     future::{poll_fn, Future},
     io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult, Write},
@@ -42,17 +53,23 @@ use tokio::{
 use watch::Receiver;
 use web::{Data, Payload};
 
-pub(super) enum Event {
-    Text(String),
-    Ack(u64),
+pub(super) enum Event<T> {
+    Selection(T),
+    Ack,
     Tick,
     PolicyChanged,
     Closed,
 }
 
+const SAMPLE_INTERVAL: Duration = Duration::from_millis(200);
+
 struct AcknowledgementWait {
     sequence: u64,
     deadline: Instant,
+    receipts: Vec<StreamReceipt>,
+    policy: PolicyGeneration,
+    sources: Vec<ObservationBinding>,
+    apps: Vec<(i32, NonZeroU64)>,
     _slot: AcknowledgementSlot,
 }
 
@@ -61,6 +78,8 @@ pub(super) struct Connection {
     pub state: Data<ManagementServices>,
     endpoint: Endpoint,
     inflight: Option<AcknowledgementWait>,
+    // Only the most recently applied batch may be replayed. Never retain its live slot.
+    accepted: Option<(u64, Vec<StreamReceipt>)>,
     #[cfg(ng_measurement)]
     observed_monitor: Option<Monitor>,
     admission: StreamAdmission,
@@ -73,15 +92,9 @@ pub(super) struct Connection {
     ticker: Interval,
     expires: Instant,
     sequence: u64,
+    retired_through: u64,
     rate_window: Instant,
     messages_received: usize,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
-enum ControlMessage {
-    Ack { sequence: String },
-    Ping { ts: i64 },
 }
 
 /// Wait without holding authority. The short read-side fence spans the transport's
@@ -115,6 +128,18 @@ impl Connection {
         self.observed_monitor = Monitor::subscribed(label, || {
             self.admission.session.principal.credential_generation
         });
+    }
+
+    #[cfg(ng_measurement)]
+    pub(super) fn record_acceptance(
+        &self,
+        subscription: uuid::Uuid,
+        receipt: StreamReceipt,
+        cursor: Option<ng_gateway_domain::ports::observation::ObservationCursor>,
+    ) {
+        if let Some(monitor) = self.observed_monitor {
+            monitor.acknowledged(self.sequence, subscription, receipt, cursor);
+        }
     }
 
     pub(super) fn current_policy_generation(&self) -> Result<PolicyGeneration, WebError> {
@@ -186,8 +211,24 @@ impl Connection {
     pub async fn require_endpoint(&self) -> Result<(), WebError> {
         self.require(&self.endpoint.permission()).await
     }
+    /// An explicit subscription change relinquishes credit without promoting any cursor.
+    pub fn discard_inflight(&mut self) {
+        if let Some(wait) = self.inflight.take() {
+            self.retired_through = wait.sequence;
+        }
+    }
     pub fn can_send_batch(&self) -> bool {
         self.inflight.is_none()
+    }
+    /// Use returned credit for a narrow batch without speeding up idle polls.
+    /// Leave at least half the inbound message allowance for selection and heartbeat.
+    pub(super) fn schedule_continuation(&mut self) {
+        let limits = &self.state.streams.limits;
+        let rate = (limits.max_ws_messages_per_second / 2).clamp(1, 1000);
+        let delay = Duration::from_millis(1000_usize.div_ceil(rate) as u64);
+        if limits.max_ws_batch_bytes < STREAM_MESSAGE_BYTES && delay < SAMPLE_INTERVAL {
+            self.ticker.reset_after(delay);
+        }
     }
     pub fn batch(&self) -> Result<Batch, WebError> {
         if self.inflight.is_some() {
@@ -203,14 +244,15 @@ impl Connection {
             next,
             self.state.streams.limits.max_ws_batch_bytes,
             Arc::clone(&self.state.streams.traffic),
+            &self.state.stream_budget,
         )
     }
     pub async fn send_batch(
         &mut self,
         batch: Batch,
         expected: PolicyGeneration,
-        sources: &[ObservationBinding],
-        apps: &[(i32, NonZeroU64)],
+        mut sources: Vec<ObservationBinding>,
+        apps: Vec<(i32, NonZeroU64)>,
     ) -> Result<bool, WebError> {
         if self.inflight.is_some() {
             return Err(WebError::Conflict(
@@ -219,18 +261,25 @@ impl Connection {
         }
         let sequence = batch.sequence;
         #[cfg(ng_measurement)]
-        let measured = self.observed_monitor.map(|monitor| (monitor, batch.count));
-        let text = batch.finish()?;
+        let measured = self
+            .observed_monitor
+            .map(|monitor| (monitor, batch.receipts.len()));
+        let EncodedBatch {
+            bytes,
+            receipts,
+            lease,
+        } = batch.finish()?;
         #[cfg(ng_measurement)]
         if let Some((monitor, count)) = measured {
-            monitor.encoded(sequence, count, text.len(), text.capacity());
+            monitor.encoded(sequence, count, bytes.len(), bytes.capacity());
         }
         let deadline = self.output_deadline();
         let state = &self.state;
         let admission = &self.admission;
         let process = &self.process;
         let expires = self.expires;
-        let mut frame = Some(Message::Text(text.into()));
+        let body = Bytes::from_owner(BackingOwner::new(bytes, lease));
+        let mut frame = Some(Message::Text(body.try_into().map_err(|_| frame_error())?));
         let authorized = admit_when_ready(
             &mut self.session,
             self.policy.clone(),
@@ -239,8 +288,8 @@ impl Connection {
                 let mut sent = false;
                 let mut apps_current = false;
                 let mut refused = None;
-                let current = state.runtime_observation.admit_current(sources, &mut || {
-                    apps_current = state.metrics.admit_apps(apps, &mut || {
+                let current = state.runtime_observation.admit_current(&sources, &mut || {
+                    apps_current = state.metrics.admit_apps(&apps, &mut || {
                         let now = Instant::now();
                         if admission.session.cancellation.is_cancelled() || now >= expires {
                             refused = Some(WebError::Unauthorized);
@@ -282,16 +331,38 @@ impl Connection {
         .await
         .map_err(|_| WebError::RequestTimeout)?
         .map_err(|_| WebError::ServiceUnavailable)?;
+        // The batch receipt authenticates the entire grant. Monitor verifies
+        // each frozen cut independently before committing that device's cursor.
+        // A single gap must not retire other devices sharing this receipt.
+        for binding in &mut sources {
+            if let ObservationBinding::FrozenDevice { id, generation, .. } = binding {
+                *binding = ObservationBinding::DeviceTopology {
+                    id: *id,
+                    generation: *generation,
+                };
+            }
+        }
         self.sequence = sequence;
         self.inflight = Some(AcknowledgementWait {
             sequence,
             deadline: self.output_deadline(),
+            receipts,
+            sources,
+            apps,
+            policy: expected,
             _slot: self.state.streams.traffic.await_acknowledgement(),
         });
         Ok(true)
     }
     pub async fn send(&mut self, message: &impl Serialize) -> Result<(), WebError> {
-        let mut buffer = LimitedBuffer::new(self.state.streams.limits.max_ws_frame_bytes);
+        let mut buffer = LimitedBuffer::admitted(
+            self.state
+                .streams
+                .limits
+                .max_ws_frame_bytes
+                .min(STREAM_MESSAGE_BYTES),
+            ByteLease::new(self.state.stream_budget.clone()),
+        );
         serde_json::to_writer(&mut buffer, message).map_err(|error| {
             if error.io_error_kind() == Some(StdErrorKind::FileTooLarge) {
                 self.state
@@ -305,8 +376,7 @@ impl Connection {
             .streams
             .traffic
             .observe(TrafficPeak::EncodedFrameBytes, buffer.bytes.len());
-        self.send_text(String::from_utf8(buffer.bytes).map_err(|_| frame_error())?)
-            .await
+        self.send_text(buffer).await
     }
 
     fn output_deadline(&self) -> Instant {
@@ -317,24 +387,32 @@ impl Connection {
             .map_or(self.expires, |deadline| deadline.min(self.expires))
     }
 
-    async fn send_text(&mut self, text: String) -> Result<(), WebError> {
+    async fn send_text(&mut self, buffer: LimitedBuffer) -> Result<(), WebError> {
+        let text = Message::Text(
+            Bytes::from_owner(buffer)
+                .try_into()
+                .map_err(|_| frame_error())?,
+        );
         let deadline = self.output_deadline();
         tokio::select! {
             biased;
             _ = self.process.cancelled() => Err(WebError::ServiceUnavailable),
             _ = self.state.streams.cancel.cancelled() => Err(WebError::ServiceUnavailable),
             _ = self.admission.session.cancellation.cancelled() => Err(WebError::Unauthorized),
-            result = time::timeout_at(deadline.into(), self.session.text(text)) => {
+            result = time::timeout_at(deadline.into(), poll_fn(|cx| Pin::new(&mut self.session).poll_ready(cx))) => {
                 result.map_err(|_| {
                     if deadline < self.expires {
                         self.state.streams.traffic.refuse(TrafficRefusal::OutputDeadlines);
                     }
                     WebError::RequestTimeout
-                })?.map_err(|_| WebError::ServiceUnavailable)
+                })?.map_err(|_| WebError::ServiceUnavailable)?;
+                Pin::new(&mut self.session).start_send(text).map_err(|_|WebError::ServiceUnavailable)?;
+                time::timeout_at(deadline.into(),poll_fn(|cx| Pin::new(&mut self.session).poll_flush(cx))).await
+                    .map_err(|_| WebError::RequestTimeout)?.map_err(|_|WebError::ServiceUnavailable)
             },
         }
     }
-    pub async fn event(&mut self) -> Result<Event, WebError> {
+    pub async fn event<T: DeserializeOwned>(&mut self) -> Result<Event<T>, WebError> {
         loop {
             if Utc::now().timestamp() >= self.admission.session.principal.claims.exp {
                 return Err(WebError::Unauthorized);
@@ -383,36 +461,60 @@ impl Connection {
             }
             match message {
                 AggregatedMessage::Text(text) => {
-                    // Parse control frames directly so duplicate fields are rejected by serde.
-                    if let Ok(control) = serde_json::from_str::<ControlMessage>(&text) {
-                        match control {
-                            ControlMessage::Ack { sequence } => {
-                                let parsed = sequence
-                                    .parse::<u64>()
-                                    .ok()
-                                    .filter(|number| number.to_string() == sequence)
-                                    .ok_or_else(frame_error)?;
-                                if self
-                                    .inflight
-                                    .as_ref()
-                                    .is_none_or(|wait| wait.sequence != parsed)
-                                {
-                                    return Err(frame_error());
-                                }
-                                self.inflight = None;
-                                #[cfg(ng_measurement)]
-                                if let Some(monitor) = self.observed_monitor {
-                                    monitor.acknowledged(parsed);
-                                }
-                                return Ok(Event::Ack(parsed));
-                            }
-                            ControlMessage::Ping { ts } => {
-                                self.send(&serde_json::json!({"type":"pong","ts":ts}))
-                                    .await?
-                            }
+                    match serde_json::from_str::<StreamRequest<T>>(&text)
+                        .map_err(|_| frame_error())?
+                    {
+                        StreamRequest::Selection(selection) => {
+                            return Ok(Event::Selection(selection))
                         }
-                    } else {
-                        return Ok(Event::Text(text.to_string()));
+                        StreamRequest::Control(StreamControl::Ping { ts }) => {
+                            self.send(&serde_json::json!({"type":"pong","ts":ts}))
+                                .await?;
+                        }
+                        StreamRequest::Control(StreamControl::Ack { sequence, receipts }) => {
+                            if let Some((last, accepted)) = &self.accepted {
+                                if *last == sequence.0 {
+                                    if accepted != &receipts {
+                                        return Err(frame_error());
+                                    }
+                                    continue;
+                                }
+                            }
+                            if sequence.0 != 0 && sequence.0 <= self.retired_through {
+                                continue;
+                            }
+                            let wait = self.inflight.as_ref().ok_or_else(frame_error)?;
+                            if wait.sequence != sequence.0 || receipts != wait.receipts {
+                                return Err(frame_error());
+                            }
+                            let mut admitted = false;
+                            {
+                                let policy = self.policy.borrow();
+                                if PolicyGeneration::try_from(*policy).ok() == Some(wait.policy) {
+                                    self.state.runtime_observation.admit_current(
+                                        &wait.sources,
+                                        &mut || {
+                                            self.state.metrics.admit_apps(&wait.apps, &mut || {
+                                                admitted = Instant::now() < wait.deadline
+                                                    && !self
+                                                        .admission
+                                                        .session
+                                                        .cancellation
+                                                        .is_cancelled();
+                                            });
+                                        },
+                                    );
+                                }
+                            }
+                            if !admitted {
+                                return Err(WebError::Conflict(
+                                    "Stream sources changed before application".into(),
+                                ));
+                            }
+                            self.accepted = Some((sequence.0, receipts));
+                            self.inflight = None;
+                            return Ok(Event::Ack);
+                        }
                     }
                 }
                 AggregatedMessage::Ping(bytes) => {
@@ -494,9 +596,9 @@ where
     response.head_mut().output_owner = Some(transport.output);
     response.headers_mut().insert(
         header::SEC_WEBSOCKET_PROTOCOL,
-        HeaderValue::from_static(SUBPROTOCOL),
+        HeaderValue::from_static(STREAM_PROTOCOL),
     );
-    let mut ticker = time::interval(Duration::from_millis(200));
+    let mut ticker = time::interval(SAMPLE_INTERVAL);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let connection = Connection {
         state: state.clone(),
@@ -514,7 +616,9 @@ where
         ticker,
         expires: Instant::now() + Duration::from_secs(remaining),
         sequence: 0,
+        retired_through: 0,
         inflight: None,
+        accepted: None,
         #[cfg(ng_measurement)]
         observed_monitor: None,
         rate_window: Instant::now(),
@@ -530,9 +634,8 @@ pub(super) async fn conclude(mut connection: Connection, result: Result<(), WebE
         let code = match error {
             WebError::Unauthorized | WebError::Forbidden(_) => "permission_revoked",
             WebError::TooManyRequests => "capacity_exceeded",
-            WebError::BadRequest(_) | WebError::NotFound(_) | WebError::Conflict(_) => {
-                "invalid_stream_request"
-            }
+            WebError::PayloadTooLarge => "stream_item_too_large",
+            WebError::BadRequest(_) | WebError::NotFound(_) => "invalid_stream_request",
             _ => "snapshot_required",
         };
         // A failed notice never delays cancellation or makes the transport current again.
@@ -549,7 +652,19 @@ pub(super) struct LimitedBuffer {
     credit: Option<ByteLease>,
     limit: usize,
 }
+impl AsRef<[u8]> for LimitedBuffer {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
 impl LimitedBuffer {
+    pub(super) fn len(&self) -> usize {
+        self.bytes.len()
+    }
+    pub(super) fn truncate(&mut self, len: usize) {
+        self.bytes.truncate(len);
+    }
+    #[cfg(test)]
     fn new(limit: usize) -> Self {
         Self {
             credit: None,
@@ -613,23 +728,45 @@ impl Write for LimitedBuffer {
     }
 }
 
-/// All messages in a batch are accepted together by the browser before its ACK.
+/// A complete transport frame. The backing lease follows the bytes into Actix.
+pub(super) struct EncodedBatch {
+    pub(super) bytes: Vec<u8>,
+    pub(super) receipts: Vec<StreamReceipt>,
+    lease: ByteLease,
+}
+
+/// All members are accepted together. No member can consume a neighbor's suffix.
 pub(super) struct Batch {
-    sequence: u64,
     buffer: LimitedBuffer,
-    count: usize,
+    receipts: Vec<StreamReceipt>,
+    sequence: u64,
     traffic: Arc<StreamTraffic>,
 }
+
+const LAST: &[u8] = br#"],"boundary":"last"}"#;
+const MORE: &[u8] = br#"],"boundary":"more"}"#;
+const END: &[u8] = b"]}";
+const _: () = assert!(LAST.len() == MORE.len());
+
+pub(super) struct FragmentSpace {
+    before: usize,
+    pub(super) limit: usize,
+}
+
 impl Batch {
     pub(super) fn new(
         sequence: u64,
         limit: usize,
         traffic: Arc<StreamTraffic>,
+        budget: &ByteBudget,
     ) -> Result<Self, WebError> {
         let mut batch = Self {
             sequence,
-            buffer: LimitedBuffer::new(limit),
-            count: 0,
+            buffer: LimitedBuffer::admitted(
+                limit.min(STREAM_MESSAGE_BYTES),
+                ByteLease::new(budget.clone()),
+            ),
+            receipts: Vec::new(),
             traffic,
         };
         write!(
@@ -639,71 +776,121 @@ impl Batch {
         .map_err(|error| batch.encoding_error(Some(error.kind())))?;
         Ok(batch)
     }
-    /// Sequence number assigned to this batch envelope.
-    pub fn sequence(&self) -> u64 {
-        self.sequence
+    fn append(&mut self, bytes: &[u8]) -> Result<(), WebError> {
+        self.buffer
+            .write_all(bytes)
+            .map_err(|error| self.encoding_error(Some(error.kind())))
     }
-    pub fn push(&mut self, message: &impl Serialize) -> Result<(), WebError> {
-        if self.count > 0 {
-            self.buffer
-                .write_all(b",")
-                .map_err(|error| self.encoding_error(Some(error.kind())))?;
+    fn serialize(&mut self, item: &impl Serialize) -> Result<(), WebError> {
+        serde_json::to_writer(&mut self.buffer, item)
+            .map_err(|error| self.encoding_error(error.io_error_kind()))
+    }
+    fn separator(&mut self) -> Result<(), WebError> {
+        if !self.is_empty() {
+            self.append(b",")?;
         }
-        serde_json::to_writer(&mut self.buffer, message)
-            .map_err(|error| self.encoding_error(error.io_error_kind()))?;
-        self.count += 1;
         Ok(())
     }
-    /// Append one monitor `snapshot` or `delta` item by combining this connection's private
-    /// `request_id` with a pre-serialized shared JSON body object (`{"activation_generation":...}`).
-    pub(super) fn remaining_bytes(&self) -> usize {
-        self.buffer
-            .limit
-            .saturating_sub(self.buffer.bytes.len() + 2)
-    }
-
-    pub fn push_shared_monitor_item(
+    /// Defer an intact snapshot when a preceding member consumed its space.
+    pub fn try_push_snapshot(
         &mut self,
-        kind: &str,
-        request_id: &str,
-        shared_body_json: &str,
-    ) -> Result<(), WebError> {
-        let rest = shared_body_json.strip_prefix('{').ok_or_else(frame_error)?;
-        if self.count > 0 {
-            self.buffer
-                .write_all(b",")
-                .map_err(|error| self.encoding_error(Some(error.kind())))?;
+        message: &impl Serialize,
+        receipt: StreamReceipt,
+    ) -> Result<bool, WebError> {
+        let before = self.buffer.len();
+        let attempt = self
+            .separator()
+            .and_then(|()| self.serialize(message))
+            .and_then(|()| {
+                if self.buffer.len() + END.len() > self.buffer.limit {
+                    return Err(self.encoding_error(Some(StdErrorKind::FileTooLarge)));
+                }
+                Ok(())
+            });
+        if let Err(error) = attempt {
+            self.buffer.truncate(before);
+            if matches!(error, WebError::PayloadTooLarge) && !self.is_empty() {
+                return Ok(false);
+            }
+            return Err(error);
         }
-        write!(self.buffer, "{{\"type\":\"{kind}\",\"request_id\":")
-            .map_err(|error| self.encoding_error(Some(error.kind())))?;
-        serde_json::to_writer(&mut self.buffer, request_id)
-            .map_err(|error| self.encoding_error(error.io_error_kind()))?;
-        self.buffer
-            .write_all(b",")
-            .map_err(|error| self.encoding_error(Some(error.kind())))?;
-        self.buffer
-            .write_all(rest.as_bytes())
-            .map_err(|error| self.encoding_error(Some(error.kind())))?;
-        self.count += 1;
+        self.receipts.push(receipt);
+        Ok(true)
+    }
+    /// Serialize the actual private envelope before computing the remaining body quota.
+    pub(super) fn begin_fragment(
+        &mut self,
+        header: &FragmentHeader<'_>,
+    ) -> Result<Option<FragmentSpace>, WebError> {
+        let before = self.buffer.len();
+        let result = (|| {
+            self.separator()?;
+            self.append(br#"{"type":"fragment","header":"#)?;
+            self.serialize(header)?;
+            self.append(br#","changes":["#)?;
+            let limit = self
+                .buffer
+                .limit
+                .checked_sub(self.buffer.len() + LAST.len() + END.len())
+                .ok_or(WebError::PayloadTooLarge)?;
+            Ok(FragmentSpace { before, limit })
+        })();
+        match result {
+            Err(WebError::PayloadTooLarge) => {
+                self.buffer.truncate(before);
+                if self.is_empty() {
+                    Err(WebError::PayloadTooLarge)
+                } else {
+                    Ok(None)
+                }
+            }
+            other => other.map(Some),
+        }
+    }
+    pub(super) fn defer_fragment(&mut self, space: FragmentSpace) {
+        self.buffer.truncate(space.before);
+    }
+    pub(super) fn finish_fragment(
+        &mut self,
+        body: &str,
+        boundary: FragmentBoundary,
+        receipt: StreamReceipt,
+    ) -> Result<(), WebError> {
+        self.append(body.as_bytes())?;
+        self.append(match boundary {
+            FragmentBoundary::More => MORE,
+            FragmentBoundary::Last => LAST,
+        })?;
+        self.receipts.push(receipt);
         Ok(())
     }
     pub fn is_empty(&self) -> bool {
-        self.count == 0
+        self.receipts.is_empty()
     }
-    pub(super) fn finish(mut self) -> Result<String, WebError> {
-        self.buffer
-            .write_all(b"]}")
-            .map_err(|error| self.encoding_error(Some(error.kind())))?;
-        self.traffic
-            .observe(TrafficPeak::EncodedBatchBytes, self.buffer.bytes.len());
-        String::from_utf8(self.buffer.bytes).map_err(|_| frame_error())
-    }
-
-    fn encoding_error(&self, kind: Option<StdErrorKind>) -> WebError {
-        if kind == Some(StdErrorKind::FileTooLarge) {
-            self.traffic.refuse(TrafficRefusal::EncodedBatches);
+    pub(super) fn finish(mut self) -> Result<EncodedBatch, WebError> {
+        if self.is_empty() {
+            return Err(frame_error());
         }
-        frame_error()
+        self.append(END)?;
+        self.traffic
+            .observe(TrafficPeak::EncodedBatchBytes, self.buffer.len());
+        Ok(EncodedBatch {
+            bytes: self.buffer.bytes,
+            receipts: self.receipts,
+            lease: self.buffer.credit.ok_or(WebError::ServiceUnavailable)?,
+        })
+    }
+    fn encoding_error(&self, kind: Option<StdErrorKind>) -> WebError {
+        match kind {
+            Some(StdErrorKind::FileTooLarge) => {
+                if self.is_empty() {
+                    self.traffic.refuse(TrafficRefusal::EncodedBatches);
+                }
+                WebError::PayloadTooLarge
+            }
+            Some(StdErrorKind::OutOfMemory) => WebError::TooManyRequests,
+            _ => frame_error(),
+        }
     }
 }
 fn frame_error() -> WebError {
@@ -715,9 +902,49 @@ mod tests {
 
     use super::*;
     use futures_util::sink::unfold;
-    use serde_json::Error as JsonError;
+    use ng_gateway_contracts::management::connection::ApplicationState;
+    use serde_json::{Error as JsonError, Value};
     use std::{cell::Cell, io::ErrorKind as StdErrorKind};
     use tokio::task::yield_now;
+    use uuid::Uuid;
+
+    #[test]
+    fn deferred_metrics_snapshot_rolls_back_envelope_and_credit() -> Result<(), WebError> {
+        let budget = ByteBudget::try_new(8192)?;
+        let receipt = StreamReceipt {
+            transfer_id: Uuid::from_u128(1),
+            part: 0,
+            state: ApplicationState::Applied,
+        };
+        let mut batch = Batch::new(1, 1024, Arc::new(StreamTraffic::default()), &budget)?;
+        let first = "a".repeat(600);
+        assert!(batch.try_push_snapshot(&first, receipt)?);
+        let second = "b".repeat(600);
+        assert!(!batch.try_push_snapshot(
+            &second,
+            StreamReceipt {
+                transfer_id: Uuid::from_u128(2),
+                ..receipt
+            }
+        )?);
+        let encoded = batch.finish()?;
+        assert_eq!(encoded.receipts, [receipt]);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&encoded.bytes).map_err(|_| frame_error())?["messages"],
+            serde_json::json!([first])
+        );
+        let mut next = Batch::new(2, 1024, Arc::new(StreamTraffic::default()), &budget)?;
+        let room = 1024 - next.buffer.len() - END.len() - 2;
+        assert!(matches!(
+            next.try_push_snapshot(&"c".repeat(room + 1), receipt),
+            Err(WebError::PayloadTooLarge)
+        ));
+        assert!(next.try_push_snapshot(&"c".repeat(room), receipt)?);
+        assert_eq!(next.finish()?.bytes.len(), 1024);
+        drop(encoded);
+        assert_eq!(budget.used_bytes(), ByteBudget::control_bytes()?);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn pending_transport_drops_revoked_frame_before_enqueue() -> Result<(), WebError> {

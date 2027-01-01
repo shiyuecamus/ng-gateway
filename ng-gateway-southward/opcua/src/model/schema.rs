@@ -15,8 +15,8 @@ use opcua_types::{
         DataTypeTree, EncodingIds, EnumTypeInfo, GenericTypeInfo, ParentIds, StructTypeInfo,
         TypeInfo, TypeTreeBuilder,
     },
-    AttributeId, BrowseDirection, ContextOwned, DataTypeDefinition, DataTypeId, NodeClass, NodeId,
-    ReadValueId, ReferenceTypeId, StructureType, Variant,
+    AttributeId, BrowseDirection, ContextOwned, DataTypeDefinition, DataTypeId, Error, NodeClass,
+    NodeId, ReadValueId, ReferenceTypeId, StatusCode, StructureType, Variant,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
@@ -46,10 +46,11 @@ fn charge(lease: &mut ByteLease, size: usize) -> DriverResult<()> {
     }
 }
 
-fn native(error: opcua_types::Error) -> DriverError {
+fn native(error: Error) -> DriverError {
     match error.status() {
-        opcua_types::StatusCode::BadEncodingLimitsExceeded
-        | opcua_types::StatusCode::BadOutOfMemory => DriverError::DataAdmission,
+        StatusCode::BadEncodingLimitsExceeded | StatusCode::BadOutOfMemory => {
+            DriverError::DataAdmission
+        }
         _ => invalid("invalid DataTypeDefinition or Default Binary encoding"),
     }
 }

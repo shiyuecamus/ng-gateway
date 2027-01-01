@@ -1,6 +1,6 @@
 //! Stage the verified comparison and charge it before presenting a storage forecast.
 //! This command never changes a channel revision or acquires a physical connection.
-use super::{apply_one, authorize, conflict, invalid, Storage, TargetRecord};
+use super::{super::now_ms, apply_one, authorize, conflict, invalid, Storage, TargetRecord};
 use crate::{
     commissioning::SqliteCommissioning,
     persistence::begin_writer,
@@ -9,12 +9,12 @@ use crate::{
 use async_trait::async_trait;
 use ng_gateway_domain::{
     domain::commissioning::{
-        comparison::Document,
         limits::{Assessed, PublicationSpace},
         publication::{DependencyDigest, Preview, PreviewId, ReviewDigest},
         Authority, DraftVersion,
     },
     error::{engineering::EngineeringError, storage::StorageError, NGError, NGResult},
+    ports::commissioning::Document,
 };
 use ng_gateway_runtime::admission::ByteLease;
 use sea_orm::{raw_sql, ConnectionTrait, DatabaseConnection, DatabaseTransaction};
@@ -105,7 +105,7 @@ impl Save {
         authorize(tx, self.actor).await?;
         let version = self.version;
         let row = TargetRecord::current(tx, self.actor.session.user_id, version).await?;
-        let now = super::super::now_ms();
+        let now = now_ms();
         let expires = self.expires_ms;
         if expires <= now
             || expires > now + i64::from(self.ttl_seconds) * 1000
@@ -158,7 +158,7 @@ impl Save {
         }
         before.replace(tx, self.maximum).await?;
         let forecast = Storage::forecast(tx, self.id, self.history_bytes, self.maximum).await?;
-        if super::super::now_ms() >= expires {
+        if now_ms() >= expires {
             return Err(conflict("draft or preview expired during staging"));
         }
         authorize(tx, self.actor).await?;

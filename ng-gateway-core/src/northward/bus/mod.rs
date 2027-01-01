@@ -16,11 +16,11 @@ use ng_gateway_domain::{
     error::{NGError, NGResult},
     settings::{Northward, NorthwardEventQuotaLimits},
 };
-use ng_gateway_models::value::NGValue;
+use ng_gateway_models::{broker::IngressReceipt, value::NGValue};
 use ng_gateway_sdk::{
     admission::DataLease,
     allocation::Shared,
-    northward::{NorthwardEvent, NorthwardIngress},
+    northward::{IngressStorage, NorthwardEvent, NorthwardIngress, NorthwardInput},
 };
 use oneshot::Sender;
 use serde_json::Value;
@@ -49,9 +49,9 @@ pub struct NorthwardEventEnvelope {
     /// Exact producer; an old event cannot target a replacement with the same ID.
     pub source: Weak<AppActor>,
     /// Protocol-independent command/RPC payload.
-    pub event: NorthwardEvent,
+    pub input: NorthwardInput,
     /// Passed to the control handler for acknowledgement at durable registration.
-    pub(crate) control_receipt: Option<Sender<Uuid>>,
+    pub(crate) control_receipt: Option<Sender<IngressReceipt>>,
     /// Host monotonic ingress time, retained through every queue wait.
     pub received_at: Instant,
     pub(crate) admission: EventAdmission,
@@ -60,10 +60,10 @@ pub struct NorthwardEventEnvelope {
 /// The source owns recoverable input until an admitted send takes the payload.
 pub(crate) struct NorthwardEventSubmission {
     /// None records handoff to the send, including a subsequently cancelled send.
-    event: Option<NorthwardEvent>,
+    event: Option<NorthwardInput>,
     /// Retained with the event on refused submission.
-    control_receipt: Option<Sender<Uuid>>,
-    transport: Option<Shared<DataLease>>,
+    control_receipt: Option<Sender<IngressReceipt>>,
+    transport: Option<IngressStorage>,
     /// Admission and queue waits never replace the original host ingress time.
     received_at: Instant,
 }
@@ -81,11 +81,19 @@ impl From<NorthwardIngress> for NorthwardEventSubmission {
 }
 
 impl NorthwardEventSubmission {
-    pub(super) fn into_rejected(self) -> NGResult<(NorthwardEvent, Option<Shared<DataLease>>)> {
+    pub(super) fn into_rejected(
+        self,
+    ) -> NGResult<(Option<NorthwardEvent>, Option<Shared<DataLease>>)> {
         let event = self.event.ok_or_else(|| {
             NGError::InvalidStateError("Northward event payload was already handed off".into())
         })?;
-        Ok((event, self.transport))
+        if let Some(waiter) = self.control_receipt {
+            let _observer = waiter.send(IngressReceipt::Unavailable);
+        }
+        Ok((
+            event.event.ok(),
+            self.transport.map(|storage| storage.receiving),
+        ))
     }
 }
 
@@ -161,10 +169,13 @@ impl NorthwardEventsBus {
         let original = submission.event.as_ref().ok_or_else(|| {
             NGError::InvalidStateError("Northward event payload was already handed off".into())
         })?;
-        let mut admission = self.reserve(original)?;
+        let mut admission = self.reserve(
+            original,
+            submission.transport.as_ref().map(|owner| owner.wire_bytes),
+        )?;
         let event = match original {
             _ if submission.transport.is_some()
-                || matches!(original, NorthwardEvent::CommandReceived(_)) =>
+                || matches!(&original.event, Ok(NorthwardEvent::CommandReceived(_))) =>
             {
                 submission.event.take().ok_or_else(|| {
                     NGError::InvalidStateError("Northward command was already handed off".into())
@@ -184,7 +195,7 @@ impl NorthwardEventsBus {
             .send(NorthwardEventEnvelope {
                 app_id,
                 source,
-                event,
+                input: event,
                 control_receipt: submission.control_receipt.take(),
                 received_at: submission.received_at,
                 admission,
@@ -192,7 +203,7 @@ impl NorthwardEventsBus {
             .await;
         if let Err(error) = sent {
             let NorthwardEventEnvelope {
-                event,
+                input: event,
                 control_receipt,
                 mut admission,
                 ..
@@ -208,9 +219,13 @@ impl NorthwardEventsBus {
         Ok(())
     }
 
-    fn reserve(&self, event: &NorthwardEvent) -> NGResult<EventAdmission> {
+    fn reserve(
+        &self,
+        input: &NorthwardInput,
+        transferred: Option<usize>,
+    ) -> NGResult<EventAdmission> {
         let (max_event_bytes, max_depth) = self.capacity.validation_budget();
-        if let NorthwardEvent::WritePoint(request) = event {
+        if let Ok(NorthwardEvent::WritePoint(request)) = &input.event {
             if matches!(&request.value, NGValue::Binary(bytes) if bytes.len() > max_event_bytes / 2)
             {
                 self.capacity
@@ -220,10 +235,10 @@ impl NorthwardEventsBus {
                 ));
             }
         }
-        let json = match event {
-            NorthwardEvent::CommandReceived(command) => command.params.as_ref(),
-            NorthwardEvent::RpcResponseReceived(response) => response.result.as_ref(),
-            NorthwardEvent::WritePoint(_) => None,
+        let json = match &input.event {
+            Ok(NorthwardEvent::CommandReceived(command)) => command.params.as_ref(),
+            Ok(NorthwardEvent::RpcResponseReceived(response)) => response.result.as_ref(),
+            Ok(NorthwardEvent::WritePoint(_)) | Err(_) => None,
         };
         if let Some(json) = json {
             let mut remaining_nodes = max_event_bytes;
@@ -232,11 +247,25 @@ impl NorthwardEventsBus {
                     .record_validation_refusal(ValidationRefusal::JsonWork);
             })?;
         }
+        // The native adapter retained a decoded-heap lease and measured the exact
+        // serialized frame separately. Never infer one size from the other.
+        if let Some(size) = transferred {
+            if size > max_event_bytes {
+                self.capacity
+                    .record_validation_refusal(ValidationRefusal::Encoding);
+                return Err(NGError::DataAdmission);
+            }
+            return EventCapacity::admit(&self.capacity, size);
+        }
         let mut size = EventSize {
             used: 0,
             limit: max_event_bytes,
         };
-        serde_json::to_writer(&mut size, event).map_err(|error| {
+        match (&input.broker, &input.event) {
+            (None, Ok(event)) => serde_json::to_writer(&mut size, event),
+            _ => serde_json::to_writer(&mut size, input),
+        }
+        .map_err(|error| {
             self.capacity
                 .record_validation_refusal(ValidationRefusal::Encoding);
             NGError::ConfigurationError(format!(

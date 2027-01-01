@@ -24,7 +24,7 @@ use config::ConfigError;
 use init::InitContextError;
 use network::NetworkAdmissionError;
 use ng_gateway_error::{capability::CapabilityError, control::WritePointErrorKind};
-use ng_gateway_models::control::write::WriteValueError;
+use ng_gateway_models::{broker::Refusal, control::write::WriteValueError};
 use serde_json::Error as SerdeJsonError;
 use std::{
     error::Error as StdError,
@@ -54,9 +54,15 @@ pub enum PolicyError {
 
 #[derive(Error, Debug, Default)]
 pub enum NGError {
+    /// Definitive refusal before any new control was registered.
+    #[error("broker control rejected: {0:?}")]
+    BrokerRefused(Refusal),
     /// The original data domain refused receiving storage without allocating a diagnostic.
     #[error("control data admission refused")]
     DataAdmission,
+    /// The stable device or member identity did not select one installed target.
+    #[error("invalid control target: {0}")]
+    ControlTargetRejected(&'static str),
     /// Validation refused the exact point write before any native dispatch.
     #[error("{reason}")]
     PointWriteRejected {
@@ -215,7 +221,9 @@ impl NGError {
             Self::InvalidStateError(_) | Self::ConfigurationConflict(_) => {
                 WritePointErrorKind::InvalidState
             }
-            Self::ConfigurationError(_) => WritePointErrorKind::InvalidRequest,
+            Self::ControlTargetRejected(_) | Self::ConfigurationError(_) => {
+                WritePointErrorKind::InvalidRequest
+            }
             Self::Timeout(_) => WritePointErrorKind::QueueTimeout,
             _ => WritePointErrorKind::DriverError,
         }

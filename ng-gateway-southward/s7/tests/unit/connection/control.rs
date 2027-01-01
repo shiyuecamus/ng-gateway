@@ -1,5 +1,6 @@
 use super::{
     io::{register_inflight_request, run_connection_with_stream},
+    window::{Class, Window},
     write_report::WriteBatchResult,
     Connection, ConnectionConfig, ConnectionLifecycle, SessionRequest,
 };
@@ -13,6 +14,7 @@ use crate::{
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use ng_gateway_sdk::{
+    admission::{ByteBudget, ByteLease},
     control::ControlOutcome,
     southward::{
         model::ConnectionPolicy,
@@ -21,7 +23,8 @@ use ng_gateway_sdk::{
     },
 };
 use ng_proto_s7::{
-    address::Address, error::Error as S7Error, pdu::Pdu, transaction::Transactions, value::Value,
+    address::Address, error::Error as S7Error, pdu::Pdu, planner::ReadBatch,
+    transaction::Transactions, value::Value,
 };
 use std::{
     collections::HashMap,
@@ -38,7 +41,7 @@ use std::{
 };
 use tokio::{
     io::{self as tokio_io, AsyncRead, AsyncReadExt, AsyncWrite, DuplexStream, ReadBuf},
-    sync::{oneshot, Semaphore},
+    sync::oneshot,
     time,
 };
 use tokio_util::{codec::Framed, sync::CancellationToken};
@@ -343,7 +346,9 @@ async fn a_partial_send_expiring_drops_the_stream_instead_of_flushing_later() ->
 
 #[tokio::test]
 async fn queued_expiry_does_not_register_an_inflight_write() -> TestResult {
-    let permit = Arc::new(Semaphore::new(1)).acquire_owned().await?;
+    let permit = Window::new(1, 1)
+        .acquire(Class::Control, Instant::now() + Duration::from_secs(5))
+        .await?;
     let (reply, result) = oneshot::channel();
     let request = SessionRequest {
         payload: Bytes::from_static(&[0x32, 1, 0, 0, 0, 1, 0, 0, 0, 0]),
@@ -405,6 +410,7 @@ async fn mixed_items_in_one_frame_preserve_both_codes_and_never_send_the_next_fr
         .prepare_write_addresses_typed(&[(&first, Value::Word(1)), (&second, Value::Word(2))])?;
     assert_eq!(prepared.len(), 1);
     prepared.extend(session.prepare_write_addresses_typed(&[(&first, Value::Word(3))])?);
+    let bound = control::completion_bound(&prepared);
     let operation = tokio::spawn({
         let session = Arc::clone(&session);
         async move {
@@ -425,6 +431,7 @@ async fn mixed_items_in_one_frame_preserve_both_codes_and_never_send_the_next_fr
     assert_eq!(evidence["acceptedItems"], 1);
     assert_eq!(evidence["rejectedItems"], 1);
     assert_eq!(evidence["notAttemptedItems"], 1);
+    assert!(serde_json::to_vec(&evidence)?.len() <= serde_json::to_vec(&bound)?.len());
     assert!(time::timeout(Duration::from_millis(20), peer.next())
         .await
         .is_err());
@@ -458,6 +465,7 @@ async fn later_rejection_or_missing_response_retains_earlier_acceptance() -> Tes
             prepared
                 .extend(session.prepare_write_addresses_typed(&[(&address, Value::Word(value))])?);
         }
+        let bound = control::completion_bound(&prepared);
         let operation = tokio::spawn({
             let session = Arc::clone(&session);
             async move {
@@ -488,6 +496,7 @@ async fn later_rejection_or_missing_response_retains_earlier_acceptance() -> Tes
         assert_eq!(evidence["acceptedItems"], 1);
         assert_eq!(evidence["notAttemptedItems"], 1);
         assert_eq!(evidence["indeterminateItems"], usize::from(!reject));
+        assert!(serde_json::to_vec(&evidence)?.len() <= serde_json::to_vec(&bound)?.len());
         cancel.cancel();
         runner.await?;
     }
@@ -497,8 +506,10 @@ async fn later_rejection_or_missing_response_retains_earlier_acceptance() -> Tes
 /// Cancelling a queued request proves no I/O without claiming its future deadline elapsed.
 #[tokio::test]
 async fn queued_cancellation_is_unsent_and_distinct_from_deadline_expiry() -> TestResult {
-    let semaphore = Arc::new(Semaphore::new(1));
-    let permit = Arc::clone(&semaphore).acquire_owned().await?;
+    let window = Window::new(1, 1);
+    let permit = window
+        .acquire(Class::Control, Instant::now() + Duration::from_secs(5))
+        .await?;
     let (reply, result) = oneshot::channel();
     let cancelled = CancellationToken::new();
     cancelled.cancel();
@@ -525,7 +536,7 @@ async fn queued_cancellation_is_unsent_and_distinct_from_deadline_expiry() -> Te
     ));
     assert!(Instant::now() < deadline);
     assert!(inflight.is_empty() && transactions.deadline().is_none());
-    assert_eq!(semaphore.available_permits(), 1);
+    assert_eq!(window.available(), 1);
     Ok(())
 }
 
@@ -686,14 +697,19 @@ async fn permit_wait_refusals_are_not_sent_and_the_original_association_recovers
     lifecycle
         .wait_for(|state| *state == ConnectionLifecycle::Active)
         .await?;
-    let semaphore = session
-        .request_semaphore
+    let window = session
+        .window
         .load_full()
-        .ok_or("native request semaphore missing")?;
-    let available = semaphore.available_permits();
-    let occupied = Arc::clone(&semaphore)
-        .acquire_many_owned(u32::try_from(available)?)
-        .await?;
+        .ok_or("missing native AMQ window")?;
+    let available = window.available();
+    let mut occupied = Vec::with_capacity(available);
+    for _ in 0..available {
+        occupied.push(
+            window
+                .acquire(Class::Read, Instant::now() + Duration::from_secs(5))
+                .await?,
+        );
+    }
     let address: Address = "DB1.W0".parse()?;
     for expires in [false, true] {
         let prepared = session.prepare_write_addresses_typed(&[(&address, Value::Word(1))])?;
@@ -718,13 +734,13 @@ async fn permit_wait_refusals_are_not_sent_and_the_original_association_recovers
         assert_eq!(evidence["notAttemptedItems"], 1);
         assert_eq!(evidence["indeterminateItems"], 0);
         assert_eq!(session.inflight_gauge.load(Ordering::Relaxed), 0);
-        assert_eq!(semaphore.available_permits(), 0);
+        assert_eq!(window.available(), 0);
         assert!(time::timeout(Duration::from_millis(20), peer.next())
             .await
             .is_err());
     }
     drop(occupied);
-    assert_eq!(semaphore.available_permits(), available);
+    assert_eq!(window.available(), available);
     let prepared = session.prepare_write_addresses_typed(&[(&address, Value::Word(3))])?;
     let reply = async {
         let raw = peer.next().await.ok_or("missing recovered request")??;
@@ -747,8 +763,8 @@ async fn permit_wait_refusals_are_not_sent_and_the_original_association_recovers
         control::outcome(report)?,
         ControlOutcome::ServiceAccepted { .. }
     ));
-    assert_eq!(semaphore.available_permits(), available);
-    semaphore.close();
+    assert_eq!(window.available(), available);
+    window.close();
     let prepared = session.prepare_write_addresses_typed(&[(&address, Value::Word(4))])?;
     assert!(matches!(
         control::outcome(
@@ -836,5 +852,268 @@ async fn session_capabilities_publish_negotiated_setup_and_clear_on_disconnect()
         handle.session_capabilities().is_none(),
         "capabilities must clear once S7 connection exits"
     );
+    Ok(())
+}
+
+/// The host pays for every logical projection, but an alias must not
+/// reserve a second physical transfer, result or fragment list.
+#[tokio::test]
+async fn admitted_aliases_share_wire_storage_but_keep_every_logical_ordinal() -> TestResult {
+    let (stream, peer) = tokio_io::duplex(4096);
+    let (session, owner) = Connection::with_stream(Arc::new(ConnectionConfig::default()), stream);
+    let owner = owner.spawn();
+    let mut peer = Framed::new(peer, Codec::default());
+    handshake(&mut peer).await?;
+    assert!(time::timeout(Duration::from_secs(3), session.wait_for_active()).await?);
+    let left: Address = "DB1.W3500".parse()?;
+    let right: Address = "DB1.W3520".parse()?;
+    let addresses = [&right, &left].repeat(50_000);
+    let budget = ByteBudget::try_new(64 * 1024 * 1024)?;
+    let baseline = budget.used_bytes();
+    {
+        let mut lease = ByteLease::new(budget.clone());
+        let (plan, frames) = session.compile_read_plan(&addresses, &mut lease)?;
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0][10..12], [4, 2]);
+        assert_eq!(plan.batches[0].len(), 2);
+        assert!(lease.bytes() >= plan.retained_heap_bytes());
+        assert_eq!(budget.used_bytes(), baseline + lease.bytes());
+        let response =
+            Bytes::from_static(&[0xff, 4, 0, 16, 0x12, 0x34, 0xff, 4, 0, 16, 0x56, 0x78]);
+        let samples = plan.merge_typed(&[ReadBatch::Payload(response)], |item, _| item);
+        assert_eq!(samples.iter().len(), addresses.len());
+        for (i, sample) in samples.iter().enumerate() {
+            assert_eq!(
+                sample.value,
+                Some(Value::Word(if i % 2 == 0 { 0x5678 } else { 0x1234 }))
+            );
+        }
+    }
+    assert_eq!(budget.used_bytes(), baseline);
+    {
+        let held = budget
+            .reserve(budget.limit() - baseline - 1)
+            .ok_or("missing test hold")?;
+        let mut lease = ByteLease::new(budget.clone());
+        assert!(matches!(
+            session.compile_read_plan(&addresses, &mut lease),
+            Err(Error::PlanAdmission)
+        ));
+        drop(held);
+    }
+    assert_eq!(budget.used_bytes(), baseline);
+    assert_eq!(session.inflight_gauge.load(Ordering::Relaxed), 0);
+    session.shutdown().await;
+    time::timeout(Duration::from_secs(3), owner).await??;
+    Ok(())
+}
+
+/// Independent S7ANY wire oracle. Return the logical ordinal as the
+/// DWORD so that a swapped reply cannot pass by returning identical bytes.
+async fn sparse_request(
+    peer: &mut Framed<DuplexStream, Codec>,
+    next: &mut u32,
+) -> TestResult<Bytes> {
+    let raw = time::timeout(Duration::from_secs(2), peer.next())
+        .await?
+        .ok_or("missing sparse request")??;
+    let p = &raw[7..];
+    assert!(p.len() <= 240);
+    assert_eq!(p[10], 4);
+    let n = usize::from(p[11]);
+    assert_eq!(n, 19.min(4096 - *next as usize));
+    assert_eq!(p.len(), 12 + n * 12);
+    let mut result = Vec::new();
+    for variable in p[12..].as_chunks::<12>().0 {
+        assert_eq!(&variable[..9], &[0x12, 10, 0x10, 2, 0, 4, 0, 1, 0x84]);
+        let bit = u32::from_be_bytes([0, variable[9], variable[10], variable[11]]);
+        assert_eq!(bit, *next * 8 * 8);
+        result.extend_from_slice(&[0xff, 4, 0, 32]);
+        result.extend_from_slice(&next.to_be_bytes());
+        *next += 1;
+    }
+    let reference = u16::from_be_bytes([p[4], p[5]]);
+    Ok(ack_bytes(reference, &[4, p[11]], &result))
+}
+
+#[tokio::test]
+async fn sparse_collection_releases_the_next_native_slot_to_a_control() -> TestResult {
+    let addresses = (0..4096)
+        .map(|i| format!("DB1.DWORD{}", 8 * i).parse::<Address>())
+        .collect::<Result<Vec<_>, _>>()?;
+    let target: Address = "DB2.W0".parse()?;
+    for amq in [1, 2, 8] {
+        let config = Arc::new(ConnectionConfig {
+            preferred_pdu_size: Some(240),
+            preferred_amq_caller: Some(amq),
+            ..ConnectionConfig::default()
+        });
+        let (stream, peer) = tokio_io::duplex(65536);
+        let mut peer = Framed::new(peer, Codec::default());
+        let (session, owner) = Connection::with_stream(config, stream);
+        let owner = owner.spawn();
+        handshake(&mut peer).await?;
+        assert!(session.wait_for_active().await);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let read = tokio::spawn({
+            let session = Arc::clone(&session);
+            let addresses = addresses.clone();
+            async move {
+                let inputs = addresses.iter().collect::<Vec<_>>();
+                session
+                    .read_addresses_typed(&inputs, deadline, CancellationToken::new())
+                    .await
+            }
+        });
+        let mut replies = Vec::new();
+        let mut next = 0;
+        for _ in 0..amq {
+            replies.push(sparse_request(&mut peer, &mut next).await?);
+        }
+        let peak = session.inflight_gauge.load(Ordering::Relaxed);
+        assert_eq!(peak, usize::from(amq));
+        let mut count = 0;
+        for ordinal in 0..100 {
+            let write =
+                session.prepare_write_addresses_typed(&[(&target, Value::Word(ordinal))])?;
+            let mut control =
+                Box::pin(session.send_prepared_writes(write, deadline, CancellationToken::new()));
+            assert!(futures::poll!(&mut control).is_pending());
+            // Return in reverse arrival order, leaving the first requests pending.
+            peer.send(replies.pop().ok_or("no held response")?).await?;
+            count += 1;
+            let serve = async {
+                let raw = time::timeout(Duration::from_secs(2), peer.next())
+                    .await?
+                    .ok_or("missing write")??;
+                assert!(
+                    Instant::now() < deadline,
+                    "control arrived after its original deadline"
+                );
+                let p = &raw[7..];
+                assert_eq!(&p[10..12], &[5, 1], "queued control lost slot at AMQ {amq}");
+                assert_eq!(&p[p.len() - 2..], &ordinal.to_be_bytes());
+                peer.send(ack_bytes(
+                    u16::from_be_bytes([p[4], p[5]]),
+                    &[5, 1],
+                    &[0xff],
+                ))
+                .await?;
+                Ok::<_, Box<dyn StdError + Send + Sync>>(())
+            };
+            let (sent, served) = tokio::join!(control, serve);
+            served?;
+            assert!(matches!(
+                control::outcome(sent)?,
+                ControlOutcome::ServiceAccepted { .. }
+            ));
+            replies.push(sparse_request(&mut peer, &mut next).await?);
+        }
+        while let Some(reply) = replies.pop() {
+            peer.send(reply).await?;
+            count += 1;
+            if next < 4096 {
+                replies.push(sparse_request(&mut peer, &mut next).await?);
+            }
+        }
+        let data = read.await??;
+        assert_eq!(next, 4096);
+        assert_eq!(count, 216);
+        assert_eq!(data.iter().len(), 4096);
+        for (index, item) in data.iter().enumerate() {
+            assert_eq!(item.item.value, Some(Value::DWord(index as u32)));
+            assert!(item.received_at.is_some());
+        }
+        session.shutdown().await;
+        owner.await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reply_loss_and_the_original_deadline_cannot_issue_a_new_read_wave() -> TestResult {
+    let config = Arc::new(ConnectionConfig {
+        preferred_pdu_size: Some(240),
+        preferred_amq_caller: Some(2),
+        ..ConnectionConfig::default()
+    });
+    let (stream, peer) = tokio_io::duplex(65536);
+    let mut peer = Framed::new(peer, Codec::default());
+    let (session, owner) = Connection::with_stream(config, stream);
+    let owner = owner.spawn();
+    handshake(&mut peer).await?;
+    assert!(session.wait_for_active().await);
+    let addresses = (0..4097)
+        .map(|i| format!("DB1.DWORD{}", 8 * i).parse::<Address>())
+        .collect::<Result<Vec<_>, _>>()?;
+    let inputs = addresses.iter().collect::<Vec<_>>();
+    let deadline = Instant::now() + Duration::from_millis(350);
+    let read = session.read_addresses_typed(&inputs, deadline, CancellationToken::new());
+    let serve = async {
+        let mut next = 0;
+        let late = sparse_request(&mut peer, &mut next).await?;
+        let second = sparse_request(&mut peer, &mut next).await?;
+        peer.send(second).await?;
+        let _lost = sparse_request(&mut peer, &mut next).await?;
+        assert_eq!(next, 57);
+        time::sleep_until(deadline.into()).await;
+        peer.send(late).await?;
+        assert!(time::timeout(Duration::from_millis(40), peer.next())
+            .await
+            .is_err());
+        Ok::<_, Box<dyn StdError + Send + Sync>>(())
+    };
+    let (read, served) = tokio::join!(read, serve);
+    served?;
+    let result = read?;
+    assert_eq!(result.iter().len(), 4097);
+    for (index, item) in result.iter().enumerate() {
+        assert_eq!(
+            item.item.value,
+            (19..38)
+                .contains(&index)
+                .then_some(Value::DWord(index as u32))
+        );
+        assert_eq!(item.received_at.is_some(), (19..38).contains(&index));
+    }
+    session.shutdown().await;
+    owner.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn amq_arbitration_honors_urgency_fifo_ties_bounded_bursts_and_retirement() -> TestResult {
+    let window = Window::new(1, 8);
+    let start = Instant::now() + Duration::from_secs(1);
+    let held = window.acquire(Class::Read, start).await?;
+    let mut read = Box::pin(window.acquire(Class::Read, start));
+    assert!(futures::poll!(&mut read).is_pending());
+    let mut controls = Vec::new();
+    for extra in [50, 20, 30, 20, 40, 60, 0] {
+        let mut next =
+            Box::pin(window.acquire(Class::Control, start + Duration::from_millis(extra)));
+        assert!(futures::poll!(&mut next).is_pending());
+        controls.push(Some(next));
+    }
+    assert!(matches!(
+        window.acquire(Class::Control, start).await,
+        Err(Error::NotDispatched(S7Error::Capacity { .. }))
+    ));
+    drop(controls.pop());
+    drop(held);
+    for index in [1, 3, 2, 4] {
+        let pending = controls[index].take().ok_or("missing waiter")?;
+        drop(time::timeout(Duration::from_millis(50), pending).await??);
+    }
+    let next = time::timeout(Duration::from_millis(50), read).await??;
+    window.close();
+    for pending in controls.into_iter().flatten() {
+        assert!(matches!(
+            pending.await,
+            Err(Error::ErrAssociationUnavailableBeforeDispatch)
+        ));
+    }
+    drop(next);
+    assert_eq!(window.available(), 1);
     Ok(())
 }

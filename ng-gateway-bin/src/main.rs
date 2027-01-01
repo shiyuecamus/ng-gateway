@@ -1,7 +1,4 @@
 #![forbid(unsafe_code)]
-#[cfg(ng_abort_test)]
-#[path = "../tests/fixtures/abort_after_ready.rs"]
-mod abort_after_ready;
 
 use clap::Parser;
 #[cfg(ng_measurement)]
@@ -10,21 +7,25 @@ use ng_gateway_app::{
     application::{deadline::ProcessDeadline, Application},
     installation,
 };
+#[cfg(target_os = "macos")]
+use ng_gateway_core::engineering::worker_image;
 use ng_gateway_domain::{
     error::{lifecycle::StartupInterrupted, NGError, NGResult},
     lifecycle::host_build::HostBuildFingerprint,
     settings::Settings,
 };
+use ng_gateway_native::engineering_heap::WorkerAllocator;
 use ng_gateway_runtime::execution::{ProcessMemory, RuntimeOwner};
 #[cfg(ng_measurement)]
 use ng_gateway_sdk::measurement::ObservedAllocator;
 use ng_gateway_sdk::sdk::SDK_BUILD_ID;
 #[cfg(all(test, not(ng_measurement)))]
 use ng_gateway_test_support::measurement::ObservedAllocator;
-#[cfg(all(any(test, ng_measurement), not(target_os = "linux")))]
+use ng_gateway_xsd::{self as xsd, wire::MODE};
+#[cfg(not(target_os = "linux"))]
 use std::alloc::System;
 use std::{
-    io::Error as IoError, path::PathBuf, process, sync::Arc, thread::Builder as ThreadBuilder,
+    env, io::Error as IoError, path::PathBuf, process, sync::Arc, thread::Builder as ThreadBuilder,
 };
 #[cfg(target_os = "linux")]
 use tikv_jemallocator::Jemalloc;
@@ -48,17 +49,24 @@ use tokio::runtime::Builder;
 /// mismatch (host frees with jemalloc what the cdylib allocated with
 /// system malloc), leading to immediate SEGFAULT on driver/plugin load.
 /// macOS's built-in allocator is already efficient, so no action is needed.
-#[cfg(all(target_os = "linux", not(any(test, ng_measurement))))]
-#[global_allocator]
-static GLOBAL: Jemalloc = Jemalloc;
+#[cfg(target_os = "linux")]
+type PlatformAllocator = Jemalloc;
+#[cfg(not(target_os = "linux"))]
+type PlatformAllocator = System;
 
-#[cfg(all(target_os = "linux", any(test, ng_measurement)))]
-#[global_allocator]
-static GLOBAL: ObservedAllocator<Jemalloc> = ObservedAllocator::host(Jemalloc);
+#[cfg(target_os = "linux")]
+const PLATFORM: PlatformAllocator = Jemalloc;
+#[cfg(not(target_os = "linux"))]
+const PLATFORM: PlatformAllocator = System;
 
-#[cfg(all(not(target_os = "linux"), any(test, ng_measurement)))]
+#[cfg(not(any(test, ng_measurement)))]
 #[global_allocator]
-static GLOBAL: ObservedAllocator<System> = ObservedAllocator::host(System);
+static GLOBAL: WorkerAllocator<PlatformAllocator> = WorkerAllocator::new(PLATFORM);
+
+#[cfg(any(test, ng_measurement))]
+#[global_allocator]
+static GLOBAL: WorkerAllocator<ObservedAllocator<PlatformAllocator>> =
+    WorkerAllocator::new(ObservedAllocator::host(PLATFORM));
 
 /// NG Gateway - High-performance IoT gateway platform
 ///
@@ -94,6 +102,15 @@ struct Cli {
 /// * `NGResult<()>` - Returns `Ok(())` on successful execution, or an error
 ///   if initialization or runtime fails.
 fn main() -> NGResult<()> {
+    // A worker never loads host configuration, starts a reactor, opens the
+    // installation database, or constructs a second engineering service.
+    let mut arguments = env::args_os().skip(1);
+    if arguments.next().is_some_and(|mode| mode == MODE) {
+        process::exit(xsd::run(arguments, SDK_BUILD_ID, |limit| {
+            GLOBAL.activate(limit)
+        }));
+    }
+    GLOBAL.select_host();
     let cli = Cli::parse();
 
     let settings = match cli.config {
@@ -116,8 +133,8 @@ fn main() -> NGResult<()> {
             memory,
         ));
     }
-    #[cfg(ng_abort_test)]
-    abort_after_ready::arm()?;
+    #[cfg(target_os = "macos")]
+    worker_image::bind();
     let deadline = Arc::new(ProcessDeadline::new(&settings.general)?);
     with_process_deadline(deadline, |deadline| serve(settings, host_build, deadline))
 }

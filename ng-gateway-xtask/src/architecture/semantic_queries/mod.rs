@@ -271,7 +271,12 @@ impl Queries {
             .map(|(file, queries)| json!({"file":file,"queries":queries}))
             .collect::<Vec<_>>();
         mode["workspace"] = json!(root);
-        mode["additional_workspaces"] = json!([TOOL]);
+        // A source binding alone does not request analysis of another Cargo workspace.
+        let mut additional = Vec::new();
+        if self.queries.keys().any(|file| file.starts_with(TOOL)) {
+            additional.push(TOOL);
+        }
+        mode["additional_workspaces"] = json!(additional);
         mode["files"] = json!(files);
         Ok(mode)
     }

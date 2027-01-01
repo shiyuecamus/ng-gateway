@@ -13,6 +13,7 @@ use arc_swap::{ArcSwap, ArcSwapOption, Guard};
 use ng_gateway_models::{
     generation::ActivationGeneration,
     key::{DeviceKey, PointKey, SnapshotScope},
+    sample::FeedbackBasis,
     value::data_type::DataType,
 };
 use ng_gateway_sdk::southward::{
@@ -24,7 +25,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     num::NonZeroU32,
     ops::Range,
-    sync::Arc,
+    sync::{atomic::Ordering, Arc},
 };
 use thiserror::Error;
 
@@ -68,6 +69,8 @@ pub(crate) struct PointStaticMeta {
     pub(crate) fixed_scope: SnapshotScope,
     /// Effective logical data type after transform projection.
     pub(crate) logical_data_type: DataType,
+    /// The issuing driver's admitted feedback contract for this slot.
+    pub(crate) feedback_basis: Option<FeedbackBasis>,
 }
 
 impl PointStaticMeta {
@@ -94,6 +97,9 @@ pub(crate) struct DeviceSlotMeta {
     pub(crate) channel_id: i32,
     /// Immutable device name.
     pub(crate) device_name: Arc<str>,
+    /// Frozen routing identity shared across all samples of this device.
+    pub(crate) device_type: Arc<str>,
+    pub(crate) channel_name: Arc<str>,
     /// Contiguous local slot range for telemetry points.
     pub(crate) telemetry_range: Range<u32>,
     /// Contiguous local slot range for attribute points.
@@ -272,6 +278,17 @@ impl SlotDirectorySnapshot {
 
     pub(crate) fn device_at(&self, slot: usize) -> Option<GlobalDeviceEntry> {
         self.devices.get(slot).copied().flatten()
+    }
+
+    /// Coalesced failure recovery scans channels only when a loss was reported.
+    pub(crate) fn repair_losses(&self) -> bool {
+        let mut pending = false;
+        for store in self.stores.values() {
+            if store.has_pending_loss() && store.repair_loss().is_err() {
+                pending = true;
+            }
+        }
+        pending
     }
 
     pub(crate) fn channel_store(&self, channel_id: i32) -> Option<&ChannelStateStore> {
@@ -526,7 +543,7 @@ impl SlotAllocator {
             }
         }
 
-        let _ = input.channel_name;
+        let channel_name: Arc<str> = Arc::from(input.channel_name);
         let mut devices_meta = Vec::with_capacity(input.devices.len());
         let mut points_meta = Vec::new();
         let mut device_id_to_local = HashMap::with_capacity(input.devices.len());
@@ -616,6 +633,7 @@ impl SlotAllocator {
                     point_type,
                     fixed_scope,
                     logical_data_type: point.logical_data_type(),
+                    feedback_basis: point.feedback_basis(),
                 });
             }
 
@@ -641,6 +659,8 @@ impl SlotAllocator {
                 device_id,
                 channel_id: input.channel_id,
                 device_name,
+                channel_name: Arc::clone(&channel_name),
+                device_type: Arc::from(device_input.device.device_type()),
                 telemetry_range: telemetry_start..telemetry_end,
                 attribute_range: telemetry_end..attribute_end,
                 point_range: telemetry_start..attribute_end,
@@ -848,11 +868,8 @@ impl SlotDirectory {
             let _publication = self.publication.write();
             old.dirty_queue
                 .extend_reads(&before.topology, &topology, &retired, capacity);
-            let charge = old
-                .logical_bytes
-                .swap(0, std::sync::atomic::Ordering::AcqRel);
-            next.logical_bytes
-                .store(charge, std::sync::atomic::Ordering::Release);
+            let charge = old.logical_bytes.swap(0, Ordering::AcqRel);
+            next.logical_bytes.store(charge, Ordering::Release);
             *allocator = candidate;
             self.snapshot.store(root);
         }
@@ -880,7 +897,7 @@ mod tests {
     use super::{
         ChannelActivationInput, DeviceActivationInput, SlotAllocator, SlotDirectory, SlotError,
     };
-    use ng_gateway_models::value::data_type::DataType;
+    use ng_gateway_models::value::{data_type::DataType, range::NumericBound};
     use ng_gateway_sdk::{
         southward::{
             types::{AccessMode, DataPointType, ReportType, Status},
@@ -949,10 +966,10 @@ mod tests {
         fn unit(&self) -> Option<&str> {
             None
         }
-        fn min_value(&self) -> Option<f64> {
+        fn min_value(&self) -> Option<NumericBound> {
             None
         }
-        fn max_value(&self) -> Option<f64> {
+        fn max_value(&self) -> Option<NumericBound> {
             None
         }
         fn transform(&self) -> &Transform {

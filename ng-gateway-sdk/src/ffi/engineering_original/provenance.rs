@@ -14,7 +14,7 @@ use crate::{
 };
 
 use chrono::{DateTime, Utc};
-use std::{slice, str};
+use std::{net::SocketAddr, slice, str};
 use uuid::Uuid;
 
 impl NgEngineeringOriginalView {
@@ -167,15 +167,12 @@ impl NgEngineeringOriginalView {
                     || self.declaration_digest != [0; 32]
                     || self.draft_driver_sha256 == [0; 32]
                     || completed_at < started_at
-                    || endpoint
-                        .parse::<std::net::SocketAddr>()
-                        .ok()
-                        .is_none_or(|v| {
-                            v.to_string() != endpoint
-                                || v.port() == 0
-                                || v.ip().is_unspecified()
-                                || v.ip().is_multicast()
-                        })
+                    || endpoint.parse::<SocketAddr>().ok().is_none_or(|v| {
+                        v.to_string() != endpoint
+                            || v.port() == 0
+                            || v.ip().is_unspecified()
+                            || v.ip().is_multicast()
+                    })
                 {
                     return Err(NG_STATUS_INVALID_BUFFER);
                 }

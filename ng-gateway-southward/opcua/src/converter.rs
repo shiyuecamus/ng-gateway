@@ -10,6 +10,7 @@
 use super::types::{
     OpcUaAction, OpcUaChannel, OpcUaChannelConfig, OpcUaDevice, OpcUaParameter, OpcUaPoint,
 };
+use crate::{handle::method, node_ref::OpcUaNodeRef};
 use ng_gateway_models::control::method::ActionTarget;
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
@@ -19,11 +20,30 @@ use ng_gateway_sdk::{
     },
     supervision::converter::SouthwardModelConverter,
 };
+use serde_json::Value as JsonValue;
 use std::sync::Arc;
 
 /// Default model converter for the OPC UA driver.
 #[derive(Debug, Clone, Default)]
 pub struct OpcUaConverter;
+
+/// One strict destination grammar for point and action configuration.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Destination {
+    node_id: String,
+}
+
+impl Destination {
+    fn bind(value: JsonValue) -> DriverResult<OpcUaNodeRef> {
+        let config: Self = serde_json::from_value(value)
+            .map_err(|error| DriverError::ConfigurationError(error.to_string()))?;
+        config
+            .node_id
+            .parse::<OpcUaNodeRef>()
+            .map_err(|error| DriverError::ConfigurationError(error.to_string()))
+    }
+}
 
 impl SouthwardModelConverter for OpcUaConverter {
     fn convert_runtime_channel(
@@ -61,15 +81,7 @@ impl SouthwardModelConverter for OpcUaConverter {
     }
 
     fn convert_runtime_point(&self, point: PointModel) -> DriverResult<Arc<dyn RuntimePoint>> {
-        let driver_config = point.driver_config;
-        let node_id = driver_config
-            .get("nodeId")
-            .and_then(|v| v.as_str())
-            .ok_or(DriverError::ConfigurationError(
-                "nodeId is required for OPC UA point".to_string(),
-            ))?
-            .parse()?;
-
+        let node_id = Destination::bind(point.driver_config)?;
         Ok(Arc::new(OpcUaPoint {
             id: point.id,
             device_id: point.device_id,
@@ -93,20 +105,13 @@ impl SouthwardModelConverter for OpcUaConverter {
                     "a Method cannot carry parameter write destinations".into(),
                 ));
             }
-            crate::handle::method::validate(binding)?;
+            method::validate(binding)?;
         }
         let inputs = action
             .inputs
             .into_iter()
             .map(|input| {
-                let driver_config = input.driver_config;
-                let node_id = driver_config
-                    .get("nodeId")
-                    .and_then(|v| v.as_str())
-                    .ok_or(DriverError::ConfigurationError(
-                        "nodeId is required for OPC UA input".to_string(),
-                    ))?
-                    .parse()?;
+                let node_id = Destination::bind(input.driver_config)?;
                 Ok(OpcUaParameter {
                     name: input.name,
                     key: input.key,
@@ -160,7 +165,11 @@ mod tests {
     use sha2::{Digest, Sha256};
     #[cfg(unix)]
     use std::os::unix::fs::{symlink, PermissionsExt};
-    use std::{fs, path::Path, sync::Arc};
+    use std::{
+        fs::{self, Permissions},
+        path::Path,
+        sync::Arc,
+    };
     use zeroize::Zeroizing;
 
     fn write_profile(directory: &Path, certificate: &X509, user: Value) -> AnyhowResult<String> {
@@ -176,7 +185,7 @@ mod tests {
         let file = path.join(format!("{id}.json"));
         fs::write(&file, content.as_slice())?;
         #[cfg(unix)]
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
+        fs::set_permissions(&file, Permissions::from_mode(0o600))?;
         Ok(id)
     }
 
@@ -338,10 +347,10 @@ mod tests {
             symlink(&replacement, &path)?;
             assert!(credential::load(&root, &channel.config, &original).is_err());
             fs::remove_file(&path)?;
-            fs::set_permissions(&replacement, fs::Permissions::from_mode(0o644))?;
+            fs::set_permissions(&replacement, Permissions::from_mode(0o644))?;
             fs::rename(&replacement, &path)?;
             assert!(credential::load(&root, &channel.config, &original).is_err());
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+            fs::set_permissions(&path, Permissions::from_mode(0o600))?;
         }
         fs::write(&path, b"{}")?;
         assert!(credential::load(&root, &channel.config, &original).is_err());

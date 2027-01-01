@@ -23,30 +23,18 @@ fn encoded_word_width_overlaps_adjacent_alias_and_bit_memory_is_separate(
     let bit = Address::from_str("M100")?;
     let first = footprint(
         &config,
-        &prepare(
-            &config,
-            Some(&first),
-            DataType::UInt32,
-            None,
-            &NGValue::UInt32(1),
-        )?,
+        &prepare(&config, first, DataType::UInt32, None, &NGValue::UInt32(1))?,
     )?;
     let alias = footprint(
         &config,
-        &prepare(
-            &config,
-            Some(&alias),
-            DataType::UInt16,
-            None,
-            &NGValue::UInt16(1),
-        )?,
+        &prepare(&config, alias, DataType::UInt16, None, &NGValue::UInt16(1))?,
     )?;
     assert!(first.overlaps(&alias));
     assert!(!first.overlaps(&footprint(
         &config,
         &prepare(
             &config,
-            Some(&bit),
+            bit,
             DataType::Boolean,
             None,
             &NGValue::Boolean(true)
@@ -62,7 +50,7 @@ fn unsupported_word_bit_write_and_oversized_string_are_not_authorized() -> Resul
     let bit = Address::from_str("D100.1")?;
     assert!(prepare(
         &config,
-        Some(&bit),
+        bit,
         DataType::Boolean,
         None,
         &NGValue::Boolean(true)
@@ -71,7 +59,7 @@ fn unsupported_word_bit_write_and_oversized_string_are_not_authorized() -> Resul
     let word = Address::from_str("D100")?;
     assert!(prepare(
         &config,
-        Some(&word),
+        word,
         DataType::String,
         Some(4),
         &NGValue::String("abcde".into())
@@ -79,7 +67,7 @@ fn unsupported_word_bit_write_and_oversized_string_are_not_authorized() -> Resul
     .is_err());
     let valid = prepare(
         &config,
-        Some(&word),
+        word,
         DataType::String,
         Some(4),
         &NGValue::String("abc".into()),
@@ -113,7 +101,7 @@ fn subword_integer_writes_are_lossless_whole_words() -> Result<(), Box<dyn Error
         (DataType::Int8, NGValue::Int8(-2), [0xfe, 0xff]),
         (DataType::UInt8, NGValue::UInt8(254), [0xfe, 0]),
     ] {
-        let spec = prepare(&config, Some(&address), data_type, None, &value)?;
+        let spec = prepare(&config, address, data_type, None, &value)?;
         assert_eq!(spec.value.as_ref(), expected);
         assert_eq!(
             McCodec::decode(address, data_type, None, &spec.value)?,
@@ -125,7 +113,7 @@ fn subword_integer_writes_are_lossless_whole_words() -> Result<(), Box<dyn Error
         NGValue::Float64(f64::NAN),
         NGValue::UInt32(65536),
     ] {
-        assert!(prepare(&config, Some(&address), DataType::UInt16, None, &value).is_err());
+        assert!(prepare(&config, address, DataType::UInt16, None, &value).is_err());
     }
     Ok(())
 }
@@ -139,7 +127,7 @@ fn legacy_l_and_s_aliases_share_the_original_m_memory_exclusion() -> Result<(), 
             &config,
             &prepare(
                 &config,
-                Some(&Address::from_str(text)?),
+                Address::from_str(text)?,
                 DataType::Boolean,
                 None,
                 &NGValue::Boolean(true),
@@ -153,7 +141,7 @@ fn legacy_l_and_s_aliases_share_the_original_m_memory_exclusion() -> Result<(), 
         &modern,
         &prepare(
             &modern,
-            Some(&Address::from_str("L100")?),
+            Address::from_str("L100")?,
             DataType::Boolean,
             None,
             &NGValue::Boolean(true),
@@ -170,29 +158,15 @@ fn complete_native_span_is_qualified_at_the_address_width_boundary() -> Result<(
     let address = Address::from_str("D16777215")?;
     assert!(prepare(
         &classic,
-        Some(&address),
+        address,
         DataType::UInt32,
         None,
         &NGValue::UInt32(1)
     )
     .is_err());
-    assert!(prepare(
-        &wide,
-        Some(&address),
-        DataType::UInt32,
-        None,
-        &NGValue::UInt32(1)
-    )
-    .is_ok());
+    assert!(prepare(&wide, address, DataType::UInt32, None, &NGValue::UInt32(1)).is_ok());
     let address = Address::from_str("D4294967295")?;
-    assert!(prepare(
-        &wide,
-        Some(&address),
-        DataType::UInt32,
-        None,
-        &NGValue::UInt32(1)
-    )
-    .is_err());
+    assert!(prepare(&wide, address, DataType::UInt32, None, &NGValue::UInt32(1)).is_err());
     Ok(())
 }
 

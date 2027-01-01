@@ -10,12 +10,10 @@ use ng_engineering_iec61850::{
 };
 use ng_gateway_domain::{
     authentication::AuthenticatedPrincipal,
-    domain::{
-        configuration::ConfigurationRevision, engineering::AssetSource,
-        ied_contract::CapturedDeclarations,
-    },
+    domain::{engineering::AssetSource, ied_contract::CapturedDeclarations},
     error::{engineering::EngineeringError, NGError, NGResult},
 };
+use ng_gateway_models::identity::ConfigurationRevision;
 use ng_gateway_sdk::{
     engineering::{AssetDigest, CapturedDeclarationProvenance},
     southward::commissioning::MmsService,

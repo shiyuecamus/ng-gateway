@@ -17,19 +17,23 @@ fn launch(dir: &Path, role: &str, xml: &[u8]) -> AnyhowResult<Child> {
     fs::copy(source, &tool)?;
     let mut child = Command::new(tool)
         .args([
-            "--nonet",
-            "--nocatalogs",
-            "--noout",
-            "--maxmem",
+            "--iec-xsd-v1",
+            if xml.starts_with(b"<NS") {
+                "2016"
+            } else {
+                "2007B4"
+            },
+            &xml.len().to_string(),
             "1048576",
-            "--schema",
-            "probe.xsd",
-            "-",
+            "134217728",
+            "16384",
+            "fixture-build-id",
         ])
         .current_dir(dir)
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()?;
     child.stdin.take().context("No XML input")?.write_all(xml)?;
     Ok(child)
@@ -44,8 +48,15 @@ fn classic_success_and_valid_whitespace_refusal_have_distinct_exits() -> AnyhowR
         ("<NSD id='  1  '/>", 3),
     ] {
         let dir = tempfile::tempdir()?;
-        let mut child = launch(dir.path(), "reject-whitespace", document.as_bytes())?;
-        assert_eq!(child.wait()?.code(), Some(code));
+        let output =
+            launch(dir.path(), "reject-whitespace", document.as_bytes())?.wait_with_output()?;
+        assert_eq!(output.status.code(), Some(code));
+        assert_eq!(output.stdout, if code == 0 { b"V" } else { b"R" });
+        if code == 0 {
+            assert!(output.stderr.is_empty());
+        } else {
+            assert_eq!(output.stderr, b"synthetic schema rejection");
+        }
     }
     Ok(())
 }

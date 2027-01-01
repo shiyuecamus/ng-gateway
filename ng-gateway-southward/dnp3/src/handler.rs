@@ -598,6 +598,7 @@ mod tests {
         master::{ReadHandler, ReadType, TaskError},
     };
     use ng_gateway_models::{
+        generation::{ConfigEpoch, SessionEpoch},
         sample::{PointSample, QualityValidity},
         value::{data_type::DataType, NGValue},
     };
@@ -645,8 +646,8 @@ mod tests {
     impl SampleIngress for DeduplicatingIngress {
         fn generation(&self) -> Result<IngressGeneration, IngressError> {
             Ok(IngressGeneration {
-                config_epoch: 1,
-                session_epoch: 1,
+                config_epoch: ConfigEpoch::initial(),
+                session_epoch: SessionEpoch::initial(),
             })
         }
         fn retire_generation(&self, _: IngressGeneration) -> Result<(), IngressError> {

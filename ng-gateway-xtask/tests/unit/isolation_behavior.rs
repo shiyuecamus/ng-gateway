@@ -1,9 +1,8 @@
 //! A zero exit is only one prerequisite for comparing cold environments.
-use super::{hash, observer, Behavior, Observation, Target, Task, UiManifest, SCHEMA};
-use crate::{
-    package::xsd::tests::approved_validator,
-    verify::{cases::REQUIRED_CONTRACTS, execution::RunContext},
+use super::{
+    hash, invocation, observer, Behavior, Observation, SchemaProbe, Target, Task, UiManifest,
 };
+use crate::verify::{cases::REQUIRED_CONTRACTS, execution::RunContext};
 use anyhow::{Context, Result as AnyhowResult};
 use ng_gateway_ui_artifact::{UiArtifactStore, UiBuildLimits};
 use serde_json::{json, Value};
@@ -52,7 +51,7 @@ fn abbreviated_messages_cannot_claim_isolated_task_coverage() -> AnyhowResult<()
         let stem=dir.path().join(if task.tests(){"cargo-test"}else{"command"});
         fs::write(stem.with_extension("stdout"),stdout)?;
         fs::write(stem.with_extension("stderr"),stderr)?;
-        if task.outcome(&root,dir.path(),&run,Target::host()?,"").is_ok(){
+        if task.outcome(&root,dir.path(),&run,Target::host()?,"",None).is_ok(){
             accepted.push(task);
         }
     }
@@ -130,7 +129,7 @@ fn task_facts_are_selected_independently_of_both_cold_runs() -> AnyhowResult<()>
         (Task::Config,vec!["Verified 5 configuration tests and 3 Compose / 2 Helm deployments".into()]),
         (Task::Schema,vec!["Verified 9 of 9 registered schema cases".into()]),
         (Task::Contracts,vec![contract_terminal()]),
-        (Task::Sdk,vec!["SDK 0.6.0 / ABI v4: four packages, three consumers and release documentation verified".into()]),
+        (Task::Sdk,vec!["SDK 0.7.0 / ABI v5: four packages, three consumers and release documentation verified".into()]),
         (Task::Compiler,vec!["Verified 44 semantic results, two shared source contexts, one feature activation and eight refusals".into()]),
     ]{
         let replay=|lines| task.review(&root,Target::host()?,"",&Behavior::Facts(lines));
@@ -206,7 +205,48 @@ fn workload_feature_is_part_of_the_retained_executable_identity() -> AnyhowResul
 }
 
 #[test]
-fn tool_output_is_bound_to_selected_ui_and_executed_validator() -> AnyhowResult<()> {
+fn cold_host_must_build_the_locked_engine_with_regular_expression_support() -> AnyhowResult<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let declaration = "[workspace.dependencies.xsd-schema]\nversion = \"=1.2.3\"\n";
+    let source = "registry+https://github.com/rust-lang/crates.io-index";
+    let lock = format!("[[package]]\nname = \"xsd-schema\"\nversion = \"1.2.3\"\nsource = \"{source}\"\nchecksum = \"{}\"\n", hash("fixture"));
+    fs::write(root.join("Cargo.toml"), declaration)?;
+    fs::write(root.join("Cargo.lock"), &lock)?;
+    let worker = json!({"reason":"compiler-artifact","profile":{"test":false},"target":{"name":"ng_gateway_xsd","kind":["lib"]},
+        "manifest_path":root.join("ng-gateway-xsd/Cargo.toml"),"features":["dialect","engine"]});
+    let engine = json!({"reason":"compiler-artifact","profile":{"test":false},"target":{"name":"xsd_schema","kind":["lib"]},
+        "package_id":format!("{source}#xsd-schema@1.2.3"),"features":["xsd11"]});
+    let rows = [worker, engine];
+    super::worker_engine(&root, &rows)?;
+    for (index, field, changed) in [
+        (0, "features", json!(["dialect"])),
+        (0, "manifest_path", json!("/different/Cargo.toml")),
+        (1, "features", json!([])),
+        (1, "package_id", json!(format!("{source}#xsd-schema@1.2.4"))),
+        (1, "profile", json!({"test":true})),
+    ] {
+        let mut wrong = rows.clone();
+        wrong[index][field] = changed;
+        assert!(super::worker_engine(&root, &wrong).is_err(), "{field}");
+    }
+    let mut repeated = rows.to_vec();
+    repeated.push(rows[0].clone());
+    assert!(super::worker_engine(&root, &repeated).is_err());
+    for changed in [
+        lock.replace("1.2.3", "1.2.4"),
+        lock.replace(source, "elsewhere"),
+        lock.replace(&hash("fixture"), "invalid"),
+    ] {
+        fs::write(root.join("Cargo.lock"), changed)?;
+        assert!(super::worker_engine(&root, &rows).is_err());
+    }
+    dir.close()?;
+    Ok(())
+}
+
+#[test]
+fn tool_output_is_bound_to_selected_ui_and_executed_worker() -> AnyhowResult<()> {
     let root = crate::workspace_root()?;
     let platform = Target::host()?;
     let temp = tempfile::tempdir()?;
@@ -227,15 +267,15 @@ fn tool_output_is_bound_to_selected_ui_and_executed_validator() -> AnyhowResult<
         let result = Task::VerifyUi.review(&root, platform, &tree.to_string(), &proof);
         assert_eq!(result.is_ok(), valid, "{result:?}");
     }
-    let selected = hash("native validator");
+    let selected = hash("native gateway");
     for (sha, valid) in [(&selected, true), (&hash("different executable"), false)] {
-        let manifest = approved_validator(platform.triple(), &selected);
-        let stdout = json!({"binary":SCHEMA,"target":platform.triple(),"sha256":sha});
-        let proof = Behavior::Validator {
-            manifest: serde_json::from_value(manifest)?,
-            stdout: format!("{stdout}\n"),
+        let proof = Behavior::IecWorker {
+            host_sha256: sha.clone(),
+            events_sha256: hash("events"),
+            diagnostics_sha256: hash([]),
+            probe: Box::new(SchemaProbe::example(&selected, platform)),
         };
-        let result = Task::Validator.review(&root, platform, &tree.to_string(), &proof);
+        let result = Task::IecWorker.review(&root, platform, &tree.to_string(), &proof);
         assert_eq!(result.is_ok(), valid, "{result:?}");
     }
     temp.close()?;
@@ -281,9 +321,38 @@ fn the_original_contract_output_includes_the_final_line_break() -> AnyhowResult<
             "",
             &observation.behavior,
         )?;
-        Task::Contracts.streams(&observation, &normalized)
+        Task::Contracts.streams(&observation, &normalized, None)
     };
     check(&raw)?;
+    let local = json!({"worktree":{"workspace_head":"a".repeat(40)},"deleted":["retired.rs"],"qualification":false});
+    let expected = invocation::statement(&local, "rustc build", "verifier")?
+        .ok_or_else(|| anyhow::anyhow!("Missing worktree preflight"))?;
+    let mut marked: Observation = serde_json::from_value(raw.clone())?;
+    marked.command = Task::Contracts.args("2", true);
+    assert_ne!(marked.command, Task::Contracts.args("2", false));
+    let normalized = Task::Contracts.review(
+        &crate::workspace_root()?,
+        Target::host()?,
+        "",
+        &marked.behavior,
+    )?;
+    assert!(Task::Contracts
+        .streams(&marked, &normalized, Some(&expected))
+        .is_err());
+    marked.stdout = hash(format!("{expected}\n{text}\n"));
+    Task::Contracts.streams(&marked, &normalized, Some(&expected))?;
+    assert!(Task::Contracts.streams(&marked, &normalized, None).is_err());
+    for changed in [json!([]), json!(["replacement.rs"])] {
+        let mut altered = local.clone();
+        altered["deleted"] = changed;
+        let alias = invocation::statement(&altered, "rustc build", "verifier")?;
+        assert!(Task::Contracts
+            .streams(&marked, &normalized, alias.as_deref())
+            .is_err());
+    }
+    let mut promoted = local.clone();
+    promoted["qualification"] = json!(true);
+    assert!(invocation::statement(&promoted, "rustc build", "verifier").is_err());
     let historical = "Verified 107 of 107 registered contracts cases";
     let mut stale = raw.clone();
     stale["stdout"] = json!(hash(format!("{historical}\n")));
@@ -301,37 +370,35 @@ fn the_original_contract_output_includes_the_final_line_break() -> AnyhowResult<
 }
 
 #[test]
-fn two_individually_valid_validators_must_match_across_environments() -> AnyhowResult<()> {
+fn two_individually_valid_workers_must_match_across_environments() -> AnyhowResult<()> {
     let root = crate::workspace_root()?;
     let target = Target::LinuxArm;
     let selected = |sha: &str, private: &str| -> AnyhowResult<String> {
-        let manifest = approved_validator(target.triple(), sha)
-            .to_string()
-            .replace("/private/owner", private);
-        let output = json!({"binary":SCHEMA,"target":target.triple(),"sha256":sha});
-        let proof = Behavior::Validator {
-            manifest: serde_json::from_str(&manifest)?,
-            stdout: format!("{output}\n"),
+        let proof = Behavior::IecWorker {
+            host_sha256: sha.to_owned(),
+            events_sha256: hash(private),
+            diagnostics_sha256: hash([]),
+            probe: Box::new(SchemaProbe::example(sha, target)),
         };
-        Task::Validator.review(&root, target, &hash("ui"), &proof)
+        Task::IecWorker.review(&root, target, &hash("ui"), &proof)
     };
     let binary = hash("same binary");
     let mut left = Task::ALL
         .into_iter()
         .map(|task| (task, hash(format!("{task:?}"))))
         .collect::<BTreeMap<_, _>>();
-    left.insert(Task::Validator, selected(&binary, "/private/first")?);
+    left.insert(Task::IecWorker, selected(&binary, "/private/first")?);
     let mut right = left.clone();
-    right.insert(Task::Validator, selected(&binary, "/private/second")?);
+    right.insert(Task::IecWorker, selected(&binary, "/private/second")?);
     super::compare_tasks(&left, &right)?;
     right.insert(
-        Task::Validator,
+        Task::IecWorker,
         selected(&hash("different embedded path"), "/private/second")?,
     );
     assert!(super::compare_tasks(&left, &right)
-        .is_err_and(|e| e.to_string().contains("Validator differs")));
-    left.remove(&Task::Validator);
-    right.remove(&Task::Validator);
+        .is_err_and(|e| e.to_string().contains("IecWorker differs")));
+    left.remove(&Task::IecWorker);
+    right.remove(&Task::IecWorker);
     assert!(
         super::compare_tasks(&left, &right).is_err_and(|e| e.to_string().contains("Missing plain"))
     );

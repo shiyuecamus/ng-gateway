@@ -6,6 +6,7 @@ use engineering_goose_publication::{
 use goose::MappingRequest as GooseMappingRequest;
 use header::HeaderName;
 use mms::MappingRequest as MmsMappingRequest;
+use ng_gateway_models::identity::ConfigurationRevision;
 use publication::{
     ContractChannel, PublicationAcquisition as PublicationPublicationAcquisition,
     PublicationChannel as PublicationPublicationChannel,
@@ -53,7 +54,6 @@ use ng_gateway_contracts::management::engineering::{
 use ng_gateway_domain::{
     domain::{
         commissioning::DraftVersion,
-        configuration::ConfigurationRevision,
         engineering::{
             AssetSelection, AssetSource, BrowseLocation as NativeLocation,
             BrowseRequest as BrowseCommand, ComparisonRequest as CompareCommand, ComparisonStatus,

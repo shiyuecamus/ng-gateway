@@ -1,11 +1,13 @@
 //! A complete candidate is built once in source order. Unselected rows remain untouched.
 
+use signal::Address;
+use uuid::Uuid;
 mod engineering;
 pub(super) mod restoration;
 mod signal;
 
 use super::{
-    catalog::{self, Catalogue},
+    catalog::{self, Addressed, Catalogue},
     rows::Selected,
     scope::Dependencies,
 };
@@ -13,9 +15,10 @@ use crate::{
     channel_configuration::identifiers::{Table, Watermarks},
     configuration_change::ChannelTopology,
     persistence::{
-        action, device,
+        action::{self, Model as ActionModel},
+        device::Model as DeviceModel,
         integer_enum::{AccessMode as StoredAccess, Status},
-        point,
+        topology::Members,
     },
 };
 use ng_gateway_domain::{
@@ -45,21 +48,16 @@ use std::collections::{HashMap, HashSet};
 /// A compact change list kept separately from the full input to native validation.
 #[derive(Default, Serialize)]
 pub(super) struct Delta {
-    pub devices: Vec<device::Model>,
-    pub edited_devices: Vec<device::Model>,
-    pub removed_devices: Vec<i32>,
-    pub removed_actions: Vec<i32>,
-    pub edited_actions: Vec<action::Model>,
-    pub added: Vec<point::Model>,
-    pub edited: Vec<point::Model>,
-    pub removed: Vec<i32>,
+    pub members: Members,
     pub origins: Vec<Origin>,
-    pub actions: Vec<action::Model>,
     pub grants: Vec<Grant>,
 }
 
 #[derive(Serialize)]
 pub(super) struct Grant {
+    /// New membership cannot have prior grants. Explicitly empty edits can.
+    #[serde(skip)]
+    pub replace: bool,
     pub device: i32,
     pub kind: EntryKind,
     pub id: i32,
@@ -75,7 +73,7 @@ pub(super) struct Origin {
     pub collect: bool,
     pub kind: EntryKind,
     pub id: i32,
-    pub source: uuid::Uuid,
+    pub source: Uuid,
     pub ordinal: u32,
     pub rebind: bool,
 }
@@ -90,7 +88,7 @@ struct Index {
     claimed: HashSet<i32>,
     method_owners: HashMap<(i32, String), usize>,
     methods: HashSet<(i32, String)>,
-    coordinates: HashSet<signal::Address>,
+    coordinates: HashSet<Address>,
 }
 
 pub(super) struct Projection {
@@ -270,7 +268,7 @@ impl Projection {
                         "the logical device already has an owner on this channel",
                     ));
                 }
-                let row = device::Model {
+                let row = DeviceModel {
                     id: next.next(Table::Device)?,
                     channel_id: topology.channel.id,
                     device_name: target.name.clone(),
@@ -279,7 +277,7 @@ impl Projection {
                     driver_config: target.driver_config.clone(),
                 };
                 let position = topology.devices.len();
-                delta.devices.push(row.clone());
+                delta.members.devices.push(row.clone());
                 topology.devices.push((row, Vec::new(), Vec::new()));
                 position
             };
@@ -303,7 +301,7 @@ impl Projection {
             applications: dependencies.effects.recipients.values().cloned().collect(),
             retired_grants: 0,
             stale_feedback: 0,
-            new_devices: u32::try_from(delta.devices.len())?,
+            new_devices: u32::try_from(delta.members.devices.len())?,
             new_points: 0,
             new_actions: 0,
             control_targets: 0,
@@ -363,14 +361,12 @@ impl Projection {
                 .get(&id)
                 .map(|&(owner, pos)| &self.topology.devices[owner].1[pos])
                 .filter(|point| point.device_id == device.id)
-                .map(|point| {
-                    catalog::public(&catalog::Addressed::point(self.protocol, device, point)?)
-                })
+                .map(|point| catalog::public(&Addressed::point(self.protocol, device, point)?))
                 .transpose()?,
             (Some((_, _, actions)), Some(id), EntryKind::Action) => actions
                 .iter()
                 .find(|action| action.id == id)
-                .map(|action| catalog::public(&catalog::Addressed::from(action)))
+                .map(|action| catalog::public(&Addressed::from(action)))
                 .transpose()?,
             _ => None,
         };
@@ -490,7 +486,7 @@ impl Projection {
             );
         }
         let mut next = self.next;
-        let action = action::Model {
+        let action = ActionModel {
             id: next.next(Table::Action)?,
             device_id: id,
             name: choice
@@ -520,23 +516,26 @@ impl Projection {
             ordinal: row.location.ordinal,
             rebind: false,
         });
-        self.delta.grants.push(Grant {
-            kind: EntryKind::Action,
-            id: action_id,
-            device: id,
-            applications: choice.applications.clone(),
-            rules: choice.feedback.clone(),
-            feedback: Vec::new(),
-        });
-        self.delta.actions.push(action.clone());
+        if !choice.applications.is_empty() || !choice.feedback.is_empty() {
+            self.delta.grants.push(Grant {
+                replace: false,
+                kind: EntryKind::Action,
+                id: action_id,
+                device: id,
+                applications: choice.applications.clone(),
+                rules: choice.feedback.clone(),
+                feedback: Vec::new(),
+            });
+        }
+        self.delta.members.actions.push(action.clone());
         self.topology.devices[position].2.push(action);
         self.note(row, None, ReviewReason::AddNativeMethod);
         Ok(Some(action_id))
     }
 
     pub(super) fn finish(&mut self, in_session: bool) -> NGResult<()> {
-        if !self.delta.removed.is_empty() {
-            let removed: HashSet<_> = self.delta.removed.iter().copied().collect();
+        if !self.delta.members.removed.is_empty() {
+            let removed: HashSet<_> = self.delta.members.removed.iter().copied().collect();
             for (_, points, _) in &mut self.topology.devices {
                 points.retain(|p| !removed.contains(&p.id));
             }
@@ -571,7 +570,7 @@ impl Projection {
                         Expected::Constant { .. } => None,
                     };
                     let binding = Binding {
-                        point_id: point.id,
+                        point_id: point.id.try_into()?,
                         data_type: point.transform_data_type.unwrap_or(point.data_type).into(),
                         rule,
                     };

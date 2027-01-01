@@ -1,7 +1,10 @@
 use ng_driver_dnp3::types::{
     Dnp3Channel, Dnp3ChannelConfig, Dnp3Connection, Dnp3Device, Dnp3Point, Dnp3PointGroup,
 };
-use ng_gateway_models::value::data_type::DataType;
+use ng_gateway_models::{
+    generation::{ConfigEpoch, SessionEpoch},
+    value::data_type::DataType,
+};
 use ng_gateway_sdk::{
     admission::ByteBudget,
     ingress::{
@@ -67,8 +70,8 @@ impl SampleIngress for CapturingIngress {
 
     fn generation(&self) -> Result<IngressGeneration, IngressError> {
         Ok(IngressGeneration {
-            config_epoch: 1,
-            session_epoch: 1,
+            config_epoch: ConfigEpoch::initial(),
+            session_epoch: SessionEpoch::initial(),
         })
     }
     fn accept(
@@ -225,7 +228,7 @@ pub fn build_test_topology(
             transform: Transform::default(),
             group: Dnp3PointGroup::BinaryInput,
             index: 0,
-            control_mode: None,
+            command: None,
         },
         Dnp3Point {
             id: 2,
@@ -241,7 +244,7 @@ pub fn build_test_topology(
             transform: Transform::default(),
             group: Dnp3PointGroup::AnalogInput,
             index: 0,
-            control_mode: None,
+            command: None,
         },
         Dnp3Point {
             id: 3,
@@ -258,7 +261,7 @@ pub fn build_test_topology(
             transform: Transform::default(),
             group: Dnp3PointGroup::OctetString,
             index: 0,
-            control_mode: None,
+            command: None,
         },
     ];
 

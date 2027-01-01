@@ -4,6 +4,8 @@
 //! atomically into the channel's [`ChannelStateStore`] via a single `ArcSwap::store`
 //! and notify [`DirtyQueue`] in O(dirty) without holding any reader-blocking lock.
 
+use collection::CollectionBinding;
+use tokio::sync::RwLock as AsyncRwLock;
 pub(crate) mod capacity;
 pub(crate) mod collection;
 mod collection_fences;
@@ -12,10 +14,11 @@ mod preparation;
 use self::{
     capacity::ChannelRetainedBudget,
     collection_fences::CollectionFences,
-    preparation::{BatchInput, PreparedBatches},
+    preparation::{BatchInput, PreparationFailure, PreparedBatches},
 };
 use super::{
     bus::SouthwardDataBus,
+    index::ChannelGate,
     state::{
         pages::SlotState, slots::PointStaticMeta, snapshot::DefaultStateVersion, ChannelStateStore,
     },
@@ -27,10 +30,13 @@ use arc_swap::ArcSwapOption;
 use chrono::Utc;
 use ng_gateway_common::metrics::{southward::SouthwardChannelMetricHandles, NGMetricsHub};
 use ng_gateway_domain::{
+    domain::configuration::InstalledProjection,
     domain::resource_quota::southward_retained_state::ChannelRetainedStateQuotaSnapshot,
     error::{NGError, NGResult},
 };
 use ng_gateway_models::{
+    generation::{ActivationGeneration, ConfigEpoch, SessionEpoch},
+    identity::ConfigurationRevision,
     key::SnapshotScope,
     sample::{Freshness, PointSample, RawQuality, SampleUpdateKind},
     value::NGValue,
@@ -49,22 +55,40 @@ use ng_gateway_sdk::{
 use std::{
     fmt::{Debug, Formatter, Result as FmtResult},
     mem::size_of,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Barrier, Mutex, OnceLock, Weak,
-    },
+    sync::{Arc, Mutex, RwLock, Weak},
     time::Instant,
 };
 
 #[derive(Debug)]
 struct SessionFence {
-    session_epoch: u64,
+    session_epoch: Option<SessionEpoch>,
     active: bool,
     revoked: bool,
-    shutdown_confirmed: bool,
     phase: Phase,
     next_collection: u64,
     collections: CollectionFences,
+}
+
+/// What an engineering review can use from this installation. Only lifecycle
+/// transitions change this view. Sample writers need no additional lock.
+#[derive(Clone, Copy)]
+enum Installation {
+    Offline,
+    Active(SessionEpoch),
+    Retiring,
+    Joined,
+}
+
+impl SessionFence {
+    fn connected_source(&self, config_epoch: ConfigEpoch) -> Option<Arc<IngressGeneration>> {
+        let session_epoch = self.session_epoch?;
+        (self.active && !self.revoked && self.phase.is_connected()).then(|| {
+            Arc::new(IngressGeneration {
+                config_epoch,
+                session_epoch,
+            })
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -161,14 +185,14 @@ impl<'a> SampleEnvelope<'a> {
 /// Publication authority belongs to the ingress caller or the original polling attempt.
 enum PublicationAuthority<'a> {
     Push(Option<Instant>),
-    Poll(&'a CollectionContext),
+    Poll(&'a CollectionContext, &'a CollectionBinding),
 }
 
 impl PublicationAuthority<'_> {
     fn admit(&self, at: Instant) -> Result<(), IngressError> {
         match self {
             Self::Push(Some(deadline)) if at >= *deadline => Err(IngressError::AdmissionExpired),
-            Self::Poll(context)
+            Self::Poll(context, _)
                 if at >= context.deadline() || context.cancellation().is_cancelled() =>
             {
                 Err(IngressError::CollectionExpired)
@@ -184,38 +208,14 @@ pub(crate) struct ChannelSampleIngress {
     bus: Arc<SouthwardDataBus>,
     prom: Arc<SouthwardChannelMetricHandles>,
     channel_id: i32,
-    config_epoch: u64,
+    // The ingress lives with one installation; cloning its runtime view
+    // does not need another lookup or reference to the operation gate.
+    _channel_gate: Arc<AsyncRwLock<ChannelGate>>,
+    config_epoch: ConfigEpoch,
     session: Mutex<SessionFence>,
+    installation: RwLock<Installation>,
     state_store: ArcSwapOption<ChannelStateStore>,
     pub(crate) retained_budget: Arc<ChannelRetainedBudget>,
-    pub(crate) commit_pause: OnceLock<Arc<CommitPause>>,
-}
-
-/// Deterministic test synchronization hook fired immediately before atomic publication.
-pub(crate) struct CommitPause {
-    /// Signals that the writer has staged its version and paused prior to `ArcSwap::store`.
-    pub entered: Barrier,
-    /// Releases the writer to complete `ArcSwap::store`.
-    pub release: Barrier,
-    armed: AtomicBool,
-}
-
-impl CommitPause {
-    #[cfg(test)]
-    pub(crate) fn new() -> Self {
-        Self {
-            entered: Barrier::new(2),
-            release: Barrier::new(2),
-            armed: AtomicBool::new(true),
-        }
-    }
-
-    fn enter_once(&self) {
-        if self.armed.swap(false, Ordering::AcqRel) {
-            self.entered.wait();
-            self.release.wait();
-        }
-    }
 }
 
 impl Debug for ChannelSampleIngress {
@@ -253,20 +253,59 @@ impl ChannelSampleIngress {
             bus,
             prom,
             channel_id,
+            _channel_gate: runtime.index.channel_gate(channel_id),
             config_epoch,
             session: Mutex::new(SessionFence {
-                session_epoch: 0,
+                session_epoch: None,
                 active: false,
                 revoked: false,
-                shutdown_confirmed: false,
                 phase: Phase::Disconnected,
                 next_collection: 0,
-                collections: CollectionFences::new(runtime.pending_ingress.host())?,
+                collections: CollectionFences::new(runtime.pending_ingress.host()),
             }),
+            installation: RwLock::new(Installation::Offline),
             state_store: ArcSwapOption::empty(),
             retained_budget,
-            commit_pause: OnceLock::new(),
         }))
+    }
+
+    /// Return the association of this exact installation. The caller must hold
+    /// its configuration owner or channel entry. A transition fails closed.
+    pub(crate) fn installed_association(&self) -> NGResult<Option<IngressGeneration>> {
+        // The caller can hold the channel index, which lifecycle writers also
+        // need. Never wait for a transition here or contend with sample commits.
+        let view = self
+            .installation
+            .try_read()
+            .map_err(|_| NGError::ServiceUnavailable)?;
+        if self.session.is_poisoned() {
+            return Err(NGError::ServiceUnavailable);
+        }
+        match *view {
+            Installation::Active(session_epoch) => Ok(Some(IngressGeneration {
+                config_epoch: self.config_epoch,
+                session_epoch,
+            })),
+            Installation::Offline | Installation::Joined => Ok(None),
+            Installation::Retiring => Err(NGError::ConfigurationConflict(
+                "retiring channel has not confirmed shutdown".into(),
+            )),
+        }
+    }
+
+    /// Capture one installation without looking up a second (possibly replaced) channel.
+    pub(crate) fn installed(&self, revision: u64) -> NGResult<InstalledProjection> {
+        let session = self
+            .installed_association()?
+            .map(|current| current.session_epoch);
+        Ok(InstalledProjection::new(
+            self.channel_id.try_into()?,
+            ConfigurationRevision::try_from(revision).map_err(|_| {
+                NGError::InvalidStateError("invalid installed configuration revision".into())
+            })?,
+            self.config_epoch,
+            session,
+        ))
     }
 
     /// Return the logical retained-state budget handle shared by this channel.
@@ -276,18 +315,15 @@ impl ChannelSampleIngress {
 
     /// Bind the authoritative [`ChannelStateStore`] when this activation is installed.
     pub(crate) fn bind_state_store(&self, store: Arc<ChannelStateStore>) {
-        let session = self
+        let mut session = self
             .session
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if session.active && !session.revoked && session.phase.is_connected() {
-            store
-                .connected_source
-                .store(Some(Arc::new(IngressGeneration {
-                    config_epoch: self.config_epoch,
-                    session_epoch: session.session_epoch,
-                })));
-        }
+        store
+            .connected_source
+            .store(session.connected_source(self.config_epoch));
+        session.collections.clear();
+        store.bind_repair_bus(&self.bus);
         self.state_store.store(Some(store));
     }
 
@@ -298,7 +334,7 @@ impl ChannelSampleIngress {
         expected: IngressGeneration,
         publish: impl FnOnce(&Arc<ChannelStateStore>) -> NGResult<Arc<ChannelStateStore>>,
     ) -> NGResult<()> {
-        let session = self
+        let mut session = self
             .session
             .lock()
             .map_err(|_| NGError::ServiceUnavailable)?;
@@ -310,9 +346,16 @@ impl ChannelSampleIngress {
         let old = self
             .require_state_store()
             .map_err(|_| NGError::ServiceUnavailable)?;
+        let installation = self
+            .installation
+            .write()
+            .map_err(|_| NGError::ServiceUnavailable)?;
         let next = publish(&old)?;
+        session.collections.clear();
+        next.bind_repair_bus(&self.bus);
         self.state_store.store(Some(next));
         old.connected_source.store(None);
+        drop(installation);
         drop(session);
         self.bus.notify_lifecycle();
         self.notify();
@@ -354,7 +397,7 @@ impl ChannelSampleIngress {
             self.channel_id,
             &self.retained_budget,
             configuration_revision,
-            self.config_epoch,
+            self.config_epoch.get(),
             session.active && gateway_accepting,
         )
     }
@@ -386,31 +429,36 @@ impl ChannelSampleIngress {
         }
         let phase = state.phase;
         let changed = session.phase != phase;
-        if changed && phase == Phase::Connecting {
-            session.collections.clear();
-            session.shutdown_confirmed = false;
-            session.session_epoch = session
-                .session_epoch
-                .checked_add(1)
-                .ok_or(IngressError::RevisionExhausted)?;
-            session.active = true;
-        } else if matches!(
-            phase,
-            Phase::Reconnecting | Phase::Disconnected | Phase::Failed
-        ) {
-            session.active = false;
-        }
-        session.phase = phase;
-        if changed {
+        // A duplicate status update only refreshes activity. Keep the write
+        // guard through an actual transition, including the index update.
+        let mut transition = changed
+            .then(|| self.installation.write())
+            .transpose()
+            .map_err(|_| IngressError::Unavailable)?;
+        if let Some(installation) = transition.as_deref_mut() {
+            if phase == Phase::Connecting {
+                let epoch = match session.session_epoch {
+                    Some(previous) => previous
+                        .checked_next()
+                        .ok_or(IngressError::RevisionExhausted)?,
+                    None => SessionEpoch::initial(),
+                };
+                session.collections.clear();
+                session.session_epoch = Some(epoch);
+                session.active = true;
+                *installation = Installation::Active(epoch);
+            } else if matches!(
+                phase,
+                Phase::Reconnecting | Phase::Disconnected | Phase::Failed
+            ) {
+                session.active = false;
+                *installation = Installation::Offline;
+            }
+            session.phase = phase;
             if let Some(store) = self.state_store.load().as_ref() {
                 store
                     .connected_source
-                    .store((phase.is_connected() && session.active).then(|| {
-                        Arc::new(IngressGeneration {
-                            config_epoch: self.config_epoch,
-                            session_epoch: session.session_epoch,
-                        })
-                    }));
+                    .store(session.connected_source(self.config_epoch));
             }
         }
         {
@@ -458,6 +506,13 @@ impl ChannelSampleIngress {
     pub(crate) fn revoke(&self, metrics: &NGMetricsHub) -> Result<bool, IngressError> {
         let runtime = self.runtime()?;
         let mut session = self.session.lock().map_err(|_| IngressError::Unavailable)?;
+        let mut installation = self
+            .installation
+            .write()
+            .map_err(|_| IngressError::Unavailable)?;
+        if !session.revoked {
+            *installation = Installation::Retiring;
+        }
         session.revoked = true;
         session.active = false;
         if let Some(store) = self.state_store.load().as_ref() {
@@ -491,6 +546,32 @@ impl ChannelSampleIngress {
         Ok(was_connected)
     }
 
+    /// A published extension belongs to the driver and immutable topology.
+    /// The original session is mandatory for the switch. A naturally renewed
+    /// connection of that same driver cannot undo an already published map.
+    pub(crate) fn owns_installation(
+        &self,
+        original: Option<IngressGeneration>,
+        topology: ActivationGeneration,
+    ) -> Result<bool, IngressError> {
+        let session = self.session.lock().map_err(|_| IngressError::Unavailable)?;
+        if session.revoked
+            || original.is_some_and(|start| {
+                start.config_epoch != self.config_epoch
+                    || session
+                        .session_epoch
+                        .is_none_or(|current| current < start.session_epoch)
+            })
+        {
+            return Ok(false);
+        }
+        Ok(self
+            .state_store
+            .load()
+            .as_ref()
+            .is_some_and(|store| store.load().activation_generation == topology))
+    }
+
     /// Check whether this channel ingress generation has been permanently revoked.
     pub(crate) fn is_revoked(&self) -> Result<bool, IngressError> {
         self.session
@@ -501,19 +582,22 @@ impl ChannelSampleIngress {
 
     /// Record confirmed driver stop-and-join completion.
     pub(crate) fn confirm_shutdown(&self) -> Result<(), IngressError> {
-        let mut session = self.session.lock().map_err(|_| IngressError::Unavailable)?;
+        let session = self.session.lock().map_err(|_| IngressError::Unavailable)?;
         if !session.revoked {
             return Err(IngressError::Inactive);
         }
-        session.shutdown_confirmed = true;
+        *self
+            .installation
+            .write()
+            .map_err(|_| IngressError::Unavailable)? = Installation::Joined;
         Ok(())
     }
 
     /// Return whether revocation and driver shutdown have both completed.
     pub(crate) fn shutdown_confirmed(&self) -> Result<bool, IngressError> {
-        self.session
-            .lock()
-            .map(|session| session.revoked && session.shutdown_confirmed)
+        self.installation
+            .read()
+            .map(|view| matches!(*view, Installation::Joined))
             .map_err(|_| IngressError::Unavailable)
     }
 
@@ -566,6 +650,7 @@ impl ChannelSampleIngress {
 
     fn mark_rejected_observations_stale(
         &self,
+        session: &mut SessionFence,
         store: &ChannelStateStore,
         generation: IngressGeneration,
         data: SampleEnvelope<'_>,
@@ -573,8 +658,8 @@ impl ChannelSampleIngress {
         let Some(observations) = data.observations else {
             return Ok((0, 0));
         };
-        let current = store.load_full();
-        let mut target_slots = Vec::new();
+        let current = store.load();
+        let mut target_slots = store.freshness_targets();
         let mut known_lost = 0usize;
 
         for (scope, incoming_slice) in observations.scoped() {
@@ -597,27 +682,37 @@ impl ChannelSampleIngress {
                 if meta.device_id != data.device_id
                     || meta.channel_id != self.channel_id
                     || meta.point_key.as_ref() != incoming.point_key.as_ref()
-                    || (meta.point_type == DataPointType::Telemetry)
-                        != (scope == SnapshotScope::Telemetry)
+                    || meta.fixed_scope() != scope
                 {
                     continue;
                 }
                 let Some(slot) = current.tree.get(meta.local_slot) else {
+                    // There is no predecessor to authenticate a distinct report
+                    // source against, and no value to publish as stale. A plain
+                    // observation from this installation still supersedes a poll.
+                    if incoming.origin.source_id.is_none() && incoming.origin.source_epoch.is_none()
+                    {
+                        session.collections.invalidate(meta.local_slot);
+                        known_lost += 1;
+                    }
                     continue;
                 };
                 if slot.flags.scope() != scope
-                    || slot.origin_epochs.config_option() != Some(generation.config_epoch)
-                    || slot.origin_epochs.session_option() != Some(generation.session_epoch)
-                    || slot.origin_epochs.source_option() != incoming.origin.source_epoch
+                    || slot.origin_epochs.config_epoch != Some(generation.config_epoch)
+                    || slot.origin_epochs.session_epoch != Some(generation.session_epoch)
+                    || slot.origin_epochs.source_epoch != incoming.origin.source_epoch
                     || slot.source_id() != incoming.origin.source_id.as_deref()
                 {
                     continue;
                 }
                 known_lost += 1;
-                target_slots.push(meta.local_slot);
+                session.collections.invalidate(meta.local_slot);
+                if slot.flags.freshness() != Freshness::Stale {
+                    target_slots.insert(meta.local_slot)?;
+                }
             }
         }
-        let changed = store.mark_slots_stale(&target_slots, Utc::now(), |_| true)?;
+        let changed = store.mark_slots_stale(target_slots, Utc::now())?;
         if changed != 0 {
             self.bus.notify();
         }
@@ -626,13 +721,13 @@ impl ChannelSampleIngress {
 
     fn mark_rejected_patches_stale(
         &self,
+        session: &mut SessionFence,
         store: &ChannelStateStore,
         generation: IngressGeneration,
         patches: &[PointPatch],
     ) -> Result<(), IngressError> {
-        let current = store.load_full();
-        let mut target_slots = Vec::new();
-        let mut lost_devices = Vec::new();
+        let current = store.load();
+        let mut target_slots = store.freshness_targets();
 
         for patch in patches {
             if (patch.value.is_none()
@@ -657,20 +752,20 @@ impl ChannelSampleIngress {
             let Some(slot) = current.tree.get(meta.local_slot) else {
                 continue;
             };
-            if slot.origin_epochs.config_option() != patch.origin.config_epoch
-                || slot.origin_epochs.session_option() != patch.origin.session_epoch
-                || slot.origin_epochs.source_option() != patch.origin.source_epoch
+            if slot.origin_epochs.config_epoch != patch.origin.config_epoch
+                || slot.origin_epochs.session_epoch != patch.origin.session_epoch
+                || slot.origin_epochs.source_epoch != patch.origin.source_epoch
                 || slot.source_id() != patch.origin.source_id.as_deref()
             {
                 continue;
             }
-            target_slots.push(meta.local_slot);
-            lost_devices.push(patch.device_id);
+            session.collections.invalidate(meta.local_slot);
+            if slot.flags.freshness() != Freshness::Stale {
+                target_slots.insert(meta.local_slot)?;
+            }
+            self.prom.note_report_drop(patch.device_id);
         }
-        let changed = store.mark_slots_stale(&target_slots, Utc::now(), |_| true)?;
-        for device_id in lost_devices {
-            self.prom.note_report_drop(device_id);
-        }
+        let changed = store.mark_slots_stale(target_slots, Utc::now())?;
         if changed != 0 {
             self.bus.notify();
         }
@@ -687,15 +782,14 @@ impl ChannelSampleIngress {
         let runtime = self
             .runtime()
             .inspect_err(|_| self.prom.record_report_fail())?;
-        let store = self
-            .require_state_store()
-            .inspect_err(|_| self.prom.record_report_fail())?;
         let mut session = self.session.lock().map_err(|_| {
             self.prom.record_report_fail();
             IngressError::Unavailable
         })?;
         let result = (|| {
             self.check_session_generation(&session, generation)?;
+            // A read extension can replace the store without advancing the session.
+            let store = self.require_state_store()?;
             if data.is_empty() {
                 return Err(IngressError::InvalidSample {
                     point_id: 0,
@@ -703,15 +797,15 @@ impl ChannelSampleIngress {
                 });
             }
             let result = self.admit_batches(&runtime, &store, generation, data, deadline, work);
-            if matches!(
-                &result,
-                Err(IngressError::BudgetExceeded { .. }
-                    | IngressError::TypeMismatch { .. }
-                    | IngressError::AdmissionExpired)
-            ) {
+            if result.as_ref().is_err_and(|failure| failure.invalidate) {
                 for envelope in data.iter() {
                     let device_id = envelope.device_id;
-                    match self.mark_rejected_observations_stale(&store, generation, envelope) {
+                    match self.mark_rejected_observations_stale(
+                        &mut session,
+                        &store,
+                        generation,
+                        envelope,
+                    ) {
                         Ok((known_lost, changed)) => {
                             if known_lost != 0 {
                                 self.prom.note_report_drop(device_id);
@@ -736,15 +830,19 @@ impl ChannelSampleIngress {
                 }
             }
             if result.is_ok() {
+                let version = store.load();
                 for envelope in data.iter() {
                     for group in envelope.observations()?.points {
                         for sample in group {
-                            session.collections.invalidate(sample.point_id);
+                            if let Some(local) = version.topology.local_slot_by_id(sample.point_id)
+                            {
+                                session.collections.invalidate(local);
+                            }
                         }
                     }
                 }
             }
-            result
+            result.map_err(|failure| failure.cause)
         })();
         self.prom.record_report_batch(
             data.iter().map(|envelope| envelope.device_id),
@@ -761,7 +859,7 @@ impl ChannelSampleIngress {
     ) -> Result<(), IngressError> {
         if session.revoked
             || generation.config_epoch != self.config_epoch
-            || generation.session_epoch != session.session_epoch
+            || Some(generation.session_epoch) != session.session_epoch
         {
             return Err(IngressError::ObsoleteGeneration);
         }
@@ -779,15 +877,14 @@ impl ChannelSampleIngress {
         let runtime = self
             .runtime()
             .inspect_err(|_| self.prom.record_report_fail())?;
-        let store = self
-            .require_state_store()
-            .inspect_err(|_| self.prom.record_report_fail())?;
         let mut session = self.session.lock().map_err(|_| {
             self.prom.record_report_fail();
             IngressError::Unavailable
         })?;
         let result = (|| {
             self.check_session_generation(&session, generation)?;
+            // A read extension can replace the store without advancing the session.
+            let store = self.require_state_store()?;
             if patches.is_empty() {
                 return Err(IngressError::InvalidSample {
                     point_id: 0,
@@ -799,7 +896,12 @@ impl ChannelSampleIngress {
                     Ok(prepared) => prepared,
                     Err(failure) => {
                         if failure.invalidate {
-                            self.mark_rejected_patches_stale(&store, generation, patches)?;
+                            self.mark_rejected_patches_stale(
+                                &mut session,
+                                &store,
+                                generation,
+                                patches,
+                            )?;
                         }
                         return Err(failure.cause);
                     }
@@ -820,11 +922,14 @@ impl ChannelSampleIngress {
                     | IngressError::TypeMismatch { .. }
                     | IngressError::InvalidSample { .. })
             ) {
-                self.mark_rejected_patches_stale(&store, generation, patches)?;
+                self.mark_rejected_patches_stale(&mut session, &store, generation, patches)?;
             }
             if result.is_ok() {
+                let version = store.load();
                 for patch in patches {
-                    session.collections.invalidate(patch.point_id);
+                    if let Some(local) = version.topology.local_slot_by_id(patch.point_id) {
+                        session.collections.invalidate(local);
+                    }
                 }
             }
             result
@@ -845,9 +950,9 @@ impl ChannelSampleIngress {
         data: BatchSource<'_>,
         deadline: Option<Instant>,
         work: Option<&mut IngressWork>,
-    ) -> Result<TimedIngressReceipt, IngressError> {
+    ) -> Result<TimedIngressReceipt, PreparationFailure> {
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            return Err(IngressError::AdmissionExpired);
+            return Err(IngressError::AdmissionExpired.into());
         }
         let prepared = PreparedBatches::new(
             self,
@@ -865,6 +970,7 @@ impl ChannelSampleIngress {
             #[cfg(ng_measurement)]
             None,
         )
+        .map_err(PreparationFailure::from)
     }
 
     fn commit_batches(
@@ -876,7 +982,6 @@ impl ChannelSampleIngress {
         #[cfg(ng_measurement)] observation: Option<&mut DirtyBatch>,
     ) -> Result<TimedIngressReceipt, IngressError> {
         let mut admitted_at = Instant::now();
-        let pause = self.commit_pause.get();
         #[cfg(ng_measurement)]
         let record_changes = observation.is_some();
         let updates = batches.updates;
@@ -884,12 +989,15 @@ impl ChannelSampleIngress {
             &runtime.retained_state_quota,
             updates,
             || {
-                admitted_at = Instant::now();
-                authority.admit(admitted_at)?;
-                if let Some(pause) = pause {
-                    pause.enter_once();
+                if let PublicationAuthority::Poll(context, binding) = &authority {
+                    binding.validate_installation(
+                        runtime,
+                        &store.load(),
+                        context.identity().generation,
+                    )?;
                 }
-                Ok(())
+                admitted_at = Instant::now();
+                authority.admit(admitted_at)
             },
             #[cfg(ng_measurement)]
             record_changes,
@@ -957,7 +1065,7 @@ impl SampleIngress for ChannelSampleIngress {
         }
         Ok(IngressGeneration {
             config_epoch: self.config_epoch,
-            session_epoch: session.session_epoch,
+            session_epoch: session.session_epoch.ok_or(IngressError::Inactive)?,
         })
     }
 
@@ -967,10 +1075,16 @@ impl SampleIngress for ChannelSampleIngress {
         }
         let _runtime = self.runtime.upgrade().ok_or(IngressError::Unavailable)?;
         let mut session = self.session.lock().map_err(|_| IngressError::Unavailable)?;
-        if generation.session_epoch == 0 || generation.session_epoch > session.session_epoch {
+        if Some(generation.session_epoch) > session.session_epoch {
             return Err(IngressError::ObsoleteGeneration);
         }
-        if generation.session_epoch == session.session_epoch {
+        if Some(generation.session_epoch) == session.session_epoch {
+            if !session.revoked {
+                *self
+                    .installation
+                    .write()
+                    .map_err(|_| IngressError::Unavailable)? = Installation::Offline;
+            }
             session.active = false;
             if let Some(store) = self.state_store.load().as_ref() {
                 store.connected_source.store(None);
@@ -979,8 +1093,8 @@ impl SampleIngress for ChannelSampleIngress {
         }
         if let Some(store) = self.state_store.load_full() {
             let _ = store.apply_freshness_where(Freshness::Stale, Utc::now(), |view| {
-                view.slot.origin_epochs.config_option() == Some(generation.config_epoch)
-                    && view.slot.origin_epochs.session_option() == Some(generation.session_epoch)
+                view.slot.origin_epochs.config_epoch == Some(generation.config_epoch)
+                    && view.slot.origin_epochs.session_epoch == Some(generation.session_epoch)
                     && matches!(
                         view.slot.flags.freshness(),
                         Freshness::Current | Freshness::Recovering
@@ -1041,12 +1155,6 @@ fn validate_sample(
     scope: SnapshotScope,
     generation: IngressGeneration,
 ) -> Result<(), IngressError> {
-    sample
-        .validate_time()
-        .map_err(|reason| IngressError::InvalidSample {
-            point_id: sample.point_id,
-            reason,
-        })?;
     if meta.channel_id != channel_id || meta.device_id != device_id {
         return Err(IngressError::UnregisteredPoint {
             point_id: sample.point_id,
@@ -1057,6 +1165,36 @@ fn validate_sample(
     } else {
         DataPointType::Attribute
     };
+    let reason = if sample.point_key.as_ref() != meta.point_key.as_ref() {
+        Some("point key differs from configuration")
+    } else if meta.point_type != category {
+        Some("sample envelope has the wrong point category")
+    } else if scope != meta.fixed_scope {
+        Some("sample envelope has the wrong attribute scope")
+    } else {
+        None
+    };
+    if let Some(reason) = reason {
+        return Err(IngressError::InvalidSample {
+            point_id: sample.point_id,
+            reason,
+        });
+    }
+    validate_observation(sample, meta, generation)
+}
+
+/// Dynamic checks remain mandatory for both bound polling and external reports.
+fn validate_observation(
+    sample: &PointSample,
+    meta: &PointStaticMeta,
+    generation: IngressGeneration,
+) -> Result<(), IngressError> {
+    sample
+        .validate_time()
+        .map_err(|reason| IngressError::InvalidSample {
+            point_id: sample.point_id,
+            reason,
+        })?;
     if sample.value.as_ref().is_some_and(|value| {
         !value.validate_datatype(meta.logical_data_type)
             || sample.value_type != Some(value.data_type())
@@ -1068,13 +1206,7 @@ fn validate_sample(
             point_id: sample.point_id,
         });
     }
-    let reason = if sample.point_key.as_ref() != meta.point_key.as_ref() {
-        Some("point key differs from configuration")
-    } else if meta.point_type != category {
-        Some("sample envelope has the wrong point category")
-    } else if scope != meta.fixed_scope {
-        Some("sample envelope has the wrong attribute scope")
-    } else if sample
+    let reason = if sample
         .origin
         .config_epoch
         .is_some_and(|epoch| epoch != generation.config_epoch)
@@ -1084,13 +1216,6 @@ fn validate_sample(
             .is_some_and(|epoch| epoch != generation.session_epoch)
     {
         Some("sample origin differs from host generation")
-    } else if sample
-        .source_quality
-        .raw
-        .as_ref()
-        .is_some_and(|raw| usize::from(raw.bit_len) > raw.bytes.len().saturating_mul(8))
-    {
-        Some("quality bit length exceeds its bytes")
     } else {
         None
     };
@@ -1099,6 +1224,27 @@ fn validate_sample(
             point_id: sample.point_id,
             reason,
         });
+    }
+    Ok(())
+}
+
+/// Only a checked binding and an observation from this generation may
+/// invalidate freshness when its source or clock evidence is malformed.
+fn validate_quality(sample: &PointSample) -> Result<(), PreparationFailure> {
+    let invalid = |raw: &RawQuality| usize::from(raw.bit_len) > raw.bytes.len().saturating_mul(8);
+    if sample.source_quality.raw.as_ref().is_some_and(invalid)
+        || sample
+            .time_quality
+            .as_ref()
+            .and_then(|clock| clock.raw.as_ref())
+            .is_some_and(invalid)
+    {
+        return Err(PreparationFailure::projection(
+            IngressError::InvalidSample {
+                point_id: sample.point_id,
+                reason: "quality bit length exceeds its bytes",
+            },
+        ));
     }
     Ok(())
 }

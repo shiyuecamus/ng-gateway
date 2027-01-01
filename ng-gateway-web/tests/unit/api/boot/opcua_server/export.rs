@@ -66,8 +66,8 @@ fn actual_workbook_values_dates_types_formats_and_last_alias_owners() -> TestRes
         first.point_key = "=SUM(A1:A2)".into();
         first.point_name = "温度 & <进口>".into();
         first.description = Some("first\nsecond".into());
-        first.min_value = Some(-40.25);
-        first.max_value = Some(120.5);
+        first.min_value = Some((-40.25_f64).try_into()?);
+        first.max_value = Some(120.5_f64.try_into()?);
         first.transform_scale = Some(0.01);
         first.transform_offset = Some(-3.125);
         first.transform_negate = true;
@@ -161,7 +161,14 @@ fn actual_workbook_values_dates_types_formats_and_last_alias_owners() -> TestRes
             points.get_value((1, 5)),
             Some(&Data::String("first\nsecond".into()))
         );
-        for (column, value) in [(15, -40.25), (16, 120.5), (17, 0.01), (18, -3.125)] {
+        for (column, value) in [(15, "-40.25"), (16, "120.5")] {
+            assert_eq!(
+                points.get_value((1, column)),
+                Some(&Data::String(value.into()))
+            );
+            assert_eq!(points.get_value((2, column)), Some(&Data::Empty));
+        }
+        for (column, value) in [(17, 0.01), (18, -3.125)] {
             assert_eq!(points.get_value((1, column)), Some(&Data::Float(value)));
             assert_eq!(points.get_value((2, column)), Some(&Data::Empty));
         }

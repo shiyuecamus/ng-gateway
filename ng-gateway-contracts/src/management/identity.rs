@@ -239,13 +239,13 @@ mod tests {
         }
         assert!(serde_json::from_value::<AuthTicketRequest>(json!({"endpoint":"logs"})).is_err());
         let response = serde_json::to_value(AuthTicketView {
-            protocol: "ng-gateway-boot".into(),
+            protocol: "ng-gateway-stream.v2".into(),
             ticket_protocol: "ng-ticket.fixture".into(),
             expires_in_ms: u64::MAX,
         })?;
         assert_eq!(
             response,
-            json!({"protocol":"ng-gateway-boot", "ticket_protocol":"ng-ticket.fixture", "expires_in_ms":"18446744073709551615"})
+            json!({"protocol":"ng-gateway-stream.v2", "ticket_protocol":"ng-ticket.fixture", "expires_in_ms":"18446744073709551615"})
         );
         write_roots::<AuthTicketRequest, AuthTicketView>(
             "NG_GATEWAY_IDENTITY_TICKET_SCHEMA_OUTPUT",

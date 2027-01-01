@@ -3,10 +3,12 @@
 use super::{ControlError, RegistrationOutcome, SqliteRepository};
 use chrono::{Duration, Utc};
 use ng_gateway_domain::{
+    authentication::{AuthenticatedPrincipal, ControlRegistrationSession, DispatchAuthorization},
     domain::control::{
         ControlCapacity, ControlOperation, ControlRegistration, ControlRouteProposal,
         ControlTransition, ControlVerification,
     },
+    domain::{auth::Claims, control_request::CancelControlRequest},
     lifecycle::installation::DatabaseOpen,
     settings::{RuntimeSettings, Sqlite},
 };
@@ -20,7 +22,7 @@ use ng_gateway_runtime::{
 };
 use ng_gateway_sdk::sdk;
 use ng_gateway_storage::SqliteStorage;
-use ng_gateway_test_support::sqlite::InstalledSqlite;
+use ng_gateway_test_support::sqlite::{self, InstalledSqlite};
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, Statement};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -55,16 +57,19 @@ pub(super) fn verification() -> ControlVerification {
 
 pub(super) fn request(key: &str, target: &str) -> ControlRegistration {
     ControlRegistration {
+        broker: None,
         session: None,
-        operation_id: Uuid::new_v4(),
+        operation_id: Uuid::new_v4().try_into().expect("fixture operation"),
         principal: "app:42".into(),
         scope: "http:point-write".into(),
-        idempotency_key: key.into(),
-        client_request: json!({"pointId":7,"value":{"type":"bool","value":true}}),
-        target_snapshot: json!({"pointId":7,"objectReference":"IED/CSWI1.Pos"}),
-        channel_id: 1,
-        device_id: 7,
-        authority_binding_revision: 2,
+        idempotency_key: key.parse().expect("fixture key"),
+        client_request: sqlite::intent(&json!({"pointId":7,"value":{"type":"bool","value":true}})),
+        target_snapshot: sqlite::resolution(1, 7, "IED/CSWI1.Pos"),
+        channel_id: 1i32.try_into().expect("valid fixture channel_id"),
+        device_id: 7i32.try_into().expect("valid fixture device_id"),
+        authority_binding_revision: 2u64
+            .try_into()
+            .expect("valid fixture authority_binding_revision"),
         binding: ControlBinding {
             authority_id: authority_id(),
             footprints: vec![ControlFootprint::Object {
@@ -74,7 +79,9 @@ pub(super) fn request(key: &str, target: &str) -> ControlRegistration {
             requires_termination: true,
             requires_release: false,
         },
-        configuration_revision: 1,
+        configuration_revision: 1u64
+            .try_into()
+            .expect("valid fixture configuration_revision"),
         deadline: Utc::now() + Duration::minutes(5),
     }
 }
@@ -175,15 +182,21 @@ pub(super) async fn database() -> Result<DatabaseFixture, Box<dyn Error>> {
         )
         .await?;
     authorities
-        .verify(authority_id(), 1, verification(), &limits(), &receiving)
+        .verify(
+            authority_id(),
+            1_i64.try_into()?,
+            verification(),
+            &limits(),
+            &receiving,
+        )
         .await?;
     for (channel_id, device_id) in [(1, 7), (2, 8)] {
         authorities
             .propose_route(
                 ControlRouteProposal {
                     authority_id: authority_id(),
-                    channel_id,
-                    device_id,
+                    channel_id: channel_id.try_into()?,
+                    device_id: device_id.try_into()?,
                     expected_revision: None,
                     route_snapshot: json!({"verifiedAccessPoint":channel_id}),
                 },
@@ -194,7 +207,13 @@ pub(super) async fn database() -> Result<DatabaseFixture, Box<dyn Error>> {
             )
             .await?;
         authorities
-            .verify_route(device_id, 1, verification(), &limits(), &receiving)
+            .verify_route(
+                device_id.try_into()?,
+                1_i64.try_into()?,
+                verification(),
+                &limits(),
+                &receiving,
+            )
             .await?;
     }
     Ok(DatabaseFixture {
@@ -208,7 +227,10 @@ pub(super) async fn database() -> Result<DatabaseFixture, Box<dyn Error>> {
 
 pub(super) fn operation(outcome: RegistrationOutcome) -> BackingOwner<ControlOperation, ByteLease> {
     match outcome {
-        RegistrationOutcome::Created(value) | RegistrationOutcome::Existing(value) => value,
+        RegistrationOutcome::Created {
+            operation: value, ..
+        }
+        | RegistrationOutcome::Existing(value) => value,
     }
 }
 
@@ -247,4 +269,77 @@ pub(super) async fn number(
         .await?
         .ok_or("missing scalar row")?
         .try_get("", column)?)
+}
+
+/// Independently observe the revision before testing the control writer's checks.
+pub(super) async fn observed_policy_revision(db: &DatabaseConnection) -> Result<i64, DbErr> {
+    db.query_one_raw(Statement::from_string(
+        DatabaseBackend::Sqlite,
+        "SELECT revision FROM auth_policy_state WHERE id=1",
+    ))
+    .await?
+    .ok_or_else(|| DbErr::RecordNotFound("control fixture policy revision".into()))?
+    .try_get("", "revision")
+}
+
+pub(super) async fn operator(
+    db: &DatabaseConnection,
+) -> Result<(AuthenticatedPrincipal, DispatchAuthorization), Box<dyn Error>> {
+    execute(db,"INSERT INTO user(id,username,password,nickname,status) VALUES(42,'cancel-operator','unused','Operator',0)").await?;
+    execute(
+        db,
+        "UPDATE auth_user_state SET bootstrap_required=0 WHERE user_id=42",
+    )
+    .await?;
+    let now = Utc::now().timestamp();
+    let expires = now + 3600;
+    let session = Uuid::new_v4();
+    db.execute_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,"INSERT INTO auth_session(session_id,request_id,user_id,credential_generation,created_at,expires_at) VALUES(?,?,42,1,?,?)",[session.to_string().into(),Uuid::new_v4().to_string().into(),now.into(),expires.into()])).await?;
+    let principal = AuthenticatedPrincipal {
+        user_id: 42,
+        credential_generation: 1,
+        bootstrap_required: false,
+        claims: Claims {
+            jti: session.to_string(),
+            sub: "42".into(),
+            iss: "fixture".into(),
+            aud: None,
+            exp: expires,
+            nbf: now,
+            iat: now,
+            user_id: "42".into(),
+            username: "cancel-operator".into(),
+            access_token_expire: expires,
+        },
+    };
+    Ok((
+        principal,
+        DispatchAuthorization {
+            user_id: 42,
+            credential_generation: 1,
+            policy_revision: observed_policy_revision(db).await?,
+        },
+    ))
+}
+pub(super) fn human_request(
+    principal: &AuthenticatedPrincipal,
+    key: &str,
+) -> Result<ControlRegistration, Box<dyn Error>> {
+    let mut registration = request(key, key);
+    registration.principal = "user:42".into();
+    registration.scope = "control".into();
+    registration.session = Some(ControlRegistrationSession::try_from(principal)?);
+    registration.binding.footprints = vec![ControlFootprint::Object {
+        space: "iec61850.mms.control".into(),
+        key: key.into(),
+    }];
+    registration.binding.requires_termination = false;
+    Ok(registration)
+}
+pub(super) fn cancellation(operation: &ControlOperation, key: &str) -> CancelControlRequest {
+    CancelControlRequest {
+        idempotency_key: key.parse().expect("fixture key"),
+        expected_fingerprint: operation.fingerprint,
+        reason: "Operator stopped this reviewed control before Operate".into(),
+    }
 }

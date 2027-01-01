@@ -156,11 +156,11 @@ async fn exact_budget_replacement_cascade_and_publication_transfer() -> Result<(
     assert_eq!(published.used, replaced.used);
     assert_eq!(published.published, published.used);
     assert_eq!(
-        super::Allocation::try_from(&published)?.unused(Activity::Onboarding, 8192),
+        Allocation::try_from(&published)?.unused(Activity::Onboarding, 8192),
         1024
     );
     assert_eq!(
-        super::Allocation::try_from(&published)?.unused(Activity::Editing, 8192),
+        Allocation::try_from(&published)?.unused(Activity::Editing, 8192),
         1024
     );
     tx.execute_unprepared("ROLLBACK TO seal; RELEASE seal")

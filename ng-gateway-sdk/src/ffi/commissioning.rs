@@ -22,6 +22,7 @@ use crate::{
     admission::{ByteBudget, ByteLease},
     allocation::Shared,
     error::DriverError,
+    revocation::Authority,
     southward::{
         commissioning::{Command, Context, Features, Session, Setup},
         DriverFactory,
@@ -353,7 +354,7 @@ pub unsafe extern "C" fn start(
                     Ok(read) => read,
                     Err(status) => return status,
                 };
-            Some(Arc::new(read) as Arc<dyn crate::revocation::Authority>)
+            Some(Arc::new(read) as Arc<dyn Authority>)
         };
         let generation = request.operation.key.generation;
         // SAFETY: The input objects remain borrowed through this verified synchronous call.

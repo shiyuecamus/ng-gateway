@@ -12,6 +12,7 @@ use dnp3::{
     master::{HeaderInfo, ReadContext, ReadHandler, ReadType, TaskError},
 };
 use ng_gateway_models::{
+    generation::{ConfigEpoch, SessionEpoch},
     sample::{PointSample, QualityValidity},
     value::{binary::BinaryValue, data_type::DataType, NGValue},
 };
@@ -55,8 +56,8 @@ struct Ingress {
 impl SampleIngress for Ingress {
     fn generation(&self) -> Result<IngressGeneration, IngressError> {
         Ok(IngressGeneration {
-            config_epoch: 1,
-            session_epoch: 1,
+            config_epoch: ConfigEpoch::initial(),
+            session_epoch: SessionEpoch::initial(),
         })
     }
     fn retire_generation(&self, _: IngressGeneration) -> Result<(), IngressError> {
@@ -202,7 +203,7 @@ impl Fixture {
                     transform: Transform::default(),
                     group,
                     index: 0,
-                    control_mode: None,
+                    command: None,
                 }) as Arc<dyn RuntimePoint>
             })
             .collect::<Vec<_>>();

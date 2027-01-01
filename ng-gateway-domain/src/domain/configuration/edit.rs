@@ -1,20 +1,19 @@
 //! Authenticated edits from management forms and whole workbooks.
 //! A review binds the versions actually read by the editor to the projected result.
 
-use super::{ConfigurationChange, ConfigurationRevision};
+use super::{ConfigurationChange, InstalledProjection};
 use crate::{
     authentication::Permission,
     domain::commissioning::{
         invalid,
-        publication::{
-            Confirmation, DependencyDigest, IntentDigest, PreviewId, ReviewBinding, ReviewDigest,
-        },
-        Authority, DraftVersion,
+        publication::{Confirmation, PreviewId, ReviewBinding, ReviewDigest},
+        DraftVersion,
     },
     enums::common::{EntityType, Operation as Access},
     error::NGResult,
+    ports::configuration_write::Approved,
 };
-use ng_gateway_runtime::admission::ByteLease;
+use ng_gateway_models::identity::ConfigurationRevision;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::{NonNilUuid, Uuid};
@@ -202,20 +201,6 @@ impl From<&ConfigurationChange> for Operation {
     }
 }
 
-/// A confirmed proposal retains its already decoded command until the actual writer retires.
-pub struct Approved {
-    /// Aggregate resident and archived engineering bytes.
-    pub max_source_bytes: usize,
-    pub authority: Authority,
-    pub review: Review,
-    pub confirmation: Confirmation,
-    pub edit_digest: EditDigest,
-    pub intent_digest: IntentDigest,
-    pub dependencies: DependencyDigest,
-    pub basis: Basis,
-    pub storage: ByteLease,
-}
-
 impl Review {
     /// Reject a stale or mis-scoped choice before reserving the topology. Checked again in SQL.
     pub fn check(&self, approval: &Confirmation, now_ms: i64) -> NGResult<()> {
@@ -235,7 +220,7 @@ impl Review {
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 pub struct RuntimeBinding {
     pub driver_digest: [u8; 32],
-    pub generation: Option<(u64, u64, u64)>,
+    pub generation: Option<InstalledProjection>,
     pub extend_reads: bool,
 }
 
@@ -247,48 +232,10 @@ pub struct Intent {
     pub change: ConfigurationChange,
 }
 
-/// Verified content retrieved under the original account. The credit survives queueing.
-pub struct Pending {
-    /// Host installation ceiling, captured from local settings.
-    pub max_source_bytes: usize,
-    pub intent: Intent,
-    pub review: Review,
-    pub digest: EditDigest,
-    pub dependencies: DependencyDigest,
-    pub storage: ByteLease,
-}
-
 /// The only configuration-change command that may enter the publication queue.
 #[derive(Serialize)]
 pub struct Submission {
     pub change: ConfigurationChange,
     #[serde(skip)]
     pub approval: Box<Approved>,
-}
-
-impl Pending {
-    /// Build a single-use write after the original change and preview are matched.
-    pub fn approve(
-        self,
-        authority: Authority,
-        confirmation: Confirmation,
-        intent_digest: IntentDigest,
-        now_ms: i64,
-    ) -> NGResult<Submission> {
-        self.review.check(&confirmation, now_ms)?;
-        Ok(Submission {
-            change: self.intent.change,
-            approval: Box::new(Approved {
-                max_source_bytes: self.max_source_bytes,
-                authority,
-                confirmation,
-                intent_digest,
-                basis: self.intent.basis,
-                review: self.review,
-                edit_digest: self.digest,
-                storage: self.storage,
-                dependencies: self.dependencies,
-            }),
-        })
-    }
 }

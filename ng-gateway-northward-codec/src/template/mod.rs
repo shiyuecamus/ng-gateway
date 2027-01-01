@@ -7,20 +7,18 @@ use compiled::CompiledRoutingTemplate;
 use ng_gateway_sdk::error::NorthwardError;
 use thiserror::Error;
 
-/// Stream routing accepts literals and stable identity substitutions only.
-/// Time-dependent helpers/fields would move successive states to different logs.
-pub fn validate_stream_routing_template(template: &str) -> Result<(), String> {
-    CompiledRoutingTemplate::compile(template)
-        .map(|_| ())
-        .map_err(|error| error.to_string())
-}
-
 /// Failure before or during exact bounded routing output allocation.
 #[derive(Debug, Error)]
 pub enum RoutingError {
     /// Configuration does not use the stable identity-only grammar.
     #[error("{0}")]
     InvalidTemplate(String),
+    /// Required fields are never replaced by an empty template expansion.
+    #[error("routing field {0} is missing from its frozen source")]
+    Missing(&'static str),
+    /// An explicitly empty identity cannot form a stream destination.
+    #[error("routing field {0} is empty")]
+    Empty(&'static str),
     /// UTF-8 output exceeds the caller's message or protocol ceiling.
     #[error("rendered stream route exceeds {limit} bytes")]
     Limit { limit: usize },
@@ -34,6 +32,11 @@ impl From<RoutingError> for NorthwardError {
     fn from(error: RoutingError) -> Self {
         match error {
             RoutingError::InvalidTemplate(message) => Self::ConfigurationError { message },
+            error @ (RoutingError::Missing(_) | RoutingError::Empty(_)) => {
+                Self::InvalidMessageFormat {
+                    reason: error.to_string(),
+                }
+            }
             RoutingError::Allocation => Self::out_of_memory(),
             error => Self::SerializationError {
                 reason: error.to_string(),
@@ -50,7 +53,7 @@ impl RenderContext<'_> {
         template: &str,
         limit: usize,
     ) -> Result<String, RoutingError> {
-        let compiled = CompiledRoutingTemplate::compile(template)?;
+        let compiled = CompiledRoutingTemplate::compile(template, self.event_kind)?;
         compiled
             .render_bounded(self, limit)
             .map(|cow| cow.into_owned())

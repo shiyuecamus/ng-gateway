@@ -2,7 +2,7 @@
 
 use super::{NamedTypes, Shape};
 use crate::{
-    association::{budget, Link},
+    association::{budget, Link, Purpose},
     config::{config_error, Limits, MmsConfig},
 };
 use acse::{
@@ -198,7 +198,7 @@ async fn association(supported: bool) -> AnyhowResult<(Link, TcpStream, MmsConfi
         async {
             link.establish(
                 &config,
-                crate::association::Purpose::Acquisition(CollectionType::Collection),
+                Purpose::Acquisition(CollectionType::Collection),
                 deadline,
                 &CancellationToken::new(),
             )

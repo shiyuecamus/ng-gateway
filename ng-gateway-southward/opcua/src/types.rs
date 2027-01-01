@@ -1,6 +1,11 @@
 use super::node_ref::OpcUaNodeRef;
-use ng_gateway_models::value::data_type::DataType;
+use ng_gateway_models::{
+    control::method::ActionTarget,
+    sample::FeedbackBasis,
+    value::{data_type::DataType, range::NumericBound},
+};
 use ng_gateway_sdk::{
+    engineering::AssetDigest,
     error::{DriverError, DriverResult},
     southward::{
         model::ConnectionPolicy,
@@ -17,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_repr::{Deserialize_repr, Serialize_repr};
 use std::{collections::HashMap, num::NonZeroUsize, sync::Arc};
+use url::Url;
 
 /// OPC UA channel
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,7 +54,7 @@ pub struct OpcUaChannelConfig {
     /// Bind discovery and activation to the selected server application URI.
     pub server_uri: Option<String>,
     /// Optional exact local application certificate accepted in the operator's review.
-    pub client_certificate_sha256: Option<ng_gateway_sdk::engineering::AssetDigest>,
+    pub client_certificate_sha256: Option<AssetDigest>,
     /// Authentication configuration
     pub auth: Authentication,
     /// Security policy
@@ -111,7 +117,7 @@ impl OpcUaChannelConfig {
         if self.application_name.is_empty()
             || self.application_name.len() > 256
             || self.application_uri.len() > 2048
-            || url::Url::parse(&self.application_uri).is_err()
+            || Url::parse(&self.application_uri).is_err()
             || self.application_uri.chars().any(char::is_control)
         {
             return Err(DriverError::ConfigurationError(
@@ -123,7 +129,7 @@ impl OpcUaChannelConfig {
                 "an unsecured OPC UA connection cannot bind a client certificate".into(),
             ));
         }
-        let valid_url = url::Url::parse(&self.url).is_ok_and(|url| {
+        let valid_url = Url::parse(&self.url).is_ok_and(|url| {
             url.scheme() == "opc.tcp"
                 && url.host().is_some()
                 && url.username().is_empty()
@@ -151,7 +157,7 @@ impl OpcUaChannelConfig {
             return Err(DriverError::ConfigurationError("local user identity requires SignAndEncrypt, one pinned server certificate and an explicit server URI".into()));
         }
         if self.server_uri.as_ref().is_some_and(|v| {
-            v.len() > 2048 || v.chars().any(char::is_control) || url::Url::parse(v).is_err()
+            v.len() > 2048 || v.chars().any(char::is_control) || Url::parse(v).is_err()
         }) {
             return Err(DriverError::ConfigurationError(
                 "invalid server application URI".into(),
@@ -324,14 +330,18 @@ pub struct OpcUaPoint {
     pub data_type: DataType,
     pub access_mode: AccessMode,
     pub unit: Option<String>,
-    pub min_value: Option<f64>,
-    pub max_value: Option<f64>,
+    pub min_value: Option<NumericBound>,
+    pub max_value: Option<NumericBound>,
     #[serde(default)]
     pub transform: Transform,
     pub node_id: OpcUaNodeRef,
 }
 
 impl RuntimePoint for OpcUaPoint {
+    fn feedback_basis(&self) -> Option<FeedbackBasis> {
+        self.readable().then_some(FeedbackBasis::SourceGood)
+    }
+
     fn retained_backing_bytes(&self) -> Option<usize> {
         self.name
             .capacity()
@@ -372,11 +382,11 @@ impl RuntimePoint for OpcUaPoint {
         self.unit.as_deref()
     }
 
-    fn min_value(&self) -> Option<f64> {
+    fn min_value(&self) -> Option<NumericBound> {
         self.min_value
     }
 
-    fn max_value(&self) -> Option<f64> {
+    fn max_value(&self) -> Option<NumericBound> {
         self.max_value
     }
 
@@ -394,8 +404,8 @@ pub struct OpcUaParameter {
     pub data_type: DataType,
     pub required: bool,
     pub default_value: Option<Value>,
-    pub max_value: Option<f64>,
-    pub min_value: Option<f64>,
+    pub max_value: Option<NumericBound>,
+    pub min_value: Option<NumericBound>,
     #[serde(default)]
     pub transform: Transform,
     pub node_id: OpcUaNodeRef,
@@ -422,11 +432,11 @@ impl RuntimeParameter for OpcUaParameter {
         self.default_value.as_ref()
     }
 
-    fn max_value(&self) -> Option<f64> {
+    fn max_value(&self) -> Option<NumericBound> {
         self.max_value
     }
 
-    fn min_value(&self) -> Option<f64> {
+    fn min_value(&self) -> Option<NumericBound> {
         self.min_value
     }
 
@@ -444,11 +454,11 @@ pub struct OpcUaAction {
     pub command: String,
     pub input_parameters: Vec<Arc<dyn RuntimeParameter>>,
     /// Native object-bound operation, independent of parameter targets.
-    pub target: ng_gateway_models::control::method::ActionTarget,
+    pub target: ActionTarget,
 }
 
 impl RuntimeAction for OpcUaAction {
-    fn target(&self) -> &ng_gateway_models::control::method::ActionTarget {
+    fn target(&self) -> &ActionTarget {
         &self.target
     }
 

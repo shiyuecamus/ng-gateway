@@ -1,7 +1,7 @@
 //! Actual persistent authentication and installed runtime exercise observation fences.
 use super::*;
 #[cfg(target_os = "macos")]
-use crate::{allocation_observation::Attribution, capability::cold_allocation_tests};
+use crate::capability::cold_allocation_tests::Window;
 use crate::{
     auth::tests::Fixture as TestsFixture,
     capability::{native_response::retained_authority_bytes, CapabilityOwner},
@@ -25,8 +25,11 @@ use ng_gateway_domain::{
         RolePermission,
     },
     domain::{
-        app::AppActivation, auth::LoginAttempt, capability::CapabilityTarget,
-        configuration::ConfigurationRevision, native_artifact::NorthwardProbeInfo, role::NewRole,
+        app::AppActivation,
+        auth::LoginAttempt,
+        capability::{CapabilityInstallation, CapabilityTarget},
+        native_artifact::NorthwardProbeInfo,
+        role::NewRole,
         user::NewUser,
     },
     enums::{common::Status, role::RoleType},
@@ -34,7 +37,10 @@ use ng_gateway_domain::{
     ports::capability::{Capabilities, CapabilityInvocation, Observation, ObservationResponse},
     settings::{CapabilitySettings, ExtensionStoreSettings, Northward},
 };
-use ng_gateway_models::artifact_platform::{BinaryArch, BinaryOsType};
+use ng_gateway_models::{
+    artifact_platform::{BinaryArch, BinaryOsType},
+    identity::ConfigurationRevision,
+};
 use ng_gateway_runtime::{
     admission::{blocking::BlockingWork, ByteBudget},
     allocation::Shared as AllocationShared,
@@ -57,8 +63,6 @@ use sea_orm::{
     ConnectionTrait, DatabaseBackend as SeaOrmDatabaseBackend, Statement as SeaOrmStatement,
 };
 use serde_json::Value;
-#[cfg(target_os = "macos")]
-use std::{alloc::Layout, env};
 use std::{
     error::Error as StdError,
     io::ErrorKind as StdErrorKind,
@@ -108,58 +112,43 @@ struct Harness {
 async fn actual_owner_first_admission_and_sdk_response_cold64_trace(
 ) -> Result<(), Box<dyn StdError>> {
     let fixture = Harness::new().await?;
-    let budget = fixture.owner.observed_allocation_budget().clone();
-    let fail = env::var("NG_COLD64_NULL_ORDINAL")
-        .ok()
-        .map(|value| value.parse::<usize>())
-        .transpose()?
-        .unwrap_or(0);
-    let window = cold_allocation_tests::begin_host(&budget, fail);
-    let invocation = Attribution::during("Host.admission", fixture.invocation()).await;
-    let admission = cold_allocation_tests::end_host(window, "admission");
+    let available = fixture.owner.admission_state().0;
+    let window = Window::host(&fixture.owner);
+    let invocation = fixture.invocation().await;
+    window.verify();
     let invocation = invocation?;
-    let window = cold_allocation_tests::begin_host(&budget, fail);
-    let response = Attribution::during(
-        "Host.execution",
-        invocation.execute(Bytes::from_static(b"null")),
-    )
-    .await;
-    let execution = cold_allocation_tests::end_host(window, "execution");
-    let response = response?;
-    eprintln!("ACTUAL_HOST_FIRST_CAPABILITY_COLD64 admission={admission} execution={execution}");
+    let window = Window::host(&fixture.owner);
+    let response = invocation.execute(Bytes::from_static(b"null")).await;
+    window.verify();
+    let response = Bytes::from(response?);
+    assert!(!response.is_empty());
+    assert_eq!(fixture.owner.admission_state().0 + 1, available);
     drop(response);
+    assert_eq!(fixture.owner.admission_state().0, available);
     fixture.close().await?;
     Ok(())
 }
 
-/// Read the actual policy revision and report ORM allocation observations separately.
+/// Read the policy revision while observing query construction and polling independently.
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn actual_policy_query_returns_revision_and_reports_allocation_phases(
 ) -> Result<(), Box<dyn StdError>> {
     let fixture = Harness::new().await?;
-    let budget = fixture.owner.observed_allocation_budget().clone();
     let statement = SeaOrmStatement::from_string(
         SeaOrmDatabaseBackend::Sqlite,
         "SELECT revision FROM auth_policy_state WHERE id=1",
     );
-    let window = cold_allocation_tests::begin_query_factory(&budget);
-    let query = {
-        let _phase = Attribution::enter("DB.query-one.factory");
-        ConnectionTrait::query_one_raw(&fixture.authentication.reader, statement)
-    };
-    let layout = Layout::for_value(&query);
-    let allocations = cold_allocation_tests::end_query_factory(window, layout);
-    let window = cold_allocation_tests::begin_host(&budget, 0);
-    let row = Attribution::during("DB.query-one.poll", query).await;
-    let polled = cold_allocation_tests::end_host(window, "query-poll");
+    let window = Window::query(&fixture.owner);
+    let query = ConnectionTrait::query_one_raw(&fixture.authentication.reader, statement);
+    window.verify();
+    let window = Window::host(&fixture.owner);
+    let row = query.await;
+    window.verify();
     let row = row?.ok_or("actual policy revision row absent")?;
     let revision: i64 = row.try_get("", "revision")?;
     assert!(revision >= 0);
     fixture.close().await?;
-    eprintln!(
-        "ACTUAL_POLICY_QUERY_FACTORY_ALLOCATIONS={allocations} POLL_COLD64={polled} diagnostic_only=true"
-    );
     Ok(())
 }
 
@@ -169,17 +158,13 @@ async fn actual_policy_query_returns_revision_and_reports_allocation_phases(
 async fn actual_policy_sqlite_pool_keeps_revision_through_executor_and_connection_return(
 ) -> Result<(), Box<dyn StdError>> {
     let fixture = Harness::new().await?;
-    let budget = fixture.owner.observed_allocation_budget().clone();
     let pool = fixture.authentication.reader.get_sqlite_connection_pool();
-    let window = cold_allocation_tests::begin_host(&budget, 0);
-    let acquiring = {
-        let _phase = Attribution::enter("SQLx.acquire.factory");
-        pool.acquire()
-    };
-    let acquire_factory = cold_allocation_tests::end_host(window, "acquire-factory");
-    let window = cold_allocation_tests::begin_host(&budget, 0);
-    let connection = Attribution::during("SQLx.acquire.poll", acquiring).await;
-    let acquire_poll = cold_allocation_tests::end_host(window, "acquire-poll");
+    let window = Window::host(&fixture.owner);
+    let acquiring = pool.acquire();
+    window.verify();
+    let window = Window::host(&fixture.owner);
+    let connection = acquiring.await;
+    window.verify();
     let mut connection = connection?;
 
     // Empty native arguments have the same prepared-statement semantics as the
@@ -188,16 +173,12 @@ async fn actual_policy_sqlite_pool_keeps_revision_through_executor_and_connectio
         sqlx::AssertSqlSafe("SELECT revision FROM auth_policy_state WHERE id=1".to_owned()),
         SqliteArguments::default(),
     );
-    let window = cold_allocation_tests::begin_query_factory(&budget);
-    let fetch = {
-        let _phase = Attribution::enter("SQLx.fetch-one.factory");
-        Executor::fetch_one(&mut *connection, query)
-    };
-    let layout = Layout::for_value(&fetch);
-    let fetch_match = cold_allocation_tests::end_query_factory(window, layout);
-    let window = cold_allocation_tests::begin_host(&budget, 0);
-    let row = Attribution::during("SQLx.fetch-one.poll", fetch).await;
-    let fetch_poll = cold_allocation_tests::end_host(window, "fetch-one-poll");
+    let window = Window::query(&fixture.owner);
+    let fetch = Executor::fetch_one(&mut *connection, query);
+    window.verify();
+    let window = Window::host(&fixture.owner);
+    let row = fetch.await;
+    window.verify();
     let row = row?;
     let first_revision: i64 = Row::try_get(&row, "revision")?;
     assert!(first_revision >= 0);
@@ -207,41 +188,30 @@ async fn actual_policy_sqlite_pool_keeps_revision_through_executor_and_connectio
         sqlx::AssertSqlSafe("SELECT revision FROM auth_policy_state WHERE id=1".to_owned()),
         SqliteArguments::default(),
     );
-    let window = cold_allocation_tests::begin_query_factory(&budget);
-    let fetch = {
-        let _phase = Attribution::enter("SQLx.fetch-optional.factory");
-        Executor::fetch_optional(&mut *connection, query)
-    };
-    let layout = Layout::for_value(&fetch);
-    let optional_match = cold_allocation_tests::end_query_factory(window, layout);
-    let window = cold_allocation_tests::begin_host(&budget, 0);
-    let row = Attribution::during("SQLx.fetch-optional.poll", fetch).await;
-    let optional_poll = cold_allocation_tests::end_host(window, "fetch-optional-poll");
+    let window = Window::query(&fixture.owner);
+    let fetch = Executor::fetch_optional(&mut *connection, query);
+    window.verify();
+    let window = Window::host(&fixture.owner);
+    let row = fetch.await;
+    window.verify();
     let row = row?.ok_or("actual SQLite policy revision row absent")?;
     let optional_revision: i64 = Row::try_get(&row, "revision")?;
     assert_eq!(optional_revision, first_revision);
     drop(row);
 
-    let window = cold_allocation_tests::begin_host(&budget, 0);
-    let returning = {
-        let _phase = Attribution::enter("SQLx.return.factory");
-        connection.return_to_pool()
-    };
-    let return_factory = cold_allocation_tests::end_host(window, "return-factory");
-    let window = cold_allocation_tests::begin_host(&budget, 0);
-    Attribution::during("SQLx.return.poll", returning).await;
-    let return_poll = cold_allocation_tests::end_host(window, "return-poll");
+    let window = Window::host(&fixture.owner);
+    let returning = connection.return_to_pool();
+    window.verify();
+    let window = Window::host(&fixture.owner);
+    returning.await;
+    window.verify();
     drop(connection);
     let connection = pool.acquire().await?;
-    let window = cold_allocation_tests::begin_host(&budget, 0);
-    {
-        let _phase = Attribution::enter("SQLx.connection.drop");
-        drop(connection);
-    }
-    let connection_drop = cold_allocation_tests::end_host(window, "connection-drop");
+    let window = Window::host(&fixture.owner);
+    drop(connection);
+    window.verify();
 
     fixture.close().await?;
-    eprintln!("ACTUAL_SQLITE_PUBLIC_PHASES acquire_factory64={acquire_factory} acquire_poll64={acquire_poll} fetch_one_factory={fetch_match} fetch_one_poll64={fetch_poll} fetch_optional_factory={optional_match} fetch_optional_poll64={optional_poll} return_factory64={return_factory} return_poll64={return_poll} connection_drop64={connection_drop} diagnostic_only=true");
     Ok(())
 }
 
@@ -641,9 +611,11 @@ impl Harness {
     async fn invocation(&self) -> NGResult<Box<dyn CapabilityInvocation>> {
         self.owner
             .admit(
-                CapabilityTarget::Channel(1),
+                CapabilityInstallation::Channel(
+                    1.try_into()?,
+                    "1".parse::<ConfigurationRevision>()?,
+                ),
                 ID.into(),
-                "1".parse::<ConfigurationRevision>()?,
                 Observation {
                     principal: self.principal.clone(),
                     received_at: StdTimeInstant::now(),
@@ -671,7 +643,7 @@ async fn registry_revision_and_response_lifetime_use_actual_host_admission(
     let inventory = fixture
         .owner
         .inventory(
-            CapabilityTarget::Channel(1),
+            CapabilityTarget::Channel(1.try_into()?),
             Observation {
                 principal: fixture.principal.clone(),
                 received_at: StdTimeInstant::now(),
@@ -690,9 +662,8 @@ async fn registry_revision_and_response_lifetime_use_actual_host_admission(
         fixture
             .owner
             .admit(
-                CapabilityTarget::Channel(1),
+                CapabilityInstallation::Channel(1.try_into()?, "1".parse()?),
                 "arbitrary-read".into(),
-                "1".parse()?,
                 Observation {
                     principal: fixture.principal.clone(),
                     received_at: StdTimeInstant::now()
@@ -705,9 +676,8 @@ async fn registry_revision_and_response_lifetime_use_actual_host_admission(
         fixture
             .owner
             .admit(
-                CapabilityTarget::Channel(1),
+                CapabilityInstallation::Channel(1.try_into()?, "2".parse()?),
                 ID.into(),
-                "2".parse()?,
                 Observation {
                     principal: fixture.principal.clone(),
                     received_at: StdTimeInstant::now()
@@ -769,9 +739,8 @@ async fn runtime_replacement_and_unready_owner_cannot_receive_old_admitted_work(
         fixture
             .owner
             .admit(
-                CapabilityTarget::Channel(1),
+                CapabilityInstallation::Channel(1.try_into()?, "3".parse()?),
                 ID.into(),
-                "3".parse()?,
                 Observation {
                     principal: fixture.principal.clone(),
                     received_at: StdTimeInstant::now()
@@ -901,9 +870,8 @@ async fn captured_binding_fences_same_revision_runtime_replacement_and_total_dea
     let binding = fixture
         .owner
         .bind(
-            CapabilityTarget::Channel(1),
+            CapabilityInstallation::Channel(1.try_into()?, "1".parse()?),
             vec![ID.into()],
-            "1".parse()?,
             fixture.principal.clone(),
             deadline,
             cancelled.clone(),
@@ -931,9 +899,8 @@ async fn captured_binding_fences_same_revision_runtime_replacement_and_total_dea
     let binding = fixture
         .owner
         .bind(
-            CapabilityTarget::Channel(1),
+            CapabilityInstallation::Channel(1.try_into()?, "1".parse()?),
             vec![ID.into()],
-            "1".parse()?,
             fixture.principal.clone(),
             deadline,
             cancelled,
@@ -964,9 +931,8 @@ async fn captured_binding_cancellation_cancels_native_work_and_keeps_host_shutdo
     let binding = fixture
         .owner
         .bind(
-            CapabilityTarget::Channel(1),
+            CapabilityInstallation::Channel(1.try_into()?, "1".parse()?),
             vec![ID.into()],
-            "1".parse()?,
             fixture.principal.clone(),
             StdTimeInstant::now() + Duration::from_secs(2),
             cancelled.clone(),
@@ -1003,7 +969,7 @@ async fn original_ingress_cannot_renew_inventory_or_operation_deadlines(
         fixture
             .owner
             .inventory(
-                CapabilityTarget::Channel(1),
+                CapabilityTarget::Channel(1.try_into()?),
                 Observation {
                     principal: fixture.principal.clone(),
                     received_at: old,
@@ -1016,9 +982,8 @@ async fn original_ingress_cannot_renew_inventory_or_operation_deadlines(
         fixture
             .owner
             .admit(
-                CapabilityTarget::Channel(1),
+                CapabilityInstallation::Channel(1.try_into()?, "1".parse()?),
                 ID.into(),
-                "1".parse()?,
                 Observation {
                     principal: fixture.principal.clone(),
                     received_at: old
@@ -1235,7 +1200,7 @@ async fn northward_registered_observation_shares_host_admission_without_channel_
     let inventory = fixture
         .owner
         .inventory(
-            CapabilityTarget::App(1),
+            CapabilityTarget::App(1.try_into()?),
             Observation {
                 principal: fixture.principal.clone(),
                 received_at: StdTimeInstant::now(),
@@ -1249,9 +1214,8 @@ async fn northward_registered_observation_shares_host_admission_without_channel_
         fixture
             .owner
             .admit(
-                CapabilityTarget::Channel(1),
+                CapabilityInstallation::Channel(1.try_into()?, "1".parse()?),
                 APP_ID.into(),
-                "1".parse()?,
                 Observation {
                     principal: fixture.principal.clone(),
                     received_at: StdTimeInstant::now(),
@@ -1263,9 +1227,8 @@ async fn northward_registered_observation_shares_host_admission_without_channel_
     let observation = fixture
         .owner
         .admit(
-            CapabilityTarget::App(1),
+            CapabilityInstallation::App(1.try_into()?, "1".parse()?),
             APP_ID.into(),
-            "1".parse()?,
             Observation {
                 principal: fixture.principal.clone(),
                 received_at: StdTimeInstant::now(),
@@ -1301,9 +1264,8 @@ async fn northward_same_revision_replacement_fences_the_exact_admitted_actor(
     let operation = fixture
         .owner
         .admit(
-            CapabilityTarget::App(1),
+            CapabilityInstallation::App(1.try_into()?, "1".parse()?),
             APP_ID.into(),
-            "1".parse()?,
             Observation {
                 principal: fixture.principal.clone(),
                 received_at: StdTimeInstant::now(),
@@ -1400,9 +1362,8 @@ async fn app_replacement_after_native_completion_fences_the_retained_publication
     let operation = fixture
         .owner
         .admit(
-            CapabilityTarget::App(1),
+            CapabilityInstallation::App(1.try_into()?, "1".parse()?),
             APP_ID.into(),
-            "1".parse()?,
             Observation {
                 principal: fixture.principal.clone(),
                 received_at: StdTimeInstant::now(),
@@ -1734,9 +1695,8 @@ async fn local_preview_preserves_exact_resource_and_scope_alternatives(
         let admitted = fixture
             .owner
             .admit(
-                CapabilityTarget::App(1),
+                CapabilityInstallation::App(1.try_into()?, "1".parse()?),
                 identifier.into(),
-                "1".parse()?,
                 Observation {
                     principal: operator.clone(),
                     received_at: Instant::now(),
@@ -1752,9 +1712,8 @@ async fn local_preview_preserves_exact_resource_and_scope_alternatives(
             fixture
                 .owner
                 .admit(
-                    CapabilityTarget::App(1),
+                    CapabilityInstallation::App(1.try_into()?, "1".parse()?),
                     "ng:northward:opcua-server:readback:boot".into(),
-                    "1".parse()?,
                     Observation {
                         principal: principal.clone(),
                         received_at: Instant::now()

@@ -3,8 +3,9 @@
 
 use super::ChannelTopology;
 use crate::{
+    commissioning::{self, archive},
     persistence::driver::{Column, Entity},
-    writer::fingerprint::bounded_json,
+    writer::fingerprint::Encoded,
 };
 use ng_gateway_domain::{
     domain::commissioning::{check_public_config, published_sources},
@@ -67,7 +68,6 @@ impl<O: Serialize, G: Serialize> Revision<'_, O, G> {
         limit: usize,
         deadline: Option<Instant>,
     ) -> NGResult<Archive> {
-        let (digest, bytes) = bounded_json(&self, limit).map_err(|_| WriterError::TooLarge)?;
         published_sources(protocol, &self.topology.channel.driver_config)?;
         for (device, points, _) in &self.topology.devices {
             if let Some(config) = device.driver_config.as_ref() {
@@ -77,18 +77,13 @@ impl<O: Serialize, G: Serialize> Revision<'_, O, G> {
                 check_public_config(&point.driver_config)?;
             }
         }
-        let mut original = credit
-            .budget()
-            .reserve(bytes)
-            .ok_or(WriterError::Capacity)?;
-        let mut content = Vec::new();
-        content
-            .try_reserve_exact(bytes)
-            .map_err(|_| WriterError::Capacity)?;
-        serde_json::to_writer(&mut content, &self)?;
-        if content.len() != bytes {
-            return Err(WriterError::TooLarge.into());
-        }
+        let encoded = Encoded::json(&self, limit, credit.budget())?;
+        let digest = encoded.digest();
+        let Encoded {
+            bytes: content,
+            credit: mut original,
+        } = encoded;
+        let bytes = content.len();
         let checkpoint = || {
             if deadline.is_some_and(|end| Instant::now() >= end) {
                 Err(EngineeringError::Deadline.into())
@@ -96,8 +91,7 @@ impl<O: Serialize, G: Serialize> Revision<'_, O, G> {
                 Ok(())
             }
         };
-        let stored = if let Some(frame) =
-            crate::commissioning::archive::compress(&content, credit.budget(), checkpoint)?
+        let stored = if let Some(frame) = archive::compress(&content, credit.budget(), checkpoint)?
         {
             let data = frame.as_ref();
             if !credit.grow(data.len()) {
@@ -153,7 +147,7 @@ impl Archive {
         // Preserve ownership of the large BLOB. SeaQuery 1.0.2 raw_query!
         // borrows and clones every binding before constructing its Statement.
         let bytes = i64::try_from(self.original_bytes)?;
-        let now = crate::commissioning::now_ms();
+        let now = commissioning::now_ms();
         let result=tx.execute_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,r#"
             INSERT INTO channel_revision(
                 channel_id,revision,topology_digest,content_digest,content,content_bytes,created_ms,restored_from)

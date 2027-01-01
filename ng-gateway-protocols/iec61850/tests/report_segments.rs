@@ -202,6 +202,7 @@ fn interleaved_segments_complete_without_releasing_another_report_or_its_byte_qu
         Outcome::Pending
     ));
     assert_eq!(owner.pending_count(), 2);
+    assert_eq!(owner.baseline_entry(), None);
     match ingest(&mut owner, 17, &last, 4)? {
         Outcome::Segments(completed) => {
             assert_eq!(completed.len(), 2);
@@ -216,6 +217,7 @@ fn interleaved_segments_complete_without_releasing_another_report_or_its_byte_qu
         }
     }
     assert_eq!(owner.pending_count(), 1);
+    assert_eq!(owner.baseline_entry(), None);
     assert!(owner.retained_bytes() > base);
     match ingest(&mut owner, 17, &other_last, 5)? {
         Outcome::Segments(completed) => assert_eq!(completed.len(), 2),
@@ -226,7 +228,66 @@ fn interleaved_segments_complete_without_releasing_another_report_or_its_byte_qu
         }
     }
     assert_eq!(owner.pending_count(), 0);
+    assert_eq!(
+        owner.baseline_entry().as_ref().map(<[u8; 8]>::as_slice),
+        parsed_report(&other_last)?.entry_id.as_deref()
+    );
     assert_eq!(owner.retained_bytes(), base);
+    Ok(())
+}
+
+#[test]
+fn interleaved_receipts_advance_only_to_an_admitted_position() -> Result<(), ProtocolError> {
+    let original = vector("information_report_gi_ed2");
+    let report = parsed_report(&original)?;
+    let entry = report
+        .entry_id
+        .as_deref()
+        .ok_or(ProtocolError::InvalidMms("missing test EntryID"))?;
+    let positions: Vec<_> = original
+        .windows(8)
+        .enumerate()
+        .filter(|(_, raw)| *raw == entry)
+        .map(|(i, _)| i)
+        .collect();
+    let [offset] = positions.as_slice() else {
+        return Err(ProtocolError::InvalidMms("ambiguous test EntryID"));
+    };
+    let source = |id: [u8; 8]| {
+        let mut raw = original.to_vec();
+        raw[*offset..*offset + 8].copy_from_slice(&id);
+        Bytes::from(raw)
+    };
+    // The newer report has a numerically smaller opaque identifier, and SqNum wraps.
+    let a = [0xf1; 8];
+    let b = [0x23; 8];
+    let first = encoded_fragment(&source(a), 65535, Some(0), Some(true), &[0], None)?;
+    let second = encoded_fragment(&source(b), 0, None, None, &[1], Some(0x40))?;
+    let last = encoded_fragment(&source(a), 65535, Some(1), Some(false), &[1, 2], None)?;
+    for (accept_b, accept_a, expected) in [
+        (true, false, Some(b)),
+        (false, true, Some(a)),
+        (true, true, Some(b)),
+        (false, false, None),
+    ] {
+        let mut owner = assembler(Limits::default())?;
+        owner.begin_continuity()?;
+        assert!(matches!(
+            ingest(&mut owner, 17, &first, 1)?,
+            Outcome::Pending
+        ));
+        assert!(matches!(
+            ingest(&mut owner, 17, &second, 2)?,
+            Outcome::Single(_)
+        ));
+        assert_eq!(owner.admitted_prefix(accept_b), None);
+        assert!(matches!(
+            ingest(&mut owner, 17, &last, 3)?,
+            Outcome::Segments(_)
+        ));
+        assert_eq!(owner.admitted_prefix(accept_a), expected);
+        assert_eq!(owner.admitted_prefix(true), None);
+    }
     Ok(())
 }
 
@@ -263,6 +324,43 @@ fn gi_wire_continuity_anchors_after_history_and_rejects_a_missing_report(
         Outcome::ResyncRequired(Invalidation::SequenceGap)
     ));
     assert_eq!(owner.expire(6)?, Some(Invalidation::SequenceGap));
+    assert_eq!(owner.baseline_entry(), None);
+    Ok(())
+}
+
+#[test]
+fn a_historical_gi_cannot_straddle_the_new_request_boundary() -> Result<(), ProtocolError> {
+    let source = vector("information_report_gi_ed2");
+    let first = encoded_fragment(&source, 10, Some(0), Some(true), &[0], None)?;
+    let last = encoded_fragment(&source, 10, Some(1), Some(false), &[1, 2], None)?;
+    let mut owner = assembler(Limits::default())?;
+    let original = owner.retained_bytes();
+    assert!(matches!(
+        ingest(&mut owner, 17, &first, 1)?,
+        Outcome::Pending
+    ));
+    assert!(matches!(
+        owner.begin_continuity(),
+        Err(ProtocolError::InvalidConfiguration(_))
+    ));
+    assert_eq!(owner.pending_count(), 1);
+    assert!(matches!(
+        ingest(&mut owner, 17, &last, 2)?,
+        Outcome::Segments(_)
+    ));
+    assert_eq!(owner.retained_bytes(), original);
+    owner.begin_continuity()?;
+    let next = encoded_fragment(&source, 11, Some(0), Some(true), &[0], None)?;
+    let end = encoded_fragment(&source, 11, Some(1), Some(false), &[1, 2], None)?;
+    assert!(matches!(
+        ingest(&mut owner, 17, &next, 3)?,
+        Outcome::Pending
+    ));
+    assert!(matches!(
+        ingest(&mut owner, 17, &end, 4)?,
+        Outcome::Segments(_)
+    ));
+    assert_eq!(owner.retained_bytes(), original);
     Ok(())
 }
 

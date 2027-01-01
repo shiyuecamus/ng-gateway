@@ -190,8 +190,13 @@ async fn action_complete_native_values_and_trailing_json_first_errors() -> TestR
             .map_err(StorageError::database);
         let received = receive_by_id(&fixture.db, 1, &receipt).await;
         let reader = SqliteActionReader::new(fixture.db.clone());
-        match (&received, reader.control_device_id(1, &receipt).await) {
-            (Ok(Some(model)), Ok(Some(device_id))) => assert_eq!(model.device_id, device_id),
+        match (
+            &received,
+            reader.control_device_id(1.try_into()?, &receipt).await,
+        ) {
+            (Ok(Some(model)), Ok(Some(device_id))) => {
+                assert_eq!(model.device_id, i32::from(device_id))
+            }
             (Err(full), Err(projected)) => {
                 assert_eq!(discriminant(full), discriminant(&projected));
                 assert_eq!(full.to_string(), projected.to_string());
@@ -299,14 +304,23 @@ async fn complete_action_owner_refuses_recovers_and_retires_after_last_alias() -
         Err(ReadError::Capacity)
     ));
     assert!(matches!(
-        reader.control_device_id(1, &receipt).await,
+        reader.control_device_id(1.try_into()?, &receipt).await,
         Err(ReadError::Capacity)
     ));
     drop(occupied);
     let row_baseline = fixture.rows.used_bytes();
     let control_baseline = original.used_bytes();
-    assert_eq!(reader.control_device_id(1, &receipt).await?, Some(7));
-    assert_eq!(reader.control_device_id(2, &receipt).await?, None);
+    assert_eq!(
+        reader
+            .control_device_id(1.try_into()?, &receipt)
+            .await?
+            .map(i32::from),
+        Some(7)
+    );
+    assert_eq!(
+        reader.control_device_id(2.try_into()?, &receipt).await?,
+        None
+    );
     assert_eq!(fixture.rows.used_bytes(), row_baseline);
     assert_eq!(original.used_bytes(), control_baseline);
     assert_eq!(receipt.bytes(), 0);

@@ -22,7 +22,7 @@ use crate::{
         association::{BuildRetirementSender, ConsumerAssociation, ConsumerOwner},
         builder::TopicResolution,
         config::ConsumerConfig,
-        data::{DeadLetterPolicy, EngineMessage, MessageData, MessageIdDataReceiver},
+        data::{DeadLetterPolicy, Delivery, EngineMessage, MessageData, MessageIdDataReceiver},
         engine::ConsumerEngine,
         message::Message,
     },
@@ -79,6 +79,7 @@ impl<T: DeserializeMessage, Exe: Executor> TopicConsumer<T, Exe> {
         let owner = matches!(resolution, TopicResolution::Exact).then(|| {
             Arc::new(ConsumerOwner {
                 association: futures::lock::Mutex::new(ConsumerAssociation {
+                    generation: 0,
                     connection: Arc::clone(&connection),
                     proof: Arc::new(AtomicBool::new(true)),
                 }),
@@ -243,6 +244,52 @@ impl<T: DeserializeMessage, Exe: Executor> TopicConsumer<T, Exe> {
         let conn = self.connection().await?;
         info!("check connection for id {}", conn.id());
         conn.sender().send_ping().await?;
+        Ok(())
+    }
+
+    /// Bind the entry decision directly to the native association. A full data
+    /// receiver must never prevent the acknowledgement from reaching the socket.
+    pub(super) async fn settle_entry(
+        &self,
+        member: &Message<T>,
+        decision: super::EntryDecision,
+    ) -> Result<(), Error> {
+        let owner = self.owner.as_ref().ok_or(ConsumerError::Closed)?;
+        let original = member.delivery_source().ok_or(ConsumerError::Closed)?;
+        let association = owner.association.lock().await;
+        if self.topic != member.topic
+            || self.consumer_id != original.consumer
+            || association.generation != original.generation
+            || association.connection.id() != original.connection
+            || owner.stopping.load(Ordering::Acquire)
+            || association.proof.load(Ordering::Acquire)
+            || self.config.unacked_message_redelivery_delay.is_some()
+        {
+            return Err(ConsumerError::Closed.into());
+        }
+        let mut id = member.message_id().clone();
+        match (member.message_id.batch_size, id.batch_index) {
+            (None, None | Some(-1)) => {}
+            (Some(size), Some(last)) if size > 0 && last == size - 1 => {}
+            _ => {
+                return Err(ConnectionError::Unexpected(
+                    "not the final physical entry member".into(),
+                )
+                .into())
+            }
+        }
+        id.batch_index = None;
+        id.batch_size = None;
+        id.ack_set.clear();
+        let sender = association.connection.sender();
+        match decision {
+            super::EntryDecision::Confirm => sender.confirm_entry(self.consumer_id, id).await?,
+            super::EntryDecision::Redeliver => {
+                sender
+                    .send_redeliver_unacknowleged_messages(self.consumer_id, vec![id])
+                    .await?
+            }
+        }
         Ok(())
     }
 
@@ -415,10 +462,16 @@ impl<T: DeserializeMessage, Exe: Executor> Stream for TopicConsumer<T, Exe> {
         match self.messages.as_mut().poll_next(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(None) => Poll::Ready(None),
-            Poll::Ready(Some(Ok((id, payload)))) => {
+            Poll::Ready(Some(Ok(Delivery {
+                id,
+                payload,
+                source,
+            }))) => {
                 self.last_message_received = Some(Utc::now());
                 self.messages_received += 1;
-                Poll::Ready(Some(Ok(self.create_message(id, payload))))
+                let mut message = self.create_message(id, payload);
+                message.original = Some(source);
+                Poll::Ready(Some(Ok(message)))
             }
             Poll::Ready(Some(Err(e))) => {
                 error!("we are using in the single-consumer and we got an error, {e}");

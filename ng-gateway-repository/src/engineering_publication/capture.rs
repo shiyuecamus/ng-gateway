@@ -10,7 +10,6 @@ use async_trait::async_trait;
 use ng_gateway_domain::{
     authentication::SessionProof,
     domain::{
-        configuration::ConfigurationRevision,
         engineering::{AssetInfo, AssetSource},
         ied_contract::CapturedDeclarations,
     },
@@ -19,6 +18,7 @@ use ng_gateway_domain::{
         AssetCommit, CaptureCommitFence, CaptureWrite, CaptureWriteRuntime, EngineeringCaptureStore,
     },
 };
+use ng_gateway_models::identity::ConfigurationRevision;
 use ng_gateway_runtime::admission::ByteLease;
 use ng_gateway_sdk::engineering::NsdIdentity;
 use sea_orm::{DatabaseConnection, DatabaseTransaction, TransactionTrait};
@@ -202,7 +202,16 @@ impl WriteCommand for RegisterSource {
             Ok(result)
         }
         .await;
-        commit.conclude(tx, result).await
+        let info = match result {
+            Ok(info) => info,
+            Err(primary) => return Err(commit.abort(tx, primary).await?),
+        };
+        commit
+            .finish(tx, || {
+                self.fence.check()?;
+                Ok(info)
+            })
+            .await
     }
 }
 

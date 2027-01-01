@@ -27,7 +27,7 @@ use ng_gateway_sdk::{
 
 use pulsar::{ConsumerMessageLimits, Pulsar};
 use std::{sync::Arc, time::Instant};
-use tokio::{runtime::Handle, sync::mpsc, task::JoinSet, time};
+use tokio::{runtime::Handle, sync::mpsc, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
@@ -215,12 +215,16 @@ async fn spawn_publisher_loop(
 
     let mut inflight = JoinSet::new();
 
+    let mut owner_lost = false;
     'publisher: loop {
         if cancel.is_cancelled() {
             break;
         }
         tokio::select! {
             _ = cancel.cancelled() => break,
+            Some(result)=inflight.join_next(),if !inflight.is_empty()=>{
+                if result.is_err(){owner_lost=true;break;}
+            }
             maybe = rx.recv() => {
                 let Some(p) = maybe else { break; };
 
@@ -230,7 +234,7 @@ async fn spawn_publisher_loop(
                             p.completion.complete(Err(DeliveryError::Disconnected));
                             break 'publisher;
                         },
-                        _ = inflight.join_next() => {}
+                        Some(result) = inflight.join_next() => {if result.is_err(){p.completion.complete(Err(DeliveryError::Disconnected));owner_lost=true;break 'publisher;}}
                     }
                 }
 
@@ -241,31 +245,29 @@ async fn spawn_publisher_loop(
                 // Native creation/send admission is not cancellation safe. Keep
                 // the attempt owner until it returns; stop remains pending and
                 // no replacement may start while a producer might be created.
-                let send = producer.send(p.topic, p.msg,p.completion.observer.as_ref()).await;
+                let send = producer.send(p.deadline,&cancel,p.topic, p.msg,p.completion.observer.as_ref()).await;
                 match send {
                     Ok(receipt_f) => {
-                        let cancellation = cancel.clone();
                         let delivery_reconnect = reconnect.clone();
                         inflight.spawn(async move {
-                            let result = tokio::select! {
-                                _ = cancellation.cancelled() => Err(DeliveryError::Disconnected),
-                                _ = time::sleep_until(p.deadline.into()) => Err(DeliveryError::TimedOut),
-                                result = receipt_f => match result {
-                                    Ok(receipt) => {
-                                        if let (Some(log),Some(message))=(&p.completion.observer,receipt.message_id){
-                                            log.retain(Output::Pulsar{ledger:message.ledger_id,entry:message.entry_id,
-                                                partition:message.partition,batch:message.batch_index});
-                                        }
-                                        Ok(DeliveryConfirmation::BrokerAcknowledged)
-                                    },
-                                    Err(error) => Err(DeliveryError::from(NativeFailure::from(error))),
-                                },
+                            // A successful native handoff owns its own operation timeout.
+                            // Do not let host cancellation or deadline drop its only witness.
+                            let result=match receipt_f.await {
+                                Ok(receipt)=>{
+                                    if let (Some(log),Some(message))=(&p.completion.observer,receipt.message_id){
+                                        log.retain(Output::Pulsar{ledger:message.ledger_id,entry:message.entry_id,
+                                            partition:message.partition,batch:message.batch_index});
+                                    }
+                                    Ok(DeliveryConfirmation::BrokerAcknowledged)
+                                }
+                                Err(error)=>{
+                                    let failure=DeliveryError::from(NativeFailure::from(error));
+                                    if let DeliveryError::Transient(reason)=failure {
+                                        let _requested=delivery_reconnect.try_request_reconnect(reason);
+                                        Err(DeliveryError::OutcomeUnknown)
+                                    }else{Err(failure)}
+                                }
                             };
-                            match &result {
-                                Err(DeliveryError::Transient(message)) => { let _ = delivery_reconnect.try_request_reconnect(message.clone()); }
-                                Err(DeliveryError::TimedOut) => { let _ = delivery_reconnect.try_request_reconnect("native delivery deadline elapsed"); }
-                                _ => {}
-                            }
                             p.completion.complete(result);
                         }.in_current_span());
                     }
@@ -279,6 +281,18 @@ async fn spawn_publisher_loop(
         }
     }
 
-    while inflight.join_next().await.is_some() {}
-    producer.close().await
+    rx.close();
+    while let Ok(p) = rx.try_recv() {
+        p.completion.complete(Err(DeliveryError::Disconnected));
+    }
+    while let Some(result) = inflight.join_next().await {
+        owner_lost |= result.is_err();
+    }
+    producer.close().await?;
+    if owner_lost {
+        return Err(NorthwardError::RuntimeError {
+            reason: "Pulsar receipt worker exited without a verdict".into(),
+        });
+    }
+    Ok(())
 }

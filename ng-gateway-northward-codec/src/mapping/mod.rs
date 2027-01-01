@@ -89,7 +89,7 @@ impl MappingLimits {
     /// Reject invalid profiles before any rule compilation or value copy.
     pub fn validate(&self) -> Result<(), MappingError> {
         if self.max_rules == 0 {
-            return Err(MappingError::Resource("mapping rule count".into()));
+            return Err(MappingError::Limit("mapping rule count"));
         }
         Limits::from(self).validate("").map_err(native_error)
     }
@@ -100,7 +100,7 @@ impl MappingLimits {
     ) -> Result<(), MappingError> {
         self.validate()?;
         if config.len() > self.max_rules {
-            return Err(MappingError::Resource("mapping rule count".into()));
+            return Err(MappingError::Limit("mapping rule count"));
         }
         let mut bytes = 0usize;
         for (path, expression) in config {
@@ -108,14 +108,14 @@ impl MappingLimits {
                 .checked_add(path.len())
                 .and_then(|bytes| bytes.checked_add(expression.len()))
                 .filter(|bytes| *bytes <= self.max_expression_bytes)
-                .ok_or_else(|| MappingError::Resource("mapping source bytes".into()))?;
+                .ok_or(MappingError::Limit("mapping source bytes"))?;
             if path
                 .split('.')
                 .filter(|segment| !segment.trim().is_empty())
                 .count()
                 > self.max_depth
             {
-                return Err(MappingError::Resource("output path depth".into()));
+                return Err(MappingError::Limit("output path depth"));
             }
         }
         Ok(())
@@ -174,9 +174,9 @@ pub enum MappingError {
     /// Preserve the original JSON parser failure.
     #[error("mapping input JSON failed: {0}")]
     InputJson(JsonError),
-    /// Business resource refusal; lossy mappings must never swallow it.
+    /// Deterministic limit of the approved mapping. Allocation pressure is separate.
     #[error("mapping resource limit exceeded: {0}")]
-    Resource(String),
+    Limit(&'static str),
     /// Controlled native/SDK output backing allocation refused.
     #[error("mapping allocation failed")]
     Allocation,
@@ -277,7 +277,7 @@ impl CompiledMappedJson {
         control.check()?;
         limits.validate()?;
         if rules.len() > limits.max_rules {
-            return Err(MappingError::Resource("mapping rule count".into()));
+            return Err(MappingError::Limit("mapping rule count"));
         }
         let mut source_bytes = 0usize;
         for (path, expr) in rules.clone() {
@@ -285,14 +285,14 @@ impl CompiledMappedJson {
                 .checked_add(path.len())
                 .and_then(|bytes| bytes.checked_add(expr.len()))
                 .filter(|bytes| *bytes <= limits.max_expression_bytes)
-                .ok_or_else(|| MappingError::Resource("mapping source bytes".into()))?;
+                .ok_or(MappingError::Limit("mapping source bytes"))?;
             if path
                 .split('.')
                 .filter(|part| !part.trim().is_empty())
                 .count()
                 > limits.max_depth
             {
-                return Err(MappingError::Resource("output path depth".into()));
+                return Err(MappingError::Limit("output path depth"));
             }
         }
         let mut out: Vec<CompiledRule> = Vec::new();
@@ -475,7 +475,7 @@ impl CompiledMappedJson {
             let value = match eval_compiled_expr(input, &rule.compiled, &rule.expr, context) {
                 Ok(value) => value,
                 Err(
-                    error @ (MappingError::Resource(_)
+                    error @ (MappingError::Limit(_)
                     | MappingError::Allocation
                     | MappingError::Cancelled
                     | MappingError::DeadlineElapsed),
@@ -491,19 +491,19 @@ impl CompiledMappedJson {
             let stats = input::check_value(&value, &self.limits, context)?;
             let (nodes, bytes) = (stats.nodes, stats.bytes);
             if stats.depth.saturating_add(rule.segments.len()) > self.limits.max_depth {
-                return Err(MappingError::Resource("mapped output depth".into()));
+                return Err(MappingError::Limit("mapped output depth"));
             }
             // Cumulative output admission is conservative for overwrite conflicts, and bounded.
             output_nodes = output_nodes
                 .checked_add(nodes)
                 .and_then(|nodes| nodes.checked_add(rule.segments.len()))
                 .filter(|nodes| *nodes <= self.limits.max_value_nodes)
-                .ok_or_else(|| MappingError::Resource("mapped output nodes".into()))?;
+                .ok_or(MappingError::Limit("mapped output nodes"))?;
             output_bytes = output_bytes
                 .checked_add(bytes)
                 .and_then(|bytes| bytes.checked_add(rule.out_path.len()))
                 .filter(|bytes| *bytes <= self.limits.max_value_bytes)
-                .ok_or_else(|| MappingError::Resource("mapped output bytes".into()))?;
+                .ok_or(MappingError::Limit("mapped output bytes"))?;
             set_out_path_segments(
                 &mut out,
                 &rule.out_path,
@@ -524,7 +524,7 @@ impl CompiledMappedJson {
 fn native_error(error: JmespathError) -> MappingError {
     match error.reason {
         ErrorReason::Runtime(RuntimeError::ResourceLimit(resource)) => {
-            MappingError::Resource(resource.into())
+            MappingError::Limit(resource)
         }
         ErrorReason::Runtime(RuntimeError::Cancelled) => MappingError::Cancelled,
         ErrorReason::Runtime(RuntimeError::DeadlineElapsed) => MappingError::DeadlineElapsed,
@@ -937,11 +937,11 @@ mod limit_profile_tests {
         let compiled = CompiledMappedJson::compile(&spec, &MappingControl::default())?;
         assert!(matches!(
             compiled.apply(&json!({"value":7}), &MappingControl::default()),
-            Err(MappingError::Resource(_))
+            Err(MappingError::Limit(_))
         ));
         assert!(matches!(
             compiled.apply_lossy(&json!({"value":7}), &MappingControl::default()),
-            Err(MappingError::Resource(_))
+            Err(MappingError::Limit(_))
         ));
         Ok(())
     }
@@ -965,7 +965,7 @@ mod limit_profile_tests {
         };
         assert!(matches!(
             input::decode(br#"{"a":{"b":[1]}}"#, &limits, &MappingControl::default()),
-            Err(MappingError::Resource(_))
+            Err(MappingError::Limit(_))
         ));
         limits = MappingLimits {
             max_value_nodes: 2,
@@ -973,7 +973,7 @@ mod limit_profile_tests {
         };
         assert!(matches!(
             input::decode(b"[1,2]", &limits, &MappingControl::default()),
-            Err(MappingError::Resource(_))
+            Err(MappingError::Limit(_))
         ));
         assert!(matches!(
             input::decode(

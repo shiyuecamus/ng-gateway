@@ -43,18 +43,24 @@ pub(crate) struct ReleaseSet {
 
 pub(in crate::verify) enum Selection<'a> {
     Workspace,
+    WorktreeEngineering,
     Configuration,
     Cases(Suite, &'a [Case], Option<&'a Native>),
 }
 
 impl Selection<'_> {
-    /// Limit editable input sets to the three standalone diagnostics.
+    /// A local workspace cannot be substituted for any registered build.
     fn diagnostic_sources<'a>(&self, origin: &'a Origin) -> AnyhowResult<Option<&'a [String]>> {
         match (origin, self) {
+            (Origin::Registered, Self::WorktreeEngineering) => {
+                anyhow::bail!("Local engineering needs a worktree selection")
+            }
             (Origin::Registered, _) => Ok(None),
             (
                 Origin::Worktree { removed },
-                Self::Configuration | Self::Cases(Suite::Contracts | Suite::Schema, _, None),
+                Self::Configuration
+                | Self::WorktreeEngineering
+                | Self::Cases(Suite::Contracts | Suite::Schema, _, None),
             ) => Ok(Some(removed)),
             (Origin::Worktree { .. }, _) => {
                 anyhow::bail!("Local preflight cannot supply workspace or qualification builds")
@@ -63,7 +69,7 @@ impl Selection<'_> {
     }
 
     fn workspace(&self) -> bool {
-        matches!(self, Self::Workspace)
+        matches!(self, Self::Workspace | Self::WorktreeEngineering)
     }
 
     fn all_features(&self) -> bool {
@@ -95,7 +101,7 @@ impl Selection<'_> {
         ]);
         let mut args = command.into_iter().map(str::to_owned).collect::<Vec<_>>();
         match self {
-            Self::Workspace => {
+            Self::Workspace | Self::WorktreeEngineering => {
                 args.extend(["--workspace", "--exclude", "ng-gateway-bench"].map(str::to_owned))
             }
             Self::Configuration => {
@@ -218,7 +224,6 @@ pub(in crate::verify) fn build_command(
     spec.inherit(&[
         "NG_UI_ARTIFACT_STORE",
         "NG_UI_ARTIFACT_TREE",
-        "NG__GENERAL__ENGINEERING__VALIDATOR_PATH",
         "NG_GATEWAY_MODBUS_REFERENCE_PEER",
         "PKG_CONFIG_PATH",
         "PKG_CONFIG_LIBDIR",
@@ -351,22 +356,35 @@ impl ReleaseSet {
         let args = selection.command(root, &dir.join("cargo-metadata.stdout"))?;
         let workspace = selection.workspace();
         // Authorize the actual packages once, before compiling unrelated targets.
+        let mut local_sdk = None;
         let sdk = if workspace {
             let commit = inputs.identity["workspace_head"]
                 .as_str()
                 .context("No workspace revision")?;
-            Some(Published::prepare(
-                root,
-                &dir.join("staged-sdk"),
-                commit,
-                run,
-            )?)
+            let store = dir.join("staged-sdk");
+            if matches!(selection, Selection::WorktreeEngineering) {
+                let (sdk, invocation) = Published::engineering_worktree(
+                    root,
+                    &store,
+                    commit,
+                    inputs.identity["materialized_sha256"]
+                        .as_str()
+                        .context("Missing worktree fingerprint")?,
+                    run,
+                )?;
+                local_sdk = Some(invocation);
+                Some(sdk)
+            } else {
+                Some(Published::prepare(root, &store, commit, run)?)
+            }
         } else {
             None
         };
         let peer = matches!(
             selection,
-            Selection::Workspace | Selection::Cases(Suite::Contracts, _, _)
+            Selection::Workspace
+                | Selection::WorktreeEngineering
+                | Selection::Cases(Suite::Contracts, _, _)
         )
         .then(|| Peer::build(root, dir, run))
         .transpose()?;
@@ -438,6 +456,10 @@ impl ReleaseSet {
             "cargo_events_sha256":digest(&path)?,"executables_sha256":programs,"native_images_sha256":{}});
         if let Some(removed) = diagnostic {
             manifest["worktree_only"] = json!({"deleted":removed});
+            if let Some(invocation) = local_sdk {
+                manifest["worktree_only"]["packaging"] = invocation;
+                manifest["worktree_only"]["qualification"] = json!(false);
+            }
         }
         if let Selection::Cases(suite, registered, Some(_)) = selection {
             let name = match suite {
@@ -558,6 +580,17 @@ mod tests {
             removed: vec!["removed.rs".into()],
         };
         let selection = Selection::Cases(Suite::Contracts, &[], None);
+        assert!(Selection::WorktreeEngineering
+            .diagnostic_sources(&Origin::Registered)
+            .is_err());
+        assert_eq!(
+            Selection::WorktreeEngineering.diagnostic_sources(&local)?,
+            selection.diagnostic_sources(&local)?
+        );
+        assert_eq!(
+            Selection::WorktreeEngineering.command(Path::new("."), Path::new("."))?,
+            Selection::Workspace.command(Path::new("."), Path::new("."))?
+        );
         assert_eq!(
             selection
                 .diagnostic_sources(&local)?

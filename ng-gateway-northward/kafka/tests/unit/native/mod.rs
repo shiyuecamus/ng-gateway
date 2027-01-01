@@ -1,6 +1,9 @@
 //! Verify the linked Kafka client and exercise producer delivery at the wire boundary.
 
-use super::{apply_producer_config, build_producer_config, NativeProducer, MAX_PENDING_DELIVERIES};
+use super::{
+    apply_producer_config, build_producer_config, DeliveryReport, NativeProducer, PendingDelivery,
+    MAX_PENDING_DELIVERIES,
+};
 use crate::{
     config::{KafkaCompression, KafkaConnectionConfig, KafkaProducerConfig},
     handle::{OutboundMessage, OutboundPublish},
@@ -82,6 +85,89 @@ async fn first_native_security_failure_survives_callback_retirement_without_fals
             if reason.contains("first certificate refusal")
     ));
     assert_eq!(original.used_bytes(), baseline);
+    Ok(())
+}
+
+/// A client-wide failure can stop future submissions, but cannot tell
+/// whether an individual in-flight record reached the broker.
+#[tokio::test]
+async fn per_record_uncertainty_survives_concurrent_client_failure() -> Result<(), Box<dyn Error>> {
+    let cluster = MockCluster::new(1)?;
+    let connection = KafkaConnectionConfig {
+        bootstrap_servers: cluster.bootstrap_servers(),
+        client_id: None,
+        security: Default::default(),
+    };
+    let config = build_producer_config(1, &connection, &KafkaProducerConfig::default());
+    let mut producer = NativeProducer::new(&config)?;
+    let original = ByteBudget::try_new(65536)?;
+    let baseline = original.used_bytes();
+    let mut tickets = Vec::new();
+    for (token, error) in [
+        Some(RDKafkaErrorCode::PurgeInflight),
+        Some(RDKafkaErrorCode::MessageTimedOut),
+        Some(RDKafkaErrorCode::PurgeQueue),
+        None,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (publish, ticket) = request(&original, token + 1, "reports", "device", "known")?;
+        let OutboundPublish {
+            native, completion, ..
+        } = publish;
+        assert!(producer
+            .pending
+            .insert(
+                token,
+                PendingDelivery {
+                    completion,
+                    credit: native
+                }
+            )
+            .is_none());
+        tickets.push(ticket);
+        producer
+            .client
+            .context()
+            .reports
+            .lock()
+            .map_err(|_| "poisoned delivery reports")?
+            .ready
+            .push(DeliveryReport {
+                token,
+                position: None,
+                error: error.map(KafkaError::MessageProduction),
+            });
+    }
+    producer.client.context().error(
+        KafkaError::Global(RDKafkaErrorCode::Authentication),
+        "terminal client error",
+    );
+    assert!(original.used_bytes() > baseline);
+    producer.settle_reports(None)?;
+    assert!(producer.pending.is_empty());
+    assert!(producer
+        .client
+        .context()
+        .reports
+        .lock()
+        .map_err(|_| "poisoned delivery reports")?
+        .failure
+        .is_some());
+    assert_eq!(original.used_bytes(), baseline);
+    let mut outcomes = Vec::new();
+    for ticket in tickets {
+        outcomes.push(ticket.wait().await.map(|receipt| receipt.confirmation));
+    }
+    producer.close(Duration::from_secs(2))?;
+    assert_eq!(outcomes[0], Err(DeliveryError::OutcomeUnknown));
+    assert_eq!(outcomes[1], Err(DeliveryError::OutcomeUnknown));
+    assert!(matches!(
+        &outcomes[2],
+        Err(DeliveryError::ConfigurationRejected(_))
+    ));
+    assert_eq!(outcomes[3], Ok(DeliveryConfirmation::BrokerAcknowledged));
     Ok(())
 }
 
@@ -548,5 +634,72 @@ async fn a_later_partition_ack_completes_only_its_original_delivery() -> Result<
     );
     assert_eq!(original.used_bytes(), baseline);
     producer.close(Duration::from_secs(2))?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn kafka_local_and_broker_size_refusals_have_distinct_ownership() -> Result<(), Box<dyn Error>>
+{
+    let cluster = MockCluster::new(1)?;
+    let topic = "ng-size-qualification";
+    cluster.create_topic(topic, 1, 1)?;
+    let connection = KafkaConnectionConfig {
+        bootstrap_servers: cluster.bootstrap_servers(),
+        client_id: None,
+        security: Default::default(),
+    };
+    let mut config = build_producer_config(
+        1,
+        &connection,
+        &KafkaProducerConfig {
+            linger_ms: 0,
+            ..Default::default()
+        },
+    );
+    config.set("message.max.bytes", "1000");
+    let mut producer = NativeProducer::new(&config)?;
+    let capture = AckCapture::install(&producer)?;
+    let budget = ByteBudget::try_new(128 * 1024)?;
+    let baseline = budget.used_bytes();
+    let (too_big, ticket) = request(&budget, 1, topic, "a", &"x".repeat(2048))?;
+    assert!(matches!(
+        producer.enqueue(too_big),
+        Err(KafkaError::MessageProduction(
+            RDKafkaErrorCode::MessageSizeTooLarge
+        ))
+    ));
+    assert_eq!(
+        ticket.wait().await,
+        Err(DeliveryError::UnsentPayloadTooLarge)
+    );
+    assert!(producer.pending.is_empty());
+    assert_eq!(budget.used_bytes(), baseline);
+    cluster.request_errors(
+        RDKafkaApiKey::Produce,
+        &[rd_kafka_resp_err_t::RD_KAFKA_RESP_ERR_MSG_SIZE_TOO_LARGE],
+    );
+    let (allowed, ticket) = request(&budget, 2, topic, "a", "valid")?;
+    producer.enqueue(allowed)?;
+    let mut reply = pin::pin!(ticket.wait());
+    let refusal = time::timeout(Duration::from_secs(5), async {
+        loop {
+            producer.poll(Duration::ZERO, None)?;
+            tokio::select! {
+                terminal=&mut reply=>break Ok::<_,Box<dyn Error>>(terminal),
+                _=time::sleep(Duration::from_millis(2))=>{}
+            }
+        }
+    })
+    .await??;
+    assert!(matches!(refusal, Err(DeliveryError::PayloadRejected(_))));
+    assert!(producer.pending.is_empty());
+    assert_eq!(budget.used_bytes(), baseline);
+    let (valid, ticket) = request(&budget, 3, topic, "a", "next")?;
+    producer.enqueue(valid)?;
+    let (partition, offset) =
+        wait_for_ack(&mut producer, &capture, ticket, Duration::from_secs(5)).await?;
+    assert_eq!((partition, offset), (0, 0));
+    producer.close(Duration::from_secs(2))?;
+    assert_eq!(budget.used_bytes(), baseline);
     Ok(())
 }

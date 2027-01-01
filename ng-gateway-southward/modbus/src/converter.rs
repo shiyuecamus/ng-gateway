@@ -20,7 +20,7 @@ use ng_gateway_sdk::{
     supervision::converter::SouthwardModelConverter,
 };
 use serde_json::Value;
-use std::sync::Arc;
+use std::{num::NonZeroU8, sync::Arc};
 
 /// Default model converter for the Modbus driver.
 #[derive(Debug, Clone, Default)]
@@ -41,6 +41,12 @@ impl TryFrom<Value> for MemoryConfig {
         serde_json::from_value(value)
             .map_err(|error| DriverError::ConfigurationError(error.to_string()))
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Station {
+    slave_id: NonZeroU8,
 }
 
 impl SouthwardModelConverter for ModbusConverter {
@@ -68,19 +74,12 @@ impl SouthwardModelConverter for ModbusConverter {
         let driver_config = device.driver_config.ok_or(DriverError::ConfigurationError(
             "Driver config is required for Modbus device".to_string(),
         ))?;
-        let slave_id = driver_config
-            .get("slaveId")
-            .and_then(|v| v.as_u64())
-            .and_then(|v| u8::try_from(v).ok())
-            .ok_or(DriverError::ConfigurationError(
-                "Slave ID is required for Modbus device".to_string(),
-            ))?;
-
-        if slave_id == 0 {
-            return Err(DriverError::ConfigurationError(
-                "Modbus device requires a nonbroadcast unit".into(),
-            ));
-        }
+        let station: Station = serde_json::from_value(driver_config).map_err(|_| {
+            DriverError::ConfigurationError(
+                "Modbus requires one non-broadcast unit identifier".into(),
+            )
+        })?;
+        let slave_id = station.slave_id.get();
         Ok(Arc::new(ModbusDevice {
             id: device.id,
             channel_id: device.channel_id,

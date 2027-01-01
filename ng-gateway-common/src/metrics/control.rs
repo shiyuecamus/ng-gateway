@@ -424,8 +424,13 @@ impl ControlMetricsHub {
     /// - This prevents "zombie" Prometheus series when channels are removed at runtime.
     /// - Removal is best-effort: failures are logged and ignored.
     pub(crate) fn unregister_channel(&self, channel_id: i32, driver: &str) {
-        self.channels
-            .remove(&(channel_id, Arc::<str>::from(driver)));
+        // Registration takes the same shard. Do not expose a vacant key
+        // while the previous label set can still retire a replacement.
+        let Entry::Occupied(registration) =
+            self.channels.entry((channel_id, Arc::<str>::from(driver)))
+        else {
+            return;
+        };
 
         let channel_id_s = channel_id.to_string();
         let base = [channel_id_s.as_str(), driver];
@@ -442,7 +447,12 @@ impl ControlMetricsHub {
         }
 
         // (channel_id, driver, result) series
-        for result in ["success", "fail", "timeout"] {
+        for outcome in [
+            ControlResult::Success,
+            ControlResult::Fail,
+            ControlResult::Timeout,
+        ] {
+            let result = outcome.as_label();
             let labels = [base[0], base[1], result];
             if let Err(e) = self.write_requests_total.remove_label_values(&labels) {
                 warn!(
@@ -485,6 +495,7 @@ impl ControlMetricsHub {
                 );
             }
         }
+        registration.remove();
     }
 
     /// Snapshot a control-plane metrics DTO, if it is registered.

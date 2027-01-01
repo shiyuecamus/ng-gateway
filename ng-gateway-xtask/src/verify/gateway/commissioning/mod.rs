@@ -8,7 +8,7 @@ use crate::{
     verify::{
         abi::digest,
         evidence::{bounded_bytes, decode},
-        execution::{CommandSpec, RunContext, ServiceExit},
+        execution::{self, CommandSpec, RunContext, ServiceExit},
         peer::Peer,
         receipts,
     },
@@ -16,11 +16,15 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use clap::{Args, ValueEnum};
+use delivery::{Acks, Destination};
+use images::DriverInput;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeSet,
-    env, fs,
+    env,
+    fs::{self, Metadata},
+    io::Result as StdResult,
     net::{Ipv4Addr, TcpListener},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -142,7 +146,7 @@ fn registered(root: &Path, period: &str, profile: Mode) -> AnyhowResult<Coordina
 /// Initialize the real empty installation for a single measured run, pin the
 /// database inode and keep its terminal trace independent of the client.
 struct TrialHost {
-    db: fs::Metadata,
+    db: Metadata,
     host: CommandSpec,
 }
 
@@ -188,8 +192,6 @@ impl TrialHost {
         let settings = format!(
             r#"[general]
 runtime_dir = {}
-[general.engineering]
-validator_path = {}
 [web]
 host = "127.0.0.1"
 port = {port}
@@ -202,7 +204,6 @@ filesystem_root = {}
 request_timeout_ms = 15000
 "#,
             json!(dir),
-            json!(inputs.validator),
             json!(inputs.store)
         );
         fs::write(&config, settings)?;
@@ -361,16 +362,16 @@ impl Bench<'_> {
         mode: Mode,
         owner: &str,
         dir: &Path,
-        routes: Option<&delivery::Destination>,
+        routes: Option<&Destination>,
     ) -> AnyhowResult<Measurement> {
         let port = self.client.select_port(dir, run)?;
         let listeners = (0..CHANNELS)
             .map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))
-            .collect::<std::io::Result<Vec<_>>>()?;
+            .collect::<StdResult<Vec<_>>>()?;
         let ports: [u16; CHANNELS] = listeners
             .iter()
             .map(|v| v.local_addr().map(|a| a.port()))
-            .collect::<std::io::Result<Vec<_>>>()?
+            .collect::<StdResult<Vec<_>>>()?
             .try_into()
             .map_err(|_| anyhow::anyhow!("Missing station"))?;
         ensure!(
@@ -579,8 +580,7 @@ impl Options {
                 let variant: Value = decode(bytes.as_slice())?;
                 ensure!(
                     variant["base_sha256"] == report["registry"]
-                        && variant["raw_subscriber_bytes"]
-                            == crate::verify::execution::SUBSCRIBER_BYTES,
+                        && variant["raw_subscriber_bytes"] == execution::SUBSCRIBER_BYTES,
                     "Incompatible broker scope"
                 );
                 report["delivery_policy_sha256"] = json!(identity);
@@ -598,7 +598,7 @@ impl Options {
             let peer = built?;
             checked?;
             report["client_sha256"] = json!(digest(peer.verified()?)?);
-            let built = Images::build(&inputs, &work, &run);
+            let built = Images::build(&inputs, &work, &run, DriverInput::Workspace);
             let checked = inputs.recheck(&run);
             report["inputs_after_assembly"] = json!(checked.is_ok());
             let images = built?;
@@ -646,7 +646,7 @@ impl Options {
                         Ok(mut row) => {
                             if self.mode == Mode::Slow {
                                 confirmations[usize::from(mode != Mode::Off)] = row.broker;
-                                row.valid &= row.broker.is_some_and(delivery::Acks::complete);
+                                row.valid &= row.broker.is_some_and(Acks::complete);
                             }
                             counts[usize::from(mode != Mode::Off)] =
                                 Some((row.points, row.commit_p99, row.rate));

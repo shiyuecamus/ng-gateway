@@ -52,8 +52,26 @@ impl FromStr for Target {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Snapshot {
-    point_id: i32,
+    format: String,
+    resolution: Resolution,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Resolution {
+    channel_id: i32,
     device_id: i32,
+    target: ResolvedPoint,
+}
+#[derive(Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "input",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+enum ResolvedPoint {
+    Point { point_id: i32 },
 }
 
 /// Exact committed identity and state fields needed by a read-only operation observer.
@@ -74,8 +92,10 @@ impl Operation {
             && self.idempotency_key == key
             && self.channel_id == target.channel
             && self.device_id == target.device
-            && self.target_snapshot.device_id == target.device
-            && self.target_snapshot.point_id == target.point
+            && self.target_snapshot.format == "resolved-control.1"
+            && self.target_snapshot.resolution.channel_id == target.channel
+            && self.target_snapshot.resolution.device_id == target.device
+            && matches!(self.target_snapshot.resolution.target,ResolvedPoint::Point{point_id} if point_id == target.point)
             && self.configuration_revision == target.revision.to_string()
     }
 }

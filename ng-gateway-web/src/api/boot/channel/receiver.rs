@@ -17,7 +17,8 @@ use ng_gateway_contracts::management::{
 };
 use ng_gateway_domain::{
     domain::{
-        channel::ChannelInfo, configuration::ConfigurationView,
+        channel::ChannelInfo,
+        configuration::{ConfigurationState, ConfigurationView},
         engineering_publication::EngineeringPublicationRecord,
     },
     enums::common::EntityType,
@@ -441,6 +442,25 @@ fn enrich(
 ) -> WebResult<()> {
     for channel in channels {
         channel.can_activate = can_activate;
+        if let Some(view) = channel.configuration.as_mut() {
+            let desired = view
+                .desired_revision
+                .parse()
+                .map_err(|_| WebError::InternalError("invalid channel revision".into()))?;
+            let state = manager.activation_state(channel.id, desired, view.state);
+            if state == ConfigurationState::Blocked && state != view.state {
+                let mut scope = Scope::new(retention.origin().allocation_budget());
+                let text = scope
+                    .string::<Failure>(ConfigurationState::UNPUBLISHED)
+                    .map_err(capacity)?;
+                retention
+                    .storage_credit()
+                    .merge(&mut scope.into_credit())
+                    .map_err(input_error)?;
+                view.last_error = Some(text);
+            }
+            view.state = state;
+        }
         channel.connection_state = manager
             .get_channel_connection_state(channel.id)
             .map(|state| state.as_ref().clone());

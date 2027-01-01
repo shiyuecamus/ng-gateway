@@ -3,7 +3,8 @@
 use crate::{
     authentication::AuthenticatedPrincipal,
     domain::{
-        configuration::{ConfigurationRevision, ConfigurationView},
+        commissioning::publication::ReviewDigest,
+        configuration::ConfigurationView,
         driver::DriverArtifactIdentity,
         engineering::{AssetInfo, AssetSource},
         engineering_publication::{
@@ -13,11 +14,13 @@ use crate::{
         ied_contract::CapturedDeclarations,
     },
     error::{engineering::EngineeringError, NGError, NGResult},
+    settings::EngineeringPublicationQuotaLimits,
 };
 use async_trait::async_trait;
+use ng_gateway_models::identity::ConfigurationRevision;
 use ng_gateway_sdk::engineering::{AssetDigest, CapturedDeclarationProvenance};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
 use tokio::time::Instant;
@@ -77,7 +80,7 @@ pub struct PublicationReview {
     /// Canonical acquisition and IED declaration witness, independent of placement.
     pub binding: [u8; 32],
     /// Exact canonical digest used for the reviewed proposal.
-    pub digest: crate::domain::commissioning::publication::ReviewDigest,
+    pub digest: ReviewDigest,
     /// Native driver identity observed while reading the publication.
     pub identity: DriverArtifactIdentity,
     /// Original configuration witness for a replacement.
@@ -92,9 +95,9 @@ pub struct PublicationReview {
 
 /// One writer-side quota and one set of refusal counters across all IEC publication paths.
 pub struct PublicationMeter {
-    pub limits: crate::settings::EngineeringPublicationQuotaLimits,
-    pub count: std::sync::atomic::AtomicU64,
-    pub bytes: std::sync::atomic::AtomicU64,
+    pub limits: EngineeringPublicationQuotaLimits,
+    pub count: AtomicU64,
+    pub bytes: AtomicU64,
 }
 
 impl PublicationMeter {

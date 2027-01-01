@@ -5,6 +5,7 @@ use crate::persistence::{
         AccessMode as StoredAccessMode, DataPointType as StoredDataPointType,
         DataType as StoredDataType,
     },
+    point::StoredBound,
     read_snapshot::ReadSnapshot,
 };
 use ng_gateway_domain::{
@@ -19,7 +20,10 @@ use ng_gateway_domain::{
         TopologyReadError,
     },
 };
-use ng_gateway_models::{query::PageWindowError, value::data_type::DataType};
+use ng_gateway_models::{
+    query::PageWindowError,
+    value::{data_type::DataType, range::NumericBound},
+};
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::{Buffer, Shared},
@@ -134,9 +138,9 @@ struct PointPrefix<'a> {
     /// Original nullable unit.
     pub unit: Option<&'a str>,
     /// Original nullable minimum.
-    pub min_value: Option<f64>,
+    pub min_value: Option<NumericBound>,
     /// Original nullable maximum.
-    pub max_value: Option<f64>,
+    pub max_value: Option<NumericBound>,
     /// Original nullable transform data type.
     pub transform_data_type: Option<DataType>,
     /// Original nullable transform scale.
@@ -187,12 +191,14 @@ impl<'a> PointRow<'a> {
             unit: text(self.0, "unit")?,
             min_value: self
                 .0
-                .try_get_nullable("", "min_value")
-                .map_err(DbErr::from)?,
+                .try_get_nullable::<Option<StoredBound>>("", "min_value")
+                .map_err(DbErr::from)?
+                .map(Into::into),
             max_value: self
                 .0
-                .try_get_nullable("", "max_value")
-                .map_err(DbErr::from)?,
+                .try_get_nullable::<Option<StoredBound>>("", "max_value")
+                .map_err(DbErr::from)?
+                .map(Into::into),
             transform_data_type: self
                 .0
                 .try_get_nullable::<Option<StoredDataType>>("", "transform_data_type")

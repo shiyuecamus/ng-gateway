@@ -34,6 +34,7 @@ use ng_gateway_repository::revocation::RevocationStore;
 use ng_gateway_runtime::{
     admission::ByteBudget,
     allocation::{Buffer, Shared},
+    execution::ProcessMemory,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use ng_gateway_sdk::engineering::Originals;
@@ -87,7 +88,7 @@ async fn material_factory(
             max_image_bytes: size,
             max_concurrent_loads: 1,
         },
-        &ng_gateway_runtime::execution::ProcessMemory::from(budget.clone()),
+        &ProcessMemory::from(budget.clone()),
         Default::default(),
         &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;

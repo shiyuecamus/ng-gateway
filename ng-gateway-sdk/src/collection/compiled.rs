@@ -100,7 +100,7 @@ impl EmptyProtocolPlan {
     pub fn finish(&self, context: CollectionContext) -> DriverResult<CollectionOutcome> {
         context.remaining()?;
         let generation = context.identity.generation;
-        if self.cache_key.session_generation.get() != generation.session_epoch {
+        if self.cache_key.session_generation.get() != generation.session_epoch.get() {
             return Err(DriverError::InvalidStateError(
                 "Obsolete passive collection plan".into(),
             ));
@@ -127,7 +127,7 @@ impl EmptyProtocolPlan {
             coverage,
             permits: Vec::new(),
             _materials: Vec::new(),
-            _plan_owner: context.plan,
+            plan_owner: context.plan,
             byte_quota: None,
             result_lease,
         })

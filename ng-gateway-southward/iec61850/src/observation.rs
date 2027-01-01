@@ -25,7 +25,7 @@ use ng_gateway_sdk::{
     },
 };
 use serde_json::{self, Value};
-use std::sync::Arc;
+use std::{iter, sync::Arc};
 
 pub(crate) struct Signal {
     acquisition: Acquisition,
@@ -116,13 +116,13 @@ impl Signal {
     /// Do not invent a value, quality or timestamp from an older RCB baseline.
     pub(crate) fn reports<'a>(
         tap: &Tap<Self>,
-        patches: &'a [PointPatch],
-        resolve: impl Fn(i32) -> Option<&'a Arc<Point>>,
+        patches: impl Iterator<Item = (&'a PointPatch, usize)>,
+        resolve: impl Fn(usize) -> &'a Arc<Point>,
     ) {
         tap.offer_batch(
             patches,
-            |scope, patch| {
-                let point = resolve(patch.point_id).ok_or(DriverError::ServiceUnavailable)?;
+            |scope, (patch, slot)| {
+                let point = resolve(slot);
                 if scope
                     .device
                     .as_deref()
@@ -179,7 +179,7 @@ impl Signal {
                 let heap = sample
                     .retained_heap_bytes()
                     .ok_or(DriverError::DataAdmission)?;
-                let path_bytes = std::iter::once(&binding.config.value)
+                let path_bytes = iter::once(&binding.config.value)
                     .chain(binding.config.quality.iter())
                     .chain(binding.config.time.iter())
                     .try_fold(0usize, |sum, field| {

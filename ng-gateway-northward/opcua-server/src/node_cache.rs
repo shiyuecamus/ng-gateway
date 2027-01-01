@@ -1,5 +1,6 @@
 //! Original-domain, coherent point and wire-identity indexes for one live server incarnation.
 
+use crate::sample_metadata::metadata_node_id;
 use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::northward::model::PointMeta;
 use opcua_nodes::allocation::table::AdmittedTable;
@@ -7,7 +8,7 @@ use opcua_types::{
     admission::{buffer::StagedVec, shared::SharedDecoded, DecodeScope, Decoded},
     EncodingResult, Error, NodeId, StatusCode,
 };
-use parking_lot::RwLock;
+use parking_lot::{RwLock, RwLockReadGuard};
 use std::{collections::hash_map::RandomState, hash::BuildHasher};
 use uuid::Uuid;
 
@@ -16,6 +17,8 @@ use uuid::Uuid;
 pub struct NodeBinding {
     pub point_id: i32,
     pub node_id: Decoded<NodeId>,
+    /// Bound once per resident node. No formatting or allocation during a value update.
+    pub metadata_id: Decoded<NodeId>,
     pub meta: PointMeta,
 }
 
@@ -25,7 +28,9 @@ impl NodeBinding {
         node_id: Decoded<NodeId>,
         scope: &DecodeScope,
     ) -> EncodingResult<Self> {
+        let metadata_id = metadata_node_id(node_id.as_ref(), node_id.allocation_budget())?;
         Ok(Self {
+            metadata_id,
             point_id: meta.point_id,
             node_id,
             meta: PointMeta {
@@ -94,6 +99,24 @@ struct State {
     entries: AdmittedTable<Entry>,
 }
 
+/// One synchronous view of an installed node index. It cannot outlive
+/// its read lock and never crosses a host callback or a suspension.
+pub(super) struct Bindings<'a> {
+    state: RwLockReadGuard<'a, State>,
+    hasher: &'a RandomState,
+}
+
+impl Bindings<'_> {
+    pub(super) fn point(&self, point_id: i32) -> Option<&SharedDecoded<NodeBinding>> {
+        self.state
+            .entries
+            .find(self.hasher.hash_one((Index::Point, point_id)), |entry| {
+                entry.index == Index::Point && entry.binding.point_id == point_id
+            })
+            .map(|entry| &entry.binding)
+    }
+}
+
 /// Both indexes, model mutations and incarnation transitions use the same lock.
 /// Every variable allocation is admitted by the connector's original native domain.
 #[derive(Debug)]
@@ -137,18 +160,13 @@ impl NodeCache {
         &self.budget
     }
 
-    /// Share the actual identity allocation without cloning its string or credit.
-    pub fn binding(&self, incarnation: Uuid, point_id: i32) -> Option<SharedDecoded<NodeBinding>> {
+    /// Check the owner once for a group of local point lookups.
+    pub(super) fn bindings(&self, incarnation: Uuid) -> Option<Bindings<'_>> {
         let state = self.state.read();
-        if state.incarnation != Some(incarnation) {
-            return None;
-        }
-        state
-            .entries
-            .find(self.hasher.hash_one((Index::Point, point_id)), |entry| {
-                entry.index == Index::Point && entry.binding.point_id == point_id
-            })
-            .map(|entry| entry.binding.clone())
+        (state.incarnation == Some(incarnation)).then_some(Bindings {
+            state,
+            hasher: &self.hasher,
+        })
     }
 
     /// Reverse lookup rejects callbacks retained by a different server incarnation.
@@ -167,27 +185,6 @@ impl NodeCache {
                 entry.index == Index::Node && entry.binding.node_id.as_ref() == node_id
             })
             .map(|entry| entry.binding.clone())
-    }
-
-    /// Keep the model read/update inside the cache read barrier, with no identity allocation.
-    /// Lock order is always cache then AddressSpace; native write dispatch releases AddressSpace
-    /// before entering the cache and never retains either lock across an await.
-    pub fn with_binding<T>(
-        &self,
-        incarnation: Uuid,
-        point_id: i32,
-        read: impl FnOnce(&NodeBinding) -> T,
-    ) -> Option<T> {
-        let state = self.state.read();
-        if state.incarnation != Some(incarnation) {
-            return None;
-        }
-        let entry = state
-            .entries
-            .find(self.hasher.hash_one((Index::Point, point_id)), |entry| {
-                entry.index == Index::Point && entry.binding.point_id == point_id
-            })?;
-        Some(read(entry.binding.as_ref()))
     }
 
     /// Admit the entire replacement before calling the model's transactional installer.
@@ -448,7 +445,11 @@ mod tests {
         );
         assert!(!called.get());
         assert_eq!(
-            cache.binding(incarnation, 1).expect("old binding").meta,
+            cache
+                .bindings(incarnation)
+                .and_then(|view| view.point(1).cloned())
+                .expect("old binding")
+                .meta,
             input
         );
         drop(pressure);
@@ -465,7 +466,10 @@ mod tests {
         assert_eq!(new.meta, replacement);
         assert_eq!(old.meta, input);
         assert!(SharedDecoded::ptr_eq(
-            &cache.binding(incarnation, 1).expect("new binding"),
+            &cache
+                .bindings(incarnation)
+                .and_then(|view| view.point(1).cloned())
+                .expect("new binding"),
             &new
         ));
         Ok(())
@@ -473,6 +477,64 @@ mod tests {
 
     fn identity(budget: &ByteBudget, text: &str) -> EncodingResult<Decoded<NodeId>> {
         Decoded::try_from((2, format_args!("{text}"), DecodeScope::new(budget)))
+    }
+
+    #[test]
+    fn one_view_holds_only_its_incarnation_and_never_pins_the_next_chunk() -> EncodingResult<()> {
+        let (budget, cache, incarnation) = fixture();
+        let mut originals = Vec::new();
+        for id in 1..=129 {
+            originals.push(cache.materialize(
+                incarnation,
+                &metadata(id),
+                identity(&budget, &format!("d/{id}"))?,
+                |_, _| Ok(()),
+            )?);
+        }
+        let resident = budget.used_bytes();
+        for batch in originals.chunks(64) {
+            {
+                let view = cache.bindings(incarnation).expect("installed driver");
+                assert!(cache.state.try_write().is_none());
+                for binding in batch {
+                    assert!(view
+                        .point(binding.point_id)
+                        .is_some_and(|current| SharedDecoded::ptr_eq(current, binding)));
+                }
+                assert!(view.point(130).is_none());
+            }
+            assert!(cache.state.try_write().is_some());
+            assert_eq!(resident, budget.used_bytes());
+        }
+        let mut renamed = metadata(65);
+        renamed.point_key = "replacement".into();
+        let updated = cache.materialize(
+            incarnation,
+            &renamed,
+            identity(&budget, "d/new-key")?,
+            |_, old| {
+                assert_eq!(
+                    old.map(|prior| prior.node_id.as_ref()),
+                    Some(originals[64].node_id.as_ref())
+                );
+                Ok(())
+            },
+        )?;
+        {
+            let current = cache.bindings(incarnation).expect("same incarnation");
+            let installed = current.point(65).expect("renamed node");
+            assert!(!SharedDecoded::ptr_eq(installed, &originals[64]));
+            assert!(SharedDecoded::ptr_eq(installed, &updated));
+        }
+        let replacement = Uuid::new_v4();
+        cache.begin_attempt(replacement);
+        assert!(cache.bindings(incarnation).is_none());
+        assert!(cache
+            .bindings(replacement)
+            .expect("replacement")
+            .point(65)
+            .is_none());
+        Ok(())
     }
 
     #[test]
@@ -491,7 +553,10 @@ mod tests {
             |_, _| Ok(()),
         )?;
         assert!(SharedDecoded::ptr_eq(
-            &cache.binding(incarnation, 1).expect("point1"),
+            &cache
+                .bindings(incarnation)
+                .and_then(|view| view.point(1).cloned())
+                .expect("point1"),
             &a
         ));
         assert_eq!(
@@ -523,7 +588,10 @@ mod tests {
                 .map(|binding| binding.point_id),
             Some(1)
         );
-        assert!(cache.binding(incarnation, 2).is_none());
+        assert!(cache
+            .bindings(incarnation)
+            .and_then(|view| view.point(2).cloned())
+            .is_none());
         Ok(())
     }
 
@@ -573,7 +641,10 @@ mod tests {
             |_, _| Ok(()),
         )?;
         cache.remove(incarnation, 1, |id| assert_eq!(id, old.node_id.as_ref()));
-        assert!(cache.binding(incarnation, 1).is_none());
+        assert!(cache
+            .bindings(incarnation)
+            .and_then(|view| view.point(1).cloned())
+            .is_none());
         assert_eq!(
             cache
                 .binding_for_node(incarnation, old.node_id.as_ref())
@@ -637,7 +708,10 @@ mod tests {
             matches!(cache.materialize(incarnation, &metadata(1),identity(&budget,"new")?,|_,_|Err(Error::new(StatusCode::BadOutOfMemory,"model admission refused"))),Err(error) if error.status()==StatusCode::BadOutOfMemory)
         );
         assert!(SharedDecoded::ptr_eq(
-            &cache.binding(incarnation, 1).expect("old survives"),
+            &cache
+                .bindings(incarnation)
+                .and_then(|view| view.point(1).cloned())
+                .expect("old survives"),
             &old
         ));
         assert_eq!(
@@ -676,7 +750,10 @@ mod tests {
         let next = Uuid::new_v4();
         cache.begin_attempt(next);
         cache.end_attempt(incarnation);
-        assert!(cache.binding(incarnation, 1).is_none());
+        assert!(cache
+            .bindings(incarnation)
+            .and_then(|view| view.point(1).cloned())
+            .is_none());
         assert_eq!(
             cache
                 .binding_for_node(incarnation, old.node_id.as_ref())
@@ -690,7 +767,10 @@ mod tests {
         cache.materialize(next, &metadata(2), identity(&budget, "current")?, |_, _| {
             Ok(())
         })?;
-        assert!(cache.binding(next, 2).is_some());
+        assert!(cache
+            .bindings(next)
+            .and_then(|view| view.point(2).cloned())
+            .is_some());
         assert_eq!(old.node_id.to_string(), "ns=2;s=old");
         drop(cache);
         assert!(budget.used_bytes() > ByteBudget::control_bytes().expect("root layout"));

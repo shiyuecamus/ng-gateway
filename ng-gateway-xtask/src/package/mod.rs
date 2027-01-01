@@ -1,7 +1,7 @@
 //! Build target-specific artifacts without publishing them.
-use self::{native::Target, stage::Stage, version::GatewayVersion, xsd::Options};
+use self::{native::Target, stage::Stage, version::GatewayVersion};
 use crate::verify::execution::RunContext;
-use anyhow::{ensure, Context, Result as AnyhowResult};
+use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
 use clap::Subcommand;
 use std::{
     fs::{self, File, OpenOptions, Permissions},
@@ -14,7 +14,6 @@ pub(crate) mod native;
 mod nfpm;
 pub(crate) mod stage;
 pub(crate) mod version;
-pub(crate) mod xsd;
 
 const HOST: &str = "ng-gateway-bin";
 
@@ -24,7 +23,7 @@ const HOST: &str = "ng-gateway-bin";
 pub(crate) struct MacroPrefix<'a>(&'a str);
 
 impl<'a> TryFrom<&'a Path> for MacroPrefix<'a> {
-    type Error = anyhow::Error;
+    type Error = AnyhowError;
 
     fn try_from(work: &'a Path) -> AnyhowResult<Self> {
         let path = work.to_str().context("Invalid native compilation path")?;
@@ -76,19 +75,10 @@ pub(crate) enum Action {
         #[arg(long)]
         source_archive: Option<PathBuf>,
     },
-    /// Build and validate the pinned libxml2 backend for one explicit target.
-    Xsd {
-        #[arg(long, value_enum)]
-        target: Target,
-        #[arg(long)]
-        output: PathBuf,
-        #[command(flatten)]
-        options: Options,
-    },
 }
 
 impl Action {
-    /// Resolve the selected role before starting any compiler.
+    /// Resolve the selected role before staging files or executing a program.
     pub(super) fn run(self) -> AnyhowResult<()> {
         let run = RunContext::install()?;
         match self {
@@ -109,11 +99,6 @@ impl Action {
                 output,
                 source_archive,
             } => nfpm::install(&run, &output, source_archive.as_deref()),
-            Self::Xsd {
-                target,
-                output,
-                options,
-            } => options.install(&run, target, &output),
         }
     }
 }
@@ -192,5 +177,70 @@ fn retired<T>(result: AnyhowResult<T>, cleanup: StdResult<()>) -> AnyhowResult<T
         (Err(failure), Err(cleanup)) => {
             Err(failure).context(format!("Package cleanup also failed: {cleanup}"))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MacroPrefix;
+    use crate::Cli;
+    use anyhow::Result as AnyhowResult;
+    use clap::Parser;
+    use std::path::Path;
+
+    /// The independent reference stations still use both compiler flag encodings.
+    #[test]
+    fn station_compilation_maps_one_private_path_without_cmake_overrides() -> AnyhowResult<()> {
+        let root = MacroPrefix::try_from(Path::new("/private/peer with spaces"))?;
+        assert_eq!(
+            root.compiler(),
+            "-fmacro-prefix-map=/private/peer with spaces=."
+        );
+        assert_eq!(
+            root.cmake(),
+            r#"-DCMAKE_C_FLAGS_INIT="-fmacro-prefix-map=/private/peer with spaces=.""#
+        );
+        for bad in [
+            "../peer",
+            "/private/../peer",
+            "/private/peer=/other",
+            "/private/peer\" -O0",
+            "/private/peer;extra",
+            "/private/$peer",
+        ] {
+            assert!(MacroPrefix::try_from(Path::new(bad)).is_err(), "{bad}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn staging_takes_the_host_from_the_selected_cohort_only() {
+        let stage = [
+            "xtask",
+            "package",
+            "stage",
+            "--cohort",
+            "/release",
+            "--kind",
+            "full",
+            "--target",
+            "aarch64-apple-darwin",
+            "--output",
+            "/payload",
+        ];
+        assert!(Cli::try_parse_from(stage).is_ok());
+        for option in ["--source-archive", "--cache-dir", "--cmake-toolchain"] {
+            assert!(Cli::try_parse_from(stage.into_iter().chain([option, "/other"])).is_err());
+        }
+        assert!(Cli::try_parse_from([
+            "xtask",
+            "package",
+            "xsd",
+            "--target",
+            "aarch64-apple-darwin",
+            "--output",
+            "/payload"
+        ])
+        .is_err());
     }
 }

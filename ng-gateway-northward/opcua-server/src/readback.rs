@@ -6,7 +6,7 @@ use ng_gateway_plugin_runtime::budget::native_budget;
 use ng_gateway_sdk::{
     capability::Context,
     delivery::readback::{unavailable, Locator, Observation, Request},
-    error::NorthwardResult,
+    error::{NorthwardError, NorthwardResult},
 };
 use opcua_client::{services::Read, ClientBuilder, IdentityToken, Session, UARequest};
 use opcua_crypto::SecurityPolicy;
@@ -16,7 +16,8 @@ use opcua_types::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{path::PathBuf, time::Instant};
+use std::{path::PathBuf, pin, time::Instant};
+use tempfile::Builder;
 use tokio::{
     runtime::{Handle, RuntimeFlavor},
     sync::Semaphore,
@@ -67,7 +68,7 @@ pub(super) async fn read(
         .map_err(|_| unavailable())?;
     let _scratch = budget.reserve(maximum + 131072).ok_or_else(unavailable)?;
     let (_pki, mut client) = task::block_in_place(|| {
-        let pki = tempfile::Builder::new()
+        let pki = Builder::new()
             .prefix("gateway-readback-")
             .tempdir()
             .map_err(|_| unavailable())?;
@@ -97,10 +98,7 @@ pub(super) async fn read(
         } else {
             base.application_uri(format!("urn:ng:independent:{}", profile.identity))
         };
-        Ok::<_, ng_gateway_sdk::error::NorthwardError>((
-            pki,
-            builder.client().map_err(|_| unavailable())?,
-        ))
+        Ok::<_, NorthwardError>((pki, builder.client().map_err(|_| unavailable())?))
     })?;
     context.check()?;
     let endpoints = client
@@ -143,7 +141,7 @@ pub(super) async fn read(
         values(&session, &namespace, &node, context, maximum).await
     };
     // Keep both futures in one admission. No detached session task can survive a cancelled read.
-    let mut io = std::pin::pin!(events.run());
+    let mut io = pin::pin!(events.run());
     let result = tokio::select! {
         biased;
         result=exchange=>result,

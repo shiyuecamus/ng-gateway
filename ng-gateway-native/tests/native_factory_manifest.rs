@@ -10,7 +10,7 @@ use ng_gateway_native::{
     factory::{FactoryError, NativeFactory},
     plugin_identity::resident::{ExpectedImage, NativeImageRegistry},
 };
-use ng_gateway_runtime::admission::ByteBudget;
+use ng_gateway_runtime::{admission::ByteBudget, execution::ProcessMemory};
 use ng_gateway_sdk::{
     delivery::readback::Sink, ffi::abi::NG_STATUS_RESOURCE_LIMIT,
     northward::opcua_server::CAPABILITIES,
@@ -45,7 +45,7 @@ async fn factory_manifest_uses_original_definitions_and_host_storage(
             max_image_bytes: opcua_bytes.max(thingsboard_bytes),
             max_concurrent_loads: 1,
         },
-        &ng_gateway_runtime::execution::ProcessMemory::from(original.clone()),
+        &ProcessMemory::from(original.clone()),
         Default::default(),
         &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;

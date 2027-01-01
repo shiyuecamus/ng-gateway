@@ -3,7 +3,7 @@
 //! The gateway UI consumes this schema to render forms and validate inputs.
 //! Keep this module free of runtime side effects.
 
-use crate::config::KafkaHeaderLimits;
+use crate::config::{ConsumerLimits, KafkaHeaderLimits};
 use ng_gateway_northward_codec::mapping::MappingLimits;
 use ng_gateway_sdk::{
     ui_schema::{
@@ -650,8 +650,8 @@ fn build_uplink_event_group(group_key: &str, label: UiText, order: i32) -> Node 
     let payload_mapped_config_path = format!("uplink.{group_key}.payload.config");
 
     let placeholder_help = ui_text!(
-        en = "Stable route fields only: {{app_id}} {{app_name}} {{plugin_type}} {{event_kind}} {{device_id}} {{device_name}} {{device_type}} {{channel_name}}",
-        zh = "路由仅支持固定标识字段：{{app_id}} {{app_name}} {{plugin_type}} {{event_kind}} {{device_id}} {{device_name}} {{device_type}} {{channel_name}}"
+        en = "Stable route fields only: {{app_id}} {{app_name}} {{plugin_type}} {{event_kind}} {{device_id}} {{device_name}} {{device_type}} {{channel_name}} (telemetry and attributes only)",
+        zh = "路由仅支持固定标识字段：{{app_id}} {{app_name}} {{plugin_type}} {{event_kind}} {{device_id}} {{device_name}} {{device_type}} {{channel_name}}（通道名仅用于遥测和属性）"
     );
 
     // Only telemetry/attributes support kv / timeseries_rows payloads.
@@ -967,7 +967,32 @@ fn build_uplink_event_group(group_key: &str, label: UiText, order: i32) -> Node 
 
 fn build_downlink_group() -> Node {
     let limits = KafkaHeaderLimits::default();
+    let receive = ConsumerLimits::default();
     let header_fields = [
+        (
+            "downlink.admission.maxRecords",
+            ui_text!(en = "Concurrent partitions", zh = "并发分区数"),
+            receive.max_records,
+            ConsumerLimits::MAX_RECORDS,
+        ),
+        (
+            "downlink.admission.maxBytes",
+            ui_text!(en = "Consumer bytes", zh = "下行接纳字节"),
+            receive.max_bytes,
+            ConsumerLimits::MAX_BYTES,
+        ),
+        (
+            "downlink.admission.registrationMs",
+            ui_text!(en = "Registration timeout (ms)", zh = "登记超时（毫秒）"),
+            receive.registration_ms,
+            ConsumerLimits::MAX_WAIT_MS,
+        ),
+        (
+            "downlink.admission.assignmentMs",
+            ui_text!(en = "Assignment timeout (ms)", zh = "分区分配超时（毫秒）"),
+            receive.assignment_ms,
+            ConsumerLimits::MAX_WAIT_MS,
+        ),
         (
             "downlink.headerLimits.maxCount",
             ui_text!(en = "Header count", zh = "头字段数量"),
@@ -992,7 +1017,11 @@ fn build_downlink_group() -> Node {
             ui: None,
             rules: Some(Rules {
                 required: Some(RuleValue::Value(true)),
-                min: Some(RuleValue::Value(1.0)),
+                min: Some(RuleValue::Value(if path == "downlink.admission.maxBytes" {
+                    1024.0
+                } else {
+                    1.0
+                })),
                 max: Some(RuleValue::Value(max as f64)),
                 ..Default::default()
             }),
@@ -1289,11 +1318,15 @@ fn build_downlink_event_group(group_key: &str, label: UiText, order: i32) -> Nod
                 path: ack_policy_path.clone(),
                 label: ui_text!(en = "Ack Policy", zh = "Ack 策略"),
                 data_type: UiDataType::Enum {
-                    items: vec![
+                    items: if group_key == "rpcResponseReceived" {
+                        vec![
                         EnumItem { key: json!("on_success"), label: ui_text!(en = "On Success", zh = "成功才提交") },
                         EnumItem { key: json!("always"), label: ui_text!(en = "Always", zh = "总是提交") },
                         EnumItem { key: json!("never"), label: ui_text!(en = "Never", zh = "从不提交") },
-                    ],
+                    ]
+                    } else {
+                        vec![EnumItem { key: json!("on_success"), label: ui_text!(en="After registration or durable refusal",zh="登记或拒绝落库后确认") }]
+                    },
                 },
                 default_value: Some(json!("on_success")),
                 order: Some(5),
@@ -1316,17 +1349,21 @@ fn build_downlink_event_group(group_key: &str, label: UiText, order: i32) -> Nod
                 path: failure_policy_path.clone(),
                 label: ui_text!(en = "Failure Policy", zh = "失败策略"),
                 data_type: UiDataType::Enum {
-                    items: vec![
+                    items: if group_key == "rpcResponseReceived" {
+                        vec![
                         EnumItem { key: json!("drop"), label: ui_text!(en = "Drop", zh = "丢弃") },
                         EnumItem { key: json!("error"), label: ui_text!(en = "Error", zh = "报错") },
-                    ],
+                    ]
+                    } else {
+                        vec![EnumItem { key: json!("error"), label: ui_text!(en="Keep unresolved control deliveries pending",zh="未确认的控制保留待处理") }]
+                    },
                 },
-                default_value: Some(json!("drop")),
+                default_value: Some(json!("error")),
                 order: Some(6),
                 ui: Some(UiProps {
                     help: Some(ui_text!(
-                        en = "How to handle decode/forward failures.",
-                        zh = "解码/转发失败时的处理方式。"
+                        en = "Control failures remain pending until registered or durably quarantined.",
+                        zh = "控制消息须登记或持久隔离后才能确认，临时故障保留待处理。"
                     )),
                     ..Default::default()
                 }),

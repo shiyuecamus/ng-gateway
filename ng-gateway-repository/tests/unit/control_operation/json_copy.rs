@@ -1,6 +1,6 @@
-//! Pure private canonical JSON diagnostics, with no route or database execution.
+//! Inspect actual retained JSON and diagnostics without any production observer.
 
-use super::{canonical_json, ControlError};
+use super::{canonical_json, CompletionReport, ControlError};
 use crate::control_authority::JsonLimits;
 use ng_gateway_domain::json_copy;
 use ng_gateway_runtime::{
@@ -107,4 +107,14 @@ fn canonical_small_inputs_cover_native_diagnostic_overlap_and_keep_first_error_r
         assert_eq!(original.used_bytes(), baseline, "{label}");
     }
     Ok(())
+}
+
+impl CompletionReport {
+    /// Inspect the retained canonical allocation while the tested report still owns it.
+    pub(crate) fn sealed_evidence(&self) -> Option<&str> {
+        self.input
+            .encoding
+            .get()
+            .map(|encoded| encoded.canonical.as_str())
+    }
 }

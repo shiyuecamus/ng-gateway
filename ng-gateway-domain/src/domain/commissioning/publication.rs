@@ -1,10 +1,22 @@
 //! What the operator reviewed, what was committed and what is running.
 
-use super::{comparison::Document, Authority, DraftVersion};
-use crate::domain::{configuration::ConfigurationState, driver::DriverArtifactIdentity};
+use super::{verification::Summary, Authority, DraftVersion};
+use crate::{
+    domain::{
+        configuration::{edit::Operation, ConfigurationState, InstalledProjection},
+        driver::DriverArtifactIdentity,
+    },
+    error::{engineering::EngineeringError, NGError},
+    ports::commissioning::Document,
+};
 use ng_gateway_models::commissioning::{ComparisonClass, ReviewReason};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    fmt::{Display, Formatter, Result as FmtResult},
+    str::FromStr,
+    sync::Arc,
+};
 use uuid::Uuid;
 
 identifier!(
@@ -21,22 +33,20 @@ identifier!(
 #[serde(transparent)]
 pub struct ReviewDigest(pub [u8; 32]);
 
-impl std::fmt::Display for ReviewDigest {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for ReviewDigest {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         f.write_str(&hex::encode(self.0))
     }
 }
 
-impl std::str::FromStr for ReviewDigest {
-    type Err = crate::error::engineering::EngineeringError;
+impl FromStr for ReviewDigest {
+    type Err = EngineeringError;
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let mut bytes = [0_u8; 32];
         if text.bytes().any(|b| b.is_ascii_uppercase())
             || hex::decode_to_slice(text, &mut bytes).is_err()
         {
-            return Err(crate::error::engineering::EngineeringError::Integrity(
-                "invalid preview digest",
-            ));
+            return Err(EngineeringError::Integrity("invalid preview digest"));
         }
         Ok(Self(bytes))
     }
@@ -251,12 +261,10 @@ pub enum Rejection {
     Topology,
 }
 
-impl From<Rejection> for crate::error::NGError {
+impl From<Rejection> for NGError {
     fn from(reason: Rejection) -> Self {
         match reason {
-            Rejection::Empty => {
-                Self::Engineering(crate::error::engineering::EngineeringError::Unchanged)
-            }
+            Rejection::Empty => Self::Engineering(EngineeringError::Unchanged),
             _ => Self::ConfigurationConflict(reason.to_string()),
         }
     }
@@ -354,7 +362,7 @@ pub struct ChannelResult {
     /// Last failure for the current attempt.
     pub diagnostic: Option<String>,
     /// Last registered attempt for this exact change, independent of newer channel revisions.
-    pub verification: Option<super::verification::Summary>,
+    pub verification: Option<Summary>,
 }
 
 /// Current operator's access to verification for this receipt. Never persisted.
@@ -378,7 +386,7 @@ pub struct AuthorizedReceipt {
 #[derive(Debug, Clone)]
 pub struct Receipt {
     /// Original form permission. A discovery publication requires its own publishing grant.
-    pub edit: Option<crate::domain::configuration::edit::Operation>,
+    pub edit: Option<Operation>,
     /// Unambiguous change identifier.
     pub change_id: ChangeId,
     /// Confirmed draft and revision.
@@ -403,7 +411,7 @@ pub struct ReviewContext {
     /// Actual host incarnation; preview grants do not survive a restart.
     pub boot: Uuid,
     /// Installed revision, configuration epoch and session epoch if present.
-    pub installed: Option<(u64, u64, u64)>,
+    pub installed: Option<InstalledProjection>,
     /// True only when the exact active driver can swap this type of binding.
     pub in_session: bool,
 }

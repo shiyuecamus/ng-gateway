@@ -1,6 +1,6 @@
 //! Full private boot schema and inert read projections; no registration or event-write API.
 use ng_gateway_runtime::admission::{native::NativeJoinScope, ByteBudget};
-use ng_gateway_test_support::sqlite::InstalledSqlite;
+use ng_gateway_test_support::sqlite::{registered_target, InstalledSqlite};
 use sea_orm::{
     sqlx::{
         self,
@@ -122,9 +122,11 @@ impl Fixture {
     ) -> TestResult {
         let authority = Uuid::from_u128(1).to_string();
         let binding = format!("{{\"authorityId\":\"{authority}\",\"footprints\":[{{\"kind\":\"wholeAuthority\"}}],\"requiresTermination\":false,\"requiresRelease\":false}}");
-        let result = sqlx::query("INSERT INTO main.control_operation(operation_id,principal,scope,idempotency_key,client_request,fingerprint,target_snapshot,channel_id,device_id,authority_id,authority_binding_revision,binding_json,max_footprints,max_binding_bytes,configuration_revision,requires_termination,requires_release,deadline,state,phase,phase_mask,event_count,max_events,max_event_bytes,max_json_depth,max_json_nodes,max_request_bytes,retained_bytes,remaining_bytes,created_at,updated_at) VALUES(?,?,?,?,'{}',?,'{}',1,2,?,1,?,4,4096,1,0,0,?,'registered',NULL,0,0,32,4096,64,4096,4096,64,0,?,?)")
+        let result = sqlx::query("INSERT INTO main.control_operation(operation_id,principal,scope,idempotency_key,client_request,fingerprint,target_snapshot,credential_generation,channel_id,device_id,authority_id,authority_binding_revision,binding_json,max_footprints,max_binding_bytes,configuration_revision,requires_termination,requires_release,deadline,state,phase,phase_mask,event_count,max_events,max_event_bytes,max_json_depth,max_json_nodes,max_request_bytes,retained_bytes,remaining_bytes,created_at,updated_at) VALUES(?,?,?,?,'{}',?,?,?,1,2,?,1,?,4,4096,1,0,0,?,'registered',NULL,0,0,32,4096,64,4096,4096,64,0,?,?)")
             .bind(Uuid::from_u128(u128::from(id)).to_string())
             .bind(principal).bind(scope).bind(key).bind("a".repeat(64))
+            .bind(serde_json::to_string(&registered_target(principal,"field"))?)
+            .bind(principal.starts_with("user:").then_some(1_i64))
             .bind(authority).bind(binding).bind("2030-01-01T00:00:00+00:00")
             .bind(created_at).bind(created_at).execute(self.db.get_sqlite_connection_pool()).await?;
         assert_eq!(result.rows_affected(), 1);

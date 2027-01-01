@@ -3,6 +3,7 @@ use ng_gateway_domain::{
     domain::control::{feedback::Dispatch, ControlVerificationState},
     error::NGError,
 };
+use ng_gateway_models::identity::OperationId;
 use ng_gateway_test_support::sqlite;
 use sea_orm::Value;
 
@@ -72,8 +73,9 @@ fn interval(start: u64, end_exclusive: u64) -> ControlFootprint {
 }
 
 fn other_route(mut value: ControlRegistration) -> ControlRegistration {
-    value.channel_id = 2;
-    value.device_id = 8;
+    value.channel_id = 2i32.try_into().expect("valid fixture channel_id");
+    value.device_id = 8i32.try_into().expect("valid fixture device_id");
+    value.target_snapshot = sqlite::resolution(2, 8, "other");
     value
 }
 
@@ -104,8 +106,8 @@ async fn authority_and_route_both_require_explicit_verification() -> Result<(), 
         .propose_route(
             ControlRouteProposal {
                 authority_id: id,
-                channel_id: 1,
-                device_id: 9,
+                channel_id: 1.try_into()?,
+                device_id: 9.try_into()?,
                 expected_revision: None,
                 route_snapshot: json!({"route":"ap-9"}),
             },
@@ -117,19 +119,22 @@ async fn authority_and_route_both_require_explicit_verification() -> Result<(), 
         .await?;
     assert_eq!(route.state, ControlVerificationState::Unverified);
     let mut input = request("unverified", "control-object");
-    input.device_id = 9;
+    input.device_id = 9i32.try_into().expect("valid fixture device_id");
+    input.target_snapshot = sqlite::resolution(1, 9, "unverified");
     input.binding.authority_id = id;
-    input.authority_binding_revision = 1;
+    input.authority_binding_revision = 1u64
+        .try_into()
+        .expect("valid fixture authority_binding_revision");
     assert!(
         matches!(store.register(sqlite::control_registration(&input, &receiving)?, &limits(), &receiving).await, Err(ControlError::AuthorityUnverified(value)) if value == id)
     );
     assert!(matches!(
-        authorities.verify_route(9, 1, verification(), &limits(), &receiving).await,
+        authorities.verify_route(9.try_into()?, 1_i64.try_into()?, verification(), &limits(), &receiving).await,
         Err(NGError::ConfigurationError(message))
             if message == format!("physical authority {id} has not been explicitly verified")
     ));
     authorities
-        .verify(id, 1, verification(), &limits(), &receiving)
+        .verify(id, 1_i64.try_into()?, verification(), &limits(), &receiving)
         .await?;
     assert!(matches!(
         store
@@ -139,12 +144,20 @@ async fn authority_and_route_both_require_explicit_verification() -> Result<(), 
                 &receiving
             )
             .await,
-        Err(ControlError::RouteBindingUnverified(9))
+        Err(ControlError::RouteBindingUnverified(device)) if i32::from(device)==9
     ));
     authorities
-        .verify_route(9, 1, verification(), &limits(), &receiving)
+        .verify_route(
+            9.try_into()?,
+            1_i64.try_into()?,
+            verification(),
+            &limits(),
+            &receiving,
+        )
         .await?;
-    input.authority_binding_revision = 2;
+    input.authority_binding_revision = 2u64
+        .try_into()
+        .expect("valid fixture authority_binding_revision");
     assert!(matches!(
         store
             .register(
@@ -153,7 +166,7 @@ async fn authority_and_route_both_require_explicit_verification() -> Result<(), 
                 &receiving
             )
             .await?,
-        RegistrationOutcome::Created(_)
+        RegistrationOutcome::Created { .. }
     ));
     Ok(())
 }
@@ -210,8 +223,10 @@ async fn concurrent_cross_channel_aliases_share_the_same_physical_exclusion(
         )
         .await?;
     let mut changed = request("new-name-generation", "IED/CSWI1.Pos");
-    changed.configuration_revision = 88;
-    changed.target_snapshot = json!({"pointKey":"renamed","generation":99});
+    changed.configuration_revision = 88u64
+        .try_into()
+        .expect("valid fixture configuration_revision");
+    changed.target_snapshot = sqlite::resolution(1, 7, "renamed");
     changed = other_route(changed);
     assert!(matches!(
         store
@@ -604,7 +619,7 @@ async fn changed_route_configuration_cannot_reuse_a_verified_binding_or_grant_di
                 &receiving
             )
             .await,
-        Err(ControlError::RouteBindingUnverified(7))
+        Err(ControlError::RouteBindingUnverified(device)) if i32::from(device)==7
     ));
     assert!(matches!(
         store
@@ -617,7 +632,7 @@ async fn changed_route_configuration_cannot_reuse_a_verified_binding_or_grant_di
                 &receiving
             )
             .await,
-        Err(ControlError::RouteBindingUnverified(7))
+        Err(ControlError::RouteBindingUnverified(device)) if i32::from(device)==7
     ));
     assert_eq!(
         observed_operation(&db, operation.operation_id)
@@ -636,7 +651,7 @@ async fn changed_route_configuration_cannot_reuse_a_verified_binding_or_grant_di
         )
         .await?;
     assert!(matches!(
-        authorities.verify_route(7, 2, verification(), &limits(), &receiving).await,
+        authorities.verify_route(7.try_into()?, 2_i64.try_into()?, verification(), &limits(), &receiving).await,
         Err(NGError::ConfigurationError(message))
             if message == "device 7 control route is unverified or its verified configuration changed"
     ));
@@ -644,9 +659,9 @@ async fn changed_route_configuration_cannot_reuse_a_verified_binding_or_grant_di
         .propose_route(
             ControlRouteProposal {
                 authority_id: authority_id(),
-                channel_id: 1,
-                device_id: 7,
-                expected_revision: Some(2),
+                channel_id: 1.try_into()?,
+                device_id: 7.try_into()?,
+                expected_revision: Some(2_i64.try_into()?),
                 route_snapshot: json!({"unit":9}),
             },
             "engineer:1",
@@ -657,7 +672,13 @@ async fn changed_route_configuration_cannot_reuse_a_verified_binding_or_grant_di
         .await?;
     assert_eq!(proposed.state, ControlVerificationState::Unverified);
     let verified = authorities
-        .verify_route(7, proposed.revision, verification(), &limits(), &receiving)
+        .verify_route(
+            7.try_into()?,
+            proposed.revision,
+            verification(),
+            &limits(),
+            &receiving,
+        )
         .await?;
     let mut input = request("new-verified-route", "object");
     input.authority_binding_revision = verified.revision;
@@ -691,7 +712,7 @@ async fn sqlite_trigger_also_rejects_overlap_when_application_preflight_is_bypas
     );
     let mut binding = source.binding.clone();
     binding.footprints = vec![interval(101, 103)];
-    let candidate = Uuid::new_v4();
+    let candidate = OperationId::try_from(Uuid::new_v4())?;
     let transaction = db.begin().await?;
     let columns = transaction
         .query_all_raw(Statement::from_string(
@@ -768,9 +789,9 @@ async fn mixed_driver_routes_require_whole_authority_even_when_spaces_differ(
         .propose_route(
             ControlRouteProposal {
                 authority_id: authority_id(),
-                channel_id: 2,
-                device_id: 8,
-                expected_revision: Some(2),
+                channel_id: 2.try_into()?,
+                device_id: 8.try_into()?,
+                expected_revision: Some(2_i64.try_into()?),
                 route_snapshot: json!({"independentlyVerifiedProtocol":"other-driver"}),
             },
             "engineer:1",
@@ -780,7 +801,13 @@ async fn mixed_driver_routes_require_whole_authority_even_when_spaces_differ(
         )
         .await?;
     authorities
-        .verify_route(8, 3, verification(), &limits(), &receiving)
+        .verify_route(
+            8.try_into()?,
+            3_i64.try_into()?,
+            verification(),
+            &limits(),
+            &receiving,
+        )
         .await?;
     assert!(
         authorities
@@ -804,7 +831,9 @@ async fn mixed_driver_routes_require_whole_authority_even_when_spaces_differ(
             .await?,
     );
     let mut competitor = other_route(request("whole-protocol-two", "unused"));
-    competitor.authority_binding_revision = 4;
+    competitor.authority_binding_revision = 4u64
+        .try_into()
+        .expect("valid fixture authority_binding_revision");
     competitor.binding.footprints = vec![ControlFootprint::WholeAuthority];
     assert!(
         matches!(store.register(sqlite::control_registration(&competitor, &receiving)?,&limits(), &receiving).await,Err(ControlError::TargetBusy { operation_id,.. }) if operation_id==registered.operation_id)
@@ -886,13 +915,13 @@ async fn registered_narrow_claim_freezes_new_cross_driver_route_before_it_can_ex
             .await?,
     );
     assert!(matches!(authorities.propose_route(ControlRouteProposal {
-        authority_id:authority_id(),channel_id:3,device_id:9,expected_revision:None,
+        authority_id:authority_id(),channel_id: 3.try_into()?,device_id: 9.try_into()?,expected_revision:None,
         route_snapshot:json!({"alternateProtocol":true}),
     },"engineer:1","Add alternate protocol route",&limits(), &receiving).await,
         Err(NGError::ConfigurationConflict(message))
             if message == format!("physical authority {} is frozen by unresolved operation {}", authority_id(), registered.operation_id)));
     assert!(authorities
-        .retained_route(9, &fixture.receiving)
+        .retained_route(9.try_into()?, &fixture.receiving)
         .await?
         .is_none());
     assert!(

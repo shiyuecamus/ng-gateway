@@ -5,17 +5,26 @@ use crate::types::{EthernetIpDevice, EthernetIpPoint};
 use ng_gateway_models::{collection::CollectionPlanCacheKey, value::data_type::DataType};
 use ng_gateway_sdk::{
     admission::{ByteBudget, ByteLease},
-    collection::compiled::{CompiledProtocolPlan, PlanLayout},
+    collection::{
+        compiled::{CompiledProtocolPlan, PlanLayout},
+        plan::CollectionPlan,
+    },
     error::{DriverError, DriverResult},
     southward::{CollectItem, RuntimePoint},
 };
 use rust_ethernet_ip::client::ReadTarget;
 use std::{alloc::Layout, ops::Range, sync::Arc};
 
+/// Bound once in canonical coverage order, then traversed in physical path order.
+#[derive(Debug)]
+pub(super) struct Alias {
+    pub(super) point: Arc<EthernetIpPoint>,
+    pub(super) ordinal: usize,
+}
+
 /// One physical observation owns a contiguous range of logical aliases.
 #[derive(Debug)]
 pub(super) struct Group {
-    pub(super) first: Arc<EthernetIpPoint>,
     pub(super) aliases: Range<usize>,
 }
 
@@ -24,7 +33,7 @@ pub(super) struct Group {
 pub(super) struct Plan {
     cache_key: CollectionPlanCacheKey,
     pub(super) devices: Vec<(i32, Arc<str>)>,
-    pub(super) points: Vec<Arc<EthernetIpPoint>>,
+    pub(super) points: Vec<Alias>,
     pub(super) groups: Vec<Group>,
     pub(super) types: Vec<Vec<u16>>,
     /// Last field: no owned route vector survives its charge.
@@ -45,6 +54,7 @@ impl Plan {
     /// Measure and admit route descriptors before retaining any logical point.
     pub(super) fn new(
         items: &[CollectItem],
+        expected: &CollectionPlan,
         plan_key: CollectionPlanCacheKey,
         channel: i32,
         max_points: usize,
@@ -72,11 +82,14 @@ impl Plan {
                     .ok_or_else(|| capacity("CIP collection points"))?;
             }
         }
+        if count != expected.points().len() {
+            return Err(invalid("unexpected collection coverage"));
+        }
         if count == 0 {
             return Err(invalid("empty collection"));
         }
         let bytes = PlanLayout::devices::<Self>(items)
-            .array::<Arc<EthernetIpPoint>>(count)
+            .array::<Alias>(count)
             .bytes()?;
         if bytes > limit {
             return Err(capacity("CIP planning bytes"));
@@ -104,34 +117,44 @@ impl Plan {
                 if plan.points.len() == count {
                     return Err(invalid("collection cardinality changed"));
                 }
-                plan.points.push(
-                    Arc::clone(point)
+                plan.points.push(Alias {
+                    ordinal: 0,
+                    point: Arc::clone(point)
                         .downcast_arc::<EthernetIpPoint>()
                         .map_err(|_| invalid("foreign point type"))?,
-                );
+                });
             }
         }
         if plan.points.len() != count {
             return Err(invalid("collection cardinality changed"));
         }
-        plan.points.sort_unstable_by_key(|point| point.id);
-        if plan.points.windows(2).any(|pair| pair[0].id == pair[1].id) {
-            return Err(invalid("duplicate point identity"));
+        plan.points.sort_unstable_by_key(|alias| alias.point.id);
+        for (ordinal, (alias, entry)) in plan.points.iter_mut().zip(expected.points()).enumerate() {
+            let point = &alias.point;
+            if point.id != entry.point_id
+                || point.device_id != entry.device_id
+                || point.r#type() != entry.kind
+                || point.snapshot_scope() != entry.scope
+                || point.key() != entry.point_key.as_ref()
+            {
+                return Err(invalid(
+                    "physical alias differs from original collection coverage",
+                ));
+            }
+            alias.ordinal = ordinal;
         }
         plan.points.sort_unstable_by(|left, right| {
-            left.target
+            left.point
+                .target
                 .address
                 .path()
-                .cmp(right.target.address.path())
-                .then(left.id.cmp(&right.id))
+                .cmp(right.point.target.address.path())
+                .then(left.ordinal.cmp(&right.ordinal))
         });
         let groups = plan
             .points
-            .iter()
-            .enumerate()
-            .filter(|(index, point)| {
-                *index == 0
-                    || plan.points[*index - 1].target.address.path() != point.target.address.path()
+            .chunk_by(|left, right| {
+                left.point.target.address.path() == right.point.target.address.path()
             })
             .count();
         let descriptors = array_bytes::<Vec<u16>>(groups)?;
@@ -156,15 +179,15 @@ impl Plan {
         reserve_exact(&mut plan.types, groups)?;
         let mut start = 0;
         while start < plan.points.len() {
-            let first = Arc::clone(&plan.points[start]);
+            let first = &plan.points[start].point;
             let mut end = start + 1;
             let mut storage = Vec::new();
             reserve_exact(&mut storage, 16)?;
             storage.extend_from_slice(&first.target.read_types);
             while end < plan.points.len()
-                && plan.points[end].target.address.path() == first.target.address.path()
+                && plan.points[end].point.target.address.path() == first.target.address.path()
             {
-                for kind in &plan.points[end].target.read_types {
+                for kind in &plan.points[end].point.target.read_types {
                     if !storage.contains(kind) {
                         if storage.len() == 16 {
                             return Err(invalid(
@@ -177,7 +200,6 @@ impl Plan {
                 end += 1;
             }
             plan.groups.push(Group {
-                first,
                 aliases: start..end,
             });
             plan.types.push(storage);
@@ -188,16 +210,20 @@ impl Plan {
 
     pub(super) fn target(&self, index: usize, value_bytes: usize) -> DriverResult<ReadTarget<'_>> {
         Ok(ReadTarget {
-            tag_name: self.groups[index].first.target.address.name(),
+            tag_name: self.points[self.groups[index].aliases.start]
+                .point
+                .target
+                .address
+                .name(),
             accepted_types: &self.types[index],
             value_bytes: ReadTarget::receiving_bytes(&self.types[index], value_bytes)
                 .map_err(|error| invalid(&error.to_string()))?,
             text: self.points[self.groups[index].aliases.clone()]
                 .iter()
-                .any(|point| point.wire_data_type() == DataType::String),
+                .any(|alias| alias.point.wire_data_type() == DataType::String),
             binary: self.points[self.groups[index].aliases.clone()]
                 .iter()
-                .any(|point| point.wire_data_type() == DataType::Binary),
+                .any(|alias| alias.point.wire_data_type() == DataType::Binary),
         })
     }
 

@@ -1,11 +1,22 @@
-//! Trusted local XSD validation with owned process, pipe and exit boundaries.
+//! Isolated XSD validation using the running host image and a closed result protocol.
 
-use super::{
-    input::diagnostic,
-    quota_meter::{EngineeringQuotaMeter, ValidatorRefusal},
-};
+use super::quota_meter::{EngineeringQuotaMeter, ValidatorRefusal};
+#[cfg(test)]
+use super::worker_fixture::Worker;
+#[cfg(all(target_os = "macos", not(test)))]
+use super::worker_image::{self, Image};
 use bytes::Bytes;
-use ng_gateway_domain::{error::engineering::EngineeringError, settings::EngineeringSettings};
+use ng_gateway_domain::{
+    error::engineering::EngineeringError, lifecycle::StartupContext, settings::EngineeringSettings,
+};
+use ng_gateway_runtime::cancellation::Cancellation;
+use ng_gateway_sdk::sdk::SDK_BUILD_ID;
+#[cfg(not(test))]
+use ng_gateway_xsd::wire::MODE;
+use ng_gateway_xsd::{
+    dialect::Dialect,
+    wire::{DIAGNOSTICS, HEAP, INVALID, MAX_INPUT_BYTES, NATIVE_MEMORY, REJECTED, VALID},
+};
 use ng_proto_iec61850::{nsd::schema::Format, scl::Profile};
 #[cfg(unix)]
 use nix::{
@@ -13,222 +24,291 @@ use nix::{
     sys::signal::{killpg, Signal},
     unistd::Pid,
 };
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+use std::env;
+#[cfg(not(target_os = "macos"))]
+use std::path::PathBuf;
+#[cfg(target_os = "macos")]
+use std::sync::OnceLock;
 use std::{
-    fs,
-    io::Error as IoError,
-    path::{Path, PathBuf},
+    io::{Error as IoError, ErrorKind as StdErrorKind},
     process::Stdio,
+    str,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
     },
     time::Duration,
 };
-use tempfile::{Builder, TempDir};
+#[cfg(not(test))]
+use tokio::process::{ChildStderr, ChildStdout};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::{Child, Command},
     task::JoinSet,
-    time::{self, timeout_at, Instant},
+    time::{self, Instant},
 };
-use tokio_util::sync::CancellationToken;
+use tracing::warn;
 
-/// The host selects an embedded dialect; uploaded hints cannot choose a schema/include graph.
-#[derive(Clone, Copy)]
-pub(super) enum Dialect {
-    Scl(Profile),
-    Nsd(Format),
+/// Each pair differs by one violation of the selected grammar.
+struct Probe {
+    dialect: Dialect,
+    valid: &'static [u8],
+    invalid: &'static [u8],
+    rejection: &'static str,
 }
 
-impl Dialect {
-    /// Creation, selection and crash recovery share this one finite trusted layout.
-    pub const ALL: [Self; 7] = [
-        Self::Scl(Profile::Edition1),
-        Self::Scl(Profile::Edition2),
-        Self::Scl(Profile::Edition2_1),
-        Self::Scl(Profile::Edition2_2),
-        Self::Nsd(Format::V2016),
-        Self::Nsd(Format::V2017B5),
-        Self::Nsd(Format::V2017B6),
-    ];
+const PROBES: &[Probe] = &[
+    Probe {
+        dialect: Dialect::Scl(Profile::Edition1),
+        valid: b"<SCL xmlns='http://www.iec.ch/61850/2003/SCL'><Header id='validator-boot-probe'/></SCL>",
+        invalid: b"<SCL xmlns='http://www.iec.ch/61850/2003/SCL'><Header/></SCL>",
+        rejection: "cvc-complex-type.4 Header/1/1 @id",
+    },
+    Probe {
+        dialect: Dialect::Scl(Profile::Edition2),
+        valid: b"<SCL xmlns='http://www.iec.ch/61850/2003/SCL' version='2007' revision='B'><Header id='validator-boot-probe'/></SCL>",
+        invalid: b"<SCL xmlns='http://www.iec.ch/61850/2003/SCL' version='2007' revision='B'><Header/></SCL>",
+        rejection: "cvc-complex-type.4 Header/1/1 @id",
+    },
+    Probe {
+        dialect: Dialect::Scl(Profile::Edition2_1),
+        valid: b"<SCL xmlns='http://www.iec.ch/61850/2003/SCL' version='2007' revision='B' release='4'><Header id='validator-boot-probe'/></SCL>",
+        invalid: b"<SCL xmlns='http://www.iec.ch/61850/2003/SCL' version='2007' revision='B' release='4'><Header/></SCL>",
+        rejection: "cvc-complex-type.4 Header/1/1 @id",
+    },
+    Probe {
+        dialect: Dialect::Scl(Profile::Edition2_2),
+        valid: b"<SCL xmlns='http://www.iec.ch/61850/2003/SCL' version='2007' revision='C' release='5'><Header id='validator-boot-probe' uuid='9839f03b-c34f-4c97-82b3-b5f2345fdd39'/></SCL>",
+        invalid: b"<SCL xmlns='http://www.iec.ch/61850/2003/SCL' version='2007' revision='C' release='5'><Header uuid='9839f03b-c34f-4c97-82b3-b5f2345fdd39'/></SCL>",
+        rejection: "cvc-complex-type.4 Header/1/1 @id",
+    },
+    Probe {
+        dialect: Dialect::Nsd(Format::V2016),
+        valid: b"<NS xmlns='http://www.iec.ch/61850/2016/NSD' id='validator-probe' version=' 2007 ' revision=' B ' release=' 03 '/>",
+        invalid: b"<NS xmlns='http://www.iec.ch/61850/2016/NSD' id='validator-probe' version='' revision=' B ' release=' 03 '/>",
+        rejection: "cvc-datatype-valid @version/1",
+    },
+    Probe {
+        dialect: Dialect::Nsd(Format::V2017B5),
+        valid: b"<NS xmlns='http://www.iec.ch/61850/2016/NSD' nsdVersion='2017' nsdRevision='B' nsdRelease='5' id='validator-probe' version=' 2007 ' revision=' B ' release=' 05 ' namespaceType=' basic '/>",
+        invalid: b"<NS xmlns='http://www.iec.ch/61850/2016/NSD' nsdVersion='2017' nsdRevision='B' nsdRelease='4' id='validator-probe' version=' 2007 ' revision=' B ' release=' 05 ' namespaceType=' basic '/>",
+        rejection: "cvc-attribute.4 @nsdRelease/1",
+    },
+    Probe {
+        dialect: Dialect::Nsd(Format::V2017B6),
+        valid: b"<NS xmlns='http://www.iec.ch/61850/2016/NSD' nsdVersion='2017' nsdRevision='B' nsdRelease='6' id='validator-probe' version=' 2007 ' publicationStage=' draftIS '/>",
+        invalid: b"<NS xmlns='http://www.iec.ch/61850/2016/NSD' nsdVersion='2017' nsdRevision='B' nsdRelease='7' id='validator-probe' version=' 2007 ' publicationStage=' draftIS '/>",
+        rejection: "cvc-attribute.4 @nsdRelease/1",
+    },
+    Probe {
+        dialect: Dialect::Nsd(Format::V2017B6),
+        valid: b"<ServiceNS xmlns='http://www.iec.ch/61850/2016/NSD' nsdVersion='2017' nsdRevision='B' nsdRelease='6' id='service-validator-probe' version=' 2003 '><ServiceTypeRealizations><ServiceTypeRealization titleID='MappedAddressTitle' name='MappedAddress' realize='AbstractAddress'><SubDataAttribute name='Addr' type='Octet6'/></ServiceTypeRealization></ServiceTypeRealizations></ServiceNS>",
+        invalid: b"<ServiceNS xmlns='http://www.iec.ch/61850/2016/NSD' nsdVersion='2017' nsdRevision='B' nsdRelease='6' id='service-validator-probe' version=' 2003 '><ServiceTypeRealizations><ServiceTypeRealization titleID='MappedAddressTitle' name='MappedAddress'><SubDataAttribute name='Addr' type='Octet6'/></ServiceTypeRealization></ServiceTypeRealizations></ServiceNS>",
+        rejection: "cvc-complex-type.4 ServiceTypeRealization/1/1/1 @realize",
+    },
+    Probe {
+        dialect: Dialect::Nsd(Format::V2017B6),
+        valid: b"<ApplicableServiceNS xmlns='http://www.iec.ch/61850/2016/NSD' nsdVersion='2017' nsdRevision='B' nsdRelease='6' version=' 2 ' date=' 2025-04-28T12:00:00Z '><ServiceNsUsage id='Mapping' version='2003'><AppliesTo id='Core' version='2007' release='6'/></ServiceNsUsage></ApplicableServiceNS>",
+        invalid: b"<ApplicableServiceNS xmlns='http://www.iec.ch/61850/2016/NSD' nsdVersion='2017' nsdRevision='B' nsdRelease='6' version=' 2 ' date=' 2025-04-28T12:00:00Z '><ServiceNsUsage id='Mapping' version='2003'/></ApplicableServiceNS>",
+        rejection: "cvc-complex-type.2.4 ServiceNsUsage/1/1",
+    },
+];
 
-    pub fn directory(self) -> &'static str {
-        match self {
-            Self::Scl(Profile::Edition1) => "0",
-            Self::Scl(Profile::Edition2) => "1",
-            Self::Scl(Profile::Edition2_1) => "2",
-            Self::Scl(Profile::Edition2_2) => "3",
-            Self::Nsd(Format::V2016) => "nsd-2016",
-            Self::Nsd(Format::V2017B5) => "nsd-2017b5",
-            Self::Nsd(Format::V2017B6) => "nsd-2017b6",
-        }
-    }
-
-    pub fn max_files(self) -> usize {
-        match self {
-            Self::Scl(profile) => profile.schema().files.len() + 1,
-            Self::Nsd(format) => format.files().len(),
-        }
-    }
-
-    /// Unknown files are not recursively deleted from the private artifact root.
-    pub fn permits_file(self, name: &str) -> bool {
-        match self {
-            Self::Scl(profile) => {
-                name == "LICENSE.txt" || profile.schema().files.iter().any(|file| file.name == name)
-            }
-            Self::Nsd(format) => format.files().iter().any(|file| file.0 == name),
-        }
-    }
-
-    /// Materialize only immutable compile-time include graphs and retained notices.
-    pub fn materialize(self, parent: &Path) -> Result<(), EngineeringError> {
-        let path = parent.join(self.directory());
-        fs::create_dir(&path)
-            .map_err(|error| EngineeringError::io("create schema profile", error))?;
-        match self {
-            Self::Scl(profile) => {
-                for file in profile.schema().files {
-                    fs::write(path.join(file.name), file.bytes)
-                        .map_err(|error| EngineeringError::io("write pinned schema", error))?;
-                }
-                fs::write(path.join("LICENSE.txt"), profile.schema().license)
-                    .map_err(|error| EngineeringError::io("retain schema license", error))?;
-            }
-            Self::Nsd(format) => {
-                for (name, bytes) in format.files() {
-                    fs::write(path.join(name), bytes)
-                        .map_err(|error| EngineeringError::io("write pinned NSD schema", error))?;
-                }
-            }
-        }
-        Ok(())
-    }
+/// Only the installed host image may process the private XSD protocol.
+#[cfg(not(test))]
+struct Worker {
+    #[cfg(not(target_os = "macos"))]
+    executable: PathBuf,
+    #[cfg(target_os = "macos")]
+    image: Arc<Image>,
 }
 
-impl TryFrom<&str> for Dialect {
-    type Error = EngineeringError;
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
-        Self::ALL
-            .into_iter()
-            .find(|dialect| dialect.directory() == value)
-            .ok_or(EngineeringError::Integrity(
-                "schema orphan has an unexpected profile entry",
-            ))
+#[cfg(not(target_os = "macos"))]
+pub(super) fn host_executable() -> Result<PathBuf, EngineeringError> {
+    // prlimit runs first on Linux. /proc/self/exe would select the launcher.
+    #[cfg(target_os = "linux")]
+    let executable = PathBuf::from(format!("/proc/{}/exe", std::process::id()));
+    #[cfg(not(target_os = "linux"))]
+    let executable = env::current_exe()
+        .map_err(|error| EngineeringError::io("locate host XSD worker", error))?;
+    if !executable.is_absolute() {
+        return Err(EngineeringError::ValidatorUnavailable(
+            "XSD worker identity is not absolute".into(),
+        ));
     }
+    Ok(executable)
 }
 
-/// Private include graphs outlive every validation job owned by the service.
-pub(super) struct SchemaValidator {
-    /// Read-only-to-clients temporary schema root, owned until service shutdown.
-    schemas: TempDir,
-    /// Complete startup configuration, never influenced by uploaded XML hints.
-    settings: EngineeringSettings,
-    /// The same engineering owner observes both boot probes and admitted validations.
-    quota: Arc<EngineeringQuotaMeter>,
+#[cfg(target_os = "linux")]
+pub(super) fn resource_limits(settings: &EngineeringSettings) -> Command {
+    let mut command = Command::new(&settings.prlimit_path);
+    command
+        .arg(format!(
+            "--as={0}:{0}",
+            settings.validator_address_space_bytes
+        ))
+        .arg(format!(
+            "--cpu={0}:{0}",
+            settings.validator_timeout_ms.div_ceil(1000) + 1
+        ))
+        .args(["--core=0:0", "--fsize=0:0", "--nofile=64:64"]);
+    command
 }
 
-impl SchemaValidator {
-    /// Materialize the exact embedded include graphs under an owned private directory.
-    pub fn new(
-        settings: EngineeringSettings,
-        directory: &Path,
-        quota: Arc<EngineeringQuotaMeter>,
-    ) -> Result<Self, EngineeringError> {
-        let schemas = Builder::new()
-            .prefix("schemas-boot-")
-            .tempdir_in(directory)
-            .map_err(|error| EngineeringError::io("create private schemas", error))?;
-        for dialect in Dialect::ALL {
-            dialect.materialize(schemas.path())?;
-        }
+/// Start from an empty environment and retain complete process-group and pipe ownership.
+pub(super) fn isolated(mut command: Command) -> Command {
+    command
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+    command
+}
+
+#[cfg(not(test))]
+impl Worker {
+    fn bind() -> Result<Self, EngineeringError> {
         Ok(Self {
-            schemas,
-            settings,
-            quota,
+            #[cfg(target_os = "macos")]
+            image: worker_image::bound()?,
+            #[cfg(not(target_os = "macos"))]
+            executable: host_executable()?,
         })
     }
 
-    /// Check both acceptance and rejection before advertising validator availability.
-    pub async fn probe(&self, cancelled: &CancellationToken) -> Result<(), EngineeringError> {
-        let valid = Bytes::from_static(b"<SCL xmlns='http://www.iec.ch/61850/2003/SCL' version='2007' revision='B' release='4'><Header id='validator-boot-probe'/></SCL>");
-        self.validate(
-            Dialect::Scl(Profile::Edition2_1),
+    fn command(&self, _settings: &EngineeringSettings, arguments: [String; 6]) -> Command {
+        #[cfg(target_os = "linux")]
+        let process = {
+            let mut launcher = resource_limits(_settings);
+            launcher.arg("--nproc=1:1").arg("--").arg(&self.executable);
+            launcher
+        };
+        #[cfg(target_os = "macos")]
+        let process = Command::new(&self.image.path);
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let process = Command::new(&self.executable);
+        let mut command = isolated(process);
+        command.arg(MODE).args(arguments);
+        command
+    }
+
+    /// Diagnostics and protocol output draw from one cumulative limit.
+    fn collect(
+        &self,
+        pipes: &mut JoinSet<Result<PipeResult, EngineeringError>>,
+        stdout: ChildStdout,
+        stderr: ChildStderr,
+        maximum: usize,
+    ) {
+        let total = Arc::new(AtomicUsize::new(0));
+        pipes.spawn(read_output(
+            stdout,
+            Arc::clone(&total),
+            maximum,
+            OutputKind::Stdout,
+        ));
+        pipes.spawn(read_output(stderr, total, maximum, OutputKind::Stderr));
+    }
+}
+
+/// The installed worker shares the host image and cannot be selected by configuration or XML.
+pub(super) struct SchemaValidator {
+    worker: Worker,
+    settings: EngineeringSettings,
+    quota: Arc<EngineeringQuotaMeter>,
+    /// A lost boot image permanently disqualifies this owner. Request failures do not.
+    #[cfg(target_os = "macos")]
+    image_failure: OnceLock<String>,
+}
+
+impl SchemaValidator {
+    pub fn new(
+        settings: EngineeringSettings,
+        quota: Arc<EngineeringQuotaMeter>,
+    ) -> Result<Self, EngineeringError> {
+        Ok(Self {
+            worker: Worker::bind()?,
+            settings,
+            quota,
+            #[cfg(target_os = "macos")]
+            image_failure: OnceLock::new(),
+        })
+    }
+
+    /// Report only a permanent change to the image that passed the startup probes.
+    pub(super) fn unavailable_reason(&self) -> Option<&str> {
+        #[cfg(target_os = "macos")]
+        {
+            self.image_failure.get().map(String::as_str)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
+    }
+
+    /// All probes share the original startup cancellation and earliest deadline.
+    pub async fn probe(&self, startup: &StartupContext) -> Result<(), EngineeringError> {
+        let cancelled = &startup.cancellation;
+        let deadline = Instant::from_std(startup.deadline)
+            .min(Instant::now() + Duration::from_millis(self.settings.request_timeout_ms));
+        for &Probe {
+            dialect,
             valid,
-            cancelled,
-            Instant::now() + Duration::from_millis(self.settings.validator_timeout_ms),
-        )
-        .await?;
-        let invalid = Bytes::from_static(b"<SCL xmlns='http://www.iec.ch/61850/2003/SCL' version='2007' revision='B' release='4'><Header/></SCL>");
-        match self
-            .validate(
-                Dialect::Scl(Profile::Edition2_1),
-                invalid,
+            invalid,
+            rejection,
+        } in PROBES
+        {
+            self.validate(
+                dialect,
+                Bytes::from_static(valid),
+                valid.len(),
                 cancelled,
-                Instant::now() + Duration::from_millis(self.settings.validator_timeout_ms),
+                deadline,
             )
             .await
-        {
-            Err(EngineeringError::SchemaRejected(_)) => {}
-            Ok(()) => {
-                return Err(EngineeringError::ValidatorUnavailable(
-                    "validator accepted a known invalid document".into(),
-                ))
-            }
-            Err(error) => return Err(error),
-        }
-        for (format, valid, invalid) in [
-            (
-                Format::V2016,
-                Bytes::from_static(b"<NS xmlns='http://www.iec.ch/61850/2016/NSD' id='validator-probe' version=' 2007 ' revision=' B ' release=' 03 '/>"),
-                Bytes::from_static(b"<NS xmlns='http://www.iec.ch/61850/2016/NSD' id='validator-probe' version='' revision='B' release='3'/>"),
-            ),
-            (
-                Format::V2017B5,
-                Bytes::from_static(b"<NS xmlns='http://www.iec.ch/61850/2016/NSD' nsdVersion='2017' nsdRevision='B' nsdRelease='5' id='validator-probe' version=' 2007 ' revision=' B ' release=' 05 ' namespaceType=' basic '/>"),
-                Bytes::from_static(b"<NS xmlns='http://www.iec.ch/61850/2016/NSD' nsdVersion='2017' nsdRevision='B' nsdRelease='4' id='validator-probe' version=' 2007 ' revision=' B ' release=' 05 ' namespaceType=' basic '/>"),
-            ),
-            (
-                Format::V2017B6,
-                Bytes::from_static(b"<NS xmlns='http://www.iec.ch/61850/2016/NSD' nsdVersion='2017' nsdRevision='B' nsdRelease='6' id='validator-probe' version=' 2007 ' publicationStage=' draftIS '/>"),
-                Bytes::from_static(b"<NS xmlns='http://www.iec.ch/61850/2016/NSD' nsdVersion='2017' nsdRevision='B' nsdRelease='7' id='validator-probe' version='2007'/>"),
-            ),
-            (
-                Format::V2017B6,
-                Bytes::from_static(b"<ServiceNS xmlns='http://www.iec.ch/61850/2016/NSD' nsdVersion='2017' nsdRevision='B' nsdRelease='6' id='service-validator-probe' version=' 2003 '><ServiceTypeRealizations><ServiceTypeRealization titleID='MappedAddressTitle' name='MappedAddress' realize='AbstractAddress'><SubDataAttribute name='Addr' type='Octet6'/></ServiceTypeRealization></ServiceTypeRealizations></ServiceNS>"),
-                Bytes::from_static(b"<ServiceNS xmlns='http://www.iec.ch/61850/2016/NSD' nsdVersion='2017' nsdRevision='B' nsdRelease='6' id='service-validator-probe' version=' 2003 '><ServiceTypeRealizations><ServiceTypeRealization titleID='MappedAddressTitle' name='MappedAddress'/></ServiceTypeRealizations></ServiceNS>"),
-            ),
-            (
-                Format::V2017B6,
-                Bytes::from_static(b"<ApplicableServiceNS xmlns='http://www.iec.ch/61850/2016/NSD' nsdVersion='2017' nsdRevision='B' nsdRelease='6' version=' 2 ' date=' 2025-04-28T12:00:00Z '><ServiceNsUsage id='Mapping' version='2003'><AppliesTo id='Core' version='2007' release='6'/></ServiceNsUsage></ApplicableServiceNS>"),
-                Bytes::from_static(b"<ApplicableServiceNS xmlns='http://www.iec.ch/61850/2016/NSD' nsdVersion='2017' nsdRevision='B' nsdRelease='6' version=' 2 ' date=' 2025-04-28T12:00:00Z '><ServiceNsUsage id='Mapping' version='2003'/></ApplicableServiceNS>"),
-            ),
-        ] {
-                self.validate(
-                    Dialect::Nsd(format),
-                    valid,
-                    cancelled,
-                    Instant::now() + Duration::from_millis(self.settings.validator_timeout_ms),
-                )
-                .await.map_err(|error| match error {
-                    EngineeringError::SchemaRejected(diagnostic) => EngineeringError::ValidatorUnavailable(format!("XSD backend failed a valid NSD whitespace/role acceptance probe: {diagnostic}")),
-                    other => other,
-                })?;
-                match self
-                    .validate(
-                        Dialect::Nsd(format),
-                        invalid,
-                        cancelled,
-                        Instant::now() + Duration::from_millis(self.settings.validator_timeout_ms),
-                    )
-                    .await
-                {
-                    Err(EngineeringError::SchemaRejected(_)) => {}
-                    Ok(()) => return Err(EngineeringError::ValidatorUnavailable(
-                        "validator accepted an invalid NSD coordinate".into(),
-                    )),
-                    Err(error) => return Err(error),
+            .map_err(|error| match error {
+                EngineeringError::SchemaRejected(_) => {
+                    let purpose = match dialect {
+                        Dialect::Scl(_) => "valid SCL acceptance probe",
+                        Dialect::Nsd(_) => "valid NSD whitespace/role acceptance probe",
+                    };
+                    EngineeringError::ValidatorUnavailable(format!(
+                        "XSD worker failed a {purpose} for {}",
+                        dialect.identifier()
+                    ))
                 }
+                other => other,
+            })?;
+            match self
+                .validate(
+                    dialect,
+                    Bytes::from_static(invalid),
+                    invalid.len(),
+                    cancelled,
+                    deadline,
+                )
+                .await
+            {
+                Err(EngineeringError::SchemaRejected(reason)) if reason == rejection => {}
+                Err(EngineeringError::SchemaRejected(_)) => {
+                    return Err(EngineeringError::ValidatorUnavailable(format!(
+                        "XSD worker failed the {} rejection probe, expected {rejection}",
+                        dialect.identifier()
+                    )))
+                }
+                Ok(()) => {
+                    return Err(EngineeringError::ValidatorUnavailable(format!(
+                        "XSD worker accepted an invalid {} instance",
+                        dialect.identifier()
+                    )))
+                }
+                Err(error) => return Err(error),
+            }
         }
         Ok(())
     }
@@ -238,11 +318,128 @@ impl SchemaValidator {
         &self,
         dialect: Dialect,
         input: Bytes,
-        cancelled: &CancellationToken,
+        max_input_bytes: usize,
+        cancelled: impl Into<Cancellation>,
         caller_deadline: Instant,
     ) -> Result<(), EngineeringError> {
+        let cancelled = cancelled.into();
         let deadline = caller_deadline
             .min(Instant::now() + Duration::from_millis(self.settings.validator_timeout_ms));
+        self.check_admission(&cancelled, deadline)?;
+        if input.is_empty() || input.len() > max_input_bytes || max_input_bytes > MAX_INPUT_BYTES {
+            return Err(EngineeringError::Capacity("XSD worker input"));
+        }
+        self.check_authority(&cancelled, deadline).await?;
+        let mut command = self.command(dialect, input.len(), max_input_bytes);
+        let mut child = command
+            .spawn()
+            .map_err(|error| EngineeringError::io("start XSD validator", error))?;
+        let (Some(group), Some(stdin), Some(stdout), Some(stderr)) = (
+            child.id().and_then(|id| i32::try_from(id).ok()),
+            child.stdin.take(),
+            child.stdout.take(),
+            child.stderr.take(),
+        ) else {
+            child
+                .kill()
+                .await
+                .map_err(|error| EngineeringError::io("reap incomplete XSD worker", error))?;
+            return Err(EngineeringError::ValidatorUnavailable(
+                "incomplete XSD worker process or pipes".into(),
+            ));
+        };
+        let mut pipes = JoinSet::new();
+        pipes.spawn(async move {
+            let mut stdin = stdin;
+            // A worker can hit its heap limit before reading the entire body.
+            // Preserve that exit, but never trust a verdict on an incomplete write.
+            let written = async {
+                stdin.write_all(&input).await?;
+                stdin.shutdown().await
+            }
+            .await;
+            match written {
+                Ok(()) => Ok(PipeResult::Input(true)),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        StdErrorKind::BrokenPipe | StdErrorKind::ConnectionReset
+                    ) =>
+                {
+                    Ok(PipeResult::Input(false))
+                }
+                Err(error) => Err(EngineeringError::io("send XSD worker input", error)),
+            }
+        });
+        self.worker.collect(
+            &mut pipes,
+            stdout,
+            stderr,
+            self.settings.max_diagnostic_bytes,
+        );
+        let mut sent = false;
+        let mut stdout_bytes = Vec::new();
+        let mut stderr_bytes = Vec::new();
+        // The unreaped leader pins its group even when a descendant holds a pipe.
+        // A child status is usable only after all three pipe owners have joined.
+        let failure = loop {
+            let drained = pipes.is_empty();
+            let task = tokio::select! {
+                biased;
+                _ = cancelled.cancelled() => break EngineeringError::Stopping,
+                _ = time::sleep_until(deadline) => break EngineeringError::Deadline,
+                task = pipes.join_next(), if !drained => task,
+                status = child.wait(), if drained => {
+                    let status = status.map_err(|error| EngineeringError::io("reap validator", error))?;
+                    self.check_authority(&cancelled, deadline).await?;
+                    return self.outcome(status.code(), sent, &stdout_bytes, &stderr_bytes);
+                }
+            };
+            match task {
+                Some(Ok(Ok(PipeResult::Output(OutputKind::Stderr, bytes)))) => stderr_bytes = bytes,
+                Some(Ok(Ok(PipeResult::Output(OutputKind::Stdout, bytes)))) => stdout_bytes = bytes,
+                Some(Ok(Ok(PipeResult::Input(complete)))) => sent = complete,
+                Some(Ok(Err(error))) => break error,
+                Some(Err(error)) => break EngineeringError::Task(error.to_string()),
+                None => continue,
+            }
+        };
+        match failure {
+            EngineeringError::Deadline => self.quota.refuse_validator(ValidatorRefusal::Deadline),
+            EngineeringError::DiagnosticLimit => {
+                self.quota.refuse_validator(ValidatorRefusal::Diagnostics);
+            }
+            _ => {}
+        }
+
+        // A group signal can race a normal exit. Preserve the first refusal and
+        // still require a real wait. If signalling failed, close our pipe ends
+        // instead of waiting indefinitely for an inherited writer to send EOF.
+        if let Err(error) = signal_group(group, &mut child) {
+            warn!(group, %error, "XSD worker group termination was not confirmed");
+            pipes.abort_all();
+        }
+        while let Some(task) = pipes.join_next().await {
+            match task {
+                Ok(Err(error)) => warn!(group, %error, "XSD worker pipe failed during retirement"),
+                Err(error) if !error.is_cancelled() => {
+                    warn!(group, %error, "XSD worker pipe task failed during retirement");
+                }
+                _ => {}
+            }
+        }
+        child
+            .wait()
+            .await
+            .map_err(|error| EngineeringError::io("reap stopped validator", error))?;
+        Err(failure)
+    }
+
+    fn check_admission(
+        &self,
+        cancelled: &Cancellation,
+        deadline: Instant,
+    ) -> Result<(), EngineeringError> {
         if cancelled.is_cancelled() {
             return Err(EngineeringError::Stopping);
         }
@@ -250,217 +447,119 @@ impl SchemaValidator {
             self.quota.refuse_validator(ValidatorRefusal::Deadline);
             return Err(EngineeringError::Deadline);
         }
-        let mut command = self.command(dialect);
-        let mut child = command
-            .spawn()
-            .map_err(|error| EngineeringError::io("start XSD validator", error))?;
-        let group = child
-            .id()
-            .and_then(|id| i32::try_from(id).ok())
-            .ok_or_else(|| {
-                EngineeringError::ValidatorUnavailable("validator has no process identity".into())
-            })?;
-        let stdin = child.stdin.take().ok_or_else(|| {
-            EngineeringError::ValidatorUnavailable("validator stdin is absent".into())
-        })?;
-        let stdout = child.stdout.take().ok_or_else(|| {
-            EngineeringError::ValidatorUnavailable("validator stdout is absent".into())
-        })?;
-        let stderr = child.stderr.take().ok_or_else(|| {
-            EngineeringError::ValidatorUnavailable("validator stderr is absent".into())
-        })?;
-        let output_bytes = Arc::new(AtomicUsize::new(0));
-        let mut pipes = JoinSet::new();
-        pipes.spawn(async move {
-            let mut stdin = stdin;
-            stdin
-                .write_all(&input)
-                .await
-                .map_err(|error| EngineeringError::io("write validator input", error))?;
-            stdin
-                .shutdown()
-                .await
-                .map_err(|error| EngineeringError::io("close validator input", error))?;
-            Ok(PipeResult::Input)
-        });
-        let maximum = self.settings.max_diagnostic_bytes;
-        pipes.spawn(read_output(
-            stdout,
-            Arc::clone(&output_bytes),
-            maximum,
-            OutputKind::Stdout,
-        ));
-        pipes.spawn(read_output(
-            stderr,
-            output_bytes,
-            maximum,
-            OutputKind::Stderr,
-        ));
-        let mut stderr_bytes = Vec::new();
-        let mut failure = None;
-        // Do not reap before all pipe owners complete. The unreaped leader pins
-        // the process-group identity, even if a descendant retains a pipe.
-        while !pipes.is_empty() {
-            let result = tokio::select! {
-                biased;
-                _ = cancelled.cancelled(), if failure.is_none() => {
-                    failure = Some(EngineeringError::Stopping);
-                    if let Err(error) = signal_group(group, &mut child) { failure = Some(error); }
-                    continue;
-                }
-                _ = time::sleep_until(deadline), if failure.is_none() => {
-                    self.quota.refuse_validator(ValidatorRefusal::Deadline);
-                    failure = Some(EngineeringError::Deadline);
-                    if let Err(error) = signal_group(group, &mut child) { failure = Some(error); }
-                    continue;
-                }
-                result = pipes.join_next() => result,
-            };
-            match result {
-                Some(Ok(Ok(PipeResult::Output(OutputKind::Stderr, bytes)))) => stderr_bytes = bytes,
-                Some(Ok(Ok(_))) => {}
-                Some(Ok(Err(error))) if failure.is_none() => {
-                    if matches!(error, EngineeringError::DiagnosticLimit) {
-                        self.quota.refuse_validator(ValidatorRefusal::Diagnostics);
-                    }
-                    failure = Some(error);
-                    if let Err(error) = signal_group(group, &mut child) {
-                        failure = Some(error);
-                    }
-                }
-                Some(Err(error)) if failure.is_none() => {
-                    failure = Some(EngineeringError::Task(error.to_string()));
-                    if let Err(error) = signal_group(group, &mut child) {
-                        failure = Some(error);
-                    }
-                }
-                Some(Ok(Err(_)) | Err(_)) | None => {}
-            }
+        Ok(())
+    }
+
+    /// Cache hits do not run a worker, but still need a live image and original authorization.
+    pub(super) async fn check_authority(
+        &self,
+        cancelled: &Cancellation,
+        deadline: Instant,
+    ) -> Result<(), EngineeringError> {
+        #[cfg(target_os = "macos")]
+        self.check_image(cancelled, deadline).await?;
+        self.check_admission(cancelled, deadline)
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn check_image(
+        &self,
+        cancelled: &Cancellation,
+        deadline: Instant,
+    ) -> Result<(), EngineeringError> {
+        if let Some(reason) = self.unavailable_reason() {
+            return Err(EngineeringError::ValidatorUnavailable(reason.to_owned()));
         }
-        let status = if failure.is_some() {
-            child
-                .wait()
-                .await
-                .map_err(|error| EngineeringError::io("reap stopped validator", error))?
-        } else {
-            tokio::select! {
-                biased;
-                _ = cancelled.cancelled() => { failure = Some(EngineeringError::Stopping); if let Err(error) = signal_group(group, &mut child) { failure = Some(error); } child.wait().await.map_err(|error| EngineeringError::io("reap cancelled validator", error))? }
-                result = timeout_at(deadline, child.wait()) => match result {
-                    Ok(result) => result.map_err(|error| EngineeringError::io("reap validator", error))?,
-                    Err(_) => {
-                        self.quota.refuse_validator(ValidatorRefusal::Deadline);
-                        failure = Some(EngineeringError::Deadline);
-                        if let Err(error) = signal_group(group, &mut child) { failure = Some(error); }
-                        child.wait().await.map_err(|error| EngineeringError::io("reap expired validator", error))?
-                    }
-                }
+        let observed = tokio::select! {
+            biased;
+            _ = cancelled.cancelled() => Err(EngineeringError::Stopping),
+            _ = time::sleep_until(deadline) => {
+                self.quota.refuse_validator(ValidatorRefusal::Deadline);
+                Err(EngineeringError::Deadline)
             }
+            result = self.worker.image.check() => result,
         };
-        if let Some(error) = failure {
-            return Err(error);
+        if let Err(EngineeringError::ValidatorUnavailable(reason)) = &observed {
+            self.image_failure.get_or_init(|| reason.clone());
         }
-        if status.success() {
-            return Ok(());
+        observed?;
+        // Another job can observe the replacement while this lookup is in flight.
+        if let Some(reason) = self.unavailable_reason() {
+            return Err(EngineeringError::ValidatorUnavailable(reason.to_owned()));
         }
-        let raw_stderr = String::from_utf8_lossy(&stderr_bytes);
-        // xmllint reports its own --maxmem failure after cleanup, even if
-        // trusted schema compilation failed before reading the input (exit 5).
-        // An allocation failure without that final report cannot identify the heap cap.
-        let exit = status.code();
-        if matches!(exit, Some(5 | 9))
-            && raw_stderr.lines().next_back()
-                == Some(
-                    format!(
-                        "Maximum memory exceeded ({} bytes)",
-                        self.settings.validator_heap_bytes
-                    )
-                    .as_str(),
-                )
-        {
-            self.quota.refuse_validator(ValidatorRefusal::Heap);
-        } else if exit == Some(9) {
-            self.quota.refuse_validator(ValidatorRefusal::NativeMemory);
-        }
-        let stderr = diagnostic(&raw_stderr, self.settings.max_diagnostic_bytes);
-        match exit {
-            Some(3) => Err(EngineeringError::SchemaRejected(stderr)),
-            Some(9) => Err(EngineeringError::Capacity("validator allocations")),
+        Ok(())
+    }
+
+    /// Neither a successful exit nor a marker alone is a validation verdict.
+    pub(super) fn outcome(
+        &self,
+        code: Option<i32>,
+        sent: bool,
+        stdout: &[u8],
+        stderr: &[u8],
+    ) -> Result<(), EngineeringError> {
+        match (code, stdout) {
+            (Some(0), VALID) if sent && stderr.is_empty() => Ok(()),
+            (Some(INVALID), REJECTED) if sent => {
+                let message = str::from_utf8(stderr)
+                    .ok()
+                    .filter(|reason| {
+                        !reason.trim().is_empty() && !reason.chars().any(char::is_control)
+                    })
+                    .ok_or_else(|| {
+                        EngineeringError::ValidatorUnavailable(
+                            "invalid XSD rejection diagnostic".into(),
+                        )
+                    })?;
+                Err(EngineeringError::SchemaRejected(message.to_owned()))
+            }
+            (Some(HEAP), b"") if stderr.is_empty() => {
+                self.quota.refuse_validator(ValidatorRefusal::Heap);
+                Err(EngineeringError::Capacity("XSD worker heap"))
+            }
+            (Some(NATIVE_MEMORY), b"") if stderr.is_empty() => {
+                self.quota.refuse_validator(ValidatorRefusal::NativeMemory);
+                Err(EngineeringError::Capacity("XSD worker allocations"))
+            }
+            (Some(DIAGNOSTICS), b"") if stderr.is_empty() => {
+                self.quota.refuse_validator(ValidatorRefusal::Diagnostics);
+                Err(EngineeringError::DiagnosticLimit)
+            }
             _ => Err(EngineeringError::ValidatorUnavailable(format!(
-                "validator exit {exit:?}: {stderr}"
+                "invalid XSD worker result (exit {code:?}, input complete {sent}, output bytes {})",
+                stdout.len()
             ))),
         }
     }
 
-    /// Build a fixed argv and empty environment; uploaded metadata cannot alter it.
-    fn command(&self, dialect: Dialect) -> Command {
-        #[cfg(target_os = "linux")]
-        let mut command = {
-            let mut command = Command::new(&self.settings.prlimit_path);
-            command
-                .arg(format!(
-                    "--as={0}:{0}",
-                    self.settings.validator_address_space_bytes
-                ))
-                .arg(format!(
-                    "--cpu={0}:{0}",
-                    self.settings.validator_timeout_ms.div_ceil(1000) + 1
-                ))
-                .args([
-                    "--core=0:0",
-                    "--fsize=0:0",
-                    "--nofile=64:64",
-                    "--nproc=1:1",
-                    "--",
-                ])
-                .arg(&self.settings.validator_path);
-            command
-        };
-        #[cfg(not(target_os = "linux"))]
-        let mut command = Command::new(&self.settings.validator_path);
-        command
-            .args(["--nonet", "--nocatalogs", "--noout", "--maxmem"])
-            .arg(self.settings.validator_heap_bytes.to_string())
-            .arg("--schema")
-            .arg(self.schema(dialect))
-            .arg("-")
-            .env_clear()
-            .env("LANG", "C")
-            .env("XML_CATALOG_FILES", "")
-            .env("SGML_CATALOG_FILES", "")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        #[cfg(unix)]
-        command.process_group(0);
-        command
-    }
-
-    /// Only caller-approved profile values can select these trusted schema paths.
-    fn schema(&self, dialect: Dialect) -> PathBuf {
-        let file = match dialect {
-            Dialect::Scl(_) => "SCL.xsd",
-            Dialect::Nsd(_) => "NSD.xsd",
-        };
-        self.schemas.path().join(dialect.directory()).join(file)
+    /// No schema path, inherited environment or caller-controlled arguments.
+    fn command(&self, dialect: Dialect, length: usize, max_input_bytes: usize) -> Command {
+        let arguments = [
+            dialect.identifier().to_owned(),
+            length.to_string(),
+            max_input_bytes.to_string(),
+            self.settings.validator_heap_bytes.to_string(),
+            self.settings.max_diagnostic_bytes.to_string(),
+            SDK_BUILD_ID.to_owned(),
+        ];
+        self.worker.command(&self.settings, arguments)
     }
 }
 
 /// A named output stream, owned through EOF rather than detached on cancellation.
-enum OutputKind {
+pub(super) enum OutputKind {
     Stdout,
     Stderr,
 }
 
 /// Completion evidence from one input/output pipe.
-enum PipeResult {
-    Input,
+pub(super) enum PipeResult {
+    Input(bool),
     Output(OutputKind, Vec<u8>),
 }
 
 /// Drain one stream while charging a shared cumulative count before allocation.
-async fn read_output<R: AsyncRead + Unpin>(
+pub(super) async fn read_output<R: AsyncRead + Unpin>(
     mut reader: R,
     total: Arc<AtomicUsize>,
     maximum: usize,

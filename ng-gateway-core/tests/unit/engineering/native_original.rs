@@ -3,7 +3,7 @@
 use super::EngineeringService;
 use crate::{
     auth::tests::Fixture,
-    engineering::tests::{encoded, Validator, SOURCE},
+    engineering::tests::{encoded, SOURCE},
 };
 use ng_engineering_iec61850::scl_input;
 use ng_gateway_domain::{
@@ -42,7 +42,6 @@ async fn native_scl_model_input_keeps_verified_utf16_bytes_profile_and_limits(
     let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let settings = EngineeringSettings {
-        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         ..EngineeringSettings::default()
     };
@@ -138,7 +137,6 @@ async fn native_engineering_original_retains_exact_digest_role_and_output_credit
     let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let settings = EngineeringSettings {
-        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         ..EngineeringSettings::default()
     };

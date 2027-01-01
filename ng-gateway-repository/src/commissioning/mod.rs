@@ -1,5 +1,13 @@
 //! Owner-scoped engineering snapshots and draft mutations on the installation writer.
 
+use chrono::Utc;
+use edits::DiscardReview;
+use inventory::Cache;
+use serde_json::Value as JsonValue;
+use storage::Storage;
+use tokio::sync::Semaphore;
+use verification::{compaction, read as verification_read, write as verification_write};
+use write::review;
 mod access;
 pub(crate) mod archive;
 mod candidates;
@@ -22,20 +30,30 @@ use crate::{auth_identity::AuthIdentityRepository, writer::SqliteWriter};
 use async_trait::async_trait;
 use futures_util::TryStreamExt;
 use ng_gateway_domain::{
-    domain::commissioning::{
-        iec61850::{Project, Stored, WorksheetOrigin},
-        invalid,
-        limits::{Assessed, CommissioningSettings},
-        publication::{ChangeId, Preview, Receipt, ReviewContext},
-        task::{ChannelScope, StationAddress},
-        verification::{Fact, Inspection, Page, Query, RunId, Start, Window},
-        Authority, CandidatePage, Draft, DraftVersion, Edit, NewDraft, PageRequest, Source,
+    domain::{
+        commissioning::{
+            comparison::{Page as ComparisonPage, Query as DomainComparisonQuery},
+            history::{Page as HistoryPage, Query as HistoryQuery},
+            iec61850::{Project, WorksheetOrigin},
+            invalid,
+            inventory::{Request, Summary},
+            limits::{Assessed, Capacity, CommissioningSettings, OriginalLimits},
+            publication::{ChangeId, Preview, Receipt, ReviewContext},
+            task::{ChannelScope, StationAddress},
+            verification::{Fact, Inspection, Page, Query, RunId, Start},
+            Authority, CandidatePage, Draft, DraftPage, DraftVersion, Edit, List, NewDraft,
+            PageRequest, Source,
+        },
+        configuration::edit::Discard,
+        control::access::{Access, Address, SetAccess},
     },
-    domain::control::access::{Access, Address, SetAccess},
     error::{
         auth::AuthError, engineering::EngineeringError, storage::StorageError, NGError, NGResult,
     },
-    ports::commissioning::{Candidate, CommissioningStore},
+    ports::{
+        commissioning::{Candidate, CommissioningStore, Stored, Window},
+        configuration_write::Pending,
+    },
 };
 use ng_gateway_runtime::admission::ByteBudget;
 use sea_orm::{
@@ -50,7 +68,7 @@ use uuid::Uuid;
 /// Read at the actual SQL boundary, including after admission and queueing.
 /// An expiry equal to this timestamp is already expired.
 pub(crate) fn now_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
+    Utc::now().timestamp_millis()
 }
 
 /// A repository port tied to the same installation and writer as configuration publication.
@@ -58,8 +76,8 @@ pub(crate) struct SqliteCommissioning {
     pub(crate) db: DatabaseConnection,
     pub(crate) writer: Arc<SqliteWriter>,
     pub(crate) limits: Arc<CommissioningSettings>,
-    inventories: inventory::Cache,
-    compactor: Arc<tokio::sync::Semaphore>,
+    inventories: Cache,
+    compactor: Arc<Semaphore>,
 }
 
 /// A checked projection of the selected, authorized SQLite image.
@@ -200,8 +218,8 @@ impl SqliteCommissioning {
             db,
             writer,
             limits,
-            inventories: inventory::Cache::default(),
-            compactor: Arc::new(tokio::sync::Semaphore::new(1)),
+            inventories: Cache::default(),
+            compactor: Arc::new(Semaphore::new(1)),
         }
     }
 
@@ -215,13 +233,9 @@ impl SqliteCommissioning {
 
 #[async_trait]
 impl CommissioningStore for SqliteCommissioning {
-    async fn capacity(
-        &self,
-        access: Authority,
-        original: ng_gateway_domain::domain::commissioning::limits::OriginalLimits,
-    ) -> NGResult<ng_gateway_domain::domain::commissioning::limits::Capacity> {
+    async fn capacity(&self, access: Authority, original: OriginalLimits) -> NGResult<Capacity> {
         let tx = self.snapshot(access).await?;
-        let report = storage::Storage::observe(
+        let report = Storage::observe(
             &tx,
             &self.limits,
             original,
@@ -235,25 +249,25 @@ impl CommissioningStore for SqliteCommissioning {
     async fn discard_edit(
         &self,
         access: Authority,
-        review: ng_gateway_domain::domain::configuration::edit::Discard,
+        review: Discard,
         claim: Arc<()>,
     ) -> NGResult<()> {
-        edits::DiscardReview::submit(&self.writer, access, review, claim).await
+        DiscardReview::submit(&self.writer, access, review, claim).await
     }
     async fn inspection(&self, access: Authority, result: Inspection) -> NGResult<()> {
-        verification::write::inspect(self, access, result).await
+        verification_write::inspect(self, access, result).await
     }
     async fn begin_window(&self, start: Start, budget: ByteBudget) -> NGResult<Option<Window>> {
         verification::begin(self, start, budget).await
     }
     async fn record(&self, run: RunId, entries: &[Fact]) -> NGResult<()> {
-        verification::write::record(self, run, entries).await
+        verification_write::record(self, run, entries).await
     }
     async fn checkpoint_gaps(&self, run: RunId, gaps: u64) -> NGResult<()> {
-        verification::write::checkpoint_gaps(self, run, gaps).await
+        verification_write::checkpoint_gaps(self, run, gaps).await
     }
     async fn seal(&self, run: RunId, gaps: u64, interrupted: bool) -> NGResult<()> {
-        verification::write::seal(self, run, gaps, interrupted).await
+        verification_write::seal(self, run, gaps, interrupted).await
     }
     async fn verification(
         &self,
@@ -261,7 +275,7 @@ impl CommissioningStore for SqliteCommissioning {
         query: Query,
         max_bytes: usize,
     ) -> NGResult<Page> {
-        verification::read::page(self, access, query, max_bytes).await
+        verification_read::page(self, access, query, max_bytes).await
     }
     async fn control_access(&self, access: Authority, address: Address) -> NGResult<Access> {
         let tx = self.snapshot(access).await?;
@@ -285,7 +299,7 @@ impl CommissioningStore for SqliteCommissioning {
                     return Err(EngineeringError::Deadline.into());
                 }
                 let row = Record(row);
-                let config: serde_json::Value = row.json("driver_config")?;
+                let config: JsonValue = row.json("driver_config")?;
                 if StationAddress::read(row.tag("driver_type")?, &config).overlaps(endpoint) {
                     return Err(AuthError::Forbidden.into());
                 }
@@ -341,7 +355,7 @@ impl CommissioningStore for SqliteCommissioning {
         if self.retire(reason).await? {
             return Ok(true);
         }
-        verification::compaction::compact(self).await
+        compaction::compact(self).await
     }
 
     async fn create(&self, access: Authority, draft: NewDraft) -> NGResult<DraftVersion> {
@@ -377,11 +391,7 @@ impl CommissioningStore for SqliteCommissioning {
         Ok(draft)
     }
 
-    async fn drafts(
-        &self,
-        access: Authority,
-        list: ng_gateway_domain::domain::commissioning::List,
-    ) -> NGResult<ng_gateway_domain::domain::commissioning::DraftPage> {
+    async fn drafts(&self, access: Authority, list: List) -> NGResult<DraftPage> {
         let tx = self.snapshot(access).await?;
         let drafts = read::directory(&tx, access.session.user_id, list, now_ms()).await?;
         tx.commit().await.map_err(StorageError::database)?;
@@ -396,20 +406,16 @@ impl CommissioningStore for SqliteCommissioning {
         Ok(sources)
     }
 
-    async fn versions(
-        &self,
-        access: Authority,
-        query: ng_gateway_domain::domain::commissioning::history::Query,
-    ) -> NGResult<ng_gateway_domain::domain::commissioning::history::Page> {
+    async fn versions(&self, access: Authority, query: HistoryQuery) -> NGResult<HistoryPage> {
         history::versions(self.snapshot(access).await?, query).await
     }
 
     async fn inventory(
         &self,
         access: Authority,
-        request: ng_gateway_domain::domain::commissioning::inventory::Request,
+        request: Request,
         budget: ByteBudget,
-    ) -> NGResult<ng_gateway_domain::domain::commissioning::inventory::Summary> {
+    ) -> NGResult<Summary> {
         inventory::compare(self, access, request, budget).await
     }
 
@@ -501,8 +507,8 @@ impl CommissioningStore for SqliteCommissioning {
     async fn comparison(
         &self,
         access: Authority,
-        query: ng_gateway_domain::domain::commissioning::comparison::Query,
-    ) -> NGResult<ng_gateway_domain::domain::commissioning::comparison::Page> {
+        query: DomainComparisonQuery,
+    ) -> NGResult<ComparisonPage> {
         comparison::page(self.snapshot(access).await?, access, query).await
     }
 
@@ -511,7 +517,7 @@ impl CommissioningStore for SqliteCommissioning {
         access: Authority,
         version: DraftVersion,
         budget: &ByteBudget,
-    ) -> NGResult<Option<ng_gateway_domain::domain::configuration::edit::Pending>> {
+    ) -> NGResult<Option<Pending>> {
         edits::pending(
             self.snapshot(access).await?,
             access,
@@ -538,7 +544,7 @@ impl CommissioningStore for SqliteCommissioning {
         preview: Preview,
         history_bytes: usize,
     ) -> NGResult<Assessed<Preview>> {
-        write::review::persist(self, access, preview, history_bytes).await
+        review::persist(self, access, preview, history_bytes).await
     }
 
     async fn preview(&self, access: Authority, version: DraftVersion) -> NGResult<Preview> {

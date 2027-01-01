@@ -260,6 +260,7 @@ fn difference<'a>(left: &'a [i32], right: &'a [i32]) -> impl Iterator<Item = i32
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ng_gateway_models::generation::{ConfigEpoch, SessionEpoch};
     use std::{
         array,
         io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
@@ -349,8 +350,8 @@ mod tests {
                 (7, id),
                 DeviceSyncState {
                     generation: IngressGeneration {
-                        config_epoch: 1,
-                        session_epoch: 2,
+                        config_epoch: ConfigEpoch::initial(),
+                        session_epoch: SessionEpoch::from_raw(2).expect("nonzero test epoch"),
                     },
                     status: DeviceSyncStatus::Connected,
                     device_name: Arc::from("fixture"),

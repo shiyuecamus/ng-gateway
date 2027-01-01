@@ -1,7 +1,12 @@
 //! Protocol-owned OPC UA Method identities. Parameter order is part of the contract.
 
 use crate::value::data_type::DataType;
-use serde::{Deserialize, Serialize};
+use serde::{de::Error as DeserializeError, Deserialize, Deserializer, Serialize};
+use serde_json::{
+    value::{self, RawValue},
+    Value as JsonValue,
+};
+use std::sync::Arc;
 
 /// Exact Method argument, identified independently of the server namespace table.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,17 +89,15 @@ pub struct DefaultInput {
     pub name: String,
     /// Lossless canonical value, preserving the distinction between absence and null.
     #[serde(deserialize_with = "canonical_default")]
-    pub value: Box<serde_json::value::RawValue>,
+    pub value: Box<RawValue>,
 }
 
 /// An internally tagged ActionTarget can be deserialized from a buffered Serde map,
 /// which does not lend the raw JSON token. Canonicalize that map under the same
 /// lossless number convention used by the method codec before retaining the value.
-fn canonical_default<'de, D: serde::Deserializer<'de>>(
-    input: D,
-) -> Result<Box<serde_json::value::RawValue>, D::Error> {
-    let value = serde_json::Value::deserialize(input)?;
-    serde_json::value::to_raw_value(&value).map_err(serde::de::Error::custom)
+fn canonical_default<'de, D: Deserializer<'de>>(input: D) -> Result<Box<RawValue>, D::Error> {
+    let value = JsonValue::deserialize(input)?;
+    value::to_raw_value(&value).map_err(DeserializeError::custom)
 }
 
 impl PartialEq for DefaultInput {
@@ -176,7 +179,14 @@ impl ActionTarget {
         let Self::OpcuaMethod(binding) = self else {
             return 0;
         };
-        let signature = &binding.signature;
+        binding.retained_bytes()
+    }
+}
+
+impl MethodBinding {
+    /// Dynamic backing of the complete boxed method descriptor.
+    pub fn retained_bytes(&self) -> usize {
+        let signature = &self.signature;
         let mut size = size_of::<MethodBinding>()
             + signature.server_uri.capacity()
             + signature.object_id.capacity()
@@ -220,7 +230,7 @@ impl ActionTarget {
                 }
             };
         }
-        if let Effect::Nodes { nodes } = &binding.effect {
+        if let Effect::Nodes { nodes } = &self.effect {
             size += nodes.capacity() * size_of::<String>()
                 + nodes.iter().map(String::capacity).sum::<usize>();
         }
@@ -230,10 +240,11 @@ impl ActionTarget {
 
 /// An admitted argument retains exact JSON, including explicit null, wide integers,
 /// structured field names and array dimensions. Omitted trailing inputs have no row.
-#[derive(Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MethodInput {
     /// Ordered name checked against the frozen signature.
     pub key: String,
-    /// The protocol adapter owns exact interpretation of this value.
-    pub value: Box<serde_json::value::RawValue>,
+    /// The protocol adapter interprets the same token kept in the immutable journal.
+    pub value: Arc<RawValue>,
 }

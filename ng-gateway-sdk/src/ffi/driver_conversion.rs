@@ -9,15 +9,16 @@ use super::{
         NG_STATUS_PLUGIN_FAILURE, NG_STATUS_RESOURCE_LIMIT,
     },
     factory::Factory,
-    object::{DriverModel, DriverModelOwner, OfferedObject},
+    object::{self, DriverModel, DriverModelOwner, OfferedObject},
     owned,
 };
 use crate::{
     admission::{ByteBudget, ByteLease, DataLease},
-    allocation::Shared,
+    allocation::{Buffer, Shared},
     error::{DriverError, DriverResult},
     ffi::owned::Prepared,
     southward::DriverFactory,
+    supervision::converter::{Converted, SouthwardModelConverter},
 };
 use serde_json::Error as JsonError;
 
@@ -206,4 +207,66 @@ impl Diagnostic {
             _credit: credit,
         })
     }
+}
+
+/// Validate an entire projection without re-decoding any business objects.
+///
+/// # Safety
+/// The caller retains the factory and each model in its original image. The
+/// table is contiguous, initialized and immutable until this call returns.
+pub unsafe extern "C" fn validate<C: SouthwardModelConverter>(
+    handle: NgFactoryHandle,
+    models: *const NgNativeObject,
+    count: u64,
+) -> u32 {
+    let (Some(check), Ok(count)) = (C::CHECK_BINDINGS, usize::try_from(count)) else {
+        return NG_STATUS_INVALID_BUFFER;
+    };
+    if models.is_null()
+        || !models.is_aligned()
+        || count == 0
+        || count > isize::MAX as usize / size_of::<NgNativeObject>()
+    {
+        return NG_STATUS_INVALID_BUFFER;
+    }
+    // SAFETY: The issuing host lent the original factory for this synchronous call.
+    let Some(factory) = (unsafe { owned::borrow::<Factory<Shared<dyn DriverFactory>>>(handle) })
+    else {
+        return NG_STATUS_INVALID_BUFFER;
+    };
+    catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: The host guarantees the checked extent and original lifetimes.
+        let input = unsafe { slice::from_raw_parts(models, count) };
+        let original = &factory.model_budget;
+        let Ok(mut views) = Buffer::try_with_capacity(original, count) else {
+            return NG_STATUS_RESOURCE_LIMIT;
+        };
+        for object in input {
+            // SAFETY: Every table member was issued by this image and is retained
+            // by the host throughout validation. driver_model also checks its role.
+            let Some(model) = (unsafe { object::driver_model(*object) }) else {
+                return NG_STATUS_INVALID_BUFFER;
+            };
+            let view = match model {
+                DriverModel::Channel(channel) => Converted::Channel(channel.as_ref()),
+                DriverModel::Device(device) => Converted::Device(device.as_ref()),
+                DriverModel::Point(point) => Converted::Point(point.as_ref()),
+                DriverModel::Action(action) => Converted::Action(action.as_ref()),
+            };
+            if views.try_push_with(|| view).is_err() {
+                return NG_STATUS_RESOURCE_LIMIT;
+            }
+        }
+        match check(&views, original) {
+            Ok(()) => NG_STATUS_OK,
+            Err(DriverError::DataAdmission | DriverError::ResourceExhausted { .. }) => {
+                NG_STATUS_RESOURCE_LIMIT
+            }
+            Err(error) => {
+                tracing::warn!(%error,"Driver rejected inconsistent physical field bindings");
+                NG_STATUS_CONFIGURATION
+            }
+        }
+    }))
+    .unwrap_or(NG_STATUS_PLUGIN_FAILURE)
 }

@@ -14,13 +14,14 @@ use actix_web::{
 use bytes::Bytes;
 use futures_util::StreamExt;
 use ng_gateway_domain::{
-    domain::{capability::CapabilityTarget, configuration::ConfigurationRevision},
+    domain::capability::{CapabilityInstallation, CapabilityTarget},
     enums::common::{EntityType, Operation},
     error::{rbac::RBACError, NGError},
     ports::capability::Observation,
     rbac::{PermRule, SYSTEM_ADMIN_ROLE_CODE},
     PermChecker,
 };
+use ng_gateway_models::identity::ConfigurationRevision;
 use serde::Deserialize;
 use tokio::time::timeout_at;
 use web::{Data, Path, Payload, ServiceConfig};
@@ -75,7 +76,11 @@ async fn inventory(
     let result = state
         .capabilities
         .inventory(
-            CapabilityTarget::Channel(path.id),
+            CapabilityTarget::Channel(
+                path.id
+                    .try_into()
+                    .map_err(|_| WebError::BadRequest("invalid channel".into()))?,
+            ),
             Observation {
                 principal,
                 received_at: context.received_at,
@@ -123,13 +128,17 @@ async fn invoke(
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| WebError::BadRequest("X-Gateway-Configuration-Revision is required".into()))?
         .parse::<ConfigurationRevision>()
-        .map_err(capability_error)?;
+        .map_err(|reason| capability_error(NGError::ConfigurationError(reason.into())))?;
     let invocation = state
         .capabilities
         .admit(
-            CapabilityTarget::Channel(path.id),
+            CapabilityInstallation::Channel(
+                path.id
+                    .try_into()
+                    .map_err(|_| WebError::BadRequest("invalid channel".into()))?,
+                expected,
+            ),
             path.capability_id.clone(),
-            expected,
             Observation {
                 principal,
                 received_at: context.received_at,

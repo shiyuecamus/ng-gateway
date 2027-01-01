@@ -1,67 +1,66 @@
-//! OPC UA Server supervised session implementation.
-//!
-//! This module contains the per-attempt session lifecycle driven by the SDK
-//! supervisor.
-//! - `init()`: spawns background tasks (node builder, runtime delta listener,
-//!   applier) and publishes runtime metadata for the inspector capability.
-//! - `run()`: waits until cancellation.
-//!
-//! Throughout this module we keep the `NodeId` type at every layer — no
-//! `String` round-trips on the per-update / per-node hot path.
+//! One supervised owner serializes application scope, point definition changes and
+//! address-space updates. It subscribes before the initial scan and withdraws
+//! publication whenever a required listener or monitor terminates.
 
 use super::{
-    config::OpcuaServerPluginConfig,
     handle::OpcuaServerHandle,
-    node_cache::NodeCache,
+    node_cache::{NodeBinding, NodeCache},
     protocol::make_node_id,
     publication::{RuntimePublication, RuntimePublicationGuard, RuntimePublisher},
     queue::{UpdateBatch, UpdateQueueRx},
     server::OpcuaServerRuntime,
 };
-use crate::node_cache::NodeBinding;
 use async_trait::async_trait;
-use mpsc::Receiver;
+use ng_gateway_runtime::allocation::Buffer;
 use ng_gateway_sdk::{
-    delivery::{output::Output, DeliveryConfirmation, DeliveryError},
-    error::NorthwardError,
+    delivery::{
+        output::{Output, Recorder},
+        DeliveryConfirmation, DeliveryError,
+    },
+    delivery_view::{BorrowedPointSample, DeliveryView, SampleSliceView},
+    error::{NorthwardError, NorthwardResult},
     log::fields as log_fields,
     northward::{
         model::PointMeta,
-        runtime_api::{NorthwardRuntimeApi, PointChange, ScopeChange},
+        runtime_api::{PointChange, PointChanges, ScopeChange, ScopeChanges},
     },
+    southward::types::DataPointType,
     supervision::protocol::{RunOutcome, Session, SessionContext},
 };
 use opcua_types::{
     admission::{shared::SharedDecoded, DecodeScope},
     Identifier, StatusCode,
 };
-use std::{collections::HashSet, sync::Arc, time::Instant};
-use tokio::{
-    sync::{mpsc, Mutex},
-    task::{self, JoinSet},
-};
+use std::{future, sync::Arc, time::Instant};
+use tokio::task;
 use tokio_util::sync::CancellationToken;
-use tracing::{info, Instrument};
+use tracing::info;
 
-/// OPC UA Server session for a single supervision attempt.
-///
-/// Owns a `RuntimePublicationGuard` so the runtime publication channel is
-/// automatically cleared when the session ends (`run()` returns, the future is
-/// cancelled, or the session is dropped during error unwind).
+/// Cap the number of native value/metadata pairs held across one notification commit.
+const APPLY_ROWS: usize = 64;
+
+/// The supervisor can drop the application future at either await between
+/// committed chunks. Dropping its ticket alone cannot flag lost observations.
+struct PendingPrefix<'a>(Option<&'a Recorder>);
+
+impl Drop for PendingPrefix<'_> {
+    fn drop(&mut self) {
+        if let Some(observer) = self.0 {
+            observer.mark_gap();
+        }
+    }
+}
+
+/// State and task termination are owned by this specific listener incarnation.
 pub struct OpcuaServerSession {
     app_id: i32,
     handle: Arc<OpcuaServerHandle>,
     server: OpcuaServerRuntime,
-    node_build_rx: Option<Receiver<i32>>,
-    update_rx: Arc<Mutex<UpdateQueueRx>>,
-    /// Held until the session ends, then `Drop` clears the runtime publication.
+    monitor: CancellationToken,
+    updates: UpdateQueueRx,
+    changes: Option<(ScopeChanges, PointChanges)>,
     publication_guard: Option<RuntimePublicationGuard>,
-    /// Captured at construction and used during `init()` after server metadata
-    /// has been finalized.
     publisher: RuntimePublisher,
-    tasks: JoinSet<()>,
-    cancellation: CancellationToken,
-    shutdown_error: Option<String>,
 }
 
 impl OpcuaServerSession {
@@ -69,21 +68,19 @@ impl OpcuaServerSession {
         app_id: i32,
         handle: Arc<OpcuaServerHandle>,
         server: OpcuaServerRuntime,
-        node_build_rx: Receiver<i32>,
-        update_rx: UpdateQueueRx,
+        monitor: CancellationToken,
+        updates: UpdateQueueRx,
         publisher: RuntimePublisher,
     ) -> Self {
         Self {
             app_id,
             handle,
             server,
-            node_build_rx: Some(node_build_rx),
-            update_rx: Arc::new(Mutex::new(update_rx)),
+            monitor,
+            updates,
+            changes: None,
             publication_guard: None,
             publisher,
-            tasks: JoinSet::new(),
-            cancellation: CancellationToken::new(),
-            shutdown_error: None,
         }
     }
 
@@ -98,13 +95,13 @@ impl OpcuaServerSession {
         server: &OpcuaServerRuntime,
         namespace_index: u16,
         meta: &PointMeta,
-        refresh: bool,
     ) -> Result<SharedDecoded<NodeBinding>, StatusCode> {
-        if !refresh {
-            if let Some(binding) = node_cache.binding(server.incarnation(), meta.point_id) {
-                if &binding.meta == meta {
-                    return Ok(binding);
-                }
+        if let Some(binding) = node_cache
+            .bindings(server.incarnation())
+            .and_then(|view| view.point(meta.point_id).cloned())
+        {
+            if &binding.meta == meta {
+                return Ok(binding);
             }
         }
         let node_id = make_node_id(
@@ -115,272 +112,335 @@ impl OpcuaServerSession {
         .map_err(StatusCode::from)?;
         node_cache
             .materialize(server.incarnation(), meta, node_id, |binding, old| {
-                server.upsert_point_node(
-                    &binding.meta,
-                    binding.node_id.as_ref(),
-                    old.map(|binding| binding.node_id.as_ref()),
-                )
+                server.upsert_point_node(binding, old)
             })
             .map_err(StatusCode::from)
     }
 
-    async fn reconcile_scope(
-        runtime: &dyn NorthwardRuntimeApi,
-        node_cache: &NodeCache,
-        server: &OpcuaServerRuntime,
-        namespace_index: u16,
-    ) {
-        let points = match runtime.list_point_meta() {
-            Ok(points) => points,
-            Err(error) => {
-                tracing::warn!(%error, "OPC UA could not read the current authorized scope");
-                return;
-            }
-        };
-        let authorized: HashSet<i32> = points.iter().map(|point| point.point_id).collect();
+    fn install(&self, meta: &PointMeta) -> NorthwardResult<SharedDecoded<NodeBinding>> {
+        Self::materialize_point(
+            &self.handle.node_cache,
+            &self.server,
+            self.server.namespace_index(),
+            meta,
+        )
+        .map_err(|status| NorthwardError::RuntimeError {
+            reason: format!("OPC UA point {} materialization: {status}", meta.point_id),
+        })
+    }
+
+    async fn reconcile_scope(&self) -> NorthwardResult<()> {
+        let points = self.handle.runtime.list_point_meta()?;
+        let cache = &self.handle.node_cache;
+        let mut allowed = Buffer::try_new(cache.allocation_budget(), points.len(), |i| {
+            points[i].point_id
+        })
+        .map_err(|error| NorthwardError::MemoryAdmission { kind: error.kind() })?;
+        allowed.sort_unstable();
+        cache.retain(
+            self.server.incarnation(),
+            |point| allowed.binary_search(&point).is_ok(),
+            |node| self.server.remove_node(node),
+        );
+        drop(allowed);
         for (index, meta) in points.iter().enumerate() {
-            if let Err(error) =
-                Self::materialize_point(node_cache, server, namespace_index, meta, false)
-            {
-                tracing::warn!(point_id = meta.point_id, %error, "OPC UA scoped point materialization failed");
-            }
+            self.install(meta.as_ref())?;
             if index % 128 == 127 {
                 task::yield_now().await;
             }
         }
-        node_cache.retain(
-            server.incarnation(),
-            |point_id| authorized.contains(&point_id),
-            |node_id| server.remove_node(node_id),
-        );
+        Ok(())
     }
 
-    async fn run_scope_listener(
-        app_id: i32,
-        runtime: Arc<dyn NorthwardRuntimeApi>,
-        node_cache: Arc<NodeCache>,
-        shutdown: CancellationToken,
-        server: OpcuaServerRuntime,
-        namespace_index: u16,
-    ) {
-        let changes = runtime.subscribe_scope_changes();
-        Self::reconcile_scope(runtime.as_ref(), &node_cache, &server, namespace_index).await;
-        let mut changes = match changes {
-            Ok(changes) => changes,
-            Err(error) => {
-                tracing::warn!(app_id, %error, "OPC UA scope subscription refused");
-                return;
-            }
-        };
-        loop {
-            let changed = tokio::select! {
-                _ = shutdown.cancelled() => break,
-                changed = changes.next() => changed,
-            };
-            match changed {
-                Ok(Some(ScopeChange::App(changed_app))) if changed_app != app_id => continue,
-                Ok(Some(ScopeChange::App(_) | ScopeChange::All)) => {
-                    Self::reconcile_scope(runtime.as_ref(), &node_cache, &server, namespace_index)
-                        .await;
-                }
-                Ok(None) => break,
-                Err(error) => {
-                    tracing::warn!(app_id, %error, "OPC UA scope subscription ended with a failure");
-                    break;
-                }
+    fn refresh(&self, id: i32) -> NorthwardResult<Option<SharedDecoded<NodeBinding>>> {
+        match self.handle.runtime.get_point_meta(id)? {
+            Some(point) => self.install(point.as_ref()).map(Some),
+            None => {
+                Self::remove_point(&self.handle.node_cache, &self.server, id);
+                Ok(None)
             }
         }
     }
 
-    async fn run_node_builder(
-        runtime: Arc<dyn NorthwardRuntimeApi>,
-        node_cache: Arc<NodeCache>,
-        shutdown: CancellationToken,
-        server: OpcuaServerRuntime,
-        mut rx: Receiver<i32>,
-        namespace_index: u16,
-    ) {
-        while let Some(point_id) = tokio::select! {
-            _ = shutdown.cancelled() => None,
-            v = rx.recv() => v,
-        } {
-            let meta = match runtime.get_point_meta(point_id) {
-                Ok(Some(meta)) => meta,
-                Ok(None) => continue,
-                Err(error) => {
-                    tracing::warn!(point_id, %error, "OPC UA point metadata lookup failed");
-                    continue;
+    async fn update_points(&self, change: PointChange) -> NorthwardResult<()> {
+        match change {
+            PointChange::Rescan => self.reconcile_scope().await,
+            PointChange::Batch {
+                added,
+                updated,
+                removed,
+                ..
+            } => {
+                // Hints can lag a replacement. Use the current authorized binding,
+                // including for removals, before mutating either index.
+                let lists = [removed, updated, added];
+                let changed = lists
+                    .iter()
+                    .flatten()
+                    .fold(0usize, |n, keys| n.saturating_add(keys.len()));
+                if changed > APPLY_ROWS {
+                    return self.reconcile_scope().await;
                 }
-            };
-            if let Err(error) =
-                Self::materialize_point(&node_cache, &server, namespace_index, meta.as_ref(), false)
-            {
-                tracing::warn!(point_id = meta.point_id, %error, "OPC UA point materialization failed");
-            }
-        }
-    }
-
-    async fn run_delta_listener(
-        runtime: Arc<dyn NorthwardRuntimeApi>,
-        node_cache: Arc<NodeCache>,
-        shutdown: CancellationToken,
-        server: OpcuaServerRuntime,
-        namespace_index: u16,
-    ) {
-        let mut changes = match runtime.subscribe_point_changes() {
-            Ok(changes) => changes,
-            Err(error) => {
-                tracing::warn!(%error, "OPC UA point subscription refused");
-                return;
-            }
-        };
-        loop {
-            let change = tokio::select! {
-                _ = shutdown.cancelled() => break,
-                change = changes.next() => change,
-            };
-            match change {
-                Ok(Some(PointChange::Batch {
-                    added,
-                    updated,
-                    removed,
-                    ..
-                })) => {
-                    for (ids, refresh) in [(added, false), (updated, true)] {
-                        for &point_id in ids.as_deref().unwrap_or_default() {
-                            match runtime.get_point_meta(point_id) {
-                                Ok(Some(meta)) => {
-                                    if let Err(error) = Self::materialize_point(
-                                        &node_cache,
-                                        &server,
-                                        namespace_index,
-                                        meta.as_ref(),
-                                        refresh,
-                                    ) {
-                                        tracing::warn!(point_id, %error, "OPC UA point materialization failed");
-                                    }
-                                }
-                                Ok(None) => Self::remove_point(&node_cache, &server, point_id),
-                                Err(error) => {
-                                    tracing::warn!(point_id, %error, "OPC UA point metadata lookup failed")
-                                }
-                            }
+                for ids in lists.into_iter().flatten() {
+                    for (index, &id) in ids.iter().enumerate() {
+                        self.refresh(id)?;
+                        if index % 128 == 127 {
+                            task::yield_now().await;
                         }
                     }
-                    for &point_id in removed.as_deref().unwrap_or_default() {
-                        Self::remove_point(&node_cache, &server, point_id);
-                    }
                 }
-                Ok(Some(PointChange::Rescan)) => {
-                    Self::reconcile_scope(runtime.as_ref(), &node_cache, &server, namespace_index)
-                        .await;
-                }
-                Ok(None) => break,
-                Err(error) => {
-                    tracing::warn!(%error, "OPC UA point subscription ended with a failure");
-                    break;
-                }
+                Ok(())
             }
         }
     }
 
-    async fn run_applier(
-        runtime: Arc<dyn NorthwardRuntimeApi>,
-        node_cache: Arc<NodeCache>,
-        update_rx: Arc<Mutex<UpdateQueueRx>>,
-        shutdown: CancellationToken,
-        server: OpcuaServerRuntime,
-        namespace_index: u16,
-        config: Arc<OpcuaServerPluginConfig>,
-    ) {
+    fn authorized_binding(
+        &self,
+        point_id: i32,
+    ) -> Result<SharedDecoded<NodeBinding>, DeliveryError> {
+        self.refresh(point_id)
+            .map_err(|error| DeliveryError::Transient(error.to_string()))?
+            .ok_or_else(|| {
+                DeliveryError::PayloadRejected(format!(
+                    "point {point_id} is outside the current subscription"
+                ))
+            })
+    }
+
+    /// Decode each sample once, before borrowing the node index. The source
+    /// may be a native frame, or a selection supplied by a different owner.
+    fn collect_samples<'a>(
+        &self,
+        samples: &mut impl Iterator<Item = BorrowedPointSample<'a>>,
+        width: usize,
+    ) -> Result<Buffer<BorrowedPointSample<'a>>, DeliveryError> {
+        let mut values =
+            Buffer::try_with_capacity(self.handle.node_cache.allocation_budget(), width)
+                .map_err(|e| DeliveryError::ReceivingCapacity { kind: e.kind() })?;
+        for _ in 0..width {
+            let sample = samples.next().ok_or_else(|| {
+                DeliveryError::PayloadRejected("incomplete sample selection".into())
+            })?;
+            values
+                .try_push_with(|| sample)
+                .map_err(|e| DeliveryError::ReceivingCapacity { kind: e.kind() })?;
+        }
+        Ok(values)
+    }
+
+    /// ABI v5 lends either one row or the entire scope. Keep the exact
+    /// per-point authorization instead of expanding a 64-row chunk to a scan.
+    fn resolve(
+        &self,
+        device: i32,
+        device_name: &str,
+        channel: Option<&str>,
+        kind: DataPointType,
+        sample: &BorrowedPointSample<'_>,
+        cached: Option<SharedDecoded<NodeBinding>>,
+    ) -> Result<SharedDecoded<NodeBinding>, DeliveryError> {
+        let binding = match cached {
+            Some(current)
+                if self
+                    .handle
+                    .runtime
+                    .point_is_current(&current.meta)
+                    .map_err(|error| DeliveryError::Transient(error.to_string()))? =>
+            {
+                current
+            }
+            _ => self.authorized_binding(sample.point_id)?,
+        };
+        if binding.meta.device_id != device
+            || binding.meta.device_name.as_ref() != device_name
+            || channel.is_some_and(|name| name != binding.meta.channel_name.as_ref())
+            || binding.meta.point_type != kind
+            || binding.meta.point_key.as_ref() != sample.point_key
+            || sample
+                .value_type
+                .is_some_and(|kind| kind != binding.meta.logical_data_type())
+        {
+            return Err(DeliveryError::PayloadRejected(
+                "point projection changed before local application".into(),
+            ));
+        }
+        Ok(binding)
+    }
+
+    async fn apply_batch(
+        &self,
+        batch: &UpdateBatch,
+    ) -> Result<DeliveryConfirmation, DeliveryError> {
+        let (device, device_name, channel, kind, groups) = match batch.payload.view() {
+            DeliveryView::Telemetry(data) => (
+                data.device_id,
+                data.device_name,
+                data.source.map(|s| s.channel_name),
+                DataPointType::Telemetry,
+                [
+                    data.values,
+                    SampleSliceView::Slice(&[]),
+                    SampleSliceView::Slice(&[]),
+                ],
+            ),
+            DeliveryView::Attributes(data) => (
+                data.device_id,
+                data.device_name,
+                data.source.map(|s| s.channel_name),
+                DataPointType::Attribute,
+                [
+                    data.client_attributes,
+                    data.shared_attributes,
+                    data.server_attributes,
+                ],
+            ),
+            _ => return Ok(DeliveryConfirmation::NotApplicable),
+        };
+        let budget = self.handle.node_cache.allocation_budget();
+        let count = groups
+            .iter()
+            .try_fold(0usize, |n, group| n.checked_add(group.len()))
+            .ok_or_else(|| DeliveryError::PayloadRejected("sample count overflow".into()))?;
+        let mut samples = groups.into_iter().flat_map(|group| group.iter());
+        for offset in (0..count).step_by(APPLY_ROWS) {
+            if offset != 0 {
+                let mut prefix = PendingPrefix(batch.completion.observer.as_ref());
+                task::yield_now().await;
+                if !self.updates.current(batch.fencing).await {
+                    return Err(DeliveryError::OutcomeUnknown);
+                }
+                prefix.0 = None;
+            }
+            let result = (|| {
+                if Instant::now() >= batch.deadline {
+                    return Err(DeliveryError::TimedOut);
+                }
+                // Charge only the remaining rows of a short batch or tail.
+                let width = (count - offset).min(APPLY_ROWS);
+                let values = self.collect_samples(&mut samples, width)?;
+                let cache = &self.handle.node_cache;
+                let incarnation = self.server.incarnation();
+                // Only shared owners go on this fixed synchronous stack.
+                // No allocation, decoding or host call holds the cache lock.
+                let mut owners = [const { None }; APPLY_ROWS];
+                let selected = &mut owners[..width];
+                {
+                    let view = cache
+                        .bindings(incarnation)
+                        .ok_or(DeliveryError::Disconnected)?;
+                    for (slot, sample) in selected.iter_mut().zip(values.iter()) {
+                        *slot = view.point(sample.point_id).cloned();
+                    }
+                }
+                for (slot, sample) in selected.iter_mut().zip(values.iter()) {
+                    if Instant::now() >= batch.deadline {
+                        return Err(DeliveryError::TimedOut);
+                    }
+                    *slot = Some(self.resolve(
+                        device,
+                        device_name,
+                        channel,
+                        kind,
+                        sample,
+                        slot.take(),
+                    )?);
+                }
+                // A refresh may replace a node resolved earlier in this chunk.
+                // An incomplete selection must fail before the first write.
+                let rows = selected.iter().flatten().zip(values.iter());
+                if rows.clone().count() != width {
+                    return Err(DeliveryError::Disconnected);
+                }
+                {
+                    let view = cache
+                        .bindings(incarnation)
+                        .ok_or(DeliveryError::Disconnected)?;
+                    if rows.clone().any(|(binding, sample)| {
+                        !view
+                            .point(sample.point_id)
+                            .is_some_and(|current| SharedDecoded::ptr_eq(current, binding))
+                    }) {
+                        return Err(DeliveryError::PayloadRejected(
+                            "point binding changed during application".into(),
+                        ));
+                    }
+                }
+                self.server.apply_samples(
+                    rows.clone().map(|(owner, sample)| (owner.as_ref(), sample)),
+                    budget,
+                    batch.deadline,
+                )?;
+                if let Some(observer) = &batch.completion.observer {
+                    for (binding, sample) in rows {
+                        if let Identifier::String(name) = &binding.node_id.as_ref().identifier {
+                            observer.retain(Output::AddressSpace {
+                                point_id: sample.point_id,
+                                namespace: self.handle.config.namespace_uri.as_str().into(),
+                                node: name.as_ref().into(),
+                            });
+                        } else {
+                            observer.mark_gap();
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(error) = result {
+                if offset != 0 || error == DeliveryError::OutcomeUnknown {
+                    if let Some(observer) = &batch.completion.observer {
+                        observer.mark_gap();
+                    }
+                    return Err(DeliveryError::OutcomeUnknown);
+                }
+                return Err(error);
+            }
+        }
+        Ok(DeliveryConfirmation::AppliedLocally)
+    }
+
+    /// Consume notices already queued during initial enumeration. A closed
+    /// subscription cannot make a session ready, including after a clean scan.
+    async fn initialize(
+        &self,
+        scopes: &mut ScopeChanges,
+        points: &mut PointChanges,
+    ) -> NorthwardResult<()> {
+        self.reconcile_scope().await?;
         loop {
             tokio::select! {
-                _ = shutdown.cancelled() => break,
-                batch = async {
-                    let mut rx = update_rx.lock().await;
-                    rx.recv().await
-                } => {
-                    let Some(batch) = batch else { break };
-                    let result = if Instant::now() >= batch.deadline {
-                        Err(DeliveryError::TimedOut)
-                    } else {
-                        apply_batch(&runtime, &node_cache, &server, namespace_index, &batch,&config.namespace_uri).await
-                            .map(|()| DeliveryConfirmation::AppliedLocally)
-                    };
+                biased;
+                event=scopes.next()=>match event?.ok_or(NorthwardError::NotConnected)? {
+                    ScopeChange::App(id) if id!=self.app_id=>{},
+                    ScopeChange::App(_)|ScopeChange::All=>self.reconcile_scope().await?,
+                },
+                event=points.next()=>self.update_points(event?.ok_or(NorthwardError::NotConnected)?).await?,
+                _=future::ready(())=>return Ok(()),
+            }
+            task::yield_now().await;
+        }
+    }
+
+    async fn serve(
+        &self,
+        mut scopes: ScopeChanges,
+        mut points: PointChanges,
+    ) -> NorthwardResult<RunOutcome> {
+        loop {
+            tokio::select! {
+                biased;
+                event=scopes.next()=>match event?.ok_or(NorthwardError::NotConnected)? {
+                    ScopeChange::App(id) if id!=self.app_id=>continue,
+                    ScopeChange::App(_)|ScopeChange::All=>self.reconcile_scope().await?,
+                },
+                event=points.next()=>self.update_points(event?.ok_or(NorthwardError::NotConnected)?).await?,
+                batch=self.updates.recv()=>{
+                    let batch=batch.ok_or(NorthwardError::NotConnected)?;
+                    let result=self.apply_batch(&batch).await;
                     batch.completion.complete(result);
                 }
             }
         }
     }
-}
-
-async fn apply_batch(
-    runtime: &Arc<dyn NorthwardRuntimeApi>,
-    node_cache: &Arc<NodeCache>,
-    server: &OpcuaServerRuntime,
-    namespace_index: u16,
-    batch: &UpdateBatch,
-    namespace: &str,
-) -> Result<(), DeliveryError> {
-    for pv in batch.samples() {
-        if Instant::now() >= batch.deadline {
-            return Err(DeliveryError::TimedOut);
-        }
-        let Some(meta) = runtime
-            .get_point_meta(pv.point_id)
-            .map_err(|error| DeliveryError::Transient(error.to_string()))?
-        else {
-            OpcuaServerSession::remove_point(node_cache, server, pv.point_id);
-            return Err(DeliveryError::PayloadRejected(format!(
-                "point {} is outside this application's current subscription",
-                pv.point_id
-            )));
-        };
-        let apply = |binding: &NodeBinding| {
-            if &binding.meta != meta.as_ref() {
-                return Err(StatusCode::BadInvalidState);
-            }
-            let node = binding.node_id.as_ref();
-            server.set_sample(node, &pv)?;
-            if let Some(observer) = &batch.completion.observer {
-                if let Identifier::String(name) = &node.identifier {
-                    observer.retain(Output::AddressSpace {
-                        point_id: pv.point_id,
-                        namespace: namespace.into(),
-                        node: name.as_ref().into(),
-                    });
-                } else {
-                    observer.mark_gap();
-                }
-            }
-            Ok(())
-        };
-        match node_cache.with_binding(server.incarnation(), pv.point_id, apply) {
-            Some(Ok(())) => continue,
-            Some(Err(error))
-                if !matches!(
-                    error,
-                    StatusCode::BadNodeIdUnknown | StatusCode::BadInvalidState
-                ) =>
-            {
-                return Err(DeliveryError::Transient(error.to_string()));
-            }
-            Some(Err(_)) | None => {}
-        }
-        OpcuaServerSession::materialize_point(
-            node_cache,
-            server,
-            namespace_index,
-            meta.as_ref(),
-            true,
-        )
-        .map_err(|error| DeliveryError::Transient(error.to_string()))?;
-        node_cache
-            .with_binding(server.incarnation(), pv.point_id, apply)
-            .ok_or_else(|| DeliveryError::Transient("OPC UA point model was retired".into()))?
-            .map_err(|error| DeliveryError::Transient(error.to_string()))?;
-    }
-    Ok(())
 }
 
 #[async_trait]
@@ -392,146 +452,57 @@ impl Session for OpcuaServerSession {
         &self.handle
     }
 
-    async fn init(&mut self, ctx: &SessionContext) -> Result<(), Self::Error> {
-        let _enter = ctx.span.enter();
-        let t0 = Instant::now();
-        let namespace_index = self.server.namespace_index();
-
-        // Publish the live runtime metadata for the inspector. The guard is
-        // bound to `self`; on session drop the publication slot is cleared
-        // back to `None` so late inspector calls observe "no live runtime"
-        // instead of stale data from this attempt.
+    async fn init(&mut self, ctx: &SessionContext) -> NorthwardResult<()> {
+        let start = Instant::now();
+        self.server.wait_running().await?;
+        let mut scopes = self.handle.runtime.subscribe_scope_changes()?;
+        let mut points = self.handle.runtime.subscribe_point_changes()?;
+        tokio::select! {
+            biased;
+            _=ctx.cancel.cancelled()=>return Err(NorthwardError::NotConnected),
+            _=self.monitor.cancelled()=>return Err(NorthwardError::NotConnected),
+            end=self.server.terminated()=>{end?;return Err(NorthwardError::NotConnected);}
+            initial=self.initialize(&mut scopes,&mut points)=>initial?,
+        }
+        self.changes = Some((scopes, points));
         let metadata = self.server.metadata().clone();
-        let publication = RuntimePublication {
-            incarnation: self.server.incarnation(),
-            namespace_index,
-            bind_addr: metadata.bind_addr,
-            advertised_endpoints: metadata.advertised_endpoints,
-            cert_summary: Some(metadata.cert_summary),
-        };
         self.publication_guard = Some(RuntimePublicationGuard::publish(
             Arc::clone(&self.publisher),
-            publication,
+            RuntimePublication {
+                incarnation: self.server.incarnation(),
+                namespace_index: self.server.namespace_index(),
+                bind_addr: metadata.bind_addr,
+                advertised_endpoints: metadata.advertised_endpoints,
+                cert_summary: Some(metadata.cert_summary),
+            },
         ));
-
-        let Some(node_build_rx) = self.node_build_rx.take() else {
-            return Err(NorthwardError::ConfigurationError {
-                message: "node builder already started".to_string(),
-            });
-        };
-
-        let runtime = Arc::clone(&self.handle.runtime);
-        let node_cache = Arc::clone(&self.handle.node_cache);
-        let shutdown = self.cancellation.child_token();
-        let server_for_scope = self.server.clone();
-        let app_id = self.app_id;
-        self.tasks.spawn(
-            async move {
-                Self::run_scope_listener(
-                    app_id,
-                    runtime,
-                    node_cache,
-                    shutdown,
-                    server_for_scope,
-                    namespace_index,
-                )
-                .await
-            }
-            .in_current_span(),
-        );
-
-        let runtime = Arc::clone(&self.handle.runtime);
-        let node_cache = Arc::clone(&self.handle.node_cache);
-        let shutdown = self.cancellation.child_token();
-        let server_for_builder = self.server.clone();
-        self.tasks.spawn(
-            async move {
-                Self::run_node_builder(
-                    runtime,
-                    node_cache,
-                    shutdown,
-                    server_for_builder,
-                    node_build_rx,
-                    namespace_index,
-                )
-                .await
-            }
-            .in_current_span(),
-        );
-
-        let runtime = Arc::clone(&self.handle.runtime);
-        let node_cache = Arc::clone(&self.handle.node_cache);
-        let shutdown = self.cancellation.child_token();
-        let server_for_delta = self.server.clone();
-        self.tasks.spawn(
-            async move {
-                Self::run_delta_listener(
-                    runtime,
-                    node_cache,
-                    shutdown,
-                    server_for_delta,
-                    namespace_index,
-                )
-                .await
-            }
-            .in_current_span(),
-        );
-
-        let runtime = Arc::clone(&self.handle.runtime);
-        let node_cache = Arc::clone(&self.handle.node_cache);
-        let update_rx = Arc::clone(&self.update_rx);
-        let shutdown = self.cancellation.child_token();
-        let server_for_applier = self.server.clone();
-        let config = Arc::clone(&self.handle.config);
-        self.tasks.spawn(
-            async move {
-                Self::run_applier(
-                    runtime,
-                    node_cache,
-                    update_rx,
-                    shutdown,
-                    server_for_applier,
-                    namespace_index,
-                    config,
-                )
-                .await
-            }
-            .in_current_span(),
-        );
-
-        info!(
-            target: log_fields::TARGET_PLUGIN,
-            attempt = ctx.attempt,
-            namespace_index = namespace_index,
-            init_ms = t0.elapsed().as_millis() as u64,
-            "opcua-server init: background tasks spawned"
-        );
+        info!(target:log_fields::TARGET_PLUGIN,attempt=ctx.attempt,init_ms=start.elapsed().as_millis() as u64,"OPC UA authorized model is ready");
         Ok(())
     }
 
-    async fn run(&mut self, ctx: SessionContext) -> Result<RunOutcome, Self::Error> {
-        ctx.cancel.cancelled().await;
-        Ok(RunOutcome::Disconnected)
-    }
-    async fn shutdown(&mut self) -> Result<(), Self::Error> {
+    async fn run(&mut self, ctx: SessionContext) -> NorthwardResult<RunOutcome> {
+        let (scopes, points) = self.changes.take().ok_or(NorthwardError::NotConnected)?;
+        // The outer guard stays live throughout a long rescan or chunked
+        // application. A dropped in-progress ticket reports OutcomeUnknown.
+        let result = tokio::select! {
+            biased;
+            _=ctx.cancel.cancelled()=>Ok(RunOutcome::Disconnected),
+            _=self.monitor.cancelled()=>Err(NorthwardError::RuntimeError{reason:"OPC UA certificate monitor exited".into()}),
+            end=self.server.terminated()=>end.and(Err(NorthwardError::RuntimeError{reason:"OPC UA listener exited".into()})),
+            result=self.serve(scopes,points)=>result,
+        };
         self.publication_guard = None;
-        self.cancellation.cancel();
+        self.updates.close().await;
+        result
+    }
+
+    async fn shutdown(&mut self) -> NorthwardResult<()> {
+        self.publication_guard = None;
+        self.changes = None;
+        self.updates.close().await;
         self.handle
             .node_cache
             .end_attempt(self.server.incarnation());
-        while let Some(result) = self.tasks.join_next().await {
-            if let Err(error) = result {
-                self.shutdown_error = Some(format!("OPC UA application task failed: {error}"));
-            }
-        }
-        if let Err(error) = self.server.shutdown().await {
-            self.shutdown_error = Some(error.to_string());
-        }
-        match &self.shutdown_error {
-            Some(reason) => Err(NorthwardError::ShutdownIncomplete {
-                reason: reason.clone(),
-            }),
-            None => Ok(()),
-        }
+        self.server.shutdown().await
     }
 }

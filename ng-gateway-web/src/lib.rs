@@ -54,7 +54,7 @@ use actix_web::{
     App, HttpServer,
 };
 use async_trait::async_trait;
-use ingress::ApiJsonLimits;
+use ingress::{representation, ApiJsonLimits};
 use middleware::{cors::middleware, worker_readiness::WorkerReadiness};
 use ng_gateway_domain::{
     authentication::AuthenticationAuthority,
@@ -107,7 +107,9 @@ use ng_gateway_domain::{
     AppRuntimeCmd, AppSubRuntimeCmd, ChannelRuntimeCmd, DriverRuntimeCmd, NorthwardManager,
     PermChecker, PluginRuntimeCmd, SouthwardManager, WebServer,
 };
-use ng_gateway_runtime::{allocation::Shared, cancellation::Cancellation, supervision::TaskTicket};
+use ng_gateway_runtime::{
+    admission::ByteBudget, allocation::Shared, cancellation::Cancellation, supervision::TaskTicket,
+};
 use static_ui::{error::UiFailure, preparation::UiPreparation, UiService};
 use std::{
     error::Error,
@@ -197,6 +199,7 @@ impl DriverTemplateReads {
 
 /// Management services shared by every HTTP worker.
 pub struct ManagementServices {
+    stream_budget: ByteBudget,
     paths: RuntimePaths,
     streams: Arc<Streams>,
     permissions: Arc<dyn PermChecker>,
@@ -471,6 +474,7 @@ impl NGWebServer {
         let ui_enabled = ui.is_some();
 
         let state = Data::new(ManagementServices {
+            stream_budget: self.api.allocation_budget().clone(),
             paths: self.settings.paths().clone(),
             streams: Arc::clone(&self.streams),
             permissions: Arc::clone(&self.permissions),
@@ -684,9 +688,7 @@ impl NGWebServer {
                     web::scope(&router_prefix)
                         .app_data(json_limits.management)
                         .wrap(actix_web_middleware::from_fn(ingress::bind_output))
-                        .wrap(actix_web_middleware::from_fn(
-                            ingress::representation::prepare,
-                        ))
+                        .wrap(actix_web_middleware::from_fn(representation::prepare))
                         .wrap(Compress::default())
                         .wrap(actix_web_middleware::from_fn(ingress::capture_arrival))
                         .configure(move |cfg| {
@@ -1067,6 +1069,15 @@ impl WebServer for NGWebServer {
                 "{service}; native network transport retirement failed: {network}"
             ))),
         };
+        let result = result.and_then(|()| {
+            self.streams.confirm_retirement()?;
+            if !self.monitor_body_cache.is_idle() {
+                return Err(NGError::ShutdownError(
+                    "Monitor cache still owns subscriber, encoder or body resources".into(),
+                ));
+            }
+            Ok(())
+        });
         let database_use = match &*lifecycle {
             _ if !self.api.is_retired() || !self.quota_api.is_retired() => DatabaseUse::Unconfirmed,
             ServerLifecycle::Stopped { failure: None } => DatabaseUse::Retired,

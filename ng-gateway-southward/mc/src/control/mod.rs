@@ -49,7 +49,7 @@ pub(crate) fn resolve(
             }
             vec![prepare(
                 config,
-                point.address.logical.as_ref(),
+                point.address,
                 point.wire_data_type(),
                 point.string_len_bytes,
                 value,
@@ -77,7 +77,7 @@ pub(crate) fn resolve(
                         .ok_or_else(|| invalid("parameter is not MC"))?;
                     prepare(
                         config,
-                        parameter.address.logical.as_ref(),
+                        parameter.address,
                         parameter.wire_data_type(),
                         parameter.string_len_bytes,
                         value,
@@ -119,12 +119,11 @@ pub(crate) fn resolve(
 /// Qualify gateway scalar bytes and canonicalize aliases with the actual target schema.
 pub(crate) fn prepare(
     config: &McChannelConfig,
-    address: Option<&Address>,
+    address: Address,
     data_type: DataType,
     string_len: Option<u16>,
     value: &NGValue,
 ) -> DriverResult<WriteSpec> {
-    let address = *address.ok_or_else(|| invalid("logical address is unresolved"))?;
     if address.bit.is_some() {
         return Err(invalid(
             "word-bit writes have no admitted atomic native service",

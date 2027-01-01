@@ -5,8 +5,8 @@ use crate::{
     request_input_fixture,
 };
 use ng_gateway_domain::{
-    domain::auth_session::SessionIssue,
-    domain::commissioning::Authority as EditAuthority,
+    authentication::SessionProof,
+    domain::{auth_session::SessionIssue, commissioning::Authority as EditAuthority},
     enums::common::{EntityType, Operation, Status},
     error::NGResult,
     lifecycle::installation::DatabaseOpen,
@@ -119,7 +119,7 @@ pub(crate) async fn configuration_authority(
         return Err("unverified test principal".into());
     }
     Ok(EditAuthority {
-        session: ng_gateway_domain::authentication::SessionProof::try_from(&principal)?,
+        session: SessionProof::try_from(&principal)?,
         policy_revision: decision.policy_revision,
         deadline: None,
     })
@@ -131,7 +131,7 @@ pub(crate) struct Fixture {
     settings: Settings,
     repository: Arc<SqliteRepository>,
     pub(crate) db: DatabaseConnection,
-    #[cfg(target_os = "macos")]
+    pub(crate) writer: DatabaseConnection,
     pub(crate) reader: DatabaseConnection,
     pub(crate) service: Arc<AuthenticationService>,
     pub(crate) original_runtime: ByteBudget,
@@ -154,15 +154,10 @@ impl Fixture {
         let config = directory.path().join("gateway.toml");
         fs::write(&config, format!("[db.sqlite]\npath = {:?}\nmax_read_connections = 1\n[web.authentication]\nrequest_timeout_ms = 15000\nlogin_account_burst = 32\n", path.to_string_lossy()))?;
         let settings = Settings::new(config.to_string_lossy().into_owned())?;
-        let (repository, reader) = InstalledSqlite::open_with_reader_pool(
-            &settings.db.sqlite,
-            original_runtime.clone(),
-            [0x41; 32].into(),
-        )
-        .await?;
+        let (repository, pools) =
+            InstalledSqlite::observe_fresh_pools(&settings.db.sqlite, original_runtime.clone())
+                .await?;
         let db = InstalledSqlite::fixture_connection(&settings.db.sqlite).await?;
-        #[cfg(not(target_os = "macos"))]
-        drop(reader);
         let repository = Arc::new(repository);
         db.execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
@@ -193,8 +188,8 @@ impl Fixture {
             settings,
             repository,
             db,
-            #[cfg(target_os = "macos")]
-            reader,
+            writer: pools.writer,
+            reader: pools.reader,
             service,
             original_runtime,
         })

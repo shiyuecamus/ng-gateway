@@ -15,7 +15,10 @@ use ng_gateway_sdk::{
     supervision::protocol::Connector,
 };
 use rust_ethernet_ip::client::MessagingMode;
-use std::time::{Duration, Instant};
+use std::{
+    env,
+    time::{Duration, Instant},
+};
 use tokio::{io::AsyncReadExt, sync::Semaphore, time};
 use tokio_util::sync::CancellationToken;
 
@@ -117,7 +120,7 @@ async fn compilation_binds_capacity_policy_without_network_or_business_identity(
     }
     let expired = Context {
         installation_root: InstallationRoot::new(
-            &std::env::current_dir()?,
+            &env::current_dir()?,
             &SdkBudget::try_new(65536)?,
         )?,
         channel: Arc::new(original),

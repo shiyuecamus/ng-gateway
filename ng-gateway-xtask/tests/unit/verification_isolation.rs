@@ -1,6 +1,7 @@
 //! Changes in meaning, paths and execution modes must not be hidden by file extensions.
 use super::{
-    source::{check, reference, script_name},
+    forwarding::{Package, Review},
+    source::{check, checked_upstream, reference, script_name},
     Retired,
 };
 use anyhow::Result as AnyhowResult;
@@ -211,7 +212,7 @@ fn an_untracked_program_cannot_borrow_an_upstream_directory() -> AnyhowResult<()
         sources: String::new(),
     };
     assert!(
-        super::scan_file(&file, name, true, &retired).is_err(),
+        super::scan_file(&file, name, true, &retired, &Review::default()).is_err(),
         "foreign program accepted as a vendor source"
     );
     root.close()?;
@@ -285,6 +286,124 @@ fn workflow_reference_setup_cannot_escape_the_two_declared_audiences() -> Anyhow
     ] {
         assert_ne!(changed, source);
         assert!(check(file, changed.as_bytes(), false).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn pulsar_owned_entry_settlement_retains_only_the_original_forwarders() -> AnyhowResult<()> {
+    let root = crate::workspace_root()?;
+    let file = "third-party/pulsar/src/consumer/mod.rs";
+    let old = super::git(
+        &root,
+        &["cat-file", "blob", &format!("{}:{file}", super::BEFORE)],
+    )?;
+    let live = fs::read_to_string(root.join(file))?;
+    assert!(old.contains("\\x"));
+    assert!(live.contains("pub enum EntryDecision") && live.contains("pub async fn settle_entry("));
+    assert_eq!(old.lines().filter(|s| s.starts_with("pub use ")).count(), 8);
+    let mut package = Package::default();
+    for input in [&old, &live] {
+        assert_eq!(package.compare(file, &old, input, false)?, 9);
+    }
+    package.finish()?;
+    let review = Review::capture(&root, &[file].into_iter().collect())?;
+    checked_upstream(file, live.as_bytes(), false, &review)?;
+    let mutated =
+        format!("{live}\nfn retired(){{std::process::Command::new(\"python3\").spawn();}}");
+    assert_eq!(package.compare(file, &old, &mutated, false)?, 9);
+    let error = checked_upstream(file, mutated.as_bytes(), false, &review)
+        .expect_err("A retired runtime in an otherwise reviewed source must fail");
+    assert!(error
+        .to_string()
+        .contains("Unregistered Rust interpreter literal"));
+    assert!(!review.admits("third-party/other/src/consumer/mod.rs", live.as_bytes()));
+    Ok(())
+}
+
+#[test]
+fn unchanged_spelling_does_not_authorize_a_different_upstream_definition() -> AnyhowResult<()> {
+    let facade = "third-party/example/src/lib.rs";
+    let owner = "third-party/example/src/owner.rs";
+    let original = "mod owner; #[cfg(feature=\"io\")] pub use owner::{Event, Submit as Send};";
+    let definition = "pub struct Event; pub struct Submit;";
+    let mut accepted = Package::default();
+    assert_eq!(
+        accepted.compare(
+            facade,
+            original,
+            &format!("// different offsets\n{original}\npub fn call(){{}}"),
+            false
+        )?,
+        2
+    );
+    accepted.compare(
+        owner,
+        definition,
+        "pub struct Event(u8); pub struct Submit;",
+        false,
+    )?;
+    accepted.finish()?;
+    for changed in [
+        original.replace("owner::{","wrong::{"),
+        original.replace("as Send","as Other"),
+        original.replace("pub use","pub(crate) use"),
+        original.replace("feature=\"io\"","feature=\"test\""),
+        original.replace("mod owner;","#[path=\"other.rs\"] mod owner;"),
+        original.replace("mod owner;","use other as owner;"),
+        format!("mod moved {{ {original} }}"),
+        format!("{original}\npub use owner::Event;"),
+        format!("{original}\n{original}"),
+        format!("{original}\nmacro_rules! echo {{ () => {{ pub use owner::Event; }} }} echo!();"),
+        format!("{original}\nmacro_rules! echo {{ ($v:vis) => {{ $v use owner::Event; }} }} echo!(pub);"),
+        format!("{original}\nunknown_export!(owner::Event);"),
+        format!("{original}\nfn local() {{ pub use owner::Event; }}"),
+        String::new(),
+    ] {
+        assert_ne!(changed, original);
+        let mut package = Package::default();
+        assert!(
+            package.compare(facade, original, &changed, false).is_err(),
+            "{changed}"
+        );
+    }
+    for changed in [
+        "pub type Event = other::Event; pub struct Submit;",
+        "pub struct Event; pub(crate) struct Submit;",
+        "#[cfg(unix)] pub struct Event; pub struct Submit;",
+        "pub struct Submit;",
+        "pub struct Event; pub struct Submit; pub struct Submit;",
+    ] {
+        let mut package = Package::default();
+        package.compare(facade, original, original, false)?;
+        package.compare(owner, definition, changed, false)?;
+        assert!(package.finish().is_err(), "{changed}");
+    }
+    assert!(Package::default()
+        .compare(facade, "", "pub use owner::Event;", false)
+        .is_err());
+    assert!(check(facade, b"pub use owner::Event;", false).is_err());
+    Ok(())
+}
+
+#[test]
+fn private_import_groups_cannot_replace_the_owner_of_a_retained_export() -> AnyhowResult<()> {
+    let file = "third-party/example/src/lib.rs";
+    let old = "use crate::scope::{provider, Other}; pub use provider::Event;";
+    let mut scope = Package::default();
+    scope.compare(file, old, &old.replace("Other", "Delivery, Other"), false)?;
+    scope.finish()?;
+    for replacement in [
+        "use crate::other::{provider, Other}; pub use provider::Event;",
+        "use crate::scope::Other; use replacement as provider; pub use provider::Event;",
+        "use crate::scope::Other; use crate::redirect::*; pub use provider::Event;",
+        "use crate::scope::Other; pub use provider::Event;",
+    ] {
+        let mut scope = Package::default();
+        assert!(scope
+            .compare(file, old, replacement, false)
+            .and_then(|_| scope.finish())
+            .is_err());
     }
     Ok(())
 }

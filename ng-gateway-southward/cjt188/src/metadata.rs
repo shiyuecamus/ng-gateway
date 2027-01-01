@@ -1,8 +1,8 @@
 use crate::types::{SerialDataBits, SerialStopBits};
 use ng_gateway_sdk::{
     ui_schema::{
-        DriverSchemas, EnumItem, Field, Group, Node, RuleValue, Rules, UiDataType, UiProps, UiText,
-        Union, UnionCase,
+        ControlRestriction, DriverSchemas, EnumItem, Field, Group, Node, RuleValue, Rules,
+        UiDataType, UiProps, UiText, Union, UnionCase,
     },
     ui_text,
 };
@@ -17,6 +17,7 @@ pub(super) fn build_metadata() -> DriverSchemas {
         // CJ/T 188 southward driver is read-only for now: downlink (actions / write_point)
         // is explicitly not supported.
         action: Vec::new(),
+        control_restriction: Some(ControlRestriction::ReadOnly),
     }
 }
 
@@ -489,6 +490,10 @@ fn build_point_nodes() -> Vec<Node> {
                         zh = "fieldKey 是必填项"
                     )),
                 }),
+                canonical_text: Some(ui_text!(
+                    en = "Field keys cannot be empty or have surrounding whitespace",
+                    zh = "字段键不能为空或带有首尾空白"
+                )),
                 ..Default::default()
             }),
             when: None,
@@ -511,4 +516,43 @@ fn integer_budget(path: &str, label: UiText, default: u64, min: f64, max: f64) -
         }),
         when: None,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_metadata;
+    use ng_gateway_sdk::ui_schema::{FlattenEntity, ValidateRowContext};
+    use serde_json::json;
+    use std::error::Error;
+
+    #[test]
+    fn workbook_field_identity_is_not_rewritten_by_whitespace_normalization(
+    ) -> Result<(), Box<dyn Error>> {
+        let schema = build_metadata();
+        for entity in [FlattenEntity::Point, FlattenEntity::DevicePoints] {
+            let template = schema.build_template(entity, "en-US");
+            let field = template
+                .columns
+                .iter()
+                .find(|column| column.key.ends_with(".fieldKey"))
+                .ok_or("missing CJ/T188 key")?;
+            for input in ["current_flow", " current_flow ", "current_flow\t", "　", ""] {
+                let mut row = json!(input);
+                for key in field.key.split('.').rev() {
+                    row = json!({(key):row});
+                }
+                let ctx = ValidateRowContext {
+                    row_index: 0,
+                    locale: "en-US",
+                    values: row.as_object().ok_or("invalid test input")?,
+                };
+                if input == "current_flow" {
+                    assert!(matches!(field.validate(&ctx),Ok(Some(value)) if value==input));
+                } else {
+                    assert!(field.validate(&ctx).is_err(), "{input:?}");
+                }
+            }
+        }
+        Ok(())
+    }
 }

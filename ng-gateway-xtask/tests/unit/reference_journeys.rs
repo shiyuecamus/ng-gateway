@@ -1,5 +1,9 @@
 //! Different test IDs with the same role and mode cannot cover a missing independent journey.
-use super::{mc, meters, mms, opcua, required, Audience, Child, Freshness, Probe, Reference};
+use super::{
+    mc, meters, mms,
+    opcua::{self, Readbacks, Stage},
+    required, Audience, Child, Freshness, Inputs, Probe, Reference,
+};
 use crate::{
     package::native::Target,
     verify::{abi::digest, peers::runtime::Selection},
@@ -338,7 +342,7 @@ fn the_stock_malformed_ack_cannot_be_replaced_with_a_success_or_an_empty_request
 
 #[test]
 fn commissioned_readback_requires_the_same_gateway_node_and_actual_access() -> AnyhowResult<()> {
-    let mut probes = opcua::Readbacks::default();
+    let mut probes = Readbacks::default();
     let mut args = [
         "opc.tcp://127.0.0.1:7878/",
         "urn:ng:commissioning:points",
@@ -348,12 +352,12 @@ fn commissioned_readback_requires_the_same_gateway_node_and_actual_access() -> A
     .map(str::to_owned);
     let mut row = json!({"mode":args[3],"node":args[2],"index":2,
         "namespace":args[1],"status":[0,0,0],"values":[29,1,1]});
-    assert_eq!(probes.record(&args, &row)?, opcua::Stage::Restricted);
+    assert_eq!(probes.record(&args, &row)?, Stage::Restricted);
     args[3] = "commission-granted".into();
     row["mode"] = json!(args[3]);
     assert!(probes.record(&args, &row).is_err());
     row["values"] = json!([29, 3, 3]);
-    assert_eq!(probes.record(&args, &row)?, opcua::Stage::Granted);
+    assert_eq!(probes.record(&args, &row)?, Stage::Granted);
     for (key, value) in [
         ("index", json!(3)),
         ("node", json!("feedback")),
@@ -393,12 +397,12 @@ fn replayed_or_repacked_independent_scripts_do_not_inherit_current_authority() -
         manifest["files"][relative] = json!(hash);
         let outer = Sha256::digest(serde_json::to_vec(&manifest)?);
         assert_ne!(outer, Sha256::digest(serde_json::to_vec(&current.inputs)?));
-        let mut forged = serde_json::from_value::<super::Inputs>(manifest)?;
-        assert!(super::Inputs::verify_programs(Audience::Browser, &forged.files).is_err());
+        let mut forged = serde_json::from_value::<Inputs>(manifest)?;
+        assert!(Inputs::verify_programs(Audience::Browser, &forged.files).is_err());
         forged
             .files
             .insert(relative.into(), observer.historical_source().into());
-        assert!(super::Inputs::verify_programs(Audience::Browser, &forged.files).is_err());
+        assert!(Inputs::verify_programs(Audience::Browser, &forged.files).is_err());
     }
     Ok(())
 }

@@ -4,6 +4,7 @@ use ng_gateway_sdk::{
     },
     ui_text,
 };
+use ng_proto_s7::address::Address;
 use serde_json::json;
 
 use crate::types::CpuType;
@@ -14,7 +15,8 @@ pub(super) fn build_metadata() -> DriverSchemas {
         channel: build_channel_nodes(),
         device: build_device_nodes(),
         point: build_point_nodes(),
-        action: build_action_nodes(),
+        action: build_point_nodes(),
+        control_restriction: None,
     }
 }
 
@@ -300,7 +302,7 @@ fn build_device_nodes() -> Vec<Node> {
     vec![]
 }
 
-/// Build point-level configuration nodes for the S7 driver.
+/// Points and action parameters use the same address parser.
 fn build_point_nodes() -> Vec<Node> {
     vec![Node::Field(Box::new(Field {
         path: "address".into(),
@@ -314,25 +316,12 @@ fn build_point_nodes() -> Vec<Node> {
                 value: true,
                 message: Some(ui_text!(en = "Address is required", zh = "地址是必填项")),
             }),
-            ..Default::default()
-        }),
-        when: None,
-    }))]
-}
-
-/// Build action-level configuration nodes for the S7 driver.
-fn build_action_nodes() -> Vec<Node> {
-    vec![Node::Field(Box::new(Field {
-        path: "address".into(),
-        label: ui_text!(en = "S7 Address", zh = "S7 地址"),
-        data_type: UiDataType::String,
-        default_value: None,
-        order: Some(1),
-        ui: None,
-        rules: Some(Rules {
-            required: Some(RuleValue::WithMessage {
-                value: true,
-                message: Some(ui_text!(en = "Address is required", zh = "地址是必填项")),
+            pattern: Some(RuleValue::WithMessage {
+                value: Address::input_pattern(),
+                message: Some(ui_text!(
+                    en = "Invalid S7 address or element extent",
+                    zh = "S7 地址或数据范围无效"
+                )),
             }),
             ..Default::default()
         }),
@@ -343,8 +332,60 @@ fn build_action_nodes() -> Vec<Node> {
 #[cfg(test)]
 mod import_profile_tests {
     use super::build_metadata;
-    use ng_gateway_sdk::ui_schema::{workbook::TemplateReadLimits, FlattenEntity};
+    use ng_gateway_sdk::ui_schema::{
+        workbook::TemplateReadLimits, FlattenEntity, ValidateRowContext,
+    };
+    use ng_proto_s7::address::Address;
+    use serde_json::json;
     use std::{error::Error as StdError, io::Cursor};
+
+    #[test]
+    fn imported_and_native_addresses_keep_the_full_element_in_range(
+    ) -> Result<(), Box<dyn StdError>> {
+        let schema = build_metadata();
+        for entity in [FlattenEntity::Point, FlattenEntity::Action] {
+            let template = schema.build_template(entity, "en-US");
+            let field = template
+                .get_column("driver_config.address")
+                .ok_or("missing address")?;
+            for (input, valid) in [
+                ("DB1.DBX8.3", true),
+                ("DB1.DBX8.8", false),
+                ("DB1.INT0.1", false),
+                ("DB0.B0", false),
+                ("DB64000.2097151.7", true),
+                ("DB64001.0", false),
+                (" diX12.0 ", true),
+                ("v0.1", true),
+                ("M+1", true),
+                ("QBYTE5", true),
+                ("DPW2097150", true),
+                ("DPW2097151", false),
+                ("C2097151", true),
+                ("T2097152", false),
+                ("DB1.WSTRING2096640", true),
+                ("DB1.WSTRING2096641", false),
+                ("DB1.DTL2097140", true),
+                ("DB1.DTL2097141", false),
+                ("DB01.DBX0", false),
+                ("DB01.DBX0.07", true),
+            ] {
+                let row = json!({"driver_config":{"address":input}});
+                let ctx = ValidateRowContext {
+                    row_index: 0,
+                    locale: "en-US",
+                    values: row.as_object().ok_or("invalid test input")?,
+                };
+                assert_eq!(input.parse::<Address>().is_ok(), valid, "native {input}");
+                assert_eq!(
+                    matches!(field.validate(&ctx), Ok(Some(_))),
+                    valid,
+                    "template {input}"
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn retained_4096_point_workbook_remains_valid_with_current_s7_metadata_and_web_profile(

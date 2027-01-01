@@ -9,7 +9,10 @@ use ng_driver_iec61850::goose::{
     receiver::{Field, Input as ReceiverInput, Limits as ReceiverLimits, PointBinding},
     runtime::Runtime,
 };
-use ng_gateway_models::sample::Freshness;
+use ng_gateway_models::{
+    generation::{ConfigEpoch, SessionEpoch},
+    sample::Freshness,
+};
 use ng_gateway_sdk::{
     admission::ByteBudget,
     error::DriverError,
@@ -198,8 +201,8 @@ async fn delayed_native_frame_cannot_establish_a_new_current_window() -> AnyhowR
         Context {
             channel_id: 1,
             generation: IngressGeneration {
-                config_epoch: 1,
-                session_epoch: 1,
+                config_epoch: ConfigEpoch::initial(),
+                session_epoch: SessionEpoch::initial(),
             },
             clock_origin,
             ingress: Arc::clone(&host) as Arc<dyn SampleIngress>,

@@ -1,6 +1,8 @@
 //! Keep reference protocols separate from the executable verification and package graphs.
 use self::{
     experiment::Environment,
+    forwarding::Review,
+    invocation::Invocation,
     source::{check, reference, script_name},
 };
 use super::{
@@ -22,8 +24,11 @@ use std::{
     str,
     time::Duration,
 };
+use uuid::Uuid;
 
 pub(super) mod experiment;
+mod forwarding;
+mod invocation;
 mod observer;
 mod origin;
 mod source;
@@ -223,7 +228,13 @@ fn excluded(relative: &Path, ui: bool) -> bool {
     )
 }
 
-fn scan_file(path: &Path, relative: &str, exec: bool, retired: &Retired) -> AnyhowResult<()> {
+fn scan_file(
+    path: &Path,
+    relative: &str,
+    exec: bool,
+    retired: &Retired,
+    review: &Review,
+) -> AnyhowResult<()> {
     let leaf = path
         .file_name()
         .and_then(|v| v.to_str())
@@ -248,6 +259,9 @@ fn scan_file(path: &Path, relative: &str, exec: bool, retired: &Retired) -> Anyh
         !retired.hashes.contains(&hash(&data)),
         "Retired implementation moved to {relative}"
     );
+    if relative.starts_with("third-party/") && relative.ends_with(".rs") {
+        return source::checked_upstream(relative, &data, exec, review);
+    }
     check(relative, &data, exec)
 }
 
@@ -281,6 +295,7 @@ fn inspect_tree(
         )?
     };
     let changed = changes.split_terminator('\0').collect::<BTreeSet<_>>();
+    let review = Review::capture(root, &changed)?;
     for row in listing.split_terminator('\0') {
         let (entry, file) = row.split_once('\t').context("Missing Git index path")?;
         let mut facts = entry.split_ascii_whitespace();
@@ -398,7 +413,13 @@ fn inspect_tree(
                 if qualified.ends_with(".rs") {
                     sources += 1;
                 }
-                if let Err(error) = scan_file(&path, &qualified, executable, retired) {
+                ensure!(
+                    ui || !name.starts_with("third-party/")
+                        || !name.ends_with(".rs")
+                        || !disk_only.contains(name),
+                    "Unregistered upstream Rust entry {name}"
+                );
+                if let Err(error) = scan_file(&path, &qualified, executable, retired, &review) {
                     rejected.push(format!("{qualified}: {error:#}"));
                     ensure!(
                         rejected.len() < 32,
@@ -410,6 +431,13 @@ fn inspect_tree(
         }
     }
     ensure!(vendor.is_empty(), "Missing an original third-party fixture");
+    ensure!(
+        review
+            .edges
+            .keys()
+            .all(|k| visited.contains(&k.to_lowercase())),
+        "Missing a reviewed upstream forwarding owner"
+    );
     ensure!(
         rejected.is_empty(),
         "Isolation violations: {}",
@@ -458,10 +486,19 @@ pub(super) fn inspect(root: &Path) -> AnyhowResult<Value> {
     )
 }
 
-/// The default action only inspects files. The CI images own the disconnected executions.
+/// Without a phase, inspect the complete source trees without executing them.
+#[derive(clap::Args)]
+pub(crate) struct Options {
+    /// Local comparison UUID. All phases must use the same non-release selection.
+    #[arg(long, requires = "Phase")]
+    worktree: Option<Uuid>,
+    #[command(flatten)]
+    phase: Phase,
+}
+
 #[derive(clap::Args)]
 #[group(multiple = false)]
-pub(crate) struct Options {
+struct Phase {
     #[arg(long)]
     exercise: bool,
     #[arg(long, value_enum)]
@@ -474,19 +511,35 @@ pub(crate) struct Options {
 
 impl Options {
     pub(super) fn run(self) -> AnyhowResult<()> {
-        if let Some(mode) = self.station {
-            return receipts::line(&station::execute(mode)?, io::stdout().lock());
+        let phase = self.phase;
+        if !phase.exercise
+            && phase.station.is_none()
+            && phase.observe.is_none()
+            && phase.pair.is_none()
+        {
+            ensure!(
+                self.worktree.is_none(),
+                "A local isolation ID requires an execution phase"
+            );
+            return receipts::line(
+                &inspect(&workspace_root()?.canonicalize()?)?,
+                io::stdout().lock(),
+            );
+        }
+        let batch = Invocation::select(self.worktree, phase.pair.is_some())?;
+        if let Some(mode) = phase.station {
+            return receipts::line(&station::execute(mode, &batch)?, io::stdout().lock());
         }
         let root = workspace_root()?.canonicalize()?;
-        if self.exercise {
-            return experiment::exercise(&root);
+        if phase.exercise {
+            return experiment::exercise(&root, &batch);
         }
-        let result = if let Some(mode) = self.observe {
-            experiment::observe(&root, mode)?
-        } else if let Some(path) = self.pair {
-            experiment::pair(&root, &path)?
+        let result = if let Some(mode) = phase.observe {
+            experiment::observe(&root, mode, &batch)?
+        } else if let Some(path) = phase.pair {
+            experiment::pair(&root, &path, &batch)?
         } else {
-            inspect(&root)?
+            anyhow::bail!("Missing isolation phase")
         };
         receipts::line(&result, io::stdout().lock())
     }

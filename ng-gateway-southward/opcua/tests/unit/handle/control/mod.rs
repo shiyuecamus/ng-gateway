@@ -12,7 +12,10 @@ use crate::{
     node_ref::namespace_map,
     types::{OpcUaChannelConfig, SecurityMode, SecurityPolicy},
 };
-use ng_gateway_models::value::data_type::DataType;
+use ng_gateway_models::{
+    generation::{ConfigEpoch, SessionEpoch},
+    value::data_type::DataType,
+};
 use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
     admission::{ByteBudget as SdkBudget, ByteLease, DataLease},
@@ -403,6 +406,7 @@ fn aliases_and_reindexed_namespaces_share_the_same_physical_binding() -> AnyhowR
 }
 
 enum GrantEffect {
+    EvidenceFull,
     Allow,
     Reindex,
     Reject,
@@ -416,14 +420,28 @@ struct DispatchProbe {
 }
 #[async_trait]
 impl ControlProgress for DispatchProbe {
-    async fn validate_completion_evidence(&self, _: Value) -> DriverResult<()> {
-        Err(DriverError::ValidationError(
-            "unexpected audit-budget preflight".into(),
-        ))
+    async fn validate_completion_evidence(&self, evidence: Value) -> DriverResult<()> {
+        assert_eq!(self.dispatch_calls.load(Ordering::SeqCst), 0);
+        let maximum = if matches!(self.effect, GrantEffect::EvidenceFull) {
+            32
+        } else {
+            16_384
+        };
+        if serde_json::to_vec(&evidence)
+            .map_err(|e| DriverError::ValidationError(e.to_string()))?
+            .len()
+            > maximum
+        {
+            return Err(DriverError::ResourceExhausted {
+                resource: "control audit budget".into(),
+            });
+        }
+        Ok(())
     }
     async fn record_dispatch(&self, _: ControlSendPhase) -> DriverResult<()> {
         self.dispatch_calls.fetch_add(1, Ordering::SeqCst);
         match &self.effect {
+            GrantEffect::EvidenceFull => panic!("grant after failed preflight"),
             GrantEffect::Allow => Ok(()),
             GrantEffect::Reindex => namespaces(&self.session, true),
             GrantEffect::Reject => Err(DriverError::ValidationError(
@@ -482,20 +500,24 @@ fn control_context(
             operation_id: "11111111-2222-4333-8444-555555555555".parse()?,
             principal: "test".into(),
             scope: "test".into(),
-            idempotency_key: "one".into(),
+            idempotency_key: "one".parse().expect("fixture key"),
         },
         ControlTarget {
-            channel_id: 1,
-            device_id: 2,
+            channel_id: 1i32.try_into().expect("valid fixture channel_id"),
+            device_id: 2i32.try_into().expect("valid fixture device_id"),
             binding: OpcUaHandle::binding_for_writes(
                 "11111111-2222-4333-8444-555555555555".parse()?,
                 writes,
             )?,
-            authority_binding_revision: 1,
-            configuration_revision: 1,
+            authority_binding_revision: 1u64
+                .try_into()
+                .expect("valid fixture authority_binding_revision"),
+            configuration_revision: 1u64
+                .try_into()
+                .expect("valid fixture configuration_revision"),
             generation: IngressGeneration {
-                config_epoch: 1,
-                session_epoch: 1,
+                config_epoch: ConfigEpoch::initial(),
+                session_epoch: SessionEpoch::initial(),
             },
         },
         Instant::now() + Duration::from_secs(2),
@@ -503,6 +525,42 @@ fn control_context(
         progress,
         receiving,
     ))
+}
+
+#[tokio::test]
+async fn refused_write_evidence_never_requests_permission_or_reaches_the_wire() -> AnyhowResult<()>
+{
+    let peer = ControlPeer::connect().await?;
+    let session = peer.session.clone();
+    let handle = handle();
+    handle.attach_session(session.clone());
+    let writes = handle.prepare_writes(
+        &session,
+        ControlBindingRequest::Point {
+            device: &device(),
+            point: &point("nsu=urn:physical-A;s=output")?,
+            value: &NGValue::Int32(12),
+        },
+    )?;
+    let progress = Arc::new(DispatchProbe {
+        session: session.clone(),
+        effect: GrantEffect::EvidenceFull,
+        dispatch_calls: AtomicUsize::new(0),
+    });
+    let context = control_context(
+        &writes,
+        Arc::clone(&progress) as Arc<dyn ControlProgress>,
+        CancellationToken::new(),
+    )?;
+    assert!(matches!(
+        handle
+            .dispatch_writes(session, writes, context, ControlSendPhase::ParameterWrite)
+            .await,
+        Err(DriverError::ResourceExhausted { .. })
+    ));
+    assert_eq!(progress.dispatch_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(peer.writes.load(Ordering::SeqCst), 0);
+    peer.stop().await
 }
 
 #[tokio::test]

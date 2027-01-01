@@ -21,11 +21,11 @@ use std::{
     alloc::Layout,
     future::Future,
     io::Result as StdResult,
-    mem::{align_of, size_of},
+    mem::size_of,
     pin::Pin,
     sync::{
         atomic::{AtomicU8, Ordering},
-        Arc, OnceLock,
+        Arc,
     },
     task::{Context, Poll},
     thread::{Builder, JoinHandle as ThreadJoinHandle},
@@ -58,8 +58,6 @@ pub(super) struct UiControl {
     pub(super) cancellation: Cancellation,
     pub(super) quota: UiQuota,
     reason: AtomicU8,
-    before_spawn: OnceLock<fn() -> StdResult<()>>,
-    pub(super) before_publication: OnceLock<fn(&UiControl)>,
     failures: Arc<FailureCredit>,
     _lease: ByteLease,
 }
@@ -126,14 +124,76 @@ struct Supervised {
     _task: ByteLease,
 }
 
+type NativeTask = ThreadJoinHandle<Result<Data<UiService>, Arc<UiFailure>>>;
+
 /// This named future permits admission of its actual frame before task allocation.
 struct NativeSupervisor {
-    native: Option<ThreadJoinHandle<Result<Data<UiService>, Arc<UiFailure>>>>,
+    native: Option<NativeTask>,
     native_credit: Arc<NativeCredit>,
     control: Arc<UiControl>,
     timer: Pin<Box<Sleep>>,
     task_credit: Option<ByteLease>,
 }
+
+impl NativeSupervisor {
+    /// Reserve both owners and the timer before a native thread can exist.
+    fn admit(control: &Arc<UiControl>, work: Layout) -> Result<Self, Arc<UiFailure>> {
+        Handle::try_current().map_err(|_| control.failure(UiError::Invalid("host runtime")))?;
+        let frame = Layout::new::<NativeSupervisor>();
+        let task_bytes = size_of::<NativeSupervisor>()
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(size_of::<Supervised>()))
+            .and_then(|n| n.checked_add(size_of::<Sleep>()))
+            .and_then(|n| n.checked_add(2 * frame.align().max(128)))
+            .and_then(|n| n.checked_add(TOKIO_TASK_ENVELOPE))
+            .ok_or_else(|| control.failure(UiError::Overflow("supervisor frame")))?;
+        let task_credit = control
+            .budget
+            .reserve(task_bytes)
+            .ok_or_else(|| control.failure(UiError::Capacity("supervisor")))?;
+        let native_bytes = control
+            .limits()
+            .native_worker_bytes
+            .checked_add(work.size())
+            .and_then(|n| n.checked_add(2 * work.align()))
+            .and_then(|n| n.checked_add(arc_bytes::<NativeCredit>().ok()?))
+            .ok_or_else(|| control.failure(UiError::Overflow("native worker")))?;
+        let native_credit = Arc::new(NativeCredit {
+            _lease: control
+                .budget
+                .reserve(native_bytes)
+                .ok_or_else(|| control.failure(UiError::Capacity("native worker")))?,
+        });
+        Ok(Self {
+            native: None,
+            native_credit,
+            control: Arc::clone(control),
+            timer: Box::pin(time::sleep(Duration::from_millis(1))),
+            task_credit: Some(task_credit),
+        })
+    }
+
+    /// A failed creation returns the original OS cause and releases the
+    /// admission. Only a live thread may transfer ownership to the reaper.
+    fn start(
+        mut self,
+        deadline: Instant,
+        native: StdResult<NativeTask>,
+    ) -> Result<Worker, Arc<UiFailure>> {
+        self.native = Some(native.map_err(|source| {
+            self.control.failure(UiError::Io {
+                operation: "create native preparation worker",
+                source,
+            })
+        })?);
+        Ok(Worker {
+            task: tokio::spawn(self),
+            deadline,
+            failure: None,
+        })
+    }
+}
+
 impl Future for NativeSupervisor {
     type Output = Supervised;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -199,6 +259,15 @@ enum State {
     Stopped(Option<Arc<UiFailure>>),
 }
 
+impl From<Result<Worker, Arc<UiFailure>>> for State {
+    fn from(outcome: Result<Worker, Arc<UiFailure>>) -> Self {
+        match outcome {
+            Ok(worker) => Self::Working(worker),
+            Err(error) => Self::Failed(error),
+        }
+    }
+}
+
 pub(crate) struct UiPreparation {
     control: Arc<UiControl>,
     state: Mutex<State>,
@@ -238,8 +307,6 @@ impl UiPreparation {
             cancellation,
             quota: UiQuota::new(),
             reason: AtomicU8::new(Reason::Active as u8),
-            before_spawn: OnceLock::new(),
-            before_publication: OnceLock::new(),
             failures,
             _lease: lease,
         });
@@ -258,68 +325,16 @@ impl UiPreparation {
     where
         F: FnOnce() -> Result<Data<UiService>, Arc<UiFailure>> + Send + 'static,
     {
-        let control = &self.control;
-        Handle::try_current().map_err(|_| control.failure(UiError::Invalid("host runtime")))?;
-        let frame = Layout::new::<NativeSupervisor>();
-        let task_bytes = size_of::<NativeSupervisor>()
-            .checked_mul(2)
-            .and_then(|n| n.checked_add(size_of::<Supervised>()))
-            .and_then(|n| n.checked_add(size_of::<Sleep>()))
-            .and_then(|n| n.checked_add(2 * frame.align().max(128)))
-            .and_then(|n| n.checked_add(TOKIO_TASK_ENVELOPE))
-            .ok_or_else(|| control.failure(UiError::Overflow("supervisor frame")))?;
-        let task_credit = control
-            .budget
-            .reserve(task_bytes)
-            .ok_or_else(|| control.failure(UiError::Capacity("supervisor")))?;
-        let native_bytes = control
-            .limits()
-            .native_worker_bytes
-            .checked_add(size_of::<F>())
-            .and_then(|n| n.checked_add(2 * align_of::<F>()))
-            .and_then(|n| n.checked_add(arc_bytes::<NativeCredit>().ok()?))
-            .ok_or_else(|| control.failure(UiError::Overflow("native worker")))?;
-        let native_credit = Arc::new(NativeCredit {
-            _lease: control
-                .budget
-                .reserve(native_bytes)
-                .ok_or_else(|| control.failure(UiError::Capacity("native worker")))?,
-        });
-        let worker_credit = Arc::clone(&native_credit);
-        // Timer allocation is also admitted before a native worker can exist.
-        let timer = Box::pin(time::sleep(Duration::from_millis(1)));
-        let spawn = || {
-            Builder::new()
-                .name("ng-ui-prepare".into())
-                .stack_size(WebUiLimits::NATIVE_STACK_BYTES)
-                .spawn(move || {
-                    let _credit = worker_credit;
-                    work()
-                })
-        };
-        let native = match control.before_spawn.get() {
-            Some(checkpoint) => checkpoint().and_then(|()| spawn()),
-            None => spawn(),
-        }
-        .map_err(|source| {
-            control.failure(UiError::Io {
-                operation: "create native preparation worker",
-                source,
-            })
-        })?;
-        let supervisor = NativeSupervisor {
-            native: Some(native),
-            native_credit,
-            control: Arc::clone(control),
-            timer,
-            task_credit: Some(task_credit),
-        };
-        let task = tokio::spawn(supervisor);
-        Ok(Worker {
-            task,
-            deadline,
-            failure: None,
-        })
+        let supervisor = NativeSupervisor::admit(&self.control, Layout::for_value(&work))?;
+        let worker_credit = Arc::clone(&supervisor.native_credit);
+        let native = Builder::new()
+            .name("ng-ui-prepare".into())
+            .stack_size(WebUiLimits::NATIVE_STACK_BYTES)
+            .spawn(move || {
+                let _credit = worker_credit;
+                work()
+            });
+        supervisor.start(deadline, native)
     }
 
     pub(crate) async fn prepare(&self) -> Result<Data<UiService>, Arc<UiFailure>> {
@@ -341,13 +356,7 @@ impl UiPreparation {
                 snapshot::load(Arc::clone(&control), deadline)
                     .map_err(|error| control.failure(error))
             });
-            match worker {
-                Ok(worker) => *state = State::Working(worker),
-                Err(error) => {
-                    *state = State::Failed(Arc::clone(&error));
-                    return Err(error);
-                }
-            }
+            *state = State::from(worker);
         }
         let mut guard = WaiterGuard {
             control: Arc::clone(&self.control),

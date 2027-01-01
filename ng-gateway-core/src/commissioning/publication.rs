@@ -2,22 +2,30 @@
 
 use super::{CommissioningService, Right};
 use crate::configuration::commissioning::{Approved, ApprovedEdit};
+use chrono::Utc;
 use ng_gateway_domain::{
     authentication::Permission,
-    domain::commissioning::{
-        iec61850::WorksheetOrigin,
-        invalid,
-        publication::{
-            AuthorizedReceipt, ChangeId, Confirmation, EvidenceAccess, IntentDigest, Receipt,
-            ReviewContext,
+    domain::{
+        commissioning::{
+            iec61850::WorksheetOrigin,
+            invalid,
+            publication::{
+                AuthorizedReceipt, ChangeId, Confirmation, EvidenceAccess, IntentDigest, Receipt,
+                ReviewContext,
+            },
+            Authority, DraftVersion,
         },
-        Authority, DraftVersion,
+        configuration::{
+            edit::Operation as EditOperation, ConfigurationChange, ConfigurationState,
+        },
     },
-    domain::configuration::ConfigurationChange,
     enums::common::{EntityType, Operation, Status},
-    error::{auth::AuthError, engineering::EngineeringError, NGError, NGResult},
+    error::{
+        auth::AuthError, engineering::EngineeringError, material::MaterialError, NGError, NGResult,
+    },
     ports::commissioning::{Candidate, Operator},
     web::input::RequestInput,
+    SouthwardManager,
 };
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -31,8 +39,7 @@ impl CommissioningService {
         access: Authority,
         change: &ConfigurationChange,
     ) -> NGResult<()> {
-        let resource =
-            ng_gateway_domain::domain::configuration::edit::Operation::from(change).permission();
+        let resource = EditOperation::from(change).permission();
         let required = if matches!(change,ConfigurationChange::CreateChannel(channel) if channel.status==Status::Enabled)
         {
             Permission::All(vec![
@@ -134,7 +141,7 @@ impl CommissioningService {
         &self,
         actor: &Operator,
         access: Authority,
-        receipt: Receipt,
+        mut receipt: Receipt,
     ) -> NGResult<AuthorizedReceipt> {
         let specific = self
             .access(actor, receipt.edit.map_or(Right::Publish, Right::Maintain))
@@ -151,6 +158,20 @@ impl CommissioningService {
             } else {
                 EvidenceAccess::Samples
             };
+        for channel in &mut receipt.channels {
+            if let (Some(desired), Some(stored)) = (channel.desired, channel.state) {
+                let revision = desired
+                    .try_into()
+                    .map_err(|_| EngineeringError::Integrity("invalid channel revision"))?;
+                let state = self
+                    .southward
+                    .activation_state(channel.channel_id, revision, stored);
+                if state == ConfigurationState::Blocked && stored != state {
+                    channel.diagnostic = Some(ConfigurationState::UNPUBLISHED.into());
+                }
+                channel.state = Some(state);
+            }
+        }
         Ok(AuthorizedReceipt { receipt, evidence })
     }
 
@@ -210,12 +231,8 @@ impl CommissioningService {
                     "control publication authority changed".into(),
                 ));
             }
-            let submission = edit.approve(
-                access,
-                confirmation,
-                digest,
-                chrono::Utc::now().timestamp_millis(),
-            )?;
+            let submission =
+                edit.approve(access, confirmation, digest, Utc::now().timestamp_millis())?;
             let result = self
                 .coordinator
                 .apply(input.map(|()| ApprovedEdit {
@@ -237,7 +254,7 @@ impl CommissioningService {
             return Err(AuthError::Forbidden.into());
         }
         let preview = self.store.preview(access, version).await?;
-        preview.check(&confirmation, chrono::Utc::now().timestamp_millis())?;
+        preview.check(&confirmation, Utc::now().timestamp_millis())?;
         let (context, candidate) = self.build_review(access, version).await?;
         preview.verify_rebuild(&candidate.preview)?;
         if preview.impact.control_targets != 0 {
@@ -270,7 +287,7 @@ impl CommissioningService {
         }
         result.value.map_err(|err| match err {
             NGError::DataAdmission => EngineeringError::Capacity("configuration admission").into(),
-            NGError::Material(ng_gateway_domain::error::material::MaterialError::Capacity(_)) => {
+            NGError::Material(MaterialError::Capacity(_)) => {
                 EngineeringError::Capacity("compiled configuration materials").into()
             }
             other => other,

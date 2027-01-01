@@ -121,7 +121,8 @@ pub struct OpcuaServerPluginConfig {
 impl OpcuaServerPluginConfig {
     /// Validate control and native admission before any listener or PKI background work.
     pub fn validate_resource_limits(&self) -> NorthwardResult<()> {
-        if self.native_allocation_bytes == 0
+        if self.update_queue_capacity == 0
+            || self.native_allocation_bytes == 0
             || self.write_timeout_ms == 0
             || self.write_timeout_ms > 600_000
             || self.write_max_pending == 0

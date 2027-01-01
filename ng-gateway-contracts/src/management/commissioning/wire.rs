@@ -1,14 +1,14 @@
 //! Independent management vectors. Each fixture exercises a real directional DTO pair.
 use super::*;
-use crate::management::schema;
+use crate::management::{connection::ConfigurationStateView, schema};
 use ng_gateway_models::{
     commissioning::Acquisition,
     sample::{QualityValidity, RawQuality, SourceQuality},
 };
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
-use serde_json::json;
-use std::{env, error::Error, path::Path, sync::Arc};
+use serde_json::{json, value};
+use std::{collections::BTreeMap, env, error::Error, path::Path, sync::Arc};
 
 type TestResult = Result<(), Box<dyn Error>>;
 const ID: Uuid = Uuid::from_u128(39);
@@ -353,7 +353,7 @@ fn review_matches_wire() -> TestResult {
             edited_devices: 0,
             removed_devices: 0,
             base_revision: Some(DecimalU64(4)),
-            breakdown: std::collections::BTreeMap::from([
+            breakdown: BTreeMap::from([
                 (ComparisonClass::Added, 2),
                 (ComparisonClass::Outside, 500),
             ]),
@@ -420,7 +420,7 @@ fn change_matches_wire() -> TestResult {
                 target_revision: REV,
                 desired: Some(REV),
                 applied: Some(DecimalU64(1)),
-                state: Some("failed".into()),
+                state: Some(ConfigurationStateView::Failed),
                 diagnostic: Some("peer unavailable".into()),
                 verification: None,
             }],
@@ -493,14 +493,14 @@ fn verification_matches_wire() -> TestResult {
                     ordinal: 8,
                 }),
                 first_qualified: false,
-                first: Some(serde_json::value::to_raw_value(&json!({"value":false}))?),
+                first: Some(value::to_raw_value(&json!({"value":false}))?),
                 subsequent_qualified: None,
                 outputs: vec![DeliveryView {
                     app_id: 3,
                     kind: EvidenceKind::Delivery,
                     field: "pressure".into(),
                     observed_ms: REV,
-                    original: serde_json::value::to_raw_value(&json!({"topic":"measures"}))?,
+                    original: value::to_raw_value(&json!({"topic":"measures"}))?,
                 }],
                 more_outputs: false,
             }],
@@ -568,9 +568,9 @@ fn comparison_matches_wire() -> TestResult {
                 }),
                 base: None,
                 adopted: None,
-                current: Some(serde_json::value::to_raw_value(&json!({"name":"old"}))?),
+                current: Some(value::to_raw_value(&json!({"name":"old"}))?),
                 offered: None,
-                proposed: Some(serde_json::value::to_raw_value(&json!({"name":"new"}))?),
+                proposed: Some(value::to_raw_value(&json!({"name":"new"}))?),
                 choice: None,
             }],
         },
@@ -589,10 +589,7 @@ fn inventory_matches_wire() -> TestResult {
             draft_rev: REV,
             installed_revision: Some(DecimalU64(3)),
             unseen: 2,
-            counts: std::collections::BTreeMap::from([
-                (Disposition::New, 2),
-                (Disposition::Same, 500),
-            ]),
+            counts: BTreeMap::from([(Disposition::New, 2), (Disposition::Same, 500)]),
             expires_ms: REV,
         },
     )

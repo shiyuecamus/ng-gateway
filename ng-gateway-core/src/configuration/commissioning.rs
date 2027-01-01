@@ -6,32 +6,44 @@ use super::{
 };
 use crate::{
     commissioning::verification::{self, Pending},
-    southward::topology::{topology_validation_error, ValidatedChannelConfiguration},
+    southward::{
+        topology::{topology_validation_error, ValidatedChannelConfiguration},
+        InstalledAttempt,
+    },
 };
 use ng_gateway_domain::{
-    domain::commissioning::{
-        invalid,
-        publication::{Activation, Confirmation, IntentDigest, Preview, ReviewContext},
-        verification::{Recheck, RunId, Start},
-        Authority, DraftVersion,
+    domain::{
+        commissioning::{
+            invalid,
+            publication::{Activation, Confirmation, IntentDigest, Preview, ReviewContext},
+            verification::{Recheck, RunId, Start},
+            Authority, DraftVersion,
+        },
+        configuration::{edit::Submission as EditSubmission, InstalledProjection},
+        control::access::SetAccess,
     },
-    domain::configuration::edit,
-    domain::control::access::SetAccess,
     error::{NGError, NGResult},
     ports::{
-        channel_activation::{ActivationUpdate, Attempt},
+        channel_activation::{ActivationProgress, ActivationUpdate, Attempt},
         commissioning::{Candidate, CommissioningStore, Submission},
         configuration_write::ConfigurationCommitAuthority,
+        topology::ChannelInput,
     },
     web::input::RequestInput,
 };
-use ng_gateway_sdk::ingress::{IngressGeneration, SampleIngress};
+use ng_gateway_models::identity::ConfigurationRevision;
+use ng_gateway_sdk::ingress::IngressGeneration;
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
+    mem,
     sync::{Arc, OnceLock},
+    time::Duration,
 };
-use tokio::sync::{oneshot, OwnedSemaphorePermit};
+use tokio::{
+    sync::{oneshot::Sender, OwnedSemaphorePermit},
+    time::{sleep, Instant},
+};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -40,7 +52,7 @@ use uuid::Uuid;
 #[derive(Serialize)]
 #[serde(transparent)]
 pub(crate) struct ApprovedEdit {
-    pub command: edit::Submission,
+    pub command: EditSubmission,
     #[serde(skip)]
     pub _claim: Arc<()>,
     #[serde(skip)]
@@ -107,12 +119,7 @@ impl ConfigurationCoordinator {
                         "the installed driver instance is changing".into(),
                     ));
                 }
-                let generation = current.ingress.generation().ok();
-                Some((
-                    current.configuration_revision,
-                    generation.map_or(0, |v| v.config_epoch),
-                    generation.map_or(0, |v| v.session_epoch),
-                ))
+                Some(current.ingress.installed(current.configuration_revision)?)
             }
         };
         Ok(ReviewContext {
@@ -121,7 +128,7 @@ impl ConfigurationCoordinator {
             boot,
             driver,
             installed,
-            in_session,
+            in_session: in_session && installed.is_some_and(InstalledProjection::has_session),
         })
     }
 
@@ -158,6 +165,7 @@ impl ConfigurationCoordinator {
     ) -> NGResult<Preview> {
         let Candidate {
             history_bytes: _,
+            feedback,
             preview,
             material,
             topology,
@@ -179,6 +187,7 @@ impl ConfigurationCoordinator {
                 .runtime
                 .validate_staged_topology(topology)
                 .map_err(topology_validation_error)?;
+            validated.verify_feedback(&feedback)?;
             validated.attach_materials(prepared)?;
             self.verify_review(&context, driver, channel)?;
         }
@@ -202,13 +211,15 @@ impl ConfigurationCoordinator {
         &self,
         validated: ValidatedChannelConfiguration,
         revision: u64,
-        (previous, config_epoch, session_epoch): (u64, u64, u64),
+        installed: InstalledProjection,
     ) -> NGResult<()> {
         let id = validated.channel_id();
-        let expected = IngressGeneration {
-            config_epoch,
-            session_epoch,
-        };
+        self.runtime.runtime.index.publish_grants(id, None);
+        let (previous, expected) = installed.extending(
+            id.try_into()?,
+            ConfigurationRevision::try_from(revision)
+                .map_err(|_| invalid("invalid published revision"))?,
+        )?;
         let attempt = self
             .activation_store
             .update(id, revision, ActivationUpdate::Activating)
@@ -222,17 +233,32 @@ impl ConfigurationCoordinator {
             None => (None, None),
         };
         let result = {
-            let _install = self.install.lock().await;
+            let _install = self.runtime.runtime.index.install.write().await;
             self.runtime
-                .extend_reads(validated, previous, revision, expected, registration)
+                .extend_reads(validated, previous.into(), revision, expected, registration)
         };
         match result {
             Ok(()) => {
-                self.acknowledge_activation(attempt).await?;
-                verification::activate(ready);
+                self.confirm_installation(attempt, Some(expected), ready)
+                    .await?;
             }
             Err(error) => {
-                let summary = diagnostic(&format!("local read projection failed: {error}"));
+                // A native failure returned after the host callback has switched the
+                // table cannot prove the driver's mapping. Fence ambiguous samples
+                // without opening another connection. A pre-switch failure leaves
+                // the old read-only association untouched.
+                let switched = self
+                    .runtime
+                    .get_channel(id)
+                    .is_some_and(|channel| channel.configuration_revision == revision);
+                let summary = if switched {
+                    let retired = self.runtime.revoke_channel_ingress(id);
+                    diagnostic(&format!("native read mapping unconfirmed after publication: {error}, ingress fence: {retired:?}"))
+                } else {
+                    diagnostic(&format!(
+                        "local read projection failed before publication: {error}"
+                    ))
+                };
                 self.activation_store
                     .update(id, revision, ActivationUpdate::Failed(attempt, &summary))
                     .await?;
@@ -257,6 +283,7 @@ impl ConfigurationCoordinator {
         } = approved;
         let Candidate {
             history_bytes: _,
+            feedback,
             preview,
             material,
             topology,
@@ -283,7 +310,7 @@ impl ConfigurationCoordinator {
                 .model
                 .as_ref()
                 .map_err(|_| invalid("invalid reviewed channel"))?;
-            let check = ng_gateway_domain::ports::topology::ChannelInput {
+            let check = ChannelInput {
                 channel_id: channel.channel_id,
                 driver_id: channel.driver_id,
                 status: channel.status,
@@ -302,6 +329,7 @@ impl ConfigurationCoordinator {
             .runtime
             .validate_staged_topology(topology)
             .map_err(topology_validation_error)?;
+        validated.verify_feedback(&feedback)?;
         validated.attach_materials(prepared)?;
         if matches!(activation, Activation::Metadata) {
             return Err(NGError::ConfigurationConflict(
@@ -340,7 +368,7 @@ impl ConfigurationCoordinator {
                             _validated: vec![validated],
                             _materials: BTreeMap::new(),
                         },
-                        _channel_guards: std::mem::take(&mut permits),
+                        _channel_guards: mem::take(&mut permits),
                         _input: Some(request.storage_credit().clone()),
                         permit: OnceLock::new(),
                     });
@@ -393,14 +421,237 @@ pub(super) struct GrantChange {
 }
 
 impl ConfigurationCoordinator {
-    pub(super) async fn acknowledge_activation(&self, attempt: Attempt) -> NGResult<()> {
-        let id = attempt.channel_id;
+    /// The admitted configuration worker keeps the channel's exclusive gate and
+    /// the verification window through all automatic attempts. A blocked claim
+    /// stays on the same installation after this worker returns.
+    pub(super) async fn confirm_installation(
+        &self,
+        owner: Attempt,
+        association: Option<IngressGeneration>,
+        ready: Option<Sender<()>>,
+    ) -> NGResult<()> {
+        let topology = self
+            .runtime
+            .get_channel(owner.channel_id)
+            .and_then(|channel| channel.ingress.load_state_full())
+            .ok_or(NGError::ServiceUnavailable)?
+            .activation_generation;
+        let claim = InstalledAttempt {
+            owner,
+            topology,
+            association,
+            retry_required: false,
+        };
+        {
+            let mut channel = self
+                .runtime
+                .runtime
+                .index
+                .channels
+                .get_mut(&owner.channel_id)
+                .ok_or(NGError::ServiceUnavailable)?;
+            if channel.configuration_revision != owner.revision
+                || channel.confirmation.is_some()
+                || !channel.is_enabled()
+            {
+                return Err(NGError::ConfigurationConflict(
+                    "installation already superseded".into(),
+                ));
+            }
+            channel.confirmation = Some(claim);
+        }
+        self.finish_installation(claim).await?;
+        verification::activate(ready);
+        Ok(())
+    }
+
+    pub(super) async fn retry_confirmation(&self, id: i32, revision: u64) -> NGResult<()> {
+        let _permits = self.exclusive_channels(&[id].into_iter().collect()).await?;
+        let claim = self
+            .runtime
+            .get_channel(id)
+            .and_then(|channel| channel.confirmation)
+            .filter(|claim| claim.owner.revision == revision)
+            .ok_or_else(|| {
+                NGError::ConfigurationConflict("no installed attempt for this revision".into())
+            })?;
+        self.finish_installation(claim).await
+    }
+
+    fn check_installed(&self, claim: InstalledAttempt) -> NGResult<()> {
+        let channel = self
+            .runtime
+            .get_channel(claim.owner.channel_id)
+            .ok_or(NGError::ServiceUnavailable)?;
+        if channel.confirmation != Some(claim)
+            || channel.configuration_revision != claim.owner.revision
+            || !channel.is_enabled()
+        {
+            return Err(NGError::ConfigurationConflict(
+                "installed activation owner changed".into(),
+            ));
+        }
+        let ingress = Arc::clone(&channel.ingress);
+        drop(channel);
+        if !ingress
+            .owns_installation(claim.association, claim.topology)
+            .map_err(|_| NGError::ServiceUnavailable)?
+        {
+            return Err(NGError::ConfigurationConflict(
+                "installed projection was retired".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// With the exclusive channel permit held, recover only a terminal
+    /// retirement that matches both the in-memory claim and the durable owner.
+    /// A merely blocked installation must remain available for confirmation.
+    pub(super) async fn require_released_installation(&self, id: i32) -> NGResult<()> {
+        let Some(claim) = self.runtime.get_channel(id).and_then(|c| c.confirmation) else {
+            return Ok(());
+        };
+        if claim.retry_required
+            && matches!(
+                self.check_installed(claim),
+                Err(NGError::ConfigurationConflict(_))
+            )
+            && self.activation_store.progress(claim.owner).await? == ActivationProgress::Failed
+        {
+            if let Some(mut channel) = self.runtime.runtime.index.channels.get_mut(&id) {
+                if channel.confirmation == Some(claim) {
+                    channel.confirmation = None;
+                    return Ok(());
+                }
+            }
+        }
+        Err(NGError::ConfigurationConflict(
+            "confirm the installed revision before changing this channel".into(),
+        ))
+    }
+
+    async fn finish_installation(&self, claim: InstalledAttempt) -> NGResult<()> {
+        let owner = claim.owner;
+        let id = owner.channel_id;
+        let deadline = Instant::now() + Duration::from_millis(self.settings.start_timeout_ms());
+        let mut delay = Duration::from_millis(20);
+        let result = loop {
+            match self.confirm_once(claim).await {
+                Ok(()) => return Ok(()),
+                Err(cause) => {
+                    if matches!(cause, NGError::ConfigurationConflict(_))
+                        || Instant::now() + delay >= deadline
+                        || self.before_commit_stop.is_cancelled()
+                    {
+                        break cause;
+                    }
+                    warn!(channel_id=id, revision=owner.revision, attempt=owner.number,
+                        %cause, "Retrying only the installation confirmation");
+                    tokio::select! {
+                        _ = self.before_commit_stop.cancelled() => break cause,
+                        _ = sleep(delay) => {}
+                    }
+                    delay = (delay * 2).min(Duration::from_secs(1));
+                }
+            }
+        };
+        let retired = matches!(
+            self.check_installed(claim),
+            Err(NGError::ConfigurationConflict(_))
+        );
+        let summary = diagnostic(&format!("installation acknowledgement blocked: {result}"));
+        let state = if retired {
+            ActivationUpdate::Retired(owner, &summary)
+        } else {
+            ActivationUpdate::PublicationBlocked(owner, &summary)
+        };
+        let retired_ack = match self
+            .activation_store
+            .update(id, owner.revision, state)
+            .await
+        {
+            Ok(receipt) => retired && receipt == owner,
+            Err(cause) => {
+                warn!(channel_id=id,%cause,"Recovering installation acknowledgement from its original attempt");
+                retired
+                    && matches!(
+                        self.activation_store.progress(owner).await,
+                        Ok(ActivationProgress::Failed)
+                    )
+            }
+        };
+        if let Some(mut channel) = self.runtime.runtime.index.channels.get_mut(&id) {
+            if channel.confirmation == Some(claim) {
+                channel.confirmation = (!retired_ack).then_some(InstalledAttempt {
+                    retry_required: true,
+                    ..claim
+                });
+            }
+        }
+        self.bus.notify_lifecycle();
+        Err(result)
+    }
+
+    /// No physical activation, request replay or sleeping while holding the
+    /// publication lock. If Active committed but the reply was lost, matching
+    /// both receipts is sufficient proof and no terminal write is repeated.
+    async fn confirm_once(&self, claim: InstalledAttempt) -> NGResult<()> {
+        let owner = claim.owner;
+        let id = owner.channel_id;
+        self.check_installed(claim)?;
+        let proof = self.activation_store.progress(owner).await?;
+        match proof {
+            ActivationProgress::Active
+            | ActivationProgress::Confirming
+            | ActivationProgress::AwaitingGrants => {}
+            ActivationProgress::Installing | ActivationProgress::Blocked => {
+                self.activation_store
+                    .update(id, owner.revision, ActivationUpdate::Confirming(owner))
+                    .await?;
+            }
+            ActivationProgress::Disabled | ActivationProgress::Failed => {
+                return Err(NGError::ConfigurationConflict(
+                    "installed attempt is no longer open".into(),
+                ));
+            }
+        }
         let _publication = self.runtime.runtime.index.publication.lock().await;
-        let grants = self.activation_store.grants(id, attempt.revision).await?;
-        self.activation_store
-            .update(id, attempt.revision, ActivationUpdate::Active(attempt))
-            .await?;
-        self.runtime.runtime.index.publish_grants(id, Some(grants));
+        let grants = self.activation_store.grants(id, owner.revision).await?;
+        if u64::from(grants.revision) != owner.revision {
+            return Err(NGError::ConfigurationConflict(
+                "grant projection changed".into(),
+            ));
+        }
+        self.check_installed(claim)?;
+        if proof != ActivationProgress::Active {
+            if let Err(cause) = self
+                .activation_store
+                .update(id, owner.revision, ActivationUpdate::Active(owner))
+                .await
+            {
+                if self.activation_store.progress(owner).await? != ActivationProgress::Active {
+                    return Err(cause.into());
+                }
+            }
+        }
+        self.check_installed(claim)?;
+        let index = &self.runtime.runtime.index;
+        // Keep the confirming owner visible until grant publication finishes.
+        index.publish_grants(id, Some(grants));
+        let cleared = index.channels.get_mut(&id).is_some_and(|mut channel| {
+            if channel.confirmation != Some(claim) {
+                return false;
+            }
+            channel.confirmation = None;
+            true
+        });
+        if !cleared {
+            index.publish_grants(id, None);
+            return Err(NGError::ConfigurationConflict(
+                "installation changed during acknowledgement".into(),
+            ));
+        }
+        self.bus.notify_lifecycle();
         Ok(())
     }
 
@@ -427,38 +678,80 @@ impl ConfigurationCoordinator {
         change: GrantChange,
         request: &RequestInput<()>,
     ) -> NGResult<()> {
-        let id = change.request.address.channel_id;
+        let id = i32::from(change.request.address.channel_id);
         let _permits = self.channel_permits(&[id].into_iter().collect()).await?;
         let _commit = tokio::select! {
             biased;
             _=self.before_commit_stop.cancelled()=>return Err(stopping()),
             guard=self.commit.lock()=>guard,
         };
-        let _publication = self.runtime.runtime.index.publication.lock().await;
+        let index = &self.runtime.runtime.index;
+        let address = change.request.address;
+        // Keep this channel fenced throughout the write. A concurrent app
+        // revision or scope change invalidates the fast publication path.
+        let applications = *index.publication.lock().await;
         check_input(Some(request))?;
+        if let Some(rules) = change
+            .request
+            .feedback
+            .as_ref()
+            .filter(|items| !items.is_empty())
+        {
+            for rule in rules {
+                let point = self
+                    .runtime
+                    .runtime
+                    .index
+                    .control_point(change.request.address.device_id, &rule.point_key);
+                if !point.is_some_and(|entry| {
+                    entry.point.readable() && entry.point.feedback_basis() == Some(rule.basis)
+                }) {
+                    return Err(invalid(
+                        "the installed feedback point cannot provide the selected proof",
+                    ));
+                }
+            }
+        }
         let result = change
             .store
             .update_access(change.access, change.request)
             .await;
-        if result
-            .as_ref()
-            .is_err_and(|err| err.unconfirmed_write().is_some())
-        {
-            self.runtime.runtime.index.publish_grants(id, None);
+        let publication = index.publication.lock().await;
+        let accepted = result.inspect_err(|err| {
+            if err.unconfirmed_write().is_some() {
+                index.publish_grants(id, None);
+            }
+        })?;
+        if accepted.address != address {
+            index.publish_grants(id, None);
+            return Err(NGError::ConfigurationConflict(
+                "changed control grant target".into(),
+            ));
         }
-        let accepted = result?;
-        let revision = u64::try_from(accepted.revision)?;
-        let grants = self
-            .activation_store
-            .grants(id, revision)
-            .await
-            .inspect_err(|_| {
-                self.runtime.runtime.index.publish_grants(id, None);
-            })?;
+        let revision = u64::from(accepted.revision);
         if self.runtime.get_channel(id).is_some_and(|channel| {
             channel.configuration_revision == revision && channel.is_enabled()
         }) {
-            self.runtime.runtime.index.publish_grants(id, Some(grants));
+            let applied = *publication == applications
+                && index
+                    .publish_access(&accepted)
+                    .inspect_err(|_| index.publish_grants(id, None))?;
+            if !applied {
+                // Never splice a grant accepted before a concurrent revocation
+                // into a newer scope, or use a fenced projection as a baseline.
+                let grants = self
+                    .activation_store
+                    .grants(id, revision)
+                    .await
+                    .inspect_err(|_| index.publish_grants(id, None))?;
+                if grants.revision != accepted.revision {
+                    index.publish_grants(id, None);
+                    return Err(NGError::ConfigurationConflict(
+                        "grant projection changed".into(),
+                    ));
+                }
+                index.publish_grants(id, Some(grants));
+            }
         }
         Ok(())
     }
@@ -477,7 +770,7 @@ impl ConfigurationCoordinator {
         }
     }
 
-    pub(super) async fn arm_installed(&self, attempt: Attempt) -> Option<oneshot::Sender<()>> {
+    pub(super) async fn arm_installed(&self, attempt: Attempt) -> Option<Sender<()>> {
         let id = attempt.channel_id;
         let store = {
             let installed = self.runtime.get_channel(id)?;

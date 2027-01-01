@@ -3,14 +3,18 @@
 //! Capacity is the retained serialized audit payload plus reserved future event payloads,
 //! not SQLite file size or process RSS. No network work is performed in these transactions.
 
-mod feedback;
+use feedback::{Decision, Observers};
+mod broker;
+pub mod feedback;
 mod history;
+mod journal;
 mod list;
 mod mutation;
 pub(crate) mod native;
 mod receiving;
 pub(crate) mod recovery;
 mod registration;
+mod snapshot;
 
 use crate::{
     control_operation::mutation::{
@@ -18,13 +22,16 @@ use crate::{
     },
     writer::{SqliteWriter, WriteAdmission, WriteClass, WriteCommand, WriteCommit},
 };
+use journal::Journal;
 use native::AuditArguments;
 use ng_gateway_domain::{
     authentication::{AuthenticatedPrincipal, SessionProof},
     domain::{
         control::{
-            feedback::Dispatch, ControlCancellation, ControlCapacity, ControlOperation,
-            ControlOperationEvent, ControlReconciliation, ControlTransition,
+            feedback::Dispatch,
+            intent::{OriginalIntent, Structure},
+            ControlCancellation, ControlCapacity, ControlOperation, ControlOperationEvent,
+            ControlReconciliation, ControlTransition, OperationStage,
         },
         control_request::CancelControlRequest,
     },
@@ -42,16 +49,21 @@ use ng_gateway_domain::{
 use std::{
     io::{Error as IoError, Result as StdResult, Write},
     mem,
-    sync::Arc,
+    str::FromStr,
+    sync::{Arc, OnceLock},
 };
 
 use super::control_authority::{ControlAuthorityRepository, JsonLimits};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use ng_gateway_models::control::{
-    binding::{ControlBinding, ControlBindingError, ControlFootprint, PhysicalAuthorityId},
-    phase::ControlSendPhase,
-    state::ControlOperationState,
+use ng_gateway_models::{
+    broker::Refusal,
+    control::{
+        binding::{ControlBinding, ControlBindingError, ControlFootprint, PhysicalAuthorityId},
+        phase::ControlSendPhase,
+        state::ControlOperationState,
+    },
+    identity::{BusinessKey, CompletionFingerprint, DeviceId, IntentFingerprint, OperationId},
 };
 use ng_gateway_runtime::{
     admission::{ByteLease, DataLease},
@@ -62,11 +74,10 @@ use sea_orm::{
     ConnectionTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction, DbErr, QueryResult,
     Statement, TransactionTrait, Value,
 };
-use serde::{de::value::Error as ValueError, Serialize};
-use serde_json::{Error as JsonError, Map, Value as JsonValue};
+use serde::{de::value::Error as ValueError, Deserialize, Serialize};
+use serde_json::{Error as JsonError, Value as JsonValue};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use uuid::Uuid;
 
 #[derive(Debug, Error)]
 pub enum ControlError {
@@ -78,7 +89,7 @@ pub enum ControlError {
     #[error(transparent)]
     Authorization(#[from] AuthError),
     #[error("operator cancellation is unsupported or too late for operation {0}")]
-    CancellationUnavailable(Uuid),
+    CancellationUnavailable(OperationId),
     #[error(transparent)]
     Database(#[from] DbErr),
     #[error(transparent)]
@@ -88,18 +99,21 @@ pub enum ControlError {
     #[error("invalid control input: {0}")]
     InvalidInput(String),
     #[error("control operation {0} does not exist")]
-    Missing(Uuid),
+    Missing(OperationId),
     #[error("idempotency principal/scope/key has a different authenticated client request")]
     IdempotencyConflict,
+    /// A committed refusal fences a new registration under the same business identity.
+    #[error("original control intent was refused: {0:?}")]
+    PreviouslyRefused(Refusal),
     #[error("control operation {0} already has different driver completion evidence")]
-    CompletionEvidenceConflict(Uuid),
+    CompletionEvidenceConflict(OperationId),
     #[error("operation UUID {0} is already assigned to a different identity")]
-    OperationIdConflict(Uuid),
+    OperationIdConflict(OperationId),
     #[error("physical authority {authority_id} footprint {footprint:?} is occupied by unresolved operation {operation_id}")]
     TargetBusy {
         authority_id: PhysicalAuthorityId,
         footprint: ControlFootprint,
-        operation_id: Uuid,
+        operation_id: OperationId,
     },
     #[error("physical authority {0} does not exist")]
     AuthorityMissing(PhysicalAuthorityId),
@@ -110,19 +124,19 @@ pub enum ControlError {
     #[error("physical authority {authority_id} is frozen by unresolved operation {operation_id}")]
     AuthorityFrozen {
         authority_id: PhysicalAuthorityId,
-        operation_id: Uuid,
+        operation_id: OperationId,
     },
     #[error("device {0} has no engineering control route binding")]
-    RouteBindingMissing(i32),
+    RouteBindingMissing(DeviceId),
     #[error("device {0} control route is unverified or its verified configuration changed")]
-    RouteBindingUnverified(i32),
+    RouteBindingUnverified(DeviceId),
     #[error("engineering control revision changed: expected {expected}, actual {actual}")]
     EngineeringConflict { expected: u64, actual: u64 },
     #[error("durable control capacity is exhausted")]
     CapacityExhausted,
     #[error("operation {operation_id} changed: expected {expected_state:?}/{expected_phase:?}, actual {actual_state:?}/{actual_phase:?}")]
     StateConflict {
-        operation_id: Uuid,
+        operation_id: OperationId,
         expected_state: ControlOperationState,
         expected_phase: Option<ControlSendPhase>,
         actual_state: ControlOperationState,
@@ -132,7 +146,7 @@ pub enum ControlError {
         "operation {operation_id} cannot transition from {state:?}/{phase:?} to {requested:?}"
     )]
     InvalidTransition {
-        operation_id: Uuid,
+        operation_id: OperationId,
         state: ControlOperationState,
         phase: Option<ControlSendPhase>,
         requested: ControlOperationState,
@@ -153,9 +167,44 @@ impl From<CopyError> for ControlError {
 #[derive(Debug)]
 pub enum RegistrationOutcome {
     /// New durable operation with independent result ownership.
-    Created(BackingOwner<ControlOperation, ByteLease>),
+    Created {
+        /// Immutable operation returned to the requester.
+        operation: BackingOwner<ControlOperation, ByteLease>,
+        /// Only the transaction creating the operation can start these observers.
+        feedback: Option<Shared<[Decision]>>,
+    },
     /// Complete existing row, decoded before identity conflict comparison.
     Existing(BackingOwner<ControlOperation, ByteLease>),
+}
+
+/// Retain the exact original and its validated encoding for this operation only.
+/// Queue admission, the current journal and the CAS conditions are checked per write.
+pub struct CompletionReport {
+    writer: Arc<SqliteWriter>,
+    admission: WriteAdmission,
+    input: Shared<CompletionInput>,
+}
+
+struct CompletionInput {
+    operation_id: OperationId,
+    evidence: BackingOwner<JsonValue, ByteLease>,
+    encoding: OnceLock<CompletionEncoding>,
+    receiving: Shared<DataLease>,
+}
+
+struct CompletionEncoding {
+    limits: JsonLimits,
+    canonical: BackingOwner<String, ByteLease>,
+    fingerprint: CompletionFingerprint,
+}
+
+impl CompletionReport {
+    /// Retry persistence without re-executing the driver or rebuilding its evidence.
+    pub async fn persist(&self) -> Result<OperationStage, ControlError> {
+        self.writer
+            .submit(self.admission, || Ok(RecordCompletion(self.input.clone())))
+            .await
+    }
 }
 
 struct StoredOperation {
@@ -170,6 +219,7 @@ struct StoredOperation {
 
 /// Durable control reads and mutations bound to this installation's original pool.
 pub struct SqliteControlOperations {
+    observers: Arc<Observers>,
     db: DatabaseConnection,
     writer: Arc<SqliteWriter>,
 }
@@ -188,7 +238,7 @@ impl SqliteControlHistoryReader {
     /// Read the operation and ordered events into the caller's original receiving domain.
     pub async fn read_snapshot(
         &self,
-        operation_id: Uuid,
+        operation_id: OperationId,
         receiving: &Shared<DataLease>,
     ) -> NGResult<Option<(ControlOperation, Vec<ControlOperationEvent>)>> {
         let transaction = self.db.begin().await.map_err(StorageError::database)?;
@@ -217,10 +267,10 @@ impl ControlHistoryReader for SqliteControlHistoryReader {
         &self,
         principal: &str,
         scope: &str,
-        key: &str,
+        key: &BusinessKey,
         limits: &ControlCapacity,
         retention: &InputRetention,
-    ) -> NGResult<Option<Uuid>> {
+    ) -> NGResult<Option<OperationId>> {
         let receiving = retention.storage_credit();
         self.retained_identity(principal, scope, key, limits, receiving)
             .await
@@ -229,7 +279,7 @@ impl ControlHistoryReader for SqliteControlHistoryReader {
 
     async fn snapshot(
         &self,
-        operation_id: Uuid,
+        operation_id: OperationId,
         retention: &InputRetention,
     ) -> NGResult<Option<ControlHistorySnapshot>> {
         let receiving = retention.storage_credit();
@@ -267,13 +317,17 @@ impl SqliteControlOperations {
 
     /// Install the durable operation owner without exposing the underlying connection.
     pub(super) fn new(db: DatabaseConnection, writer: Arc<SqliteWriter>) -> Self {
-        Self { db, writer }
+        Self {
+            db,
+            writer,
+            observers: Arc::default(),
+        }
     }
 
     /// Read the operation's retained protocol outcome from the installed pool.
     pub async fn retained_outcome_state(
         &self,
-        id: Uuid,
+        id: OperationId,
     ) -> Result<ControlOperationState, ControlError> {
         Self::retained_outcome_on(&self.db, id).await
     }
@@ -284,20 +338,16 @@ impl SqliteControlOperations {
         &self,
         principal: &str,
         scope: &str,
-        key: &str,
-        client_request: &JsonValue,
+        key: &BusinessKey,
+        client_request: &OriginalIntent,
         limits: &ControlCapacity,
         receiving: &Shared<DataLease>,
     ) -> Result<Option<BackingOwner<ControlOperation, ByteLease>>, ControlError> {
         let db = &self.db;
-        let IdentityFingerprint {
-            client_request: canonical,
-            fingerprint,
-        } = IdentityFingerprint::receive(principal, scope, key, client_request, limits, receiving)?;
-        // The original comparison only needs the digest while the pooled lookup runs.
-        drop(canonical);
+        let fingerprint =
+            FingerprintWriter::intent(principal, scope, key, client_request, limits, receiving)?;
         match Self::find_by_identity(db, principal, scope, key, limits, receiving).await? {
-            Some(operation) if operation.fingerprint != *fingerprint => {
+            Some(operation) if operation.fingerprint != fingerprint => {
                 Err(ControlError::IdempotencyConflict)
             }
             Some(operation) => Ok(Some(operation)),
@@ -308,13 +358,13 @@ impl SqliteControlOperations {
     /// Grant exactly one possible send, committed before the caller performs I/O.
     pub async fn record_dispatch(
         &self,
-        operation_id: Uuid,
+        operation_id: OperationId,
         expected_state: ControlOperationState,
         expected_phase: Option<ControlSendPhase>,
         phase: ControlSendPhase,
         dispatch: Dispatch,
         receiving: &Shared<DataLease>,
-    ) -> Result<ControlOperation, ControlError> {
+    ) -> Result<OperationStage, ControlError> {
         let mut admission =
             Self::write_admission(WriteClass::Control, mem::size_of::<GrantDispatch>());
         for baseline in &dispatch.baselines {
@@ -338,7 +388,7 @@ impl SqliteControlOperations {
     /// Serialize cancellation with grants in the same writer, without resolving another route.
     pub async fn request_cancellation(
         &self,
-        operation_id: Uuid,
+        operation_id: OperationId,
         request: &CancelControlRequest,
         principal: &AuthenticatedPrincipal,
         policy_revision: i64,
@@ -353,16 +403,14 @@ impl SqliteControlOperations {
             request
                 .reason
                 .len()
-                .saturating_add(request.expected_fingerprint.len())
-                .saturating_add(request.idempotency_key.len()),
+                .saturating_add(request.idempotency_key.backing()),
         );
         self.writer
             .submit(admission, || {
                 let copied = request
                     .reason
                     .len()
-                    .saturating_add(request.expected_fingerprint.len())
-                    .saturating_add(request.idempotency_key.len());
+                    .saturating_add(request.idempotency_key.backing());
                 let input = self.writer.retain_input(copied)?;
                 Ok(RequestCancellation {
                     operation_id,
@@ -379,12 +427,20 @@ impl SqliteControlOperations {
     /// Persist protocol evidence; this cannot grant a send or erase an unknown result.
     pub async fn record_transition(
         &self,
-        operation_id: Uuid,
+        operation_id: OperationId,
         expected_state: ControlOperationState,
         expected_phase: Option<ControlSendPhase>,
         transition: ControlTransition,
         receiving: &Shared<DataLease>,
-    ) -> Result<ControlOperation, ControlError> {
+    ) -> Result<OperationStage, ControlError> {
+        if matches!(
+            transition.state,
+            ControlOperationState::ReleasePending | ControlOperationState::ReleasePendingLate
+        ) {
+            return Err(invalid(
+                "a retained selection requires a typed Operate outcome",
+            ));
+        }
         let mut admission =
             Self::write_admission(WriteClass::Completion, transition.reason.capacity());
         if let Some(evidence) = &transition.evidence {
@@ -393,6 +449,7 @@ impl SqliteControlOperations {
         self.writer
             .submit(admission, || {
                 Ok(RecordTransition {
+                    retained: None,
                     operation_id,
                     expected_state,
                     expected_phase,
@@ -403,88 +460,88 @@ impl SqliteControlOperations {
             .await
     }
 
-    /// Retain the owned driver's final report once, without resolving uncertainty or occupancy.
-    /// Canonical replay is idempotent even after an operator has already reconciled the operation.
-    pub async fn validate_completion_evidence(
+    /// Preserve the original correlated result without releasing the selected object.
+    /// The writer checks the actual phase, source state and completion profile again.
+    pub async fn retain_operate(
         &self,
-        operation_id: Uuid,
-        evidence: JsonValue,
+        operation_id: OperationId,
+        expected_state: ControlOperationState,
+        outcome: ControlOutcome,
+        reason: &str,
         receiving: &Shared<DataLease>,
-    ) -> Result<(), ControlError> {
-        let db = &self.db;
-        let stored = required(db, operation_id).await?;
-        let canonical = JsonLimits {
-            max_bytes: stored.max_event_bytes,
-            max_depth: stored.max_json_depth,
-            max_nodes: stored.max_json_nodes,
-        }
-        .canonical(&evidence, receiving)?;
-        let hex_bytes = <Sha256 as Digest>::output_size()
-            .checked_mul(2)
-            .ok_or(ControlError::ReceivingCapacity)?;
-        let mut marker_credit = receiving
-            .budget()
-            .reserve(hex_bytes)
-            .ok_or(ControlError::ReceivingCapacity)?;
-        let marker = "f".repeat(hex_bytes);
-        if !marker_credit.shrink_to(marker.capacity()) {
-            drop(marker);
-            return Err(ControlError::ReceivingCapacity);
-        }
-        BackingOwner::new(marker, marker_credit)
-            .consume(|marker| async {
-                json_copy::parse(receiving, &canonical)?
-                    .consume(|parsed| async {
-                        // Use larger metadata than any real completion event, including the final
-                        // fingerprint and timestamp. Validation neither reserves a send nor writes SQL.
-                        let event = ControlOperationEvent {
-            operation_id,
-            sequence: u64::MAX,
-            completion_fingerprint: Some(marker),
-            cancellation: None,
-            previous_state: Some(ControlOperationState::PartialProtocolCompleted),
-            state: ControlOperationState::PartialProtocolCompleted,
-            phase: Some(ControlSendPhase::SelectWithValue),
-            actor: None,
-            reason:
-                "Owned driver invocation completed; evidence does not alter the durable outcome"
-                    .into(),
-            evidence: Some(parsed),
-            recorded_at: DateTime::<Utc>::MAX_UTC,
+    ) -> Result<OperationStage, ControlError> {
+        let retained = OperateReport {
+            operate_outcome: outcome,
         };
-                        encoded_size(&event, stored.max_event_bytes)?;
-                        Ok(())
-                    })
-                    .await
-            })
-            .await
-    }
-
-    /// Persist the single state-preserving completion report in its reserved audit slot.
-    pub async fn record_completion_evidence(
-        &self,
-        operation_id: Uuid,
-        evidence: JsonValue,
-        receiving: &Shared<DataLease>,
-    ) -> Result<ControlOperation, ControlError> {
-        let mut admission =
-            Self::write_admission(WriteClass::Completion, mem::size_of::<JsonValue>());
+        let terminal = retained.terminal()?;
+        let state = if expected_state == ControlOperationState::Indeterminate {
+            ControlOperationState::ReleasePendingLate
+        } else {
+            ControlOperationState::ReleasePending
+        };
+        let evidence = json_copy::field(
+            receiving,
+            "operateOutcome",
+            Source::Outcome(&retained.operate_outcome),
+        )?;
+        let mut admission = Self::write_admission(WriteClass::Completion, reason.len());
         admission.charge_json(&evidence, self.writer.application_work_limit())?;
+        let reason = receiving
+            .format(format_args!("{reason}"))
+            .map_err(|_| ControlError::ReceivingCapacity)?;
         self.writer
             .submit(admission, || {
-                Ok(RecordCompletion {
+                let evidence = evidence
+                    .transfer(receiving)
+                    .map_err(|_| ControlError::ReceivingCapacity)?;
+                Ok(RecordTransition {
                     operation_id,
-                    evidence,
+                    expected_state,
+                    expected_phase: Some(ControlSendPhase::Operate),
+                    retained: Some(terminal),
+                    transition: ControlTransition {
+                        state,
+                        reason,
+                        evidence: Some(evidence),
+                    },
                     receiving: receiving.clone(),
                 })
             })
             .await
     }
 
+    /// Measure one immutable driver report before the first attempt. Only the
+    /// installed writer may seal it against the operation's durable limits.
+    pub fn prepare_completion(
+        &self,
+        operation_id: OperationId,
+        evidence: BackingOwner<JsonValue, ByteLease>,
+        receiving: &Shared<DataLease>,
+    ) -> Result<CompletionReport, ControlError> {
+        if !evidence.retained().is_admitted_by(receiving.budget()) {
+            return Err(ControlError::ReceivingCapacity);
+        }
+        let mut admission =
+            Self::write_admission(WriteClass::Completion, mem::size_of::<CompletionInput>());
+        admission.charge_json(&evidence, self.writer.application_work_limit())?;
+        let input = Shared::try_new(receiving.budget(), || CompletionInput {
+            operation_id,
+            evidence,
+            encoding: OnceLock::new(),
+            receiving: receiving.clone(),
+        })
+        .map_err(|_| ControlError::ReceivingCapacity)?;
+        Ok(CompletionReport {
+            writer: Arc::clone(&self.writer),
+            admission,
+            input,
+        })
+    }
+
     /// Verify late protocol evidence or record an operator's independent resolution.
     pub async fn reconcile_unresolved(
         &self,
-        operation_id: Uuid,
+        operation_id: OperationId,
         resolution: ControlReconciliation,
         receiving: &Shared<DataLease>,
     ) -> Result<ControlOperation, ControlError> {
@@ -498,7 +555,6 @@ impl SqliteControlOperations {
                 reason, evidence, ..
             }
             | ControlReconciliation::VerifiedCancelResponse { reason, evidence }
-            | ControlReconciliation::VerifiedRetainedOutcome { reason, evidence }
             | ControlReconciliation::VerifiedReleaseResponse {
                 reason, evidence, ..
             } => (reason, evidence),
@@ -527,17 +583,17 @@ impl SqliteControlOperations {
 
     async fn retained_outcome_on<C: ConnectionTrait>(
         db: &C,
-        operation_id: Uuid,
+        operation_id: OperationId,
     ) -> Result<ControlOperationState, ControlError> {
         let row = db
             .query_one_raw(statement(
-                "SELECT evidence FROM control_operation_event WHERE operation_id=? AND state IN ('releasePending','releasePendingLate') ORDER BY sequence DESC LIMIT 1",
+                "SELECT evidence FROM control_operation_event WHERE operation_id=? AND state IN ('releasePending','releasePendingLate') AND previous_state IS NOT state AND completion_fingerprint IS NULL ORDER BY sequence DESC LIMIT 1",
                 vec![operation_id.to_string().into()],
             ))
             .await?
             .ok_or_else(|| invalid("control selection has no retained Operate result"))?;
-        let evidence: JsonValue = serde_json::from_str(&row.try_get::<String>("", "evidence")?)?;
-        retained_state_from_evidence(&evidence)
+        let report: OperateReport = serde_json::from_str(&row.try_get::<String>("", "evidence")?)?;
+        report.terminal()
     }
 }
 
@@ -558,7 +614,7 @@ pub(crate) async fn begin_write(
 
 async fn load<C: ConnectionTrait>(
     db: &C,
-    id: Uuid,
+    id: OperationId,
 ) -> Result<Option<StoredOperation>, ControlError> {
     db.query_one_raw(statement(
         "SELECT * FROM control_operation WHERE operation_id=?",
@@ -569,12 +625,15 @@ async fn load<C: ConnectionTrait>(
     .transpose()
 }
 
-async fn required<C: ConnectionTrait>(db: &C, id: Uuid) -> Result<StoredOperation, ControlError> {
+async fn required<C: ConnectionTrait>(
+    db: &C,
+    id: OperationId,
+) -> Result<StoredOperation, ControlError> {
     load(db, id).await?.ok_or(ControlError::Missing(id))
 }
 
 fn compare_stage(
-    operation: &ControlOperation,
+    operation: &OperationStage,
     state: ControlOperationState,
     phase: Option<ControlSendPhase>,
 ) -> Result<(), ControlError> {
@@ -590,10 +649,7 @@ fn compare_stage(
     Ok(())
 }
 
-fn transition_error(
-    operation: &ControlOperation,
-    requested: ControlOperationState,
-) -> ControlError {
+fn transition_error(operation: &OperationStage, requested: ControlOperationState) -> ControlError {
     ControlError::InvalidTransition {
         operation_id: operation.operation_id,
         state: operation.state,
@@ -604,7 +660,7 @@ fn transition_error(
 
 async fn append(
     db: &DatabaseTransaction,
-    stored: &StoredOperation,
+    stored: &Journal,
     transition: ControlTransition,
     actor: Option<String>,
     phase: Option<ControlSendPhase>,
@@ -637,16 +693,11 @@ async fn append(
             .canonical(value, receiving)
         })
         .transpose()?;
-    let parsed = match evidence.as_ref() {
-        Some(value) => json_copy::parse(receiving, value)?.map(Some),
-        None => BackingOwner::new(None, ByteLease::new(receiving.budget().clone())),
-    };
     let reason = receiving
         .budget()
         .format(format_args!("{reason}"))
         .map_err(|_| ControlError::ReceivingCapacity)?;
     reason.consume(|reason| async {
-        parsed.consume(|parsed| async {
     let event = ControlOperationEvent {
         operation_id: stored.operation.operation_id,
         sequence: stored
@@ -661,7 +712,7 @@ async fn append(
         phase,
         actor,
         reason,
-        evidence: parsed,
+        evidence: transition.evidence,
         recorded_at,
     };
     let encoded_bytes = encoded_size(&event, stored.max_event_bytes)?;
@@ -694,7 +745,6 @@ async fn append(
     args.long(integer(encoded_bytes)?)?;
     args.execute(db, "INSERT INTO control_operation_event(operation_id,sequence,previous_state,state,phase,phase_mask,actor,reason,evidence,recorded_at,encoded_bytes) VALUES(?,?,?,?,?,?,?,?,?,?,?)").await?;
     Ok(())
-        }).await
     }).await
 }
 
@@ -703,18 +753,37 @@ fn operation_from_row(row: QueryResult) -> Result<StoredOperation, ControlError>
         operation_id: uuid(&row.try_get::<String>("", "operation_id")?)?,
         principal: row.try_get("", "principal")?,
         scope: row.try_get("", "scope")?,
-        idempotency_key: row.try_get("", "idempotency_key")?,
+        idempotency_key: row
+            .try_get::<String>("", "idempotency_key")?
+            .parse()
+            .map_err(|_| invalid("invalid control business key"))?,
         client_request: serde_json::from_str(&row.try_get::<String>("", "client_request")?)?,
-        fingerprint: row.try_get("", "fingerprint")?,
-        completion_fingerprint: row.try_get("", "completion_fingerprint")?,
+        fingerprint: row
+            .try_get::<String>("", "fingerprint")?
+            .parse()
+            .map_err(|_| invalid("invalid intent fingerprint"))?,
+        completion_fingerprint: row
+            .try_get::<Option<String>>("", "completion_fingerprint")?
+            .map(|s| s.parse())
+            .transpose()
+            .map_err(|_| invalid("invalid completion fingerprint"))?,
         cancellation: row
             .try_get::<Option<String>>("", "cancellation_json")?
             .map(|value| serde_json::from_str(&value))
             .transpose()?,
         target_snapshot: serde_json::from_str(&row.try_get::<String>("", "target_snapshot")?)?,
-        channel_id: row.try_get("", "channel_id")?,
-        device_id: row.try_get("", "device_id")?,
-        authority_binding_revision: positive(row.try_get("", "authority_binding_revision")?)?,
+        channel_id: row
+            .try_get::<i32>("", "channel_id")?
+            .try_into()
+            .map_err(|_| invalid("invalid stored channel_id"))?,
+        device_id: row
+            .try_get::<i32>("", "device_id")?
+            .try_into()
+            .map_err(|_| invalid("invalid stored device_id"))?,
+        authority_binding_revision: row
+            .try_get::<i64>("", "authority_binding_revision")?
+            .try_into()
+            .map_err(|_| invalid("invalid stored authority_binding_revision"))?,
         binding: serde_json::from_str::<ControlBinding>(
             &row.try_get::<String>("", "binding_json")?,
         )?
@@ -724,7 +793,10 @@ fn operation_from_row(row: QueryResult) -> Result<StoredOperation, ControlError>
             usize::try_from(positive(row.try_get("", "max_binding_bytes")?)?)
                 .map_err(|_| invalid("invalid stored binding limit"))?,
         )?,
-        configuration_revision: positive(row.try_get("", "configuration_revision")?)?,
+        configuration_revision: row
+            .try_get::<i64>("", "configuration_revision")?
+            .try_into()
+            .map_err(|_| invalid("invalid stored configuration_revision"))?,
         deadline: row.try_get("", "deadline")?,
         state: row
             .try_get::<String>("", "state")?
@@ -741,6 +813,7 @@ fn operation_from_row(row: QueryResult) -> Result<StoredOperation, ControlError>
         created_at: row.try_get("", "created_at")?,
         updated_at: row.try_get("", "updated_at")?,
     };
+    validate_resolution(&operation)?;
     Ok(StoredOperation {
         operation,
         max_events: positive(row.try_get("", "max_events")?)?,
@@ -754,28 +827,58 @@ fn operation_from_row(row: QueryResult) -> Result<StoredOperation, ControlError>
     })
 }
 
-fn retained_state_from_evidence(
-    evidence: &JsonValue,
-) -> Result<ControlOperationState, ControlError> {
-    let outcome: ControlOutcome = serde_json::from_value(
-        evidence
-            .get("operateOutcome")
-            .cloned()
-            .ok_or_else(|| invalid("retained result lacks its Operate outcome"))?,
-    )?;
-    match outcome {
-        ControlOutcome::ServiceAccepted {
-            response: Some(response),
-        } if !response.is_null() => Ok(ControlOperationState::ServiceAccepted),
-        ControlOutcome::ProtocolSucceeded { evidence, .. } if !evidence.is_null() => {
-            Ok(ControlOperationState::ProtocolSucceeded)
+fn validate_resolution(operation: &ControlOperation) -> Result<(), ControlError> {
+    let target = &operation.target_snapshot;
+    target
+        .resolution
+        .validate(
+            operation.channel_id,
+            operation.device_id,
+            &operation.binding,
+        )
+        .map_err(|_| invalid("resolved target differs from durable coordinates"))?;
+    match target.user_authorization {
+        Some(proof)
+            if proof.user_id > 0
+                && !proof.session_id.is_nil()
+                && operation
+                    .principal
+                    .strip_prefix("user:")
+                    .and_then(|id| id.parse::<i32>().ok())
+                    == Some(proof.user_id) =>
+        {
+            Ok(())
         }
-        ControlOutcome::ProtocolRejected { evidence } if !evidence.is_null() => {
-            Ok(ControlOperationState::ProtocolRejected)
-        }
+        None if operation.principal.starts_with("app:") => Ok(()),
         _ => Err(invalid(
-            "retained control result is not a verified Operate outcome",
+            "control principal differs from the authorization witness",
         )),
+    }
+}
+
+/// The only durable event that may supply an Operate result after selection release.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct OperateReport {
+    operate_outcome: ControlOutcome,
+}
+
+impl OperateReport {
+    fn terminal(&self) -> Result<ControlOperationState, ControlError> {
+        match &self.operate_outcome {
+            ControlOutcome::ServiceAccepted {
+                response: Some(response),
+            } if !response.is_null() => Ok(ControlOperationState::ServiceAccepted),
+            ControlOutcome::ProtocolSucceeded { evidence, .. } if !evidence.is_null() => {
+                Ok(ControlOperationState::ProtocolSucceeded)
+            }
+            ControlOutcome::ProtocolRejected { evidence } if !evidence.is_null() => {
+                Ok(ControlOperationState::ProtocolRejected)
+            }
+            _ => Err(invalid(
+                "retained control result is not a verified Operate outcome",
+            )),
+        }
     }
 }
 
@@ -785,8 +888,8 @@ pub(crate) fn statement(sql: &str, values: Vec<Value>) -> Statement {
 pub(crate) fn invalid(reason: &str) -> ControlError {
     ControlError::InvalidInput(reason.into())
 }
-pub(crate) fn uuid(value: &str) -> Result<Uuid, ControlError> {
-    Uuid::parse_str(value).map_err(|_| invalid("invalid stored operation UUID"))
+pub(crate) fn uuid(value: &str) -> Result<OperationId, ControlError> {
+    OperationId::from_str(value).map_err(|_| invalid("invalid stored operation UUID"))
 }
 pub(crate) fn integer(value: u64) -> Result<i64, ControlError> {
     i64::try_from(value).map_err(|_| invalid("control integer exceeds SQLite signed range"))
@@ -852,84 +955,68 @@ fn validate_identity(
     Ok(())
 }
 
-/// Canonical client text and its matching digest retain independent original-domain ownership.
-struct IdentityFingerprint {
-    /// Canonical request text retained independently until its consumer finishes.
-    client_request: BackingOwner<String, ByteLease>,
-    /// Digest text retained independently across the native replay lookup.
-    fingerprint: BackingOwner<String, ByteLease>,
+/// SQL and replay borrow the same document. Only the inline digest survives a read.
+struct FingerprintWriter(Sha256);
+
+impl Write for FingerprintWriter {
+    fn write(&mut self, bytes: &[u8]) -> StdResult<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> StdResult<()> {
+        Ok(())
+    }
 }
 
-impl IdentityFingerprint {
-    /// Preserve the original native algorithm shared by replay reads and registration.
-    fn receive(
+impl FingerprintWriter {
+    /// Shared original identity calculation for replay and registration.
+    fn intent(
         principal: &str,
         scope: &str,
-        key: &str,
-        client_request: &JsonValue,
+        key: &BusinessKey,
+        client_request: &OriginalIntent,
         limits: &ControlCapacity,
         receiving: &Shared<DataLease>,
-    ) -> Result<Self, ControlError> {
-        history::received_identity_validation(principal, scope, key, limits, receiving)?;
-        if !client_request.is_object() {
+    ) -> Result<IntentFingerprint, ControlError> {
+        history::received_identity_validation(principal, scope, key.as_ref(), limits, receiving)?;
+        if !client_request.text().starts_with('{') {
             return Err(ControlError::InvalidInput(
                 receiving
                     .format(format_args!("canonical client request must be an object"))
                     .map_err(|_| ControlError::ReceivingCapacity)?,
             ));
         }
-        let canonical = JsonLimits::from(limits).canonical(client_request, receiving)?;
-        let parsed = json_copy::parse(receiving, &canonical)?;
-        let identity = json_copy::fields(
-            receiving,
-            &[
-                ("principal", Source::Text(principal)),
-                ("scope", Source::Text(scope)),
-                ("idempotencyKey", Source::Text(key)),
-                ("clientRequest", Source::Value(&parsed)),
-            ],
-        )?;
-        drop(parsed);
-        let header = json_copy::fields(
-            receiving,
-            &[
-                ("principal", Source::Text(principal)),
-                ("scope", Source::Text(scope)),
-                ("idempotencyKey", Source::Text(key)),
-                ("clientRequest", Source::Value(&JsonValue::Null)),
-            ],
-        )?;
-        // Keep the original null-header four-byte allowance and its native escaping count.
-        let identity_limit =
-            match (canonical.len() as u64).checked_add(encoded_size(&*header, u64::MAX)?) {
-                Some(value) => value,
-                None => {
-                    return Err(ControlError::InvalidInput(
-                        receiving
-                            .format(format_args!("identity byte limit overflow"))
-                            .map_err(|_| ControlError::ReceivingCapacity)?,
-                    ))
-                }
-            };
-        let encoded = JsonLimits {
-            max_bytes: identity_limit,
-            max_depth: limits.max_json_depth + 1,
-            max_nodes: limits.max_json_nodes + 8,
+        let mut structure = Structure::default();
+        let original = client_request.text();
+        if !structure.observe(
+            original.as_bytes(),
+            limits.max_json_depth,
+            limits.max_json_nodes,
+        ) || !structure.complete()
+        {
+            return Err(invalid("control JSON exceeds depth or node-work budget"));
         }
-        .canonical(&identity, receiving)?;
-        let mut hex_credit = receiving
-            .budget()
-            .reserve(64)
-            .ok_or(ControlError::ReceivingCapacity)?;
-        let fingerprint = hex::encode(Sha256::digest(encoded.as_bytes()));
-        if !hex_credit.shrink_to(fingerprint.capacity()) {
-            drop(fingerprint);
-            return Err(ControlError::ReceivingCapacity);
+        if original.len() as u64 > limits.max_request_bytes {
+            return Err(invalid(
+                "control encoded payload rejected: control encoded payload limit exceeded",
+            ));
         }
-        Ok(Self {
-            client_request: canonical,
-            fingerprint: BackingOwner::new(fingerprint, hex_credit),
-        })
+        // Fields are in canonical key order. Feed the original validated payload directly
+        // into the digest and use the JSON adapter exactly once for each escaped identifier.
+        let mut digest = FingerprintWriter(Sha256::new());
+        digest.0.update(br#"{"clientRequest":"#);
+        digest.0.update(original.as_bytes());
+        digest.0.update(br#","idempotencyKey":"#);
+        serde_json::to_writer(&mut digest, key)?;
+        digest.0.update(br#","principal":"#);
+        serde_json::to_writer(&mut digest, principal)?;
+        digest.0.update(br#","scope":"#);
+        serde_json::to_writer(&mut digest, scope)?;
+        digest.0.update(b"}");
+        Ok(IntentFingerprint::from(<[u8; 32]>::from(
+            digest.0.finalize(),
+        )))
     }
 }
 
@@ -939,34 +1026,6 @@ pub(crate) fn canonical_json(
     max_depth: usize,
     max_nodes: usize,
 ) -> Result<String, ControlError> {
-    fn normalize(
-        value: &JsonValue,
-        depth: usize,
-        nodes: &mut u64,
-    ) -> Result<JsonValue, ControlError> {
-        if depth == 0 || *nodes == 0 {
-            return Err(invalid("control JSON exceeds depth or node-work budget"));
-        }
-        *nodes -= 1;
-        Ok(match value {
-            JsonValue::Object(values) => {
-                let mut keys = values.keys().collect::<Vec<_>>();
-                keys.sort_unstable();
-                let mut map = Map::new();
-                for key in keys {
-                    map.insert(key.clone(), normalize(&values[key], depth - 1, nodes)?);
-                }
-                JsonValue::Object(map)
-            }
-            JsonValue::Array(values) => JsonValue::Array(
-                values
-                    .iter()
-                    .map(|value| normalize(value, depth - 1, nodes))
-                    .collect::<Result<_, _>>()?,
-            ),
-            scalar => scalar.clone(),
-        })
-    }
     fn validate_work(value: &JsonValue, depth: usize, nodes: &mut u64) -> Result<(), ControlError> {
         if depth == 0 || *nodes == 0 {
             return Err(invalid("control JSON exceeds depth or node-work budget"));
@@ -979,6 +1038,11 @@ pub(crate) fn canonical_json(
                 }
             }
             JsonValue::Object(values) => {
+                // serde_json is pinned to sorted maps. A feature change must not silently
+                // change a durable identity or introduce an extra materialized graph.
+                if !values.keys().is_sorted() {
+                    return Err(invalid("noncanonical control object key order"));
+                }
                 for value in values.values() {
                     validate_work(value, depth - 1, nodes)?;
                 }
@@ -989,11 +1053,13 @@ pub(crate) fn canonical_json(
     }
     let mut nodes = max_nodes as u64;
     validate_work(value, max_depth, &mut nodes)?;
-    // Count before allocating normalized strings/containers; JSON numbers cannot contain NaN.
-    encoded_size(value, maximum)?;
-    let mut nodes = max_nodes as u64;
-    let normalized = normalize(value, max_depth, &mut nodes)?;
-    Ok(serde_json::to_string(&normalized)?)
+    let size = encoded_size(value, maximum)?;
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(usize::try_from(size).map_err(|_| ControlError::ReceivingCapacity)?)
+        .map_err(|_| ControlError::ReceivingCapacity)?;
+    serde_json::to_writer(&mut output, value)?;
+    String::from_utf8(output).map_err(|_| invalid("invalid control JSON encoding"))
 }
 
 struct Counter {
@@ -1027,6 +1093,9 @@ impl From<ControlError> for NGError {
     fn from(error: ControlError) -> Self {
         if matches!(error, ControlError::ReceivingCapacity) {
             return Self::DataAdmission;
+        }
+        if let ControlError::PreviouslyRefused(reason) = error {
+            return Self::BrokerRefused(reason);
         }
         if let ControlError::Authorization(auth) = error {
             return Self::Authentication(auth);

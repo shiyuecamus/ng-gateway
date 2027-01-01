@@ -37,7 +37,7 @@ pub(super) fn check_value(
         ctx: &mut Context<'_>,
     ) -> Result<Stats, MappingError> {
         if depth > limits.max_depth {
-            return Err(MappingError::Resource("input/output value depth".into()));
+            return Err(MappingError::Limit("input/output value depth"));
         }
         ctx.work(1).map_err(super::native_error)?;
         let mut out = Stats {
@@ -56,7 +56,7 @@ pub(super) fn check_value(
                     limit: limits.max_value_bytes,
                 };
                 serde_json::to_writer(&mut count, number)
-                    .map_err(|_| MappingError::Resource("input number bytes".into()))?;
+                    .map_err(|_| MappingError::Limit("input number bytes"))?;
                 out.bytes = count.used;
                 ctx.work(out.bytes).map_err(super::native_error)?;
             }
@@ -67,7 +67,7 @@ pub(super) fn check_value(
                     out.bytes = out.bytes.saturating_add(child.bytes);
                     out.depth = out.depth.max(child.depth);
                     if out.nodes > limits.max_value_nodes || out.bytes > limits.max_value_bytes {
-                        return Err(MappingError::Resource("input/output value shape".into()));
+                        return Err(MappingError::Limit("input/output value shape"));
                     }
                 }
             }
@@ -82,14 +82,14 @@ pub(super) fn check_value(
                         .saturating_add(child.bytes);
                     out.depth = out.depth.max(child.depth);
                     if out.nodes > limits.max_value_nodes || out.bytes > limits.max_value_bytes {
-                        return Err(MappingError::Resource("input/output value shape".into()));
+                        return Err(MappingError::Limit("input/output value shape"));
                     }
                 }
             }
             Value::Bool(_) | Value::Null => {}
         }
         if out.nodes > limits.max_value_nodes || out.bytes > limits.max_value_bytes {
-            return Err(MappingError::Resource("input/output value shape".into()));
+            return Err(MappingError::Limit("input/output value shape"));
         }
         Ok(out)
     }
@@ -117,7 +117,7 @@ pub(super) fn from_serializable(
         } else if error.io_error_kind() == Some(StdErrorKind::OutOfMemory) {
             MappingError::Allocation
         } else {
-            MappingError::Resource("mapping serialized input bytes".into())
+            MappingError::Limit("mapping serialized input bytes")
         }
     })?;
     decode(output.output.as_ref(), limits, control)
@@ -133,7 +133,7 @@ pub(crate) fn decode(
     control.check()?;
     limits.validate()?;
     if bytes.len() > limits.max_value_bytes {
-        return Err(MappingError::Resource("mapping input bytes".into()));
+        return Err(MappingError::Limit("mapping input bytes"));
     }
     let mut state = State {
         limits,
@@ -173,7 +173,7 @@ struct State<'a> {
 }
 impl State<'_> {
     fn refuse(&mut self, resource: &'static str) -> JsonError {
-        self.failure = Some(MappingError::Resource(resource.into()));
+        self.failure = Some(MappingError::Limit(resource));
         JsonError::io(StdErrorKind::InvalidData.into())
     }
     fn value(&mut self, raw: &str, depth: usize) -> Result<Value, JsonError> {

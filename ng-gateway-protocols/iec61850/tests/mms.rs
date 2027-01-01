@@ -1,4 +1,5 @@
 use ber::{BitString, DecodeBudget as BerDecodeBudget, Limits};
+use bytes::Bytes;
 use codec::{InformationReport, Limits as CodecLimits, ServiceError};
 use data::Limits as DataLimits;
 use initiate::{CallingCapabilities, Limits as InitiateLimits, ParameterCbb, Service};
@@ -18,12 +19,15 @@ use ng_proto_iec61850::{
         },
     },
     presentation::{
-        codec as presentation,
+        codec::{
+            self as presentation, Limits as PresentationLimits, Ppdu,
+            Service as PresentationService,
+        },
         machine::{Limits as ContextLimits, Presentation, Role},
     },
 };
 use owner::{Error as OwnerError, Limits as OwnerLimits, State, Ticket};
-use std::{borrow::Cow, str as std_str};
+use std::{borrow::Cow, error::Error as StdError, str as std_str};
 
 const CAPTURE: &str = include_str!("fixtures/mms_peer_vectors.txt");
 const R1_CAPTURE: &str = include_str!("fixtures/mms_peer_r1_vectors.txt");
@@ -334,19 +338,19 @@ fn established_contexts() -> Result<Presentation, ProtocolError> {
     let cases = include_str!("fixtures/association_vectors.txt");
     let cp = vector(cases, "cp");
     let cpa = vector(cases, "cpa");
-    let presentation::Ppdu::ConnectRequest(offer) = presentation::decode(
+    let Ppdu::ConnectRequest(offer) = presentation::decode(
         &cp,
-        presentation::Service::ConnectRequest,
-        presentation::Limits::default(),
+        PresentationService::ConnectRequest,
+        PresentationLimits::default(),
         &mut budget()?,
     )?
     else {
         return Err(ProtocolError::InvalidValue("missing CP"));
     };
-    let presentation::Ppdu::ConnectAccept(accepted) = presentation::decode(
+    let Ppdu::ConnectAccept(accepted) = presentation::decode(
         &cpa,
-        presentation::Service::ConnectAccepted,
-        presentation::Limits::default(),
+        PresentationService::ConnectAccepted,
+        PresentationLimits::default(),
         &mut budget()?,
     )?
     else {
@@ -396,7 +400,7 @@ fn presented_input_rejects_foreign_context_truncation_and_exhausted_work(
 
 /// A GetNameList response with node cardinality and lengths representative
 /// of one 65k negotiated page of the independent structured MX station.
-fn directory_payload(context: i128, form: LengthForm) -> Result<bytes::Bytes, ProtocolError> {
+fn directory_payload(context: i128, form: LengthForm) -> Result<Bytes, ProtocolError> {
     let mut writer = Writer::new(EncodeLimits::default())?;
     let integer = Tag::new(Class::Universal, false, 2);
     writer.constructed(Tag::new(Class::Application, true, 1), form, |writer| {
@@ -439,8 +443,7 @@ fn link_budget() -> Result<DecodeBudget, ProtocolError> {
 }
 
 #[test]
-fn large_directory_is_validated_within_one_presentation_budget(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn large_directory_is_validated_within_one_presentation_budget() -> Result<(), Box<dyn StdError>> {
     for form in [LengthForm::Definite, LengthForm::Indefinite] {
         let mut owner = make_owner(1)?;
         let ticket = owner.admit(

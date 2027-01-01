@@ -1,6 +1,7 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use ng_gateway_common::log::control::LogControlRuntime;
+use ng_gateway_runtime::execution::ProcessMemory;
 use ng_gateway_test_support::{identity::IdentityFixture, native_budget};
 use tokio::runtime::Handle;
 
@@ -54,7 +55,7 @@ async fn custom_registration_checks_persisted_identity_before_factory(
             max_image_bytes: 64 * 1024 * 1024,
             max_concurrent_loads: 1,
         },
-        &ng_gateway_runtime::execution::ProcessMemory::from(native_budget::original()),
+        &ProcessMemory::from(native_budget::original()),
         Default::default(),
         &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;

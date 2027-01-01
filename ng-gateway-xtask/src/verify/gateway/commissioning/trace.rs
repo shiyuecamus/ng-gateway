@@ -1,7 +1,7 @@
 //! Checked reader for the isolated host's snapshot-commit trace.
 //! No native or product model participates in decoding test observations.
 
-use anyhow::{ensure, Context, Result as AnyhowResult};
+use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
 
 pub(super) struct Trace<'a> {
     remaining: &'a [u8],
@@ -26,7 +26,7 @@ pub(super) struct Observation {
 }
 
 impl TryFrom<&[u8; 16]> for Observation {
-    type Error = anyhow::Error;
+    type Error = AnyhowError;
     fn try_from(raw: &[u8; 16]) -> AnyhowResult<Self> {
         Ok(Self {
             device: i32::from_le_bytes(raw[..4].try_into()?),

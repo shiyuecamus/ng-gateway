@@ -9,7 +9,7 @@ use ng_gateway_models::{
     },
     key::SnapshotScope,
     sample::PointSample,
-    value::{data_type::DataType, NGValue},
+    value::{data_type::DataType, range::NumericBound, NGValue},
 };
 use ng_gateway_sdk::{
     admission::{ByteBudget, ByteLease},
@@ -36,7 +36,7 @@ use ng_gateway_sdk::{
         state::{FailureKind, FailurePhase},
     },
     transform::Transform,
-    ui_schema::{DriverSchemas, Field, Node, RuleValue, Rules, UiDataType},
+    ui_schema::{ControlRestriction, DriverSchemas, Field, Node, RuleValue, Rules, UiDataType},
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -145,10 +145,10 @@ impl RuntimePoint for Point {
     fn unit(&self) -> Option<&str> {
         self.0.unit.as_deref()
     }
-    fn min_value(&self) -> Option<f64> {
+    fn min_value(&self) -> Option<NumericBound> {
         self.0.min_value
     }
-    fn max_value(&self) -> Option<f64> {
+    fn max_value(&self) -> Option<NumericBound> {
         self.0.max_value
     }
     fn transform(&self) -> &Transform {
@@ -207,9 +207,17 @@ impl SouthwardModelConverter for Configuration {
     fn convert_runtime_point(&self, mut model: PointModel) -> DriverResult<Arc<dyn RuntimePoint>> {
         let register: Register = serde_json::from_value(mem::take(&mut model.driver_config))
             .map_err(|error| invalid(error.to_string()))?;
-        if model.data_type != DataType::UInt16 || model.transform != Transform::default() {
+        // A single register can be widened exactly for fractional engineering limits.
+        // Neither scaling nor rounding is part of this consumer's wire contract.
+        let widened = Transform {
+            transform_data_type: Some(DataType::Float64),
+            ..Transform::default()
+        };
+        if model.data_type != DataType::UInt16
+            || (model.transform != Transform::default() && model.transform != widened)
+        {
             return Err(invalid(
-                "The reference register uses an untransformed UInt16",
+                "Expected a UInt16 register with at most an exact Float64 widening",
             ));
         }
         let scope = register.scope.unwrap_or(match model.r#type {
@@ -252,6 +260,7 @@ struct CompiledRegisterItem {
     unit: u8,
     point_id: i32,
     address: u16,
+    widen: bool,
 }
 
 #[derive(Debug)]
@@ -328,6 +337,7 @@ impl CompiledRegisterPlan {
                     unit,
                     point_id: point.id(),
                     address: point.1,
+                    widen: point.logical_data_type() == DataType::Float64,
                 });
             }
         }
@@ -530,7 +540,11 @@ impl SouthwardHandle for RegisterHandle {
                     Ok(Some(PointSample::observed(
                         item.point_id,
                         Arc::clone(&expected.point_key),
-                        NGValue::UInt16(*value),
+                        if item.widen {
+                            NGValue::Float64(f64::from(*value))
+                        } else {
+                            NGValue::UInt16(*value)
+                        },
                         observed,
                     )))
                 })?;
@@ -570,8 +584,8 @@ impl SouthwardHandle for RegisterHandle {
                 value,
             },
         )?;
-        if grant.channel_id != self.channel.id()
-            || grant.device_id != device.id()
+        if i32::from(grant.channel_id) != self.channel.id()
+            || i32::from(grant.device_id) != device.id()
             || !grant.binding.covers(&binding)
         {
             return Err(DriverError::InvalidStateError(
@@ -655,6 +669,7 @@ fn metadata() -> DriverSchemas {
             UiDataType::Integer,
         )],
         action: vec![],
+        control_restriction: Some(ControlRestriction::PointsOnly),
     }
 }
 

@@ -7,9 +7,11 @@ use super::{
     *,
 };
 use ng_gateway_runtime::admission::ByteBudget;
+use ng_gateway_test_support::sqlite::registered_target;
 use sea_orm::TransactionTrait;
 use serde_json::Value;
 use std::io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult};
+use uuid::Uuid;
 
 const CREATED: &str = "2026-10-30T01:02:03.123456789+00:00";
 
@@ -53,7 +55,11 @@ fn category(error: &ControlError) -> &'static str {
         _ => "other",
     }
 }
-async fn compare_history(fixture: &Fixture, id: Uuid, receipt: &Shared<DataLease>) -> TestResult {
+async fn compare_history(
+    fixture: &Fixture,
+    id: OperationId,
+    receipt: &Shared<DataLease>,
+) -> TestResult {
     let transaction = fixture.db.begin().await?;
     let original = baseline::history(&transaction, id).await;
     let actual = SqliteControlOperations::history(&transaction, id, receipt).await;
@@ -88,13 +94,21 @@ async fn complete_operation_and_ordered_events_match_original_native_records() -
     );
     fixture
         .project_operation(&[
-            ("completion_fingerprint", "'stored-completion-text'"),
+            (
+                "completion_fingerprint",
+                "'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'",
+            ),
             ("cancellation_json", &cancellation),
             (
                 "client_request",
                 "'{\"same\":1,\"same\":2,\"array\":[null,true,2.5]}'",
             ),
-            ("target_snapshot", "'[\"snapshot\",{\"enabled\":false}]'"),
+            (
+                "target_snapshot",
+                &sql_text(&serde_json::to_string(&registered_target(
+                    "user:7", "snapshot",
+                ))?),
+            ),
             ("binding_json", &binding),
             ("phase", "'selectWithValue'"),
             ("phase_mask", "63"),
@@ -105,7 +119,7 @@ async fn complete_operation_and_ordered_events_match_original_native_records() -
         .project_inert_events(&[
             (
                 "completion_fingerprint",
-                "CASE WHEN sequence=2 THEN 'event-completion' ELSE NULL END",
+                "CASE WHEN sequence=2 THEN 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' ELSE NULL END",
             ),
             (
                 "cancellation_json",
@@ -123,12 +137,20 @@ async fn complete_operation_and_ordered_events_match_original_native_records() -
     let original = ByteBudget::try_new(4 * 1024 * 1024)?;
     let baseline_bytes = original.used_bytes();
     let receipt = receiving(&original)?;
-    compare_history(&fixture, Uuid::from_u128(1), &receipt).await?;
+    compare_history(
+        &fixture,
+        OperationId::try_from(Uuid::from_u128(1))?,
+        &receipt,
+    )
+    .await?;
     let transaction = fixture.db.begin().await?;
-    let (operation, events) =
-        SqliteControlOperations::history(&transaction, Uuid::from_u128(1), &receipt)
-            .await?
-            .ok_or("seeded history missing")?;
+    let (operation, events) = SqliteControlOperations::history(
+        &transaction,
+        OperationId::try_from(Uuid::from_u128(1))?,
+        &receipt,
+    )
+    .await?
+    .ok_or("seeded history missing")?;
     assert_eq!(
         events
             .iter()
@@ -137,7 +159,10 @@ async fn complete_operation_and_ordered_events_match_original_native_records() -
         [1, 2]
     );
     assert_eq!(operation.binding.footprints.len(), 2);
-    assert_eq!(operation.client_request["same"], 2);
+    assert_eq!(
+        serde_json::from_str::<Value>(operation.client_request.text())?["same"],
+        2
+    );
     assert_eq!(events[0].evidence, Some(Value::Null));
     assert_eq!(
         events[1]
@@ -167,7 +192,7 @@ async fn operation_decode_and_trailing_limits_precede_the_second_native_query() 
     let original = ByteBudget::try_new(4 * 1024 * 1024)?;
     // Matching synthetic events deliberately contain a native SQL error. Missing
     // operation must still return None without submitting this second statement.
-    let missing = Uuid::from_u128(999);
+    let missing = OperationId::try_from(Uuid::from_u128(999))?;
     fixture
         .project_inert_events(&[
             ("operation_id", &sql_text(&missing.to_string())),
@@ -219,11 +244,21 @@ async fn operation_decode_and_trailing_limits_precede_the_second_native_query() 
     for overrides in cases {
         fixture.project_operation(overrides).await?;
         let receipt = receiving(&original)?;
-        compare_history(&fixture, Uuid::from_u128(1), &receipt).await?;
+        compare_history(
+            &fixture,
+            OperationId::try_from(Uuid::from_u128(1))?,
+            &receipt,
+        )
+        .await?;
     }
     fixture.project_operation(&[]).await?;
     let receipt = receiving(&original)?;
-    compare_history(&fixture, Uuid::from_u128(1), &receipt).await?;
+    compare_history(
+        &fixture,
+        OperationId::try_from(Uuid::from_u128(1))?,
+        &receipt,
+    )
+    .await?;
     drop(receipt);
     fixture.close().await?;
     Ok(())
@@ -256,14 +291,18 @@ async fn event_stream_drains_before_native_field_decode_and_keeps_first_field_er
     let row_pressure = Buffer::try_new(&fixture.rows, free_rows, |_| 0_u8)?;
     let receipt = receiving(&original)?;
     let transaction = fixture.db.begin().await?;
-    let expected = baseline::history(&transaction, Uuid::from_u128(1))
+    let expected = baseline::history(&transaction, OperationId::try_from(Uuid::from_u128(1))?)
         .await
         .err()
         .ok_or("second native row unexpectedly admitted")?;
-    let actual = SqliteControlOperations::history(&transaction, Uuid::from_u128(1), &receipt)
-        .await
-        .err()
-        .ok_or("history unexpectedly bypassed second native row refusal")?;
+    let actual = SqliteControlOperations::history(
+        &transaction,
+        OperationId::try_from(Uuid::from_u128(1))?,
+        &receipt,
+    )
+    .await
+    .err()
+    .ok_or("history unexpectedly bypassed second native row refusal")?;
     assert_eq!(category(&expected), "query");
     assert_eq!(category(&actual), category(&expected));
     assert_eq!(actual.to_string(), expected.to_string());
@@ -309,12 +348,22 @@ async fn event_stream_drains_before_native_field_decode_and_keeps_first_field_er
     for overrides in cases {
         fixture.project_inert_events(overrides).await?;
         let receipt = receiving(&original)?;
-        compare_history(&fixture, Uuid::from_u128(1), &receipt).await?;
+        compare_history(
+            &fixture,
+            OperationId::try_from(Uuid::from_u128(1))?,
+            &receipt,
+        )
+        .await?;
     }
     // Empty real event-table projection remains a valid complete history.
     fixture.project_events(&[]).await?;
     let receipt = receiving(&original)?;
-    compare_history(&fixture, Uuid::from_u128(1), &receipt).await?;
+    compare_history(
+        &fixture,
+        OperationId::try_from(Uuid::from_u128(1))?,
+        &receipt,
+    )
+    .await?;
     drop(receipt);
     fixture.close().await?;
     Ok(())
@@ -341,7 +390,12 @@ async fn history_json_keeps_sql_string_compatibility_native_value_grammar_and_po
     ] {
         fixture.project_operation(&[(field, expression)]).await?;
         let receipt = receiving(&original)?;
-        compare_history(&fixture, Uuid::from_u128(1), &receipt).await?;
+        compare_history(
+            &fixture,
+            OperationId::try_from(Uuid::from_u128(1))?,
+            &receipt,
+        )
+        .await?;
     }
     for payload in [
         " \n {\"bad\":\"\\uD800\"}",
@@ -353,7 +407,12 @@ async fn history_json_keeps_sql_string_compatibility_native_value_grammar_and_po
             .project_operation(&[("client_request", &sql_text(payload))])
             .await?;
         let receipt = receiving(&original)?;
-        compare_history(&fixture, Uuid::from_u128(1), &receipt).await?;
+        compare_history(
+            &fixture,
+            OperationId::try_from(Uuid::from_u128(1))?,
+            &receipt,
+        )
+        .await?;
     }
     fixture.project_operation(&[]).await?;
     for expression in [
@@ -366,7 +425,12 @@ async fn history_json_keeps_sql_string_compatibility_native_value_grammar_and_po
             .project_inert_events(&[("evidence", expression)])
             .await?;
         let receipt = receiving(&original)?;
-        compare_history(&fixture, Uuid::from_u128(1), &receipt).await?;
+        compare_history(
+            &fixture,
+            OperationId::try_from(Uuid::from_u128(1))?,
+            &receipt,
+        )
+        .await?;
     }
     fixture.close().await?;
     Ok(())
@@ -393,9 +457,21 @@ async fn identity_keeps_validation_order_and_full_decode_before_releasing_tempor
         let expected =
             baseline::identity(&fixture.db, principal, scope, key, &selected_limits).await;
         let receipt = receiving(&original)?;
-        let observed = SqliteControlHistoryReader::new(fixture.db.clone())
-            .retained_identity(principal, scope, key, &selected_limits, &receipt)
-            .await;
+        let observed = match key.parse() {
+            Ok(checked) => {
+                SqliteControlHistoryReader::new(fixture.db.clone())
+                    .retained_identity(principal, scope, &checked, &selected_limits, &receipt)
+                    .await
+            }
+            Err(_) => super::received_identity_validation(
+                principal,
+                scope,
+                key,
+                &selected_limits,
+                &receipt,
+            )
+            .map(|()| None),
+        };
         match (expected, observed) {
             (Ok(expected), Ok(actual)) => {
                 assert_eq!(actual, expected);
@@ -424,7 +500,13 @@ async fn identity_keeps_validation_order_and_full_decode_before_releasing_tempor
         let receipt = receiving(&original)?;
         let before = original.used_bytes();
         let actual = SqliteControlHistoryReader::new(fixture.db.clone())
-            .retained_identity("user:7", "control", "history-one", &limits(), &receipt)
+            .retained_identity(
+                "user:7",
+                "control",
+                &"history-one".parse()?,
+                &limits(),
+                &receipt,
+            )
             .await;
         match (&expected, &actual) {
             (Ok(expected), Ok(actual)) => {
@@ -466,31 +548,44 @@ async fn history_row_and_receiving_refusals_recover_and_results_outlive_the_nati
     let receipt = receiving(&original)?;
     let row_pressure = occupy(&fixture.rows)?;
     let transaction = fixture.db.begin().await?;
-    assert!(
-        SqliteControlOperations::history(&transaction, Uuid::from_u128(1), &receipt)
-            .await
-            .is_err()
-    );
+    assert!(SqliteControlOperations::history(
+        &transaction,
+        OperationId::try_from(Uuid::from_u128(1))?,
+        &receipt
+    )
+    .await
+    .is_err());
     transaction.rollback().await?;
     drop(row_pressure);
     let pressure = occupy(&original)?;
     let transaction = fixture.db.begin().await?;
     assert!(matches!(
-        SqliteControlOperations::history(&transaction, Uuid::from_u128(1), &receipt).await,
+        SqliteControlOperations::history(
+            &transaction,
+            OperationId::try_from(Uuid::from_u128(1))?,
+            &receipt
+        )
+        .await,
         Err(ControlError::ReceivingCapacity)
     ));
     transaction.rollback().await?;
     drop(pressure);
     let transaction = fixture.db.begin().await?;
-    let history = SqliteControlOperations::history(&transaction, Uuid::from_u128(1), &receipt)
-        .await?
-        .ok_or("history absent after refusal recovery")?;
+    let history = SqliteControlOperations::history(
+        &transaction,
+        OperationId::try_from(Uuid::from_u128(1))?,
+        &receipt,
+    )
+    .await?
+    .ok_or("history absent after refusal recovery")?;
     transaction.commit().await?;
     assert!(receipt.bytes() >= 3 * 64 * 1024);
     fixture.close().await?;
     assert_eq!(history.1.len(), 2);
     assert_eq!(
-        history.0.client_request["payload"].as_str().map(str::len),
+        serde_json::from_str::<Value>(history.0.client_request.text())?["payload"]
+            .as_str()
+            .map(str::len),
         Some(64 * 1024)
     );
     let alias = receipt.clone();

@@ -16,8 +16,8 @@ pub(super) fn build_metadata() -> PluginConfigSchemas {
             id: "connection".into(),
             label: ui_text!(en = "Connection", zh = "连接"),
             description: Some(ui_text!(
-                en = "Sub-device actions use RPC params {idempotencyKey, parameters}. Point writes use method ng.point.write and params {idempotencyKey, pointKey, value}. The business key must survive retries; ThingsBoard data.id only correlates replies. accepted=true returns the durable operation ID and current state, not physical success. Shared attributes never trigger field writes.",
-                zh = "子设备动作使用 RPC params {idempotencyKey, parameters}；点写入使用 method=ng.point.write 和 params {idempotencyKey, pointKey, value}。重试必须保留原业务键；ThingsBoard data.id 仅用于回包关联。accepted=true 只返回持久操作号和当时状态，不表示现场执行成功。共享属性更新不会触发现场写入。"
+                en = "Sub-device actions use RPC params {idempotencyKey, issuedAt, parameters}. Point writes use method ng.point.write and params {idempotencyKey, issuedAt, pointKey, value}. Persistent QoS 1 is required. Keep the original RFC 3339 issuedAt and business key across retries. ThingsBoard data.id only correlates replies. accepted=true returns the durable operation ID and current state, not physical success. Shared attributes never trigger field writes.",
+                zh = "子设备动作使用 RPC params {idempotencyKey, issuedAt, parameters}；点写入使用 method=ng.point.write 和 params {idempotencyKey, issuedAt, pointKey, value}。仅持久会话 QoS 1 开放控制。重试必须保留原 RFC 3339 签发时间和业务键。ThingsBoard data.id 仅用于回包关联。accepted=true 只返回持久操作号和当时状态，不表示现场执行成功。共享属性更新不会触发现场写入。"
             )),
             collapsible: false,
             order: Some(1),
@@ -699,6 +699,14 @@ pub(super) fn build_metadata() -> PluginConfigSchemas {
                         ..Default::default()
                     }),
                     when: None,
+                })),
+                Node::Field(Box::new(Field {
+                    path:"communication.control_registration_timeout_ms".into(),
+                    label:ui_text!(en="Control registration timeout (ms)",zh="控制登记超时（毫秒）"),
+                    data_type:UiDataType::Integer,
+                    default_value:Some(json!(CommunicationConfig::default().control_registration_timeout_ms)),
+                    order:Some(11),ui:None,when:None,
+                    rules:Some(Rules{min:Some(RuleValue::Value(1.0)),max:Some(RuleValue::Value(120000.0)),..Default::default()}),
                 })),
                 Node::Field(Box::new(Field {
                     path: "communication.outbound_queue_capacity".into(),

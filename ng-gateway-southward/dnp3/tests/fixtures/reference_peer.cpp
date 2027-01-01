@@ -16,11 +16,16 @@ using namespace opendnp3;
 static std::mutex output;
 static std::atomic<unsigned> selects{0}, operates{0}, restarts{0}, active{0};
 static bool slowOperate = false;
-static void record(const char* stage, unsigned index = 0, double value = 0) {
+static void record(const char* stage, unsigned index = 0, double value = 0, const ControlRelayOutputBlock* relay = nullptr) {
     std::lock_guard<std::mutex> lock(output);
     std::cout << std::setprecision(17) << "{\"stage\":\"" << stage << "\",\"index\":" << index << ",\"value\":" << value
               << ",\"selects\":" << selects << ",\"operates\":" << operates << ",\"restarts\":" << restarts
-              << ",\"active\":" << active << "}" << std::endl;
+              << ",\"active\":" << active;
+    if (relay) {
+        std::cout << ",\"count\":" << static_cast<unsigned>(relay->count)
+                  << ",\"onTimeMs\":" << relay->onTimeMS << ",\"offTimeMs\":" << relay->offTimeMS;
+    }
+    std::cout << "}" << std::endl;
 }
 class Listener final : public IChannelListener {
     void OnStateChange(ChannelState state) override {
@@ -37,15 +42,15 @@ class Application final : public DefaultOutstationApplication {
 class Commands final : public SimpleCommandHandler {
 public:
     Commands() : SimpleCommandHandler(CommandStatus::SUCCESS) {}
-    CommandStatus Select(const ControlRelayOutputBlock&, uint16_t index) override {
-        ++selects; record("selectCrob", index);
+    CommandStatus Select(const ControlRelayOutputBlock& command, uint16_t index) override {
+        ++selects; record("selectCrob", index, command.rawCode, &command);
         return index == 0 ? CommandStatus::SUCCESS : CommandStatus::NOT_SUPPORTED;
     }
     CommandStatus Operate(const ControlRelayOutputBlock& command, uint16_t index, IUpdateHandler& handler, OperateType) override {
-        ++operates; record("operateCrob", index, command.rawCode);
-        if (index != 0) return CommandStatus::NOT_SUPPORTED;
+        ++operates; record("operateCrob", index, command.rawCode, &command);
+        if (index > 1) return CommandStatus::NOT_SUPPORTED;
         const bool value = command.opType == OperationType::LATCH_ON || command.opType == OperationType::PULSE_ON;
-        handler.Update(BinaryOutputStatus(value, Flags(0x01), DNPTime(3456)), 0);
+        handler.Update(BinaryOutputStatus(value, Flags(0x01), DNPTime(3456)), index);
         if (slowOperate) std::this_thread::sleep_for(std::chrono::milliseconds(600));
         return CommandStatus::SUCCESS;
     }
@@ -79,6 +84,7 @@ int main(int argc, char** argv) {
     DNP3Manager manager(1);
     auto channel = manager.AddTCPServer("independent", LogLevels(0), ServerAcceptMode::CloseExisting, IPEndpoint("127.0.0.1", port), std::make_shared<Listener>());
     DatabaseConfig database(1);
+    database.binary_output_status[1] = {};
     database.analog_input[0].svariation = StaticAnalogVariation::Group30Var6;
     database.analog_input[0].evariation = EventAnalogVariation::Group32Var8;
     database.analog_output_status[0].svariation = StaticAnalogOutputStatusVariation::Group40Var4;

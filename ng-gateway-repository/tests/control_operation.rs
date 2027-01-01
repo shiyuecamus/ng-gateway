@@ -1,5 +1,8 @@
 //! Real SQLite persistence, concurrency, crash recovery and immutable audit tests.
 
+#[path = "control_operation/broker.rs"]
+mod broker;
+
 #[path = "control_operation/physical_authority.rs"]
 mod physical_authority;
 
@@ -22,8 +25,8 @@ mod operator_cancellation;
 mod registration_database;
 
 use self::registration_database::{
-    authority_id, channel_occupied, database, evidence, execute, limits, number, operation,
-    request, verification,
+    authority_id, channel_occupied, database, evidence, execute, limits, number,
+    observed_policy_revision, operation, request, verification,
 };
 
 use chrono::{Duration, Utc};
@@ -33,11 +36,15 @@ use ng_gateway_domain::{
         feedback::Dispatch, ControlCancellation, ControlOperation, ControlReconciliation,
         ControlRegistration, ControlRouteProposal, ControlTransition,
     },
+    json_copy,
 };
-use ng_gateway_models::control::{
-    binding::{ControlFootprint, PhysicalAuthorityId},
-    phase::ControlSendPhase as Phase,
-    state::ControlOperationState as State,
+use ng_gateway_models::{
+    control::{
+        binding::{ControlFootprint, PhysicalAuthorityId},
+        phase::ControlSendPhase as Phase,
+        state::ControlOperationState as State,
+    },
+    identity::OperationId,
 };
 use ng_gateway_repository::{
     control_operation::{ControlError, RegistrationOutcome, SqliteControlOperations},
@@ -58,17 +65,6 @@ use serde_json::{json, Value};
 use std::error::Error;
 use uuid::Uuid;
 
-/// Independently observe the revision before testing the control writer's checks.
-async fn observed_policy_revision(db: &DatabaseConnection) -> Result<i64, DbErr> {
-    db.query_one_raw(Statement::from_string(
-        DatabaseBackend::Sqlite,
-        "SELECT revision FROM auth_policy_state WHERE id=1",
-    ))
-    .await?
-    .ok_or_else(|| DbErr::RecordNotFound("control fixture policy revision".into()))?
-    .try_get("", "revision")
-}
-
 // Keep the integration assertions on the actual SQLite pool, independent of the writer.
 struct OperationObservation {
     completion_fingerprint: Option<String>,
@@ -81,7 +77,7 @@ struct OperationObservation {
 
 async fn observed_operation(
     db: &DatabaseConnection,
-    operation_id: Uuid,
+    operation_id: OperationId,
 ) -> Result<Option<OperationObservation>, ControlError> {
     let row = db
         .query_one_raw(Statement::from_sql_and_values(
@@ -129,7 +125,7 @@ struct EventObservation {
 
 async fn observed_events(
     db: &DatabaseConnection,
-    operation_id: Uuid,
+    operation_id: OperationId,
 ) -> Result<Vec<EventObservation>, ControlError> {
     db.query_all_raw(Statement::from_sql_and_values(
         DatabaseBackend::Sqlite,
@@ -181,13 +177,15 @@ async fn concurrent_idempotency_is_atomic_and_excludes_server_derived_fields(
     let other_store = other.control_operations();
     let first = request("same-key", "object:7");
     let mut retry = first.clone();
-    retry.operation_id = Uuid::new_v4();
-    retry.configuration_revision = 19;
+    retry.operation_id = Uuid::new_v4().try_into()?;
+    retry.configuration_revision = 19u64
+        .try_into()
+        .expect("valid fixture configuration_revision");
     retry.binding.footprints = vec![ControlFootprint::Object {
         space: "test-objects".into(),
         key: "resolved-again".into(),
     }];
-    retry.target_snapshot = json!({"newRuntime":true});
+    retry.target_snapshot = sqlite::resolution(1, 7, "new runtime");
     let capacity = limits();
     let (one, two) = tokio::join!(
         store.register(
@@ -205,11 +203,11 @@ async fn concurrent_idempotency_is_atomic_and_excludes_server_derived_fields(
     assert!(matches!(
         (&one, &two),
         (
-            RegistrationOutcome::Created(_),
+            RegistrationOutcome::Created { .. },
             RegistrationOutcome::Existing(_)
         ) | (
             RegistrationOutcome::Existing(_),
-            RegistrationOutcome::Created(_)
+            RegistrationOutcome::Created { .. }
         )
     ));
     let one = operation(one);
@@ -227,7 +225,7 @@ async fn concurrent_idempotency_is_atomic_and_excludes_server_derived_fields(
         1
     );
     let mut conflict = first;
-    conflict.client_request = json!({"pointId":7,"value":false});
+    conflict.client_request = sqlite::intent(&json!({"pointId":7,"value":false}));
     assert!(matches!(
         store
             .register(
@@ -416,11 +414,15 @@ async fn dispatch_cas_grants_once_and_sbo_unknown_history_has_the_reserved_compl
     );
     assert!(!channel_occupied(&db, 1).await?);
     let completed = store
-        .record_completion_evidence(
+        .prepare_completion(
             id,
-            json!({"driver":"completed after late termination"}),
+            json_copy::copy_value(
+                &receiving,
+                &(json!({"driver":"completed after late termination"})),
+            )?,
             &receiving,
-        )
+        )?
+        .persist()
         .await?;
     assert_eq!(completed.event_count, 8);
     assert_eq!(completed.state, State::ProtocolSucceeded);
@@ -894,7 +896,7 @@ async fn canonical_order_and_individual_request_work_limits_are_enforced(
     let db = fixture.connection();
     let store = fixture.installed.control_operations();
     let mut first = request("canonical", "object:7");
-    first.client_request = serde_json::from_str(r#"{"b":2,"a":{"y":1,"x":0}}"#)?;
+    first.client_request = sqlite::intent(&serde_json::from_str(r#"{"b":2,"a":{"y":1,"x":0}}"#)?);
     let registered = operation(
         store
             .register(
@@ -904,8 +906,8 @@ async fn canonical_order_and_individual_request_work_limits_are_enforced(
             )
             .await?,
     );
-    first.operation_id = Uuid::new_v4();
-    first.client_request = serde_json::from_str(r#"{"a":{"x":0,"y":1},"b":2}"#)?;
+    first.operation_id = Uuid::new_v4().try_into()?;
+    first.client_request = sqlite::intent(&serde_json::from_str(r#"{"a":{"x":0,"y":1},"b":2}"#)?);
     assert_eq!(
         operation(
             store
@@ -925,8 +927,8 @@ async fn canonical_order_and_individual_request_work_limits_are_enforced(
     capacity.max_json_depth = 3;
     capacity.max_json_nodes = 16;
     let mut oversized = request("combined", "object:8");
-    oversized.client_request = json!({"v":"x".repeat(600)});
-    oversized.target_snapshot = json!({"v":"y".repeat(600)});
+    oversized.client_request = sqlite::intent(&json!({"v":"x".repeat(600)}));
+    oversized.target_snapshot = sqlite::resolution(1, 7, &"y".repeat(600));
     assert!(matches!(
         store
             .register(
@@ -938,7 +940,7 @@ async fn canonical_order_and_individual_request_work_limits_are_enforced(
         Err(ControlError::InvalidInput(_))
     ));
     let mut deep = request("deep", "object:8");
-    deep.client_request = json!({"a":{"b":{"c":true}}});
+    deep.client_request = sqlite::intent(&json!({"a":{"b":{"c":true}}}));
     assert!(matches!(
         store
             .register(
@@ -950,7 +952,7 @@ async fn canonical_order_and_individual_request_work_limits_are_enforced(
         Err(ControlError::InvalidInput(_))
     ));
     let mut wide = request("wide", "object:8");
-    wide.client_request = json!({"a":vec![0;17]});
+    wide.client_request = sqlite::intent(&json!({"a":vec![0;17]}));
     assert!(matches!(
         store
             .register(
@@ -1256,15 +1258,11 @@ async fn operate_many_retains_each_result_until_a_separate_cancel_grant(
             State::Dispatching
         };
         store
-            .record_transition(
+            .retain_operate(
                 id,
                 source,
-                Some(Phase::Operate),
-                ControlTransition {
-                    state: State::ReleasePending,
-                    reason: "Operate result retained under remote selection".into(),
-                    evidence: Some(json!({"operateOutcome":result})),
-                },
+                result,
+                "Operate result retained under remote selection",
                 &receiving,
             )
             .await?;
@@ -1375,14 +1373,13 @@ async fn late_operate_many_result_retains_occupancy_without_authorizing_cancel(
         )
         .await?;
     let retained = store
-        .reconcile_unresolved(
+        .retain_operate(
             id,
-            ControlReconciliation::VerifiedRetainedOutcome {
-                reason: "Late negative termination, selection remains".into(),
-                evidence: json!({"operateOutcome":ControlOutcome::ProtocolRejected {
-                    evidence:json!({"termination":"negative"})
-                }}),
+            State::Indeterminate,
+            ControlOutcome::ProtocolRejected {
+                evidence: json!({"termination":"negative"}),
             },
+            "Late negative termination, selection remains",
             &receiving,
         )
         .await?;
@@ -1493,19 +1490,15 @@ async fn late_cancel_response_releases_only_the_original_retained_result(
             State::ServiceAccepted
         };
         store
-            .record_transition(
+            .retain_operate(
                 id,
                 if enhanced {
                     State::AwaitingTermination
                 } else {
                     State::Dispatching
                 },
-                Some(Phase::Operate),
-                ControlTransition {
-                    state: State::ReleasePending,
-                    reason: "Correlated Operate result retains selection".into(),
-                    evidence: Some(json!({"operateOutcome":outcome})),
-                },
+                outcome,
+                "Correlated Operate result retains selection",
                 &receiving,
             )
             .await?;
@@ -1675,7 +1668,8 @@ async fn failed_registration_rolls_back_identity_occupancy_capacity_and_initial_
     )
     .await?;
     let mut missing_channel = request("missing-channel", "object:7");
-    missing_channel.channel_id = 999;
+    missing_channel.channel_id = 999i32.try_into().expect("valid fixture channel_id");
+    missing_channel.target_snapshot = sqlite::resolution(999, 7, "missing");
     let id = missing_channel.operation_id;
     assert!(matches!(
         store
@@ -1685,7 +1679,7 @@ async fn failed_registration_rolls_back_identity_occupancy_capacity_and_initial_
                 &receiving
             )
             .await,
-        Err(ControlError::RouteBindingUnverified(7))
+        Err(ControlError::RouteBindingUnverified(device)) if i32::from(device)==7
     ));
     assert!(observed_operation(&db, id).await?.is_none());
     let mut insufficient_event = limits();

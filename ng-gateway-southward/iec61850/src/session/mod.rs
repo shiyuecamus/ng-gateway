@@ -4,7 +4,8 @@ mod attributes;
 use self::attributes::{Names, TypeWindow};
 use crate::{
     association::{
-        budget, error, Link, PendingWrite, RequestDeadlines, SessionPayload, WriteStep, Writer,
+        budget, error, Link, PendingWrite, Purpose, RequestDeadlines, SessionPayload, WriteStep,
+        Writer,
     },
     co_owner::{
         next_progress as next_co_progress, prepare_job as prepare_co_job,
@@ -14,10 +15,12 @@ use crate::{
     connector,
     gi_owner::GiOwner,
     handle::{
-        ControlJob, Job, Live, MmsCatalog, MmsHandle, ReportEngineering, ReportFieldEngineering,
+        unconfirmed, ControlJob, Job, Live, MmsCatalog, MmsHandle, ReportEngineering,
+        ReportFieldEngineering,
     },
     mapping::{report_time_of_entry, stale, Mapping, MemberType, ScalarCodec},
     model::{ControlPoint, ParameterPoint},
+    observation::Signal,
     report_owner::{self, ReportActivation},
     report_projection::ReportProjection,
     report_stream::{self, ActiveSource, Context, Incoming, Policy},
@@ -33,7 +36,7 @@ use mpsc::Receiver as MpscReceiver;
 use ng_gateway_models::control::phase::ControlSendPhase;
 use ng_gateway_sdk::{
     cancellation::Cancellation,
-    control::ControlOutcome,
+    control::{self as sdk_control, ControlOutcome},
     error::{DriverError, DriverResult},
     ingress::IngressGeneration,
     southward::types::CollectionType,
@@ -59,7 +62,10 @@ use ng_proto_iec61850::{
         model::{Shape, Step},
         named::{OwnedCatalog, OwnedDefinition},
         owner::{ReceiveOutcome, Retirement, Ticket, UnconfirmedFrame, WriteCompletion},
-        report::{activation::Activation, rcb},
+        report::{
+            activation::{Activation, Issue as ActivationIssue},
+            rcb,
+        },
     },
 };
 use serde_json::json;
@@ -69,6 +75,7 @@ use std::{
     future::{self, Future},
     mem,
     pin::Pin,
+    ptr,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -154,7 +161,7 @@ impl Session for MmsSession {
             .ok_or_else(|| error("Session init cannot be repeated"))?;
         link.establish(
             &self.handle.channel.config,
-            crate::association::Purpose::Acquisition(self.handle.channel.collection_type),
+            Purpose::Acquisition(self.handle.channel.collection_type),
             self.deadline,
             &ctx.cancel,
         )
@@ -1551,7 +1558,7 @@ impl PollWork {
             output.project(point.id, maximum, |expected| {
                 let sample = if let Some(data) = data {
                     match mapping.sample(point, data, received, generation, Arc::clone(&expected.point_key)) {
-                        Ok(sample) => {crate::observation::Signal::poll(&catalog.tap,point,&sample);sample},
+                        Ok(sample) => {Signal::poll(&catalog.tap,point,&sample);sample},
                         Err(cause) => {
                             tracing::warn!(point_id=point.id,%cause,"MMS scalar mapping rejected; preserving previous value");
                             stale(point, generation, Arc::clone(&expected.point_key))
@@ -1782,8 +1789,15 @@ impl ParameterWork {
 
     pub(crate) fn new(job: ControlJob, point: Arc<ParameterPoint>) -> Self {
         let context = job.context.clone();
-        let grant =
-            Box::pin(async move { context.before_send(ControlSendPhase::ParameterWrite).await });
+        let proof = json!({
+            "protocol":"iec61850.mms","service":"Write",
+            "domain":point.root.domain,"item":point.root.item,
+            "confirmedError":"x".repeat(sdk_control::DIAGNOSTIC_BYTES),
+        });
+        let grant = Box::pin(async move {
+            context.preflight_batch(proof).await?;
+            context.before_send(ControlSendPhase::ParameterWrite).await
+        });
         Self {
             job,
             point,
@@ -1872,9 +1886,9 @@ impl ParameterWork {
 
     pub(crate) fn fail(self, cause: DriverError) {
         if self.sent {
-            self.finish(Ok(ControlOutcome::SentWithoutConfirmation {
-                reason: format!("IEC parameter request may have reached the peer: {cause}"),
-            }));
+            self.finish(Ok(unconfirmed(format_args!(
+                "IEC parameter request may have reached the peer: {cause}"
+            ))));
         } else {
             self.finish(Err(cause));
         }
@@ -1908,7 +1922,7 @@ impl ParameterWork {
                         "service":"Write",
                         "domain":self.point.root.domain,
                         "item":self.point.root.item,
-                        "accessError":format!("{cause:?}"),
+                        "accessError":sdk_control::control_diagnostic(format!("{cause:?}")),
                     }),
                 },
                 _ => {
@@ -1921,10 +1935,10 @@ impl ParameterWork {
                 }
             },
             Pdu::ConfirmedError { error: cause, .. } => ControlOutcome::ProtocolRejected {
-                evidence: json!({"protocol":"iec61850.mms","service":"Write","confirmedError":format!("{cause:?}")}),
+                evidence: json!({"protocol":"iec61850.mms","service":"Write","confirmedError":sdk_control::control_diagnostic(format!("{cause:?}"))}),
             },
             Pdu::Reject(cause) => ControlOutcome::ProtocolRejected {
-                evidence: json!({"protocol":"iec61850.mms","service":"Write","reject":format!("{cause:?}")}),
+                evidence: json!({"protocol":"iec61850.mms","service":"Write","reject":sdk_control::control_diagnostic(format!("{cause:?}"))}),
             },
             _ => {
                 self.fail(error("IEC parameter received another MMS service outcome"));
@@ -1953,7 +1967,18 @@ pub(crate) async fn run_reporting(
 ) -> DriverResult<()> {
     let generation = epoch.generation;
     let cancel = epoch.cancel;
-    let mut early = report_owner::activate(
+    for setup in &mut verified.reports {
+        let source = handle
+            .catalog
+            .reports
+            .get(setup.source_index)
+            .filter(|source| ptr::eq(source.binding.as_ref(), setup.activation.binding()))
+            .ok_or_else(|| config_error("report activation lost its engineered binding"))?;
+        if let Some(entry) = source.begin_session(generation)? {
+            setup.activation.resume_from(entry).map_err(error)?;
+        }
+    }
+    let activation = report_owner::activate(
         link,
         writer,
         &mut verified.reports,
@@ -1962,7 +1987,19 @@ pub(crate) async fn run_reporting(
         Duration::from_millis(handle.channel.config.limits.report_activation_timeout_ms),
         cancel,
     )
-    .await?;
+    .await;
+    if activation.is_err() {
+        for setup in &verified.reports {
+            if setup.activation.failure() == Some(ActivationIssue::ResumeRejected) {
+                handle.catalog.reports[setup.source_index].record_entry(generation, None)?;
+                tracing::warn!(
+                    source_index = setup.source_index,
+                    "BRCB resume position unavailable, a fresh GI is required"
+                );
+            }
+        }
+    }
+    let mut early = activation?;
     let mut active = Vec::<ActiveSource>::new();
     active
         .try_reserve_exact(verified.reports.len())
@@ -2105,6 +2142,8 @@ async fn run_owner(
             Ok(()) => OwnerExit::Stopped,
             Err(_) if live.cancel.is_cancelled() => OwnerExit::Stopped,
             Err(cause) => {
+                // A passive observer cannot recover the missed stream from a later GI.
+                handle.catalog.tap.mark_gap();
                 tracing::warn!(%cause, "report stream ended; closing association");
                 let outcome = owner_failure(&cause);
                 if let Some(sender) = readiness.take() {

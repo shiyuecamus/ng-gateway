@@ -1,8 +1,8 @@
 mod abi;
 
 use abi::{
-    NgByteSlice, NgIdentityReceiver, NgLogSink, NgMetadataReceiver, NgPluginApiV4,
-    NgPluginDescriptor, NgPluginIdentityV4, NgPluginMetadataV4, NG_ABI_MAJOR, NG_CAPABILITY_LOG,
+    NgByteSlice, NgIdentityReceiver, NgLogSink, NgMetadataReceiver, NgPluginApiV5,
+    NgPluginDescriptor, NgPluginIdentityV5, NgPluginMetadataV5, NG_ABI_MAJOR, NG_CAPABILITY_LOG,
     NG_CAPABILITY_METADATA, NG_PLUGIN_NORTHWARD, NG_PLUGIN_SOUTHWARD, NG_STATUS_INVALID_BUFFER,
     NG_STATUS_OK,
 };
@@ -24,7 +24,7 @@ unsafe extern "C" fn identity(receiver: NgIdentityReceiver) -> u32 {
     let Some(visit) = receiver.receive else {
         return NG_STATUS_INVALID_BUFFER;
     };
-    let identity = NgPluginIdentityV4 {
+    let identity = NgPluginIdentityV5 {
         boot_contract: NgByteSlice::from_static(env!("NG_FIXTURE_CONTRACT").as_bytes()),
         sdk_version: NgByteSlice::from_static(env!("NG_FIXTURE_SDK").as_bytes()),
         build_id: option_env!("NG_FIXTURE_BUILD_ID")
@@ -42,7 +42,7 @@ unsafe extern "C" fn metadata(receiver: NgMetadataReceiver) -> u32 {
     let Some(visit) = receiver.receive else {
         return NG_STATUS_INVALID_BUFFER;
     };
-    let metadata = NgPluginMetadataV4 {
+    let metadata = NgPluginMetadataV5 {
         version: NgByteSlice::from_static(b"1.0.0"),
         component_type: NgByteSlice::from_static(b"identity-fixture"),
         name: NgByteSlice::from_static(b"metadata fixture"),
@@ -75,8 +75,8 @@ unsafe extern "C" fn poll_logs() -> u32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn ng_gateway_plugin_v4(major: u16, minimum_size: u32) -> *const NgPluginApiV4 {
-    static API: NgPluginApiV4 = NgPluginApiV4 {
+pub extern "C" fn ng_gateway_plugin_v5(major: u16, minimum_size: u32) -> *const NgPluginApiV5 {
+    static API: NgPluginApiV5 = NgPluginApiV5 {
         descriptor: NgPluginDescriptor {
             capabilities: if cfg!(fixture_logging) {
                 NG_CAPABILITY_METADATA | NG_CAPABILITY_LOG
@@ -85,7 +85,7 @@ pub extern "C" fn ng_gateway_plugin_v4(major: u16, minimum_size: u32) -> *const 
             },
             ..NgPluginDescriptor::new(KIND, FINGERPRINT)
         },
-        table_size: size_of::<NgPluginApiV4>() as u32,
+        table_size: size_of::<NgPluginApiV5>() as u32,
         reserved: 0,
         identity: Some(identity),
         metadata: Some(metadata),
@@ -127,6 +127,7 @@ pub extern "C" fn ng_gateway_plugin_v4(major: u16, minimum_size: u32) -> *const 
         commissioning_features: None,
         start_commissioning: None,
         extend_southward_reads: None,
+        validate_driver_models: None,
         poll_log_retirement: if cfg!(fixture_logging) {
             Some(poll_logs)
         } else {

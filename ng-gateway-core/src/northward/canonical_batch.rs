@@ -3,18 +3,18 @@
 //! per-sink JSON sizing.
 
 use crate::{
-    commissioning::verification::{capture::valid, output::Stamp},
+    commissioning::verification::output::Stamp,
     southward::state::snapshot::{DefaultStateVersion, SlotView},
 };
 use chrono::{DateTime, Utc};
 use ng_gateway_models::{
     key::{DeviceKey, PointKey, SnapshotScope},
-    sample::{Freshness, PointSample, SampleOrigin},
+    sample::{FeedbackBasis, Freshness, PointSample, SampleOrigin},
 };
 use ng_gateway_sdk::{
     delivery_view::{
         BorrowedAttributes, BorrowedMetadata, BorrowedTelemetry, DeliverySelection, DeliveryView,
-        SampleSliceView,
+        SampleSliceView, SampleSource,
     },
     ingress::IngressGeneration,
     northward::{
@@ -72,6 +72,24 @@ impl RevisionToken {
     }
 }
 
+/// Frozen metadata belongs to the batch, not the first point selected for a send.
+#[derive(Debug, PartialEq)]
+pub(crate) struct BatchContext {
+    pub(crate) last_loss_version: u64,
+    pub(super) channel_name: Arc<str>,
+    pub(super) device_type: Arc<str>,
+    pub(super) metadata: HashMap<String, Value>,
+}
+
+impl BatchContext {
+    fn source(&self) -> SampleSource<'_> {
+        SampleSource {
+            channel_name: &self.channel_name,
+            device_type: &self.device_type,
+        }
+    }
+}
+
 /// Shared, immutable per-point canonical entry built once per dirty point and reused
 /// by `Arc::clone` across every subscribed sink.
 #[derive(Debug)]
@@ -95,8 +113,8 @@ pub(crate) struct CanonicalPointEntry {
     /// Device summary timestamp for the batch.
     pub(crate) timestamp: DateTime<Utc>,
     /// Optional telemetry metadata shared across entries in the same batch.
-    pub(crate) metadata: Arc<HashMap<String, Value>>,
-    /// Deterministic fingerprint of `(device_name, metadata)` for O(1) group partitioning.
+    pub(crate) context: Arc<BatchContext>,
+    /// Deterministic fingerprint of `(device identity, channel name, metadata)` for O(1) group partitioning.
     pub(crate) context_fingerprint: u64,
     /// Exact empty envelope JSON overhead for this scope/device/metadata (computed once).
     pub(crate) envelope_overhead_bytes: usize,
@@ -119,7 +137,7 @@ impl CanonicalPointEntry {
             self.scope,
             self.device_name.as_ref(),
             self.timestamp,
-            &self.metadata,
+            &self.context.metadata,
             samples,
         )
     }
@@ -147,9 +165,10 @@ impl DeliverySelection for SelectedPoints {
             return DeliveryView::Telemetry(BorrowedTelemetry {
                 device_id: head.device_id,
                 device_name: &head.device_name,
+                source: Some(head.context.source()),
                 timestamp: head.timestamp,
                 values,
-                metadata: BorrowedMetadata::Map(&head.metadata),
+                metadata: BorrowedMetadata::Map(&head.context.metadata),
             });
         }
         let mut groups = [SampleSliceView::Slice(&[]); 3];
@@ -158,6 +177,7 @@ impl DeliverySelection for SelectedPoints {
         DeliveryView::Attributes(BorrowedAttributes {
             device_id: head.device_id,
             device_name: &head.device_name,
+            source: Some(head.context.source()),
             timestamp: head.timestamp,
             client_attributes,
             shared_attributes,
@@ -209,6 +229,8 @@ pub(crate) struct CanonicalSampleBatch {
     pub(crate) entries: Box<[Arc<CanonicalPointEntry>]>,
     /// Pre-computed whole-batch serialized byte estimate across all scopes.
     pub(crate) batch_encoded_bytes: usize,
+    /// Exact logical charge if the destination retains each point independently.
+    pub(super) retained_bytes: usize,
     /// Count of distinct logical envelopes (1 for telemetry-only or attributes-only, 2 for both).
     #[cfg(ng_measurement)]
     pub(crate) envelope_count: usize,
@@ -237,14 +259,20 @@ impl CanonicalSampleBatch {
             return None;
         }
 
-        let empty_metadata: Arc<HashMap<String, Value>> = Arc::default();
-        let context_fingerprint = compute_context_fingerprint(&dev.device_name, &empty_metadata);
+        let context = Arc::new(BatchContext {
+            last_loss_version: summary.last_loss_version,
+            channel_name: Arc::clone(&dev.channel_name),
+            device_type: Arc::clone(&dev.device_type),
+            metadata: HashMap::new(),
+        });
+        let context_fingerprint = compute_context_fingerprint(&dev.device_name, &context);
         let mut scope_overhead: [Option<usize>; 4] = [None; 4];
         let mut entries: Vec<Arc<CanonicalPointEntry>> = Vec::new();
         let mut current_source = CurrentSource::default();
         let mut has_telemetry = false;
         let mut has_attributes = false;
         let mut total_sample_bytes = 0usize;
+        let mut retained_bytes = 0usize;
 
         let output = version.topology.output.load();
         let mut push_view = |view: SlotView<'_>| {
@@ -270,7 +298,7 @@ impl CanonicalSampleBatch {
                         scope,
                         dev.device_name.as_ref(),
                         summary.last_update,
-                        &empty_metadata,
+                        &context.metadata,
                         Vec::new(),
                     );
                     let bytes =
@@ -282,10 +310,13 @@ impl CanonicalSampleBatch {
             let sample_bytes =
                 measure_json_bytes(&sample, MAX_CANONICAL_MEASURE_BYTES).unwrap_or(usize::MAX);
             total_sample_bytes = total_sample_bytes.saturating_add(sample_bytes);
+            retained_bytes = retained_bytes
+                .saturating_add(sample_bytes)
+                .saturating_add(overhead);
             entries.push(Arc::new(CanonicalPointEntry {
                 witness: output
                     .as_ref()
-                    .filter(|_| valid(view.slot))
+                    .filter(|_| view.slot.qualifies(FeedbackBasis::SourceGood))
                     .and_then(|route| {
                         route.sample(
                             version.topology.activation_generation,
@@ -306,7 +337,7 @@ impl CanonicalSampleBatch {
                 sample,
                 device_name: Arc::clone(&dev.device_name),
                 timestamp: summary.last_update,
-                metadata: Arc::clone(&empty_metadata),
+                context: Arc::clone(&context),
                 context_fingerprint,
                 envelope_overhead_bytes: overhead,
                 sample_bytes,
@@ -352,6 +383,7 @@ impl CanonicalSampleBatch {
             current_source,
             entries: entries.into_boxed_slice(),
             batch_encoded_bytes,
+            retained_bytes,
             #[cfg(ng_measurement)]
             envelope_count,
         }))
@@ -368,14 +400,19 @@ impl CanonicalSampleBatch {
         samples: Vec<(PointSample, u64, u64)>,
     ) -> Result<Arc<Self>, &'static str> {
         let device_name_arc: Arc<str> = Arc::from(device_name);
-        let metadata_arc = Arc::new(metadata);
-        let context_fingerprint = compute_context_fingerprint(&device_name_arc, &metadata_arc);
+        let context = Arc::new(BatchContext {
+            last_loss_version: 0,
+            channel_name: Arc::from("test-channel"),
+            device_type: Arc::from("meter"),
+            metadata,
+        });
+        let context_fingerprint = compute_context_fingerprint(&device_name_arc, &context);
         let empty_env = envelope_for_scope(
             device_id,
             scope,
             device_name,
             timestamp,
-            &metadata_arc,
+            &context.metadata,
             Vec::new(),
         );
         let overhead = measure_json_bytes(&empty_env, MAX_CANONICAL_MEASURE_BYTES)
@@ -417,7 +454,7 @@ impl CanonicalSampleBatch {
                 sample,
                 device_name: Arc::clone(&device_name_arc),
                 timestamp,
-                metadata: Arc::clone(&metadata_arc),
+                context: Arc::clone(&context),
                 context_fingerprint,
                 envelope_overhead_bytes: overhead,
                 sample_bytes,
@@ -432,6 +469,9 @@ impl CanonicalSampleBatch {
         Ok(Arc::new(Self {
             device_id,
             current_source,
+            retained_bytes: overhead
+                .saturating_mul(entries.len())
+                .saturating_add(total_sample_bytes),
             entries: entries.into_boxed_slice(),
             batch_encoded_bytes,
             #[cfg(ng_measurement)]
@@ -440,12 +480,12 @@ impl CanonicalSampleBatch {
     }
 }
 
-/// Compute a deterministic 64-bit fingerprint over `(device_name, sorted metadata)` for group keys.
-pub(crate) fn compute_context_fingerprint(
-    device_name: &str,
-    metadata: &HashMap<String, Value>,
-) -> u64 {
+/// Compute a deterministic 64-bit fingerprint over `(device identity, channel name, sorted metadata)` for group keys.
+fn compute_context_fingerprint(device_name: &str, context: &BatchContext) -> u64 {
+    let metadata = &context.metadata;
     let mut hasher = DefaultHasher::new();
+    context.channel_name.hash(&mut hasher);
+    context.device_type.hash(&mut hasher);
     device_name.hash(&mut hasher);
     metadata.len().hash(&mut hasher);
     if !metadata.is_empty() {

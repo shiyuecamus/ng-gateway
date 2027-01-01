@@ -32,6 +32,9 @@ impl ControlError {
         if matches!(self, Self::ReceivingCapacity) {
             return NGError::DataAdmission;
         }
+        if let Self::PreviouslyRefused(reason) = self {
+            return NGError::BrokerRefused(reason);
+        }
         if let Self::Authorization(error) = self {
             return NGError::Authentication(error);
         }

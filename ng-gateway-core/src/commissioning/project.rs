@@ -30,7 +30,7 @@ use std::{
     sync::Arc,
     time::Instant,
 };
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::{sync::OwnedSemaphorePermit, time};
 use uuid::Uuid;
 
 /// Borrow the point array in the original UTF-8 table. The protocol is
@@ -473,7 +473,7 @@ impl CommissioningService {
             })?
             .await??;
         let deadline = access.deadline.ok_or(EngineeringError::Deadline)?;
-        let asset = tokio::time::timeout_at(
+        let asset = time::timeout_at(
             deadline.into(),
             self.engineering.import_document(bytes, principal),
         )

@@ -1,7 +1,11 @@
 //! Point page request and response roots.
 
 use super::query::{self, PageQueryError, SortDirection};
-use ng_gateway_models::{change::NullablePatch, query::PageWindow, value::data_type::DataType};
+use ng_gateway_models::{
+    change::NullablePatch,
+    query::PageWindow,
+    value::{data_type::DataType, range::NumericBound},
+};
 use serde::{Deserialize, Serialize};
 use serde_aux::prelude::deserialize_option_number_from_string;
 use serde_json::Value;
@@ -71,9 +75,11 @@ pub struct PointDetailView {
     /// Optional physical unit.
     pub unit: Option<String>,
     /// Optional lower bound.
-    pub min_value: Option<f64>,
+    #[cfg_attr(test, schemars(with = "Option<super::schema::NumericBound>"))]
+    pub min_value: Option<NumericBound>,
     /// Optional upper bound.
-    pub max_value: Option<f64>,
+    #[cfg_attr(test, schemars(with = "Option<super::schema::NumericBound>"))]
+    pub max_value: Option<NumericBound>,
     /// Optional logical type after transformation.
     #[cfg_attr(test, schemars(with = "Option<super::schema::DataTypeCode>"))]
     pub transform_data_type: Option<DataType>,
@@ -131,9 +137,11 @@ pub struct PointCreateRequest {
     /// Physical unit.
     pub unit: Option<String>,
     /// Physical lower bound.
-    pub min_value: Option<f64>,
+    #[cfg_attr(test, schemars(with = "Option<super::schema::NumericBound>"))]
+    pub min_value: Option<NumericBound>,
     /// Physical upper bound.
-    pub max_value: Option<f64>,
+    #[cfg_attr(test, schemars(with = "Option<super::schema::NumericBound>"))]
+    pub max_value: Option<NumericBound>,
     /// Value type after transformation.
     #[cfg_attr(test, schemars(with = "Option<super::schema::DataTypeCode>"))]
     pub transform_data_type: Option<DataType>,
@@ -194,12 +202,12 @@ pub struct PointUpdateRequest {
     pub unit: NullablePatch<String>,
     /// Lower bound change. Null clears the configured lower bound.
     #[serde(default)]
-    #[cfg_attr(test, schemars(with = "Option<f64>"))]
-    pub min_value: NullablePatch<f64>,
+    #[cfg_attr(test, schemars(with = "Option<super::schema::NumericBound>"))]
+    pub min_value: NullablePatch<NumericBound>,
     /// Upper bound change. Null clears the configured upper bound.
     #[serde(default)]
-    #[cfg_attr(test, schemars(with = "Option<f64>"))]
-    pub max_value: NullablePatch<f64>,
+    #[cfg_attr(test, schemars(with = "Option<super::schema::NumericBound>"))]
+    pub max_value: NullablePatch<NumericBound>,
     /// Output data type change. Null clears the override.
     #[serde(default)]
     #[cfg_attr(test, schemars(with = "Option<super::schema::DataTypeCode>"))]
@@ -244,8 +252,8 @@ mod tests {
             data_type: DataType::Int32,
             access_mode: 2,
             unit: Some("kPa".into()),
-            min_value: Some(-1.25),
-            max_value: Some(200.5),
+            min_value: Some((-1.25_f64).try_into().expect("finite fixture bound")),
+            max_value: Some((200.5_f64).try_into().expect("finite fixture bound")),
             transform_data_type: Some(DataType::Int64),
             transform_scale: Some(0.125),
             transform_offset: None,
@@ -335,7 +343,10 @@ mod tests {
         edited["transform_scale"] = json!(0);
         let changed: PointUpdateRequest = serde_json::from_value(edited)?;
         assert_eq!(changed.unit, NullablePatch::Clear);
-        assert_eq!(changed.min_value, NullablePatch::Set(-12.5));
+        assert_eq!(
+            changed.min_value,
+            NullablePatch::Set((-12.5_f64).try_into()?)
+        );
         assert_eq!(changed.transform_data_type, NullablePatch::Clear);
         assert_eq!(changed.transform_scale, NullablePatch::Set(0.0));
         let mut invalid = request.clone();

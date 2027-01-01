@@ -11,6 +11,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::ErrorKind as StdErrorKind,
     path::{Component, Path},
     time::Duration,
 };
@@ -117,7 +118,7 @@ fn inventory(
         if deleted.contains(name) {
             ensure!(
                 path.symlink_metadata()
-                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+                    .is_err_and(|error| error.kind() == StdErrorKind::NotFound),
                 "Deleted source input was replaced: {name}"
             );
             entries.insert(name.to_owned(), json!({"deleted":true}));

@@ -1,6 +1,10 @@
 //! Namespace declarations retain original concrete values without granting runtime identity.
 
 use coverage::{Limits as CoverageLimits, Position, Selection as CoverageSelection};
+use ng_gateway_xsd::{
+    dialect::Dialect,
+    engine::{Assessment, Schema},
+};
 use ng_proto_iec61850::{
     engineering::{
         namespace::{coverage, Limits, Origin, Resolution, Selection},
@@ -11,7 +15,7 @@ use ng_proto_iec61850::{
     mms::codec::{TypeComponent, TypeSpecification},
     scl::{Document, Limits as SclLimits},
 };
-use std::{borrow::Cow, env, error::Error, fs, process::Command, ptr, str as std_str};
+use std::{borrow::Cow, error::Error, ptr, str as std_str};
 
 /// Actual SCL syntax provides complete template and concrete instance declarations.
 fn source(override_value: &str, metadata: &str) -> Result<String, Box<dyn Error>> {
@@ -24,28 +28,13 @@ fn source(override_value: &str, metadata: &str) -> Result<String, Box<dyn Error>
     Ok(source)
 }
 
-/// When the existing qualification gate selects xmllint, validate the complete pinned include graph.
+/// Assess every namespace fixture against its embedded profile before compilation.
 fn compile_fixture(xml: &str, limits: SclLimits) -> Result<Model, Box<dyn Error>> {
     let document = Document::parse(xml.as_bytes(), limits)?;
-    if let Some(validator) = env::var_os("NG_IEC61850_SCL_XSD_VALIDATOR") {
-        let temporary = tempfile::tempdir()?;
-        for file in document.profile().schema().files {
-            fs::write(temporary.path().join(file.name), file.bytes)?;
-        }
-        let source = temporary.path().join("namespace.scd");
-        fs::write(&source, xml)?;
-        let output = Command::new(validator)
-            .args(["--nonet", "--noout", "--schema"])
-            .arg(temporary.path().join("SCL.xsd"))
-            .arg(&source)
-            .output()?;
-        if !output.status.success() {
-            return Err(format!(
-                "namespace fixture violates its pinned SCL schema: {}",
-                String::from_utf8_lossy(&output.stderr)
-            )
-            .into());
-        }
+    let schema = Schema::try_from(Dialect::Scl(document.profile()))?;
+    let verdict = schema.assess(xml.as_bytes(), limits.max_input_bytes);
+    if verdict != Assessment::Valid {
+        return Err(format!("namespace fixture failed its pinned schema: {verdict:?}").into());
     }
     Ok(document.compile()?)
 }

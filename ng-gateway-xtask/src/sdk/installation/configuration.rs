@@ -2,7 +2,10 @@
 //! The public HTTP flow is observed at proposal, confirmation and durable readback.
 
 use super::api::{one, Api};
-use crate::verify::{evidence::valid_hash, system::Revision};
+use crate::verify::{
+    evidence::{decode, valid_hash},
+    system::Revision,
+};
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -78,12 +81,31 @@ impl Api<'_> {
         })
     }
 
-    pub(super) fn reject_point(&self, channel: i64, invalid: Value) -> AnyhowResult<()> {
+    pub(super) fn reject_point(
+        &self,
+        channel: i64,
+        invalid: Value,
+        expected: u16,
+    ) -> AnyhowResult<()> {
         let form = self.open_form(Setup::Point(channel))?;
-        let (status, _) = self.http(form.method, &format!("/api{}", form.path), invalid)?;
+        let (status, bytes) = self.http(form.method, &format!("/api{}", form.path), invalid)?;
         ensure!(
-            status == 400 && self.get("/point/list")? == json!([]),
-            "Malformed point was accepted"
+            status == expected,
+            "Expected point rejection {expected}, received HTTP {status}"
+        );
+        if status == 422 {
+            let rejected: Value = decode(bytes.as_slice())?;
+            ensure!(
+                rejected["message"].as_str().is_some_and(|message| {
+                    message.contains("invalid logical point range: invalid numeric bound")
+                }),
+                "Point rejection did not identify the invalid logical range"
+            );
+        }
+        ensure!(
+            self.get("/point/list")? == json!([])
+                && self.open_form(Setup::Point(channel))?.channel == form.channel,
+            "Rejected point changed the installed points or channel revision"
         );
         Ok(())
     }

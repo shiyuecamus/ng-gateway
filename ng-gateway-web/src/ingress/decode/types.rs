@@ -11,7 +11,8 @@ use mms::{
 use ng_gateway_models::{
     change::{NullablePatch, Patch},
     control::{binding::PhysicalAuthorityId, method::ActionTarget},
-    value::data_type::DataType,
+    identity::{ConfigurationRevision, IntentFingerprint},
+    value::{data_type::DataType, range::NumericBound},
 };
 use ng_gateway_sdk::{
     engineering::{
@@ -73,7 +74,7 @@ use ng_gateway_domain::{
         app::{ChangeAppStatus, NewApp, UpdateApp},
         branding::UpdateBrandingTitle,
         channel::ChangeChannelStatus,
-        configuration::{ActivateRequest, ConfigurationRevision},
+        configuration::{ActivateRequest, ActivationRecovery},
         control_request::{CreateControlAuthority, ProposeControlRoute, VerifyControlAuthority},
         device::ChangeDeviceStatus,
         engineering::{
@@ -156,6 +157,9 @@ impl Fixed for char {}
 impl Fixed for f32 {}
 
 impl Fixed for f64 {}
+impl Fixed for IntentFingerprint {}
+
+impl Fixed for NumericBound {}
 
 impl Fixed for i128 {}
 
@@ -643,6 +647,7 @@ decode_json_object!(BatchDeleteRequest, true, {
 
 decode_json_object!(ActivateRequest, true, {
     F0 / expected_revision: ConfigurationRevision => "expectedRevision", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
+    F1 / recovery: ActivationRecovery => "recovery", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
 });
 
 impl Decode for ConfigurationRevision {
@@ -657,9 +662,18 @@ impl Decode for ConfigurationRevision {
     }
 }
 
+impl Decode for ActivationRecovery {
+    fn decode<'de, D: Deserializer<'de>>(_: &mut Scope, deserializer: D) -> Result<Self, D::Error> {
+        Self::deserialize(deserializer)
+    }
+    fn copy_value(&self, _: &mut Scope) -> Result<Self, Failure> {
+        Ok(*self)
+    }
+}
+
 decode_json_object!(ControlCancelRequest, true, {
     F0 / idempotency_key: String => "idempotency_key", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
-    F1 / expected_fingerprint: String => "expected_fingerprint", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
+    F1 / expected_fingerprint: IntentFingerprint => "expected_fingerprint", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
     F2 / reason: String => "reason", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
 });
 
@@ -677,7 +691,7 @@ decode_json_object!(ProposeControlRoute, true, {
 });
 
 decode_json_object!(ControlReconcileRequest, true, {
-    F0 / expected_fingerprint: String => "expected_fingerprint", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
+    F0 / expected_fingerprint: IntentFingerprint => "expected_fingerprint", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
     F1 / reason: String => "reason", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
     F2 / evidence: Value => "evidence", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
 });
@@ -1532,8 +1546,8 @@ decode_json_object!(PointCreateRequest, true, {
     F4 / data_type: DataType => "data_type", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
     F5 / access_mode: i16 => "access_mode", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
     F6 / unit: Option<String> => "unit", plain, Default::default(), { return Err(DeserializeError::custom("missing JSON field")); };
-    F7 / min_value: Option<f64> => "min_value", plain, Default::default(), { return Err(DeserializeError::custom("missing JSON field")); };
-    F8 / max_value: Option<f64> => "max_value", plain, Default::default(), { return Err(DeserializeError::custom("missing JSON field")); };
+    F7 / min_value: Option<NumericBound> => "min_value", plain, Default::default(), { return Err(DeserializeError::custom("missing JSON field")); };
+    F8 / max_value: Option<NumericBound> => "max_value", plain, Default::default(), { return Err(DeserializeError::custom("missing JSON field")); };
     F9 / transform_data_type: Option<DataType> => "transform_data_type", plain, Default::default(), { return Err(DeserializeError::custom("missing JSON field")); };
     F10 / transform_scale: Option<f64> => "transform_scale", plain, Default::default(), { return Err(DeserializeError::custom("missing JSON field")); };
     F11 / transform_offset: Option<f64> => "transform_offset", plain, Default::default(), { return Err(DeserializeError::custom("missing JSON field")); };
@@ -1550,8 +1564,8 @@ decode_json_object!(PointUpdateRequest, true, {
     F5 / data_type: DataType => "data_type", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
     F6 / access_mode: i16 => "access_mode", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
     F7 / unit: NullablePatch<String> => "unit", plain, Default::default(), { return Err(DeserializeError::custom("missing JSON field")); };
-    F8 / min_value: NullablePatch<f64> => "min_value", plain, Default::default(), { return Err(DeserializeError::custom("missing JSON field")); };
-    F9 / max_value: NullablePatch<f64> => "max_value", plain, Default::default(), { return Err(DeserializeError::custom("missing JSON field")); };
+    F8 / min_value: NullablePatch<NumericBound> => "min_value", plain, Default::default(), { return Err(DeserializeError::custom("missing JSON field")); };
+    F9 / max_value: NullablePatch<NumericBound> => "max_value", plain, Default::default(), { return Err(DeserializeError::custom("missing JSON field")); };
     F10 / transform_data_type: NullablePatch<DataType> => "transform_data_type", plain, Default::default(), { return Err(DeserializeError::custom("missing JSON field")); };
     F11 / transform_scale: NullablePatch<f64> => "transform_scale", plain, Default::default(), { return Err(DeserializeError::custom("missing JSON field")); };
     F12 / transform_offset: NullablePatch<f64> => "transform_offset", plain, Default::default(), { return Err(DeserializeError::custom("missing JSON field")); };
@@ -1636,8 +1650,8 @@ decode_json_object!(ActionParameter, true, {
     F2 / data_type: DataType => "data_type", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
     F3 / required: bool => "required", plain, { return Err(DeserializeError::custom("missing JSON field")); }, { return Err(DeserializeError::custom("missing JSON field")); };
     F4 / default_value: Option<Value> => "default_value", plain, Default::default(), { return Err(DeserializeError::custom("missing JSON field")); };
-    F5 / max_value: Option<f64> => "max_value", plain, Default::default(), { return Err(DeserializeError::custom("missing JSON field")); };
-    F6 / min_value: Option<f64> => "min_value", plain, Default::default(), { return Err(DeserializeError::custom("missing JSON field")); };
+    F5 / max_value: Option<NumericBound> => "max_value", plain, Default::default(), { return Err(DeserializeError::custom("missing JSON field")); };
+    F6 / min_value: Option<NumericBound> => "min_value", plain, Default::default(), { return Err(DeserializeError::custom("missing JSON field")); };
     F7 / transform_data_type: Option<DataType> => "transform_data_type", plain, Default::default(), { return Err(DeserializeError::custom("missing JSON field")); };
     F8 / transform_scale: Option<f64> => "transform_scale", plain, Default::default(), { return Err(DeserializeError::custom("missing JSON field")); };
     F9 / transform_offset: Option<f64> => "transform_offset", plain, Default::default(), { return Err(DeserializeError::custom("missing JSON field")); };

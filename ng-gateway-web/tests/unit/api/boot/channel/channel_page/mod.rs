@@ -4,6 +4,7 @@
 //! boolean is a projection input, not proof of real route authorization;
 //! `activation_allowed` and production Gateway authorization remain separate.
 
+use ng_gateway_models::identity::ConfigurationRevision;
 use sqlx::Error as SqlxError;
 use test::TestRequest;
 #[path = "../owned_system.rs"]
@@ -31,6 +32,7 @@ use ng_gateway_domain::{
     domain::{
         channel::ChannelPageQuery,
         common::{SortOrder, SortParams},
+        configuration::ConfigurationState,
     },
     error::storage::StorageError,
     ports::channel_read::ChannelRead,
@@ -77,6 +79,15 @@ impl RuntimeState {
 }
 
 impl SouthwardManager for RuntimeState {
+    fn activation_state(
+        &self,
+        _: i32,
+        _: ConfigurationRevision,
+        stored: ConfigurationState,
+    ) -> ConfigurationState {
+        stored
+    }
+
     fn get_channel_connection_state(&self, channel_id: i32) -> Option<Arc<ConnectionState>> {
         (channel_id == self.channel_id).then(|| Arc::clone(&self.state))
     }

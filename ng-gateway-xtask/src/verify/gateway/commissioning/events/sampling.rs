@@ -105,13 +105,14 @@ impl Schedule {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::array;
 
     // Station 1 has one actual update. It uses the second slot, 65 ms.
     const SOURCE: &str = "SLOT 165000000 165812000\nSAMPLED a 365112000 465123000 1000004 0\n";
 
     #[test]
     fn registration_and_sampling_must_belong_to_the_same_wave() -> AnyhowResult<()> {
-        let waves = std::array::from_fn(|i| Issue {
+        let waves = array::from_fn(|i| Issue {
             requested: 200_000_000 + 100_000_000 * i as u64,
             begin: 200_000_000 + 100_000_000 * i as u64,
             applied: 201_000_000 + 100_000_000 * i as u64,

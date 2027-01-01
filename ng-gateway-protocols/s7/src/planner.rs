@@ -14,8 +14,10 @@ use std::{mem::size_of, ops::Range};
 pub struct PlannerConfig {
     /// Full negotiated application PDU size, including the S7 header.
     pub s7_pdu_len: u16,
-    /// Maximum original variables per operation.
-    pub maximum_items: usize,
+    /// Logical inputs before deduplication. This covers the complete caller projection.
+    pub maximum_logical_items: usize,
+    /// Distinct read observations per group, or write commands per operation.
+    pub maximum_group_items: usize,
     /// Maximum native output memory bytes per operation.
     pub maximum_result_bytes: usize,
     /// Maximum planned frames and their merge metadata.
@@ -32,7 +34,8 @@ impl PlannerConfig {
     /// Validate all resource limits before allocating an operation plan.
     pub fn validate(self) -> Result<(), Error> {
         if self.s7_pdu_len < 28
-            || self.maximum_items == 0
+            || self.maximum_group_items == 0
+            || self.maximum_logical_items == 0
             || self.maximum_result_bytes == 0
             || self.maximum_batches == 0
             || self.max_items_per_request == Some(0)
@@ -45,10 +48,10 @@ impl PlannerConfig {
     /// Admit complete source memory footprints before ordering or grouping them.
     fn admit(self, variables: &[Variable]) -> Result<(), Error> {
         self.validate()?;
-        if variables.len() > self.maximum_items {
+        if variables.len() > self.maximum_logical_items {
             return Err(Error::Capacity {
                 resource: "operation variables",
-                limit: self.maximum_items,
+                limit: self.maximum_logical_items,
             });
         }
         let mut bytes = 0usize;
@@ -82,6 +85,8 @@ pub enum ReadBatch {
 pub enum ReadStatus {
     /// The exact peer per-item status, including unknown codes.
     Peer(ReturnCode),
+    /// Every fragment succeeded, but separate reads cannot prove a coherent string.
+    Segmented,
     /// The original application header rejected this entire batch.
     HeaderRejected(u16),
     /// The corresponding request did not obtain a complete response.
@@ -119,6 +124,7 @@ struct Fragment {
 
 /// A coalesced native range and its original subranges.
 struct Group {
+    starts_window: bool,
     variable: Variable,
     pieces: Vec<(usize, Range<usize>)>,
 }
@@ -167,64 +173,23 @@ pub struct ReadPlan {
     inputs: Vec<usize>,
 }
 
-impl ReadPlan {
-    /// Bound simultaneous planning allocations before entering the allocator. Each observation
-    /// intersects at most two partial response slices plus its complete interior slices.
-    /// Four slots per emitted item cover Vec's small-buffer growth and reallocating pushes.
-    pub fn working_heap_bound(
-        config: &PlannerConfig,
-        variables: &[Variable],
-    ) -> Result<usize, Error> {
-        config.admit(variables)?;
-        let n = variables.len();
-        let slice = ((usize::from(config.s7_pdu_len) - 18) & !1).min(8190);
-        let source_bytes = variables.iter().map(|v| v.byte_len()).sum::<usize>();
-        let planned = source_bytes
-            .saturating_add(n.saturating_mul(config.gap_bytes.unwrap_or(0)))
-            .min(config.maximum_result_bytes);
-        let chunks = n.saturating_add(planned / slice);
-        let fragments = n.saturating_mul(2).saturating_add(source_bytes / slice);
-        let work = n
-            .saturating_mul(
-                size_of::<(usize, Variable)>()
-                    + size_of::<Group>()
-                    + size_of::<Variable>()
-                    + size_of::<usize>()
-                    + size_of::<Vec<Fragment>>()
-                    + 6 * size_of::<(usize, Range<usize>)>(),
-            )
-            .saturating_add(
-                chunks.saturating_mul(6 * (size_of::<Variable>() + size_of::<(usize, usize)>())),
-            )
-            .saturating_add(
-                chunks
-                    .min(config.maximum_batches)
-                    .saturating_mul(6 * size_of::<Vec<Variable>>()),
-            )
-            .saturating_add(fragments.saturating_mul(6 * size_of::<Fragment>()));
-        Ok(work)
+/// A validated read set ordered by physical address. The adapter can
+/// reserve the logical projection before sorting and the physical storage
+/// after aliases are known, without sorting a second time.
+pub struct ReadOrder {
+    config: PlannerConfig,
+    ordered: Vec<(usize, Variable)>,
+    unique: usize,
+    source_bytes: usize,
+}
+
+impl ReadOrder {
+    /// Every input owns a sort entry and a destination, including aliases.
+    pub fn projection_bytes(count: usize) -> Option<usize> {
+        count.checked_mul(size_of::<(usize, Variable)>() + size_of::<usize>())
     }
 
-    /// All retained Vec backing, including per-observation fragment lists and alias indices.
-    pub fn retained_heap_bytes(&self) -> usize {
-        self.batches.capacity() * size_of::<Vec<Variable>>()
-            + self
-                .batches
-                .iter()
-                .map(|v| v.capacity() * size_of::<Variable>())
-                .sum::<usize>()
-            + self.observations.capacity() * size_of::<Variable>()
-            + self.fragments.capacity() * size_of::<Vec<Fragment>>()
-            + self
-                .fragments
-                .iter()
-                .map(|v| v.capacity() * size_of::<Fragment>())
-                .sum::<usize>()
-            + self.inputs.capacity() * size_of::<usize>()
-    }
-
-    /// Group only compatible native ranges, split in native address units and
-    /// preserve a complete projection back to every caller's original position.
+    /// Qualify the entire logical request before collapsing any memory reads.
     pub fn new(config: &PlannerConfig, variables: &[Variable]) -> Result<Self, Error> {
         config.admit(variables)?;
         let mut ordered: Vec<_> = variables.iter().copied().enumerate().collect();
@@ -236,8 +201,66 @@ impl ReadPlan {
                 variable.count,
             )
         });
-        let mut groups: Vec<Group> = Vec::with_capacity(ordered.len());
-        let mut observations = Vec::with_capacity(ordered.len());
+        let mut unique = 0;
+        let mut source_bytes = 0;
+        for run in ordered.chunk_by(|a, b| a.1 == b.1) {
+            unique += 1;
+            // Logical byte admission above also bounds the sum of unique widths.
+            source_bytes += run[0].1.byte_len();
+        }
+        Ok(Self {
+            config: *config,
+            ordered,
+            unique,
+            source_bytes,
+        })
+    }
+
+    /// Additional peak for groups, batches and merge metadata. Only distinct
+    /// observations own fragments. Keep the existing backing growth bounds.
+    pub fn physical_bytes(&self) -> usize {
+        let config = self.config;
+        let n = self.unique;
+        let source_bytes = self.source_bytes;
+        // Rounding the payload down to a whole number of fixed-width
+        // scalars always leaves at least half the usable octets.
+        let slice = ((usize::from(config.s7_pdu_len) - 18) & !1).min(8190) / 2;
+        let planned = source_bytes
+            .saturating_add(n.saturating_mul(config.gap_bytes.unwrap_or(0)))
+            .min(config.maximum_result_bytes);
+        let chunks = n.saturating_add(planned / slice);
+        let fragments = n.saturating_mul(2).saturating_add(source_bytes / slice);
+        n.saturating_mul(
+            3 * size_of::<Group>()
+                + size_of::<Variable>()
+                + size_of::<Vec<Fragment>>()
+                + 6 * size_of::<(usize, Range<usize>)>(),
+        )
+        .saturating_add(
+            chunks.saturating_mul(6 * (size_of::<Variable>() + size_of::<(usize, usize)>())),
+        )
+        .saturating_add(
+            chunks
+                .min(config.maximum_batches)
+                .saturating_mul(6 * size_of::<Vec<Variable>>()),
+        )
+        .saturating_add(fragments.saturating_mul(6 * size_of::<Fragment>()))
+    }
+}
+
+impl TryFrom<ReadOrder> for ReadPlan {
+    type Error = Error;
+
+    /// Coalesce only compatible ranges. A window counts physical observations.
+    fn try_from(order: ReadOrder) -> Result<Self, Error> {
+        let ReadOrder {
+            config,
+            ordered,
+            unique,
+            ..
+        } = order;
+        let mut groups: Vec<Group> = Vec::with_capacity(unique.min(config.maximum_group_items));
+        let mut observations = Vec::with_capacity(unique);
         let mut inputs = vec![0; ordered.len()];
         for (input, variable) in ordered {
             if observations.last() == Some(&variable) {
@@ -253,8 +276,12 @@ impl ReadPlan {
             } else {
                 element_bytes
             };
+            // Start a new native window only after projecting all aliases.
+            // Even an adjacent address cannot straddle the per-window bound.
+            let starts_window = index.is_multiple_of(config.maximum_group_items);
             let group = groups.last_mut().filter(|group| {
-                if key(group.variable) != key(variable)
+                if starts_window
+                    || key(group.variable) != key(variable)
                     || matches!(
                         variable.transport_size,
                         ScalarType::Bit | ScalarType::String | ScalarType::WString
@@ -280,13 +307,14 @@ impl ReadPlan {
                 group.variable.count = group.variable.count.max(end);
             } else {
                 groups.push(Group {
+                    starts_window,
                     variable,
                     pieces: vec![(index, 0..variable.byte_len())],
                 });
             }
         }
         let fragments = vec![Vec::new(); observations.len()];
-        let mut plan = Self {
+        let mut plan = ReadPlan {
             batches: Vec::new(),
             observations,
             fragments,
@@ -300,20 +328,24 @@ impl ReadPlan {
         for group in groups {
             let indexed = matches!(group.variable.area, Area::T | Area::C);
             let bit = group.variable.transport_size == ScalarType::Bit;
-            // Memory-format size and wire transfer units are distinct. A DTL,
-            // STRING or WSTRING can span multiple bounded BYTE requests.
-            let element_bytes = if indexed { 2 } else { 1 };
-            let total_elements = group.variable.byte_len() / element_bytes;
-            let maximum_elements = (((cap - 18) & !1) / element_bytes)
-                .min(8191 / element_bytes)
-                .min(usize::from(u16::MAX));
+            // The wire reads BYTEs, but grouping admits only identical native
+            // types at integral strides. Cut from the group's origin in those
+            // strides, not at an arbitrary even boundary in a changing PLC.
+            let unit = if indexed { 2 } else { 1 };
+            let total_elements = group.variable.byte_len() / unit;
+            let stride = match group.variable.transport_size {
+                ScalarType::String | ScalarType::WString => 1,
+                native => native.element_bytes(),
+            };
+            let usable = ((cap - 18) & !1).min(8191);
+            let slice_bytes = usable - usable % stride;
+            let maximum_elements = slice_bytes / unit;
             if maximum_elements == 0 {
                 return Err(Error::Capacity {
                     resource: "read scalar",
                     limit: cap,
                 });
             }
-            let slice_bytes = maximum_elements * element_bytes;
             locations.clear();
             let mut start_element = 0usize;
             while start_element < total_elements {
@@ -345,6 +377,7 @@ impl ReadPlan {
                 let maximum_items = config.max_items_per_request.unwrap_or(255).min(255);
                 let needed = 4 + bytes + bytes % 2;
                 let new_batch = plan.batches.is_empty()
+                    || (group.starts_window && start_element == 0)
                     || wire_count >= maximum_items
                     || 12 + (wire_count + 1) * 12 > cap
                     || response_bytes
@@ -387,6 +420,31 @@ impl ReadPlan {
             }
         }
         Ok(plan)
+    }
+}
+
+impl ReadPlan {
+    /// Validate, order and plan one caller-owned request.
+    pub fn new(config: &PlannerConfig, variables: &[Variable]) -> Result<Self, Error> {
+        ReadOrder::new(config, variables)?.try_into()
+    }
+
+    /// All retained Vec backing, including per-observation fragment lists and alias indices.
+    pub fn retained_heap_bytes(&self) -> usize {
+        self.batches.capacity() * size_of::<Vec<Variable>>()
+            + self
+                .batches
+                .iter()
+                .map(|v| v.capacity() * size_of::<Variable>())
+                .sum::<usize>()
+            + self.observations.capacity() * size_of::<Variable>()
+            + self.fragments.capacity() * size_of::<Vec<Fragment>>()
+            + self
+                .fragments
+                .iter()
+                .map(|v| v.capacity() * size_of::<Fragment>())
+                .sum::<usize>()
+            + self.inputs.capacity() * size_of::<usize>()
     }
 
     /// Return raw memory with all aliases borrowing the same qualified bytes.
@@ -477,6 +535,16 @@ impl ReadPlan {
                     }
                     if value.is_none() {
                         status = ReadStatus::Invalid;
+                    } else if fragments.len() > 1 {
+                        if matches!(
+                            variable.transport_size,
+                            ScalarType::String | ScalarType::WString
+                        ) {
+                            status = ReadStatus::Segmented;
+                        } else {
+                            status = ReadStatus::Invalid;
+                            value = None;
+                        }
                     }
                 }
                 project(ReadItemTyped { status, value }, ReadSources(fragments))
@@ -508,10 +576,10 @@ pub struct WritePlan {
 impl WritePlan {
     /// Validate every item and reject an oversized single command before dispatch.
     pub fn new(config: &PlannerConfig, items: &[(Variable, Bytes)]) -> Result<Self, Error> {
-        if items.len() > config.maximum_items {
+        if items.len() > config.maximum_group_items {
             return Err(Error::Capacity {
                 resource: "write variables",
-                limit: config.maximum_items,
+                limit: config.maximum_group_items,
             });
         }
         let variables: Vec<_> = items.iter().map(|(variable, _)| *variable).collect();

@@ -16,7 +16,7 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 
 use ng_gateway_error::capability::CapabilityError;
-use ng_gateway_models::control::write::WriteValueError;
+use ng_gateway_models::{commissioning::Problem, control::write::WriteValueError};
 
 pub type DriverResult<T> = Result<T, DriverError>;
 pub type NorthwardResult<T> = Result<T, NorthwardError>;
@@ -66,7 +66,7 @@ pub enum DriverError {
     ValidationError(String),
     /// Bounded operator-safe classification for one temporary protocol operation.
     #[error("Commissioning failed ({0})")]
-    Commissioning(ng_gateway_models::commissioning::Problem),
+    Commissioning(Problem),
     /// A control value could not be encoded for the device.
     #[error(transparent)]
     WriteValue(#[from] WriteValueError),
@@ -126,6 +126,12 @@ impl DriverError {
 /// Northward communication specific errors
 #[derive(Error, Debug)]
 pub enum NorthwardError {
+    /// The original native operation was cancelled while still queued.
+    #[error("delivery cancelled before plugin admission")]
+    DeliveryCancelled,
+    /// The plugin started work but no authoritative admission result survived.
+    #[error("delivery admission outcome unknown")]
+    DeliveryOutcomeUnknown,
     /// The complete encoded delivery exceeded its limit before any external effect or queue submission.
     #[error("unsubmitted delivery exceeds its encoded byte limit")]
     UnsentPayloadTooLarge,
@@ -226,10 +232,6 @@ pub enum NorthwardError {
     /// Internal queue is full; backpressure signaled to upstream
     #[error("Northward manager queue is full (capacity reached)")]
     QueueFull,
-
-    /// The original queue accepted the event, but its durable registration receipt is unavailable.
-    #[error("Host control registration receipt was not confirmed")]
-    ControlReceiptMissing,
 
     /// Dynamic loading error
     #[error("Load error: {0}")]

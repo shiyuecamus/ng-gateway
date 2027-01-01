@@ -10,6 +10,7 @@ use crate::{
 };
 use ::chrono::Utc;
 use ::tokio_util::sync::CancellationToken as SyncCancellationToken;
+use ng_gateway_models::broker::{BrokerPosition, IngressReceipt};
 use ng_gateway_northward_codec::payload::{
     compiled::{CompiledUplinkPlan, UplinkRouteSpec, UplinkRoutesSpec},
     UplinkEventKind, UplinkPayloadConfig,
@@ -18,12 +19,12 @@ use ng_gateway_runtime::allocation::Shared;
 use ng_gateway_sdk::{
     admission::ByteBudget as SdkBudget,
     cancellation::Cancellation,
-    delivery::{DeliveryFencing, DeliveryRequest, DeliveryTicket},
+    delivery::{DeliveryConfirmation, DeliveryFencing, DeliveryRequest, DeliveryTicket},
     error::NorthwardError,
     installation::InstallationRoot,
     northward::{
         envelope::northward::{NorthwardEnvelopePayloadRef, NorthwardEnvelopeRef},
-        model::{DeviceConnectedData, ServerRpcResponse},
+        model::{Command, DeviceConnectedData, ServerRpcResponse},
         supervised::NorthwardHandle,
         types::TargetType,
         NorthwardData, NorthwardEvent, NorthwardInitContext,
@@ -36,8 +37,11 @@ use ng_gateway_sdk::{
         state::{FailureKind, FailurePhase, Phase},
     },
 };
-use proto::MessageMetadata;
-use pulsar::{error::ProducerError, Error as PulsarError, Payload};
+use pulsar::{
+    error::ProducerError,
+    proto::{MessageMetadata, SingleMessageMetadata},
+    Error as PulsarError, Payload,
+};
 use std::{
     env as std_env,
     io::{Error as IoError, ErrorKind as StdErrorKind},
@@ -332,6 +336,90 @@ async fn cancelled_stop_observer_retains_pending_close_and_deadline_failure() ->
                 .close_requests,
             before
         );
+        TestResult::Ok(())
+    })
+    .await;
+    cancel.cancel();
+    peer.await??;
+    result??;
+    Ok(())
+}
+
+/// A local deadline may pass after a broker has accepted the physical SEND.
+/// Exercise the real publisher and tracked native task, including shutdown.
+#[tokio::test]
+async fn accepted_send_outlives_deadline_and_shutdown_until_receipt() -> TestResult {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = format!("pulsar://{}", listener.local_addr()?);
+    let arrived = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let state = Arc::new(Mutex::new(PeerState {
+        hold_command: Some((Type::Send, Arc::clone(&arrived), Arc::clone(&release))),
+        ..Default::default()
+    }));
+    let cancel = CancellationToken::new();
+    let peer = spawn_pending_data_peer(
+        listener,
+        address.clone(),
+        Arc::clone(&state),
+        cancel.clone(),
+    );
+    let result = time::timeout(Duration::from_secs(15), async {
+        let original = SdkBudget::try_new(4 * 1024 * 1024)?;
+        let baseline = original.used_bytes();
+        let connector = connector(address, &original)?;
+        let (supervisor, mut states) =
+            SupervisorLoop::new_noop(connector.clone(), SupervisorParams::default(), None);
+        let supervisor = Arc::new(supervisor);
+        let stop = Arc::clone(&supervisor).start();
+        let handle = loop {
+            if let Some(h) = supervisor.load_handle() {
+                break h;
+            }
+            states.changed().await?;
+        };
+        let deadline = Instant::now() + Duration::from_millis(450);
+        let ticket = handle
+            .submit_delivery(DeliveryRequest {
+                delivery_id: Default::default(),
+                data: Arc::new(NorthwardData::DeviceConnected(DeviceConnectedData {
+                    device_id: 1,
+                    device_name: "device".into(),
+                    device_type: "fixture".into(),
+                }))
+                .into(),
+                deadline,
+                max_payload_bytes: 16384,
+                fencing: DeliveryFencing::initial(0),
+            })
+            .await?;
+        arrived.notified().await;
+        assert!(Instant::now() < deadline);
+        time::sleep_until(deadline.into()).await;
+        let mut waiting = Box::pin(ticket.wait());
+        assert!(time::timeout(Duration::from_millis(50), &mut waiting)
+            .await
+            .is_err());
+        let mut retiring = Box::pin(stop.stop());
+        assert!(time::timeout(Duration::from_millis(50), &mut retiring)
+            .await
+            .is_err());
+        release.notify_one();
+        let receipt = waiting.await?;
+        assert_eq!(
+            receipt.confirmation,
+            DeliveryConfirmation::BrokerAcknowledged
+        );
+        retiring.await?;
+        connector.shutdown().await?;
+        drop(handle);
+        drop(stop);
+        drop(supervisor);
+        drop(connector);
+        assert_eq!(original.used_bytes(), baseline);
+        let trace = state.lock().map_err(|_| "peer poisoned")?;
+        assert_eq!(trace.original_sends.len(), 1);
+        assert_eq!(trace.close_requests, 1);
         TestResult::Ok(())
     })
     .await;
@@ -764,7 +852,7 @@ async fn verify_frozen_downlink(partitions: Option<u32>, expected_topics: &[&str
             states.changed().await?;
         }
         let received = time::timeout(Duration::from_secs(1), events.recv()).await;
-        let delivered = matches!(received.map(|event| event.map(|ingress| ingress.into_parts().0)), Ok(Some(NorthwardEvent::RpcResponseReceived(ref value))) if value.request_id=="partition-proof");
+        let delivered = matches!(received.map(|event| event.and_then(|ingress| ingress.into_parts().0.event.ok())), Ok(Some(NorthwardEvent::RpcResponseReceived(ref value))) if value.request_id=="partition-proof");
         let acked = if delivered {
             time::timeout(Duration::from_secs(1), async {
                 loop {
@@ -975,5 +1063,129 @@ async fn stopping_sdk_init_joins_original_subscription_rollback() -> TestResult 
     peer.await??;
     let (published, failed, retained, original_close, restored) = result??;
     assert!(!published && failed && retained && original_close && restored);
+    Ok(())
+}
+
+/// Two independent control deliveries share one physical ledger entry.
+/// Never release that entry until both durable receipts have arrived.
+#[tokio::test]
+async fn batched_control_refuses_early_ack_and_replays_the_entire_unconfirmed_entry() -> TestResult
+{
+    let mut data = Vec::new();
+    for index in 0..2 {
+        let key = format!("batch-{index}");
+        let event = NorthwardEvent::CommandReceived(Command::new(
+            key.clone(),
+            Some(key.parse()?),
+            "switch".into(),
+            TargetType::SubDevice,
+            7,
+            "device".into(),
+            serde_json::json!({"switch":true}),
+        ));
+        let encoded = serde_json::to_vec(&NorthwardEnvelopeRef::boot(
+            NorthwardEnvelopePayloadRef::Event(&event),
+        ))?;
+        let member = SingleMessageMetadata {
+            payload_size: i32::try_from(encoded.len())?,
+            ..Default::default()
+        };
+        data.extend_from_slice(&u32::try_from(member.encoded_len())?.to_be_bytes());
+        member.encode(&mut data)?;
+        data.extend_from_slice(&encoded);
+    }
+    let make = || Payload {
+        metadata: MessageMetadata {
+            producer_name: "independent".into(),
+            sequence_id: 1,
+            publish_time: 0,
+            num_messages_in_batch: Some(2),
+            ..Default::default()
+        },
+        data: data.clone(),
+        data_owner: None,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = format!("pulsar://{}", listener.local_addr()?);
+    let state = Arc::new(Mutex::new(PeerState {
+        consumer_payloads: vec![make()],
+        repeat_entry: Some(make()),
+        ..Default::default()
+    }));
+    let cancel = CancellationToken::new();
+    let peer = spawn_pending_data_peer(
+        listener,
+        address.clone(),
+        Arc::clone(&state),
+        cancel.clone(),
+    );
+    let result=time::timeout(Duration::from_secs(15),async{
+        let original=SdkBudget::try_new(16*1024*1024)?;
+        let root=original.used_bytes();
+        let config:PulsarPluginConfig=serde_json::from_value(serde_json::json!({
+            "connection":{"serviceUrl":address},"uplink":{"enabled":false},
+            "downlink":{"enabled":true,"receiverQueueSize":4,"controlRegistrationTimeoutMs":300,"negativeAckRedeliveryDelayMs":30,
+                "commandReceived":{"enabled":true,"topic":"persistent://public/default/batched-control","ackPolicy":"on_success","failurePolicy":"error"}}
+        }))?;
+        let (events_tx, mut events) = mpsc::channel(4);
+        let connector = PulsarConnector::from_init({ let allocation_budget=original.clone(); NorthwardInitContext { installation_root:InstallationRoot::new(&std_env::current_dir().expect("test launch directory"), &allocation_budget).expect("admitted test installation root"),
+            allocation_budget, extension_store: Arc::new(NoMetadataRuntime), app_id: 201,
+            app_name: "partitioned-downlink-fixture".into(), config: Arc::new(config), events_tx: events_tx.into(),
+            runtime: Arc::new(NoMetadataRuntime), retry_policy: RetryPolicy::default(),
+            observer_factory: Arc::new(NoopObserverFactory),
+        } })?;
+        let (supervisor, mut states) = SupervisorLoop::new_noop(connector, SupervisorParams::default(), None);
+        let supervisor = Arc::new(supervisor);
+        let stop = Arc::clone(&supervisor).start();
+        loop {
+            if supervisor.load_handle().is_some() { break; }
+            states.changed().await?;
+        }
+
+        for index in [0,1,0,1]{
+            let (input,slot,owner)=time::timeout(Duration::from_secs(2),events.recv()).await?.ok_or("no message")?.into_parts();
+            let rpc=match input.event.map_err(|_|"malformed command")?{
+               NorthwardEvent::CommandReceived(cmd)=>cmd,
+               _=>return Err("wrong event type".into()),
+            };
+            assert_eq!(rpc.correlation_id,format!("batch-{index}"));
+            assert!(matches!(input.broker.ok_or("missing position")?.position,
+               BrokerPosition::Pulsar{ledger:1,entry:0,batch_index:Some(member),..} if member==index));
+            let answer=slot.ok_or("missing registration observer")?;
+            let retry=!state.lock().map_err(|_|"peer poisoned")?.redeliveries.is_empty();
+            if index==1&&!retry{
+                time::sleep(Duration::from_millis(100)).await;
+                let early=state.lock().map_err(|_|"peer poisoned")?.consumer_acks;
+                assert_eq!(early,0,"first member cannot acknowledge its sibling");
+                time::sleep(Duration::from_millis(260)).await;
+                assert!(answer.send(IngressReceipt::Unknown).is_err());
+            }else{
+                answer.send(IngressReceipt::Registered(format!("00000000-0000-4000-8000-00000000005{index}").parse()?)).map_err(|_|"receipt expired")?;
+            }
+            drop((owner,rpc));
+        }
+        time::timeout(Duration::from_secs(2),async{
+            loop{
+                if state.lock().map_err(|_|"peer poisoned")?.consumer_acks!=0{break;}
+                task::yield_now().await;
+            }
+            TestResult::Ok(())
+        }).await??;
+        stop.stop().await?;
+        drop(stop);drop(supervisor);drop(events);drop(states);
+        let trace=state.lock().map_err(|_|"peer poisoned")?;
+        assert_eq!(trace.acknowledgements.len(),1);
+        assert_eq!(trace.redeliveries.len(),1);
+        let ack=&trace.acknowledgements[0];
+        assert!(ack.request_id.is_some());
+        assert_eq!(ack.message_id.len(),1);
+        assert_eq!(ack.message_id[0],MessageIdData{ledger_id:1,entry_id:0,..Default::default()});
+        assert_eq!(trace.redeliveries[0].message_ids,ack.message_id);
+        assert_eq!(original.used_bytes(),root);
+        TestResult::Ok(())
+    }).await;
+    cancel.cancel();
+    peer.await??;
+    result??;
     Ok(())
 }

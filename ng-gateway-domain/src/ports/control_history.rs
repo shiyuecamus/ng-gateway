@@ -1,14 +1,18 @@
 //! Retained operation discovery through the installed storage owner.
 
 use crate::{
-    domain::control::{ControlCapacity, ControlOperation, ControlOperationEvent},
+    domain::control::{
+        feedback::Evidence, ControlCapacity, ControlOperation, ControlOperationEvent,
+    },
     error::NGResult,
     web::input::InputRetention,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use ng_gateway_models::control::{binding::PhysicalAuthorityId, state::ControlOperationState};
-use uuid::Uuid;
+use ng_gateway_models::{
+    control::{binding::PhysicalAuthorityId, state::ControlOperationState},
+    identity::{BusinessKey, OperationId},
+};
 
 /// Read retained history using the original request's receiving custody.
 #[async_trait]
@@ -25,15 +29,15 @@ pub trait ControlHistoryReader: Send + Sync {
         &self,
         principal: &str,
         scope: &str,
-        key: &str,
+        key: &BusinessKey,
         limits: &ControlCapacity,
         retention: &InputRetention,
-    ) -> NGResult<Option<Uuid>>;
+    ) -> NGResult<Option<OperationId>>;
 
     /// Read the original operation and its ordered events in the same read transaction.
     async fn snapshot(
         &self,
-        operation_id: Uuid,
+        operation_id: OperationId,
         retention: &InputRetention,
     ) -> NGResult<Option<ControlHistorySnapshot>>;
 }
@@ -45,7 +49,7 @@ pub struct ControlHistorySnapshot {
     /// Events selected in their original sequence order.
     pub events: Vec<ControlOperationEvent>,
     /// Declared feedback and any observations, read in the same snapshot as the operation.
-    pub feedback: Vec<crate::domain::control::feedback::Evidence>,
+    pub feedback: Vec<Evidence>,
 }
 
 /// The permanent discovery ceiling and exclusive descending continuation.
@@ -78,7 +82,7 @@ pub struct ControlHistoryRow {
     /// Checked permanent insertion sequence.
     pub record_sequence: u64,
     /// Identity of the original durable operation.
-    pub operation_id: Uuid,
+    pub operation_id: OperationId,
     /// Actor that registered the operation.
     pub principal: String,
     /// Originally recorded operation scope.

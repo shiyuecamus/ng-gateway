@@ -8,7 +8,11 @@ use crate::commissioning_sheet;
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use reqwest::header::CONTENT_TYPE;
 use serde_json::{json, Value};
-use std::time::{Duration, Instant};
+use std::{
+    path::Path,
+    str,
+    time::{Duration, Instant},
+};
 use tokio::time::sleep;
 use uuid::Uuid;
 
@@ -129,12 +133,12 @@ pub(super) async fn enable(host: &Host, station: &mut Prepared) -> AnyhowResult<
 pub(super) async fn origin(period_ms: u32, blocks: usize) -> AnyhowResult<u64> {
     let period = u64::from(period_ms) * 1_000_000;
     let limit = Instant::now() + Duration::from_secs(8);
-    while !std::path::Path::new("poll-phases").try_exists()? {
+    while !Path::new("poll-phases").try_exists()? {
         ensure!(Instant::now() < limit, "No completed calibration scans");
         sleep(Duration::from_millis(10)).await;
     }
     let bytes = super::local("poll-phases", 24_000)?;
-    let mut phases = std::str::from_utf8(&bytes)?
+    let mut phases = str::from_utf8(&bytes)?
         .lines()
         .map(|line| line.parse::<u64>().map(|at| at % period))
         .collect::<Result<Vec<_>, _>>()?;

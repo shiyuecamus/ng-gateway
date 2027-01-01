@@ -3,11 +3,11 @@
 use super::*;
 use crate::{
     connection::{Connection, ConnectionConfig},
-    types::{McAddress, McChannelConfig},
+    types::McChannelConfig,
 };
 use ng_gateway_models::{
     collection::{CollectionPlanCacheKey, SessionCapabilities},
-    generation::{ActivationGeneration, SessionGeneration},
+    generation::{ActivationGeneration, ConfigEpoch, SessionEpoch, SessionGeneration},
     value::data_type::DataType,
 };
 use ng_gateway_sdk::{
@@ -108,10 +108,7 @@ async fn aliased_points_share_one_native_frame_across_the_connection_pool(
             min_value: None,
             max_value: None,
             transform: Transform::default(),
-            address: McAddress {
-                raw: "D100".into(),
-                logical: Some(Address::from_str("D100")?),
-            },
+            address: Address::from_str("D100")?,
             string_len_bytes: None,
         }));
     }
@@ -119,8 +116,8 @@ async fn aliased_points_share_one_native_frame_across_the_connection_pool(
     let context = CollectionContext::new(
         CollectionIdentity {
             generation: IngressGeneration {
-                config_epoch: 1,
-                session_epoch: 1,
+                config_epoch: ConfigEpoch::initial(),
+                session_epoch: SessionEpoch::initial(),
             },
             attempt: 1,
         },

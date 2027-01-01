@@ -1,4 +1,4 @@
-//! Zero-materialization borrowed delivery views for ABI v4 northward payloads (D2).
+//! Zero-materialization borrowed delivery views for ABI v5 northward payloads (D2).
 //!
 //! Both in-process (`Arc<NorthwardData>`) and cross-FFI (`ValidatedBinaryFrame`) payloads
 //! project into the exact same borrowed [`DeliveryView`] without allocating `Vec<PointSample>`,
@@ -16,6 +16,7 @@ use crate::{
 };
 use chrono::{DateTime, Utc};
 use ng_gateway_models::{
+    generation::{ConfigEpoch, SessionEpoch},
     sample::{
         time::{
             DataTimeFallback, DataTimeOrigin, DataTimestamp, ProtocolTimestamp, SourceTimeStatus,
@@ -93,6 +94,15 @@ impl Serialize for BorrowedMetadata<'_> {
     }
 }
 
+/// Immutable routing identity from the same installed topology as every sample.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SampleSource<'a> {
+    /// Channel display name at the acquisition revision.
+    pub channel_name: &'a str,
+    /// Device type at that revision.
+    pub device_type: &'a str,
+}
+
 /// Borrowed telemetry batch view without per-sample heap materialization.
 #[derive(Clone, Copy, Debug)]
 pub struct BorrowedTelemetry<'a> {
@@ -100,6 +110,8 @@ pub struct BorrowedTelemetry<'a> {
     pub device_id: i32,
     /// Device name slice.
     pub device_name: &'a str,
+    /// Absent for data outside an installed topology. A required route must refuse absence.
+    pub source: Option<SampleSource<'a>>,
     /// Batch timestamp.
     pub timestamp: DateTime<Utc>,
     /// Borrowed random-access sample list.
@@ -127,6 +139,8 @@ pub struct BorrowedAttributes<'a> {
     pub device_id: i32,
     /// Device name slice.
     pub device_name: &'a str,
+    /// Absent for data outside an installed topology. A required route must refuse absence.
+    pub source: Option<SampleSource<'a>>,
     /// Batch timestamp.
     pub timestamp: DateTime<Utc>,
     /// Client-scope attribute samples.
@@ -168,7 +182,7 @@ impl Serialize for BorrowedAttributes<'_> {
     }
 }
 
-/// Borrowed view over any northward delivery payload (in-process or ABI v4 flat binary frame).
+/// Borrowed view over any northward delivery payload (in-process or ABI v5 flat binary frame).
 #[derive(Clone, Copy, Debug, Serialize)]
 pub enum DeliveryView<'a> {
     /// Device connected lifecycle event.
@@ -206,6 +220,7 @@ impl<'a> DeliveryView<'a> {
             NorthwardData::Telemetry(t) => Self::Telemetry(BorrowedTelemetry {
                 device_id: t.device_id,
                 device_name: t.device_name.as_str(),
+                source: None,
                 timestamp: t.timestamp,
                 values: SampleSliceView::Slice(&t.values),
                 metadata: if t.metadata.is_empty() {
@@ -217,6 +232,7 @@ impl<'a> DeliveryView<'a> {
             NorthwardData::Attributes(a) => Self::Attributes(BorrowedAttributes {
                 device_id: a.device_id,
                 device_name: a.device_name.as_str(),
+                source: None,
                 timestamp: a.timestamp,
                 client_attributes: SampleSliceView::Slice(&a.client_attributes),
                 shared_attributes: SampleSliceView::Slice(&a.shared_attributes),
@@ -387,7 +403,7 @@ pub enum SampleSliceView<'a> {
         owner: &'a dyn DeliverySelection,
         len: usize,
     },
-    /// Borrowed directly from fixed-stride records inside a validated ABI v4 binary frame.
+    /// Borrowed directly from fixed-stride records inside a validated ABI v5 binary frame.
     Frame {
         /// Owning validated flat binary frame.
         frame: &'a ValidatedBinaryFrame,
@@ -697,9 +713,9 @@ pub struct BorrowedSampleOrigin<'a> {
     /// Stable source binding identifier.
     pub source_id: Option<&'a str>,
     /// Configuration generation.
-    pub config_epoch: Option<u64>,
+    pub config_epoch: Option<ConfigEpoch>,
     /// Transport session generation.
-    pub session_epoch: Option<u64>,
+    pub session_epoch: Option<SessionEpoch>,
     /// Source model/publisher generation.
     pub source_epoch: Option<u64>,
 }
@@ -728,8 +744,8 @@ impl Serialize for BorrowedSampleOrigin<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut s = serializer.serialize_struct("SampleOrigin", 4)?;
         s.serialize_field("sourceId", &self.source_id)?;
-        s.serialize_field("configEpoch", &self.config_epoch.map(DecimalU64))?;
-        s.serialize_field("sessionEpoch", &self.session_epoch.map(DecimalU64))?;
+        s.serialize_field("configEpoch", &self.config_epoch)?;
+        s.serialize_field("sessionEpoch", &self.session_epoch)?;
         s.serialize_field("sourceEpoch", &self.source_epoch.map(DecimalU64))?;
         s.end()
     }
@@ -843,7 +859,7 @@ impl<'a> BorrowedPointSample<'a> {
     /// Select the canonical output data timestamp (identical to [`PointSample::data_time`]).
     pub fn data_time(&self) -> Option<DataTimestamp> {
         let received = self.received_time?;
-        if self.update_kind == SampleUpdateKind::Freshness {
+        if self.update_kind != SampleUpdateKind::Observation {
             return Some(DataTimestamp {
                 time: self.state_changed_at,
                 origin: DataTimeOrigin::GatewayStateChanged,
@@ -886,7 +902,7 @@ impl<'a> BorrowedPointSample<'a> {
     /// (identical to [`PointSample::gateway_time`]).
     pub fn gateway_time(&self) -> Option<DateTime<Utc>> {
         self.received_time.map(|received| {
-            if self.update_kind == SampleUpdateKind::Freshness {
+            if self.update_kind != SampleUpdateKind::Observation {
                 self.state_changed_at
             } else {
                 received

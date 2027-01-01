@@ -5,6 +5,7 @@
 use crate::{
     connection::{
         interrogation::Completion,
+        monitor::{Event, Receiver},
         state::{ConnectionConfig, ConnectionLifecycle},
         Connection, ReceivedAsdu,
     },
@@ -41,11 +42,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     sync::Arc,
 };
-use tokio::{
-    sync::{mpsc::Receiver, Mutex},
-    task::JoinHandle,
-    time,
-};
+use tokio::{sync::Mutex, task::JoinHandle, time};
 use tokio_util::sync::CancellationToken;
 
 /// Compact typed representation deferred to the engineering consumer.
@@ -138,24 +135,20 @@ impl Fact for Signal {
     }
 }
 
-/// Only monitoring ASDUs that were fully validated by the independent protocol
-/// kernel reach the optional tap. Controls and system confirmations stay separate.
-pub(crate) fn observe(tap: &Tap<Signal>, record: &ReceivedAsdu) {
+/// Bind station filtering, the production queue decision and the observation
+/// to one window. A lost frame cannot replace the last admitted measurement.
+pub(crate) fn observe(tap: &Tap<Signal>, record: &ReceivedAsdu, admitted: bool) {
     let id = record.asdu.identifier;
-    if id.common_address == 0 || id.common_address == u16::MAX {
-        return;
-    }
-    let message = match Message::try_from((id, record.asdu.raw.as_ref())) {
-        Ok(value) => value,
-        Err(MonitoringError::Type(_)) => return,
-        Err(_) => {
-            tap.mark_gap();
-            return;
-        }
-    };
-    tap.offer_batch(
-        message,
-        |scope, object| {
+    tap.offer_frame(
+        record.received_at,
+        |scope| {
+            if id.common_address == 0 || id.common_address == u16::MAX {
+                return if admitted {
+                    Ok(None)
+                } else {
+                    Err(DriverError::DataAdmission)
+                };
+            }
             if scope
                 .device
                 .as_ref()
@@ -163,7 +156,14 @@ pub(crate) fn observe(tap: &Tap<Signal>, record: &ReceivedAsdu) {
             {
                 return Ok(None);
             }
-            Ok(Some((0, object)))
+            if !admitted {
+                return Err(DriverError::DataAdmission);
+            }
+            match Message::try_from((id, record.asdu.raw.as_ref())) {
+                Ok(message) => Ok(Some(message)),
+                Err(MonitoringError::Type(_)) => Ok(None),
+                Err(_) => Err(DriverError::DataAdmission),
+            }
         },
         |object| Signal::from_record(record, object),
     );
@@ -180,7 +180,7 @@ struct Link {
     session: Arc<Connection>,
     stop: CancellationToken,
     io: Option<JoinHandle<()>>,
-    input: Receiver<ReceivedAsdu>,
+    input: Receiver,
     consumed: u64,
     response: Response,
 }
@@ -324,7 +324,7 @@ impl Link {
         let socket = isolated::connect(target, context).await?;
         let (session, task) = Connection::with_stream(config, socket);
         let input = session
-            .take_asdu_receiver()
+            .take_monitoring()
             .await
             .ok_or(DriverError::ServiceUnavailable)?;
         let stop = task.cancel_token();
@@ -395,7 +395,9 @@ impl Link {
                 biased;
                 result=&mut query=>break result.map_err(DriverError::from)?,
                 value=self.input.recv()=>{
-                    let record=value.ok_or(DriverError::ServiceUnavailable)?;
+                    // The native confirmation boundaries already count all dropped frames.
+                    // Never count a queue marker as a received interrogation object.
+                    let Event::Frame(record)=value.ok_or(DriverError::ServiceUnavailable)? else {continue;};
                     self.consumed+=1;
                     self.response.record(self.consumed,&record,ca,cause,context,limit);
                 }
@@ -403,9 +405,12 @@ impl Link {
         };
         while self.consumed < final_state.end.enqueued {
             context.remaining()?;
-            let record = self.input.try_recv().map_err(|_| {
+            let Event::Frame(record) = self.input.try_recv().ok_or_else(|| {
                 DriverError::InvalidStateError("monitoring queue boundary unavailable".into())
-            })?;
+            })?
+            else {
+                continue;
+            };
             self.consumed += 1;
             self.response
                 .record(self.consumed, &record, ca, cause, context, limit);

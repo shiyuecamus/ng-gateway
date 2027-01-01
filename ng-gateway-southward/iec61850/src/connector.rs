@@ -181,7 +181,7 @@ impl Connector for MmsConnector {
         let link = Link::new(
             stream,
             &self.channel.config,
-            generation.session_epoch,
+            generation.session_epoch.get(),
             self.channel.connection_policy.connect_timeout_ms,
         )?;
         Ok(MmsSession::new(

@@ -27,14 +27,18 @@ use ng_gateway_domain::{
     },
     rbac::AuthorizationContext,
 };
-use ng_gateway_models::control::{
-    binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId},
-    state::ControlOperationState,
+use ng_gateway_models::{
+    control::{
+        binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId},
+        state::ControlOperationState,
+    },
+    identity::OperationId,
 };
 use ng_gateway_runtime::{
     admission::{ByteBudget, DataLease},
     allocation::{Buffer, Shared},
 };
+use ng_gateway_test_support::sqlite;
 use serde_json::Value;
 use std::{
     io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
@@ -42,7 +46,7 @@ use std::{
     sync::Arc,
 };
 use test::TestRequest;
-use uuid::Uuid;
+use uuid::{NonNilUuid, Uuid};
 use web::{Path, Query};
 
 pub(super) fn bytes<B: MessageBody>(body: B) -> TestResult<Bytes> {
@@ -121,7 +125,7 @@ async fn uuid_path_keeps_native_scalar_cardinality_nil_and_error_text() -> TestR
         (
             "/read/{id}",
             "/read/00000000-0000-0000-0000-000000000000",
-            true,
+            false,
         ),
         ("/read/{id}", "/read/bad", false),
         ("/read/{id}", "/read/%FF", false),
@@ -138,14 +142,14 @@ async fn uuid_path_keeps_native_scalar_cardinality_nil_and_error_text() -> TestR
         ),
     ] {
         let request = matched_request(&owner, pattern, uri).await?;
-        let expected = Path::<Uuid>::from_request(&request, &mut Payload::None).await;
+        let expected = Path::<NonNilUuid>::from_request(&request, &mut Payload::None).await;
         let actual =
             ValidatedPath::<ControlDetailRequest>::from_request(&request, &mut Payload::None).await;
         assert_eq!(expected.is_ok(), success, "native branch: {uri}");
         match (expected, actual) {
             (Ok(expected), Ok(actual)) => {
                 let actual = actual.into_inner();
-                assert_eq!(actual.0, expected.into_inner());
+                assert_eq!(Uuid::from(actual.0), expected.into_inner().get());
                 assert_eq!(actual.storage_credit().bytes(), 0);
                 assert!(actual
                     .storage_credit()
@@ -172,7 +176,7 @@ async fn uuid_path_receiving_refuses_recovers_and_retains_final_wire_alias() -> 
     let request = matched_request(
         &owner,
         "/read/{id}",
-        "/read/00000000-0000-0000-0000-000000000000",
+        "/read/00000000-0000-0000-0000-000000000001",
     )
     .await?;
     let pressure = occupy(&original)?;
@@ -189,7 +193,7 @@ async fn uuid_path_receiving_refuses_recovers_and_retains_final_wire_alias() -> 
     let input = ValidatedPath::<ControlDetailRequest>::from_request(&request, &mut Payload::None)
         .await?
         .into_inner();
-    assert!(input.0.is_nil());
+    assert_eq!(Uuid::from(input.0), Uuid::from_u128(1));
     let response = input
         .map(|ControlDetailRequest(id)| Ok::<_, WebError>(WebResponse::ok(id)))
         .retain_response()
@@ -198,7 +202,7 @@ async fn uuid_path_receiving_refuses_recovers_and_retains_final_wire_alias() -> 
     let body = bytes(response.into_body())?;
     assert_eq!(
         serde_json::from_slice::<Value>(&body)?["data"],
-        "00000000-0000-0000-0000-000000000000"
+        "00000000-0000-0000-0000-000000000001"
     );
     drop(request);
     let alias = body.clone();
@@ -411,7 +415,7 @@ async fn point_permission_quota_refuses_before_authority_and_recovers_without_ne
 fn details_value(receiving: &DataLease) -> TestResult<ControlOperationDetails> {
     let timestamp = DateTime::<Utc>::from_timestamp(1_800_000_000, 0)
         .ok_or_else(|| IoError::other("timestamp fixture"))?;
-    let operation_id = Uuid::from_u128(2);
+    let operation_id = OperationId::try_from(Uuid::from_u128(2))?;
     receiving.grow(size_of::<ControlFootprint>())?;
     let mut footprints = Vec::new();
     footprints.try_reserve_exact(1)?;
@@ -427,22 +431,22 @@ fn details_value(receiving: &DataLease) -> TestResult<ControlOperationDetails> {
         operation_id,
         principal: receiving.format(format_args!("user:17"))?,
         scope: receiving.format(format_args!("control"))?,
-        idempotency_key: receiving.format(format_args!("retained-key"))?,
-        client_request: Value::Null,
-        fingerprint: receiving.format(format_args!("{:064x}", 1))?,
+        idempotency_key: "retained-key".parse()?,
+        client_request: sqlite::intent(&Value::Null),
+        fingerprint: format!("{:064x}", 1).parse()?,
         completion_fingerprint: None,
         cancellation: None,
-        target_snapshot: Value::Null,
-        channel_id: 1,
-        device_id: 2,
-        authority_binding_revision: i64::MAX as u64,
+        target_snapshot: sqlite::registered_target("user:17", "field"),
+        channel_id: 1i32.try_into().expect("valid fixture channel_id"),
+        device_id: 2i32.try_into().expect("valid fixture device_id"),
+        authority_binding_revision: i64::MAX.try_into().expect("positive revision"),
         binding: ControlBinding {
             authority_id: PhysicalAuthorityId::try_from(Uuid::from_u128(1))?,
             footprints,
             requires_termination: false,
             requires_release: false,
         },
-        configuration_revision: i64::MAX as u64,
+        configuration_revision: i64::MAX.try_into().expect("positive revision"),
         deadline: timestamp,
         state: ControlOperationState::Registered,
         phase: None,

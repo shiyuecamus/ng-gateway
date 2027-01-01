@@ -14,16 +14,17 @@ use chrono::Utc;
 use ng_gateway_domain::{
     domain::commissioning::{
         limits::CommissioningSettings,
-        verification::{Fact, RunId, Start, Window},
+        verification::{Fact, RunId, Start},
     },
     error::{engineering::EngineeringError, NGError, NGResult},
-    ports::commissioning::CommissioningStore,
+    ports::commissioning::{CommissioningStore, Window},
 };
 use ng_gateway_runtime::{
     admission::{task::TaskSet, ByteBudget, ByteLease},
     execution::ProcessMemory,
 };
 use std::{
+    future,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Weak,
@@ -32,7 +33,11 @@ use std::{
 };
 use tokio::{
     runtime::Handle,
-    sync::{oneshot, Mutex, Notify},
+    sync::{
+        oneshot::{self, Receiver as OneshotReceiver, Sender},
+        Mutex, Notify,
+    },
+    task,
     time::sleep_until,
 };
 use tokio_util::sync::CancellationToken;
@@ -86,11 +91,11 @@ impl WindowState {
 pub(crate) struct Pending {
     pub(crate) id: RunId,
     pub(crate) registration: Registration,
-    pub(crate) ready: oneshot::Sender<()>,
+    pub(crate) ready: Sender<()>,
 }
 
 /// Failure to send the acknowledgement, including drop, never promotes a pre-Ready event.
-pub(crate) fn activate(ready: Option<oneshot::Sender<()>>) {
+pub(crate) fn activate(ready: Option<Sender<()>>) {
     if let Some(ready) = ready {
         if ready.send(()).is_err() {
             warn!("Verification worker retired before activation completed");
@@ -327,8 +332,8 @@ impl Worker {
 
     async fn run(
         mut self,
-        mut installed: oneshot::Receiver<Weak<ChannelStateStore>>,
-        mut ack: oneshot::Receiver<()>,
+        mut installed: OneshotReceiver<Weak<ChannelStateStore>>,
+        mut ack: OneshotReceiver<()>,
     ) {
         let deadline = self.state.until;
         let store = tokio::select! {
@@ -371,7 +376,7 @@ impl Worker {
                 Some(delivery) = async {
                     match &mut downstream {
                         Some(d) => d.outputs.channel.recv().await,
-                        None => std::future::pending().await,
+                        None => future::pending().await,
                     }
                 } => self.delivered(delivery).await,
                 received=self.rx.channel.recv_many(&mut frames,8)=>{
@@ -421,7 +426,7 @@ impl Worker {
         // bounded pages and leave the remaining work queued across shutdown.
         while !self.stop.is_cancelled() {
             match self.store.reclaim(false).await {
-                Ok(true) => tokio::task::yield_now().await,
+                Ok(true) => task::yield_now().await,
                 Ok(false) => break,
                 Err(cause) => {
                     warn!(run_id=%self.id,%cause,"Verification compaction deferred");

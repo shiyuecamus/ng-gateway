@@ -10,7 +10,10 @@ use crate::{
 };
 use control_context::{Input as ControlContextInput, JournalProbe};
 use futures::task::AtomicWaker;
-use ng_gateway_models::control::{binding::ControlBinding, phase::ControlSendPhase};
+use ng_gateway_models::{
+    control::{binding::ControlBinding, phase::ControlSendPhase},
+    generation::{ConfigEpoch, SessionEpoch},
+};
 #[cfg(unix)]
 use ng_gateway_sdk::southward::transport::{
     noop::NoopSouthwardTransportMeter, stream::MeteredStream,
@@ -168,8 +171,8 @@ async fn read_rtu_word(handle: &ModbusHandle, attempt: u64) -> Result<u16, Box<d
     let context = CollectionContext::new(
         CollectionIdentity {
             generation: IngressGeneration {
-                config_epoch: 1,
-                session_epoch: 1,
+                config_epoch: ConfigEpoch::initial(),
+                session_epoch: SessionEpoch::initial(),
             },
             attempt,
         },
@@ -470,6 +473,67 @@ async fn validates_batch_before_dispatch() -> Result<(), Box<dyn Error>> {
 }
 
 #[tokio::test]
+async fn gateway_no_response_cannot_release_an_effect_even_with_an_accepted_prefix(
+) -> Result<(), Box<dyn Error>> {
+    for prefix in [0, 1] {
+        let (handle, device, _) = fixture()?;
+        let (transport, mut peer) = tokio_io::duplex(1024);
+        handle.attach(Arc::new(Connection::tcp(
+            transport,
+            CancellationToken::new(),
+            32,
+            32 * 1024 * 1024,
+            None,
+        )));
+        let context =
+            ControlContextInput::new()?.context(&device, binding()?, Duration::from_secs(1), None);
+        let bridge = async {
+            let mut stored = Vec::new();
+            for index in 0..=prefix {
+                let mut request = [0u8; 12];
+                peer.read_exact(&mut request).await?;
+                assert_eq!(&request[6..], &[1, 6, 0, 0, 0, 123]);
+                stored.push(u16::from_be_bytes([request[10], request[11]]));
+                if index < prefix {
+                    peer.write_all(&request).await?;
+                } else {
+                    peer.write_all(&[request[0], request[1], 0, 0, 0, 3, 1, 0x86, 0x0b])
+                        .await?;
+                }
+            }
+            Ok::<_, IoError>((peer, stored))
+        };
+        let plans = (0..prefix + 2).map(|_| write_plan()).collect();
+        let (result, observed) = tokio::join!(
+            handle.dispatch_writes(Slave(1), plans, context, ControlSendPhase::Action),
+            bridge
+        );
+        let (mut peer, stored) = observed?;
+        assert_eq!(stored, vec![123; prefix + 1]);
+        let result = result?;
+        let ControlOutcome::Indeterminate {
+            evidence: Some(evidence),
+            ..
+        } = result
+        else {
+            panic!("gateway timeout classified as {result:?}");
+        };
+        assert_eq!(evidence["exception"]["code"], 11);
+        assert_eq!(evidence["exception"]["requestIndex"], prefix);
+        assert_eq!(evidence["acceptedRequests"], prefix);
+        assert_eq!(evidence["indeterminateRequests"], 1);
+        assert_eq!(evidence["rejectedRequests"], 0);
+        assert_eq!(evidence["notAttemptedRequests"], 1);
+        assert!(
+            time::timeout(Duration::from_millis(20), peer.read(&mut [0; 1]))
+                .await
+                .is_err()
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn accepted_prefix_survives_rejection_or_transport_loss_without_sending_the_tail(
 ) -> Result<(), Box<dyn Error>> {
     for reject in [true, false] {
@@ -538,8 +602,8 @@ async fn read_timeout_retires_transport() -> Result<(), Box<dyn Error>> {
     let context = CollectionContext::new(
         CollectionIdentity {
             generation: IngressGeneration {
-                config_epoch: 1,
-                session_epoch: 1,
+                config_epoch: ConfigEpoch::initial(),
+                session_epoch: SessionEpoch::initial(),
             },
             attempt: 1,
         },

@@ -3,17 +3,28 @@
 use super::*;
 use crate::{
     association,
-    config::{Association, TlsConfig, TlsFile, TlsVersion},
+    config::{Association, Limits as ConfigLimits, TlsConfig, TlsFile, TlsVersion},
 };
 use ::anyhow::Result as AnyhowResult;
 use data::AccessResult;
 use mms::Limits;
-use ng_gateway_sdk::admission::ByteBudget;
+use ng_gateway_models::commissioning::Acquisition;
+use ng_gateway_sdk::{
+    admission::ByteBudget,
+    cancellation::Authority,
+    southward::commissioning::{
+        Command as ObserveCommand, Context as ObserveContext, Limits as ObserveLimits,
+        ObservationScope,
+    },
+};
 use report::{
     order::{Decision, Disposition},
     Limits as ReportLimits,
 };
-use std::{alloc::Layout, path::PathBuf};
+use std::{
+    alloc::Layout,
+    path::{Path, PathBuf},
+};
 
 #[test]
 fn channel_retains_nested_report_and_tls_capacity_without_conversion_scratch() {
@@ -78,7 +89,7 @@ fn channel_retains_nested_report_and_tls_capacity_without_conversion_scratch() {
                 ..Association::default()
             },
             report_sources,
-            limits: crate::config::Limits::default(),
+            limits: ConfigLimits::default(),
         },
     };
     // Name, host, 8 selectors/titles, 3 references, report ID and path component.
@@ -174,18 +185,164 @@ fn text_projection(
     };
     let catalog = MmsCatalog::new(&context, &channel)?;
     let budget = context.pending_ingress.clone();
-    let projection = ReportProjection::compile(
+    let projection = compile_text(&catalog, &channel.config.limits, &budget, &mut 0)?;
+    Ok((catalog, projection, budget))
+}
+
+fn compile_text(
+    catalog: &MmsCatalog,
+    limits: &ConfigLimits,
+    budget: &ByteBudget,
+    charged: &mut usize,
+) -> DriverResult<ReportProjection> {
+    ReportProjection::compile(
         vec![Shape::Visible(-255), Shape::Bits(-13), Shape::Signed(8)]
             .into_iter()
-            .map(|shape| MemberType::new(Arc::new(shape), &[], &channel.config.limits, &mut 0))
+            .map(|shape| MemberType::new(Arc::new(shape), &[], limits, &mut 0))
             .collect::<DriverResult<Vec<_>>>()?,
         &catalog.reports[0],
-        &catalog,
-        &mut 0,
-        &channel.config.limits,
+        catalog,
+        charged,
+        limits,
         budget.clone(),
-    )?;
-    Ok((catalog, projection, budget))
+    )
+}
+
+#[test]
+fn buffered_positions_are_local_to_one_catalog_and_cannot_be_rewound_by_late_receipts(
+) -> AnyhowResult<()> {
+    let make = || {
+        report_handle(
+            102,
+            ReportKind::Buffered,
+            ReservationPolicy::BrTimed { seconds: 60 },
+        )
+    };
+    let (handle, _) = make()?;
+    let source = &handle.catalog.reports[0];
+    let original = GENERATION;
+    let next = IngressGeneration {
+        session_epoch: original
+            .session_epoch
+            .checked_next()
+            .context("test session overflow")?,
+        ..original
+    };
+    assert_eq!(source.begin_session(original)?, None);
+    assert!(source.record_entry(original, Some([0; 8])).is_err());
+    source.record_entry(original, Some([0xa3; 8]))?;
+    assert_eq!(source.begin_session(next)?, Some([0xa3; 8]));
+    assert!(source.begin_session(original).is_err());
+    assert!(source.record_entry(original, Some([0xff; 8])).is_err());
+    assert!(source.record_entry(original, None).is_err());
+    let retry = IngressGeneration {
+        session_epoch: next
+            .session_epoch
+            .checked_next()
+            .context("test session overflow")?,
+        ..next
+    };
+    assert_eq!(source.begin_session(retry)?, Some([0xa3; 8]));
+    source.record_entry(retry, Some([1; 8]))?;
+    let replacement = IngressGeneration {
+        config_epoch: original
+            .config_epoch
+            .checked_next()
+            .context("test configuration overflow")?,
+        ..original
+    };
+    assert_eq!(source.begin_session(replacement)?, None);
+    assert!(source.record_entry(retry, Some([2; 8])).is_err());
+    source.record_entry(replacement, Some([3; 8]))?;
+    let (new_handle, _) = make()?;
+    assert_eq!(
+        new_handle.catalog.reports[0].begin_session(replacement)?,
+        None
+    );
+    let (unbuffered, _) =
+        report_handle(102, ReportKind::Unbuffered, ReservationPolicy::UrUnreserved)?;
+    assert!(unbuffered.catalog.reports[0]
+        .record_entry(next, Some([1; 8]))
+        .is_err());
+    Ok(())
+}
+
+#[test]
+fn invalid_catalog_index_is_rejected_before_grouping_or_charging() -> AnyhowResult<()> {
+    let (mut catalog, _, budget) = text_projection(&[Transform::default(); 2])?;
+    let initial = budget.used_bytes();
+    catalog.reports[0].points[1].point_index = catalog.points.len();
+    let mut charged = 37;
+    let result = compile_text(&catalog, &ConfigLimits::default(), &budget, &mut charged);
+    assert!(matches!(result, Err(DriverError::ConfigurationError(_))));
+    assert_eq!(charged, 37);
+    assert_eq!(budget.used_bytes(), initial);
+    Ok(())
+}
+
+#[tokio::test]
+async fn accepted_aliases_use_their_report_slots_in_emission_order() -> AnyhowResult<()> {
+    let (mut catalog, _, pending) = text_projection(&[Transform::default(); 3])?;
+    catalog.reports[0].points.reverse();
+    let projection = compile_text(&catalog, &ConfigLimits::default(), &pending, &mut 0)?;
+    let initial = pending.used_bytes();
+    let mut staged = StagedFields::new(&projection)?;
+    let budget = ByteBudget::try_new(1024 * 1024)?;
+    let ctx = ObserveContext {
+        generation: 1,
+        revocations: None,
+        deadline: Instant::now() + Duration::from_secs(10),
+        cancel: Authority::new(budget.clone())?,
+        installation: InstallationRoot::new(Path::new("/"), &budget)?,
+        budget,
+        response_bytes: 65536,
+    };
+    let base = ctx.budget.used_bytes();
+    for (domain, count) in [("other", 0), ("SampleIEDDevice1", 3)] {
+        let window = catalog.tap.prepare(ObservationScope {
+            channel_id: 1,
+            revision: 1,
+            device: Some(domain.into()),
+            duration_ms: 30000,
+            limits: ObserveLimits {
+                items: 16,
+                page: 8,
+                bytes: 65536,
+                work: 64,
+            },
+        })?;
+        window.execute(ObserveCommand::Open, ctx.clone()).await?;
+        stage_text(&projection, &catalog, &mut staged, "same leaf")?;
+        let patches = projection.take_patches(&mut staged, &catalog, GENERATION, 1)?;
+        assert_eq!(
+            patches
+                .data()
+                .iter()
+                .map(|p| p.point_id)
+                .collect::<Vec<_>>(),
+            [5, 4, 3]
+        );
+        patches.observe();
+        drop(patches);
+        let page = window.execute(ObserveCommand::Stop, ctx.clone()).await?;
+        assert!(page.coverage.complete && !page.more);
+        assert_eq!(page.coverage.gaps, 0);
+        assert_eq!(page.entries.len(), count);
+        for (entry, id) in page.entries.iter().zip([5, 4, 3]) {
+            assert_eq!(entry.configuration["installedPointId"], id);
+            assert_eq!(entry.configuration["installedDeviceId"], 2);
+            assert_eq!(entry.key.as_deref(), Some(format!("p{id}").as_str()));
+            let sample = entry.sample.as_ref().context("no observed sample")?;
+            assert_eq!(sample.acquisition, Acquisition::MmsReport);
+            assert!(sample.value_present);
+            assert_eq!(sample.value, "same leaf");
+        }
+        window.execute(ObserveCommand::Close, ctx.clone()).await?;
+        assert_eq!(ctx.budget.used_bytes(), base);
+    }
+    drop(staged);
+    assert_eq!(pending.used_bytes(), initial);
+    Ok(())
 }
 
 /// Decode the existing independent captured envelope, replacing only its declared leaf.

@@ -267,8 +267,8 @@ impl Source {
             Identity {
                 scope: u64::try_from(context.channel_id)
                     .map_err(|_| config_error("invalid GOOSE channel"))?,
-                model_generation: context.generation.config_epoch,
-                capture_generation: context.generation.session_epoch,
+                model_generation: context.generation.config_epoch.get(),
+                capture_generation: context.generation.session_epoch.get(),
                 source_index: context.source_index,
             },
             binding,

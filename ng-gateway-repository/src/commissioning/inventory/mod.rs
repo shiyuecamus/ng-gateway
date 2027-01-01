@@ -1,6 +1,8 @@
 //! Temporary source-wide comparisons. The cache holds compact positions, never an
 //! open connection or transaction and never a permission to mutate installed objects.
 
+use crate::commissioning;
+use tokio::task;
 mod reconcile;
 
 use self::reconcile::Directory;
@@ -284,7 +286,7 @@ pub(super) async fn compare(
             let mark = directory.evaluate(entry, &mut marks)?;
             marks.push(mark);
         }
-        tokio::task::yield_now().await;
+        task::yield_now().await;
     }
     let unseen = directory.unseen();
     drop(directory);
@@ -316,7 +318,7 @@ pub(super) async fn compare(
     let duration = Duration::from_secs(u64::from(store.limits.preview_ttl_secs));
     let expires_ms = draft
         .expires_ms
-        .min(crate::commissioning::now_ms() + i64::try_from(duration.as_millis())?);
+        .min(commissioning::now_ms() + i64::try_from(duration.as_millis())?);
     let id = Uuid::new_v4();
     let summary = Summary {
         inventory_id: id,

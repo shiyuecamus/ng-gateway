@@ -126,7 +126,7 @@ fn work(
     .and_then(|n| n.checked_add(SQL_WORK))
     .ok_or(ControlError::ReceivingCapacity)?;
     let mut credit = if let Some(metadata) = value(&driver.metadata) {
-        json_copy::canonical_credit(receiving.budget(), metadata).map_err(ControlError::from)?
+        json_copy::metadata_credit(receiving.budget(), metadata).map_err(ControlError::from)?
     } else {
         ByteLease::new(receiving.budget().clone())
     };

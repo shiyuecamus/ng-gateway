@@ -155,6 +155,8 @@ fn inspect<'a>(
     if matches!(env::var("CARGO_BUILD_WARNINGS").as_deref(), Ok("allow")) {
         findings.push("cargo_warnings_disabled");
     }
+    let cfg = options(arguments, "--cfg").collect::<Vec<_>>();
+    findings.extend(cfg.iter().filter_map(|arg| private_build(arg)));
     let (crate_root, edition) = cargo_root(compiler, arguments)?;
     let receipt = Invocation {
         schema_version: 2,
@@ -175,7 +177,7 @@ fn inspect<'a>(
         target: option(arguments, "--target"),
         test: is_test(arguments),
         test_harness: arguments.iter().any(|value| value == "--test"),
-        cfg: options(arguments, "--cfg").collect(),
+        cfg,
         build_script_out_dir: env::var_os("OUT_DIR").map(PathBuf::from),
         out_dir: Path::new(
             option(arguments, "--out-dir").context("Compiler output directory is missing")?,
@@ -357,6 +359,17 @@ fn option<'a>(arguments: &'a [String], name: &str) -> Option<&'a str> {
         }
         suffix.strip_prefix('=')
     })
+}
+
+/// Foundation builds and published artifacts cannot opt in to the
+/// separate measurement and fault-injection graphs.
+fn private_build(cfg: &str) -> Option<&'static str> {
+    let name = cfg.split_once('=').map_or(cfg, |(name, _)| name).trim();
+    match name.strip_prefix("r#").unwrap_or(name) {
+        "ng_measurement" => Some("measurement_cfg"),
+        "ng_abort_test" => Some("fault_injection_cfg"),
+        _ => None,
+    }
 }
 
 fn is_test(arguments: &[String]) -> bool {

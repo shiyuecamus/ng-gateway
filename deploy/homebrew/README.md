@@ -107,7 +107,7 @@ brew install ng-gateway
 
 `drivers/builtin` 和 `plugins/builtin` 指向 Homebrew 当前安装的包目录。首次迁移会将旧目录保留为相邻的 `builtin.pre-package`。配置、数据和自定义模块继续放在原运行目录。
 
-启动脚本会检查两个内置目录都指向自身安装版本，并核对宿主、14 个模块及包内 XSD 校验器的 SHA-256，再从运行目录启动进程。XSD 校验范围包括可执行文件、版权和构建清单。首次初始化管理员时，启动日志会报告保存一次性凭据的受保护 `bootstrap-admin.json` 路径。
+启动脚本会检查两个内置目录都指向自身安装版本，并核对宿主和 14 个模块的 SHA-256，再从运行目录启动进程。首次初始化管理员时，启动日志会报告保存一次性凭据的受保护 `bootstrap-admin.json` 路径。
 
 ---
 
@@ -182,11 +182,11 @@ tail -n 200 "$(brew --prefix)/var/log/ng-gateway.error.log"
 
 ---
 
-## IEC 61850 原件校验器
+## IEC 61850 原件校验
 
-打包需要固定的 Rust 工具链、CMake 和目标 C 编译器。`cargo xtask package stage` 核对本次构建目录，随宿主和 14 个模块装入 libxml2 2.15.4 的 `libexec/xmllint`、版权及构建清单。官方原包须通过固定 SHA-256。跨架构构建指定 `XSD_VALIDATOR_CMAKE_TOOLCHAIN`，离线原包使用 `XSD_VALIDATOR_SOURCE_ARCHIVE`。脚本支持用 `OUT_DIR` 选择私有输出目录，拒绝覆盖已存在的归档或校验文件。
+`ng-gateway-bin` 内置 Rust XSD 引擎和 SCL、NSD 规则，校验时启动同一可执行文件的短生命周期子进程。`cargo xtask package stage` 核对宿主与模块，并在当前平台可执行时用七套正反样本检查宿主。打包脚本支持用 `OUT_DIR` 选择私有输出目录，拒绝覆盖已有归档或校验文件。
 
-Formula 在初次安装的配置中写入该包的绝对校验器路径。既有用户配置保持原值，升级后需将 `[general.engineering].validator_path` 明确设置为 Formula 的 `libexec/libexec/xmllint`，或用既有 `NG__GENERAL__ENGINEERING__VALIDATOR_PATH` 覆盖。原系统 `/usr/bin/xmllint` 的 2.9.x 不能通过原版 schema 的 whitespace／角色能力探针，会显示工程校验不可用；原件不会被改写或宽松解析。
+首次安装时 Formula 直接复制默认配置。执行 `ng-gateway --check-config` 检查配置。正常启动后可在 IEC 工程页面查看导入可用性和失败原因。
 
 ## 卸载与数据清理（重要）
 

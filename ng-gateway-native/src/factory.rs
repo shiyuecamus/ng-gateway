@@ -19,7 +19,7 @@ use crate::{
 use ng_gateway_domain::domain::native_artifact::PluginKind;
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease},
-    allocation::{BackingOwner, Shared},
+    allocation::{BackingOwner, Buffer, Shared},
 };
 use ng_gateway_sdk::{
     ffi::{
@@ -50,6 +50,7 @@ use std::{
 use thiserror::Error;
 
 type Release = unsafe extern "C" fn(NgFactoryHandle) -> u32;
+type ValidateModels = unsafe extern "C" fn(NgFactoryHandle, *const NgNativeObject, u64) -> u32;
 type PreparationBytes =
     unsafe extern "C" fn(NgFactoryHandle, NgNativeObject, NgNativeObject, *mut u64) -> u32;
 
@@ -60,6 +61,7 @@ pub(crate) struct FactoryCallbacks {
     pub(crate) preparation: Option<PreparationBytes>,
     pub(crate) project_driver_properties: Option<Project>,
     pub(crate) convert_driver_model: Option<Convert>,
+    pub(crate) validate_driver_models: Option<ValidateModels>,
     pub(crate) operations: OperationCallbacks,
 }
 
@@ -116,6 +118,7 @@ pub struct NativeFactory {
     preparation: Option<PreparationBytes>,
     project_driver_properties: Option<Project>,
     convert_driver_model: Option<Convert>,
+    validate_driver_models: Option<ValidateModels>,
     image: Arc<ResidentImage>,
     original: ByteBudget,
     models: ByteBudget,
@@ -272,6 +275,7 @@ impl NativeFactory {
                 preparation: callbacks.preparation,
                 project_driver_properties: callbacks.project_driver_properties,
                 convert_driver_model: callbacks.convert_driver_model,
+                validate_driver_models: callbacks.validate_driver_models,
                 image,
                 original,
                 models: grant.models.clone(),
@@ -404,6 +408,46 @@ impl NativeFactory {
             _ => FactoryError::Io(error),
         })?;
         self.start_operation(key, OperationInput::Convert { bytes })
+    }
+
+    /// Check the issuing converter's channel-wide rules against a borrowed
+    /// sequence. A converter having no cross-row rules never walks the models.
+    pub fn validate_driver_models<'a, I>(&self, count: usize, models: I) -> Result<(), FactoryError>
+    where
+        I: IntoIterator<Item = Result<&'a NativeObject, FactoryError>>,
+    {
+        let Some(validate) = self.validate_driver_models else {
+            return Ok(());
+        };
+        let mut table = Buffer::try_with_capacity(&self.models, count).map_err(FactoryError::Io)?;
+        for object in models {
+            let object = object?;
+            if !matches!(
+                object.kind(),
+                NG_OBJECT_DRIVER_CHANNEL
+                    | NG_OBJECT_DRIVER_DEVICE
+                    | NG_OBJECT_DRIVER_POINT
+                    | NG_OBJECT_DRIVER_ACTION
+            ) || !object.is_driver_model_of(&self.image, object.kind())
+            {
+                return Err(FactoryError::InvalidOutput);
+            }
+            table
+                .try_push_with(|| object.borrow())
+                .map_err(FactoryError::Io)?;
+        }
+        if table.len() != count || count == 0 {
+            return Err(FactoryError::InvalidOutput);
+        }
+        let factory = self.raw.ok_or(FactoryError::InvalidOutput)?;
+        // SAFETY: All immutable handles were checked against this retained
+        // image. The caller lends their owners for this entire invocation.
+        let status = unsafe { validate(factory.as_ptr(), table.as_ptr(), count as u64) };
+        if status == NG_STATUS_OK {
+            Ok(())
+        } else {
+            Err(FactoryError::Status(status))
+        }
     }
 
     /// Run the original pure converter in the caller's admitted validation phase.

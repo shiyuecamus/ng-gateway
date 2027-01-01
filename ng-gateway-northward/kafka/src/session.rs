@@ -16,12 +16,11 @@ use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
     error::NorthwardError,
     northward::event_ingress::NorthwardEventSender,
-    retry::{RetryController, RetryPolicy},
     supervision::protocol::{RunOutcome, Session, SessionContext},
 };
 
 use rdkafka::ClientConfig;
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 /// Kafka supervised session for a single attempt.
@@ -35,7 +34,6 @@ pub struct KafkaSession {
     conn: KafkaConnectionConfig,
     downlink: Option<ConsumerPlan>,
     events_tx: NorthwardEventSender,
-    retry_policy: RetryPolicy,
     app_id: i32,
 }
 
@@ -58,8 +56,6 @@ pub(super) struct KafkaSessionArgs {
     pub events_tx: NorthwardEventSender,
     /// Original host domain used by the native consumer owner.
     pub original: ByteBudget,
-    /// Retry policy for downlink consumer self-healing loop.
-    pub retry_policy: RetryPolicy,
     /// Owning application id (used for logging / identifiers).
     pub app_id: i32,
 }
@@ -77,7 +73,6 @@ impl KafkaSession {
             conn: args.conn,
             downlink: args.downlink,
             events_tx: args.events_tx,
-            retry_policy: args.retry_policy,
             app_id: args.app_id,
         }
     }
@@ -92,33 +87,35 @@ impl Session for KafkaSession {
         &self.handle
     }
 
-    async fn init(&mut self, _ctx: &SessionContext) -> Result<(), Self::Error> {
-        // Producer has already been created successfully in `connect()`.
+    async fn init(&mut self, ctx: &SessionContext) -> Result<(), Self::Error> {
+        self.attempt_cancel = ctx.cancel.clone();
+        if let Some(plan) = self.downlink.take() {
+            let deadline = Duration::from_millis(plan.limits.assignment_ms as u64);
+            let consumer = ConsumerOwner::start(
+                &self.original,
+                self.app_id,
+                self.conn.clone(),
+                plan,
+                self.events_tx.clone(),
+                ctx.cancel.child_token(),
+            )
+            .await?;
+            let owner = self.consumer_owner.insert(consumer);
+            let producer = self.producer.as_mut().ok_or(NorthwardError::NotConnected)?;
+            tokio::select! {
+                biased;
+                _ = ctx.cancel.cancelled() => return Err(NorthwardError::NotConnected),
+                outcome = producer.finished() => {
+                    outcome?;
+                    return Err(NorthwardError::NotConnected);
+                }
+                ready = owner.wait_ready(deadline) => ready?,
+            }
+        }
         Ok(())
     }
 
     async fn run(&mut self, ctx: SessionContext) -> Result<RunOutcome, Self::Error> {
-        let retry = RetryController::try_from(&self.retry_policy).map_err(|error| {
-            NorthwardError::ConfigurationError {
-                message: error.to_string(),
-            }
-        })?;
-        self.attempt_cancel = ctx.cancel.clone();
-        let app_id = self.app_id;
-        if let Some(plan) = self.downlink.take() {
-            self.consumer_owner = Some(
-                ConsumerOwner::start(
-                    &self.original,
-                    app_id,
-                    self.conn.clone(),
-                    plan,
-                    self.events_tx.clone(),
-                    retry,
-                    ctx.cancel.child_token(),
-                )
-                .await?,
-            );
-        }
         let producer = self.producer.as_mut().ok_or(NorthwardError::NotConnected)?;
         let result = if let Some(consumer) = self.consumer_owner.as_mut() {
             tokio::select! {

@@ -10,8 +10,8 @@ use ng_gateway_northward_codec::{
     },
     mapping::control::MappingControl,
     payload::{
-        build_context, compiled::CompiledUplinkPayload, MappedJsonConfig, PayloadBuffer,
-        UplinkEventKind, UplinkPayloadConfig,
+        compiled::CompiledUplinkPayload, MappedJsonConfig, PayloadBuffer, RenderContext,
+        UplinkPayloadConfig,
     },
 };
 use ng_gateway_sdk::{
@@ -19,7 +19,6 @@ use ng_gateway_sdk::{
     delivery_view::DeliveryView,
     northward::{
         model::{PointMeta, TelemetryData},
-        runtime_api::NorthwardRuntimeApi,
         NorthwardData, NorthwardEvent,
     },
     southward::types::{AccessMode, DataPointType},
@@ -85,13 +84,11 @@ fn test_uplink_mapped_json() {
         .expect("compile mapped_json");
 
     // 3. Build Context
-    let ctx = build_context(
+    let ctx = RenderContext::new(
         1,
         &Arc::from("test-app"),
         &Arc::from("pulsar"),
-        UplinkEventKind::Telemetry,
         view,
-        &(Arc::clone(&runtime) as Arc<dyn NorthwardRuntimeApi>),
         MappingControl::default(),
     )
     .expect("failed to build context");
@@ -143,7 +140,7 @@ fn test_downlink_mapped_json() {
             filter: MappedDownlinkFilterConfig::None,
         },
         ack_policy: AckPolicy::OnSuccess,
-        failure_policy: FailurePolicy::Drop,
+        failure_policy: FailurePolicy::Error,
     };
     let budget = ByteBudget::try_new(1024 * 1024).expect("test downlink budget");
     let table = DownlinkRouteTable::compile(true, &[(DownlinkKind::WritePoint, &route)], &budget)
@@ -184,7 +181,7 @@ fn test_downlink_mapped_json() {
     // 4. Verify
     if let NorthwardEvent::WritePoint(wp) = event {
         assert_eq!(wp.request_id, "req-nested-123");
-        assert_eq!(wp.idempotency_key, "intent-nested-456");
+        assert_eq!(wp.idempotency_key.as_ref(), "intent-nested-456");
         assert_eq!(wp.point_id, 101);
         assert_eq!(wp.value, NGValue::Float64(55.5));
     } else {
@@ -215,7 +212,7 @@ fn filtered_mapped_downlink() {
             },
         },
         ack_policy: AckPolicy::OnSuccess,
-        failure_policy: FailurePolicy::Drop,
+        failure_policy: FailurePolicy::Error,
     };
     let budget = ByteBudget::try_new(1024 * 1024).expect("test downlink budget");
     let table = DownlinkRouteTable::compile(true, &[(DownlinkKind::WritePoint, &route)], &budget)
@@ -249,7 +246,7 @@ fn filtered_mapped_downlink() {
 
     if let NorthwardEvent::WritePoint(wp) = event {
         assert_eq!(wp.request_id, "r1");
-        assert_eq!(wp.idempotency_key, "i1");
+        assert_eq!(wp.idempotency_key.as_ref(), "i1");
         assert_eq!(wp.point_id, 200);
         // Declared Int64 plus canonical decimal string reconstructs the exact type.
         assert_eq!(wp.value, NGValue::Int64(10));
@@ -290,7 +287,7 @@ fn mapped_downlink_wide_values_require_declared_type_and_decimal_strings(
             filter: MappedDownlinkFilterConfig::None,
         },
         ack_policy: AckPolicy::OnSuccess,
-        failure_policy: FailurePolicy::Drop,
+        failure_policy: FailurePolicy::Error,
     };
     let budget = ByteBudget::try_new(1024 * 1024).expect("test downlink budget");
     let table = DownlinkRouteTable::compile(true, &[(DownlinkKind::WritePoint, &route)], &budget)

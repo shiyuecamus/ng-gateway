@@ -4,6 +4,7 @@ use crate::error::{NGError, NGResult};
 use ng_gateway_models::commissioning::Protocol;
 use ng_gateway_sdk::delivery::readback::Reader;
 use serde::Deserialize;
+use serde_json::Value;
 use std::{
     collections::HashSet,
     net::{IpAddr, SocketAddr},
@@ -22,7 +23,7 @@ pub struct IsolatedTarget {
     /// Trusted OS interface, fixed by deployment rather than supplied by a client.
     pub interface: String,
     /// Exact TLS policy with pinned file references. A configured TLS target cannot downgrade.
-    pub mms_tls: Option<serde_json::Value>,
+    pub mms_tls: Option<Value>,
 }
 
 /// Limits apply independently of normal collection, control and managed data ingress.
@@ -266,14 +267,12 @@ impl CommissioningSettings {
 
 /// A trusted route can additionally restrict the exact TLS profile for its one endpoint.
 impl IsolatedTarget {
-    pub fn matches(&self, config: &serde_json::Value) -> bool {
+    pub fn matches(&self, config: &Value) -> bool {
         if self.protocol != Protocol::Iec61850 {
             return true;
         }
         match (
-            config
-                .pointer("/transport/kind")
-                .and_then(serde_json::Value::as_str),
+            config.pointer("/transport/kind").and_then(Value::as_str),
             self.mms_tls.as_ref(),
             config.pointer("/transport/security"),
         ) {

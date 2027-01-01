@@ -1,6 +1,7 @@
 //! Definitions of installed observations and their public inventory.
 
 use crate::enums::common::OsType;
+use ng_gateway_models::identity::{AppId, AppRevision, ChannelId, ConfigurationRevision};
 use serde_json::Value;
 pub mod preview;
 
@@ -10,9 +11,37 @@ use serde::Serialize;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CapabilityTarget {
     /// One installed southward channel instance.
-    Channel(i32),
+    Channel(ChannelId),
     /// One installed northward application instance.
-    App(i32),
+    App(AppId),
+}
+
+/// Only the revision from the selected runtime namespace may authorize a call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapabilityInstallation {
+    /// A channel at its selected configuration.
+    Channel(ChannelId, ConfigurationRevision),
+    /// A northward application at its own revision.
+    App(AppId, AppRevision),
+}
+
+impl From<CapabilityInstallation> for CapabilityTarget {
+    fn from(value: CapabilityInstallation) -> Self {
+        match value {
+            CapabilityInstallation::Channel(id, _) => Self::Channel(id),
+            CapabilityInstallation::App(id, _) => Self::App(id),
+        }
+    }
+}
+
+impl CapabilityInstallation {
+    /// Compare the installed revision only after selecting the corresponding resource.
+    pub fn matches(self, installed: u64) -> bool {
+        match self {
+            Self::Channel(_, revision) => u64::from(revision) == installed,
+            Self::App(_, revision) => u64::from(revision) == installed,
+        }
+    }
 }
 
 /// Public projection of one static, driver-owned observational contract.

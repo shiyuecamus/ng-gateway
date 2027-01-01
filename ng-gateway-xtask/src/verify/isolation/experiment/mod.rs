@@ -1,7 +1,9 @@
-//! Cold command inventory used only by the two disconnected CI containers.
+//! Cold command inventory for two disconnected containers.
 use self::programs::Runs;
 use super::{
-    hash, observer,
+    hash,
+    invocation::{self, Invocation},
+    observer,
     origin::{Captured, Origin, Phase},
     station::{self, Selection},
     trace::Scope,
@@ -12,16 +14,14 @@ use crate::{
         semantic_fixtures::contexts,
     },
     build_artifacts::is_sha256,
-    package::{
-        native::Target,
-        xsd::{self, Manifest},
-    },
+    package::native::Target,
     sdk::contract::Contract,
     verify::{
         abi::digest,
         bindings::{self, Registration},
+        cargo,
         cases::{self, Suite},
-        checkout, config,
+        config,
         evidence::{decode, read_json, read_sealed_summary, valid_hash, UiManifest},
         execution::{build_jobs, CommandSpec, RunContext},
         gateway::{
@@ -29,6 +29,7 @@ use crate::{
             workbook::{self, Batch},
         },
         receipts,
+        schema_probe::SchemaProbe,
         terminal::{self, ExitPolicy, ProcessFacts, TerminalState},
         wire_fixtures::Report,
     },
@@ -44,6 +45,7 @@ use std::{
     path::Path,
     time::{Duration, Instant},
 };
+use toml_edit::DocumentMut;
 
 mod programs;
 
@@ -55,7 +57,7 @@ const FORMATTER_MODULES: [&str; 2] = [
     "ng-gateway-ui/internal/tailwind-config/dist/index.cjs",
 ];
 const RUNTIME: &str = "/data/ng-gateway-xtask";
-const SCHEMA: &str = "/data/validator/xmllint";
+const GATEWAY: &str = "ng-gateway-bin";
 const SEMANTIC: &str = "ng-gateway-xtask/semantic/Cargo.toml";
 pub(super) const RUN: &str = "NG_GATEWAY_QUALIFICATION_RUN";
 pub(super) const ATTEMPT: &str = "GITHUB_RUN_ATTEMPT";
@@ -80,7 +82,7 @@ impl Environment {
 #[serde(rename_all = "snake_case")]
 enum Task {
     VerifyUi,
-    Validator,
+    IecWorker,
     ContractTools,
     Sources,
     Sdk,
@@ -102,7 +104,7 @@ enum Task {
 impl Task {
     const ALL: [Self; 18] = [
         Self::VerifyUi,
-        Self::Validator,
+        Self::IecWorker,
         Self::ContractTools,
         Self::Sources,
         Self::Sdk,
@@ -120,21 +122,25 @@ impl Task {
         Self::Config,
         Self::Contracts,
     ];
-    fn args(self, target: Target, jobs: &str) -> Vec<String> {
+    fn uses_local_input(self) -> bool {
+        matches!(self, Self::Config | Self::Schema | Self::Contracts)
+    }
+
+    fn args(self, jobs: &str, local: bool) -> Vec<String> {
         let raw = match self {
             Self::VerifyUi => vec![RUNTIME, "verify-ui", "--dir", "/data/ui"],
-            Self::Validator => vec![
-                RUNTIME,
-                "package",
-                "xsd",
-                "--target",
-                target.triple(),
-                "--source-archive",
-                "/data/libxml2.tar.xz",
-                "--output",
-                "/data/validator",
-                "--jobs",
+            Self::IecWorker => vec![
+                "cargo",
+                "build",
+                "--offline",
+                "--locked",
+                "-j",
                 jobs,
+                "-p",
+                GATEWAY,
+                "--bin",
+                GATEWAY,
+                "--message-format=json-render-diagnostics",
             ],
             Self::ContractTools => vec![
                 "pnpm",
@@ -250,7 +256,11 @@ impl Task {
             Self::Config => vec![RUNTIME, "verify", "config"],
             Self::Contracts => vec![RUNTIME, "verify", "contracts"],
         };
-        raw.into_iter().map(str::to_owned).collect()
+        let mut args = raw.into_iter().map(str::to_owned).collect::<Vec<_>>();
+        if local && self.uses_local_input() {
+            args.push("--worktree".to_owned());
+        }
+        args
     }
 
     fn tests(self) -> bool {
@@ -272,8 +282,21 @@ impl Task {
         run: &RunContext,
         platform: Target,
         tree: &str,
+        preflight: Option<&str>,
     ) -> AnyhowResult<Behavior> {
-        let observed = self.collect(root, dir, run, tree)?;
+        let mut observed = self.collect(root, dir, run, tree)?;
+        if let Some(header) = preflight.filter(|_| self.uses_local_input()) {
+            let Behavior::Facts(lines) = &mut observed else {
+                anyhow::bail!("Missing local preflight for {self:?}")
+            };
+            ensure!(
+                lines.first().map(String::as_str) == Some(header),
+                "Different local inputs for {self:?}"
+            );
+            // The original header stays part of the stream hash. Compare the
+            // business result independently of each lane's verifier binary.
+            lines.remove(0);
+        }
         self.review(root, platform, tree, &observed)?;
         Ok(observed)
     }
@@ -325,13 +348,36 @@ impl Task {
                     stdout,
                 });
             }
-            Self::Validator => {
-                let directory = Path::new(SCHEMA)
-                    .parent()
-                    .context("Missing validator directory")?;
-                return Ok(Behavior::Validator {
-                    manifest: Box::new(xsd::validate(directory, Target::host()?)?),
-                    stdout,
+            Self::IecWorker => {
+                let host = root.join("target/debug").join(GATEWAY);
+                let artifact = dir.join("command.stdout");
+                let events = cargo::events(&artifact)?;
+                worker_engine(root, &events)?;
+                let mut selected = events.iter().filter(|event| {
+                    event["reason"] == "compiler-artifact" && event["target"]["name"] == GATEWAY
+                });
+                let event = selected.next().context("Missing compiled IEC host")?;
+                ensure!(
+                    selected.next().is_none()
+                        && event["target"]["kind"] == json!(["bin"])
+                        && event["target"]["src_path"]
+                            == json!(root.join("ng-gateway-bin/src/main.rs"))
+                        && event["manifest_path"] == json!(root.join("ng-gateway-bin/Cargo.toml"))
+                        && event["profile"]["test"] == false
+                        && event["features"] == json!([])
+                        && event["executable"] == json!(host)
+                        && host.canonicalize()? == host
+                        && host.is_file(),
+                    "Expected the current default gateway Cargo executable"
+                );
+                let host_sha256 = digest(&host)?;
+                let probe =
+                    SchemaProbe::capture(run, &dir.join("iec-probe"), &host, Target::host()?)?;
+                return Ok(Behavior::IecWorker {
+                    host_sha256,
+                    probe: Box::new(probe),
+                    events_sha256: hash(stdout),
+                    diagnostics_sha256: hash(stderr),
                 });
             }
             Self::CompilerAudit => {
@@ -386,14 +432,18 @@ impl Task {
                 );
                 return Ok(hash(stdout));
             }
-            Behavior::Validator { manifest, stdout } if self == Self::Validator => {
-                let binary = manifest.executed(platform)?;
-                let expected = json!({"target":platform.triple(),"binary":SCHEMA,"sha256":binary});
+            Behavior::IecWorker {
+                host_sha256,
+                probe,
+                events_sha256,
+                diagnostics_sha256,
+            } if self == Self::IecWorker => {
                 ensure!(
-                    *stdout == format!("{expected}\n"),
-                    "Isolated XSD output differs from the executed validator"
+                    is_sha256(events_sha256) && is_sha256(diagnostics_sha256),
+                    "Missing IEC worker build transcript"
                 );
-                return Ok(hash(stdout));
+                probe.verify(host_sha256, platform)?;
+                return Ok(hash(serde_json::to_vec(probe)?));
             }
             Behavior::CompilerAudit(report) if self == Self::CompilerAudit => {
                 return report.review(root);
@@ -461,7 +511,7 @@ impl Task {
             | Self::LabelTests
             | Self::Semantic
             | Self::VerifyUi
-            | Self::Validator
+            | Self::IecWorker
             | Self::Wire => anyhow::bail!("Missing typed {self:?} evidence"),
         }
         Ok(hash(serde_json::to_vec(facts)?))
@@ -484,9 +534,11 @@ enum Behavior {
         manifest: UiManifest,
         stdout: String,
     },
-    Validator {
-        manifest: Box<Manifest>,
-        stdout: String,
+    IecWorker {
+        host_sha256: String,
+        events_sha256: String,
+        diagnostics_sha256: String,
+        probe: Box<SchemaProbe>,
     },
     Facts(Vec<String>),
 }
@@ -500,6 +552,73 @@ struct Observation {
     stderr: String,
     behavior: Behavior,
     elapsed_ms: u64,
+}
+
+/// Require the host's normal dependency graph to include the selected Rust
+/// engine. A release test or the dialect-only adapter cannot stand in for it.
+fn worker_engine(root: &Path, events: &[Value]) -> AnyhowResult<()> {
+    let manifest = fs::read_to_string(root.join("Cargo.toml"))?.parse::<DocumentMut>()?;
+    let version = manifest
+        .get("workspace")
+        .and_then(|item| item.get("dependencies"))
+        .and_then(|item| item.get("xsd-schema"))
+        .and_then(|item| item.get("version"))
+        .and_then(|item| item.as_str())
+        .and_then(|version| version.strip_prefix('='))
+        .context("The schema engine requires an exact version")?;
+    let lock = fs::read_to_string(root.join("Cargo.lock"))?.parse::<DocumentMut>()?;
+    let mut packages = lock
+        .get("package")
+        .and_then(|item| item.as_array_of_tables())
+        .context("Missing locked packages")?
+        .iter()
+        .filter(|row| row.get("name").and_then(|name| name.as_str()) == Some("xsd-schema"));
+    let engine = packages.next().context("Missing locked schema engine")?;
+    let source = engine
+        .get("source")
+        .and_then(|item| item.as_str())
+        .context("Unbound schema engine source")?;
+    ensure!(
+        packages.next().is_none()
+            && source == "registry+https://github.com/rust-lang/crates.io-index"
+            && engine.get("version").and_then(|item| item.as_str()) == Some(version)
+            && engine
+                .get("checksum")
+                .and_then(|item| item.as_str())
+                .is_some_and(is_sha256),
+        "Unexpected locked schema engine, source or checksum"
+    );
+    let id = format!("{source}#xsd-schema@{version}");
+    let select = |name: &str| -> AnyhowResult<&Value> {
+        let mut selected = events.iter().filter(|row| {
+            row["reason"] == "compiler-artifact"
+                && row["target"]["name"] == name
+                && row["profile"]["test"] == false
+        });
+        let artifact = selected
+            .next()
+            .with_context(|| format!("Missing worker dependency {name}"))?;
+        ensure!(
+            selected.next().is_none() && artifact["target"]["kind"] == json!(["lib"]),
+            "Duplicate or unexpected worker dependency {name}"
+        );
+        Ok(artifact)
+    };
+    let worker = select("ng_gateway_xsd")?;
+    ensure!(
+        worker["manifest_path"] == json!(root.join("ng-gateway-xsd/Cargo.toml"))
+            && worker["features"] == json!(["dialect", "engine"]),
+        "The isolated host omitted its schema worker"
+    );
+    let library = select("xsd_schema")?;
+    ensure!(
+        library["package_id"] == id
+            && library["features"]
+                .as_array()
+                .is_some_and(|features| features.iter().any(|feature| feature == "xsd11")),
+        "Wrong engine or incomplete schema regular expression support"
+    );
+    Ok(())
 }
 
 fn guard(root: &Path) -> AnyhowResult<()> {
@@ -521,7 +640,7 @@ fn guard(root: &Path) -> AnyhowResult<()> {
     Ok(())
 }
 
-pub(super) fn exercise(root: &Path) -> AnyhowResult<()> {
+pub(super) fn exercise(root: &Path, invocation: &Invocation) -> AnyhowResult<()> {
     guard(root)?;
     let run = RunContext::install()?;
     let target = Target::host()?;
@@ -532,14 +651,14 @@ pub(super) fn exercise(root: &Path) -> AnyhowResult<()> {
         .trim()
         .to_owned();
     ensure!(is_sha256(&tree), "Invalid isolation UI");
-    let before = checkout::current(root)?;
+    let before = invocation.snapshot(root, &run)?;
     let tool = digest(Path::new(RUNTIME))?;
     let jobs = build_jobs();
     let mut commands = BTreeMap::new();
     let mut station_programs = None;
     for task in Task::ALL {
         eprintln!("Isolated verification: {task:?}");
-        let argv = task.args(target, jobs);
+        let argv = task.args(jobs, before.preflight.is_some());
         let mut spec = CommandSpec::tool(&argv[0], root, Duration::from_secs(5400))?;
         spec.inherit(&[
             "HOME",
@@ -556,10 +675,6 @@ pub(super) fn exercise(root: &Path) -> AnyhowResult<()> {
             .env("CARGO_TARGET_DIR", root.join("target"))
             .env("NG_UI_ARTIFACT_STORE", "/data/ui")
             .env("NG_UI_ARTIFACT_TREE", &tree);
-        if task > Task::Validator {
-            spec.command()
-                .env("NG__GENERAL__ENGINEERING__VALIDATOR_PATH", SCHEMA);
-        }
         if task == Task::ContractTools {
             for output in FORMATTER_MODULES {
                 ensure!(
@@ -590,7 +705,14 @@ pub(super) fn exercise(root: &Path) -> AnyhowResult<()> {
             )?);
         }
         let behavior = task
-            .outcome(root, &task_dir, &run, target, &tree)
+            .outcome(
+                root,
+                &task_dir,
+                &run,
+                target,
+                &tree,
+                before.preflight.as_deref(),
+            )
             .with_context(|| format!("Read {task:?} evidence"))?;
         ensure!(
             digest(&stdout.path)? == stdout.sha256
@@ -631,23 +753,23 @@ pub(super) fn exercise(root: &Path) -> AnyhowResult<()> {
     }
     let mapping = sdk_mapping::capture(root, &root.join("target"), &dir.join("mapping"), &run)?;
     let selected = commands
-        .get(&Task::Validator)
-        .context("No original validator build")?;
-    let Behavior::Validator { manifest, .. } = &selected.behavior else {
-        anyhow::bail!("No executed validator manifest")
+        .get(&Task::IecWorker)
+        .context("No gateway worker qualification")?;
+    let Behavior::IecWorker { probe, .. } = &selected.behavior else {
+        anyhow::bail!("No executed gateway worker")
     };
     ensure!(
-        xsd::validate(&data.join("validator"), target)? == **manifest,
-        "Validator changed during isolated tests"
+        digest(&root.join("target/debug").join(GATEWAY))? == probe.host_sha256(),
+        "Gateway changed during isolated tests"
     );
     ensure!(
-        checkout::current(root)? == before && digest(Path::new(RUNTIME))? == tool,
+        invocation.snapshot(root, &run)? == before && digest(Path::new(RUNTIME))? == tool,
         "Isolation inputs changed"
     );
     let station = station_programs.context("Missing commissioning build")?;
-    let row = json!({"station":station,"checkout":before,"toolchain":compiler.trim(),"platform":target.triple(),"verifier_sha256":tool,"jobs":jobs,
+    let row = json!({"station":station,"checkout":before.checkout,"toolchain":compiler.trim(),"platform":target.triple(),"verifier_sha256":tool,"jobs":jobs,
         "ui_tree":tree,"commands":commands,"workbooks":batch.proof,"mapping":mapping,
-        "run":env::var(RUN)?,"attempt":env::var(ATTEMPT)?});
+        "run":invocation.run,"attempt":invocation.attempt});
     scratch.close()?;
     receipts::terminal(&data.join("core.json"), &row)
 }
@@ -696,9 +818,25 @@ fn measured_time(resources: &Value, durations: impl Iterator<Item = u64>) -> Any
 impl Task {
     /// Verify the commands with fully recoverable output. Variable diagnostics,
     /// executable transcripts and build streams are checked before retirement.
-    fn streams(self, observation: &Observation, behavior: &str) -> AnyhowResult<()> {
+    fn streams(
+        self,
+        observation: &Observation,
+        behavior: &str,
+        preflight: Option<&str>,
+    ) -> AnyhowResult<()> {
         let (stdout, stderr) = match self {
-            Self::VerifyUi | Self::Validator | Self::Sources => (behavior.to_owned(), hash([])),
+            Self::VerifyUi | Self::Sources => (behavior.to_owned(), hash([])),
+            Self::IecWorker => {
+                let Behavior::IecWorker {
+                    events_sha256,
+                    diagnostics_sha256,
+                    ..
+                } = &observation.behavior
+                else {
+                    anyhow::bail!("Missing worker build output");
+                };
+                (events_sha256.to_owned(), diagnostics_sha256.to_owned())
+            }
             Self::CompilerAudit => {
                 let Behavior::CompilerAudit(report) = &observation.behavior else {
                     anyhow::bail!("Missing RS006 command evidence");
@@ -715,7 +853,11 @@ impl Task {
                     lines.iter().all(|s| !s.contains(['\r', '\n'])),
                     "Nested lines in {self:?} output"
                 );
-                let transcript = hash(format!("{}\n", lines.join("\n")));
+                let prefix = preflight
+                    .filter(|_| self.uses_local_input())
+                    .map(|s| format!("{s}\n"))
+                    .unwrap_or_default();
+                let transcript = hash(format!("{prefix}{}\n", lines.join("\n")));
                 match self {
                     Self::Sdk => (hash([]), transcript),
                     Self::Compiler => (transcript, hash(format!("{FORWARDING}\n"))),
@@ -810,8 +952,7 @@ fn confirm(
                 EXECUTABLE_NAME,
                 "clippy-driver",
                 "node",
-                "xmllint",
-                "cmake",
+                GATEWAY,
                 "gateway_workload",
                 "sdk_mapping_profile"
             ]
@@ -820,6 +961,12 @@ fn confirm(
         "Missing required cold compiler or verification process"
     );
     let commands = BTreeMap::<Task, Observation>::deserialize(&original["commands"])?;
+    let preflight = invocation::statement(checkout, toolchain, verifier)?;
+    ensure!(
+        preflight.is_some() == run.starts_with("worktree-")
+            && preflight.is_some() == (attempt == "local"),
+        "Mixed worktree and registered isolation evidence"
+    );
     ensure!(
         commands.len() == Task::ALL.len(),
         "Incomplete isolation command set"
@@ -828,7 +975,7 @@ fn confirm(
     for task in Task::ALL {
         let observation = commands.get(&task).context("Unobserved core command")?;
         ensure!(
-            observation.command == task.args(platform, jobs)
+            observation.command == task.args(jobs, preflight.is_some())
                 && observation.process.verdict(ExitPolicy::Command)? == TerminalState::Passed
                 && observation.elapsed_ms > 0
                 && [&observation.stdout, &observation.stderr]
@@ -844,7 +991,14 @@ fn confirm(
                 .context("Missing UI identity")?,
             &observation.behavior,
         )?;
-        task.streams(observation, &normalized)?;
+        if let Behavior::IecWorker { probe, .. } = &observation.behavior {
+            actual
+                .iec_worker
+                .as_ref()
+                .context("Missing independent IEC worker trace")?
+                .verify(probe.host_sha256())?;
+        }
+        task.streams(observation, &normalized, preflight.as_deref())?;
         behavior.insert(task, normalized);
     }
     workbook::verify_record(&original["workbooks"], &workbook::complete_set(), toolchain)?;
@@ -853,7 +1007,11 @@ fn confirm(
     Ok(behavior)
 }
 
-pub(super) fn observe(root: &Path, mode: Environment) -> AnyhowResult<Value> {
+pub(super) fn observe(
+    root: &Path,
+    mode: Environment,
+    invocation: &Invocation,
+) -> AnyhowResult<Value> {
     guard(root)?;
     let run = RunContext::install()?;
     let data = Path::new(DATA);
@@ -884,9 +1042,9 @@ pub(super) fn observe(root: &Path, mode: Environment) -> AnyhowResult<Value> {
         root,
         &row,
         mode,
-        &checkout::current(root)?,
-        &env::var(RUN)?,
-        &env::var(ATTEMPT)?,
+        &invocation.snapshot(root, &run)?.checkout,
+        &invocation.run,
+        &invocation.attempt,
     )?;
     Ok(row)
 }
@@ -950,7 +1108,7 @@ pub(in crate::verify) fn review(root: &Path, row: &Value, identity: &Value) -> A
     compare_tasks(&before, &after)
 }
 
-pub(super) fn pair(root: &Path, path: &Path) -> AnyhowResult<Value> {
+pub(super) fn pair(root: &Path, path: &Path, invocation: &Invocation) -> AnyhowResult<Value> {
     let mut pair = json!({});
     ensure!(
         path.canonicalize()? == path && path.read_dir()?.count() == 6,
@@ -978,12 +1136,20 @@ pub(super) fn pair(root: &Path, path: &Path) -> AnyhowResult<Value> {
         item["origin"] = metadata;
         pair[label] = item;
     }
-    let run = env::var("GITHUB_RUN_ID").or_else(|_| env::var(RUN))?;
+    let context = RunContext::install()?;
+    let inputs = invocation.snapshot(root, &context)?;
     review(
         root,
         &pair,
-        &json!({"run":run,"attempt":env::var(ATTEMPT)?,"checkout":checkout::current(root)?}),
+        &json!({"run":invocation.run,"attempt":invocation.attempt,"checkout":inputs.checkout}),
     )?;
+    if inputs.preflight.is_some() {
+        ensure!(
+            invocation.snapshot(root, &context)? == inputs,
+            "Working inputs changed during pairing"
+        );
+        return Ok(json!({"qualification":false,"selection":inputs.checkout,"lanes":pair}));
+    }
     Ok(pair)
 }
 

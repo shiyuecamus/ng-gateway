@@ -13,10 +13,11 @@ use ng_gateway_models::{
         phase::ControlSendPhase,
         state::ControlOperationState,
     },
+    identity::{CompletionFingerprint, IntentFingerprint, OperationId},
     sample::PointSample,
 };
 use serde::{Deserialize, Serialize, Serializer};
-use serde_json::Value;
+use serde_json::{value::RawValue, Value};
 use uuid::Uuid;
 use validator::Validate;
 
@@ -64,7 +65,7 @@ pub struct SubmitControl {
 )]
 #[serde(transparent)]
 pub struct ControlDetailRequest(
-    #[cfg_attr(test, schemars(schema_with = "super::schema::uuid_text_schema"))] pub Uuid,
+    #[cfg_attr(test, schemars(schema_with = "super::schema::uuid_text_schema"))] pub OperationId,
 );
 
 /// Resolve an operation for the authenticated actor and the original business key.
@@ -83,7 +84,8 @@ pub struct ControlCancelRequest {
     /// Independent cancellation identity, reused for retries.
     pub idempotency_key: String,
     /// Fingerprint of the original operation reviewed by the operator.
-    pub expected_fingerprint: String,
+    #[cfg_attr(test, schemars(schema_with = "fingerprint_schema"))]
+    pub expected_fingerprint: IntentFingerprint,
     /// Explicit bounded operator reason.
     pub reason: String,
 }
@@ -94,7 +96,8 @@ pub struct ControlCancelRequest {
 #[serde(deny_unknown_fields)]
 pub struct ControlReconcileRequest {
     /// Fingerprint of the original operation reviewed by the operator.
-    pub expected_fingerprint: String,
+    #[cfg_attr(test, schemars(schema_with = "fingerprint_schema"))]
+    pub expected_fingerprint: IntentFingerprint,
     /// Explanation retained in the append-only evidence.
     pub reason: String,
     /// Exact operator-supplied evidence.
@@ -109,11 +112,11 @@ pub struct ControlReconcileRequest {
     derive(schemars::JsonSchema),
     schemars(rename = "ControlDetailView", deny_unknown_fields)
 )]
-pub struct ControlDetailView<'a, Events> {
+pub struct ControlDetailView<'a, Events, Target> {
     /// Server-projected cancellation eligibility for this operator.
     pub can_cancel: bool,
     /// Original intent and current durable operation state.
-    pub operation: ControlOperationView<'a>,
+    pub operation: ControlOperationView<'a, Target>,
     /// Original operation events, in retained order.
     pub events: Events,
     /// Ordered feedback from the execution window, never reconstructed from a current read.
@@ -127,7 +130,7 @@ pub struct ControlDetailView<'a, Events> {
 /// Borrow the retained operation while writing its management response.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema), schemars(deny_unknown_fields))]
-pub struct ControlOperationView<'a> {
+pub struct ControlOperationView<'a, Target> {
     /// Durable operation identity.
     #[cfg_attr(test, schemars(with = "String"))]
     pub operation_id: Uuid,
@@ -139,16 +142,18 @@ pub struct ControlOperationView<'a> {
     pub idempotency_key: &'a str,
     /// Original client evidence as it was retained.
     #[cfg_attr(test, schemars(with = "super::schema::JsonValue"))]
-    pub client_request: &'a Value,
+    pub client_request: &'a RawValue,
     /// Immutable operation fingerprint.
-    pub fingerprint: &'a str,
+    #[cfg_attr(test, schemars(schema_with = "fingerprint_schema"))]
+    pub fingerprint: IntentFingerprint,
     /// Completion fingerprint, when the original invocation has completed.
-    pub completion_fingerprint: Option<&'a str>,
+    #[cfg_attr(test, schemars(schema_with = "optional_fingerprint_schema"))]
+    pub completion_fingerprint: Option<CompletionFingerprint>,
     /// Recorded cancellation intent, when present.
     pub cancellation: Option<ControlCancellationView<'a>>,
     /// Original target evidence as it was retained.
-    #[cfg_attr(test, schemars(with = "super::schema::JsonValue"))]
-    pub target_snapshot: &'a Value,
+    #[cfg_attr(test, schemars(schema_with = "wire::target_schema"))]
+    pub target_snapshot: &'a Target,
     /// Original source channel.
     pub channel_id: i32,
     /// Original source device.
@@ -198,7 +203,8 @@ pub struct ControlEventView<'a> {
     #[cfg_attr(test, schemars(schema_with = "super::schema::count_schema"))]
     pub sequence: u64,
     /// Original driver completion fingerprint, when this event supplies it.
-    pub completion_fingerprint: Option<&'a str>,
+    #[cfg_attr(test, schemars(schema_with = "optional_fingerprint_schema"))]
+    pub completion_fingerprint: Option<CompletionFingerprint>,
     /// Authenticated cancellation intent, when this event records it.
     pub cancellation: Option<ControlCancellationView<'a>>,
     /// State before this event.
@@ -332,6 +338,15 @@ impl JsonSchema for PhaseSchema {
 }
 
 #[cfg(test)]
+fn fingerprint_schema(_: &mut SchemaGenerator) -> Schema {
+    schemars::json_schema!({"type":"string","pattern":"^[a-f0-9]{64}$"})
+}
+#[cfg(test)]
+fn optional_fingerprint_schema(generator: &mut SchemaGenerator) -> Schema {
+    schemars::json_schema!({"anyOf":[fingerprint_schema(generator),{"type":"null"}]})
+}
+
+#[cfg(test)]
 mod wire;
 
 #[derive(Serialize)]
@@ -342,15 +357,15 @@ pub struct FeedbackView<'a> {
     pub point_id: i32,
     /// Frozen expected value and acceptance condition.
     #[cfg_attr(test, schemars(with = "super::schema::JsonValue"))]
-    pub condition: &'a serde_json::value::RawValue,
+    pub condition: &'a RawValue,
     /// Immediately preceding state, if the effective phase was granted.
     #[cfg_attr(test, schemars(with = "Option<super::schema::JsonValue>"))]
-    pub baseline: Option<&'a serde_json::value::RawValue>,
+    pub baseline: Option<&'a RawValue>,
     /// Passive observation deadline.
     pub deadline_ms: Option<&'a str>,
     /// Independent disposition of the observed state.
     pub verdict: &'a str,
     /// The actual stored observation and its provenance.
     #[cfg_attr(test, schemars(with = "Option<super::schema::JsonValue>"))]
-    pub observation: Option<&'a serde_json::value::RawValue>,
+    pub observation: Option<&'a RawValue>,
 }

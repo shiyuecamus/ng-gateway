@@ -356,7 +356,6 @@ pub(in crate::verify) fn exercise(job: &SystemRun<'_>, sdk: &Published) -> Anyho
         &job.peer,
         &job.host.directory.join("ng-gateway-bin"),
         &job.inputs.modbus,
-        &job.inputs.validator,
         job.scope,
     )?;
     let events = &compiler

@@ -151,7 +151,7 @@ fn default_port() -> AnyhowResult<u16> {
 
 pub(super) const TESTS: [&str; 5] = [
     "deployed_templates_use_the_startup_loader",
-    "homebrew_checks_the_formula_rendered_configuration",
+    "deployed_configuration_rejects_an_external_schema_program",
     "rejects_missing_malformed_and_unknown_configuration",
     "environment_overrides_use_the_same_value_limits",
     "launch_directory_and_missing_installation_suffix_resolve_independently",

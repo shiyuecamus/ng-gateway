@@ -4,7 +4,9 @@ use crate::{
     action::parameters,
     native_text::{self, TextError},
     persistence::{
-        action::{Column as ActionColumn, Entity as Action, Model, Parameters as StoredParameters},
+        action::{
+            Column as ActionColumn, Entity as Action, Model, Parameters as StoredParameters, Target,
+        },
         read_snapshot::ReadSnapshot,
     },
 };
@@ -18,7 +20,10 @@ use ng_gateway_domain::{
     ports::action::{ActionPageBounds, ActionRead, ActionReadError, ActionReader, ActionRows},
     web::input::{InputRetention, RequestInput},
 };
-use ng_gateway_models::query::PageWindowError;
+use ng_gateway_models::{
+    identity::{ActionId, DeviceId},
+    query::PageWindowError,
+};
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::{BackingOwner, Buffer, Shared},
@@ -174,10 +179,7 @@ impl ActionRow<'_> {
     }
 
     /// Bound the native typed target before materializing its owned vectors and strings.
-    fn target(
-        &self,
-        output: &mut ByteLease,
-    ) -> Result<crate::persistence::action::Target, ReadError> {
+    fn target(&self, output: &mut ByteLease) -> Result<Target, ReadError> {
         let text = required(native_text::text(self.0, "target")?, "target")?;
         if text.len() > 131072 {
             return Err(ReadError::Capacity);
@@ -188,7 +190,7 @@ impl ActionRow<'_> {
             text.len().saturating_mul(32)
         };
         let _peak = output.budget().reserve(size).ok_or(ReadError::Capacity)?;
-        let value: crate::persistence::action::Target =
+        let value: Target =
             serde_json::from_str(text).map_err(|error| native_text::json_error("target", error))?;
         if !output.grow(value.0.retained_bytes()) {
             return Err(ReadError::Capacity);
@@ -627,11 +629,17 @@ impl SqliteActionReader {
     /// Admit and decode all five stored fields before projecting the control device.
     pub async fn control_device_id(
         &self,
-        id: i32,
+        id: ActionId,
         receiving: &Shared<DataLease>,
-    ) -> Result<Option<i32>, ReadError> {
-        let received = receive_by_id(&self.db, id, receiving).await?;
-        Ok(received.map(|action| action.device_id))
+    ) -> Result<Option<DeviceId>, ReadError> {
+        let received = receive_by_id(&self.db, id.into(), receiving).await?;
+        received
+            .map(|action| {
+                DeviceId::try_from(action.device_id).map_err(|_| {
+                    ReadError::from(DbErr::Type("invalid action device identity".into()))
+                })
+            })
+            .transpose()
     }
 }
 

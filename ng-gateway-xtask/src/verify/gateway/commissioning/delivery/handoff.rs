@@ -11,7 +11,7 @@ use crate::verify::{abi::digest, evidence::bounded_bytes};
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::HashMap, path::Path};
+use std::{array, collections::HashMap, path::Path};
 
 #[derive(Default, Clone, Copy)]
 struct Marks {
@@ -294,7 +294,7 @@ impl Trace {
             lookup.len() == WIDTH && targets[0].app != targets[1].app,
             "Missing subscriber source coordinates or roles"
         );
-        let mut lanes = std::array::from_fn::<_, 2, _>(|_| vec![Marks::default(); samples.len()]);
+        let mut lanes = array::from_fn::<_, 2, _>(|_| vec![Marks::default(); samples.len()]);
         let mut head = [[None; WIDTH]; 2];
         let mut previous = 0;
         for line in records {

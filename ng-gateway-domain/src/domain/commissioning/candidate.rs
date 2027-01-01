@@ -1,6 +1,6 @@
 //! Stable source projections and explicit, non-destructive selection intent.
 
-use super::{check_public_config, invalid, valid_text};
+use super::{check_public_config, comparison::Reconciled, invalid, valid_text};
 use crate::{domain::control::feedback::Rule, enums::common::AccessMode, error::NGResult};
 use ng_gateway_models::{
     commissioning::{
@@ -118,7 +118,7 @@ pub struct Selection {
     pub device_ref: String,
     /// Reviewed field choices cannot be manufactured by an ordinary row edit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reconciled: Option<super::comparison::Reconciled>,
+    pub reconciled: Option<Reconciled>,
     /// Add, rebind or explicitly retire.
     pub intent: Intent,
     /// Override the display name.

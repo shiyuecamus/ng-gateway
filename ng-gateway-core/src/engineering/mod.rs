@@ -19,7 +19,13 @@ pub mod service;
 mod validator;
 mod value_type;
 mod view;
+#[cfg(target_os = "macos")]
+pub mod worker_image;
 
 #[cfg(test)]
 #[path = "../../tests/unit/engineering.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/engineering/worker.rs"]
+mod worker_fixture;

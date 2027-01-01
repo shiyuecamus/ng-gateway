@@ -14,6 +14,7 @@ mod driver_conversion;
 pub mod driver_properties;
 mod endpoint;
 pub mod engineering_compilation;
+pub mod engineering_heap;
 pub mod engineering_model;
 pub mod engineering_original;
 pub mod ethernet_capture;

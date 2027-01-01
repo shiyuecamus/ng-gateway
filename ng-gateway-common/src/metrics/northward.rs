@@ -683,8 +683,11 @@ impl NorthwardMetricsHub {
     /// - This prevents "zombie" Prometheus series when apps are removed at runtime.
     /// - Removal is best-effort: failures are logged and ignored.
     pub(crate) fn unregister_app(&self, app_id: i32, plugin_id: i32) {
-        // Drop handle state first (releases snapshot state).
-        self.apps.remove(&(app_id, plugin_id));
+        // Registration takes the same shard. Do not expose a vacant key
+        // while the previous label set can still retire a replacement.
+        let Entry::Occupied(registration) = self.apps.entry((app_id, plugin_id)) else {
+            return;
+        };
 
         let app_id_s = app_id.to_string();
         let plugin_id_s = plugin_id.to_string();
@@ -749,6 +752,7 @@ impl NorthwardMetricsHub {
                 }
             }
         }
+        registration.remove();
     }
 }
 

@@ -97,6 +97,20 @@ where
             if bad && required_name {
                 continue;
             }
+            if matches!(
+                column.key.as_str(),
+                "transform_data_type" | "param_transform_data_type"
+            ) {
+                sheet.write_number(row, index, DataType::Float64 as i16)?;
+                continue;
+            }
+            if matches!(
+                column.key.as_str(),
+                "min_value" | "max_value" | "param_min_value" | "param_max_value"
+            ) {
+                sheet.write_number(row, index, 1.25)?;
+                continue;
+            }
             match &column.data_type {
                 UiDataType::Enum { items } => {
                     let item = items.first().ok_or("empty enum fixture")?;
@@ -225,7 +239,7 @@ fn invalid_last_row_rejects_the_whole_workbook_and_a_corrected_retry_maps_every_
                     FlattenEntity::Point => {
                         let model = NewPoint::from_validated_row(&row, &context)?;
                         assert_eq!(model.device_id, 37);
-                        assert_eq!(model.min_value, Some(1.25));
+                        assert_eq!(model.min_value, Some(1.25_f64.try_into()?));
                         assert!(!model.transform_negate);
                     }
                     FlattenEntity::Action => {

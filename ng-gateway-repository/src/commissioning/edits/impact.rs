@@ -1,24 +1,29 @@
 //! Compare the canonical pre- and post-edit topology by installation-local identity.
 //! Keep only bounded fingerprints between projection and comparison.
 
-use super::{bounded_json, conflict, Dependencies, Impact, RuntimeBinding};
+use super::{bounded_json, conflict, Dependencies, Effects, Impact, RuntimeBinding};
 use crate::{
     commissioning::storage::{Activity, HistoryCharge},
     configuration_change::ChannelTopology,
     persistence::{
-        action, channel, device,
+        action::Model as ActionModel,
+        channel::Model as ChannelModel,
+        device::Model as DeviceModel,
         integer_enum::{AccessMode, Status},
-        point,
+        point::Model as PointModel,
     },
 };
 use ng_gateway_domain::{
     domain::configuration::{
         edit::{Activation, Changes, Channel, Operation},
-        ConfigurationChange, ConfigurationRevision,
+        ConfigurationChange,
     },
     error::{engineering::EngineeringError, storage::StorageError, NGResult},
 };
-use ng_gateway_models::commissioning::{EntryKind, Protocol};
+use ng_gateway_models::{
+    commissioning::{EntryKind, Protocol},
+    identity::ConfigurationRevision,
+};
 use ng_gateway_runtime::admission::ByteLease;
 use sea_orm::{raw_sql, ConnectionTrait, DatabaseTransaction};
 use serde::Serialize;
@@ -42,13 +47,13 @@ impl Member {
         })
     }
 
-    fn point(p: &point::Model) -> NGResult<Self> {
+    fn point(p: &PointModel) -> NGResult<Self> {
         Self::new(p, p.binding(), p.access_mode != AccessMode::Read)
     }
-    fn action(a: &action::Model) -> NGResult<Self> {
+    fn action(a: &ActionModel) -> NGResult<Self> {
         Self::new(a, (a.device_id, &a.command, &a.inputs, &a.target), true)
     }
-    fn device(d: &device::Model) -> NGResult<Self> {
+    fn device(d: &DeviceModel) -> NGResult<Self> {
         Self::new(d, (d.channel_id, &d.device_name, &d.driver_config), false)
     }
 }
@@ -118,7 +123,7 @@ pub(super) struct Prior {
     actions: Set,
 }
 
-fn connection(row: &channel::Model) -> NGResult<[u8; 32]> {
+fn connection(row: &ChannelModel) -> NGResult<[u8; 32]> {
     Ok(bounded_json(&(row.driver_id, &row.name, &row.driver_config), MAX_ROW)?.0)
 }
 
@@ -191,11 +196,11 @@ impl Enrollment {
     fn prepare(
         prior: &Prior,
         installed: &ChannelTopology,
-        scope: &super::Effects,
+        scope: &Effects,
         full: bool,
         credit: &mut ByteLease,
     ) -> NGResult<Self> {
-        let selected = |device: &device::Model, row: &point::Model| {
+        let selected = |device: &DeviceModel, row: &PointModel| {
             row.access_mode != AccessMode::Write
                 && device.status == Status::Enabled
                 && (full
@@ -420,7 +425,7 @@ impl Scope {
             let active = old.enabled
                 || runtime
                     .generation
-                    .is_some_and(|(_, _, session)| session > 0);
+                    .is_some_and(|installation| installation.has_session());
             let activation = match target {
                 None => Activation::Removed,
                 Some(new) if new.channel.status == Status::Disabled => Activation::Disabled,

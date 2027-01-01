@@ -3,7 +3,7 @@
 //! exact time of a peak and never supply a missing protocol confirmation.
 
 use super::{Amount, Snapshot, Usage};
-use anyhow::{ensure, Context, Result as AnyhowResult};
+use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -365,6 +365,7 @@ pub(in crate::verify::gateway) fn verify(
 
 #[derive(Deserialize)]
 struct Drain {
+    acquisition_end_ns: u64,
     polls: usize,
     unavailable: Vec<[u8; 2]>,
 }
@@ -372,7 +373,7 @@ struct Drain {
 impl Drain {
     fn check(&self, prior: &[u8], terminal: &[u8]) -> AnyhowResult<()> {
         ensure!(
-            (2..=151).contains(&self.polls)
+            (2..=150).contains(&self.polls)
                 && self.polls == self.unavailable.len()
                 && self.unavailable.iter().flatten().all(|&n| n <= 4)
                 && self.unavailable.ends_with(&[[0, 0], [0, 0]])
@@ -382,25 +383,58 @@ impl Drain {
         );
         Ok(())
     }
+
+    /// Closing observations consume the original budget. They cannot count
+    /// towards the absolute minimum spacing required for each subsequent poll.
+    fn check_window(
+        &self,
+        acquisition_end: u64,
+        closing: Range<u64>,
+        prior_start: u64,
+        terminal_end: u64,
+    ) -> AnyhowResult<()> {
+        let before_prior = u64::try_from(self.polls)?
+            .checked_sub(1)
+            .and_then(|count| count.checked_mul(200_000_000))
+            .context("Invalid retirement poll count")?;
+        ensure!(
+            self.acquisition_end_ns == acquisition_end
+                && acquisition_end <= closing.start
+                && closing.start <= closing.end
+                && prior_start
+                    .checked_sub(closing.end)
+                    .is_some_and(|ns| ns >= before_prior)
+                && terminal_end
+                    .checked_sub(prior_start)
+                    .is_some_and(|ns| ns >= 200_000_000)
+                && terminal_end
+                    .checked_sub(acquisition_end)
+                    .is_some_and(|ns| ns <= 30_000_000_000),
+            "Incomplete or unbounded MQTT retirement interval"
+        );
+        Ok(())
+    }
 }
 
 /// Verify the original owners at the end of the acquisition drain and again
 /// after the route-specific backlog has had time to clear. Never add snapshots
 /// or count delayed completions as steady traffic.
-pub(in crate::verify::gateway) fn quiescent(client: &Value) -> AnyhowResult<[bool; 2]> {
+pub(in crate::verify::gateway) fn quiescent(
+    client: &Value,
+    acquisition_end: u64,
+) -> AnyhowResult<[bool; 2]> {
     let closing = Boundary::deserialize(&client["closing"])?;
     let drain = &client["drained"];
     let terminal = Boundary::deserialize(&drain["terminal"])?;
     let previous = Boundary::deserialize(&drain["prior"])?;
-    let elapsed = terminal
-        .end
-        .checked_sub(closing.end)
-        .context("Reversed retirement clock")?;
-    Drain::deserialize(drain)?.check(&previous.queue_unavailable, &terminal.queue_unavailable)?;
-    ensure!(
-        (400_000_000..35_000_000_000).contains(&elapsed),
-        "Incomplete or unbounded MQTT retirement interval"
-    );
+    let readings = Drain::deserialize(drain)?;
+    readings.check(&previous.queue_unavailable, &terminal.queue_unavailable)?;
+    readings.check_window(
+        acquisition_end,
+        closing.start..closing.end,
+        previous.start,
+        terminal.end,
+    )?;
     let mut last = &closing;
     let mut complete = [true; 2];
     for next in [&previous, &terminal] {
@@ -498,7 +532,7 @@ struct Band {
 }
 
 impl TryFrom<Vec<u64>> for Band {
-    type Error = anyhow::Error;
+    type Error = AnyhowError;
 
     fn try_from(mut series: Vec<u64>) -> AnyhowResult<Self> {
         let n = series.len();
@@ -690,8 +724,66 @@ mod tests {
     }
 
     #[test]
+    fn retirement_cannot_extend_the_original_thirty_seconds() -> AnyhowResult<()> {
+        let mut history = Drain {
+            acquisition_end_ns: 901,
+            polls: 150,
+            unavailable: vec![[0, 0]; 150],
+        };
+        let closed = 901_u64;
+        let prior = closed + 29_800_000_000;
+        let end = closed + 30_000_000_000;
+        history.check(&[0, 0], &[0, 0])?;
+        history.check_window(closed, closed..closed, prior, end)?;
+        assert!(history
+            .check_window(closed, closed..closed, prior, end + 1)
+            .is_err());
+        assert!(history
+            .check_window(closed, closed..closed, prior - 1, end)
+            .is_err());
+        assert!(history
+            .check_window(closed, closed..closed, prior, closed - 1)
+            .is_err());
+        history.polls += 1;
+        history.unavailable.push([0, 0]);
+        assert!(history.check(&[0, 0], &[0, 0]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn closing_work_and_retries_spend_the_original_retirement_budget() -> AnyhowResult<()> {
+        let second = 1_000_000_000;
+        let cutoff = 26 * second;
+        let mut reads = Drain {
+            acquisition_end_ns: cutoff,
+            polls: 3,
+            unavailable: vec![[1, 0], [0, 0], [0, 0]],
+        };
+        let prepared = cutoff + 2 * second;
+        let closing = cutoff..prepared;
+        let prior = prepared + 28 * second - 200_000_000;
+        reads.check(&[0, 0], &[0, 0])?;
+        reads.check_window(cutoff, closing.clone(), prior, cutoff + 30 * second)?;
+        for invalid in [
+            reads.check_window(cutoff, closing.clone(), prior, cutoff + 30 * second + 1),
+            reads.check_window(cutoff, closing.clone(), prior, prepared + 29 * second),
+            reads.check_window(cutoff, cutoff - 1..prepared, prior, cutoff + 30 * second),
+            reads.check_window(cutoff, closing.clone(), prepared + 399_999_999, prior),
+        ] {
+            assert!(invalid.is_err());
+        }
+        // A re-encoded report cannot move acquisition to the end of closing.
+        reads.acquisition_end_ns = prepared;
+        assert!(reads
+            .check_window(cutoff, closing, prior, prepared + 29 * second)
+            .is_err());
+        Ok(())
+    }
+
+    #[test]
     fn missing_or_retried_snapshots_cannot_complete_the_terminal_pair() -> AnyhowResult<()> {
         let mut history = Drain {
+            acquisition_end_ns: 901,
             polls: 3,
             unavailable: vec![[0, 2], [0, 0], [0, 0]],
         };

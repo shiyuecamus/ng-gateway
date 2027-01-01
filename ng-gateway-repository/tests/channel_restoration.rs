@@ -7,7 +7,7 @@ use ng_gateway_domain::{
     },
     lifecycle::StartupContext,
     ports::{
-        channel_activation::ActivationUpdate,
+        channel_activation::{ActivationProgress, ActivationUpdate},
         channel_restoration::{PendingRevision, ReactivationRuntime},
         topology::ChannelTopologyInput,
     },
@@ -309,12 +309,30 @@ async fn late_acknowledgement_cannot_complete_a_retry_or_another_boot() -> Resul
         .await?;
     let next = store.update(1, 7, ActivationUpdate::Activating).await?;
     assert_eq!(next.number, original.number + 1);
+    assert!(store.progress(original).await.is_err());
+    assert_eq!(store.progress(next).await?, ActivationProgress::Installing);
     let stale = store.update(1, 7, ActivationUpdate::Active(original)).await;
     assert!(matches!(
         stale.map_err(NGError::from),
         Err(NGError::ConfigurationConflict(_))
     ));
     assert_eq!(catalogue(&db).await?, vec![(1, "activating".into(), 7, 7)]);
+    store
+        .update(1, 7, ActivationUpdate::Confirming(next))
+        .await?;
+    store
+        .update(
+            1,
+            7,
+            ActivationUpdate::Blocked(next, "grant store unavailable"),
+        )
+        .await?;
+    assert_eq!(store.progress(next).await?, ActivationProgress::Blocked);
+    assert!(store
+        .update(1, 7, ActivationUpdate::Activating)
+        .await
+        .is_err());
+    assert_eq!(catalogue(&db).await?, vec![(1, "blocked".into(), 7, 7)]);
     drop(store);
     db.close().await?;
     repository.close().await?;
@@ -327,6 +345,21 @@ async fn late_acknowledgement_cannot_complete_a_retry_or_another_boot() -> Resul
     let restored = store.update(1, 7, ActivationUpdate::Activating).await?;
     assert_eq!(restored.number, next.number + 1);
     assert_ne!(restored.boot_id, next.boot_id);
+    assert!(store.progress(next).await.is_err());
+    store
+        .update(
+            1,
+            7,
+            ActivationUpdate::Blocked(restored, "simulated interruption"),
+        )
+        .await?;
+    store
+        .update(1, 7, ActivationUpdate::Confirming(restored))
+        .await?;
+    assert_eq!(
+        store.progress(restored).await?,
+        ActivationProgress::Confirming
+    );
     let old = store.update(1, 7, ActivationUpdate::Active(next)).await;
     assert!(matches!(
         old.map_err(NGError::from),
@@ -335,6 +368,12 @@ async fn late_acknowledgement_cannot_complete_a_retry_or_another_boot() -> Resul
     store
         .update(1, 7, ActivationUpdate::Active(restored))
         .await?;
+    assert_eq!(store.progress(restored).await?, ActivationProgress::Active);
+    assert!(store
+        .update(1, 7, ActivationUpdate::Blocked(restored, "late"))
+        .await
+        .is_err());
+    assert_eq!(store.progress(restored).await?, ActivationProgress::Active);
     let attempts=db.query_all_raw(Statement::from_string(DatabaseBackend::Sqlite,
         "SELECT phase,finished_ms FROM activation_attempt WHERE channel_id=1 AND revision=7 ORDER BY attempt")).await?;
     let states = attempts

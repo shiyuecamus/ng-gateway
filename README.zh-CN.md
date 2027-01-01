@@ -86,16 +86,11 @@ docker run -d --name ng-gateway \
 
 > 完整的开发工作流（`cargo xtask` / UI dev server / 代理联调）见文档：[本地开发](https://ng-gateway.com/dev/local-dev)
 
-在仓库根目录：
+网关内置 Rust XSD 校验引擎和 IEC 61850 的 SCL、NSD 规则。每次校验由同一宿主程序启动一次性子进程，无需单独构建校验器。Linux 还需要 `util-linux` 提供的 `prlimit`。
 
-IEC 61850 原件导入及对应测试需要通过完整 schema 能力探针的 XSD 后端。使用固定的 Rust 工具链、CMake 与目标 C 编译器构建校验器。下例适用于 Apple Silicon。Linux 请选择对应的 `aarch64-unknown-linux-gnu` 或 `x86_64-unknown-linux-gnu`。
+工程校验只使用内置引擎，启动时会拒绝未知配置项。
 
-```bash
-cargo xtask package xsd --target aarch64-apple-darwin --output target/xsd-validator/aarch64-apple-darwin
-export NG__GENERAL__ENGINEERING__VALIDATOR_PATH="$PWD/target/xsd-validator/aarch64-apple-darwin/xmllint"
-```
-
-该变量是已有 `[general.engineering].validator_path` 的环境配置入口，必须指向绝对路径；测试与宿主均实际执行 schema 正／反校验，旧系统后端不能自动替代。离线原包及明确交叉工具链的使用方法见 [Linux 打包说明](deploy/linux/README.md)。
+在仓库根目录执行以下命令。
 
 ```bash
 # 构建后端 + drivers/plugins（开发期建议跳过 UI build）

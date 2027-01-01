@@ -152,8 +152,8 @@ async fn complete_authority_and_route_match_original_native_fields_and_absence()
         ControlAuthorityRepository::read_authority(&fixture.db, Fixture::id()?, &receipt).await,
     )?;
     equivalent_received(
-        ControlAuthorityRepository::get_route(&fixture.db, 2).await,
-        ControlAuthorityRepository::read_route(&fixture.db, 2, &receipt).await,
+        ControlAuthorityRepository::get_route(&fixture.db, 2.try_into()?).await,
+        ControlAuthorityRepository::read_route(&fixture.db, 2.try_into()?, &receipt).await,
     )?;
     let missing = Uuid::from_u128(999).try_into()?;
     assert!(
@@ -162,7 +162,7 @@ async fn complete_authority_and_route_match_original_native_fields_and_absence()
             .is_none()
     );
     assert!(
-        ControlAuthorityRepository::read_route(&fixture.db, 999, &receipt)
+        ControlAuthorityRepository::read_route(&fixture.db, 999.try_into()?, &receipt)
             .await?
             .is_none()
     );
@@ -196,6 +196,12 @@ async fn projected_key_type_state_and_counter_errors_keep_original_first_error()
             ("device_id", "'bad-device'"),
             ("channel_id", "'bad-channel'"),
         ],
+        &[("configuration_fingerprint", "'fingerprint'")],
+        &[(
+            "configuration_fingerprint",
+            "'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'",
+        )],
+        &[("channel_id", "0")],
         &[("device_id", "NULL"), ("channel_id", "NULL")],
         &[("revision", "0"), ("state", "'bad'")],
         &[("authority_revision", "-1"), ("state", "'bad'")],
@@ -239,10 +245,10 @@ async fn nullable_missing_columns_keep_native_option_and_required_columns_still_
         let original = ByteBudget::try_new(1024 * 1024)?;
         let receipt = receiving(&original)?;
         fixture.route(&[], omitted).await?;
-        let expected = ControlAuthorityRepository::get_route(&fixture.db, 2)
+        let expected = ControlAuthorityRepository::get_route(&fixture.db, 2.try_into()?)
             .await?
             .ok_or_else(|| IoError::other("native route absent"))?;
-        let value = ControlAuthorityRepository::read_route(&fixture.db, 2, &receipt)
+        let value = ControlAuthorityRepository::read_route(&fixture.db, 2.try_into()?, &receipt)
             .await?
             .ok_or_else(|| IoError::other("received route absent"))?;
         assert_eq!(
@@ -311,13 +317,13 @@ async fn row_and_receiving_refusals_recover_and_complete_result_survives_pool_an
     let receipt = receiving(&original)?;
     let rows = occupy(&fixture.rows)?;
     assert!(matches!(
-        ControlAuthorityRepository::read_route(&fixture.db, 2, &receipt).await,
+        ControlAuthorityRepository::read_route(&fixture.db, 2.try_into()?, &receipt).await,
         Err(ControlError::Database(_))
     ));
     drop(rows);
     let pressure = occupy(&original)?;
     assert!(matches!(
-        ControlAuthorityRepository::read_route(&fixture.db, 2, &receipt).await,
+        ControlAuthorityRepository::read_route(&fixture.db, 2.try_into()?, &receipt).await,
         Err(ControlError::ReceivingCapacity)
     ));
     drop(pressure);
@@ -334,7 +340,7 @@ async fn row_and_receiving_refusals_recover_and_complete_result_survives_pool_an
         )
         .await?;
     let failed_receipt = receiving(&original)?;
-    let error = ControlAuthorityRepository::read_route(&fixture.db, 2, &failed_receipt)
+    let error = ControlAuthorityRepository::read_route(&fixture.db, 2.try_into()?, &failed_receipt)
         .await
         .err()
         .ok_or_else(|| IoError::other("late date error unexpectedly accepted"))?;
@@ -351,7 +357,7 @@ async fn row_and_receiving_refusals_recover_and_complete_result_survives_pool_an
             &[],
         )
         .await?;
-    let result = ControlAuthorityRepository::read_route(&fixture.db, 2, &receipt)
+    let result = ControlAuthorityRepository::read_route(&fixture.db, 2.try_into()?, &receipt)
         .await?
         .ok_or_else(|| IoError::other("route absent after recovery"))?;
     assert!(result.retained().bytes() >= 128 * 1024);
@@ -459,7 +465,7 @@ async fn installed_binding_reads_recover() -> TestResult {
 
     let pressure = occupy(&original)?;
     assert!(matches!(
-        reader.read_route(2, &retention).await,
+        reader.read_route(2.try_into()?, &retention).await,
         Err(NGError::DataAdmission)
     ));
     drop(pressure);
@@ -490,7 +496,7 @@ async fn installed_binding_reads_recover() -> TestResult {
         .await?
         .ok_or("installed authority is missing after recovery")?;
     let route = reader
-        .read_route(2, &retention)
+        .read_route(2.try_into()?, &retention)
         .await?
         .ok_or("installed route is missing after recovery")?;
     assert_eq!(
@@ -504,12 +510,15 @@ async fn installed_binding_reads_recover() -> TestResult {
     assert_eq!(
         serde_json::to_value(&route)?,
         serde_json::to_value(
-            ControlAuthorityRepository::get_route(&fixture.db, 2)
+            ControlAuthorityRepository::get_route(&fixture.db, 2.try_into()?)
                 .await?
                 .ok_or("original route missing")?
         )?
     );
-    assert!(reader.read_route(999, &retention).await?.is_none());
+    assert!(reader
+        .read_route(999.try_into()?, &retention)
+        .await?
+        .is_none());
     assert!(retention.storage_credit().bytes() > 0);
     fixture.close().await?;
     drop(reader);

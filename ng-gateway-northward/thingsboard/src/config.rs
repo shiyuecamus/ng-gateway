@@ -225,6 +225,9 @@ pub struct CommunicationConfig {
     /// MQTT clean session flag
     #[serde(default = "CommunicationConfig::default_clean_session")]
     pub clean_session: bool,
+    /// Absolute ingress budget from the original receipt, including pre-SUBACK waiting.
+    #[serde(default = "CommunicationConfig::default_registration_timeout")]
+    pub control_registration_timeout_ms: u64,
     /// Maximum ordinary deliveries retained from encoding through native confirmation.
     ///
     /// Dropping a waiter does not return a slot while its native payload survives.
@@ -301,6 +304,11 @@ impl CommunicationConfig {
                         .into(),
             });
         }
+        if !(1..=120_000).contains(&self.control_registration_timeout_ms) {
+            return Err(NorthwardError::ConfigurationError {
+                message: "control registration timeout must be 1..120000 ms".into(),
+            });
+        }
         if self.qos > 2
             || !(256..=1024 * 1024).contains(&self.max_payload_bytes)
             || !(5..=3600).contains(&self.keep_alive)
@@ -368,6 +376,10 @@ impl CommunicationConfig {
         60
     }
 
+    fn default_registration_timeout() -> u64 {
+        5000
+    }
+
     fn default_clean_session() -> bool {
         false
     }
@@ -398,6 +410,7 @@ impl Default for CommunicationConfig {
             max_incoming_packet_bytes: CommunicationConfig::default_incoming_packet_bytes(),
             keep_alive: CommunicationConfig::default_keep_alive(),
             clean_session: CommunicationConfig::default_clean_session(),
+            control_registration_timeout_ms: Self::default_registration_timeout(),
             outbound_queue_capacity: CommunicationConfig::default_outbound_queue_capacity(),
             reply_queue_capacity: CommunicationConfig::default_reply_queue_capacity(),
             publish_inflight_capacity: CommunicationConfig::default_publish_inflight_capacity(),

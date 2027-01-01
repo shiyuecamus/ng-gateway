@@ -22,7 +22,7 @@ use dnp3::{
 };
 use ng_driver_dnp3::{
     connector::Dnp3Connector,
-    types::{ControlCode, Dnp3ControlMode, Dnp3Parameter},
+    types::{Command, ControlCode, Dnp3ControlMode, Dnp3Parameter},
 };
 use ng_gateway_models::control::{binding::PhysicalAuthorityId, phase::ControlSendPhase};
 use ng_gateway_sdk::{
@@ -88,7 +88,10 @@ async fn gateway_master_uses_real_tcp_peer_for_sbo_and_direct_operate() -> TestR
         .downcast_ref::<Dnp3Parameter>()
         .ok_or("CROB parameter type changed")?
         .clone();
-    parameter.control_mode = Some(Dnp3ControlMode::DirectOperate);
+    let Command::Output(ref mut output) = parameter.command else {
+        return Err("expected output command".into());
+    };
+    output.mode = Dnp3ControlMode::DirectOperate;
     direct_action.input_parameters[0] = Arc::new(parameter);
     let ingress: Arc<dyn SampleIngress> = Arc::new(CapturingIngress::new());
     let (ctx, device, _) = build_init_context(channel, device, points, ingress);

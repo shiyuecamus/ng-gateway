@@ -13,10 +13,9 @@ use crate::{
     },
     enums::common::{AccessMode, CollectionType},
     error::{engineering::EngineeringError, NGResult},
-    ports::engineering::EngineeringOutput,
+    ports::{commissioning::Stored, engineering::EngineeringOutput},
 };
 use ng_gateway_models::commissioning::{Entry, EntryKind, Protocol};
-use ng_gateway_runtime::admission::ByteLease;
 use ng_gateway_sdk::engineering::AssetDigest;
 use serde::Serialize;
 use uuid::Uuid;
@@ -51,16 +50,6 @@ pub struct Worksheet {
     pub asset: AssetDigest,
     /// Exact proposal bound to this original. The caller must stage a new target separately.
     pub request: PublicationRequest,
-}
-
-/// Exact normalized proposal retained under the caller's original byte budget.
-pub struct Stored {
-    /// Draft-specific reference.
-    pub reference: MappingRef,
-    /// Original, typed publication selection.
-    pub request: String,
-    /// Charged through deserialization and complete model validation.
-    pub credit: ByteLease,
 }
 
 /// A complete, independently recompiled source, usable only with its reviewed draft and driver.

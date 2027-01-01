@@ -138,7 +138,8 @@ impl<'de> Visitor<'de> for UniqueVisitor {
 }
 
 /// Borrow a canonical digest without retaining the entire report.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(transparent)]
 pub(crate) struct Fingerprint<'a>(&'a str);
 
 impl<'a, 'de: 'a> Deserialize<'de> for Fingerprint<'a> {

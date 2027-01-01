@@ -10,7 +10,8 @@ use common::{
 use ng_driver_ethernet_ip::{connector::EthernetIpConnector, types::EthernetIpAction};
 use ng_gateway_models::{
     collection::{CollectionPlanCacheKey, SessionCapabilities},
-    generation::{ActivationGeneration, SessionGeneration},
+    control::method::ActionTarget,
+    generation::{ActivationGeneration, ConfigEpoch, SessionEpoch, SessionGeneration},
     value::{data_type::DataType, NGValue},
 };
 use ng_gateway_sdk::{
@@ -125,7 +126,7 @@ async fn execute_two_parameter_action() -> AnyhowResult<()> {
     let exercise = async {
         wait_connected(driver.subscribe_connection_state(), Duration::from_secs(10)).await?;
         let action = EthernetIpAction::try_from(ActionModel {
-            target: ng_gateway_models::control::method::ActionTarget::Parameters,
+            target: ActionTarget::Parameters,
             id: 1,
             device_id: 1,
             name: "write setpoints".into(),
@@ -209,8 +210,8 @@ fn collection_context(items: &[CollectItem]) -> DriverResult<CollectionContext> 
     CollectionContext::new(
         CollectionIdentity {
             generation: IngressGeneration {
-                config_epoch: 1,
-                session_epoch: 1,
+                config_epoch: ConfigEpoch::initial(),
+                session_epoch: SessionEpoch::initial(),
             },
             attempt: 1,
         },

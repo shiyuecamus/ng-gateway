@@ -145,12 +145,15 @@ impl NGSouthwardManager {
         if let Some(error) = rejected {
             return Err(error);
         }
-        result.map_err(factory_error)?;
-        self.refresh_topology_metrics();
+        // Even a native status failure after a successful callback must not
+        // suppress the topology invalidation for already published host slots.
+        if !deltas.is_empty() {
+            self.refresh_topology_metrics();
+        }
         for delta in deltas {
             let _listeners = self.runtime.index.runtime_delta_tx.send(delta);
         }
-        Ok(())
+        result.map_err(factory_error)
     }
 }
 

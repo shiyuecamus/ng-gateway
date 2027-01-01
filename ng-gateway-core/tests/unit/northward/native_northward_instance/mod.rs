@@ -5,6 +5,7 @@ use crate::{
     auth::tests::Fixture,
     capability::InstalledDefinitions,
     collection::plan::ChannelCollectionPlanner,
+    gateway::forwarding::Forwarder,
     lifecycle::StartPolicy,
     northward::{
         actor::AppIo,
@@ -18,7 +19,6 @@ use crate::{
     },
     southward::{
         bus::SouthwardDataBus,
-        index::PointEntry,
         ingress::ChannelSampleIngress,
         loader::SouthwardRegistration,
         native_driver::RuntimeDriver,
@@ -48,7 +48,7 @@ use ng_gateway_domain::{
         plugin::NewPlugin,
     },
     enums::common::{OsArch, OsType, SourceType, Status},
-    lifecycle::installation::RuntimePaths,
+    lifecycle::{installation::RuntimePaths, tasks::ProcessTasks},
     settings::{ExtensionStoreSettings, LoggingControl, Northward, Southward},
 };
 use ng_gateway_models::{
@@ -56,8 +56,8 @@ use ng_gateway_models::{
     control::binding::{ControlBinding, PhysicalAuthorityId},
     generation::RouteGeneration,
     key::{DeviceKey, SnapshotScope},
-    sample::{PointSample, QualityValidity},
-    value::{data_type::DataType, NGValue},
+    sample::{Freshness, PointSample, QualityValidity},
+    value::{data_type::DataType, range::NumericBound, NGValue},
 };
 use ng_gateway_native::{
     budget::HostBudgetProvider,
@@ -72,7 +72,7 @@ use ng_gateway_native::{
     runtime_changes::RuntimeChangeProvider,
 };
 use ng_gateway_repository::app_ext::AppExtensionStore;
-use ng_gateway_runtime::{admission::ByteBudget, allocation::Shared};
+use ng_gateway_runtime::{admission::ByteBudget, allocation::Shared, execution::ProcessMemory};
 use ng_gateway_sdk::{
     admission::ByteBudget as AdmissionByteBudget,
     allocation::Shared as SdkAllocationShared,
@@ -85,16 +85,16 @@ use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     ffi::{
         abi::{
-            NgOperationKey, NG_OBJECT_DELIVERY_TICKET, NG_OBJECT_NORTHWARD_INSTANCE,
-            NG_OBJECT_PLUGIN_CONFIG, NG_STATUS_CONFIGURATION, NG_STATUS_DELIVERY_DISCONNECTED,
-            NG_STATUS_EXPIRED, NG_STATUS_INVALID_BUFFER, NG_STATUS_OK, NG_STATUS_RESOURCE_LIMIT,
+            self, NgOperationKey, NG_OBJECT_NORTHWARD_INSTANCE, NG_OBJECT_PLUGIN_CONFIG,
+            NG_STATUS_CONFIGURATION, NG_STATUS_DELIVERY_DISCONNECTED, NG_STATUS_EXPIRED,
+            NG_STATUS_INVALID_BUFFER, NG_STATUS_OK, NG_STATUS_RESOURCE_LIMIT,
             NG_STATUS_RESOURCE_RETIRED,
         },
         northward_instance::NorthwardIdentity,
     },
     ingress::{IngressGeneration, SampleIngress},
     northward::{
-        model::{DeviceConnectedData, PointMeta, QueuePolicy, TelemetryData},
+        model::{DeviceConnectedData, DeviceDisconnectedData, QueuePolicy, TelemetryData},
         NorthwardData, NorthwardIngress,
     },
     retry::RetryPolicy,
@@ -166,7 +166,7 @@ async fn mapped_factory(
             max_image_bytes: size,
             max_concurrent_loads: 1,
         },
-        &ng_gateway_runtime::execution::ProcessMemory::from(original.clone()),
+        &ProcessMemory::from(original.clone()),
         Default::default(),
         &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;
@@ -457,42 +457,36 @@ async fn actual_native_thingsboard_delivery_waits_for_original_puback() -> TestR
             fencing: DeliveryFencing::initial(0),
         };
         assert!(matches!(
-            NativeOperation::submit_northward_delivery(instance.clone(), operation(6), &request, 8192),
+            NativeOperation::deliver(instance.clone(), operation(6), &request, 8192, async {true}).await,
             Err(FactoryError::Status(NG_STATUS_EXPIRED))
         ));
         request.deadline = Instant::now() + Duration::from_secs(8);
         assert!(matches!(
-            NativeOperation::submit_northward_delivery(instance.clone(), operation(7), &request, 1),
+            NativeOperation::deliver(instance.clone(), operation(7), &request, 1, async {true}).await,
             Err(FactoryError::Status(NG_STATUS_RESOURCE_LIMIT))
         ));
         // SDK must still reject a zero app_instance_id across the real v3 C ABI boundary.
         assert!(matches!(
-            NativeOperation::submit_northward_delivery(
+            NativeOperation::deliver(
                 instance.clone(),
                 operation(107),
                 &request,
                 original.limit(),
-            ),
+                async {true},
+            ).await,
             Err(FactoryError::Status(NG_STATUS_INVALID_BUFFER))
         ));
         request.fencing = DeliveryFencing::initial(io.app_instance_id.get());
-        let submitted = NativeOperation::submit_northward_delivery(
-            instance.clone(), operation(8), &request, original.limit(),
-        )?;
-        let admitted = timeout(Duration::from_secs(5), submitted.outcome())
-            .await
-            .map_err(|_| format!("native admission did not complete: {:?}", io.conn_state.latest.load()))?;
-        assert_eq!(admitted.status, NG_STATUS_OK, "{admitted:?}");
-        assert!(admitted.confirmation.is_none());
-        let ticket = admitted.object.ok_or("admitted delivery ticket missing")?;
-        assert_eq!(ticket.kind(), NG_OBJECT_DELIVERY_TICKET);
-        drop(submitted);
-        drop(request);
         assert!(matches!(
-            NativeOperation::wait_for_northward_delivery(ticket.clone(), NgOperationKey { id: 9, generation: 2 }),
+            NativeOperation::deliver(instance.clone(),NgOperationKey{id:9,generation:2},&request,original.limit(),async {true}).await,
             Err(FactoryError::Status(NG_STATUS_RESOURCE_RETIRED))
         ));
-        let waiting = NativeOperation::wait_for_northward_delivery(ticket.clone(), operation(10))?;
+        assert!(matches!(
+            NativeOperation::deliver(instance.clone(),operation(108),&request,original.limit(),async {false}).await,
+            Err(FactoryError::Status(abi::NG_STATUS_CANCELLED))
+        ));
+        let waiting=NativeOperation::deliver(instance.clone(),operation(8),&request,original.limit(),async {true}).await?;
+        drop(request);
         tokio::select! {
             early = waiting.outcome() => {
                 if tight_store {
@@ -525,15 +519,14 @@ async fn actual_native_thingsboard_delivery_waits_for_original_puback() -> TestR
             confirmation: DeliveryConfirmation::BrokerAcknowledged,
         }));
         assert!(delivered.object.is_none());
+        // Re-observing a terminal operation cannot enqueue or deliver again.
+        let repeated=timeout(Duration::from_secs(1),waiting.outcome()).await?;
+        assert_eq!(repeated.confirmation,delivered.confirmation);
         drop(waiting);
-        let reused = NativeOperation::wait_for_northward_delivery(ticket, operation(11))?;
-        let rejected = timeout(Duration::from_secs(2), reused.outcome()).await?;
-        assert_eq!(rejected.status, NG_STATUS_RESOURCE_RETIRED, "{rejected:?}");
-        assert!(rejected.confirmation.is_none());
         let quota = extension.quota_snapshot();
         assert_eq!(quota.refusals_total.0, 0);
         assert!(quota.successful_handoffs.0 > 2);
-        println!("OBSERVED_NATIVE_DELIVERY\t{checksum}\t{id}\tadmitted-before-puback\tbroker-acknowledged\tstale-wait-refused\tdouble-wait-refused\texpired-and-capacity-refused");
+        println!("OBSERVED_NATIVE_DELIVERY\t{checksum}\t{id}\tretained-before-puback\tbroker-acknowledged\tstale-delivery-refused\treceipt-repeat-read-only\texpired-and-capacity-refused");
         Ok(())
     }.await;
     // SAFETY: The same retained instance now joins its actual plugin shutdown.
@@ -572,6 +565,64 @@ async fn actual_native_thingsboard_delivery_waits_for_original_puback() -> TestR
 #[ignore = "requires the separately built ThingsBoard image and independent MQTT peer"]
 async fn actual_core_northward_app_records_only_the_native_puback_and_joins_shutdown() -> TestResult
 {
+    core_delivery(DeliveryCase::Confirmation).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the separately built ThingsBoard image and an isolated held-PUBACK relay"]
+async fn actual_core_pending_loss_under_original_puback() -> TestResult {
+    core_delivery(DeliveryCase::Loss).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the separately built ThingsBoard image and the original QoS1 relay"]
+async fn actual_core_oversized_prefix_yields_to_a_smaller_sibling() -> TestResult {
+    core_delivery(DeliveryCase::Oversized).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a separately built ThingsBoard image and an isolated held-PUBACK relay"]
+async fn actual_core_ledger_contention_preserves_a_single_native_attempt() -> TestResult {
+    core_delivery(DeliveryCase::Contention).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a separately built ThingsBoard image and an isolated held-PUBACK relay"]
+async fn actual_core_shutdown_waits_for_original_native_puback() -> TestResult {
+    core_delivery(DeliveryCase::ShutdownAfterPublish).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a separately built ThingsBoard image and an isolated held-PUBACK relay"]
+async fn actual_core_shutdown_withdraws_only_the_unissued_revision() -> TestResult {
+    core_delivery(DeliveryCase::ShutdownBeforeAdmission).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a separately built ThingsBoard image and an isolated held-PUBACK relay"]
+async fn actual_core_retained_pair_splits_around_the_connection_image() -> TestResult {
+    core_delivery(DeliveryCase::RetainedPair).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a separately built ThingsBoard image and an isolated held-PUBACK relay"]
+async fn actual_core_retained_singleton_resumes_on_disconnect_without_a_new_sample() -> TestResult {
+    core_delivery(DeliveryCase::RetainedSingleton).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeliveryCase {
+    Confirmation,
+    Contention,
+    ShutdownAfterPublish,
+    ShutdownBeforeAdmission,
+    RetainedPair,
+    RetainedSingleton,
+    Loss,
+    Oversized,
+}
+
+async fn core_delivery(case: DeliveryCase) -> TestResult {
     let image =
         PathBuf::from(env::var_os("NG_TEST_THINGSBOARD_IMAGE").ok_or("missing ThingsBoard image")?);
     let port: u16 = env::var("NG_TEST_THINGSBOARD_MQTT_PORT")?.parse()?;
@@ -590,7 +641,7 @@ async fn actual_core_northward_app_records_only_the_native_puback_and_joins_shut
             max_image_bytes: file_size,
             max_concurrent_loads: 1,
         },
-        &ng_gateway_runtime::execution::ProcessMemory::from(original.clone()),
+        &ProcessMemory::from(original.clone()),
         Default::default(),
         &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;
@@ -666,7 +717,9 @@ async fn actual_core_northward_app_records_only_the_native_puback_and_joins_shut
             "communication": {"qos": 1}
         }),
         retry_policy: RetryPolicy::default(),
-        queue_policy: QueuePolicy::default(),
+        queue_policy:if matches!(case, DeliveryCase::Oversized | DeliveryCase::RetainedPair | DeliveryCase::RetainedSingleton){
+            QueuePolicy{delivery_max_in_flight:2,delivery_max_payload_bytes:65536,latest_max_bytes:264*1024,delivery_retry_ms:20,..QueuePolicy::default()}
+        }else{QueuePolicy::default()},
     }).await?;
     assert_eq!(activation.revision, 1);
     assert_eq!(activation.status, Status::Enabled);
@@ -691,9 +744,19 @@ async fn actual_core_northward_app_records_only_the_native_puback_and_joins_shut
         .get_app(activation.id)
         .ok_or("original app actor was not installed")?;
     let delivery: TestResult = async {
+        if matches!(case, DeliveryCase::RetainedPair | DeliveryCase::RetainedSingleton) {
+            return native_retained_delivery(&manager, activation.id, case, &seen, &release).await;
+        }
         let tick =
             DateTime::from_timestamp_millis(1_700_000_000_000).ok_or("invalid fixture time")?;
-        let samples: Vec<_> = [
+        let counter = matches!(case, DeliveryCase::Contention | DeliveryCase::ShutdownAfterPublish | DeliveryCase::ShutdownBeforeAdmission);
+        let samples:Vec<_>=if counter {
+            vec![(PointSample::observed(51,Arc::from("counter"),NGValue::Int16(31673),tick),1,0)]
+        }else if case==DeliveryCase::Oversized {
+            [(42,"first",12*1024),(43,"second",1024)].into_iter().map(|(id,key,size)|(
+                PointSample::observed(id,Arc::from(key),NGValue::String(Arc::from("x".repeat(size))),tick),1,0
+            )).collect()
+        }else{ [
             (42, "exact-counter", NGValue::UInt64(u64::MAX)),
             (
                 43,
@@ -709,17 +772,23 @@ async fn actual_core_northward_app_records_only_the_native_puback_and_joins_shut
         ]
         .into_iter()
         .map(|(id, key, value)| (PointSample::observed(id, Arc::from(key), value, tick), 1, 0))
-        .collect();
+        .collect()};
         let batch = CanonicalSampleBatch::from_test_parts(
-            11,
-            "abi-meter",
+            if counter {1}else{11},
+            if counter {"RTU_0_0"}else{"abi-meter"},
             tick,
             SnapshotScope::Telemetry,
             HashMap::new(),
             samples,
         )
         .map_err(|msg| msg.to_string())?;
-        assert!(actor.send_snapshot(&batch)?);
+        if case==DeliveryCase::Contention {
+            let (source,actual)=capture_observations(&manager,activation.id,&batch)?;
+            let _source=source.ok_or("source already installed")?;
+            return actor.verify_contended_delivery(&manager,&actual,&seen,&release).await;
+        }
+        let source = submit_observations(&manager, activation.id, &batch,case!=DeliveryCase::Oversized)?
+            .ok_or("source already installed")?;
         let pending = timeout(Duration::from_secs(6), async {
             loop {
                 if seen.is_file() {
@@ -749,7 +818,176 @@ async fn actual_core_northward_app_records_only_the_native_puback_and_joins_shut
         };
         assert!(pending.progress.has_pending_work);
         assert_eq!(pending.progress.completions.broker_acknowledged.0, 0);
+        let issued = if counter {
+            let attempt = actor.selected_sample(1, 51, 1, NGValue::Int16(31673))?;
+            assert!(!attempt.is_nil());
+            let packet = u16::from_be_bytes(tokio_fs::read(&seen).await?.try_into().map_err(|_| "held packet")?);
+            assert_ne!(packet, 0);
+            Some(attempt)
+        } else {
+            None
+        };
         assert!(timeout(Duration::from_millis(150), terminal).await.is_err());
+        if case == DeliveryCase::ShutdownAfterPublish {
+            let packet = u16::from_be_bytes(tokio_fs::read(&seen).await?.try_into().map_err(|_| "missing original packet")?);
+            assert_ne!(packet,0);
+            let stop = manager.shutdown(TimeInstant::now() + Duration::from_secs(6));
+            tokio::pin!(stop);
+            tokio::select! {
+                early = &mut stop => return Err(format!("shutdown returned before PUBACK: {early:?}").into()),
+                ready = timeout(Duration::from_secs(2), async {
+                    while manager.router.permits(activation.id, 1) || actor.delivery_drain().captured != 1 {
+                        time::sleep(Duration::from_millis(5)).await;
+                    }
+                }) => ready?,
+            }
+            assert!(timeout(Duration::from_millis(150), &mut stop).await.is_err());
+            let waiting = actor.delivery_drain();
+            assert_eq!(waiting.captured, 1);
+            assert_eq!(waiting.broker_acknowledged, 0);
+            tokio_fs::write(&release, b"release\n").await?;
+            stop.await?;
+            let retired = actor.delivery_drain();
+            assert_eq!(retired.captured, 1);
+            assert_eq!(retired.broker_acknowledged, 1);
+            assert_eq!(retired.unconfirmed, 0);
+            assert_eq!(manager.delivery_drain(), Some(retired));
+            assert!(manager.get_app(activation.id).is_none());
+            return Ok(());
+        }
+        if case==DeliveryCase::Oversized {
+            assert_eq!(pending.retention.ordinary_bytes.limit.0,8192);
+            assert_eq!(pending.retention.refusals.ordinary_retained_bytes.0,1);
+            tokio_fs::write(&release,b"release\n").await?;
+            timeout(Duration::from_secs(3),async{
+                loop {
+                    if actor.queue_quota_snapshot().is_some_and(|view|view.progress.completions.broker_acknowledged.0>=1){break;}
+                    time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await?;
+            time::sleep(Duration::from_millis(100)).await;
+            let refused=actor.queue_quota_snapshot().ok_or("quota")?;
+            assert_eq!(refused.progress.completions.broker_acknowledged.0,1);
+            assert!(refused.progress.has_pending_work);
+            assert!(refused.progress.no_progress_age_ms.is_some());
+            let replacement=CanonicalSampleBatch::from_test_parts(11,"abi-meter",tick,SnapshotScope::Telemetry,HashMap::new(),vec![(
+                PointSample::observed(42,Arc::from("first"),NGValue::String(Arc::from("restored")),tick),2,0)])?;
+            assert!(submit_observations(&manager,activation.id,&replacement,true)?.is_none());
+            let settled=timeout(Duration::from_secs(4),async{
+                loop {
+                    if let Some(view)=actor.queue_quota_snapshot(){
+                        if !view.progress.has_pending_work {break view;}
+                    }
+                    time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await?;
+            assert_eq!(settled.progress.completions.broker_acknowledged.0,2);
+            assert_eq!(settled.retention.refusals.ordinary_retained_bytes.0,1);
+            return Ok(());
+        }
+        if case==DeliveryCase::Loss {
+            let south = &manager.southward_manager;
+            let ingress = south
+                .get_channel(1)
+                .map(|channel| Arc::clone(&channel.ingress))
+                .ok_or("missing source")?;
+            let next = CanonicalSampleBatch::from_test_parts(
+                11,
+                "abi-meter",
+                tick,
+                SnapshotScope::Telemetry,
+                HashMap::new(),
+                vec![(
+                    PointSample::observed(
+                        42,
+                        Arc::from("exact-counter"),
+                        NGValue::UInt64(u64::MAX - 1),
+                        tick,
+                    ),
+                    2,
+                    0,
+                )],
+            )?;
+            assert!(submit_observations(&manager, activation.id, &next,true)?.is_none());
+            let store = ingress.require_state_store()?;
+            let before = store.load_full();
+            let _ = source.bus.take_lifecycle_dirty();
+            let pump = Forwarder::new();
+            let failure = CancellationToken::new();
+            let tasks = ProcessTasks::new(
+                original,
+                Handle::current(),
+                Uuid::new_v4(),
+                8,
+                failure.clone().into(),
+            )?;
+            pump.start(
+                &tasks,
+                Arc::clone(&manager),
+                Arc::clone(south),
+                Arc::clone(&source.bus),
+            )
+            .await?;
+            let registry = tasks.registry.clone();
+            let supervisor = tokio::spawn(async move { registry.drive().await });
+            let pin = source
+                .memory
+                .reserve(source.memory.limit() - source.memory.used_bytes())
+                .ok_or("pin")?;
+            assert!(store
+                .apply_freshness_where(Freshness::Stale, Utc::now(), |slot| slot.meta.point_id
+                    == 42)
+                .is_err());
+            assert!(store.has_pending_loss());
+            tokio_fs::write(&release, b"release\n").await?;
+            time::sleep(Duration::from_millis(260)).await;
+            let retained = actor.queue_quota_snapshot().ok_or("ledger")?;
+            assert_eq!(retained.progress.completions.broker_acknowledged.0, 1);
+            assert!(retained.progress.has_pending_work);
+            assert!(store.has_pending_loss());
+            drop(pin);
+            let terminal = timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(view) = actor.queue_quota_snapshot() {
+                        if !view.progress.has_pending_work
+                            && view.progress.completions.broker_acknowledged.0 >= 2
+                        {
+                            break view;
+                        }
+                    }
+                    time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await;
+            let end = pump.finish().await;
+            tasks.registry.close();
+            timeout(Duration::from_secs(3), supervisor).await???;
+            end?;
+            assert!(pump.watermark().await.is_some());
+            assert!(!failure.is_cancelled());
+            assert_eq!(terminal?.progress.completions.broker_acknowledged.0, 2);
+            assert!(!store.has_pending_loss());
+            assert_eq!(
+                before
+                    .slot_by_point_id(42)
+                    .ok_or("old")?
+                    .slot
+                    .flags
+                    .freshness(),
+                Freshness::Current
+            );
+            assert_eq!(
+                store
+                    .load()
+                    .slot_by_point_id(42)
+                    .ok_or("new")?
+                    .slot
+                    .flags
+                    .freshness(),
+                Freshness::Stale
+            );
+            return Ok(());
+        }
         tokio_fs::write(&release, b"release\n").await?;
         let confirmed = timeout(Duration::from_secs(5), async {
             loop {
@@ -765,20 +1003,249 @@ async fn actual_core_northward_app_records_only_the_native_puback_and_joins_shut
         assert!(!confirmed.progress.has_pending_work);
         assert!(confirmed.connected);
         assert_eq!(confirmed.configuration_revision.0, 1);
+        if case == DeliveryCase::ShutdownBeforeAdmission {
+            let second = CanonicalSampleBatch::from_test_parts(
+                1, "RTU_0_0", tick, SnapshotScope::Telemetry, HashMap::new(),
+                vec![(PointSample::observed(51, Arc::from("counter"), NGValue::Int16(31674), tick), 2, 0)],
+            )?;
+            let (installed, actual) = capture_observations(&manager, activation.id, &second)?;
+            assert!(installed.is_none());
+            let withdrawn = actor.stop_before_admission(&manager, &actual).await?;
+            assert!(!withdrawn.is_nil());
+            assert_ne!(withdrawn, issued.ok_or("missing acknowledged counter attempt")?);
+        }
         Ok(())
     }
     .await;
-    manager.stop_and_remove_app(activation.id).await?;
+    if delivery.is_err() && seen.is_file() && !release.exists() {
+        tokio_fs::write(&release, b"release\n").await?;
+    }
+    if manager.delivery_drain().is_none() {
+        manager.stop_and_remove_app(activation.id).await?;
+        manager
+            .shutdown(TimeInstant::now() + Duration::from_secs(2))
+            .await?;
+    }
     assert!(manager.get_app(activation.id).is_none());
     assert_eq!(actor.state(), AppActorState::Stopped);
     actor.stop(None).await?;
     drop(actor);
-    manager
-        .shutdown(TimeInstant::now() + Duration::from_secs(2))
-        .await?;
     fixture.service.stop().await?;
     delivery?;
+    if case != DeliveryCase::Confirmation {
+        return Ok(());
+    }
     println!("OBSERVED_CORE_THINGSBOARD_C_ABI\t{checksum}\t{}\t1\tregistered-persisted-image-and-app\tzero-before-puback\tone-after-puback\tjoined-stop-and-repeated-stop", activation.id);
+    Ok(())
+}
+
+/// Use a confirmed lifecycle image and real source revisions. The peer holds
+/// only telemetry ACKs, so the connection's retained cost is independent.
+async fn native_retained_delivery(
+    manager: &NGNorthwardManager,
+    app: i32,
+    case: DeliveryCase,
+    seen: &Path,
+    release: &Path,
+) -> TestResult {
+    let actor = manager.get_app(app).ok_or("missing retention actor")?;
+    let single = case == DeliveryCase::RetainedSingleton;
+    let sizes: &[usize] = if single { &[7893] } else { &[4050, 4050] };
+    let mut points: Vec<Arc<dyn RuntimePoint>> = Vec::new();
+    for (offset, _) in sizes.iter().enumerate() {
+        let id = 42 + i32::try_from(offset)?;
+        points.push(Arc::new(Step3FixturePoint {
+            id,
+            device_id: 11,
+            key: Arc::from(format!("retained-{id}")),
+            kind: DataType::String,
+            transform: Transform::default(),
+        }));
+    }
+    let source = DeliverySource {
+        device: Arc::new(Step3FixtureDevice {
+            id: 11,
+            name: Arc::from("retained-meter"),
+        }),
+        points,
+        bus: Arc::new(SouthwardDataBus::default()),
+        memory: ByteBudget::try_new(ByteBudget::control_bytes()? + 1024 * 1024)?,
+    };
+    let south = &manager.southward_manager;
+    let (ingress, _observer, device_key) = source.activate(south, 1)?;
+    let generation = ingress.generation()?;
+    let tick = DateTime::from_timestamp_millis(1_700_000_000_000).ok_or("timestamp")?;
+    let publish = |widths: &[usize], fill: &str| -> TestResult<Arc<CanonicalSampleBatch>> {
+        let mut samples = Vec::new();
+        for (index, width) in widths.iter().enumerate() {
+            let id = 42 + i32::try_from(index)?;
+            samples.push(PointSample::observed(
+                id,
+                Arc::from(format!("retained-{id}")),
+                NGValue::String(Arc::from(fill.repeat(*width))),
+                tick,
+            ));
+        }
+        let receipt = ingress.accept(
+            generation,
+            &[NorthwardData::Telemetry(TelemetryData::new_with_ts(
+                11,
+                "retained-meter",
+                tick,
+                samples,
+            ))],
+        )?;
+        assert_eq!(receipt.accepted_samples, widths.len());
+        let mut batches = south.take_pending_canonical_batches();
+        assert_eq!(batches.len(), 1);
+        let batch = batches.pop().ok_or("missing retained input")?;
+        assert_eq!(batch.entries.len(), widths.len());
+        Ok(batch)
+    };
+    // Size the fixture from serialized envelopes before exposing this device.
+    let mut widths = vec![0; sizes.len()];
+    let mut actual = publish(&widths, "x")?;
+    // Fractional timestamps may change serialized width. Only adjust private
+    // input padding before admission. The independent target sizes stay fixed.
+    for (step, next_fill) in ["x", "y", "x", "y"].into_iter().enumerate() {
+        let mut exact = true;
+        for ((entry, size), width) in actual.entries.iter().zip(sizes).zip(&mut widths) {
+            let len = serde_json::to_vec(&entry.build_envelope(vec![entry.sample.clone()]))?.len();
+            exact &= len == *size;
+            let overhead = len.checked_sub(*width).ok_or("bad padding")?;
+            *width = size.checked_sub(overhead).ok_or("invalid envelope size")?;
+        }
+        if exact {
+            break;
+        }
+        actual = publish(&widths, next_fill)?;
+        assert!(actual
+            .entries
+            .iter()
+            .all(|entry| entry.token.semantic == 2 + step as u64));
+    }
+    for (entry, size) in actual.entries.iter().zip(sizes) {
+        assert_eq!(
+            serde_json::to_vec(&entry.build_envelope(vec![entry.sample.clone()]))?.len(),
+            *size
+        );
+        assert_eq!(entry.encoded_bytes(), *size);
+    }
+    manager.router.update(SubscriptionInfo::new(
+        &manager.allocation_budget,
+        app,
+        false,
+        Some(&[9, 11]),
+        0,
+    )?)?;
+    let route = manager.router.app_route_generation(app);
+    actor.sync_route_generation(route)?;
+    let image = |name| {
+        NorthwardData::DeviceConnected(DeviceConnectedData {
+            device_id: 9,
+            device_name: name,
+            device_type: "meter".into(),
+        })
+    };
+    let prefix = serde_json::to_vec(&image(String::new()))?.len();
+    let name = "a".repeat(300usize.checked_sub(prefix).ok_or("connection too large")?);
+    let connected = image(name.clone());
+    assert_eq!(serde_json::to_vec(&connected)?.len(), 300);
+    assert!(actor.try_send_data_immediate(Arc::new(connected))?);
+    let initial = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(q) = actor.queue_quota_snapshot() {
+                if q.progress.completions.broker_acknowledged.0 == 1 {
+                    break q;
+                }
+            }
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    assert_eq!(initial.retention.ordinary_bytes.limit.0, 8192);
+    assert_eq!(initial.retention.ordinary_bytes.used.0, 300);
+    actor.record_announcement(11, device_key, Some(generation), route)?;
+    if single {
+        timeout(Duration::from_secs(2), async {
+            while !actor.queue_quota_snapshot().is_some_and(|q| {
+                q.retention.refusals.ordinary_retained_bytes.0 == 1 && q.progress.has_pending_work
+            }) {
+                time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        time::sleep(Duration::from_millis(100)).await;
+        assert!(!seen.exists());
+        assert!(
+            actor.try_send_data_immediate(Arc::new(NorthwardData::DeviceDisconnected(
+                DeviceDisconnectedData {
+                    device_id: 9,
+                    device_name: name,
+                    device_type: "meter".into()
+                },
+            )))?
+        );
+    }
+    timeout(Duration::from_secs(4), async {
+        while !seen.is_file() {
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    let packet = u16::from_be_bytes(
+        tokio_fs::read(seen)
+            .await?
+            .try_into()
+            .map_err(|_| "packet")?,
+    );
+    assert_ne!(packet, 0);
+    let before_ack = if single { 2 } else { 1 };
+    let held = timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(q) = actor.queue_quota_snapshot() {
+                if q.progress.completions.broker_acknowledged.0 >= before_ack {
+                    break q;
+                }
+            }
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    assert!(held.progress.has_pending_work);
+    assert_eq!(held.progress.completions.broker_acknowledged.0, before_ack);
+    tokio_fs::write(release, b"release\n").await?;
+    let complete = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(q) = actor.queue_quota_snapshot() {
+                if !q.progress.has_pending_work {
+                    break q;
+                }
+            }
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    assert_eq!(complete.progress.completions.broker_acknowledged.0, 3);
+    assert!(complete.retention.ordinary_bytes.peak.0 <= 8192);
+    assert_eq!(
+        complete.retention.ordinary_bytes.used.0,
+        if single { 7893 } else { 4350 }
+    );
+    manager.remove_subscription(app);
+    assert!(manager.router.app_route_generation(app) > route);
+    assert!(!manager.router.permits(app, 9));
+    assert!(!manager.router.permits(app, 11));
+    timeout(Duration::from_secs(1), async {
+        while !actor.queue_quota_snapshot().is_some_and(|q| {
+            q.retention.ordinary_bytes.used.0 == 0
+                && q.retention.latest_slots.used.0 == 0
+                && !q.progress.has_pending_work
+        }) {
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
     Ok(())
 }
 
@@ -818,7 +1285,7 @@ async fn actual_v3_northward_real_delivery_lifecycle_telemetry_and_stale_session
             max_image_bytes: file_size,
             max_concurrent_loads: 1,
         },
-        &ng_gateway_runtime::execution::ProcessMemory::from(original.clone()),
+        &ProcessMemory::from(original.clone()),
         Default::default(),
         &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;
@@ -913,6 +1380,18 @@ async fn actual_v3_northward_real_delivery_lifecycle_telemetry_and_stale_session
             StartPolicy::SyncWaitConnected { timeout_ms: 8000 },
         )
         .await?;
+    // The lifecycle event is issued before the first telemetry sample.
+    // Establish its exact route now, before the asynchronous connection gate.
+    manager
+        .update_subscription(SubscriptionInfo::new(
+            original,
+            activation.id,
+            false,
+            Some(&[101]),
+            0,
+        )?)
+        .await?;
+    assert!(manager.router.permits(activation.id, 101));
     let actor = manager
         .get_app(activation.id)
         .ok_or("v3 app actor was not installed")?;
@@ -969,7 +1448,12 @@ async fn actual_v3_northward_real_delivery_lifecycle_telemetry_and_stale_session
             )
             .expect("valid canonical telemetry batch")
         };
-        assert!(actor.send_snapshot(&make_telemetry(1, 42_195, tick1))?);
+        submit_observations(
+            &manager,
+            activation.id,
+            &make_telemetry(1, 42_195, tick1),
+            true,
+        )?;
         timeout(Duration::from_secs(6), async {
             while !seen1.is_file() {
                 time::sleep(Duration::from_millis(5)).await;
@@ -1002,7 +1486,12 @@ async fn actual_v3_northward_real_delivery_lifecycle_telemetry_and_stale_session
         // 3. Submit revision 2 (99001) on session 1 with PUBACK #2 held, then advance to session 2
         //    and submit revision 3 (99002) with PUBACK #3 held.
         let tick2 = DateTime::from_timestamp_millis(1_700_000_020_000).ok_or("invalid time")?;
-        assert!(actor.send_snapshot(&make_telemetry(2, 99_001, tick2))?);
+        submit_observations(
+            &manager,
+            activation.id,
+            &make_telemetry(2, 99_001, tick2),
+            true,
+        )?;
         timeout(Duration::from_secs(6), async {
             while !seen2.is_file() {
                 time::sleep(Duration::from_millis(5)).await;
@@ -1011,44 +1500,64 @@ async fn actual_v3_northward_real_delivery_lifecycle_telemetry_and_stale_session
         .await
         .map_err(|_| "independent relay never saw telemetry PUBLISH #2")?;
 
-        // Advance authoritative sink session generation on the real actor to simulate reconnect.
-        actor
-            .conn_state
-            .observe(&ConnectionState::now(Phase::Disconnected, 1));
-        actor
-            .conn_state
-            .observe(&ConnectionState::now(Phase::Connected, 2));
+        let held = actor.selected_sample(101, 501, 2, NGValue::Int64(99_001))?;
+        let mut sessions = actor.conn_state.subscribe_session();
+        let initial = sessions.borrow().active.ok_or("no original session")?;
         let tick3 = DateTime::from_timestamp_millis(1_700_000_030_000).ok_or("invalid time")?;
-        assert!(actor.send_snapshot(&make_telemetry(3, 99_002, tick3))?);
+        submit_observations(
+            &manager,
+            activation.id,
+            &make_telemetry(3, 99_002, tick3),
+            true,
+        )?;
 
-        // Wait until lifecycle replay on session 2 is broker-acknowledged (count 2 -> 3) AND
-        // telemetry #3 (99002) is published to the broker with PUBACK #3 held.
+        // An updated value cannot take the point away from the issued ticket.
+        assert_eq!(actor.selected_sample(101, 501, 2, NGValue::Int64(99_001))?, held);
+        assert!(!seen3.exists(), "new value overtook an unsettled delivery");
+        let original = tokio_fs::read(&seen2).await?;
+        assert_eq!(original.len(), 2);
+        assert_ne!(original, [0, 0]);
+
+        // Only the relay can disconnect the transport. Wait for the actual
+        // supervisor to publish its next connected generation to both ends.
+        tokio_fs::write(release2.with_extension("disconnect"), &original).await?;
         timeout(Duration::from_secs(6), async {
+            let next = sessions
+                .wait_for(|state| state.active.is_some_and(|generation| generation != initial))
+                .await?
+                .active;
+            assert_eq!(next, initial.checked_next());
             while !seen3.is_file() {
                 time::sleep(Duration::from_millis(5)).await;
             }
+            TestResult::Ok(())
         })
         .await
-        .map_err(|_| "independent relay never saw telemetry PUBLISH #3")?;
-        let acks_before_late = timeout(Duration::from_secs(5), async {
-            loop {
-                if let Some(view) = actor.queue_quota_snapshot() {
-                    if view.progress.completions.broker_acknowledged.0 >= 3 {
-                        return view;
-                    }
-                }
+        .map_err(|_| "the broker did not see revision 3 on a new session")??;
+        let selected = actor.selected_sample(101, 501, 3, NGValue::Int64(99_002))?;
+        assert_ne!(selected, held);
+        let acks_before_late = actor
+            .queue_quota_snapshot()
+            .ok_or("missing current delivery snapshot")?;
+        let ack_baseline = acks_before_late.progress.completions.broker_acknowledged.0;
+        assert_eq!(ack_baseline, 3, "two connections and only revision 1 confirmed");
+        assert!(acks_before_late.progress.has_pending_work);
+
+        // The second session replays the exact old MQTT packet. The relay
+        // forwards its broker ACK, then witnesses the gateway acknowledge a
+        // later inbound attribute on the same connection. No timer is proof
+        // that the older ACK has passed through the native event loop.
+        tokio_fs::write(&release2, b"release-2\n").await?;
+        let crossed = seen2.with_extension("acknowledged");
+        timeout(Duration::from_secs(5), async {
+            while !crossed.is_file() {
                 time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
-        .map_err(|_| "session 2 lifecycle replay was not acknowledged")?;
-        assert!(acks_before_late.progress.has_pending_work);
-        let ack_baseline = acks_before_late.progress.completions.broker_acknowledged.0;
-
-        // 4. Release stale session 1 PUBACK #2 FIRST. Plugin ticket completes, but host MUST
-        //    classify it as Obsolete and keep revision 3 pending.
-        tokio_fs::write(&release2, b"release-2\n").await?;
-        time::sleep(Duration::from_millis(200)).await;
+        .map_err(|_| "no independent read boundary after the replay PUBACK")?;
+        assert_eq!(tokio_fs::read(crossed).await?, original);
+        assert_eq!(actor.selected_sample(101, 501, 3, NGValue::Int64(99_002))?, selected);
         let after_stale = actor
             .queue_quota_snapshot()
             .ok_or("missing quota snapshot after stale PUBACK #2")?;
@@ -1062,7 +1571,7 @@ async fn actual_v3_northward_real_delivery_lifecycle_telemetry_and_stale_session
             "late old-session PUBACK incremented active completion counter"
         );
 
-        // 5. Now release session 2 PUBACK #3 -> host confirms and clears dirty state.
+        // Only the current ticket may confirm the new revision.
         tokio_fs::write(&release3, b"release-3\n").await?;
         let final_view = timeout(Duration::from_secs(5), async {
             loop {
@@ -1095,11 +1604,17 @@ async fn actual_v3_northward_real_delivery_lifecycle_telemetry_and_stale_session
     }
     .await;
 
-    manager.stop_and_remove_app(activation.id).await?;
-    manager
+    let removed = manager.stop_and_remove_app(activation.id).await;
+    let shutdown = manager
         .shutdown(TimeInstant::now() + Duration::from_secs(2))
-        .await?;
-    fixture.service.stop().await?;
+        .await;
+    let stopped = fixture.service.stop().await;
+    if removed.is_err() || shutdown.is_err() || stopped.is_err() {
+        return Err(format!(
+            "delivery {delivery:?}, removal {removed:?}, shutdown {shutdown:?}, store {stopped:?}"
+        )
+        .into());
+    }
     delivery
 }
 
@@ -1139,13 +1654,24 @@ impl RuntimeChannel for Step3FixtureChannel {
 }
 
 #[derive(Debug)]
-struct Step3FixtureDevice;
+struct Step3FixtureDevice {
+    id: i32,
+    name: Arc<str>,
+}
+impl Step3FixtureDevice {
+    fn meter() -> Self {
+        Self {
+            id: 701,
+            name: Arc::from("gen-switch-meter"),
+        }
+    }
+}
 impl RuntimeDevice for Step3FixtureDevice {
     fn id(&self) -> i32 {
-        701
+        self.id
     }
     fn device_name(&self) -> &str {
-        "gen-switch-meter"
+        &self.name
     }
     fn device_type(&self) -> &str {
         "gen-meter"
@@ -1160,26 +1686,41 @@ impl RuntimeDevice for Step3FixtureDevice {
 
 #[derive(Debug)]
 struct Step3FixturePoint {
+    id: i32,
+    device_id: i32,
+    key: Arc<str>,
+    kind: DataType,
     transform: Transform,
+}
+impl Step3FixturePoint {
+    fn voltage() -> Self {
+        Self {
+            id: 7001,
+            device_id: 701,
+            key: Arc::from("grid_voltage"),
+            kind: DataType::Int64,
+            transform: Transform::default(),
+        }
+    }
 }
 impl RuntimePoint for Step3FixturePoint {
     fn id(&self) -> i32 {
-        7001
+        self.id
     }
     fn device_id(&self) -> i32 {
-        701
+        self.device_id
     }
     fn name(&self) -> &str {
-        "grid_voltage"
+        &self.key
     }
     fn key(&self) -> &str {
-        "grid_voltage"
+        &self.key
     }
     fn r#type(&self) -> DataPointType {
         DataPointType::Telemetry
     }
     fn data_type(&self) -> DataType {
-        DataType::Int64
+        self.kind
     }
     fn access_mode(&self) -> AccessMode {
         AccessMode::Read
@@ -1187,10 +1728,10 @@ impl RuntimePoint for Step3FixturePoint {
     fn unit(&self) -> Option<&str> {
         None
     }
-    fn min_value(&self) -> Option<f64> {
+    fn min_value(&self) -> Option<NumericBound> {
         None
     }
-    fn max_value(&self) -> Option<f64> {
+    fn max_value(&self) -> Option<NumericBound> {
         None
     }
     fn transform(&self) -> &Transform {
@@ -1320,7 +1861,7 @@ async fn actual_step3_generation_switch_ingress_forwarder_native_peer_readback()
             max_image_bytes: file_size,
             max_concurrent_loads: 1,
         },
-        &ng_gateway_runtime::execution::ProcessMemory::from(original.clone()),
+        &ProcessMemory::from(original.clone()),
         Default::default(),
         &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;
@@ -1371,152 +1912,13 @@ async fn actual_step3_generation_switch_ingress_forwarder_native_peer_readback()
         Handle::current(),
     )?);
     let bus = Arc::new(SouthwardDataBus::default());
-    let sdk_budget = HostBudgetProvider::retained_sdk(original)?;
-    let driver: SdkAllocationShared<dyn Driver> =
-        SdkAllocationShared::try_new(&sdk_budget, Step3FixtureDriver::default)?
-            .map(|value| value as &dyn Driver);
-    let driver_factory: Shared<dyn DriverFactory> =
-        Shared::try_new(original, || Step3FixtureDriverFactory)?
-            .map(|value| value as &dyn DriverFactory);
-    let driver_reg = SouthwardRegistration::fixture(
-        driver_factory.clone(),
-        DriverArtifactIdentity {
-            checksum: "b".repeat(64),
-            driver_type: "step3-fixture".into(),
-            version: "1.0.0".into(),
-            boot_contract: sdk::SDK_BOOT_CONTRACT.into(),
-            sdk_version: sdk::SDK_VERSION.into(),
-            os_type: OsType::Mac,
-            os_arch: OsArch::X86_64,
-            size: 1,
-        },
-    );
-    southward
-        .southward_registry
-        .insert(1, Arc::clone(&driver_reg));
-
-    let device_cfg: Arc<dyn RuntimeDevice> = Arc::new(Step3FixtureDevice);
-    let point_cfg: Arc<dyn RuntimePoint> = Arc::new(Step3FixturePoint {
-        transform: Transform::default(),
-    });
-    let point_meta = Arc::new(PointMeta {
-        point_id: 7001,
-        channel_id: 1,
-        channel_name: "step3-gen-channel".into(),
-        device_id: 701,
-        device_name: "gen-switch-meter".into(),
-        point_name: "grid_voltage".into(),
-        point_key: "grid_voltage".into(),
-        data_type: DataType::Int64,
-        point_type: DataPointType::Telemetry,
-        access_mode: AccessMode::Read,
-        unit: None,
-        min_value: None,
-        max_value: None,
-        transform: Transform::default(),
-        description: None,
-    });
-    southward.runtime.index.devices.insert(
-        701,
-        DeviceInstance {
-            config: Arc::clone(&device_cfg),
-            state: DeviceState::Active,
-            status: SdkStatus::Enabled,
-            driver: RuntimeDriver::fixture(driver.clone()),
-            last_collection: None,
-            last_data_change: None,
-            created_at: Utc::now(),
-        },
-    );
-    southward
-        .runtime
-        .index
-        .channel_devices
-        .insert(1, Arc::from([701]));
-    southward.runtime.index.point_entries_by_id.insert(
-        7001,
-        Arc::new(PointEntry::new(Arc::clone(&point_cfg), point_meta)),
-    );
-    southward
-        .runtime
-        .index
-        .set_device_points(701, vec![Arc::clone(&point_cfg)]);
-
-    let activate_channel_gen = |config_rev: u64| -> TestResult<(
-        Arc<ChannelSampleIngress>,
-        Arc<dyn Observer>,
-        DeviceKey,
-    )> {
-        let prom = metrics.register_southward_channel_metrics(1, Arc::from("step3-fixture"))?;
-        let ingress =
-            ChannelSampleIngress::new(&southward.runtime, Arc::clone(&bus), Arc::clone(&prom), 1)?;
-        let points_slice = vec![Arc::clone(&point_cfg)];
-        let mut outcome = southward.runtime.slot_directory.activate_channels_atomic(
-            vec![ChannelActivationInput {
-                channel_id: 1,
-                channel_name: "step3-gen-channel",
-                report_type: ReportType::Change,
-                devices: vec![DeviceActivationInput {
-                    device: device_cfg.as_ref(),
-                    points: points_slice.as_slice(),
-                }],
-            }],
-            |_, topology| {
-                ChannelStateStore::try_new(
-                    Arc::clone(topology),
-                    southward.runtime.retained_memory.clone(),
-                    Arc::clone(&southward.runtime.dirty_queue),
-                    Arc::clone(&southward.runtime.ingress_bytes),
-                    Arc::clone(ingress.retained_budget()),
-                )
-                .map(Arc::new)
-                .map_err(Box::<dyn Error>::from)
-            },
-        )?;
-        let (topology, store) = outcome.outcomes.pop().ok_or("missing channel activation")?;
-        let device_key = topology.devices[0].key;
-        southward.runtime.dirty_queue.activate_channel(
-            &topology,
-            &outcome.retired_devices,
-            outcome.device_slot_capacity,
-        );
-        ingress.bind_state_store(store);
-        southward.runtime.index.channels.insert(
-            1,
-            ChannelInstance {
-                configuration_revision: config_rev,
-                ingress: Arc::clone(&ingress),
-                collection_planner: Arc::new(ChannelCollectionPlanner::new()),
-                driver: RuntimeDriver::fixture(driver.clone()),
-                definitions: InstalledDefinitions::Linked(driver_factory.capabilities()),
-                boot_certificate: None,
-                registration: Arc::clone(&driver_reg),
-                config: RuntimeChannelView::from_linked(Arc::new(Step3FixtureChannel {
-                    policy: ConnectionPolicy::default(),
-                })),
-                state: ConnectionState::arc_now(Phase::Disconnected, 0),
-                status: SdkStatus::Enabled,
-                prom: Arc::clone(&prom),
-                driver_label: Arc::from("step3-fixture"),
-                created_at: Utc::now(),
-                last_activity: Utc::now(),
-            },
-        );
-        let observer = SouthwardChannelObserverFactory::new(
-            1,
-            prom,
-            Arc::clone(&metrics),
-            Arc::clone(&ingress),
-        )
-        .create_southward(SouthwardObserverLabels {
-            channel_id: 1,
-            driver_kind: Arc::from("step3-fixture"),
-        });
-        observer.on_state(&ConnectionState::arc_now(Phase::Connecting, config_rev));
-        observer.on_state(&ConnectionState::arc_now(Phase::Connected, config_rev));
-        Ok((ingress, observer, device_key))
+    let source = DeliverySource {
+        device: Arc::new(Step3FixtureDevice::meter()),
+        points: vec![Arc::new(Step3FixturePoint::voltage())],
+        bus: Arc::clone(&bus),
+        memory: southward.runtime.retained_memory.clone(),
     };
-
+    let activate_channel_gen = |revision| source.activate(&southward, revision);
     let manager = NGNorthwardManager::new(
         plugins,
         Arc::clone(&metrics),
@@ -1565,29 +1967,25 @@ async fn actual_step3_generation_switch_ingress_forwarder_native_peer_readback()
         .get_app(activation.id)
         .ok_or("step3 app actor missing")?;
 
-    // Start the real production forwarding loop (bus -> DirtyQueue -> route_snapshot -> AppActor).
-    let fwd_stop = CancellationToken::new();
-    let fwd_south = Arc::clone(&southward);
-    let fwd_north = Arc::clone(&manager);
-    let fwd_bus = Arc::clone(&bus);
-    let fwd_cancel = fwd_stop.clone();
-    let forwarder = tokio::spawn(async move {
-        let mut retry = time::interval(Duration::from_millis(20));
-        loop {
-            tokio::select! {
-                _ = fwd_cancel.cancelled() => break,
-                _ = retry.tick() => {},
-                _ = fwd_bus.notified() => {},
-            }
-            if fwd_bus.take_lifecycle_dirty() {
-                fwd_north.request_device_sync();
-            }
-            let pending = fwd_south.take_pending_canonical_batches();
-            for batch in pending {
-                let _ = fwd_north.route_canonical_batch(&batch);
-            }
-        }
-    });
+    let forwarder = Forwarder::new();
+    let failure = CancellationToken::new();
+    let tasks = ProcessTasks::new(
+        original,
+        Handle::current(),
+        Uuid::new_v4(),
+        8,
+        failure.clone().into(),
+    )?;
+    forwarder
+        .start(
+            &tasks,
+            Arc::clone(&manager),
+            Arc::clone(&southward),
+            Arc::clone(&bus),
+        )
+        .await?;
+    let registry = tasks.registry.clone();
+    let supervisor = tokio::spawn(async move { registry.drive().await });
 
     let scenario: TestResult = async {
         // Generation 1: activate channel, publish grid_voltage = 2201 via real ChannelSampleIngress.
@@ -1624,7 +2022,7 @@ async fn actual_step3_generation_switch_ingress_forwarder_native_peer_readback()
         let acks_after_v1 = after_v1.progress.completions.broker_acknowledged.0;
 
         // Enqueue a stale gen-1 mark right before live generation switch on the SAME slot index.
-        let _ = southward.runtime.dirty_queue.mark_dirty(key_v1, &[0]);
+        let _ = southward.runtime.dirty_queue.mark_dirty(key_v1, [0]);
 
         // Generation 2: re-activate channel reusing the exact same slot index with generation + 1.
         let (ingress_v2, _obs_v2, key_v2) = activate_channel_gen(2)?;
@@ -1678,8 +2076,12 @@ async fn actual_step3_generation_switch_ingress_forwarder_native_peer_readback()
     }
     .await;
 
-    fwd_stop.cancel();
-    let _ = forwarder.await;
+    let end = forwarder.finish().await;
+    tasks.registry.close();
+    timeout(Duration::from_secs(3), supervisor).await???;
+    end?;
+    assert!(forwarder.watermark().await.is_some());
+    assert!(!failure.is_cancelled());
     manager.stop_and_remove_app(activation.id).await?;
     manager
         .shutdown(TimeInstant::now() + Duration::from_secs(2))
@@ -1713,7 +2115,7 @@ async fn actual_v3_thingsboard_qos2_waits_for_pubcomp() -> TestResult {
             max_image_bytes: file_size,
             max_concurrent_loads: 1,
         },
-        &ng_gateway_runtime::execution::ProcessMemory::from(original.clone()),
+        &ProcessMemory::from(original.clone()),
         Default::default(),
         &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;
@@ -1821,7 +2223,7 @@ async fn actual_v3_thingsboard_qos2_waits_for_pubcomp() -> TestResult {
                 0,
             )],
         )?;
-        assert!(actor.send_snapshot(&batch)?);
+        submit_observations(&manager, activation.id, &batch, true)?;
         // Wait until relay confirms broker sent PUBCOMP (meaning PUBLISH -> PUBREC -> PUBREL completed)
         // while holding PUBCOMP back from the plugin.
         timeout(Duration::from_secs(6), async {
@@ -1896,7 +2298,7 @@ async fn actual_v3_kafka_real_broker_delivery_and_mapped_json() -> TestResult {
             max_image_bytes: file_size,
             max_concurrent_loads: 1,
         },
-        &ng_gateway_runtime::execution::ProcessMemory::from(original.clone()),
+        &ProcessMemory::from(original.clone()),
         Default::default(),
         &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;
@@ -2007,6 +2409,18 @@ async fn actual_v3_kafka_real_broker_delivery_and_mapped_json() -> TestResult {
             StartPolicy::SyncWaitConnected { timeout_ms: 10000 },
         )
         .await?;
+    // The lifecycle event is issued before the first telemetry sample.
+    // Establish its exact route now, before the asynchronous connection gate.
+    manager
+        .update_subscription(SubscriptionInfo::new(
+            original,
+            activation.id,
+            false,
+            Some(&[901]),
+            0,
+        )?)
+        .await?;
+    assert!(manager.router.permits(activation.id, 901));
     let actor = manager
         .get_app(activation.id)
         .ok_or("Kafka v3 actor missing")?;
@@ -2063,7 +2477,7 @@ async fn actual_v3_kafka_real_broker_delivery_and_mapped_json() -> TestResult {
                 ),
             ],
         )?;
-        assert!(actor.send_snapshot(&batch)?);
+        submit_observations(&manager, activation.id, &batch, true)?;
         let done = timeout(Duration::from_secs(10), async {
             loop {
                 if let Some(view) = actor.queue_quota_snapshot() {
@@ -2115,7 +2529,7 @@ async fn actual_v3_pulsar_real_broker_delivery() -> TestResult {
             max_image_bytes: file_size,
             max_concurrent_loads: 1,
         },
-        &ng_gateway_runtime::execution::ProcessMemory::from(original.clone()),
+        &ProcessMemory::from(original.clone()),
         Default::default(),
         &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;
@@ -2240,7 +2654,7 @@ async fn actual_v3_pulsar_real_broker_delivery() -> TestResult {
                 0,
             )],
         )?;
-        assert!(actor.send_snapshot(&batch)?);
+        submit_observations(&manager, activation.id, &batch, true)?;
         let done = timeout(Duration::from_secs(15), async {
             loop {
                 if let Some(view) = actor.queue_quota_snapshot() {
@@ -2298,7 +2712,7 @@ async fn actual_v3_opcua_server_real_client_readback() -> TestResult {
             max_image_bytes: file_size,
             max_concurrent_loads: 1,
         },
-        &ng_gateway_runtime::execution::ProcessMemory::from(original.clone()),
+        &ProcessMemory::from(original.clone()),
         Default::default(),
         &RuntimePaths::capture(install_dir.path().to_str().ok_or("non-utf8 temp dir")?)?,
     )?;
@@ -2350,10 +2764,8 @@ async fn actual_v3_opcua_server_real_client_readback() -> TestResult {
     )?);
     // Register one real point metadata entry so OPC UA Server materializes the node at
     // `step3-gen-channel/gen-switch-meter/grid_voltage`.
-    let device_cfg: Arc<dyn RuntimeDevice> = Arc::new(Step3FixtureDevice);
-    let point_cfg: Arc<dyn RuntimePoint> = Arc::new(Step3FixturePoint {
-        transform: Transform::default(),
-    });
+    let device_cfg: Arc<dyn RuntimeDevice> = Arc::new(Step3FixtureDevice::meter());
+    let point_cfg: Arc<dyn RuntimePoint> = Arc::new(Step3FixturePoint::voltage());
     southward
         .runtime
         .index
@@ -2412,8 +2824,8 @@ async fn actual_v3_opcua_server_real_client_readback() -> TestResult {
         .ok_or("OPC UA Server v3 actor missing")?;
 
     let scenario: TestResult = async {
-        // Allow OPC UA Server session to process ScopeChanges and materialize the subscribed node.
-        time::sleep(Duration::from_millis(200)).await;
+        // The delivery receipt and the independent Read witness node activation.
+        assert!(manager.router.permits(activation.id, 701));
         let ts = DateTime::from_timestamp_millis(1_700_000_800_000).ok_or("ts")?;
         let mut sample =
             PointSample::observed(7001, Arc::from("grid_voltage"), NGValue::Int64(543_210), ts)
@@ -2427,7 +2839,7 @@ async fn actual_v3_opcua_server_real_client_readback() -> TestResult {
             HashMap::new(),
             vec![(sample, 1, 0)],
         )?;
-        assert!(actor.send_snapshot(&batch)?);
+        submit_observations(&manager, activation.id, &batch, true)?;
         let done = timeout(Duration::from_secs(10), async {
             loop {
                 if let Some(view) = actor.queue_quota_snapshot() {
@@ -2465,4 +2877,251 @@ async fn actual_v3_opcua_server_real_client_readback() -> TestResult {
         .await?;
     fixture.service.stop().await?;
     scenario
+}
+
+/// The same installed topology and session proofs drive native tests and the
+/// generation-switch case. No synthetic canonical key authorizes a submission.
+struct DeliverySource {
+    device: Arc<dyn RuntimeDevice>,
+    points: Vec<Arc<dyn RuntimePoint>>,
+    bus: Arc<SouthwardDataBus>,
+    memory: ByteBudget,
+}
+
+impl DeliverySource {
+    fn activate(
+        &self,
+        southward: &NGSouthwardManager,
+        config_rev: u64,
+    ) -> TestResult<(Arc<ChannelSampleIngress>, Arc<dyn Observer>, DeviceKey)> {
+        let original = &southward.allocation_budget;
+        let metrics = &southward.metrics_hub;
+        let bus = &self.bus;
+        let memory = &self.memory;
+        let device_cfg = &self.device;
+        let points = &self.points;
+        let sdk_budget = HostBudgetProvider::retained_sdk(original)?;
+        let driver: SdkAllocationShared<dyn Driver> =
+            SdkAllocationShared::try_new(&sdk_budget, Step3FixtureDriver::default)?
+                .map(|value| value as &dyn Driver);
+        let driver_factory: Shared<dyn DriverFactory> =
+            Shared::try_new(original, || Step3FixtureDriverFactory)?
+                .map(|value| value as &dyn DriverFactory);
+        let driver_reg = SouthwardRegistration::fixture(
+            driver_factory.clone(),
+            DriverArtifactIdentity {
+                checksum: "b".repeat(64),
+                driver_type: "step3-fixture".into(),
+                version: "1.0.0".into(),
+                boot_contract: sdk::SDK_BOOT_CONTRACT.into(),
+                sdk_version: sdk::SDK_VERSION.into(),
+                os_type: OsType::Mac,
+                os_arch: OsArch::X86_64,
+                size: 1,
+            },
+        );
+        southward
+            .southward_registry
+            .insert(1, Arc::clone(&driver_reg));
+
+        southward.runtime.index.devices.insert(
+            device_cfg.id(),
+            DeviceInstance {
+                config: Arc::clone(device_cfg),
+                state: DeviceState::Active,
+                status: SdkStatus::Enabled,
+                driver: RuntimeDriver::fixture(driver.clone()),
+                last_collection: None,
+                last_data_change: None,
+                created_at: Utc::now(),
+            },
+        );
+        southward
+            .runtime
+            .index
+            .channel_devices
+            .insert(1, Arc::from([device_cfg.id()]));
+
+        for point in points {
+            southward.runtime.index.upsert_point_entry(
+                "step3-gen-channel",
+                device_cfg,
+                point,
+                None,
+            );
+        }
+        southward
+            .runtime
+            .index
+            .set_device_points(device_cfg.id(), points.clone());
+        let prom = metrics.register_southward_channel_metrics(1, Arc::from("step3-fixture"))?;
+        let ingress =
+            ChannelSampleIngress::new(&southward.runtime, Arc::clone(bus), Arc::clone(&prom), 1)?;
+
+        let mut outcome = southward.runtime.slot_directory.activate_channels_atomic(
+            vec![ChannelActivationInput {
+                channel_id: 1,
+                channel_name: "step3-gen-channel",
+                report_type: ReportType::Change,
+                devices: vec![DeviceActivationInput {
+                    device: device_cfg.as_ref(),
+                    points,
+                }],
+            }],
+            |_, topology| {
+                ChannelStateStore::try_new(
+                    Arc::clone(topology),
+                    memory.clone(),
+                    Arc::clone(&southward.runtime.dirty_queue),
+                    Arc::clone(&southward.runtime.ingress_bytes),
+                    Arc::clone(ingress.retained_budget()),
+                )
+                .map(Arc::new)
+                .map_err(Box::<dyn Error>::from)
+            },
+        )?;
+        let (topology, store) = outcome.outcomes.pop().ok_or("missing channel activation")?;
+        let device_key = topology.devices[0].key;
+        southward.runtime.dirty_queue.activate_channel(
+            &topology,
+            &outcome.retired_devices,
+            outcome.device_slot_capacity,
+        );
+        ingress.bind_state_store(store);
+        southward.runtime.index.channels.insert(
+            1,
+            ChannelInstance {
+                confirmation: None,
+                configuration_revision: config_rev,
+                ingress: Arc::clone(&ingress),
+                collection_planner: Arc::new(ChannelCollectionPlanner::new()),
+                driver: RuntimeDriver::fixture(driver.clone()),
+                definitions: InstalledDefinitions::Linked(driver_factory.capabilities()),
+                boot_certificate: None,
+                registration: Arc::clone(&driver_reg),
+                config: RuntimeChannelView::from_linked(Arc::new(Step3FixtureChannel {
+                    policy: ConnectionPolicy::default(),
+                })),
+                state: ConnectionState::arc_now(Phase::Disconnected, 0),
+                status: SdkStatus::Enabled,
+                prom: Arc::clone(&prom),
+                driver_label: Arc::from("step3-fixture"),
+                created_at: Utc::now(),
+                last_activity: Utc::now(),
+            },
+        );
+        let observer = SouthwardChannelObserverFactory::new(
+            1,
+            prom,
+            Arc::clone(metrics),
+            Arc::clone(&ingress),
+        )
+        .create_southward(SouthwardObserverLabels {
+            channel_id: 1,
+            driver_kind: Arc::from("step3-fixture"),
+        });
+        observer.on_state(&ConnectionState::arc_now(Phase::Connecting, config_rev));
+        observer.on_state(&ConnectionState::arc_now(Phase::Connected, config_rev));
+
+        Ok((ingress, observer, device_key))
+    }
+}
+
+fn submit_observations(
+    manager: &NGNorthwardManager,
+    app: i32,
+    batch: &CanonicalSampleBatch,
+    expect_admission: bool,
+) -> TestResult<Option<DeliverySource>> {
+    let (created, actual) = capture_observations(manager, app, batch)?;
+    assert_eq!(manager.route_canonical_batch(&actual), expect_admission);
+    Ok(created)
+}
+
+fn capture_observations(
+    manager: &NGNorthwardManager,
+    app: i32,
+    batch: &CanonicalSampleBatch,
+) -> TestResult<(Option<DeliverySource>, Arc<CanonicalSampleBatch>)> {
+    let south = &manager.southward_manager;
+    let id = batch.device_id;
+    let first = batch.entries.first().ok_or("missing test points")?;
+    let installed = south
+        .get_channel(1)
+        .map(|instance| Arc::clone(&instance.ingress));
+    let (ingress, created) = if let Some(ingress) = installed {
+        (ingress, None)
+    } else {
+        let points = batch
+            .entries
+            .iter()
+            .map(|entry| {
+                Ok(Arc::new(Step3FixturePoint {
+                    id: entry.sample.point_id,
+                    device_id: id,
+                    key: Arc::clone(&entry.sample.point_key),
+                    kind: entry
+                        .sample
+                        .value
+                        .as_ref()
+                        .ok_or("fixture value")?
+                        .data_type(),
+                    transform: Transform::default(),
+                }) as Arc<dyn RuntimePoint>)
+            })
+            .collect::<TestResult<Vec<_>>>()?;
+        let source = DeliverySource {
+            device: Arc::new(Step3FixtureDevice {
+                id,
+                name: Arc::clone(&first.device_name),
+            }),
+            points,
+            bus: Arc::new(SouthwardDataBus::default()),
+            memory: ByteBudget::try_new(ByteBudget::control_bytes()? + 1024 * 1024)?,
+        };
+        let (ingress, _observer, device_key) = source.activate(south, 1)?;
+        let actor = manager.get_app(app).ok_or("missing native sink")?;
+        if !manager.router.permits(app, id) {
+            manager.router.update(SubscriptionInfo::new(
+                &manager.allocation_budget,
+                app,
+                false,
+                Some(&[id]),
+                0,
+            )?)?;
+        }
+        let route = manager.router.app_route_generation(app);
+        actor.sync_route_generation(route)?;
+        // These transport probes count telemetry separately from lifecycle frames.
+        actor.record_announcement(id, device_key, Some(ingress.generation()?), route)?;
+        (ingress, Some(source))
+    };
+    let samples = batch
+        .entries
+        .iter()
+        .map(|entry| entry.sample.clone())
+        .collect();
+    let receipt = ingress.accept(
+        ingress.generation()?,
+        &[NorthwardData::Telemetry(TelemetryData::new_with_ts(
+            id,
+            &*first.device_name,
+            first.timestamp,
+            samples,
+        ))],
+    )?;
+    assert_eq!(receipt.accepted_samples, batch.entries.len());
+    let actual = south.take_pending_canonical_batches();
+    assert_eq!(actual.len(), 1);
+    assert_eq!(actual[0].entries.len(), batch.entries.len());
+    for entry in &actual[0].entries {
+        let expected = batch
+            .entries
+            .iter()
+            .find(|e| e.sample.point_id == entry.sample.point_id)
+            .ok_or("missing expected observation")?;
+        assert_eq!(entry.token.semantic, expected.token.semantic);
+        assert_eq!(entry.sample.point_key, expected.sample.point_key);
+    }
+    Ok((created, actual.into_iter().next().ok_or("missing batch")?))
 }

@@ -2,7 +2,9 @@
 
 use super::query::{self, PageQueryError, SortDirection};
 use ng_gateway_models::{
-    control::method::ActionTarget, query::PageWindow, value::data_type::DataType,
+    control::method::ActionTarget,
+    query::PageWindow,
+    value::{data_type::DataType, range::NumericBound},
 };
 use serde::{Deserialize, Serialize};
 use serde_aux::prelude::deserialize_option_number_from_string;
@@ -57,9 +59,11 @@ pub struct ActionParameter {
     #[cfg_attr(test, schemars(with = "Option<super::schema::JsonValue>"))]
     pub default_value: Option<Value>,
     /// Optional upper bound.
-    pub max_value: Option<f64>,
+    #[cfg_attr(test, schemars(with = "Option<super::schema::NumericBound>"))]
+    pub max_value: Option<NumericBound>,
     /// Optional lower bound.
-    pub min_value: Option<f64>,
+    #[cfg_attr(test, schemars(with = "Option<super::schema::NumericBound>"))]
+    pub min_value: Option<NumericBound>,
     /// Optional logical data type after transformation.
     #[cfg_attr(test, schemars(with = "Option<super::schema::DataTypeCode>"))]
     pub transform_data_type: Option<DataType>,
@@ -184,8 +188,8 @@ pub struct ActionPageView {
 mod tests {
     use super::{
         ActionCreateRequest, ActionDetailRequest, ActionDetailView, ActionListRequest,
-        ActionListView, ActionPageRequest, ActionPageView, ActionParameter, ActionUpdateRequest,
-        DataType, SortDirection,
+        ActionListView, ActionPageRequest, ActionPageView, ActionParameter, ActionTarget,
+        ActionUpdateRequest, DataType, SortDirection,
     };
     use crate::management::{
         commissioning::{wire::edit_review, EditReviewView},
@@ -200,15 +204,15 @@ mod tests {
             device_id: 42,
             name: "Set threshold".into(),
             command: "set".into(),
-            target: super::ActionTarget::Parameters,
+            target: ActionTarget::Parameters,
             inputs: vec![ActionParameter {
                 name: "Threshold".into(),
                 key: "threshold".into(),
                 data_type: DataType::Int32,
                 required: true,
                 default_value: Some(json!(12)),
-                max_value: Some(200.5),
-                min_value: Some(-1.25),
+                max_value: Some((200.5_f64).try_into().expect("finite fixture bound")),
+                min_value: Some((-1.25_f64).try_into().expect("finite fixture bound")),
                 transform_data_type: Some(DataType::Int64),
                 transform_scale: Some(0.125),
                 transform_offset: None,

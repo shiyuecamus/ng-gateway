@@ -24,7 +24,10 @@ use ng_gateway_domain::{
     rbac::SYSTEM_ADMIN_ROLE_CODE,
     settings::{Northward, NorthwardEventQuotaLimits, Settings},
 };
-use ng_gateway_models::value::{binary::BinaryValue, NGValue};
+use ng_gateway_models::{
+    broker::IngressReceipt,
+    value::{binary::BinaryValue, NGValue},
+};
 use ng_gateway_native::{budget::HostBudgetProvider, ingress::NorthwardIngressProvider};
 use ng_gateway_runtime::admission::{native::NativeJoinScope, ByteBudget};
 use ng_gateway_sdk::{
@@ -63,7 +66,7 @@ fn write_event(value: NGValue) -> NorthwardEvent {
     NorthwardEvent::WritePoint(WritePoint {
         received_at: TimeInstant::now(),
         request_id: "write-request".into(),
-        idempotency_key: "write-intent".into(),
+        idempotency_key: "write-intent".parse().expect("fixture key"),
         point_id: 17,
         value,
         timestamp: Utc::now(),
@@ -105,8 +108,7 @@ async fn receive(
 #[tokio::test]
 async fn queuing_control_does_not_complete_its_durable_receipt() -> NGResult<()> {
     let (bus, mut events) = fixture(&settings(2, 4096, 1024, 16)?, 1)?;
-    let (ingress, receipt) =
-        NorthwardIngress::awaiting_durable_control(write_event(NGValue::Boolean(true)));
+    let (ingress, receipt) = NorthwardIngress::open(write_event(NGValue::Boolean(true)).into());
     let mut receipt = receipt.ok_or_else(|| NGError::Error("missing control waiter".into()))?;
     bus.submit(9, Weak::new(), &mut ingress.into()).await?;
     assert!(matches!(receipt.try_recv(), Err(TryRecvError::Empty)));
@@ -141,9 +143,7 @@ async fn native_queue_retains_control_time_and_requires_its_receipt() -> Result<
         return Err("fixture write event is missing".into());
     };
     let received = source.received_at;
-    let (event, receipt) = NorthwardIngress::awaiting_durable_control(event);
-    let mut receipt = receipt.ok_or("missing native control waiter")?;
-    let mut pending = Box::pin(ingress.send(event));
+    let mut pending = Box::pin(ingress.forward(event.into()));
     assert!(poll!(pending.as_mut()).is_pending());
     let delivered = timeout(Duration::from_secs(2), app_queue.recv())
         .await?
@@ -151,25 +151,44 @@ async fn native_queue_retains_control_time_and_requires_its_receipt() -> Result<
     let mut submission = NorthwardEventSubmission::from(delivered);
     bus.submit(9, Weak::new(), &mut submission).await?;
     assert!(poll!(pending.as_mut()).is_pending());
-    assert!(matches!(receipt.try_recv(), Err(TryRecvError::Empty)));
     let record = receive(&mut events).await?;
-    let NorthwardEvent::WritePoint(decoded) = &record.event else {
+    let Ok(NorthwardEvent::WritePoint(decoded)) = &record.input.event else {
         return Err("the actual bus delivered a different event owner".into());
     };
     assert!(decoded.received_at <= received);
     assert_eq!(decoded.timeout_ms, Some(1000));
     assert_eq!(decoded.value, NGValue::UInt64(u64::MAX));
-    assert_eq!(decoded.idempotency_key, "write-intent");
-    assert!(record.admission.transport.is_some());
+    assert_eq!(decoded.idempotency_key.as_ref(), "write-intent");
+    let transport = record
+        .admission
+        .transport
+        .as_ref()
+        .ok_or("lost native receiving domain")?;
+    assert_eq!(
+        transport.wire_bytes,
+        serde_json::to_vec(&record.input)?.len()
+    );
+    assert!(transport.receiving.bytes() > transport.wire_bytes);
+    // Provider and plugin have different retained SDK callback contexts.
+    // Measure the shared host quota directly across the final alias instead.
+    assert!(!transport.receiving.is_admitted_by(&sdk));
+    let alias = transport.receiving.clone();
+    let graph = alias.bytes();
     assert!(record.control_receipt.is_some());
     // Drop the original registration opportunity. Queue acceptance cannot mint a durable ID.
     drop(record);
-    timeout(Duration::from_secs(2), pending).await??;
-    assert!(receipt.await.is_err());
+    assert_eq!(
+        timeout(Duration::from_secs(2), pending).await??,
+        IngressReceipt::Unknown
+    );
+    let with_alias = original.used_bytes();
+    assert!(with_alias >= graph);
+    drop(alias);
+    assert!(original.used_bytes() <= with_alias - graph);
     provider.close();
     assert!(matches!(
         ingress
-            .send(write_event(NGValue::Boolean(true)).into())
+            .forward(write_event(NGValue::Boolean(true)).into())
             .await,
         Err(NorthwardError::NotConnected)
     ));
@@ -196,7 +215,7 @@ async fn native_reservation_owns_the_real_app_slot() -> Result<(), Box<dyn Error
     let native = NorthwardEventSender::Native(Shared::try_new(&sdk, || native)?);
     sender.try_send(write_event(NGValue::Boolean(false)).into())?;
     assert_eq!(sender.capacity(), 0);
-    let mut cancelled = Box::pin(native.reserve());
+    let mut cancelled = Box::pin(native.reserve_write());
     assert!(poll!(cancelled.as_mut()).is_pending());
     drop(cancelled);
     drop(
@@ -209,21 +228,21 @@ async fn native_reservation_owns_the_real_app_slot() -> Result<(), Box<dyn Error
     assert_eq!(sender.capacity(), 1);
     assert!(receiver.try_recv().is_err());
 
-    let unused = timeout(Duration::from_secs(2), native.reserve()).await??;
+    let unused = timeout(Duration::from_secs(2), native.reserve_write()).await??;
     assert_eq!(sender.capacity(), 0);
     assert!(receiver.try_recv().is_err());
     drop(unused);
     assert_eq!(sender.capacity(), 1);
 
-    let reserved = timeout(Duration::from_secs(2), native.reserve()).await??;
+    let reserved = timeout(Duration::from_secs(2), native.reserve_write()).await??;
     let event = write_event(NGValue::UInt64(u64::MAX));
-    let NorthwardEvent::WritePoint(issued) = &event else {
+    let NorthwardEvent::WritePoint(issued) = event else {
         return Err("fixture native write is missing".into());
     };
     let original_time = issued.received_at;
-    reserved.send(event)?;
+    reserved.submit(issued)?;
     let (event, receipt, transport) = receiver.try_recv()?.into_parts();
-    let NorthwardEvent::WritePoint(received) = event else {
+    let Ok(NorthwardEvent::WritePoint(received)) = event.event else {
         return Err("the original app queue received the wrong event".into());
     };
     assert!(received.received_at <= original_time);
@@ -232,29 +251,31 @@ async fn native_reservation_owns_the_real_app_slot() -> Result<(), Box<dyn Error
     assert!(transport.is_some());
     assert_eq!(sender.capacity(), 1);
 
-    let expired = timeout(Duration::from_secs(2), native.reserve()).await??;
-    let mut old = write_event(NGValue::Boolean(true));
-    let NorthwardEvent::WritePoint(request) = &mut old else {
+    let expired = timeout(Duration::from_secs(2), native.reserve_write()).await??;
+    let NorthwardEvent::WritePoint(mut request) = write_event(NGValue::Boolean(true)) else {
         return Err("fixture deadline lacks a native write".into());
     };
     request.timeout_ms = Some(1);
     time::sleep(Duration::from_millis(10)).await;
     assert!(matches!(
-        expired.send(old),
+        expired.submit(request),
         Err(NorthwardError::Timeout { timeout_ms: 1, .. })
     ));
     assert_eq!(sender.capacity(), 1);
     assert!(receiver.try_recv().is_err());
 
-    let retired = timeout(Duration::from_secs(2), native.reserve()).await??;
+    let retired = timeout(Duration::from_secs(2), native.reserve_write()).await??;
     provider.close();
+    let NorthwardEvent::WritePoint(request) = write_event(NGValue::Boolean(true)) else {
+        return Err("missing WritePoint".into());
+    };
     assert!(matches!(
-        retired.send(write_event(NGValue::Boolean(true))),
+        retired.submit(request),
         Err(NorthwardError::NotConnected)
     ));
     assert_eq!(sender.capacity(), 1);
     assert!(matches!(
-        native.reserve().await,
+        native.reserve_write().await,
         Err(NorthwardError::NotConnected)
     ));
     assert!(receiver.try_recv().is_err());
@@ -274,7 +295,10 @@ async fn rejection(bus: &NorthwardEventsBus, event: NorthwardEvent) -> NGResult<
         .err()
         .ok_or_else(|| NGError::Error("event unexpectedly bypassed its resource limit".into()))?;
     Ok(Rejection {
-        event: submission.into_rejected()?.0,
+        event: submission
+            .into_rejected()?
+            .0
+            .ok_or(NGError::DataAdmission)?,
         reason,
     })
 }
@@ -899,6 +923,7 @@ async fn refused_submission_retains_original_backing_until_the_source_retires() 
     ));
     assert!(dropped.load(Ordering::Acquire));
     let (event, _receiving) = submission.into_rejected()?;
+    let event = event.ok_or(NGError::DataAdmission)?;
     assert!(matches!(
         &event,
         NorthwardEvent::WritePoint(WritePoint { point_id: 17, value: NGValue::Binary(bytes), .. })
@@ -988,7 +1013,7 @@ async fn queued_binary_slice_releases_its_original_large_backing_frame() -> NGRe
     );
     let envelope = receive(&mut receiver).await?;
     assert!(
-        matches!(envelope.event, NorthwardEvent::WritePoint(WritePoint {
+        matches!(envelope.input.event.ok().ok_or(NGError::DataAdmission)?, NorthwardEvent::WritePoint(WritePoint {
         value: NGValue::Binary(ref value), ..
     }) if value.as_ref() == [0x4a; 4])
     );
@@ -1005,7 +1030,7 @@ async fn invalid_encoded_size_and_json_depth_never_consume_admission() -> NGResu
     ));
     let too_deep = NorthwardEvent::CommandReceived(Command::new(
         "deep-request".into(),
-        Some("deep-intent".into()),
+        Some("deep-intent".parse().expect("fixture business key")),
         "operate".into(),
         TargetType::SubDevice,
         17,
@@ -1018,7 +1043,7 @@ async fn invalid_encoded_size_and_json_depth_never_consume_admission() -> NGResu
     ));
     let too_many_nodes = NorthwardEvent::CommandReceived(Command::new(
         "wide-request".into(),
-        Some("wide-intent".into()),
+        Some("wide-intent".parse().expect("fixture business key")),
         "operate".into(),
         TargetType::SubDevice,
         17,
@@ -1053,7 +1078,11 @@ async fn admitted_command_moves_original_backing_and_receiving_through_queue() -
     receiving.grow(2048).map_err(|_| NGError::DataAdmission)?;
     let mut command = Command::new(
         "original-command".into(),
-        Some("original-business-key".into()),
+        Some(
+            "original-business-key"
+                .parse()
+                .expect("fixture business key"),
+        ),
         "operation".into(),
         TargetType::SubDevice,
         17,
@@ -1079,7 +1108,12 @@ async fn admitted_command_moves_original_backing_and_receiving_through_queue() -
         Err(NGError::InvalidStateError(_))
     ));
     let envelope = receive(&mut receiver).await?;
-    match &envelope.event {
+    match envelope
+        .input
+        .event
+        .as_ref()
+        .map_err(|_| NGError::DataAdmission)?
+    {
         NorthwardEvent::CommandReceived(command) => {
             assert_eq!(command.correlation_id.as_ptr(), correlation);
             assert_eq!(

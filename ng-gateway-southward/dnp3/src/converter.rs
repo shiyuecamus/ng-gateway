@@ -8,8 +8,8 @@
 //! - Conversions MUST NOT perform any network or blocking I/O.
 
 use super::types::{
-    Dnp3Action, Dnp3Channel, Dnp3CommandType, Dnp3ControlMode, Dnp3Device, Dnp3Parameter,
-    Dnp3Point, Dnp3PointGroup,
+    Command, CrobTiming, Dnp3Action, Dnp3Channel, Dnp3CommandType, Dnp3ControlMode, Dnp3Device,
+    Dnp3Parameter, Dnp3Point, Dnp3PointGroup, Output, OutputCommand,
 };
 use crate::types::Dnp3ChannelConfig;
 use ng_gateway_models::value::data_type::DataType;
@@ -21,26 +21,120 @@ use ng_gateway_sdk::{
         RuntimeAction, RuntimeChannel, RuntimeDevice, RuntimeParameter, RuntimePoint,
     },
     supervision::converter::SouthwardModelConverter,
+    ui_schema::OutputSelection,
 };
-use std::sync::Arc;
+use serde::{Deserialize, Deserializer};
+use std::{num::NonZeroU8, sync::Arc};
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct PointConfig {
-    group: Dnp3PointGroup,
-    index: u16,
-    control_mode: Option<Dnp3ControlMode>,
+/// Missing fields and explicitly supplied null have different semantics.
+fn supplied<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    value: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(value).map(Some)
 }
 
+/// Point status groups and command groups share the same optional control fields.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ParameterConfig {
-    group: Dnp3CommandType,
+struct ObjectConfig<Group> {
+    group: Group,
     index: u16,
+    #[serde(default, deserialize_with = "supplied")]
     control_mode: Option<Dnp3ControlMode>,
-    crob_count: Option<u8>,
+    #[serde(default, deserialize_with = "supplied")]
+    crob_count: Option<NonZeroU8>,
+    #[serde(default, deserialize_with = "supplied")]
     crob_on_time_ms: Option<u32>,
+    #[serde(default, deserialize_with = "supplied")]
     crob_off_time_ms: Option<u32>,
+}
+
+impl<Group> ObjectConfig<Group> {
+    fn has_timing(&self) -> bool {
+        self.crob_count.is_some()
+            || self.crob_on_time_ms.is_some()
+            || self.crob_off_time_ms.is_some()
+    }
+    fn observation(&self) -> DriverResult<()> {
+        if self.control_mode.is_some() || self.has_timing() {
+            return Err(DriverError::ConfigurationError(
+                "DNP3 control fields require an output command".into(),
+            ));
+        }
+        Ok(())
+    }
+    fn output(&self, relay: bool, ty: DataType) -> DriverResult<OutputCommand> {
+        let mode = self.control_mode.ok_or_else(|| {
+            DriverError::ConfigurationError(
+                "DNP3 output command requires an explicit controlMode".into(),
+            )
+        })?;
+        let output = if relay {
+            if !Dnp3PointGroup::BinaryOutput
+                .representations(AccessMode::Write)
+                .contains(&ty)
+            {
+                return Err(DriverError::ConfigurationError(
+                    "DNP3 CROB command requires UInt8 control-code input".into(),
+                ));
+            }
+            let defaults = CrobTiming::default();
+            Output::Relay(CrobTiming {
+                count: self.crob_count.unwrap_or(defaults.count),
+                on_time_ms: self.crob_on_time_ms.unwrap_or(defaults.on_time_ms),
+                off_time_ms: self.crob_off_time_ms.unwrap_or(defaults.off_time_ms),
+            })
+        } else {
+            if self.has_timing()
+                || !Dnp3PointGroup::AnalogOutput
+                    .representations(AccessMode::Write)
+                    .contains(&ty)
+            {
+                return Err(DriverError::ConfigurationError("DNP3 analog output requires native Int16, Int32, Float32 or Float64 and no CROB fields".into()));
+            }
+            Output::Analog
+        };
+        Ok(OutputCommand { mode, output })
+    }
+}
+
+impl ObjectConfig<Dnp3PointGroup> {
+    fn point(&self, access: AccessMode, ty: DataType) -> DriverResult<Option<OutputCommand>> {
+        if !self.group.representations(access).contains(&ty) {
+            return Err(DriverError::ConfigurationError(format!(
+                "DNP3 {:?} does not support {access:?} as {ty:?}",
+                self.group
+            )));
+        }
+        if access == AccessMode::Read {
+            self.observation()?;
+            return Ok(None);
+        }
+        self.output(self.group == Dnp3PointGroup::BinaryOutput, ty)
+            .map(Some)
+    }
+}
+
+impl ObjectConfig<Dnp3CommandType> {
+    fn command(&self, ty: DataType) -> DriverResult<Command> {
+        match self.group {
+            Dnp3CommandType::CROB => self.output(true, ty).map(Command::Output),
+            Dnp3CommandType::AnalogOutputCommand => self.output(false, ty).map(Command::Output),
+            Dnp3CommandType::WarmRestart | Dnp3CommandType::ColdRestart => {
+                self.observation()?;
+                if !self.group.representations().contains(&ty) || self.index != 0 {
+                    return Err(DriverError::ConfigurationError(
+                        "DNP3 restart requires Boolean confirmation and the station index 0".into(),
+                    ));
+                }
+                Ok(if self.group == Dnp3CommandType::WarmRestart {
+                    Command::WarmRestart
+                } else {
+                    Command::ColdRestart
+                })
+            }
+        }
+    }
 }
 
 /// Default model converter for the DNP3 driver.
@@ -82,29 +176,9 @@ impl SouthwardModelConverter for Dnp3Converter {
     }
 
     fn convert_runtime_point(&self, point: PointModel) -> DriverResult<Arc<dyn RuntimePoint>> {
-        let PointConfig {
-            group,
-            index,
-            control_mode,
-        } = serde_json::from_value(point.driver_config)
+        let config: ObjectConfig<Dnp3PointGroup> = serde_json::from_value(point.driver_config)
             .map_err(|error| DriverError::ConfigurationError(format!("DNP3 point: {error}")))?;
-        let writable = matches!(point.access_mode, AccessMode::Write | AccessMode::ReadWrite);
-        if writable
-            && (!matches!(
-                group,
-                Dnp3PointGroup::BinaryOutput | Dnp3PointGroup::AnalogOutput
-            ) || control_mode.is_none())
-        {
-            return Err(DriverError::ConfigurationError(
-                "Writable DNP3 output point requires an explicit controlMode".into(),
-            ));
-        }
-        if !writable && control_mode.is_some() {
-            return Err(DriverError::ConfigurationError(
-                "Read-only DNP3 point cannot configure controlMode".into(),
-            ));
-        }
-
+        let command = config.point(point.access_mode, point.data_type)?;
         Ok(Arc::new(Dnp3Point {
             id: point.id,
             device_id: point.device_id,
@@ -117,9 +191,9 @@ impl SouthwardModelConverter for Dnp3Converter {
             min_value: point.min_value,
             max_value: point.max_value,
             transform: point.transform,
-            group,
-            index,
-            control_mode,
+            group: config.group,
+            index: config.index,
+            command,
         }))
     }
 
@@ -128,38 +202,11 @@ impl SouthwardModelConverter for Dnp3Converter {
             .inputs
             .into_iter()
             .map(|input| {
-                let ParameterConfig { group, index, control_mode, crob_count, crob_on_time_ms, crob_off_time_ms } = serde_json::from_value(input.driver_config)
-                    .map_err(|error| DriverError::ConfigurationError(format!("DNP3 parameter: {error}")))?;
-                if crob_count == Some(0) || (group != Dnp3CommandType::CROB && (crob_count.is_some() || crob_on_time_ms.is_some() || crob_off_time_ms.is_some())) {
-                    return Err(DriverError::ConfigurationError("CROB timing/count applies only to CROB and count must be positive".into()));
-                }
-                match group {
-                    Dnp3CommandType::AnalogOutputCommand if !matches!(input.data_type, DataType::Int16 | DataType::Int32 | DataType::Float32 | DataType::Float64) => {
-                        return Err(DriverError::ConfigurationError("DNP3 analog output requires native Int16, Int32, Float32 or Float64 wire type".into()));
-                    }
-                    Dnp3CommandType::CROB if input.data_type != DataType::UInt8 => {
-                        return Err(DriverError::ConfigurationError(
-                            "DNP3 CROB command requires UInt8 control-code input".into(),
-                        ));
-                    }
-                    Dnp3CommandType::CROB | Dnp3CommandType::AnalogOutputCommand
-                        if control_mode.is_none() =>
-                    {
-                        return Err(DriverError::ConfigurationError(
-                            "DNP3 output command requires an explicit controlMode".into(),
-                        ));
-                    }
-                    Dnp3CommandType::WarmRestart | Dnp3CommandType::ColdRestart
-                        if control_mode.is_some() || input.data_type != DataType::Boolean =>
-                    {
-                        return Err(DriverError::ConfigurationError(
-                            "DNP3 restart requires a Boolean confirmation and no controlMode"
-                                .into(),
-                        ));
-                    }
-                    _ => {}
-                }
-
+                let config: ObjectConfig<Dnp3CommandType> =
+                    serde_json::from_value(input.driver_config).map_err(|error| {
+                        DriverError::ConfigurationError(format!("DNP3 parameter: {error}"))
+                    })?;
+                let command = config.command(input.data_type)?;
                 Ok(Dnp3Parameter {
                     name: input.name,
                     key: input.key,
@@ -169,16 +216,39 @@ impl SouthwardModelConverter for Dnp3Converter {
                     max_value: input.max_value,
                     min_value: input.min_value,
                     transform: input.transform,
-                    group,
-                    index,
-                    control_mode,
-                    crob_count,
-                    crob_on_time_ms,
-                    crob_off_time_ms,
+                    index: config.index,
+                    command,
                 })
             })
             .collect::<DriverResult<Vec<Dnp3Parameter>>>()?;
 
+        let mut selected = OutputSelection::default();
+        for item in &inputs {
+            match item.command {
+                Command::Output(output) => {
+                    let family = match output.output {
+                        Output::Relay(_) => Dnp3CommandType::CROB,
+                        Output::Analog => Dnp3CommandType::AnalogOutputCommand,
+                    };
+                    if !selected.output(family as u8, item.index, output.mode) {
+                        return Err(DriverError::ConfigurationError(
+                            "DNP3 mixed procedures or duplicate output address".into(),
+                        ));
+                    }
+                }
+                _ if !selected.confirmation(
+                    item.index,
+                    item.required,
+                    item.default_value.is_some(),
+                ) =>
+                {
+                    return Err(DriverError::ConfigurationError(
+                        "a restart requires one explicit confirmation".into(),
+                    ))
+                }
+                _ => {}
+            }
+        }
         Ok(Arc::new(Dnp3Action {
             id: action.id,
             device_id: action.device_id,
@@ -195,12 +265,17 @@ impl SouthwardModelConverter for Dnp3Converter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ng_gateway_sdk::{southward::model::Parameter, transform::Transform};
+    use ng_gateway_models::{control::method::ActionTarget, sample::FeedbackBasis};
+    use ng_gateway_sdk::{
+        southward::{model::Parameter, types::DataPointType},
+        transform::Transform,
+    };
     use serde_json::{json, Value};
+    use std::error::Error as StdError;
 
     fn action(data_type: DataType, driver_config: Value) -> ActionModel {
         ActionModel {
-            target: ng_gateway_models::control::method::ActionTarget::Parameters,
+            target: ActionTarget::Parameters,
             id: 1,
             device_id: 1,
             name: "native command".into(),
@@ -272,5 +347,137 @@ mod tests {
                 json!({"group":200,"index":0,"crobOnTimeMs":1})
             ))
             .is_err());
+    }
+    #[test]
+    fn relay_status_and_action_use_the_same_checked_wire_fields() -> Result<(), Box<dyn StdError>> {
+        let converter = Dnp3Converter;
+        let point = |access_mode, data_type, driver_config| PointModel {
+            id: 1,
+            device_id: 1,
+            name: "Relay".into(),
+            key: "relay".into(),
+            r#type: DataPointType::Telemetry,
+            data_type,
+            access_mode,
+            unit: None,
+            min_value: None,
+            max_value: None,
+            transform: Transform::default(),
+            driver_config,
+        };
+        for (group, kind, basis) in [
+            (110, DataType::String, None),
+            (110, DataType::Binary, None),
+            (1, DataType::Boolean, Some(FeedbackBasis::SourceGood)),
+            (3, DataType::UInt8, Some(FeedbackBasis::SourceGood)),
+            (20, DataType::UInt32, Some(FeedbackBasis::SourceGood)),
+            (21, DataType::UInt32, Some(FeedbackBasis::SourceGood)),
+            (30, DataType::Float64, Some(FeedbackBasis::SourceGood)),
+            (40, DataType::Int32, Some(FeedbackBasis::SourceGood)),
+        ] {
+            let read = converter.convert_runtime_point(point(
+                AccessMode::Read,
+                kind,
+                json!({"group":group,"index":2}),
+            ))?;
+            assert_eq!(
+                read.feedback_basis(),
+                basis,
+                "quality capability for group {group}"
+            );
+        }
+        for (group, kind) in [
+            (110, DataType::UInt16),
+            (1, DataType::Binary),
+            (3, DataType::Boolean),
+            (20, DataType::Boolean),
+            (21, DataType::String),
+            (30, DataType::Binary),
+            (40, DataType::String),
+        ] {
+            assert!(
+                converter
+                    .convert_runtime_point(point(
+                        AccessMode::Read,
+                        kind,
+                        json!({"group":group,"index":2})
+                    ))
+                    .is_err(),
+                "invalid type {kind:?} for group {group} reached collection"
+            );
+        }
+        let basic = json!({"group":10,"index":1});
+        assert!(converter
+            .convert_runtime_point(point(AccessMode::Read, DataType::Boolean, basic.clone()))
+            .is_ok());
+        assert!(converter
+            .convert_runtime_point(point(AccessMode::Write, DataType::UInt8, basic.clone()))
+            .is_err());
+        assert!(converter
+            .convert_runtime_point(point(AccessMode::Read, DataType::UInt8, basic.clone()))
+            .is_err());
+        for (extra, count, on, off) in [
+            (json!({}), 1u8, 0u32, 0u32),
+            (json!({"crobCount":255}), 255, 0, 0),
+            (json!({"crobOnTimeMs":u32::MAX}), 1, u32::MAX, 0),
+            (json!({"crobOffTimeMs":u32::MAX}), 1, 0, u32::MAX),
+            (
+                json!({"crobCount":3,"crobOnTimeMs":1357,"crobOffTimeMs":2468}),
+                3,
+                1357,
+                2468,
+            ),
+        ] {
+            let mut config = json!({"group":10,"index":1,"controlMode":"directOperate"});
+            config
+                .as_object_mut()
+                .ok_or("config")?
+                .extend(extra.as_object().ok_or("extra")?.clone());
+            let runtime = converter.convert_runtime_point(point(
+                AccessMode::Write,
+                DataType::UInt8,
+                config.clone(),
+            ))?;
+            let relay = runtime.downcast_ref::<Dnp3Point>().ok_or("point")?;
+            let expected = OutputCommand {
+                mode: Dnp3ControlMode::DirectOperate,
+                output: Output::Relay(CrobTiming {
+                    count: count.try_into()?,
+                    on_time_ms: on,
+                    off_time_ms: off,
+                }),
+            };
+            assert_eq!(relay.output()?, expected);
+            assert!(converter
+                .convert_runtime_point(point(AccessMode::Read, DataType::Boolean, config.clone()))
+                .is_err());
+            assert!(converter
+                .convert_runtime_point(point(
+                    AccessMode::ReadWrite,
+                    DataType::UInt8,
+                    config.clone()
+                ))
+                .is_err());
+            config["group"] = json!(12);
+            let active = converter.convert_runtime_action(action(DataType::UInt8, config))?;
+            let parameter = active.input_parameters()[0]
+                .downcast_ref::<Dnp3Parameter>()
+                .ok_or("parameter")?;
+            assert_eq!(parameter.command, Command::Output(expected));
+        }
+        for (key, bad) in [
+            ("crobCount", json!(0)),
+            ("crobCount", json!(256)),
+            ("crobCount", Value::Null),
+            ("crobOnTimeMs", json!(-1)),
+            ("crobOffTimeMs", json!(4294967296_u64)),
+        ] {
+            let mut config = json!({"group":10,"index":1,"controlMode":"directOperate"});
+            config[key] = bad;
+            assert!(converter
+                .convert_runtime_point(point(AccessMode::Write, DataType::UInt8, config))
+                .is_err());
+        }
+        Ok(())
     }
 }

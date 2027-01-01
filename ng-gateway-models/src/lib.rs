@@ -14,10 +14,14 @@ pub mod collection;
 pub mod commissioning;
 
 /// Shared control operation state and phase semantics.
+pub mod broker;
 pub mod control;
 
 /// Strictly monotonic, overflow-checked runtime generations.
 pub mod generation;
+
+/// Positive persistent identifiers and independent SQLite revision domains.
+pub mod identity;
 
 /// Dense generational slot keys and fixed point scopes.
 pub mod key;

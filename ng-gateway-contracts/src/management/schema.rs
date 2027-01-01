@@ -28,6 +28,21 @@ impl JsonSchema for JsonValue {
     }
 }
 
+/// JSON numbers serve narrow fields. Wide limits are canonical decimal text.
+pub(super) struct NumericBound;
+
+impl JsonSchema for NumericBound {
+    fn schema_name() -> Cow<'static, str> {
+        "NumericBound".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({"oneOf":[
+            {"type":"number"},
+            {"type":"string","pattern":"^(0|-?[1-9][0-9]{0,38})$"}
+        ]})
+    }
+}
+
 /// Canonical configured value type shared by point and action contracts.
 pub(super) struct DataTypeCode;
 

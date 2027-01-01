@@ -53,13 +53,7 @@ pub(in crate::verify) fn recover(job: &SystemRun<'_>) -> AnyhowResult<Value> {
             .context("Missing selected compiler")?,
         job.scope,
     )?;
-    let inputs = Physical::open(
-        job.root,
-        &batch,
-        job.scope,
-        &job.inputs.modbus,
-        &job.inputs.validator,
-    )?;
+    let inputs = Physical::open(job.root, &batch, job.scope, &job.inputs.modbus)?;
     let assembly = Assembly::capture(
         job.root,
         &target,

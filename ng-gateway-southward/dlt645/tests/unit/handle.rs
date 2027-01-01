@@ -86,9 +86,7 @@ fn clear_commands_require_an_explicit_boolean_execute_value_before_preparation()
             default_value: None,
             min_value: None,
             max_value: None,
-            decimals: None,
-            bcd_bytes: None,
-            bcd_signed: false,
+            bcd: None,
             transform: Transform::default(),
             function_code,
             di: None,
@@ -191,8 +189,10 @@ async fn accepted_meter_request_survives_later_exception_or_missing_response(
             device_type: "meter".into(),
             status: Status::Enabled,
             address,
-            password: "00000000".into(),
-            operator_code: Some("00000000".into()),
+            security: Security {
+                password: [0; 4],
+                operator: [0; 4],
+            },
         };
         let (transport, peer) = io::duplex(2048);
         let session: Arc<dyn Bus> = Arc::new(MeterBus::with_stream(

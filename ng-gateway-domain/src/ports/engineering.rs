@@ -8,6 +8,7 @@ use crate::{
             EngineeringOriginal, EngineeringStatus, MappingPreview, MappingRequest,
         },
         engineering_goose::{SourcePlan, SourceRequest},
+        engineering_publication::IedContractRecord,
     },
     error::{engineering::EngineeringError, NGError, NGResult},
     web::input::RequestInput,
@@ -135,9 +136,7 @@ pub trait Engineering: Send + Sync + 'static {
     async fn current_contract(
         &self,
         channel_id: i32,
-    ) -> NGResult<
-        EngineeringOutput<Option<crate::domain::engineering_publication::IedContractRecord>>,
-    >;
+    ) -> NGResult<EngineeringOutput<Option<IedContractRecord>>>;
     /// Read committed source metadata without compiling document bytes.
     async fn asset_info(&self, digest: AssetDigest) -> NGResult<AssetInfo>;
     /// Read one immutable asset's bounded server-selection page.

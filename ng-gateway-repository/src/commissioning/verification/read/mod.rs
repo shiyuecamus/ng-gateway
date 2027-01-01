@@ -303,7 +303,7 @@ impl Member {
             let value = item.decode(originals, decoder)?;
             if let Proof::Producer(receipt) = value.proof(run, row.target_id, &row.business_key)? {
                 let index = destinations
-                    .binary_search_by_key(&value.app_id, |app| app.id)
+                    .binary_search_by_key(&value.app_id, |app| i32::from(app.id))
                     .map_err(|_| {
                         EngineeringError::Integrity("unregistered delivery destination")
                     })?;

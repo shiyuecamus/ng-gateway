@@ -1,9 +1,9 @@
-//! Authorized latest-state and multi-version delta monitoring over `RuntimeObservationPort`
-//! with shared effective-permission body caching and ACK-gated cursor advancement.
-
+//! Authorized live device subscriptions. A single connection owns every frozen
+//! view, unconfirmed fragment and applied cursor until retirement.
 use super::{
     common::{self, Connection, Event},
-    shared_cache::{SharedWsBodyCache, SharedWsBodyKey, SubscriberGuard},
+    shared_cache::SubscriberGuard,
+    transfer::{Advance, Audience, Transfer, TransferError, MAX_AGE},
 };
 #[cfg(ng_measurement)]
 use crate::snapshot_observation::{self, RetainedReader};
@@ -16,165 +16,126 @@ use crate::{
     ManagementServices,
 };
 use actix_web::{web, Error as ActixError, HttpRequest, HttpResponse};
-use chrono::{DateTime, Utc};
 use ng_gateway_contracts::management::{
-    connection::DecimalU64,
-    monitor::{
-        MonitorAttributes, MonitorDeviceView, MonitorRemovedAttributes, MonitorRequest,
-        MonitorResponse, MonitorSample,
-    },
+    connection::{DecimalU64, StreamReceipt},
+    monitor::{MonitorFailure, MonitorRequest, MonitorResponse, MonitorSelection, MonitorWindow},
 };
 use ng_gateway_domain::{
     authentication::{EffectivePermissionProjection, Permission},
     enums::common::{EntityType, Operation},
     ports::observation::{
-        DeviceObservation, ObservationBinding, ObservationCursor, ObservedDeviceState,
-        RuntimeObservationPort,
+        DeviceObservation, DeviceProjection, ObservationBinding, ObservationCursor,
+        ObservationFilter,
     },
 };
-use ng_gateway_models::key::SnapshotScope;
-use serde::{
-    ser::{Error as SerializeError, SerializeMap},
-    Serialize, Serializer,
-};
-use std::{
-    collections::BTreeMap,
-    io::{ErrorKind as StdErrorKind, Result as StdResult, Write},
-    ops::ControlFlow,
-    sync::Arc,
-};
+use ng_gateway_models::generation::PolicyGeneration;
+use ng_gateway_runtime::admission::ByteLease;
+use sha2::{Digest, Sha256};
+#[cfg(any(ng_measurement, test))]
+use std::sync::Arc;
+use std::{mem::size_of, slice, time::Instant};
+use uuid::Uuid;
 use web::{Data, Payload};
 
-/// Wire contract format version folded into [`SharedWsBodyKey`].
-const MONITOR_FORMAT_VERSION: u16 = 2;
+/// Bound the number of immutable versions a stalled connection can pin.
+/// All pages remain owned by their source allocation domain.
+const MAX_FROZEN: usize = 4;
 
-/// Borrowed point map serializer reading directly from a detached immutable [`ObservedDeviceState`]
-/// outside any southward collection critical section (zero lock-held cloning, delivery.15).
-struct ObservedScopeMap<'a> {
-    state: &'a dyn ObservedDeviceState,
-    scope: SnapshotScope,
+struct DeviceSubscription {
+    projection: DeviceProjection,
+    permission: EffectivePermissionProjection,
+    applied: Option<ObservationCursor>,
+    /// A new transfer or a staged receipt cannot extend an unresolved selection.
+    unapplied_since: Option<Instant>,
+    transfer: Option<Transfer>,
+    stopped: bool,
+    gap: bool,
 }
 
-impl Serialize for ObservedScopeMap<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(Some(self.state.scope_count(self.scope)))?;
-        let mut first_error: Option<S::Error> = None;
-        self.state.visit_scope(self.scope, &mut |key, sample| {
-            let view = match MonitorSample::try_from(sample) {
-                Ok(view) => view,
-                Err(error) => {
-                    first_error = Some(SerializeError::custom(error));
-                    return ControlFlow::Break(());
-                }
-            };
-            if let Err(error) = map.serialize_entry(key.as_ref(), &view) {
-                first_error = Some(error);
-                return ControlFlow::Break(());
-            }
-            ControlFlow::Continue(())
-        });
-        if let Some(error) = first_error {
-            return Err(error);
+impl DeviceSubscription {
+    fn expired(&self, now: Instant) -> bool {
+        self.unapplied_since
+            .is_some_and(|start| now.saturating_duration_since(start) >= MAX_AGE)
+            || self.transfer.as_ref().is_some_and(Transfer::expired)
+    }
+
+    fn withdraw(&mut self, now: Instant) {
+        self.applied = None;
+        self.transfer = None;
+        self.unapplied_since.get_or_insert(now);
+    }
+
+    /// A stopped selection can only be replaced by an explicit new subscription.
+    async fn stop(
+        &mut self,
+        connection: &mut Connection,
+        request_id: &str,
+        subscription_id: Uuid,
+        code: MonitorFailure,
+    ) -> Result<(), WebError> {
+        self.applied = None;
+        self.transfer = None;
+        self.unapplied_since = None;
+        self.stopped = true;
+        connection
+            .send(&MonitorResponse::DeviceError {
+                request_id,
+                subscription_id,
+                device_id: self.projection.device_id,
+                activation_generation: DecimalU64(self.projection.activation_generation),
+                code,
+            })
+            .await
+    }
+
+    /// Discard this device's old view once. Its existing topology and policy
+    /// grant stay active while the store repairs the missing source.
+    async fn coverage_gap(
+        &mut self,
+        connection: &mut Connection,
+        request_id: &str,
+        subscription_id: Uuid,
+    ) -> Result<(), WebError> {
+        self.withdraw(Instant::now());
+        if !self.gap {
+            connection
+                .send(&MonitorResponse::DeviceError {
+                    request_id,
+                    subscription_id,
+                    device_id: self.projection.device_id,
+                    activation_generation: DecimalU64(self.projection.activation_generation),
+                    code: MonitorFailure::CoverageGap,
+                })
+                .await?;
+            self.gap = true;
         }
-        map.end()
+        Ok(())
     }
 }
 
-/// Shared inner JSON object for `MonitorResponse::Snapshot` (omits per-connection `type` and `request_id`).
-#[derive(Serialize)]
-struct SharedSnapshotBody<'a> {
-    activation_generation: DecimalU64,
-    version: DecimalU64,
-    meta: MonitorDeviceView<'a>,
-    telemetry: ObservedScopeMap<'a>,
-    attributes: MonitorAttributes<ObservedScopeMap<'a>>,
-    last_update: Option<DateTime<Utc>>,
+struct Subscription {
+    id: Uuid,
+    request_id: String,
+    policy: PolicyGeneration,
+    selection: [u8; 32],
+    devices: Vec<DeviceSubscription>,
+    bindings: Vec<ObservationBinding>,
+    next: usize,
+    probe: usize,
+    long_turn: bool,
+    pending: Vec<(usize, Advance)>,
+    #[cfg(ng_measurement)]
+    retained: Option<RetainedReader>,
+    _guard: SubscriberGuard,
+    _storage: ByteLease,
 }
 
-/// Shared inner JSON object for `MonitorResponse::Delta` (omits per-connection `type` and `request_id`).
-#[derive(Serialize)]
-struct SharedDeltaBody<'a> {
-    activation_generation: DecimalU64,
-    base_version: DecimalU64,
-    version: DecimalU64,
-    meta: MonitorDeviceView<'a>,
-    telemetry_upserts: ObservedScopeMap<'a>,
-    attributes_upserts: MonitorAttributes<ObservedScopeMap<'a>>,
-    removed_telemetry: &'a [&'a str],
-    removed_attributes: MonitorRemovedAttributes<'a>,
-    last_update: Option<DateTime<Utc>>,
-}
-
-/// Encode a shared snapshot or delta JSON body outside any state or cache lock.
-pub(super) fn encode_shared_body(
-    output: &mut dyn Write,
-    state: &dyn ObservedDeviceState,
-    base_version: Option<u64>,
-) -> StdResult<()> {
-    let meta = MonitorDeviceView {
-        id: state.device_id(),
-        channel_id: state.channel_id(),
-        device_name: state.device_name(),
-    };
-    let telemetry = ObservedScopeMap {
-        state,
-        scope: SnapshotScope::Telemetry,
-    };
-    let attributes = MonitorAttributes {
-        client: ObservedScopeMap {
-            state,
-            scope: SnapshotScope::ClientAttribute,
-        },
-        shared: ObservedScopeMap {
-            state,
-            scope: SnapshotScope::SharedAttribute,
-        },
-        server: ObservedScopeMap {
-            state,
-            scope: SnapshotScope::ServerAttribute,
-        },
-    };
-    let serialized = match base_version {
-        None => serde_json::to_writer(
-            output,
-            &SharedSnapshotBody {
-                activation_generation: DecimalU64(state.activation_generation()),
-                version: DecimalU64(state.version()),
-                meta,
-                telemetry,
-                attributes,
-                last_update: state.last_update(),
-            },
-        ),
-        Some(base) => serde_json::to_writer(
-            output,
-            &SharedDeltaBody {
-                activation_generation: DecimalU64(state.activation_generation()),
-                base_version: DecimalU64(base),
-                version: DecimalU64(state.version()),
-                meta,
-                telemetry_upserts: telemetry,
-                attributes_upserts: attributes,
-                removed_telemetry: &[],
-                removed_attributes: MonitorRemovedAttributes {
-                    client: &[],
-                    shared: &[],
-                    server: &[],
-                },
-                last_update: state.last_update(),
-            },
-        ),
-    };
-    serialized.map_err(Into::into)
-}
-
-/// Per-device subscription state owned exclusively by one WebSocket connection.
-struct DeviceSubscription {
-    channel_id: i32,
-    /// Last `(activation_generation, version)` confirmed by browser ACK (never advanced on send!).
-    acked: Option<ObservationCursor>,
-    /// Pre-built device authorization permission for lock-free per-tick projection checks.
-    permission: Permission,
+#[cfg(ng_measurement)]
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        self.devices.clear();
+        snapshot_observation::release(&mut self.retained, &self.request_id);
+    }
 }
 
 /// Upgrade an authenticated WebSocket request to the monitor stream.
@@ -212,288 +173,511 @@ fn combined_device_permission(id: i32) -> Permission {
     Permission::All(vec![Endpoint::Monitor.permission(), device_permission(id)])
 }
 
-/// Validate topology identity and lock-free effective authorization for all subscribed devices.
-///
-/// Returns each device's [`EffectivePermissionProjection`] evaluated against the single immutable
-/// published policy snapshot (zero mutex locks, zero DB I/O).
-async fn validate_initial_and_project(
-    connection: &Connection,
-    observation: &dyn RuntimeObservationPort,
-    devices: &BTreeMap<i32, DeviceSubscription>,
-) -> Result<Vec<(i32, EffectivePermissionProjection)>, WebError> {
-    // Ensure policy snapshot is warm at least once on subscribe.
-    connection.require_endpoint().await?;
-    validate_lock_free(connection, observation, devices)
+impl Subscription {
+    async fn replace(
+        connection: &mut Connection,
+        request: MonitorRequest,
+    ) -> Result<Option<Self>, WebError> {
+        connection.require_endpoint().await?;
+        let request_id = match &request {
+            MonitorRequest::Subscribe { request_id, .. }
+            | MonitorRequest::Unsubscribe { request_id } => request_id,
+        };
+        if request_id.is_empty() || request_id.len() > 128 {
+            return Err(WebError::BadRequest("Invalid subscription identity".into()));
+        }
+        let id = Uuid::new_v4();
+        let MonitorRequest::Subscribe {
+            request_id,
+            channel_id,
+            mut device_ids,
+            selection,
+        } = request
+        else {
+            connection
+                .send(&MonitorResponse::Subscribed {
+                    request_id,
+                    subscription_id: id,
+                    devices: &[],
+                })
+                .await?;
+            return Ok(None);
+        };
+        let streams = &connection.state.streams;
+        if device_ids.is_empty() || device_ids.len() > streams.limits.max_ws_subscriptions {
+            streams.traffic.refuse(TrafficRefusal::Subscriptions);
+            return Err(WebError::BadRequest("Invalid device count".into()));
+        }
+        device_ids.sort_unstable();
+        if device_ids[0] <= 0 || device_ids.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(WebError::BadRequest("Invalid or repeated device".into()));
+        }
+        let (filter, selected_limit) = match &selection {
+            MonitorSelection::All => (ObservationFilter::All, 0),
+            MonitorSelection::Page {
+                offset,
+                limit,
+                query,
+                scope,
+            } if (1..=500).contains(limit) && query.len() <= 128 => (
+                ObservationFilter::Page {
+                    offset: *offset,
+                    limit: *limit,
+                    query,
+                    scope: scope.map(Into::into),
+                },
+                usize::from(*limit),
+            ),
+            MonitorSelection::Points { point_ids }
+                if device_ids.len() == 1 && (1..=500).contains(&point_ids.len()) =>
+            {
+                (ObservationFilter::Points(point_ids), point_ids.len())
+            }
+            _ => return Err(WebError::BadRequest("Invalid point selection".into())),
+        };
+        let selection_key = Sha256::digest(
+            serde_json::to_vec(&selection).map_err(|_| WebError::ServiceUnavailable)?,
+        )
+        .into();
+        let size = size_of::<DeviceSubscription>()
+            + 2 * size_of::<ObservationBinding>()
+            + size_of::<MonitorWindow>()
+            + size_of::<(usize, Advance)>()
+            + size_of::<StreamReceipt>()
+            + size_of::<[usize; 2]>()
+            + 2 * selected_limit * size_of::<u32>();
+        let storage = connection
+            .state
+            .stream_budget
+            .reserve(device_ids.len().saturating_mul(size))
+            .ok_or(WebError::TooManyRequests)?;
+        let policy = connection.current_policy_generation()?;
+        let mut devices = Vec::with_capacity(device_ids.len());
+        let mut bindings = Vec::with_capacity(device_ids.len());
+        let mut windows = Vec::with_capacity(device_ids.len());
+        let observation = &connection.state.runtime_observation;
+        let requested = Instant::now();
+        for device_id in device_ids {
+            let permission =
+                connection.effective_projection(&combined_device_permission(device_id))?;
+            if permission.policy_generation != policy {
+                return Err(stale());
+            }
+            let projection = observation
+                .select_device(device_id, filter)
+                .ok_or_else(|| WebError::NotFound("Device or point selection".into()))?;
+            if channel_id.is_some_and(|c| c != projection.channel_id) {
+                return Err(WebError::Forbidden(
+                    "Device does not belong to this channel".into(),
+                ));
+            }
+            bindings.push(ObservationBinding::DeviceTopology {
+                id: device_id,
+                generation: projection.activation_generation,
+            });
+            windows.push(MonitorWindow {
+                device_id,
+                channel_id: projection.channel_id,
+                activation_generation: DecimalU64(projection.activation_generation),
+                matched: projection.matched,
+                selected: projection.selected,
+            });
+            devices.push(DeviceSubscription {
+                projection,
+                permission,
+                applied: None,
+                unapplied_since: Some(requested),
+                transfer: None,
+                stopped: false,
+                gap: false,
+            });
+        }
+        let subscription = Self {
+            id,
+            request_id,
+            policy,
+            selection: selection_key,
+            devices,
+            bindings,
+            next: 0,
+            probe: 0,
+            long_turn: false,
+            pending: Vec::with_capacity(MAX_FROZEN),
+            #[cfg(ng_measurement)]
+            retained: None,
+            _guard: connection.state.monitor_body_cache.register_subscriber(),
+            _storage: storage,
+        };
+        subscription.check_current(connection)?;
+        streams
+            .traffic
+            .observe(TrafficPeak::Subscriptions, subscription.devices.len());
+        #[cfg(ng_measurement)]
+        connection.record_subscription(&subscription.request_id);
+        connection
+            .send(&MonitorResponse::Subscribed {
+                request_id: &subscription.request_id,
+                subscription_id: id,
+                devices: &windows,
+            })
+            .await?;
+        Ok(Some(subscription))
+    }
+
+    fn check_current(&self, connection: &Connection) -> Result<(), WebError> {
+        if connection.current_policy_generation()? != self.policy
+            || !connection
+                .state
+                .runtime_observation
+                .admit_current(&self.bindings, &mut || {})
+        {
+            return Err(stale());
+        }
+        Ok(())
+    }
+
+    async fn acknowledge(&mut self, connection: &mut Connection) -> Result<(), WebError> {
+        self.check_current(connection)?;
+        if self.pending.is_empty() {
+            return Err(stale());
+        }
+        let mut more = false;
+        for (index, advance) in self.pending.drain(..) {
+            let device = &mut self.devices[index];
+            #[cfg(ng_measurement)]
+            let receipt = advance.receipt;
+            if device.expired(Instant::now()) {
+                device
+                    .stop(
+                        connection,
+                        &self.request_id,
+                        self.id,
+                        MonitorFailure::TransferExpired,
+                    )
+                    .await?;
+                continue;
+            }
+            let transfer = device.transfer.as_mut().ok_or_else(stale)?;
+            let binding = transfer.binding(&device.projection.slots);
+            let mut transition = Some(advance);
+            let mut applied = None;
+            let accepted =
+                connection
+                    .state
+                    .runtime_observation
+                    .admit_current(&[binding], &mut || {
+                        if let Some(next) = transition.take() {
+                            applied = transfer.acknowledge(next);
+                        }
+                    });
+            if device.expired(Instant::now()) {
+                device
+                    .stop(
+                        connection,
+                        &self.request_id,
+                        self.id,
+                        MonitorFailure::TransferExpired,
+                    )
+                    .await?;
+                continue;
+            }
+            if !accepted {
+                device
+                    .coverage_gap(connection, &self.request_id, self.id)
+                    .await?;
+                continue;
+            }
+            if let Some(cursor) = applied {
+                device.applied = Some(cursor);
+                device.transfer = None;
+                device.unapplied_since = None;
+            } else {
+                more = true;
+            }
+            #[cfg(ng_measurement)]
+            connection.record_acceptance(self.id, receipt, device.applied);
+        }
+        if more {
+            connection.schedule_continuation();
+        }
+        Ok(())
+    }
+
+    async fn tick(&mut self, connection: &mut Connection) -> Result<(), WebError> {
+        self.check_current(connection)?;
+        if !connection.can_send_batch() {
+            return Ok(());
+        }
+        // Check all devices before picking a batch. A busy sibling or a
+        // missing snapshot must not hide an expired device behind a full frame.
+        for device in &mut self.devices {
+            if !device.stopped && device.expired(Instant::now()) {
+                device
+                    .stop(
+                        connection,
+                        &self.request_id,
+                        self.id,
+                        MonitorFailure::TransferExpired,
+                    )
+                    .await?;
+            }
+        }
+        let mut batch = connection.batch()?;
+        let mut frozen = self
+            .devices
+            .iter()
+            .filter(|device| device.transfer.is_some())
+            .count();
+        let count = self.devices.len();
+        let start = self.next;
+        let probe = if count > MAX_FROZEN && frozen == MAX_FROZEN - 1 && !self.long_turn {
+            (0..count)
+                .map(|step| (self.probe + step) % count)
+                .find(|&i| !self.devices[i].stopped && self.devices[i].transfer.is_none())
+        } else {
+            None
+        };
+        // A near-full short snapshot cannot take the first slot on consecutive
+        // rounds. Long transfers keep a guaranteed turn even under churn.
+        self.long_turn = probe.is_some();
+        if let Some(index) = probe {
+            self.probe = (index + 1) % count;
+        }
+        let regular = (0..count)
+            .map(|step| (start + step) % count)
+            .filter(|&i| Some(i) != probe);
+        for index in probe.into_iter().chain(regular) {
+            let device = &mut self.devices[index];
+            if device.stopped {
+                continue;
+            }
+            if let Some(active) = device.transfer.as_ref() {
+                let binding = active.binding(&device.projection.slots);
+                if !connection
+                    .state
+                    .runtime_observation
+                    .admit_current(&[binding], &mut || {})
+                {
+                    device
+                        .coverage_gap(connection, &self.request_id, self.id)
+                        .await?;
+                    frozen -= 1;
+                    continue;
+                }
+            }
+            let fresh = device.transfer.is_none();
+            // Reserve the final slot for one-batch work while long transfers
+            // compete. Probe at most one extra immutable view per round.
+            let single_part = Some(index) == probe;
+            if fresh {
+                if frozen == MAX_FROZEN {
+                    continue;
+                }
+                if !single_part && count > MAX_FROZEN && frozen == MAX_FROZEN - 1 {
+                    continue;
+                }
+                let acquire = || {
+                    connection
+                        .state
+                        .runtime_observation
+                        .observe_device(&device.projection, device.applied)
+                };
+                #[cfg(ng_measurement)]
+                let (observed, cost) = snapshot_observation::measure(acquire);
+                #[cfg(not(ng_measurement))]
+                let observed = acquire();
+                let Some(observation) = observed else {
+                    if !connection
+                        .state
+                        .runtime_observation
+                        .admit_current(slice::from_ref(&self.bindings[index]), &mut || {})
+                    {
+                        return Err(stale());
+                    }
+                    device
+                        .coverage_gap(connection, &self.request_id, self.id)
+                        .await?;
+                    continue;
+                };
+                let (base, state) = match observation {
+                    DeviceObservation::Unchanged => continue,
+                    DeviceObservation::Snapshot(state) => (None, state),
+                    DeviceObservation::Delta {
+                        base_version,
+                        state,
+                    } => (Some(base_version), state),
+                };
+                if state.device_id() != device.projection.device_id
+                    || state.channel_id() != device.projection.channel_id
+                    || state.activation_generation() != device.projection.activation_generation
+                    || device
+                        .applied
+                        .is_some_and(|old| old.version >= state.version())
+                    || base
+                        .is_some_and(|version| device.applied.map(|c| c.version) != Some(version))
+                {
+                    return Err(stale());
+                }
+                #[cfg(ng_measurement)]
+                snapshot_observation::observe(
+                    &mut self.retained,
+                    &self.request_id,
+                    state.device_id(),
+                    Arc::clone(&state),
+                    cost,
+                );
+                device.unapplied_since.get_or_insert_with(Instant::now);
+                device.transfer = Some(Transfer::new(state, base)?);
+                frozen += 1;
+            }
+            let transfer = device.transfer.as_ref().ok_or_else(stale)?;
+            let target = Audience {
+                request_id: &self.request_id,
+                subscription_id: self.id,
+                permission: device.permission,
+                selection: self.selection,
+                single_part,
+            };
+            let outcome = transfer
+                .append(
+                    &mut batch,
+                    &connection.state.monitor_body_cache,
+                    target,
+                    connection.state.streams.limits.max_ws_snapshot_entries,
+                )
+                .await;
+            match outcome {
+                Ok(Some(advance)) => {
+                    self.pending.push((index, advance));
+                }
+                Ok(None) => {
+                    // Nothing on the wire owns this candidate yet.
+                    if fresh {
+                        device.transfer = None;
+                        frozen -= 1;
+                    }
+                    if !single_part {
+                        self.next = index;
+                        break;
+                    }
+                }
+                Err(TransferError::Device(code)) => {
+                    frozen -= 1;
+                    device
+                        .stop(connection, &self.request_id, self.id, code)
+                        .await?;
+                }
+                Err(TransferError::Connection(error)) => return Err(error),
+            };
+            if !single_part {
+                self.next = (index + 1) % count;
+            }
+        }
+        if !batch.is_empty() {
+            let mut sources = Vec::with_capacity(self.pending.len());
+            for (index, _) in &self.pending {
+                let device = &self.devices[*index];
+                if device.expired(Instant::now()) {
+                    // The batch hasn't been sent. Preserve healthy cursors and
+                    // retire expired selections before the next encoding.
+                    self.pending.clear();
+                    connection.schedule_continuation();
+                    return Ok(());
+                }
+                sources.push(
+                    device
+                        .transfer
+                        .as_ref()
+                        .ok_or_else(stale)?
+                        .binding(&device.projection.slots),
+                );
+            }
+            if connection
+                .send_batch(batch, self.policy, sources, Vec::new())
+                .await?
+            {
+                for (index, _) in &self.pending {
+                    self.devices[*index].gap = false;
+                }
+            } else {
+                // No bytes were enqueued. Keep every healthy cursor in place.
+                self.pending.clear();
+                self.check_current(connection)?;
+                connection.schedule_continuation();
+            }
+        }
+        Ok(())
+    }
 }
 
-/// Lock-free hot-path validation returning per-device effective permission projections.
-fn validate_lock_free(
-    connection: &Connection,
-    observation: &dyn RuntimeObservationPort,
-    devices: &BTreeMap<i32, DeviceSubscription>,
-) -> Result<Vec<(i32, EffectivePermissionProjection)>, WebError> {
-    let mut projections = Vec::with_capacity(devices.len());
-    for (&id, sub) in devices {
-        if observation.device_channel_id(id) != Some(sub.channel_id) {
-            return Err(WebError::Conflict(
-                "Subscribed device configuration changed; resubscribe".into(),
-            ));
-        }
-        let projection = connection.effective_projection(&sub.permission)?;
-        projections.push((id, projection));
-    }
-    Ok(projections)
+fn stale() -> WebError {
+    WebError::Conflict("Monitor source changed during transfer".into())
 }
 
 async fn run(connection: &mut Connection) -> Result<(), WebError> {
-    let observation = Arc::clone(&connection.state.runtime_observation);
-    let body_cache: Arc<SharedWsBodyCache> = Arc::clone(&connection.state.monitor_body_cache);
-    let mut devices: BTreeMap<i32, DeviceSubscription> = BTreeMap::new();
-    let mut projections = Vec::new();
-    let mut request_id = String::new();
-    #[cfg(ng_measurement)]
-    let mut retained: Option<RetainedReader> = None;
-    // Active subscriber guard registered only while `devices` is non-empty.
-    let mut _subscriber_guard: Option<SubscriberGuard> = None;
-    // Pending cursors for the one unacknowledged inflight batch `(sequence, [(device_id, cursor)])`.
-    let mut inflight_cursors: Option<(u64, Vec<(i32, ObservationCursor)>)> = None;
-
+    let mut selected: Option<Subscription> = None;
     loop {
         match connection.event().await? {
             Event::Closed => return Ok(()),
-            Event::Ack(sequence) => {
-                // Advance per-device ACKed cursor ONLY when the exact inflight batch is confirmed.
-                if let Some((expected, updates)) = inflight_cursors.take() {
-                    if expected == sequence {
-                        for (device_id, cursor) in updates {
-                            if let Some(sub) = devices.get_mut(&device_id) {
-                                sub.acked = Some(cursor);
-                            }
-                        }
-                    }
-                }
+            Event::Selection(request) => {
+                connection.discard_inflight();
+                drop(selected.take());
+                selected = Subscription::replace(connection, request).await?;
             }
             Event::PolicyChanged => {
-                let current_gen = connection.current_policy_generation()?;
-                body_cache.invalidate_for_policy_generation(current_gen);
-                if devices.is_empty() {
-                    connection.effective_projection(&Endpoint::Monitor.permission())?;
-                } else {
-                    projections = validate_lock_free(connection, observation.as_ref(), &devices)?;
+                let policy = connection.current_policy_generation()?;
+                connection
+                    .state
+                    .monitor_body_cache
+                    .invalidate_for_policy_generation(policy);
+                if let Some(sub) = &selected {
+                    for device in &sub.devices {
+                        connection.effective_projection(&combined_device_permission(
+                            device.projection.device_id,
+                        ))?;
+                    }
+                    if policy != sub.policy {
+                        return Err(stale());
+                    }
                 }
             }
-            Event::Text(text) => {
-                connection.require_endpoint().await?;
-                let command: MonitorRequest = serde_json::from_str(&text)
-                    .map_err(|_| WebError::BadRequest("Invalid monitor request".into()))?;
-                match command {
-                    MonitorRequest::Subscribe {
-                        request_id: next_id,
-                        channel_id,
-                        device_ids,
-                    } => {
-                        if next_id.is_empty() || next_id.len() > 128 || device_ids.is_empty() {
-                            return Err(WebError::BadRequest(
-                                "Monitor subscription exceeds its limit".into(),
-                            ));
-                        }
-                        if device_ids.len() > connection.state.streams.limits.max_ws_subscriptions {
-                            connection
-                                .state
-                                .streams
-                                .traffic
-                                .refuse(TrafficRefusal::Subscriptions);
-                            return Err(WebError::BadRequest(
-                                "Monitor subscription exceeds its limit".into(),
-                            ));
-                        }
-                        let mut next = BTreeMap::new();
-                        for id in device_ids {
-                            let actual = observation
-                                .device_channel_id(id)
-                                .ok_or_else(|| WebError::NotFound("Device".into()))?;
-                            if channel_id.is_some_and(|channel| channel != actual) {
-                                return Err(WebError::Forbidden(
-                                    "Device does not belong to the requested channel".into(),
-                                ));
-                            }
-                            next.insert(
-                                id,
-                                DeviceSubscription {
-                                    channel_id: actual,
-                                    acked: None,
-                                    permission: combined_device_permission(id),
-                                },
-                            );
-                        }
-                        projections =
-                            validate_initial_and_project(connection, observation.as_ref(), &next)
-                                .await?;
-                        devices = next;
-                        // Fresh subscription invalidates any previous inflight cursor promotion.
-                        inflight_cursors = None;
-                        if _subscriber_guard.is_none() {
-                            _subscriber_guard = Some(body_cache.register_subscriber());
-                        }
-                        connection
-                            .state
-                            .streams
-                            .traffic
-                            .observe(TrafficPeak::Subscriptions, devices.len());
-                        #[cfg(ng_measurement)]
-                        connection.record_subscription(&next_id);
-                        request_id = next_id;
-                    }
-                    MonitorRequest::Unsubscribe {
-                        request_id: next_id,
-                    } => {
-                        if next_id.len() > 128 {
-                            return Err(WebError::BadRequest(
-                                "Invalid monitor request identity".into(),
-                            ));
-                        }
-                        devices.clear();
-                        projections.clear();
-                        inflight_cursors = None;
-                        // Immediately retire subscriber registration so idle cache drops to 0 bytes.
-                        _subscriber_guard = None;
-                        #[cfg(ng_measurement)]
-                        snapshot_observation::release(&mut retained, &request_id);
-                        request_id = next_id;
-                    }
-                }
-                let device_ids = devices.keys().copied().collect::<Vec<_>>();
-                connection
-                    .send(&MonitorResponse::<()>::Subscribed {
-                        request_id: &request_id,
-                        device_ids: &device_ids,
-                    })
-                    .await?;
+            Event::Ack => {
+                selected
+                    .as_mut()
+                    .ok_or_else(stale)?
+                    .acknowledge(connection)
+                    .await?
             }
             Event::Tick => {
-                if devices.is_empty() || !connection.can_send_batch() {
-                    continue;
-                }
-                let policy_gen = connection.current_policy_generation()?;
-                if projections
-                    .iter()
-                    .any(|(_, p)| p.policy_generation != policy_gen)
-                {
-                    projections = validate_lock_free(connection, observation.as_ref(), &devices)?;
-                    if projections
-                        .iter()
-                        .any(|(_, p)| p.policy_generation != policy_gen)
-                    {
-                        continue;
-                    }
-                }
-                let mut batch = connection.batch()?;
-                let mut pending_updates: Vec<(i32, ObservationCursor)> =
-                    Vec::with_capacity(devices.len());
-                let mut sources = Vec::with_capacity(devices.len());
-
-                for (id, projection) in &projections {
-                    let Some(sub) = devices.get(id) else {
-                        continue;
-                    };
-                    #[cfg(not(ng_measurement))]
-                    let observed = observation.observe_device(*id, sub.acked);
-                    #[cfg(ng_measurement)]
-                    let (observed, read_cost) = snapshot_observation::measure(|| {
-                        observation.observe_device(*id, sub.acked)
-                    });
-                    let Some(observed) = observed else {
-                        return Err(WebError::Conflict(
-                            "Subscribed device is no longer installed; resubscribe".into(),
-                        ));
-                    };
-                    let (kind, base_version, state) = match observed {
-                        DeviceObservation::Unchanged => continue,
-                        DeviceObservation::Snapshot(state) => ("snapshot", None, state),
-                        DeviceObservation::Delta {
-                            base_version,
-                            state,
-                        } => ("delta", Some(base_version), state),
-                    };
-
-                    if state.channel_id() != sub.channel_id {
-                        return Err(WebError::Conflict(
-                            "Subscribed device configuration changed; resubscribe".into(),
-                        ));
-                    }
-                    sources.push(ObservationBinding::Device {
-                        id: *id,
-                        generation: state.activation_generation(),
-                    });
-
-                    let cache_key = SharedWsBodyKey {
-                        cache_projection_key: projection.cache_projection_key,
-                        policy_generation: projection.policy_generation,
-                        activation_generation: state.activation_generation(),
-                        device_id: *id,
-                        base_version,
-                        version: state.version(),
-                        format_version: MONITOR_FORMAT_VERSION,
-                    };
-                    let shared_body = body_cache
-                        .get_or_encode(cache_key, batch.remaining_bytes(), |out| {
-                            encode_shared_body(out, state.as_ref(), base_version)
-                        })
-                        .await
-                        .map_err(|error| match error.kind() {
-                            StdErrorKind::FileTooLarge => WebError::PayloadTooLarge,
-                            StdErrorKind::PermissionDenied => {
-                                WebError::Forbidden("Monitor policy changed".into())
-                            }
-                            StdErrorKind::OutOfMemory | StdErrorKind::WouldBlock => {
-                                WebError::TooManyRequests
-                            }
-                            _ => WebError::from(error),
-                        })?;
-
-                    batch.push_shared_monitor_item(kind, &request_id, shared_body.as_str())?;
-                    pending_updates.push((
-                        *id,
-                        ObservationCursor {
-                            activation_generation: state.activation_generation(),
-                            version: state.version(),
-                        },
-                    ));
-                    #[cfg(ng_measurement)]
-                    snapshot_observation::observe(
-                        &mut retained,
-                        &request_id,
-                        *id,
-                        state,
-                        read_cost,
-                    );
-                }
-
-                if batch.is_empty() {
-                    continue;
-                }
-
-                let batch_sequence = batch.sequence();
-                if connection
-                    .send_batch(batch, policy_gen, &sources, &[])
-                    .await?
-                {
-                    inflight_cursors = Some((batch_sequence, pending_updates));
+                if let Some(sub) = &mut selected {
+                    sub.tick(connection).await?;
                 }
             }
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use chrono::Utc;
-    use ng_gateway_domain::ports::observation::ObservedSampleVisitor;
-    use ng_gateway_models::{sample::PointSample, value::NGValue};
+    use super::{
+        super::{common::Batch, shared_cache::SharedWsBodyCache},
+        *,
+    };
+    use crate::streams::traffic::StreamTraffic;
+    use chrono::{DateTime, Utc};
+    use ng_gateway_contracts::management::{
+        connection::ApplicationState,
+        monitor::{
+            FragmentBoundary, FragmentHeader, MonitorChange, MonitorCounts, MonitorDeviceView,
+            MonitorSample, MonitorScope, TransferKind,
+        },
+    };
+    use ng_gateway_domain::ports::observation::{
+        ObservationSlots, ObservedDeviceState, ObservedSampleVisitor,
+    };
+    use ng_gateway_models::{key::SnapshotScope, sample::PointSample, value::NGValue};
     use ng_gateway_runtime::admission::ByteBudget;
     use serde_json::Value;
-    use std::{error::Error, sync::RwLock};
+    use std::{error::Error, sync::RwLock, time::Duration};
 
     struct FixtureDeviceState {
         device_id: i32,
@@ -542,130 +726,493 @@ mod tests {
             }
         }
 
-        fn visit_scope(&self, scope: SnapshotScope, visit: &mut ObservedSampleVisitor<'_>) {
-            if scope != SnapshotScope::Telemetry {
-                return;
-            }
-            for (key, sample) in &self.telemetry {
-                if visit(key, sample).is_break() {
+        fn visit_from(&self, start: u32, visit: &mut ObservedSampleVisitor<'_>) -> usize {
+            let mut inspected = 0;
+            for (index, (_, sample)) in self.telemetry.iter().enumerate().skip(start as usize) {
+                inspected += 1;
+                if visit(index as u32, SnapshotScope::Telemetry, sample).is_break() {
                     break;
                 }
             }
+            inspected
         }
     }
 
-    /// Assembling a per-connection batch item from `SharedSnapshotBody` / `SharedDeltaBody`
-    /// must match `MonitorResponse::Snapshot` / `MonitorResponse::Delta` JSON identically, and
-    /// encoding must operate on immutable handles detached from subsequent state mutations.
+    fn fixed_fixture(n: i32) -> Result<FixtureDeviceState, Box<dyn Error>> {
+        let dt = "2026-12-27T00:00:00Z".parse::<DateTime<Utc>>()?;
+        Ok(FixtureDeviceState {
+            device_id: 1,
+            channel_id: 1,
+            device_name: Arc::from("D1"),
+            activation_generation: 1,
+            version: 1,
+            last_update: Some(dt),
+            telemetry: (1..=n)
+                .map(|id| {
+                    let key: Arc<str> = Arc::from(format!("p{id}"));
+                    let sample =
+                        PointSample::observed(id, Arc::clone(&key), NGValue::UInt16(1), dt);
+                    (key, sample)
+                })
+                .collect(),
+        })
+    }
+
+    const MIB: usize = 1024 * 1024;
+
+    /// A succession of individually fresh transfers must not turn an
+    /// unresolved subscription into an unlimited lease on frozen views.
+    #[test]
+    fn repeated_gaps_expire_the_selection_even_without_an_active_fragment(
+    ) -> Result<(), Box<dyn Error>> {
+        let start = Instant::now();
+        let mut device = DeviceSubscription {
+            projection: DeviceProjection {
+                device_id: 1,
+                channel_id: 1,
+                activation_generation: 1,
+                matched: 4,
+                selected: 4,
+                slots: ObservationSlots::All,
+            },
+            permission: audience("recovery").permission,
+            applied: None,
+            unapplied_since: Some(start),
+            transfer: None,
+            stopped: false,
+            gap: false,
+        };
+        for turn in 1..30 {
+            let now = start + Duration::from_secs(4 * turn);
+            let source = Arc::new(fixed_fixture(4)?);
+            let retained = Arc::downgrade(&source);
+            device.transfer = Some(Transfer::new(source, None)?);
+            assert!(retained.upgrade().is_some());
+            device.withdraw(now);
+            assert!(
+                retained.upgrade().is_none(),
+                "withdrawn device retained its original"
+            );
+            assert!(device.transfer.is_none());
+            assert!(device.applied.is_none());
+            assert!(!device.expired(now));
+        }
+        let limit = start + Duration::from_secs(120);
+        assert!(!device.expired(limit - Duration::from_nanos(1)));
+        assert!(device.expired(limit));
+        device.transfer = Some(Transfer::new(Arc::new(fixed_fixture(4)?), None)?);
+        assert!(device.expired(limit + Duration::from_secs(4)));
+        Ok(())
+    }
+
+    fn audience(label: &str) -> Audience<'_> {
+        Audience {
+            request_id: label,
+            subscription_id: Uuid::from_u128(1),
+            selection: [4; 32],
+            single_part: false,
+            permission: EffectivePermissionProjection {
+                allowed: true,
+                policy_generation: PolicyGeneration::initial(),
+                cache_projection_key: [5; 32],
+            },
+        }
+    }
+
+    fn batch(budget: &ByteBudget, seq: u64) -> Result<Batch, WebError> {
+        Batch::new(seq, MIB, Arc::new(StreamTraffic::default()), budget)
+    }
+
+    #[tokio::test]
+    async fn total_and_part_limits_do_not_misclassify_individually_encodable_samples(
+    ) -> Result<(), Box<dyn Error>> {
+        let budget = ByteBudget::try_new(32 * MIB)?;
+        let cache = Arc::new(SharedWsBodyCache::new(&budget, 12 * MIB)?);
+        for (count, size, expected) in [(4097, 0, 4095), (97, MIB - 2048, 96)] {
+            let mut state = fixed_fixture(count)?;
+            state.device_id = count;
+            let text: Arc<str> = "a".repeat(size).into();
+            if size > 0 {
+                for (_, sample) in &mut state.telemetry {
+                    *sample = PointSample::observed(
+                        sample.point_id,
+                        Arc::clone(&sample.point_key),
+                        NGValue::String(Arc::clone(&text)),
+                        state.last_update.ok_or("missing time")?,
+                    );
+                }
+            }
+            let mut transfer = Transfer::new(Arc::new(state), None)?;
+            for i in 0..=expected {
+                let mut batch = batch(&budget, i + 1)?;
+                let attempt = transfer
+                    .append(&mut batch, &cache, audience("caps"), 1)
+                    .await;
+                if i == expected {
+                    assert!(matches!(
+                        attempt,
+                        Err(TransferError::Device(MonitorFailure::TransferLimit))
+                    ));
+                    assert!(batch.is_empty());
+                    break;
+                }
+                let advance = attempt?.ok_or("unexpected deferral")?;
+                let frame = batch.finish()?;
+                assert!(frame.bytes.len() > size && frame.bytes.len() <= MIB);
+                assert_eq!(frame.receipts[0].state, ApplicationState::Staged);
+                assert!(transfer.acknowledge(advance).is_none());
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn short_transfer_slot_and_item_failure_leave_the_batch_usable(
+    ) -> Result<(), Box<dyn Error>> {
+        let budget = ByteBudget::try_new(16 * MIB)?;
+        let cache = Arc::new(SharedWsBodyCache::new(&budget, 8 * MIB)?);
+        let mut batch = batch(&budget, 1)?;
+        let mut only_short = audience("mixed");
+        only_short.single_part = true;
+        let long = Transfer::new(Arc::new(fixed_fixture(4000)?), None)?;
+        assert!(long
+            .append(&mut batch, &cache, only_short, 4096)
+            .await?
+            .is_none());
+        let mut huge = fixed_fixture(1)?;
+        huge.device_id = 2;
+        huge.telemetry[0].1 = PointSample::observed(
+            1,
+            "wide".into(),
+            NGValue::String("x".repeat(MIB).into()),
+            huge.last_update.ok_or("date")?,
+        );
+        let huge = Transfer::new(Arc::new(huge), None)?;
+        assert!(matches!(
+            huge.append(&mut batch, &cache, audience("mixed"), 4096)
+                .await,
+            Err(TransferError::Device(MonitorFailure::ItemTooLarge))
+        ));
+        let mut small = fixed_fixture(1)?;
+        small.device_id = 5;
+        let mut small = Transfer::new(Arc::new(small), None)?;
+        let advance = small
+            .append(&mut batch, &cache, audience("mixed"), 4096)
+            .await?
+            .ok_or("starved")?;
+        let encoded = batch.finish()?;
+        let wire: Value = serde_json::from_slice(&encoded.bytes)?;
+        assert_eq!(encoded.receipts.len(), 1);
+        assert_eq!(wire["messages"][0]["header"]["meta"]["id"], 5);
+        assert_eq!(wire["messages"][0]["boundary"], "last");
+        assert_eq!(small.acknowledge(advance).ok_or("cursor")?.version, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stream_batches_obey_both_configured_and_client_limits() -> Result<(), Box<dyn Error>> {
+        let budget = ByteBudget::try_new(32 * MIB)?;
+        let cache = Arc::new(SharedWsBodyCache::new(&budget, 16 * MIB)?);
+        let transfer = Transfer::new(Arc::new(fixed_fixture(4000)?), None)?;
+        for configured in [65536, MIB, 2 * MIB] {
+            let mut batch = Batch::new(1, configured, Arc::new(StreamTraffic::default()), &budget)?;
+            transfer
+                .append(&mut batch, &cache, audience("limit"), 4096)
+                .await?
+                .ok_or("first fragment was deferred")?;
+            let size = batch.finish()?.bytes.len();
+            let expected = configured.min(1_048_576);
+            assert!(size <= expected && size > expected - 1024);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn full_device_and_sparse_delta_resume_exactly_once_under_the_default_limit(
+    ) -> Result<(), Box<dyn Error>> {
+        let budget = ByteBudget::try_new(32 * MIB)?;
+        let cache = Arc::new(SharedWsBodyCache::new(&budget, 16 * MIB)?);
+        let baseline = budget.used_bytes();
+        let guard = cache.register_subscriber();
+        for (n, delta) in [0, 1000, 1822, 1823, 2000, 2500, 5000, 10_000, 100_000]
+            .into_iter()
+            .map(|n| (n, false))
+            .chain([(5000, true)])
+        {
+            let mut fixture = fixed_fixture(n)?;
+            fixture.device_id = n + 1;
+            fixture.version = if delta { 106 } else { 100 };
+            let mut transfer = Transfer::new(Arc::new(fixture), delta.then_some(100))?;
+            let mut offset = 0;
+            let mut frames = 0;
+            let mut peak = 0;
+            let mut token = None;
+            loop {
+                let mut batch = batch(&budget, frames + 1)?;
+                let advance = transfer
+                    .append(
+                        &mut batch,
+                        &cache,
+                        audience("00000000-0000-4000-8000-000000000001"),
+                        4096,
+                    )
+                    .await?
+                    .ok_or("did not progress")?;
+                let encoded = batch.finish()?;
+                assert!(encoded.bytes.len() <= MIB);
+                peak = peak.max(encoded.bytes.len());
+                let view: Value = serde_json::from_slice(&encoded.bytes)?;
+                let message = &view["messages"][0];
+                let head = &message["header"];
+                assert_eq!(head["offset"], offset);
+                assert_eq!(head["part"], frames);
+                assert_eq!(head["totals"]["telemetry"], n);
+                assert_eq!(head["version"], if delta { "106" } else { "100" });
+                if delta {
+                    assert_eq!(head["transfer"]["base_version"], "100");
+                }
+                let receipt = encoded.receipts[0];
+                assert_eq!(head["transfer_id"], receipt.transfer_id.to_string());
+                assert_eq!(
+                    *token.get_or_insert(receipt.transfer_id),
+                    receipt.transfer_id
+                );
+                assert_eq!(u64::from(receipt.part), frames);
+                for change in message["changes"].as_array().ok_or("missing changes")? {
+                    assert_eq!(change["slot"], offset);
+                    offset += 1;
+                    assert_eq!(change["sample"]["point_id"], offset);
+                    assert_eq!(change["sample"]["point_key"], format!("p{offset}"));
+                    assert_eq!(change["sample"]["value"], 1);
+                }
+                frames += 1;
+                assert!(frames <= 128);
+                let cursor = transfer.acknowledge(advance);
+                if offset == n {
+                    assert_eq!(message["boundary"], "last");
+                    assert_eq!(receipt.state, ApplicationState::Applied);
+                    assert_eq!(
+                        cursor.ok_or("no applied cursor")?.version,
+                        if delta { 106 } else { 100 }
+                    );
+                    break;
+                }
+                assert_eq!(message["boundary"], "more");
+                assert_eq!(receipt.state, ApplicationState::Staged);
+                assert!(cursor.is_none());
+            }
+            if n >= 1822 {
+                assert!(peak >= MIB - 1024, "missed fill opportunity at {n}: {peak}");
+            }
+        }
+        drop(guard);
+        assert_eq!(budget.used_bytes(), baseline);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn envelope_includes_utf8_escapes_binary_and_private_identity_at_byte_boundaries(
+    ) -> Result<(), Box<dyn Error>> {
+        let budget = ByteBudget::try_new(32 * MIB)?;
+        let cache = Arc::new(SharedWsBodyCache::new(&budget, 16 * MIB)?);
+        let baseline = budget.used_bytes();
+        let label = "温度\u{0}\"\\";
+        let text = |size: usize| -> Result<Transfer, Box<dyn Error>> {
+            let mut state = fixed_fixture(1)?;
+            state.device_name = Arc::from("设备\"\\\n");
+            state.telemetry[0].1 = PointSample::observed(
+                1,
+                "a中".into(),
+                NGValue::String("x".repeat(size).into()),
+                state.last_update.ok_or("date")?,
+            );
+            Ok(Transfer::new(Arc::new(state), None)?)
+        };
+        let mut empty = batch(&budget, 1)?;
+        text(0)?
+            .append(&mut empty, &cache, audience(label), 4096)
+            .await?
+            .ok_or("empty")?;
+        let exact = MIB - empty.finish()?.bytes.len();
+        for size in [exact - 1, exact, exact + 1] {
+            let mut batch = batch(&budget, 1)?;
+            let result = text(size)?
+                .append(&mut batch, &cache, audience(label), 4096)
+                .await;
+            if size > exact {
+                assert!(matches!(
+                    result,
+                    Err(TransferError::Device(MonitorFailure::ItemTooLarge))
+                ));
+            } else {
+                result?.ok_or("missing text")?;
+                let bytes = batch.finish()?.bytes;
+                assert_eq!(bytes.len(), MIB - exact + size);
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&bytes)?["messages"][0]["header"]["request_id"],
+                    label
+                );
+            }
+        }
+        let mut device = fixed_fixture(1)?;
+        device.telemetry[0].1 = PointSample::observed(
+            1,
+            "b".into(),
+            NGValue::Binary(vec![0, 0xab, 0xff].into()),
+            device.last_update.ok_or("date")?,
+        );
+        let mut next = batch(&budget, 2)?;
+        Transfer::new(Arc::new(device), None)?
+            .append(&mut next, &cache, audience(label), 4096)
+            .await?
+            .ok_or("missing binary")?;
+        let encoded = next.finish()?;
+        let wire = serde_json::from_slice::<Value>(&encoded.bytes)?;
+        assert_eq!(
+            wire["messages"][0]["changes"][0]["sample"]["value"],
+            "00abff"
+        );
+        drop(encoded);
+        assert_eq!(budget.used_bytes(), baseline);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn two_devices_split_and_retry_an_unfitting_record_without_advancing(
+    ) -> Result<(), Box<dyn Error>> {
+        let budget = ByteBudget::try_new(32 * MIB)?;
+        let cache = Arc::new(SharedWsBodyCache::new(&budget, 16 * MIB)?);
+        let baseline = budget.used_bytes();
+        let guard = cache.register_subscriber();
+        let mut first = Transfer::new(Arc::new(fixed_fixture(1000)?), None)?;
+        let mut second = fixed_fixture(1000)?;
+        second.device_id = 2;
+        let mut second = Transfer::new(Arc::new(second), None)?;
+        let mut third = fixed_fixture(1)?;
+        third.device_id = 3;
+        third.telemetry[0].1 = PointSample::observed(
+            1,
+            "huge".into(),
+            NGValue::String("a".repeat(512 * 1024).into()),
+            third.last_update.ok_or("time")?,
+        );
+        let mut third = Transfer::new(Arc::new(third), None)?;
+        let mut mixed = batch(&budget, 1)?;
+        let a = first
+            .append(&mut mixed, &cache, audience("A"), 4096)
+            .await?
+            .ok_or("first")?;
+        assert!(third
+            .append(&mut mixed, &cache, audience("A"), 4096)
+            .await?
+            .is_none());
+        let b = second
+            .append(&mut mixed, &cache, audience("A"), 4096)
+            .await?
+            .ok_or("second")?;
+        let encoded = mixed.finish()?;
+        assert_eq!(encoded.receipts.len(), 2);
+        let value = serde_json::from_slice::<Value>(&encoded.bytes)?;
+        let staged = value["messages"][1]["changes"]
+            .as_array()
+            .ok_or("no changes")?
+            .len();
+        assert!((1..1000).contains(&staged));
+        assert!(first.acknowledge(a).is_some());
+        assert!(second.acknowledge(b).is_none());
+        drop(encoded);
+        let mut another = batch(&budget, 2)?;
+        let c = third
+            .append(&mut another, &cache, audience("A"), 4096)
+            .await?
+            .ok_or("retry")?;
+        let d = second
+            .append(&mut another, &cache, audience("A"), 4096)
+            .await?
+            .ok_or("resume")?;
+        let wire: Value = serde_json::from_slice(&another.finish()?.bytes)?;
+        assert_eq!(wire["messages"][0]["header"]["offset"], 0);
+        assert_eq!(wire["messages"][1]["header"]["offset"], staged);
+        assert!(third.acknowledge(c).is_some());
+        assert!(second.acknowledge(d).is_some());
+        drop(guard);
+        assert_eq!(budget.used_bytes(), baseline);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn shared_monitor_body_matches_contract_and_encodes_detached_immutable_state(
     ) -> Result<(), Box<dyn Error>> {
+        let budget = ByteBudget::try_new(4 * MIB)?;
+        let cache = Arc::new(SharedWsBodyCache::new(&budget, MIB)?);
+        let baseline = budget.used_bytes();
         let now = DateTime::from_timestamp_millis(1_700_000_000_000).ok_or("ts")?;
-        let live_value = RwLock::new(17u16);
+        let live = RwLock::new(17u16);
         let sample = PointSample::observed(
             5,
-            Arc::from("sample-key"),
-            NGValue::UInt16(*live_value.read().map_err(|_| "poison")?),
+            "sample-key".into(),
+            NGValue::UInt16(*live.read().map_err(|_| "poison")?),
             now,
         );
-        let state = Arc::new(FixtureDeviceState {
+        let state: Arc<dyn ObservedDeviceState> = Arc::new(FixtureDeviceState {
             device_id: 7,
             channel_id: 3,
-            device_name: Arc::from("meter"),
+            device_name: "meter".into(),
             activation_generation: 2,
             version: 12,
             last_update: Some(now),
-            telemetry: vec![(Arc::from("wire-key"), sample.clone())],
+            telemetry: vec![("sample-key".into(), sample.clone())],
         });
-        // Mutating live state after obtaining the immutable observation must not affect encoding.
-        *live_value.write().map_err(|_| "poison")? = 23;
-
-        let mut raw = Vec::new();
-        encode_shared_body(&mut raw, state.as_ref(), None)?;
-        let snapshot_shared = String::from_utf8(raw)?;
-        let assembled_snapshot = format!(
-            "{{\"type\":\"snapshot\",\"request_id\":\"req-1\",{}",
-            snapshot_shared.strip_prefix('{').ok_or("missing brace")?
-        );
-        let expected_snapshot = serde_json::to_value(MonitorResponse::Snapshot {
-            request_id: "req-1",
-            activation_generation: DecimalU64(2),
-            version: DecimalU64(12),
-            meta: MonitorDeviceView {
-                id: 7,
-                channel_id: 3,
-                device_name: "meter",
-            },
-            telemetry: BTreeMap::from([("wire-key", MonitorSample::try_from(&sample)?)]),
-            attributes: MonitorAttributes {
-                client: BTreeMap::new(),
-                shared: BTreeMap::new(),
-                server: BTreeMap::new(),
-            },
-            last_update: Some(now),
-        })?;
-        assert_eq!(
-            serde_json::from_str::<Value>(&assembled_snapshot)?,
-            expected_snapshot
-        );
-
-        let mut raw = Vec::new();
-        encode_shared_body(&mut raw, state.as_ref(), Some(10))?;
-        let delta_shared = String::from_utf8(raw)?;
-        let assembled_delta = format!(
-            "{{\"type\":\"delta\",\"request_id\":\"req-2\",{}",
-            delta_shared.strip_prefix('{').ok_or("missing brace")?
-        );
-        let expected_delta = serde_json::to_value(MonitorResponse::Delta {
-            request_id: "req-2",
-            activation_generation: DecimalU64(2),
-            base_version: DecimalU64(10),
-            version: DecimalU64(12),
-            meta: MonitorDeviceView {
-                id: 7,
-                channel_id: 3,
-                device_name: "meter",
-            },
-            telemetry_upserts: BTreeMap::from([("wire-key", MonitorSample::try_from(&sample)?)]),
-            attributes_upserts: MonitorAttributes {
-                client: BTreeMap::new(),
-                shared: BTreeMap::new(),
-                server: BTreeMap::new(),
-            },
-            removed_telemetry: &[],
-            removed_attributes: MonitorRemovedAttributes {
-                client: &[],
-                shared: &[],
-                server: &[],
-            },
-            last_update: Some(now),
-        })?;
-        assert_eq!(
-            serde_json::from_str::<Value>(&assembled_delta)?,
-            expected_delta
-        );
-
-        // Verify zero-subscriber cache does not retain bytes after encoding.
-        let budget = ByteBudget::try_new(1024 * 1024)?;
-        let cache = Arc::new(SharedWsBodyCache::new(&budget, 128 * 1024)?);
-        let baseline = budget.used_bytes();
-        let key = SharedWsBodyKey {
-            cache_projection_key: [9u8; 32],
-            policy_generation: 4_i64.try_into()?,
-            activation_generation: 2,
-            device_id: 7,
-            base_version: Some(10),
-            version: 12,
-            format_version: MONITOR_FORMAT_VERSION,
-        };
-        let encoded = cache
-            .get_or_encode(key, 1024 * 1024, |out| {
-                encode_shared_body(out, state.as_ref(), Some(10))
-            })
-            .await?;
-        assert_eq!(encoded.as_str(), delta_shared);
-        drop(encoded);
-        assert_eq!(budget.used_bytes(), baseline);
+        *live.write().map_err(|_| "poison")? = 23;
+        for base in [None, Some(10)] {
+            let transfer = Transfer::new(Arc::clone(&state), base)?;
+            let mut batch = batch(&budget, 1)?;
+            let _advance = transfer
+                .append(&mut batch, &cache, audience("req-1"), 4096)
+                .await?
+                .ok_or("incomplete")?;
+            let frame = batch.finish()?;
+            let contract = MonitorResponse::Fragment {
+                header: FragmentHeader {
+                    request_id: "req-1",
+                    subscription_id: Uuid::from_u128(1),
+                    transfer_id: frame.receipts[0].transfer_id,
+                    part: 0,
+                    offset: 0,
+                    activation_generation: DecimalU64(2),
+                    version: DecimalU64(12),
+                    meta: MonitorDeviceView {
+                        id: 7,
+                        channel_id: 3,
+                        device_name: "meter",
+                    },
+                    totals: MonitorCounts {
+                        telemetry: 1,
+                        ..Default::default()
+                    },
+                    last_update: Some(now),
+                    transfer: base.map_or(TransferKind::Snapshot, |base_version| {
+                        TransferKind::Delta {
+                            base_version: DecimalU64(base_version),
+                        }
+                    }),
+                },
+                changes: &[MonitorChange::Upsert {
+                    slot: 0,
+                    scope: MonitorScope::Telemetry,
+                    sample: &MonitorSample::try_from(&sample)?,
+                }],
+                boundary: FragmentBoundary::Last,
+            };
+            let expected = format!(
+                "{{\"type\":\"batch\",\"sequence\":\"1\",\"messages\":[{}]}}",
+                serde_json::to_string(&contract)?
+            );
+            assert_eq!(frame.bytes, expected.as_bytes());
+            drop(frame);
+            assert_eq!(cache.stats().entries, 0);
+            assert_eq!(budget.used_bytes(), baseline);
+        }
         Ok(())
     }
 }

@@ -1,9 +1,8 @@
 //! Association-owned IED declarations with immutable supporting-source references.
 
-use super::{
-    configuration::ConfigurationRevision, engineering_publication::EngineeringPublicationRecord,
-};
-use crate::error::{engineering::EngineeringError, NGResult};
+use super::engineering_publication::EngineeringPublicationRecord;
+use crate::error::{engineering::EngineeringError, NGError, NGResult};
+use ng_gateway_models::identity::ConfigurationRevision;
 use ng_gateway_sdk::engineering::declarations::IedContract;
 use serde::{Deserialize, Serialize};
 
@@ -33,7 +32,8 @@ impl CapturedDeclarations {
             if publication.channel_id != channel_id
                 || publication
                     .desired_revision
-                    .parse::<ConfigurationRevision>()?
+                    .parse::<ConfigurationRevision>()
+                    .map_err(|reason| NGError::ConfigurationError(reason.into()))?
                     != revision
             {
                 return Err(EngineeringError::Integrity(
@@ -42,7 +42,11 @@ impl CapturedDeclarations {
                 .into());
             }
             if let Some(base) = &publication.base_revision {
-                if i64::from(base.parse::<ConfigurationRevision>()?) >= i64::from(revision) {
+                if i64::from(
+                    base.parse::<ConfigurationRevision>()
+                        .map_err(|reason| NGError::ConfigurationError(reason.into()))?,
+                ) >= i64::from(revision)
+                {
                     return Err(EngineeringError::Integrity(
                         "captured publication base revision is not older",
                     )
@@ -70,7 +74,8 @@ fn text(value: &str, maximum: usize) -> NGResult<()> {
 mod tests {
     use super::{CapturedContract, CapturedDeclarations};
     use crate::domain::{
-        engineering::AssetSource, engineering_publication::EngineeringPublicationRecord,
+        commissioning::publication, engineering::AssetSource,
+        engineering_publication::EngineeringPublicationRecord,
     };
     use chrono::Utc;
     use ng_gateway_sdk::engineering::{
@@ -119,9 +124,7 @@ mod tests {
                     desired_revision: "3".into(),
                     base_revision: Some("2".into()),
                     source_digest: AssetDigest::from([2; 32]),
-                    preview_digest: crate::domain::commissioning::publication::ReviewDigest(
-                        [3; 32],
-                    ),
+                    preview_digest: publication::ReviewDigest([3; 32]),
                     published_by: "user:1".into(),
                     created_at: Utc::now(),
                 },

@@ -11,7 +11,10 @@ use actix_web::{
     HttpRequest,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use ng_gateway_contracts::management::identity::{AuthTicketEndpoint, AuthTicketView};
+use ng_gateway_contracts::management::{
+    connection,
+    identity::{AuthTicketEndpoint, AuthTicketView},
+};
 use ng_gateway_domain::{
     authentication::{
         AuthenticatedPrincipal, AuthenticatedSessionLease, AuthenticationAuthority, Permission,
@@ -43,7 +46,6 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-pub(crate) const SUBPROTOCOL: &str = "ng-gateway-boot";
 const TICKET_PREFIX: &str = "ng-ticket.";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -323,7 +325,7 @@ impl Streams {
         );
         record_peak(&self.measured.ticket_peak, tickets.len());
         Ok(AuthTicketView {
-            protocol: SUBPROTOCOL.into(),
+            protocol: connection::STREAM_PROTOCOL.into(),
             ticket_protocol: format!("{TICKET_PREFIX}{token}"),
             expires_in_ms: ttl,
         })
@@ -353,7 +355,7 @@ impl Streams {
             return Err(WebError::Unauthorized);
         }
         let parts = protocols.split(',').map(str::trim).collect::<Vec<_>>();
-        if parts.len() != 2 || !parts.contains(&SUBPROTOCOL) {
+        if parts.len() != 2 || !parts.contains(&connection::STREAM_PROTOCOL) {
             return Err(WebError::Unauthorized);
         }
         let token = parts
@@ -448,6 +450,33 @@ impl Streams {
             }
         }
         jobs.spawn_local(task);
+        Ok(())
+    }
+
+    /// Called after both the upgraded streams and the HTTP listener have
+    /// joined. A still-owned lease cannot be recovered by clearing a counter.
+    pub(crate) fn confirm_retirement(&self) -> NGResult<()> {
+        let tickets = self
+            .tickets
+            .lock()
+            .map_err(|_| NGError::ShutdownError("ticket registry is unavailable".into()))?
+            .len();
+        let available = self.capacity.available_permits();
+        let pending = self
+            .sample_websocket_traffic()
+            .active_acknowledgements
+            .used
+            .0;
+        if !self.capacity.is_closed()
+            || available != self.limits.max_ws_connections
+            || tickets != 0
+            || pending != 0
+        {
+            return Err(NGError::ShutdownError(format!(
+                "WebSocket shutdown incomplete: {tickets} tickets, {available}/{} connection permits returned, {pending} pending acknowledgements",
+                self.limits.max_ws_connections
+            )));
+        }
         Ok(())
     }
 

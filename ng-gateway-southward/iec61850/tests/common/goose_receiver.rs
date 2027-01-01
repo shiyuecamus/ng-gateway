@@ -1,8 +1,9 @@
 //! Recording fixtures shared by independent native capture tests.
 use anyhow::Result as AnyhowResult;
 use ng_gateway_models::{
+    generation::{ConfigEpoch, SessionEpoch},
     sample::{Freshness, PointSample},
-    value::data_type::DataType,
+    value::{data_type::DataType, range::NumericBound},
 };
 use ng_gateway_sdk::{
     ingress::{
@@ -76,10 +77,10 @@ impl RuntimePoint for Point {
     fn unit(&self) -> Option<&str> {
         None
     }
-    fn min_value(&self) -> Option<f64> {
+    fn min_value(&self) -> Option<NumericBound> {
         None
     }
-    fn max_value(&self) -> Option<f64> {
+    fn max_value(&self) -> Option<NumericBound> {
         None
     }
     fn transform(&self) -> &Transform {
@@ -110,8 +111,8 @@ impl SampleIngress for Host {
         }
         if generation
             != (IngressGeneration {
-                config_epoch: 1,
-                session_epoch: 1,
+                config_epoch: ConfigEpoch::initial(),
+                session_epoch: SessionEpoch::initial(),
             })
         {
             return Err(IngressError::ObsoleteGeneration);
@@ -130,8 +131,8 @@ impl SampleIngress for Host {
             return Err(IngressError::Inactive);
         }
         Ok(IngressGeneration {
-            config_epoch: 1,
-            session_epoch: 1,
+            config_epoch: ConfigEpoch::initial(),
+            session_epoch: SessionEpoch::initial(),
         })
     }
     fn accept(

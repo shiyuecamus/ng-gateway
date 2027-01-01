@@ -1,48 +1,138 @@
 //! Closed native snapshot producers and their actual receiving/handoff owners.
-use super::{ActionSnapshot, ClientIntent, ControlJsonBytes, MethodSnapshot, PointSnapshot};
 use ng_gateway_domain::{
+    domain::control::target::{MethodArgument, MethodValue, Scalar},
     error::{NGError, NGResult},
-    json_bound::map_bound,
-    json_copy::{self, CopyError, Source},
 };
-use ng_gateway_models::value::NGValue;
+use ng_gateway_error::control::WritePointErrorKind;
+use ng_gateway_models::{
+    control::method::{MethodBinding, MethodInput},
+    value::{data_type::DataType, NGValue},
+};
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::{BackingOwner, Shared},
 };
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
+    ffi::wire,
     ingress::scalar::JsonScalar,
     southward::validation::ActionInputStorage,
 };
-use serde::{Serialize, Serializer};
-use serde_json::Value;
+use serde_json::{
+    value::{self, RawValue},
+    Value,
+};
 use std::{
+    alloc::Layout,
     fmt::Arguments,
     io::{ErrorKind as StdErrorKind, Result as StdResult},
-    ops::Deref,
+    sync::Arc,
 };
 
-/// Only the closed native serializers may enter the funded byte writer.
-pub(super) enum ControlJson<'a> {
-    /// Existing authenticated client intent, with its original field order.
-    Client(&'a ClientIntent<'a>),
-    /// Original point logical/wire evidence.
-    Point(&'a PointSnapshot<'a>),
-    /// Original ordered action parameter evidence.
-    Action(&'a ActionSnapshot<'a>),
-    /// The approved signature and ordered typed Method inputs.
-    Method(&'a MethodSnapshot<'a>),
-}
-impl Serialize for ControlJson<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::Client(value) => value.serialize(serializer),
-            Self::Point(value) => value.serialize(serializer),
-            Self::Action(value) => value.serialize(serializer),
-            Self::Method(value) => value.serialize(serializer),
+/// Order by the immutable native signature. Unknown names, missing required
+/// fields and omissions before a supplied optional field are configuration errors.
+pub(super) fn method_arguments(
+    binding: &MethodBinding,
+    params: Option<&Value>,
+    limit: usize,
+    receiving: &DataLease,
+) -> NGResult<(Vec<MethodInput>, Vec<MethodArgument>)> {
+    let fields = match params {
+        None => None,
+        Some(Value::Object(values)) => Some(values),
+        _ => {
+            return Err(NGError::ConfigurationError(
+                "Method arguments must be a named object".into(),
+            ))
         }
+    };
+    let supplied = fields.map_or(0, |map| map.len());
+    let declared = &binding.signature.inputs;
+    if supplied > declared.len() || declared[supplied..].iter().any(|arg| !arg.optional) {
+        return Err(NGError::ConfigurationError(
+            "Method requires the declared arguments and permits only trailing omissions".into(),
+        ));
     }
+    let bytes = Layout::array::<(MethodInput, MethodArgument)>(supplied)
+        .map_err(|_| NGError::DataAdmission)?
+        .size();
+    receiving.grow(bytes)?;
+    let mut arguments = Vec::new();
+    arguments
+        .try_reserve_exact(supplied)
+        .map_err(|_| NGError::DataAdmission)?;
+    let mut evidence = Vec::new();
+    evidence
+        .try_reserve_exact(supplied)
+        .map_err(|_| NGError::DataAdmission)?;
+    let mut available = limit;
+    for (position, arg) in declared[..supplied].iter().enumerate() {
+        let value = fields
+            .and_then(|values| values.get(&arg.name))
+            .ok_or_else(|| {
+                NGError::ConfigurationError(format!("missing ordered method argument {}", arg.name))
+            })?;
+        let length = wire::encoded_len(available, value).map_err(|_| NGError::DataAdmission)?;
+        available = available
+            .checked_sub(length)
+            .ok_or(NGError::DataAdmission)?;
+        let mut work = receiving
+            .budget()
+            .reserve(length.saturating_mul(4).saturating_add(128))
+            .ok_or(NGError::DataAdmission)?;
+        let token: Arc<RawValue> = value::to_raw_value(value)?.into();
+        // The protocol owns DateTime (100 ns RFC 3339), null strings and
+        // byte strings, records and arrays. A rejected scalar cannot switch
+        // representation and bypass validation via a protocol token.
+        let protocol_shape = match arg.value_rank {
+            -1 => false,
+            -2 | -3 => value.is_array() || (arg.value_rank == -2 && value.is_object()),
+            _ => true,
+        };
+        let (snapshot, retained) = match arg.data_type {
+            None | Some(DataType::Timestamp) => (MethodValue::Protocol(Arc::clone(&token)), 0),
+            Some(DataType::String | DataType::Binary) if value.is_null() => {
+                (MethodValue::Protocol(Arc::clone(&token)), 0)
+            }
+            Some(_) if protocol_shape => (MethodValue::Protocol(Arc::clone(&token)), 0),
+            Some(kind) => {
+                let logical = NGValue::try_from_json_scalar(kind, value).ok_or_else(|| {
+                    NGError::ConfigurationError(format!(
+                        "invalid Method argument {} for {kind:?}",
+                        arg.name
+                    ))
+                })?;
+                let bytes = logical
+                    .retained_heap_bytes()
+                    .ok_or(NGError::DataAdmission)?;
+                (MethodValue::Scalar(Scalar::try_from(logical)?), bytes)
+            }
+        };
+        if !work.shrink_to(
+            length
+                .saturating_add(2 * size_of::<usize>())
+                .saturating_add(retained),
+        ) {
+            return Err(NGError::DataAdmission);
+        }
+        receiving.merge(&mut work)?;
+        receiving.grow(
+            arg.name
+                .len()
+                .checked_mul(2)
+                .ok_or(NGError::DataAdmission)?,
+        )?;
+        evidence.push(MethodArgument {
+            position: position.try_into()?,
+            key: arg.name.clone(),
+            value: snapshot,
+        });
+        arguments.push(MethodInput {
+            key: arg.name.clone(),
+            value: token,
+        });
+    }
+    Ok((arguments, evidence))
 }
 
 /// Resolve input directly under the host receipt that will retain device work.
@@ -104,13 +194,17 @@ pub(super) enum PointLogical<'a> {
 }
 impl PointLogical<'_> {
     /// Admit the real decoded point before retaining its wire alias.
-    pub(super) fn receive(
-        decoder: JsonScalar<'_>,
-        original: &ByteBudget,
-    ) -> StdResult<Option<Self>> {
+    pub(super) fn receive(decoder: JsonScalar<'_>, original: &ByteBudget) -> NGResult<Self> {
         let mut backing = ByteLease::new(original.clone());
-        let value = receive_scalar(decoder, original, &mut backing)?;
-        Ok(value.map(|value| Self::Received(BackingOwner::new(value, backing))))
+        // Only a completed scalar projection can prove a permanent type refusal.
+        // A failed allocation must leave a reliable delivery unacknowledged.
+        let value = receive_scalar(decoder, original, &mut backing)
+            .map_err(|_| NGError::DataAdmission)?
+            .ok_or(NGError::PointWriteRejected {
+                kind: WritePointErrorKind::TypeMismatch,
+                reason: "Value cannot be represented by the point type",
+            })?;
+        Ok(Self::Received(BackingOwner::new(value, backing)))
     }
 
     /// Borrow the original exact value without another data conversion or copy.
@@ -151,125 +245,5 @@ impl PointBacking {
                 Ok(())
             }
         }
-    }
-}
-
-/// One mutable, fully received target snapshot; metadata edits preserve the large native graph.
-pub(super) struct TargetSnapshot {
-    /// Actual JSON always retires before both of its original-domain reservations.
-    value: Value,
-    /// Native parsed payload and newly constructed metadata backing.
-    backing: ByteLease,
-    /// Bounded capacity for edits to the fixed point/action root object, not private byte precision.
-    root_capacity: ByteLease,
-}
-impl Deref for TargetSnapshot {
-    type Target = Value;
-    fn deref(&self) -> &Self::Target {
-        &self.value
-    }
-}
-impl TargetSnapshot {
-    /// Preserve original to_writer/from_slice behavior under the actual byte and parser owners.
-    pub(super) fn receive(
-        source: ControlJson<'_>,
-        maximum: u64,
-        receiving: &Shared<DataLease>,
-    ) -> NGResult<Self> {
-        if matches!(source, ControlJson::Client(_)) {
-            return Err(NGError::DataAdmission);
-        }
-        let mut backing = ByteLease::new(receiving.budget().clone());
-        let bytes = ControlJsonBytes::new(receiving.budget(), usize::try_from(maximum)?)?;
-        let value = bytes.decode(source, receiving, &mut backing)?;
-        Ok(Self {
-            value,
-            backing,
-            root_capacity: ByteLease::new(receiving.budget().clone()),
-        })
-    }
-
-    /// Add exactly the five original metadata fields without cloning the existing snapshot graph.
-    pub(super) fn enrich(
-        mut self,
-        source: Source<'_>,
-        receiving: &Shared<DataLease>,
-    ) -> NGResult<Self> {
-        if !self.backing.is_admitted_by(receiving.budget())
-            || !matches!(source, Source::ResolutionMetadata { .. })
-        {
-            return Err(NGError::DataAdmission);
-        }
-        let original = self.value.as_object().ok_or(NGError::DataAdmission)?;
-        // Point has nine root fields and action has five; no arbitrary object edit is admitted.
-        if original.len() > 9 {
-            return Err(NGError::DataAdmission);
-        }
-        let bound = map_bound(
-            original
-                .len()
-                .checked_add(5)
-                .ok_or(NGError::DataAdmission)?,
-        )
-        .map_err(|_| NGError::DataAdmission)?;
-        if !self.root_capacity.grow(bound.peak) {
-            return Err(NGError::DataAdmission);
-        }
-        let metadata =
-            json_copy::to_value_into(receiving, source, &mut self.backing).map_err(|error| {
-                match error {
-                    CopyError::Capacity => NGError::DataAdmission,
-                    CopyError::Json(error) => NGError::Json(error),
-                }
-            })?;
-        let Value::Object(metadata) = metadata else {
-            return Err(NGError::DataAdmission);
-        };
-        if metadata.len() != 5 {
-            return Err(NGError::DataAdmission);
-        }
-        let target = self.value.as_object_mut().ok_or(NGError::DataAdmission)?;
-        for (key, value) in metadata {
-            // Only deviceName can replace a native point field. The BTreeMap retains its old key.
-            let duplicate_key = if target.contains_key(&key) {
-                key.capacity()
-            } else {
-                0
-            };
-            let replaced = target.insert(key, value);
-            let replaced_bytes = match &replaced {
-                Some(Value::String(text)) => text.capacity(),
-                _ => 0,
-            };
-            drop(replaced);
-            let retired = duplicate_key
-                .checked_add(replaced_bytes)
-                .ok_or(NGError::DataAdmission)?;
-            let live = self
-                .backing
-                .bytes()
-                .checked_sub(retired)
-                .ok_or(NGError::DataAdmission)?;
-            if !self.backing.shrink_to(live) {
-                return Err(NGError::DataAdmission);
-            }
-        }
-        Ok(self)
-    }
-
-    /// Move the actual graph and bounded root capacity into ControlLaunch's original token once.
-    pub(super) fn transfer(self, receiving: &DataLease) -> NGResult<Value> {
-        let Self {
-            value,
-            mut backing,
-            mut root_capacity,
-        } = self;
-        if !backing.merge(&mut root_capacity) {
-            drop(value);
-            return Err(NGError::DataAdmission);
-        }
-        BackingOwner::new(value, backing)
-            .transfer(receiving)
-            .map_err(|_| NGError::DataAdmission)
     }
 }

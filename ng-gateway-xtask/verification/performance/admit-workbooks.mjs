@@ -28,7 +28,8 @@ if (request === '--check-thermal') {
 const output = resolve(outputArg);
 const plan = JSON.parse(await readFile(request, 'utf8'));
 const roles = new Set(['baseline', 'candidate']);
-if (plan.gateway_contract !== (plan.role === 'candidate' ? 'installed-v3' : undefined)) {
+if (Object.hasOwn(plan, 'validator') ||
+    plan.gateway_contract !== (plan.role === 'candidate' ? 'installed-v4' : undefined)) {
   throw new Error('Gateway actor and installation contract do not match');
 }
 const contractRole = plan.role;
@@ -111,7 +112,7 @@ async function checksum(file) {
   return hash.digest('hex');
 }
 
-const evidence = [plan.host, plan.image, plan.peer, plan.validator, ...plan.channels];
+const evidence = [plan.host, plan.image, plan.peer, ...plan.channels];
 if (mapping) evidence.push(mapping.image);
 if (sinks) evidence.push(sinks.image);
 async function checkArtifacts() {
@@ -608,9 +609,7 @@ const monitorPolicy = monitor ? 'max_ws_tickets_per_session = 128\nmax_ws_connec
 const config = `[general]
 runtime_dir = ${JSON.stringify(runtime)}
 shutdown_timeout_ms = ${gatewayShutdownMs}
-${runtimePolicy}[general.engineering]
-validator_path = ${JSON.stringify(plan.validator.path)}
-[web]
+${runtimePolicy}[web]
 host = "127.0.0.1"
 port = ${port}
 workers = 2

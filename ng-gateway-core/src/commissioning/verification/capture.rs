@@ -4,34 +4,32 @@ use super::{output::Routes, WindowState, BATCH};
 use crate::{
     commissioning::mailbox::Sender,
     southward::state::{
-        pages::{SlotState, SlotValue},
-        slots::PointStaticMeta,
-        snapshot::DefaultStateVersion,
-        ChannelStateStore,
+        pages::SlotState, slots::PointStaticMeta, snapshot::DefaultStateVersion, ChannelStateStore,
     },
 };
 use ng_gateway_domain::{
-    domain::commissioning::verification::{Fact, RunId, Window},
+    domain::commissioning::verification::{Fact, RunId},
     error::{engineering::EngineeringError, NGError, NGResult},
+    ports::commissioning::Window,
 };
 use ng_gateway_models::{
     commissioning::EvidenceKind,
     generation::ActivationGeneration,
     key::PointKey,
-    sample::{Freshness, PointSample, QualityValidity, SampleUpdateKind},
+    sample::{FeedbackBasis, PointSample, SampleUpdateKind},
 };
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease},
     allocation::Shared,
 };
 use parking_lot::Mutex;
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use serde_json::value::to_raw_value;
 use std::{
     sync::{atomic::Ordering, Arc, Weak},
     time::Instant,
 };
-use tokio::sync::oneshot;
+use tokio::sync::oneshot::Sender as OneshotSender;
 
 const NEVER: u8 = 0;
 const WAITING: u8 = 1;
@@ -42,7 +40,7 @@ pub(crate) struct Registration {
     pub(super) window: Window,
     pub(super) routes: Option<Arc<Routes>>,
     pub(super) state: Arc<WindowState>,
-    pub(super) attach: oneshot::Sender<Weak<ChannelStateStore>>,
+    pub(super) attach: OneshotSender<Weak<ChannelStateStore>>,
     pub(super) queue: Sender<Page>,
 }
 
@@ -149,7 +147,7 @@ pub(super) struct Retained {
     qualified: bool,
 }
 
-fn decimal<S: serde::Serializer>(value: &u64, dst: S) -> Result<S::Ok, S::Error> {
+fn decimal<S: Serializer>(value: &u64, dst: S) -> Result<S::Ok, S::Error> {
     dst.collect_str(value)
 }
 
@@ -210,21 +208,6 @@ impl Retained {
     }
 }
 
-/// A value with no quality, a test flag, a stale value and non-finite scalars cannot
-/// prove a usable production reading. They can still prove a real observation.
-pub(crate) fn valid(state: &SlotState) -> bool {
-    state.flags.update_kind() == SampleUpdateKind::Observation
-        && state.flags.freshness() == Freshness::Current
-        && state.flags.validity() == QualityValidity::Good
-        && state.flags.source_test() != Some(true)
-        && match state.value {
-            SlotValue::None => false,
-            SlotValue::Float32(bits) => f32::from_bits(bits).is_finite(),
-            SlotValue::Float64(bits) => f64::from_bits(bits).is_finite(),
-            _ => true,
-        }
-}
-
 impl Recorder {
     fn wanted<'a>(
         &self,
@@ -248,7 +231,7 @@ impl Recorder {
         {
             return None;
         }
-        let qualified = valid(value);
+        let qualified = value.qualifies(FeedbackBasis::SourceGood);
         if flag == SEEN && !qualified {
             return None;
         }

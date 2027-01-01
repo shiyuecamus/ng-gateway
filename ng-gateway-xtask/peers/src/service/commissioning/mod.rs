@@ -1,5 +1,7 @@
 //! Exercise the public commissioning API inside one owned, disposable installation.
 //! The only optional control target is the registered, non-actuating loopback peer.
+use control::Station;
+use delivery::{Routes, Subscriber};
 mod control;
 mod delivery;
 pub(crate) mod events;
@@ -66,7 +68,7 @@ struct Input {
     mode: Mode,
     profile: Mode,
     polling_sha256: Option<String>,
-    routes: Option<delivery::Routes>,
+    routes: Option<Routes>,
     driver_sha256: String,
 }
 
@@ -290,10 +292,7 @@ async fn lifecycle(host: &Host) -> AnyhowResult<Value> {
 
 /// Read the real resource owners outside the registered service interval.
 /// Keep one snapshot at each boundary. Never add snapshots as event totals.
-async fn accounting(
-    host: &Host,
-    subscribers: Option<&[delivery::Subscriber; 2]>,
-) -> AnyhowResult<Value> {
+async fn accounting(host: &Host, subscribers: Option<&[Subscriber; 2]>) -> AnyhowResult<Value> {
     let started = clock();
     let mut meters = api(host.get("/api/system/resource-quotas")).await?;
     let mut queues = Vec::new();
@@ -549,9 +548,7 @@ async fn exercise(input: Input) -> AnyhowResult<Value> {
     )?;
     let first = scope.first().context("No channels")?;
     let controller = match (control_port, writable) {
-        (Some(port), Some(point)) => {
-            Some(control::Station::prepare(&host, first, point, port).await?)
-        }
+        (Some(port), Some(point)) => Some(Station::prepare(&host, first, point, port).await?),
         (None, None) => None,
         _ => anyhow::bail!("Invalid control owner"),
     };
@@ -601,8 +598,11 @@ async fn exercise(input: Input) -> AnyhowResult<Value> {
     } else {
         26_000_000_000
     };
+    let acquisition_end = start
+        .checked_add(horizon)
+        .context("Acquisition deadline overflow")?;
     sleep(Duration::from_nanos(
-        (start + horizon).saturating_sub(clock()),
+        acquisition_end.saturating_sub(clock()),
     ))
     .await;
     let observation = if let Some(job) = observing {
@@ -619,7 +619,9 @@ async fn exercise(input: Input) -> AnyhowResult<Value> {
     }
     let closing = accounting(&host, subscribers.as_ref()).await?;
     let drained = if let Some(apps) = subscribers.as_ref() {
-        delivery::drain(&host, apps).await?
+        // Stopping observation and collecting meters spend the same
+        // retirement budget as the polls themselves.
+        delivery::drain(&host, apps, acquisition_end).await?
     } else {
         Value::Null
     };

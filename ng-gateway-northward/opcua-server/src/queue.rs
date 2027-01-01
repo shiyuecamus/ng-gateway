@@ -1,10 +1,17 @@
 use crate::config::DropPolicy;
-use ng_gateway_sdk::{
-    delivery::{DeliveryCompletion, DeliveryPayload},
-    delivery_view::{BorrowedPointSample, DeliveryView, SampleSliceView},
+use ng_gateway_runtime::{
+    admission::ByteBudget,
+    allocation::{Buffer, Shared},
 };
-use std::{collections::VecDeque, sync::Arc, time::Instant};
+use ng_gateway_sdk::delivery::{
+    DeliveryCompletion, DeliveryError, DeliveryFencing, DeliveryPayload,
+};
+use std::{
+    io::{ErrorKind as StdErrorKind, Result as StdResult},
+    time::Instant,
+};
 use tokio::sync::{Mutex, Notify};
+use tokio_util::sync::CancellationToken;
 
 /// Batch of point value updates to apply to the OPC UA address space.
 ///
@@ -12,129 +19,250 @@ use tokio::sync::{Mutex, Notify};
 #[derive(Debug)]
 pub struct UpdateBatch {
     pub payload: DeliveryPayload,
+    pub fencing: DeliveryFencing,
     pub completion: DeliveryCompletion,
     pub deadline: Instant,
 }
 
-impl UpdateBatch {
-    /// Preserve the original queue order and borrow decoded samples directly from the payload owner.
-    pub fn samples(&self) -> impl Iterator<Item = BorrowedPointSample<'_>> {
-        let groups: [SampleSliceView<'_>; 3] = match self.payload.view() {
-            DeliveryView::Telemetry(telemetry) => [
-                telemetry.values,
-                SampleSliceView::Slice(&[]),
-                SampleSliceView::Slice(&[]),
-            ],
-            DeliveryView::Attributes(attributes) => [
-                attributes.client_attributes,
-                attributes.shared_attributes,
-                attributes.server_attributes,
-            ],
-            _ => [
-                SampleSliceView::Slice(&[]),
-                SampleSliceView::Slice(&[]),
-                SampleSliceView::Slice(&[]),
-            ],
-        };
-        groups.into_iter().flat_map(|slice| slice.iter())
-    }
-}
-
 #[derive(Clone)]
 pub struct UpdateQueueTx {
-    inner: Arc<QueueInner>,
+    inner: Shared<QueueInner>,
 }
 
 pub struct UpdateQueueRx {
-    inner: Arc<QueueInner>,
+    inner: Shared<QueueInner>,
+}
+
+/// Only descriptors live here. Payloads retain their own original delivery leases.
+struct Pending {
+    slots: Buffer<Option<UpdateBatch>>,
+    head: usize,
+    len: usize,
+    fence: Option<DeliveryFencing>,
+}
+
+impl Pending {
+    fn accepts(&self, next: DeliveryFencing) -> bool {
+        self.fence.is_none_or(|old| {
+            old.app_instance_id == next.app_instance_id
+                && old.sink_session_generation == next.sink_session_generation
+                && old.route_generation <= next.route_generation
+                && old.repair_generation <= next.repair_generation
+        })
+    }
+
+    fn pop(&mut self) -> Option<UpdateBatch> {
+        if self.len == 0 {
+            return None;
+        }
+        let value = self.slots[self.head].take();
+        self.head = (self.head + 1) % self.slots.len();
+        self.len -= 1;
+        value
+    }
+
+    fn push(&mut self, batch: UpdateBatch) {
+        self.fence = Some(batch.fencing);
+        let index = (self.head + self.len) % self.slots.len();
+        self.slots[index] = Some(batch);
+        self.len += 1;
+    }
 }
 
 struct QueueInner {
-    buf: Mutex<VecDeque<UpdateBatch>>,
+    pending: Mutex<Pending>,
     not_empty: Notify,
     not_full: Notify,
-    capacity: usize,
-    drop_policy: DropPolicy,
+    closed: CancellationToken,
+    policy: DropPolicy,
 }
 
+/// Admit the real finite ring before the server becomes visible.
 pub fn create_update_queue(
     capacity: usize,
-    drop_policy: DropPolicy,
-) -> (UpdateQueueTx, UpdateQueueRx) {
-    let inner = Arc::new(QueueInner {
-        buf: Mutex::new(VecDeque::with_capacity(capacity.min(1024))),
+    policy: DropPolicy,
+    budget: &ByteBudget,
+) -> StdResult<(UpdateQueueTx, UpdateQueueRx)> {
+    if capacity == 0 {
+        return Err(StdErrorKind::InvalidInput.into());
+    }
+    let slots = Buffer::try_new(budget, capacity, |_| None)?;
+    let inner = Shared::try_new(budget, || QueueInner {
+        pending: Mutex::new(Pending {
+            slots,
+            head: 0,
+            len: 0,
+            fence: None,
+        }),
         not_empty: Notify::new(),
         not_full: Notify::new(),
-        capacity,
-        drop_policy,
-    });
-    (
+        closed: CancellationToken::new(),
+        policy,
+    })?;
+    Ok((
         UpdateQueueTx {
-            inner: Arc::clone(&inner),
+            inner: inner.clone(),
         },
         UpdateQueueRx { inner },
-    )
+    ))
 }
 
 impl UpdateQueueTx {
-    /// Fast path enqueue with backpressure policy.
-    ///
-    /// - `discard_oldest`: drop the oldest batch, keep the newest.
-    /// - `discard_newest`: drop current batch.
-    /// - `block_with_timeout`: return Err; caller may choose to await with timeout.
+    /// Nonblocking before ownership transfer. Retire only an unapplied victim.
     pub fn try_enqueue(&self, batch: UpdateBatch) -> Result<(), ()> {
-        // Best-effort non-blocking enqueue:
-        // if lock is contended, signal backpressure to keep `submit_delivery()` fast.
-        let Ok(mut guard) = self.inner.buf.try_lock() else {
+        let mut queue = self.inner.pending.try_lock().map_err(|_| ())?;
+        if self.inner.closed.is_cancelled() || !queue.accepts(batch.fencing) {
             return Err(());
-        };
-
-        if guard.len() < self.inner.capacity {
-            guard.push_back(batch);
-            drop(guard);
-            self.inner.not_empty.notify_one();
-            return Ok(());
         }
-
-        match self.inner.drop_policy {
-            DropPolicy::DiscardNewest => Err(()),
-            DropPolicy::DiscardOldest => {
-                let _ = guard.pop_front();
-                guard.push_back(batch);
-                drop(guard);
-                self.inner.not_empty.notify_one();
-                Ok(())
+        let victim = if queue.len == queue.slots.len() {
+            if !matches!(self.inner.policy, DropPolicy::DiscardOldest) {
+                return Err(());
             }
-            DropPolicy::BlockWithTimeout => Err(()),
+            queue.pop()
+        } else {
+            None
+        };
+        queue.push(batch);
+        drop(queue);
+        if let Some(old) = victim {
+            old.completion.complete(Err(DeliveryError::Cancelled));
         }
+        self.inner.not_empty.notify_one();
+        Ok(())
     }
 
     pub async fn enqueue_blocking(&self, batch: UpdateBatch) -> Result<(), ()> {
         loop {
-            let mut guard = self.inner.buf.lock().await;
-            if guard.len() < self.inner.capacity {
-                guard.push_back(batch);
-                drop(guard);
-                self.inner.not_empty.notify_one();
-                return Ok(());
+            let room = self.inner.not_full.notified();
+            {
+                let mut queue = self.inner.pending.lock().await;
+                if self.inner.closed.is_cancelled() || !queue.accepts(batch.fencing) {
+                    return Err(());
+                }
+                if queue.len < queue.slots.len() {
+                    queue.push(batch);
+                    self.inner.not_empty.notify_one();
+                    return Ok(());
+                }
             }
-            drop(guard);
-            self.inner.not_full.notified().await;
+            tokio::select! { _=room=>{}, _=self.inner.closed.cancelled()=>return Err(()) }
         }
     }
 }
 
 impl UpdateQueueRx {
-    pub async fn recv(&mut self) -> Option<UpdateBatch> {
+    /// A newer route or repair supersedes queued work before application.
+    pub async fn recv(&self) -> Option<UpdateBatch> {
         loop {
-            let mut guard = self.inner.buf.lock().await;
-            if let Some(v) = guard.pop_front() {
-                drop(guard);
-                self.inner.not_full.notify_one();
-                return Some(v);
+            let ready = self.inner.not_empty.notified();
+            let mut queue = self.inner.pending.lock().await;
+            if self.inner.closed.is_cancelled() {
+                return None;
             }
-            drop(guard);
-            self.inner.not_empty.notified().await;
+            if let Some(batch) = queue.pop() {
+                let current = queue.fence == Some(batch.fencing);
+                drop(queue);
+                self.inner.not_full.notify_one();
+                if current {
+                    return Some(batch);
+                }
+                batch.completion.complete(Err(DeliveryError::Cancelled));
+                continue;
+            }
+            drop(queue);
+            tokio::select! { _=ready=>{}, _=self.inner.closed.cancelled()=>return None }
         }
+    }
+
+    /// An update may have yielded after an already committed prefix.
+    pub(super) async fn current(&self, fencing: DeliveryFencing) -> bool {
+        let state = self.inner.pending.lock().await;
+        !self.inner.closed.is_cancelled() && state.fence == Some(fencing)
+    }
+
+    /// Close producer admission and resolve every retained, unapplied ticket.
+    pub async fn close(&mut self) {
+        self.inner.closed.cancel();
+        let mut queue = self.inner.pending.lock().await;
+        while let Some(batch) = queue.pop() {
+            batch.completion.complete(Err(DeliveryError::Cancelled));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ng_gateway_sdk::{
+        delivery::{DeliveryConfirmation, DeliveryTicket},
+        northward::{model::TelemetryData, NorthwardData},
+    };
+    use std::{error::Error, sync::Arc, time::Duration};
+    use uuid::Uuid;
+
+    fn update(fencing: DeliveryFencing) -> (UpdateBatch, DeliveryTicket) {
+        let (ticket, completion) = DeliveryTicket::pair(Uuid::new_v4(), None);
+        let payload = Arc::new(NorthwardData::Telemetry(TelemetryData::new(
+            1,
+            "device",
+            Vec::new(),
+        )))
+        .into();
+        (
+            UpdateBatch {
+                fencing,
+                payload,
+                completion,
+                deadline: Instant::now() + Duration::from_secs(2),
+            },
+            ticket,
+        )
+    }
+
+    #[tokio::test]
+    async fn route_replacement_and_shutdown_finish_only_unapplied_tickets(
+    ) -> Result<(), Box<dyn Error>> {
+        let memory = ByteBudget::try_new(1024 * 1024)?;
+        let initial = memory.used_bytes();
+        let (tx, mut rx) = create_update_queue(2, DropPolicy::DiscardOldest, &memory)?;
+        let bytes = memory.used_bytes() - initial;
+        let pin = memory
+            .reserve(memory.limit() - memory.used_bytes() - bytes + 1)
+            .ok_or("pin queue credit")?;
+        assert!(create_update_queue(2, DropPolicy::DiscardOldest, &memory).is_err());
+        drop(pin);
+        let old = DeliveryFencing::initial(1);
+        let mut current = old;
+        current.route_generation = old
+            .route_generation
+            .checked_next()
+            .ok_or("route overflow")?;
+        let (previous, obsolete) = update(old);
+        tx.try_enqueue(previous).map_err(|_| "old admission")?;
+        let (next, live) = update(current);
+        tx.try_enqueue(next).map_err(|_| "new admission")?;
+        assert!(tx.try_enqueue(update(old).0).is_err());
+        assert!(tx
+            .try_enqueue(update(DeliveryFencing::initial(2)).0)
+            .is_err());
+        let selected = rx.recv().await.ok_or("queue closed")?;
+        assert_eq!(selected.fencing, current);
+        assert_eq!(obsolete.wait().await, Err(DeliveryError::Cancelled));
+        selected
+            .completion
+            .complete(Ok(DeliveryConfirmation::AppliedLocally));
+        assert_eq!(
+            live.wait().await?.confirmation,
+            DeliveryConfirmation::AppliedLocally
+        );
+        let (last, pending) = update(current);
+        tx.try_enqueue(last).map_err(|_| "pending admission")?;
+        rx.close().await;
+        assert_eq!(pending.wait().await, Err(DeliveryError::Cancelled));
+        assert!(tx.try_enqueue(update(current).0).is_err());
+        assert!(rx.recv().await.is_none());
+        drop((tx, rx));
+        assert_eq!(memory.used_bytes(), initial);
+        Ok(())
     }
 }

@@ -10,6 +10,7 @@ use crate::{
         state::{FailureKind, FailurePhase, Phase},
     },
 };
+use ng_gateway_models::generation::{ConfigEpoch, SessionEpoch};
 use std::{
     error::Error as StdError,
     sync::{
@@ -371,8 +372,9 @@ impl SampleIngress for GenerationIngress {
 
     fn generation(&self) -> Result<IngressGeneration, IngressError> {
         Ok(IngressGeneration {
-            config_epoch: 17,
-            session_epoch: self.0.load(Ordering::Acquire),
+            config_epoch: ConfigEpoch::from_raw(17).expect("nonzero test epoch"),
+            session_epoch: SessionEpoch::from_raw(self.0.load(Ordering::Acquire))
+                .expect("nonzero test epoch"),
         })
     }
     fn accept(
@@ -432,14 +434,14 @@ async fn publication_uses_host_generation_and_rejects_replaced_authority(
     let handle = Arc::clone(&supervisor).start();
     fixture.started.acquire().await?.forget();
     let captured = IngressGeneration {
-        config_epoch: 17,
-        session_epoch: 93,
+        config_epoch: ConfigEpoch::from_raw(17).expect("nonzero test epoch"),
+        session_epoch: SessionEpoch::from_raw(93).expect("nonzero test epoch"),
     };
     assert!(supervisor.load_handle_at_generation(captured).is_some());
     assert!(supervisor
         .load_handle_at_generation(IngressGeneration {
-            config_epoch: 17,
-            session_epoch: 1
+            config_epoch: ConfigEpoch::from_raw(17).expect("nonzero test epoch"),
+            session_epoch: SessionEpoch::initial()
         })
         .is_none());
     ingress.0.store(94, Ordering::Release);
@@ -447,8 +449,8 @@ async fn publication_uses_host_generation_and_rejects_replaced_authority(
     assert!(
         supervisor
             .load_handle_at_generation(IngressGeneration {
-                config_epoch: 17,
-                session_epoch: 94
+                config_epoch: ConfigEpoch::from_raw(17).expect("nonzero test epoch"),
+                session_epoch: SessionEpoch::from_raw(94).expect("nonzero test epoch")
             })
             .is_none(),
         "a new ingress token cannot relabel the old native publication"

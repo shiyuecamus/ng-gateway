@@ -1,4 +1,8 @@
-use ng_gateway_models::value::data_type::DataType;
+use ng_gateway_models::{
+    control::method::ActionTarget,
+    sample::FeedbackBasis,
+    value::{data_type::DataType, range::NumericBound},
+};
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     southward::{
@@ -7,12 +11,16 @@ use ng_gateway_sdk::{
         DriverConfig, RuntimeAction, RuntimeChannel, RuntimeDevice, RuntimeParameter, RuntimePoint,
     },
     transform::Transform,
+    ui_schema::UnitLimit,
 };
-use ng_proto_dlt645::{address::Address, control::Version, di::Di, request::Security};
+use ng_proto_dlt645::{address::Address, control::Version, request::Security};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_repr::{Deserialize_repr, Serialize_repr};
-use std::{str as std_str, sync::Arc};
+use std::{
+    fmt::{Debug, Formatter, Result as FmtResult},
+    sync::Arc,
+};
 use tokio_serial::{DataBits as TokioSerialDataBits, Parity, StopBits as TokioSerialStopBits};
 
 /// DL/T 645 protocol version enumeration.
@@ -282,8 +290,7 @@ impl RuntimeChannel for Dl645Channel {
 ///
 /// Each device corresponds to a single meter on the bus and is identified by a
 /// 6-byte BCD address stored as a human-readable string.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone)]
 pub struct Dl645Device {
     pub id: i32,
     /// Channel ID that owns this device.
@@ -294,13 +301,19 @@ pub struct Dl645Device {
     pub device_type: String,
     /// Device status flag.
     pub status: Status,
-    /// 6-byte BCD address stored as string, for example "123456789012".
-    #[serde(with = "address_serde")]
+    /// Fully validated six-byte meter address.
     pub address: Address,
-    /// Password for protected operations (e.g. write, clear), usually 8 hex digits.
-    pub password: String,
-    /// Operator code for protected operations (e.g. write, clear), usually 8 hex digits.
-    pub operator_code: Option<String>,
+    /// Predecoded octets, always omitted from diagnostics.
+    pub security: Security,
+}
+
+impl Debug for Dl645Device {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        f.debug_struct("Dl645Device")
+            .field("id", &self.id)
+            .field("channel_id", &self.channel_id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RuntimeDevice for Dl645Device {
@@ -325,35 +338,38 @@ impl RuntimeDevice for Dl645Device {
     }
 }
 
-impl Dl645Device {
-    /// Parse the original four-octet credential fields in transmission order.
-    pub fn security_params(&self) -> DriverResult<Security> {
-        Ok(Security {
-            password: Self::parse_security_param(&self.password)?,
-            operator: self
-                .operator_code
-                .as_deref()
-                .map(Self::parse_security_param)
-                .transpose()?
-                .unwrap_or([0; 4]),
-        })
-    }
-    fn parse_security_param(value: &str) -> DriverResult<[u8; 4]> {
-        if value.len() != 8 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+/// Meter data sheet declaration. Unit "1" explicitly denotes a dimensionless quantity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BcdFormat {
+    pub(crate) width: u8,
+    pub(crate) decimals: u8,
+    pub(crate) signed: bool,
+    pub(crate) unit: String,
+}
+
+impl BcdFormat {
+    pub(crate) const MAX_BYTES: u8 = 8;
+    pub(crate) const DIGITS_PER_BYTE: u8 = 2;
+    pub(crate) const UNIT: UnitLimit = UnitLimit { bytes: 64 };
+
+    /// Check every physical format field before an action can be admitted.
+    pub fn new(width: u8, decimals: u8, signed: bool, unit: String) -> DriverResult<Self> {
+        if !(1..=Self::MAX_BYTES).contains(&width) || decimals > width * Self::DIGITS_PER_BYTE {
             return Err(DriverError::ConfigurationError(
-                "DL/T645 credential requires eight hex digits in native transmission order".into(),
+                "BCD requires 1..=8 bytes and a decimal position inside the declared digits".into(),
             ));
         }
-        let mut bytes = [0; 4];
-        for (i, pair) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
-            let text = std_str::from_utf8(pair).map_err(|_| {
-                DriverError::ConfigurationError("invalid DL/T645 credential".into())
-            })?;
-            bytes[i] = u8::from_str_radix(text, 16).map_err(|_| {
-                DriverError::ConfigurationError("invalid DL/T645 credential".into())
-            })?;
+        if !Self::UNIT.accepts(&unit) {
+            return Err(DriverError::ConfigurationError(
+                "BCD requires an explicit native unit of 1..=64 bytes".into(),
+            ));
         }
-        Ok(bytes)
+        Ok(Self {
+            width,
+            decimals,
+            signed,
+            unit,
+        })
     }
 }
 
@@ -362,8 +378,7 @@ impl Dl645Device {
 /// Each point is mapped to a DI (data identifier) of the meter. The DI is stored
 /// as a numeric value (parsed once from configuration) and interpreted by the
 /// driver when building frames.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct Dl645Point {
     pub id: i32,
     pub device_id: i32,
@@ -373,23 +388,20 @@ pub struct Dl645Point {
     pub data_type: DataType,
     pub access_mode: AccessMode,
     pub unit: Option<String>,
-    pub min_value: Option<f64>,
-    pub max_value: Option<f64>,
-    #[serde(default)]
+    pub min_value: Option<NumericBound>,
+    pub max_value: Option<NumericBound>,
     pub transform: Transform,
     /// 4-byte DI encoded as a numeric value parsed from hex, such as 0x00010000.
     pub di: u32,
-    /// Optional number of decimal places for BCD values.
-    pub decimals: Option<u8>,
-    /// Exact native BCD width; required for numeric writes and optional read qualification.
-    #[serde(default)]
-    pub bcd_bytes: Option<u8>,
-    /// Native sign bit is independent of a floating gateway representation.
-    #[serde(default)]
-    pub bcd_signed: bool,
+    /// Present only for numeric data. No inferred meter defaults.
+    pub bcd: Option<BcdFormat>,
 }
 
 impl RuntimePoint for Dl645Point {
+    fn feedback_basis(&self) -> Option<FeedbackBasis> {
+        self.readable().then_some(FeedbackBasis::CompleteRead)
+    }
+
     fn id(&self) -> i32 {
         self.id
     }
@@ -422,11 +434,11 @@ impl RuntimePoint for Dl645Point {
         self.unit.as_deref()
     }
 
-    fn min_value(&self) -> Option<f64> {
+    fn min_value(&self) -> Option<NumericBound> {
         self.min_value
     }
 
-    fn max_value(&self) -> Option<f64> {
+    fn max_value(&self) -> Option<NumericBound> {
         self.max_value
     }
 
@@ -473,6 +485,18 @@ pub enum Dl645FunctionCode {
     ClearEvents = 0b11011,
 }
 
+impl Dl645FunctionCode {
+    /// Accepted native action inputs, independent of their display labels.
+    pub(crate) fn accepts(self, kind: DataType) -> bool {
+        match self {
+            Self::WriteData => kind != DataType::Timestamp,
+            Self::ClearMeter | Self::ClearMaxDemand => kind == DataType::Boolean,
+            Self::Freeze | Self::ClearEvents => kind == DataType::String,
+            _ => false,
+        }
+    }
+}
+
 impl TryFrom<u8> for Dl645FunctionCode {
     type Error = DriverError;
 
@@ -499,31 +523,18 @@ impl TryFrom<u8> for Dl645FunctionCode {
 }
 
 /// DL/T 645 parameter model used for driver actions.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct Dl645Parameter {
     pub name: String,
     pub key: String,
     pub data_type: DataType,
     pub required: bool,
     pub default_value: Option<Value>,
-    pub max_value: Option<f64>,
-    pub min_value: Option<f64>,
-    #[serde(default)]
+    pub max_value: Option<NumericBound>,
+    pub min_value: Option<NumericBound>,
     pub transform: Transform,
-    /// Optional number of decimal places for BCD-encoded numeric parameters.
-    ///
-    /// When present, this value controls how floating point and integer
-    /// parameters are scaled during BCD encoding for DL/T 645 actions.
-    /// If omitted, the codec falls back to a type-specific default.
-    #[serde(default = "Dl645Parameter::default_decimals")]
-    pub decimals: Option<u8>,
-    /// Exact native BCD width; required for numeric writes and optional read qualification.
-    #[serde(default)]
-    pub bcd_bytes: Option<u8>,
-    /// Native sign bit is independent of a floating gateway representation.
-    #[serde(default)]
-    pub bcd_signed: bool,
+    /// Present only for numeric data. No inferred meter defaults.
+    pub bcd: Option<BcdFormat>,
     /// DL/T 645 function code associated with this parameter.
     ///
     /// This value is deserialized directly from configuration using a
@@ -539,13 +550,6 @@ pub struct Dl645Parameter {
     /// (such as broadcast time synchronization or clear meter commands),
     /// this field is left as `None`.
     pub di: Option<u32>,
-}
-
-impl Dl645Parameter {
-    /// Default number of decimal places for BCD-encoded numeric parameters.
-    fn default_decimals() -> Option<u8> {
-        Some(3)
-    }
 }
 
 impl RuntimeParameter for Dl645Parameter {
@@ -569,11 +573,11 @@ impl RuntimeParameter for Dl645Parameter {
         self.default_value.as_ref()
     }
 
-    fn max_value(&self) -> Option<f64> {
+    fn max_value(&self) -> Option<NumericBound> {
         self.max_value
     }
 
-    fn min_value(&self) -> Option<f64> {
+    fn min_value(&self) -> Option<NumericBound> {
         self.min_value
     }
 
@@ -593,8 +597,8 @@ pub struct Dl645Action {
 }
 
 impl RuntimeAction for Dl645Action {
-    fn target(&self) -> &ng_gateway_models::control::method::ActionTarget {
-        &ng_gateway_models::control::method::ActionTarget::Parameters
+    fn target(&self) -> &ActionTarget {
+        &ActionTarget::Parameters
     }
 
     fn id(&self) -> i32 {
@@ -615,35 +619,6 @@ impl RuntimeAction for Dl645Action {
 
     fn input_parameters(&self) -> &[Arc<dyn RuntimeParameter>] {
         &self.input_parameters
-    }
-}
-
-/// Internal helper for parsing DI values from configuration.
-pub fn parse_di_from_config(config: &Value) -> DriverResult<u32> {
-    let di_value =
-        config
-            .get("di")
-            .and_then(|v| v.as_str())
-            .ok_or(DriverError::ConfigurationError(
-                "DI is required for DL/T 645 point or parameter".to_string(),
-            ))?;
-
-    di_value.parse::<Di>().map(|di| di.0).map_err(|_| {
-        DriverError::ConfigurationError(format!(
-            "Invalid DL/T 645 DI in configuration: {}",
-            di_value
-        ))
-    })
-}
-
-mod address_serde {
-    use ng_proto_dlt645::address::Address;
-    use serde::{de::Error as DeserializeError, Deserialize, Deserializer, Serialize, Serializer};
-    pub fn serialize<S: Serializer>(address: &Address, serializer: S) -> Result<S::Ok, S::Error> {
-        address.bytes().serialize(serializer)
-    }
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Address, D::Error> {
-        Address::try_from(<[u8; 6]>::deserialize(deserializer)?).map_err(DeserializeError::custom)
     }
 }
 

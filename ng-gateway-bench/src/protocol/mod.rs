@@ -143,7 +143,8 @@ impl ChannelRuntime {
                 return Err(DriverError::ServiceUnavailable);
             }
         };
-        let Some(session_generation) = SessionGeneration::from_raw(generation.session_epoch) else {
+        let Some(session_generation) = SessionGeneration::from_raw(generation.session_epoch.get())
+        else {
             self.invalidate_plan();
             return Err(DriverError::ServiceUnavailable);
         };
@@ -294,10 +295,10 @@ mod tests {
         fn unit(&self) -> Option<&str> {
             None
         }
-        fn min_value(&self) -> Option<f64> {
+        fn min_value(&self) -> Option<ng_gateway_models::value::range::NumericBound> {
             None
         }
-        fn max_value(&self) -> Option<f64> {
+        fn max_value(&self) -> Option<ng_gateway_models::value::range::NumericBound> {
             None
         }
         fn transform(&self) -> &Transform {

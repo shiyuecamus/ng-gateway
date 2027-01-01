@@ -1,11 +1,11 @@
 //! Compact state-slot metadata shared by dense snapshot pages and northward delivery.
 
 use crate::{
+    generation::{ConfigEpoch, SessionEpoch},
     key::SnapshotScope,
-    sample::{time::SourceTimeStatus, Freshness, QualityValidity, SampleUpdateKind},
+    sample::{time::SourceTimeStatus, Freshness, QualityValidity, SampleOrigin, SampleUpdateKind},
 };
 use serde::{Deserialize, Serialize};
-use std::cmp::Ordering;
 
 /// Independent semantic and observation revision counters for a single point slot.
 ///
@@ -32,109 +32,27 @@ impl RevisionPair {
     }
 }
 
-const EPOCH_CONFIG_PRESENT: u8 = 1 << 0;
-const EPOCH_SESSION_PRESENT: u8 = 1 << 1;
-const EPOCH_SOURCE_PRESENT: u8 = 1 << 2;
-
-/// Compact origin epoch tuple stored inline in dense state slots.
-///
-/// An explicit presence bitmask distinguishes absent (`None`) from a valid zero epoch (`Some(0)`),
-/// preserving full fidelity for protocol sources such as IEC 61850 `source_epoch = Some(0)`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Compact provenance. Nonzero host generations use their zero niche for absence.
+/// A protocol publisher can legitimately start its independent counter at zero.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 pub struct OriginEpochs {
-    /// Presence bitmask (`bit 0 = config`, `bit 1 = session`, `bit 2 = source`).
-    present_mask: u8,
-    /// Configuration generation owning the source binding (meaningful iff bit 0 is set).
-    config_epoch: u64,
-    /// Transport association generation (meaningful iff bit 1 is set).
-    session_epoch: u64,
-    /// Source model or publisher generation within the association (meaningful iff bit 2 is set).
-    source_epoch: u64,
+    /// Installed host configuration.
+    pub config_epoch: Option<ConfigEpoch>,
+    /// Physical transport session.
+    pub session_epoch: Option<SessionEpoch>,
+    /// Publisher counter, including a legitimate zero.
+    pub source_epoch: Option<u64>,
 }
 
-impl OriginEpochs {
-    /// Construct from optional epoch fields, preserving `None` vs `Some(0)` losslessly.
-    pub const fn from_options(
-        config_epoch: Option<u64>,
-        session_epoch: Option<u64>,
-        source_epoch: Option<u64>,
-    ) -> Self {
-        let mut present_mask = 0u8;
-        let config = match config_epoch {
-            Some(value) => {
-                present_mask |= EPOCH_CONFIG_PRESENT;
-                value
-            }
-            None => 0,
-        };
-        let session = match session_epoch {
-            Some(value) => {
-                present_mask |= EPOCH_SESSION_PRESENT;
-                value
-            }
-            None => 0,
-        };
-        let source = match source_epoch {
-            Some(value) => {
-                present_mask |= EPOCH_SOURCE_PRESENT;
-                value
-            }
-            None => 0,
-        };
+impl From<&SampleOrigin> for OriginEpochs {
+    fn from(origin: &SampleOrigin) -> Self {
         Self {
-            present_mask,
-            config_epoch: config,
-            session_epoch: session,
-            source_epoch: source,
+            config_epoch: origin.config_epoch,
+            session_epoch: origin.session_epoch,
+            source_epoch: origin.source_epoch,
         }
-    }
-
-    /// Extract optional configuration epoch.
-    pub const fn config_option(self) -> Option<u64> {
-        if (self.present_mask & EPOCH_CONFIG_PRESENT) == 0 {
-            None
-        } else {
-            Some(self.config_epoch)
-        }
-    }
-
-    /// Extract optional session epoch.
-    pub const fn session_option(self) -> Option<u64> {
-        if (self.present_mask & EPOCH_SESSION_PRESENT) == 0 {
-            None
-        } else {
-            Some(self.session_epoch)
-        }
-    }
-
-    /// Extract optional source epoch.
-    pub const fn source_option(self) -> Option<u64> {
-        if (self.present_mask & EPOCH_SOURCE_PRESENT) == 0 {
-            None
-        } else {
-            Some(self.source_epoch)
-        }
-    }
-}
-
-impl Ord for OriginEpochs {
-    fn cmp(&self, other: &Self) -> Ordering {
-        (
-            self.config_option(),
-            self.session_option(),
-            self.source_option(),
-        )
-            .cmp(&(
-                other.config_option(),
-                other.session_option(),
-                other.source_option(),
-            ))
-    }
-}
-
-impl PartialOrd for OriginEpochs {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
     }
 }
 
@@ -145,9 +63,9 @@ impl PartialOrd for OriginEpochs {
 /// - `2..4`: `Freshness` (`0=Unknown, 1=Current, 2=Recovering, 3=Stale`)
 /// - `4..7`: `SourceTimeStatus` (`0=NotObserved, 1=NotProvided, 2=NotBound, 3=Partial, 4=Uninterpreted, 5=Invalid, 6=Provided`)
 /// - `7..9`: `Option<bool>` source test flag (`0=None, 1=Some(false), 2=Some(true)`)
-/// - `9..10`: `SampleUpdateKind` (`0=Observation, 1=Freshness`)
-/// - `10..12`: `SnapshotScope` (`0=Telemetry, 1=ClientAttribute, 2=SharedAttribute, 3=ServerAttribute`)
-/// - `12..13`: `has_value_type` (`0=false, 1=true`, distinguishes `None` vs `Some(logical_data_type)` when `value` is `None`)
+/// - `9..11`: `SampleUpdateKind` (`0=Observation, 1=Freshness, 2=SourceGap`)
+/// - `11..13`: `SnapshotScope` (`0=Telemetry, 1=ClientAttribute, 2=SharedAttribute, 3=ServerAttribute`)
+/// - `13..14`: `has_value_type` (`0=false, 1=true`, distinguishes `None` vs `Some(logical_data_type)` when `value` is `None`)
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(transparent)]
 pub struct SlotStateFlags(u16);
@@ -192,10 +110,11 @@ impl SlotStateFlags {
         let u = match update_kind {
             SampleUpdateKind::Observation => 0u16,
             SampleUpdateKind::Freshness => 1,
+            SampleUpdateKind::SourceGap => 2,
         };
         let sc = scope as u16;
         let vt = has_value_type as u16;
-        Self(v | (f << 2) | (t << 4) | (s << 7) | (u << 9) | (sc << 10) | (vt << 12))
+        Self(v | (f << 2) | (t << 4) | (s << 7) | (u << 9) | (sc << 11) | (vt << 13))
     }
 
     /// Unpack normalized source validity without merging `Unknown` and `Good`.
@@ -242,15 +161,16 @@ impl SlotStateFlags {
 
     /// Unpack sample update kind.
     pub const fn update_kind(self) -> SampleUpdateKind {
-        match (self.0 >> 9) & 0b1 {
+        match (self.0 >> 9) & 0b11 {
             1 => SampleUpdateKind::Freshness,
+            2 => SampleUpdateKind::SourceGap,
             _ => SampleUpdateKind::Observation,
         }
     }
 
     /// Unpack established snapshot scope.
     pub const fn scope(self) -> SnapshotScope {
-        match (self.0 >> 10) & 0b11 {
+        match (self.0 >> 11) & 0b11 {
             1 => SnapshotScope::ClientAttribute,
             2 => SnapshotScope::SharedAttribute,
             3 => SnapshotScope::ServerAttribute,
@@ -260,11 +180,15 @@ impl SlotStateFlags {
 
     /// Return whether `PointSample::value_type` was explicitly present.
     pub const fn has_value_type(self) -> bool {
-        ((self.0 >> 12) & 0b1) == 1
+        ((self.0 >> 13) & 0b1) == 1
     }
 
-    /// Return a copy with updated freshness and `SampleUpdateKind::Freshness`.
+    /// Only an actual observation may replace a source gap. A freshness-only
+    /// transition cannot vouch for a value or erase its loss marker.
     pub const fn with_freshness(self, freshness: Freshness) -> Self {
+        if matches!(self.update_kind(), SampleUpdateKind::SourceGap) {
+            return self;
+        }
         Self::pack(
             self.validity(),
             freshness,
@@ -276,7 +200,20 @@ impl SlotStateFlags {
         )
     }
 
-    /// Semantic equality mask that deliberately ignores `update_kind`, matching `PointSample::has_same_state`.
+    /// Mark explicitly lost monitoring data without modifying source quality.
+    pub const fn with_gap(self) -> Self {
+        Self::pack(
+            self.validity(),
+            Freshness::Stale,
+            self.time_status(),
+            self.source_test(),
+            SampleUpdateKind::SourceGap,
+            self.scope(),
+            self.has_value_type(),
+        )
+    }
+
+    /// Mere freshness publication is not a state change. Loss is independently visible.
     pub const fn semantic_bits(self) -> u16 {
         self.0 & !(1u16 << 9)
     }
@@ -286,6 +223,7 @@ impl SlotStateFlags {
 mod tests {
     use super::{OriginEpochs, RevisionPair, SlotStateFlags};
     use crate::{
+        generation::{ConfigEpoch, SessionEpoch},
         key::SnapshotScope,
         sample::{time::SourceTimeStatus, Freshness, QualityValidity, SampleUpdateKind},
     };
@@ -314,7 +252,11 @@ mod tests {
             SourceTimeStatus::Provided,
         ];
         let tests = [None, Some(false), Some(true)];
-        let kinds = [SampleUpdateKind::Observation, SampleUpdateKind::Freshness];
+        let kinds = [
+            SampleUpdateKind::Observation,
+            SampleUpdateKind::Freshness,
+            SampleUpdateKind::SourceGap,
+        ];
 
         for validity in validities {
             for freshness in freshnesses {
@@ -365,21 +307,38 @@ mod tests {
         assert_ne!(obs, fresh);
         assert_eq!(obs.semantic_bits(), fresh.semantic_bits());
         assert_eq!(RevisionPair::default().checked_next_semantic(), Some(1));
-        let epochs = OriginEpochs::from_options(Some(2), None, Some(5));
-        assert_eq!(epochs.config_option(), Some(2));
-        assert_eq!(epochs.session_option(), None);
-        assert_eq!(epochs.source_option(), Some(5));
-
-        let absent = OriginEpochs::from_options(Some(1), Some(1), None);
-        let zero_source = OriginEpochs::from_options(Some(1), Some(1), Some(0));
-        let one_source = OriginEpochs::from_options(Some(1), Some(1), Some(1));
-        let max_source = OriginEpochs::from_options(Some(0), Some(0), Some(u64::MAX));
+        let epochs = OriginEpochs {
+            config_epoch: ConfigEpoch::from_raw(2),
+            session_epoch: None,
+            source_epoch: Some(5),
+        };
+        assert_eq!(epochs.config_epoch.map(ConfigEpoch::get), Some(2));
+        assert_eq!(epochs.session_epoch, None);
+        assert_eq!(epochs.source_epoch, Some(5));
+        let absent = OriginEpochs {
+            config_epoch: Some(ConfigEpoch::initial()),
+            session_epoch: Some(SessionEpoch::initial()),
+            source_epoch: None,
+        };
+        let zero_source = OriginEpochs {
+            source_epoch: Some(0),
+            ..absent
+        };
+        let one_source = OriginEpochs {
+            source_epoch: Some(1),
+            ..absent
+        };
+        let max_source = OriginEpochs {
+            config_epoch: ConfigEpoch::from_raw(0),
+            session_epoch: SessionEpoch::from_raw(0),
+            source_epoch: Some(u64::MAX),
+        };
         assert_ne!(absent, zero_source);
-        assert_eq!(absent.source_option(), None);
-        assert_eq!(zero_source.source_option(), Some(0));
-        assert_eq!(max_source.config_option(), Some(0));
-        assert_eq!(max_source.session_option(), Some(0));
-        assert_eq!(max_source.source_option(), Some(u64::MAX));
+        assert_eq!(absent.source_epoch, None);
+        assert_eq!(zero_source.source_epoch, Some(0));
+        assert_eq!(max_source.config_epoch, None);
+        assert_eq!(max_source.session_epoch, None);
+        assert_eq!(max_source.source_epoch, Some(u64::MAX));
         assert!(absent < zero_source);
         assert!(zero_source < one_source);
     }

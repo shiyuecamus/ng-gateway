@@ -6,6 +6,8 @@ version = { workspace = true }
 rust-version = { workspace = true }
 
 # Local
+[dependencies.ng-gateway-xsd]
+workspace = true
 [dependencies.ng-gateway-models]
 workspace = true
 [dependencies.ng-gateway-utils]
@@ -13,7 +15,7 @@ workspace = true
 [dependencies.ng-gateway-error]
 workspace = true
 [dependencies.ng-gateway-sdk]
-version = "=0.6.0"
+version = "=0.7.0"
 
 # Date and Time
 [dependencies.chrono]

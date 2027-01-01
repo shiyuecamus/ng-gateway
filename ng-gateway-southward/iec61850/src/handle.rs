@@ -12,7 +12,7 @@ use ng_gateway_models::{
     collection::{CollectionPlanCacheKey, SessionCapabilities},
     control::binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId},
     generation::CapabilityVersion,
-    value::NGValue,
+    value::{text::BoundedText, NGValue},
 };
 use ng_gateway_sdk::{
     admission::{ByteBudget, ByteLease},
@@ -22,9 +22,11 @@ use ng_gateway_sdk::{
         plan::CollectionPlan,
         CollectionContext, CollectionOutcome,
     },
-    control::{ControlBindingRequest, ControlContext, ControlOutcome},
+    control::{
+        control_diagnostic, ControlBindingRequest, ControlContext, ControlOutcome, DIAGNOSTIC_BYTES,
+    },
     error::{DriverError, DriverResult},
-    ingress::{IngressGeneration, PointPatch, SampleIngress},
+    ingress::{IngressGeneration, SampleIngress},
     southward::{
         commissioning::{observation::Tap, ObservationScope, Session as ObservationSession},
         concurrency::CollectorConcurrencyProfile,
@@ -40,8 +42,9 @@ use ng_proto_iec61850::mms::report::{binding::Binding, Limits as ReportLimits};
 use std::{
     alloc::Layout,
     collections::{BTreeMap, HashMap, HashSet},
+    fmt::Arguments,
     mem, ptr,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -70,6 +73,65 @@ pub(crate) struct ReportEngineering {
     pub source_index: usize,
     pub binding: Arc<Binding>,
     pub points: Vec<ReportPointEngineering>,
+    // Charged as part of the source descriptor. A replacement catalog starts empty.
+    checkpoint: Mutex<Option<ReportCheckpoint>>,
+}
+
+struct ReportCheckpoint {
+    owner: IngressGeneration,
+    entry: Option<[u8; 8]>,
+}
+
+impl ReportEngineering {
+    /// Hand the same RCB's admitted position to a subsequent association only.
+    pub(crate) fn begin_session(&self, owner: IngressGeneration) -> DriverResult<Option<[u8; 8]>> {
+        if !self.binding.buffered() {
+            return Ok(None);
+        }
+        let mut saved = self
+            .checkpoint
+            .lock()
+            .map_err(|_| DriverError::ServiceUnavailable)?;
+        let entry = match saved.as_ref() {
+            None => None,
+            Some(last) if last.owner.config_epoch < owner.config_epoch => None,
+            Some(last)
+                if last.owner.config_epoch == owner.config_epoch
+                    && last.owner.session_epoch < owner.session_epoch =>
+            {
+                last.entry
+            }
+            Some(_) => {
+                return Err(DriverError::InvalidStateError(
+                    "obsolete BRCB association".into(),
+                ))
+            }
+        };
+        *saved = Some(ReportCheckpoint { owner, entry });
+        Ok(entry)
+    }
+
+    /// Late receipts and rejection from a retired owner cannot change the next resume point.
+    pub(crate) fn record_entry(
+        &self,
+        owner: IngressGeneration,
+        entry: Option<[u8; 8]>,
+    ) -> DriverResult<()> {
+        if !self.binding.buffered() || entry == Some([0; 8]) {
+            return Err(config_error("invalid buffered report checkpoint"));
+        }
+        let mut saved = self
+            .checkpoint
+            .lock()
+            .map_err(|_| DriverError::ServiceUnavailable)?;
+        if saved.as_ref().is_some_and(|last| last.owner != owner) {
+            return Err(DriverError::InvalidStateError(
+                "retired BRCB receipt".into(),
+            ));
+        }
+        *saved = Some(ReportCheckpoint { owner, entry });
+        Ok(())
+    }
 }
 
 pub(crate) struct ReportPointEngineering {
@@ -355,6 +417,18 @@ impl MmsCatalog {
         }
         let mut reports = Vec::new();
         if !channel.config.report_sources.is_empty() {
+            let sources = channel.config.report_sources.len();
+            charge(
+                Layout::array::<ReportEngineering>(sources)
+                    .map_err(|_| config_error("report source descriptor charge overflow"))?
+                    .size(),
+            )?;
+            reports
+                .try_reserve_exact(sources)
+                .map_err(|_| DriverError::DataAdmission)?;
+            if reports.capacity() != sources {
+                return Err(DriverError::DataAdmission);
+            }
             let mut mapped = HashSet::new();
             charge(
                 points
@@ -501,11 +575,11 @@ impl MmsCatalog {
                     .map_err(|cause| config_error(format!("RCB binding is invalid: {cause}")))?,
                 );
                 charge(binding.retained_bytes())?;
-                charge(mem::size_of::<ReportEngineering>())?;
                 reports.push(ReportEngineering {
                     source_index,
                     binding,
                     points: point_bindings,
+                    checkpoint: Mutex::new(None),
                 });
             }
             if channel.collection_type == CollectionType::Report
@@ -529,13 +603,6 @@ impl MmsCatalog {
             by_id,
             metadata_bytes,
         })
-    }
-    pub(crate) fn observe_report(&self, patches: &[PointPatch]) {
-        Signal::reports(&self.tap, patches, |id| {
-            self.by_id
-                .get(&id)
-                .and_then(|&index| self.points.get(index))
-        });
     }
     fn poll_bindings(
         &self,
@@ -617,6 +684,22 @@ pub(crate) struct ControlJob {
     pub payload_quota: OwnedSemaphorePermit,
     pub count_quota: OwnedSemaphorePermit,
 }
+
+/// Keep the unknown outcome even when the association's diagnostic is much
+/// larger than the command's admitted terminal event.
+pub(crate) fn unconfirmed(message: Arguments<'_>) -> ControlOutcome {
+    let prefix = BoundedText::<{ 4 * DIAGNOSTIC_BYTES }>::prefix(message, DIAGNOSTIC_BYTES);
+    let reason = match prefix
+        .as_ref()
+        .ok()
+        .and_then(|text| <&str>::try_from(text).ok())
+    {
+        Some(text) => control_diagnostic(text.to_owned()),
+        None => "IEC control response unavailable".into(),
+    };
+    ControlOutcome::SentWithoutConfirmation { reason }
+}
+
 pub(crate) struct Live {
     pub generation: IngressGeneration,
     pub calling_window: u16,
@@ -969,7 +1052,9 @@ impl SouthwardHandle for MmsHandle {
         context: ControlContext,
     ) -> DriverResult<ControlOutcome> {
         let target = context.target();
-        if target.channel_id != self.channel.id || target.device_id != device.id() {
+        if i32::from(target.channel_id) != self.channel.id
+            || i32::from(target.device_id) != device.id()
+        {
             return Err(DriverError::InvalidStateError(
                 "IEC parameter authority targets another channel or device".into(),
             ));

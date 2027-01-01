@@ -8,6 +8,7 @@ use super::super::{
     execution::{build_jobs, CommandSpec, ProcessOutcome, RunContext},
     machine,
     peer::Peer,
+    schema_probe::LINUX_PAIR,
     system::inputs::ContextInputs,
     terminal::{self, ExitPolicy},
 };
@@ -31,9 +32,9 @@ use uuid::Uuid;
 mod observation;
 
 const HOST: &str = "ng-gateway-bin";
-const XML: &str = "xmllint";
 const UNIT: &str = "ng-gateway.service";
 const PROBE: &str = "ng-gateway-verification-peer";
+const SERVICE_INPUTS: [&str; 3] = [HOST, PROBE, UNIT];
 const SERVICE_FILE: &str = "deploy/linux/systemd/ng-gateway.service";
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Ord, PartialOrd)]
@@ -231,6 +232,22 @@ fn archive(root: &Path, commit: &str, out: &Path, run: &RunContext) -> AnyhowRes
     Ok(())
 }
 
+/// Require the complete exported inventory, including the selected Linux
+/// program, before staging it on the selected systemd manager.
+fn service_inputs(dir: &Path) -> AnyhowResult<()> {
+    let mut pending = BTreeSet::from(SERVICE_INPUTS);
+    for entry in dir.read_dir()? {
+        let entry = entry?;
+        let name = entry.file_name();
+        ensure!(
+            entry.file_type()?.is_file() && name.to_str().is_some_and(|name| pending.remove(name)),
+            "Unexpected service input {name:?}"
+        );
+    }
+    ensure!(pending.is_empty(), "Missing service inputs {pending:?}");
+    Ok(())
+}
+
 fn prepare_guest(
     root: &Path,
     work: &Path,
@@ -289,9 +306,9 @@ fn prepare_guest(
         &work.join("linux-build.json"),
         &serde_json::to_value(build)?,
     )?;
+    service_inputs(&output)?;
     ensure!(
-        output.read_dir()?.count() == 4
-            && digest(&output.join(UNIT))? == digest(&root.join(SERVICE_FILE))?,
+        digest(&output.join(UNIT))? == digest(&root.join(SERVICE_FILE))?,
         "Unexpected service outputs"
     );
     inputs.verify(root, run)?;
@@ -323,7 +340,6 @@ fn manager_version(line: &str, manager: &str) -> bool {
 pub(in crate::verify) struct Installation<'a> {
     pub(in crate::verify) owner: Manager<'a>,
     pub(in crate::verify) host: &'a str,
-    pub(in crate::verify) validator: &'a str,
     pub(in crate::verify) runner: &'a str,
 }
 
@@ -352,7 +368,6 @@ struct Report {
     manager: String,
     files: BTreeMap<String, String>,
     host_sha256: String,
-    validator_sha256: String,
     unit_sha256: String,
     cases: BTreeMap<Scenario, ServiceCase>,
 }
@@ -363,9 +378,11 @@ impl Report {
         let target = self.target;
         ensure!(target.linux(), "Unsupported systemd target");
         ensure!(
-            files.len() == 4
+            files.len() == SERVICE_INPUTS.len()
                 && files.get(HOST) == Some(&self.host_sha256)
-                && files.get(XML) == Some(&self.validator_sha256)
+                && files
+                    .get("runner")
+                    .is_some_and(|runner| runner != &self.host_sha256)
                 && files.get(UNIT) == Some(&self.unit_sha256)
                 && self.unit_sha256 == digest(&root.join(SERVICE_FILE))?
                 && self.cases.len() == Scenario::ALL.len(),
@@ -379,7 +396,6 @@ impl Report {
             ensure!(
                 platform == target
                     && installation.host == self.host_sha256
-                    && installation.validator == self.validator_sha256
                     && files
                         .get("runner")
                         .is_some_and(|s| s == installation.runner),
@@ -512,7 +528,6 @@ pub(super) fn exercise(
             fs::create_dir(&dir)?;
             for (src, name) in [
                 (host, HOST),
-                (&inputs.validator, XML),
                 (&root.join(SERVICE_FILE), UNIT),
                 (peer.verified()?, PROBE),
             ] {
@@ -539,10 +554,10 @@ fn measure(
     work: &Path,
     run: &RunContext,
 ) -> AnyhowResult<Value> {
-    let binaries = [HOST, XML, PROBE, UNIT];
     let identities = || -> AnyhowResult<BTreeMap<String, String>> {
         let mut files = BTreeMap::new();
-        for member in binaries {
+        service_inputs(dir)?;
+        for member in SERVICE_INPUTS {
             let path = dir.join(member);
             ensure!(
                 path.is_file() && path.canonicalize()? == path,
@@ -570,8 +585,8 @@ fn measure(
             }
         };
         spec.command().arg("systemd");
-        let request =
-            json!({"id":id.simple().to_string(),"case":scenario,"uid":user,"files":files});
+        let request = json!({"id":id.simple().to_string(),"case":scenario,"uid":user,"files":files,
+                "samples":[LINUX_PAIR.valid,LINUX_PAIR.invalid]});
         let outcome = spec.run(
             run,
             &work.join(scenario.name()),
@@ -592,7 +607,7 @@ fn measure(
     }
     Ok(
         json!({"execution":owner.mode(),"cases":cases,"target":target,"uid":user,"manager":version,
-        "host_sha256":files[HOST],"unit_sha256":files[UNIT],"validator_sha256":files[XML],"files":files}),
+        "host_sha256":files[HOST],"unit_sha256":files[UNIT],"files":files}),
     )
 }
 

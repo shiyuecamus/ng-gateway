@@ -23,8 +23,6 @@ env:
   COLLECTION_MQTT_IMAGE: eclipse-mosquitto@sha256:fa12172a051310efe5bcb7a6a11b77bd5faacb82cbacd7742aa758bf024fd8e4
   KAFKA_IMAGE: apache/kafka@sha256:9916d60eca5d599550e2c320230808fda342124ba550bb4ac4ea8591803262a0
   PULSAR_IMAGE: apachepulsar/pulsar@sha256:c30ad1646e00b2a7c9e89de949a91b6506afc5f1bd3f402a23eefc46990def88
-  XSD_SOURCE_URL: https://download.gnome.org/sources/libxml2/2.15/libxml2-2.15.4.tar.xz
-  XSD_SOURCE_SHA256: 98087fd181d9070724f3fbc65c7377db03038eb92bd882374daff44940138821
 
 jobs:
   quick:
@@ -49,6 +47,10 @@ jobs:
         run: |
           cargo test --locked -p ng-gateway-verification-peer
           node --test ng-gateway-xtask/tests/*.mjs
+      - name: Exercise the embedded IEC schema rules without installed validators
+        run: |
+          cargo test --locked --offline -p ng-gateway-xsd --features engine --test embedded
+          cargo test --locked --offline -p ng-proto-iec61850 --test scl --test nsd_facets --test engineering_namespace
       - name: Verify source obligations and interpreter boundaries
         run: |
           cargo xtask verify bindings
@@ -214,13 +216,6 @@ jobs:
           digest="$(sha256sum "$tool" | cut -c1-64)"
           printf 'NG_GATEWAY_QUALIFICATION_TOOL_SHA256=%s\n' "$digest" >> "$GITHUB_ENV"
 
-      - name: Prepare the pinned engineering XSD validator
-        run: |
-          target="$(rustc -vV | sed -n 's/^host: //p')"
-          output="$CARGO_TARGET_DIR/xsd-validator/$target"
-          target/qualification-tool/ng-gateway-xtask package xsd --target "$target" --output "$output"
-          echo "NG__GENERAL__ENGINEERING__VALIDATOR_PATH=$output/xmllint" >> "$GITHUB_ENV"
-
       - name: Build the independent Modbus reference peer
         run: |
           peers="$CARGO_TARGET_DIR/reference-peers"
@@ -383,11 +378,8 @@ jobs:
           "$tool" verify prepare-peers "${selected[@]}" --output target/reference-peers > "$receipt"
           digest="$(sha256sum "$receipt" | cut -d ' ' -f1)"
           echo "NG_GATEWAY_REFERENCE_BUILD_SHA256=$digest" >> "$GITHUB_ENV"
-          host="$(rustc -vV | sed -n 's/^host: //p')"
-          target/qualification-tool/ng-gateway-xtask package xsd --target "$host" --output "target/xsd-validator/$host"
           tree="$(cat target/e2e-ui/CURRENT)"
           {
-            echo "NG__GENERAL__ENGINEERING__VALIDATOR_PATH=$PWD/target/xsd-validator/$host/xmllint"
             echo "NG_GATEWAY_MODBUS_REFERENCE_PEER=$PWD/target/reference-peers/libmodbus-3.2.0-peer"
             echo "NG_UI_ARTIFACT_STORE=$PWD/target/e2e-ui"
             echo "NG_UI_ARTIFACT_TREE=$tree"
@@ -511,10 +503,7 @@ jobs:
           sudo apt-get install -y libpcap-dev libsasl2-dev protobuf-compiler cmake
           pnpm --dir ng-gateway-ui install --frozen-lockfile --ignore-scripts
           pnpm --dir ng-gateway-ui run postinstall
-          host="$(rustc -vV | sed -n 's/^host: //p')"
-          target/qualification-tool/ng-gateway-xtask package xsd --target "$host" --output "target/xsd-validator/$host"
           target/qualification-tool/ng-gateway-xtask verify prepare-peers --peer modbus --output target/reference-peers
-          export NG__GENERAL__ENGINEERING__VALIDATOR_PATH="$PWD/target/xsd-validator/$host/xmllint"
           export NG_GATEWAY_MODBUS_REFERENCE_PEER="$PWD/target/reference-peers/libmodbus-3.2.0-peer"
           export NG_UI_ARTIFACT_STORE="$PWD/target/e2e-ui"
           NG_UI_ARTIFACT_TREE="$(cat target/e2e-ui/CURRENT)"
@@ -617,10 +606,7 @@ jobs:
           sudo apt-get install -y libpcap-dev libsasl2-dev protobuf-compiler cmake
           pnpm --dir ng-gateway-ui install --frozen-lockfile --ignore-scripts
           pnpm --dir ng-gateway-ui run postinstall
-          host="$(rustc -vV | sed -n 's/^host: //p')"
-          target/qualification-tool/ng-gateway-xtask package xsd --target "$host" --output "target/xsd-validator/$host"
           target/qualification-tool/ng-gateway-xtask verify prepare-peers --peer modbus --output target/reference-peers
-          export NG__GENERAL__ENGINEERING__VALIDATOR_PATH="$PWD/target/xsd-validator/$host/xmllint"
           export NG_GATEWAY_MODBUS_REFERENCE_PEER="$PWD/target/reference-peers/libmodbus-3.2.0-peer"
           export NG_UI_ARTIFACT_STORE="$PWD/target/e2e-ui"
           NG_UI_ARTIFACT_TREE="$(cat target/e2e-ui/CURRENT)"
@@ -902,9 +888,6 @@ jobs:
           cp "$RUNNER_TEMP/gateway-ui/gateway-ui.tar" "$base/ui.tar"
           printf '%s  %s\n' "$UI_ARCHIVE" "$base/ui.tar" | sha256sum --check
           test "$(tar -xOf "$base/ui.tar" CURRENT)" = "$TREE"
-          curl -q -fLsS --proto '=https' --proto-redir '=https' --max-time 90 --max-filesize 8388608 \
-            "$XSD_SOURCE_URL" -o "$base/libxml2.tar.xz"
-          printf '%s  %s\n' "$XSD_SOURCE_SHA256" "$base/libxml2.tar.xz" | sha256sum --check
       - name: Execute both independent cold environments and inspect their process trees
         id: compare-interpreters
         run: |

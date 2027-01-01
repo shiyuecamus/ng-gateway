@@ -3,10 +3,11 @@
 use crate::{
     capability::CapabilityOwner,
     collector::NGCollector,
-    commissioning::verification,
+    commissioning::verification::Owner,
     engineering::service::EngineeringService,
     southward::{
         bus::SouthwardDataBus,
+        index::ChannelGate,
         native_material::PreparedChannelMaterial,
         topology::{
             topology_validation_error, ChannelActivationState, PreparedChannelActivation,
@@ -16,12 +17,13 @@ use crate::{
     },
 };
 use chrono::Utc;
-use dashmap::DashMap;
+use commissioning::{Approved, ApprovedEdit, GrantChange};
+use isolation::Destinations;
 use ng_gateway_domain::{
     domain::{
         commissioning::limits::Assessed,
         configuration::{
-            edit::{self, RuntimeBinding},
+            edit::{Activation, Review, RuntimeBinding, Submission},
             ConfigurationChange, MAX_ACTIVATION_ERROR_BYTES,
         },
         control::ControlCapacity,
@@ -39,6 +41,7 @@ use ng_gateway_domain::{
             CommittedConfiguration, ConfigurationCommitAuthority, ConfigurationRuntime,
             ConfigurationWrite, ConfigurationWriter, EditPhase, Evaluation,
         },
+        engineering_publication::PublicationMeter,
         topology::ChannelTopologyInput,
     },
     settings::{EngineeringPublicationQuotaLimits, Southward},
@@ -49,7 +52,6 @@ use ng_gateway_runtime::{
     admission::{task::TaskSet, ByteBudget, DataLease},
     allocation::Shared,
 };
-use ng_gateway_sdk::ingress::SampleIngress;
 use oneshot::Sender;
 use serde::Serialize;
 use std::{
@@ -64,7 +66,7 @@ use std::{
 };
 use tokio::{
     runtime::Handle,
-    sync::{oneshot, Mutex, OwnedRwLockWriteGuard, RwLock},
+    sync::{oneshot, Mutex, OwnedRwLockWriteGuard},
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
@@ -75,28 +77,15 @@ pub(crate) mod commissioning;
 mod isolation;
 pub(crate) mod publication;
 
-/// Configuration changes, writes and actions share the same per-channel owner.
-#[derive(Default)]
-pub(crate) struct ChannelOperationGates {
-    channels: DashMap<i32, Arc<RwLock<()>>>,
-}
-
-impl ChannelOperationGates {
-    pub(crate) fn lock_for(&self, channel_id: i32) -> Arc<RwLock<()>> {
-        Arc::clone(
-            self.channels
-                .entry(channel_id)
-                .or_insert_with(|| Arc::new(RwLock::new(())))
-                .value(),
-        )
-    }
-}
-
 #[derive(Serialize)]
 enum Operation {
-    Change(commissioning::ApprovedEdit),
-    Commission(Box<commissioning::Approved>),
-    ControlAccess(Box<commissioning::GrantChange>),
+    Change(ApprovedEdit),
+    Commission(Box<Approved>),
+    ControlAccess(Box<GrantChange>),
+    Confirm {
+        channel_id: i32,
+        revision: u64,
+    },
     Reactivate {
         channel_id: i32,
         expected_desired: u64,
@@ -150,7 +139,7 @@ struct DesiredActivation {
 struct ConfigurationChangeRuntime<'a> {
     coordinator: &'a ConfigurationCoordinator,
     context: &'a RequestInput<()>,
-    permits: &'a mut Vec<OwnedRwLockWriteGuard<()>>,
+    permits: &'a mut Vec<OwnedRwLockWriteGuard<ChannelGate>>,
     materials: BTreeMap<i32, Option<PreparedChannelMaterial>>,
     validated: Vec<ValidatedChannelConfiguration>,
 }
@@ -170,20 +159,18 @@ impl ConfigurationRuntime for ConfigurationChangeRuntime<'_> {
                 NGError::ConfigurationError("invalid installed driver checksum".into())
             })?;
         let current = owner.runtime.index.channels.get(&channel);
-        let generation = current.as_ref().map(|prior| {
-            let live = prior.ingress.generation().ok();
-            (
-                prior.configuration_revision,
-                live.map_or(0, |g| g.config_epoch),
-                live.map_or(0, |g| g.session_epoch),
-            )
-        });
-        let extend_reads = current.is_some_and(|prior| {
-            Arc::ptr_eq(&prior.registration, &registration)
-                && prior.state.phase.is_connected()
-                && prior.is_enabled()
-                && !prior.config.collectable()
-        }) && registration.can_extend_reads()?;
+        let generation = current
+            .as_ref()
+            .map(|prior| prior.ingress.installed(prior.configuration_revision))
+            .transpose()?;
+        let extend_reads = generation.is_some_and(|v| v.has_session())
+            && current.is_some_and(|prior| {
+                Arc::ptr_eq(&prior.registration, &registration)
+                    && prior.state.phase.is_connected()
+                    && prior.is_enabled()
+                    && !prior.config.collectable()
+            })
+            && registration.can_extend_reads()?;
         Ok(RuntimeBinding {
             driver_digest,
             generation,
@@ -201,8 +188,10 @@ impl ConfigurationRuntime for ConfigurationChangeRuntime<'_> {
         // Creation has no discoverable identity before INSERT.
         let permit = self
             .coordinator
-            .gates
-            .lock_for(channel_id)
+            .runtime
+            .runtime
+            .index
+            .channel_gate(channel_id)
             .try_write_owned()
             .map_err(|_| {
                 NGError::ConfigurationConflict(format!(
@@ -286,7 +275,7 @@ struct CommittedChange {
     affected: Vec<i32>,
     revoke_errors: Vec<String>,
     // The owned worker holds these through the final durable activation outcome.
-    channel_guards: Vec<OwnedRwLockWriteGuard<()>>,
+    channel_guards: Vec<OwnedRwLockWriteGuard<ChannelGate>>,
 }
 
 /// Owned mutation work survives an HTTP caller dropping its response future.
@@ -306,7 +295,7 @@ enum HeldTopology {
 struct UnconfirmedConfiguration {
     receipt: Uuid,
     _topology: HeldTopology,
-    _channel_guards: Vec<OwnedRwLockWriteGuard<()>>,
+    _channel_guards: Vec<OwnedRwLockWriteGuard<ChannelGate>>,
     _input: Option<Shared<DataLease>>,
     permit: OnceLock<AdmissionPermit>,
 }
@@ -315,7 +304,7 @@ pub(crate) struct ConfigurationCoordinator {
     unconfirmed: OnceLock<UnconfirmedConfiguration>,
     host_runtime: Handle,
     original: ByteBudget,
-    pub(crate) verification: OnceLock<verification::Owner>,
+    pub(crate) verification: OnceLock<Owner>,
     activation_store: Arc<dyn ChannelActivationStore>,
     restoration: Arc<dyn ChannelRestoration>,
     writer: Arc<dyn ConfigurationWriter>,
@@ -325,15 +314,13 @@ pub(crate) struct ConfigurationCoordinator {
     collector: Arc<NGCollector>,
     capabilities: Option<Arc<CapabilityOwner>>,
     bus: Arc<SouthwardDataBus>,
-    gates: Arc<ChannelOperationGates>,
     settings: Arc<Southward>,
     pub(crate) engineering: Option<Arc<EngineeringService>>,
     /// Durable policy of the coordinator that commits reviewed publications.
-    publications: Arc<ng_gateway_domain::ports::engineering_publication::PublicationMeter>,
+    publications: Arc<PublicationMeter>,
     control_capacity: ControlCapacity,
     commit: Mutex<()>,
-    lab: isolation::Destinations,
-    install: Mutex<()>,
+    lab: Destinations,
     tasks: Mutex<TaskSet<()>>,
     admission: Arc<Admission>,
     stopping: AtomicBool,
@@ -352,7 +339,6 @@ pub(crate) struct ConfigurationCoordinatorParams {
     /// The management observation owner when the application serves native capabilities.
     pub capabilities: Option<Arc<CapabilityOwner>>,
     pub bus: Arc<SouthwardDataBus>,
-    pub gates: Arc<ChannelOperationGates>,
     pub settings: Arc<Southward>,
     pub engineering: Option<Arc<EngineeringService>>,
     /// Original engineering publication limits captured from the same startup source.
@@ -374,7 +360,6 @@ impl ConfigurationCoordinator {
             collector,
             capabilities,
             bus,
-            gates,
             settings,
             engineering,
             publication_limits,
@@ -399,20 +384,16 @@ impl ConfigurationCoordinator {
             collector,
             capabilities,
             bus,
-            gates,
             settings,
             engineering,
-            publications: Arc::new(
-                ng_gateway_domain::ports::engineering_publication::PublicationMeter {
-                    limits: publication_limits,
-                    count: AtomicU64::new(0),
-                    bytes: AtomicU64::new(0),
-                },
-            ),
+            publications: Arc::new(PublicationMeter {
+                limits: publication_limits,
+                count: AtomicU64::new(0),
+                bytes: AtomicU64::new(0),
+            }),
             control_capacity,
             commit: Mutex::new(()),
-            lab: isolation::Destinations::default(),
-            install: Mutex::new(()),
+            lab: Destinations::default(),
             tasks: Mutex::new(tasks),
             admission: Arc::new(Admission {
                 owner_id: Uuid::new_v4(),
@@ -464,7 +445,7 @@ impl ConfigurationCoordinator {
         change: ConfigurationChange,
         phase: EditPhase,
         context: &RequestInput<()>,
-    ) -> NGResult<Assessed<edit::Review>> {
+    ) -> NGResult<Assessed<Review>> {
         check_input(Some(context))?;
         let EditPhase::Propose { .. } = phase else {
             return Err(NGError::ConfigurationConflict(
@@ -509,9 +490,18 @@ impl ConfigurationCoordinator {
 
     pub(crate) async fn apply(
         self: &Arc<Self>,
-        change: RequestInput<commissioning::ApprovedEdit>,
+        change: RequestInput<ApprovedEdit>,
     ) -> RequestInput<NGResult<()>> {
         self.submit_input(change.map(Operation::Change)).await
+    }
+
+    /// Retry only the in-memory owner's confirmation. There is no fallback to activation.
+    pub(crate) async fn confirm(self: &Arc<Self>, channel_id: i32, revision: u64) -> NGResult<()> {
+        self.submit(Operation::Confirm {
+            channel_id,
+            revision,
+        })
+        .await
     }
 
     /// Retry the saved desired revision without manufacturing a new desired state.
@@ -714,6 +704,10 @@ impl ConfigurationCoordinator {
                 }
                 Err(error) => Err(error),
             },
+            Operation::Confirm {
+                channel_id,
+                revision,
+            } => self.retry_confirmation(channel_id, revision).await,
             Operation::Reactivate {
                 channel_id,
                 expected_desired,
@@ -756,10 +750,21 @@ impl ConfigurationCoordinator {
     async fn channel_permits(
         &self,
         ids: &BTreeSet<i32>,
-    ) -> NGResult<Vec<OwnedRwLockWriteGuard<()>>> {
+    ) -> NGResult<Vec<OwnedRwLockWriteGuard<ChannelGate>>> {
+        let permits = self.exclusive_channels(ids).await?;
+        for &id in ids {
+            self.require_released_installation(id).await?;
+        }
+        Ok(permits)
+    }
+
+    async fn exclusive_channels(
+        &self,
+        ids: &BTreeSet<i32>,
+    ) -> NGResult<Vec<OwnedRwLockWriteGuard<ChannelGate>>> {
         let mut permits = Vec::with_capacity(ids.len());
         for id in ids {
-            let gate = self.gates.lock_for(*id);
+            let gate = self.runtime.runtime.index.channel_gate(*id);
             let permit = tokio::select! {
                 biased;
                 _ = self.before_commit_stop.cancelled() => return Err(stopping()),
@@ -801,10 +806,10 @@ impl ConfigurationCoordinator {
 
     async fn commit_change(
         &self,
-        submission: edit::Submission,
+        submission: Submission,
         context: &RequestInput<()>,
     ) -> NGResult<Option<CommittedChange>> {
-        let edit::Submission { change, approval } = submission;
+        let Submission { change, approval } = submission;
         let original = self.writer.affected_channels(&change).await?;
         if approval.basis.channels.keys().ne(original.iter()) {
             return Err(NGError::ConfigurationConflict(
@@ -838,7 +843,7 @@ impl ConfigurationCoordinator {
             validated: Vec::with_capacity(capacity),
         };
         let extension = match approval.review.impact.channels.as_slice() {
-            [target] if target.activation == edit::Activation::InSession => {
+            [target] if target.activation == Activation::InSession => {
                 let prior = self
                     .runtime
                     .runtime
@@ -846,14 +851,13 @@ impl ConfigurationCoordinator {
                     .channels
                     .get(&target.channel_id)
                     .ok_or(NGError::ServiceUnavailable)?;
-                let stamp = prior.ingress.generation().map_err(|_| {
-                    NGError::ConfigurationConflict("installed session closed".into())
-                })?;
-                Some((
-                    prior.configuration_revision,
-                    stamp.config_epoch,
-                    stamp.session_epoch,
-                ))
+                let prior = prior.ingress.installed(prior.configuration_revision)?;
+                if !prior.has_session() {
+                    return Err(NGError::ConfigurationConflict(
+                        "installed session closed".into(),
+                    ));
+                }
+                Some(prior)
             }
             _ => None,
         };
@@ -1094,7 +1098,7 @@ impl ConfigurationCoordinator {
             return;
         }
         if !deleted.is_empty() {
-            let install_guard = self.install.lock().await;
+            let install_guard = self.runtime.runtime.index.install.write().await;
             if let Err(error) = self.runtime.remove_revoked_channels(&deleted) {
                 error!(channels = ?deleted, %error, "Deleted configuration remains fenced; runtime removal failed");
             }
@@ -1125,7 +1129,7 @@ impl ConfigurationCoordinator {
             }
         }
         let installed = {
-            let install_guard = self.install.lock().await;
+            let install_guard = self.runtime.runtime.index.install.write().await;
             let result = self
                 .runtime
                 .validate_install_batch(prepared)
@@ -1178,10 +1182,12 @@ impl ConfigurationCoordinator {
                 .await;
             let result = match outcome {
                 Ok(ChannelActivationState::Ready) => match self.collector.add_channel(id).await {
-                    Ok(()) => self
-                        .acknowledge_activation(attempt)
-                        .await
-                        .map(|()| verification::activate(ready)),
+                    Ok(()) => {
+                        if let Err(cause) = self.confirm_installation(attempt, None, ready).await {
+                            error!(channel_id=id, revision, %cause, "Installed activation remains fenced");
+                        }
+                        continue;
+                    }
                     Err(error) => Err(error),
                 },
                 Ok(ChannelActivationState::Disabled) => self

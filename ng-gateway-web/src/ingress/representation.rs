@@ -19,7 +19,7 @@ use actix_web::{
 use bytes::Bytes;
 use ng_gateway_compression::{Compression, CompressionFailure, Encoded, EncodingError};
 use ng_gateway_runtime::admission::{blocking::BlockingWork, output::Output};
-use std::io::{Error as IoError, ErrorKind, Result as IoResult};
+use std::io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult};
 
 // Match Actix Web 4.18.2 Compress's enabled codecs and preference order.
 // Its outer middleware still rejects unacceptable requests before dispatch.
@@ -77,7 +77,7 @@ impl Drop for EncodingGuard<'_> {
     }
 }
 
-async fn encode(owner: &Output, codec: Compression, source: Bytes) -> IoResult<Encoded> {
+async fn encode(owner: &Output, codec: Compression, source: Bytes) -> StdResult<Encoded> {
     owner.check_output()?;
     let issuer = owner.clone();
     let (job, result) = BlockingWork::new(owner.allocation_budget(), move || {
@@ -90,10 +90,10 @@ async fn encode(owner: &Output, codec: Compression, source: Bytes) -> IoResult<E
                     CompressionFailure::Checkpoint(error) => error,
                     CompressionFailure::Encoding(
                         EncodingError::Quota(_) | EncodingError::Allocation(_),
-                    ) => IoError::from(ErrorKind::OutOfMemory),
+                    ) => IoError::from(StdErrorKind::OutOfMemory),
                     CompressionFailure::Encoding(error) => {
                         tracing::error!(%error,"Failed to encode admitted management JSON");
-                        IoError::from(ErrorKind::InvalidData)
+                        IoError::from(StdErrorKind::InvalidData)
                     }
                 })
         }
@@ -136,7 +136,7 @@ pub(crate) async fn prepare<B: MessageBody>(
         .as_ref()
         .ok_or(JsonFailure::RequestAdmission)?;
     let encoded = encode(owner, codec, original).await.map_err(|error| {
-        if error.kind() == ErrorKind::InvalidData {
+        if error.kind() == StdErrorKind::InvalidData {
             JsonFailure::Internal
         } else {
             JsonFailure::from(error)

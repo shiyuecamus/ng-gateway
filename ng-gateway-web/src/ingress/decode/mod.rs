@@ -511,7 +511,10 @@ impl Decode for Value {
         match self {
             Self::Null => Ok(Self::Null),
             Self::Bool(value) => Ok(Self::Bool(*value)),
-            Self::Number(value) => Ok(Self::Number(value.clone())),
+            Self::Number(value) => {
+                scope.reserve::<Failure>(value.as_str().len())?;
+                Ok(Self::Number(value.clone()))
+            }
             Self::String(value) => value.copy_value(scope).map(Self::String),
             Self::Array(values) => values.copy_value(scope).map(Self::Array),
             Self::Object(values) => {

@@ -18,6 +18,7 @@ use ng_gateway_sdk::{
         Limits as TaskLimits, MmsService, ObservationScope, Session as IsolatedSession,
     },
 };
+use nix::net::if_;
 use serde_json::{json, Value};
 use std::{env, path::Path, process::Stdio};
 use tokio::{
@@ -55,7 +56,7 @@ fn isolated(port: u16, context: &QueryContext) -> AnyhowResult<Arc<dyn IsolatedS
         endpoint: SocketAddr::from(([127, 0, 0, 1], port)),
         source_ip: [127, 0, 0, 1].into(),
         interface: interface.into(),
-        interface_index: nix::net::if_::if_nametoindex(interface)?,
+        interface_index: if_::if_nametoindex(interface)?,
         protocol: Protocol::Iec61850,
         draft_id: Uuid::new_v4(),
         draft_revision: 7,

@@ -21,6 +21,10 @@ mod resource_quotas;
 pub mod southward;
 mod system;
 
+#[cfg(test)]
+#[path = "../../tests/unit/metric_retirement.rs"]
+mod retirement_tests;
+
 use self::{
     collector::{CollectorMetricsHub, CollectorResult},
     control::{ControlChannelMetricHandles, ControlMetricsHub},

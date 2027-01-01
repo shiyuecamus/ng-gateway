@@ -335,16 +335,25 @@ pub(crate) fn test_macros(root: &Path, file: &Path) -> AnyhowResult<Vec<(usize, 
     {
         return Ok(Vec::new());
     }
-    Ok(scan(root, file)?
+    // The scanner indexes both the final identifier and its qualified path.
+    // HIR expects one complete path per invocation, including imported task_local!.
+    let mut starts = BTreeMap::new();
+    for site in scan(root, file)? {
+        if site.kind == "macro"
+            && matches!(
+                site.name.as_str(),
+                "thread_local" | "task_local" | "tokio::task_local" | "decode_json_object"
+            )
+        {
+            starts
+                .entry(site.end)
+                .and_modify(|start: &mut usize| *start = (*start).min(site.start))
+                .or_insert(site.start);
+        }
+    }
+    Ok(starts
         .into_iter()
-        .filter(|site| {
-            site.kind == "macro"
-                && matches!(
-                    site.name.as_str(),
-                    "thread_local" | "tokio::task_local" | "decode_json_object"
-                )
-        })
-        .map(|site| (site.start, site.end))
+        .map(|(end, start)| (start, end))
         .collect())
 }
 
@@ -375,10 +384,34 @@ fn select(root: &Path, inventory: BTreeMap<String, Scope>) -> AnyhowResult<Value
 
 #[cfg(test)]
 mod tests {
-    use super::{Scanner, Selection};
+    use super::{test_macros, Scanner, Selection};
     use anyhow::Result as AnyhowResult;
     use serde_json::{json, Value};
+    use std::{fs, path::Path};
     use syn::visit::Visit;
+
+    #[test]
+    fn imported_and_qualified_task_locals_each_have_one_complete_call_path() -> AnyhowResult<()> {
+        let directory = tempfile::tempdir()?;
+        let source = r#"
+            use tokio::task_local;
+            // task_local! { static COMMENT: bool; }
+            const EXAMPLE: &str = "task_local!()";
+            task_local! { static FIRST: bool; }
+            tokio::task_local! { static SECOND: usize; }
+            task_local! { static THIRD: u8; }
+        "#;
+        let file = Path::new("lib.rs");
+        let root = directory.path().canonicalize()?;
+        fs::write(root.join(file), source)?;
+        let calls = test_macros(&root, file)?
+            .into_iter()
+            .map(|(start, end)| &source[start..end])
+            .collect::<Vec<_>>();
+        assert_eq!(calls, ["task_local", "tokio::task_local", "task_local"]);
+        directory.close()?;
+        Ok(())
+    }
 
     fn selected(body: &str, fields: Value) -> AnyhowResult<Vec<String>> {
         let tree = syn::parse_file(body)?;

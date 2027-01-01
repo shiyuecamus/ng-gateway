@@ -32,6 +32,7 @@ use ng_gateway_models::{
 };
 use ng_gateway_sdk::{
     admission::{ByteBudget, ByteLease},
+    allocation::Buffer,
     collection::{
         compiled::{CompiledProtocolPlan, PlanLayout},
         output::CollectionOutput,
@@ -41,8 +42,8 @@ use ng_gateway_sdk::{
     control::{ControlBindingRequest, ControlContext, ControlOutcome},
     error::{DriverError, DriverResult},
     southward::{
-        supervised::SouthwardHandle, types::AccessMode, validation::downcast_parameters,
-        CollectItem, RuntimeAction, RuntimeDevice, RuntimeParameter, RuntimePoint,
+        supervised::SouthwardHandle, validation::downcast_parameters, CollectItem, RuntimeAction,
+        RuntimeDevice, RuntimeParameter, RuntimePoint,
     },
     supervision::protocol::ReconnectHandle,
 };
@@ -213,12 +214,12 @@ impl Dl645Handle {
         phase: ControlSendPhase,
     ) -> DriverResult<ControlOutcome> {
         let session = self.load_session()?;
-        context.before_send(phase).await?;
-        let total = requests.len();
         let mut progress = WriteProgress {
-            total,
+            total: requests.len(),
             ..Default::default()
         };
+        context.preflight_batch(progress.completion_bound()).await?;
+        context.before_send(phase).await?;
         for request in requests {
             if let Err(error) = context.remaining() {
                 return progress.outcome(Some(error.to_string()));
@@ -256,13 +257,19 @@ struct CompiledDl645Group {
 }
 
 #[derive(Debug)]
+struct CompiledDl645Point {
+    point: Arc<Dl645Point>,
+    ordinal: usize,
+}
+
+#[derive(Debug)]
 struct CompiledDl645Plan {
     cache_key: CollectionPlanCacheKey,
     device_id: i32,
     device_name: Arc<str>,
     address: Address,
     groups: Box<[CompiledDl645Group]>,
-    points: Box<[Arc<Dl645Point>]>,
+    points: Box<[CompiledDl645Point]>,
     lease: ByteLease,
 }
 
@@ -297,7 +304,7 @@ impl SouthwardHandle for Dl645Handle {
     fn compile_collection_plan(
         &self,
         items: &[CollectItem],
-        _expected: &Arc<CollectionPlan>,
+        expected: &Arc<CollectionPlan>,
         plan_key: CollectionPlanCacheKey,
         budget: &ByteBudget,
     ) -> DriverResult<Arc<dyn CompiledProtocolPlan>> {
@@ -315,48 +322,89 @@ impl SouthwardHandle for Dl645Handle {
                 "Device is not a DL/T 645 device in this driver".to_string(),
             ))?;
         let count = data_points.len();
+        if count != expected.points().len() {
+            return Err(DriverError::ConfigurationError(
+                "DL/T 645 point count differs from collection coverage".into(),
+            ));
+        }
         let fixed = PlanLayout::shared::<CompiledDl645Plan>()
             .shared_slice::<u8>(device.device_name().len())
-            .array::<Arc<Dl645Point>>(count);
-        // Sort by DI and original position so aliases retain their configured order.
-        let scratch = fixed.array::<(usize, Arc<Dl645Point>)>(count);
-        let mut lease = scratch.reserve(budget)?;
-        let mut ordered = Vec::with_capacity(count);
+            .array::<CompiledDl645Point>(count);
+        let mut lease = fixed.reserve(budget)?;
+        let mut ordered = Vec::new();
+        ordered
+            .try_reserve_exact(count)
+            .map_err(|_| DriverError::DataAdmission)?;
         for (ordinal, runtime_point) in data_points.iter().enumerate() {
             let point = Arc::clone(runtime_point)
                 .downcast_arc::<Dl645Point>()
                 .map_err(|_| {
                     DriverError::InvalidEntity("Collection contains a non-DL/T645 point".into())
                 })?;
-            ordered.push((ordinal, point));
+            ordered.push(CompiledDl645Point { point, ordinal });
         }
-        ordered.sort_unstable_by_key(|(ordinal, point)| (point.di, *ordinal));
-        let groups = ordered.chunk_by(|a, b| a.1.di == b.1.di).count();
+        // Preserve sender order within a DI, then replace each temporary
+        // input position with its canonical coverage ordinal exactly once.
+        ordered.sort_unstable_by_key(|alias| (alias.point.di, alias.ordinal));
+        let mut seen =
+            Buffer::try_new(budget, count, |_| false).map_err(|_| DriverError::DataAdmission)?;
+        for alias in &mut ordered {
+            let point = &alias.point;
+            let Some(index) = expected.point_index(point.id) else {
+                return Err(DriverError::ConfigurationError(
+                    "DL/T 645 point is absent from collection coverage".into(),
+                ));
+            };
+            let entry = &expected.points()[index];
+            if seen[index]
+                || point.device_id != d.id
+                || entry.device_id != d.id
+                || entry.kind != point.r#type()
+                || entry.scope != point.snapshot_scope()
+                || entry.point_key.as_ref() != point.key()
+            {
+                return Err(DriverError::ConfigurationError(
+                    "DL/T 645 alias differs from collection coverage".into(),
+                ));
+            }
+            seen[index] = true;
+            alias.ordinal = index;
+        }
+        drop(seen);
+        let groups = ordered.chunk_by(|a, b| a.point.di == b.point.di).count();
         let retained = fixed.array::<CompiledDl645Group>(groups).bytes()?;
         if !lease.grow(retained - fixed.bytes()?) {
             return Err(DriverError::DataAdmission);
         }
-        let mut ranges = Vec::with_capacity(groups);
+        let mut ranges = Vec::new();
+        ranges
+            .try_reserve_exact(groups)
+            .map_err(|_| DriverError::DataAdmission)?;
         let mut start = 0;
-        for chunk in ordered.chunk_by(|a, b| a.1.di == b.1.di) {
+        for chunk in ordered.chunk_by(|a, b| a.point.di == b.point.di) {
+            if chunk
+                .iter()
+                .any(|alias| alias.point.bcd != chunk[0].point.bcd)
+            {
+                return Err(DriverError::ConfigurationError(
+                    "DL/T 645 aliases for one DI must agree on the physical BCD format".into(),
+                ));
+            }
             let end = start + chunk.len();
             ranges.push(CompiledDl645Group {
-                di: chunk[0].1.di,
+                di: chunk[0].point.di,
                 points: start..end,
             });
             start = end;
         }
-        let mut points = Vec::with_capacity(count);
-        points.extend(ordered.into_iter().map(|(_, point)| point));
         let device_name = Arc::from(device.device_name());
-        lease.shrink_to(retained);
         Ok(Arc::new(CompiledDl645Plan {
             cache_key: plan_key,
             device_id: d.id,
             device_name,
             address: d.address,
             groups: ranges.into_boxed_slice(),
-            points: points.into_boxed_slice(),
+            points: ordered.into_boxed_slice(),
             lease,
         }))
     }
@@ -395,32 +443,38 @@ impl SouthwardHandle for Dl645Handle {
 
                     match op_res {
                         Ok(resp) => {
-                            for point in &compiled.points[group.points.clone()] {
+                            for alias in &compiled.points[group.points.clone()] {
+                                let point = &alias.point;
                                 let heap_bytes =
                                     Dl645ValueCodec::projection_heap_bytes(point, resp.data.len())?;
-                                output.project(point.id, heap_bytes, |expected| {
-                                    let value = match Dl645ValueCodec::decode_point_value(
-                                        point, &resp.data,
-                                    ) {
-                                        Ok(v) => v,
-                                        Err(e) => {
-                                            tracing::warn!(
-                                                device_id,
-                                                point = %point.key,
-                                                error = %e,
-                                                "DL/T 645 decode value error"
-                                            );
-                                            return Ok(None);
-                                        }
-                                    };
+                                output.project_at(
+                                    alias.ordinal,
+                                    point.id,
+                                    heap_bytes,
+                                    |expected| {
+                                        let value = match Dl645ValueCodec::decode_point_value(
+                                            point, &resp.data,
+                                        ) {
+                                            Ok(v) => v,
+                                            Err(e) => {
+                                                tracing::warn!(
+                                                    device_id,
+                                                    point = %point.key,
+                                                    error = %e,
+                                                    "DL/T 645 decode value error"
+                                                );
+                                                return Ok(None);
+                                            }
+                                        };
 
-                                    Ok(Some(PointSample::observed(
-                                        point.id,
-                                        Arc::clone(&expected.point_key),
-                                        value,
-                                        resp.received_at,
-                                    )))
-                                })?;
+                                        Ok(Some(PointSample::observed(
+                                            point.id,
+                                            Arc::clone(&expected.point_key),
+                                            value,
+                                            resp.received_at,
+                                        )))
+                                    },
+                                )?;
                             }
                         }
                         Err(e) => {
@@ -449,8 +503,8 @@ impl SouthwardHandle for Dl645Handle {
         context: ControlContext,
     ) -> DriverResult<ControlOutcome> {
         let authorization = context.target();
-        if authorization.channel_id != self.inner.id
-            || authorization.device_id != device.id()
+        if i32::from(authorization.channel_id) != self.inner.id
+            || i32::from(authorization.device_id) != device.id()
             || device.channel_id() != self.inner.id
         {
             return Err(DriverError::InvalidStateError(
@@ -483,7 +537,7 @@ impl SouthwardHandle for Dl645Handle {
                 "DL/T645 action has no parameters".into(),
             ));
         }
-        let security = device.security_params()?;
+        let security = device.security;
         let mut requests = Vec::with_capacity(parameters.len());
         for (parameter, value) in &parameters {
             requests.push(self.prepare_control(parameter, value, device.address, security)?);
@@ -500,8 +554,8 @@ impl SouthwardHandle for Dl645Handle {
         context: ControlContext,
     ) -> DriverResult<ControlOutcome> {
         let authorization = context.target();
-        if authorization.channel_id != self.inner.id
-            || authorization.device_id != device.id()
+        if i32::from(authorization.channel_id) != self.inner.id
+            || i32::from(authorization.device_id) != device.id()
             || device.channel_id() != self.inner.id
         {
             return Err(DriverError::InvalidStateError(
@@ -528,27 +582,8 @@ impl SouthwardHandle for Dl645Handle {
         let point = point
             .downcast_ref::<Dl645Point>()
             .ok_or_else(|| DriverError::InvalidEntity("Point is not DL/T645".into()))?;
-        if !matches!(point.access_mode, AccessMode::Write | AccessMode::ReadWrite) {
-            return Err(DriverError::ValidationError(
-                "point is not writeable".into(),
-            ));
-        }
-        let param = Dl645Parameter {
-            name: point.name.clone(),
-            key: point.key.clone(),
-            data_type: point.wire_data_type(),
-            required: true,
-            default_value: None,
-            max_value: point.max_value,
-            min_value: point.min_value,
-            decimals: point.decimals,
-            bcd_bytes: point.bcd_bytes,
-            bcd_signed: point.bcd_signed,
-            function_code: Dl645FunctionCode::WriteData,
-            di: Some(point.di),
-            transform: point.transform,
-        };
-        let request = self.prepare_control(&param, value, d.address, d.security_params()?)?;
+        let param = control::point_parameter(point)?;
+        let request = self.prepare_control(&param, value, d.address, d.security)?;
         self.dispatch_controls(vec![request], context, ControlSendPhase::ParameterWrite)
             .await
     }

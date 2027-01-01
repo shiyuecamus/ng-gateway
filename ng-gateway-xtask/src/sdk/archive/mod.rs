@@ -72,21 +72,21 @@ impl Worktree {
         })
     }
 
-    pub(super) fn exercise(
-        self,
+    /// Keep the package VCS marks and the actual source selection together.
+    pub(super) fn package(
+        &self,
         root: &Path,
         work: &Path,
         contract: &Contract,
         graph: &Graph,
         run: &RunContext,
-        stage: &Stage,
-    ) -> AnyhowResult<Value> {
+    ) -> AnyhowResult<(Archives, Value)> {
         let packages = work.join("working");
         fs::create_dir(&packages)?;
         let origin = Origin::Working(&self.changed);
         let invocation = origin.package(root, &packages, run)?;
         ensure!(
-            Self::capture(root)? == self,
+            Self::capture(root)? == *self,
             "SDK source changed during package verification"
         );
         let actual = Archives::inspect(
@@ -97,6 +97,28 @@ impl Worktree {
             graph,
             origin,
         )?;
+        Ok((actual, invocation))
+    }
+
+    /// Bind the worktree supplied to the compiler to its freshly captured SDK subset.
+    pub(super) fn verify_source(&self, head: &str, materialized: &str) -> AnyhowResult<()> {
+        ensure!(
+            self.head == head && self.source == materialized,
+            "SDK and engineering inputs differ"
+        );
+        Ok(())
+    }
+
+    pub(super) fn exercise(
+        self,
+        root: &Path,
+        work: &Path,
+        contract: &Contract,
+        graph: &Graph,
+        run: &RunContext,
+        stage: &Stage,
+    ) -> AnyhowResult<Value> {
+        let (actual, invocation) = self.package(root, work, contract, graph, run)?;
         let staged = actual.stage()?;
         let mut observations = stage.exercise(root, &staged, contract, run)?;
         ensure!(
@@ -400,6 +422,8 @@ fn sources(root: &Path, name: &str, contract: &Contract) -> AnyhowResult<BTreeMa
             "build.rs",
             "build_environment.rs",
             "build_identity/mod.rs",
+            "build_identity/selection.rs",
+            "build_identity/source_roles.rs",
             "README.md",
             "boot-contract",
             &contract.header,

@@ -21,7 +21,12 @@ use crate::{
     transform::Transform,
 };
 
-use ng_gateway_models::{key::SnapshotScope, value::data_type::DataType};
+use ng_gateway_models::{
+    control::method::ActionTarget,
+    key::SnapshotScope,
+    sample::FeedbackBasis,
+    value::{data_type::DataType, range::NumericBound},
+};
 use serde::{ser::SerializeSeq, Deserialize, Serialize, Serializer};
 use serde_json::Value;
 use std::{
@@ -146,21 +151,14 @@ impl<'a> From<&'a dyn RuntimeDevice> for Device<&'a str> {
     }
 }
 
-/// Effective numeric bounds keep their exact optional IEEE representation.
+/// The two optional endpoints retain their declared numeric representation.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NumericBounds {
-    pub minimum: Option<u64>,
-    pub maximum: Option<u64>,
-}
-
-impl From<(Option<f64>, Option<f64>)> for NumericBounds {
-    fn from((minimum, maximum): (Option<f64>, Option<f64>)) -> Self {
-        Self {
-            minimum: minimum.map(f64::to_bits),
-            maximum: maximum.map(f64::to_bits),
-        }
-    }
+    /// Logical minimum, including exact wide integer text.
+    pub minimum: Option<NumericBound>,
+    /// Logical maximum.
+    pub maximum: Option<NumericBound>,
 }
 
 /// Exact optional floating-point factors in the effective logical transformation.
@@ -206,6 +204,8 @@ pub struct Point<Text = String> {
     pub kind: DataPointType,
     /// Immutable collection and ingress namespace declared by the issuing driver.
     pub scope: SnapshotScope,
+    /// Admissible evidence for this particular converted point.
+    pub feedback_basis: Option<FeedbackBasis>,
     pub data_type: DataType,
     pub wire_type: DataType,
     pub logical_type: DataType,
@@ -226,12 +226,16 @@ impl<'a> From<&'a dyn RuntimePoint> for Point<&'a str> {
             key: point.key(),
             kind: point.r#type(),
             scope: point.snapshot_scope(),
+            feedback_basis: point.feedback_basis(),
             data_type: point.data_type(),
             wire_type: point.wire_data_type(),
             logical_type: point.logical_data_type(),
             access_mode: point.access_mode(),
             unit: point.unit(),
-            bounds: (point.min_value(), point.max_value()).into(),
+            bounds: NumericBounds {
+                minimum: point.min_value(),
+                maximum: point.max_value(),
+            },
             transform: point.transform().into(),
             readable: point.readable(),
             writable: point.writable(),
@@ -279,7 +283,10 @@ impl<'a> From<&'a dyn RuntimeParameter> for Parameter<&'a str, &'a Value> {
             default_value: parameter
                 .default_value()
                 .map_or(ParameterDefault::Absent, ParameterDefault::Present),
-            bounds: (parameter.min_value(), parameter.max_value()).into(),
+            bounds: NumericBounds {
+                minimum: parameter.min_value(),
+                maximum: parameter.max_value(),
+            },
             transform: parameter.transform().into(),
         }
     }
@@ -288,11 +295,7 @@ impl<'a> From<&'a dyn RuntimeParameter> for Parameter<&'a str, &'a Value> {
 /// The effective command and all of its ordered typed parameters.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct Action<
-    Text = String,
-    Inputs = Vec<Parameter>,
-    Target = ng_gateway_models::control::method::ActionTarget,
-> {
+pub struct Action<Text = String, Inputs = Vec<Parameter>, Target = ActionTarget> {
     pub id: i32,
     pub device_id: i32,
     pub name: Text,
@@ -313,13 +316,7 @@ impl Serialize for BorrowedParameters<'_> {
     }
 }
 
-impl<'a> From<&'a dyn RuntimeAction>
-    for Action<
-        &'a str,
-        BorrowedParameters<'a>,
-        &'a ng_gateway_models::control::method::ActionTarget,
-    >
-{
+impl<'a> From<&'a dyn RuntimeAction> for Action<&'a str, BorrowedParameters<'a>, &'a ActionTarget> {
     fn from(action: &'a dyn RuntimeAction) -> Self {
         Self {
             id: action.id(),

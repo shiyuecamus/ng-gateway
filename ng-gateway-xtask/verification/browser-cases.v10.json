@@ -1,0 +1,1203 @@
+{
+  "version": 10,
+  "playwright": "1.58.0",
+  "manager": "pnpm@10.28.2",
+  "lock_sha256": "fe45004da4618620e84ec750673d8ecadfacd8bf48bede5e6b4cb5c5ccb017c3",
+  "config_sha256": "d558494d6678a6f1f33e458ad33f721d8eb55768cbe19f40e79cc9d5a4524a78",
+  "files": {
+    "authentication.spec.ts": "6816d73e2125eabb94b55330f3f06233017da2688d2c891a4efeb9cdd67d10cb",
+    "branding-write.spec.ts": "a1f45d603b856edecfcd675c7704651738777fd4cf59db208e143f8a12da96ac",
+    "channel-creation-permissions.spec.ts": "97d583aaaad128bdf3b9b060bc59d41e3f078c9b1992badbc4e389e40230bc26",
+    "cjt188-kernel.spec.ts": "d522301f1d18da6f4752e9accb226ec2c15158aab4c9ba4294067c82b1ca296a",
+    "commissioning-ui.spec.ts": "d56c1ff9b277da2c4de7d66a5a3d7bd5b2a97cb422b1fe71ff85cfab7600f584",
+    "commissioning.spec.ts": "b671c0df4a86e68336b1544e583519694f6fc1b7e5d76734ee80b531cda206f9",
+    "control-history.spec.ts": "d802c22b7d4f86637edfbf4009e0ee8534398047ea59d051125bd59acb2074e0",
+    "device-rpc-response.spec.ts": "021600278c26f2fc99ed11cdd610e22ff695f719c196630bc660f507888cb58a",
+    "dlt645-kernel.spec.ts": "0428d4fc93650d14cad7ddb420f07faa77731c3d37f358d00f56131875fca1a1",
+    "dnp3-native.spec.ts": "70aa5ddf8ab7b422119dc77db3b95c2274ed8df039aba21dc5e11f90d471ca88",
+    "ethernet-ip-logix.spec.ts": "beef732697d7a563030e1acf4dcded6b152ed6e255e81b89262d4f8920016d35",
+    "ethernet-ip-native.spec.ts": "09ada2d5b9ae2a8f8e06186aadf95b433eeac727702f6d88feddd6e1ed8a60cb",
+    "iec104-interrogation.spec.ts": "6d586e70f0314911bd08e42c75ab9a80c015de5d1eba1d65c2d85b3bcebab55f",
+    "iec104-timing.spec.ts": "1237618fe717f9425d4e666fe4c73875d9b900b119458bb073befbbf7a17e28d",
+    "iec61850-commissioning.spec.ts": "474f62c30d9a962e05ef1ff274c891561de608eea225ed449d2f4c608d25f8ff",
+    "iec61850-control.spec.ts": "b08df3125f9aae55404ff75a140fa6712ecc71d5d729d29de3ffc3da0dc0f4a0",
+    "iec61850-engineering.spec.ts": "89c78f4efe8454833329a8b593524ef1684468aafbfa6d7a4cbefa8200f603a1",
+    "iec61850-goose-publication.spec.ts": "3c3b11a402c22fc91b3b54083a5d8432d894233bff08144135b60c2f48eb42be",
+    "iec61850-nsd.spec.ts": "0a856577e5cbfdaa01b71eb288057645f6402d9393f8cf18386156e219838d54",
+    "iec61850-parameter.spec.ts": "d750304f49fe45f3c53f7075522b41f231f95b9ffc3d5cb7400560be2027e4c5",
+    "iec61850-publication.spec.ts": "fbcc63d34bfc94ccb5ec9e6e9bab3a70ac62727d6d1adea01b844799a327c9a1",
+    "iec61850-thingsboard.spec.ts": "5e038da0137c8f94b4de01bfe05d58811f1f129478799b98760b9316da8c0aa7",
+    "iec61850-tls.spec.ts": "46a740960756bd00e899815c89e746f7211e5aa38133295143dbc917a898d464",
+    "mc-kernel.spec.ts": "7cfcbeaf6bac5c86c7181960d6d4e25c2b0dca4d588ecf37ef216c9fcb151d34",
+    "menu-tree.spec.ts": "9a03e8b862c8c3f40269e4a2c5f5a72e93e37bb658ef3b3dc7a6704ca52aaed6",
+    "modbus-kernel.spec.ts": "ffe16edb510e74022b77a3846bbee40cbda4d986b743180ccccab5e678b9e220",
+    "monitor-delta-recovery.spec.ts": "90480f0edd634d25874fc009cb8f8a45389566c1a709b7d0c9c7ea61e807786f",
+    "native-cohort-installation.spec.ts": "377eb3b07c4d07f58a54644b87a5971abdd0714fb3d8ab0b2a64302a94653fdf",
+    "network-readback.spec.ts": "ed2f311f6280c4cf02371d56f262d53851bf8f8fdf40542c378fcf5af7db389a",
+    "offline-console.spec.ts": "c9ebf88c4c4a35fe4c903d7647be231ce74220ab27c1c728c7909461afd301f9",
+    "opcua-certificates.spec.ts": "64c052cad7413d99c81cbd3c1b75f73aea60013dacd27efae94d572b75c45acb",
+    "opcua-commissioning.spec.ts": "029a73244a0ae1a8cd32c982cfc80c6b9a395a2de6d607980c4f404f965d7453",
+    "opcua-read-window.spec.ts": "e7fa4071a50a5a33a651bdb59afe95c9592da1c7d0e32601fb6a61769cc7e0d0",
+    "opcua-subscription.spec.ts": "c084b900c89d9b97b877a099e96837cc87844b0ea089de1b223fa5c67e2872ee",
+    "point-constraints.spec.ts": "d51e7264e5508e4e4b7bbac28251dd5e788977c1dd9080825462bc6f343be3bf",
+    "point-management.spec.ts": "92fa93afe921018732aef9223279aa4f8cb508f3b41750c6a3b29c6595e2bbaf",
+    "process-lifecycle.spec.ts": "88113e93a23cde0400df866e86b29de3d415ad502444d884e6914ab86f1e7db5",
+    "s7-kernel.spec.ts": "27f8347fb7e094e92b581778fef0de8b4d5f096743d04ffb0c8fe2c835c532a8",
+    "subscription-directory.spec.ts": "a98176224e7968a4e983ef57264734468e05ea0ded1e41eca44deb1c501220df",
+    "subscription-patch.spec.ts": "74485e704eb9262e95e499b99f2fc6af0d3bfaf5aa048af0e90a211f4112fced",
+    "system-settings-source.spec.ts": "b56527f05c2f43813eab7ecceec91ada67b561cf0ca3187e4d22893c179081ee",
+    "time-semantics.spec.ts": "09ecfa8994590f59abc205ffa0e62e5a167e01c1ef98b2cceddc05e6342d8a17",
+    "user-page.spec.ts": "74c50eeaf3918764d5563d0a2c429082ed5983a034fa8af6e6e7ba33b91815c7"
+  },
+  "journeys": {
+    "1440038b1a2b419969d8-b4de39ca1c0d316ef673": {
+      "file": "opcua-certificates.spec.ts",
+      "line": 171,
+      "column": 1,
+      "title": "operator views northward and southward public certificates from the real gateway",
+      "project_id": "",
+      "project_name": ""
+    },
+    "1a159a711bd5f0049cfe-2971e5e1d41fb3585c69": {
+      "file": "time-semantics.spec.ts",
+      "line": 37,
+      "column": 3,
+      "title": "native modbus keeps collection, source, state and disconnect times distinct through Core/WebSocket/UI",
+      "project_id": "",
+      "project_name": ""
+    },
+    "1a159a711bd5f0049cfe-59d7ead67e5f88af0fca": {
+      "file": "time-semantics.spec.ts",
+      "line": 37,
+      "column": 3,
+      "title": "native iec104 keeps collection, source, state and disconnect times distinct through Core/WebSocket/UI",
+      "project_id": "",
+      "project_name": ""
+    },
+    "1bb781d3a9c2d9c64371-0390069eb6e96a392682": {
+      "file": "iec61850-commissioning.spec.ts",
+      "line": 29,
+      "column": 1,
+      "title": "isolated MMS capture binds two domains to the original draft and replays after restart without any installed channel",
+      "project_id": "",
+      "project_name": ""
+    },
+    "1bb781d3a9c2d9c64371-ff73cc62eb5d9dda8325": {
+      "file": "iec61850-commissioning.spec.ts",
+      "line": 381,
+      "column": 1,
+      "title": "IEC61850 commissions an empty stopped channel from an independent MMS model and verifies first samples after a rejected scope",
+      "project_id": "",
+      "project_name": ""
+    },
+    "20d1f72b7e16eb1d5a33-2c850e0a07c225770d15": {
+      "file": "monitor-delta-recovery.spec.ts",
+      "line": 235,
+      "column": 1,
+      "title": "real gateway monitor stream delivers initial snapshot, ACKs after apply, and enforces live permission revocation",
+      "project_id": "",
+      "project_name": ""
+    },
+    "20d1f72b7e16eb1d5a33-50369e745819ce65e85c": {
+      "file": "monitor-delta-recovery.spec.ts",
+      "line": 441,
+      "column": 1,
+      "title": "Playwright UI + ACK + server cursor verify v10->v11(A)->v12(B), stale subscription, partial-batch reject, version gap, slow recovery, and stale socket fencing",
+      "project_id": "",
+      "project_name": ""
+    },
+    "20d1f72b7e16eb1d5a33-a0ad06e39fb65c337f18": {
+      "file": "monitor-delta-recovery.spec.ts",
+      "line": 768,
+      "column": 1,
+      "title": "real IEC104 observations advance the server monitor cursor only after browser ACK",
+      "project_id": "",
+      "project_name": ""
+    },
+    "2a0399b2b50050a06685-0976bb4684835c750688": {
+      "file": "subscription-directory.spec.ts",
+      "line": 17,
+      "column": 1,
+      "title": "the real selector pages a sparse directory, retains unloaded choices and persists all-device selection",
+      "project_id": "",
+      "project_name": ""
+    },
+    "2a2d41a9575c86b372ea-c4ae349d9b3a48e90997": {
+      "file": "s7-kernel.spec.ts",
+      "line": 26,
+      "column": 1,
+      "title": "S7 native kernel keeps collection, point writes and Action on the real governed path",
+      "project_id": "",
+      "project_name": ""
+    },
+    "2f07d670064a80bce90a-0097079a76dea9d802a5": {
+      "file": "opcua-subscription.spec.ts",
+      "line": 35,
+      "column": 3,
+      "title": "OPC UA healthy subscription establishment through Core and independent server",
+      "project_id": "",
+      "project_name": ""
+    },
+    "2f07d670064a80bce90a-0f423d8a82635573e92f": {
+      "file": "opcua-subscription.spec.ts",
+      "line": 35,
+      "column": 3,
+      "title": "OPC UA rejected subscription establishment through Core and independent server",
+      "project_id": "",
+      "project_name": ""
+    },
+    "2f07d670064a80bce90a-1e8d91a9aad290cbd58e": {
+      "file": "opcua-subscription.spec.ts",
+      "line": 35,
+      "column": 3,
+      "title": "OPC UA capacity subscription establishment through Core and independent server",
+      "project_id": "",
+      "project_name": ""
+    },
+    "2f07d670064a80bce90a-527bd9ce93461ccc3036": {
+      "file": "opcua-subscription.spec.ts",
+      "line": 35,
+      "column": 3,
+      "title": "OPC UA malformedAckResults subscription establishment through Core and independent server",
+      "project_id": "",
+      "project_name": ""
+    },
+    "2f07d670064a80bce90a-77b22183da487e5b8492": {
+      "file": "opcua-subscription.spec.ts",
+      "line": 35,
+      "column": 3,
+      "title": "OPC UA polling subscription establishment through Core and independent server",
+      "project_id": "",
+      "project_name": ""
+    },
+    "2f07d670064a80bce90a-ea758e23948e0918f6e5": {
+      "file": "opcua-subscription.spec.ts",
+      "line": 35,
+      "column": 3,
+      "title": "OPC UA delayed subscription establishment through Core and independent server",
+      "project_id": "",
+      "project_name": ""
+    },
+    "2f07d670064a80bce90a-f8978b28d339eccfc33d": {
+      "file": "opcua-subscription.spec.ts",
+      "line": 35,
+      "column": 3,
+      "title": "OPC UA uncorrelated subscription establishment through Core and independent server",
+      "project_id": "",
+      "project_name": ""
+    },
+    "364d0ff46bacbd0ac8aa-6778d44ef1b58c261907": {
+      "file": "system-settings-source.spec.ts",
+      "line": 10,
+      "column": 1,
+      "title": "settings reads share the running configuration",
+      "project_id": "",
+      "project_name": ""
+    },
+    "364d0ff46bacbd0ac8aa-96e35d991d003732ec81": {
+      "file": "system-settings-source.spec.ts",
+      "line": 268,
+      "column": 1,
+      "title": "application and channel leases use the installed log controller",
+      "project_id": "",
+      "project_name": ""
+    },
+    "364d0ff46bacbd0ac8aa-e58d985e9f0d120c08ad": {
+      "file": "system-settings-source.spec.ts",
+      "line": 213,
+      "column": 1,
+      "title": "logging runtime uses the installed host logger",
+      "project_id": "",
+      "project_name": ""
+    },
+    "364d0ff46bacbd0ac8aa-f34ab3627ac269587126": {
+      "file": "system-settings-source.spec.ts",
+      "line": 56,
+      "column": 1,
+      "title": "settings patches and log files use the running configuration",
+      "project_id": "",
+      "project_name": ""
+    },
+    "3f1f80170b5100330ceb-4ba106fdad266f28609b": {
+      "file": "cjt188-kernel.spec.ts",
+      "line": 34,
+      "column": 3,
+      "title": "CJ/T188 standard2004 closes native collection, aliases, source quality and read-only API",
+      "project_id": "",
+      "project_name": ""
+    },
+    "3f1f80170b5100330ceb-560d84235a4c0d9e2db1": {
+      "file": "cjt188-kernel.spec.ts",
+      "line": 34,
+      "column": 3,
+      "title": "CJ/T188 standard2018 closes native collection, aliases, source quality and read-only API",
+      "project_id": "",
+      "project_name": ""
+    },
+    "3f1f80170b5100330ceb-bb76f71e0ecd717d2896": {
+      "file": "cjt188-kernel.spec.ts",
+      "line": 34,
+      "column": 3,
+      "title": "CJ/T188 yiduWaterV12 closes native collection, aliases, source quality and read-only API",
+      "project_id": "",
+      "project_name": ""
+    },
+    "41a90a2d5b7cee94ab01-49887af87c2132315fcd": {
+      "file": "iec61850-publication.spec.ts",
+      "line": 75,
+      "column": 1,
+      "title": "real native publication binds source and revision and rejects stale or malformed complete proposals",
+      "project_id": "",
+      "project_name": ""
+    },
+    "41a90a2d5b7cee94ab01-6210533e5f237fadf8cf": {
+      "file": "iec61850-publication.spec.ts",
+      "line": 3132,
+      "column": 3,
+      "title": "Chromium selects both anonymous array axes, publishes reports and recovers their exact values after restart",
+      "project_id": "",
+      "project_name": ""
+    },
+    "41a90a2d5b7cee94ab01-821446e8d8b32f6540c9": {
+      "file": "iec61850-publication.spec.ts",
+      "line": 3278,
+      "column": 3,
+      "title": "native MMS capture retains exact CF control values independently of EX and status metadata",
+      "project_id": "",
+      "project_name": ""
+    },
+    "41a90a2d5b7cee94ab01-918974f307a29ab931f3": {
+      "file": "iec61850-publication.spec.ts",
+      "line": 530,
+      "column": 1,
+      "title": "Chromium publishes explicit native report bindings through GI and exposes desired versus applied",
+      "project_id": "",
+      "project_name": ""
+    },
+    "41a90a2d5b7cee94ab01-a9690014cbb2436c6c99": {
+      "file": "iec61850-publication.spec.ts",
+      "line": 3132,
+      "column": 3,
+      "title": "Chromium commissions a captured report and checks GOOSE source evidence before and after activation",
+      "project_id": "",
+      "project_name": ""
+    },
+    "41a90a2d5b7cee94ab01-ff42b5f11bdbe4451855": {
+      "file": "iec61850-publication.spec.ts",
+      "line": 3278,
+      "column": 3,
+      "title": "native MMS capture retains exact GrRef hierarchy reads independently of EX namespace metadata",
+      "project_id": "",
+      "project_name": ""
+    },
+    "422a8f718a5e96fa2a70-0bca305dec669f4af80d": {
+      "file": "commissioning.spec.ts",
+      "line": 464,
+      "column": 1,
+      "title": "commissioning publishes exactly 500 + 2 points, rolls back interrupted writes, and associates address changes only by choice",
+      "project_id": "",
+      "project_name": ""
+    },
+    "422a8f718a5e96fa2a70-404bf5598b241aaba005": {
+      "file": "commissioning.spec.ts",
+      "line": 2069,
+      "column": 1,
+      "title": "a published subset releases only unreferenced rows and resumes after a failed page and forced restart",
+      "project_id": "",
+      "project_name": ""
+    },
+    "422a8f718a5e96fa2a70-57425967aa414269f158": {
+      "file": "commissioning.spec.ts",
+      "line": 237,
+      "column": 1,
+      "title": "commissioning uses the actual SCL original before a channel or IEC driver exists",
+      "project_id": "",
+      "project_name": ""
+    },
+    "422a8f718a5e96fa2a70-5927299b4abd84899bf6": {
+      "file": "commissioning.spec.ts",
+      "line": 27,
+      "column": 1,
+      "title": "commissioning imports one hundred thousand project declarations under default quotas and rejects invalid trailing rows",
+      "project_id": "",
+      "project_name": ""
+    },
+    "422a8f718a5e96fa2a70-a45c0de3df1fb469bebe": {
+      "file": "commissioning.spec.ts",
+      "line": 2438,
+      "column": 1,
+      "title": "installed source history keeps capacity exact through real HTTP staging and explicit retirement",
+      "project_id": "",
+      "project_name": ""
+    },
+    "422a8f718a5e96fa2a70-b938668197028bf48dab": {
+      "file": "commissioning.spec.ts",
+      "line": 1803,
+      "column": 1,
+      "title": "two editors cannot replace a later revision and an interrupted response resolves to one edit after restart",
+      "project_id": "",
+      "project_name": ""
+    },
+    "422a8f718a5e96fa2a70-da4e999b83ac7217f8d0": {
+      "file": "commissioning.spec.ts",
+      "line": 2255,
+      "column": 1,
+      "title": "a two-channel device move binds both heads and rolls back both revisions when the second receipt fails",
+      "project_id": "",
+      "project_name": ""
+    },
+    "422a8f718a5e96fa2a70-e548e83e7dd5be054a6a": {
+      "file": "commissioning.spec.ts",
+      "line": 308,
+      "column": 1,
+      "title": "commissioning persists a channel-free source, rejects stale pages and retains explicit selections across restart",
+      "project_id": "",
+      "project_name": ""
+    },
+    "422a8f718a5e96fa2a70-eab6101acff221eb7198": {
+      "file": "commissioning.spec.ts",
+      "line": 1336,
+      "column": 1,
+      "title": "commissioning protects application membership, control grants and feedback when changing a read address",
+      "project_id": "",
+      "project_name": ""
+    },
+    "43cd27d4393e81e7a171-9cdff945096a9c7faa4b": {
+      "file": "channel-creation-permissions.spec.ts",
+      "line": 21,
+      "column": 1,
+      "title": "creating an enabled channel requires activation authority before storage and field I/O",
+      "project_id": "",
+      "project_name": ""
+    },
+    "4e45e7f3ee6426169a72-453c6b3313c955cd2e27": {
+      "file": "dlt645-kernel.spec.ts",
+      "line": 31,
+      "column": 3,
+      "title": "DL/T645 2007/silent closes native continuation, exact BCD, point/Action and operator history",
+      "project_id": "",
+      "project_name": ""
+    },
+    "4e45e7f3ee6426169a72-453cf3c5974b2e4ad225": {
+      "file": "dlt645-kernel.spec.ts",
+      "line": 31,
+      "column": 3,
+      "title": "DL/T645 2007/normal closes native continuation, exact BCD, point/Action and operator history",
+      "project_id": "",
+      "project_name": ""
+    },
+    "4e45e7f3ee6426169a72-5638d7bffaa5d6069429": {
+      "file": "dlt645-kernel.spec.ts",
+      "line": 31,
+      "column": 3,
+      "title": "DL/T645 1997/normal closes native continuation, exact BCD, point/Action and operator history",
+      "project_id": "",
+      "project_name": ""
+    },
+    "4f11caa11d9ad8fd328c-31e07f37c34c3edc40c2": {
+      "file": "ethernet-ip-native.spec.ts",
+      "line": 36,
+      "column": 3,
+      "title": "EtherNet/IP native UCMM slot zero collection and governed controls through Core/UI",
+      "project_id": "",
+      "project_name": ""
+    },
+    "4f11caa11d9ad8fd328c-49f7c2a968e109bcc5af": {
+      "file": "ethernet-ip-native.spec.ts",
+      "line": 36,
+      "column": 3,
+      "title": "EtherNet/IP native direct collection and governed controls through Core/UI",
+      "project_id": "",
+      "project_name": ""
+    },
+    "50be96aaa8da692e730e-02848f2fb61271a054bb": {
+      "file": "process-lifecycle.spec.ts",
+      "line": 7,
+      "column": 1,
+      "title": "operator diagnostics distinguish a clean shutdown from a killed installation run",
+      "project_id": "",
+      "project_name": ""
+    },
+    "588dcc1558217d6a3ba9-4fd746508e0857727b34": {
+      "file": "menu-tree.spec.ts",
+      "line": 5,
+      "column": 1,
+      "title": "enabled and assigned menus expose the installed tree",
+      "project_id": "",
+      "project_name": ""
+    },
+    "5f253b57a9802cacfcba-413eb8a3a308cad70be0": {
+      "file": "device-rpc-response.spec.ts",
+      "line": 29,
+      "column": 3,
+      "title": "kafka acknowledges a device RPC response without field I/O, then writes one register",
+      "project_id": "",
+      "project_name": ""
+    },
+    "5f253b57a9802cacfcba-4719e48b4a227b473869": {
+      "file": "device-rpc-response.spec.ts",
+      "line": 29,
+      "column": 3,
+      "title": "pulsar acknowledges a device RPC response without field I/O, then writes one register",
+      "project_id": "",
+      "project_name": ""
+    },
+    "62958f6dc7f2a436f556-20aa9c2997207050eefe": {
+      "file": "commissioning-ui.spec.ts",
+      "line": 639,
+      "column": 1,
+      "title": "two browser editors keep the original head and a stale rename cannot erase an applied scale",
+      "project_id": "",
+      "project_name": ""
+    },
+    "62958f6dc7f2a436f556-7f277d7592e615e075be": {
+      "file": "commissioning-ui.spec.ts",
+      "line": 407,
+      "column": 1,
+      "title": "commissioning workbook enforces expansion limits and imports ten distinct groups totaling one hundred thousand literal rows",
+      "project_id": "",
+      "project_name": ""
+    },
+    "62958f6dc7f2a436f556-8f41226b471e3b3aeadf": {
+      "file": "commissioning-ui.spec.ts",
+      "line": 1279,
+      "column": 1,
+      "title": "quick reviews and unfinished setup retain independent bounded capacity across cancellation, expiry and restart",
+      "project_id": "",
+      "project_name": ""
+    },
+    "62958f6dc7f2a436f556-984acac3599ee2c566c1": {
+      "file": "commissioning-ui.spec.ts",
+      "line": 1029,
+      "column": 1,
+      "title": "all four management workbooks require an original revision and one atomic publication",
+      "project_id": "",
+      "project_name": ""
+    },
+    "62958f6dc7f2a436f556-a573f5cc73533c64e4c2": {
+      "file": "commissioning-ui.spec.ts",
+      "line": 1505,
+      "column": 1,
+      "title": "default onboarding and quick edit pools keep the last seat for another authorized engineer",
+      "project_id": "",
+      "project_name": ""
+    },
+    "62958f6dc7f2a436f556-a84c4ef30ce6cec328e8": {
+      "file": "commissioning-ui.spec.ts",
+      "line": 877,
+      "column": 1,
+      "title": "an interrupted quick edit survives a reload and an explicit retry reuses the exact original confirmation",
+      "project_id": "",
+      "project_name": ""
+    },
+    "62958f6dc7f2a436f556-abd06bb0bec9a8e37555": {
+      "file": "commissioning-ui.spec.ts",
+      "line": 337,
+      "column": 1,
+      "title": "IEC104 workbook preserves the exact original and rejects cached formulas and an invalid final address before staging",
+      "project_id": "",
+      "project_name": ""
+    },
+    "62958f6dc7f2a436f556-c19566dd552f464af8b2": {
+      "file": "commissioning-ui.spec.ts",
+      "line": 486,
+      "column": 1,
+      "title": "commissioning workbook binds an explicitly declared zero-input Method and rejects a different scope before publication",
+      "project_id": "",
+      "project_name": ""
+    },
+    "62958f6dc7f2a436f556-e4883dc27da75b123708": {
+      "file": "commissioning-ui.spec.ts",
+      "line": 30,
+      "column": 1,
+      "title": "IEC104 operator imports an engineering list first, binds a device and publishes only reviewed offline changes",
+      "project_id": "",
+      "project_name": ""
+    },
+    "62958f6dc7f2a436f556-e4ecb3b58f740a49360a": {
+      "file": "commissioning-ui.spec.ts",
+      "line": 776,
+      "column": 1,
+      "title": "editable drafts resume beyond the recent 32 with a stable session cursor while inserts race",
+      "project_id": "",
+      "project_name": ""
+    },
+    "62e17aa931cc53a62853-82154ed60aefe0692694": {
+      "file": "iec61850-nsd.spec.ts",
+      "line": 162,
+      "column": 3,
+      "title": "operator imports 2017B6 NSD originals and recovers exact evidence after rejection and restart",
+      "project_id": "",
+      "project_name": ""
+    },
+    "62e17aa931cc53a62853-8c1d29caa786d1eb608c": {
+      "file": "iec61850-nsd.spec.ts",
+      "line": 162,
+      "column": 3,
+      "title": "operator imports 2016 NSD originals and recovers exact evidence after rejection and restart",
+      "project_id": "",
+      "project_name": ""
+    },
+    "62e17aa931cc53a62853-97d11649d997dc4827fa": {
+      "file": "iec61850-nsd.spec.ts",
+      "line": 22,
+      "column": 3,
+      "title": "operator imports service originals with explicit role and recovers exact independent identity after restart",
+      "project_id": "",
+      "project_name": ""
+    },
+    "62e17aa931cc53a62853-99ebf98be6f297761f8a": {
+      "file": "iec61850-nsd.spec.ts",
+      "line": 22,
+      "column": 3,
+      "title": "operator imports applicability originals with explicit role and recovers exact independent identity after restart",
+      "project_id": "",
+      "project_name": ""
+    },
+    "62e17aa931cc53a62853-a6f070aa9a48779c110f": {
+      "file": "iec61850-nsd.spec.ts",
+      "line": 162,
+      "column": 3,
+      "title": "operator imports 2017B5 NSD originals and recovers exact evidence after rejection and restart",
+      "project_id": "",
+      "project_name": ""
+    },
+    "64c779f3e634c9034154-04a95b1188b477558914": {
+      "file": "mc-kernel.spec.ts",
+      "line": 32,
+      "column": 3,
+      "title": "MC qL/3e native kernel keeps collection, point writes and Action on the real governed path",
+      "project_id": "",
+      "project_name": ""
+    },
+    "64c779f3e634c9034154-086277fe3863022313fa": {
+      "file": "mc-kernel.spec.ts",
+      "line": 32,
+      "column": 3,
+      "title": "MC qL/4e native kernel keeps collection, point writes and Action on the real governed path",
+      "project_id": "",
+      "project_name": ""
+    },
+    "64c779f3e634c9034154-4688247eabed428cb362": {
+      "file": "mc-kernel.spec.ts",
+      "line": 32,
+      "column": 3,
+      "title": "MC iQR/4e native kernel keeps collection, point writes and Action on the real governed path",
+      "project_id": "",
+      "project_name": ""
+    },
+    "64c779f3e634c9034154-8a4555ad1d18a07244ba": {
+      "file": "mc-kernel.spec.ts",
+      "line": 32,
+      "column": 3,
+      "title": "MC a/1e native kernel keeps collection, point writes and Action on the real governed path",
+      "project_id": "",
+      "project_name": ""
+    },
+    "6503a9ffe8d90811ad94-0120e56c7d3075448af0": {
+      "file": "modbus-kernel.spec.ts",
+      "line": 804,
+      "column": 3,
+      "title": "Modbus timeout recovers one issued write on the same database",
+      "project_id": "",
+      "project_name": ""
+    },
+    "6503a9ffe8d90811ad94-08c070415c4e74a13e44": {
+      "file": "modbus-kernel.spec.ts",
+      "line": 804,
+      "column": 3,
+      "title": "Modbus gateway-single recovers one issued write on the same database",
+      "project_id": "",
+      "project_name": ""
+    },
+    "6503a9ffe8d90811ad94-327a1b909d0857e4bf6e": {
+      "file": "modbus-kernel.spec.ts",
+      "line": 804,
+      "column": 3,
+      "title": "Modbus pressure recovers one issued write on the same database",
+      "project_id": "",
+      "project_name": ""
+    },
+    "6503a9ffe8d90811ad94-6e3b6711db355821cad4": {
+      "file": "modbus-kernel.spec.ts",
+      "line": 804,
+      "column": 3,
+      "title": "Modbus crash recovers one issued write on the same database",
+      "project_id": "",
+      "project_name": ""
+    },
+    "6503a9ffe8d90811ad94-70351f5617b9439c0f65": {
+      "file": "modbus-kernel.spec.ts",
+      "line": 804,
+      "column": 3,
+      "title": "Modbus gateway-batch recovers one issued write on the same database",
+      "project_id": "",
+      "project_name": ""
+    },
+    "6503a9ffe8d90811ad94-bca8e0dd9b488ae7233b": {
+      "file": "modbus-kernel.spec.ts",
+      "line": 45,
+      "column": 3,
+      "title": "Modbus order 0 closes native collection, governed point/action writes and readbacks",
+      "project_id": "",
+      "project_name": ""
+    },
+    "6503a9ffe8d90811ad94-c6b6638ff3da845bf935": {
+      "file": "modbus-kernel.spec.ts",
+      "line": 45,
+      "column": 3,
+      "title": "Modbus order 1 closes native collection, governed point/action writes and readbacks",
+      "project_id": "",
+      "project_name": ""
+    },
+    "65a62fb2705918c5dd28-7789323453f5e8ba5d80": {
+      "file": "branding-write.spec.ts",
+      "line": 18,
+      "column": 1,
+      "title": "branding writes persist the title and distinct images across restart",
+      "project_id": "",
+      "project_name": ""
+    },
+    "664e7a29e59e67e11d42-0730330440966e2e1366": {
+      "file": "iec104-timing.spec.ts",
+      "line": 610,
+      "column": 3,
+      "title": "IEC104 governed confirmation writes preserve values and correlated outcomes",
+      "project_id": "",
+      "project_name": ""
+    },
+    "664e7a29e59e67e11d42-325d220b28ca86f0ca84": {
+      "file": "iec104-timing.spec.ts",
+      "line": 26,
+      "column": 1,
+      "title": "IEC104 operator sees precise timing metadata from the current native driver",
+      "project_id": "",
+      "project_name": ""
+    },
+    "664e7a29e59e67e11d42-32c47d77b7fb5dc74d27": {
+      "file": "iec104-timing.spec.ts",
+      "line": 321,
+      "column": 1,
+      "title": "IEC104 monitor retains Unknown when an independent source omits quality",
+      "project_id": "",
+      "project_name": ""
+    },
+    "664e7a29e59e67e11d42-754cc64078f689978e16": {
+      "file": "iec104-timing.spec.ts",
+      "line": 610,
+      "column": 3,
+      "title": "IEC104 governed late writes preserve values and correlated outcomes",
+      "project_id": "",
+      "project_name": ""
+    },
+    "664e7a29e59e67e11d42-d6d4d72717e58d12ac76": {
+      "file": "iec104-timing.spec.ts",
+      "line": 610,
+      "column": 3,
+      "title": "IEC104 governed operator writes preserve values and correlated outcomes",
+      "project_id": "",
+      "project_name": ""
+    },
+    "70f6afe7e350c931056e-cffb976bdeb51f05dd2f": {
+      "file": "authentication.spec.ts",
+      "line": 108,
+      "column": 1,
+      "title": "bootstrap, profile editing, role assignment, stream revocation and logout use the real gateway",
+      "project_id": "",
+      "project_name": ""
+    },
+    "7af0c2ba1ff7a810e8eb-2dc4a0374a2e109a7541": {
+      "file": "iec61850-goose-publication.spec.ts",
+      "line": 68,
+      "column": 3,
+      "title": "Chromium refuses independent actual namespace type mismatch before GOOSE publication",
+      "project_id": "",
+      "project_name": ""
+    },
+    "7af0c2ba1ff7a810e8eb-4deef51c428e11d93057": {
+      "file": "iec61850-goose-publication.spec.ts",
+      "line": 68,
+      "column": 3,
+      "title": "Chromium commits a complete qualified GOOSE source group and preserves captured dependency evidence",
+      "project_id": "",
+      "project_name": ""
+    },
+    "7af0c2ba1ff7a810e8eb-f52f2e2dbe4fd17bf84c": {
+      "file": "iec61850-goose-publication.spec.ts",
+      "line": 68,
+      "column": 3,
+      "title": "Chromium qualifies directory-proven absent EX metadata without fabricating a Read and publishes GOOSE",
+      "project_id": "",
+      "project_name": ""
+    },
+    "801480403af0c8c9f997-34a7b142035047a4d85b": {
+      "file": "dnp3-native.spec.ts",
+      "line": 28,
+      "column": 3,
+      "title": "DNP3 independent native reports and governed services closes through Core and UI",
+      "project_id": "",
+      "project_name": ""
+    },
+    "801480403af0c8c9f997-5258d0f326d0145a5acc": {
+      "file": "dnp3-native.spec.ts",
+      "line": 28,
+      "column": 3,
+      "title": "DNP3 independent native late response remains unresolved closes through Core and UI",
+      "project_id": "",
+      "project_name": ""
+    },
+    "90338ec1898199e0e038-863951058b32f95b5917": {
+      "file": "iec61850-parameter.spec.ts",
+      "line": 26,
+      "column": 1,
+      "title": "IEC parameter Write uses durable control authority and appears in operator history",
+      "project_id": "",
+      "project_name": ""
+    },
+    "9344a49068508e0de2fd-1d4fcab4de622ed7a56b": {
+      "file": "opcua-read-window.spec.ts",
+      "line": 28,
+      "column": 3,
+      "title": "OPC UA readWindow retains a bounded original Read journey",
+      "project_id": "",
+      "project_name": ""
+    },
+    "9344a49068508e0de2fd-57590817ef2da8f61855": {
+      "file": "opcua-read-window.spec.ts",
+      "line": 28,
+      "column": 3,
+      "title": "OPC UA tooManyOperations retains a bounded original Read journey",
+      "project_id": "",
+      "project_name": ""
+    },
+    "96647de0e1f07bfe99dc-0616a29cb3853e3813aa": {
+      "file": "iec61850-engineering.spec.ts",
+      "line": 359,
+      "column": 1,
+      "title": "operator sees unresolved symbolic length and the real backend rejects an indexed mapping",
+      "project_id": "",
+      "project_name": ""
+    },
+    "96647de0e1f07bfe99dc-1961c035f3ed93e09dab": {
+      "file": "iec61850-engineering.spec.ts",
+      "line": 14,
+      "column": 1,
+      "title": "offline SCL upload preserves identity and rejects partial engineering",
+      "project_id": "",
+      "project_name": ""
+    },
+    "96647de0e1f07bfe99dc-9b857fe2b66df71fd912": {
+      "file": "iec61850-engineering.spec.ts",
+      "line": 487,
+      "column": 1,
+      "title": "operator uploads, selects native declarations and downloads the unchanged original",
+      "project_id": "",
+      "project_name": ""
+    },
+    "9751e846e5891ac0c4b1-0de620f5db7887708301": {
+      "file": "iec61850-control.spec.ts",
+      "line": 2768,
+      "column": 1,
+      "title": "negative Cancel retains the original Operate result and physical occupancy",
+      "project_id": "",
+      "project_name": ""
+    },
+    "9751e846e5891ac0c4b1-10d412c1b7cdf8f6c280": {
+      "file": "iec61850-control.spec.ts",
+      "line": 3042,
+      "column": 1,
+      "title": "SBOw rejection is durable and subsequent control remains available",
+      "project_id": "",
+      "project_name": ""
+    },
+    "9751e846e5891ac0c4b1-4bb65ed88f7672f03bb5": {
+      "file": "iec61850-control.spec.ts",
+      "line": 473,
+      "column": 1,
+      "title": "operator cancellation fences Operate and releases both selections on their original association",
+      "project_id": "",
+      "project_name": ""
+    },
+    "9751e846e5891ac0c4b1-5d2161ca5ba73c9a0dae": {
+      "file": "iec61850-control.spec.ts",
+      "line": 965,
+      "column": 1,
+      "title": "IEC CO control persists four models, negative evidence and operator history",
+      "project_id": "",
+      "project_name": ""
+    },
+    "9751e846e5891ac0c4b1-d54754aa6fbb2015dd01": {
+      "file": "iec61850-control.spec.ts",
+      "line": 1562,
+      "column": 1,
+      "title": "operateMany keeps the result and object occupied until a separately granted Cancel",
+      "project_id": "",
+      "project_name": ""
+    },
+    "9751e846e5891ac0c4b1-ded120f59effccfa6d74": {
+      "file": "iec61850-control.spec.ts",
+      "line": 2138,
+      "column": 1,
+      "title": "URCB keeps current observations and distinct controls live during late Cancel",
+      "project_id": "",
+      "project_name": ""
+    },
+    "9ddb17108dc0d8352f75-8d3f69ec4476f6ec0725": {
+      "file": "iec61850-thingsboard.spec.ts",
+      "line": 256,
+      "column": 1,
+      "title": "ThingsBoard point RPC reaches IEC CO once per business intent",
+      "project_id": "",
+      "project_name": ""
+    },
+    "9ddb17108dc0d8352f75-bed1f46a44e10ba50daa": {
+      "file": "iec61850-thingsboard.spec.ts",
+      "line": 153,
+      "column": 1,
+      "title": "ThingsBoard loaded plugin isolates App and process trust",
+      "project_id": "",
+      "project_name": ""
+    },
+    "a4eda1f1456e92262543-4c092b727f21e28de32d": {
+      "file": "ethernet-ip-logix.spec.ts",
+      "line": 39,
+      "column": 3,
+      "title": "Logix direct indexed catalogue, 16 STRING points and governed action through real Core/UI",
+      "project_id": "",
+      "project_name": ""
+    },
+    "a4eda1f1456e92262543-6cfc1bd73ecb92931faf": {
+      "file": "ethernet-ip-logix.spec.ts",
+      "line": 39,
+      "column": 3,
+      "title": "Logix UCMM indexed catalogue, 16 STRING points and governed action through real Core/UI",
+      "project_id": "",
+      "project_name": ""
+    },
+    "b4b4d3e9088813f037fc-52153c4d6aadcb28d6e7": {
+      "file": "user-page.spec.ts",
+      "line": 5,
+      "column": 1,
+      "title": "user grid renders the real numbered management page",
+      "project_id": "",
+      "project_name": ""
+    },
+    "bccecc0cc7d5cbb0938f-c0bdd116694755d23763": {
+      "file": "iec61850-tls.spec.ts",
+      "line": 726,
+      "column": 1,
+      "title": "MMS TLS report GI becomes Current and a newer durable CRL retires the active source",
+      "project_id": "",
+      "project_name": ""
+    },
+    "bccecc0cc7d5cbb0938f-f43e53b317649e7b3a10": {
+      "file": "iec61850-tls.spec.ts",
+      "line": 113,
+      "column": 1,
+      "title": "MMS mutual TLS preserves real MMS, public identity, immutable rotation, revocation and restart",
+      "project_id": "",
+      "project_name": ""
+    },
+    "cb4b65cee2779b7c33fc-2d88e869f0ccb20b4dac": {
+      "file": "subscription-patch.spec.ts",
+      "line": 139,
+      "column": 1,
+      "title": "the application grid deletes the inspected SQLite revision",
+      "project_id": "",
+      "project_name": ""
+    },
+    "cb4b65cee2779b7c33fc-738feeef73812feb1488": {
+      "file": "subscription-patch.spec.ts",
+      "line": 38,
+      "column": 1,
+      "title": "disabled app subscriptions persist edits and explicit clearing",
+      "project_id": "",
+      "project_name": ""
+    },
+    "cf0cc45c3c0fdfbac3fc-c481e22ab79d8dd1b471": {
+      "file": "point-management.spec.ts",
+      "line": 25,
+      "column": 1,
+      "title": "device, point and action fields survive create, update, SQLite close and same-installation restart",
+      "project_id": "",
+      "project_name": ""
+    },
+    "e2975613b60972f69e1c-1229cd36ef45015d6dfb": {
+      "file": "opcua-commissioning.spec.ts",
+      "line": 1570,
+      "column": 1,
+      "title": "OPC UA browser browses an isolated server, publishes a write and a Method and checks live feedback",
+      "project_id": "",
+      "project_name": ""
+    },
+    "e2975613b60972f69e1c-44d5ada91fba0fc2870d": {
+      "file": "opcua-commissioning.spec.ts",
+      "line": 2302,
+      "column": 1,
+      "title": "OPC UA typed Method validates the selected structure, enum and optional default before a single Call",
+      "project_id": "",
+      "project_name": ""
+    },
+    "e2975613b60972f69e1c-5639f860c2c8e03f95a6": {
+      "file": "opcua-commissioning.spec.ts",
+      "line": 2147,
+      "column": 1,
+      "title": "OPC UA protected discovery refuses an unrelated server, an absent user profile and a CA identity without sending login",
+      "project_id": "",
+      "project_name": ""
+    },
+    "e2975613b60972f69e1c-73a82f487abdf3496836": {
+      "file": "opcua-commissioning.spec.ts",
+      "line": 1873,
+      "column": 1,
+      "title": "OPC UA protected sign-in reuses one application identity and refuses replaced local credentials before publication",
+      "project_id": "",
+      "project_name": ""
+    },
+    "e2975613b60972f69e1c-aaa8d693ddfeba6bc48a": {
+      "file": "opcua-commissioning.spec.ts",
+      "line": 106,
+      "column": 1,
+      "title": "OPC UA commissioning from an empty gateway binds a real server, two methods and production feedback",
+      "project_id": "",
+      "project_name": ""
+    },
+    "e2975613b60972f69e1c-e211aa4a0f2974677168": {
+      "file": "opcua-commissioning.spec.ts",
+      "line": 2744,
+      "column": 1,
+      "title": "OPC UA adds the first device to an existing channel and a passive window never recreates its subscription",
+      "project_id": "",
+      "project_name": ""
+    },
+    "f33733e6f9347e060fbb-2f340eb829b4819a09d0": {
+      "file": "point-constraints.spec.ts",
+      "line": 62,
+      "column": 5,
+      "title": "Point constraints on installed dlt645 form",
+      "project_id": "",
+      "project_name": ""
+    },
+    "f33733e6f9347e060fbb-35f2ad511d0d156ee4c7": {
+      "file": "point-constraints.spec.ts",
+      "line": 62,
+      "column": 5,
+      "title": "Point constraints on installed dlt645 workbook",
+      "project_id": "",
+      "project_name": ""
+    },
+    "f33733e6f9347e060fbb-3e292ab7a47f0bf6eba5": {
+      "file": "point-constraints.spec.ts",
+      "line": 673,
+      "column": 3,
+      "title": "Installed cjt188 editor and review enforce the same driver constraints",
+      "project_id": "",
+      "project_name": ""
+    },
+    "f33733e6f9347e060fbb-4260c9481b1c2f75e4b3": {
+      "file": "point-constraints.spec.ts",
+      "line": 673,
+      "column": 3,
+      "title": "Installed mc editor and review enforce the same driver constraints",
+      "project_id": "",
+      "project_name": ""
+    },
+    "f33733e6f9347e060fbb-518e56dbc4d204499784": {
+      "file": "point-constraints.spec.ts",
+      "line": 62,
+      "column": 5,
+      "title": "Point constraints on installed dnp3 parameters",
+      "project_id": "",
+      "project_name": ""
+    },
+    "f33733e6f9347e060fbb-6349c483bb6d08e2a4ec": {
+      "file": "point-constraints.spec.ts",
+      "line": 673,
+      "column": 3,
+      "title": "Installed s7 editor and review enforce the same driver constraints",
+      "project_id": "",
+      "project_name": ""
+    },
+    "f33733e6f9347e060fbb-8e520c5f83ea88c91290": {
+      "file": "point-constraints.spec.ts",
+      "line": 673,
+      "column": 3,
+      "title": "Installed ethernet-ip editor and review enforce the same driver constraints",
+      "project_id": "",
+      "project_name": ""
+    },
+    "f33733e6f9347e060fbb-c07eb049ad0015703c5d": {
+      "file": "point-constraints.spec.ts",
+      "line": 62,
+      "column": 5,
+      "title": "Point constraints on installed dnp3 workbook",
+      "project_id": "",
+      "project_name": ""
+    },
+    "f33733e6f9347e060fbb-ee7f78aa07aa7f164d25": {
+      "file": "point-constraints.spec.ts",
+      "line": 62,
+      "column": 5,
+      "title": "Point constraints on installed dnp3 form",
+      "project_id": "",
+      "project_name": ""
+    },
+    "f33733e6f9347e060fbb-f28e4dad6e9e7ea96973": {
+      "file": "point-constraints.spec.ts",
+      "line": 62,
+      "column": 5,
+      "title": "Point constraints on installed dlt645 parameters",
+      "project_id": "",
+      "project_name": ""
+    },
+    "f4259603f7aa8f2014fe-67cb5b5fdd01143816d1": {
+      "file": "control-history.spec.ts",
+      "line": 18,
+      "column": 1,
+      "title": "real Modbus control evidence is discoverable and an unresolved operation stays visible",
+      "project_id": "",
+      "project_name": ""
+    },
+    "f84ce7ba37d0effdcae7-d36ead82e825c6a1af28": {
+      "file": "native-cohort-installation.spec.ts",
+      "line": 69,
+      "column": 1,
+      "title": "Gateway installs its fourteen native libraries and restores their exact registrations",
+      "project_id": "",
+      "project_name": ""
+    },
+    "f95ad733850e391db3ab-073aeb3dd507b6dcaf6c": {
+      "file": "iec104-interrogation.spec.ts",
+      "line": 680,
+      "column": 3,
+      "title": "IEC104 background interrogation keeps source and authority semantics",
+      "project_id": "",
+      "project_name": ""
+    },
+    "f95ad733850e391db3ab-1fbed297d1bc0c8f8346": {
+      "file": "iec104-interrogation.spec.ts",
+      "line": 680,
+      "column": 3,
+      "title": "IEC104 silent interrogation keeps source and authority semantics",
+      "project_id": "",
+      "project_name": ""
+    },
+    "f95ad733850e391db3ab-208958873b9992b4aaa6": {
+      "file": "iec104-interrogation.spec.ts",
+      "line": 102,
+      "column": 1,
+      "title": "IEC104 commissioning isolates station interrogation and freezes a real source without installing a channel",
+      "project_id": "",
+      "project_name": ""
+    },
+    "f95ad733850e391db3ab-3ea6e3e76d50e1cb18bd": {
+      "file": "iec104-interrogation.spec.ts",
+      "line": 1167,
+      "column": 3,
+      "title": "IEC104 supplement with existing GI preserves the active association and waits for real samples",
+      "project_id": "",
+      "project_name": ""
+    },
+    "f95ad733850e391db3ab-4b69d5781f642536abe9": {
+      "file": "iec104-interrogation.spec.ts",
+      "line": 680,
+      "column": 3,
+      "title": "IEC104 operator interrogation keeps source and authority semantics",
+      "project_id": "",
+      "project_name": ""
+    },
+    "f95ad733850e391db3ab-b3fadcf20782151ff23d": {
+      "file": "iec104-interrogation.spec.ts",
+      "line": 1662,
+      "column": 1,
+      "title": "IEC104 empty channel accepts 500 engineering points then two quick additions on one active association",
+      "project_id": "",
+      "project_name": ""
+    },
+    "f95ad733850e391db3ab-d48e8582b6259fef755c": {
+      "file": "iec104-interrogation.spec.ts",
+      "line": 1559,
+      "column": 1,
+      "title": "IEC104 browser commissions a station without a channel and restricts the installed device to passive observation",
+      "project_id": "",
+      "project_name": ""
+    },
+    "f95ad733850e391db3ab-d61540c1403beb9cbaae": {
+      "file": "iec104-interrogation.spec.ts",
+      "line": 1167,
+      "column": 3,
+      "title": "IEC104 supplement without GI preserves the active association and waits for real samples",
+      "project_id": "",
+      "project_name": ""
+    },
+    "fa6110ed9ff0780968a1-08ff7a93f8110e1f7369": {
+      "file": "offline-console.spec.ts",
+      "line": 243,
+      "column": 3,
+      "title": "broken local account picture falls back once and survives a missing default",
+      "project_id": "",
+      "project_name": ""
+    },
+    "fa6110ed9ff0780968a1-2031b5b2e78d386f3de1": {
+      "file": "offline-console.spec.ts",
+      "line": 138,
+      "column": 3,
+      "title": "cold browser renders assigned icons and the default avatar using only the gateway",
+      "project_id": "",
+      "project_name": ""
+    },
+    "fa6110ed9ff0780968a1-76772f603774ff48f988": {
+      "file": "offline-console.spec.ts",
+      "line": 310,
+      "column": 1,
+      "title": "upgrade keeps storage and restores authorized menus without loading stale URLs",
+      "project_id": "",
+      "project_name": ""
+    },
+    "fa6110ed9ff0780968a1-a08f60a4455e87022c44": {
+      "file": "offline-console.spec.ts",
+      "line": 485,
+      "column": 1,
+      "title": "an unconfigured installation serves the original packaged branding and revalidates it",
+      "project_id": "",
+      "project_name": ""
+    },
+    "fa6110ed9ff0780968a1-de9a728b5d62b7f9ebe4": {
+      "file": "offline-console.spec.ts",
+      "line": 440,
+      "column": 1,
+      "title": "clearing stale preferences and logging in again preserves a valid local account image",
+      "project_id": "",
+      "project_name": ""
+    },
+    "fa6110ed9ff0780968a1-eed9bb8923660133cc5c": {
+      "file": "offline-console.spec.ts",
+      "line": 291,
+      "column": 3,
+      "title": "an off-origin runtime API configuration is refused before login or connection",
+      "project_id": "",
+      "project_name": ""
+    },
+    "fd97840484f823d1ff5b-b5476cd9e400d24160de": {
+      "file": "network-readback.spec.ts",
+      "line": 10,
+      "column": 1,
+      "title": "operator reads native interfaces and details in the network page",
+      "project_id": "",
+      "project_name": ""
+    }
+  },
+  "previous_sha256": "af6e4306654ce7cd8f98a8f29f3f775d21e92db62a668c632b95933cf0caa4bd",
+  "support": {
+    "broker-time-peer.ts": "c3ec1aacf82018d8d93c94d9873d18b0e1484cac241d28caf075ac06dfcae03d",
+    "commissioning-workspace.ts": "879813a25469b28005e1e02926a9c388f95d01060f4d45411e00d92342f6bdb8",
+    "ethernet-ip-bridge.ts": "c2a5738b50dda4bbe437aabfd7cef50446bfca5077e0369c843391174b29a82c",
+    "ethernet-ip-reference.ts": "a186464f14dbafff5e4910ccd7191fded46eb00c18495da389c65beb8b46c8eb",
+    "gateway.ts": "089c8fd30da6d4ccec937f5bdf238bfe88c96a0aceca2cac4dba8c453e2c83ff",
+    "iec61850-tls-peer.ts": "83a1ce45efd698152ee8d5a8d6ad2ab0062c526f844fb00f76cbff3b12bbe02f",
+    "mms-association.ts": "9c82820136572c8fb8a10162b09c5a4ca42ff6230497568b675c6fb9ee8aa4c7",
+    "modbus-peer.ts": "591dec134ffc88830c6bbc6508311c2900062cf2b360c3bc67229aa877889ee6",
+    "mosquitto.ts": "1a58f25fb752554eadb92217b86d0b2030bd21abe4b63fc75abaf6994186f47d",
+    "reference-peer.ts": "2022523ca4df68850486841c44e3403e119601537215d8fcad25ddb9e13e42ec"
+  }
+}

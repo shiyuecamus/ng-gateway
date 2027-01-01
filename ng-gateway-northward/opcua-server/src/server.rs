@@ -16,18 +16,19 @@
 
 use crate::{
     config::OpcuaServerPluginConfig,
+    node_cache::NodeBinding,
     pki::CertSummary,
     protocol::validate_advertised_endpoints,
-    sample_metadata::{apply_sample, metadata_node, metadata_node_id, node_properties},
+    sample_metadata::{apply_sample, metadata_node, node_properties},
     write_dispatch::{WriteDispatcher, WriteTiming},
 };
 use ng_gateway_models::value::data_type::DataType;
-use ng_gateway_runtime::admission::ByteBudget;
+use ng_gateway_runtime::{admission::ByteBudget, allocation::Buffer};
 use ng_gateway_sdk::{
+    delivery::DeliveryError,
     delivery_view::BorrowedPointSample,
     error::{NorthwardError, NorthwardResult},
     log::fields as log_fields,
-    northward::model::PointMeta,
     southward::types::AccessMode,
 };
 use opcua_core::sync::RwLock;
@@ -47,16 +48,26 @@ use opcua_server::{
 use opcua_types::{
     admission::{buffer::StagedVec, DecodeScope, Decoded},
     AttributeId, DataTypeId, DataValue, EncodingResult, Error as OpcuaTypesError, LocalizedText,
-    MessageSecurityMode, NodeClass, NodeId, ObjectId, StatusCode, Variant,
+    MessageSecurityMode, NodeClass, NodeId, ObjectId, ServerState, StatusCode, Variant,
 };
 use std::{
     fs,
+    future::{poll_fn, Future},
     net::SocketAddr,
     path::{Path, PathBuf},
+    pin::pin,
     sync::Arc,
+    task::Poll,
     time::Instant,
 };
-use tokio::{net::TcpListener, sync::Mutex, task::JoinHandle};
+use tokio::{
+    net::TcpListener,
+    sync::{
+        oneshot::{self, Receiver},
+        Mutex,
+    },
+    task::JoinHandle,
+};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn, Instrument};
 use uuid::Uuid;
@@ -257,7 +268,6 @@ pub struct ServerRuntimeMetadata {
     pub cert_summary: CertSummary,
 }
 
-#[derive(Clone)]
 pub struct OpcuaServerRuntime {
     handle: ServerHandle,
     node_manager: Arc<NgGatewayNodeManager>,
@@ -265,7 +275,8 @@ pub struct OpcuaServerRuntime {
     incarnation: Uuid,
     metadata: ServerRuntimeMetadata,
     shutdown: CancellationToken,
-    completion: Arc<Mutex<ServerCompletion>>,
+    started: Option<Receiver<()>>,
+    completion: Mutex<ServerCompletion>,
 }
 
 enum ServerCompletion {
@@ -383,6 +394,9 @@ impl OpcuaServerRuntime {
         let config_for_nm = Arc::clone(&config);
         let write_dispatch_for_nm = Arc::clone(&write_dispatch);
         let write_cancellation = shutdown.child_token();
+        // Revocation still closes write admission immediately. Cancel native
+        // samplers only after the listener has finished starting them.
+        let listener_stop = CancellationToken::new();
         let t_build = Instant::now();
         let (server, handle) = {
             let builder = ServerBuilder::new(allocation_budget.clone())
@@ -458,7 +472,7 @@ impl OpcuaServerRuntime {
                     })
                 },
             ))
-            .token(shutdown.clone());
+            .token(listener_stop.clone());
 
             // IMPORTANT:
             // `async-opcua-server` uses `tokio::spawn` in a few sync helpers
@@ -515,7 +529,40 @@ impl OpcuaServerRuntime {
             plugin_type = "opcua-server",
             app_id = i64::from(app_id)
         );
-        let task = tokio::spawn(server.run_with(listener).instrument(server_span));
+        if shutdown.is_cancelled() {
+            return Err(NorthwardError::NotConnected);
+        }
+        let stop = shutdown.clone();
+        let status = handle.status.clone();
+        let (ready, started) = oneshot::channel();
+        let task = tokio::spawn(
+            async move {
+                let mut serving = pin!(server.run_with(listener));
+                // Only the listener advances the native status to Running.
+                // Observe it on the same poll, without a clock-based delay
+                // or a second task competing for ownership of the server.
+                let early = poll_fn(|cx| match serving.as_mut().poll(cx) {
+                    Poll::Ready(result) => Poll::Ready(Some(result)),
+                    Poll::Pending if status.state() == ServerState::Running => Poll::Ready(None),
+                    Poll::Pending => Poll::Pending,
+                })
+                .await;
+                if let Some(result) = early {
+                    return result;
+                }
+                if ready.send(()).is_err() {
+                    listener_stop.cancel();
+                }
+                tokio::select! {
+                    result = &mut serving => result,
+                    _ = stop.cancelled() => {
+                        listener_stop.cancel();
+                        serving.await
+                    }
+                }
+            }
+            .instrument(server_span),
+        );
         info!(
             target: log_fields::TARGET_PLUGIN,
             source = log_fields::SOURCE_PLUGIN,
@@ -534,6 +581,8 @@ impl OpcuaServerRuntime {
             cert_summary: cert_summary.as_ref().clone(),
         };
 
+        // Return the listener owner before the next await. Initialization
+        // and shutdown both retain the very same join even if a waiter exits.
         Ok(Self {
             handle,
             node_manager,
@@ -541,8 +590,19 @@ impl OpcuaServerRuntime {
             incarnation,
             metadata,
             shutdown,
-            completion: Arc::new(Mutex::new(ServerCompletion::Running(task))),
+            started: Some(started),
+            completion: Mutex::new(ServerCompletion::Running(task)),
         })
+    }
+
+    /// Initialization belongs to the already supervised session. The owner
+    /// joins any early failure through its normal shutdown path.
+    pub(crate) async fn wait_running(&mut self) -> NorthwardResult<()> {
+        let started = self.started.take().ok_or(NorthwardError::NotConnected)?;
+        if started.await.is_err() || self.shutdown.is_cancelled() {
+            return Err(NorthwardError::NotConnected);
+        }
+        Ok(())
     }
 
     /// Identity of the actual listener/model whose callbacks this runtime owns.
@@ -553,6 +613,12 @@ impl OpcuaServerRuntime {
     /// Confirm listener and native connection tasks have terminated before reuse.
     pub(crate) async fn shutdown(&self) -> NorthwardResult<()> {
         self.shutdown.cancel();
+        self.terminated().await
+    }
+
+    /// Observe early listener exit without asking the native server to stop.
+    /// Cancellation of this waiter leaves the join handle with its sole owner.
+    pub(crate) async fn terminated(&self) -> NorthwardResult<()> {
         let mut completion = self.completion.lock().await;
         if let ServerCompletion::Running(task) = &mut *completion {
             let outcome = task
@@ -574,15 +640,38 @@ impl OpcuaServerRuntime {
 
     /// Create / update a `Variable` node for a given point.
     ///
-    /// Accepts a typed `&NodeId` to avoid the `from_str` round-trip that the
-    /// previous string-centric implementation paid on every materialisation.
+    /// Both point and property identities belong to one admitted binding.
     pub fn upsert_point_node(
         &self,
-        meta: &PointMeta,
-        node_id: &NodeId,
-        old: Option<&NodeId>,
+        binding: &NodeBinding,
+        previous: Option<&NodeBinding>,
     ) -> EncodingResult<()> {
+        let meta = &binding.meta;
+        let node_id = binding.node_id.as_ref();
+        let metadata_id = &binding.metadata_id;
+        let old = previous.map(|entry| entry.node_id.as_ref());
         let mut space = self.node_manager.address_space().write();
+        if let Some(previous) = previous.filter(|old| {
+            old.node_id.as_ref() == node_id
+                && old.meta.access_mode != AccessMode::Write
+                && meta.access_mode != AccessMode::Write
+        }) {
+            let mut access_only = previous.meta.clone();
+            access_only.access_mode = meta.access_mode;
+            if access_only == *meta
+                && matches!(
+                    space.find_node(metadata_id.as_ref()),
+                    Some(NodeType::Variable(_))
+                )
+            {
+                if let Some(NodeType::Variable(variable)) = space.find_node_mut(node_id) {
+                    let level = map_access_level(meta.access_mode);
+                    variable.set_access_level(level);
+                    variable.set_user_access_level(level);
+                    return Ok(());
+                }
+            }
+        }
         let budget = space.allocation_budget().clone();
         let channel = Decoded::<NodeId>::try_from((
             self.namespace_index,
@@ -598,7 +687,6 @@ impl OpcuaServerRuntime {
             ),
             DecodeScope::new(&budget),
         ))?;
-        let metadata_id = metadata_node_id(node_id, &budget)?;
         let mut ready = StagedVec::<ImportedItem>::new(&DecodeScope::new(&budget), 5)?;
         let objects = NodeId::from(ObjectId::ObjectsFolder);
         for (id, name, parent) in [
@@ -671,32 +759,74 @@ impl OpcuaServerRuntime {
         let _ = as_write.delete(node_id, true);
     }
 
-    /// Commit the observed value and its complete read-only metadata together.
-    pub fn set_sample(
+    /// Commit value/metadata pairs under one address-space lock, then hand
+    /// notifications to the native subscription manager in original order.
+    /// Any applied prefix prevents a retry of the whole input.
+    pub(super) fn apply_samples<'row, 'payload: 'row>(
         &self,
-        node_id: &NodeId,
-        sample: &BorrowedPointSample<'_>,
-    ) -> Result<(), StatusCode> {
-        let applied = {
+        rows: impl Clone + Iterator<Item = (&'row NodeBinding, &'row BorrowedPointSample<'payload>)>,
+        budget: &ByteBudget,
+        deadline: Instant,
+    ) -> Result<(), DeliveryError> {
+        let mut applied = Buffer::try_with_capacity(budget, rows.clone().count())
+            .map_err(|error| DeliveryError::ReceivingCapacity { kind: error.kind() })?;
+        let mut failure = None;
+        {
             let mut space = self.node_manager.address_space().write();
-            apply_sample(&mut space, node_id, sample).map_err(StatusCode::from)?
-        };
-        self.handle
-            .subscriptions()
-            .notify_data_change(
-                [
-                    (applied.value, node_id, AttributeId::Value),
-                    (
-                        applied.metadata,
-                        applied.metadata_id.as_ref(),
-                        AttributeId::Value,
-                    ),
-                ]
-                .into_iter(),
-            )
+            for (binding, sample) in rows.clone() {
+                if Instant::now() >= deadline {
+                    failure = Some(DeliveryError::TimedOut);
+                    break;
+                }
+                match apply_sample(
+                    &mut space,
+                    binding.node_id.as_ref(),
+                    binding.metadata_id.as_ref(),
+                    sample,
+                ) {
+                    Ok(value) => applied
+                        .try_push_with(|| value)
+                        .map_err(|_| DeliveryError::OutcomeUnknown)?,
+                    Err(error) => {
+                        failure = Some(DeliveryError::Transient(
+                            StatusCode::from(error).to_string(),
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+        if applied.is_empty() {
+            return match failure {
+                Some(error) => Err(error),
+                None => Ok(()),
+            };
+        }
+        let subscriptions = self.handle.subscriptions();
+        let mut notifications = subscriptions
+            .notification_batch(applied.len() * 2)
+            .map_err(|_| DeliveryError::OutcomeUnknown)?;
+        for (sample, (binding, _)) in applied.into_iter().zip(rows) {
+            notifications
+                .data(binding.node_id.as_ref(), AttributeId::Value, sample.value)
+                .map_err(|_| DeliveryError::OutcomeUnknown)?;
+            notifications
+                .data(
+                    binding.metadata_id.as_ref(),
+                    AttributeId::Value,
+                    sample.metadata,
+                )
+                .map_err(|_| DeliveryError::OutcomeUnknown)?;
+        }
+        notifications
+            .commit()
             .and_then(|outcome| outcome.ensure_success())
-            .map_err(StatusCode::from)?;
-        Ok(())
+            .map_err(|_| DeliveryError::OutcomeUnknown)?;
+        if failure.is_some() {
+            Err(DeliveryError::OutcomeUnknown)
+        } else {
+            Ok(())
+        }
     }
 }
 

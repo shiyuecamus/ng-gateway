@@ -1,3 +1,7 @@
+use ng_gateway_xsd::{
+    dialect::Dialect,
+    engine::{Assessment, Schema},
+};
 use ng_proto_iec61850::{
     engineering::{
         selection::{self, FieldPath},
@@ -8,7 +12,7 @@ use ng_proto_iec61850::{
     scl::{error::Error, Document, Limits, Profile},
 };
 use selection::Error as SelectionError;
-use std::{env, error::Error as StdError, fs, hint::black_box, process::Command, time::Instant};
+use std::{error::Error as StdError, hint::black_box, time::Instant};
 
 const ENGINEERING: &str = include_str!("fixtures/scl/engineering.scd");
 
@@ -1025,46 +1029,31 @@ fn truncations_and_bounded_byte_mutations_never_escape_the_parser_contract() {
 }
 
 #[test]
-#[ignore = "requires an explicitly selected external xmllint executable"]
 fn independent_xsd_validator_checks_all_four_formats_and_cross_format_rejection(
 ) -> Result<(), Box<dyn StdError>> {
-    let validator = env::var("NG_IEC61850_SCL_XSD_VALIDATOR")?;
-    let temporary = tempfile::tempdir()?;
     let profiles = [
         Profile::Edition1,
         Profile::Edition2,
         Profile::Edition2_1,
         Profile::Edition2_2,
     ];
-    let mut schemas = Vec::new();
-    let mut inputs = Vec::new();
-    for (index, profile) in profiles.iter().copied().enumerate() {
-        let directory = temporary.path().join(index.to_string());
-        fs::create_dir(&directory)?;
-        for file in profile.schema().files {
-            fs::write(directory.join(file.name), file.bytes)?;
-        }
-        fs::write(directory.join("LICENSE.txt"), profile.schema().license)?;
-        let input = directory.join("engineering.scd");
-        fs::write(&input, fixture(profile))?;
-        schemas.push(directory.join("SCL.xsd"));
-        inputs.push(input);
-    }
-    for (schema_index, schema) in schemas.iter().enumerate() {
-        for (input_index, input) in inputs.iter().enumerate() {
-            let output = Command::new(&validator)
-                .args(["--nonet", "--noout", "--schema"])
-                .arg(schema)
-                .arg(input)
-                .output()?;
-            assert_eq!(
-                output.status.success(),
-                schema_index == input_index,
-                "schema {:?}, input {:?}: {}",
-                profiles[schema_index],
-                profiles[input_index],
-                String::from_utf8_lossy(&output.stderr)
-            );
+    let schemas = profiles
+        .iter()
+        .copied()
+        .map(|profile| Schema::try_from(Dialect::Scl(profile)))
+        .collect::<Result<Vec<_>, _>>()?;
+    for (schema, profile) in schemas.iter().zip(profiles) {
+        for input in profiles {
+            let sample = fixture(input);
+            let verdict = schema.assess(sample.as_bytes(), sample.len());
+            if input == profile {
+                assert_eq!(verdict, Assessment::Valid, "{profile:?}");
+            } else {
+                assert!(
+                    matches!(verdict, Assessment::Rejected(_)),
+                    "schema {profile:?}, input {input:?}: {verdict:?}"
+                );
+            }
         }
     }
     let symbolic = symbolic_fixture();
@@ -1084,17 +1073,10 @@ fn independent_xsd_validator_checks_all_four_formats_and_cross_format_rejection(
     .into_iter()
     .enumerate()
     {
-        let input = temporary.path().join(format!("symbolic-{index}.scd"));
-        fs::write(&input, source)?;
-        let output = Command::new(&validator)
-            .args(["--nonet", "--noout", "--schema"])
-            .arg(&schemas[index + 1])
-            .arg(&input)
-            .output()?;
-        assert!(
-            output.status.success(),
-            "symbolic profile: {}",
-            String::from_utf8_lossy(&output.stderr)
+        assert_eq!(
+            schemas[index + 1].assess(source.as_bytes(), source.len()),
+            Assessment::Valid,
+            "symbolic profile {index}"
         );
     }
     Ok(())

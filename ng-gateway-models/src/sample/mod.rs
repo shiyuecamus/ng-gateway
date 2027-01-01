@@ -5,7 +5,10 @@ use serde_json::Value;
 pub mod time;
 
 use self::time::{DataTimestamp, ProtocolTimestamp, SourceTimeStatus};
-use crate::value::{binary::BinaryValue, data_type::DataType, NGValue};
+use crate::{
+    generation::{ConfigEpoch, SessionEpoch},
+    value::{data_type::DataType, NGValue},
+};
 use chrono::{DateTime, Utc};
 use serde::{
     de,
@@ -24,6 +27,17 @@ fn arc_bytes(length: usize) -> Option<usize> {
         .extend(Layout::array::<u8>(length).ok()?)
         .ok()
         .map(|(layout, _)| layout.pad_to_align().size())
+}
+
+/// A feedback contract selected by an operator and qualified by a driver.
+/// A successful transport read never manufactures a source quality bit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedbackBasis {
+    /// Require an explicit native Good quality indication.
+    SourceGood,
+    /// Require a fully qualified poll from a field without quality information.
+    CompleteRead,
 }
 
 /// Normalized validity supplied by the source protocol.
@@ -116,11 +130,11 @@ pub struct SampleOrigin {
     /// Stable source binding identifier, when provided by the producer.
     pub source_id: Option<Arc<str>>,
     /// Configuration generation owning the source binding.
-    #[serde(default, with = "epoch")]
-    pub config_epoch: Option<u64>,
+    #[serde(default)]
+    pub config_epoch: Option<ConfigEpoch>,
     /// Transport association generation.
-    #[serde(default, with = "epoch")]
-    pub session_epoch: Option<u64>,
+    #[serde(default)]
+    pub session_epoch: Option<SessionEpoch>,
     /// Source model or publisher generation within the association.
     #[serde(default, with = "epoch")]
     pub source_epoch: Option<u64>,
@@ -147,13 +161,6 @@ mod epoch {
         }
     }
 
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Encoded {
-        Decimal(String),
-        Legacy(u64),
-    }
-
     pub(super) fn serialize<S: Serializer>(
         epoch: &Option<u64>,
         serializer: S,
@@ -164,10 +171,9 @@ mod epoch {
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<u64>, D::Error> {
-        match Option::<Encoded>::deserialize(deserializer)? {
+        match Option::<String>::deserialize(deserializer)? {
             None => Ok(None),
-            Some(Encoded::Legacy(value)) => Ok(Some(value)),
-            Some(Encoded::Decimal(text)) => {
+            Some(text) => {
                 let value: u64 = text.parse().map_err(Error::custom)?;
                 if text != value.to_string() {
                     return Err(Error::custom("sample epoch must be canonical decimal text"));
@@ -186,6 +192,8 @@ pub enum SampleUpdateKind {
     Observation,
     /// A gateway freshness transition without a new source observation.
     Freshness,
+    /// The source reported lost data. Preserve the last measurement and its evidence.
+    SourceGap,
 }
 
 /// Optional reference-counted physical memory owner attached to an exported [`PointSample`].
@@ -362,6 +370,8 @@ impl PointSample {
             && self.value_type == other.value_type
             && self.source_quality == other.source_quality
             && self.freshness == other.freshness
+            && (self.update_kind == SampleUpdateKind::SourceGap)
+                == (other.update_kind == SampleUpdateKind::SourceGap)
             && self.source_time == other.source_time
             && self.source_time_status == other.source_time_status
             && self.time_quality == other.time_quality
@@ -643,23 +653,6 @@ impl<'de> Deserialize<'de> for PointSample {
                     _ => return Err(Error::custom("IEEE-754 width does not match valueType")),
                 })
             }
-            (Some(Value::String(text)), Some(DataType::Timestamp)) => {
-                let timestamp: i64 = text.parse().map_err(Error::custom)?;
-                if text.as_str() != timestamp.to_string() {
-                    return Err(Error::custom(
-                        "sample timestamp must be canonical decimal text",
-                    ));
-                }
-                Some(NGValue::Timestamp(timestamp))
-            }
-            (Some(json), Some(DataType::Binary)) => {
-                let encoded = json
-                    .as_str()
-                    .ok_or_else(|| Error::custom("binary sample must be a hex string"))?;
-                Some(NGValue::Binary(BinaryValue::from(
-                    hex::decode(encoded).map_err(Error::custom)?,
-                )))
-            }
             (Some(json), Some(data_type)) => Some(
                 NGValue::try_from_json_scalar(data_type, json)
                     .ok_or_else(|| Error::custom("sample value does not match value_type"))?,
@@ -779,9 +772,6 @@ impl<'a> SampleValue<'a> {
 
 impl Serialize for SampleValue<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if let Some(NGValue::Timestamp(timestamp)) = self.value {
-            return serializer.collect_str(timestamp);
-        }
         let bits = match self.value {
             Some(NGValue::Float32(value)) if !value.is_finite() => {
                 Some(SampleFloatBits::Float32(value.to_bits()))

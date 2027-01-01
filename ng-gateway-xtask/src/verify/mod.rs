@@ -1,8 +1,13 @@
 //! Verification entry points. Each suite must close all of its own obligations.
 use self::{
     bindings::Gate,
+    browser::working,
     ci::Job,
     gateway::{
+        commissioning::{
+            events::Options as EventsOptions, stability::Options as StabilityOptions,
+            Options as CommissioningOptions,
+        },
         driver,
         history::frozen::Historical,
         resume::{self, Request},
@@ -75,6 +80,7 @@ mod quality_checks;
 pub(crate) mod receipts;
 pub(crate) mod release;
 mod retired;
+pub(crate) mod schema_probe;
 pub(crate) mod system;
 pub(crate) mod terminal;
 mod ui_assertions;
@@ -181,7 +187,11 @@ pub(super) enum Check {
     /// Inspect both execution trees and the registered independent roles.
     Isolation(Options),
     /// Run the six shared Release gates without starting a paired comparison.
-    Engineering,
+    Engineering {
+        /// Run the same six gates on a sealed working tree, without release eligibility.
+        #[arg(long)]
+        worktree: bool,
+    },
     /// Run all foundational gates on one Release, including the paired gateway comparison.
     Foundation {
         /// Revalidate the saved terminal summary against this checkout.
@@ -234,11 +244,11 @@ pub(super) enum Check {
         evidence: PathBuf,
     },
     /// Measure registered workloads with isolated IEC 104 and Modbus stations.
-    Commissioning(gateway::commissioning::Options),
+    Commissioning(CommissioningOptions),
     /// Verify independent OPC UA subscriptions or IEC 61850 reports on an isolated host.
-    CommissioningEvents(gateway::commissioning::events::Options),
+    CommissioningEvents(EventsOptions),
     /// Exercise one uninterrupted, isolated release against a changing Modbus source.
-    CommissioningStability(gateway::commissioning::stability::Options),
+    CommissioningStability(StabilityOptions),
     /// Run release profilers, paired host trials, or both.
     Performance {
         #[arg(long, value_enum)]
@@ -304,14 +314,15 @@ impl Check {
             Self::Job { job, inputs } => ci::run(job, &inputs),
             Self::Signoff { directory } => ci::signoff(directory),
             Self::Browser => browser::run(),
-            Self::CommissioningConsole => browser::working::run(),
+            Self::CommissioningConsole => working::run(),
             Self::Isolation(options) => options.run(),
             Self::Bindings => {
                 let registry = bindings::verify(&workspace_root()?.canonicalize()?)?;
                 registry.write(io::stdout().lock())
             }
             Self::Foundation { recheck } => qualification::run(Scope::Foundation, recheck),
-            Self::Engineering => qualification::run(Scope::Engineering, false),
+            Self::Engineering { worktree: true } => engineering::worktree(),
+            Self::Engineering { worktree: false } => qualification::run(Scope::Engineering, false),
             Self::Architecture {
                 format,
                 qualify,

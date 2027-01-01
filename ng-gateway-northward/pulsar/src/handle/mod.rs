@@ -11,7 +11,7 @@ use bytes::Bytes;
 use mpsc::{error::TrySendError, Sender};
 use ng_gateway_northward_codec::{
     mapping::control::MappingControl,
-    payload::{build_context, compiled::CompiledUplinkPlan},
+    payload::{compiled::CompiledUplinkPlan, RenderContext},
 };
 use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
@@ -25,7 +25,7 @@ use ng_gateway_sdk::{
 };
 use producer::Message;
 use pulsar::{producer, Error as PulsarError, SerializeMessage};
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use std::{borrow::Cow, collections::HashMap, sync::Arc, time::Instant};
 use tokio::sync::mpsc;
 
 /// Internal outbound message representation (produced on hot path).
@@ -133,13 +133,11 @@ impl NorthwardHandle for PulsarHandle {
                 TrySendError::Closed(_) => NorthwardError::NotConnected,
             })?;
 
-        let Some(ctx) = build_context(
+        let Some(ctx) = RenderContext::new(
             self.app_id,
             &self.app_name,
             &self.plugin_type,
-            route.event_kind,
             view,
-            &self.runtime,
             MappingControl::for_delivery(deadline, self.cancellation.clone()),
         ) else {
             completion.complete(Ok(DeliveryConfirmation::NotApplicable));
@@ -192,7 +190,7 @@ impl NorthwardHandle for PulsarHandle {
             );
             observer.retain(Output::Properties {
                 event_ms: ctx.ts.timestamp_millis(),
-                properties: std::borrow::Cow::Borrowed(&properties),
+                properties: Cow::Borrowed(&properties),
             });
         }
         let msg = OutboundMessage {

@@ -237,7 +237,7 @@ pub(super) fn cases() -> Vec<Case> {
     let target = (
         "ng-plugin-opcua-server",
         "lib",
-        "ng-gateway-northward/opcua-server/src/connector.rs",
+        "ng-gateway-northward/opcua-server/src/connector/mod.rs",
     );
     cases.push(Case::new(
         target,
@@ -345,7 +345,7 @@ pub(super) fn cases() -> Vec<Case> {
     let target = (
         "ng-gateway-native",
         "lib",
-        "ng-gateway-native/src/operation.rs",
+        "ng-gateway-native/tests/unit/operation_reception.rs",
     );
     cases.push(Case::new(
         target,

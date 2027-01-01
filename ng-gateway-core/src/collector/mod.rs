@@ -85,7 +85,7 @@ struct GroupCollectContext {
 }
 
 impl GroupCollectContext {
-    /// Retry only the same ingress incarnation and negotiated protocol plan.
+    /// A retry must still belong to exactly the negotiated plan.
     fn permits_retry(
         &self,
         driver: &RuntimeDriver,
@@ -410,7 +410,7 @@ impl NGCollector {
                     CollectBatchOutcome {
                         ok,
                         is_timeout,
-                        points: expected.points().len() as u64,
+                        points: expected.plan().points().len() as u64,
                         elapsed_ns: elapsed.as_nanos().min(u64::MAX as u128) as u64,
                         elapsed_seconds: elapsed.as_secs_f64(),
                         now_ms,
@@ -527,9 +527,6 @@ impl NGCollector {
             )
         };
 
-        let Some(state_version) = ingress.load_state_full() else {
-            return Ok(());
-        };
         let generation = match ingress.generation() {
             Ok(gen) => gen,
             Err(_) => {
@@ -537,7 +534,11 @@ impl NGCollector {
                 return Ok(());
             }
         };
-        let Some(session_generation) = SessionGeneration::from_raw(generation.session_epoch) else {
+        let cycle = ingress
+            .collection_cycle(generation)
+            .map_err(|error| NGError::DriverError(error.to_string()))?;
+        let Some(session_generation) = SessionGeneration::from_raw(generation.session_epoch.get())
+        else {
             planner.invalidate();
             return Ok(());
         };
@@ -562,7 +563,7 @@ impl NGCollector {
             .collector_concurrency_profile()
             .map_err(|error| NGError::DriverError(error.to_string()))?;
         let cache_key = CollectionPlanCacheKey {
-            activation_generation: state_version.activation_generation,
+            activation_generation: cycle.before.activation_generation,
             session_generation,
             capabilities,
             concurrency_profile: u16::try_from(profile.get()).unwrap_or(u16::MAX),
@@ -573,15 +574,18 @@ impl NGCollector {
             .checked_add(Duration::from_millis(config.collection_timeout_ms().max(1)))
             .ok_or_else(|| NGError::InvalidStateError("collection deadline overflow".into()))?;
 
-        let compiled = match planner.get_or_compile(CollectionPlanRequest {
-            channel_id,
-            cache_key,
-            max_in_flight: profile.get(),
-            generation,
-            driver: &driver,
-            ingress: &ingress,
-            southward_manager,
-        }) {
+        let compiled = match planner.get_or_compile(
+            CollectionPlanRequest {
+                channel_id,
+                cache_key,
+                max_in_flight: profile.get(),
+                generation,
+                driver: &driver,
+                ingress: &ingress,
+                southward_manager,
+            },
+            &cycle,
+        ) {
             Ok(compiled) => compiled,
             Err(error) => {
                 let elapsed = start_time.elapsed();
@@ -592,7 +596,7 @@ impl NGCollector {
                     elapsed.as_nanos().min(u128::from(u64::MAX)) as u64,
                     elapsed.as_secs_f64(),
                 );
-                if let Err(disposition) = ingress.fail_collection_plan(generation, &state_version) {
+                if let Err(disposition) = ingress.fail_collection_plan(&cycle) {
                     warn!(channel_id, %disposition, "Failed to publish collection compilation disposition");
                 }
                 return Err(error);
@@ -609,15 +613,23 @@ impl NGCollector {
         let mut failed = 0;
         let mut timeouts = 0;
 
-        let attempts = (0..compiled.groups.len())
-            .map(|group_idx| {
-                let expected = Arc::clone(&compiled.groups[group_idx].expected);
-                let attempt = ingress
-                    .begin_collection(generation, expected, deadline, cancellation_token.clone())
-                    .map_err(|error| NGError::DriverError(error.to_string()))?;
-                Ok((group_idx, attempt))
-            })
-            .collect::<NGResult<Vec<_>>>()?;
+        // Register all groups before the first transport wait. The admitted array
+        // and every queued cancellation owner stay charged through drain or drop.
+        let attempts = match ingress.begin_cycle(
+            &cycle,
+            compiled.groups.iter().map(|group| &group.expected),
+            deadline,
+            cancellation_token,
+        ) {
+            Ok(attempts) => attempts,
+            Err(error) => {
+                if let Err(disposition) = ingress.fail_collection_plan(&cycle) {
+                    warn!(channel_id,%disposition,"Failed to publish collection admission disposition");
+                }
+                return Err(NGError::DriverError(error.to_string()));
+            }
+        };
+        drop(cycle);
 
         let mut stream =
             futures_stream::iter(attempts.into_iter())

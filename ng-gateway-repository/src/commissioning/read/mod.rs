@@ -9,15 +9,16 @@ use ng_gateway_domain::{
             iec61850::MappingRef,
             publication::{
                 ChangeId, ChannelResult, DependencyDigest, IntentDigest, Preview, Receipt,
-                ReviewDigest,
+                Rejection, ReviewDigest,
             },
             verification::Summary as VerificationSummary,
             Brief, Draft, DraftPage, DraftVersion, List, Source,
         },
-        configuration::{ConfigurationRevision, ConfigurationState},
+        configuration::ConfigurationState,
     },
     error::{engineering::EngineeringError, storage::StorageError, NGError, NGResult},
 };
+use ng_gateway_models::identity::ConfigurationRevision;
 use ng_gateway_sdk::engineering::AssetDigest;
 use sea_orm::{raw_sql, DatabaseTransaction, FromQueryResult, Statement, StreamTrait};
 use uuid::Uuid;
@@ -371,9 +372,7 @@ pub(crate) async fn preview(db: &DatabaseTransaction, version: DraftVersion) -> 
     .map_err(StorageError::database)?
     .ok_or(EngineeringError::NotFound("commissioning record"))?;
     if row.expires_ms <= super::now_ms() {
-        return Err(
-            ng_gateway_domain::domain::commissioning::publication::Rejection::Expired.into(),
-        );
+        return Err(Rejection::Expired.into());
     }
     Ok(Preview {
         document: None,

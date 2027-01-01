@@ -20,40 +20,87 @@ fn expected_read(domain: &str, variable: &str) -> AnyhowResult<Vec<u8>> {
     Ok(service)
 }
 
-fn invoke(packet: &[u8], service: &[u8]) -> AnyhowResult<u32> {
+pub(super) fn field<'a>(bytes: &mut &'a [u8], tag: u8) -> AnyhowResult<&'a [u8]> {
+    let (head, mut rest) = bytes.split_first_chunk::<2>().context("Short BER header")?;
     ensure!(
-        packet.starts_with(&[3, 0]) && packet.get(4..7) == Some(&[2, 240, 128]),
-        "Not a complete data transfer"
+        head[0] == tag,
+        "Expected tag {tag:#x}, received {:#x}",
+        head[0]
     );
-    let prefix = packet
-        .strip_suffix(service)
-        .context("Unexpected upstream application service")?;
-    let mut invoke_id = None;
-    for length in 1..=4 {
-        let Some(offset) = prefix.len().checked_sub(length + 4).filter(|v| *v >= 7) else {
-            continue;
-        };
-        if prefix[offset..offset + 4]
-            == [
-                0xa0,
-                u8::try_from(packet.len() - offset - 2)?,
-                2,
-                length as u8,
-            ]
-        {
-            let id = prefix[offset + 4..]
-                .iter()
-                .fold(0_u32, |n, &b| n << 8 | u32::from(b));
-            ensure!(
-                id > 0 && invoke_id.replace(id).is_none(),
-                "Ambiguous invoke ID"
-            );
+    let length = match head[1] {
+        n @ 0..=127 => usize::from(n),
+        n @ 0x81..=0x83 => {
+            let (size, data) = rest
+                .split_at_checked(usize::from(n & 127))
+                .context("Truncated BER length")?;
+            rest = data;
+            size.iter().fold(0usize, |a, b| (a << 8) | usize::from(*b))
         }
-    }
-    invoke_id.context("Missing health Read identity")
+        _ => anyhow::bail!("Unsupported length in the fixed station response"),
+    };
+    let (content, tail) = rest
+        .split_at_checked(length)
+        .context("Incomplete presentation or MMS field")?;
+    *bytes = tail;
+    Ok(content)
 }
 
-pub(super) fn audit(input: &[u8], lane: usize, width: usize, since: u64) -> AnyhowResult<Value> {
+pub(super) fn only(mut input: &[u8], tag: u8) -> AnyhowResult<&[u8]> {
+    let content = field(&mut input, tag)?;
+    ensure!(input.is_empty(), "Extra bytes after tag {tag:#x}");
+    Ok(content)
+}
+
+pub(super) fn mms(input: &[u8]) -> AnyhowResult<&[u8]> {
+    let presentation = input
+        .strip_prefix(&[1, 0, 1, 0])
+        .context("Missing session data transfer")?;
+    let mut list = only(only(presentation, 0x61)?, 0x30)?;
+    ensure!(field(&mut list, 2)? == [3], "Wrong MMS context");
+    only(list, 0xa0)
+}
+
+pub(super) fn invoke_id(input: &mut &[u8]) -> AnyhowResult<u32> {
+    let id = field(input, 2)?;
+    ensure!(
+        (1..=4).contains(&id.len())
+            && id[0] & 0x80 == 0
+            && (id[0] != 0 || id.get(1).is_some_and(|b| b & 0x80 != 0)),
+        "Invalid health invoke ID"
+    );
+    Ok(id
+        .iter()
+        .fold(0u32, |value, &byte| (value << 8) | u32::from(byte)))
+}
+
+fn invoke(packet: &[u8], service: &[u8]) -> AnyhowResult<u32> {
+    ensure!(
+        packet.starts_with(&[3, 0])
+            && packet.get(4..7) == Some(&[2, 240, 128])
+            && usize::from(u16::from_be_bytes([packet[2], packet[3]])) == packet.len(),
+        "Not a complete data transfer"
+    );
+    let mut request = only(mms(&packet[7..])?, 0xa0)?;
+    let id = invoke_id(&mut request)?;
+    ensure!(
+        request == service,
+        "Unexpected upstream application service"
+    );
+    Ok(id)
+}
+
+pub(super) struct HealthRead {
+    pub invoke: u32,
+    pub block: usize,
+    pub at: u64,
+}
+
+pub(super) struct Sweep {
+    pub proof: Value,
+    pub reads: Vec<HealthRead>,
+}
+
+pub(super) fn audit(input: &[u8], lane: usize, width: usize, since: u64) -> AnyhowResult<Sweep> {
     ensure!(
         width > 0 && width <= 4000 && width.is_multiple_of(250),
         "Invalid MMS station width"
@@ -65,8 +112,10 @@ pub(super) fn audit(input: &[u8], lane: usize, width: usize, since: u64) -> Anyh
     let mut remaining = input;
     let mut checks = 0;
     let mut last = 0;
+    let mut last_request = since;
     let mut previous = since;
     let mut intervals = Vec::new();
+    let mut reads = Vec::new();
     while !remaining.is_empty() {
         let (timestamp, frame) = remaining
             .split_first_chunk::<8>()
@@ -78,7 +127,7 @@ pub(super) fn audit(input: &[u8], lane: usize, width: usize, since: u64) -> Anyh
             .context("Partial upstream TPKT")?;
         let id = invoke(packet, &services[checks % group])?;
         ensure!(
-            id > last && at >= previous,
+            id > last && at >= last_request,
             "Unexpected MMS invoke replay or clock reversal"
         );
         if checks % group == 0 {
@@ -90,14 +139,21 @@ pub(super) fn audit(input: &[u8], lane: usize, width: usize, since: u64) -> Anyh
             previous = at;
         }
         last = id;
+        last_request = at;
+        reads.push(HealthRead {
+            invoke: id,
+            block: checks % group + 1,
+            at,
+        });
         checks += 1;
         remaining = body;
     }
     ensure!(checks % group == 0, "Incomplete MMS health cycle");
-    Ok(
-        json!({"wire_bytes":input.len()-checks*8,"requests":checks,"intervals_ns":intervals,
+    Ok(Sweep {
+        reads,
+        proof: json!({"wire_bytes":input.len()-checks*8,"requests":checks,"intervals_ns":intervals,
         "raw_sha256":hex::encode(Sha256::digest(input))}),
-    )
+    })
 }
 
 /// One independently observed station-to-relay TPKT. These are userspace read
@@ -138,9 +194,35 @@ impl Arrival {
                 && usize::from(u16::from_be_bytes([header[2], header[3]])) == frame.len(),
             "Incomplete report TPKT"
         );
+        Ok(Self {
+            first_read_ns,
+            frame_complete_ns,
+            block: Self::report_prefix(&frame[7..], lane, blocks)?,
+            tpkt_bytes: frame.len(),
+            sha256: hex::encode(Sha256::digest(input)),
+        })
+    }
+
+    pub(super) fn report_block(pdu: &[u8], lane: usize, blocks: usize) -> AnyhowResult<usize> {
+        let mut report = only(only(pdu, 0xa3)?, 0xa0)?;
+        let name = only(field(&mut report, 0xa1)?, 0x80)?;
+        ensure!(name == b"RPT", "Unrelated MMS unconfirmed service");
+        let mut fields = only(report, 0xa0)?;
+        let id = field(&mut fields, 0x8a)?;
+        let block = Self::report_prefix(pdu, lane, blocks)?;
+        ensure!(
+            id == format!("Report{block}").as_bytes(),
+            "Wrong report identity"
+        );
+        Ok(block)
+    }
+
+    // A first TPKT can end before the full BER body. Cross-check this
+    // independent prefix witness against the complete PDU in report_block.
+    fn report_prefix(payload: &[u8], lane: usize, blocks: usize) -> AnyhowResult<usize> {
         // The registered unconfirmed InformationReport encodes RPT, followed
         // by the report id and the named data set, before any public samples.
-        let prefix = &frame[7..frame.len().min(192)];
+        let prefix = &payload[..payload.len().min(185)];
         let signature = b"\xa1\x05\x80\x03RPT\xa0";
         let at = prefix
             .windows(signature.len())
@@ -160,13 +242,7 @@ impl Arrival {
                 ensure!(matched.replace(block).is_none(), "Ambiguous first report");
             }
         }
-        Ok(Self {
-            first_read_ns,
-            frame_complete_ns,
-            block: matched.context("Wrong RCB or station in first report")?,
-            tpkt_bytes: frame.len(),
-            sha256: hex::encode(Sha256::digest(input)),
-        })
+        matched.context("Wrong RCB or station in inbound report")
     }
 }
 
@@ -203,18 +279,52 @@ mod tests {
         Ok(())
     }
 
+    /// Wrap the fixed libiec61850 MMS original in a context-3 data transfer.
+    fn transfer(pdu: &[u8]) -> AnyhowResult<Vec<u8>> {
+        let n = u8::try_from(pdu.len())?;
+        ensure!(n < 110, "fixture is not short form");
+        let mut packet = vec![
+            3,
+            0,
+            0,
+            n + 20,
+            2,
+            240,
+            128,
+            1,
+            0,
+            1,
+            0,
+            0x61,
+            n + 7,
+            0x30,
+            n + 5,
+            2,
+            1,
+            3,
+            0xa0,
+            n,
+        ];
+        packet.extend_from_slice(pdu);
+        Ok(packet)
+    }
+
     #[test]
     fn independent_captured_service_and_unexpected_station_are_distinguishable() -> AnyhowResult<()>
     {
         // Captured by libiec61850 in tests/fixtures/mms_peer_vectors.txt.
         let known=hex::decode("a02e020103a429a127a0253023a021a11f1a1053616d706c65494544446576696365311a0b4c4c4e30245354244d6f64")?;
-        let mut packet = vec![3, 0, 0, 55, 2, 240, 128];
-        packet.extend(&known);
+        let packet = transfer(&known)?;
         assert_eq!(
             invoke(&packet, &expected_read("SampleIEDDevice1", "LLN0$ST$Mod")?)?,
             3
         );
         assert!(invoke(&packet, &expected_read("SampleIEDDevice2", "LLN0$ST$Mod")?).is_err());
+        for offset in [3, 7, 13, 17, 20, 21, 22, 23, 24] {
+            let mut changed = packet.clone();
+            changed[offset] = 0;
+            assert!(invoke(&changed, &expected_read("SampleIEDDevice1", "LLN0$ST$Mod")?).is_err());
+        }
         Ok(())
     }
 
@@ -224,19 +334,20 @@ mod tests {
         // One fixed, single-variable confirmed Read on Bench0LD0/LLN0$RP$Events1.
         let original=hex::decode("0300003402f080a02b020101a426a124a0223020a01ea11c1a0942656e6368304c44301a0f4c4c4e30245250244576656e747331")?;
         assert_eq!(original.len(), 52);
+        let framed = transfer(&original[7..])?;
         let packet = |at: u64, invoke, member| {
             let mut bytes = at.to_le_bytes().to_vec();
-            bytes.extend_from_slice(&original);
-            bytes[8 + 11] = invoke;
-            bytes[8 + 51] = b'0' + member;
+            bytes.extend_from_slice(&framed);
+            bytes[8 + 24] = invoke;
+            bytes[8 + framed.len() - 1] = b'0' + member;
             bytes
         };
         let start = 1_000_000_000;
         let mut valid = packet(start + 30_000_000_000, 1, 1);
-        assert_eq!(audit(&valid, 0, 250, start)?["requests"], 1);
+        assert_eq!(audit(&valid, 0, 250, start)?.proof["requests"], 1);
         assert!(audit(&valid, 1, 250, start).is_err());
         assert!(audit(&valid, 0, 500, start).is_err());
-        assert!(audit(&valid[..59], 0, 250, start).is_err());
+        assert!(audit(&valid[..valid.len() - 1], 0, 250, start).is_err());
         assert!(audit(&valid, 0, 250, start + 200_000_000).is_err());
         let issued = start + 60_000_000_000;
         for other in [
@@ -249,7 +360,7 @@ mod tests {
             assert!(audit(&invalid, 0, 250, start).is_err());
         }
         valid.extend(packet(issued, 2, 1));
-        assert_eq!(audit(&valid, 0, 250, start)?["requests"], 2);
+        assert_eq!(audit(&valid, 0, 250, start)?.proof["requests"], 2);
         Ok(())
     }
 }

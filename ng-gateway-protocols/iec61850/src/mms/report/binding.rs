@@ -38,6 +38,8 @@ pub enum Issue {
     BufferOverflow,
     #[error("reported EntryID is the reserved all-zero value")]
     ZeroEntryId,
+    #[error("reported EntryID does not match the buffered RCB's eight octets")]
+    EntryIdWidth,
     #[error("reported data reference differs at member {0}")]
     DataReference(usize),
     #[error("included member lacks ReasonForInclusion")]
@@ -162,6 +164,9 @@ impl Binding {
             }
             if !report.options.entry_id || report.entry_id.is_none() {
                 return Err(Issue::MissingOption("entryID"));
+            }
+            if report.entry_id.as_deref().is_some_and(|id| id.len() != 8) {
+                return Err(Issue::EntryIdWidth);
             }
         } else if report.options.buffer_overflow || report.options.entry_id {
             return Err(Issue::BufferedOptionOnUrcb);

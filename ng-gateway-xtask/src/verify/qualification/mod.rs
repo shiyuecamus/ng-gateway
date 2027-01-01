@@ -11,19 +11,15 @@ use super::{
     profiles::SELECTIONS,
     quality_checks::{self, Check},
     receipts::SUMMARY_LIMIT,
-    release::inputs::Inputs,
-    terminal::TerminalState,
+    release::inputs::{Inputs, Origin},
+    terminal::{ExitPolicy, ProcessFacts, TerminalState},
     ui_assertions,
 };
 use crate::{architecture::authored::native_macro_test::capture, workspace_root};
 use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
 use serde::{de::IgnoredAny, Deserialize, Serialize, Serializer};
 use serde_json::{json, Value};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    env,
-    path::Path,
-};
+use std::{collections::BTreeMap, env, path::Path};
 
 pub(super) mod architecture;
 pub(super) mod status;
@@ -258,7 +254,7 @@ pub(super) fn run(scope: Scope, recheck: bool) -> AnyhowResult<()> {
         );
         return Ok(());
     }
-    engineering::capture(&root, &target, scope, &path)?;
+    engineering::capture(&root, &target, scope, &path, false)?;
     println!(
         "{suite} verified: {} commands, {}",
         scope.gates().len(),
@@ -341,19 +337,11 @@ pub(super) fn claims(selected: Gate, report: &Value) -> AnyhowResult<Claims<'_>>
         Gate::Architecture | Gate::Audit => architecture::review(report, selected)?,
         _ => Vec::new(),
     };
-    let sources = bindings::confirm(selected, report)?;
-    let mut invariants = BTreeSet::new();
-    if selected == Gate::System {
-        for case in rows(report, "cases")? {
-            if let Some(invariant) = case.get("invariant") {
-                invariants.insert(invariant.as_str().context("Missing invariant")?);
-            }
-        }
-    }
+    let verified = bindings::confirm(selected, report)?;
     Ok(Claims {
-        sources,
+        sources: verified.sources,
         rules,
-        invariants: invariants.into_iter().collect(),
+        invariants: verified.invariants.into_iter().collect(),
     })
 }
 
@@ -558,8 +546,40 @@ pub(super) fn verify(
     current: &Value,
     scope: Scope,
 ) -> AnyhowResult<()> {
+    ensure!(
+        result.get("worktree_only").is_none()
+            && result["release"].get("worktree_only").is_none()
+            && result.get("qualification").is_none(),
+        "Local engineering cannot qualify a release"
+    );
     let inventory = structure(result, current, scope)?;
-    finish(root, result, scope, inventory)
+    finish(root, result, scope, inventory, &Origin::Registered)
+}
+
+/// Use the same evidence inventory and gate readers. The caller, never a
+/// field supplied in the report, chooses the local authority.
+pub(super) fn verify_worktree(root: &Path, result: &Value, inputs: &Inputs) -> AnyhowResult<()> {
+    let Origin::Worktree { removed } = &inputs.origin else {
+        anyhow::bail!("Missing local source authority")
+    };
+    let sdk = &result["release"]["worktree_only"];
+    ensure!(
+        result["qualification"] == false
+            && result["worktree_only"] == json!({"deleted":removed})
+            && sdk["qualification"] == false
+            && sdk["deleted"] == json!(removed)
+            && sdk["packaging"]["command"].as_array().is_some_and(|cmd| cmd
+                .iter()
+                .filter(|s| *s == "--allow-dirty")
+                .count()
+                == 1)
+            && ProcessFacts::projection(&sdk["packaging"]["facts"])?
+                .verdict(ExitPolicy::Command)?
+                == TerminalState::Passed,
+        "Unbound local source or SDK selection"
+    );
+    let inventory = structure(result, &inputs.identity, Scope::Engineering)?;
+    finish(root, result, Scope::Engineering, inventory, &inputs.origin)
 }
 
 #[derive(Deserialize)]
@@ -572,7 +592,13 @@ struct CompilationStatus<'a> {
     detail: Option<&'a str>,
 }
 
-fn finish(root: &Path, result: &Value, scope: Scope, inventory: Inventory<'_>) -> AnyhowResult<()> {
+fn finish(
+    root: &Path,
+    result: &Value,
+    scope: Scope,
+    inventory: Inventory<'_>,
+    origin: &Origin,
+) -> AnyhowResult<()> {
     let release = &result["release"];
     ensure!(
         inventory.release.state == Disposition::Observed(TerminalState::Passed)
@@ -642,6 +668,34 @@ fn finish(root: &Path, result: &Value, scope: Scope, inventory: Inventory<'_>) -
             && valid_hash(&layout["inference_sha256"]),
         "Missing test layout or compiler evidence"
     );
+    let measured = &semantic["measurement_layout"];
+    ensure!(
+        TerminalState::deserialize(&measured["state"])? == TerminalState::Passed
+            && measured["exit_code"] == 0
+            && measured["rustflags"] == "--cfg ng_measurement"
+            && measured["files"] == 1
+            && measured["macro_sites"]
+                .as_u64()
+                .is_some_and(|count| count > 0)
+            && valid_hash(&measured["inference_sha256"])
+            && valid_hash(&measured["receipt_sha256"])
+            && measured["inference_sha256"] != semantic["inference_sha256"]
+            && measured["inference_sha256"] != layout["inference_sha256"],
+        "Missing or substituted native measurement compiler evidence"
+    );
+    for gate in [Gate::Architecture, Gate::Audit] {
+        let row = &inventory
+            .calls
+            .get(&gate)
+            .context("Missing layout gate")?
+            .row;
+        ensure!(
+            ["inference_sha256", "receipt_sha256", "macro_sites"]
+                .iter()
+                .all(|&key| { row["measurement_layout"][key] == measured[key] }),
+            "The {gate:?} gate used a different measurement expansion"
+        );
+    }
     let selected = bindings::selection(root)?;
     let proof = &inventory
         .calls
@@ -670,7 +724,10 @@ fn finish(root: &Path, result: &Value, scope: Scope, inventory: Inventory<'_>) -
         let ui = &result["ui_checkout"];
         let head = ui["head"].as_str().context("Missing recorded UI head")?;
         ensure!(
-            ui["clean"] == true
+            (ui["clean"] == true
+                || (scope == Scope::Engineering
+                    && ui["clean"] == false
+                    && matches!(origin, Origin::Worktree { .. })))
                 && ui["head"] == ui["gitlink"]
                 && matches!(head.len(), 40 | 64)
                 && head

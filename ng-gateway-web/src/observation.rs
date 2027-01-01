@@ -1,5 +1,7 @@
 //! Observe the real monitor connection's batches and acknowledgements in an isolated Release.
 
+use ng_gateway_contracts::management::connection::{ApplicationState, StreamReceipt};
+use ng_gateway_domain::ports::observation::ObservationCursor;
 use std::{
     env,
     fs::OpenOptions,
@@ -10,6 +12,7 @@ use std::{
     },
     time::Instant,
 };
+use uuid::Uuid;
 
 const OUTPUT_ENV: &str = "NG_MEASURE_MONITOR_TRACE";
 const MAX_ROWS: usize = 65_536;
@@ -34,7 +37,12 @@ enum Transport {
         bytes: usize,
         capacity: usize,
     },
-    Acknowledged(u64),
+    Acknowledged {
+        sequence: u64,
+        subscription: Uuid,
+        receipt: StreamReceipt,
+        cursor: Option<ObservationCursor>,
+    },
     Closed {
         failed: bool,
         retired: bool,
@@ -121,8 +129,19 @@ impl Monitor {
     }
 
     /// Observe the accepted acknowledgement for the original open sequence.
-    pub(crate) fn acknowledged(self, sequence: u64) {
-        self.record(Transport::Acknowledged(sequence));
+    pub(crate) fn acknowledged(
+        self,
+        sequence: u64,
+        subscription: Uuid,
+        receipt: StreamReceipt,
+        cursor: Option<ObservationCursor>,
+    ) {
+        self.record(Transport::Acknowledged {
+            sequence,
+            subscription,
+            receipt,
+            cursor,
+        });
     }
 
     /// Observe the actual transport retirement result.
@@ -151,9 +170,13 @@ impl Monitor {
             Transport::Encoded { sequence, messages, bytes, capacity } => writeln!(
                 output, "encoded\t{at}\t{client}\t{instance}\t{credential}\t{sequence}\t{messages}\t{bytes}\t{capacity}",
             ),
-            Transport::Acknowledged(sequence) => writeln!(
-                output, "acked\t{at}\t{client}\t{instance}\t{credential}\t{sequence}",
-            ),
+            Transport::Acknowledged{sequence,subscription,receipt,cursor}=>{
+                let transfer=receipt.transfer_id;
+                let part=receipt.part;
+                let state=match receipt.state{ApplicationState::Staged=>"staged",ApplicationState::Applied=>"applied"};
+                let (generation,version)=cursor.map_or((0,0),|c|(c.activation_generation,c.version));
+                writeln!(output,"acked\t{at}\t{client}\t{instance}\t{credential}\t{sequence}\t{subscription}\t{transfer}\t{part}\t{state}\t{generation}\t{version}")
+            }
             Transport::Closed { failed, retired, sequence } => writeln!(
                 output, "closed\t{at}\t{client}\t{instance}\t{credential}\t{sequence}\t{failed}\t{retired}",
             ),

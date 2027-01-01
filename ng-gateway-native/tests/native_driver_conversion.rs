@@ -1,4 +1,4 @@
-//! The real Modbus factory owns its converted models and reports their identities.
+//! Validate model ownership and callbacks on the selected product factories.
 
 use ng_gateway_domain::{
     domain::native_artifact::{NativeImageError, NativeImageLimits, PluginKind},
@@ -6,7 +6,9 @@ use ng_gateway_domain::{
     json_bound,
     lifecycle::installation::RuntimePaths,
 };
-use ng_gateway_models::{commissioning::Protocol, value::data_type::DataType};
+use ng_gateway_models::{
+    commissioning::Protocol, control::method::ActionTarget, value::data_type::DataType,
+};
 use ng_gateway_native::{
     budget::HostBudgetProvider,
     driver_properties::{DriverProperties, Properties},
@@ -14,7 +16,9 @@ use ng_gateway_native::{
     plugin_identity::resident::{ExpectedImage, NativeImageRegistry},
 };
 use ng_gateway_runtime::{
-    admission::ByteBudget, allocation::PreparedShared, execution::ProcessMemory,
+    admission::{ByteBudget, ByteLease},
+    allocation::PreparedShared,
+    execution::ProcessMemory,
 };
 use ng_gateway_sdk::{
     ffi::{
@@ -35,18 +39,19 @@ use ng_gateway_sdk::{
     transform::Transform,
 };
 use ng_gateway_test_support::native_logging;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{
     collections::BTreeSet,
     env,
     error::Error as StdError,
-    io::ErrorKind,
+    io::ErrorKind as StdErrorKind,
     net::{Ipv4Addr, TcpListener},
     path::PathBuf,
     str,
     sync::Arc,
     time::{Duration, Instant},
 };
+use tokio::time::timeout_at;
 use uuid::Uuid;
 
 #[tokio::test]
@@ -153,7 +158,7 @@ async fn modbus_conversion_retains_original_models_and_rejects_invalid_configura
         driver_config: json!({"functionCode": 3, "address": 125, "quantity": 1}),
     };
     let action = ActionModel {
-        target: ng_gateway_models::control::method::ActionTarget::Parameters,
+        target: ActionTarget::Parameters,
         id: 101,
         device_id: device.id,
         name: "write-register".into(),
@@ -295,31 +300,35 @@ async fn modbus_conversion_retains_original_models_and_rejects_invalid_configura
     };
     let mut invalid_action = action;
     invalid_action.inputs[0].driver_config["functionCode"] = json!(3);
+    // The v5 conversion callback returns the original configuration reason.
+    // A generic error, or the right status for the wrong model, is insufficient.
     for (model, message) in [
         (
             DriverConfiguration::Channel(&invalid_channel),
-            "Modbus TCP host and port",
+            "Modbus TCP host and port must be nonempty and canonical",
         ),
         (
             DriverConfiguration::Device(&invalid_device),
-            "nonbroadcast unit",
+            "Modbus requires one non-broadcast unit identifier",
         ),
         (
             DriverConfiguration::Point(&invalid_point),
-            "cannot have write access",
+            "Modbus input memory cannot have write access",
         ),
         (
             DriverConfiguration::Action(&invalid_action),
-            "requires a write function",
+            "Modbus action requires a write function",
         ),
-    ]
-    .into_iter()
-    {
+    ] {
+        let retained = models.used_bytes();
         let outcome = factory.convert_driver_model(model)?;
         assert_eq!(outcome.status, NG_STATUS_CONFIGURATION, "{outcome:?}");
         assert!(outcome.object.is_none() && outcome.driver_identity.is_none());
+        assert!(outcome.confirmation.is_none() && !outcome.detail_admission_failed);
         let detail = outcome.detail.ok_or("original validation detail missing")?;
-        assert!(str::from_utf8(&detail)?.contains(message));
+        assert_eq!(str::from_utf8(&detail)?, message);
+        drop(detail);
+        assert_eq!(models.used_bytes(), retained, "{message}");
     }
     factory.retire()?;
     assert!(!budget.drained());
@@ -385,7 +394,7 @@ async fn dormant_iec104(factory: &NativeFactory) -> Result<(), Box<dyn StdError 
     assert_eq!(budget.used_bytes(), root);
     let session = {
         let pending = prepare(4096)?;
-        let result = tokio::time::timeout_at(deadline.into(), pending.outcome()).await?;
+        let result = timeout_at(deadline.into(), pending.outcome()).await?;
         assert_eq!(result.status, NG_STATUS_OK);
         result
             .object
@@ -415,7 +424,7 @@ async fn dormant_iec104(factory: &NativeFactory) -> Result<(), Box<dyn StdError 
         (5, Command::Open, NG_STATUS_CAPABILITY_UNSUPPORTED),
     ] {
         let pending = execute(id, 17, &command)?;
-        let result = tokio::time::timeout_at(deadline.into(), pending.outcome()).await?;
+        let result = timeout_at(deadline.into(), pending.outcome()).await?;
         assert_eq!(result.status, status);
         assert!(result.object.is_none() && !result.detail_admission_failed);
         if status == NG_STATUS_OK {
@@ -434,7 +443,86 @@ async fn dormant_iec104(factory: &NativeFactory) -> Result<(), Box<dyn StdError 
     assert_eq!(budget.used_bytes(), root);
     assert!(listener
         .accept()
-        .is_err_and(|error| error.kind() == ErrorKind::WouldBlock));
+        .is_err_and(|error| error.kind() == StdErrorKind::WouldBlock));
+    Ok(())
+}
+
+fn exhaust_memory(memory: &ProcessMemory) -> Result<ByteLease, Box<dyn StdError + Send + Sync>> {
+    let (used, limit) = memory.usage();
+    let full = memory
+        .runtime()
+        .reserve(limit - used)
+        .ok_or("fill process budget")?;
+    assert_eq!(memory.usage(), (limit, limit));
+    assert!(memory.runtime().reserve(1).is_none());
+    assert!(memory.models().reserve(1).is_none());
+    Ok(full)
+}
+
+fn meter_model_binding(
+    factory: &NativeFactory,
+    memory: &ProcessMemory,
+) -> Result<(), Box<dyn StdError + Send + Sync>> {
+    // This disabled channel exercises the real publication callback without
+    // opening a transport. The meter must follow its original channel.
+    let channel = ChannelModel {
+        id: 1,
+        driver_id: 1,
+        name: "isolated-line".into(),
+        collection_type: CollectionType::Collection,
+        period: Some(500),
+        report_type: ReportType::Change,
+        status: Status::Disabled,
+        connection_policy: ConnectionPolicy::default(),
+        driver_config: json!({
+            "profile":"standard2018",
+            "connection":{"kind":"tcp","host":"127.0.0.1","port":33001},
+            "sourceUtcOffsetMinutes":480,
+        }),
+    };
+    let meter = DeviceModel {
+        id: 2,
+        channel_id: channel.id,
+        device_name: "meter".into(),
+        device_type: "reference".into(),
+        status: Status::Disabled,
+        driver_config: Some(json!({"meterType":16,"address":"00000000000001"})),
+    };
+    // A rejected binding may queue a runtime warning after validation returns.
+    // The model category owns the borrowed table and converted objects.
+    let owner = memory.models();
+    let baseline = owner.used_bytes();
+    let converted = factory.convert_driver_model(DriverConfiguration::Channel(&channel))?;
+    assert_eq!(converted.status, NG_STATUS_OK);
+    let line = converted.object.ok_or("channel model missing")?;
+    let converted = factory.convert_driver_model(DriverConfiguration::Device(&meter))?;
+    assert_eq!(converted.status, NG_STATUS_OK);
+    let device = converted.object.ok_or("meter model missing")?;
+    assert_eq!(line.kind(), NG_OBJECT_DRIVER_CHANNEL);
+    assert_eq!(device.kind(), NG_OBJECT_DRIVER_DEVICE);
+    let retained = owner.used_bytes();
+    assert!(retained > baseline);
+    let ordered = [&*line, &*device];
+    factory.validate_driver_models(ordered.len(), ordered.map(Ok))?;
+    assert!(matches!(
+        factory.validate_driver_models(ordered.len() + 1, ordered.map(Ok)),
+        Err(FactoryError::InvalidOutput)
+    ));
+    assert_eq!(owner.used_bytes(), retained);
+    let full = exhaust_memory(memory)?;
+    assert!(matches!(
+        factory.validate_driver_models(ordered.len(), ordered.map(Ok)),
+        Err(FactoryError::Io(error)) if error.kind() == StdErrorKind::OutOfMemory
+    ));
+    drop(full);
+    assert!(matches!(
+        factory.validate_driver_models(ordered.len(), [&*device, &*line].map(Ok)),
+        Err(FactoryError::Status(NG_STATUS_CONFIGURATION))
+    ));
+    assert_eq!(owner.used_bytes(), retained);
+    factory.validate_driver_models(ordered.len(), ordered.map(Ok))?;
+    drop((device, line));
+    assert_eq!(owner.used_bytes(), baseline);
     Ok(())
 }
 
@@ -457,7 +545,9 @@ async fn all_product_images_admit_their_exact_c_factory_and_manifest(
             .ok_or("native mapped bytes overflow")?;
     }
     drop(unique);
-    let original = ByteBudget::try_new(256 * 1024 * 1024)?;
+    const TOTAL: usize = 256 * 1024 * 1024;
+    let memory = ProcessMemory::with_limits(TOTAL, TOTAL)?;
+    let original = memory.runtime().clone();
     let images = NativeImageRegistry::process(
         NativeImageLimits {
             max_images: requested.len(),
@@ -465,7 +555,7 @@ async fn all_product_images_admit_their_exact_c_factory_and_manifest(
             max_image_bytes: largest,
             max_concurrent_loads: 1,
         },
-        &ng_gateway_runtime::execution::ProcessMemory::from(original.clone()),
+        &memory,
         Default::default(),
         &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;
@@ -548,12 +638,12 @@ async fn all_product_images_admit_their_exact_c_factory_and_manifest(
             assert_eq!(reader.max_response_bytes, 262144);
             assert_eq!(reader.timeout_ms, 15000);
             assert_eq!(
-                serde_json::from_str::<serde_json::Value>(reader.request_schema)?,
+                serde_json::from_str::<Value>(reader.request_schema)?,
                 json!({"type":"object","required":["reader","locator"],"additionalProperties":false,
                     "properties":{"reader":{"type":"object"},"locator":{"type":"object"}}})
             );
             assert_eq!(
-                serde_json::from_str::<serde_json::Value>(reader.response_schema)?,
+                serde_json::from_str::<Value>(reader.response_schema)?,
                 json!({"type":"object"})
             );
         }
@@ -578,18 +668,17 @@ async fn all_product_images_admit_their_exact_c_factory_and_manifest(
             }
             match target.as_str() {
                 "ng_driver_iec104" => dormant_iec104(&factory).await?,
+                "ng_driver_cjt188" => meter_model_binding(&factory, &memory)?,
                 "ng_driver_modbus" => {
                     // Empty manifests still have to work with zero allocatable
                     // bytes. All northward products now own a private reader.
                     assert_eq!(count, 0);
                     let baseline = original.used_bytes();
-                    let full = original
-                        .reserve(original.limit() - baseline)
-                        .ok_or("fill host budget")?;
+                    let full = exhaust_memory(&memory)?;
                     let empty = factory.capability_manifest()?;
                     assert_eq!(empty.iter().len(), 0);
                     drop(empty);
-                    assert_eq!(original.used_bytes(), original.limit());
+                    assert_eq!(memory.usage(), (TOTAL, TOTAL));
                     drop(full);
                     assert_eq!(original.used_bytes(), baseline);
                 }

@@ -44,7 +44,6 @@ pub(super) struct Physical<'a> {
     pub(super) window: Window,
     period_ms: u64,
     peer: Artifact,
-    validator: Artifact,
     actor: PathBuf,
 }
 
@@ -54,7 +53,6 @@ impl<'a> Physical<'a> {
         batch: &'a Batch,
         run: &'a RunContext,
         peer: &Path,
-        validator: &Path,
     ) -> AnyhowResult<Self> {
         let directory = root.join(DIRECTORY);
         let registry: Value = read_json(&directory.join("workloads.json"))?;
@@ -81,7 +79,6 @@ impl<'a> Physical<'a> {
             window,
             period_ms,
             peer: Artifact::open(peer)?,
-            validator: Artifact::open(validator)?,
             actor,
         })
     }
@@ -95,7 +92,6 @@ impl<'a> Physical<'a> {
     ) -> AnyhowResult<Value> {
         assembly.verify()?;
         self.peer.verify()?;
-        self.validator.verify()?;
         ensure!(
             build_artifacts::is_sha256(source),
             "Missing physical source hash"
@@ -103,9 +99,9 @@ impl<'a> Physical<'a> {
         let mut schedule = json!({"role":assembly.role,"period_ms":self.period_ms,"points":points,
             "source_sha256":source,"align_peer_start":true,"runtime_storage_bytes":STORAGE,
             "host":assembly.get(Product::Host)?,"image":assembly.get(Product::Modbus)?,
-            "peer":self.peer,"validator":self.validator,"channels":self.batch.channels(input)?});
+            "peer":self.peer,"channels":self.batch.channels(input)?});
         if assembly.role == Role::Candidate {
-            schedule["gateway_contract"] = json!("installed-v3");
+            schedule["gateway_contract"] = json!("installed-v4");
         }
         Ok(schedule)
     }
@@ -185,12 +181,7 @@ impl<'a> Physical<'a> {
             "Wrong role, source or runtime configuration"
         );
         samples::verify_host(out, &report)?;
-        let mut artifacts = vec![
-            &schedule["host"],
-            &schedule["image"],
-            &schedule["peer"],
-            &schedule["validator"],
-        ];
+        let mut artifacts = vec![&schedule["host"], &schedule["image"], &schedule["peer"]];
         let channels = schedule["channels"]
             .as_array()
             .context("No physical inputs")?;

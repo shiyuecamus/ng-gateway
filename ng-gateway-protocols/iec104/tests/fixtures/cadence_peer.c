@@ -26,6 +26,11 @@ static volatile sig_atomic_t running = 1;
 static bool failed;
 static FILE* evidence;
 static FILE* commands;
+/* Diagnostics only: retain incoming S-frames and the station's most recent
+ * sleep interval in memory. No extra ticks, sends or waits are introduced. */
+static uint8_t supervisory[50000][35];
+static size_t receipts;
+static uint64_t sleep_start, sleep_end;
 
 static void stop(int sig) { (void)sig; running = 0; }
 
@@ -107,7 +112,25 @@ static void frame(void* data, IMasterConnection owner, uint8_t* msg, int len, bo
         failed = true;
         return;
     }
-    if (msg[2] & 1) return;
+    if (msg[2] & 1) {
+        if (evidence && !send && (msg[2] & 3) == 1) {
+            if (len != 6 || receipts == sizeof(supervisory) / sizeof(supervisory[0])) {
+                failed = true;
+                return;
+            }
+            uint64_t at = now_ns();
+            uint8_t* row = supervisory[receipts++];
+            for (int i = 0; i < 8; ++i) {
+                row[i] = (uint8_t)(at >> (8 * i));
+                row[8 + i] = (uint8_t)(sleep_start >> (8 * i));
+                row[16 + i] = (uint8_t)(sleep_end >> (8 * i));
+            }
+            for (int i = 0; i < 4; ++i) row[24 + i] = (uint8_t)(s->sent >> (8 * i));
+            row[28] = (uint8_t)s->index;
+            for (int i = 0; i < 6; ++i) row[29 + i] = msg[i];
+        }
+        return;
+    }
     if (!send || len < 7 || msg[6] != M_ME_NB_1) {
         if (!send) s->requests++;
         control_frame(s, msg, len, send);
@@ -235,7 +258,9 @@ int main(int argc, char** argv)
         }
         if (turn > 0)
             advance_pending(count, turn * (unsigned)devices * (POINTS / SERIES));
+        sleep_start = now_ns();
         Thread_sleep(1);
+        sleep_end = now_ns();
     }
     for (int i = 0; i < count; ++i) {
         struct station* s = &stations[i];
@@ -247,5 +272,14 @@ int main(int argc, char** argv)
     }
     if (evidence && fclose(evidence) != 0) failed = true;
     if (commands && fclose(commands) != 0) failed = true;
+    if (!smoke) {
+        FILE* output = fopen("station-ack.bin", "wbx");
+        if (!output) failed = true;
+        else {
+            if (fwrite(supervisory, sizeof(supervisory[0]), receipts, output) != receipts)
+                failed = true;
+            if (fclose(output) != 0) failed = true;
+        }
+    }
     return failed || (!smoke && turn != turns) ? 4 : 0;
 }

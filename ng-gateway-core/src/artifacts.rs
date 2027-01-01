@@ -178,6 +178,7 @@ mod tests {
         domain::native_artifact::NativeImageLimits, lifecycle::installation::RuntimePaths,
     };
     use ng_gateway_models::artifact_platform::BinaryOsType;
+    use ng_gateway_runtime::execution::ProcessMemory;
     use ng_gateway_sdk::error::{DriverError, NorthwardError};
     use ng_gateway_test_support::native_budget;
     use std::{error::Error, io::ErrorKind as StdErrorKind};
@@ -194,7 +195,7 @@ mod tests {
                 max_image_bytes: 32 * 1024 * 1024,
                 max_concurrent_loads: 1,
             },
-            &ng_gateway_runtime::execution::ProcessMemory::from(native_budget::original()),
+            &ProcessMemory::from(native_budget::original()),
             Default::default(),
             &RuntimePaths::capture(".").expect("absolute test installation root"),
         )?;

@@ -76,7 +76,9 @@ impl Point {
     fn state(kind: SampleUpdateKind, freshness: Freshness) -> Option<u8> {
         match (kind, freshness) {
             (SampleUpdateKind::Observation, Freshness::Current) => Some(0),
-            (SampleUpdateKind::Freshness, Freshness::Stale) => Some(1),
+            (SampleUpdateKind::Freshness | SampleUpdateKind::SourceGap, Freshness::Stale) => {
+                Some(1)
+            }
             (SampleUpdateKind::Freshness, Freshness::Recovering) => Some(2),
             _ => None,
         }
@@ -87,7 +89,7 @@ impl Point {
         let SlotValue::UInt16(value) = slot.value else {
             return None;
         };
-        if slot.origin_epochs.source_option().is_some() {
+        if slot.origin_epochs.source_epoch.is_some() {
             return None;
         }
         Some(Self {
@@ -97,8 +99,8 @@ impl Point {
             revisions: slot.revisions,
             received_ns: slot.received_time?.timestamp_nanos_opt()?,
             changed_ns: slot.state_changed_at.timestamp_nanos_opt()?,
-            config: slot.origin_epochs.config_option()?,
-            session: slot.origin_epochs.session_option()?,
+            config: slot.origin_epochs.config_epoch?.get(),
+            session: slot.origin_epochs.session_epoch?.get(),
             predecessor: previous
                 .filter(|old| {
                     old.meta.key == view.meta.key && old.slot.origin_epochs == slot.origin_epochs
@@ -140,8 +142,8 @@ impl Point {
             },
             received_ns: sample.received_time?.timestamp_nanos_opt()?,
             changed_ns: sample.state_changed_at.timestamp_nanos_opt()?,
-            config: sample.origin.config_epoch?,
-            session: sample.origin.session_epoch?,
+            config: sample.origin.config_epoch?.get(),
+            session: sample.origin.session_epoch?.get(),
             predecessor,
             state: Self::state(sample.update_kind, sample.freshness)?,
         })

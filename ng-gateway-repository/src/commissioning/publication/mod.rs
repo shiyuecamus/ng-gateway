@@ -9,7 +9,11 @@ mod rows;
 mod scope;
 
 use self::{
-    catalog::Catalogue, commit::Plan, projection::Projection, rows::Rows, scope::Dependencies,
+    catalog::Catalogue,
+    commit::{GrantPlan, Plan},
+    projection::{Delta, Projection},
+    rows::Rows,
+    scope::Dependencies,
 };
 use super::{
     conflict, read,
@@ -18,6 +22,7 @@ use super::{
 };
 use crate::{
     channel_configuration::identifiers::{Table, Watermarks},
+    commissioning,
     configuration_change::{channel_input, history::Revision, ChannelTopology},
     persistence::channel::ActiveModel,
     writer::fingerprint::bounded_json,
@@ -28,12 +33,13 @@ use ng_gateway_domain::{
         invalid,
         publication::{Preview, ReviewContext, ReviewDigest},
     },
+    domain::control::feedback::Requirement,
     error::{engineering::EngineeringError, storage::StorageError, NGResult},
     ports::commissioning::Candidate,
 };
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease},
-    allocation::Shared,
+    allocation::{Buffer, Shared},
 };
 use sea_orm::{ActiveValue::Set, TryIntoModel};
 use std::{sync::Arc, time::Instant};
@@ -173,6 +179,8 @@ pub(super) async fn prepare(
     }
     let row_proof = rows.proof;
     let selected_work = rows.work;
+    let previous_channel =
+        (historical.is_some() || project.is_some()).then(|| topology.channel.clone());
     let mut projection = Projection::new(&draft, topology, next, &dependencies, catalog)?;
     let restoration = match (draft.target.restoration, historical) {
         (Some(selected), Some(history)) => {
@@ -214,7 +222,7 @@ pub(super) async fn prepare(
         next,
         ..
     } = projection;
-    let report = Arc::new(catalog.finish(&topology, &delta.devices, &mut impact)?);
+    let report = Arc::new(catalog.finish(&topology, &delta.members.devices, &mut impact)?);
     let (after, after_size, after_rows) = topology.fingerprint(maximum.saturating_mul(1024))?;
     let history = Revision {
         topology: &topology,
@@ -308,7 +316,7 @@ pub(super) async fn prepare(
         digest,
         expires_ms: draft
             .expires_ms
-            .min(crate::commissioning::now_ms() + i64::from(store.limits.preview_ttl_secs) * 1000),
+            .min(commissioning::now_ms() + i64::from(store.limits.preview_ttl_secs) * 1000),
         impact,
     };
     // The admitted projection already includes the writer's delta, archive
@@ -317,6 +325,30 @@ pub(super) async fn prepare(
     if !credit.grow(bytes.saturating_sub(credit.bytes())) {
         return Err(EngineeringError::Capacity("retained publication bytes").into());
     }
+    let rules = delta.grants.iter().flat_map(|grant| &grant.feedback);
+    let mut feedback = Buffer::try_with_capacity(&budget, rules.clone().count())?;
+    for rule in rules {
+        feedback.try_push_with(|| Requirement {
+            point_id: rule.point_id,
+            basis: rule.rule.basis,
+        })?;
+    }
+    feedback.sort_unstable_by_key(|item| item.point_id);
+    feedback.dedup();
+    if feedback
+        .windows(2)
+        .any(|pair| pair[0].point_id == pair[1].point_id)
+    {
+        return Err(invalid(
+            "conflicting feedback quality requirements for one source",
+        ));
+    }
+    let Delta {
+        members,
+        origins,
+        grants,
+    } = delta;
+    let grants = GrantPlan::prepare(grants, &dependencies.effects, &mut credit)?;
     let credit = Shared::try_new(&budget, || credit)
         .map_err(|_| EngineeringError::Capacity("publication lease owner"))?;
     let writer = Box::new(Plan {
@@ -325,7 +357,10 @@ pub(super) async fn prepare(
         projection_credit: credit.clone(),
         owner: Arc::clone(&store.writer),
         context,
-        channel: topology.channel.clone(),
+        channel: topology
+            .channel
+            .clone()
+            .edit(previous_channel.as_ref().unwrap_or(&topology.channel)),
         watermarks,
         next,
         dependency_proof: dependencies.digest,
@@ -334,7 +369,9 @@ pub(super) async fn prepare(
         after,
         archive,
         restoration,
-        delta,
+        members,
+        origins,
+        grants,
         digest,
         work,
         bytes,
@@ -342,6 +379,7 @@ pub(super) async fn prepare(
     });
     Ok(Candidate {
         history_bytes: charge.bytes(),
+        feedback,
         preview,
         material: channel_input(topology.channel.clone()),
         topology: topology.into(),

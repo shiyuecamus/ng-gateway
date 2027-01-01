@@ -1,5 +1,7 @@
 //! Retain the real image, generation and operation IDs for one commissioning session.
 
+use page::Admission;
+use serde_json::Value;
 pub(crate) mod page;
 
 use self::page::Page;
@@ -20,6 +22,7 @@ use ng_gateway_native::{
 };
 use ng_gateway_runtime::{admission::ByteBudget, allocation::Shared};
 use ng_gateway_sdk::{
+    engineering::AssetDigest,
     ffi::abi::{
         NgOperationKey, NG_STATUS_CANCELLED, NG_STATUS_CAPABILITY_UNSUPPORTED,
         NG_STATUS_CONFIGURATION, NG_STATUS_EXPIRED, NG_STATUS_OK, NG_STATUS_RESOURCE_LIMIT,
@@ -28,7 +31,7 @@ use ng_gateway_sdk::{
     ingress::{IngressGeneration, SampleIngress},
     southward::commissioning::{Command, Features, Setup},
 };
-use std::{sync::Arc, time::Instant};
+use std::{str, sync::Arc, time::Instant};
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 
@@ -51,7 +54,7 @@ pub(crate) struct Issuer {
     driver_id: i32,
     binding: Binding,
     features: Features,
-    admission: page::Admission,
+    admission: Admission,
 }
 
 /// A native reference is held until Close and any outstanding callbacks actually return.
@@ -126,11 +129,9 @@ impl Issuer {
             // UA and MMS discovery are limited to directory metadata.
             admission: match (setup, protocol) {
                 (Setup::Live(_), _) | (Setup::Isolated(_), Protocol::Iec104) => {
-                    page::Admission::Monitor(protocol)
+                    Admission::Monitor(protocol)
                 }
-                (Setup::Isolated(_), Protocol::OpcUa | Protocol::Iec61850) => {
-                    page::Admission::Directory
-                }
+                (Setup::Isolated(_), Protocol::OpcUa | Protocol::Iec61850) => Admission::Directory,
             },
         })
     }
@@ -212,7 +213,7 @@ impl Issuer {
         } else {
             None
         };
-        let revocations = if matches!(setup,Setup::Isolated(target) if target.protocol==Protocol::Iec61850 && target.config.pointer("/transport/kind").and_then(serde_json::Value::as_str)==Some("tls"))
+        let revocations = if matches!(setup,Setup::Isolated(target) if target.protocol==Protocol::Iec61850 && target.config.pointer("/transport/kind").and_then(Value::as_str)==Some("tls"))
         {
             let floor = RevocationProvider::new(
                 &budget,
@@ -278,7 +279,7 @@ impl Session {
         }
         let driver = identity
             .checksum
-            .parse::<ng_gateway_sdk::engineering::AssetDigest>()
+            .parse::<AssetDigest>()
             .map_err(|_| EngineeringError::Integrity("invalid driver checksum"))?;
         Ok((driver.into(), scope.generation().get()))
     }
@@ -378,7 +379,7 @@ async fn receive(
             let problem = result
                 .detail
                 .as_deref()
-                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .and_then(|bytes| str::from_utf8(bytes).ok())
                 .and_then(|name| name.parse::<Problem>().ok());
             Err(problem.map_or_else(
                 || invalid("driver rejected the target or command fields"),

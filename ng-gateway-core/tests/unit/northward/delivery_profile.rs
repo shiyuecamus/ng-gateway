@@ -13,6 +13,7 @@ use super::{
 use crate::southward::{
     ingress::capacity::{ChannelRetainedBudget, RetainedStateQuotaOwner},
     state::{
+        directory::SlotMutation,
         dirty::DirtyQueue,
         slots::{ChannelActivationInput, DeviceActivationInput, SlotDirectory},
         snapshot::VersionedDeviceState,
@@ -21,14 +22,14 @@ use crate::southward::{
 };
 use chrono::Utc;
 use ng_gateway_domain::{
-    ports::observation::{DeviceObservation, ObservationCursor},
+    ports::observation::{DeviceObservation, ObservationCursor, ObservationSlots},
     settings::SouthwardRetainedStateLimits,
 };
 use ng_gateway_models::{
     generation::{RouteGeneration, SessionGeneration},
     key::SnapshotScope,
     sample::PointSample,
-    value::{data_type::DataType, NGValue},
+    value::{data_type::DataType, range::NumericBound, NGValue},
 };
 use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
@@ -126,11 +127,11 @@ impl RuntimePoint for ProfilePoint {
         None
     }
 
-    fn min_value(&self) -> Option<f64> {
+    fn min_value(&self) -> Option<NumericBound> {
         None
     }
 
-    fn max_value(&self) -> Option<f64> {
+    fn max_value(&self) -> Option<NumericBound> {
         None
     }
 
@@ -289,11 +290,12 @@ fn commit_slot_range(
             tick,
         )?;
         updates.push(StagedSlotUpdate {
-            local_slot,
-            local_device_idx: meta.local_device_idx,
+            mutation: SlotMutation {
+                local_slot,
+                state: next_state,
+            },
             #[cfg(ng_measurement)]
             point_id: meta.point_id,
-            next_state,
             old_logical_bytes,
             new_logical_bytes: logical_bytes,
             semantic_changed,
@@ -898,8 +900,9 @@ fn profile_observation_multi_version_delta(run_id: usize) -> Result<(), Box<dyn 
     })?;
 
     let v_base = store.load_full();
-    let initial_obs = VersionedDeviceState::observe(Arc::clone(&v_base), dev_id, 1, None)
-        .ok_or("expected initial snapshot")?;
+    let initial_obs =
+        VersionedDeviceState::observe(Arc::clone(&v_base), dev_id, ObservationSlots::All, None)
+            .ok_or("expected initial snapshot")?;
     let base_cursor = match initial_obs {
         DeviceObservation::Snapshot(state) => {
             assert_eq!(state.scope_count(SnapshotScope::Telemetry), 100);
@@ -915,7 +918,12 @@ fn profile_observation_multi_version_delta(run_id: usize) -> Result<(), Box<dyn 
     let mut unchanged_lat = Vec::with_capacity(200);
     for _ in 0..200 {
         let t0 = Instant::now();
-        let obs = VersionedDeviceState::observe(Arc::clone(&v_base), dev_id, 1, Some(base_cursor));
+        let obs = VersionedDeviceState::observe(
+            Arc::clone(&v_base),
+            dev_id,
+            ObservationSlots::All,
+            Some(base_cursor),
+        );
         assert!(matches!(obs, Some(DeviceObservation::Unchanged)));
         unchanged_lat.push(u64::try_from(t0.elapsed().as_nanos())?);
     }
@@ -926,13 +934,14 @@ fn profile_observation_multi_version_delta(run_id: usize) -> Result<(), Box<dyn 
     let wall_start = Instant::now();
     for iter in 0..200u64 {
         let snap_before = store.load_full();
-        let cursor = match VersionedDeviceState::observe(snap_before, dev_id, 1, None) {
-            Some(DeviceObservation::Snapshot(s)) => ObservationCursor {
-                activation_generation: s.activation_generation(),
-                version: s.version(),
-            },
-            _ => return Err("missing cursor".into()),
-        };
+        let cursor =
+            match VersionedDeviceState::observe(snap_before, dev_id, ObservationSlots::All, None) {
+                Some(DeviceObservation::Snapshot(s)) => ObservationCursor {
+                    activation_generation: s.activation_generation(),
+                    version: s.version(),
+                },
+                _ => return Err("missing cursor".into()),
+            };
 
         // Step 1: update point A (slot 0).
         commit_slot_range(&store, &owner, 0, 1, iter * 2 + 2, |_, tick| {
@@ -946,7 +955,8 @@ fn profile_observation_multi_version_delta(run_id: usize) -> Result<(), Box<dyn 
 
         let snap_after = store.load_full();
         let t0 = Instant::now();
-        let obs = VersionedDeviceState::observe(snap_after, dev_id, 1, Some(cursor));
+        let obs =
+            VersionedDeviceState::observe(snap_after, dev_id, ObservationSlots::All, Some(cursor));
         delta_lat.push(u64::try_from(t0.elapsed().as_nanos())?);
         match obs {
             Some(DeviceObservation::Delta {
@@ -964,19 +974,20 @@ fn profile_observation_multi_version_delta(run_id: usize) -> Result<(), Box<dyn 
 
     // Mutate 40/100 points (>30%) and verify automatic full Snapshot promotion.
     let pre_bulk = store.load_full();
-    let pre_cursor = match VersionedDeviceState::observe(pre_bulk, dev_id, 1, None) {
-        Some(DeviceObservation::Snapshot(s)) => ObservationCursor {
-            activation_generation: s.activation_generation(),
-            version: s.version(),
-        },
-        _ => return Err("missing pre-bulk cursor".into()),
-    };
+    let pre_cursor =
+        match VersionedDeviceState::observe(pre_bulk, dev_id, ObservationSlots::All, None) {
+            Some(DeviceObservation::Snapshot(s)) => ObservationCursor {
+                activation_generation: s.activation_generation(),
+                version: s.version(),
+            },
+            _ => return Err("missing pre-bulk cursor".into()),
+        };
     commit_slot_range(&store, &owner, 0, 40, 10_000, |slot, _| {
         NGValue::Float64(9999.0 + f64::from(slot))
     })?;
     let post_bulk = store.load_full();
     let fallback_triggered = matches!(
-        VersionedDeviceState::observe(post_bulk, dev_id, 1, Some(pre_cursor)),
+        VersionedDeviceState::observe(post_bulk, dev_id, ObservationSlots::All, Some(pre_cursor)),
         Some(DeviceObservation::Snapshot(_))
     );
     assert!(fallback_triggered, ">30% change must promote to Snapshot");

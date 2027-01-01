@@ -1,5 +1,6 @@
 //! Commissioning drafts share the production authority but never publish samples themselves.
 
+use verification::Owner;
 mod capture;
 mod iec61850;
 mod mailbox;
@@ -22,19 +23,27 @@ use crate::{
 use async_trait::async_trait;
 use ng_gateway_domain::{
     authentication::{AuthenticationAuthority, Permission, SessionProof},
-    domain::commissioning::{
-        comparison,
-        iec61850::{Worksheet, WorksheetOrigin},
-        invalid,
-        limits::{Assessed, CommissioningSettings, OriginalLimits},
-        publication::{AuthorizedReceipt, ChangeId, Confirmation, Preview},
-        task::{Operation, Options, Progress, Start},
-        verification::{Inspection, Page, Query, Readback, Recheck},
-        Authority, CandidatePage, Draft, DraftVersion, Edit, NewDraft, PageRequest,
+    domain::{
+        commissioning::{
+            comparison::{Page as ComparisonPage, Query as DomainComparisonQuery},
+            history::{Page as HistoryPage, Query as HistoryQuery},
+            iec61850::{Worksheet, WorksheetOrigin},
+            invalid,
+            inventory::{Request, Summary},
+            limits::{Assessed, CommissioningSettings, OriginalLimits},
+            publication::{AuthorizedReceipt, ChangeId, Confirmation, Preview},
+            task::{Operation, Options, Progress, Start},
+            verification::{Inspection, Page, Query, Readback, Recheck, RunId},
+            Authority, CandidatePage, Draft, DraftPage, DraftVersion, Edit, List, NewDraft,
+            PageRequest,
+        },
+        configuration::{
+            edit::{Basis, Discard, Operation as EditOperation, Review},
+            ConfigurationChange,
+        },
+        control::access::{Access, Address, SetAccess},
+        engineering_publication::{PublicationPreview, PublicationRequest},
     },
-    domain::configuration::{edit, ConfigurationChange},
-    domain::control::access::{Access, Address, SetAccess},
-    domain::engineering_publication::{PublicationPreview, PublicationRequest},
     error::{auth::AuthError, engineering::EngineeringError, NGError, NGResult},
     lifecycle::StartupContext,
     ports::{
@@ -56,6 +65,7 @@ use std::{
 use tokio::{
     runtime::Handle,
     sync::{Mutex, Semaphore},
+    task as tokio_task,
 };
 use uuid::Uuid;
 
@@ -111,7 +121,7 @@ enum Right {
     Edit,
     Publish,
     Change,
-    Maintain(edit::Operation),
+    Maintain(EditOperation),
     Controls,
     Access,
     Verify,
@@ -126,7 +136,7 @@ impl CommissioningService {
         limits.validate()?;
         let jobs = Arc::new(Semaphore::new(limits.max_tasks));
         let budget = context.original.category(limits.max_task_bytes)?;
-        let verification = verification::Owner::new(
+        let verification = Owner::new(
             Arc::clone(&context.coordinator.commissioning),
             context.runtime.clone(),
             context.original,
@@ -183,7 +193,7 @@ impl CommissioningService {
                 .is_none_or(|deadline| Instant::now() < deadline)
         {
             match self.store.reclaim(false).await {
-                Ok(true) => tokio::task::yield_now().await,
+                Ok(true) => tokio_task::yield_now().await,
                 Ok(false) => break,
                 Err(error) => {
                     tracing::warn!(%error,"Deferred commissioning retirement");
@@ -212,7 +222,7 @@ impl CommissioningService {
                 alternatives.push(Permission::Scope("engineering:publish".into()));
             }
             Right::Edit => alternatives.push(Permission::Scope("engineering:write".into())),
-            Right::Change => alternatives.push(edit::Operation::change_entry()),
+            Right::Change => alternatives.push(EditOperation::change_entry()),
             Right::Maintain(operation) => alternatives.push(operation.permission()),
             Right::Publish => alternatives.push(Permission::Scope("engineering:publish".into())),
             Right::Verify => alternatives.push(Permission::All(vec![
@@ -271,7 +281,7 @@ impl CommissioningService {
 
 #[async_trait]
 impl Commissioning for CommissioningService {
-    async fn discard(&self, actor: Operator, review: edit::Discard) -> NGResult<()> {
+    async fn discard(&self, actor: Operator, review: Discard) -> NGResult<()> {
         let access = self.access(&actor, Right::Change).await?;
         let claim = self.registry.lock().await.claim(review.draft_id.get())?;
         self.store.discard_edit(access, review, claim).await
@@ -280,9 +290,9 @@ impl Commissioning for CommissioningService {
     async fn propose(
         &self,
         actor: Operator,
-        basis: edit::Basis,
+        basis: Basis,
         command: RequestInput<ConfigurationChange>,
-    ) -> RequestInput<NGResult<Assessed<edit::Review>>> {
+    ) -> RequestInput<NGResult<Assessed<Review>>> {
         let context = command.context();
         command
             .then(|change| async move {
@@ -408,11 +418,7 @@ impl Commissioning for CommissioningService {
     async fn inspect(&self, actor: Operator, request: Readback) -> NGResult<Inspection> {
         self.inspect_destination(actor, request).await
     }
-    async fn recheck(
-        &self,
-        actor: Operator,
-        request: Recheck,
-    ) -> NGResult<ng_gateway_domain::domain::commissioning::verification::RunId> {
+    async fn recheck(&self, actor: Operator, request: Recheck) -> NGResult<RunId> {
         let access = self.access(&actor, Right::Publish).await?;
         self.coordinator.recheck(access, request).await
     }
@@ -492,11 +498,7 @@ impl Commissioning for CommissioningService {
         self.store.create(access, input).await
     }
 
-    async fn directory(
-        &self,
-        actor: Operator,
-        list: ng_gateway_domain::domain::commissioning::List,
-    ) -> NGResult<ng_gateway_domain::domain::commissioning::DraftPage> {
+    async fn directory(&self, actor: Operator, list: List) -> NGResult<DraftPage> {
         self.store
             .drafts(self.access(&actor, Right::Read).await?, list)
             .await
@@ -625,21 +627,13 @@ impl Commissioning for CommissioningService {
         self.store.edit(access, version, next).await
     }
 
-    async fn versions(
-        &self,
-        actor: Operator,
-        query: ng_gateway_domain::domain::commissioning::history::Query,
-    ) -> NGResult<ng_gateway_domain::domain::commissioning::history::Page> {
+    async fn versions(&self, actor: Operator, query: HistoryQuery) -> NGResult<HistoryPage> {
         self.store
             .versions(self.access(&actor, Right::Publish).await?, query)
             .await
     }
 
-    async fn inventory(
-        &self,
-        actor: Operator,
-        request: ng_gateway_domain::domain::commissioning::inventory::Request,
-    ) -> NGResult<ng_gateway_domain::domain::commissioning::inventory::Summary> {
+    async fn inventory(&self, actor: Operator, request: Request) -> NGResult<Summary> {
         let access = self.access(&actor, Right::Edit).await?;
         let _permit = Arc::clone(&self.jobs)
             .try_acquire_owned()
@@ -660,8 +654,8 @@ impl Commissioning for CommissioningService {
     async fn comparison(
         &self,
         actor: Operator,
-        query: comparison::Query,
-    ) -> NGResult<comparison::Page> {
+        query: DomainComparisonQuery,
+    ) -> NGResult<ComparisonPage> {
         let access = self.access(&actor, Right::Publish).await?;
         self.store.comparison(access, query).await
     }

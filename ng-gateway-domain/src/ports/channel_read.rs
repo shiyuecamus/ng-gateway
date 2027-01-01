@@ -2,7 +2,10 @@
 
 use super::topology::{TopologyJsonDecoder, TopologyPageBounds, TopologyReadError};
 use crate::{
-    domain::{channel::ChannelPageQuery, common::SortParams, configuration::ConfigurationState},
+    domain::{
+        channel::ChannelPageQuery, commissioning::publication::ReviewDigest, common::SortParams,
+        configuration::ConfigurationState,
+    },
     enums::common::{CollectionType, ReportType, Status},
 };
 use async_trait::async_trait;
@@ -68,7 +71,7 @@ pub struct PublicationFields<'a> {
     /// Verified source digest.
     pub source_digest: AssetDigest,
     /// Verified preview digest.
-    pub preview_digest: crate::domain::commissioning::publication::ReviewDigest,
+    pub preview_digest: ReviewDigest,
     /// Borrowed publishing principal.
     pub published_by: &'a str,
     /// Persisted publication time.

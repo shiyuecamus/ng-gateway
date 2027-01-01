@@ -322,6 +322,7 @@ impl Service {
                 WebError::InternalError(format!("Invalid driver schemas: {error}"))
             })?;
             metadata.locale = query.locale.unwrap_or_else(|| "zh-CN".into());
+            schemas.check_template(entity).map_err(parse_error)?;
             let template = schemas.build_template(entity, &metadata.locale);
             if template.columns.len() > limits.max_columns as usize {
                 return Err(WebError::UnprocessableEntity(
@@ -623,6 +624,9 @@ impl Seek for TemplateOutput {
 
 pub(crate) fn parse_error(error: DriverError) -> WebError {
     match error {
+        DriverError::CapabilityNotSupported { .. } => {
+            WebError::UnprocessableEntity(error.to_string())
+        }
         DriverError::Timeout(_) => WebError::RequestTimeout,
         DriverError::ServiceUnavailable => WebError::ServiceUnavailable,
         DriverError::ResourceExhausted { resource } => {

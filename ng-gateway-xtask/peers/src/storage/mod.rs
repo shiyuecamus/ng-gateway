@@ -60,8 +60,29 @@ pub(super) fn inspect_point() -> AnyhowResult<()> {
             }
             _ => anyhow::bail!("Invalid point configuration"),
         };
-        let observed = json!({"unit":row.get::<_,String>(0)?,"min_value":row.get::<_,f64>(1)?,
-            "max_value":row.get::<_,f64>(2)?,"driver_config":config});
+        let endpoint = |index: usize| -> AnyhowResult<Value> {
+            let stored = row.get::<_, String>(index)?;
+            if let Some(text) = stored.strip_prefix("i:") {
+                ensure!(
+                    text.parse::<i128>()?.to_string() == text,
+                    "Non-canonical integer bound"
+                );
+                Ok(json!(text))
+            } else {
+                let text = stored
+                    .strip_prefix("f:")
+                    .context("Invalid bound encoding")?;
+                let bits = u64::from_str_radix(text, 16)?;
+                let n = f64::from_bits(bits);
+                ensure!(
+                    n.is_finite() && format!("{bits:016x}") == text,
+                    "Invalid real bound"
+                );
+                Ok(json!(n))
+            }
+        };
+        let observed = json!({"unit":row.get::<_,String>(0)?,"min_value":endpoint(1)?,
+            "max_value":endpoint(2)?,"driver_config":config});
         ensure!(rows.next()?.is_none(), "Duplicate point identity");
         observed
     };

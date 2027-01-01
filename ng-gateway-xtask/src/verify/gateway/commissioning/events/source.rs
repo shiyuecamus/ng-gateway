@@ -1,6 +1,10 @@
 //! Verify the declared notification and reporting populations against original
 //! C stack callbacks. The gateway has no write access to these transcripts.
-use super::{monitor::audit, sampling::Schedule, Client, Family};
+use super::{
+    monitor::{audit, HealthRead},
+    sampling::Schedule,
+    Client, Family,
+};
 use crate::verify::{abi::digest, evidence::bounded_bytes};
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::Serialize;
@@ -17,6 +21,7 @@ pub(super) struct Issue {
 }
 
 pub(super) struct Timeline {
+    pub health: Vec<HealthRead>,
     pub issued: [Issue; 6],
     pub sampling: Option<Schedule>,
     pub before: u64,
@@ -403,6 +408,7 @@ impl Timeline {
         let channel = &proof.channels[lane];
         let mut prior = None;
         let mut timeline = None;
+        let mut health = Vec::new();
         let mut output = Vec::new();
         for epoch in 0..=usize::from(lane == 0) {
             let restart = epoch == 1;
@@ -455,7 +461,11 @@ impl Timeline {
                 if restart {
                     ensure!(bytes.is_empty(), "Unexpected restarted audit")
                 }
-                audit(&bytes, lane, width, channel.previewed_ns)?
+                let sweep = audit(&bytes, lane, width, channel.previewed_ns)?;
+                if !restart {
+                    health = sweep.reads;
+                }
+                sweep.proof
             } else {
                 Value::Null
             };
@@ -468,6 +478,7 @@ impl Timeline {
         }
         let (issued, before, after, sampling) = timeline.context("Missing initial station")?;
         Ok(Self {
+            health,
             issued,
             sampling,
             before,

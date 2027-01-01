@@ -3,7 +3,7 @@
 use super::{Retirement, ABANDONED, EXPIRED_PREVIEW, HIDDEN};
 use crate::{
     commissioning::{
-        statement,
+        prune, statement,
         storage::{Storage, CURRENT},
     },
     persistence::begin_writer,
@@ -13,6 +13,7 @@ use sea_orm::{
     raw_sql, ConnectionTrait, DatabaseConnection, DatabaseTransaction, Statement, TransactionTrait,
 };
 use std::{
+    array,
     error::Error,
     time::{Duration, Instant},
 };
@@ -94,7 +95,7 @@ async fn plans(tx: &DatabaseTransaction) -> Outcome<()> {
         ("prior-prune", statement(BEFORE_PRUNE, []), "commissioning_"),
         (
             "pending-prune",
-            statement(crate::commissioning::prune::NEXT_JOB, []),
+            statement(prune::NEXT_JOB, []),
             "SEARCH s USING PRIMARY KEY",
         ),
         (
@@ -192,7 +193,7 @@ async fn quota_and_idle_sweeps_do_not_walk_published_sources() -> Outcome<()> {
                 .await?.ok_or("one real candidate")?.try_get::<i64>("","bytes")?;
             assert_eq!(total, 512);
         }
-        let mut samples: [Vec<Duration>; 4] = std::array::from_fn(|_| Vec::new());
+        let mut samples: [Vec<Duration>; 4] = array::from_fn(|_| Vec::new());
         for round in 0..23 {
             let order = if round % 2 == 0 {
                 [0, 1, 2, 3]

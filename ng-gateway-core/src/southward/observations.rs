@@ -126,10 +126,10 @@ impl ObservationQueue {
     }
 
     /// Sole producer holds the channel writer. Consumer releases may only increase headroom.
-    pub(super) fn prepare(
+    pub(super) fn prepare<'a>(
         &self,
         topology: &ChannelTopologySnapshot,
-        mutations: &[SlotMutation],
+        mutations: impl ExactSizeIterator<Item = &'a SlotMutation>,
         payload: usize,
     ) -> StdResult<PreparedObservations> {
         let bytes = mutations
@@ -191,6 +191,14 @@ impl ObservationQueue {
         self.notify.notify_one();
     }
 
+    /// Signal a loss of authoritative freshness even when no new frame can be admitted.
+    pub(super) fn record_gap(&self) {
+        let mut state = self.state.lock();
+        state.gaps = state.gaps.saturating_add(1);
+        drop(state);
+        self.notify.notify_one();
+    }
+
     pub(super) fn close(&self) {
         self.state.lock().closed = true;
         self.notify.notify_one();
@@ -207,7 +215,7 @@ pub struct ChannelObservations {
 pub enum ObservationEvent {
     /// A complete accepted acquisition batch.
     Batch(AcceptedObservations),
-    /// Exact cumulative number of accepted batches whose handoff exceeded its budget.
+    /// Cumulative number of lost handoffs or interrupted freshness publications.
     CoverageGap(u64),
 }
 

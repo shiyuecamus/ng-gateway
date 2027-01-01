@@ -542,6 +542,17 @@ mod tests {
 
     #[test]
     fn invalid_relations_and_duplicate_declarations_fail_closed() {
+        let mut changed = declared();
+        let mut duplicate = changed.documents[0].clone();
+        duplicate.label = "Same original under a different title".into();
+        changed.documents.push(duplicate);
+        assert!(matches!(
+            changed.validate(),
+            Err(DeclarationError::Invalid(
+                "IED contract document digest is duplicated"
+            ))
+        ));
+
         for case in 0..9 {
             let mut contract = declared();
             match case {

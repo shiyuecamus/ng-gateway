@@ -5,6 +5,7 @@ use ng_gateway_domain::{
     lifecycle::installation::RuntimePaths,
 };
 use ng_gateway_native::plugin_identity::resident::NativeImageRegistry;
+use ng_gateway_runtime::execution::ProcessMemory;
 use ng_gateway_sdk::{
     ffi::abi::NG_PLUGIN_SOUTHWARD,
     sdk::{SDK_BOOT_CONTRACT, SDK_BUILD_ID, SDK_VERSION},
@@ -42,7 +43,7 @@ async fn image_and_total_byte_limits_reject_before_mapping_and_duplicates_do_not
             max_image_bytes: max_image,
             max_concurrent_loads: 1,
         },
-        &ng_gateway_runtime::execution::ProcessMemory::from(native_budget::original()),
+        &ProcessMemory::from(native_budget::original()),
         Default::default(),
         &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;

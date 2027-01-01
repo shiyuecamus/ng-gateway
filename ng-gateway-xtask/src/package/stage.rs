@@ -4,9 +4,7 @@ use super::{
     native::{ImageKind, Target},
     regular, retired,
     version::GatewayVersion,
-    write_file,
-    xsd::{self, Options},
-    HOST,
+    write_file, HOST,
 };
 use crate::{
     build_artifacts::{is_sha256, open_regular, read_options, BuildManifest},
@@ -16,6 +14,7 @@ use crate::{
     verify::{
         abi::digest,
         execution::RunContext,
+        schema_probe::SchemaProbe,
         system::{DRIVERS, PLUGINS},
     },
     workspace_root,
@@ -65,8 +64,6 @@ pub(crate) struct Stage {
     output: PathBuf,
     #[arg(long, required_if_eq("kind", "sdk-reference"))]
     sdk_version: Option<SdkVersion>,
-    #[command(flatten)]
-    validator: Options,
 }
 
 impl Kind {
@@ -237,12 +234,19 @@ impl Stage {
                 .map(|(p, sum)| format!("{sum}  {}\n", p.display()))
                 .collect::<String>();
             write_file(&exec.join(CHECKSUMS), checksums.as_bytes(), 0o644)?;
-            let cache = target
-                .join("xsd-validator")
-                .join(self.target.triple())
-                .join("build");
-            self.validator
-                .prepare(run, self.target, work.path(), &exec, &cache)?;
+            if self.target.native() {
+                let host = Path::new("bin").join(HOST);
+                let selected = sums
+                    .get(&host)
+                    .context("Gateway missing from staged package")?;
+                SchemaProbe::capture(
+                    run,
+                    &work.path().join("schema-probe"),
+                    &prepared.join(&host),
+                    self.target,
+                )?
+                .verify(selected, self.target)?;
+            }
             cohort.verify_selection()?;
             for (path, sum) in sums {
                 let file = prepared.join(path);
@@ -257,7 +261,6 @@ impl Stage {
                     && fs::read(exec.join(CHECKSUMS))? == checksums.as_bytes(),
                 "Staged build evidence changed"
             );
-            xsd::validate(&exec, self.target)?;
             for dir in [
                 "bin",
                 "drivers/builtin",

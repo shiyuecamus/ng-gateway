@@ -19,8 +19,8 @@ use ng_gateway_models::{
 use ng_gateway_sdk::{
     admission::ByteBudget,
     collection::{
-        compiled::CompiledProtocolPlan, output::CollectionOutput, CollectionContext,
-        CollectionOutcome,
+        compiled::CompiledProtocolPlan, output::CollectionOutput, plan::CollectionPlan,
+        CollectionContext, CollectionOutcome,
     },
     error::{DriverError, DriverResult},
     southward::{CollectItem, RuntimePoint},
@@ -55,11 +55,13 @@ impl EthernetIpHandle {
     pub(crate) fn compile_plan(
         &self,
         items: &[CollectItem],
+        expected: &CollectionPlan,
         plan_key: CollectionPlanCacheKey,
         budget: &ByteBudget,
     ) -> DriverResult<Arc<dyn CompiledProtocolPlan>> {
         let plan = Plan::new(
             items,
+            expected,
             plan_key,
             self.inner.id,
             self.inner.config.max_points,
@@ -336,10 +338,11 @@ impl EthernetIpHandle {
             }
             for (index, result) in batch.zip(values) {
                 let group = &planning.groups[index];
+                let aliases = &planning.points[group.aliases.clone()];
                 let primary = match result.value {
                     Ok(value) => Some((value, false)),
                     Err(error) => {
-                        tracing::warn!(tag=group.first.target.address.name(),%error,"Native scalar leaf unavailable; host coverage records missing points");
+                        tracing::warn!(tag=aliases[0].point.target.address.name(),%error,"Native scalar leaf unavailable; host coverage records missing points");
                         None
                     }
                 };
@@ -354,17 +357,18 @@ impl EthernetIpHandle {
                     let raw = match NativeValue::try_from(&value) {
                         Ok(raw) => raw,
                         Err(error) => {
-                            tracing::warn!(tag=group.first.target.address.name(),%error,"Native scalar is not an admitted host value");
+                            tracing::warn!(tag=aliases[0].point.target.address.name(),%error,"Native scalar is not an admitted host value");
                             continue;
                         }
                     };
                     let heap_bytes = raw.heap_bytes()?;
                     output.with_shared_value(heap_bytes, || Ok(NGValue::from(raw)), |output, wire| {
-                for point in planning.points[group.aliases.clone()].iter() {
+                for alias in aliases {
+                    let point = &alias.point;
                     if (point.wire_data_type() == DataType::Binary) != binary_only && separate_binary { continue; }
                     context.remaining()?;
                     match point.target.address.project(&value, result.wire_type) {
-                        Ok(Cow::Borrowed(_)) => output.project(point.id, 0, |expected| {
+                        Ok(Cow::Borrowed(_)) => output.project_at(alias.ordinal,point.id, 0, |expected| {
                             let value = match NGValue::try_from(ScalarProjection {
                                 value: wire, wire: point.wire_data_type(), logical: point.logical_data_type(), transform: &point.transform,
                             }) {
@@ -379,7 +383,7 @@ impl EthernetIpHandle {
                                 Err(error) => { tracing::warn!(point_id=point.id,%error,"CIP selected value rejected"); continue; }
                             };
                             let heap_bytes = prepared.heap_bytes()?;
-                            output.project(point.id, heap_bytes, |expected| {
+                            output.project_at(alias.ordinal,point.id, heap_bytes, |expected| {
                                 let material = NGValue::from(prepared);
                                 let value = match NGValue::try_from(ScalarProjection {
                                     value: &material, wire: point.wire_data_type(), logical: point.logical_data_type(), transform: &point.transform,

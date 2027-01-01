@@ -1,7 +1,7 @@
 //! Verify the vendored Rust inventory against its resolved Cargo packages.
 
 use crate::verify::checkout;
-use anyhow::{ensure, Context, Result as AnyhowResult};
+use anyhow::{ensure, Context, Error as AnyhowError, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -46,7 +46,7 @@ struct Package {
 struct BlobId(String);
 
 impl TryFrom<String> for BlobId {
-    type Error = anyhow::Error;
+    type Error = AnyhowError;
     fn try_from(text: String) -> AnyhowResult<Self> {
         ensure!(
             hash_text(&text, 40),
@@ -480,10 +480,76 @@ fn hash_text(value: &str, length: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{tree_identity, Originals, Registry, REGISTRY};
+    use super::{tree_identity, Originals, Registry, ReviewedUpdate, REGISTRY};
     use crate::workspace_root;
     use anyhow::Result as AnyhowResult;
-    use std::{collections::BTreeSet, fs, path::PathBuf};
+    use std::{collections::BTreeSet, fs, mem, path::PathBuf};
+
+    #[test]
+    fn pulsar_settlement_review_requires_the_original_owner_and_each_replacement(
+    ) -> AnyhowResult<()> {
+        let root = workspace_root()?.canonicalize()?;
+        let registry: Registry = serde_json::from_slice(&fs::read(root.join(REGISTRY))?)?;
+        let mut package = registry
+            .packages
+            .into_iter()
+            .find(|p| p.package == "pulsar")
+            .ok_or_else(|| anyhow::anyhow!("Missing Pulsar inventory"))?;
+        let originals = Originals::load(&root, &package.root)?;
+        let files = originals
+            .entries
+            .keys()
+            .filter(|p| p.extension().is_some_and(|e| e == "rs"))
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        let resolved = (package.package.clone(), package.version.clone());
+        package.verify(&root, &files, Some(&resolved))?;
+        let directory = root.join("third-party").join(&package.root);
+        let update = package
+            .reviewed_update
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("No Pulsar review"))?;
+        let owner = PathBuf::from("src/consumer/mod.rs");
+        let original = update
+            .replacements
+            .remove(&owner)
+            .ok_or_else(|| anyhow::anyhow!("Missing consumer owner"))?;
+        let check = |input: &ReviewedUpdate| {
+            input.check(
+                &directory,
+                &files,
+                &originals,
+                &package.source_sha256,
+                &package.manifest_sha256,
+            )
+        };
+        update.source_sha256 = tree_identity(&directory, &files)?;
+        assert!(check(update).is_err_and(|e| e
+            .to_string()
+            .contains("reconstruct the original vendor tree")));
+        update.replacements.insert(owner.clone(), original);
+        let wrong = update.replacements[&PathBuf::from("src/producer.rs")]
+            .baseline_blob
+            .clone();
+        let replaced = update
+            .replacements
+            .get_mut(&owner)
+            .ok_or_else(|| anyhow::anyhow!("Missing test owner"))?;
+        let actual = mem::replace(&mut replaced.baseline_blob, wrong);
+        assert!(check(update).is_err_and(|e| e
+            .to_string()
+            .contains("Git blob mismatch for src/consumer/mod.rs")));
+        let changed = update
+            .replacements
+            .get_mut(&owner)
+            .ok_or_else(|| anyhow::anyhow!("Missing test owner"))?;
+        changed.baseline_blob = actual;
+        changed.sha256 = "0".repeat(64);
+        assert!(check(update).is_err_and(|e| e
+            .to_string()
+            .contains("Invalid vendor replacement src/consumer/mod.rs")));
+        Ok(())
+    }
 
     #[test]
     fn approved_client_update_rejects_changed_leaf_and_baseline_after_resealing() -> AnyhowResult<()>
@@ -523,7 +589,7 @@ mod tests {
         update.manifest_blob = old.clone();
         update.source_sha256 = tree_identity(&client, &files)?;
         update.manifest_sha256 = hex::encode(super::digest(&client.join("Cargo.toml"))?);
-        let check = |edited: &super::ReviewedUpdate| {
+        let check = |edited: &ReviewedUpdate| {
             edited.check(
                 &client,
                 &files,

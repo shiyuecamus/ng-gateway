@@ -15,14 +15,17 @@ cargo xtask stage-ui --dist-dir ng-gateway-ui/apps/web-antd/dist --out-dir targe
 cargo xtask verify-ui --dir target/e2e-ui
 export NG_UI_ARTIFACT_STORE="$PWD/target/e2e-ui"
 export NG_UI_ARTIFACT_TREE="$(cat "$NG_UI_ARTIFACT_STORE/CURRENT")"
-host="$(rustc -vV | sed -n 's/^host: //p')"
-cargo xtask package xsd --target "$host" --output "target/xsd-validator/$host"
-export NG__GENERAL__ENGINEERING__VALIDATOR_PATH="$PWD/target/xsd-validator/$host/xmllint"
 ```
 
-`package xsd` 和 `package stage` 都会为 libxml2 设置 `-fmacro-prefix-map`。它把 XPath 诊断中的私有构建目录映射为 `.`，保留相对源文件名。请使用支持此参数的 [GCC](https://gcc.gnu.org/onlinedocs/gcc/Preprocessor-Options.html) 或 [Clang](https://clang.llvm.org/docs/ClangCommandLineReference.html)。构建清单记录映射和原生版本探测路径，工作目录含空格时仍作为一个编译参数传入。使用旧清单的环境须按上面的命令重新准备校验器。
+IEC 61850 工程校验随 `ng-gateway-bin` 构建。系统、SDK 本地验装、打包与隔离验收使用[独立的七组合法和非法输入](../src/verify/schema_probe/mod.rs)，直接执行同批宿主的单次校验进程。复核时逐项比对版本、原件摘要、结果字节与退出码。内存、超时或程序故障不得算作拒绝非法输入。Linux 需要 `util-linux` 提供的 `prlimit`。
 
-`cargo xtask verify abi` 分别使用 Clang、C11 和所选 Rust 库验证[原生 ABI 契约](../../docs/architecture/native-abi.md)。只读核对[公开 v4 基准](architecture/native-abi-v4-lp64.json)，构建和测试不会重写批准值。当前头文件原始摘要标识构建输入。每个成员、类型、偏移、回调和状态的准入另由基准决定。
+**IEC 校验语义。** 原件来自 [SCL](../../ng-gateway-protocols/iec61850/src/scl/schema.rs) 和 [NSD](../../ng-gateway-protocols/iec61850/src/nsd/schema.rs) 的编译期成员集合。保持 XSD 1.0 规则，拒绝缺失的包含文件、额外成员和不完整判定。SCL 2003 含字母类别的模式先按 1.0 严格语法编译，再按 [W3C 字符类别规则](https://www.w3.org/TR/xmlschema-2/#dt-category) 采用引擎所带 ICU 属性表。按引擎解析的 [anyURI](https://www.w3.org/TR/2004/REC-xmlschema-2-20041028/#anyURI) 类型检查属性和元素。SCL 的 `Private` 和 NSD 的 `NSDoc/Doc` 允许厂商扩展，实例可通过 `xsi:type` 指定内置类型。字符引用、CDATA 和空白由引擎合并、规范化后，再执行 XLink 转义及 URI 引用语法检查。保留相对引用、空引用和无类型扩展，不加载 URI。月份词法采用 [XSD 1.0 第二版 3.2.14.1](https://www.w3.org/TR/2004/REC-xmlschema-2-20041028/#gMonth) 的 `--MM` 和可选时区。旧样本与独立验证器的差异单列。
+
+执行 `cargo test --locked -p ng-gateway-xsd --features engine --test embedded`，然后执行 `cargo test --locked -p ng-proto-iec61850 --test scl --test nsd_facets --test engineering_namespace` 及 `cargo test --locked -p ng-gateway-bin --test iec_xsd -p ng-gateway-native --test worker_heap`。分别审核正反结果、规则编号、故障退出和无副作用。正式验收再用选定的原生宿主核验公开 SCL 工程文件和 IEC Light 原件。
+
+**独立通用符合性检查。** 固定 [W3C 测试集](https://github.com/w3c/xsdtests/tree/7bc3365c652a322f3d762021b3879eb92dae7e30)，GitHub codeload tar.gz 原包 SHA-256 为 `2aeff935632a3a13967fbe3d9a99a874de4bad7d9dde2987ac7adcc517b603ab`。在独立目录取工作区锁定版 xsd-schema 的 `tests/conformance/driver.rs` 和 `report.rs`，用该版库和 quick-xml 构建，启用 xsd11 特性。以 `--test-suite <目录> --version 1.0 --verbose --expect-pass` 运行。单列通过、失败、跳过及执行错误，逐项查看原清单和争议原因。该检查覆盖上游通用实现，不能取代本产品的有界读取、固定规则集、URI 与字符类别、故障回收或真实安装验收。
+
+`cargo xtask verify abi` 分别使用 Clang、C11 和所选 Rust 库验证[原生 ABI 契约](../../docs/architecture/native-abi.md)。只读核对[v5 独立基准](architecture/native-abi-v5-lp64.json)，构建和测试不会重写批准值。当前头文件原始摘要标识构建输入。每个成员、类型、偏移、回调和状态的准入另由基准决定。
 
 ## 直接运行独立对端测试
 
@@ -78,7 +81,7 @@ pnpm --dir ng-gateway-ui/apps/web-antd exec playwright install --only-shell chro
 
 局域网验收使用 `tests/e2e/offline-console.spec.ts`。夹具默认以 `filesystem` 模式启动。验证嵌入式交付时，使用同一 UI 树构建带 `ng-gateway-bin/ui-embedded` 的 Release 制品，并设置本次命令的 `NG_TEST_UI_MODE=embedded`。两个模式都核对网关实际加载的 `sourceMode` 和 `treeId`。冷启动时禁止 Service Worker 并检查外连尝试，升级用例保留真实 HTTP 缓存。
 
-仅在明确需要系统 Chrome 兼容性验证时，使用单次命令设置 `NG_PLAYWRIGHT_CHANNEL=chrome`。下例需要已构建的 Release 制品和上文的 UI、XSD 环境。兼容性结果单独报告，不替代正式验收。不要把该变量写入 shell 配置或 CI。
+仅在明确需要系统 Chrome 兼容性验证时，使用单次命令设置 `NG_PLAYWRIGHT_CHANNEL=chrome`。下例需要已构建的 Release 制品和上文的 UI 环境。兼容性结果单独报告，不替代正式验收。不要把该变量写入 shell 配置或 CI。
 
 ```bash
 NG_TEST_NATIVE_ARTIFACT_DIR="$(cargo xtask cohort-dir --profile release)" \
@@ -101,7 +104,7 @@ cargo xtask verify browser
 cargo xtask verify performance --suite all
 ```
 
-`system` 支持 `foundation`、`lifecycle`、`collection`、`delivery`。生命周期需要 Linux 用户服务管理器。在 Linux 上直接使用本机管理器。单独记录 macOS 上的资格时，执行 `cargo xtask verify job system-lifecycle -- --systemd-machine <已运行的机器名>`。在 macOS 上，干净检出可以通过 `cargo xtask verify system --suite all --systemd-machine <已运行的机器名>` 选择 OrbStack Linux 虚拟机。此路径需要 Buildx、隔离的 Linux 用户服务管理器和可执行限定命令的 Linux 用户。工具会从同一对冻结提交构建匹配架构的 Linux 宿主和校验器，再执行四条独立的服务管理用例。缺少服务、机器或制品身份会使套件失败。采集和投递使用实际网关、独立对端、浏览器及 Broker。各套件运行条件不同，不能仅按测试数量互相替代。
+`system` 支持 `foundation`、`lifecycle`、`collection`、`delivery`。生命周期需要 Linux 用户服务管理器。在 Linux 上直接使用本机管理器。单独记录 macOS 上的资格时，执行 `cargo xtask verify job system-lifecycle -- --systemd-machine <已运行的机器名>`。在 macOS 上，干净检出可以通过 `cargo xtask verify system --suite all --systemd-machine <已运行的机器名>` 选择 OrbStack Linux 虚拟机。此路径需要 Buildx、隔离的 Linux 用户服务管理器和可执行限定命令的 Linux 用户。工具会从同一对冻结提交构建匹配架构的 Linux 宿主和内置校验能力，再执行四条独立的服务管理用例。缺少服务、机器或制品身份会使套件失败。采集和投递使用实际网关、独立对端、浏览器及 Broker。各套件运行条件不同，不能仅按测试数量互相替代。
 
 `prepare-peers` 为完整运行准备六类原生对端。仅跑投递时加 `--peer modbus --peer iec104`，并在准备依赖时选择 `--audience delivery`。完整清单按原件整体核对，投递只选择其中的 Modbus 与 IEC104。`prepare-wheels` 在采集与浏览器任务中还会取得 [VirtualMelsecR](https://github.com/mokouliszt/VirtualMelsecR/tree/0b0e021b95453586954c3b29f3a332366a256916) 的 MIT 许可源码及 Cython 翻译器。锁文件见 [melsec.json](system/locks/melsec.json)。工具在独立目录生成两个原生扩展，MC 子进程由 `NG_MC_REFERENCE_PYTHON` 绑定，实际加载的六个源码模块和两个扩展均需匹配。Cython 和模拟器都不随 Gateway 发布。
 
@@ -137,11 +140,12 @@ MC 3E、4E 的解析、读写、随机访问与响应使用 VirtualMelsecR 0.1.0
 
 ### 未提交源码的 SDK 本地验装
 
-`cargo xtask sdk check` 检查包声明、ABI、文档及仓外样例清单。执行真实安装时需要本次构建的宿主、固定版本的 libmodbus 对端、XSD 验证器及本机已经具备的指定 Mosquitto 镜像。只连接本地 Docker 套接字。
+`cargo xtask sdk check` 检查包声明、ABI、文档及仓外样例清单。执行真实安装时需要本次构建的宿主、固定版本的 libmodbus 对端及本机已经具备的指定 Mosquitto 镜像。只连接本地 Docker 套接字。
 
 ```bash
+host="$(cargo xtask cohort-dir --profile release)/ng-gateway-bin"
 cargo xtask sdk stage --worktree \
-  --host "$host" --validator "$NG__GENERAL__ENGINEERING__VALIDATOR_PATH" \
+  --host "$host" \
   --modbus-peer "$NG_GATEWAY_MODBUS_REFERENCE_PEER" \
   --broker-image "$broker_image"
 ```
@@ -150,9 +154,11 @@ cargo xtask sdk stage --worktree \
 
 ## 单机连续运行与后验
 
-同一台机器可以直接复用已经验过的文件系统版 Release。先从交接记录取出该次 `ng-plugin-build-manifest.json` 的完整 SHA-256，设为 `expected`，将同批安装包的绝对目录设为 `candidate`，再运行后面的准备命令。若 `target/ng-gateway-cohorts/release/full/CURRENT` 指向其他版本，请停止。独立安装包中的可执行文件和运行目录不能替代验证器选中的构建。对新检出的源码，先执行文首的准备步骤，在不设置 `expected` 的新终端里生成独立候选，并记录实际选中的版本。验证工具源码也参与工作区 SDK 构建身份，重编产生的另一个批次需要独立核对。
+同一台机器可以直接复用已经验过的文件系统版 Release。先从交接记录取出该次 `ng-plugin-build-manifest.json` 的完整 SHA-256，设为 `expected`，将同批安装包的绝对目录设为 `candidate`，再运行后面的准备命令。若 `target/ng-gateway-cohorts/release/full/CURRENT` 指向其他版本，请停止。独立安装包中的可执行文件和运行目录不能替代验证器选中的构建。对新检出的源码，先执行文首的准备步骤，在不设置 `expected` 的新终端里生成独立候选，并记录实际选中的版本。主机和内置库仍须来自同一 SDK 构建。独立验收工具变更时保留原制品摘要，并按新判据复验受影响的部分。
 
-本项会新建临时安装库，只允许本机回环和独立的 libmodbus 寄存器。它不会使用现有生产配置、现场设备或已有账号。按上文准备 UI、XSD 和本机 Docker 后，从仓库根目录执行。第一次安装依赖和生成验证器后，同一候选可直接复用。源码、依赖、工具链、UI 或对端改变时重新生成。使用独立新目录保留对端，避免替换其他运行中的输入。
+**签收身份**　工作区 SDK 由实际交付根、正常及有效构建依赖、锁定版本、特性和生产输入决定。构建器复核实际编译事件。四平台汇总从已核对的安装包、角色、目标、交付文件、UI 和构建清单得到 `production_sha256`。另将验收程序、清单、测试、工具链和方法输入绑定至 `verification_sha256`，各任务保留独立原件、对端、参数和环境。正式签收逐份核对双仓、gitlink、三锁、生产和验收身份、同一工作流运行及尝试、11 组上游和 12 份终态回执，核准后给出批次摘要。验收方法变动或跨次执行需要重新核定批次。独立测量和故障制品不得替换普通交付件。
+
+本项会新建临时安装库，只允许本机回环和独立的 libmodbus 寄存器。它不会使用现有生产配置、现场设备或已有账号。按上文准备 UI 和本机 Docker 后，从仓库根目录执行。第一次安装依赖后，同一候选可直接复用。源码、依赖、工具链、UI 或对端改变时重新生成。使用独立新目录保留对端，避免替换其他运行中的输入。
 
 ```bash
 set -eo pipefail
@@ -164,9 +170,6 @@ if test -n "${candidate:-}"; then
   test -n "${expected:-}"
   test "$expected" = "$(shasum -a 256 "$candidate/libexec/ng-plugin-build-manifest.json" | cut -d' ' -f1)"
   bash deploy/linux/scripts/runtime/verify-builtin.sh --package-only "$candidate"
-  export NG__GENERAL__ENGINEERING__VALIDATOR_PATH="$candidate/libexec/xmllint"
-else
-  export NG__GENERAL__ENGINEERING__VALIDATOR_PATH="$PWD/target/xsd-validator/$host/xmllint"
 fi
 image=eclipse-mosquitto@sha256:49175e3b4f7609389193c86525f3f235b236b0843cae27960a62fad6649eeebf
 docker image inspect "$image" >/dev/null
@@ -215,7 +218,7 @@ shasum -a 256 "$result" "$log"
 
 在第二个终端对上一步生成的日志执行 `tail -f` 即可查看采样进度。在本机持久终端保持前台运行即可自动施加负载，无需人工登录、操作设备或补发控制。若中止或失败，先看日志和当前回执的命令、起止时间、失败原因与清理结果。运行器未写出新回执时，不得用目录中上次的成功文件替代。24 小时验收要完整运行一次。
 
-- 本轮开发验证选择 `--duration short`，连续 1,800 秒。用户后验选择 `--duration day`，完整连续 86,400 秒。两种时长各自保留单一进程的首末时间和结果，无累计折算。即使后验成功，仍需核对完整目标负载和 [产品标准](../../docs/design/product-requirements.md) 中所有指标，专用机器热验收和 72 小时实机认证另列。
+- 本轮开发验证选择 `--duration short`，连续 1,800 秒。用户后验选择 `--duration day`，完整连续 86,400 秒。两种时长各自保留单一进程的首末时间和结果，无累计折算。即使后验成功，仍需核对完整目标负载和 [现场与额定验收](../../docs/release/qualification.md#现场与额定验收)中的全部指标，专用机器热验收和 72 小时实机认证另列。
 - 固定使用一条 Modbus/TCP 通道，周期 4 秒，两个相邻寄存器。地址 0 的值由 [libmodbus 独立对端](../tests/fixtures/peers/modbus_tcp.c) 逐轮生成，地址 1 仅为受控回写的内存单元。分别检查操作重放的幂等结果、实际写帧和新轮次反馈。该工况验证持续正确性与恢复，万点和十万点吞吐由下节独立验收。
 - 两个原生 ThingsBoard 目标经各自的 MQTT 连接交给同一临时 Mosquitto。慢路首条遥测确认延迟 7 秒，此后每条延迟 500 毫秒。用实际队列停顿核对报警发生与恢复。运行中另模拟一次南向失联、恢复及点位修订。按 [Mosquitto 订阅者的原始 JSON 输出](https://mosquitto.org/man/mosquitto_sub-1.html) 核对发布内容、独立订阅者实收和 PUBACK，按 [libmodbus 的独立响应](https://libmodbus.org/reference/modbus_reply/) 核对物理操作。
 - 进程采样以独立对端写出的单调时钟起点为准。按照 [Rust 的等待行为](https://doc.rust-lang.org/std/thread/fn.sleep.html)和[绝对截止点的用法](https://man7.org/linux/man-pages/man2/clock_nanosleep.2.html)，每次采样的起止都须落在原始时间格内。90 秒诊断取 9 个 10 秒窗口，短测取 30 个一分钟窗口，全天取 1,440 个一分钟窗口。漏采、过期补采、CPU 时间回退均失败。独立站每个连续在采区间按首读及 4 秒间隔逐项核对，误差必须小于半周期。失联恢复和明确切换分别重建时间起点。诊断、短测和全天分别要求 3、30、1,440 次唯一写入与对应反馈。
@@ -245,7 +248,7 @@ shasum -a 256 "$result" "$log"
 
 预热与稳态分别报告发送前拆分涉及的样本次数，同一版本再次拆分会再次计数。稳态另列每条确认消息实际承载的有效样本数分布。按频数复算消息数和样本数，二者分别核对原有 95% 门槛。
 
-采集排空保留原来的 1 秒。随后单列最多 30 秒的北向清退，输入已停止，连续两次核对原队列无待处理任务，再关闭网关。应用账本使用 [非阻塞采样](https://doc.rust-lang.org/std/sync/struct.Mutex.html#method.try_lock)，当次返回 `data: null` 时保留缺读次数，仅重读该队列，最多额外四次。超过次数、身份变化、错误响应或原时限耗尽均失败。清退时一次缺读会中断连续空闲计数，重新读到同一所有者后仍需连续两次直接读到空闲。清退时到达的报文不增加稳态吞吐。两路各自检查稳态确认消息数和样本数的保留比例，均须达到 95%。有效替代数、未实收数和各点最长确认间隔分别报告。
+采集排空保留原来的 1 秒。慢端从原定起点加 26 秒、稳定性从原定起点加登记时长起算北向清退，最多 30 秒。停止观察、读取快照和停用通道都占用这一时限。两端各自从原排程计算起点，输入停止后连续两次核对原队列无待处理任务，每次至少间隔 200 ms，再关闭网关。应用账本使用 [非阻塞采样](https://doc.rust-lang.org/std/sync/struct.Mutex.html#method.try_lock)，当次返回 `data: null` 时保留缺读次数，仅重读该队列，最多额外四次。超过次数、身份变化、错误响应或原时限耗尽均失败。清退时一次缺读会中断连续空闲计数，重新读到同一所有者后仍需连续两次直接读到空闲。清退时到达的报文不增加稳态吞吐。两路各自检查稳态确认消息数和样本数的保留比例，均须达到 95%。有效替代数、未实收数和各点最长确认间隔分别报告。
 
 IEC 104 独立站使用锁定的 [lib60870 发送队列](https://github.com/mz-automation/lib60870/blob/7a388e3e133999e1ca77ba7521d55d074b7cd2bc/lib60870-C/src/iec60870/cs104/cs104_slave.c#L3197-L3209)。非线程模式每次周期调用只推进一条已排队的高优先级报文。存在未发帧且实际发送数仍增加时，每轮最多追加一台设备所需的 20 次处理，停止、异常或无进展时退出。到期表、每帧 50 个点、协议确认窗口与绝对截止时间不变。以实际发送回调为准，超时保留站号、轮次、偏移和时刻。目的端争用时只记录待补发的设备身份，同一修复游标在遇到更早区域的更新时会再次从起始位置核对。唤醒信号可以合并，参见 [Tokio Notify](https://docs.rs/tokio/latest/tokio/sync/struct.Notify.html)。
 
@@ -264,14 +267,16 @@ cargo xtask verify commissioning-events --peers <目录> --protocol iec61850 --p
 - 成对试验需要两侧的变化落在相同的发布周期位置。若在最后一次 HTTP 查询完成后立即改值，仅查询调度差异就可能引入一次采样间隔的偏差。[原工况](performance/commissioning-events/workloads.json)和原发布夹具保持冻结。构建程序在临时副本上应用[采样时机补丁](performance/commissioning-events/sampling.patch)，分别复核原件、补丁和编译输入。open62541 库及网关驱动均不打补丁。
 - 独立站只在创建订阅前按单调时钟错开起点。第一个站在每 100 ms 内的第 55 ms 创建，各站相隔 10 ms。试验驱动在下一完整周期边界统一下发全量变位，创建或发送偏离目标达到半个时隙或跨周期视为输入不可比。按[锁定版本的采样实现](https://github.com/open62541/open62541/blob/0efcedd79fde32de822acac48d1fc38007cea9ea/src/server/ua_subscription.c#L1684-L1692)，实际采样间隔与发布间隔相等时随发布回调采样。用同一站第一个已订阅节点的读回调记录实际采样、值和质量，不加客户端请求。记录首个源更新、源端写完、抽样节点取值、首批开始提交和最后一批提交的时刻。全量速率仍计入等待采样的全部时间。
 - IEC 61850 使用 [libIEC61850](https://support.mz-automation.de/doc/libiec61850/c/latest/group__IEC61850__SERVER__GENERAL.html) 的独立 IED，核对 SCL 导入、URCB 每一组的启用、GI、变化、质量和释放。上行请求按原始 TPKT 核实为既定健康检查，额外请求会使该次失败。
-- 独立站在临时目录编译。[上游 open62541 的默认 BuildNumber](https://github.com/open62541/open62541/blob/0efcedd79fde32de822acac48d1fc38007cea9ea/plugins/ua_config_default.c#L386)含编译时间，libiec61850 的诊断含源文件路径。因此编译器使用锁定提交的提交时间作为 [SOURCE_DATE_EPOCH](https://reproducible-builds.org/docs/source-date-epoch/)，并复用 XSD 的[路径映射](https://gcc.gnu.org/onlinedocs/gcc/Preprocessor-Options.html)。这个设置仅用于编译。运行时仍使用原来的系统时间与单调时钟。静态库、中间源码与实际运行的可执行文件分别计算摘要，同一工况的全部成员使用同一份可执行文件。
+- 独立站在临时目录编译。[上游 open62541 的默认 BuildNumber](https://github.com/open62541/open62541/blob/0efcedd79fde32de822acac48d1fc38007cea9ea/plugins/ua_config_default.c#L386)含编译时间，libiec61850 的诊断含源文件路径。因此编译器使用锁定提交的提交时间作为 [SOURCE_DATE_EPOCH](https://reproducible-builds.org/docs/source-date-epoch/)，并设置[路径映射](https://gcc.gnu.org/onlinedocs/gcc/Preprocessor-Options.html)。这个设置仅用于编译。运行时仍使用原来的系统时间与单调时钟。静态库、中间源码与实际运行的可执行文件分别计算摘要，同一工况的全部成员使用同一份可执行文件。
 - 对 25 个 IED 同时进行全量变化时，锁定的库会为每个变化值[逐块查询报告成员](https://github.com/mz-automation/libiec61850/blob/a13961110b8238d2d8ea577c1fb7592ba3017ad8/src/iec61850/server/mms_mapping/mms_mapping.c#L4277-L4323)，涉及[递归成员检索](https://github.com/mz-automation/libiec61850/blob/a13961110b8238d2d8ea577c1fb7592ba3017ad8/src/iec61850/server/mms_mapping/mms_mapping.c#L4091-L4150)。每个站同时启用 16 个 250 成员的 URCB，4,000 次变化对应 64,000 次数据集查找。独立站使用完整的链接时优化编译这一原版库。在临时夹具副本应用[进程计时补丁](performance/commissioning-events/report-cost.patch)，记录每站 CPU 时间、缺页和调度切换。原始工况、报告成员、发起时机和写入方法保持冻结。计时跨越站端更新、协议发送和宿主提交，不能扣除发布端耗时。对两侧分别核对实际观测，旧版站端构建的结果单独保留。
 - IEC 61850 计时副本还要应用[报告调度补丁](performance/commissioning-events/report-dispatch.patch)。锁定版本的[无线程循环](https://github.com/mz-automation/libiec61850/blob/a13961110b8238d2d8ea577c1fb7592ba3017ad8/src/mms/iso_server/iso_server.c#L496-L513)先执行连接回调再等待套接字。已有报告时应立即进入该回调[处理报告](https://github.com/mz-automation/libiec61850/blob/a13961110b8238d2d8ea577c1fb7592ba3017ad8/src/iec61850/server/mms_mapping/mms_mapping.c#L3327-L3334)。只省去夹具在确有本地变化后额外执行的一次可选等待，空闲时保持原等待。原件、计时副本和最后编译输入各有独立摘要。两侧使用同一发布程序，原有事件、顺序、预热、间隔、时基和速率分母全部保留。
 - [本地命令唤醒补丁](performance/commissioning-events/report-wake.patch)仅应用于已校验的独立 IED 副本。控制程序写入私有管道时，操作系统向该发布进程本身发送就绪通知。信号处理器只设置标记，只有管道里真正读到的字节才能驱动变位。[Linux 管道](https://man7.org/linux/man-pages/man7/pipe.7.html)和 [Darwin 管道](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/sys_pipe.c)均支持这种通知。保留空闲等待、已排队报告优先级和真实套接字处理，缺少管道或不支持就绪通知时拒绝启动。分开检查控制程序发令、站端开始、首帧及最终提交时间。
 - IEC 全量波通过私有 Unix 数据报触发。对端就绪后，资源采样方在完成时直接传递单调时钟，接入方收到通知立即发令。验收逐次交叉核对采样时间、收到的原始时间和发令时间，要求传递值完全相同，发令间隔大于零且小于 5 ms。时间戳丢失、通知迟到和多发少发都失败，不另选时机。早期使用文件轮询和额外等待 100 ms 的试验保留原始结论，不能混合配对。每个站实际收到指令并开始更新的时间仍单列。端到端分母始终包含从第一个源更新开始到最后一次对应宿主提交的全部时间。
-- 对端每次记录开始前要求真实单调时钟越过前一波的结束点。两次读数相等时先让出执行，再有限等待一次，时钟倒退或停滞都失败。保留观测时钟精度，与[平台时钟实现](https://github.com/apple-oss-distributions/Libc/blob/main/gen/clock_gettime.c)一致。IEC 61850 的本地回环转发端在全量波次开始时标记首个响应，限存一个 TPKT。逐站核对帧长、报告及数据集归属、转发端首次读取和收齐时间、宿主首批及末批提交时间。转发端时间不代表网关内核收包时间。
+- 对端每次记录开始前要求真实单调时钟越过前一波的结束点。两次读数相等时先让出执行，再有限等待一次，时钟倒退或停滞都失败。保留观测时钟精度，与[平台时钟实现](https://github.com/apple-oss-distributions/Libc/blob/main/gen/clock_gettime.c)一致。IEC 61850 的本地回环转发端保留全变位首份报告的第一个完整 TPKT。从通道激活到封存，每个连接和方向最多使用 1 MiB 记录实际读写字节和时钟。健康读响应可在报告前到达或插在报告之间。逐笔核对同连接原始请求、调用编号、控制块、数据集、使能状态和配置修订。缺失、重复、冒认或时序错误都失败。退出后核对完整字节流，按 TPKT 长度和 COTP 结束位重组，逐站检查报告、数据集和 250 个成员的归属。
+- 只有 IEC 61850 报告事件工况在独占临时目录中复制驱动源码输入，校验[接收记录补丁](performance/commissioning-events/mms-receipts.patch)及三个文件的前后摘要。该工况的独立测量装配才从命令行启用 `nix/time`。定周期和 OPC UA 工况使用工作区驱动源码，不读取这份补丁、不设置编译包装器。首次装配和冻结复用均按工况核对驱动来源、完整命令和接收凭证，拒绝漏用、混用或附加参数。两类测量均不授予普通发行版签收。Cargo 工作区编译包装器只为该驱动替换被核准的副本入口，记录实际参数，拒绝错目标、测试参数、额外开关和缺少记录。验收工具回核所有输入后回收临时目录。普通驱动、SDK 和发行构建均不提供该记录器。测量副本通过既有 `NG_MEASURE_COMMISSIONING_SAMPLES` 在同一私有目录记录本地明文 MMS 报告连接。每条连接至多 4,096 个标记。`NGRCB002` 用前三个标记保留报告激活前的读取次数、重组次数、累计字节位置，随后逐次记录读取及重组的字节位置和单调时钟。关闭连接后写出，按端口、会话代次和原始字节位置关联，重连不能补前一代的缺口。分别报告转发端收齐、转发写完成、宿主用户态读取、完整 TSDU、首末提交及最大批间空闲。各端的用户态时间都不能证明网卡或内核收包时刻。缺失、溢出、字节不符或终点不一致均拒绝本次结果。
+- MMS 驱动的参数写入采用有界诊断。测量装配只接收已审核的 `session/mod.rs`，接收记录补丁与 `NGRCB002` 保持不变。[装配回归](../tests/unit/mms_observer.rs)分别在普通原件和实际测量副本中逆向还原导入与别名，再还原此前两处诊断改动，逐版核对两份固定摘要。旧版、混用、重算外层摘要或重复注入均须拒绝。
 - 仅当修改验证工具后需要继续测同一组已装配制品，才使用 `--assembly` 加事前独立记录的完整回执 SHA-256。默认命令仍执行锁定的 Cargo 装配。此选项只供工作树的事件验证，原始成功的十次执行回执放在 `target/measurement/receipts/<摘要>/assembly.json`，同目录 `verifier.json` 按仓库相对路径保留验证器改动前的文件记录，已有文件记录 `executable` 和 `sha256`，新增验证器文件的原始值为 `null`。在修改前保存。验证器以原回执固定的完整工作树摘要校验变动范围，限定本次工具文件、原生制品的固定路径和实际字节，复核 Git、锁、UI、工具链、前后输入和回执本身。旧结果不给本次执行提供得分。禁止用它混合不同产品、恢复中断的半对或宣称正式发行资格。
-- 全量报告由首个完整 TPKT 唤醒同一进程内的等待方。转发期间不再轮询站端日志，避免同步文件读取占用处理报文的线程。所有站均观测到首帧并完成 3,200 ms 的原定等待后，再单独检查站端的 `ISSUED a` 记录。时钟、完整报文、站端记录和网关逐点提交缺一不可。
+- 全变位只由该波首份信息报告的第一个完整 TPKT 唤醒同一进程内的等待方。健康响应、上一份报告的续帧或其他服务均不能开始计时。转发期间不再轮询站端日志，避免同步文件读取占用处理报文的线程。所有站均观测到首帧并完成 3,200 ms 的原定等待后，再单独检查站端的 `ISSUED a` 记录。时钟、完整报文、站端记录和网关逐点提交缺一不可。
 - 全量变化速率按首个源端更新至末次对应提交的实测时长计算，包含采样调度等待。每对单列保留比例和 95% 门槛，不能将结果外推为周期采集容量。每次只使用本次输入和进程终态，保留失败对与已执行数量。软件长稳、指定机器热测与硬件额定认证单独执行。
 
 ## 独立线协议检查
@@ -279,6 +284,34 @@ cargo xtask verify commissioning-events --peers <目录> --protocol iec61850 --p
 运行 `cargo xtask verify fixtures --suite wire`。它在独立目录使用随夹具交付的锁，运行 Serde、JSON Schema、Ajv 和 TypeScript 正反例。两次生成的输入与输出声明必须逐字节一致，拒绝例还要逐一匹配错误文件、行、错误码和字段。此命令仅覆盖 CT007 独立夹具。管理接口声明和实际 UI 消费者由 `cargo xtask verify contracts` 检查。
 
 ## 独立架构验收
+
+**AR004 运行时额度归属。** 持有实际额度的比较页、IEC 原件、核验窗口、待确认编辑、已核准编辑和通道授权集分别由 `ports::commissioning`、`ports::configuration_write` 和 `ports::channel_activation` 负责。调用方从新属主直接导入。核验窗口的三个调用方写入[当前 AR008 登记](architecture/resource-contracts.runtime-owners.json)。逐一逆向还原导入并比对前版完整登记，保持 3 个队列、46 项源码绑定、11 项行为、原调用位置和全部额度、取消、排空条件。
+
+**AR008 导入与别名核对。** [导入与别名版登记](architecture/resource-contracts.use-sites.json) 继承测试隔离版的 3 个队列、46 个输入绑定、11 项行为和原资源约束。短名导入涉及 12 个文件，南向状态页在两组中各登记一次。北向扩展的调用位置不变。南向观察队列和投运写者的实参不变，调用的起始字节分别从 12439、2493 移到 12445、2556。验收逐项核实原件、编译器解析的调用、容量、取消和排空，并将 13 个输入绑定和两处范围逆向还原后与上一版完整比对。保留当前摘要而换回任一旧范围也必须拒绝。
+
+**AR008 测试隔离。** [测试隔离版登记](architecture/resource-contracts.test-isolation.json) 保留源码归属版三个队列的全部 11 项行为、所有者、额度、取消和排空条件。四个文件有变化。SQLite 写者移除测试观察分支，测试从独立连接上的实际 SQL 和触发器结果取证。南向入站测试直接核对点位绑定、投影、旧页和新页的身份。投运输出和状态存储只合并导入。状态存储的同一处 `ObservationQueue::new(&self.memory, count, bytes)` 前移 19 字节，检查会逆向恢复旧导入，核对原字节范围和完整摘要。其余调用位置与主锁不变。登记保留独立固定摘要，测试逆向核对全部旧约束。
+
+**AR008 源码归属。** [源码归属版登记](architecture/resource-contracts.source-roles.json) 保留生产依赖选择版全部资源、调用位置、额度与行为。SDK 构建和测试使用已经锁定的 syn 3.0.9 和 proc-macro2 1.0.107 解析 Rust 声明及其范围。主锁只新增 SDK 对二者的依赖边。南向状态库与投运写者各自登记了 Core 的入口。移除分配观察模块后，检查将唯一被删的模块声明加回内存，复核上一版入口的全量字节和登记，保留原调用位置、资源额度与行为验收。资源检查独立逆推上一版及入站交接版主锁字节。普通构建按实际模块归属绑定原始输入，测量构建另含测量实现。验收身份同时绑定解析规则、独立判据和内嵌测试。正式发行还须核全量双仓、三锁和实件。
+
+**AR008 生产依赖选择。** [选择版登记](architecture/resource-contracts.production-selection.json) 沿用入站交接版的资源归属、额度、调用位置和行为。SDK 的构建和测试共同使用已锁定的 `toml_edit`，解析生效的本地清单与锁项。用 `production_selection_adds_only_the_locked_build_parser_edge` 验证主锁只增加这一条依赖边，移除后还原上一版字节，并复核全部原登记。
+
+**AR008 入站交接与原额度。** [入站交接登记](architecture/resource-contracts.ingress-handoff.json) 保留前三版原件。对照十万点补发版，三处队列、全部 11 个行为、边界、调用位置、取消和清退义务不变。状态存储和投运队列增加测试侧 handoff.rs 输入。它观察真实队列交付，替代原先编入普通产品的暂停接口。两个入站测试文件的六个登记用例正文未变，补发源仍保留显式南向设置。Buffer 的范围删除只用于已排序的授权表，先拒绝错误边界，删除后保留原底层分配与额度，最后释放。两个队列不调用此方法。用 admission_handoff_keeps_all_resource_contracts_and_only_the_reviewed_deltas 复核这五处引用变更及新增读者，再运行原行为和回退检查。
+
+**AR008 十万点补发夹具。** [补发登记](architecture/resource-contracts.replay-source.json) 以 [IEC 进程版](architecture/resource-contracts.iec-worker.json) 为对照，唯一变化是 `tests/unit/southward/ingress/mod.rs` 中的 `replay_source` 接受显式南向设置。十万个 1 KiB 字符串已超过默认通道的 32 MiB。仅该用例为源通道配置 128 MiB，仍验证北向普通保留区 8192 B 和两个独立超限点。其余调用仍用默认设置。逆向还原这两行可复得原件 `d416e1ab7240e9d4c68e3c172b19103945ac6a69d92c0c705565fd0a44639e27`。用 `replay_source_budget_preserves_every_queue_contract` 对照全部字段，复核三处队列调用、11 条行为要求和锁改写拒绝用例。
+
+**AR008 内置 IEC 校验进程。** [变更前的登记](architecture/resource-contracts.json) 固定为 `2aea9258b579510742bc8b6f37ed0d4064f39214992901f3801b628f6f5a6936`。[本次登记](architecture/resource-contracts.iec-worker.json) 保留原来的三个队列、调用位置、生命周期、计费要求和 11 个行为见证。扩展存储引用的 settings.rs 移除外部路径并统一工程堆、输入和诊断额度。采集队列和投运邮箱引用的 Core 清单只增加格式选择及测试用引擎，未改变队列依赖或计费方式。使用 `iec_worker_preserves_exact_resource_owners_and_behavior` 逐项对比前版，继续运行修改锁文件与重封外层摘要的拒绝测试。
+
+工作区锁从 `8579bf63961031964785cf7db54ad6219dd00f9d59d9b80b4d0a443427cd3ae2` 变为 `ebe8bebd2138228047389b735ee8b3568b9f4595ec208f68d664bc00d0196498`。选定 xsd-schema 0.4.1 的 xsd11 构建特性以使用完整正则引擎，运行时为 XSD 1.0。regexml-fork 要求 ICU 2.4，连同 idna_adapter 共享的规范化组件及其支撑包一起复验。URI 检查复用锁内 iri-string 0.7.14 和 percent-encoding 2.3.2，保留已有 Windows 依赖边。需从本批重新验证 URI、证书主机名、协议工作进程、三处队列与原生装载，不复用旧发布资格。
+
+**AR008 北向提交前的状态复核。** 上次登记为 `bf8039b6f1f4c358230020c68c25012d9ee2d6351ea52112f637114be916284e`。变更仅涉及状态库和入口测试。状态库在写者忙或复核期间发生失效时要求重新检查。目标失效、来源过期和代次不符仍拒绝提交。六处原断言分别要求得到明确的允许或拒绝，暂不可用不能满足任一断言。按这两处差异在内存中还原的原件摘要分别为 `cbdf3f3f273c6cbd017167e8003ed99ef8a26b363e0903c2944d9621c4f6cb9d` 和 `522535c96f38757eaa3c01eea0b8f451671794aae3ed838038b487b12f6ce618`。三处队列调用、位置、所有者、数量与字节限制及 11 条行为要求不变。北向等待继续占用同一选取、编码和在途名额，原截止时间不延长。验证时同时覆盖健康设备等待、失效设备拒绝和独立对端确认。
+
+**AR008 采样期间读取安装代次。** 上次登记为 `440886560e9f0cecb5d3225c854de0e80250a2c0deb7397aa2327c41defd210e`。唯一变化的登记来源是入口测试。新增用例在采样发布前暂停写者，验证投运预览能读到同一安装代次，实际切换期间拒绝读取，退役完成前拒绝编辑。移除该新增用例后，夹具原件摘要仍为 `5dc418a997078cc15a17ab630cbc668bb82a0978fae26948d6993bf99e4a725b`。安装状态由通道持有，采样不获取安装状态写锁。三处队列调用、字节和数量限制、11 条行为要求均未改动。原六项观察队列与投运核验用例逐名重验。
+
+**AR008 多设备同时读取。** 上次登记为 `02b2391071daa5077d5c4010604d06a9916e4253f82e159e3c0cdbd4f8a4fd7c`。状态库沿用激活前预留的每 64 槽一个 64 位字，独占写者更新原子位图，修复时先发布替换页再清位。快照只以拓扑决定新订阅的选区，读值和回执仍须通过失效范围检查。观察队列原表达式移至 `12458..12507`。三个受影响的来源为状态库、快照与入口测试。有效用例覆盖受影响设备拒绝、同通道健康设备在持锁时仍能读取及确认、修复后旧回执拒绝，六项观察与投运见证按原用例重验。
+
+**AR008 订阅失效范围。** 上次审阅登记为 `66f805b650b8bb6571dcc978d6ff67eeb52afeea9852a46ffaa3deb9fc8e6ef2`。本次变更涉及四个输入。状态页在每槽保留最近失效版本，64 槽页的物理布局增加 512 字节，由原状态预算随页持有，旧读者释放最后引用后归还。状态库和快照按实际订阅范围检查缺口，恢复相同值不能让旧版重新取得发布资格。入口测试增加了冷槽、选区、质量和失效观察。原观察队列调用的字节位置移至 `12128..12177`，环形缓冲、消费者持有的帧和投运证据仍各由原所有者计费。对照历史原件，三个队列的表达式、数量及字节约束和 11 条行为要求保留，重新逐名运行全部行为测试。静态登记不替代编译器回执。
+
+**AR008 采集失效与投递。** 主仓 `105215e993ebabf357988d90c6f3365f990e5481` 的登记原件为 `2b68a837b3f1fab16b45c4fbcb5b38f0f3997b8c7fa08be8bcdc32393063f45e`，原锁为 `f34471cea20a446eed81cd24aa8f3abf824c3c06e73cabdc762ef7308577bf91`。当前锁将四个 SDK 包同步到 0.7.0，Kafka 使用模型包。三处队列调用的原表达式和 11 个行为要求全部保留。扩展存储沿用原请求期限，预留的完成写入在入队前持有普通额度。采集观察队列按原序接收成帧数据，状态库预留失效位图，写时复制受阻时通知缺口，转发器在无后继样本时仍负责重试。投运核验使用槽位的质量判定和应用专属修订。登记覆盖新增的状态页、版本摘要和转发器来源，静态字节位置另与编译器调用证据核对。
 
 **模块归属与复验。** 上次资源登记为 `041d7d754da604b60bb8a3fff1d28cee08299424e0ecb426be811e62d5691a3f`。按仓库模块规则将队列父模块移入同名目录，调整单元测试相对路径，并将核验窗口的同源导入合并。三处调用、40 个来源引用中其余 38 个的内容、入口偏移和实际额度不变。复核队列占用、关闭、末位消费者释放和窗口过载时的采集隔离。工程原件的写入前检查从原独立发布入口移入同一事务内的 Plan::install → configuration::record → assets::get，同时保留准备阶段读取。
 
@@ -291,7 +324,7 @@ cargo xtask verify commissioning-events --peers <目录> --protocol iec61850 --p
 - [任务与证据队列](../../ng-gateway-core/src/commissioning/mailbox/mod.rs) 由同一处受控构造函数承担，按三处实际调用者分别核定容量。以本仓 Tokio 1.53.3 的 [块布局](https://github.com/tokio-rs/tokio/blob/tokio-1.53.3/tokio/src/sync/mpsc/block.rs)、[回收路径](https://github.com/tokio-rs/tokio/blob/tokio-1.53.3/tokio/src/sync/mpsc/list.rs) 和 [接收端关闭语义](https://docs.rs/tokio/latest/tokio/sync/mpsc/struct.Receiver.html#method.close) 核对固定开销及在途所有者。发送端只做即时预留，回执先关闭入口再排空已准入数据。锁和实现变化后须重新检查分配策略。
 - 单点通知与整批通知共用 2048 个有界页位置。每页最多保留 128 条原始观察，首条入队后即可读取。后续提交仅尝试追加到消费者尚未取走的尾页，逐条保留原始版本、序号、时间与质量。消费者一次最多取 8 页，在编码和写库前释放共享页锁。共享头、行缓冲、可变载荷及序列化各有独立额度，生产者不等待证据消费。按 [Tokio 的非阻塞预留](https://docs.rs/tokio/latest/tokio/sync/mpsc/struct.Sender.html#method.try_reserve) 与 [通知语义](https://docs.rs/tokio/latest/tokio/sync/struct.Notify.html) 复核本仓 1.53.3 实现及 `parking_lot` 0.12.5。首次缺口唤醒核验任务，持续丢失时每秒最多增加一次进度事务。进度写入与最终封存都拒绝回退，关停时以原件和未保存计数对账。
 - 每次核验使用独立的 `RunId`。替换核验窗口后，旧窗口的 `disarm` 只能移除自身的观察者。快捷预览的取消请求和正式提交共用同一请求占用，取消不能先于实际写者终止回收。
-- SDK 0.6.0 的 Rust 调用者创建 `SouthwardInitContext` 时须传入 `model_budget`，`ReadExtension` 也使用同一原始模型额度。原生调用沿用本次 ABI v4 的 `NgFactoryBootstrap.model_budget`。IEC104 新旧映射、投影数组和比对集合均受进程总额度约束。保留映射的 [最后一个共享引用](https://doc.rust-lang.org/std/sync/struct.Arc.html) 负责其退役。运行时的连接、执行与管理请求保持原有独立上限。
+- SDK 0.7.0 的 Rust 调用者创建 `SouthwardInitContext` 时须传入 `model_budget`，`ReadExtension` 也使用同一原始模型额度。原生调用沿用本次 ABI v5 的 `NgFactoryBootstrap.model_budget`。IEC104 新旧映射、投影数组和比对集合均受进程总额度约束。保留映射的 [最后一个共享引用](https://doc.rust-lang.org/std/sync/struct.Arc.html) 负责其退役。运行时的连接、执行与管理请求保持原有独立上限。
 - [行为登记](../src/verify/cases/foundation.rs) 增加命令占满、回执预留后关闭、字节差一、首个样本与首个合格样本、跨提交的突发及稀疏通知、证据队列过载六项。源码绑定、已编译调用点与实际行为须分别通过。篡改锁与登记时，即使外层摘要也已重算，仍须在已审核输入处拒绝。
 
 
@@ -331,15 +364,23 @@ Foundation 汇总 v4 只在 Performance 门禁的 `host_measurements.dirty.obser
 
 完整基础验收、四套系统、真实整机性能及 SDK 双平台验装分别签收。公开发布需单独授权。对照缺失、未执行的测试和跳过的任务不能生成通过结论。
 
+### 本机工作树
+
+未提交的开发树使用 `cargo xtask verify engineering --worktree`。同一轮仍执行完整 Release 工作区、原生用例、编译器和 HIR 观察、质量检查及全部六门。仅本机 SDK 装配复用工作树打包，核对真实的归档内容和 Cargo 脏状态。双仓、三锁、工具、UI 资源、显式删除和外部输入须在开始、各门及结束时相符。结果单独写到 `target/engineering-worktree/current-results.json`，标记 `qualification=false`。正式输入、受管文件及 UI 清洁度检查保持独立。
+
 ## 解释器隔离
 
 先运行 `cargo xtask verify bindings` 和 `cargo xtask verify isolation`。`bindings` 的 `source_registration_only` 只证明登记、路径、声明和可静态验证的职责。工程回执 v3 还要求默认和测试两份编译上下文、独立用例与宏展开结果。普通架构与严格函数审核只共用同批观察，各自给出终态。缺少编译证据时，单独执行静态入口不会产生工程资格。
 
-`isolation` 核对 Git 索引、实际文件、已退役入口和独立对端声明。工作流从矩阵选择客户端范围。采集使用浏览器所需的完整集合，投递只使用对应对端，生命周期不安装参考解释器。静态检查通过后，还需要同次工作流的 `isolation` 作业提供执行证据。
+`isolation` 核对 Git 索引、实际文件、已退役入口和独立对端声明。受管第三方文件的解释器及退役入口始终完整检查。重导出另按固定基线比对作用域、条件、可见性、路径、别名、声明归属及重复次数。未登记文件不得借用既有声明。采集使用浏览器所需的完整集合，投递只使用对应对端，生命周期不安装参考解释器。通过静态检查还需要两侧执行证据。
 
-该作业使用[同一构建配方](isolation.Dockerfile)和相同源码、三锁、UI、XSD 原件准备两套环境。两边都从空构建目录开始，不挂载个人环境、凭据或 Docker 套接字。对照环境仅额外提供固定解释器。断网后先验证解释器探测结果，再跟踪编译和核心验证的进程树，包括启动失败的尝试。设备标签在独立的临时工位文件系统中运行。保留的协议对端按任务单独准备，不参与这两套核心环境。
+使用[同一构建配方](isolation.Dockerfile)和相同源码、三锁、UI 和内嵌 IEC 原件准备两套环境。两边都从空构建目录开始，不挂载个人环境、凭据或 Docker 套接字。对照环境仅额外提供固定解释器。断网后先验证解释器探测结果，再跟踪编译和核心验证的进程树，包括启动失败的尝试。设备标签在独立的临时工位文件系统中运行。保留的协议对端按任务单独准备，不参与这两套核心环境。
 
-两侧分别验证 `xmllint` 的源包、编译选项、许可、实际执行和校验文件。不同的私有目录可以出现在各自的构建清单中，程序 SHA-256 必须相同。配对失败时先查看报错中的任务名和两侧的结果摘要，在原件仍可读时单独核对该项。
+隔离环境的 `Regressions` 必须完整执行，所有目标均不得忽略用例。`held_ack` 使用回环连接校验旧确认、重放、当前确认的顺序，并拒绝替换重放包号。真实重连另由 `ng-gateway-verification-peer replay-puback` 和 Core 的 `actual_v3_northward_real_delivery_lifecycle_telemetry_and_stale_session_fencing` 配对。在私有目录启动对端，通过标准输入传入仅含 `broker_port` 的 JSON 对象后关闭输入，端口必须指向独占的本机 Mosquitto。读取 `MQTT_READY` 后，核对进程、端口和目录，将 Core 的三对观察及释放路径绑定到该目录的 `seen-N` 和 `release-N`。实收须核六次发布的包号和摘要、重放前后原包一致、当前确认独立、两进程退出及目录清退。回环用例不能代替真实配对。
+
+开发树的 `--exercise`、`--observe`、`--station` 和 `--pair` 各阶段在 `verify isolation` 后附相同的 `--worktree <UUID>`。宿主选取本次唯一的非空 UUID，容器标签使用 `worktree-<UUID>-local-<plain或control>`，工位另加 `-station`。不得设置发行运行号及重试变量。两侧从实际文件重建包含删除项的工作树身份，独立核对每个执行者的工具链和程序，配对结果明确标记 `qualification=false`。不带本机参数的正式入口仍使用原有来源和批次要求。
+
+两侧分别核验实际编译的宿主、Rust 引擎依赖与特性，执行七套正反例并按进程轨迹核对调用。宿主摘要和完整逐例结果必须相同。配对失败时分别复核各侧的构建与运行原件。
 
 工作流为 `plain` 和 `control` 各提供三个文件。核心观察写入 `.json`，设备标签工位写入 `.station`。宿主机从两个已退出的容器读取实际 ID、镜像、作业标签、网络与退出状态，另取核心原件、验证程序和两份输出的 SHA-256，写入 `.origin`。旧的单行镜像 ID 不能替代来源记录。两侧均齐备后执行 `verify isolation --pair <目录>`。回读按容器、环境、观察阶段与程序核对来源，允许独立过程产生相同的输出字节。
 
@@ -355,7 +396,7 @@ Foundation 汇总 v4 只在 Performance 门禁的 `host_measurements.dirty.obser
 
 12 个顶层任务和打包矩阵中的 4 个平台分别在上传前计算原始终态文件的 SHA-256。每项工作流输出都有自己的作业或目标名和批次身份。远端签收从工作流传递的 `NG_GATEWAY_QUALIFICATION_NEEDS` 逐名核实上游状态和独立摘要，读取下载件前后均要匹配。SDK 还要结合本次命令、锁定工具链的 OCI 原始描述、六份冷消费锁和实际命令复算分项结果。只有本地摘要时，检查范围是源码、工具链、登记集合和各层观测的一致性。同时改写本地全部证据及其摘要超出单份文件的信任边界。
 
-运行 `cargo xtask verify browser` 前先完成当前检出的 `system --suite collection`，保留同一份 Native 制品。独立 OPC UA 客户端通过 asyncua 验证浏览、读取拒绝和唯一一次写入，同源 Rust 写入回归单独验证。浏览器程序独立构建 Logix、MMS 和 TLS 对端，核对 IEC 命名空间来源。启动前用实际解释器核对 `system/requirements.txt` 和命名类型代理。在线别名代理只使用 pyasn1 0.6.5 和本地独立协议定义。历史关联向量的 0.6.1 与命名类型向量的 0.6.4 分别留在离线生成环境。在线运行必须用本次独立虚拟环境的绝对入口与 `-I -B`。Playwright 按 [当前用例清单](browser-cases.v2.json) 逐项核对完整文件集合、共享辅助代码、ID、源码、标题与唯一执行结果。[首版登记](browser-cases.json) 继续按冻结原件核验。缺项、重复、跳过、意外通过或重试均失败。
+运行 `cargo xtask verify browser` 前先完成当前检出的 `system --suite collection`，保留同一份 Native 制品。独立 OPC UA 客户端通过 asyncua 验证浏览、读取拒绝和唯一一次写入，同源 Rust 写入回归单独验证。浏览器程序独立构建 Logix、MMS 和 TLS 对端，核对 IEC 命名空间来源。启动前用实际解释器核对 `system/requirements.txt` 和命名类型代理。在线别名代理只使用 pyasn1 0.6.5 和本地独立协议定义。历史关联向量的 0.6.1 与命名类型向量的 0.6.4 分别留在离线生成环境。在线运行必须用本次独立虚拟环境的绝对入口与 `-I -B`。进入 Playwright 前，以同批宿主交叉校验 [10 份公开 SCL 原件](system/locks/iec-scl-v1.json) 的四版判定。回执保留输入摘要、退出码、标记和诊断摘要。对声明版本为 2003 的两份独立反例，按原始 XML 同名同命名空间兄弟序号核拒因。test3.scd 第三个 IED 的 Services 不允许 ClientServices，test8.icd 第十个 LNodeType 缺少 DO。JAXP 的行号只用于定位原件，不跨引擎比较行号。其他版本的拒绝仅核有效性，不指定某个首错。另核 [5 份 IEC Light 原件](../src/verify/browser/namespaces.rs) 的角色与版本。原件仅用于隔离验证，不进入产品。Playwright 按 [当前用例清单](browser-cases.v11.json) 逐项核对完整文件集合、共享辅助代码、ID、源码、标题与唯一执行结果。[首版登记](browser-cases.json)、[第二版登记](browser-cases.v2.json)、[第三版登记](browser-cases.v3.json)、[第四版登记](browser-cases.v4.json) 、[第五版登记](browser-cases.v5.json)、[第六版登记](browser-cases.v6.json)、[第七版登记](browser-cases.v7.json)、[第八版登记](browser-cases.v8.json)、[第九版登记](browser-cases.v9.json)、[第十版登记](browser-cases.v10.json) 继续按冻结原件核验。第十一版只变更 CJ/T 188 的三种表型测试，保留全部用例标识、位置和共享辅助代码。只写及读写配置必须在发布前拒绝，两条只读别名完成实际采集。已核验路由上的写请求须拒绝且按键查无登记，独立表站始终零写。原生句柄另核旧可写标记下的明确拒因。第十版仅调整 commissioning-workspace.ts，在 IEC 编辑器可见后继续等待上传按钮可由键盘激活，避免只等到隐藏文件输入出现就选择文件。43 份用例文件和 142 条声明的位置与断言不变，仍核实际上传、符号数组长度和索引映射拒绝。第九版在 IEC 61850 发布用例展开 LLN0 和 NamPlt 的命名空间面板后，先确认范围卡片出现且两层展开均结束，再滚动一次并检查至少 90% 可见。仅新增这两项等待及原因说明。两组循环中各两个声明分别从 3124、3270 行移到 3132、3278 行，所有断言、142 项身份和 10 个辅助文件均保留。第八版仅从 point-constraints.spec.ts 移除 11 处一次性日志和一处仅供输出的重复计数，保留全部断言。四个共用声明的编辑用例从第 729 行移到第 673 行。其余身份和位置不变。第七版从两个用例文件删除三处临时日志，仅监控文件的 IEC104 真实浏览器用例从第 773 行移到第 768 行。保留全部断言、用例 ID、项目、标题及辅助文件。第六版仅删除 gateway.ts 外部程序路径检查和配置注入，保留全部测试身份、位置和其他支持文件。第五版仅隔离 GOOSE 工程测试的独立 HTTP 连接，保留全部用例身份、发布次数、回读断言和零重试要求。第四版逐项保留第三版身份，更新四个文件的声明位置或断言。同步显示须核当前版本，SQLite v4 的数值位模式与 HTTP 数值分别核对。IEC104 动作显式声明控制模式，布尔点拒绝数值上下限，数值点保留范围变更的授权与反馈对照。第三版保留第二版所有用例 ID、文件、标题与项目，按声明锚点迁移行号。新增 Modbus 网关单写和批写回执丢失、DL/T 645 与 DNP3 的工作簿、点位和动作表单，以及 CJ/T 188、S7、MC 和 EtherNet/IP 的编辑对照。监控回执按分片和应用版本核对，Modbus 回读按事务与地址关联。缺项、重复、跳过、意外通过或重试均失败。
 
 在干净检出上使用 `cargo xtask verify job <名称>` 记录本次命令、退出码、耗时、源码树、UI gitlink、锁文件、工具链、验证器和分项结果。Actions 自动提供运行标识与尝试次数。本地按批运行时，通过 `NG_GATEWAY_QUALIFICATION_RUN` 为整次执行设置唯一标识。各任务的制品清单和摘要必须来自同一次执行。
 

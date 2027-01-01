@@ -8,6 +8,10 @@ use sea_orm::{
 };
 use std::{
     error::Error,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 use tokio::time::timeout;
@@ -193,5 +197,173 @@ async fn keyset_pages_preserve_order_and_budgets_and_release_the_last_connection
     drop(reader);
     setup.close().await?;
     repo.close().await?;
+    Ok(())
+}
+
+/// Keep the affected set constant while the rest of the installed catalogue grows.
+async fn populate_feedback(
+    db: &DatabaseConnection,
+    width: i32,
+    through: i32,
+) -> Result<(), Box<dyn Error>> {
+    let prior = db
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT coalesce(max(target_id),0) AS n FROM feedback_definition",
+        ))
+        .await?
+        .ok_or("missing feedback count")?
+        .try_get::<i32>("", "n")?;
+    let first = prior + 1;
+    let batch = db.begin().await?;
+    for sql in [
+        "WITH RECURSIVE seq(n) AS (VALUES (?1) UNION ALL SELECT n+1 FROM seq WHERE n<?2)
+        INSERT INTO device(id,channel_id,device_name,device_type) SELECT 1+(n-1)/?3,1,'device-'||(1+(n-1)/?3),'meter' FROM seq WHERE (n-1)%?3=0",
+        "WITH RECURSIVE seq(n) AS (VALUES (?1) UNION ALL SELECT n+1 FROM seq WHERE n<?2)
+        INSERT INTO point(id,device_id,name,key,access_mode,driver_config) SELECT n,1+(n-1)/?3,'Value','p'||n,2,'{}' FROM seq",
+        "WITH RECURSIVE seq(n) AS (VALUES (?1) UNION ALL SELECT n+1 FROM seq WHERE n<?2)
+        INSERT INTO action(id,device_id,name,command,inputs,target) SELECT n,1+(n-1)/?3,'action-'||n,'action-'||n,'[]','{}' FROM seq",
+        "WITH RECURSIVE seq(n) AS (VALUES (?1) UNION ALL SELECT n+1 FROM seq WHERE n<?2)
+        INSERT INTO feedback_definition(device_id,target_kind,target_id,point_id,condition)
+        SELECT 1+(n-1)/?3,'point',n,n,'{}' FROM seq",
+    ] {
+        batch.execute_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,sql,[first.into(),through.into(),width.into()])).await?;
+    }
+    batch.commit().await?;
+    Ok(())
+}
+
+async fn instructions(db: &DatabaseConnection, sql: &'static str) -> Result<u64, Box<dyn Error>> {
+    db.execute_unprepared("BEGIN IMMEDIATE").await?;
+    let calls = Arc::new(AtomicU64::new(0));
+    let count = Arc::clone(&calls);
+    {
+        let mut connection = db.get_sqlite_connection_pool().acquire().await?;
+        connection
+            .lock_handle()
+            .await?
+            .set_progress_handler(1, move || {
+                count.fetch_add(1, Ordering::Relaxed);
+                true
+            });
+    }
+    let changes = db.execute_unprepared(sql).await;
+    {
+        let mut connection = db.get_sqlite_connection_pool().acquire().await?;
+        connection.lock_handle().await?.remove_progress_handler();
+    }
+    assert_eq!(changes?.rows_affected(), 100);
+    let rows = db
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT target_id,point_id FROM feedback_definition WHERE stale=1 ORDER BY target_id",
+        ))
+        .await?;
+    assert_eq!(rows.len(), 100);
+    for (expected, row) in (1..=100).zip(rows) {
+        assert_eq!(row.try_get::<i32>("", "target_id")?, expected);
+        assert_eq!(row.try_get::<i32>("", "point_id")?, expected);
+    }
+    db.execute_unprepared("ROLLBACK").await?;
+    let steps = calls.load(Ordering::Relaxed);
+    assert!(steps > 0);
+    Ok(steps)
+}
+
+#[tokio::test]
+async fn feedback_target_work_is_independent_of_unrelated_devices() -> Result<(), Box<dyn Error>> {
+    for width in [5, 100] {
+        for stats in ["absent", "fresh", "stale"] {
+            let fixture = InstalledSqlite::new().await?;
+            let config = InstalledSqlite::config(fixture.path())?;
+            let db = InstalledSqlite::fixture_connection(&config).await?;
+            let mut first = None;
+            for total in [1100, 5100, 20100] {
+                populate_feedback(&db, width, total).await?;
+                if stats == "fresh" || (stats == "stale" && first.is_none()) {
+                    db.execute_unprepared("ANALYZE").await?;
+                }
+                for (sql,expected) in [
+                    ("EXPLAIN QUERY PLAN UPDATE feedback_definition SET stale=1 WHERE device_id=2 AND target_kind='point' AND target_id=7 AND stale=0","PRIMARY KEY"),
+                    ("EXPLAIN QUERY PLAN UPDATE feedback_definition SET stale=1 WHERE point_id=7 AND stale=0","feedback_sources")
+                ] {
+                    let rows = db.query_all_raw(Statement::from_string(DatabaseBackend::Sqlite,sql)).await?;
+                    let detail = rows.iter().map(|r|r.try_get_by_index::<String>(3)).collect::<Result<Vec<_>,_>>()?;
+                    assert!(detail.iter().any(|s|s.contains("SEARCH") && s.contains(expected)),"{detail:?}");
+                    assert!(!detail.iter().any(|s|s.contains("SCAN feedback_definition")),"{detail:?}");
+                }
+                let steps =
+                    instructions(&db, "UPDATE point SET unit='kW' WHERE id BETWEEN 1 AND 100")
+                        .await?;
+                let reference = first.get_or_insert(steps);
+                assert!(
+                    steps <= 2 * *reference,
+                    "{width}/{stats}/{total}: {steps} against {reference}"
+                );
+            }
+            db.close().await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn feedback_rebinds_follow_the_target_and_keep_stale_sources_blocked(
+) -> Result<(), Box<dyn Error>> {
+    let fixture = InstalledSqlite::new().await?;
+    let config = InstalledSqlite::config(fixture.path())?;
+    let db = InstalledSqlite::fixture_connection(&config).await?;
+    populate_feedback(&db, 5, 10).await?;
+    for sql in [
+        "INSERT INTO feedback_definition VALUES(2,'point',1,9,'{}',0)",
+        "INSERT INTO feedback_definition VALUES(1,'action',1,9,'{}',0)",
+        "UPDATE point SET key='p1' WHERE id=2",
+    ] {
+        assert!(db.execute_unprepared(sql).await.is_err());
+    }
+    db.execute_unprepared(
+        "INSERT INTO feedback_definition VALUES(1,'action',1,2,'{}',0),(1,'point',1,2,'{}',0)",
+    )
+    .await?;
+    db.execute_unprepared(
+        "UPDATE point SET name='A' WHERE id=1; UPDATE point SET name='B' WHERE id=2;
+        UPDATE point SET name=CASE id WHEN 1 THEN 'B' ELSE 'A' END WHERE id IN (1,2)",
+    )
+    .await?;
+    let count = async |sql: &'static str| {
+        db.query_one_raw(Statement::from_string(DatabaseBackend::Sqlite, sql))
+            .await?
+            .ok_or("missing count")?
+            .try_get_by_index::<i64>(0)
+            .map_err(Into::<Box<dyn Error>>::into)
+    };
+    assert_eq!(
+        count("SELECT count(*) FROM feedback_definition WHERE stale=1").await?,
+        0
+    );
+    db.execute_unprepared(
+        "UPDATE point SET device_id=2 WHERE id=1; UPDATE action SET device_id=2 WHERE id=1",
+    )
+    .await?;
+    assert_eq!(count("SELECT count(*) FROM feedback_definition WHERE device_id=2 AND target_id=1 AND stale=1").await?,3);
+    assert!(db
+        .execute_unprepared(
+            "UPDATE feedback_definition SET stale=0 WHERE device_id=2 AND point_id=2"
+        )
+        .await
+        .is_err());
+    db.execute_unprepared("DELETE FROM point WHERE id=2")
+        .await?;
+    assert_eq!(
+        count("SELECT count(*) FROM feedback_definition WHERE point_id=2 AND stale=1").await?,
+        2
+    );
+    db.execute_unprepared("DELETE FROM action WHERE id=1; DELETE FROM point WHERE id=1")
+        .await?;
+    assert_eq!(
+        count("SELECT count(*) FROM feedback_definition WHERE target_id=1").await?,
+        0
+    );
+    db.close().await?;
     Ok(())
 }

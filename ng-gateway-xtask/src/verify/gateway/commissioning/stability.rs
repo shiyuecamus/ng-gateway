@@ -1,6 +1,12 @@
 //! One uninterrupted software run on a published filesystem-UI cohort.
 //! Keep the acquisition clock and physical station independent of the HTTP client.
-use super::{delivery, images::Inputs, install, oracle::quantiles, resources, TrialHost};
+use super::{
+    delivery::{self, Destination},
+    images::Inputs,
+    install,
+    oracle::quantiles,
+    resources, TrialHost,
+};
 use crate::{
     verify::{
         abi::digest,
@@ -21,15 +27,16 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeSet,
-    env,
+    env::{self, consts},
     fs::{self, File},
     io::{BufRead, BufReader, Read},
     ops::Range,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    thread,
+    str, thread,
     time::Duration,
 };
+use tempfile::Builder;
 use uuid::Uuid;
 
 #[derive(Args)]
@@ -116,7 +123,7 @@ struct Exercise<'a> {
 }
 
 impl Exercise<'_> {
-    fn run(&self, run: &RunContext, destination: &delivery::Destination) -> AnyhowResult<Value> {
+    fn run(&self, run: &RunContext, destination: &Destination) -> AnyhowResult<Value> {
         let fixture = self
             .inputs
             .polling
@@ -155,7 +162,7 @@ impl Exercise<'_> {
     fn launch(
         &self,
         run: &RunContext,
-        destination: &delivery::Destination,
+        destination: &Destination,
         station: u16,
     ) -> AnyhowResult<Value> {
         let port = self.client.select_port(self.dir, run)?;
@@ -172,7 +179,7 @@ impl Exercise<'_> {
         )?;
         host.private_output()?;
         let copy = |lib: &str| -> AnyhowResult<&str> {
-            let name = format!("lib{lib}{}", env::consts::DLL_SUFFIX);
+            let name = format!("lib{lib}{}", consts::DLL_SUFFIX);
             let expected = self
                 .cohort
                 .files
@@ -222,7 +229,7 @@ impl Exercise<'_> {
                     ensure!(!completed.try_exists()?, "Client completed before sampling");
                     thread::sleep(Duration::from_millis(100));
                 }
-                let start = std::str::from_utf8(&bounded_bytes(&marker, 32)?)?.parse::<u64>()?;
+                let start = str::from_utf8(&bounded_bytes(&marker, 32)?)?.parse::<u64>()?;
                 for slot in self.window.process_windows(start)? {
                     while now_ns()? < slot.start {
                         scope.check_active()?;
@@ -294,7 +301,7 @@ impl Options {
         fs::create_dir_all(&out)?;
         let file = out.join("current-results.json");
         receipts::check_destination(&file)?;
-        let scratch = tempfile::Builder::new().prefix("ng-stability-").tempdir()?;
+        let scratch = Builder::new().prefix("ng-stability-").tempdir()?;
         let owner = Uuid::new_v4().simple().to_string();
         let dir = scratch.path().canonicalize()?.join(&owner);
         fs::create_dir(&dir)?;
@@ -323,7 +330,7 @@ impl Options {
                 &run,
                 &dir,
                 &peer,
-                Duration::from_secs(seconds + 240),
+                Duration::from_secs(seconds),
                 |scope, dest| test.run(scope, dest),
             )?;
             report["observed"] = evidence;

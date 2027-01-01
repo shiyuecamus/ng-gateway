@@ -14,7 +14,7 @@ use std::{
     collections::BTreeMap,
     env,
     fs::{self, File, OpenOptions, Permissions},
-    io::{self, Read},
+    io::{self, Read, Write},
     net::TcpListener,
     os::unix::{
         fs::{DirBuilderExt, MetadataExt, PermissionsExt},
@@ -32,7 +32,6 @@ use std::{
 use uuid::Uuid;
 
 const HOST: &str = "ng-gateway-bin";
-const VALIDATOR: &str = "xmllint";
 const UNIT: &str = "ng-gateway.service";
 const DATABASE: &str = "data/ng-gateway.db";
 const STATUS:&str="MainPID,ActiveState,SubState,NRestarts,WatchdogTimestampMonotonic,WatchdogUSec,TimeoutStartUSec,TimeoutStopUSec,Result,Type,NotifyAccess,ExecMainStatus,ExecMainCode,Description,KillMode,Restart";
@@ -66,6 +65,7 @@ struct Request {
     id: String,
     uid: u32,
     files: BTreeMap<String, String>,
+    samples: [String; 2],
 }
 
 fn hash(path: &Path) -> AnyhowResult<String> {
@@ -389,7 +389,99 @@ fn rotation(first: &Rows, resumed: &Rows) -> AnyhowResult<()> {
 }
 
 impl Lab {
-    fn pulse(&self, name: &str, watchdog: bool) -> AnyhowResult<Value> {
+    /// The service may report READY while schema validation is unavailable.
+    /// Exercise the installed, live Linux executable before and after restart.
+    fn worker(&self, pid: u32, request: &Request) -> AnyhowResult<Value> {
+        let host = self.work.join(HOST);
+        let image = Path::new("/proc").join(pid.to_string()).join("exe");
+        let digest = &request.files[HOST];
+        let verify = || -> AnyhowResult<()> {
+            self.active()?;
+            ensure!(
+                executable(pid, &host)? && hash(&image)? == *digest,
+                "Different live IEC worker image"
+            );
+            Ok(())
+        };
+        verify()?;
+        let mut outcomes = Vec::new();
+        for (xml, expected, verdict) in [
+            (&request.samples[0], 0, b'V'),
+            (&request.samples[1], 3, b'R'),
+        ] {
+            // A complete synthetic sample fits below Linux PIPE_BUF without a reader.
+            ensure!((1..=512).contains(&xml.len()), "Invalid IEC sample size");
+            let (input, mut writer) = io::pipe()?;
+            writer.write_all(xml.as_bytes())?;
+            drop(writer);
+            let mut child = Command::new("/usr/bin/prlimit")
+                .env_clear()
+                .current_dir(&self.work)
+                .args([
+                    "--as=268435456:268435456",
+                    "--cpu=9:9",
+                    "--core=0:0",
+                    "--fsize=0:0",
+                    "--nofile=64:64",
+                    "--nproc=1:1",
+                    "--",
+                ])
+                .arg(&image)
+                .args(["--iec-xsd-v1", "2017B6"])
+                .arg(xml.len().to_string())
+                .args(["16777216", "134217728", "16384"])
+                .stdin(input)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            let status = match self.wait(8, "restricted IEC worker", || Ok(child.try_wait()?)) {
+                Ok(result) => result,
+                Err(error) => {
+                    if child.try_wait()?.is_none() {
+                        let killed = child.kill();
+                        child.wait()?;
+                        killed?;
+                    }
+                    return Err(error);
+                }
+            };
+            let mut marker = Vec::new();
+            child
+                .stdout
+                .take()
+                .context("No worker output")?
+                .take(2)
+                .read_to_end(&mut marker)?;
+            let mut diagnostics = Vec::new();
+            child
+                .stderr
+                .take()
+                .context("No worker diagnostics")?
+                .take(16384)
+                .read_to_end(&mut diagnostics)?;
+            ensure!(
+                status.code() == Some(expected)
+                    && marker == [verdict]
+                    && diagnostics.len() < 16384
+                    && (expected == 0) == diagnostics.is_empty()
+                    && (expected == 0 || !std::str::from_utf8(&diagnostics)?.trim().is_empty())
+                    && !std::str::from_utf8(&diagnostics)?
+                        .chars()
+                        .any(char::is_control),
+                "Unexpected restricted IEC verdict"
+            );
+            outcomes.push(json!({
+                "result":{"code":status.code(),"marker":char::from(marker[0]),
+                    "input_sha256":hex::encode(Sha256::digest(xml.as_bytes()))},
+                "diagnostic_sha256":hex::encode(Sha256::digest(&diagnostics))
+            }));
+        }
+        verify()?;
+        Ok(json!({"pid":pid,"host_sha256":digest,"results":outcomes}))
+    }
+
+    fn pulse(&self, name: &str, request: &Request) -> AnyhowResult<Value> {
+        let watchdog = request.case == Case::Watchdog;
         self.start(name, None)?;
         let first = self.owner(name, "active", 25)?;
         let pid = u32::try_from(number(&first, "MainPID")?)?;
@@ -399,6 +491,7 @@ impl Lab {
                 && health(self.port, Health::Ready)?,
             "Manager readiness and Gateway disagree"
         );
+        let initial_worker = self.worker(pid, request)?;
         let prior = self.rows()?;
         let process = footprint(pid)?;
         let start = number(&first, "WatchdogTimestampMonotonic")?;
@@ -450,12 +543,15 @@ impl Lab {
             health(self.port, Health::Ready)?,
             "Replacement service not ready"
         );
+        let resumed_worker =
+            self.worker(u32::try_from(number(&restarted, "MainPID")?)?, request)?;
         let rows = self.rows()?;
         rotation(&prior, &rows)?;
         self.stop_and_wait(name, false)?;
         let exit = self.receipt(&rows)?;
         Ok(
             json!({"service":name,"first":first,"subsequent_pulse":pulse,"restarted":restarted,
+            "iec_workers":[initial_worker,resumed_worker],
             "interruption":signal,"watchdog_failure":failure,"process":process,"rows":rows,"original_rows":prior,
             "exit_receipt":exit,"prior_run":rows[1].1}),
         )
@@ -642,7 +738,7 @@ impl Lab {
             "Unit already in use"
         );
         let results = match request.case {
-            Case::Lifecycle | Case::Watchdog => self.pulse(&name, request.case == Case::Watchdog),
+            Case::Lifecycle | Case::Watchdog => self.pulse(&name, request),
             Case::StartupDeadline | Case::ShutdownDeadline => {
                 self.deadline(&name, &recovery, request.case)
             }
@@ -682,7 +778,7 @@ impl Lab {
 fn one(work: &Path, root: &Path, request: &Request) -> AnyhowResult<Value> {
     let uid = geteuid().as_raw();
     ensure!(
-        uid != 0 && request.uid == uid && request.files.len() == 4,
+        uid != 0 && request.uid == uid && request.files.len() == 3,
         "Unexpected service user or inventory"
     );
     let stop = Arc::new(AtomicBool::new(false));
@@ -694,7 +790,6 @@ fn one(work: &Path, root: &Path, request: &Request) -> AnyhowResult<Value> {
     for (name, input) in [
         ("runner", runner),
         (HOST, root.join(HOST)),
-        (VALIDATOR, root.join(VALIDATOR)),
         (UNIT, root.join(UNIT)),
     ] {
         let digest = request
@@ -705,7 +800,7 @@ fn one(work: &Path, root: &Path, request: &Request) -> AnyhowResult<Value> {
             input.canonicalize()? == input && input.is_file() && hash(&input)? == *digest,
             "Changed service input {name}"
         );
-        if name == HOST || name == VALIDATOR {
+        if name == HOST {
             let staged = work.join(name);
             fs::copy(&input, &staged)?;
             fs::set_permissions(&staged, Permissions::from_mode(0o500))?;
@@ -728,8 +823,8 @@ fn one(work: &Path, root: &Path, request: &Request) -> AnyhowResult<Value> {
         db: (0, 0),
     };
     let config = work.join("gateway.toml");
-    fs::write(&config,format!("[general]\nruntime_dir={}\n[general.engineering]\nvalidator_path={}\n[web]\nhost=\"127.0.0.1\"\nport={port}\n[web.ui]\nenabled=false\n",
-        serde_json::to_string(work)?,serde_json::to_string(&work.join(VALIDATOR))?))?;
+    fs::write(&config,format!("[general]\nruntime_dir={}\n[web]\nhost=\"127.0.0.1\"\nport={port}\n[web.ui]\nenabled=false\n",
+        serde_json::to_string(work)?))?;
     lab.command(
         &work.join(HOST),
         &["--init-empty", "--config", "gateway.toml"],
@@ -746,7 +841,6 @@ fn one(work: &Path, root: &Path, request: &Request) -> AnyhowResult<Value> {
     let mut proof = lab.execute(request)?;
     for (name, key) in [
         (HOST, "host_sha256"),
-        (VALIDATOR, "validator_sha256"),
         (UNIT, "unit_sha256"),
         ("runner", "runner_sha256"),
     ] {
@@ -755,12 +849,10 @@ fn one(work: &Path, root: &Path, request: &Request) -> AnyhowResult<Value> {
     for (path, checksum) in sources {
         ensure!(hash(&path)? == *checksum, "Changed selected service input");
     }
-    for name in [HOST, VALIDATOR] {
-        ensure!(
-            hash(&work.join(name))? == request.files[name],
-            "Replaced guest executable"
-        );
-    }
+    ensure!(
+        hash(&work.join(HOST))? == request.files[HOST],
+        "Replaced guest executable"
+    );
     lab.active()?;
     Ok(proof)
 }

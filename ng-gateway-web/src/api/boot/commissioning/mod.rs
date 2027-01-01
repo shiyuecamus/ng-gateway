@@ -30,8 +30,13 @@ use ng_gateway_contracts::management::{
     connection::DecimalU64,
 };
 use ng_gateway_domain::{
-    domain::commissioning::{candidate::CandidateFilter, history, inventory, List, PageRequest},
-    domain::configuration::edit,
+    domain::{
+        commissioning::{
+            candidate::CandidateFilter, history::Query as HistoryQuery, inventory::Request,
+            limits::Occupancy, List, PageRequest,
+        },
+        configuration::edit::Operation,
+    },
     error::rbac::RBACError,
     ports::commissioning::{Operator, Revision},
     rbac::{PermRule, SYSTEM_ADMIN_ROLE_CODE},
@@ -191,7 +196,7 @@ pub(super) async fn init_rbac_rules(
             .register(
                 method,
                 format!("{prefix}{ROUTER_PREFIX}{suffix}"),
-                Box::new(has_permission(edit::Operation::change_entry())),
+                Box::new(has_permission(Operation::change_entry())),
             )
             .await?;
     }
@@ -240,12 +245,11 @@ async fn options(
             .map(DecimalU64)
             .map_err(|_| WebError::ServiceUnavailable)
     };
-    let meter =
-        |entry: ng_gateway_domain::domain::commissioning::limits::Occupancy| OccupancyView {
-            used: DecimalU64(entry.used),
-            limit: DecimalU64(entry.limit),
-            available: DecimalU64(entry.available),
-        };
+    let meter = |entry: Occupancy| OccupancyView {
+        used: DecimalU64(entry.used),
+        limit: DecimalU64(entry.limit),
+        available: DecimalU64(entry.available),
+    };
     let capacity = info.capacity;
     Ok(WebResponse::ok(OptionsView {
         capacity: CapacityView {
@@ -528,7 +532,7 @@ async fn versions(
     let integer = |v: DecimalU64| {
         i64::try_from(v.0).map_err(|_| WebError::BadRequest("invalid history position".into()))
     };
-    let window = history::Query {
+    let window = HistoryQuery {
         channel: id.into_inner(),
         head: query.head.map(integer).transpose()?,
         before: query.before.map(integer).transpose()?,
@@ -574,7 +578,7 @@ async fn analyze(
                 .commissioning
                 .inventory(
                     operator(context)?,
-                    inventory::Request {
+                    Request {
                         version,
                         source_id,
                         device_ref: input.device_ref,

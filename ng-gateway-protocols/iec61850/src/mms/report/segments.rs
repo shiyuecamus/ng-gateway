@@ -49,13 +49,21 @@ pub enum Invalidation {
     MalformedReport,
 }
 
+// EntryID is opaque and SqNum wraps. Only first-header order compares two
+// interleaved BRCB reports within the same assembler.
+#[derive(Clone, Copy, Debug)]
+struct Position {
+    ordinal: u64,
+    entry: [u8; 8],
+}
+
 #[derive(Debug)]
 struct Pending {
     sequence: u128,
     next_sub_sequence: u16,
     options: ReportedOptions,
     time_of_entry: Option<[u8; 6]>,
-    entry_id: Option<Vec<u8>>,
+    position: Option<Position>,
     seen: Vec<bool>,
     frames: Vec<Bytes>,
     deadline_ms: u64,
@@ -66,7 +74,7 @@ impl Pending {
     fn matches(&self, report: &Report<'_>) -> bool {
         self.options == report.options
             && self.time_of_entry == report.time_of_entry
-            && self.entry_id.as_deref() == report.entry_id.as_deref()
+            && self.position.as_ref().map(|p| p.entry.as_slice()) == report.entry_id.as_deref()
             && self.seen.len() == report.member_count
     }
 }
@@ -126,6 +134,9 @@ pub struct Assembler {
     base_bytes: usize,
     last_now_ms: u64,
     wire_sequence: Option<u16>,
+    latest_header: Option<Position>,
+    completed: Option<Position>,
+    admitted: Option<Position>,
     require_continuity: bool,
     invalidated: Option<Invalidation>,
 }
@@ -172,6 +183,9 @@ impl Assembler {
             base_bytes,
             last_now_ms: now_ms,
             wire_sequence: None,
+            latest_header: None,
+            completed: None,
+            admitted: None,
             require_continuity: false,
             invalidated: None,
         })
@@ -181,6 +195,11 @@ impl Assembler {
     /// observed after this association's GI write begins. Historical buffered
     /// entries before that write cannot establish Current on their own.
     pub fn begin_continuity(&mut self) -> Result<(), ProtocolError> {
+        if !self.pending.is_empty() {
+            return Err(ProtocolError::InvalidConfiguration(
+                "finish historical report segments before starting GI continuity",
+            ));
+        }
         if self.require_continuity || self.invalidated.is_some() {
             return Err(ProtocolError::InvalidConfiguration(
                 "report continuity cannot be restarted on this RCB owner",
@@ -197,6 +216,35 @@ impl Assembler {
 
     pub fn pending_count(&self) -> usize {
         self.pending.len()
+    }
+
+    /// A GI receipt covers the complete staged baseline, including interleaved changes.
+    pub fn baseline_entry(&self) -> Option<[u8; 8]> {
+        self.latest_header
+            .filter(|_| {
+                self.require_continuity && self.pending.is_empty() && self.invalidated.is_none()
+            })
+            .map(|p| p.entry)
+    }
+
+    /// Pair the most recently completed logical report with its own disposition.
+    /// Never skip an incomplete earlier report or regress to its older position.
+    pub fn admitted_prefix(&mut self, accepted: bool) -> Option<[u8; 8]> {
+        if self.invalidated.is_some() || !self.require_continuity {
+            return None;
+        }
+        if let Some(position) = self.completed.take().filter(|_| accepted) {
+            if self
+                .admitted
+                .is_none_or(|previous| position.ordinal > previous.ordinal)
+            {
+                self.admitted = Some(position);
+            }
+        }
+        if !self.pending.is_empty() {
+            return None;
+        }
+        self.admitted.take().map(|p| p.entry)
     }
 
     pub fn next_deadline_ms(&self) -> Option<u64> {
@@ -281,9 +329,9 @@ impl Assembler {
         let sequence = report
             .sequence_number
             .ok_or(ProtocolError::InvalidMms("validated report omitted SqNum"))?;
-        if self.require_continuity
-            && (!report.options.segmentation || report.sub_sequence_number == Some(0))
-        {
+        let first = !report.options.segmentation || report.sub_sequence_number == Some(0);
+        self.completed = None;
+        if self.require_continuity && first {
             let current = u16::try_from(sequence)
                 .map_err(|_| ProtocolError::InvalidMms("report SqNum exceeds its RCB width"))?;
             if let Some(previous) = self.wire_sequence {
@@ -295,6 +343,18 @@ impl Assembler {
             }
             self.wire_sequence = Some(current);
         }
+        if let (true, Some(entry)) = (first, report.entry_id.as_deref()) {
+            let Some(ordinal) = self.latest_header.map_or(0, |p| p.ordinal).checked_add(1) else {
+                self.invalidate(Invalidation::Capacity);
+                return Ok(Outcome::ResyncRequired(Invalidation::Capacity));
+            };
+            self.latest_header = Some(Position {
+                ordinal,
+                entry: entry
+                    .try_into()
+                    .map_err(|_| ProtocolError::InvalidMms("invalid buffered report EntryID"))?,
+            });
+        }
         if !report.options.segmentation {
             if self
                 .pending
@@ -304,6 +364,7 @@ impl Assembler {
                 self.invalidate(Invalidation::SequenceCollision);
                 return Ok(Outcome::ResyncRequired(Invalidation::SequenceCollision));
             }
+            self.completed = self.latest_header;
             return Ok(Outcome::Single(report));
         }
         let sub_sequence = report.sub_sequence_number.ok_or(ProtocolError::InvalidMms(
@@ -368,6 +429,7 @@ impl Assembler {
                 return Ok(Outcome::Pending);
             }
             let complete = self.pending.swap_remove(position);
+            self.completed = complete.position;
             return Ok(Outcome::Segments(CompletedSegments {
                 frames: complete.frames,
                 retained_bytes: &mut self.retained_bytes,
@@ -407,18 +469,6 @@ impl Assembler {
             self.invalidate(Invalidation::Capacity);
             return Ok(Outcome::ResyncRequired(Invalidation::Capacity));
         }
-        let entry_id = match &report.entry_id {
-            Some(value) => {
-                let mut copied = Vec::new();
-                if copied.try_reserve_exact(value.len()).is_err() {
-                    self.invalidate(Invalidation::Capacity);
-                    return Ok(Outcome::ResyncRequired(Invalidation::Capacity));
-                }
-                copied.extend_from_slice(value);
-                Some(copied)
-            }
-            None => None,
-        };
         let Ok((frame, frame_charge)) = Self::tight_frame(raw) else {
             self.invalidate(Invalidation::Capacity);
             return Ok(Outcome::ResyncRequired(Invalidation::Capacity));
@@ -427,7 +477,6 @@ impl Assembler {
             .capacity()
             .checked_mul(size_of::<Bytes>())
             .and_then(|bytes| bytes.checked_add(seen.capacity()))
-            .and_then(|bytes| bytes.checked_add(entry_id.as_ref().map_or(0, Vec::capacity)))
             .and_then(|bytes| bytes.checked_add(frame_charge));
         let Some(charged) = charged.filter(|charged| self.charge(*charged)) else {
             self.invalidate(Invalidation::Capacity);
@@ -436,6 +485,7 @@ impl Assembler {
         frames.push(frame);
         self.retained_bytes += charged;
         if !more {
+            self.completed = self.latest_header;
             return Ok(Outcome::Segments(CompletedSegments {
                 frames,
                 retained_bytes: &mut self.retained_bytes,
@@ -451,7 +501,7 @@ impl Assembler {
             next_sub_sequence: 1,
             options: report.options,
             time_of_entry: report.time_of_entry,
-            entry_id,
+            position: self.latest_header,
             seen,
             frames,
             deadline_ms,

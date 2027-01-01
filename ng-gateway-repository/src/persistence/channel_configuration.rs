@@ -3,8 +3,9 @@
 use super::configuration_state::ConfigurationState;
 use crate::persistence::channel::Entity as ChannelEntity;
 use ng_gateway_domain::domain::configuration::{
-    ConfigurationRevision, ConfigurationState as DomainState, ConfigurationView,
+    ConfigurationState as DomainState, ConfigurationView,
 };
+use ng_gateway_models::identity::ConfigurationRevision;
 use sea_orm::entity::prelude::{
     ActiveModelBehavior, DateTimeUtc, DbErr, DeriveEntityModel, DerivePrimaryKey, DeriveRelation,
     EntityTrait, EnumIter, PrimaryKeyTrait, Related, RelationDef, RelationTrait,

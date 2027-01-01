@@ -18,6 +18,8 @@ use super::{
     producer::{build_producer_config, ProducerOwner},
     session::{KafkaSession, KafkaSessionArgs},
 };
+use crate::readback;
+use bytes::Bytes;
 use ng_gateway_northward_codec::{
     downlink::{DownlinkKind, DownlinkRouteTable},
     payload::{
@@ -36,7 +38,6 @@ use ng_gateway_sdk::{
     northward::{
         event_ingress::NorthwardEventSender, runtime_api::NorthwardRuntimeApi, NorthwardInitContext,
     },
-    retry::RetryPolicy,
     supervision::{
         protocol::{Connector, Session, SessionContext},
         state::{FailureKind, FailurePhase},
@@ -57,7 +58,6 @@ pub struct KafkaConnector {
     runtime: Arc<dyn NorthwardRuntimeApi>,
     events_tx: NorthwardEventSender,
     original: ByteBudget,
-    retry_policy: RetryPolicy,
     uplink: Arc<CompiledUplinkPlan>,
     downlink: Option<ConsumerPlan>,
 }
@@ -89,6 +89,7 @@ impl KafkaConnector {
         .map(|table| ConsumerPlan {
             routes: table,
             headers: routes.header_limits,
+            limits: routes.admission,
         });
         let original = native_budget(&ctx.allocation_budget)
             .map_err(|error| NorthwardError::MemoryAdmission { kind: error.kind() })?;
@@ -138,7 +139,6 @@ impl KafkaConnector {
             runtime: ctx.runtime,
             events_tx: ctx.events_tx,
             original,
-            retry_policy: ctx.retry_policy,
             uplink,
             downlink,
         })
@@ -159,7 +159,7 @@ impl Connector for KafkaConnector {
     async fn invoke_capability(
         &self,
         id: &str,
-        body: bytes::Bytes,
+        body: Bytes,
         context: Context,
     ) -> NorthwardResult<Reply> {
         if id != Sink::Kafka.id() {
@@ -169,7 +169,7 @@ impl Connector for KafkaConnector {
         }
         context.check()?;
         let request = Request::decode(&body, Sink::Kafka, self.app_id)?;
-        let observed = crate::readback::read(&self.config.connection, request, &context).await?;
+        let observed = readback::read(&self.config.connection, request, &context).await?;
         context.respond(&observed).map_err(Into::into)
     }
 
@@ -249,7 +249,6 @@ impl Connector for KafkaConnector {
             downlink: self.downlink.clone(),
             events_tx: self.events_tx.clone(),
             original: self.original.clone(),
-            retry_policy: self.retry_policy,
             app_id: self.app_id,
         }))
     }

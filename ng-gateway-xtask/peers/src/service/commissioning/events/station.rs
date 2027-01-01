@@ -1,6 +1,6 @@
 //! Drive one compiled reference station using a bounded, synchronous command
 //! channel. Its stdout remains an independent source for the outer verifier.
-use super::{relay::Relay, Protocol};
+use super::{mms, relay::Relay, Protocol};
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use std::{
     fs::{self, File},
@@ -8,6 +8,7 @@ use std::{
     net::{Ipv4Addr, TcpListener},
     path::Path,
     process::{Child, Command, Stdio},
+    str,
     time::{Duration, Instant},
 };
 use tokio::time::sleep;
@@ -90,7 +91,7 @@ impl Process {
         let mut matched = false;
         // A fast restart can put READY and a registration in the same read.
         // Consume exactly one requested boundary and keep all later evidence.
-        for line in std::str::from_utf8(&self.tail[..=end])?.split_inclusive('\n') {
+        for line in str::from_utf8(&self.tail[..=end])?.split_inclusive('\n') {
             consumed += line.len();
             if line.starts_with(prefix) {
                 matched = true;
@@ -161,7 +162,7 @@ impl Station {
         let relay = match protocol {
             Protocol::Opcua => None,
             Protocol::Iec61850 => {
-                Some(Relay::bind(reopen.unwrap_or(0), port, width / super::mms::MEMBERS).await?)
+                Some(Relay::bind(reopen.unwrap_or(0), port, width / mms::MEMBERS).await?)
             }
         };
         Ok(Self {
@@ -216,11 +217,12 @@ impl Station {
 
     /// An incoming frame alone cannot confirm the source update.
     pub fn confirm_full_report(&mut self) -> AnyhowResult<()> {
+        let relay = self.relay.as_ref().context("Missing report relay")?;
         ensure!(
-            self.relay.is_some() && self.process.contains("ISSUED a ")?,
+            self.process.contains("ISSUED a ")?,
             "Missing publisher's full update after settling"
         );
-        Ok(())
+        relay.finish_full_report()
     }
 
     pub async fn wait_for_recovery(&mut self) -> AnyhowResult<()> {
@@ -236,7 +238,11 @@ impl Station {
             let frames = link.retire().await?;
             File::create_new(format!("{}.wire", self.prefix))?.write_all(&frames.requests)?;
             if let Some(inbound) = frames.inbound {
-                File::create_new(format!("{}.first", self.prefix))?.write_all(&inbound)?;
+                File::create_new(format!("{}.first", self.prefix))?.write_all(&inbound.first)?;
+                File::create_new(format!("{}.offset", self.prefix))?
+                    .write_all(&inbound.offset.to_le_bytes())?;
+                File::create_new(format!("{}.inbound", self.prefix))?.write_all(&inbound.reads)?;
+                File::create_new(format!("{}.forward", self.prefix))?.write_all(&inbound.writes)?;
             }
             // A remote close precedes the server's local exit command.
             self.process

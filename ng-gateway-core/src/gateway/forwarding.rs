@@ -13,8 +13,13 @@ use ng_gateway_runtime::{pulse::OwnerPulse, supervision::TaskTicket};
 use std::{
     io::Result as StdResult,
     sync::{Arc, OnceLock},
+    time::Duration,
 };
-use tokio::{sync::Mutex, task as tokio_task, time::Instant};
+use tokio::{
+    sync::Mutex,
+    task as tokio_task,
+    time::{self, Instant},
+};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
@@ -25,7 +30,8 @@ enum State {
     Failed(Arc<NGError>),
 }
 
-pub(super) struct Forwarder {
+/// Own the sole dirty-state pump and its supervised, acknowledged final pass.
+pub(crate) struct Forwarder {
     stop: CancellationToken,
     pulse: Arc<OwnerPulse>,
     end: Arc<OnceLock<ForwardingWatermark>>,
@@ -33,7 +39,8 @@ pub(super) struct Forwarder {
 }
 
 impl Forwarder {
-    pub(super) fn new() -> Self {
+    /// Prepare a stopped, single-start owner.
+    pub(crate) fn new() -> Self {
         Self {
             stop: CancellationToken::new(),
             pulse: Arc::new(OwnerPulse::default()),
@@ -42,7 +49,8 @@ impl Forwarder {
         }
     }
 
-    pub(super) async fn start(
+    /// Register the resident task before accepting its final-pass obligation.
+    pub(crate) async fn start(
         &self,
         tasks: &ProcessTasks,
         north: Arc<NGNorthwardManager>,
@@ -63,13 +71,25 @@ impl Forwarder {
             StartupStage::GatewayStart,
             move || {
                 async move {
+                let mut retry = None;
+                let mut delay = Duration::from_millis(50);
                 loop {
                     let final_pass = tokio::select! {
                         biased;
                         _ = stop.cancelled() => true,
                         requested = pulse.requested() => { pulse.confirm(requested); continue; },
+                        _ = time::sleep_until(retry.unwrap_or_else(Instant::now)), if retry.is_some() => false,
                         _ = bus.notified() => false,
                     };
+                    let requested = bus.take_repair();
+                    if final_pass || retry.map_or(requested, |at| Instant::now() >= at) {
+                        let pending = south.runtime.slot_directory.load().repair_losses();
+                        if final_pass && pending {
+                            return Err(NGError::ShutdownError("unresolved southward freshness gaps".into()));
+                        }
+                        retry = pending.then(|| Instant::now() + delay);
+                        delay = if pending { (delay * 2).min(Duration::from_secs(1)) } else { Duration::from_millis(50) };
+                    }
                     let before = bus.publication_wakes();
                     if bus.take_lifecycle_dirty() || final_pass {
                         north.request_device_sync();
@@ -130,7 +150,7 @@ impl Forwarder {
 
     /// Called after field producers have been stopped. Cancellation of the waiter preserves
     /// both the real JoinHandle and the original stop signal.
-    pub(super) async fn finish(&self) -> NGResult<()> {
+    pub(crate) async fn finish(&self) -> NGResult<()> {
         let mut state = self.state.lock().await;
         if let State::Running(task) = &*state {
             task.expect_stop();
@@ -153,7 +173,8 @@ impl Forwarder {
         }
     }
 
-    pub(super) async fn watermark(&self) -> Option<ForwardingWatermark> {
+    /// Return only the sealed final publication cut.
+    pub(crate) async fn watermark(&self) -> Option<ForwardingWatermark> {
         match &*self.state.lock().await {
             State::Sealed(end) => Some(*end),
             _ => None,

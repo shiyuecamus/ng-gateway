@@ -12,8 +12,10 @@ use crate::verify::{
     broker::routing::{self, Subject},
     evidence::{bounded_records, decode},
     execution::SUBSCRIBER_BYTES,
+    gateway::queues::commissioning,
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
+use chrono::DateTime;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -76,7 +78,7 @@ impl Word<'_> {
             }
         };
         ensure!(
-            valid && chrono::DateTime::parse_from_rfc3339(self.received_time).is_ok(),
+            valid && DateTime::parse_from_rfc3339(self.received_time).is_ok(),
             "Inconsistent clock or observation role on {key}"
         );
         Ok(())
@@ -169,6 +171,7 @@ pub(super) fn reconcile(
     retired: &Retired,
     setup: &Destination,
     trial: &Value,
+    acquisition_end: u64,
 ) -> AnyhowResult<Value> {
     let client = &trial["client"];
     let apps = <[Subscription; 2]>::deserialize(&client["subscribers"])?;
@@ -236,7 +239,7 @@ pub(super) fn reconcile(
             "Repeated command input"
         );
     }
-    let drained = crate::verify::gateway::queues::commissioning::quiescent(client)?;
+    let drained = commissioning::quiescent(client, acquisition_end)?;
     let mut outputs = Vec::new();
     for (i, (stream, relay)) in streams.into_iter().zip(relays).enumerate() {
         relay.finish(stream.messages)?;

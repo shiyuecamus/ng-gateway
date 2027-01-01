@@ -9,7 +9,10 @@ use crate::{
 };
 use async_trait::async_trait;
 use bytes::Bytes;
-use ng_gateway_models::commissioning::{Coverage, Entry, EntryKind, Protocol};
+use ng_gateway_models::{
+    commissioning::{Coverage, Entry, EntryKind, Protocol},
+    generation::{ConfigEpoch, SessionEpoch},
+};
 use ng_gateway_sdk::{
     admission::ByteLease,
     error::{DriverError, DriverResult},
@@ -113,8 +116,10 @@ impl Association {
             None => None,
         };
         let generation = IngressGeneration {
-            config_epoch: target.draft_revision,
-            session_epoch: context.generation,
+            config_epoch: ConfigEpoch::from_raw(target.draft_revision)
+                .ok_or_else(|| config_error("missing commissioning generation"))?,
+            session_epoch: SessionEpoch::from_raw(context.generation)
+                .ok_or_else(|| config_error("missing commissioning generation"))?,
         };
         Ok(Arc::new(Self {
             target,
@@ -145,7 +150,7 @@ impl Association {
         let mut link = Link::new(
             stream,
             &self.config,
-            self.generation.session_epoch,
+            self.generation.session_epoch.get(),
             u64::try_from(timeout.as_millis()).map_err(error)?.max(1),
         )?;
         link.establish(&self.config, Purpose::Discovery, context.deadline, cancel)
@@ -396,7 +401,7 @@ impl Session for Association {
             .active
             .try_lock()
             .map_err(|_| DriverError::ServiceUnavailable)?;
-        if context.generation != self.generation.session_epoch {
+        if context.generation != self.generation.session_epoch.get() {
             return Err(DriverError::ServiceUnavailable);
         }
         if matches!(command, Command::Stop | Command::Close) {

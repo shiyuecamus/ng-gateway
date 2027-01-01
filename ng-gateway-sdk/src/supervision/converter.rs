@@ -9,6 +9,7 @@
 //! - MUST validate input models and return actionable errors.
 
 use crate::{
+    admission::ByteBudget,
     error::{DriverResult, NorthwardResult},
     northward::PluginConfig,
     southward::{
@@ -19,8 +20,25 @@ use crate::{
 use serde_json::Value;
 use std::sync::Arc;
 
+/// One model borrowed from the converter that produced it. The channel
+/// comes first, followed by devices and their own points and actions.
+#[derive(Clone, Copy)]
+pub enum Converted<'a> {
+    Channel(&'a dyn RuntimeChannel),
+    Device(&'a dyn RuntimeDevice),
+    Point(&'a dyn RuntimePoint),
+    Action(&'a dyn RuntimeAction),
+}
+
+/// One side-effect-free check across the converter's own validated rows.
+pub type CheckBindings = fn(&[Converted<'_>], &ByteBudget) -> DriverResult<()>;
+
 /// Convert southward models into runtime trait objects.
 pub trait SouthwardModelConverter: Send + Sync + 'static {
+    /// Drivers with shared physical fields validate the complete projection
+    /// before the host can commit. Other drivers allocate no validation table.
+    const CHECK_BINDINGS: Option<CheckBindings> = None;
+
     fn convert_runtime_channel(
         &self,
         channel: ChannelModel,

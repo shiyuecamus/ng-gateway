@@ -1,4 +1,4 @@
-use ng_gateway_models::value::data_type::DataType;
+use ng_gateway_models::{control::write::WriteValueError, value::data_type::DataType};
 use serde::{Deserialize, Serialize};
 
 /// Logical-layer value transformation rules.
@@ -35,6 +35,78 @@ pub struct Transform {
     /// Whether to negate after affine transform.
     #[serde(default)]
     pub transform_negate: bool,
+}
+
+/// Exact affine map for integer domains. The coefficients share a positive
+/// denominator; evaluation and inversion require a zero remainder.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct IntegerTransform {
+    slope: i128,
+    offset: i128,
+    denominator: i128,
+}
+
+impl TryFrom<&Transform> for IntegerTransform {
+    type Error = WriteValueError;
+
+    fn try_from(transform: &Transform) -> Result<Self, Self::Error> {
+        let scale = transform.transform_scale.unwrap_or(1.0);
+        let offset = transform.transform_offset.unwrap_or(0.0);
+        if !scale.is_finite() || scale == 0.0 || !offset.is_finite() {
+            return Err(WriteValueError::InvalidMapping(
+                "Integer mapping needs a finite, nonzero scale and finite offset",
+            ));
+        }
+        // Recover the shortest common decimal scale that round-trips each
+        // stored coefficient. Never round an input value to fit a target.
+        let mut denominator = 1i128;
+        for _ in 0..=18 {
+            let d = denominator as f64;
+            let a = (scale * d).round();
+            let b = (offset * d).round();
+            if a.abs() >= (1_u64 << 53) as f64 || b.abs() >= (1_u64 << 53) as f64 {
+                break;
+            }
+            if a / d == scale && b / d == offset {
+                let sign = if transform.transform_negate { -1 } else { 1 };
+                let mut gcd = denominator;
+                for coefficient in [a as i128, b as i128] {
+                    let mut next = coefficient.abs();
+                    while next != 0 {
+                        (gcd, next) = (next, gcd % next);
+                    }
+                }
+                return Ok(Self {
+                    slope: sign * (a as i128 / gcd),
+                    offset: sign * (b as i128 / gcd),
+                    denominator: denominator / gcd,
+                });
+            }
+            denominator *= 10;
+        }
+        Err(WriteValueError::InvalidMapping(
+            "Integer mapping exceeds the supported exact decimal coefficient range",
+        ))
+    }
+}
+
+impl IntegerTransform {
+    /// Project only exact logical integers.
+    pub(crate) fn apply(self, raw: i128) -> Option<i128> {
+        let scaled = raw.checked_mul(self.slope)?.checked_add(self.offset)?;
+        (scaled % self.denominator == 0).then(|| scaled / self.denominator)
+    }
+
+    /// Solve for a unique representable raw integer.
+    pub(crate) fn inverse(self, logical: i128) -> Option<i128> {
+        let scaled = logical
+            .checked_mul(self.denominator)?
+            .checked_sub(self.offset)?;
+        if scaled.checked_rem(self.slope)? != 0 {
+            return None;
+        }
+        scaled.checked_div(self.slope)
+    }
 }
 
 impl Transform {

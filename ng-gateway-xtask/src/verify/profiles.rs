@@ -180,6 +180,61 @@ fn depfile(unit: &Value, build: &Path) -> AnyhowResult<PathBuf> {
     files.pop_first().context("Missing dep-info")
 }
 
+/// Inspect the inputs of this rustc unit, not the workspace-wide list of
+/// paths watched by build scripts for reproducibility.
+fn check_input_ownership(
+    root: &Path,
+    event: &Value,
+    inputs: &BTreeSet<PathBuf>,
+) -> AnyhowResult<()> {
+    let manifest = Path::new(
+        event["manifest_path"]
+            .as_str()
+            .context("Missing input owner")?,
+    )
+    .strip_prefix(root)?;
+    let test = event["profile"]["test"]
+        .as_bool()
+        .context("Missing compiler test mode")?;
+    let kinds = event["target"]["kind"]
+        .as_array()
+        .context("Missing compiler target kind")?;
+    if test
+        || kinds
+            .iter()
+            .any(|kind| matches!(kind.as_str(), Some("test" | "bench" | "example")))
+        || matches!(
+            manifest.to_str(),
+            Some(
+                "ng-gateway-xtask/Cargo.toml"
+                    | "ng-gateway-xtask/peers/Cargo.toml"
+                    | "tests/support/Cargo.toml"
+            )
+        )
+    {
+        return Ok(());
+    }
+    let package = manifest.parent().context("Missing package directory")?;
+    for input in inputs {
+        let Ok(relative) = input.strip_prefix(root) else {
+            continue;
+        };
+        // Some tools are themselves workspace crates under deploy/.../scripts.
+        // Their own src is an ordinary input, independent of the parent name.
+        let local = relative.strip_prefix(package).unwrap_or(relative);
+        ensure!(
+            !relative.starts_with("ng-gateway-xtask")
+                && !local
+                    .components()
+                    .any(|part| part.as_os_str() == "tests" || part.as_os_str() == "scripts"),
+            "Product {} depends on verification input {}",
+            manifest.display(),
+            relative.display(),
+        );
+    }
+    Ok(())
+}
+
 /// Read the primary dependency rule. A later phony target does not prove an input.
 pub(crate) fn rust_inputs(
     root: &Path,
@@ -204,11 +259,12 @@ pub(crate) fn rust_inputs(
         "Compiler depfile binds another unit {}",
         path.display()
     );
-    let sources = words(line)?
+    let mut sources = words(line)?
         .into_iter()
-        .filter(|s| s.ends_with(".rs"))
         .map(|s| root.join(s).canonicalize())
         .collect::<Result<BTreeSet<_>, _>>()?;
+    check_input_ownership(root, event, &sources)?;
+    sources.retain(|file| file.extension().is_some_and(|ext| ext == "rs"));
     ensure!(
         sources.contains(source),
         "Missing root {} in {}",
@@ -547,8 +603,70 @@ pub(crate) fn inspect(root: &Path, directory: &Path, record: bool) -> AnyhowResu
 
 #[cfg(test)]
 mod tests {
-    use super::words;
+    use super::{rust_inputs, words};
     use anyhow::Result as AnyhowResult;
+    use serde_json::json;
+    use std::fs;
+
+    #[test]
+    fn product_inputs_cannot_cross_into_verification_trees() -> AnyhowResult<()> {
+        let scratch = tempfile::tempdir()?;
+        let root = scratch.path().canonicalize()?;
+        let build = root.join("target");
+        fs::create_dir(&build)?;
+        let library = build.join("libprotocol-abc.rmeta");
+        let depfile = build.join("protocol-abc.d");
+        fs::write(&library, [])?;
+        let mut event = json!({
+            "filenames":[library],
+            "manifest_path":root.join("protocol/Cargo.toml"),
+            "profile":{"test":false},
+            "target":{"kind":["lib"],"src_path":root.join("protocol/src/lib.rs")}
+        });
+        for path in [
+            "protocol/src",
+            "protocol/tests/unit",
+            "ng-gateway-xtask/src",
+            "scripts",
+        ] {
+            fs::create_dir_all(root.join(path))?;
+        }
+        fs::write(root.join("protocol/src/lib.rs"), "pub mod baseline;")?;
+        let record = |input: &str| -> AnyhowResult<()> {
+            fs::write(root.join(input), "")?;
+            fs::write(
+                &depfile,
+                format!("{}: protocol/src/lib.rs {input}\n", depfile.display()),
+            )?;
+            Ok(())
+        };
+        record("protocol/src/baseline.rs")?;
+        assert_eq!(rust_inputs(&root, &build, &event)?.1.len(), 2);
+        for input in [
+            "protocol/src/../tests/unit/baseline.rs",
+            "protocol/tests/unit/original.bin",
+            "protocol/src/../../ng-gateway-xtask/src/check.rs",
+            "scripts/gateway.sh",
+        ] {
+            record(input)?;
+            let error = rust_inputs(&root, &build, &event)
+                .expect_err("verification input accepted as product source");
+            assert!(
+                error.to_string().contains("verification input"),
+                "{input}: {error:#}"
+            );
+        }
+        // An actual Cargo test unit retains its normal access to the same source.
+        record("protocol/tests/unit/baseline.rs")?;
+        event["profile"]["test"] = json!(true);
+        assert_eq!(rust_inputs(&root, &build, &event)?.1.len(), 2);
+        event["profile"]["test"] = json!(false);
+        event["target"]["kind"] = json!(["test"]);
+        event["target"]["src_path"] = json!(root.join("protocol/tests/unit/baseline.rs"));
+        assert_eq!(rust_inputs(&root, &build, &event)?.1.len(), 2);
+        Ok(())
+    }
+
     #[test]
     fn escaped_dependency_names_are_single_inputs() -> AnyhowResult<()> {
         assert_eq!(

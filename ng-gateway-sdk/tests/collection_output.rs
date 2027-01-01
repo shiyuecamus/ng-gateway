@@ -2,7 +2,7 @@ use bytes::{Bytes, BytesMut};
 use chrono::Utc;
 use ng_gateway_models::{
     collection::{CollectionPlanCacheKey, SessionCapabilities},
-    generation::{ActivationGeneration, SessionGeneration},
+    generation::{ActivationGeneration, ConfigEpoch, SessionEpoch, SessionGeneration},
     key::{PointKey, SnapshotScope},
     sample::PointSample,
     value::{binary::BinaryValue, NGValue},
@@ -62,8 +62,8 @@ fn context(budget: ByteBudget) -> Result<CollectionContext, DriverError> {
     CollectionContext::new(
         CollectionIdentity {
             generation: IngressGeneration {
-                config_epoch: 1,
-                session_epoch: 2,
+                config_epoch: ConfigEpoch::initial(),
+                session_epoch: SessionEpoch::from_raw(2).expect("nonzero test epoch"),
             },
             attempt: 3,
         },
@@ -884,5 +884,88 @@ fn passive_coverage() -> Result<(), Box<dyn Error>> {
     ));
     drop((result, plan, stale));
     assert_eq!(budget.used_bytes(), original);
+    Ok(())
+}
+
+#[test]
+fn sparse_envelopes_reuse_the_admitted_layout_until_last_outcome() -> Result<(), Box<dyn Error>> {
+    let root = ByteBudget::control_bytes()?;
+    let budget = ByteBudget::try_new(root + 64 * 1024)?;
+    let base = context(budget.clone())?;
+    let spec = |device_id, point_id, slot, point_key| CollectionPointSpec {
+        device_id,
+        point_id,
+        key: PointKey::new(slot, NonZeroU32::MIN),
+        scope: SnapshotScope::Telemetry,
+        point_key,
+        kind: DataPointType::Telemetry,
+    };
+    let configured = [
+        spec(20, i32::MAX, 2, "last"),
+        spec(10, 81, 0, "mid"),
+        spec(20, 7, 1, "first"),
+    ];
+    let baseline = budget.used_bytes();
+    let plan = CollectionPlan::new(configured.iter().copied(), budget.clone())?;
+    let charge = plan.retained_bytes();
+    assert_eq!(budget.used_bytes() - baseline, charge);
+    let short = ByteBudget::try_new(root + charge - 1)?;
+    assert!(matches!(
+        CollectionPlan::new(configured.iter().copied(), short.clone()),
+        Err(DriverError::ResourceExhausted { .. })
+    ));
+    assert_eq!(short.used_bytes(), root);
+    let ctx = CollectionContext::new(
+        base.identity(),
+        Arc::clone(&plan),
+        base.deadline(),
+        CancellationToken::new(),
+    )?;
+    drop(base);
+    let expected = Arc::downgrade(&plan);
+    drop(plan);
+    let mut outcomes = Vec::new();
+    for tick in [1, 2] {
+        let mut output = CollectionOutput::new(&ctx, [(20, "B"), (10, "A")].into_iter(), 0)?;
+        output.project(7, 0, |_| Ok(None))?;
+        for id in [i32::MAX, 81, 7] {
+            output.project(id, 0, |p| {
+                Ok(Some(PointSample::observed(
+                    id,
+                    Arc::clone(&p.point_key),
+                    NGValue::Int32(tick),
+                    Utc::now(),
+                )))
+            })?;
+        }
+        let called = AtomicBool::new(false);
+        assert!(matches!(
+            output.project(7, 0, |_| {
+                called.store(true, Ordering::Relaxed);
+                Ok(None)
+            }),
+            Err(DriverError::ValidationError(_))
+        ));
+        assert!(!called.load(Ordering::Relaxed));
+        let result = output.finish(Utc::now())?;
+        assert!(result.fully_observed());
+        let [NorthwardData::Telemetry(a), NorthwardData::Telemetry(b)] = result.data() else {
+            return Err("missing sparse envelope".into());
+        };
+        assert_eq!((a.device_id, a.values[0].point_id), (10, 81));
+        assert_eq!(
+            (b.device_id, b.values[0].point_id, b.values[1].point_id),
+            (20, i32::MAX, 7)
+        );
+        assert_eq!(b.values[0].value, Some(NGValue::Int32(tick)));
+        outcomes.push(result);
+    }
+    drop(ctx);
+    drop(outcomes.pop());
+    assert!(expected.upgrade().is_some());
+    assert!(budget.used_bytes() >= root + charge);
+    drop(outcomes);
+    assert!(expected.upgrade().is_none());
+    assert_eq!(budget.used_bytes(), root);
     Ok(())
 }

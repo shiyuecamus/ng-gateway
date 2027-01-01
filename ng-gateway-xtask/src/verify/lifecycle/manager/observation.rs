@@ -1,8 +1,9 @@
 //! Interpret a service peer's sealed stdout against the independently selected systemd scenario.
-use super::{Scenario, HOST, UNIT, XML};
+use super::{Scenario, HOST, UNIT};
 use crate::verify::{
     evidence::Fingerprint,
     lifecycle::{Retirement, RunId, Slot},
+    schema_probe::{Assessment, LINUX_PAIR},
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{
@@ -202,7 +203,26 @@ impl Footprint<'_> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ServiceWorker {
+    pid: u64,
+    host_sha256: String,
+    results: [Assessment; 2],
+}
+
+impl ServiceWorker {
+    fn verify(&self, pid: u64, host: &str) -> AnyhowResult<()> {
+        ensure!(
+            self.pid == pid && self.host_sha256 == host,
+            "Unrelated service worker"
+        );
+        LINUX_PAIR.verify(&self.results[0], &self.results[1])
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Pulse<'a> {
+    iec_workers: [ServiceWorker; 2],
     #[serde(borrow)]
     first: Status<'a>,
     subsequent_pulse: Status<'a>,
@@ -249,8 +269,6 @@ struct Record<'a> {
     retired: [&'a str; 2],
     #[serde(borrow)]
     host_sha256: Fingerprint<'a>,
-    #[serde(borrow)]
-    validator_sha256: Fingerprint<'a>,
     #[serde(borrow)]
     runner_sha256: Fingerprint<'a>,
     #[serde(borrow)]
@@ -303,7 +321,15 @@ fn timeout(
 }
 
 impl Pulse<'_> {
-    fn verify(self, scenario: Scenario, name: &str, original: Slot) -> AnyhowResult<RunId> {
+    fn verify(
+        self,
+        scenario: Scenario,
+        name: &str,
+        original: Slot,
+        host: &str,
+    ) -> AnyhowResult<RunId> {
+        self.iec_workers[0].verify(self.first.pid, host)?;
+        self.iec_workers[1].verify(self.restarted.pid, host)?;
         self.first.running(name, Restart::OnFailure, 0)?;
         self.subsequent_pulse.running(name, Restart::OnFailure, 0)?;
         self.restarted.running(name, Restart::OnFailure, 1)?;
@@ -375,7 +401,6 @@ impl<'a> Observation<'a> {
         );
         for (name, claim) in [
             (HOST, record.host_sha256),
-            (XML, record.validator_sha256),
             (UNIT, record.unit_sha256),
             ("runner", record.runner_sha256),
         ] {
@@ -411,7 +436,6 @@ impl<'a> Observation<'a> {
                         | "uid"
                         | "retired"
                         | "host_sha256"
-                        | "validator_sha256"
                         | "runner_sha256"
                         | "unit_sha256"
                         | "database_device"
@@ -425,7 +449,10 @@ impl<'a> Observation<'a> {
         let (resumed, deadline) = match scenario {
             Scenario::Lifecycle | Scenario::Watchdog => {
                 let pulse = Pulse::deserialize(phase)?;
-                (Some(pulse.verify(scenario, name, original)?), None)
+                (
+                    Some(pulse.verify(scenario, name, original, record.host_sha256.into())?),
+                    None,
+                )
             }
             Scenario::StartupDeadline => {
                 let start = Startup::deserialize(phase)?;

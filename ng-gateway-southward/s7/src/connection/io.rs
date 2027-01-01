@@ -1,6 +1,7 @@
 //! The single S7 transport owner drives scoped reader/writer futures and native state.
 use super::{
     handshake,
+    window::Window,
     write_guard::{Guarded, WriteBudget},
     Connection, ConnectionConfig, ConnectionLifecycle, InflightEntry, ReceivedResponse,
     SessionRequest, Transport,
@@ -34,7 +35,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::{mpsc, watch, Semaphore},
+    sync::{mpsc, watch},
     time,
 };
 use tokio_util::{codec::Framed, sync::CancellationToken};
@@ -54,8 +55,8 @@ pub(super) async fn run_connection_with_stream(
         result = run_transport(&session, stream, &config, &cancel) => result,
     };
     session.request_tx.store(None);
-    if let Some(semaphore) = session.request_semaphore.swap(None) {
-        semaphore.close();
+    if let Some(window) = session.window.swap(None) {
+        window.close();
     }
     session.planner_config.store(None);
     session.negotiated_setup.store(None);
@@ -120,7 +121,7 @@ async fn run_transport(
         cancel.clone(),
     )
     .await?;
-    let maximum_inflight = usize::from(negotiated.amq_caller).min(config.max_concurrent_requests);
+    let maximum_inflight = usize::from(session.window_size(negotiated));
     let transactions = Transactions::new(maximum_inflight, usize::from(negotiated.pdu_len))?;
     let assembly = Assembly::new(
         usize::from(negotiated.pdu_len),
@@ -134,9 +135,10 @@ async fn run_transport(
         .planner_config
         .store(Some(Arc::new(config.planner(negotiated.pdu_len))));
     session.negotiated_setup.store(Some(Arc::new(negotiated)));
-    session
-        .request_semaphore
-        .store(Some(Arc::new(Semaphore::new(maximum_inflight))));
+    session.window.store(Some(Window::new(
+        maximum_inflight,
+        config.send_queue_capacity,
+    )));
     session.request_tx.store(Some(Arc::new(request_tx)));
     let (writer, reader) = framed.split();
     let work_cancel = cancel.child_token();

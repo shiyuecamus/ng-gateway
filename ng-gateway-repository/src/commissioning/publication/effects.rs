@@ -7,10 +7,10 @@ use super::{
     projection::Delta,
 };
 use crate::{
-    configuration_change::ChannelTopology, persistence::app_sub::Ids,
+    configuration_change::ChannelTopology,
+    persistence::{self, access::Dependencies, app_sub::Ids},
     writer::fingerprint::Transcript,
 };
-use futures_util::TryStreamExt;
 use ng_gateway_domain::{
     domain::commissioning::{
         invalid,
@@ -20,7 +20,7 @@ use ng_gateway_domain::{
 };
 use ng_gateway_models::commissioning::{EntryKind, ReviewReason};
 use ng_gateway_runtime::admission::ByteLease;
-use sea_orm::{DatabaseTransaction, StreamTrait};
+use sea_orm::DatabaseTransaction;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -77,128 +77,128 @@ impl Effects {
         mut storage: Option<&mut ByteLease>,
     ) -> NGResult<Self> {
         let mut effects = Self::default();
-        let mut rows=tx.stream_raw(statement(
-            "SELECT a.id,a.name,a.desired_revision,a.applied_revision,a.status,p.plugin_type,p.checksum,
+        let mut after = (0i32, 0i32);
+        let mut maximum = 128i64;
+        loop {
+            let rows=persistence::read_page(tx,&mut maximum,|limit|statement(
+                "SELECT a.id,a.name,a.desired_revision,a.applied_revision,a.status,p.plugin_type,p.checksum,
                 s.id AS subscription,s.priority,s.all_devices,s.device_ids
-             FROM app_sub s JOIN app a ON a.id=s.app_id JOIN plugin p ON p.id=a.plugin_id
-             WHERE s.all_devices=1 OR EXISTS(
-                SELECT 1 FROM json_each(s.device_ids) x JOIN device d ON d.id=x.value WHERE d.channel_id=?)
-             ORDER BY a.id,s.id",[channel_id.into()])).await.map_err(StorageError::database)?;
-        while let Some(item) = rows.try_next().await.map_err(StorageError::database)? {
-            let row = Record(item);
-            let id = row.field::<i32>("id")?;
-            let all = row.field::<bool>("all_devices")?;
-            let members = row.field::<Option<String>>("device_ids")?;
-            let app = Recipient {
-                id,
-                name: row.field("name")?,
-                plugin: row.field("plugin_type")?,
-                revision: row.field("desired_revision")?,
-                applied: row.field("applied_revision")?,
-                enabled: row.field::<i16>("status")? == 0,
-                all_devices: all,
-            };
-            evidence.row(
-                4,
-                &(
-                    &app,
-                    row.field::<String>("checksum")?,
-                    row.field::<i32>("subscription")?,
-                    row.field::<i16>("priority")?,
-                    &members,
-                ),
-            )?;
-            if let Some(credit) = storage.as_deref_mut() {
-                retain(credit, 512 + app.name.len() * 2 + app.plugin.len() * 2)?;
-                if let Some(data) = members {
-                    retain(credit, 64 + data.len().saturating_mul(24))?;
-                    let ids: Ids = serde_json::from_str(&data)?;
-                    effects
-                        .membership
-                        .extend(ids.0.into_iter().map(|device| (id, device)));
+                FROM app_sub s JOIN app a ON a.id=s.app_id JOIN plugin p ON p.id=a.plugin_id
+                WHERE (a.id,s.id)>(?2,?3) AND (s.all_devices=1 OR EXISTS(
+                    SELECT 1 FROM json_each(s.device_ids) x JOIN device d ON d.id=x.value WHERE d.channel_id=?1))
+                ORDER BY a.id,s.id LIMIT ?4",[channel_id.into(),after.0.into(),after.1.into(),limit.into()]
+            )).await.map_err(StorageError::database)?;
+            let complete = rows.len() < maximum as usize;
+            for item in rows {
+                let row = Record(item);
+                let id = row.field::<i32>("id")?;
+                after = (id, row.field::<i32>("subscription")?);
+                let all = row.field::<bool>("all_devices")?;
+                let members = row.field::<Option<String>>("device_ids")?;
+                let app = Recipient {
+                    id,
+                    name: row.field("name")?,
+                    plugin: row.field("plugin_type")?,
+                    revision: row.field("desired_revision")?,
+                    applied: row.field("applied_revision")?,
+                    enabled: row.field::<i16>("status")? == 0,
+                    all_devices: all,
+                };
+                evidence.row(
+                    4,
+                    &(
+                        &app,
+                        row.field::<String>("checksum")?,
+                        after.1,
+                        row.field::<i16>("priority")?,
+                        &members,
+                    ),
+                )?;
+                if let Some(credit) = storage.as_deref_mut() {
+                    retain(credit, 512 + app.name.len() * 2 + app.plugin.len() * 2)?;
+                    if let Some(data) = members {
+                        retain(credit, 64 + data.len().saturating_mul(24))?;
+                        let ids: Ids = serde_json::from_str(&data)?;
+                        effects
+                            .membership
+                            .extend(ids.0.into_iter().map(|device| (id, device)));
+                    }
+                }
+                effects
+                    .recipients
+                    .entry(id)
+                    .and_modify(|v| v.all_devices |= all)
+                    .or_insert(app);
+                if effects.recipients.len() > 1024 {
+                    return Err(EngineeringError::Capacity("affected application count").into());
                 }
             }
-            effects
-                .recipients
-                .entry(id)
-                .and_modify(|v| v.all_devices |= all)
-                .or_insert(app);
-            if effects.recipients.len() > 1024 {
-                return Err(EngineeringError::Capacity("affected application count").into());
+            if complete {
+                break;
             }
         }
-        drop(rows);
         let Some(channel) = channel_id else {
             return Ok(effects);
         };
-        let mut rows=tx.stream_raw(statement(
-            "SELECT g.device_id,g.target_kind,g.target_id,g.application_id,g.app_revision,g.revision,g.binding_digest
-             FROM device d CROSS JOIN control_exposure g ON g.device_id=d.id
-             WHERE d.channel_id=? ORDER BY d.id,g.target_kind,g.target_id,g.application_id",[channel.into()]))
-            .await.map_err(StorageError::database)?;
-        while let Some(item) = rows.try_next().await.map_err(StorageError::database)? {
-            let row = Record(item);
-            let grant = Control {
-                device: row.field("device_id")?,
-                role: row.tag("target_kind")?,
-                target: row.field("target_id")?,
-                app: row.field("application_id")?,
-                app_revision: row.field("app_revision")?,
-            };
-            evidence.row(
-                10,
-                &(
-                    grant.device,
-                    grant.role,
-                    grant.target,
-                    grant.app,
-                    grant.app_revision,
-                    row.field::<i64>("revision")?,
-                    row.digest("binding_digest")?,
-                ),
-            )?;
-            if let Some(credit) = storage.as_deref_mut() {
-                retain(credit, 4 * size_of::<Control>())?;
-                effects.controls.push(grant);
-            }
-        }
-        drop(rows);
-        let mut rows = tx
-            .stream_raw(statement(
-                "SELECT f.device_id,f.target_kind,f.target_id,f.point_id,f.condition,f.stale
-             FROM device d CROSS JOIN feedback_definition f ON f.device_id=d.id
-             WHERE d.channel_id=? ORDER BY d.id,f.target_kind,f.target_id,f.point_id",
-                [channel.into()],
-            ))
-            .await
-            .map_err(StorageError::database)?;
-        while let Some(item) = rows.try_next().await.map_err(StorageError::database)? {
-            let row = Record(item);
-            let reference = Feedback {
-                device: row.field("device_id")?,
-                role: row.tag("target_kind")?,
-                target: row.field("target_id")?,
-                observes: row.field("point_id")?,
-            };
-            let stale = row.field::<bool>("stale")?;
-            evidence.row(
-                11,
-                &(
-                    reference.device,
-                    reference.role,
-                    reference.target,
-                    reference.observes,
-                    row.field::<String>("condition")?,
-                    stale,
-                ),
-            )?;
-            if let Some(credit) = storage.as_deref_mut() {
-                if !stale {
-                    retain(credit, 4 * size_of::<Feedback>())?;
-                    effects.feedback.push(reference);
+        Dependencies::Exposure
+            .visit(tx, channel, |item| {
+                let row = Record(item);
+                let grant = Control {
+                    device: row.field("device_id")?,
+                    role: row.tag("target_kind")?,
+                    target: row.field("target_id")?,
+                    app: row.field("application_id")?,
+                    app_revision: row.field("app_revision")?,
+                };
+                evidence.row(
+                    10,
+                    &(
+                        grant.device,
+                        grant.role,
+                        grant.target,
+                        grant.app,
+                        grant.app_revision,
+                        row.field::<i64>("revision")?,
+                        row.digest("binding_digest")?,
+                    ),
+                )?;
+                if let Some(credit) = storage.as_deref_mut() {
+                    retain(credit, 4 * size_of::<Control>())?;
+                    effects.controls.push(grant);
                 }
-            }
-        }
+                Ok(())
+            })
+            .await?;
+        Dependencies::Feedback
+            .visit(tx, channel, |item| {
+                let row = Record(item);
+                let reference = Feedback {
+                    device: row.field("device_id")?,
+                    role: row.tag("target_kind")?,
+                    target: row.field("target_id")?,
+                    observes: row.field("point_id")?,
+                };
+                let stale = row.field::<bool>("stale")?;
+                evidence.row(
+                    11,
+                    &(
+                        reference.device,
+                        reference.role,
+                        reference.target,
+                        reference.observes,
+                        row.field::<String>("condition")?,
+                        stale,
+                    ),
+                )?;
+                if let Some(credit) = storage.as_deref_mut() {
+                    if !stale {
+                        retain(credit, 4 * size_of::<Feedback>())?;
+                        effects.feedback.push(reference);
+                    }
+                }
+                Ok(())
+            })
+            .await?;
         Ok(effects)
     }
 
@@ -213,8 +213,9 @@ impl Effects {
     ) -> NGResult<()> {
         let restoring = impact.restored_from.is_some() && impact.changed();
         let connection = restoring || catalogue.connection_replaced(topology);
-        if !delta.removed_devices.is_empty() {
+        if !delta.members.removed_devices.is_empty() {
             let retiring = delta
+                .members
                 .removed_devices
                 .iter()
                 .copied()
@@ -229,8 +230,14 @@ impl Effects {
                 ));
             }
         }
-        let removed = delta.removed.iter().copied().collect::<HashSet<_>>();
+        let removed = delta
+            .members
+            .removed
+            .iter()
+            .copied()
+            .collect::<HashSet<_>>();
         let retired_actions = delta
+            .members
             .removed_actions
             .iter()
             .copied()

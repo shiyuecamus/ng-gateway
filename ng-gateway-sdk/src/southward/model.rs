@@ -16,7 +16,10 @@ use crate::{
     revocation::Authority,
     southward::{preparation::Prepared, transport::ethernet::EthernetCaptureRegistry},
 };
-use ng_gateway_models::{control::method::ActionTarget, value::data_type::DataType};
+use ng_gateway_models::{
+    control::method::ActionTarget,
+    value::{data_type::DataType, range::NumericBound},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::HashMap, sync::Arc, time::Duration};
@@ -75,9 +78,9 @@ pub struct PointModel {
     /// Unit
     pub unit: Option<String>,
     /// Min Value
-    pub min_value: Option<f64>,
+    pub min_value: Option<NumericBound>,
     /// Max Value
-    pub max_value: Option<f64>,
+    pub max_value: Option<NumericBound>,
     /// Logical-layer transformation rules for this point.
     ///
     /// This is always present. The identity transform means:
@@ -119,9 +122,9 @@ pub struct Parameter {
     /// Default value
     pub default_value: Option<Value>,
     /// Max value
-    pub max_value: Option<f64>,
+    pub max_value: Option<NumericBound>,
     /// Min value
-    pub min_value: Option<f64>,
+    pub min_value: Option<NumericBound>,
     /// Logical-layer transformation rules for this parameter.
     ///
     /// This is always present; see `PointModel::transform` for identity semantics.

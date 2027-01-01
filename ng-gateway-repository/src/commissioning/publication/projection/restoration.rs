@@ -4,11 +4,11 @@
 use super::{catalog::Addressed, domain, station, Origin, Projection, Status, StoredAccess};
 use crate::{
     commissioning::{
-        conflict,
+        self, conflict,
         source::{self, Batch, Opening},
     },
     configuration_change::ChannelTopology,
-    persistence::{action, point},
+    persistence::{action::Model as ActionModel, point::Model as PointModel},
 };
 use ng_gateway_domain::{
     domain::commissioning::{
@@ -24,7 +24,7 @@ use ng_gateway_runtime::admission::ByteLease;
 use ng_gateway_sdk::ffi::wire;
 use sea_orm::DatabaseTransaction;
 use serde_json::json;
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, mem, sync::Arc};
 use uuid::Uuid;
 
 /// A version-derived source is sealed with the new topology, only after confirmation.
@@ -81,7 +81,7 @@ impl Pages {
         if !credit.grow((self.bytes + 1).next_power_of_two() + 4 * size_of::<Batch>()) {
             return Err(EngineeringError::Capacity("historical source page").into());
         }
-        let batch = Batch::prepare(self.id, self.after, std::mem::take(&mut self.current))?;
+        let batch = Batch::prepare(self.id, self.after, mem::take(&mut self.current))?;
         self.batches.push(batch);
         self.after += count;
         self.bytes = 1;
@@ -89,7 +89,7 @@ impl Pages {
     }
 }
 
-fn point_entry(native_id: String, parent: &str, point: &point::Model) -> Entry {
+fn point_entry(native_id: String, parent: &str, point: &PointModel) -> Entry {
     Entry {
         native_id,
         parent: parent.to_owned(),
@@ -106,7 +106,7 @@ fn point_entry(native_id: String, parent: &str, point: &point::Model) -> Entry {
     }
 }
 
-fn action_entry(native_id: String, parent: &str, action: &action::Model) -> NGResult<Entry> {
+fn action_entry(native_id: String, parent: &str, action: &ActionModel) -> NGResult<Entry> {
     let configuration = match &action.target.0 {
         ActionTarget::OpcuaMethod(_) => serde_json::to_value(&action.target)?,
         ActionTarget::Parameters => json!({"target":action.target,"inputs":action.inputs}),
@@ -187,11 +187,14 @@ impl Projection {
             self.catalog.restored_device(old, Some(device))?;
             match old {
                 None => {
-                    self.delta.devices.push(device.clone());
+                    self.delta.members.devices.push(device.clone());
                     self.impact.new_devices += 1;
                 }
                 Some(prior) if prior != device => {
-                    self.delta.edited_devices.push(device.clone());
+                    self.delta
+                        .members
+                        .edited_devices
+                        .push(device.clone().edit(prior));
                     self.impact.edited_devices += 1;
                 }
                 Some(_) => {}
@@ -254,12 +257,12 @@ impl Projection {
                     continue;
                 }
                 self.impact.unobserved += u32::from(collect);
-                if prior.is_none() {
-                    self.delta.added.push(point.clone());
-                    self.impact.new_points += 1;
-                } else {
-                    self.delta.edited.push(point.clone());
+                if let Some(prior) = prior {
+                    self.delta.members.edited.push(point.clone().edit(prior));
                     self.impact.changed += 1;
+                } else {
+                    self.delta.members.added.push(point.clone());
+                    self.impact.new_points += 1;
                 }
             }
             for action in actions {
@@ -293,11 +296,14 @@ impl Projection {
                 });
                 match old {
                     None => {
-                        self.delta.actions.push(action.clone());
+                        self.delta.members.actions.push(action.clone());
                         self.impact.new_actions += 1;
                     }
                     Some(previous) if previous != action => {
-                        self.delta.edited_actions.push(action.clone());
+                        self.delta
+                            .members
+                            .edited_actions
+                            .push(action.clone().edit(previous));
                         self.impact.changed += 1;
                     }
                     Some(_) => self.impact.retained += 1,
@@ -308,7 +314,7 @@ impl Projection {
         for (device, points, actions) in &current.devices {
             if existing_devices.contains_key(&device.id) {
                 self.catalog.restored_device(Some(device), None)?;
-                self.delta.removed_devices.push(device.id);
+                self.delta.members.removed_devices.push(device.id);
                 self.impact.removed_devices += 1;
             }
             for point in points
@@ -328,7 +334,7 @@ impl Projection {
                         .changed_controls
                         .insert((EntryKind::Point, point.id));
                 }
-                self.delta.removed.push(point.id);
+                self.delta.members.removed.push(point.id);
                 self.impact.removed += 1;
             }
             for action in actions
@@ -346,7 +352,7 @@ impl Projection {
                 self.catalog
                     .changed_controls
                     .insert((EntryKind::Action, action.id));
-                self.delta.removed_actions.push(action.id);
+                self.delta.members.removed_actions.push(action.id);
                 self.impact.removed += 1;
             }
         }
@@ -363,7 +369,7 @@ impl Projection {
                 ..Default::default()
             },
             entries: count,
-            created_ms: crate::commissioning::now_ms(),
+            created_ms: commissioning::now_ms(),
         })?;
         let bytes = pages
             .batches
@@ -377,7 +383,7 @@ impl Projection {
             + self.impact.removed as usize
             + self.impact.removed_devices as usize
             + 2;
-        std::mem::swap(&mut self.topology, &mut target);
+        mem::swap(&mut self.topology, &mut target);
         Ok(Restoring {
             id: source.source,
             opening,

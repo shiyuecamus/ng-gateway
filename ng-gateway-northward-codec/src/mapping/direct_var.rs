@@ -80,18 +80,18 @@ impl VarBuilder<'_, '_> {
     fn check_node(&mut self, depth: usize, extra_bytes: usize) -> Result<(), MappingError> {
         self.control.check()?;
         if depth > self.limits.max_depth {
-            return Err(MappingError::Resource("mapping input depth".into()));
+            return Err(MappingError::Limit("mapping input depth"));
         }
         self.nodes = self
             .nodes
             .checked_add(1)
             .filter(|n| *n <= self.limits.max_value_nodes)
-            .ok_or_else(|| MappingError::Resource("mapping input nodes".into()))?;
+            .ok_or(MappingError::Limit("mapping input nodes"))?;
         self.bytes = self
             .bytes
             .checked_add(extra_bytes)
             .filter(|b| *b <= self.limits.max_value_bytes)
-            .ok_or_else(|| MappingError::Resource("mapping input bytes".into()))?;
+            .ok_or(MappingError::Limit("mapping input bytes"))?;
         self.context
             .work(extra_bytes.saturating_add(1))
             .map_err(native_error)?;
@@ -108,7 +108,7 @@ impl VarBuilder<'_, '_> {
             .bytes
             .checked_add(key.len())
             .filter(|b| *b <= self.limits.max_value_bytes)
-            .ok_or_else(|| MappingError::Resource("mapping input bytes".into()))?;
+            .ok_or(MappingError::Limit("mapping input bytes"))?;
         self.context.work(key.len()).map_err(native_error)?;
         map.insert(key.to_owned(), value);
         Ok(())
@@ -562,7 +562,7 @@ impl FmtWrite for BoundedText<'_, '_, '_> {
                 .bytes
                 .checked_add(part.len())
                 .filter(|n| *n <= self.at.limits.max_value_bytes)
-                .ok_or_else(|| MappingError::Resource("mapping input bytes".into()))?;
+                .ok_or(MappingError::Limit("mapping input bytes"))?;
             self.at.context.work(part.len()).map_err(native_error)?;
             self.text
                 .try_reserve(part.len())

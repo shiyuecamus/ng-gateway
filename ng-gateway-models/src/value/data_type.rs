@@ -50,7 +50,8 @@ impl TryFrom<i16> for DataType {
 }
 
 impl DataType {
-    pub fn is_numeric(&self) -> bool {
+    /// Exact signed and unsigned integer representations, excluding timestamps.
+    pub fn is_integer(self) -> bool {
         matches!(
             self,
             DataType::Int8
@@ -62,8 +63,11 @@ impl DataType {
                 | DataType::Int64
                 | DataType::Int128
                 | DataType::UInt64
-                | DataType::Float32
-                | DataType::Float64
         )
+    }
+
+    /// Whether this type participates in numeric engineering transforms.
+    pub fn is_numeric(&self) -> bool {
+        self.is_integer() || matches!(self, Self::Float32 | Self::Float64)
     }
 }

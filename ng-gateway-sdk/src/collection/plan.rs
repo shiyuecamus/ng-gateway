@@ -1,8 +1,9 @@
 //! One admitted immutable expected-point plan shared by requests and final results.
 
-use super::{invalid, CollectionPoint};
+use super::{invalid, CollectionPoint, PointCollectionResult, PointCollectionStatus};
 use crate::{
     admission::{ByteBudget, ByteLease},
+    allocation::Buffer,
     error::{DriverError, DriverResult},
     southward::{types::DataPointType, CollectItem},
 };
@@ -45,10 +46,25 @@ impl<'a> From<&'a CollectionPoint> for CollectionPointSpec<'a> {
     }
 }
 
+/// Immutable envelope layout shared by every execution of this admitted plan.
+pub(super) struct EnvelopeLayout {
+    pub(super) device_id: i32,
+    pub(super) kind: DataPointType,
+    pub(super) counts: [usize; 3],
+}
+
 /// Validated coverage whose variable metadata has one aggregate admission owner.
 pub struct CollectionPlan {
     /// Canonical point order is ascending point identity, independent of source order.
     pub(super) points: Vec<CollectionPoint>,
+    /// Verified spacing for direct lookup in dense or regularly spaced point sets.
+    stride: Option<NonZeroU32>,
+    /// Canonical envelope order, independent of protocol response order.
+    pub(super) envelopes: Vec<EnvelopeLayout>,
+    /// Envelope per canonical point. A single envelope needs no per-point index.
+    routes: Vec<u32>,
+    /// Only noncanonical envelope order needs an inverse permutation.
+    projection: Vec<u32>,
     /// Original domain, shared with output allocation rather than chosen by a driver.
     pub(super) pending_budget: ByteBudget,
     /// Last field: all point descriptors and owned keys retire before their credit.
@@ -97,6 +113,10 @@ impl CollectionPlan {
         let lease = pending_budget.reserve(bytes).ok_or_else(capacity)?;
         let mut plan = Self {
             points: Vec::new(),
+            stride: None,
+            envelopes: Vec::new(),
+            routes: Vec::new(),
+            projection: Vec::new(),
             pending_budget,
             lease,
         };
@@ -134,7 +154,47 @@ impl CollectionPlan {
                 "collection plan cardinality changed during admission",
             ));
         }
-        plan.points.sort_unstable_by_key(|point| point.point_id);
+        // Group in place before restoring canonical coverage. Avoid a second
+        // descriptor array at the exact plan admission limit.
+        let group_key =
+            |point: &CollectionPoint| (point.device_id, point.kind == DataPointType::Attribute);
+        if !plan.points.is_sorted_by_key(group_key) {
+            plan.points.sort_unstable_by_key(group_key);
+        }
+        let same_envelope = |a: &CollectionPoint, b: &CollectionPoint| group_key(a) == group_key(b);
+        let groups = plan.points.chunk_by(same_envelope).count();
+        let routes = if groups > 1 { count } else { 0 };
+        let layout_bytes = Layout::array::<EnvelopeLayout>(groups)
+            .map_err(|_| capacity())?
+            .size()
+            .checked_add(Layout::array::<u32>(routes).map_err(|_| capacity())?.size())
+            .ok_or_else(capacity)?;
+        if !plan.lease.grow(layout_bytes) {
+            return Err(capacity());
+        }
+        plan.envelopes
+            .try_reserve_exact(groups)
+            .map_err(|_| capacity())?;
+        plan.routes
+            .try_reserve_exact(routes)
+            .map_err(|_| capacity())?;
+        if plan.envelopes.capacity() != groups || plan.routes.capacity() != routes {
+            return Err(invalid("collection layout capacity changed"));
+        }
+        for group in plan.points.chunk_by(same_envelope) {
+            let mut counts = [0; 3];
+            for point in group {
+                counts[point.scope.envelope_group()] += 1;
+            }
+            plan.envelopes.push(EnvelopeLayout {
+                device_id: group[0].device_id,
+                kind: group[0].kind,
+                counts,
+            });
+        }
+        if !plan.points.is_sorted_by_key(|point| point.point_id) {
+            plan.points.sort_unstable_by_key(|point| point.point_id);
+        }
         if plan
             .points
             .windows(2)
@@ -142,8 +202,56 @@ impl CollectionPlan {
         {
             return Err(invalid("duplicate collection point"));
         }
-        if !plan.lease.shrink_to(owner + descriptors + actual_keys) {
+        if let [first, second, ..] = plan.points.as_slice() {
+            let step = second.point_id.abs_diff(first.point_id);
+            if plan
+                .points
+                .windows(2)
+                .all(|pair| pair[1].point_id.abs_diff(pair[0].point_id) == step)
+            {
+                plan.stride = NonZeroU32::new(step);
+            }
+        }
+        if groups > 1 {
+            for point in &plan.points {
+                let group = plan
+                    .envelopes
+                    .binary_search_by_key(&group_key(point), |layout| {
+                        (layout.device_id, layout.kind == DataPointType::Attribute)
+                    })
+                    .map_err(|_| invalid("expected point lost its envelope"))?;
+                plan.routes
+                    .push(u32::try_from(group).map_err(|_| capacity())?);
+            }
+        }
+        if !plan
+            .lease
+            .shrink_to(owner + descriptors + actual_keys + layout_bytes)
+        {
             return Err(invalid("collection plan exceeded its admitted metadata"));
+        }
+        let position = |point: &CollectionPoint| {
+            (
+                group_key(point),
+                point.scope.envelope_group(),
+                point.point_id,
+            )
+        };
+        if !plan.points.is_sorted_by_key(position) {
+            let bytes = Layout::array::<u32>(count).map_err(|_| capacity())?.size();
+            let end = u32::try_from(count).map_err(|_| capacity())?;
+            if !plan.lease.grow(bytes) {
+                return Err(capacity());
+            }
+            plan.projection
+                .try_reserve_exact(count)
+                .map_err(|_| capacity())?;
+            if plan.projection.capacity() != count {
+                return Err(invalid("collection projection capacity changed"));
+            }
+            plan.projection.extend(0..end);
+            plan.projection
+                .sort_unstable_by_key(|&ordinal| position(&plan.points[ordinal as usize]));
         }
         Ok(Arc::new(plan))
     }
@@ -179,8 +287,8 @@ impl CollectionPlan {
             }
             count = count.checked_add(points.len()).ok_or_else(capacity)?;
         }
-        let mut resolved = Vec::new();
-        resolved.try_reserve_exact(count).map_err(|_| capacity())?;
+        let mut resolved =
+            Buffer::try_with_capacity(&pending_budget, count).map_err(|_| capacity())?;
         for (device, points) in items {
             for point in points.iter() {
                 let declared_scope = point.snapshot_scope();
@@ -190,17 +298,48 @@ impl CollectionPlan {
                         "collection point scope differs from its activation",
                     ));
                 }
-                resolved.push(CollectionPointSpec {
-                    device_id: device.id(),
-                    point_id: point.id(),
-                    key,
-                    scope,
-                    point_key: point.key(),
-                    kind: point.r#type(),
-                });
+                resolved
+                    .try_push_with(|| CollectionPointSpec {
+                        device_id: device.id(),
+                        point_id: point.id(),
+                        key,
+                        scope,
+                        point_key: point.key(),
+                        kind: point.r#type(),
+                    })
+                    .map_err(|_| capacity())?;
             }
         }
-        Self::new(resolved.into_iter(), pending_budget)
+        Self::new(resolved.iter().copied(), pending_budget)
+    }
+
+    /// Resolve only a previously validated canonical point ordinal.
+    pub(super) fn envelope_index(&self, ordinal: usize) -> usize {
+        if self.envelopes.len() == 1 {
+            0
+        } else {
+            self.routes[ordinal] as usize
+        }
+    }
+
+    /// A multi-envelope plan already paid for this inverse permutation.
+    /// A single envelope or globally ordered projection needs no extra table.
+    pub(super) fn projection_ordinal(&self, position: usize) -> Option<usize> {
+        if self.projection.is_empty() {
+            (position < self.points.len()).then_some(position)
+        } else {
+            self.projection.get(position).map(|&index| index as usize)
+        }
+    }
+
+    /// Visit the actual envelope and scope order, omitting points for which the
+    /// driver reported no sample. Callers still verify each incoming dynamic identity.
+    pub fn projected<'a>(&'a self, coverage: &'a [PointCollectionResult]) -> ProjectedPoints<'a> {
+        ProjectedPoints {
+            plan: self,
+            coverage,
+            position: 0,
+        }
     }
 
     /// Borrow canonical coverage without copying keys or revalidating uniqueness.
@@ -208,16 +347,31 @@ impl CollectionPlan {
         &self.points
     }
 
-    /// Find the original descriptor. Contiguous installed ids need one indexed probe; sparse order remains searchable.
+    /// Resolve regular strides in constant space. A gap never aliases its predecessor.
     pub fn point_index(&self, id: i32) -> Option<usize> {
         let first = self.points.first()?.point_id;
-        let offset = usize::try_from(i64::from(id) - i64::from(first)).ok()?;
+        if id < first {
+            return None;
+        }
+        let delta = id.abs_diff(first);
+        if let Some(stride) = self.stride {
+            let ordinal = if stride.get() == 1 {
+                delta
+            } else {
+                delta / stride
+            };
+            return self
+                .points
+                .get(ordinal as usize)
+                .filter(|point| point.point_id == id)
+                .map(|_| ordinal as usize);
+        }
         if self
             .points
-            .get(offset)
+            .get(delta as usize)
             .is_some_and(|point| point.point_id == id)
         {
-            return Some(offset);
+            return Some(delta as usize);
         }
         self.points
             .binary_search_by_key(&id, |point| point.point_id)
@@ -232,6 +386,27 @@ impl CollectionPlan {
     /// Reject a plan imported from an unrelated gateway admission domain.
     pub fn is_admitted_by(&self, budget: &ByteBudget) -> bool {
         ByteBudget::is_same_domain(&self.pending_budget, budget)
+    }
+}
+
+/// Canonical coverage ordinals in producer envelope order.
+pub struct ProjectedPoints<'a> {
+    plan: &'a CollectionPlan,
+    coverage: &'a [PointCollectionResult],
+    position: usize,
+}
+
+impl Iterator for ProjectedPoints<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while let Some(ordinal) = self.plan.projection_ordinal(self.position) {
+            self.position += 1;
+            if self.coverage.get(ordinal)?.status != PointCollectionStatus::Missing {
+                return Some(ordinal);
+            }
+        }
+        None
     }
 }
 

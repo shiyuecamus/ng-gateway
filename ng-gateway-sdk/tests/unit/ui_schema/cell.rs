@@ -1,12 +1,14 @@
 //! Real XLSX decoding and canonical row validation, with no native driver or Gateway.
 
 use super::{
-    workbook::TemplateReadLimits, DriverEntityTemplate, DriverSchemas, Field, FlattenEntity, Json,
-    Node, RowValidation, TemplateMetadata, UiDataType, ValidationCode,
+    workbook::TemplateReadLimits, ControlRestriction, DriverEntityTemplate, DriverSchemas, Field,
+    FlattenEntity, Json, Node, RowValidation, RuleValue, Rules, ScaledMaximum, TemplateMetadata,
+    UiDataType, UiText, ValidationCode,
 };
 use crate::{error::DriverError, sdk::SDK_BOOT_CONTRACT};
 use calamine::{Data, Reader, Xlsx};
-use rust_xlsxwriter::Format;
+use rust_xlsxwriter::{Format, Workbook};
+use serde_json::json;
 use std::{
     collections::BTreeSet,
     error::Error,
@@ -15,6 +17,127 @@ use std::{
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+#[test]
+fn explicit_native_restrictions_reject_unsupported_rows_without_reinterpreting_empty_schemas(
+) -> TestResult {
+    let legacy = json!({"channel":[],"device":[],"point":[],"action":[]});
+    let generic: DriverSchemas = serde_json::from_value(legacy.clone())?;
+    assert_eq!(serde_json::to_value(&generic)?, legacy);
+    let read_only = DriverSchemas {
+        control_restriction: Some(ControlRestriction::ReadOnly),
+        ..Default::default()
+    };
+    let points = DriverSchemas {
+        control_restriction: Some(ControlRestriction::PointsOnly),
+        ..Default::default()
+    };
+    assert_eq!(
+        serde_json::to_value(&read_only)?["control_restriction"],
+        "read_only"
+    );
+    assert_eq!(
+        serde_json::to_value(&points)?["control_restriction"],
+        "points_only"
+    );
+    let limits = TemplateReadLimits::default();
+    for entity in [
+        FlattenEntity::Point,
+        FlattenEntity::DevicePoints,
+        FlattenEntity::Action,
+    ] {
+        let mut book = Workbook::new();
+        let sheet = book.add_worksheet();
+        let expected = if entity == FlattenEntity::Action {
+            sheet.write_row(
+                0,
+                0,
+                [
+                    "Action Name",
+                    "Command",
+                    "Param Name",
+                    "Param Key",
+                    "Param Data Type",
+                    "Required",
+                ],
+            )?;
+            sheet.write_row(1, 0, ["Write", "write", "Target", "target", "UInt16"])?;
+            sheet.write_boolean(1, 5, true)?;
+            1
+        } else {
+            let offset = if entity == FlattenEntity::DevicePoints {
+                2
+            } else {
+                0
+            };
+            if offset > 0 {
+                sheet.write_row(0, 0, ["Device Name", "Device Type"])?;
+            }
+            sheet.write_row(
+                0,
+                offset,
+                ["Name", "Key", "Type", "Data Type", "Access Mode"],
+            )?;
+            for (i, access) in ["Read", "Write", "Read/Write", "1", "2"]
+                .into_iter()
+                .enumerate()
+            {
+                let row = u32::try_from(i + 1)?;
+                if offset > 0 {
+                    sheet.write_row(row, 0, ["Meter", "fixture"])?;
+                }
+                let key = format!("value_{i}");
+                sheet.write_row(
+                    row,
+                    offset,
+                    ["Reading", &key, "Telemetry", "UInt16", access],
+                )?;
+            }
+            5
+        };
+        DriverEntityTemplate::append_meta_sheet(
+            &mut book,
+            &TemplateMetadata {
+                driver_type: "fixture".into(),
+                driver_version: None,
+                boot_contract: SDK_BOOT_CONTRACT.into(),
+                entity: entity.to_string(),
+                locale: "en-US".into(),
+            },
+        )?;
+        let raw = book.save_to_buffer()?;
+        for driver in [&generic, &points, &read_only] {
+            let parsed =
+                driver.parse_template(Cursor::new(&raw), "fixture", entity, &limits, || Ok(()));
+            if entity == FlattenEntity::Action && driver.control_restriction.is_some() {
+                assert!(
+                    matches!(parsed,Err(DriverError::CapabilityNotSupported{capability_id}) if capability_id=="action")
+                );
+                continue;
+            }
+            let data = parsed?;
+            assert_eq!(data.rows.len(), expected);
+            let report = data.template.validate_and_normalize_rows(
+                data.rows,
+                "en-US",
+                &limits,
+                || Ok(()),
+            )?;
+            if driver.control_restriction == Some(ControlRestriction::ReadOnly) {
+                assert_eq!(report.rows.len(), 1);
+                assert_eq!(report.rows[0].row_index, 2);
+                assert_eq!(
+                    report.errors.iter().map(|e| e.row).collect::<BTreeSet<_>>(),
+                    BTreeSet::from([3, 4, 5, 6])
+                );
+            } else {
+                assert_eq!(report.rows.len(), expected, "{entity} {:?}", report.errors);
+                assert!(report.errors.is_empty());
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Actual driver fields are optional; invalid nonempty input must still fail validation.
 fn schemas(data_type: UiDataType) -> DriverSchemas {
@@ -504,6 +627,59 @@ fn generated_colliding_headers_roundtrip_distinct_fields_and_old_ambiguous_heade
         assert!(
             matches!(error,DriverError::ValidationError(message) if message.contains("ambiguous import header"))
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn exported_integer_validation_uses_the_unsigned_limit_and_relative_width() -> TestResult {
+    let field = |path: &str, maximum: f64, scaled_maximum| {
+        Node::Field(Box::new(Field {
+            path: path.into(),
+            label: UiText::Simple { value: path.into() },
+            data_type: UiDataType::Integer,
+            default_value: None,
+            order: None,
+            ui: None,
+            rules: Some(Rules {
+                min: Some(RuleValue::Value(0.0)),
+                max: Some(RuleValue::Value(maximum)),
+                scaled_maximum,
+                ..Default::default()
+            }),
+            when: None,
+        }))
+    };
+    let schema = DriverSchemas {
+        action: vec![
+            field("width", 8.0, None),
+            field(
+                "digits",
+                16.0,
+                Some(ScaledMaximum {
+                    field: "width".into(),
+                    multiplier: 2,
+                }),
+            ),
+            field("on", f64::from(u32::MAX), None),
+        ],
+        ..Default::default()
+    };
+    for locale in ["en-US", "zh-CN"] {
+        let template = schema.build_template(FlattenEntity::Action, locale);
+        let width = template
+            .columns
+            .iter()
+            .position(|c| c.key == "driver_config.width")
+            .ok_or("width")?;
+        let letter = char::from(b'A' + u8::try_from(width)?);
+        let bytes = template.build_template_workbook(locale)?.save_to_buffer()?;
+        let mut zip = ZipArchive::new(Cursor::new(bytes))?;
+        let mut xml = String::new();
+        zip.by_name("xl/worksheets/sheet1.xml")?
+            .read_to_string(&mut xml)?;
+        assert!(xml.contains("<formula2>4294967295</formula2>"));
+        assert!(xml.contains(&format!("<formula2>MIN(16,${letter}2*2)</formula2>")));
     }
     Ok(())
 }

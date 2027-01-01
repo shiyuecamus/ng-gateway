@@ -4,6 +4,7 @@ use super::{NgPointSample, NG_STATUS_INVALID_BUFFER, NG_STATUS_RESOURCE_LIMIT};
 use crate::admission::ByteBudget;
 use chrono::{DateTime, Utc};
 use ng_gateway_models::{
+    generation::ConfigEpoch,
     sample::{
         time::{ProtocolTimeKind, ProtocolTimestamp, SourceTimeStatus},
         PointSample, QualityValidity, RawQuality, SampleOrigin, SourceQuality, TimeQuality,
@@ -55,7 +56,7 @@ fn native_point_sample_preserves_all_clock_and_quality_evidence() -> Result<(), 
     });
     sample.origin = SampleOrigin {
         source_id: Some(Arc::from("原源")),
-        config_epoch: Some(u64::MAX),
+        config_epoch: ConfigEpoch::from_raw(u64::MAX),
         session_epoch: None,
         source_epoch: Some(0),
     };

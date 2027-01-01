@@ -291,7 +291,7 @@ mod tests {
         commissioning::{Acquisition, EntryKind, ObservedValue},
         sample::SourceQuality,
     };
-    use ng_gateway_sdk::southward::commissioning::{self, MmsService};
+    use ng_gateway_sdk::southward::commissioning::{MmsService, Page as WirePage};
     use serde_json::json;
     use std::error::Error;
 
@@ -310,14 +310,14 @@ mod tests {
             sample: None,
             unavailable: None,
         };
-        Ok(serde_json::to_vec(&commissioning::Page {
+        Ok(serde_json::to_vec(&WirePage {
             entries: vec![entry; rows],
             coverage: Coverage {
                 complete: true,
                 ..Coverage::default()
             },
             stage: "observing".into(),
-            ..commissioning::Page::default()
+            ..WirePage::default()
         })?)
     }
 
@@ -327,14 +327,14 @@ mod tests {
         let budget = ByteBudget::try_new(1024 * 1024)?;
         let original = budget.used_bytes();
         let value = r#"{ "original" : [ 1, 2.50, "a" ] }"#;
-        let bytes = serde_json::to_vec(&commissioning::Page {
+        let bytes = serde_json::to_vec(&WirePage {
             stage: "mms_record".into(),
             coverage: Coverage {
                 complete: true,
                 ..Coverage::default()
             },
             mms: Some(RawValue::from_string(value.into())?),
-            ..commissioning::Page::default()
+            ..WirePage::default()
         })?;
         let native = Shared::try_from_slice(&budget, &bytes)?;
         let used = budget.used_bytes();
@@ -366,10 +366,67 @@ mod tests {
     }
 
     #[test]
+    fn subscription_page_preserves_revised_intervals_and_refuses_wrong_protocol(
+    ) -> Result<(), Box<dyn Error>> {
+        let budget = ByteBudget::try_new(1024 * 1024)?;
+        let baseline = budget.used_bytes();
+        for revised_sampling_ms in [0.5, 250.0] {
+            let mut response = serde_json::from_slice::<WirePage>(&packet(1)?)?;
+            let acquisition = Acquisition::OpcuaSubscription {
+                requested_sampling_ms: 75,
+                requested_publishing_ms: 250,
+                requested_queue_size: 4,
+                revised_sampling_ms,
+                revised_publishing_ms: 250.0,
+                revised_queue_size: 4,
+                discard_oldest: true,
+            };
+            response.entries[0].sample = Some(ObservedValue {
+                acquisition,
+                value_present: true,
+                value: json!(36),
+                origin: None,
+                received_ms: 1,
+                source_time: None,
+                quality: Some(SourceQuality::default()),
+            });
+            let bytes = serde_json::to_vec(&response)?;
+            let input = Shared::try_from_slice(&budget, &bytes)?;
+            let wrong = Page::receive(
+                input.clone(),
+                &Command::Next,
+                1,
+                Admission::Monitor(Protocol::Iec104),
+                &budget,
+            )?;
+            assert!(wrong.visit(|_| Ok(())).is_err());
+            let page = Page::receive(
+                input,
+                &Command::Next,
+                1,
+                Admission::Monitor(Protocol::OpcUa),
+                &budget,
+            )?;
+            let mut seen = 0;
+            assert_eq!(
+                page.visit(|row| {
+                    assert_eq!(row.entry.sample.map(|s| s.acquisition), Some(acquisition));
+                    seen += 1;
+                    Ok(())
+                })?,
+                0
+            );
+            assert_eq!(seen, 1);
+        }
+        assert_eq!(budget.used_bytes(), baseline);
+        Ok(())
+    }
+
+    #[test]
     fn metadata_cannot_masquerade_as_a_sample_or_cross_protocols() -> Result<(), Box<dyn Error>> {
         let budget = ByteBudget::try_new(1024 * 1024)?;
         let baseline = budget.used_bytes();
-        let mut packet = serde_json::from_slice::<commissioning::Page>(&packet(1)?)?;
+        let mut packet = serde_json::from_slice::<WirePage>(&packet(1)?)?;
         let unsampled = Shared::try_from_slice(&budget, &serde_json::to_vec(&packet)?)?;
         let scope = Admission::Monitor(Protocol::Iec104);
         let missing = Page::receive(unsampled, &Command::Next, 1, scope, &budget)?;

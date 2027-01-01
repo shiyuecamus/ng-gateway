@@ -1,44 +1,47 @@
 //! Compare only changes delivered by authorized production ingress. State predicates
 //! never replace the protocol outcome or assert a causal relation to a command.
 
-use crate::{
-    commissioning::verification::capture::valid,
-    southward::state::{
-        pages::{SlotState, SlotValue},
-        slots::PointStaticMeta,
-        snapshot::DefaultStateVersion,
-    },
+use crate::southward::state::{
+    pages::{SlotState, SlotValue},
+    slots::PointStaticMeta,
+    snapshot::DefaultStateVersion,
 };
 use chrono::{DateTime, Utc};
-use ng_gateway_domain::domain::control::{
-    feedback::{Baseline, Binding, Verdict, MAX_ORIGINAL},
-    ControlOperation,
-};
+use ng_gateway_domain::domain::control::feedback::{Baseline, Verdict, MAX_ORIGINAL};
 use ng_gateway_models::{
-    generation::ActivationGeneration, sample::SampleUpdateKind, value::NGValue,
+    generation::ActivationGeneration,
+    identity::OperationId,
+    key::PointKey,
+    sample::{PointSample, SampleUpdateKind},
+    value::NGValue,
 };
+use ng_gateway_repository::control_operation::feedback::Decision;
+use ng_gateway_runtime::allocation::Shared;
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     ingress::IngressGeneration,
 };
 use serde::Serialize;
-use serde_json::value::{to_raw_value, RawValue};
+use serde_json::{
+    value::{to_raw_value, RawValue},
+    Error as JsonError,
+};
 use std::{
     collections::BTreeMap,
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::sync::Notify;
-use uuid::Uuid;
 
 #[derive(Serialize)]
 struct Location {
     activation: ActivationGeneration,
-    point_key: ng_gateway_models::key::PointKey,
+    point_key: PointKey,
     version: String,
     observation: String,
     semantic: String,
-    sample: Option<ng_gateway_models::sample::PointSample>,
+    complete_read: bool,
+    sample: Option<PointSample>,
 }
 
 impl Location {
@@ -52,6 +55,7 @@ impl Location {
             point_key: meta.key,
             version: slot.map_or(0, |s| s.last_channel_version).to_string(),
             observation: slot.map_or(0, |s| s.revisions.observation).to_string(),
+            complete_read: slot.is_some_and(|s| s.complete_read),
             semantic: slot.map_or(0, |s| s.revisions.semantic).to_string(),
             sample: slot.map(|s| s.to_point_sample(meta)),
         }
@@ -68,13 +72,11 @@ impl Drop for Retire {
 /// Fixed per-predicate state. Only a single bounded original is retained, even when a
 /// device publishes much faster than the persistence worker can be scheduled.
 pub(crate) struct Watch {
-    pub(super) operation: Uuid,
-    pub(super) point_id: i32,
+    pub(super) operation: OperationId,
     pub(super) meta: PointStaticMeta,
     activation: ActivationGeneration,
     generation: IngressGeneration,
-    configured: Binding,
-    expected: NGValue,
+    decision: Shared<Decision>,
     before: Option<SlotState>,
     boundary: u64,
     armed_ms: DateTime<Utc>,
@@ -102,8 +104,8 @@ fn matches(value: &SlotValue, expected: &NGValue, tolerance: Option<f64>) -> boo
 }
 
 fn current(slot: &SlotState, generation: IngressGeneration) -> bool {
-    slot.origin_epochs.config_option() == Some(generation.config_epoch)
-        && slot.origin_epochs.session_option() == Some(generation.session_epoch)
+    slot.origin_epochs.config_epoch == Some(generation.config_epoch)
+        && slot.origin_epochs.session_epoch == Some(generation.session_epoch)
 }
 
 /// The snapshot includes source time and clock quality. Reject variable backing
@@ -114,20 +116,21 @@ fn fits(slot: &SlotState) -> bool {
 
 impl Watch {
     pub(super) fn prepare(
-        operation: &ControlOperation,
-        configured: Binding,
+        decision: Shared<Decision>,
         version: &DefaultStateVersion,
         generation: IngressGeneration,
         wake: Arc<Notify>,
     ) -> DriverResult<(Baseline, Self)> {
+        let configured = &decision.binding;
         let point_id = configured.point_id;
         let meta = version
             .topology
-            .point_by_id(point_id)
+            .point_by_id(point_id.into())
             .filter(|m| {
-                m.device_id == operation.device_id
-                    && m.channel_id == operation.channel_id
+                m.device_id == i32::from(decision.device)
+                    && m.channel_id == i32::from(decision.channel)
                     && m.logical_data_type == configured.data_type
+                    && m.feedback_basis == Some(configured.rule.basis)
                     && m.point_key.as_ref() == configured.rule.point_key
             })
             .ok_or_else(|| {
@@ -138,19 +141,14 @@ impl Watch {
             return Err(DriverError::DataAdmission);
         }
         let activation = version.topology.activation_generation;
-        let expected = configured
-            .expected(&operation.target_snapshot)
-            .map_err(|_| {
-                DriverError::ConfigurationError("feedback logical value unavailable".into())
-            })?;
-        let known = before.filter(|s| current(s, generation) && valid(s));
+        let known = before.filter(|s| current(s, generation) && s.qualifies(configured.rule.basis));
         if configured.rule.require_change && known.is_none() {
             return Err(DriverError::ValidationError(
-                "feedback transition requires a good pre-execution sample".into(),
+                "feedback transition requires a qualified pre-execution sample".into(),
             ));
         }
         let preexisting =
-            known.is_some_and(|s| matches(&s.value, &expected, configured.rule.tolerance));
+            known.is_some_and(|s| matches(&s.value, &decision.expected, configured.rule.tolerance));
         let different = known.is_some() && !preexisting;
         let original = to_raw_value(&Location::new(meta, activation, before))
             .map_err(|_| DriverError::DataAdmission)?;
@@ -168,13 +166,11 @@ impl Watch {
         Ok((
             baseline,
             Self {
-                operation: operation.operation_id,
-                point_id,
+                operation: decision.operation,
                 meta: meta.clone(),
                 activation,
                 generation,
-                configured,
-                expected,
+                decision,
                 before: before.cloned(),
                 boundary: 0,
                 armed_ms,
@@ -206,10 +202,14 @@ impl Watch {
         match (&self.before, slot) {
             (None, None) => true,
             (Some(before), Some(value)) => {
-                before.value.same_as(&value.value)
+                // A gap and an equal recovery can occur while SQLite grants
+                // dispatch. Ordinary equal observations only advance observation.
+                before.revisions.semantic == value.revisions.semantic
+                    && before.value.same_as(&value.value)
                     && before.origin_epochs == value.origin_epochs
                     && before.source_id() == value.source_id()
-                    && valid(before) == valid(value)
+                    && before.qualifies(self.decision.binding.rule.basis)
+                        == value.qualifies(self.decision.binding.rule.basis)
                     && before.flags.freshness() == value.flags.freshness()
             }
             _ => false,
@@ -223,6 +223,10 @@ impl Watch {
 
     fn update(&mut self, slot: &SlotState, now: Instant) {
         if self.terminal.is_some() || now > self.until {
+            return;
+        }
+        if slot.flags.update_kind() == SampleUpdateKind::SourceGap {
+            self.done(Verdict::Uncertain, "source_observation_gap");
             return;
         }
         if slot.flags.update_kind() != SampleUpdateKind::Observation {
@@ -258,21 +262,25 @@ impl Watch {
             return;
         }
         self.latest = Some(slot.clone());
-        if !valid(slot) {
+        if !slot.qualifies(self.decision.binding.rule.basis) {
             self.started = None;
             return;
         }
-        if !matches(&slot.value, &self.expected, self.configured.rule.tolerance) {
+        if !matches(
+            &slot.value,
+            &self.decision.expected,
+            self.decision.binding.rule.tolerance,
+        ) {
             self.different = true;
             self.started = None;
             return;
         }
-        if self.configured.rule.require_change && !self.different {
+        if self.decision.binding.rule.require_change && !self.different {
             return;
         }
         let since = *self.started.get_or_insert(now);
         if now.saturating_duration_since(since)
-            < Duration::from_millis(u64::from(self.configured.rule.stable_ms))
+            < Duration::from_millis(u64::from(self.decision.binding.rule.stable_ms))
         {
             return;
         }
@@ -283,7 +291,7 @@ impl Watch {
         }
     }
 
-    pub(super) fn result(&self) -> Result<(Verdict, Box<RawValue>), serde_json::Error> {
+    pub(super) fn result(&self) -> Result<(Verdict, Box<RawValue>), JsonError> {
         let (verdict, reason) = self
             .terminal
             .unwrap_or((Verdict::Uncertain, "observer_lost"));
@@ -334,12 +342,16 @@ impl Watches {
     }
 
     /// Work is bounded by the smaller of the active feedback set and the actual dirty batch.
-    pub(crate) fn publish(&mut self, version: &DefaultStateVersion, pairs: &[(u32, u32)]) {
+    pub(crate) fn publish(
+        &mut self,
+        version: &DefaultStateVersion,
+        slots: impl ExactSizeIterator<Item = u32>,
+    ) {
         if self.0.is_empty() {
             return;
         }
         let now = Instant::now();
-        if self.0.len() <= pairs.len() {
+        if self.0.len() <= slots.len() {
             for (&local, watch) in &mut self.0 {
                 if let Some(slot) = version
                     .tree
@@ -350,14 +362,7 @@ impl Watches {
                 }
             }
         } else {
-            for &(device, offset) in pairs {
-                let Some(local) = version
-                    .topology
-                    .device(device)
-                    .and_then(|d| d.point_range.start.checked_add(offset))
-                else {
-                    continue;
-                };
+            for local in slots {
                 if let (Some(watch), Some(slot)) = (self.0.get_mut(&local), version.tree.get(local))
                 {
                     watch.update(slot, now);
@@ -366,12 +371,30 @@ impl Watches {
         }
     }
 
-    pub(crate) fn has(&self, id: Uuid, slot: u32) -> bool {
+    /// A lost observation invalidates ongoing stability evidence for that Slot only.
+    pub(crate) fn lost(&mut self, affected: impl Fn(u32) -> bool) {
+        for (&slot, watch) in &mut self.0 {
+            if affected(slot) && watch.terminal.is_none() {
+                watch.done(Verdict::Uncertain, "source_observation_gap");
+            }
+        }
+    }
+
+    pub(crate) fn retire(&mut self, operation: OperationId) {
+        self.0.retain(|_, watch| watch.operation != operation);
+    }
+
+    pub(crate) fn has(&self, id: OperationId, slot: u32) -> bool {
         self.0.get(&slot).is_some_and(|watch| watch.operation == id)
     }
 
     /// The same writer fence orders a timeout against a final matching observation.
-    pub(crate) fn take(&mut self, operation: Uuid, slot: u32, forced: bool) -> Option<Watch> {
+    pub(crate) fn take(
+        &mut self,
+        operation: OperationId,
+        slot: u32,
+        forced: bool,
+    ) -> Option<Watch> {
         let watch = self
             .0
             .get_mut(&slot)
@@ -382,9 +405,15 @@ impl Watches {
             } else if Instant::now() >= watch.until {
                 let (verdict, reason) = match watch.latest.as_ref() {
                     None => (Verdict::Expired, "no_new_production_sample"),
-                    Some(s) if !valid(s) => (Verdict::Uncertain, "quality_not_usable"),
+                    Some(s) if !s.qualifies(watch.decision.binding.rule.basis) => {
+                        (Verdict::Uncertain, "quality_not_usable")
+                    }
                     Some(s)
-                        if !matches(&s.value, &watch.expected, watch.configured.rule.tolerance) =>
+                        if !matches(
+                            &s.value,
+                            &watch.decision.expected,
+                            watch.decision.binding.rule.tolerance,
+                        ) =>
                     {
                         (Verdict::Mismatch, "feedback_mismatch")
                     }

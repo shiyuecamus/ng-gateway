@@ -6,7 +6,7 @@ use crate::{
     channel_configuration::identifiers::Table,
     persistence::{
         integer_enum::{AccessMode as StoredAccess, DataPointType, Status},
-        point,
+        point::Model as PointModel,
     },
 };
 use ng_gateway_domain::{
@@ -20,6 +20,7 @@ use ng_gateway_models::{
     commissioning::{EntryKind, ReviewReason},
     value::data_type::DataType,
 };
+use std::mem;
 
 /// Each address lives inside precisely one installed or proposed device.
 #[derive(PartialEq, Eq, Hash)]
@@ -61,7 +62,7 @@ impl Index {
     fn address(
         &self,
         location: &Address,
-        points: &[point::Model],
+        points: &[PointModel],
         input: &Signal<'_>,
     ) -> Result<Option<usize>, Blocked> {
         if self.coordinates.contains(location) {
@@ -94,7 +95,7 @@ impl Index {
         &self,
         row: &Selected,
         device: usize,
-        points: &[point::Model],
+        points: &[PointModel],
         position: Option<usize>,
     ) -> Result<Target, Blocked> {
         let found = position.map(|pos| points[pos].id);
@@ -141,7 +142,7 @@ impl Index {
 }
 
 impl Selected {
-    fn data_type(&self, previous: Option<&point::Model>) -> Result<DataType, ReviewReason> {
+    fn data_type(&self, previous: Option<&PointModel>) -> Result<DataType, ReviewReason> {
         let declared = self
             .entry
             .data_type
@@ -155,7 +156,7 @@ impl Selected {
         Ok(declared)
     }
 
-    fn site_fields(&self, point: &mut point::Model) {
+    fn site_fields(&self, point: &mut PointModel) {
         if let Some((_, kind)) = self.engineered {
             point.r#type = kind.into();
         }
@@ -177,8 +178,8 @@ impl Selected {
         key: String,
         kind: DataType,
         binding: Binding,
-    ) -> point::Model {
-        point::Model {
+    ) -> PointModel {
+        PointModel {
             id,
             device_id,
             key,
@@ -207,7 +208,7 @@ enum Effect {
 }
 
 impl Effect {
-    fn reason(&self, row: &Selected, point: &point::Model) -> ReviewReason {
+    fn reason(&self, row: &Selected, point: &PointModel) -> ReviewReason {
         match self {
             Self::Keep if row.entry.label != point.name || row.entry.unit != point.unit => {
                 ReviewReason::KeptSiteFields
@@ -222,7 +223,7 @@ impl Effect {
 }
 
 impl Delta {
-    fn include(&mut self, row: &Selected, point: &point::Model, status: Status, effect: &Effect) {
+    fn include(&mut self, row: &Selected, point: &PointModel, status: Status, effect: &Effect) {
         self.origins.push(Origin {
             device: point.device_id,
             business_key: point.key.clone(),
@@ -233,11 +234,13 @@ impl Delta {
             ordinal: row.location.ordinal,
             rebind: matches!(effect, Effect::Rebind(_)),
         });
+        let replace = matches!(effect, Effect::Edit(_)) && row.choice.access.is_some();
+        let declared = !row.choice.applications.is_empty() || !row.choice.feedback.is_empty();
         if point.access_mode != StoredAccess::Read
-            && (matches!(effect, Effect::Create)
-                || matches!(effect, Effect::Edit(_)) && row.choice.access.is_some())
+            && (replace || (matches!(effect, Effect::Create) && declared))
         {
             self.grants.push(Grant {
+                replace,
                 kind: EntryKind::Point,
                 id: point.id,
                 device: point.device_id,
@@ -303,7 +306,7 @@ impl Projection {
                 .point(row, device, previous, None, ReviewReason::Remove)?;
             self.index.coordinates.insert(location);
             self.index.claimed.insert(existing);
-            self.delta.removed.push(existing);
+            self.delta.members.removed.push(existing);
             self.impact.removed += 1;
             self.impact.retained -= 1;
             self.note(row, old, ReviewReason::Remove);
@@ -399,13 +402,13 @@ impl Projection {
         match effect {
             Effect::Create => {
                 self.index.keys.insert((device_id, point.key.clone()), id);
-                self.delta.added.push(point.clone());
+                self.delta.members.added.push(point.clone());
                 self.topology.devices[d].1.push(point);
                 self.impact.new_points += 1;
             }
             Effect::Edit(pos) | Effect::Rebind(pos) => {
-                self.topology.devices[d].1[pos] = point.clone();
-                self.delta.edited.push(point);
+                let prior = mem::replace(&mut self.topology.devices[d].1[pos], point.clone());
+                self.delta.members.edited.push(point.edit(&prior));
                 self.impact.changed += 1;
                 self.impact.retained -= 1;
             }

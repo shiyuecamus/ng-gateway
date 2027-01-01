@@ -29,7 +29,7 @@ pub(crate) fn bounded_json(
     Ok(bytes.freeze())
 }
 
-/// Encode [`DeliveryView`] using the ABI v4 fixed-stride canonical binary framing under `budget`.
+/// Encode [`DeliveryView`] using the ABI v5 fixed-stride canonical binary framing under `budget`.
 pub(crate) fn bounded_northward_binary(
     budget: &ByteBudget,
     limit: usize,

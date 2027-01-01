@@ -1,4 +1,3 @@
-mod allocation_observation;
 pub(crate) mod artifacts;
 pub(crate) mod auth;
 pub(crate) mod capability;

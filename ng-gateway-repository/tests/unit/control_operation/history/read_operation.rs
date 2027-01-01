@@ -8,11 +8,14 @@ use super::{
 };
 use crate::{control_operation::history::baseline, writer::SqliteWriter};
 use mpsc::Sender;
+use ng_gateway_models::identity::OperationId;
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::{Buffer, Shared},
 };
+use ng_gateway_test_support::sqlite::registered_target;
 use sea_orm::{sqlx, DbErr, TransactionTrait};
+use serde_json::Value;
 use sqlx::Error as SqlxError;
 use std::{
     io::{Error as IoError, ErrorKind as StdErrorKind, Result as StdResult},
@@ -92,9 +95,15 @@ async fn by_id_complete_terminal_matches_native_get_and_never_queries_events() -
         ),
         (
             "target_snapshot",
-            "'[\"target\",{\"wide\":18446744073709551615}]'",
+            &quoted(&serde_json::to_string(&registered_target(
+                "user:7",
+                "18446744073709551615",
+            ))?),
         ),
-        ("completion_fingerprint", "'retained-completion'"),
+        (
+            "completion_fingerprint",
+            "'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'",
+        ),
         ("cancellation_json", &cancellation),
     ])
     .await?;
@@ -104,12 +113,12 @@ async fn by_id_complete_terminal_matches_native_get_and_never_queries_events() -
         .await?;
     let original = ByteBudget::try_new(4 * 1024 * 1024)?;
     let receipt = receiving(&original)?;
-    let expected = load(&fixture.db, Uuid::from_u128(9))
+    let expected = load(&fixture.db, OperationId::try_from(Uuid::from_u128(9))?)
         .await?
         .ok_or_else(|| IoError::other("native terminal row absent"))?
         .operation;
     let actual = SqliteControlOperations::new(fixture.db.clone(), SqliteWriter::read_only())
-        .read_operation(Uuid::from_u128(9), &receipt)
+        .read_operation(OperationId::try_from(Uuid::from_u128(9))?, &receipt)
         .await?
         .ok_or_else(|| IoError::other("received terminal row absent"))?;
     assert_eq!(
@@ -117,7 +126,10 @@ async fn by_id_complete_terminal_matches_native_get_and_never_queries_events() -
         serde_json::to_value(&expected)?
     );
     assert!(actual.state.is_terminal());
-    assert_eq!(actual.client_request["same"], 2);
+    assert_eq!(
+        serde_json::from_str::<Value>(actual.client_request.text())?["same"],
+        2
+    );
     assert_eq!(actual.event_count, 2);
     assert_eq!(
         receipt.bytes(),
@@ -127,10 +139,12 @@ async fn by_id_complete_terminal_matches_native_get_and_never_queries_events() -
     assert!(actual.retained().bytes() > 0);
     drop(actual);
     drop(expected);
-    assert!(load(&fixture.db, Uuid::nil()).await?.is_none());
+    assert!(OperationId::try_from(Uuid::nil()).is_err());
+    let absent = OperationId::try_from(Uuid::from_u128(12345))?;
+    assert!(load(&fixture.db, absent).await?.is_none());
     assert!(
         SqliteControlOperations::new(fixture.db.clone(), SqliteWriter::read_only())
-            .read_operation(Uuid::nil(), &receipt)
+            .read_operation(absent, &receipt)
             .await?
             .is_none()
     );
@@ -166,12 +180,12 @@ async fn by_id_terminal_still_decodes_all_fields_binding_limits_and_six_tail_lim
         let fixture = terminal(fields).await?;
         let original = ByteBudget::try_new(4 * 1024 * 1024)?;
         let receipt = receiving(&original)?;
-        let expected = load(&fixture.db, Uuid::from_u128(9))
+        let expected = load(&fixture.db, OperationId::try_from(Uuid::from_u128(9))?)
             .await
             .err()
             .ok_or_else(|| IoError::other("bad terminal projection accepted by original getter"))?;
         let actual = SqliteControlOperations::new(fixture.db.clone(), SqliteWriter::read_only())
-            .read_operation(Uuid::from_u128(9), &receipt)
+            .read_operation(OperationId::try_from(Uuid::from_u128(9))?, &receipt)
             .await
             .err()
             .ok_or_else(|| IoError::other("complete reader skipped a bad terminal field"))?;
@@ -194,12 +208,12 @@ async fn by_id_terminal_still_decodes_all_fields_binding_limits_and_six_tail_lim
         fixture.project_inert_events(&[]).await?;
         let original = ByteBudget::try_new(4 * 1024 * 1024)?;
         let receipt = receiving(&original)?;
-        let expected = load(&fixture.db, Uuid::from_u128(9))
+        let expected = load(&fixture.db, OperationId::try_from(Uuid::from_u128(9))?)
             .await?
             .ok_or_else(|| IoError::other("native optional-column row absent"))?
             .operation;
         let actual = SqliteControlOperations::new(fixture.db.clone(), SqliteWriter::read_only())
-            .read_operation(Uuid::from_u128(9), &receipt)
+            .read_operation(OperationId::try_from(Uuid::from_u128(9))?, &receipt)
             .await?
             .ok_or_else(|| IoError::other("received optional-column row absent"))?;
         assert_eq!(
@@ -215,9 +229,14 @@ async fn by_id_terminal_still_decodes_all_fields_binding_limits_and_six_tail_lim
         drop(actual);
         drop(expected);
         let transaction = fixture.db.begin().await?;
-        let expected = baseline::history(&transaction, Uuid::from_u128(9)).await?;
-        let actual =
-            SqliteControlOperations::history(&transaction, Uuid::from_u128(9), &receipt).await?;
+        let expected =
+            baseline::history(&transaction, OperationId::try_from(Uuid::from_u128(9))?).await?;
+        let actual = SqliteControlOperations::history(
+            &transaction,
+            OperationId::try_from(Uuid::from_u128(9))?,
+            &receipt,
+        )
+        .await?;
         assert!(expected.is_some() && actual.is_some());
         assert_eq!(
             serde_json::to_value(&actual)?,
@@ -251,12 +270,16 @@ async fn by_id_terminal_still_decodes_all_fields_binding_limits_and_six_tail_lim
         let original = ByteBudget::try_new(4 * 1024 * 1024)?;
         let receipt = receiving(&original)?;
         let transaction = fixture.db.begin().await?;
-        let expected = baseline::history(&transaction, Uuid::from_u128(9))
+        let expected = baseline::history(&transaction, OperationId::try_from(Uuid::from_u128(9))?)
             .await?
             .ok_or_else(|| IoError::other("native history absent"))?;
-        let actual = SqliteControlOperations::history(&transaction, Uuid::from_u128(9), &receipt)
-            .await?
-            .ok_or_else(|| IoError::other("received history absent"))?;
+        let actual = SqliteControlOperations::history(
+            &transaction,
+            OperationId::try_from(Uuid::from_u128(9))?,
+            &receipt,
+        )
+        .await?
+        .ok_or_else(|| IoError::other("received history absent"))?;
         assert_eq!(
             serde_json::to_value(&actual)?,
             serde_json::to_value(&expected)?
@@ -293,12 +316,12 @@ async fn by_id_terminal_still_decodes_all_fields_binding_limits_and_six_tail_lim
     fixture.omit_operation_columns(&["scope"]).await?;
     let original = ByteBudget::try_new(4 * 1024 * 1024)?;
     let receipt = receiving(&original)?;
-    let expected = load(&fixture.db, Uuid::from_u128(9))
+    let expected = load(&fixture.db, OperationId::try_from(Uuid::from_u128(9))?)
         .await
         .err()
         .ok_or_else(|| IoError::other("required native scope accepted"))?;
     let actual = SqliteControlOperations::new(fixture.db.clone(), SqliteWriter::read_only())
-        .read_operation(Uuid::from_u128(9), &receipt)
+        .read_operation(OperationId::try_from(Uuid::from_u128(9))?, &receipt)
         .await
         .err()
         .ok_or_else(|| IoError::other("required received scope accepted"))?;
@@ -312,14 +335,18 @@ async fn by_id_terminal_still_decodes_all_fields_binding_limits_and_six_tail_lim
     fixture.omit_event_columns(&["reason"]).await?;
     let receipt = receiving(&original)?;
     let transaction = fixture.db.begin().await?;
-    let expected = baseline::history(&transaction, Uuid::from_u128(9))
+    let expected = baseline::history(&transaction, OperationId::try_from(Uuid::from_u128(9))?)
         .await
         .err()
         .ok_or_else(|| IoError::other("required native event reason accepted"))?;
-    let actual = SqliteControlOperations::history(&transaction, Uuid::from_u128(9), &receipt)
-        .await
-        .err()
-        .ok_or_else(|| IoError::other("required received event reason accepted"))?;
+    let actual = SqliteControlOperations::history(
+        &transaction,
+        OperationId::try_from(Uuid::from_u128(9))?,
+        &receipt,
+    )
+    .await
+    .err()
+    .ok_or_else(|| IoError::other("required received event reason accepted"))?;
     assert_eq!(category(&actual), "query");
     assert_eq!(actual.to_string(), expected.to_string());
     drop(actual);
@@ -334,7 +361,11 @@ async fn by_id_terminal_still_decodes_all_fields_binding_limits_and_six_tail_lim
 async fn by_id_refusals_recover_and_poll_results_retire_without_growing_final_receipt() -> TestResult
 {
     let large = quoted(&format!("{{\"payload\":\"{}\"}}", "z".repeat(64 * 1024)));
-    let fixture = terminal(&[("client_request", &large), ("target_snapshot", &large)]).await?;
+    let target = quoted(&serde_json::to_string(&registered_target(
+        "user:7",
+        &"z".repeat(64 * 1024),
+    ))?);
+    let fixture = terminal(&[("client_request", &large), ("target_snapshot", &target)]).await?;
     let original = ByteBudget::try_new(4 * 1024 * 1024)?;
     let baseline = original.used_bytes();
     let receipt = receiving(&original)?;
@@ -342,7 +373,7 @@ async fn by_id_refusals_recover_and_poll_results_retire_without_growing_final_re
     let rows = occupy(&fixture.rows)?;
     assert!(matches!(
         SqliteControlOperations::new(fixture.db.clone(), SqliteWriter::read_only())
-            .read_operation(Uuid::from_u128(9), &receipt)
+            .read_operation(OperationId::try_from(Uuid::from_u128(9))?, &receipt)
             .await,
         Err(ControlError::Database(_))
     ));
@@ -350,14 +381,14 @@ async fn by_id_refusals_recover_and_poll_results_retire_without_growing_final_re
     let pressure = occupy(&original)?;
     assert!(matches!(
         SqliteControlOperations::new(fixture.db.clone(), SqliteWriter::read_only())
-            .read_operation(Uuid::from_u128(9), &receipt)
+            .read_operation(OperationId::try_from(Uuid::from_u128(9))?, &receipt)
             .await,
         Err(ControlError::ReceivingCapacity)
     ));
     drop(pressure);
     for _ in 0..3 {
         let result = SqliteControlOperations::new(fixture.db.clone(), SqliteWriter::read_only())
-            .read_operation(Uuid::from_u128(9), &receipt)
+            .read_operation(OperationId::try_from(Uuid::from_u128(9))?, &receipt)
             .await?
             .ok_or_else(|| IoError::other("poll result absent"))?;
         assert!(result.retained().bytes() >= 128 * 1024);
@@ -370,7 +401,7 @@ async fn by_id_refusals_recover_and_poll_results_retire_without_growing_final_re
         );
     }
     let result = SqliteControlOperations::new(fixture.db.clone(), SqliteWriter::read_only())
-        .read_operation(Uuid::from_u128(9), &receipt)
+        .read_operation(OperationId::try_from(Uuid::from_u128(9))?, &receipt)
         .await?
         .ok_or_else(|| IoError::other("result absent after refusal recovery"))?;
     drop(receipt);
@@ -379,8 +410,8 @@ async fn by_id_refusals_recover_and_poll_results_retire_without_growing_final_re
     let alias = owned.clone();
     drop(owned);
     assert_eq!(
-        alias.target_snapshot["payload"].as_str().map(str::len),
-        Some(64 * 1024)
+        alias.target_snapshot.resolution.device_name.len(),
+        64 * 1024
     );
     assert!(original.used_bytes() > baseline);
     drop(alias);
@@ -388,13 +419,13 @@ async fn by_id_refusals_recover_and_poll_results_retire_without_growing_final_re
     // A bad trailing limit must retire the already parsed large graphs, retaining only diagnostics.
     let fixture = terminal(&[
         ("client_request", &large),
-        ("target_snapshot", &large),
+        ("target_snapshot", &target),
         ("max_json_nodes", "0"),
     ])
     .await?;
     let receipt = receiving(&original)?;
     let error = SqliteControlOperations::new(fixture.db.clone(), SqliteWriter::read_only())
-        .read_operation(Uuid::from_u128(9), &receipt)
+        .read_operation(OperationId::try_from(Uuid::from_u128(9))?, &receipt)
         .await
         .err()
         .ok_or_else(|| IoError::other("bad trailing limit unexpectedly accepted"))?;
@@ -429,7 +460,7 @@ async fn by_id_arguments_survive_waiter_abort_until_actual_native_reset_and_join
     let receiving = Shared::try_new(&original, || {
         DataLease::from(ByteLease::new(original.clone()))
     })?;
-    let id = Uuid::from_u128(9);
+    let id = OperationId::try_from(Uuid::from_u128(9))?;
     let copied_bytes = id.to_string().len();
     assert_eq!(receiving.bytes(), 0);
 

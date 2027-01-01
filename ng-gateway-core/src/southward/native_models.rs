@@ -2,7 +2,12 @@
 
 use crate::native_operation::ComponentBackend;
 use ng_gateway_domain::error::{engineering::EngineeringError, NGError, NGResult};
-use ng_gateway_models::{key::SnapshotScope, value::data_type::DataType};
+use ng_gateway_models::{
+    control::method::ActionTarget,
+    key::SnapshotScope,
+    sample::FeedbackBasis,
+    value::{data_type::DataType, range::NumericBound},
+};
 use ng_gateway_native::{
     driver_properties::{DriverProperties, Properties},
     factory::{DriverConfiguration, FactoryError, NativeFactory},
@@ -217,6 +222,10 @@ impl NativePoint {
 }
 
 impl RuntimePoint for NativePoint {
+    fn feedback_basis(&self) -> Option<FeedbackBasis> {
+        self.model.fields.feedback_basis
+    }
+
     fn id(&self) -> i32 {
         self.model.fields.id
     }
@@ -244,11 +253,11 @@ impl RuntimePoint for NativePoint {
     fn unit(&self) -> Option<&str> {
         self.model.fields.unit.as_deref()
     }
-    fn min_value(&self) -> Option<f64> {
-        self.model.fields.bounds.minimum.map(f64::from_bits)
+    fn min_value(&self) -> Option<NumericBound> {
+        self.model.fields.bounds.minimum
     }
-    fn max_value(&self) -> Option<f64> {
-        self.model.fields.bounds.maximum.map(f64::from_bits)
+    fn max_value(&self) -> Option<NumericBound> {
+        self.model.fields.bounds.maximum
     }
     fn transform(&self) -> &Transform {
         &self.transform
@@ -311,7 +320,7 @@ impl NativeAction {
 }
 
 impl RuntimeAction for NativeAction {
-    fn target(&self) -> &ng_gateway_models::control::method::ActionTarget {
+    fn target(&self) -> &ActionTarget {
         &self.model.fields.target
     }
 
@@ -358,11 +367,11 @@ impl RuntimeParameter for NativeParameter {
             ParameterDefault::Present(value) => Some(value),
         }
     }
-    fn max_value(&self) -> Option<f64> {
-        self.fields.bounds.maximum.map(f64::from_bits)
+    fn max_value(&self) -> Option<NumericBound> {
+        self.fields.bounds.maximum
     }
-    fn min_value(&self) -> Option<f64> {
-        self.fields.bounds.minimum.map(f64::from_bits)
+    fn min_value(&self) -> Option<NumericBound> {
+        self.fields.bounds.minimum
     }
     fn transform(&self) -> &Transform {
         &self.transform

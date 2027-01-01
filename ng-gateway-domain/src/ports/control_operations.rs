@@ -14,8 +14,10 @@ use crate::{
     web::input::RequestInput,
 };
 use async_trait::async_trait;
-use ng_gateway_models::control::binding::PhysicalAuthorityId;
-use uuid::Uuid;
+use ng_gateway_models::{
+    control::binding::PhysicalAuthorityId,
+    identity::{BusinessKey, DeviceId, OperationId},
+};
 
 /// Submit, observe and reconcile live control work under explicit authority.
 #[async_trait]
@@ -35,13 +37,13 @@ pub trait ControlOperations: Send + Sync + 'static {
     /// Read protocol evidence separately from current field observations.
     async fn control_operation(
         &self,
-        input: RequestInput<Uuid>,
+        input: RequestInput<OperationId>,
     ) -> RequestInput<NGResult<Option<ControlOperationDetails>>>;
 
     /// Request cancellation on the original retained human control, without a new route lookup.
     async fn cancel_control_operation(
         &self,
-        id: Uuid,
+        id: OperationId,
         request: RequestInput<CancelControlRequest>,
         principal: AuthenticatedPrincipal,
     ) -> RequestInput<NGResult<ControlOperation>>;
@@ -49,13 +51,13 @@ pub trait ControlOperations: Send + Sync + 'static {
     /// Recover this authenticated caller's control registration after a lost response.
     async fn find_control_operation(
         &self,
-        input: RequestInput<(String, String)>,
+        input: RequestInput<(String, BusinessKey)>,
     ) -> RequestInput<NGResult<Option<ControlOperationDetails>>>;
 
     /// Explicit operator verification preserves the original unknown result in history.
     async fn reconcile_control(
         &self,
-        id: Uuid,
+        id: OperationId,
         request: RequestInput<ReconcileControlRequest>,
         principal: AuthenticatedPrincipal,
     ) -> RequestInput<NGResult<ControlOperation>>;
@@ -86,7 +88,7 @@ pub trait ControlOperations: Send + Sync + 'static {
     /// Publish a bounded route proposal under the original operator request.
     async fn propose_control_route(
         &self,
-        id: i32,
+        id: DeviceId,
         request: RequestInput<ProposeControlRoute>,
         principal: AuthenticatedPrincipal,
     ) -> RequestInput<NGResult<ControlRouteBinding>>;
@@ -94,7 +96,7 @@ pub trait ControlOperations: Send + Sync + 'static {
     /// Verify the exact route revision through the same real mutation owner.
     async fn verify_control_route(
         &self,
-        id: i32,
+        id: DeviceId,
         request: RequestInput<VerifyControlAuthority>,
         principal: AuthenticatedPrincipal,
     ) -> RequestInput<NGResult<ControlRouteBinding>>;

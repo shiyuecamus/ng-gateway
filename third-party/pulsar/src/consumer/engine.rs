@@ -15,7 +15,8 @@ use crate::{
     consumer::{
         association::ConsumerOwner,
         batched_message_iterator::BatchedMessageIterator,
-        data::{DeadLetterPolicy, EngineMessage},
+        data::{DeadLetterPolicy, Delivery, EngineMessage},
+        message::DeliverySource,
         options::ConsumerOptions,
     },
     error::{ConnectionError, ConsumerError},
@@ -48,7 +49,7 @@ pub struct ConsumerEngine<Exe: Executor> {
     sub_type: SubType,
     id: u64,
     name: Option<String>,
-    tx: mpsc::Sender<Result<(MessageIdData, Payload), Error>>,
+    tx: mpsc::Sender<Result<Delivery, Error>>,
     messages_rx: Option<mpsc::Receiver<InboundFrame>>,
     engine_rx: Option<mpsc::UnboundedReceiver<EngineMessage<Exe>>>,
     event_rx: mpsc::Receiver<ReceivedEvent<Exe>>,
@@ -74,7 +75,7 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
         sub_type: SubType,
         id: u64,
         name: Option<String>,
-        tx: mpsc::Sender<Result<(MessageIdData, Payload), Error>>,
+        tx: mpsc::Sender<Result<Delivery, Error>>,
         messages_rx: mpsc::Receiver<InboundFrame>,
         engine_rx: mpsc::UnboundedReceiver<EngineMessage<Exe>>,
         batch_size: u32,
@@ -362,15 +363,16 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     async fn ack(&mut self, message_id: MessageIdData, cumulative: bool) {
-        // FIXME: this does not handle cumulative acks
-        self.unacked_messages.remove(&message_id);
-        let res = self
+        let result = self
             .connection
             .sender()
-            .send_ack(self.id, vec![message_id], cumulative)
+            .send_ack(self.id, vec![message_id.clone()], cumulative)
             .await;
-        if res.is_err() {
-            error!("ack error: {:?}", res);
+        match result {
+            Ok(()) => {
+                self.unacked_messages.remove(&message_id);
+            }
+            Err(error) => error!("ack error: {:?}", error),
         }
     }
 
@@ -579,10 +581,22 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
         let retained = self
             .unacked_message_redelivery_delay
             .map(|delay| (message_id.clone(), Instant::now() + delay));
-        self.tx.send(Ok((message_id, payload))).await.map_err(|e| {
-            error!("tx returned {:?}", e);
-            Error::Custom("tx closed".to_string())
-        })?;
+        let source = DeliverySource {
+            consumer: self.id,
+            generation: self.source_generation,
+            connection: self.connection.id(),
+        };
+        self.tx
+            .send(Ok(Delivery {
+                id: message_id,
+                payload,
+                source,
+            }))
+            .await
+            .map_err(|e| {
+                error!("tx returned {:?}", e);
+                Error::Custom("tx closed".to_string())
+            })?;
         if let Some((id, deadline)) = retained {
             self.unacked_messages.insert(id, deadline);
         }
@@ -638,7 +652,12 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
             proof,
         )
         .await;
-        if let Some(original) = original {
+        let next = self
+            .source_generation
+            .checked_add(1)
+            .ok_or(ConsumerError::Closed)?;
+        if let Some(mut original) = original {
+            original.generation = next;
             self.connection = Arc::clone(&original.connection);
             if subscribed.is_err() {
                 original.retire(self.id).await?;
@@ -646,7 +665,7 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
         }
         let messages = subscribed?;
 
-        self.source_generation = self.source_generation.wrapping_add(1);
+        self.source_generation = next;
         self.remaining_messages = self.batch_size as i64;
         self.messages_rx = Some(messages);
 

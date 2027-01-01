@@ -132,11 +132,7 @@ struct External<'a> {
     #[serde(borrow)]
     ui_tree: Fingerprint<'a>,
     #[serde(borrow)]
-    validator: Executable<'a>,
-    #[serde(borrow)]
     modbus_peer: Executable<'a>,
-    #[serde(borrow)]
-    xsd_validator_sha256: Fingerprint<'a>,
 }
 
 // Exact shared Release fields. Build and Receipt are independently decoded:
@@ -241,8 +237,6 @@ struct Summary<'a> {
     component_cases: BTreeMap<&'a str, CaseResult<'a>>,
     #[serde(borrow)]
     modbus_peer_sha256: Fingerprint<'a>,
-    #[serde(borrow)]
-    xsd_validator_sha256: Fingerprint<'a>,
     #[serde(borrow)]
     ui_tree: Fingerprint<'a>,
     #[serde(borrow)]
@@ -476,12 +470,8 @@ pub(super) fn compilation(
     let external = &receipt.external_inputs;
     ensure!(
         external.ui_store.is_absolute()
-            && external.validator.path.is_absolute()
             && external.modbus_peer.path.is_absolute()
-            && external.validator.path != external.modbus_peer.path
             && data.ui_tree == external.ui_tree
-            && data.xsd_validator_sha256 == external.xsd_validator_sha256
-            && data.xsd_validator_sha256 == external.validator.sha256
             && data.modbus_peer_sha256 == external.modbus_peer.sha256,
         "Changed system input artifacts"
     );

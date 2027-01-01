@@ -58,34 +58,38 @@ impl Dl645ValueCodec {
                 return Err(invalid("Timestamp has no admitted native calendar mapping"))
             }
             _ => {
-                if let Some(width) = point.bcd_bytes {
-                    if payload.len() != usize::from(width) {
-                        return Err(invalid("BCD value differs from declared native width"));
-                    }
+                let format = point
+                    .bcd
+                    .as_ref()
+                    .ok_or_else(|| invalid("numeric point requires an explicit BCD format"))?;
+                if payload.len() != usize::from(format.width) {
+                    return Err(invalid("BCD value differs from declared native width"));
                 }
-                let number = Number::decode(payload, point.bcd_signed)
+                let number = Number::decode(payload, format.signed)
                     .map_err(|error| invalid(&error.to_string()))?;
-                let decimals = point.decimals.unwrap_or(
-                    if matches!(wire, DataType::Float32 | DataType::Float64) {
-                        2
-                    } else {
-                        0
-                    },
-                );
-                let scale = scale(decimals)?;
+                let scale = scale(format.decimals)?;
                 if matches!(wire, DataType::Float32 | DataType::Float64) {
-                    if number.magnitude > 1 << 53 {
-                        return Err(invalid(
-                            "BCD magnitude cannot preserve declared floating precision",
-                        ));
-                    }
                     let value = number.magnitude as f64 / scale as f64
                         * if number.negative { -1.0 } else { 1.0 };
-                    if wire == DataType::Float32 {
+                    let projected = if wire == DataType::Float32 {
                         NGValue::Float32(value as f32)
                     } else {
                         NGValue::Float64(value)
+                    };
+                    // The exact same inverse, including adjacent native mantissas,
+                    // protects both control writes and CompleteRead observations.
+                    let recovered = floating_number(
+                        f64::try_from(&projected)
+                            .map_err(|_| invalid("BCD projection is not finite"))?,
+                        format.decimals,
+                        wire == DataType::Float32,
+                    )?;
+                    if recovered != number {
+                        return Err(invalid(
+                            "BCD value is not uniquely recoverable at the declared precision",
+                        ));
                     }
+                    projected
                 } else {
                     if number.magnitude % scale != 0 {
                         return Err(invalid("fractional BCD cannot be decoded as an integer"));
@@ -95,9 +99,9 @@ impl Dl645ValueCodec {
                     let value = if number.negative {
                         let signed = i64::try_from(magnitude)
                             .map_err(|_| invalid("signed BCD out of range"))?;
-                        ValueCodec::coerce_i64_to_value(-signed, wire, &identity)
+                        ValueCodec::project_scalar(&NGValue::Int64(-signed), wire, &identity)
                     } else {
-                        ValueCodec::coerce_u64_to_value(magnitude, wire, &identity)
+                        ValueCodec::project_scalar(&NGValue::UInt64(magnitude), wire, &identity)
                     };
                     value.ok_or_else(|| invalid("BCD integer exceeds declared gateway type"))?
                 }
@@ -113,6 +117,12 @@ impl Dl645ValueCodec {
         if !value.validate_datatype(parameter.wire_data_type()) {
             return Err(invalid("control value differs from prepared wire type"));
         }
+        let format = || {
+            parameter
+                .bcd
+                .as_ref()
+                .ok_or_else(|| invalid("numeric write requires explicit BCD format"))
+        };
         let number = match value {
             NGValue::Boolean(value) => return Ok(Bytes::from(vec![u8::from(*value)])),
             NGValue::String(value) => return Ok(Bytes::copy_from_slice(value.as_bytes())),
@@ -121,11 +131,9 @@ impl Dl645ValueCodec {
                 return Err(invalid("Timestamp has no admitted native calendar mapping"))
             }
             NGValue::Float32(value) => {
-                floating_number(f64::from(*value), parameter.decimals.unwrap_or(2), true)?
+                floating_number(f64::from(*value), format()?.decimals, true)?
             }
-            NGValue::Float64(value) => {
-                floating_number(*value, parameter.decimals.unwrap_or(2), false)?
-            }
+            NGValue::Float64(value) => floating_number(*value, format()?.decimals, false)?,
             _ => {
                 let (magnitude, negative) = match value {
                     NGValue::Int8(value) => (u64::from(value.unsigned_abs()), *value < 0),
@@ -144,7 +152,7 @@ impl Dl645ValueCodec {
                     _ => return Err(invalid("unsupported native numeric value")),
                 };
                 let magnitude = magnitude
-                    .checked_mul(scale(parameter.decimals.unwrap_or(0))?)
+                    .checked_mul(scale(format()?.decimals)?)
                     .ok_or_else(|| invalid("BCD scaled magnitude overflow"))?;
                 Number {
                     magnitude,
@@ -152,11 +160,9 @@ impl Dl645ValueCodec {
                 }
             }
         };
-        let width = parameter
-            .bcd_bytes
-            .ok_or_else(|| invalid("numeric write requires explicit bcdBytes"))?;
+        let format = format()?;
         number
-            .encode(usize::from(width), parameter.bcd_signed)
+            .encode(usize::from(format.width), format.signed)
             .map_err(|error| invalid(&error.to_string()))
     }
 }
@@ -191,7 +197,7 @@ fn floating_number(value: f64, decimals: u8, float32: bool) -> DriverResult<Numb
     }
     Ok(Number {
         magnitude,
-        negative: value < 0.0,
+        negative: value.is_sign_negative(),
     })
 }
 fn invalid(reason: &str) -> DriverError {
@@ -201,7 +207,7 @@ fn invalid(reason: &str) -> DriverError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::Dl645FunctionCode;
+    use crate::types::{BcdFormat, Dl645FunctionCode};
     use ng_gateway_sdk::southward::types::{AccessMode, DataPointType};
 
     fn parameter(data_type: DataType) -> Dl645Parameter {
@@ -214,12 +220,26 @@ mod tests {
             max_value: None,
             min_value: None,
             transform: Transform::default(),
-            decimals: Some(2),
-            bcd_bytes: Some(4),
-            bcd_signed: false,
+            bcd: Some(BcdFormat::new(4, 2, false, "1".into()).expect("valid test BCD field")),
             function_code: Dl645FunctionCode::WriteData,
             di: Some(1),
         }
+    }
+
+    #[test]
+    fn numeric_write_has_no_implicit_decimal_position() -> DriverResult<()> {
+        let mut field = parameter(DataType::UInt16);
+        let value = NGValue::UInt16(12);
+        field.bcd = None;
+        assert!(Dl645ValueCodec::encode_parameter_value(&field, &value).is_err());
+        for (decimals, expected) in [(0, [0x12, 0, 0, 0]), (3, [0, 0x20, 0x01, 0])] {
+            field.bcd = Some(BcdFormat::new(4, decimals, false, "1".into())?);
+            assert_eq!(
+                Dl645ValueCodec::encode_parameter_value(&field, &value)?.as_ref(),
+                expected
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -253,16 +273,54 @@ mod tests {
                 .is_err()
         );
         let mut missing = parameter;
-        missing.bcd_bytes = None;
+        missing.bcd = None;
         assert!(Dl645ValueCodec::encode_parameter_value(&missing, &NGValue::Float64(1.0)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn bcd_read_cannot_merge_adjacent_mantissas_into_one_feedback_value() -> DriverResult<()> {
+        let mut point = Dl645Point {
+            id: 1,
+            device_id: 1,
+            name: "Pressure".into(),
+            key: "pressure".into(),
+            r#type: DataPointType::Telemetry,
+            data_type: DataType::Float32,
+            access_mode: AccessMode::Read,
+            unit: None,
+            min_value: None,
+            max_value: None,
+            transform: Transform::default(),
+            di: 1,
+            bcd: Some(BcdFormat::new(4, 0, false, "1".into())?),
+        };
+        for first in [0x16, 0x17] {
+            let bytes = [first, 0x72, 0x77, 0x16];
+            assert!(Dl645ValueCodec::decode_point_value(&point, &bytes).is_err());
+        }
+        assert_eq!(
+            Dl645ValueCodec::decode_point_value(&point, &[0x15, 0x72, 0x77, 0x16])?,
+            NGValue::Float32(16_777_215.0)
+        );
+        point.data_type = DataType::Float64;
+        assert_eq!(
+            Dl645ValueCodec::decode_point_value(&point, &[0x17, 0x72, 0x77, 0x16])?,
+            NGValue::Float64(16_777_217.0)
+        );
+        point.data_type = DataType::Float32;
+        point.bcd = Some(BcdFormat::new(4, 2, false, "1".into())?);
+        assert_eq!(
+            Dl645ValueCodec::decode_point_value(&point, &[0x29, 0, 0, 0])?,
+            NGValue::Float32(0.29)
+        );
         Ok(())
     }
 
     #[test]
     fn sixteen_bcd_digits_preserve_exact_u64_in_both_directions() -> DriverResult<()> {
         let mut parameter = parameter(DataType::UInt64);
-        parameter.bcd_bytes = Some(8);
-        parameter.decimals = Some(0);
+        parameter.bcd = Some(BcdFormat::new(8, 0, false, "1".into())?);
         let value = NGValue::UInt64(9_999_999_999_999_999);
         let bytes = Dl645ValueCodec::encode_parameter_value(&parameter, &value)?;
         assert_eq!(bytes.as_ref(), [0x99; 8]);
@@ -279,9 +337,7 @@ mod tests {
             max_value: None,
             transform: Transform::default(),
             di: 1,
-            decimals: Some(0),
-            bcd_bytes: Some(8),
-            bcd_signed: false,
+            bcd: Some(BcdFormat::new(8, 0, false, "1".into()).expect("valid test BCD field")),
         };
         assert_eq!(Dl645ValueCodec::decode_point_value(&point, &bytes)?, value);
         Ok(())

@@ -2,7 +2,6 @@
 use super::*;
 use crate::{
     auth::tests::Fixture as TestsFixture,
-    configuration::ChannelOperationGates,
     control_runtime::{ControlPersistence, ControlRuntime},
     northward::manager::NGNorthwardManager,
     request_input_fixture,
@@ -18,10 +17,13 @@ use ng_gateway_domain::{
     },
     enums::common::{EntityType, Operation},
     error::storage::StorageError,
-    settings::{ExtensionStoreSettings, Southward},
+    settings::{ExtensionStoreSettings, Southward, Sqlite},
 };
 use ng_gateway_models::{
+    broker::IngressReceipt,
     control::binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId},
+    generation::{ConfigEpoch, SessionEpoch},
+    identity::OperationId,
     value::NGValue,
 };
 use ng_gateway_native::{budget::HostBudgetProvider, ingress::NorthwardIngressProvider};
@@ -36,11 +38,13 @@ use ng_gateway_sdk::{
     engineering,
     ffi::ingress::NativeNorthwardIngress,
     ingress::IngressGeneration,
-    northward::{model::WritePoint, NorthwardEvent, NorthwardIngress},
+    northward::{model::WritePoint, NorthwardEvent},
     revocation, sdk,
 };
 use ng_gateway_test_support::sqlite::{self, InstalledSqlite};
-use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
+use sea_orm::{
+    sqlx::sqlite::SqliteOperation, ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement,
+};
 use serde_json::json;
 use std::{
     error::Error,
@@ -48,20 +52,17 @@ use std::{
     io::Result as StdResult,
     num::NonZeroU64,
     pin::pin,
-    sync::atomic::AtomicUsize,
+    sync::{atomic::AtomicUsize, mpsc as blocking, Weak},
     task::Poll,
     time::Instant as TimeInstant,
 };
 use tempfile::TempDir;
 use tokio::{
     runtime::{Builder, Handle},
-    sync::{
-        mpsc,
-        oneshot::{self, error::TryRecvError},
-        watch,
-    },
+    sync::{mpsc, oneshot, watch},
     task, time,
 };
+use uuid::Uuid;
 
 #[path = "native_progress.rs"]
 mod native_progress;
@@ -87,15 +88,13 @@ async fn native_receipt_requires_a_committed_control_operation() -> Result<(), B
     let event = NorthwardEvent::WritePoint(WritePoint {
         received_at: TimeInstant::now(),
         request_id: "native-sqlite-write".into(),
-        idempotency_key: "native-sqlite-intent".into(),
+        idempotency_key: "native-sqlite-intent".parse().expect("fixture key"),
         point_id: 17,
         value: NGValue::Boolean(true),
         timestamp: ChronoUtc::now(),
         timeout_ms: Some(1000),
     });
-    let (event, local) = NorthwardIngress::awaiting_durable_control(event);
-    let mut local = local.ok_or("missing native-side receipt waiter")?;
-    let mut forward = Box::pin(native.forward(event));
+    let mut forward = Box::pin(native.forward(event.into()));
     if let Poll::Ready(result) = futures::poll!(forward.as_mut()) {
         return Err(format!("expected native.forward to remain pending, got {result:?}").into());
     }
@@ -103,20 +102,23 @@ async fn native_receipt_requires_a_committed_control_operation() -> Result<(), B
         .await?
         .ok_or("the original host never received a native write")?;
     let (event, receipt, transport) = envelope.into_parts();
-    let NorthwardEvent::WritePoint(request) = event else {
+    let Ok(NorthwardEvent::WritePoint(request)) = event.event else {
         return Err("the original host received the wrong native event".into());
     };
     assert!(transport.is_some());
     if let Poll::Ready(result) = futures::poll!(forward.as_mut()) {
         return Err(format!("expected native.forward to remain pending, got {result:?}").into());
     }
-    assert!(matches!(local.try_recv(), Err(TryRecvError::Empty)));
 
     let receiving = Shared::try_new(&original, || {
         DataLease::from(ByteLease::new(original.clone()))
     })?;
-    let launch = fixture.launch(&request.idempotency_key, false, Duration::from_secs(60));
-    let RegistrationOutcome::Created(operation) = fixture
+    let launch = fixture.launch(
+        request.idempotency_key.as_ref(),
+        false,
+        Duration::from_secs(60),
+    );
+    let RegistrationOutcome::Created { operation, .. } = fixture
         .repository()
         .control_operations()
         .register(
@@ -136,10 +138,12 @@ async fn native_receipt_requires_a_committed_control_operation() -> Result<(), B
     assert_eq!(readback.state, ControlOperationState::Registered);
     receipt
         .ok_or("the original host receipt was not retained")?
-        .send(readback.operation_id)
+        .send(IngressReceipt::Registered(readback.operation_id))
         .map_err(|_| "the native operation stopped before receipt")?;
-    time::timeout(Duration::from_secs(2), forward).await??;
-    assert_eq!(local.await?, readback.operation_id);
+    assert_eq!(
+        time::timeout(Duration::from_secs(2), forward).await??,
+        IngressReceipt::Registered(readback.operation_id)
+    );
     fixture.coordinator.shutdown().await?;
     Ok(())
 }
@@ -153,7 +157,7 @@ async fn failed_restart_recovery_keeps_control_execution_fenced() -> Result<(), 
     })?;
     let db = fixture.database();
     let launch = fixture.launch("restart-recovery-failure", false, Duration::from_secs(60));
-    let RegistrationOutcome::Created(operation) = fixture
+    let RegistrationOutcome::Created { operation, .. } = fixture
         .repository()
         .control_operations()
         .register(
@@ -511,6 +515,67 @@ async fn oversized_native_completion_is_rejected_before_any_dispatch_grant(
     Ok(())
 }
 
+/// An execution violating its declared envelope retains only its own physical lock.
+#[tokio::test]
+async fn oversized_actual_completion_is_uncertain_without_poisoning_other_targets(
+) -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::with_settings(ControlSettings {
+        max_event_bytes: 1024,
+        ..ControlSettings::default()
+    })
+    .await?;
+    let first = fixture
+        .coordinator
+        .launch(
+            fixture.launch("broken-report", false, Duration::from_secs(2)),
+            |context| async move {
+                context
+                    .validate_completion_evidence(
+                        json!({"driverCompletion":{"kind":"serviceAccepted","response":true}}),
+                    )
+                    .await?;
+                context.before_send(ControlSendPhase::Action).await?;
+                Ok(ControlOutcome::ServiceAccepted {
+                    response: Some(json!("over".repeat(2048))),
+                })
+            },
+        )
+        .await?;
+    let uncertain = fixture.finished(first.operation_id).await?;
+    assert_eq!(uncertain.state, ControlOperationState::Indeterminate);
+    assert!(fixture.channel_occupied(1).await?);
+    assert!(fixture.coordinator.new_execution_available());
+    let second = fixture
+        .coordinator
+        .launch(
+            fixture.launch("healthy", false, Duration::from_secs(2)),
+            |context| async move {
+                context.before_send(ControlSendPhase::Action).await?;
+                Ok(ControlOutcome::ServiceAccepted {
+                    response: Some(json!(true)),
+                })
+            },
+        )
+        .await?;
+    assert_eq!(
+        fixture.finished(second.operation_id).await?.state,
+        ControlOperationState::ServiceAccepted
+    );
+    assert!(fixture.channel_occupied(1).await?);
+    fixture.coordinator.shutdown().await?;
+    // Indeterminate is deliberately observable before the independently retained
+    // completion is appended. A successful drain must include the latter write.
+    let receipt = fixture.receiving()?;
+    let retained = fixture
+        .coordinator
+        .get(first.operation_id, &receipt)
+        .await?
+        .ok_or("missing retained operation")?;
+    assert!(retained.completion_fingerprint.is_some());
+    assert_eq!(retained.state, ControlOperationState::Indeterminate);
+    Ok(())
+}
+
 /// These preflight and status cases use an unavailable installed store.
 pub(super) async fn closed_control_store() -> Result<Arc<SqliteControlOperations>, Box<dyn Error>> {
     let database = InstalledSqlite::new().await?;
@@ -627,7 +692,7 @@ impl Fixture {
         authorities
             .verify(
                 authority_id,
-                1,
+                1_i64.try_into()?,
                 verification(),
                 coordinator.capacity(),
                 &receiving,
@@ -637,8 +702,8 @@ impl Fixture {
             .propose_route(
                 ControlRouteProposal {
                     authority_id,
-                    channel_id: 1,
-                    device_id: 7,
+                    channel_id: 1.try_into()?,
+                    device_id: 7.try_into()?,
                     expected_revision: None,
                     route_snapshot: json!({"fixture":true}),
                 },
@@ -649,7 +714,13 @@ impl Fixture {
             )
             .await?;
         authorities
-            .verify_route(7, 1, verification(), coordinator.capacity(), &receiving)
+            .verify_route(
+                7.try_into()?,
+                1_i64.try_into()?,
+                verification(),
+                coordinator.capacity(),
+                &receiving,
+            )
             .await?;
         coordinator
             .recover(repository.control_recovery().as_ref(), &receiving)
@@ -677,8 +748,14 @@ impl Fixture {
             DataLease::from(ByteLease::new(self.coordinator.original.clone()))
         })
         .expect("fixture control input receipt admission");
+        let generation = IngressGeneration {
+            config_epoch: ConfigEpoch::from_raw(9).expect("nonzero test epoch"),
+            session_epoch: SessionEpoch::from_raw(42).expect("nonzero test epoch"),
+        };
+        let mut target_snapshot = sqlite::resolution(1, 7, key);
+        Arc::make_mut(&mut target_snapshot).association = generation;
         ControlLaunch {
-            feedback_store: std::sync::Weak::new(),
+            feedback_store: Weak::new(),
             input_credit,
             execution: ControlExecution::App {
                 _admission: self
@@ -687,30 +764,36 @@ impl Fixture {
                     .expect("fixture control admission has configured capacity"),
             },
             registration: ControlRegistration {
+                broker: None,
                 session: None,
-                operation_id: Uuid::new_v4(),
+                operation_id: Uuid::new_v4().try_into().expect("fixture operation"),
                 principal: "app:1".into(),
                 scope: "test".into(),
-                idempotency_key: key.into(),
-                client_request: json!({"value":true}),
-                target_snapshot: json!({"fixture":key}),
-                channel_id: 1,
-                device_id: 7,
-                authority_binding_revision: 2,
+                idempotency_key: key.parse().expect("fixture key"),
+                client_request: sqlite::intent(&json!({"value":true})),
+                target_snapshot,
+                channel_id: 1i32.try_into().expect("valid fixture channel_id"),
+                device_id: 7i32.try_into().expect("valid fixture device_id"),
+                authority_binding_revision: 2u64
+                    .try_into()
+                    .expect("valid fixture authority_binding_revision"),
                 binding: binding.clone(),
-                configuration_revision: 1,
+                configuration_revision: 1u64
+                    .try_into()
+                    .expect("valid fixture configuration_revision"),
                 deadline: Utc::now() + ChronoDuration::seconds(30),
             },
             target: ControlTarget {
-                channel_id: 1,
-                device_id: 7,
+                channel_id: 1i32.try_into().expect("valid fixture channel_id"),
+                device_id: 7i32.try_into().expect("valid fixture device_id"),
                 binding,
-                authority_binding_revision: 2,
-                configuration_revision: 1,
-                generation: IngressGeneration {
-                    config_epoch: 9,
-                    session_epoch: 42,
-                },
+                authority_binding_revision: 2u64
+                    .try_into()
+                    .expect("valid fixture authority_binding_revision"),
+                configuration_revision: 1u64
+                    .try_into()
+                    .expect("valid fixture configuration_revision"),
+                generation,
             },
             deadline: Instant::now() + duration,
             source_cancel: None,
@@ -719,7 +802,7 @@ impl Fixture {
     }
     pub(crate) async fn finished(
         &self,
-        id: Uuid,
+        id: OperationId,
     ) -> Result<BackingOwner<ControlOperation, ByteLease>, Box<dyn Error>> {
         let receiving = self.receiving()?;
         let operation = self
@@ -1081,7 +1164,9 @@ async fn distinct_physical_objects_dispatch_concurrently_while_the_same_object_s
     };
     contender.registration.binding.footprints = vec![occupied.clone()];
     contender.target.binding.footprints = vec![occupied];
-    contender.registration.target_snapshot = json!({"fixture":"concurrent-a"});
+    contender.registration.target_snapshot = sqlite::resolution(1, 7, "concurrent-a");
+    Arc::make_mut(&mut contender.registration.target_snapshot).association =
+        contender.target.generation;
     let invoked = Arc::new(AtomicUsize::new(0));
     let competing_invoked = Arc::clone(&invoked);
     let concurrent = time::timeout(Duration::from_secs(3), async {
@@ -1173,7 +1258,11 @@ async fn late_operate_many_termination_retains_occupancy_without_authorizing_can
     assert!(!events
         .iter()
         .any(|event| event.phase == Some(ControlSendPhase::Cancel)));
-    assert!(fixture.channel_occupied(operation.channel_id).await?);
+    assert!(
+        fixture
+            .channel_occupied(operation.channel_id.into())
+            .await?
+    );
     Ok(())
 }
 
@@ -1236,7 +1325,11 @@ async fn late_cancel_response_finishes_the_original_normal_operate_many_result(
     assert!(events
         .iter()
         .any(|event| event.state == ControlOperationState::Indeterminate));
-    assert!(!fixture.channel_occupied(operation.channel_id).await?);
+    assert!(
+        !fixture
+            .channel_occupied(operation.channel_id.into())
+            .await?
+    );
     Ok(())
 }
 
@@ -1597,6 +1690,25 @@ async fn late_positive_termination_report_closes_unknown_without_erasing_it(
     Ok(())
 }
 
+/// On the fixture's only reader, SQLite evaluates the final column only on
+/// whole-row reads. The independent writer retains the complete original.
+async fn require_scalar_cancel_read(
+    auth: &TestsFixture,
+    fixture: &Fixture,
+    id: OperationId,
+) -> Result<(), Box<dyn Error>> {
+    let receiving = fixture.receiving()?;
+    assert!(fixture.coordinator.get(id, &receiving).await?.is_some());
+    auth.reader.execute_unprepared(
+        "CREATE TEMP VIEW control_operation AS SELECT *, abs(-9223372036854775808) AS reject_full_row FROM main.control_operation"
+    ).await?;
+    assert!(matches!(
+        fixture.coordinator.get(id, &receiving).await,
+        Err(NGError::Error(message)) if message.contains("integer overflow")
+    ));
+    Ok(())
+}
+
 #[tokio::test]
 async fn operator_cancellation_is_owned_and_prevents_operate_before_releasing_selection(
 ) -> Result<(), Box<dyn Error>> {
@@ -1642,7 +1754,6 @@ async fn operator_cancellation_is_owned_and_prevents_operate_before_releasing_se
             },
             southward,
             northward,
-            Arc::new(ChannelOperationGates::default()),
         );
         let permission =
             Permission::operation(EntityType::Point, Operation::WritePoint, "point:execute");
@@ -1734,12 +1845,16 @@ async fn operator_cancellation_is_owned_and_prevents_operate_before_releasing_se
             .await?;
         selected_rx.await?;
         let request = CancelControlRequest {
-            idempotency_key: "cancel-live-original".into(),
-            expected_fingerprint: operation.fingerprint.clone(),
+            idempotency_key: "cancel-live-original".parse().expect("fixture key"),
+            expected_fingerprint: operation.fingerprint,
             reason: "Operator confirmed original selection should be released".into(),
         };
+        require_scalar_cancel_read(&auth, &fixture, operation.operation_id).await?;
         let accepted = runtime
             .cancel_operation_fixture(operation.operation_id, request.clone(), principal.clone())
+            .await?;
+        auth.reader
+            .execute_unprepared("DROP VIEW temp.control_operation")
             .await?;
         assert_eq!(accepted.state, ControlOperationState::Selected);
         assert!(accepted.cancellation.is_some());
@@ -1768,6 +1883,41 @@ async fn operator_cancellation_is_owned_and_prevents_operate_before_releasing_se
         confirm_tx.send(()).map_err(|_| "confirm owner stopped")?;
         let finished = fixture.finished(operation.operation_id).await?;
         assert_eq!(finished.state, ControlOperationState::Cancelled);
+        time::timeout(Duration::from_secs(2), async {
+            while fixture.coordinator.has_live_owner(operation.operation_id) {
+                task::yield_now().await;
+            }
+        })
+        .await?;
+        let read_counts = || async {
+            let row=fixture.database().query_one_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
+                "SELECT COUNT(*) AS total,COUNT(cancellation_json) AS requests,COUNT(completion_fingerprint) AS completions,MAX(sequence) AS last FROM control_operation_event WHERE operation_id=?",
+                [operation.operation_id.to_string().into()])).await?.ok_or("missing audit")?;
+            Ok::<_, Box<dyn Error>>((
+                row.try_get::<i64>("", "total")?,
+                row.try_get::<i64>("", "requests")?,
+                row.try_get::<i64>("", "completions")?,
+                row.try_get::<i64>("", "last")?,
+            ))
+        };
+        let settled = read_counts().await?;
+        assert_eq!(settled.0, settled.3);
+        assert_eq!((settled.1, settled.2), (1, 1));
+        assert_eq!(
+            u64::try_from(settled.0)?,
+            finished.event_count + u64::from(finished.completion_fingerprint.is_none())
+        );
+        require_scalar_cancel_read(&auth, &fixture, operation.operation_id).await?;
+        let duplicate = runtime
+            .cancel_operation_fixture(operation.operation_id, request.clone(), principal.clone())
+            .await?;
+        auth.reader
+            .execute_unprepared("DROP VIEW temp.control_operation")
+            .await?;
+        assert_eq!(duplicate.cancellation, finished.cancellation);
+        assert_eq!(read_counts().await?, settled);
+        assert_eq!(duplicate.event_count, u64::try_from(settled.0)?);
+        assert!(duplicate.completion_fingerprint.is_some());
         fixture.coordinator.shutdown().await?;
         // This owner stopped accepting new mutations; durable retry is checked through a fresh owner.
         let replay = ControlCoordinator::new(
@@ -1803,14 +1953,17 @@ impl ControlCoordinator {
     /// Bind the durable retry fixture to the same original-domain cancellation task.
     pub(crate) async fn request_cancellation_fixture(
         self: &Arc<Self>,
-        id: Uuid,
+        id: OperationId,
         request: CancelControlRequest,
         principal: AuthenticatedPrincipal,
         revision: i64,
     ) -> NGResult<ControlOperation> {
         let input = request_input_fixture::input(&self.original, || request)
             .map_err(|_| NGError::ServiceUnavailable)?;
-        self.request_cancellation(id, input, principal, revision)
+        let prior = self
+            .cancellation_requested(id, principal.user_id, input.storage_credit())
+            .await?;
+        self.request_cancellation(prior, input, principal, revision)
             .await
             .into_parts()
             .value
@@ -2005,7 +2158,6 @@ async fn operator_repair_stays_available_with_sends_fenced_and_queued_mutation_r
         },
         southward,
         northward,
-        Arc::new(ChannelOperationGates::default()),
     );
     coordinator.ready.store(false, Ordering::Release);
     let repair_id = PhysicalAuthorityId::try_from(Uuid::new_v4())?;
@@ -2142,5 +2294,225 @@ async fn late_selection_facts_keep_unknown_and_definite_rejection_closes_only_or
         assert!(context.before_send(ControlSendPhase::Cancel).await.is_err());
         fixture.coordinator.shutdown().await?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_busy_retries_the_completion_without_rebuilding_or_resending(
+) -> Result<(), Box<dyn Error>> {
+    let directory = TempDir::new()?;
+    let settings = Sqlite {
+        timeout: 500,
+        ..InstalledSqlite::config(&directory.path().join("control.db"))?
+    };
+    let budget = ByteBudget::try_new(64 * 1024 * 1024)?;
+    let (repo, pools) = InstalledSqlite::observe_fresh_pools(&settings, budget.clone()).await?;
+    let db = InstalledSqlite::fixture_connection(&settings).await?;
+    let fixture = Fixture::with_database(
+        ControlSettings {
+            persistence_max_attempts: 2,
+            ..ControlSettings::default()
+        },
+        directory,
+        Arc::new(repo),
+        db.clone(),
+        budget,
+    )
+    .await?;
+    let owner = &fixture.coordinator;
+    let sends = Arc::new(AtomicUsize::new(0));
+    let armed = Arc::clone(&sends);
+    let (transition, inserted) = oneshot::channel();
+    let (next, queued) = blocking::sync_channel(1);
+    let (retired, rolled_back) = oneshot::channel();
+    let pool = pools.writer.get_sqlite_connection_pool();
+    {
+        let mut writer = pool.acquire().await?;
+        let mut handle = writer.lock_handle().await?;
+        let mut sender = Some(transition);
+        // Queue a borrower of the sole writer behind the service transition,
+        // before the coordinator can submit its separate completion.
+        handle.set_update_hook(move |event| {
+            if event.table == "control_operation_event"
+                && event.operation == SqliteOperation::Insert
+                && armed.load(Ordering::Acquire) > 0
+            {
+                if let Some(sender) = sender.take() {
+                    if sender.send(()).is_ok() {
+                        let _ = queued.recv_timeout(Duration::from_secs(10));
+                    }
+                }
+            }
+        });
+    }
+    let counted = Arc::clone(&sends);
+    let operation = owner
+        .launch(
+            fixture.launch("completion-locked", false, Duration::from_secs(30)),
+            move |context| async move {
+                context
+                    .before_send(ControlSendPhase::ParameterWrite)
+                    .await?;
+                counted.fetch_add(1, Ordering::SeqCst);
+                Ok(ControlOutcome::ServiceAccepted {
+                    response: Some(json!({"quote":"line\n\"reply\""})),
+                })
+            },
+        )
+        .await?;
+    time::timeout(Duration::from_secs(10), inserted).await??;
+    let mut claim = pin!(pool.acquire());
+    assert!(futures::poll!(&mut claim).is_pending());
+    next.send(())?;
+    let mut writer = time::timeout(Duration::from_secs(10), claim).await??;
+    let accepted = fixture.finished(operation.operation_id).await?;
+    assert_eq!(accepted.state, ControlOperationState::ServiceAccepted);
+    assert!(accepted.completion_fingerprint.is_none());
+    db.execute_unprepared("BEGIN IMMEDIATE").await?;
+    {
+        let mut handle = writer.lock_handle().await?;
+        handle.remove_update_hook();
+        let mut sender = Some(retired);
+        handle.set_rollback_hook(move || {
+            if let Some(sender) = sender.take() {
+                let _ = sender.send(());
+            }
+        });
+    }
+    drop(writer);
+    let retry = time::timeout(Duration::from_secs(12), rolled_back).await;
+    db.execute_unprepared("ROLLBACK").await?;
+    retry??;
+    pool.acquire()
+        .await?
+        .lock_handle()
+        .await?
+        .remove_rollback_hook();
+    time::timeout(Duration::from_secs(10),async {
+        loop {
+            let row = db.query_one_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
+                "SELECT 1 AS done FROM control_operation WHERE operation_id=? AND completion_fingerprint IS NOT NULL", [operation.operation_id.to_string().into()])).await?;
+            if row.is_some() {return Ok::<_,Box<dyn Error>>(());}
+            time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await??;
+    owner.shutdown().await?;
+    assert_eq!(sends.load(Ordering::SeqCst), 1);
+    let read = fixture.receiving()?;
+    let (record, events) = fixture
+        .repository()
+        .control_history()
+        .read_snapshot(operation.operation_id, &read)
+        .await?
+        .ok_or("missing operation")?;
+    assert_eq!(record.state, ControlOperationState::ServiceAccepted);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.completion_fingerprint.is_some())
+            .count(),
+        1
+    );
+    let complete = events
+        .iter()
+        .find(|event| event.completion_fingerprint.is_some())
+        .ok_or("missing completion")?;
+    let actual=db.query_one_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
+        "SELECT encoded_bytes FROM control_operation_event WHERE operation_id=? AND completion_fingerprint IS NOT NULL",
+        [operation.operation_id.to_string().into()])).await?.ok_or("missing accounting")?;
+    assert_eq!(
+        actual.try_get::<i64>("", "encoded_bytes")?,
+        i64::try_from(serde_json::to_vec(complete)?.len())?
+    );
+    // Replaying the original report through the same persistence state
+    // machine must keep its prepared backing across a real busy result.
+    let mut delivery = CompletionWrite::default();
+    let mut encodes = 0;
+    let mut prepare = || {
+        encodes += 1;
+        let evidence = complete
+            .evidence
+            .as_ref()
+            .ok_or(ControlError::AuditReservationExhausted)?;
+        owner.store.prepare_completion(
+            operation.operation_id,
+            json_copy::copy_value(&read, evidence)?,
+            &read,
+        )
+    };
+    db.execute_unprepared("BEGIN IMMEDIATE").await?;
+    let busy = delivery.persist(&mut prepare).await;
+    db.execute_unprepared("ROLLBACK").await?;
+    assert!(matches!(busy, Err(error) if error.is_write_retryable()));
+    assert!(delivery.persist(&mut prepare).await?);
+    assert!(!delivery.persist(&mut prepare).await?);
+    assert_eq!(encodes, 1);
+    let after = fixture
+        .coordinator
+        .get(operation.operation_id, &read)
+        .await?
+        .ok_or("lost report")?;
+    assert_eq!(after.event_count, record.event_count);
+    assert_eq!(after.completion_fingerprint, record.completion_fingerprint);
+    Ok(())
+}
+
+#[tokio::test]
+async fn mismatched_registration_cannot_reach_a_driver_or_occupy_a_target(
+) -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new().await?;
+    let sends = Arc::new(AtomicUsize::new(0));
+    for mismatch in 0..6 {
+        let mut launch = fixture.launch("wrong-control-owner", false, Duration::from_secs(5));
+        let id = launch.registration.operation_id;
+        let target = &mut launch.target;
+        match mismatch {
+            0 => target.channel_id = 2.try_into()?,
+            1 => target.device_id = 8.try_into()?,
+            2 => {
+                target.configuration_revision = target
+                    .configuration_revision
+                    .checked_next()
+                    .ok_or("configuration")?
+            }
+            3 => {
+                target.authority_binding_revision = target
+                    .authority_binding_revision
+                    .checked_next()
+                    .ok_or("binding")?
+            }
+            4 => {
+                target.generation.session_epoch = target
+                    .generation
+                    .session_epoch
+                    .checked_next()
+                    .ok_or("session")?
+            }
+            _ => {
+                target.generation.config_epoch = target
+                    .generation
+                    .config_epoch
+                    .checked_next()
+                    .ok_or("configuration epoch")?
+            }
+        }
+        let count = Arc::clone(&sends);
+        let result = fixture
+            .coordinator
+            .launch(launch, move |_| async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                Err(DriverError::ServiceUnavailable)
+            })
+            .await;
+        assert!(matches!(result, Err(NGError::ConfigurationError(_))));
+        assert!(fixture
+            .coordinator
+            .get(id, &fixture.receiving()?)
+            .await?
+            .is_none());
+    }
+    assert_eq!(sends.load(Ordering::SeqCst), 0);
+    assert!(!fixture.channel_occupied(1).await?);
+    fixture.coordinator.shutdown().await?;
     Ok(())
 }

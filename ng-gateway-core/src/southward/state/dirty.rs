@@ -123,8 +123,8 @@ impl DeviceDirtySlot {
     }
 
     /// Record dirty device-relative point offsets strictly bottom-up (`leaf -> l1 -> l0`).
-    fn set_offsets(&self, relative_offsets: &[u32]) {
-        for &offset in relative_offsets {
+    fn set_offsets(&self, relative_offsets: impl Iterator<Item = u32>) {
+        for offset in relative_offsets {
             if offset >= self.point_count {
                 continue;
             }
@@ -444,15 +444,10 @@ impl DirtyQueue {
                 let before = old.point(device.point_range.start.checked_add(offset)?)?;
                 new.relative_offset(next.local_slot_by_id(before.point_id)?)
             };
-            let moved = if full {
-                (0..device.point_count() as u32)
-                    .filter_map(remap)
-                    .collect::<Vec<_>>()
+            if full {
+                self.mark_dirty(new.key, (0..device.point_count() as u32).filter_map(remap));
             } else {
-                offsets.into_iter().filter_map(remap).collect::<Vec<_>>()
-            };
-            if !moved.is_empty() {
-                self.mark_dirty(new.key, &moved);
+                self.mark_dirty(new.key, offsets.into_iter().filter_map(remap));
             }
         }
     }
@@ -493,17 +488,22 @@ impl DirtyQueue {
     /// Mark specific device-relative point offsets dirty and schedule the device once.
     ///
     /// Returns `true` if the device is live and dirty state was recorded.
-    pub(crate) fn mark_dirty(&self, device_key: DeviceKey, relative_offsets: &[u32]) -> bool {
+    pub(crate) fn mark_dirty(
+        &self,
+        device_key: DeviceKey,
+        relative_offsets: impl IntoIterator<Item = u32>,
+    ) -> bool {
         self.mark_dirty_step(device_key, relative_offsets, || {})
     }
 
     fn mark_dirty_step(
         &self,
         device_key: DeviceKey,
-        relative_offsets: &[u32],
+        relative_offsets: impl IntoIterator<Item = u32>,
         before_overflow_publish: impl FnOnce(),
     ) -> bool {
-        if relative_offsets.is_empty() {
+        let mut relative_offsets = relative_offsets.into_iter().peekable();
+        if relative_offsets.peek().is_none() {
             return false;
         }
         let slots = self.slots.load();
@@ -755,7 +755,10 @@ mod tests {
         ChannelActivationInput, DeviceActivationInput, SlotDirectory,
     };
     use arc_swap::ArcSwap;
-    use ng_gateway_models::{key::DeviceKey, value::data_type::DataType};
+    use ng_gateway_models::{
+        key::DeviceKey,
+        value::{data_type::DataType, range::NumericBound},
+    };
     use ng_gateway_sdk::{
         southward::{
             types::{AccessMode, DataPointType, ReportType, Status},
@@ -883,10 +886,10 @@ mod tests {
         fn unit(&self) -> Option<&str> {
             None
         }
-        fn min_value(&self) -> Option<f64> {
+        fn min_value(&self) -> Option<NumericBound> {
             None
         }
-        fn max_value(&self) -> Option<f64> {
+        fn max_value(&self) -> Option<NumericBound> {
             None
         }
         fn transform(&self) -> &Transform {
@@ -954,8 +957,8 @@ mod tests {
         let keys = setup_channel(&dir, &queue, 1, 2, 130);
 
         // Repeated marks on device 0 produce strictly ONE queued token.
-        assert!(queue.mark_dirty(keys[0], &[0, 65, 129]));
-        assert!(queue.mark_dirty(keys[0], &[1, 65]));
+        assert!(queue.mark_dirty(keys[0], [0, 65, 129]));
+        assert!(queue.mark_dirty(keys[0], [1, 65]));
         assert_eq!(queue.queued_len(), 1);
         assert_eq!(queue.slot_state(keys[0]), Some(STATE_QUEUED));
 
@@ -968,7 +971,7 @@ mod tests {
         assert_ne!(keys[0].generation, new_keys[0].generation);
         assert!(weak_old.upgrade().is_none());
         assert_eq!(queue.queued_len(), 0);
-        assert!(queue.mark_dirty(new_keys[0], &[3, 128]));
+        assert!(queue.mark_dirty(new_keys[0], [3, 128]));
         assert_eq!(queue.queued_len(), 1);
 
         let batch = queue.dequeue_batch(16);
@@ -992,7 +995,7 @@ mod tests {
         let weak_old = queue.slot_weak(old_keys[0]).expect("old slot");
 
         // Enqueue an old-generation token too to prove it cannot consume the new generation.
-        assert!(queue.mark_dirty(old_keys[0], &[1]));
+        assert!(queue.mark_dirty(old_keys[0], [1]));
 
         let b_entered_old_table = Arc::new(Barrier::new(2));
         let b_new_gen_enqueued = Arc::new(Barrier::new(2));
@@ -1019,7 +1022,7 @@ mod tests {
         let new_keys = setup_channel(&dir, &queue, 1, 1, 64);
         assert_eq!(old_keys[0].slot, new_keys[0].slot);
         assert_ne!(old_keys[0].generation, new_keys[0].generation);
-        assert!(queue.mark_dirty(new_keys[0], &[42]));
+        assert!(queue.mark_dirty(new_keys[0], [42]));
         // Producer stops here permanently — NO sentinel point written!
 
         b_new_gen_enqueued.wait();
@@ -1046,7 +1049,7 @@ mod tests {
         let keys = setup_channel(&dir, &queue, 1, 2, 64);
 
         // Fill the 1-slot bounded ring with device 0.
-        assert!(queue.mark_dirty(keys[0], &[3]));
+        assert!(queue.mark_dirty(keys[0], [3]));
         assert_eq!(queue.queued_len(), 1);
 
         let b_overflow_counted = Arc::new(Barrier::new(2));
@@ -1057,7 +1060,7 @@ mod tests {
         let b1_prod = Arc::clone(&b_overflow_counted);
         let b2_prod = Arc::clone(&b_recovery_ran);
         let producer = thread::spawn(move || {
-            assert!(q_prod.mark_dirty_step(key1, &[19], || {
+            assert!(q_prod.mark_dirty_step(key1, [19], || {
                 b1_prod.wait();
                 b2_prod.wait();
             }));
@@ -1097,7 +1100,7 @@ mod tests {
         let keys = setup_channel(&dir, &queue, 1, 8, 16);
 
         for (i, &key) in keys.iter().enumerate() {
-            assert!(queue.mark_dirty(key, &[i as u32]));
+            assert!(queue.mark_dirty(key, [i as u32]));
         }
         assert_eq!(queue.overflow_pending_count.load(Ordering::Acquire), 6);
 
@@ -1126,7 +1129,7 @@ mod tests {
 
         // 1. 100,000-point device: single dirty point scans only 3 hierarchical words (l0 + l1 + leaf).
         let big_keys = setup_channel(&dir, &queue, 1, 1, 100_000);
-        assert!(queue.mark_dirty(big_keys[0], &[99_999]));
+        assert!(queue.mark_dirty(big_keys[0], [99_999]));
         let (drained, scanned) = queue.dequeue_counted(4);
         assert_eq!(drained.len(), 1);
         assert_eq!(drained[0].dirty_offsets, vec![99_999]);
@@ -1139,7 +1142,7 @@ mod tests {
         let slot = queue.slots.load()[big_keys[0].slot_index()]
             .clone()
             .expect("live slot");
-        assert!(queue.mark_dirty(big_keys[0], &[10]));
+        assert!(queue.mark_dirty(big_keys[0], [10]));
         assert_eq!(queue.queued_len(), 1);
         let popped = queue.ring.lock().pop().expect("queued token");
         assert_eq!(popped.device_key, big_keys[0]);
@@ -1154,8 +1157,8 @@ mod tests {
             Ok(STATE_QUEUED)
         );
         // While draining, multiple producer updates set DRAINING_REARMED without pushing duplicate tokens.
-        assert!(queue.mark_dirty(big_keys[0], &[20]));
-        assert!(queue.mark_dirty(big_keys[0], &[30]));
+        assert!(queue.mark_dirty(big_keys[0], [20]));
+        assert!(queue.mark_dirty(big_keys[0], [30]));
         assert_eq!(queue.queued_len(), 0);
         // Drain claimed slot consumes bits and transitions DRAINING_REARMED -> QUEUED (strictly 1 re-queued token).
         let first = queue
@@ -1179,7 +1182,7 @@ mod tests {
             .filter_map(|&k| queue.slot_weak(k))
             .collect();
         for &k in &spike_keys {
-            assert!(queue.mark_dirty(k, &[0]));
+            assert!(queue.mark_dirty(k, [0]));
         }
         queue.retire_devices(&spike_keys);
         assert_eq!(queue.queued_len(), 0);
@@ -1209,11 +1212,11 @@ mod tests {
             for round in 0..2000u32 {
                 let idx = (round as usize) % prod_keys.len();
                 let offset = round % 200;
-                assert!(q_prod.mark_dirty(prod_keys[idx], &[offset]));
+                assert!(q_prod.mark_dirty(prod_keys[idx], [offset]));
             }
             // Write each device's unique final offset and STOP immediately — NO sentinel afterwards!
             for (idx, &key) in prod_keys.iter().enumerate() {
-                assert!(q_prod.mark_dirty(key, &[prod_finals[idx]]));
+                assert!(q_prod.mark_dirty(key, [prod_finals[idx]]));
             }
         });
 

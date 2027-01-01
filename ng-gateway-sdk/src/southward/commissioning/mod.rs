@@ -11,6 +11,7 @@ use crate::{
     error::{DriverError, DriverResult},
     ingress::IngressGeneration,
     installation::InstallationRoot,
+    revocation::Authority as RevocationAuthority,
     southward::{RuntimeChannel, RuntimeDevice, RuntimePoint},
 };
 use async_trait::async_trait;
@@ -274,7 +275,7 @@ pub struct Context {
     /// Issuer-assigned operation scope. An isolated session owns a distinct generation.
     pub generation: u64,
     /// Read-only comparison during isolated TLS preparation. No durable admission is supplied.
-    pub revocations: Option<Arc<dyn crate::revocation::Authority>>,
+    pub revocations: Option<Arc<dyn RevocationAuthority>>,
     /// Absolute deadline reconstructed conservatively in the receiving runtime.
     pub deadline: Instant,
     /// Host cancellation for this command.

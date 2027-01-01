@@ -81,6 +81,7 @@ mod tests {
         domain::native_artifact::{NativeImageError, NativeImageLimits},
         lifecycle::installation::RuntimePaths,
     };
+    use ng_gateway_runtime::execution::ProcessMemory;
     use ng_gateway_test_support::native_budget;
     use std::{
         env::{self, consts},
@@ -169,14 +170,14 @@ mod tests {
                 max_image_bytes: 32 * 1024 * 1024,
                 max_concurrent_loads: 1,
             },
-            &ng_gateway_runtime::execution::ProcessMemory::from(native_budget::original()),
+            &ProcessMemory::from(native_budget::original()),
             Default::default(),
             &RuntimePaths::capture(".").expect("absolute test installation root"),
         )?;
         assert!(matches!(
             images.with_image(&image, None, |_| Ok(())).await,
             Err(NativeImageError::Identity(message))
-                if message.contains("Missing native export ng_gateway_plugin_v4")
+                if message.contains("Missing native export ng_gateway_plugin_v5")
         ));
         Ok(())
     }

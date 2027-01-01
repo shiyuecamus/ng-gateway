@@ -1,7 +1,7 @@
 //! Reviewed engineering publication intent and durable configuration provenance.
 use super::{
     commissioning::publication::ReviewDigest,
-    configuration::{ConfigurationRevision, ConfigurationView},
+    configuration::ConfigurationView,
     engineering::{MappedDevice, MappedPoint, MappedReport, MappingPreview, MappingRequest},
 };
 use crate::{
@@ -13,6 +13,7 @@ use crate::{
     ports::topology::{ChannelInput, ChannelTopologyInput},
 };
 use chrono::{DateTime, Utc};
+use ng_gateway_models::identity::ConfigurationRevision;
 use ng_gateway_sdk::{
     engineering::{declarations::IedContract, AssetDigest},
     southward::{

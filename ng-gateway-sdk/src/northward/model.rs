@@ -14,8 +14,9 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use ng_gateway_error::control::WritePointErrorKind;
 use ng_gateway_models::{
+    identity::BusinessKey,
     sample::PointSample,
-    value::{binary::BinaryValue, data_type::DataType, NGValue},
+    value::{data_type::DataType, range::NumericBound, NGValue},
 };
 use serde::{
     de::Error as DeserializeError,
@@ -44,7 +45,7 @@ pub struct Command {
     /// Transport/platform response correlation only; never a durable business identity.
     pub correlation_id: String,
     /// Caller-owned business identity. Sub-device control without it must be rejected by the host.
-    pub idempotency_key: Option<String>,
+    pub idempotency_key: Option<BusinessKey>,
     /// Command type/name
     pub key: String,
     /// Target type
@@ -58,8 +59,10 @@ pub struct Command {
     /// Command expiration time
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
-    /// Timestamp when command was issued
-    pub timestamp: DateTime<Utc>,
+    /// Original issuer clock. A gateway management request or a refused
+    /// envelope can lack this fact. A broker control cannot invent it locally.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<DateTime<Utc>>,
     /// Original decoded-input work capacity; wire input cannot mint a local receipt.
     #[serde(skip)]
     pub receiving: Option<Shared<DataLease>>,
@@ -69,7 +72,7 @@ impl Command {
     /// Create new command
     pub fn new(
         correlation_id: String,
-        idempotency_key: Option<String>,
+        idempotency_key: Option<BusinessKey>,
         key: String,
         target_type: TargetType,
         device_id: i32,
@@ -86,7 +89,7 @@ impl Command {
             device_name: Some(device_name),
             params: Some(params),
             timeout_ms: None,
-            timestamp: Utc::now(),
+            timestamp: None,
             receiving: None,
         }
     }
@@ -117,7 +120,7 @@ pub struct WritePoint {
     /// Request identifier for correlating async response.
     pub request_id: String,
     /// Stable caller-owned business intent key, independent of the reply correlation identifier.
-    pub idempotency_key: String,
+    pub idempotency_key: BusinessKey,
     /// Target point identifier.
     pub point_id: i32,
     /// Native typed value; its declared type is mandatory on the JSON boundary.
@@ -157,7 +160,7 @@ impl Serialize for WritePoint {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct WritePointWire {
     request_id: String,
-    idempotency_key: String,
+    idempotency_key: BusinessKey,
     point_id: i32,
     value_type: DataType,
     value: Value,
@@ -169,28 +172,10 @@ impl<'de> Deserialize<'de> for WritePoint {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let received_at = Instant::now();
         let wire = WritePointWire::deserialize(deserializer)?;
-        if wire.idempotency_key.trim().is_empty()
-            || wire.idempotency_key.len() > 256
-            || wire.idempotency_key.chars().any(char::is_control)
-        {
-            return Err(DeserializeError::custom(
-                "idempotencyKey requires 1..=256 UTF-8 bytes without control characters",
-            ));
-        }
-        let value = if wire.value_type == DataType::Binary {
-            let encoded = wire.value.as_str().ok_or_else(|| {
-                DeserializeError::custom(
-                    "binary write value must be its default hexadecimal JSON encoding",
-                )
-            })?;
-            NGValue::Binary(BinaryValue::from(
-                hex::decode(encoded).map_err(DeserializeError::custom)?,
-            ))
-        } else {
+        let value =
             NGValue::try_from_json_scalar(wire.value_type, &wire.value).ok_or_else(|| {
                 DeserializeError::custom("write value does not match its declared valueType")
-            })?
-        };
+            })?;
         Ok(Self {
             received_at,
             request_id: wire.request_id,
@@ -1091,9 +1076,9 @@ pub struct PointMeta {
     #[serde(default)]
     pub unit: Option<MetadataText>,
     /// Minimum allowed engineering value (optional).
-    pub min_value: Option<f64>,
+    pub min_value: Option<NumericBound>,
     /// Maximum allowed engineering value (optional).
-    pub max_value: Option<f64>,
+    pub max_value: Option<NumericBound>,
     /// Logical-layer transform rules for this point.
     ///
     /// This is always present; identity semantics are defined by `Transform`.
@@ -1152,7 +1137,7 @@ mod control_json_tests {
             let request = WritePoint {
                 received_at: Instant::now(),
                 request_id: "correlation-1".into(),
-                idempotency_key: "business-request-1".into(),
+                idempotency_key: "business-request-1".parse().expect("fixture intent"),
                 point_id: 7,
                 value: value.clone(),
                 timestamp: Utc::now(),
@@ -1184,7 +1169,7 @@ mod control_json_tests {
         let base = json!({"requestId":"1","idempotencyKey":"intent-A","pointId":7,"valueType":DataType::Boolean,"value":true,"timestamp":Utc::now()});
         let decoded: WritePoint = serde_json::from_value(base.clone())?;
         assert_eq!(decoded.request_id, "1");
-        assert_eq!(decoded.idempotency_key, "intent-A");
+        assert_eq!(decoded.idempotency_key.as_ref(), "intent-A");
         for invalid in [
             Value::Null,
             json!(""),

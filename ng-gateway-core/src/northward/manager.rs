@@ -73,7 +73,15 @@ use tracing::{debug, error, info, warn};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SnapshotAdmission {
     Admitted,
+    /// Splitting can fit these rows individually. No transport has seen them.
+    Split,
+    /// A single row cannot fit while the current lifecycle images are retained.
+    Oversized,
+    /// Temporary count or byte pressure can clear when other owners retire.
+    Capacity,
     Deferred,
+    /// A newer revision already owns this point. The device cursor stays valid.
+    Superseded,
     Obsolete,
     AwaitingAnnouncement,
 }
@@ -290,12 +298,20 @@ impl NGNorthwardManager {
                         if device.device_id != batch.device_id || !batch.source_matches(source) {
                             return SnapshotAdmission::Obsolete;
                         }
+                        if store.try_admit_points(root, &batch.entries) != Some(true) {
+                            return SnapshotAdmission::Deferred;
+                        }
                         if !ledger.is_announced(device.device_id, device.key, source) {
                             return SnapshotAdmission::AwaitingAnnouncement;
                         }
+                        if let Some(outcome) =
+                            ledger.retention_refusal(batch, &self.allocation_budget)
+                        {
+                            return outcome;
+                        }
                         match ledger.admit(batch, Instant::now()) {
                             Ok(true) => SnapshotAdmission::Admitted,
-                            Ok(false) => SnapshotAdmission::Deferred,
+                            Ok(false) => SnapshotAdmission::Capacity,
                             Err(error) => {
                                 warn!(app_id = app, %error, "Snapshot admission deferred");
                                 SnapshotAdmission::Deferred

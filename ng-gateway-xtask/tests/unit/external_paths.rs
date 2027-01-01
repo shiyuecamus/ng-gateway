@@ -1,6 +1,6 @@
 //! Failed compilation is meaningful only for the exact approved source and diagnostic set.
-use super::{checked_diagnostics, SURFACES};
-use anyhow::Result as AnyhowResult;
+use super::{checked_diagnostics, Libraries, SURFACES};
+use anyhow::{Context, Result as AnyhowResult};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, fs, path::Path};
@@ -54,6 +54,33 @@ fn independent_library_probes_preserve_every_retired_member_and_positive_control
         "ng_gateway_core::northward::manager::NGNorthwardManager::create_and_start_app",
     ] {
         assert!(paths.contains(path));
+    }
+    Ok(())
+}
+
+#[test]
+fn topology_repositories_must_be_absent_even_inside_private_modules() -> AnyhowResult<()> {
+    let events = "a".repeat(64);
+    let (selected, record) = consumer_records(&events);
+    let libraries: Libraries = serde_json::from_value(selected)?;
+    libraries.check_consumers(&events, &record)?;
+    for path in [
+        "ng_gateway_repository::channel::ChannelRepository",
+        "ng_gateway_repository::device::DeviceRepository",
+        "ng_gateway_repository::point::PointRepository",
+    ] {
+        for incomplete in [json!(["E0603"]), json!(["E0432"])] {
+            let mut changed = record.clone();
+            let case = changed["cases"]
+                .as_array_mut()
+                .context("No external probes")?
+                .iter_mut()
+                .find(|entry| entry["path"] == path)
+                .context("Missing private topology probe")?;
+            assert_eq!(case["diagnostics"], json!(["E0432", "E0603"]));
+            case["diagnostics"] = incomplete;
+            assert!(libraries.check_consumers(&events, &changed).is_err());
+        }
     }
     Ok(())
 }

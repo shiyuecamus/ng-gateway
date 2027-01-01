@@ -5,8 +5,12 @@ use crate::{
     scalar::{Area, ScalarType},
     variable::Variable,
 };
-use std::{result::Result as GenericResult, str::FromStr};
+use std::{collections::BTreeMap, result::Result as GenericResult, str::FromStr};
 type Result<T> = GenericResult<T, Error>;
+
+const MAX_DB: u16 = 64_000;
+const MAX_BIT: u8 = 7;
+pub(crate) const BYTE_SPACE: u32 = 0x20_0000;
 
 /// Strongly typed S7 address with pre-parsed fields for zero-cost reuse.
 ///
@@ -32,6 +36,70 @@ impl FromStr for Address {
         let address = parse_s7_address(input)?;
         Variable::try_from(&address)?;
         Ok(address)
+    }
+}
+
+/// Decimal Rust unsigned syntax, including a leading plus and leading zeros.
+/// Match each possible first smaller digit and leave the suffix unrestricted.
+fn decimal(maximum: u32, allow_zero: bool) -> String {
+    let digits = maximum.to_string();
+    let mut cases = vec![digits.clone()];
+    if allow_zero {
+        cases.push("0".into());
+    }
+    if digits.len() > 1 {
+        cases.push(format!("[1-9][0-9]{{0,{}}}", digits.len() - 2));
+    }
+    for (i, byte) in digits.bytes().enumerate() {
+        let low = u8::from(i == 0);
+        let high = byte - b'0';
+        if high > low {
+            cases.push(format!(
+                "{}[{low}-{}][0-9]{{{}}}",
+                &digits[..i],
+                high - 1,
+                digits.len() - i - 1
+            ));
+        }
+    }
+    format!(r"\+?0*(?:{})", cases.join("|"))
+}
+
+impl Address {
+    /// Export the native token vocabulary and complete element extents for
+    /// editors that evaluate portable regular expressions without Rust flags.
+    pub fn input_pattern() -> String {
+        let mut widths = BTreeMap::<usize, Vec<String>>::new();
+        let mut bit_tokens = Vec::new();
+        for &(token, kind) in TOKENS {
+            let spelling = token
+                .chars()
+                .map(|ch| format!("[{ch}{}]", ch.to_ascii_lowercase()))
+                .collect::<String>();
+            if kind == ScalarType::Bit {
+                bit_tokens.push(spelling);
+            } else {
+                widths
+                    .entry(kind.element_bytes())
+                    .or_default()
+                    .push(spelling);
+            }
+        }
+        let byte = decimal(BYTE_SPACE - 1, true);
+        let bit = decimal(u32::from(MAX_BIT), true);
+        let block = decimal(u32::from(MAX_DB), false);
+        let mut tails = vec![
+            format!(r"(?:{})?{byte}\.{bit}", bit_tokens.join("|")),
+            byte.clone(),
+        ];
+        for (width, tokens) in widths {
+            let last = decimal(BYTE_SPACE - width as u32, true);
+            tails.push(format!("(?:{}){last}", tokens.join("|")));
+        }
+        format!(
+            r"^\s*(?:(?:[Dd][Bb]{block}\.(?:[Dd][Bb])?|[Dd][IiPp]|[LlIiQqMmVv])(?:{})|[TtCc]{byte})\s*$",
+            tails.join("|")
+        )
     }
 }
 
@@ -296,7 +364,7 @@ fn parse_short_area(s: &str) -> Result<Option<Address>> {
 
 // Small helpers
 fn check_db(n: u16) -> Result<u16> {
-    if (1..=64000).contains(&n) {
+    if (1..=MAX_DB).contains(&n) {
         Ok(n)
     } else {
         Err(Error::Address(format!("db out of range: {n}")))
@@ -304,7 +372,7 @@ fn check_db(n: u16) -> Result<u16> {
 }
 
 fn check_byte(n: u32) -> Result<u32> {
-    if n <= 0x1f_ffff {
+    if n < BYTE_SPACE {
         Ok(n)
     } else {
         Err(Error::Address(format!("byte out of range: {n}")))
@@ -312,7 +380,7 @@ fn check_byte(n: u32) -> Result<u32> {
 }
 
 fn check_bit(n: u8) -> Result<u8> {
-    if n <= 7 {
+    if n <= MAX_BIT {
         Ok(n)
     } else {
         Err(Error::Address(format!("bit out of range: {n}")))

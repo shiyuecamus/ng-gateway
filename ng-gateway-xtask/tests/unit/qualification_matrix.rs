@@ -1,6 +1,7 @@
 //! Regression matrix for command boundaries, complete coverage and the actual UI compiler output.
 use super::{
-    architecture::review, bindings, quality, structure, verify, Coverage, Gate, Scope, SELECTIONS,
+    architecture::review, bindings, quality, structure, verify, verify_worktree, Coverage, Gate,
+    Scope, SELECTIONS,
 };
 use crate::{
     build_artifacts::is_sha256,
@@ -10,15 +11,17 @@ use crate::{
         cases::{self, CaseState, Suite},
         ci::Job,
         command::GateReceipt,
-        engineering,
+        config, engineering,
         evidence::{self, ObservedInput},
         gateway::{coverage::tests::fixed_observations, Role},
         quality_checks::{self, tests as quality_tests},
         receipts,
+        release::inputs::{Inputs, Origin},
         terminal::TerminalState,
     },
     workspace_root,
 };
+
 use anyhow::{Context, Result as AnyhowResult};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
@@ -29,6 +32,39 @@ use std::{
     mem::replace,
     path::Path,
 };
+
+#[test]
+fn local_engineering_cannot_be_promoted_by_removing_one_origin_marker() -> AnyhowResult<()> {
+    let root = workspace_root()?.canonicalize()?;
+    let mut local = result(true);
+    local["suite"] = json!(Scope::Engineering);
+    local["qualification"] = json!(false);
+    local["worktree_only"] = json!({"deleted":["removed.rs"]});
+    local["release"]["worktree_only"] = json!({"deleted":["removed.rs"],"qualification":false});
+    for key in ["worktree_only", "qualification", "release"] {
+        let mut partial = local.clone();
+        partial
+            .as_object_mut()
+            .context("Missing report")?
+            .remove(key);
+        assert!(verify(&root, &partial, &partial, Scope::Engineering)
+            .is_err_and(|error| error.to_string().contains("cannot qualify")));
+    }
+    let mut input = Inputs {
+        origin: Origin::Registered,
+        identity: local.clone(),
+        hashes: Value::Null,
+        external: Value::Null,
+    };
+    assert!(verify_worktree(&root, &local, &input)
+        .is_err_and(|e| e.to_string().contains("local source authority")));
+    input.origin = Origin::Worktree {
+        removed: vec!["other.rs".into()],
+    };
+    assert!(verify_worktree(&root, &local, &input)
+        .is_err_and(|e| e.to_string().contains("Unbound local source")));
+    Ok(())
+}
 
 /// A successful unit variant has one JSON representation in these receipts.
 #[test]
@@ -92,8 +128,7 @@ fn a_scenario_must_refer_to_the_selected_libtest_and_owner() -> AnyhowResult<()>
             row
         })
         .collect::<Vec<_>>();
-    let mut report =
-        json!({"source_items":observations.items,"cases":actual,"missing_source_scenarios":[]});
+    let mut report = json!({"suite":"foundation","scope":"current_wire_contracts","selected_profile":"release","passed":cases.len(),"source_items":observations.items,"cases":actual,"missing_source_scenarios":[]});
     super::claims(Gate::Contracts, &report)?;
     let mut accepted = Vec::new();
     for (field, replacement) in [
@@ -120,6 +155,44 @@ fn a_scenario_must_refer_to_the_selected_libtest_and_owner() -> AnyhowResult<()>
             source[field] = original;
         } else {
             source["scenarios"][0][field] = original;
+        }
+    }
+    for (path, replacement) in [
+        ("/suite", json!("delivery")),
+        ("/scope", json!("current_boot_schema")),
+        ("/selected_profile", json!("debug")),
+        ("/passed", json!(0)),
+        ("/missing_source_scenarios", json!(["unexecuted"])),
+        ("/cases/0/source", json!("another.rs")),
+        ("/cases/0/artifact_sha256", Value::Null),
+        ("/source_items/0/scenarios/0/state", json!("MISSING")),
+        ("/source_items/0/scenarios/0/state", json!("INTERRUPTED")),
+        ("/source_items/0/scenarios/0/state", json!("NO_PASS")),
+        ("/source_items/0/scenarios/0/state", Value::Null),
+    ] {
+        let mut altered = report.clone();
+        *altered
+            .pointer_mut(path)
+            .context("missing mutation field")? = replacement;
+        if super::claims(Gate::Contracts, &altered).is_ok() {
+            accepted.push(path);
+        }
+    }
+    for field in ["id", "state", "name", "artifact", "artifact_sha256"] {
+        let mut altered = report.clone();
+        altered["cases"][0]
+            .as_object_mut()
+            .context("case")?
+            .remove(field);
+        if super::claims(Gate::Contracts, &altered).is_ok() {
+            accepted.push(field);
+        }
+    }
+    for path in ["/source_items/0", "/cases/0"] {
+        let mut altered = report.clone();
+        altered.pointer_mut(path).context("missing row")?["wrong_role"] = Value::Null;
+        if super::claims(Gate::Contracts, &altered).is_ok() {
+            accepted.push(path);
         }
     }
     assert!(accepted.is_empty(), "Unbound claims: {accepted:?}");
@@ -1247,5 +1320,149 @@ fn foundation_replays_the_authorized_windows_after_resealing() -> AnyhowResult<(
         let error = check(&bad).expect_err(field);
         assert_eq!(error.to_string(), "Foundation limits", "{field}: {error:#}");
     }
+    Ok(())
+}
+
+#[test]
+fn configuration_receipt_checks_exclusive_executable_role_and_exact_deployed_members(
+) -> AnyhowResult<()> {
+    let path = Path::new("/original/config");
+    let digest = "a".repeat(64);
+    let original = bindings::observations(Gate::Config, |_| {
+        Some(Observation {
+            state: CaseState::Passed,
+            artifact: path,
+            sha256: &digest,
+            case: None,
+        })
+    })?;
+    let report = json!({"suite":"foundation","scope":"deployed_configuration","coverage":"complete","remaining":[],
+        "tests":config::TESTS,"executables_sha256":{"/original/config":digest,"/original/server":"c".repeat(64)},"test_executable":path,
+        "source_items":original.items,"missing_source_scenarios":[]});
+    super::claims(Gate::Config, &report)?;
+    let mut accepted = Vec::new();
+    let mut positional = report.clone();
+    let scenario = &report["source_items"][0]["scenarios"][0];
+    positional["source_items"][0]["scenarios"][0] =
+        json!([scenario["scenario"], "PASSED", path, digest]);
+    if super::claims(Gate::Config, &positional).is_ok() {
+        accepted.push("positional_scenario");
+    }
+    for role in ["package", "target", "name"] {
+        let mut altered = report.clone();
+        altered["source_items"][0]["scenarios"][0][role] = Value::Null;
+        if super::claims(Gate::Config, &altered).is_ok() {
+            accepted.push(role);
+        }
+    }
+    let mut duplicate = report.clone();
+    duplicate["tests"]
+        .as_array_mut()
+        .context("tests")?
+        .push(report["tests"][0].clone());
+    if super::claims(Gate::Config, &duplicate).is_ok() {
+        accepted.push("duplicate");
+    }
+    let mut repeat = report.clone();
+    repeat["source_items"][0] = report["source_items"][1].clone();
+    assert!(super::claims(Gate::Config, &repeat).is_err());
+    let missing = bindings::observations(Gate::Config, |_| None)?;
+    assert!(!missing.missing.is_empty());
+    let absent = json!(missing.items);
+    assert_eq!(absent[0]["scenarios"][0]["state"], "MISSING");
+    assert!(absent[0]["scenarios"][0].get("artifact").is_none());
+    let mut unexecuted = report.clone();
+    unexecuted["source_items"] = absent;
+    assert!(super::claims(Gate::Config, &unexecuted).is_err());
+    assert!(
+        accepted.is_empty(),
+        "unverified configuration claims {accepted:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn same_size_invariant_swap_and_wrong_performance_version_do_not_certify() -> AnyhowResult<()> {
+    let tests = cases::registered(Suite::Foundation);
+    let path = Path::new("/original/system");
+    let digest = "b".repeat(64);
+    let original = bindings::observations(Gate::System, |test| {
+        tests.iter().find(|c| c.id == test).map(|case| Observation {
+            state: CaseState::Passed,
+            artifact: path,
+            sha256: &digest,
+            case: Some(case),
+        })
+    })?;
+    let outcomes = tests
+        .iter()
+        .map(|case| {
+            let mut row = json!(case);
+            row["state"] = json!("PASSED");
+            row["artifact"] = json!(path);
+            row["artifact_sha256"] = json!(digest);
+            row
+        })
+        .collect::<Vec<_>>();
+    let mut report = json!({"suite":"foundation","scope":"current_registered_baseline_cases","selected_profile":"release",
+        "source_items":original.items,"cases":outcomes,"passed":tests.len(),"missing_source_scenarios":[]});
+    super::claims(Gate::System, &report)?;
+    let mut accepted = Vec::new();
+    let first = tests
+        .iter()
+        .position(|c| c.id == "batch-rejection")
+        .context("batch")?;
+    let second = tests
+        .iter()
+        .position(|c| c.id == "retired-delivery-ack")
+        .context("receipt")?;
+    assert_eq!(report["cases"][first]["invariant"], "INV01");
+    assert_eq!(report["cases"][second]["invariant"], "INV02");
+    report["cases"][first]["invariant"] = json!("INV02");
+    report["cases"][second]["invariant"] = json!("INV01");
+    if super::claims(Gate::System, &report).is_ok() {
+        accepted.push("swapped");
+    }
+    let inputs = bindings::observations(Gate::Performance, |_| None)?;
+    let perf = json!({"schema_version":4,"suite":"gateway","domain":"foundation","profile":"release","scope":"paired_dynamic_host","source_items":inputs.items});
+    super::claims(Gate::Performance, &perf)?;
+    for (role, wrong) in [
+        (
+            "positional_site",
+            json!([".github/workflows/check-build.yml", "workflow"]),
+        ),
+        (
+            "wrapped_unit",
+            json!({"path":".github/workflows/check-build.yml","anchor":{"workflow":null}}),
+        ),
+    ] {
+        let mut altered = perf.clone();
+        let target = altered["source_items"]
+            .as_array_mut()
+            .context("sources")?
+            .iter_mut()
+            .find(|source| source["id"] == "T59")
+            .context("workflow")?;
+        target["caller"] = wrong;
+        if super::claims(Gate::Performance, &altered).is_ok() {
+            accepted.push(role);
+        }
+    }
+    for (key, bad) in [
+        ("schema_version", json!(3)),
+        ("domain", json!("lifecycle")),
+        ("suite", json!("foundation")),
+        ("profile", json!("debug")),
+    ] {
+        let mut altered = perf.clone();
+        altered[key] = bad;
+        if super::claims(Gate::Performance, &altered).is_ok() {
+            accepted.push(key);
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "altered receipt certified {accepted:?}"
+    );
     Ok(())
 }

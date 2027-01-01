@@ -172,7 +172,7 @@ impl From<NGError> for WebError {
             NGError::Error(message) => Self::InternalError(message),
             NGError::ConfigurationConflict(message) => WebError::Conflict(message),
             NGError::ConfigurationError(message) => WebError::UnprocessableEntity(message),
-            NGError::PointWriteRejected { reason, .. } => {
+            NGError::ControlTargetRejected(reason) | NGError::PointWriteRejected { reason, .. } => {
                 WebError::UnprocessableEntity(reason.into())
             }
             unwritable @ (NGError::ControlRouteUnavailable | NGError::WireWriteValue(_)) => {

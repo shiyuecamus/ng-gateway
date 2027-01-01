@@ -2,11 +2,12 @@
 
 use crate::{
     connection::{
-        interrogation::Completion, state::ConnectionLifecycle, Connection, ConnectionTask,
+        interrogation::Completion, monitor::Event, state::ConnectionLifecycle, Connection,
+        ConnectionTask,
     },
     handle::{Iec104Handle, SourceActivity},
     query::Target,
-    types::Iec104Channel,
+    types::{Iec104Channel, Iec104ChannelConfig},
 };
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
@@ -18,9 +19,10 @@ use ng_proto_iec104::{
     interrogation::{Conclusion, Kind, Target as NativeTarget},
 };
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     future, mem,
     pin::Pin,
+    slice,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -40,6 +42,7 @@ struct Scheduled {
 pub(crate) struct Schedule {
     pending: VecDeque<Scheduled>,
     retained: HashSet<NativeTarget>,
+    last_queued: HashMap<NativeTarget, Instant>,
 }
 
 impl Schedule {
@@ -48,6 +51,7 @@ impl Schedule {
         mem::size_of::<Target>()
             + 2 * mem::size_of::<Scheduled>()
             + 4 * mem::size_of::<NativeTarget>()
+            + 4 * mem::size_of::<(NativeTarget, Instant)>()
     }
 
     fn new(target_count: usize) -> DriverResult<Self> {
@@ -63,7 +67,15 @@ impl Schedule {
             .map_err(|cause| DriverError::ResourceExhausted {
                 resource: cause.to_string(),
             })?;
-        Ok(Self { pending, retained })
+        let mut last_queued = HashMap::new();
+        last_queued
+            .try_reserve(target_count)
+            .map_err(|_| DriverError::DataAdmission)?;
+        Ok(Self {
+            pending,
+            retained,
+            last_queued,
+        })
     }
 
     fn enqueue(&mut self, targets: &[Target], kind: Kind, timeout: Duration) -> DriverResult<()> {
@@ -75,8 +87,40 @@ impl Schedule {
         for &target in targets {
             let key = NativeTarget::from(target);
             if key.kind == kind && self.retained.insert(key) {
+                self.last_queued.insert(key, Instant::now());
                 self.pending.push_back(Scheduled { target, deadline });
             }
+        }
+        Ok(())
+    }
+
+    /// Only an explicitly configured production interval authorizes another active read.
+    /// The startup flags alone confer no permanent interrogation permission.
+    fn recover(
+        &mut self,
+        station: Option<u16>,
+        targets: &[Target],
+        config: &Iec104ChannelConfig,
+        timeout: Duration,
+    ) -> DriverResult<()> {
+        for &target in targets {
+            let native = NativeTarget::from(target);
+            if station.is_some_and(|ca| ca != native.common_address) {
+                continue;
+            }
+            let interval = match native.kind {
+                Kind::General => config.periodic_gi_interval_secs,
+                Kind::Counter => config.periodic_ci_interval_secs,
+            };
+            if interval == 0
+                || self
+                    .last_queued
+                    .get(&native)
+                    .is_some_and(|last| last.elapsed() < Duration::from_secs(u64::from(interval)))
+            {
+                continue;
+            }
+            self.enqueue(slice::from_ref(&target), native.kind, timeout)?;
         }
         Ok(())
     }
@@ -201,15 +245,9 @@ impl Session for Iec104Session {
 
     async fn run(&mut self, ctx: SessionContext) -> DriverResult<RunOutcome> {
         let generation = self.generation.ok_or(DriverError::ServiceUnavailable)?;
-        let mut incoming = self
-            .proto_session
-            .take_asdu_receiver()
-            .await
-            .ok_or_else(|| {
-                DriverError::InvalidStateError(
-                    "IEC104 application receiver was already taken".into(),
-                )
-            })?;
+        let mut incoming = self.proto_session.take_monitoring().await.ok_or_else(|| {
+            DriverError::InvalidStateError("IEC104 application receiver was already taken".into())
+        })?;
         let config = &self.channel.config;
         let timeout = Duration::from_millis(self.channel.connection_policy.read_timeout_ms);
         if timeout.is_zero() {
@@ -269,7 +307,21 @@ impl Session for Iec104Session {
                     if changed.is_err() || matches!(*lifecycle.borrow(),ConnectionLifecycle::Closed|ConnectionLifecycle::Failed(_)) { break; }
                 }
                 message = incoming.recv() => {
-                    let Some(received) = message else { break; };
+                    let received = match message {
+                        None=>break,
+                        Some(Event::Frame(record))=>record,
+                        Some(Event::Gap(gap))=>{
+                            if let Err(error)=self.handle.invalidate_gap(generation,gap) {
+                                failure=Some(error);
+                                break;
+                            }
+                            if let Err(error)=schedule.recover(gap.scope.station(),&self.targets,config,timeout) {
+                                failure=Some(error);
+                                break;
+                            }
+                            continue;
+                        }
+                    };
                     match self.handle.process_asdu(&received,generation,silence_duration) {
                         SourceActivity::Ignored => {},
                         SourceActivity::Expired => {
@@ -355,6 +407,48 @@ impl Session for Iec104Session {
 mod tests {
     use super::*;
     use ng_proto_iec104::command::{CounterQualifier, InterrogationQualifier};
+    use std::error::Error as StdError;
+
+    #[test]
+    fn loss_recovery_never_invents_an_active_scan_permission() -> Result<(), Box<dyn StdError>> {
+        let mut config: Iec104ChannelConfig =
+            serde_json::from_value(serde_json::json!({"host":"127.0.0.1"}))?;
+        config.periodic_gi_interval_secs = 0;
+        config.periodic_ci_interval_secs = 0;
+        let targets = [
+            Target::General {
+                ca: 1,
+                qoi: InterrogationQualifier::try_from(20)?,
+            },
+            Target::General {
+                ca: 2,
+                qoi: InterrogationQualifier::try_from(20)?,
+            },
+            Target::Counter {
+                ca: 1,
+                qcc: CounterQualifier::try_from(5)?,
+            },
+        ];
+        let mut schedule = Schedule::new(targets.len())?;
+        let deadline = Duration::from_secs(1);
+        schedule.recover(None, &targets, &config, deadline)?;
+        assert!(schedule.pending.is_empty());
+        config.periodic_gi_interval_secs = 60;
+        for _ in 0..10 {
+            schedule.recover(Some(1), &targets, &config, deadline)?;
+        }
+        assert_eq!(schedule.pending.len(), 1);
+        let first = schedule.pending.pop_front().ok_or("missing recovery")?;
+        let target = NativeTarget::from(first.target);
+        assert_eq!(target.common_address, 1);
+        assert_eq!(target.kind, Kind::General);
+        schedule.retained.remove(&target);
+        schedule.recover(Some(1), &targets, &config, deadline)?;
+        assert!(schedule.pending.is_empty());
+        schedule.recover(None, &targets, &config, deadline)?;
+        assert_eq!(schedule.pending.len(), 1);
+        Ok(())
+    }
 
     /// Repeated timer ticks cannot renew queued deadlines or grow duplicate work.
     #[test]

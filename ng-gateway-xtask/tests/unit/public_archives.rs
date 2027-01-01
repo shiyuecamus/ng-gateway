@@ -15,7 +15,7 @@ use tar::{Builder, EntryType, Header};
 
 const STEM: &str = "ng-gateway-sdk-0.5.0";
 const PACKAGE: &str = "ng-gateway-sdk";
-const HEADER: &str = "abi/ng_gateway_plugin_v4.h";
+const HEADER: &str = "abi/ng_gateway_plugin_v5.h";
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 /// Make a real gzip tar, including cases a safe unpacker would never produce.

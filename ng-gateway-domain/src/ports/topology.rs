@@ -8,7 +8,10 @@ use crate::{
     web::input::{InputRetention, RequestInput},
 };
 use async_trait::async_trait;
-use ng_gateway_models::{query::PageWindowError, value::data_type::DataType};
+use ng_gateway_models::{
+    query::PageWindowError,
+    value::{data_type::DataType, range::NumericBound},
+};
 use ng_gateway_sdk::southward::{
     model::{ActionModel, ChannelModel, DeviceModel, PointModel},
     types::Status as RuntimeStatus,
@@ -134,9 +137,9 @@ pub struct PointFields<'a> {
     /// Optional borrowed engineering unit.
     pub unit: Option<&'a str>,
     /// Optional minimum.
-    pub min_value: Option<f64>,
+    pub min_value: Option<NumericBound>,
     /// Optional maximum.
-    pub max_value: Option<f64>,
+    pub max_value: Option<NumericBound>,
     /// Optional target value type.
     pub transform_data_type: Option<DataType>,
     /// Optional scaling coefficient.

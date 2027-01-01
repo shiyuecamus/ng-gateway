@@ -121,17 +121,18 @@ impl RetainedReader {
     fn sample(&self) -> Option<Reading> {
         let mut found = None;
         let mut inspected = 0;
-        self.state
-            .visit_scope(SnapshotScope::Telemetry, &mut |key, sample| {
-                inspected += 1;
-                if key.as_ref() == "slow-sink-register" {
-                    if let Some(NGValue::UInt16(value)) = sample.value.as_ref() {
-                        found = Some((sample.point_id, *value));
-                        return ControlFlow::Break(());
-                    }
+        self.state.visit_from(0, &mut |_, scope, sample| {
+            inspected += 1;
+            if scope == SnapshotScope::Telemetry
+                && sample.point_key.as_ref() == "slow-sink-register"
+            {
+                if let Some(NGValue::UInt16(value)) = sample.value.as_ref() {
+                    found = Some((sample.point_id, *value));
+                    return ControlFlow::Break(());
                 }
-                ControlFlow::Continue(())
-            });
+            }
+            ControlFlow::Continue(())
+        });
         let (point, value) = found?;
         let view = Layout::new::<[usize; 2]>()
             .extend(Layout::for_value(self.state.as_ref()))

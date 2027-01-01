@@ -4,17 +4,15 @@ use super::{
     abi::{
         NgDriverModelIdentity, NgNativeObject, NG_OBJECT_CAPABILITY_REPLY,
         NG_OBJECT_COLLECTION_OUTCOME, NG_OBJECT_COLLECTION_PLAN, NG_OBJECT_COMMISSIONING_SESSION,
-        NG_OBJECT_DELIVERY_TICKET, NG_OBJECT_DRIVER_ACTION, NG_OBJECT_DRIVER_CHANNEL,
-        NG_OBJECT_DRIVER_DEVICE, NG_OBJECT_DRIVER_POINT, NG_OBJECT_ENGINEERING_ARTIFACT,
-        NG_OBJECT_ENGINEERING_COMPILATION, NG_OBJECT_ENGINEERING_MODEL_INPUT,
-        NG_OBJECT_ENGINEERING_ORIGINAL, NG_OBJECT_INGRESS_RESERVATION,
-        NG_OBJECT_NORTHWARD_INSTANCE, NG_OBJECT_PLUGIN_CONFIG, NG_OBJECT_PREPARED_MATERIAL,
-        NG_OBJECT_SOUTHWARD_INSTANCE, NG_STATUS_BUSY, NG_STATUS_INVALID_BUFFER, NG_STATUS_OK,
-        NG_STATUS_PLUGIN_FAILURE,
+        NG_OBJECT_DRIVER_ACTION, NG_OBJECT_DRIVER_CHANNEL, NG_OBJECT_DRIVER_DEVICE,
+        NG_OBJECT_DRIVER_POINT, NG_OBJECT_ENGINEERING_ARTIFACT, NG_OBJECT_ENGINEERING_COMPILATION,
+        NG_OBJECT_ENGINEERING_MODEL_INPUT, NG_OBJECT_ENGINEERING_ORIGINAL,
+        NG_OBJECT_INGRESS_RESERVATION, NG_OBJECT_NORTHWARD_INSTANCE, NG_OBJECT_PLUGIN_CONFIG,
+        NG_OBJECT_PREPARED_MATERIAL, NG_OBJECT_SOUTHWARD_INSTANCE, NG_STATUS_BUSY,
+        NG_STATUS_INVALID_BUFFER, NG_STATUS_OK, NG_STATUS_PLUGIN_FAILURE,
     },
     commissioning::Issued,
     engineering_model::HostedModelInput,
-    northward_delivery::Ticket,
     northward_instance::Instance,
     owned,
     southward_instance::{collection::PreparedCollection, DriverInstance},
@@ -156,17 +154,6 @@ impl OfferedObject {
         Self(NgNativeObject {
             handle: storage.publish(instance),
             kind: NG_OBJECT_SOUTHWARD_INSTANCE,
-            reserved: 0,
-        })
-    }
-
-    pub(super) fn delivery_ticket(
-        storage: Prepared<Shared<Ticket>>,
-        ticket: Shared<Ticket>,
-    ) -> Self {
-        Self(NgNativeObject {
-            handle: storage.publish(ticket),
-            kind: NG_OBJECT_DELIVERY_TICKET,
             reserved: 0,
         })
     }
@@ -381,7 +368,6 @@ pub unsafe extern "C" fn release(object: NgNativeObject) -> u32 {
             owned::retire::<Shared<DriverInstance>>(object.handle)
         },
         // SAFETY: Only the original image owns the live ticket and its private receipt slot.
-        NG_OBJECT_DELIVERY_TICKET => unsafe { owned::retire::<Shared<Ticket>>(object.handle) },
         // SAFETY: The original driver owns this prepared group's converted models and leases.
         NG_OBJECT_COLLECTION_PLAN => unsafe {
             owned::retire::<Shared<PreparedCollection>>(object.handle)

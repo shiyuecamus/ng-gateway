@@ -5,6 +5,7 @@ mod converter;
 mod handle;
 mod handlers;
 mod identity;
+mod inbox;
 mod incoming;
 mod io_capacity;
 mod metadata;

@@ -93,6 +93,15 @@ pub(super) fn records(
                 && row.suite == "foundation"
                 && row.lint_registry_sha256 == registry
                 && row.test == (row.test_harness || row.cfg.iter().any(|v| v == "test"))
+                && row
+                    .cfg
+                    .iter()
+                    .filter_map(|cfg| super::private_build(cfg))
+                    .eq(row
+                        .findings
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|key| matches!(*key, "measurement_cfg" | "fault_injection_cfg")))
                 && digest(&path)? == hash,
             "Compiler receipt provenance or test role mismatch"
         );

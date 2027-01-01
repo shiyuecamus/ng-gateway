@@ -2,8 +2,8 @@
 //! compact immutable blocks after comparing the exact original draft revision.
 
 use super::{
-    apply_one, candidates::Candidates, comparison, conflict, execute, find, read, required,
-    SqliteCommissioning,
+    apply_one, candidates::Candidates, comparison, conflict, execute, find, inventory::Anchor,
+    read, required, SqliteCommissioning,
 };
 use ng_gateway_domain::{
     domain::commissioning::{
@@ -13,7 +13,7 @@ use ng_gateway_domain::{
         publication::PreviewId,
         Authority, DraftVersion,
     },
-    error::{engineering::EngineeringError, storage::StorageError, NGResult},
+    error::{engineering::EngineeringError, storage::StorageError, NGError, NGResult},
 };
 use ng_gateway_models::commissioning::{ComparisonClass, EntryKind, ReviewReason, SiteField};
 use sea_orm::{raw_sql, DatabaseTransaction, FromQueryResult};
@@ -55,7 +55,7 @@ struct Decisions {
 }
 
 impl TryFrom<StoredBlock> for Decisions {
-    type Error = ng_gateway_domain::error::NGError;
+    type Error = NGError;
     fn try_from(stored: StoredBlock) -> NGResult<Self> {
         let invalid = || EngineeringError::Integrity("invalid selection block");
         let first = usize::try_from(stored.first_slot).map_err(|_| invalid())?;
@@ -175,7 +175,7 @@ impl Block {
 pub(super) struct Choose {
     source_id: Uuid,
     reviewed: Option<(PreviewId, i64)>,
-    inventory: Option<super::inventory::Anchor>,
+    inventory: Option<Anchor>,
     device: Option<String>,
     blocks: Vec<Block>,
     pub bytes: usize,

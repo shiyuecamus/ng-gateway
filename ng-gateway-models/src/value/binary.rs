@@ -1,11 +1,13 @@
 //! Complete owned binary allocations with no hidden prefix, owner or spare capacity.
 
 use bytes::Bytes;
+use hex::FromHexError;
 use std::{
     collections::TryReserveError,
     hash::{Hash, Hasher},
     mem,
     ops::Deref,
+    str::FromStr,
 };
 
 /// Immutable binary material whose length describes its entire backing allocation.
@@ -14,6 +16,25 @@ use std::{
 pub struct BinaryValue {
     bytes: Bytes,
     retention_bytes: usize,
+}
+
+impl FromStr for BinaryValue {
+    type Err = FromHexError;
+
+    /// First-party binary fields use exactly two lowercase hex digits per octet.
+    /// An explicit external codec must decode its own transport encoding first.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        if !text.len().is_multiple_of(2) {
+            return Err(FromHexError::OddLength);
+        }
+        if let Some((index, c)) = text
+            .char_indices()
+            .find(|(_, c)| !matches!(c, '0'..='9' | 'a'..='f'))
+        {
+            return Err(FromHexError::InvalidHexCharacter { c, index });
+        }
+        hex::decode(text).map(Self::from)
+    }
 }
 
 impl PartialEq for BinaryValue {

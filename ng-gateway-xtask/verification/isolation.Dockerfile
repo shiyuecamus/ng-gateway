@@ -47,7 +47,7 @@ RUN corepack prepare pnpm@10.28.2 --activate && pnpm --version && node --version
 # Only dependency acquisition may access the public registries. Compiler output starts empty.
 FROM tools AS inputs
 COPY --chown=verifier:verifier source/ /work/
-COPY --chown=verifier:verifier ui.tar libxml2.tar.xz /data/
+COPY --chown=verifier:verifier ui.tar /data/
 RUN --mount=type=cache,target=/download,uid=21004,gid=21004,sharing=locked \
     export CARGO_HOME=/download && test ! -e target && test ! -e ng-gateway-xtask/semantic/target && \
     cargo fetch --locked && cargo fetch --locked --manifest-path ng-gateway-xtask/semantic/Cargo.toml && \

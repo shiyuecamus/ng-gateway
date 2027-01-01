@@ -1,72 +1,10 @@
 //! Real writer serialization and immutable cancellation intent; no network is simulated here.
-use super::*;
-use ng_gateway_domain::{
-    authentication::{AuthenticatedPrincipal, ControlRegistrationSession, DispatchAuthorization},
-    domain::{auth::Claims, control::feedback::Dispatch, control_request::CancelControlRequest},
+use super::{
+    registration_database::{cancellation, human_request, operator},
+    *,
 };
+use ng_gateway_domain::domain::control::feedback::Dispatch;
 use ng_gateway_test_support::sqlite;
-
-async fn operator(
-    db: &DatabaseConnection,
-) -> Result<(AuthenticatedPrincipal, DispatchAuthorization), Box<dyn Error>> {
-    execute(db,"INSERT INTO user(id,username,password,nickname,status) VALUES(42,'cancel-operator','unused','Operator',0)").await?;
-    execute(
-        db,
-        "UPDATE auth_user_state SET bootstrap_required=0 WHERE user_id=42",
-    )
-    .await?;
-    let now = Utc::now().timestamp();
-    let expires = now + 3600;
-    let session = Uuid::new_v4();
-    db.execute_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,"INSERT INTO auth_session(session_id,request_id,user_id,credential_generation,created_at,expires_at) VALUES(?,?,42,1,?,?)",[session.to_string().into(),Uuid::new_v4().to_string().into(),now.into(),expires.into()])).await?;
-    let principal = AuthenticatedPrincipal {
-        user_id: 42,
-        credential_generation: 1,
-        bootstrap_required: false,
-        claims: Claims {
-            jti: session.to_string(),
-            sub: "42".into(),
-            iss: "fixture".into(),
-            aud: None,
-            exp: expires,
-            nbf: now,
-            iat: now,
-            user_id: "42".into(),
-            username: "cancel-operator".into(),
-            access_token_expire: expires,
-        },
-    };
-    Ok((
-        principal,
-        DispatchAuthorization {
-            user_id: 42,
-            credential_generation: 1,
-            policy_revision: observed_policy_revision(db).await?,
-        },
-    ))
-}
-fn human_request(
-    principal: &AuthenticatedPrincipal,
-    key: &str,
-) -> Result<ControlRegistration, Box<dyn Error>> {
-    let mut registration = request(key, key);
-    registration.principal = "user:42".into();
-    registration.scope = "control".into();
-    registration.session = Some(ControlRegistrationSession::try_from(principal)?);
-    registration.binding.footprints = vec![ControlFootprint::Object {
-        space: "iec61850.mms.control".into(),
-        key: key.into(),
-    }];
-    registration.binding.requires_termination = false;
-    Ok(registration)
-}
-fn cancellation(operation: &ControlOperation, key: &str) -> CancelControlRequest {
-    CancelControlRequest {
-        idempotency_key: key.into(),
-        expected_fingerprint: operation.fingerprint.clone(),
-        reason: "Operator stopped this reviewed control before Operate".into(),
-    }
-}
 
 #[tokio::test]
 async fn queued_cancellation_is_immutable_idempotent_and_prevents_every_send(
@@ -315,7 +253,13 @@ async fn selected_cancellation_retains_occupancy_until_correlated_cancel_respons
                 &receiving,
             )
             .await?;
-        assert!(confirmed.cancellation.is_some());
+        assert!(confirmed.cancellation_requested);
+        assert!(store
+            .read_operation(confirmed.operation_id, &receiving)
+            .await?
+            .ok_or("missing confirmed cancellation")?
+            .cancellation
+            .is_some());
         assert_eq!(confirmed.phase_mask & Phase::Operate.bit(), 0);
         assert_eq!(
             number(

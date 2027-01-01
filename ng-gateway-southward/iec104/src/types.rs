@@ -1,5 +1,10 @@
 use crate::connection::state::ConnectionConfig;
-use ng_gateway_models::{commissioning::binding::ControlMode, value::data_type::DataType};
+use ng_gateway_models::{
+    commissioning::binding::ControlMode,
+    control::method::ActionTarget,
+    sample::FeedbackBasis,
+    value::{data_type::DataType, range::NumericBound},
+};
 use ng_gateway_sdk::{
     error::{DriverError, DriverResult},
     southward::{
@@ -490,8 +495,8 @@ pub struct Iec104Point {
     pub data_type: DataType,
     pub access_mode: AccessMode,
     pub unit: Option<String>,
-    pub min_value: Option<f64>,
-    pub max_value: Option<f64>,
+    pub min_value: Option<NumericBound>,
+    pub max_value: Option<NumericBound>,
     #[serde(default)]
     pub transform: Transform,
     /// Exact monitoring field. Absent for a write-only point.
@@ -551,6 +556,12 @@ impl Iec104Point {
 }
 
 impl RuntimePoint for Iec104Point {
+    fn feedback_basis(&self) -> Option<FeedbackBasis> {
+        self.read
+            .filter(|read| read.type_id != TypeId::M_ME_ND_1 as u8)
+            .map(|_| FeedbackBasis::SourceGood)
+    }
+
     fn retained_backing_bytes(&self) -> Option<usize> {
         self.name
             .capacity()
@@ -590,10 +601,10 @@ impl RuntimePoint for Iec104Point {
     fn unit(&self) -> Option<&str> {
         self.unit.as_deref()
     }
-    fn min_value(&self) -> Option<f64> {
+    fn min_value(&self) -> Option<NumericBound> {
         self.min_value
     }
-    fn max_value(&self) -> Option<f64> {
+    fn max_value(&self) -> Option<NumericBound> {
         self.max_value
     }
     fn transform(&self) -> &Transform {
@@ -613,8 +624,8 @@ pub struct Iec104Action {
 }
 
 impl RuntimeAction for Iec104Action {
-    fn target(&self) -> &ng_gateway_models::control::method::ActionTarget {
-        &ng_gateway_models::control::method::ActionTarget::Parameters
+    fn target(&self) -> &ActionTarget {
+        &ActionTarget::Parameters
     }
 
     fn id(&self) -> i32 {
@@ -643,8 +654,8 @@ pub struct Iec104Parameter {
     pub data_type: DataType,
     pub required: bool,
     pub default_value: Option<Value>,
-    pub max_value: Option<f64>,
-    pub min_value: Option<f64>,
+    pub max_value: Option<NumericBound>,
+    pub min_value: Option<NumericBound>,
     #[serde(default)]
     pub transform: Transform,
     #[serde(with = "information_address")]
@@ -697,10 +708,10 @@ impl RuntimeParameter for Iec104Parameter {
     fn default_value(&self) -> Option<&Value> {
         self.default_value.as_ref()
     }
-    fn max_value(&self) -> Option<f64> {
+    fn max_value(&self) -> Option<NumericBound> {
         self.max_value
     }
-    fn min_value(&self) -> Option<f64> {
+    fn min_value(&self) -> Option<NumericBound> {
         self.min_value
     }
 

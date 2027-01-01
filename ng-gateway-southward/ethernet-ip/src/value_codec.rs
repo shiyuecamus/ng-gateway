@@ -155,7 +155,7 @@ mod tests {
     };
     use ng_gateway_models::{
         collection::{CollectionPlanCacheKey, SessionCapabilities},
-        generation::{ActivationGeneration, SessionGeneration},
+        generation::{ActivationGeneration, ConfigEpoch, SessionEpoch, SessionGeneration},
     };
     use ng_gateway_sdk::{
         admission::ByteBudget,
@@ -231,8 +231,8 @@ mod tests {
             let context = CollectionContext::new(
                 CollectionIdentity {
                     generation: IngressGeneration {
-                        config_epoch: 1,
-                        session_epoch: 1,
+                        config_epoch: ConfigEpoch::initial(),
+                        session_epoch: SessionEpoch::initial(),
                     },
                     attempt: 1,
                 },
@@ -377,8 +377,8 @@ mod tests {
         let context = CollectionContext::new(
             CollectionIdentity {
                 generation: IngressGeneration {
-                    config_epoch: 1,
-                    session_epoch: 1,
+                    config_epoch: ConfigEpoch::initial(),
+                    session_epoch: SessionEpoch::initial(),
                 },
                 attempt: 1,
             },
@@ -549,8 +549,8 @@ mod tests {
             let context = CollectionContext::new(
                 CollectionIdentity {
                     generation: IngressGeneration {
-                        config_epoch: 1,
-                        session_epoch: 1,
+                        config_epoch: ConfigEpoch::initial(),
+                        session_epoch: SessionEpoch::initial(),
                     },
                     attempt: u64::try_from(index + 1)?,
                 },
@@ -689,8 +689,8 @@ mod tests {
         let context = CollectionContext::new(
             CollectionIdentity {
                 generation: IngressGeneration {
-                    config_epoch: 1,
-                    session_epoch: 1,
+                    config_epoch: ConfigEpoch::initial(),
+                    session_epoch: SessionEpoch::initial(),
                 },
                 attempt: 1,
             },
@@ -811,8 +811,8 @@ mod tests {
                 let context = CollectionContext::new(
                     CollectionIdentity {
                         generation: IngressGeneration {
-                            config_epoch: 1,
-                            session_epoch: 1,
+                            config_epoch: ConfigEpoch::initial(),
+                            session_epoch: SessionEpoch::initial(),
                         },
                         attempt,
                     },

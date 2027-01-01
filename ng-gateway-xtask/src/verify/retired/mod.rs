@@ -46,7 +46,7 @@ const SURFACES:[Api;8]=[
     Api{name:"ng_gateway_models",canonical:"lifecycle::ShutdownReport",missing:&[],private:&[],constructors:&[]},
     Api{name:REPOSITORY,canonical:"installation::SqliteRepository",missing:&["get_db_connection","app_configuration::AppConfigurationRepository"],
         private:&["app::AppRepository","channel_configuration::ChannelConfigurationRepository","control_authority::ControlAuthorityRepository",
-            "device::DeviceRepository","driver::DriverRepository","persistence::channel::Entity","point::PointRepository"],constructors:&[]},
+            "driver::DriverRepository","persistence::channel::Entity"],constructors:&[]},
     Api{name:SDK,canonical:"{northward::PluginFactory, southward::RuntimeDevice}",missing:&["export"],private:&[],constructors:&["mqtt::router::MessageRouter","supervision::handle::HandleCell::<()>"]},
     Api{name:"ng_gateway_contracts",canonical:"management::{control::{ControlCancelRequest, ControlDetailRequest, ControlReconcileRequest}, identity::{AuthLoginRequest, AuthPasswordView, AuthTicketView}}",missing:&[],private:&[],constructors:&[]},
 ];
@@ -209,7 +209,15 @@ impl Api {
         }
         match name {
             REPOSITORY => {
-                cases.push(import("channel::ChannelRepository", &["E0432", "E0603"]));
+                // All three modules remain private. The old per-entity repositories
+                // have also been removed in favor of the topology ports.
+                for path in [
+                    "channel::ChannelRepository",
+                    "device::DeviceRepository",
+                    "point::PointRepository",
+                ] {
+                    cases.push(import(path, &["E0432", "E0603"]));
+                }
                 for (label, method) in [("read_by_id", "read_by_id"), ("delete", "delete::<()>")] {
                     cases.push(access(
                         &format!("driver::DriverRepository::{label}"),

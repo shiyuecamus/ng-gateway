@@ -269,6 +269,16 @@ CREATE TABLE feedback_definition (
     PRIMARY KEY(device_id,target_kind,target_id,point_id)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX feedback_sources ON feedback_definition(point_id);
+CREATE TRIGGER validate_feedback_insert BEFORE INSERT ON feedback_definition WHEN
+    (new.target_kind='point' AND NOT EXISTS(SELECT 1 FROM point WHERE id=new.target_id AND device_id=new.device_id AND (new.stale=1 OR access_mode IN (1,2))))
+    OR (new.target_kind='action' AND NOT EXISTS(SELECT 1 FROM action WHERE id=new.target_id AND device_id=new.device_id))
+    OR (new.stale=0 AND NOT EXISTS(SELECT 1 FROM point WHERE id=new.point_id AND device_id=new.device_id AND access_mode IN (0,2)))
+    BEGIN SELECT RAISE(ABORT,'invalid feedback binding'); END;
+CREATE TRIGGER validate_feedback_update BEFORE UPDATE OF device_id,target_kind,target_id,point_id,stale ON feedback_definition WHEN
+    (new.target_kind='point' AND NOT EXISTS(SELECT 1 FROM point WHERE id=new.target_id AND device_id=new.device_id AND (new.stale=1 OR access_mode IN (1,2))))
+    OR (new.target_kind='action' AND NOT EXISTS(SELECT 1 FROM action WHERE id=new.target_id AND device_id=new.device_id))
+    OR (new.stale=0 AND NOT EXISTS(SELECT 1 FROM point WHERE id=new.point_id AND device_id=new.device_id AND access_mode IN (0,2)))
+    BEGIN SELECT RAISE(ABORT,'invalid feedback binding'); END;
 CREATE TRIGGER stale_feedback_point AFTER UPDATE ON point WHEN
     old.device_id<>new.device_id OR old.key<>new.key OR old.type<>new.type
     OR old.data_type<>new.data_type OR old.driver_config IS NOT new.driver_config
@@ -276,12 +286,15 @@ CREATE TRIGGER stale_feedback_point AFTER UPDATE ON point WHEN
     OR old.transform_negate<>new.transform_negate OR old.transform_scale IS NOT new.transform_scale
     OR old.transform_offset IS NOT new.transform_offset OR old.unit IS NOT new.unit
     OR old.min_value IS NOT new.min_value OR old.max_value IS NOT new.max_value
-    BEGIN UPDATE feedback_definition SET stale=1 WHERE point_id=old.id OR (target_kind='point' AND target_id=old.id); END;
+    BEGIN
+    UPDATE feedback_definition SET stale=1, device_id=new.device_id WHERE device_id=old.device_id AND target_kind='point' AND target_id=old.id AND (stale=0 OR old.device_id<>new.device_id);
+    UPDATE feedback_definition SET stale=1 WHERE point_id=old.id AND stale=0;
+END;
 CREATE TRIGGER stale_feedback_device AFTER UPDATE OF channel_id,driver_config,device_name ON device WHEN old.device_name<>new.device_name OR old.channel_id<>new.channel_id OR old.driver_config IS NOT new.driver_config BEGIN UPDATE feedback_definition SET stale=1 WHERE device_id=old.id; END;
 CREATE TRIGGER stale_feedback_channel AFTER UPDATE OF driver_id,driver_config,name ON channel WHEN new.name<>old.name OR new.driver_id<>old.driver_id OR new.driver_config IS NOT old.driver_config BEGIN UPDATE feedback_definition SET stale=1 WHERE device_id IN (SELECT id FROM device WHERE channel_id=old.id); END;
-CREATE TRIGGER stale_feedback_action AFTER UPDATE ON action WHEN old.command<>new.command OR old.device_id<>new.device_id OR old.inputs IS NOT new.inputs OR old.target IS NOT new.target BEGIN UPDATE feedback_definition SET stale=1 WHERE target_kind='action' AND target_id=old.id; END;
-CREATE TRIGGER remove_feedback_point AFTER DELETE ON point BEGIN DELETE FROM feedback_definition WHERE target_kind='point' AND target_id=old.id; UPDATE feedback_definition SET stale=1 WHERE point_id=old.id; END;
-CREATE TRIGGER remove_feedback_action AFTER DELETE ON action BEGIN DELETE FROM feedback_definition WHERE target_kind='action' AND target_id=old.id; END;
+CREATE TRIGGER stale_feedback_action AFTER UPDATE ON action WHEN old.command<>new.command OR old.device_id<>new.device_id OR old.inputs IS NOT new.inputs OR old.target IS NOT new.target BEGIN UPDATE feedback_definition SET stale=1, device_id=new.device_id WHERE device_id=old.device_id AND target_kind='action' AND target_id=old.id AND (stale=0 OR old.device_id<>new.device_id); END;
+CREATE TRIGGER remove_feedback_point AFTER DELETE ON point BEGIN DELETE FROM feedback_definition WHERE device_id=old.device_id AND target_kind='point' AND target_id=old.id; UPDATE feedback_definition SET stale=1 WHERE point_id=old.id AND stale=0; END;
+CREATE TRIGGER remove_feedback_action AFTER DELETE ON action BEGIN DELETE FROM feedback_definition WHERE device_id=old.device_id AND target_kind='action' AND target_id=old.id; END;
 CREATE TABLE operation_feedback (
     operation_id TEXT NOT NULL REFERENCES control_operation(operation_id) ON DELETE RESTRICT,
     point_id INTEGER NOT NULL CHECK(point_id>0),

@@ -110,8 +110,8 @@ pub struct StartupDriver {
 
 /// Immutable artifact identity used by engineering verification and the loaded-library witness.
 /// A DB identity alone does not prove that the running factory came from these bytes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DriverArtifactIdentity {
     pub checksum: String,
     pub driver_type: String,

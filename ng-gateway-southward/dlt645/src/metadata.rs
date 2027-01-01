@@ -1,8 +1,9 @@
-use crate::types::{DataBits, Dl645FunctionCode, Dl645Parity, Dl645Version, StopBits};
+use crate::types::{BcdFormat, DataBits, Dl645FunctionCode, Dl645Parity, Dl645Version, StopBits};
+use ng_gateway_models::value::data_type::DataType;
 use ng_gateway_sdk::{
     ui_schema::{
-        DriverSchemas, EnumItem, Field, Group, Node, RuleValue, Rules, UiDataType, UiText, Union,
-        UnionCase,
+        DriverSchemas, EnumItem, Field, Group, Node, Operator, ParameterRole, ParameterVariant,
+        RuleValue, Rules, ScaledMaximum, UiDataType, UiText, Union, UnionCase, When, WhenEffect,
     },
     ui_text,
 };
@@ -19,6 +20,7 @@ pub(super) fn build_metadata() -> DriverSchemas {
         device: build_device_nodes(),
         point: build_point_nodes(),
         action: build_action_nodes(),
+        control_restriction: None,
     }
 }
 
@@ -330,7 +332,7 @@ fn build_device_nodes() -> Vec<Node> {
             path: "password".into(),
             label: ui_text!(en = "Password", zh = "密码"),
             data_type: UiDataType::String,
-            default_value: Some(json!("00000000")),
+            default_value: None,
             order: Some(2),
             ui: None,
             rules: Some(Rules {
@@ -339,10 +341,10 @@ fn build_device_nodes() -> Vec<Node> {
                     message: Some(ui_text!(en = "Password is required", zh = "密码是必填项")),
                 }),
                 pattern: Some(RuleValue::WithMessage {
-                    value: "^[0-9A-Fa-f]{8}$".to_string(),
+                    value: "^0[0-9][0-9A-Fa-f]{6}$".to_string(),
                     message: Some(ui_text!(
-                        en = "Password requires PA/P0/P1/P2 as eight hex digits in transmission order",
-                        zh = "密码须按PA/P0/P1/P2传输顺序填写8位十六进制数字"
+                        en = "Password requires PA/P0/P1/P2 in transmission order with PA 00–09",
+                        zh = "密码须按PA/P0/P1/P2传输顺序填写8位十六进制数字，PA 仅限 00–09"
                     )),
                 }),
                 ..Default::default()
@@ -372,13 +374,108 @@ fn build_device_nodes() -> Vec<Node> {
 }
 
 fn build_point_nodes() -> Vec<Node> {
+    data_fields(false)
+}
+
+fn build_action_nodes() -> Vec<Node> {
+    let mut fields = vec![Node::Field(Box::new(Field {
+        path: "functionCode".into(),
+        label: ui_text!(en = "Function Code", zh = "功能码"),
+        data_type: UiDataType::Enum {
+            items: vec![
+                EnumItem {
+                    key: json!(Dl645FunctionCode::WriteData as i16),
+                    label: ui_text!(en = "Write Data", zh = "写数据"),
+                },
+                EnumItem {
+                    key: json!(Dl645FunctionCode::Freeze as i16),
+                    label: ui_text!(en = "Freeze", zh = "冻结"),
+                },
+                EnumItem {
+                    key: json!(Dl645FunctionCode::ClearMaxDemand as i16),
+                    label: ui_text!(en = "Clear Max Demand", zh = "最大需量清零"),
+                },
+                EnumItem {
+                    key: json!(Dl645FunctionCode::ClearMeter as i16),
+                    label: ui_text!(en = "Clear Meter", zh = "电表清零"),
+                },
+                EnumItem {
+                    key: json!(Dl645FunctionCode::ClearEvents as i16),
+                    label: ui_text!(en = "Clear Events", zh = "事件清零"),
+                },
+            ],
+        },
+        default_value: None,
+        order: Some(1),
+        ui: None,
+        rules: Some(Rules {
+            parameter_variants: Some(
+                [
+                    Dl645FunctionCode::WriteData,
+                    Dl645FunctionCode::Freeze,
+                    Dl645FunctionCode::ClearMaxDemand,
+                    Dl645FunctionCode::ClearMeter,
+                    Dl645FunctionCode::ClearEvents,
+                ]
+                .into_iter()
+                .map(|function| ParameterVariant {
+                    key: function as u8,
+                    data_types: (DataType::Boolean as i16..=DataType::Int128 as i16)
+                        .filter_map(|n| DataType::try_from(n).ok())
+                        .filter(|ty| function.accepts(*ty))
+                        .collect(),
+                    role: if function == Dl645FunctionCode::WriteData {
+                        ParameterRole::Value
+                    } else {
+                        ParameterRole::Literal
+                    },
+                })
+                .collect(),
+            ),
+            required: Some(RuleValue::Value(true)),
+            ..Default::default()
+        }),
+        when: None,
+    }))];
+    fields.extend(data_fields(true));
+    fields
+}
+
+/// Only the data sheets can supply physical write fields, for both points and actions.
+fn data_fields(action: bool) -> Vec<Node> {
+    let when = action.then(|| {
+        vec![When {
+            target: "functionCode".into(),
+            operator: Operator::Eq,
+            value: json!(Dl645FunctionCode::WriteData as i16),
+            effect: WhenEffect::If,
+        }]
+    });
+    let mut numeric = when.clone().unwrap_or_default();
+    let kinds = (DataType::Boolean as i16..=DataType::Int128 as i16)
+        .filter_map(|code| DataType::try_from(code).ok())
+        .filter(DataType::is_numeric)
+        .collect::<Vec<_>>();
+    numeric.push(When {
+        target: if action {
+            "param_data_type"
+        } else {
+            "data_type"
+        }
+        .into(),
+        operator: Operator::In,
+        value: json!(kinds),
+        effect: WhenEffect::If,
+    });
+    let required = Some(RuleValue::Value(true));
+    let position = i32::from(action);
     vec![
         Node::Field(Box::new(Field {
             path: "di".into(),
             label: ui_text!(en = "Data Identifier (DI)", zh = "数据标识 DI"),
             data_type: UiDataType::String,
             default_value: None,
-            order: Some(1),
+            order: Some(position + 1),
             ui: None,
             rules: Some(Rules {
                 required: Some(RuleValue::WithMessage {
@@ -394,125 +491,84 @@ fn build_point_nodes() -> Vec<Node> {
                 }),
                 ..Default::default()
             }),
-            when: None,
+            when: when.clone(),
+        })),
+        Node::Field(Box::new(Field {
+            path: "bcdBytes".into(),
+            label: ui_text!(en = "Numeric BCD width (bytes)", zh = "数值 BCD 字节宽度"),
+            data_type: UiDataType::Integer,
+            default_value: None,
+            order: Some(position + 2),
+            ui: None,
+            rules: Some(Rules {
+                required: required.clone(),
+                min: Some(RuleValue::Value(1.0)),
+                max: Some(RuleValue::Value(f64::from(BcdFormat::MAX_BYTES))),
+                ..Default::default()
+            }),
+            when: Some(numeric.clone()),
         })),
         Node::Field(Box::new(Field {
             path: "decimals".into(),
-            label: ui_text!(en = "Decimals", zh = "小数位"),
+            label: ui_text!(en = "Numeric BCD decimal places", zh = "数值 BCD 小数位"),
             data_type: UiDataType::Integer,
-            default_value: Some(json!(2)),
-            order: Some(2),
+            default_value: None,
+            order: Some(position + 3),
             ui: None,
-            rules: None,
-            when: None,
+            rules: Some(Rules {
+                required: required.clone(),
+                scaled_maximum: Some(ScaledMaximum {
+                    field: "bcdBytes".into(),
+                    multiplier: BcdFormat::DIGITS_PER_BYTE,
+                }),
+                min: Some(RuleValue::Value(0.0)),
+                max: Some(RuleValue::Value(f64::from(
+                    BcdFormat::MAX_BYTES * BcdFormat::DIGITS_PER_BYTE,
+                ))),
+                ..Default::default()
+            }),
+            when: Some(numeric.clone()),
         })),
-        resource_field(
-            "bcdBytes",
-            ui_text!(
-                en = "Native BCD Bytes (Required for Numeric Writes)",
-                zh = "BCD字节数（数值写入必填）"
-            ),
-            4,
-            8,
-        ),
         Node::Field(Box::new(Field {
             path: "bcdSigned".into(),
-            label: ui_text!(en = "Native BCD Sign Bit", zh = "BCD最高字节包含符号位"),
-            data_type: UiDataType::Boolean,
-            default_value: Some(json!(false)),
-            order: Some(5),
-            ui: None,
-            rules: None,
-            when: None,
-        })),
-    ]
-}
-
-fn build_action_nodes() -> Vec<Node> {
-    vec![
-        Node::Field(Box::new(Field {
-            path: "functionCode".into(),
-            label: ui_text!(en = "Function Code", zh = "功能码"),
+            label: ui_text!(en = "Numeric BCD sign bit", zh = "数值 BCD 最高位含符号"),
             data_type: UiDataType::Enum {
                 items: vec![
                     EnumItem {
-                        key: json!(Dl645FunctionCode::WriteData as i16),
-                        label: ui_text!(en = "Write Data", zh = "写数据"),
+                        key: json!(false),
+                        label: ui_text!(en = "Unsigned", zh = "无符号"),
                     },
                     EnumItem {
-                        key: json!(Dl645FunctionCode::Freeze as i16),
-                        label: ui_text!(en = "Freeze", zh = "冻结"),
-                    },
-                    EnumItem {
-                        key: json!(Dl645FunctionCode::ClearMaxDemand as i16),
-                        label: ui_text!(en = "Clear Max Demand", zh = "最大需量清零"),
-                    },
-                    EnumItem {
-                        key: json!(Dl645FunctionCode::ClearMeter as i16),
-                        label: ui_text!(en = "Clear Meter", zh = "电表清零"),
-                    },
-                    EnumItem {
-                        key: json!(Dl645FunctionCode::ClearEvents as i16),
-                        label: ui_text!(en = "Clear Events", zh = "事件清零"),
+                        key: json!(true),
+                        label: ui_text!(en = "Signed", zh = "有符号"),
                     },
                 ],
             },
-            default_value: Some(json!(Dl645FunctionCode::WriteData as i16)),
-            order: Some(1),
+            default_value: None,
+            order: Some(position + 4),
             ui: None,
             rules: Some(Rules {
-                required: Some(RuleValue::Value(true)),
+                required: required.clone(),
                 ..Default::default()
             }),
-            when: None,
+            when: Some(numeric.clone()),
         })),
         Node::Field(Box::new(Field {
-            path: "di".into(),
-            label: ui_text!(en = "Data Identifier (DI)", zh = "数据标识 DI"),
+            path: "bcdUnit".into(),
+            label: ui_text!(
+                en = "Native BCD unit (1 for dimensionless)",
+                zh = "数值 BCD 原生单位（无量纲填 1）"
+            ),
             data_type: UiDataType::String,
             default_value: None,
-            order: Some(2),
+            order: Some(position + 5),
             ui: None,
             rules: Some(Rules {
-                pattern: Some(RuleValue::WithMessage {
-                    value: "^(?:[0-9A-Fa-f]{4}|[0-9A-Fa-f]{8})$".to_string(),
-                    message: Some(ui_text!(
-                        en = "DI must be 4 or 8 hex characters",
-                        zh = "DI 必须为 4 或 8 位十六进制数"
-                    )),
-                }),
+                required,
+                unit_limit: Some(BcdFormat::UNIT),
                 ..Default::default()
             }),
-            when: None,
-        })),
-        Node::Field(Box::new(Field {
-            path: "decimals".into(),
-            label: ui_text!(en = "Decimals", zh = "小数位"),
-            data_type: UiDataType::Integer,
-            default_value: Some(json!(3)),
-            order: Some(3),
-            ui: None,
-            rules: None,
-            when: None,
-        })),
-        resource_field(
-            "bcdBytes",
-            ui_text!(
-                en = "Native BCD Bytes (Required for Numeric Writes)",
-                zh = "BCD字节数（数值写入必填）"
-            ),
-            4,
-            8,
-        ),
-        Node::Field(Box::new(Field {
-            path: "bcdSigned".into(),
-            label: ui_text!(en = "Native BCD Sign Bit", zh = "BCD最高字节包含符号位"),
-            data_type: UiDataType::Boolean,
-            default_value: Some(json!(false)),
-            order: Some(5),
-            ui: None,
-            rules: None,
-            when: None,
+            when: Some(numeric),
         })),
     ]
 }

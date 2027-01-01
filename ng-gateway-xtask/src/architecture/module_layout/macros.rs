@@ -2,6 +2,7 @@
 
 use super::{
     super::{
+        semantic_layout::{NATIVE_ROOT, OBSERVER},
         semantic_receipt::{Assembly, Receipt, Span},
         workspace::Workspace,
     },
@@ -17,7 +18,39 @@ use std::{
 };
 
 const CALLER_CONTEXT_SCOPE: &str = "layout-caller-contexts.json";
-const TEST_LAYOUT_SCOPE: &str = "layout-in-tests.json";
+#[derive(Clone, Copy)]
+pub(super) enum LayoutContext {
+    Tests,
+    Measurement,
+}
+
+impl LayoutContext {
+    fn verify(self, root: &Path, file: &Path, consumer: &CrateContext) -> AnyhowResult<()> {
+        let flags = &consumer.cfg_flags;
+        let test = flags.iter().any(|flag| flag == "test");
+        let measured = flags.iter().any(|flag| flag == "ng_measurement");
+        let accepted = match self {
+            Self::Tests => test && !measured && file != Path::new(OBSERVER),
+            Self::Measurement => {
+                measured
+                    && !test
+                    && file == Path::new(OBSERVER)
+                    && consumer.crate_root == root.join(NATIVE_ROOT)
+                    && consumer
+                        .segments
+                        .as_deref()
+                        .is_some_and(|path| path == ["collection_observation"])
+            }
+        };
+        ensure!(
+            accepted,
+            "Wrong macro compilation context for {}",
+            file.display()
+        );
+        Ok(())
+    }
+}
+
 const SCOPES: &[&str] = &[
     "module-layout-factories.json",
     "layout-json-object.json",
@@ -173,48 +206,63 @@ pub(super) struct DefaultCoverage {
 }
 
 impl Report {
-    /// Read expansions from their actual Cargo test targets and captured features.
-    pub(super) fn read_tests(
+    /// A shared test provider and a measured-only provider require different compiler evidence.
+    pub(super) fn read_layout(
         root: &Path,
         workspace: &Workspace,
         assembly: &mut Assembly,
         deferred: &[Finding],
+        context: LayoutContext,
     ) -> AnyhowResult<Self> {
-        let receipt = Receipt::<TestQuery>::read(root, TEST_LAYOUT_SCOPE, assembly)?
-            .context("The verified workspace test layout scope is absent")?;
+        let (name, scope) = match context {
+            LayoutContext::Tests => (
+                "layout-in-tests.json",
+                "selected_release_test_macro_expansions",
+            ),
+            LayoutContext::Measurement => (
+                "layout-in-measurement.json",
+                "selected_measurement_macro_expansions",
+            ),
+        };
+        let receipt = Receipt::<TestQuery>::read(root, name, assembly)?
+            .with_context(|| format!("Missing macro layout scope {name}"))?;
+        if matches!(context, LayoutContext::Measurement) {
+            receipt.require_source(Path::new(NATIVE_ROOT))?;
+            ensure!(receipt.files.len() == 1, "Expected one native observer");
+        }
         receipt.require_source(Path::new("ng-gateway-xtask/semantic/src/expansions.rs"))?;
         let mut sources = Vec::new();
         for file in receipt.files {
             let path = root.join(&file.file);
             let package = workspace
                 .source_owner(&path)
-                .context("Test macro has no Cargo owner")?;
+                .context("Layout macro has no Cargo owner")?;
             let raw = fs::read(path)?;
             let mut queries = file.results.into_iter();
             let Some(TestQuery::ModuleContexts { contexts }) = queries.next() else {
                 anyhow::bail!(
-                    "Test macro evidence lacks its compiled consumer: {}",
+                    "Macro evidence lacks its compiled consumer: {}",
                     file.file.display()
                 );
             };
             let [consumer] = contexts.as_slice() else {
-                anyhow::bail!("Ambiguous compiled test consumer: {}", file.file.display());
+                anyhow::bail!("Ambiguous compiled macro consumer: {}", file.file.display());
             };
+            context.verify(root, &file.file, consumer)?;
             ensure!(
-                consumer.cfg_flags.iter().any(|flag| flag == "test")
-                    && package.targets.iter().any(|target| {
-                        target.src_path == consumer.crate_root && target.edition == consumer.edition
-                    }),
-                "Test macro consumer disagrees with Cargo for {}",
+                package.targets.iter().any(|target| {
+                    target.src_path == consumer.crate_root && target.edition == consumer.edition
+                }),
+                "Macro consumer disagrees with Cargo for {}",
                 file.file.display()
             );
             let mut seen = BTreeSet::new();
             let mut expanded = Vec::new();
             for query in queries {
                 let TestQuery::ExpandedMacro { span, expansions } = query else {
-                    anyhow::bail!("Unexpected additional test context query");
+                    anyhow::bail!("Unexpected additional context query");
                 };
-                ensure!(seen.insert(span), "Repeated test macro layout span");
+                ensure!(seen.insert(span), "Repeated macro layout span");
                 expanded.push(Expansion::inspect(
                     &raw, &file.file, span, expansions, deferred,
                 )?);
@@ -224,7 +272,7 @@ impl Report {
                     && expanded
                         .iter()
                         .all(|site| site.matched_authored_deferred_line.is_some()),
-                "Test macro evidence does not bind current authored sites"
+                "Macro evidence does not bind current authored sites"
             );
             sources.push(SourceReport {
                 file: file.file,
@@ -234,9 +282,9 @@ impl Report {
             });
         }
         Ok(Self {
-            scope: "selected_release_test_macro_expansions",
+            scope,
             scopes: vec![ScopeReport {
-                name: TEST_LAYOUT_SCOPE,
+                name,
                 receipt_sha256: receipt.sha256,
                 sources,
             }],
@@ -385,8 +433,8 @@ impl Report {
                                     c + branch.module_layout.unexpanded_derives.len(),
                                 )
                             });
-                    writeln!(output, "{}:{} compiled default macro layout: {external} external declarations, {includes} include candidates, {derives} unexpanded derives",
-                        source.file.display(), expansion.callee_line)?;
+                    writeln!(output, "{}:{} compiled {} macro layout: {external} external declarations, {includes} include candidates, {derives} unexpanded derives",
+                        source.file.display(), expansion.callee_line, scope.name)?;
                 }
             }
         }
@@ -740,7 +788,10 @@ fn valid_span(span: Span, end: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{authored_occurrence, DeriveOutcome, Finding, CALLER_CONTEXT_SCOPE, SCOPES};
+    use super::{
+        authored_occurrence, CrateContext, DeriveOutcome, Finding, LayoutContext,
+        CALLER_CONTEXT_SCOPE, NATIVE_ROOT, OBSERVER, SCOPES,
+    };
     use crate::{architecture::semantic_queries::REGISTRY, verify::discovery, workspace_root};
     use anyhow::{Context, Result as AnyhowResult};
     use std::{
@@ -800,6 +851,40 @@ mod tests {
         for invalid in [item(sdk, 12), item(support, 13), item("unrelated", 12)] {
             assert!(authored_occurrence(file, 12, 13, &[item(sdk, 12), invalid]).is_err());
         }
+    }
+
+    #[test]
+    fn native_observation_requires_its_own_measurement_graph() -> AnyhowResult<()> {
+        let root = Path::new("/workspace");
+        let file = Path::new(OBSERVER);
+        let context: CrateContext = serde_json::from_value(serde_json::json!({
+            "crate_root":root.join(NATIVE_ROOT), "edition":"2021",
+            "segments":["collection_observation"], "cfg_flags":["ng_measurement"], "cfg_values":{}
+        }))?;
+        LayoutContext::Measurement.verify(root, file, &context)?;
+        assert!(LayoutContext::Tests.verify(root, file, &context).is_err());
+        assert!(LayoutContext::Measurement
+            .verify(root, Path::new("other.rs"), &context)
+            .is_err());
+        for flags in [vec![], vec!["test"], vec!["test", "ng_measurement"]] {
+            let mut other = context.clone();
+            other.cfg_flags = flags.into_iter().map(str::to_owned).collect();
+            assert!(LayoutContext::Measurement
+                .verify(root, file, &other)
+                .is_err());
+            assert!(LayoutContext::Tests.verify(root, file, &other).is_err());
+        }
+        let mut other = context.clone();
+        other.crate_root = root.join("other/src/lib.rs");
+        assert!(LayoutContext::Measurement
+            .verify(root, file, &other)
+            .is_err());
+        other = context;
+        other.segments = Some(vec!["unrelated".into()]);
+        assert!(LayoutContext::Measurement
+            .verify(root, file, &other)
+            .is_err());
+        Ok(())
     }
 
     #[test]

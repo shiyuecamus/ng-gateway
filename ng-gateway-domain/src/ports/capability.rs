@@ -2,7 +2,7 @@
 
 use crate::{
     authentication::{AuthenticatedPrincipal, AuthorizationDecision},
-    domain::{capability::CapabilityTarget, configuration::ConfigurationRevision},
+    domain::capability::{CapabilityInstallation, CapabilityTarget},
     error::NGResult,
 };
 use async_trait::async_trait;
@@ -166,9 +166,8 @@ pub trait Capabilities: Send + Sync + 'static {
     /// Capture one actual runtime and explicit capability set for a host-owned operation.
     async fn bind(
         &self,
-        target: CapabilityTarget,
+        installation: CapabilityInstallation,
         capability_ids: Vec<String>,
-        expected_revision: ConfigurationRevision,
         principal: AuthenticatedPrincipal,
         deadline: Instant,
         cancelled: CancellationToken,
@@ -176,9 +175,8 @@ pub trait Capabilities: Send + Sync + 'static {
     /// Admit before reading the HTTP body or allocating JSON.
     async fn admit(
         &self,
-        target: CapabilityTarget,
+        installation: CapabilityInstallation,
         capability_id: String,
-        expected_revision: ConfigurationRevision,
         observation: Observation,
     ) -> NGResult<Box<dyn CapabilityInvocation>>;
 }

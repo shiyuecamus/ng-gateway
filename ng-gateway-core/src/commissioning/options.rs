@@ -1,6 +1,6 @@
 //! Eligibility is a snapshot for the UI, never authority to start a session.
 
-use super::{CommissioningService, Right};
+use super::{target, CommissioningService, Right};
 use ng_gateway_domain::{
     domain::commissioning::{task::StationAddress, Authority, Draft},
     error::{auth::AuthError, NGError, NGResult},
@@ -113,7 +113,7 @@ impl CommissioningService {
             return Ok((false, None));
         };
         if !grant.matches(&configuration)
-            || super::target::interface(&grant.interface, grant.source_ip).is_err()
+            || target::interface(&grant.interface, grant.source_ip).is_err()
         {
             return Ok((false, None));
         }

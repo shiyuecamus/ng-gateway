@@ -796,8 +796,8 @@ impl SerialId {
 
 /// Which outbound channel a message should travel on, and the backpressure
 /// behavior to apply.
-#[derive(Debug, Clone, Copy)]
-enum SendChannel {
+#[derive(Clone, Copy)]
+enum SendChannel<'gate> {
     /// Unbounded control plane. Used for every command other than producer
     /// `Send` (Ping, Pong, Ack, Flow, Lookup, AuthResponse, Subscribe and
     /// its close, GetTopicsOfNamespace, etc.). Never blocks; only fails if
@@ -809,7 +809,7 @@ enum SendChannel {
     /// Bounded data plane: return `ConnectionError::SlowDown` if the channel
     /// is full. Used by `Connection::send` when the caller wants to react to
     /// backpressure rather than block.
-    DataTrySend,
+    DataTrySend(Option<&'gate (dyn Fn() -> bool + Sync)>),
 }
 
 /// An owned type that can send messages like a connection
@@ -871,6 +871,7 @@ impl<Exe: Executor> ConnectionSender<Exe> {
         sequence_id: u64,
         message: OutboundPayload,
         block_if_queue_full: bool,
+        permitted: Option<&(dyn Fn() -> bool + Sync)>,
     ) -> Result<
         impl Future<Output = Result<proto::CommandSendReceipt, ConnectionError>>,
         ConnectionError,
@@ -883,7 +884,7 @@ impl<Exe: Executor> ConnectionSender<Exe> {
         let via = if block_if_queue_full {
             SendChannel::DataBlocking
         } else {
-            SendChannel::DataTrySend
+            SendChannel::DataTrySend(permitted)
         };
         self.send_message_non_blocking(
             msg,
@@ -1088,6 +1089,40 @@ impl<Exe: Executor> ConnectionSender<Exe> {
         Ok(())
     }
 
+    /// Settle one complete entry on a tracked consumer. Only a matching,
+    /// successful AckResponse proves the broker accepted the ACK.
+    pub(crate) async fn confirm_entry(
+        &self,
+        consumer_id: u64,
+        entry: proto::MessageIdData,
+    ) -> Result<(), ConnectionError> {
+        let request_id = self.request_id.get();
+        let mut message = messages::ack(consumer_id, vec![entry], false);
+        let ack = message
+            .command
+            .ack
+            .as_mut()
+            .ok_or_else(|| ConnectionError::Unexpected("missing ACK command".into()))?;
+        ack.request_id = Some(request_id);
+        let reply = self
+            .send_message(
+                message,
+                RequestKey::RequestId(request_id),
+                None,
+                |command, _| command.ack_response.take(),
+            )
+            .await?;
+        if reply.consumer_id != consumer_id
+            || reply.request_id != Some(request_id)
+            || reply.error.is_some()
+        {
+            return Err(ConnectionError::UnexpectedResponse(
+                "mismatched or refused entry acknowledgement".into(),
+            ));
+        }
+        Ok(())
+    }
+
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub async fn send_ack(
         &self,
@@ -1196,7 +1231,7 @@ impl<Exe: Executor> ConnectionSender<Exe> {
         key: RequestKey,
         effect: Option<RegistrationEffect>,
         extract: F,
-        via: SendChannel,
+        via: SendChannel<'_>,
     ) -> Result<impl Future<Output = Result<R, ConnectionError>>, ConnectionError>
     where
         F: FnOnce(&mut BaseCommand, &mut Option<Bytes>) -> Option<R> + 'static,
@@ -1280,7 +1315,12 @@ impl<Exe: Executor> ConnectionSender<Exe> {
                     ConnectionError::Disconnected
                 })?;
             }
-            SendChannel::DataTrySend => {
+            SendChannel::DataTrySend(permitted) => {
+                // Check after all encoding and request admission, immediately before
+                // the synchronous commit to the native transport queue.
+                if permitted.is_some_and(|check| !check()) {
+                    return Err(ConnectionError::Canceled);
+                }
                 self.data_tx.try_send(work).map_err(|e| {
                     if e.is_full() {
                         ConnectionError::SlowDown

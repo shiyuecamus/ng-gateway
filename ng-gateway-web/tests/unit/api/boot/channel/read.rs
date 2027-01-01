@@ -29,7 +29,10 @@ use ng_gateway_domain::{
 };
 use ng_gateway_runtime::allocation::Shared;
 use ng_gateway_sdk::engineering::AssetDigest;
-use ng_gateway_test_support::{sqlite::database_cause, sqlite_rows::ConfigurationRow};
+use ng_gateway_test_support::{
+    sqlite::database_cause,
+    sqlite_rows::{self, ConfigurationRow},
+};
 use sea_orm::{sqlx, ConnectionTrait, DatabaseBackend, DbErr, Statement, TransactionTrait};
 use serde::Serialize;
 use serde_json::Value;
@@ -395,10 +398,9 @@ async fn bad_publication(fixture: &Fixture, channel_id: i32) -> TestResult {
     let maximum_bytes = i64::try_from(settings.max_publication_bytes)?;
     let maximum_count = i64::try_from(settings.max_publications)?;
     let transaction = db.begin().await?;
-    let worksheet =
-        ng_gateway_test_support::sqlite_rows::seal_worksheet(&transaction, source_digest, "{}")
-            .await?
-            .to_string();
+    let worksheet = sqlite_rows::seal_worksheet(&transaction, source_digest, "{}")
+        .await?
+        .to_string();
     let capacity = transaction.execute_raw(Statement::from_sql_and_values(
         DatabaseBackend::Sqlite,
         "UPDATE engineering_publication_capacity SET used_count=used_count+1,used_bytes=used_bytes+? WHERE singleton=1 AND used_count<? AND used_bytes<=?-?",

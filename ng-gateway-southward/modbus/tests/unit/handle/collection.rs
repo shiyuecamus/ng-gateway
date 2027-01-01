@@ -5,7 +5,7 @@ use crate::{
 };
 use ng_gateway_models::{
     collection::{CollectionPlanCacheKey, SessionCapabilities},
-    generation::{ActivationGeneration, SessionGeneration},
+    generation::{ActivationGeneration, ConfigEpoch, SessionEpoch, SessionGeneration},
     sample::QualityValidity,
     value::{data_type::DataType, NGValue},
 };
@@ -109,8 +109,8 @@ fn context(items: &[CollectItem]) -> Result<CollectionContext, Box<dyn Error>> {
     Ok(CollectionContext::new(
         CollectionIdentity {
             generation: IngressGeneration {
-                config_epoch: 1,
-                session_epoch: 1,
+                config_epoch: ConfigEpoch::initial(),
+                session_epoch: SessionEpoch::initial(),
             },
             attempt: 1,
         },

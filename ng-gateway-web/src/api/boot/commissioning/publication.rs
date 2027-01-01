@@ -2,7 +2,7 @@
 
 use super::{
     operator,
-    projection::{decimal, receipt, storage, version},
+    projection::{self, decimal, receipt, storage, version},
 };
 use crate::{
     ingress::RequestJson,
@@ -17,7 +17,7 @@ use ng_gateway_contracts::management::commissioning::{
 };
 use ng_gateway_domain::{
     domain::commissioning::{
-        comparison,
+        comparison::Query as DomainComparisonQuery,
         limits::Assessed,
         publication::{Activation, Confirmation, Difference, Preview, ReviewDigest},
     },
@@ -160,7 +160,7 @@ pub(super) async fn comparison(
 ) -> WebResult<WebResponse<ComparisonPage>> {
     let query = query.into_inner();
     let actor = operator(context)?;
-    let mut scope = comparison::Query {
+    let mut scope = DomainComparisonQuery {
         version: version(id.into_inner(), query.draft_rev)?,
         class: query.category,
         preview_id: query.preview_id.try_into()?,
@@ -192,8 +192,8 @@ pub(super) async fn comparison(
                 device_id: item.device_id,
                 existing_id: item.existing_id,
                 proposed_id: item.proposed_id,
-                previous: item.previous.map(super::projection::source_location),
-                source: item.source.map(super::projection::source_location),
+                previous: item.previous.map(projection::source_location),
+                source: item.source.map(projection::source_location),
                 adopted: item.adopted,
                 base: item.base,
                 current: item.current,

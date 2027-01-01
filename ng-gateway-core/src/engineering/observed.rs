@@ -118,6 +118,7 @@ mod tests {
     use chrono::Utc;
     use ng_gateway_domain::{
         domain::{
+            commissioning::publication,
             engineering::AssetSource,
             engineering_publication::EngineeringPublicationRecord,
             ied_contract::{CapturedContract, CapturedDeclarations},
@@ -469,8 +470,7 @@ mod tests {
                     desired_revision: "1".into(),
                     base_revision: None,
                     source_digest: AssetDigest::from([2; 32]),
-                    preview_digest:
-                        ng_gateway_domain::domain::commissioning::publication::ReviewDigest([3; 32]),
+                    preview_digest: publication::ReviewDigest([3; 32]),
                     published_by: "user:1".into(),
                     created_at: Utc::now(),
                 },

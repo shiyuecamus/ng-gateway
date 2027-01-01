@@ -3,10 +3,11 @@ use crate::{
     config::SubscriptionLimits,
     error::NativeFailure,
     executor::PulsarExecutor,
-    ingress::{CoreIngress, IngressOutcome},
+    ingress::{CoreIngress, IngressFailure},
 };
 use bytes::Bytes;
 use futures_util::StreamExt;
+use ng_gateway_models::broker::{BrokerPosition, IngressReceipt, Refusal};
 use ng_gateway_northward_codec::{
     downlink::{AckPolicy, DownlinkMessageMeta, DownlinkRouteTable, FailurePolicy},
     mapping::control::MappingControl,
@@ -15,14 +16,18 @@ use ng_gateway_runtime::{admission::ByteBudget, allocation::BackingOwner};
 use ng_gateway_sdk::{
     cancellation::Cancellation,
     error::{NorthwardError, NorthwardResult},
-    northward::event_ingress::NorthwardEventSender,
+    northward::{event_ingress::NorthwardEventSender, NorthwardInput},
     retry::{RetryController, RetryDecision},
 };
 use tokio::time;
 
 use pulsar::{
-    consumer::ExactConsumerBuild, error::ConsumerError, Consumer, ConsumerMessageLimits,
-    ConsumerOptions, Error as PulsarError, Pulsar, SubType,
+    consumer::{
+        message::{DeliverySource, Message},
+        EntryDecision, ExactConsumerBuild,
+    },
+    error::ConsumerError,
+    Consumer, ConsumerMessageLimits, ConsumerOptions, Error as PulsarError, Pulsar, SubType,
 };
 use std::{fmt::Write, io::ErrorKind as StdErrorKind, mem, sync::Arc};
 use tokio_util::sync::CancellationToken;
@@ -31,6 +36,66 @@ use tracing::{debug, warn};
 struct TopicBinding {
     physical: String,
     logical_index: usize,
+    entry: Option<Entry>,
+}
+
+/// Shared subscriptions acknowledge physical ledger entries. Keep one bounded
+/// prefix per frozen partition, excluding message payloads and dynamic keys.
+struct Entry {
+    source: DeliverySource,
+    ledger: u64,
+    id: u64,
+    partition: Option<i32>,
+    total: i32,
+    next: i32,
+    accepted: bool,
+}
+impl Entry {
+    /// Validate position before allowing this member to reach the control owner.
+    fn begin(slot: &mut Option<Self>, message: &Message<Vec<u8>>) -> Result<(), String> {
+        let source = message.delivery_source().ok_or("unowned broker message")?;
+        let id = message.message_id();
+        let (index, total) = match (message.message_id.batch_size, id.batch_index) {
+            (None, None | Some(-1)) => (0, 1),
+            (Some(size), Some(index)) if index >= 0 && index < size => (index, size),
+            _ => return Err("invalid Pulsar batch position".into()),
+        };
+        let entry = slot.get_or_insert(Self {
+            source,
+            ledger: id.ledger_id,
+            id: id.entry_id,
+            partition: id.partition,
+            total,
+            next: 0,
+            accepted: true,
+        });
+        if entry.source != source
+            || entry.ledger != id.ledger_id
+            || entry.id != id.entry_id
+            || entry.partition != id.partition
+            || entry.total != total
+            || entry.next != index
+        {
+            return Err("incomplete or superseded Pulsar entry".into());
+        }
+        Ok(())
+    }
+
+    fn finish(slot: &mut Option<Self>, accepted: bool) -> Result<Option<EntryDecision>, String> {
+        let entry = slot.as_mut().ok_or("missing Pulsar entry")?;
+        entry.accepted &= accepted;
+        entry.next += 1;
+        if entry.next < entry.total {
+            return Ok(None);
+        }
+        let decision = if entry.accepted {
+            EntryDecision::Confirm
+        } else {
+            EntryDecision::Redeliver
+        };
+        *slot = None;
+        Ok(Some(decision))
+    }
 }
 /// Audited upper bound for physical UTF-8 string copies in this exact consumer graph.
 /// Root binding, exact builder, topic/engine, map/deques, refresh/lookups and returned message.
@@ -166,6 +231,7 @@ impl ResolvedTopics {
                 bindings.push(TopicBinding {
                     physical,
                     logical_index,
+                    entry: None,
                 });
             }
         }
@@ -188,15 +254,12 @@ impl ResolvedTopics {
             .iter()
             .map(|binding| binding.physical.as_str())
     }
-    fn logical<'a>(&self, physical: &str, routes: &'a DownlinkRouteTable) -> Option<&'a str> {
+    fn binding(&mut self, physical: &str) -> Option<&mut TopicBinding> {
         let index = self
             .bindings
             .binary_search_by(|binding| binding.physical.as_str().cmp(physical))
             .ok()?;
-        routes
-            .topics()
-            .get(self.bindings[index].logical_index)
-            .map(String::as_str)
+        self.bindings.get_mut(index)
     }
 }
 fn decimal_digits(mut value: usize) -> usize {
@@ -408,7 +471,8 @@ impl DownlinkSubscription {
             registration_timeout: self.limits.control_registration_timeout,
         };
         let consumer = &mut prepared.consumer;
-        let bindings = &prepared.topics;
+        let bindings = &mut prepared.topics;
+        let subscription = format!("ng-gateway-plugin-{}", self.app_id);
         loop {
             tokio::select! {
                         biased;
@@ -417,7 +481,9 @@ impl DownlinkSubscription {
                     let Some(item) = maybe else { break; };
                     let msg = item.map_err(|e| format!("downlink consumer recv error: {e}"))?;
 
-                    let logical = bindings.logical(msg.topic.as_str(), routes).ok_or("downlink topic is outside frozen subscription")?;
+                    let binding=bindings.binding(msg.topic.as_str()).ok_or("downlink topic is outside frozen subscription")?;
+                    let logical=routes.topics().get(binding.logical_index).ok_or("missing frozen Pulsar route")?;
+                    Entry::begin(&mut binding.entry,&msg)?;
                     let policy = routes.topic(logical).ok_or("frozen logical downlink route disappeared")?;
                     let md = msg.metadata();
                     let meta = DownlinkMessageMeta {
@@ -429,65 +495,64 @@ impl DownlinkSubscription {
                     let control = MappingControl::for_attempt(
                         Cancellation::from(cancel),
                     );
-                    let (forwarded, last_error) = match policy.decode(&meta, &msg.payload.data, &control) {
-                        Ok(Some(event)) => match ingress.forward(event).await {
-                            Ok(IngressOutcome::Cancelled) => return Ok(()),
-                            Ok(IngressOutcome::Queued | IngressOutcome::DurablyRegistered) => (true, None),
-                            Err(error) => (false, Some(error.to_string())),
-                        },
-                        Ok(None) => (false, None),
-                        Err(error) => (false, Some(error.to_string())),
+                    let delivery = match policy.decode(&meta, &msg.payload.data, &control) {
+                        Ok(Some(event)) => Some(Ok(event)),
+                        Ok(None) => None,
+                        Err(error) if policy.reliable() && error.permanent() => Some(Err(Refusal::Malformed)),
+                        Err(error) if !policy.reliable() && (policy.ack_policy == AckPolicy::Always
+                            || policy.failure_policy == FailurePolicy::Drop) => {
+                            tracing::warn!(%error,"Discarding invalid observation under its explicit policy");
+                            None
+                        }
+                        Err(error) => return Err(format!("Pulsar downlink could not decode: {error}")),
                     };
-
-                    let ok = forwarded || last_error.is_none();
-                    if !ok {
-                        if let Some(e) = last_error.as_ref() {
-                            tracing::error!(topic=%msg.topic, error=%e, "Failed to process downlink message");
+                    let accepted = if let Some(event) = delivery {
+                        let id = msg.message_id();
+                        let position = BrokerPosition::Pulsar {
+                            topic:msg.topic.to_string(),subscription:subscription.clone(),
+                            ledger:id.ledger_id,entry:id.entry_id,
+                            partition:id.partition.filter(|v| *v != -1),
+                            batch_index:id.batch_index.filter(|v| *v != -1),
+                        };
+                        let input = NorthwardInput::broker(position,&msg.payload.data,event)
+                            .map_err(|error|error.to_string())?;
+                        match ingress.forward(input).await {
+                            Ok(IngressReceipt::Registered(operation)) => {
+                                tracing::debug!(%operation,ledger=id.ledger_id,entry=id.entry_id,
+                                    batch=?id.batch_index,"Pulsar message linked to control");
+                                true
+                            }
+                            Ok(IngressReceipt::InvalidPayload(rejection) | IngressReceipt::Rejected(rejection)) => {
+                                tracing::warn!(%rejection,ledger=id.ledger_id,entry=id.entry_id,
+                                    batch=?id.batch_index,"Pulsar refusal committed");
+                                true
+                            }
+                            Ok(IngressReceipt::Queued) => true,
+                            Ok(IngressReceipt::Unavailable | IngressReceipt::Unknown) => false,
+                            Err(IngressFailure::Cancelled) => return Ok(()),
+                            Err(error) => {
+                                tracing::warn!(reason=?error,ledger=id.ledger_id,entry=id.entry_id,
+                                    batch=?id.batch_index,"Pulsar delivery remains unconfirmed");
+                                false
+                            }
+                        }
+                    } else { true };
+                    let accepted=accepted||(!policy.reliable()&&(policy.ack_policy==AckPolicy::Always||policy.failure_policy==FailurePolicy::Drop));
+                    let Some(decision)=Entry::finish(&mut binding.entry,accepted)? else{continue;};
+                    if policy.ack_policy==AckPolicy::Never{continue;}
+                    if decision==EntryDecision::Redeliver{
+                        tokio::select!{
+                            biased;
+                            _=cancel.cancelled()=>break,
+                            _=time::sleep(self.limits.negative_ack_redelivery_delay)=>{}
                         }
                     }
-
-                    match policy.ack_policy {
-                        AckPolicy::Never => {}
-                        AckPolicy::Always => {
-                            tokio::select! {
+                    // Cancellation cannot promote a local queue send. Only an exact
+                    // broker AckResponse finishes a successful physical entry.
+                    tokio::select!{
                         biased;
-                                _ = cancel.cancelled() => break,
-                                result = consumer.ack(&msg) => result.map_err(|error| format!("Pulsar acknowledgement failed: {error}"))?,
-                            }
-                        }
-                        AckPolicy::OnSuccess => {
-                            if ok {
-                                tokio::select! {
-                        biased;
-                                    _ = cancel.cancelled() => break,
-                                    result = consumer.ack(&msg) => result.map_err(|error| format!("Pulsar acknowledgement failed: {error}"))?,
-                                }
-                            } else {
-                                match policy.failure_policy {
-                                    FailurePolicy::Drop => {
-                                        tokio::select! {
-                        biased;
-                                            _ = cancel.cancelled() => break,
-                                            result = consumer.ack(&msg) => result.map_err(|error| format!("Pulsar acknowledgement failed: {error}"))?,
-                                        }
-                                    }
-                                    FailurePolicy::Error => {
-                                        // Retain this one rejected native message during the configured delay.
-                                        // The native engine keeps pumping independently; no per-message tasks grow.
-                                        tokio::select! {
-                        biased;
-                                            _ = cancel.cancelled() => break,
-                                            _ = time::sleep(self.limits.negative_ack_redelivery_delay) => {}
-                                        }
-                                        tokio::select! {
-                        biased;
-                                            _ = cancel.cancelled() => break,
-                                            result = consumer.nack(&msg) => result.map_err(|error| format!("Pulsar negative acknowledgement failed: {error}"))?,
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        _=cancel.cancelled()=>break,
+                        result=consumer.settle_entry(&msg,decision)=>result.map_err(|error|format!("Pulsar entry settlement failed: {error}"))?,
                     }
                 }
             }

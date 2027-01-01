@@ -2,13 +2,11 @@
 //! downstream observations have separate discriminators and byte identities.
 
 use super::{Destination, Inspection, RunId};
-use crate::{
-    domain::configuration::ConfigurationRevision,
-    error::{engineering::EngineeringError, NGError, NGResult},
-};
+use crate::error::{engineering::EngineeringError, NGError, NGResult};
 use ng_gateway_models::{
     commissioning::EvidenceKind,
     generation::{RepairGeneration, RouteGeneration, SessionGeneration},
+    identity::AppRevision,
     sample::PointSample,
 };
 use ng_gateway_sdk::delivery::{
@@ -18,7 +16,7 @@ use ng_gateway_sdk::delivery::{
 };
 use serde::{Deserialize, Serialize};
 use serde_with::{serde_as, DisplayFromStr};
-use std::num::NonZeroU64;
+use std::num::{NonZeroU32, NonZeroU64};
 use uuid::Uuid;
 
 /// Fingerprint of an exact retained encoded component.
@@ -208,7 +206,7 @@ pub enum Customer {
 /// Exact installed route and original sample behind one producer confirmation.
 pub struct Receipt {
     /// Application revision active at dispatch.
-    pub application_revision: ConfigurationRevision,
+    pub application_revision: AppRevision,
     /// Actual confirmation boundary reported by the native plugin.
     pub boundary: DeliveryConfirmation,
     /// One application delivery attempt.
@@ -372,7 +370,7 @@ impl Receipt {
             .ok_or_else(malformed)?;
         let generation = parts
             .next()
-            .and_then(|v| v.parse::<std::num::NonZeroU32>().ok())
+            .and_then(|v| v.parse::<NonZeroU32>().ok())
             .ok_or_else(malformed)?;
         if self.delivery_id.is_nil()
             || self.sample.point_id <= 0

@@ -67,7 +67,7 @@ unsafe extern "C" fn retire(context: *mut c_void, generation: NgSampleGeneration
         return NG_STATUS_SAMPLE_UNAVAILABLE;
     };
     match catch_unwind(AssertUnwindSafe(|| {
-        ingress.retire_generation(generation.into())
+        ingress.retire_generation(generation.try_into()?)
     })) {
         Ok(Ok(())) => NG_STATUS_OK,
         Ok(Err(error)) => status(error),

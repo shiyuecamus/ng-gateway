@@ -1,3 +1,4 @@
+use ng_gateway_models::generation::ActivationGeneration;
 use ng_gateway_native::sample_batch::PendingIngress;
 use ng_gateway_runtime::{
     admission::ByteBudget,
@@ -46,9 +47,10 @@ use crate::{
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use ng_gateway_common::metrics::{southward::SouthwardChannelMetricHandles, NGMetricsHub};
-use ng_gateway_domain::settings::Southward;
+use ng_gateway_domain::{ports::channel_activation::Attempt, settings::Southward};
 use ng_gateway_sdk::{
     engineering::Originals,
+    ingress::IngressGeneration,
     revocation::Authority,
     southward::{
         transport::ethernet::EthernetCaptureRegistry,
@@ -108,11 +110,24 @@ pub struct DeviceBasicSnapshot {
     pub last_data_change: Option<DateTime<Utc>>,
 }
 
+/// This claim lives with the actual installation. Losing a DB reply cannot give
+/// a later request permission to reinstall an already switched read map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InstalledAttempt {
+    pub(crate) owner: Attempt,
+    pub(crate) topology: ActivationGeneration,
+    pub(crate) association: Option<IngressGeneration>,
+    /// A failed acknowledgement must remain visible even if persisting
+    /// the blocked diagnostic was itself unavailable.
+    pub(crate) retry_required: bool,
+}
+
 /// Active channel instance with driver and metadata.
 #[derive(Clone)]
 pub struct ChannelInstance {
     /// Persisted desired revision represented by this runtime instance.
     pub configuration_revision: u64,
+    pub(crate) confirmation: Option<InstalledAttempt>,
     /// Current host admission binding and authoritative state store owner; replaced together with this instance.
     pub(crate) ingress: Arc<ChannelSampleIngress>,
     /// Capability-fenced compiled collection plan cache bound to this activation.

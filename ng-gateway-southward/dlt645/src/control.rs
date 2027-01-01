@@ -1,6 +1,7 @@
 //! Pure scope for addressed DL/T 645 writes; broadcasts and route changes fail closed.
 
 use ng_proto_dlt645::{address::Address, di::Di};
+use serde_json::Value;
 
 use crate::{
     handle::Dl645Handle,
@@ -10,7 +11,7 @@ use crate::{
 };
 use ng_gateway_models::control::binding::{ControlBinding, ControlFootprint, PhysicalAuthorityId};
 use ng_gateway_sdk::{
-    control::{ControlBindingRequest, ControlOutcome},
+    control::{self, ControlBindingRequest, ControlOutcome},
     error::{DriverError, DriverResult},
     southward::{types::AccessMode, RuntimePoint},
 };
@@ -44,7 +45,7 @@ pub(crate) fn resolve(
             }
             let parameter = point_parameter(point)?;
             let footprint = footprint(version, &parameter)?;
-            handle.prepare_control(&parameter, value, device.address, device.security_params()?)?;
+            handle.prepare_control(&parameter, value, device.address, device.security)?;
             vec![footprint]
         }
         ControlBindingRequest::Action {
@@ -62,7 +63,7 @@ pub(crate) fn resolve(
             if action.device_id != device.id || parameters.is_empty() {
                 return Err(invalid("action has no complete addressed write plan"));
             }
-            let security = device.security_params()?;
+            let security = device.security;
             parameters
                 .iter()
                 .map(|(parameter, value)| {
@@ -96,9 +97,7 @@ pub(crate) fn point_parameter(point: &Dl645Point) -> DriverResult<Dl645Parameter
         default_value: None,
         max_value: point.max_value,
         min_value: point.min_value,
-        decimals: point.decimals,
-        bcd_bytes: point.bcd_bytes,
-        bcd_signed: point.bcd_signed,
+        bcd: point.bcd.clone(),
         function_code: Dl645FunctionCode::WriteData,
         di: Some(point.di),
         transform: point.transform,
@@ -161,7 +160,17 @@ pub(crate) struct WriteProgress {
 }
 
 impl WriteProgress {
+    /// Unconfirmed fire-and-forget requests may precede the first exception.
+    pub(super) fn completion_bound(&self) -> Value {
+        serde_json::json!({
+            "protocol":"dlt645","acceptedRequests":self.total,"rejectedRequests":1,"exception":"0xff",
+            "indeterminateRequests":self.total,"unconfirmedRequests":self.total,"provenUnsentRequests":self.total,
+            "notAttemptedRequests":self.total,"ordering":"encoded-request-prefix"
+        })
+    }
+
     pub fn outcome(&self, reason: Option<String>) -> DriverResult<ControlOutcome> {
+        let reason = reason.map(control::control_diagnostic);
         let rejected = usize::from(self.rejection.is_some());
         let uncertain = self.attempted.saturating_sub(self.accepted + rejected);
         let evidence = serde_json::json!({"protocol":"dlt645", "acceptedRequests":self.accepted,
@@ -194,8 +203,10 @@ impl WriteProgress {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::BcdFormat;
     use ng_gateway_models::value::data_type::DataType;
     use ng_gateway_sdk::{control::ControlOutcome, transform::Transform};
+    use ng_gateway_test_support::control_context::assert_batch_fits;
 
     fn parameter(function_code: Dl645FunctionCode, di: Option<u32>) -> Dl645Parameter {
         Dl645Parameter {
@@ -207,9 +218,7 @@ mod tests {
             max_value: None,
             min_value: None,
             transform: Transform::default(),
-            decimals: Some(0),
-            bcd_bytes: Some(4),
-            bcd_signed: false,
+            bcd: Some(BcdFormat::new(4, 0, false, "1".into()).expect("valid test BCD field")),
             function_code,
             di,
         }
@@ -249,6 +258,28 @@ mod tests {
         ] {
             assert!(footprint(Dl645Version::V2007, &parameter(function, None)).is_err());
         }
+    }
+
+    #[test]
+    fn unconfirmed_prefix_and_exception_fit_one_terminal_event() -> DriverResult<()> {
+        let mut progress = WriteProgress {
+            total: 101,
+            attempted: 100,
+            unconfirmed: 99,
+            rejection: Some("0xff".into()),
+            ..Default::default()
+        };
+        let bound = progress.completion_bound();
+        let outcome = progress.outcome(None)?;
+        assert_batch_fits(bound.clone(), &outcome);
+        assert!(
+            matches!(outcome, ControlOutcome::Indeterminate { evidence: Some(evidence), .. }
+            if evidence["unconfirmedRequests"] == 99 && evidence["exception"] == "0xff")
+        );
+        progress.rejection = None;
+        let lost = progress.outcome(Some("\0界\\".repeat(128)))?;
+        assert_batch_fits(bound, &lost);
+        Ok(())
     }
 
     #[test]

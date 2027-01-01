@@ -11,6 +11,9 @@ use tokio::time::{self, Instant as TimeInstant};
 
 use ng_gateway_models::{
     control::{binding::ControlBinding, method::MethodInput, phase::ControlSendPhase},
+    identity::{
+        BindingRevision, BusinessKey, ChannelId, ConfigurationRevision, DeviceId, OperationId,
+    },
     value::NGValue,
 };
 use serde::{Deserialize, Serialize};
@@ -20,7 +23,6 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 
 /// Pure resolution input: the same validated models and values that will be executed.
 pub enum ControlBindingRequest<'a> {
@@ -45,23 +47,50 @@ pub enum ControlBindingRequest<'a> {
 /// Host-authenticated identity, retained unchanged across transport and queue boundaries.
 #[derive(Debug, Clone)]
 pub struct ControlIdentity {
-    pub operation_id: Uuid,
+    pub operation_id: OperationId,
     pub principal: Arc<str>,
     pub scope: Arc<str>,
-    pub idempotency_key: Arc<str>,
+    pub idempotency_key: BusinessKey,
 }
 
 /// The exact resolved runtime object authorized by the host.
 #[derive(Debug, Clone)]
 pub struct ControlTarget {
-    pub channel_id: i32,
-    pub device_id: i32,
+    /// Installed channel, distinct from the addressed device.
+    pub channel_id: ChannelId,
+    /// Device selected by the authenticated request.
+    pub device_id: DeviceId,
     /// Complete globally locked physical scope, independent of the channel's routing identity.
     pub binding: ControlBinding,
     /// Verified engineering route revision used when resolving this operation.
-    pub authority_binding_revision: u64,
-    pub configuration_revision: u64,
+    pub authority_binding_revision: BindingRevision,
+    /// Installed channel configuration at the point of resolution.
+    pub configuration_revision: ConfigurationRevision,
     pub generation: IngressGeneration,
+}
+
+/// Maximum escaped UTF-8 bytes of an auxiliary control diagnostic, excluding the JSON quotes.
+/// Address, status code, acceptance and partial execution are always separate evidence.
+pub const DIAGNOSTIC_BYTES: usize = 160;
+
+/// Preserve a bounded human-readable prefix without cutting a Unicode scalar.
+/// Compute an upper bound for the native compact JSON serializer including escapes.
+pub fn control_diagnostic(mut reason: String) -> String {
+    let mut remaining = DIAGNOSTIC_BYTES;
+    for (index, character) in reason.char_indices() {
+        let bytes = match character {
+            '"' | '\\' => 2,
+            '\u{0000}'..='\u{001f}' => 6,
+            _ => character.len_utf8(),
+        };
+        let Some(next) = remaining.checked_sub(bytes) else {
+            reason.truncate(index);
+            reason.shrink_to_fit();
+            break;
+        };
+        remaining = next;
+    }
+    reason
 }
 
 /// Protocol evidence is distinct from a field observation of the requested value.
@@ -159,6 +188,19 @@ pub struct ControlContext<Receiving = Shared<DataLease>> {
 }
 
 impl<Receiving> ControlContext<Receiving> {
+    /// Bound the largest response or evidence shape as well as an indeterminate
+    /// diagnostic. The larger kind tag and full diagnostic dominate all batch branches.
+    pub async fn preflight_batch(&self, evidence: Value) -> DriverResult<()> {
+        self.validate_completion_evidence(serde_json::json!({
+            "driverCompletion": {
+                "kind":"partialProtocolCompletion",
+                "reason":"x".repeat(DIAGNOSTIC_BYTES),
+                "evidence":evidence,
+            }
+        }))
+        .await
+    }
+
     /// Evidence that cannot fit the registered audit must be rejected before a phase grant.
     pub async fn validate_completion_evidence(&self, evidence: Value) -> DriverResult<()> {
         self.remaining()?;

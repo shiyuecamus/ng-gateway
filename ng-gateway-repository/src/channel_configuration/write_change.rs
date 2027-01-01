@@ -2,26 +2,26 @@
 
 use super::{
     identifiers::{Table, TopologyIds},
-    projection::Draft,
+    projection::{Changes, Draft},
     ChannelConfigurationRepository, SqliteChannelConfiguration,
 };
 use crate::{
-    commissioning::{self, edits},
+    commissioning::{
+        self,
+        edits::{self, impact::Enrollment, CommandProof, Projected, Proposal, Snapshot},
+    },
     configuration_change::{
         self,
         history::{self, Archive, Revision},
         ChannelTopology, ConfigurationMutation,
     },
     control_authority::ControlAuthorityRepository,
-    persistence::{begin_writer, channel::Model},
+    persistence::{begin_writer, channel::Model, topology::Batch},
     writer::{WriteAdmission, WriteClass, WriteCommand, WriteCommit},
 };
 use async_trait::async_trait;
 use ng_gateway_domain::{
-    domain::{
-        configuration::{edit::Approved, ConfigurationChange},
-        control::ControlCapacity,
-    },
+    domain::{configuration::ConfigurationChange, control::ControlCapacity},
     error::{
         storage::{StorageError, WriterError},
         NGError, NGResult,
@@ -30,7 +30,7 @@ use ng_gateway_domain::{
     ports::{
         channel_restoration::PendingRevision,
         configuration_write::{
-            CommittedConfiguration, ConfigurationCommitAuthority, ConfigurationRuntime,
+            Approved, CommittedConfiguration, ConfigurationCommitAuthority, ConfigurationRuntime,
             ConfigurationWrite, ConfigurationWriter, EditPhase, Evaluation,
         },
         topology::ChannelInput,
@@ -208,7 +208,7 @@ impl ConfigurationWriter for SqliteChannelConfiguration {
             );
             prior.push(staged.topology);
         }
-        let snapshot = edits::Snapshot::read(
+        let snapshot = Snapshot::read(
             &read,
             phase.basis(),
             &prior,
@@ -237,11 +237,31 @@ impl ConfigurationWriter for SqliteChannelConfiguration {
         let tracked = history::drivers(&read, driver_ids).await?;
         read.commit().await.map_err(StorageError::database)?;
         let mut history = BTreeMap::new();
-        let draft = Draft::from(prior).apply(&change, ids)?;
+        // Charge the overlap of the immutable writer rows and the validation
+        // topology before creating the first editable row.
+        let projected_bytes = payload
+            .bytes
+            .checked_add(size_of::<Changes>())
+            .ok_or(WriterError::TooLarge)?;
+        bytes = bytes
+            .checked_add(projected_bytes)
+            .filter(|n| *n <= self.writer.application_byte_limit())
+            .ok_or(WriterError::TooLarge)?;
+        if !credit.grow(projected_bytes) {
+            return Err(WriterError::Capacity.into());
+        }
+        let (draft, rows) = Draft::from(prior).apply(&change, ids)?;
+        let (command_proof, encoded_command) = CommandProof::prepare(
+            phase.basis(),
+            &change,
+            self.writer.application_byte_limit(),
+            matches!(phase, EditPhase::Propose { .. }).then_some(credit.budget()),
+        )?;
         let evaluated = snapshot.evaluate(
             phase.basis(),
             &change,
-            edits::Projected {
+            Projected {
+                command: command_proof,
                 channels: &draft,
                 tracked: &tracked,
                 ids,
@@ -263,7 +283,7 @@ impl ConfigurationWriter for SqliteChannelConfiguration {
                 .filter(|v| *v <= self.writer.application_byte_limit())
                 .ok_or(WriterError::TooLarge)?;
         }
-        let materialized = match &change {
+        match &change {
             ConfigurationChange::UpdateChannel(edit) if !edit.retained_driver_fields.is_empty() => {
                 let [one] = draft.as_slice() else {
                     return Err(NGError::ConfigurationConflict(
@@ -287,23 +307,12 @@ impl ConfigurationWriter for SqliteChannelConfiguration {
                     .checked_add(visited)
                     .filter(|n| *n <= maximum_work)
                     .ok_or(WriterError::TooLarge)?;
-                // Only the confirmation carries an additional owned copy to the
-                // writer. A preview still checks the identical transaction cost.
-                if matches!(phase, EditPhase::Confirm(_)) {
-                    if !credit.grow(held) {
-                        return Err(WriterError::Capacity.into());
-                    }
-                    Some(ResolvedDriver {
-                        channel: edit.id,
-                        driver: edit.driver_id,
-                        config: config.clone(),
-                    })
-                } else {
-                    None
+                if !credit.grow(held) {
+                    return Err(WriterError::Capacity.into());
                 }
             }
-            _ => None,
-        };
+            _ => {}
+        }
         let preparation: NGResult<()> = (|| {
             for topology in draft {
                 let id = topology.channel.id;
@@ -350,11 +359,14 @@ impl ConfigurationWriter for SqliteChannelConfiguration {
             } => {
                 runtime.discard_validation();
                 let history_bytes = evaluated.history_bytes(&history)?;
-                let proposal = edits::Proposal {
+                let proposal = Proposal {
                     history_bytes,
                     access: authority,
                     basis,
-                    command: change,
+                    command: encoded_command.ok_or_else(|| {
+                        NGError::InvalidStateError("proposal body missing".into())
+                    })?,
+                    proof: command_proof,
                     limits,
                     credit,
                     result: evaluated,
@@ -380,8 +392,11 @@ impl ConfigurationWriter for SqliteChannelConfiguration {
             .writer
             .submit(admission, || {
                 Ok(CommitChange {
+                    command_proof,
+                    statement_bytes: bytes,
+                    statement_work: work,
                     change,
-                    materialized,
+                    rows,
                     approval,
                     original_channels: original_channels.clone(),
                     receiving: receiving.clone(),
@@ -407,26 +422,21 @@ impl ConfigurationWriter for SqliteChannelConfiguration {
     }
 }
 
-/// Filled from the validated projection. The exact requested split is retained
-/// independently until the writer has authenticated the stored preview.
-struct ResolvedDriver {
-    channel: i32,
-    driver: i32,
-    config: Value,
-}
-
 /// Commit only the immutable candidate accepted by the original configuration owner.
 struct CommitChange {
+    command_proof: CommandProof,
+    statement_bytes: usize,
+    statement_work: usize,
     approval: Box<Approved>,
     change: ConfigurationChange,
-    materialized: Option<ResolvedDriver>,
+    rows: Changes,
     original_channels: BTreeSet<i32>,
     control_capacity: ControlCapacity,
     receiving: Shared<DataLease>,
     ids: TopologyIds,
     before: BTreeMap<i32, (u64, [u8; 32])>,
     after: BTreeMap<i32, [u8; 32]>,
-    enrollment: BTreeMap<i32, edits::impact::Enrollment>,
+    enrollment: BTreeMap<i32, Enrollment>,
     byte_limit: usize,
     history: BTreeMap<i32, Archive>,
     authority: ConfigurationCommitAuthority,
@@ -452,8 +462,11 @@ impl WriteCommand for CommitChange {
 impl CommitChange {
     async fn stage(self, transaction: &DatabaseTransaction) -> NGResult<CommittedConfiguration> {
         let Self {
-            mut change,
-            materialized,
+            change,
+            rows,
+            statement_bytes,
+            statement_work,
+            command_proof,
             approval,
             original_channels,
             control_capacity,
@@ -470,7 +483,15 @@ impl CommitChange {
         let original_channels = &original_channels;
         let receiving = &receiving;
         let control_capacity = &control_capacity;
-        edits::guard(transaction, &approval, &change, ids, byte_limit).await?;
+        edits::guard(
+            transaction,
+            &approval,
+            command_proof,
+            &change,
+            ids,
+            byte_limit,
+        )
+        .await?;
         // The SQLite fence also covers other aliases of the same physical routes.
         let routes = ControlAuthorityRepository::guard_configuration_channels(
             transaction,
@@ -511,23 +532,8 @@ impl CommitChange {
                 ));
             }
         }
-        if let Some(resolved) = materialized {
-            let ConfigurationChange::UpdateChannel(edit) = &mut change else {
-                return Err(NGError::ConfigurationConflict(
-                    "channel command changed".into(),
-                ));
-            };
-            if (edit.id, edit.driver_id) != (resolved.channel, resolved.driver)
-                || edit.retained_driver_fields.is_empty()
-            {
-                return Err(NGError::ConfigurationConflict(
-                    "driver field resolution changed".into(),
-                ));
-            }
-            edit.driver_config = resolved.config;
-            edit.retained_driver_fields.clear();
-        }
-        let mutation = ConfigurationMutation::stage(change, transaction, ids).await?;
+        let batch = Batch::new(transaction, statement_bytes, statement_work).await?;
+        let mutation = rows.write(&batch).await?;
         ControlAuthorityRepository::invalidate_changed_configuration_routes(
             transaction,
             &routes,

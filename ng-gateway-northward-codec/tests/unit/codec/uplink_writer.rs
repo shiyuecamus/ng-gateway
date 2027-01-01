@@ -2,10 +2,7 @@
 use super::*;
 use crate::{
     mapping::control::MappingControl,
-    payload::{
-        build_context, compiled::CompiledUplinkPayload, PayloadBuffer, UplinkEventKind,
-        UplinkPayloadConfig,
-    },
+    payload::{compiled::CompiledUplinkPayload, PayloadBuffer, RenderContext, UplinkPayloadConfig},
 };
 use ng_gateway_models::{sample::PointSample, value::NGValue};
 use ng_gateway_sdk::{
@@ -72,13 +69,11 @@ fn all_four_formats_obey_exact_and_one_byte_short_output_ceilings() -> Result<()
     ));
     let runtime: Arc<dyn NorthwardRuntimeApi> = Arc::new(Runtime::default());
     let view = DeliveryView::from_data(&data);
-    let ctx = build_context(
+    let ctx = RenderContext::new(
         1,
         &Arc::from("app"),
         &Arc::from("pulsar"),
-        UplinkEventKind::Telemetry,
         view,
-        &runtime,
         MappingControl::default(),
     )
     .ok_or("context")?;

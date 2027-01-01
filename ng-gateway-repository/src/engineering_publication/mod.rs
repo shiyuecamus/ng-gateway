@@ -14,7 +14,6 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ng_gateway_domain::{
     domain::{
-        configuration::ConfigurationRevision,
         driver::DriverArtifactIdentity,
         engineering_publication::{
             EngineeringPublicationRecord, IedContractRecord, PublicationMapping, PublicationRequest,
@@ -25,6 +24,7 @@ use ng_gateway_domain::{
     ports::engineering_publication::{EngineeringPublicationReader, PublicationSnapshot},
     settings::{EngineeringPublicationQuotaLimits, EngineeringSettings},
 };
+use ng_gateway_models::identity::ConfigurationRevision;
 use ng_gateway_sdk::engineering::{
     declarations::{IedContract, MAX_CONTRACT_BYTES},
     AssetDigest,
@@ -324,12 +324,18 @@ impl PublicationSql {
             .into());
         }
         let channel = record.channel_id;
-        let desired = i64::from(record.desired_revision.parse::<ConfigurationRevision>()?);
+        let desired = i64::from(
+            record
+                .desired_revision
+                .parse::<ConfigurationRevision>()
+                .map_err(|reason| NGError::ConfigurationError(reason.into()))?,
+        );
         let base = record
             .base_revision
             .as_deref()
             .map(str::parse::<ConfigurationRevision>)
-            .transpose()?
+            .transpose()
+            .map_err(|reason| NGError::ConfigurationError(reason.into()))?
             .map(i64::from);
         let digest = record.source_digest.to_string();
         let preview = record.preview_digest.to_string();

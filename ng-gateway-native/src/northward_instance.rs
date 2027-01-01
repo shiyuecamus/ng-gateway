@@ -5,9 +5,11 @@ use crate::{
     observer::ObserverProvider, point_metadata::PointMetadataProvider,
     runtime_changes::RuntimeChangeProvider,
 };
+use ng_gateway_domain::json_bound::{prefix_graph_bound, ValueBound};
 use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::{
-    delivery_view::DeliveryView, ffi::northward_binary::ValidatedBinaryFrame,
+    delivery_view::DeliveryView,
+    ffi::northward_binary::{control_body, ValidatedBinaryFrame},
     northward::NorthwardData,
 };
 use std::mem::size_of;
@@ -22,13 +24,24 @@ pub struct NorthwardServices {
     pub ingress: NorthwardIngressProvider,
 }
 
+/// A syntactic prefix bound is available before an owned serde decode may
+/// allocate arrays or maps. Also account for number text, typed strings and
+/// simultaneous parser/enum buffering. The hot borrowed binary path skips it.
+pub(crate) fn decoded_storage<T>(json: &[u8]) -> Option<ValueBound> {
+    let graph = prefix_graph_bound(json)?;
+    let variable = json.len().checked_mul(8)?.checked_add(size_of::<T>())?;
+    let retained = graph.retained.checked_add(variable)?;
+    let peak = graph.peak.checked_add(retained)?.checked_add(4096)?;
+    Some(ValueBound { retained, peak })
+}
+
 pub(crate) struct DeliveryQuote {
     pub(crate) peak: usize,
     pub(crate) retained: usize,
 }
 
 impl DeliveryQuote {
-    /// Bound the ABI v4 plugin receiving working peak and final retained footprint.
+    /// Bound the ABI v5 plugin receiving working peak and final retained footprint.
     ///
     /// Hot-path frames (`Telemetry`, `Attributes`, `DeviceConnected`, `DeviceDisconnected`)
     /// are validated in-place with zero allocations and copied once into one exact-sized
@@ -47,31 +60,11 @@ impl DeliveryQuote {
                 let peak = retained.checked_add(1024)?;
                 (retained, peak)
             }
-            DeliveryView::WritePointResponse(response) => {
-                let text = response
-                    .device_name
-                    .len()
-                    .checked_add(response.point_key.len())?;
-                let typed = text
-                    .checked_add(6 * size_of::<usize>())?
-                    .checked_add(wire.len().checked_mul(2)?)?;
-                let retained = size_of::<NorthwardData>()
-                    .checked_add(typed)?
-                    .max(wire.len());
-                let peak = retained
-                    .checked_add(wire.len().checked_add(4096)?)?
-                    .checked_add(typed)?;
-                (retained, peak)
-            }
-            DeliveryView::RpcResponse(_) | DeliveryView::Alarm(_) => {
-                let typed = wire.len().checked_mul(4)?;
-                let retained = size_of::<NorthwardData>()
-                    .checked_add(typed)?
-                    .max(wire.len());
-                let peak = retained
-                    .checked_add(wire.len().checked_add(4096)?)?
-                    .checked_add(typed)?;
-                (retained, peak)
+            DeliveryView::WritePointResponse(_)
+            | DeliveryView::RpcResponse(_)
+            | DeliveryView::Alarm(_) => {
+                let charge = decoded_storage::<NorthwardData>(control_body(wire).ok()?)?;
+                (charge.retained, charge.peak)
             }
         };
         if peak > original.limit() {

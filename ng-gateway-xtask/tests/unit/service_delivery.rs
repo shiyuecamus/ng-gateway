@@ -1,7 +1,13 @@
 //! Guest selection and registration are independent of the historical performance observer.
-use super::{observation::Observation, Installation, Manager, Scenario, Target, HOST, UNIT, XML};
+use super::{
+    observation::Observation, service_inputs, Installation, Manager, Scenario, Target, HOST, PROBE,
+    UNIT,
+};
 use crate::{
-    verify::cases::{self, Suite},
+    verify::{
+        cases::{self, Suite},
+        schema_probe::LINUX_PAIR,
+    },
     workspace_root, Cli,
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
@@ -10,6 +16,29 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, env, fs, process::Command};
 use uuid::Uuid;
+
+#[test]
+fn guest_service_export_requires_exact_programs_and_unit() -> AnyhowResult<()> {
+    let work = tempfile::tempdir()?;
+    let dir = work.path();
+    for file in [HOST, PROBE, UNIT] {
+        fs::write(dir.join(file), file)?;
+    }
+    service_inputs(dir)?;
+    let extra = dir.join("extra-program");
+    fs::write(&extra, "obsolete")?;
+    assert!(service_inputs(dir).is_err());
+    fs::remove_file(dir.join(PROBE))?;
+    assert!(
+        service_inputs(dir).is_err(),
+        "equal count with a different role"
+    );
+    fs::remove_file(&extra)?;
+    assert!(service_inputs(dir).is_err());
+    fs::create_dir(dir.join(PROBE))?;
+    assert!(service_inputs(dir).is_err());
+    Ok(())
+}
 
 /// R088. A machine cannot select another release, even for the last mandatory case.
 #[test]
@@ -52,7 +81,6 @@ fn service_selection_keeps_all_cases_and_the_original_guest_identity() -> Anyhow
     let selected = BTreeMap::from([
         (HOST.into(), "a".repeat(64)),
         (UNIT.into(), super::digest(&root.join(super::SERVICE_FILE))?),
-        (XML.into(), "c".repeat(64)),
         ("runner".into(), "d".repeat(64)),
     ]);
     let mut visits = 0;
@@ -69,7 +97,7 @@ fn service_selection_keeps_all_cases_and_the_original_guest_identity() -> Anyhow
         let active = Uuid::new_v4().to_string();
         let mut record = json!({"case":case,"manager":"systemd 255 (255)","uid":10,"service":name,"invocation":id,
             "retired":[name,recovery],"host_sha256":selected[HOST],
-            "unit_sha256":selected[UNIT],"validator_sha256":selected[XML],"runner_sha256":selected["runner"],
+            "unit_sha256":selected[UNIT],"runner_sha256":selected["runner"],
             "properties":{"Type":"notify","NotifyAccess":"main","KillMode":"mixed","Restart":"on-failure","RestartSec":"2",
             "TimeoutStartSec":"90s","TimeoutStopSec":"90s","WatchdogSec":"30s"},
             "database_device":7,"database_inode":42,"original_rows":[[0,prior,null]]});
@@ -85,6 +113,14 @@ fn service_selection_keeps_all_cases_and_the_original_guest_identity() -> Anyhow
             }
         }
         if matches!(case, Scenario::Lifecycle | Scenario::Watchdog) {
+            let probe = |pid| {
+                json!({"pid":pid,"host_sha256":selected[HOST],"results":[
+                {"result":{"input_sha256":hex::encode(Sha256::digest(LINUX_PAIR.valid)), "code":0,"marker":"V"},
+                 "diagnostic_sha256":hex::encode(Sha256::digest(b""))},
+                {"result":{"input_sha256":hex::encode(Sha256::digest(LINUX_PAIR.invalid)), "code":3,"marker":"R"},
+                 "diagnostic_sha256":hex::encode(Sha256::digest("cvc-datatype-valid @version/1"))}]})
+            };
+            record["iec_workers"] = json!([probe(500), probe(501)]);
             record["process"] = json!({"memory":{"VmRSS":"1 kB","VmSize":"5 kB","VmHWM":"2 kB","VmStk":"1 kB"},"threads":{"main":1}});
             record["first"] = policy.clone();
             record["subsequent_pulse"] = policy.clone();
@@ -239,15 +275,17 @@ fn service_selection_keeps_all_cases_and_the_original_guest_identity() -> Anyhow
     assert_eq!(visits, 4);
     let group = json!({"execution":"local","uid":10,"target":Target::LinuxArm.triple(),
         "manager":"255","host_sha256":selected[HOST],"unit_sha256":selected[UNIT],
-        "validator_sha256":selected[XML],"files":selected,"cases":cases});
+        "files":selected,"cases":cases});
     let installation = Installation {
         owner: Manager::select(Target::LinuxArm, None)?,
         host: &selected[HOST],
-        validator: &selected[XML],
         runner: &selected["runner"],
     };
     let verify = |record: &Value| super::verify(&root, record, installation);
     verify(&group)?;
+    let mut extra = group.clone();
+    extra["files"]["extra-program"] = json!("c".repeat(64));
+    assert!(verify(&extra).is_err());
     // Rewrite both the process stream seal and the outer digest after substituting a phase.
     for (case, field, value) in [
         (
@@ -279,6 +317,27 @@ fn service_selection_keeps_all_cases_and_the_original_guest_identity() -> Anyhow
             Scenario::ShutdownDeadline,
             "/replacement/MainPID",
             json!("500"),
+        ),
+        (Scenario::Lifecycle, "/iec_workers/1/pid", json!(500)),
+        (
+            Scenario::Watchdog,
+            "/iec_workers/1/host_sha256",
+            json!("c".repeat(64)),
+        ),
+        (
+            Scenario::Lifecycle,
+            "/iec_workers/0/results/1/result/code",
+            json!(80),
+        ),
+        (
+            Scenario::Watchdog,
+            "/iec_workers/1/results/0/result/marker",
+            json!("R"),
+        ),
+        (
+            Scenario::Lifecycle,
+            "/iec_workers/0/results/1/diagnostic_sha256",
+            json!(hex::encode(Sha256::digest("cvc-datatype-valid @version/2"))),
         ),
         (Scenario::Lifecycle, "/restarted/MainPID", json!("500")),
         (
@@ -349,11 +408,7 @@ fn service_selection_keeps_all_cases_and_the_original_guest_identity() -> Anyhow
     );
     for changed in [
         Installation {
-            host: &selected[XML],
-            ..installation
-        },
-        Installation {
-            validator: &selected[HOST],
+            host: &selected["runner"],
             ..installation
         },
         Installation {
@@ -367,7 +422,7 @@ fn service_selection_keeps_all_cases_and_the_original_guest_identity() -> Anyhow
     for (key, replacement) in [
         ("/host_sha256", json!("8".repeat(64))),
         ("/unit_sha256", json!("9".repeat(64))),
-        ("/validator_sha256", json!("7".repeat(64))),
+        ("/files/runner", json!("7".repeat(64))),
         ("/target", json!(Target::LinuxIntel.triple())),
         ("/execution", json!("linux-guest")),
         ("/manager", json!("55")),

@@ -6,23 +6,25 @@
 
 use super::typed::HistoryJson;
 use crate::{
-    control_operation::ControlError,
+    control_operation::{self, snapshot, ControlError},
     native_text::{self, TextError},
 };
 use chrono::{DateTime, Utc};
 use ng_gateway_domain::{
-    domain::control::{ControlOperation, ControlOperationEvent},
+    domain::control::{intent::OriginalIntent, ControlOperation, ControlOperationEvent},
     json_copy,
 };
-use ng_gateway_models::control::{phase::ControlSendPhase, state::ControlOperationState};
+use ng_gateway_models::{
+    control::{phase::ControlSendPhase, state::ControlOperationState},
+    identity::OperationId,
+};
 use ng_gateway_runtime::{
     admission::{ByteLease, DataLease},
     allocation::{Buffer, Shared},
 };
 use sea_orm::{DbErr, QueryResult};
 use serde::de::value::Error as ValueError;
-use std::alloc::Layout;
-use uuid::Uuid;
+use std::{alloc::Layout, str::FromStr};
 
 /// One local result lease survives every partial operation/event value.
 /// Its owner is declared before all output values and merges only after history succeeds.
@@ -49,30 +51,66 @@ impl<'a> Receiving<'a> {
             operation_id: self.uuid(self.text(row, "operation_id")?)?,
             principal: self.string(self.text(row, "principal")?)?,
             scope: self.string(self.text(row, "scope")?)?,
-            idempotency_key: self.string(self.text(row, "idempotency_key")?)?,
-            client_request: json_copy::parse_into(
-                self.receiving,
-                self.text(row, "client_request")?,
-                self.output,
-            )?,
-            fingerprint: self.string(self.text(row, "fingerprint")?)?,
+            idempotency_key: {
+                let key = self.text(row, "idempotency_key")?;
+                let size = (key.len().min(256) + 2 * size_of::<usize>())
+                    .next_multiple_of(align_of::<usize>());
+                if !self.output.grow(size) {
+                    return Err(ControlError::ReceivingCapacity);
+                }
+                key.parse()
+                    .map_err(|_| self.invalid("invalid control business key"))?
+            },
+            client_request: {
+                let raw = self.text(row, "client_request")?;
+                let mut receipt = self
+                    .receiving
+                    .budget()
+                    .reserve(
+                        raw.len()
+                            .checked_mul(3)
+                            .and_then(|n| n.checked_add(512))
+                            .ok_or(ControlError::ReceivingCapacity)?,
+                    )
+                    .ok_or(ControlError::ReceivingCapacity)?;
+                let intent: OriginalIntent = serde_json::from_str(raw)?;
+                if !receipt.shrink_to(intent.backing()) || !self.output.merge(&mut receipt) {
+                    return Err(ControlError::ReceivingCapacity);
+                }
+                intent
+            },
+            fingerprint: self
+                .text(row, "fingerprint")?
+                .parse()
+                .map_err(|_| self.invalid("invalid intent fingerprint"))?,
             completion_fingerprint: self
-                .optional_string(self.optional_text(row, "completion_fingerprint")?)?,
+                .optional_text(row, "completion_fingerprint")?
+                .map(str::parse)
+                .transpose()
+                .map_err(|_| self.invalid("invalid completion fingerprint"))?,
             cancellation: match self.optional_text(row, "cancellation_json")? {
                 Some(text) => {
                     Some(HistoryJson::new(text, self.receiving).cancellation(self.output)?)
                 }
                 None => None,
             },
-            target_snapshot: json_copy::parse_into(
-                self.receiving,
+            target_snapshot: snapshot::read(
                 self.text(row, "target_snapshot")?,
                 self.output,
+                self.receiving.budget(),
             )?,
-            channel_id: row.try_get("", "channel_id")?,
-            device_id: row.try_get("", "device_id")?,
-            authority_binding_revision: self
-                .positive(row.try_get("", "authority_binding_revision")?)?,
+            channel_id: row
+                .try_get::<i32>("", "channel_id")?
+                .try_into()
+                .map_err(|_| self.invalid("invalid stored channel_id"))?,
+            device_id: row
+                .try_get::<i32>("", "device_id")?
+                .try_into()
+                .map_err(|_| self.invalid("invalid stored device_id"))?,
+            authority_binding_revision: row
+                .try_get::<i64>("", "authority_binding_revision")?
+                .try_into()
+                .map_err(|_| self.invalid("invalid stored authority_binding_revision"))?,
             binding: {
                 // Do not read either limit before native binding JSON succeeds.
                 let parsed =
@@ -85,7 +123,10 @@ impl<'a> Receiving<'a> {
                         .map_err(|_| self.invalid("invalid stored binding limit"))?;
                 parsed.normalize(max_footprints, max_binding_bytes, self.output)?
             },
-            configuration_revision: self.positive(row.try_get("", "configuration_revision")?)?,
+            configuration_revision: row
+                .try_get::<i64>("", "configuration_revision")?
+                .try_into()
+                .map_err(|_| self.invalid("invalid stored configuration_revision"))?,
             deadline: self.date(row, "deadline")?,
             state: self.state(self.text(row, "state")?)?,
             phase: self.optional_phase(self.optional_text(row, "phase")?)?,
@@ -105,6 +146,7 @@ impl<'a> Receiving<'a> {
             .map_err(|_| self.invalid("invalid stored JSON depth"))?;
         let _max_json_nodes = usize::try_from(self.positive(row.try_get("", "max_json_nodes")?)?)
             .map_err(|_| self.invalid("invalid stored JSON nodes"))?;
+        control_operation::validate_resolution(&operation)?;
         Ok(operation)
     }
 
@@ -139,7 +181,10 @@ impl<'a> Receiving<'a> {
             operation_id: self.uuid(self.text(row, "operation_id")?)?,
             sequence: self.positive(row.try_get("", "sequence")?)?,
             completion_fingerprint: self
-                .optional_string(self.optional_text(row, "completion_fingerprint")?)?,
+                .optional_text(row, "completion_fingerprint")?
+                .map(str::parse)
+                .transpose()
+                .map_err(|_| self.invalid("invalid completion fingerprint"))?,
             cancellation: match self.optional_text(row, "cancellation_json")? {
                 Some(text) => {
                     Some(HistoryJson::new(text, self.receiving).cancellation(self.output)?)
@@ -236,8 +281,8 @@ impl<'a> Receiving<'a> {
         }
     }
 
-    fn uuid(&self, text: &str) -> Result<Uuid, ControlError> {
-        Uuid::parse_str(text).map_err(|_| self.invalid("invalid stored operation UUID"))
+    fn uuid(&self, text: &str) -> Result<OperationId, ControlError> {
+        OperationId::from_str(text).map_err(|_| self.invalid("invalid stored operation UUID"))
     }
 
     fn nonnegative(&self, value: i64) -> Result<u64, ControlError> {

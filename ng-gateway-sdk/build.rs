@@ -10,17 +10,17 @@ fn main() -> Result<(), Box<dyn StdError>> {
         return Err("SDK API contract must be boot".into());
     }
     let boot_contract = "boot";
-    let header = manifest_dir.join("abi/ng_gateway_plugin_v4.h");
+    let header = manifest_dir.join("abi/ng_gateway_plugin_v5.h");
     let native_abi_fingerprint: [u8; 32] = Sha256::digest(fs::read(&header)?).into();
     println!("cargo:rerun-if-changed={}", header.display());
 
     let identity = build_identity::build_identity(&manifest_dir)?;
     println!("cargo:rustc-env=NG_SDK_BUILD_ID={}", identity.id);
+    if let Some(selected) = identity.compiler_selection {
+        println!("cargo:rustc-env=NG_SDK_PRODUCT_GRAPH_SHA256={selected}");
+    }
     for path in identity.inputs {
         println!("cargo:rerun-if-changed={}", path.display());
-    }
-    for key in build_identity::TRACKED_ENV {
-        println!("cargo:rerun-if-env-changed={key}");
     }
     for key in identity.environment {
         println!("cargo:rerun-if-env-changed={key}");

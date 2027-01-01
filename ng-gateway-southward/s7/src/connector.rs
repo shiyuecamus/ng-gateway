@@ -37,12 +37,15 @@ impl S7Connector {
             .parse::<SocketAddr>()
             .map_err(|e| DriverError::ConfigurationError(format!("Invalid socket address: {e}")))
     }
+}
 
-    fn build_session_config(&self) -> DriverResult<Arc<ConnectionConfig>> {
-        let (src, dst) = match self.channel.config.tsap {
+impl TryFrom<&S7Channel> for ConnectionConfig {
+    type Error = DriverError;
+    fn try_from(channel: &S7Channel) -> DriverResult<Self> {
+        let (src, dst) = match channel.config.tsap {
             TsapConfig::RackSlot { rack, slot } => {
                 let pair =
-                    self.channel.config.cpu.tsaps(rack, slot).map_err(|e| {
+                    channel.config.cpu.tsaps(rack, slot).map_err(|e| {
                         DriverError::ConfigurationError(format!("Invalid TSAP: {e}"))
                     })?;
                 (pair.0.into(), pair.1.into())
@@ -50,19 +53,17 @@ impl S7Connector {
             TsapConfig::Tsap { src, dst } => (src, dst),
         };
 
-        let config = Arc::new(ConnectionConfig {
+        let config = Self {
             tsap_src: src,
             tsap_dst: dst,
-            preferred_pdu_size: self.channel.config.preferred_pdu_size,
-            preferred_amq_caller: self.channel.config.preferred_amq_caller,
-            preferred_amq_callee: self.channel.config.preferred_amq_callee,
-            connect_timeout: Duration::from_millis(
-                self.channel.connection_policy.connect_timeout_ms,
-            ),
-            read_timeout: Duration::from_millis(self.channel.connection_policy.read_timeout_ms),
-            write_timeout: Duration::from_millis(self.channel.connection_policy.write_timeout_ms),
+            preferred_pdu_size: channel.config.preferred_pdu_size,
+            preferred_amq_caller: channel.config.preferred_amq_caller,
+            preferred_amq_callee: channel.config.preferred_amq_callee,
+            connect_timeout: Duration::from_millis(channel.connection_policy.connect_timeout_ms),
+            read_timeout: Duration::from_millis(channel.connection_policy.read_timeout_ms),
+            write_timeout: Duration::from_millis(channel.connection_policy.write_timeout_ms),
             ..Default::default()
-        });
+        };
         config
             .validate()
             .map_err(|error| DriverError::ConfigurationError(error.to_string()))?;
@@ -97,7 +98,7 @@ impl Connector for S7Connector {
         ctx: SessionContext,
     ) -> Result<Self::Session, <Self::Session as Session>::Error> {
         let socket_addr = self.socket_addr()?;
-        let config = self.build_session_config()?;
+        let config = Arc::new(ConnectionConfig::try_from(self.channel.as_ref())?);
 
         let connect_fut = connect_tcp_metered_with_timeout(
             socket_addr,
@@ -110,7 +111,10 @@ impl Connector for S7Connector {
             }
             res = connect_fut => res.map_err(|e| DriverError::ExecutionError(e.to_string()))?,
         };
-        let _ = stream.inner_ref().set_nodelay(true);
+        stream
+            .inner_ref()
+            .set_nodelay(true)
+            .map_err(|err| DriverError::ExecutionError(format!("S7 TCP_NODELAY failed: {err}")))?;
 
         let (proto_session, event_loop) = Connection::with_stream(config, stream);
         Ok(S7Session::new(

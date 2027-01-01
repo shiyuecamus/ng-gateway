@@ -126,7 +126,7 @@ checks = [
 ]
 
 [scopes.function-bodies]
-sources = ["ng-gateway-xtask/semantic/src/function_body/mod.rs", "ng-gateway-xtask/semantic/src/function_body/multiple_inputs.rs", "ng-gateway-northward-codec/Cargo.toml", "ng-gateway-northward-codec/src/lib.rs", "ng-gateway-core/src/southward/index.rs", "ng-gateway-sdk/src/mqtt/router.rs", "ng-gateway-sdk/src/supervision/handle.rs"]
+sources = ["ng-gateway-xtask/semantic/src/function_body/mod.rs", "ng-gateway-xtask/semantic/src/function_body/multiple_inputs.rs", "ng-gateway-northward-codec/Cargo.toml", "ng-gateway-northward-codec/src/lib.rs", "ng-gateway-core/src/southward/index/mod.rs", "ng-gateway-sdk/src/mqtt/router.rs", "ng-gateway-sdk/src/supervision/handle.rs"]
 [[scopes.function-bodies.targets]]
 file = "ng-gateway-models/src/control/binding.rs"
 checks = [
@@ -166,7 +166,7 @@ checks = [
   { kind = "inspect_function_body", symbol = "decode" },
 ]
 [[scopes.function-bodies.targets]]
-file = "ng-gateway-core/src/southward/index.rs"
+file = "ng-gateway-core/src/southward/index/mod.rs"
 checks = [
   { kind = "inspect_function_body", symbol = "default" },
 ]
@@ -582,14 +582,28 @@ checks = [
 ]
 
 [scopes.action-transaction-write-wiring]
-sources = ["ng-gateway-repository/Cargo.toml", "ng-gateway-repository/src/lib.rs", "ng-gateway-repository/src/action/mod.rs", "third-party/sea-orm/src/entity/active_model.rs", "third-party/sea-orm/src/database/transaction.rs"]
+sources = ["ng-gateway-repository/Cargo.toml", "ng-gateway-repository/src/lib.rs", "ng-gateway-repository/src/action/mod.rs", "ng-gateway-repository/src/configuration_change/mod.rs", "ng-gateway-repository/src/persistence/action.rs", "third-party/sea-orm/src/entity/active_model.rs", "third-party/sea-orm/src/database/transaction.rs"]
 [[scopes.action-transaction-write-wiring.targets]]
-file = "ng-gateway-repository/src/configuration_change/mod.rs"
+file = "ng-gateway-repository/src/channel_configuration/write_change.rs"
 checks = [
-  { kind = "resolve_type", symbol = "DatabaseTransaction" },
-  { kind = "resolve_call", symbol = "ActionRepository::create_many" },
-  { kind = "resolve_method", symbol = "update", owner = "stage", receiver = "ActionActiveModel", each = true },
-  { kind = "resolve_call", symbol = "ActionRepository::delete_ids" },
+  { kind = "resolve_type", symbol = "DatabaseTransaction", owner = "stage", implementation = "CommitChange" },
+  { kind = "resolve_call", symbol = "Batch::new", owner = "stage", receiver = "transaction", expect_callee = { crate_root = "ng-gateway-repository/src/lib.rs", definition = "persistence::topology::Batch::new" } },
+  { kind = "resolve_method", symbol = "write", owner = "stage", receiver = "rows", expect_callee = { crate_root = "ng-gateway-repository/src/lib.rs", definition = "channel_configuration::projection::Changes::write" } },
+]
+[[scopes.action-transaction-write-wiring.targets]]
+file = "ng-gateway-repository/src/channel_configuration/projection.rs"
+checks = [
+  { kind = "resolve_method", symbol = "push", owner = "apply", receiver = "self.changes.members.actions" },
+  { kind = "resolve_method", symbol = "push", owner = "apply", receiver = "self.changes.members.edited_actions" },
+  { kind = "resolve_method", symbol = "push", owner = "apply", receiver = "self.changes.members.removed_actions" },
+  { kind = "resolve_method", symbol = "write", owner = "write", receiver = "self.members", expect_callee = { crate_root = "ng-gateway-repository/src/lib.rs", definition = "persistence::topology::Members::write" } },
+]
+[[scopes.action-transaction-write-wiring.targets]]
+file = "ng-gateway-repository/src/persistence/topology.rs"
+checks = [
+  { kind = "resolve_method", symbol = "remove", owner = "write", implementation = "Members", receiver = "batch", expect_callee = { crate_root = "ng-gateway-repository/src/lib.rs", definition = "persistence::topology::Batch::remove" } },
+  { kind = "resolve_method", symbol = "update", owner = "write", implementation = "Members", receiver = "batch", each = true, expect_callee = { crate_root = "ng-gateway-repository/src/lib.rs", definition = "persistence::topology::Batch::update" } },
+  { kind = "resolve_method", symbol = "insert", owner = "write", implementation = "Members", receiver = "batch", each = true, expect_callee = { crate_root = "ng-gateway-repository/src/lib.rs", definition = "persistence::topology::Batch::insert" } },
 ]
 
 [scopes.app-queue-installed-wiring]
@@ -636,19 +650,25 @@ checks = [
 ]
 
 [scopes.engineering-assets-installed-wiring]
-sources = ["ng-gateway-domain/src/lib.rs", "ng-gateway-domain/src/ports/engineering_publication.rs", "ng-gateway-domain/src/domain/engineering.rs", "ng-gateway-core/src/lib.rs", "ng-gateway-repository/src/engineering_publication/mod.rs", "ng-gateway-repository/src/persistence/engineering_asset.rs", "ng-gateway-repository/Cargo.toml", "ng-gateway-app/src/bundles.rs", "ng-gateway-domain/src/ports/capability.rs", "ng-gateway-domain/src/ports/engineering.rs"]
+sources = ["ng-gateway-domain/src/lifecycle/mod.rs", "ng-gateway-core/src/engineering/validator.rs", "ng-gateway-domain/src/lib.rs", "ng-gateway-domain/src/ports/engineering_publication.rs", "ng-gateway-domain/src/domain/engineering.rs", "ng-gateway-core/src/lib.rs", "ng-gateway-repository/src/engineering_publication/mod.rs", "ng-gateway-repository/src/persistence/engineering_asset.rs", "ng-gateway-repository/Cargo.toml", "ng-gateway-app/src/bundles.rs", "ng-gateway-domain/src/ports/capability.rs", "ng-gateway-domain/src/ports/engineering.rs"]
 [[scopes.engineering-assets-installed-wiring.targets]]
 file = "ng-gateway-core/src/gateway/mod.rs"
 checks = [
-  { kind = "resolve_call", symbol = "EngineeringService::new" },
+  { kind = "resolve_call", symbol = "EngineeringService::prepare", owner = "prepare", implementation = "NGGateway", receiver = "startup", expect_callee = { crate_root = "ng-gateway-core/src/lib.rs", definition = "engineering::service::EngineeringService::prepare" } },
 ]
 [[scopes.engineering-assets-installed-wiring.targets]]
 file = "ng-gateway-core/src/engineering/service/mod.rs"
 checks = [
-  { kind = "resolve_method", symbol = "list" },
-  { kind = "resolve_method", symbol = "get", owner = "info" },
-  { kind = "resolve_method", symbol = "get", owner = "persist" },
-  { kind = "resolve_method", symbol = "usage", owner = "refresh_asset_usage" },
+  { kind = "resolve_method", symbol = "list", owner = "prepare", implementation = "EngineeringService", receiver = "asset_reader", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "ports::engineering_publication::EngineeringAssetReader::list" } },
+  { kind = "resolve_method", symbol = "check", owner = "prepare", implementation = "EngineeringService", receiver = "startup", each = true, expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "lifecycle::StartupContext::check" } },
+  { kind = "resolve_method", symbol = "probe", owner = "prepare", implementation = "EngineeringService", receiver = "validator", expect_callee = { crate_root = "ng-gateway-core/src/lib.rs", definition = "engineering::validator::SchemaValidator::probe" } },
+  { kind = "resolve_method", symbol = "get", owner = "info", implementation = "EngineeringService", receiver = "self.asset_reader", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "ports::engineering_publication::EngineeringAssetReader::get" } },
+]
+[[scopes.engineering-assets-installed-wiring.targets]]
+file = "ng-gateway-core/src/engineering/service/ingestion.rs"
+checks = [
+  { kind = "resolve_method", symbol = "get", owner = "persist", implementation = "EngineeringService", receiver = "self.asset_reader", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "ports::engineering_publication::EngineeringAssetReader::get" } },
+  { kind = "resolve_method", symbol = "usage", owner = "refresh_asset_usage", implementation = "EngineeringService", receiver = "self.asset_reader", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "ports::engineering_publication::EngineeringAssetReader::usage" } },
 ]
 [[scopes.engineering-assets-installed-wiring.targets]]
 file = "ng-gateway-repository/src/installation.rs"
@@ -676,9 +696,9 @@ checks = [
   { kind = "resolve_call", symbol = "assets::get", owner = "record", expect_callee = { crate_root = "ng-gateway-repository/src/lib.rs", definition = "engineering_publication::assets::get" } },
 ]
 [[scopes.engineering-assets-installed-wiring.targets]]
-file = "ng-gateway-repository/src/commissioning/publication/commit.rs"
+file = "ng-gateway-repository/src/commissioning/publication/commit/mod.rs"
 checks = [
-  { kind = "resolve_call", symbol = "crate::engineering_publication::configuration::record", implementation = "Plan", owner = "install", expect_callee = { crate_root = "ng-gateway-repository/src/lib.rs", definition = "engineering_publication::configuration::record" } },
+  { kind = "resolve_call", symbol = "configuration::record", implementation = "Plan", owner = "install", receiver = "tx", expect_callee = { crate_root = "ng-gateway-repository/src/lib.rs", definition = "engineering_publication::configuration::record" } },
 ]
 [[scopes.engineering-assets-installed-wiring.targets]]
 file = "ng-gateway-repository/src/lib.rs"
@@ -976,12 +996,14 @@ checks = [
 [[scopes.installed-channel-activation-wiring.targets]]
 file = "ng-gateway-core/src/configuration/commissioning.rs"
 checks = [
-  { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "ports::channel_activation::ChannelActivationStore::grants" }, symbol = "grants", owner = "acknowledge_activation" },
-  { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "ports::channel_activation::ChannelActivationStore::update" }, symbol = "update", owner = "acknowledge_activation" },
+  { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "ports::channel_activation::ChannelActivationStore::grants" }, symbol = "grants", owner = "confirm_once", receiver = "self.activation_store" },
+  { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "ports::channel_activation::ChannelActivationStore::grants" }, symbol = "grants", owner = "apply_grants", receiver = "self.activation_store" },
+  { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "ports::channel_activation::ChannelActivationStore::update" }, symbol = "update", owner = "confirm_once", receiver = "self.activation_store", each = true },
+  { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "ports::channel_activation::ChannelActivationStore::progress" }, symbol = "progress", owner = "confirm_once", receiver = "self.activation_store", each = true },
   { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-domain/src/lib.rs", definition = "ports::commissioning::PreparedWrite::commit" }, symbol = "commit", owner = "install_approved" },
 ]
 [[scopes.installed-channel-activation-wiring.targets]]
-file = "ng-gateway-repository/src/commissioning/publication/commit.rs"
+file = "ng-gateway-repository/src/commissioning/publication/commit/mod.rs"
 checks = [
   { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-repository/src/lib.rs", definition = "writer::WriteCommit::conclude" }, symbol = "conclude", owner = "execute" },
 ]
@@ -996,7 +1018,7 @@ file = "ng-gateway-repository/src/channel_configuration/write_change.rs"
 checks = [
   { kind = "resolve_call", expect_callee = { crate_root = "ng-gateway-repository/src/lib.rs", definition = "commissioning::edits::guard" }, symbol = "edits::guard", owner = "stage" },
   { kind = "resolve_call", expect_callee = { crate_root = "ng-gateway-repository/src/lib.rs", definition = "commissioning::edits::finish" }, symbol = "edits::finish", owner = "stage" },
-  { kind = "resolve_call", expect_callee = { crate_root = "ng-gateway-repository/src/lib.rs", definition = "configuration_change::ConfigurationMutation::stage" }, symbol = "ConfigurationMutation::stage" },
+  { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-repository/src/lib.rs", definition = "channel_configuration::write_change::CommitChange::stage" }, symbol = "stage", owner = "execute", implementation = "CommitChange", receiver = "self" },
   { kind = "resolve_method", expect_callee = { crate_root = "ng-gateway-repository/src/lib.rs", definition = "writer::WriteCommit::conclude" }, symbol = "conclude" },
 ]
 [[scopes.installed-channel-activation-wiring.targets]]
@@ -1271,6 +1293,41 @@ checks = [
 ]
 [[scopes.layout-caller-contexts.targets]]
 file = "ng-gateway-core/src/southward/internal.rs"
+checks = [
+  { kind = "module_contexts" },
+]
+[[scopes.layout-caller-contexts.targets]]
+file = "ng-gateway-domain/src/domain/commissioning/publication.rs"
+checks = [
+  { kind = "module_contexts" },
+]
+[[scopes.layout-caller-contexts.targets]]
+file = "ng-gateway-domain/src/domain/commissioning/verification/mod.rs"
+checks = [
+  { kind = "module_contexts" },
+]
+[[scopes.layout-caller-contexts.targets]]
+file = "ng-gateway-models/src/commissioning/mod.rs"
+checks = [
+  { kind = "module_contexts" },
+]
+[[scopes.layout-caller-contexts.targets]]
+file = "ng-gateway-models/src/identity.rs"
+checks = [
+  { kind = "module_contexts" },
+]
+[[scopes.layout-caller-contexts.targets]]
+file = "ng-gateway-models/src/value/decimal.rs"
+checks = [
+  { kind = "module_contexts" },
+]
+[[scopes.layout-caller-contexts.targets]]
+file = "ng-gateway-models/src/value/mod.rs"
+checks = [
+  { kind = "module_contexts" },
+]
+[[scopes.layout-caller-contexts.targets]]
+file = "ng-gateway-repository/src/persistence/topology.rs"
 checks = [
   { kind = "module_contexts" },
 ]
@@ -1771,6 +1828,43 @@ checks = [
 file = "ng-gateway-core/src/southward/internal.rs"
 checks = [
   { kind = "expand_macro", symbol = "thread_local" },
+]
+[[scopes.layout-production-macros.targets]]
+file = "ng-gateway-domain/src/domain/commissioning/publication.rs"
+checks = [
+  { kind = "expand_macro", nested_derives = true, symbol = "identifier", each = true },
+]
+[[scopes.layout-production-macros.targets]]
+file = "ng-gateway-domain/src/domain/commissioning/verification/mod.rs"
+checks = [
+  { kind = "expand_macro", nested_derives = true, symbol = "identifier", each = true },
+]
+[[scopes.layout-production-macros.targets]]
+file = "ng-gateway-models/src/commissioning/mod.rs"
+checks = [
+  { kind = "expand_macro", nested_derives = true, symbol = "tags", each = true },
+]
+[[scopes.layout-production-macros.targets]]
+file = "ng-gateway-models/src/identity.rs"
+checks = [
+  { kind = "expand_macro", nested_derives = true, symbol = "fingerprint", each = true },
+  { kind = "expand_macro", nested_derives = true, symbol = "persistent_id", each = true },
+  { kind = "expand_macro", nested_derives = true, symbol = "revision", each = true },
+]
+[[scopes.layout-production-macros.targets]]
+file = "ng-gateway-models/src/value/decimal.rs"
+checks = [
+  { kind = "expand_macro", symbol = "float_input", each = true },
+]
+[[scopes.layout-production-macros.targets]]
+file = "ng-gateway-models/src/value/mod.rs"
+checks = [
+  { kind = "expand_macro", symbol = "integer_conversion" },
+]
+[[scopes.layout-production-macros.targets]]
+file = "ng-gateway-repository/src/persistence/topology.rs"
+checks = [
+  { kind = "expand_macro", symbol = "changes", each = true },
 ]
 [[scopes.layout-production-macros.targets]]
 file = "ng-gateway-domain/src/domain/resource_quota/web_template_workbook.rs"

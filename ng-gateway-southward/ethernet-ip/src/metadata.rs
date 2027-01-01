@@ -1,5 +1,9 @@
+use crate::types::{self, MessageMode, StringEncoding};
 use ng_gateway_sdk::{
-    ui_schema::{DriverSchemas, EnumItem, Field, Node, RuleValue, Rules, UiDataType, UiProps},
+    ui_schema::{
+        DriverSchemas, EnumItem, Field, Node, Operator, RuleValue, Rules, UiDataType, UiProps,
+        When, WhenEffect,
+    },
     ui_text,
 };
 use serde_json::json;
@@ -11,6 +15,7 @@ pub(super) fn build_metadata() -> DriverSchemas {
         device: build_device_nodes(),
         point: build_tag_nodes(),
         action: build_tag_nodes(),
+        control_restriction: None,
     }
 }
 
@@ -51,13 +56,6 @@ fn build_channel_nodes() -> Vec<Node> {
             label: ui_text!(en = "Port", zh = "端口"),
             data_type: UiDataType::Integer,
             rules: Some(Rules {
-                required: Some(RuleValue::WithMessage {
-                    value: true,
-                    message: Some(ui_text!(
-                        en = "Port is required",
-                        zh = "端口是必填项"
-                    )),
-                }),
                 min: Some(RuleValue::WithMessage {
                     value: 1.0,
                     message: Some(ui_text!(
@@ -74,7 +72,7 @@ fn build_channel_nodes() -> Vec<Node> {
                 }),
                 ..Default::default()
             }),
-            default_value: Some(json!(44818)),
+            default_value: Some(json!(types::default_port())),
             order: Some(2),
             ui: None,
             when: None,
@@ -94,7 +92,7 @@ fn build_channel_nodes() -> Vec<Node> {
                 max: Some(RuleValue::Value(3_600_000.0)),
                 ..Default::default()
             }),
-            default_value: Some(json!(2000)),
+            default_value: Some(json!(types::default_timeout())),
             order: Some(3),
             ui: None,
             when: None,
@@ -120,7 +118,7 @@ fn build_channel_nodes() -> Vec<Node> {
                 }),
                 ..Default::default()
             }),
-            default_value: Some(json!(1)),
+            default_value: Some(json!(types::default_pool_size())),
             order: Some(5),
             ui: None,
             when: None,
@@ -149,19 +147,24 @@ fn build_channel_nodes() -> Vec<Node> {
                 }),
                 ..Default::default()
             }),
-            when: None,
+            when: Some(vec![When {
+                target: "messageMode".into(),
+                operator: Operator::Eq,
+                value: json!(MessageMode::DirectCip),
+                effect: WhenEffect::IfNot,
+            }]),
         })),
         Node::Field(Box::new(Field {
             path: "messageMode".into(),
             label: ui_text!(en = "Message mode", zh = "消息方式"),
             data_type: UiDataType::Enum { items: vec![
-                EnumItem { key: json!("unconnectedSend"), label: ui_text!(en = "Unconnected Send", zh = "经连接管理器发送") },
-                EnumItem { key: json!("directCip"), label: ui_text!(en = "Direct CIP", zh = "直接 CIP") },
+                EnumItem { key: json!(MessageMode::UnconnectedSend), label: ui_text!(en = "Unconnected Send", zh = "经连接管理器发送") },
+                EnumItem { key: json!(MessageMode::DirectCip), label: ui_text!(en = "Direct CIP", zh = "直接 CIP") },
             ] },
-            default_value: Some(json!("unconnectedSend")),
+            default_value: Some(json!(MessageMode::default())),
             order: Some(6),
             ui: Some(UiProps { help: Some(ui_text!(en = "Choose the mode supported by the PLC. Writes never switch modes and retry automatically; Direct CIP cannot carry any backplane route, including slot zero. Controls are excluded across the entire verified PLC, including native tag aliases.", zh = "按 PLC 支持选择；写入失败不会自动换方式重发。直接 CIP 不能使用背板路径，包括插槽零。同一物理 PLC 的控制请求会依次处理，结果未确认时会阻止新的控制，以覆盖 PLC 内部标签别名。")), ..Default::default() }),
-            rules: Some(Rules { required: Some(RuleValue::Value(true)), ..Default::default() }),
+            rules: None,
             when: None,
         })),
     ];
@@ -171,8 +174,8 @@ fn build_channel_nodes() -> Vec<Node> {
             EnumItem { key:json!("latin1"), label:ui_text!(en="ISO-8859-1",zh="ISO-8859-1") },
             EnumItem { key:json!("utf8"), label:ui_text!(en="UTF-8",zh="UTF-8") },
             EnumItem { key:json!("ascii"), label:ui_text!(en="ASCII",zh="ASCII") },
-        ] }, default_value:Some(json!("latin1")), order:Some(7),
-        rules:Some(Rules { required:Some(RuleValue::Value(true)), ..Default::default() }),
+        ] }, default_value:Some(json!(StringEncoding::default())), order:Some(7),
+        rules:None,
         ui:Some(UiProps { help:Some(ui_text!(en="Match the PLC program's octet interpretation. UTF-8 requires an explicit engineering agreement; invalid characters are rejected without replacement.",zh="应与 PLC 程序的字节解释一致。UTF-8 需工程上明确约定；无法表示的字符会拒绝，不自动替换。")), ..Default::default() }), when:None,
     })));
     for (index, (path, label, maximum)) in [
@@ -226,32 +229,34 @@ fn build_channel_nodes() -> Vec<Node> {
             when: None,
         })));
     }
+    // These fields all have native serde defaults. An edit which changes
+    // only the route must preserve their absence, including metadata budgets.
     for (index, (path, label, default, min, max)) in [
         (
             "maxStringBytes",
             ui_text!(en = "Encoded string byte limit", zh = "字符串编码字节上限"),
-            255u64,
+            types::default_string_bytes(),
             1.0,
             Some(65535.0),
         ),
         (
             "batchSize",
             ui_text!(en = "Read services per batch", zh = "每批读取服务数"),
-            50u64,
+            usize::from(types::default_batch_size()),
             1.0,
             Some(65535.0),
         ),
         (
             "maxPoints",
             ui_text!(en = "Points per collection", zh = "单次采集点位上限"),
-            4096,
+            types::default_max_points(),
             1.0,
             None,
         ),
         (
             "maxResponseBytes",
             ui_text!(en = "Response body bytes", zh = "原生响应体字节上限"),
-            65535,
+            types::default_response_bytes(),
             8.0,
             Some(65535.0),
         ),
@@ -261,7 +266,7 @@ fn build_channel_nodes() -> Vec<Node> {
                 en = "Complete native variable payload bytes",
                 zh = "完整原生变量载荷字节上限"
             ),
-            65535,
+            types::default_variable_bytes(),
             1.0,
             None,
         ),
@@ -271,7 +276,7 @@ fn build_channel_nodes() -> Vec<Node> {
                 en = "CIP qualification and metadata bytes per operation/cache",
                 zh = "CIP 单次类型确认及连接缓存元数据字节上限"
             ),
-            1024 * 1024,
+            types::default_metadata_bytes(),
             1.0,
             None,
         ),
@@ -281,7 +286,7 @@ fn build_channel_nodes() -> Vec<Node> {
                 en = "CIP metadata entry/work limit",
                 zh = "CIP 元数据条目及检查数量上限"
             ),
-            16_384,
+            types::default_metadata_entries(),
             1.0,
             None,
         ),
@@ -291,14 +296,14 @@ fn build_channel_nodes() -> Vec<Node> {
                 en = "CIP qualification exchanges per operation",
                 zh = "CIP 单次类型确认及元数据交换次数上限"
             ),
-            256,
+            types::default_metadata_exchanges(),
             1.0,
             None,
         ),
         (
             "maxPendingBytes",
             ui_text!(en = "Collection staging bytes", zh = "单次采集暂存字节上限"),
-            8 * 1024 * 1024,
+            types::default_pending_bytes(),
             8.0,
             None,
         ),
@@ -314,7 +319,6 @@ fn build_channel_nodes() -> Vec<Node> {
             order: Some(8 + index as i32),
             ui: None,
             rules: Some(Rules {
-                required: Some(RuleValue::Value(true)),
                 min: Some(RuleValue::Value(min)),
                 max: max.map(RuleValue::Value),
                 ..Default::default()
@@ -344,4 +348,62 @@ fn build_tag_nodes() -> Vec<Node> {
         ]},default_value:None,order:Some(2),rules:None,when:None,
         ui:Some(UiProps {help:Some(ui_text!(en="Boolean array elements require an explicit choice. Packed mode maps the logical index to its DWORD and uses atomic bit writes. Whole-array writes are not exposed.",zh="布尔数组元素必须明确选择布局。打包模式将逻辑下标定位到对应 DWORD，并以原子位操作写入；不提供整数组写入。")),..Default::default()}),
     }))]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_metadata;
+    use crate::types::EthernetIpChannelConfig;
+    use ng_gateway_sdk::ui_schema::{Node, RuleValue};
+    use serde_json::json;
+    use std::error::Error;
+
+    #[test]
+    fn original_omissions_are_legal_but_explicit_zero_limits_are_not() -> Result<(), Box<dyn Error>>
+    {
+        let original = json!({
+            "controllerProfile":"countedScalar","host":"127.0.0.1",
+            "controllerIdentity":{"vendorId":1,"deviceType":14,"productCode":4660,
+            "revisionMajor":32,"revisionMinor":2,"serialNumber":1985229328}
+        });
+        let decoded: EthernetIpChannelConfig = serde_json::from_value(original.clone())?;
+        decoded.validate()?;
+        let defaults = serde_json::to_value(decoded)?;
+        let metadata = build_metadata();
+        for key in [
+            "maxVariableBytes",
+            "maxMetadataBytes",
+            "maxMetadataEntries",
+            "maxMetadataExchanges",
+            "maxPendingBytes",
+            "maxResponseBytes",
+            "batchSize",
+            "maxStringBytes",
+            "maxPoints",
+            "port",
+            "poolSize",
+            "timeout",
+        ] {
+            let field = metadata
+                .channel
+                .iter()
+                .find_map(|node| match node {
+                    Node::Field(f) if f.path == key => Some(f),
+                    _ => None,
+                })
+                .ok_or("omitted channel field")?;
+            let rules = field.rules.as_ref().ok_or("missing bounds")?;
+            assert!(rules.required.is_none(), "{key}");
+            let min = match rules.min.as_ref().ok_or("missing lower limit")? {
+                RuleValue::Value(v) | RuleValue::WithMessage { value: v, .. } => *v,
+            };
+            assert!(min > 0.0, "{key}");
+            assert_eq!(field.default_value.as_ref(), defaults.get(key), "{key}");
+            let mut bad = original.clone();
+            bad[key] = json!(0);
+            let explicit: EthernetIpChannelConfig = serde_json::from_value(bad)?;
+            assert!(explicit.validate().is_err(), "{key}");
+        }
+        Ok(())
+    }
 }

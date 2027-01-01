@@ -59,7 +59,7 @@ async fn point_page_count_and_rows_share_snapshot_through_pending_writer() -> Te
     sqlx::query(
         "CREATE TABLE point (id INTEGER PRIMARY KEY, device_id INTEGER DEFAULT 1, name TEXT DEFAULT 'p',
          key TEXT COLLATE page_probe, type INTEGER DEFAULT 0, data_type INTEGER DEFAULT 0,
-         access_mode INTEGER DEFAULT 0, unit TEXT, min_value REAL, max_value REAL,
+         access_mode INTEGER DEFAULT 0, unit TEXT, min_value TEXT, max_value TEXT,
          transform_data_type INTEGER, transform_scale REAL, transform_offset REAL,
          transform_negate BOOLEAN DEFAULT 0, driver_config TEXT DEFAULT '{}')",
     )

@@ -1,7 +1,5 @@
 require "shellwords"
 
-{{CONFIGURATION_RENDERER}}
-
 class NgGateway < Formula
   desc "High-throughput IoT gateway (NG Gateway)"
   homepage "https://github.com/shiyuecamus/ng-gateway"
@@ -33,9 +31,8 @@ class NgGateway < Formula
     #   - gateway.toml
     #   - bin/ng-gateway-bin
     verifier = buildpath/"libexec/verify-builtin.sh"
-    odie "Invalid tarball layout: missing gateway.toml, builtin verifier or pinned XSD backend" unless
-      (buildpath/"gateway.toml").file? && verifier.file? &&
-      (buildpath/"libexec/xmllint").file? && (buildpath/"libexec/xsd-validator-manifest.json").file?
+    odie "Invalid tarball layout: missing gateway.toml, host or builtin verifier" unless
+      (buildpath/"gateway.toml").file? && (buildpath/"bin/ng-gateway-bin").executable? && verifier.file?
 
     runtime_dir = var/"lib/ng-gateway"
     system "/bin/bash", verifier.to_s, "--package-only", buildpath.to_s, runtime_dir.to_s
@@ -60,8 +57,7 @@ class NgGateway < Formula
     # Users can edit files under var/ without being overwritten by upgrades.
     config = runtime_dir/"gateway.toml"
     unless config.exist? || config.symlink?
-      default_config = NgGatewayHomebrewConfig.render((libexec/"gateway.toml").read, "#{opt_libexec}/libexec/xmllint")
-      config.write default_config
+      config.write((libexec/"gateway.toml").read)
     end
 
     # The operator explicitly initializes an empty database before starting the service.

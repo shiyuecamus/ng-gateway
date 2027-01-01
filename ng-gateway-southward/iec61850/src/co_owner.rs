@@ -3,7 +3,7 @@
 use crate::{
     association::{Link, PendingWrite, RequestDeadlines},
     config::{config_error, selector, SboClass},
-    handle::ControlJob,
+    handle::{unconfirmed, ControlJob},
     mapping::ScalarCodec,
     model::ControlPoint,
     session::{ParameterPrepareError, VerifiedControl},
@@ -17,7 +17,7 @@ use ng_gateway_models::{
     value::{text::BoundedText, NGValue},
 };
 use ng_gateway_sdk::{
-    control::{ControlContext, ControlOutcome},
+    control::{self, ControlContext, ControlOutcome},
     error::{DriverError, DriverResult},
 };
 use ng_proto_iec61850::mms::{
@@ -354,11 +354,27 @@ impl CoWork {
             retained_outcome: None,
             done: CancellationToken::new(),
         };
-        work.start_grant(phase);
+        work.start_grant(phase, Some(work.completion_bound()));
         work
     }
 
-    fn start_grant(&mut self, phase: SendPhase) {
+    /// Enhanced control can retain a verified Operate response until selection release.
+    /// Include both complete native diagnoses and a bounded cancellation reason.
+    fn completion_bound(&self) -> Value {
+        let diagnosis = [i32::MIN, i32::MIN];
+        let report = json!({
+            "protocol":"iec61850.mms","service":"CommandTermination",
+            "domain":self.point.object.domain(),"object":self.point.object.item(),
+            "controlNumber":u8::MAX,"selectionDiagnosis":diagnosis,
+            "operateDiagnosis":diagnosis,"cancelDiagnosis":diagnosis,
+            "succeeded":false,"configEpoch":u64::MAX.to_string(),"sessionEpoch":u64::MAX.to_string(),
+        });
+        let mut release = report.clone();
+        release["cancelReason"] = json!("x".repeat(control::DIAGNOSTIC_BYTES));
+        json!({"termination":report,"selectionRelease":release})
+    }
+
+    fn start_grant(&mut self, phase: SendPhase, preflight: Option<Value>) {
         let context = self.context.clone();
         let host_phase = match phase {
             SendPhase::Select => ControlSendPhase::Select,
@@ -366,9 +382,12 @@ impl CoWork {
             SendPhase::Operate => ControlSendPhase::Operate,
             SendPhase::Cancel => ControlSendPhase::Cancel,
         };
-        self.progress = Some(Box::pin(
-            async move { context.before_send(host_phase).await },
-        ));
+        self.progress = Some(Box::pin(async move {
+            if let Some(bound) = preflight {
+                context.preflight_batch(bound).await?;
+            }
+            context.before_send(host_phase).await
+        }));
         self.progress_kind = Some(ProgressKind::Grant(phase));
     }
 
@@ -501,11 +520,9 @@ impl CoWork {
         }
         self.late_evidence = Some(LateEvidence::Termination);
         self.evidence_deadline = Some(deadline);
-        self.respond(Ok(ControlOutcome::SentWithoutConfirmation {
-            reason: format!(
-                "IEC CO termination is outstanding after the control deadline: {cause}"
-            ),
-        }));
+        self.respond(Ok(unconfirmed(format_args!(
+            "IEC CO termination is outstanding after the control deadline: {cause}"
+        ))));
         true
     }
 
@@ -527,11 +544,9 @@ impl CoWork {
         }
         self.late_evidence = Some(LateEvidence::Cancel);
         self.evidence_deadline = Some(deadline);
-        self.respond(Ok(ControlOutcome::SentWithoutConfirmation {
-            reason: format!(
-                "IEC Cancel response is outstanding after the control deadline: {cause}"
-            ),
-        }));
+        self.respond(Ok(unconfirmed(format_args!(
+            "IEC Cancel response is outstanding after the control deadline: {cause}"
+        ))));
         true
     }
 
@@ -701,8 +716,8 @@ impl CoWork {
                     .receiving()
                     .grow(diagnostic.capacity())
                     .map_err(|_| DriverError::DataAdmission)?;
-                self.cancel_reason = Some(diagnostic);
-                self.start_grant(SendPhase::Cancel);
+                self.cancel_reason = Some(control::control_diagnostic(diagnostic));
+                self.start_grant(SendPhase::Cancel, None);
                 return Ok(None);
             }
             return Err(cause);
@@ -719,7 +734,7 @@ impl CoWork {
                 self.operation
                     .selected_recorded()
                     .map_err(|cause| config_error(cause.to_string()))?;
-                self.start_grant(SendPhase::Operate);
+                self.start_grant(SendPhase::Operate, None);
                 Ok(None)
             }
             ProgressKind::Accepted => {
@@ -753,14 +768,14 @@ impl CoWork {
                 self.operation
                     .request_release_after_operate()
                     .map_err(|cause| config_error(cause.to_string()))?;
-                self.start_grant(SendPhase::Cancel);
+                self.start_grant(SendPhase::Cancel, None);
                 Ok(None)
             }
             ProgressKind::Retained => {
                 self.operation
                     .request_release_after_operate()
                     .map_err(|cause| config_error(cause.to_string()))?;
-                self.start_grant(SendPhase::Cancel);
+                self.start_grant(SendPhase::Cancel, None);
                 Ok(None)
             }
             ProgressKind::Released => self.released_outcome().map(Some),
@@ -931,9 +946,9 @@ impl CoWork {
     pub(crate) fn lost(&mut self, cause: DriverError) {
         let effect = self.operation.lost(self.bytes_may_have_left);
         let outcome = if effect == Effect::Indeterminate {
-            Ok(ControlOutcome::SentWithoutConfirmation {
-                reason: format!("IEC CO service may have reached the peer: {cause}"),
-            })
+            Ok(unconfirmed(format_args!(
+                "IEC CO service may have reached the peer: {cause}"
+            )))
         } else {
             Err(cause)
         };

@@ -3,7 +3,9 @@ use super::fixture::TestResult;
 use ng_gateway_contracts::management::{point::PointPageRequest, query::SortDirection};
 use ng_gateway_domain::enums::common::{AccessMode, DataPointType};
 use ng_gateway_models::value::data_type::DataType;
-use ng_gateway_test_support::sqlite_rows::{page_observation, statement, SqliteInteger};
+use ng_gateway_test_support::sqlite_rows::{
+    page_observation, statement, SqliteBound, SqliteInteger,
+};
 use sea_orm::{
     ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, FromQueryResult, Statement,
 };
@@ -20,8 +22,8 @@ pub(super) struct OriginalPointInfo {
     pub(super) data_type: SqliteInteger<DataType>,
     pub(super) access_mode: SqliteInteger<AccessMode>,
     pub(super) unit: Option<String>,
-    pub(super) min_value: Option<f64>,
-    pub(super) max_value: Option<f64>,
+    pub(super) min_value: Option<SqliteBound>,
+    pub(super) max_value: Option<SqliteBound>,
     pub(super) transform_data_type: Option<SqliteInteger<DataType>>,
     pub(super) transform_scale: Option<f64>,
     pub(super) transform_offset: Option<f64>,

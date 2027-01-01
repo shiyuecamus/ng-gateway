@@ -13,7 +13,18 @@ use ng_gateway_contracts::management::{
     engineering::{
         browse::location::BrowseComponent,
         publication::{
-            mapping::{goose, mms},
+            mapping::{
+                goose::{
+                    Device, Field as GooseField, MappingRequest as GooseMappingRequest, Point,
+                    Source, Step as GooseStep, Tag as GooseTag,
+                    TrafficDomain as GooseTrafficDomain,
+                },
+                mms::{
+                    ControlPolicy, FieldTarget, MappingPurpose as MmsMappingPurpose,
+                    MappingRequest, PointMapping, ReportMapping, ReportPointMapping,
+                    ReportReservation as MmsReportReservation, SelectionClass as MmsSelectionClass,
+                },
+            },
             request::{PublicationAcquisition as Acquisition, WorksheetQuery, WorksheetSource},
             view::WorksheetView,
         },
@@ -25,22 +36,27 @@ use ng_gateway_domain::{
             iec61850::{Worksheet, WorksheetOrigin},
             DraftVersion,
         },
-        configuration::ConfigurationRevision,
-        engineering::{self, MappingPurpose, ReportReservation},
+        engineering::{
+            FieldTarget as EngineeringFieldTarget, MappingPurpose,
+            PointMapping as EngineeringPointMapping, ReportMapping as EngineeringReportMapping,
+            ReportReservation, SelectionClass,
+        },
         engineering_goose::SourceRequest,
-        engineering_goose_publication as multicast,
+        engineering_goose_publication::{
+            Field, Source as MulticastSource, Step, Tag, TrafficDomain,
+        },
         engineering_publication::PublicationAcquisition,
     },
     ports::commissioning::Operator,
 };
+use ng_gateway_models::identity::ConfigurationRevision;
 use ng_gateway_sdk::engineering::declarations::IedContract;
 use uuid::Uuid;
 
-type Leaf = mms::FieldTarget<Vec<BrowseComponent<String, Vec<u32>>>>;
-type ReadPoint = mms::PointMapping<i16, mms::MappingPurpose<Leaf>>;
-type Mms = mms::MappingRequest<ReadPoint, mms::ReportMapping>;
-type Goose =
-    goose::MappingRequest<goose::Device, goose::Source<String, SourceRequest>, goose::Point<i16>>;
+type Leaf = FieldTarget<Vec<BrowseComponent<String, Vec<u32>>>>;
+type ReadPoint = PointMapping<i16, MmsMappingPurpose<Leaf>>;
+type Mms = MappingRequest<ReadPoint, ReportMapping>;
+type Goose = GooseMappingRequest<Device, Source<String, SourceRequest>, Point<i16>>;
 type View = WorksheetView<Acquisition<Mms, Goose, IedContract>>;
 
 /// The same caller, installation, version and body quotas apply to both recovery origins.
@@ -73,7 +89,7 @@ pub(super) async fn read(
     Ok(EngineeringResponse(page.map(view)))
 }
 
-fn leaf(item: engineering::FieldTarget) -> Leaf {
+fn leaf(item: EngineeringFieldTarget) -> Leaf {
     Leaf {
         functional_constraint: item.functional_constraint,
         domain: item.domain,
@@ -89,13 +105,13 @@ fn leaf(item: engineering::FieldTarget) -> Leaf {
     }
 }
 
-fn point(item: engineering::PointMapping) -> ReadPoint {
+fn point(item: EngineeringPointMapping) -> ReadPoint {
     let purpose = match item.purpose {
         MappingPurpose::Read {
             value,
             quality,
             source_time,
-        } => mms::MappingPurpose::Read {
+        } => MmsMappingPurpose::Read {
             value: leaf(value),
             quality: quality.map(leaf),
             source_time: source_time.map(leaf),
@@ -105,18 +121,18 @@ fn point(item: engineering::PointMapping) -> ReadPoint {
             quality,
             source_time,
             write,
-        } => mms::MappingPurpose::ReadWrite {
+        } => MmsMappingPurpose::ReadWrite {
             value: leaf(value),
             quality: quality.map(leaf),
             source_time: source_time.map(leaf),
             write: leaf(write),
         },
-        MappingPurpose::ParameterWrite { target } => mms::MappingPurpose::ParameterWrite {
+        MappingPurpose::ParameterWrite { target } => MmsMappingPurpose::ParameterWrite {
             target: leaf(target),
         },
-        MappingPurpose::Control { target, policy } => mms::MappingPurpose::Control {
+        MappingPurpose::Control { target, policy } => MmsMappingPurpose::Control {
             target: leaf(target),
-            policy: mms::ControlPolicy {
+            policy: ControlPolicy {
                 expected_control_model: policy.expected_control_model,
                 origin_category: policy.origin_category,
                 origin_identifier_hex: policy.origin_identifier_hex,
@@ -124,8 +140,8 @@ fn point(item: engineering::PointMapping) -> ReadPoint {
                 interlocking_check: policy.interlocking_check,
                 test: policy.test,
                 sbo_class: policy.sbo_class.map(|mode| match mode {
-                    engineering::SelectionClass::OperateOnce => mms::SelectionClass::OperateOnce,
-                    engineering::SelectionClass::OperateMany => mms::SelectionClass::OperateMany,
+                    SelectionClass::OperateOnce => MmsSelectionClass::OperateOnce,
+                    SelectionClass::OperateMany => MmsSelectionClass::OperateMany,
                 }),
                 selection_timeout_ms: policy.selection_timeout_ms.map(DecimalU64),
                 termination_timeout_ms: policy.termination_timeout_ms.map(DecimalU64),
@@ -141,23 +157,23 @@ fn point(item: engineering::PointMapping) -> ReadPoint {
     }
 }
 
-fn report(item: engineering::ReportMapping) -> mms::ReportMapping {
-    mms::ReportMapping {
+fn report(item: EngineeringReportMapping) -> ReportMapping {
+    ReportMapping {
         domain: item.domain,
         logical_node: item.logical_node,
         report_name: item.report_name,
         report_id: item.report_id,
         reservation: match item.reservation {
-            ReportReservation::UrUnreserved => mms::ReportReservation::UrUnreserved {},
-            ReportReservation::BrTimed { seconds } => mms::ReportReservation::BrTimed { seconds },
+            ReportReservation::UrUnreserved => MmsReportReservation::UrUnreserved {},
+            ReportReservation::BrTimed { seconds } => MmsReportReservation::BrTimed { seconds },
             ReportReservation::BrImplicitNoReservationField => {
-                mms::ReportReservation::BrImplicitNoReservationField {}
+                MmsReportReservation::BrImplicitNoReservationField {}
             }
         },
         points: item
             .points
             .into_iter()
-            .map(|v| mms::ReportPointMapping {
+            .map(|v| ReportPointMapping {
                 point_index: v.point_index,
                 value_member: v.value_member,
                 quality_member: v.quality_member,
@@ -167,38 +183,38 @@ fn report(item: engineering::ReportMapping) -> mms::ReportMapping {
     }
 }
 
-fn field(item: multicast::Field) -> goose::Field {
-    goose::Field {
+fn field(item: Field) -> GooseField {
+    GooseField {
         member_index: item.member_index,
         path: item
             .path
             .into_iter()
             .map(|step| match step {
-                multicast::Step::Component(name) => goose::Step::Component(name),
-                multicast::Step::Index(index) => goose::Step::Index(index),
+                Step::Component(name) => GooseStep::Component(name),
+                Step::Index(index) => GooseStep::Index(index),
             })
             .collect(),
     }
 }
 
-fn source(item: multicast::Source) -> goose::Source<String, SourceRequest> {
-    goose::Source {
+fn source(item: MulticastSource) -> Source<String, SourceRequest> {
+    Source {
         id: item.id,
         selection: item.selection,
         publisher: item.publisher,
         tag: match item.tag {
-            multicast::Tag::Untagged => goose::Tag::Untagged {},
-            multicast::Tag::Tagged {
+            Tag::Untagged => GooseTag::Untagged {},
+            Tag::Tagged {
                 identifier,
                 priority,
-            } => goose::Tag::Tagged {
+            } => GooseTag::Tagged {
                 identifier,
                 priority,
             },
         },
         traffic_domain: match item.traffic_domain {
-            multicast::TrafficDomain::Normal => goose::TrafficDomain::Normal,
-            multicast::TrafficDomain::Simulated => goose::TrafficDomain::Simulated,
+            TrafficDomain::Normal => GooseTrafficDomain::Normal,
+            TrafficDomain::Simulated => GooseTrafficDomain::Simulated,
         },
         tal_multiplier: item.tal_multiplier,
         expiry_offset_ms: item.expiry_offset_ms,
@@ -224,7 +240,7 @@ fn view(worksheet: Worksheet) -> View {
                 devices: mapping
                     .devices
                     .into_iter()
-                    .map(|d| goose::Device {
+                    .map(|d| Device {
                         domain: d.domain,
                         name: d.name,
                     })
@@ -233,7 +249,7 @@ fn view(worksheet: Worksheet) -> View {
                 points: mapping
                     .points
                     .into_iter()
-                    .map(|p| goose::Point {
+                    .map(|p| Point {
                         source_index: p.source_index,
                         name: p.name,
                         key: p.key,

@@ -9,7 +9,6 @@
 
 use crate::{
     domain::control::{ControlAuthority, ControlRouteBinding},
-    domain::driver::DriverArtifactIdentity,
     json_bound::{map_bound, prefix_graph_bound, value_bound_from_slice, ValueBound},
 };
 use ng_gateway_models::control::state::ControlOperationState;
@@ -18,10 +17,7 @@ use ng_gateway_runtime::{
     allocation::{BackingOwner, Shared},
 };
 use ng_gateway_sdk::control::ControlOutcome;
-use serde::{
-    ser::{Error as SerializeError, SerializeMap},
-    Serialize, Serializer,
-};
+use serde::{ser::SerializeMap, Serialize, Serializer};
 use serde_json::{Error as JsonError, Value};
 use std::{
     alloc::Layout,
@@ -56,32 +52,6 @@ pub enum Source<'a> {
     Route(&'a ControlRouteBinding),
     /// An existing admitted diagnostic or other borrowed text.
     Text(&'a str),
-    /// The existing registration target with its validated caller metadata replaced.
-    RegistrationTarget {
-        /// Existing target fields are borrowed until the native projection finishes.
-        snapshot: &'a Value,
-        /// The original authenticated user's numeric identity.
-        user_id: i32,
-        /// Original decimal credential-generation text.
-        credential_generation: &'a str,
-        /// Original canonical UUID text.
-        session_id: &'a str,
-    },
-    /// The five original post-resolution metadata fields, without copying the existing snapshot.
-    ResolutionMetadata {
-        /// Already validated active driver identity.
-        artifact: &'a DriverArtifactIdentity,
-        /// Original association configuration generation.
-        config_epoch: u64,
-        /// Original native session generation; this projection performs no Session operation.
-        session_epoch: u64,
-        /// Existing runtime device label.
-        device_name: &'a str,
-        /// Existing runtime channel label.
-        channel_name: &'a str,
-        /// Existing signed channel identifier.
-        channel_id: i32,
-    },
 }
 impl Serialize for Source<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -92,126 +62,17 @@ impl Serialize for Source<'_> {
             Self::Authority(value) => value.serialize(serializer),
             Self::Route(value) => value.serialize(serializer),
             Self::Text(value) => value.serialize(serializer),
-            Self::RegistrationTarget {
-                snapshot,
-                user_id,
-                credential_generation,
-                session_id,
-            } => RegistrationTarget {
-                snapshot,
-                authorization: RegistrationAuthorization {
-                    user_id: *user_id,
-                    credential_generation,
-                    session_id,
-                },
-            }
-            .serialize(serializer),
-            Self::ResolutionMetadata {
-                artifact,
-                config_epoch,
-                session_epoch,
-                device_name,
-                channel_name,
-                channel_id,
-            } => ResolutionMetadata {
-                driver_artifact: artifact,
-                association: AssociationEpochs {
-                    config_epoch: EpochText(config_epoch),
-                    session_epoch: EpochText(session_epoch),
-                },
-                device_name,
-                channel_name,
-                channel_id: *channel_id,
-            }
-            .serialize(serializer),
         }
     }
 }
 
-/// Original decimal association text is streamed, not interpreted as a JSON number.
-struct EpochText<'a>(&'a u64);
-impl Serialize for EpochText<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(self.0)
-    }
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct AssociationEpochs<'a> {
-    /// Original decimal configuration epoch.
-    config_epoch: EpochText<'a>,
-    /// Original decimal session epoch.
-    session_epoch: EpochText<'a>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ResolutionMetadata<'a> {
-    /// Preserve the original DriverArtifactIdentity native serializer.
-    driver_artifact: &'a DriverArtifactIdentity,
-    /// Both original decimal epoch fields.
-    association: AssociationEpochs<'a>,
-    /// Device name replaces the original point snapshot's name exactly once.
-    device_name: &'a str,
-    /// Existing channel name.
-    channel_name: &'a str,
-    /// Existing channel identity.
-    channel_id: i32,
-}
-
-/// The original three-field json! metadata, without intermediate text copies.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct RegistrationAuthorization<'a> {
-    /// Preserve the original numeric JSON field.
-    user_id: i32,
-    /// The caller retains the already formatted decimal bytes.
-    credential_generation: &'a str,
-    /// The caller retains the already formatted UUID bytes.
-    session_id: &'a str,
-}
-
-/// This closed producer replaces exactly the original userAuthorization member.
-struct RegistrationTarget<'a> {
-    /// Original target fields remain borrowed during native serialization.
-    snapshot: &'a Value,
-    /// Already validated metadata does not perform authentication here.
-    authorization: RegistrationAuthorization<'a>,
-}
-
-impl Serialize for RegistrationTarget<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let fields = self
-            .snapshot
-            .as_object()
-            .ok_or_else(|| SerializeError::custom("registration target must be an object"))?;
-        let present = fields.contains_key("userAuthorization");
-        let count = fields
-            .len()
-            .checked_add(usize::from(!present))
-            .ok_or_else(|| SerializeError::custom("registration target field count overflow"))?;
-        let mut map = serializer.serialize_map(Some(count))?;
-        for (key, value) in fields {
-            if key == "userAuthorization" {
-                map.serialize_entry(key, &self.authorization)?;
-            } else {
-                map.serialize_entry(key, value)?;
-            }
-        }
-        if !present {
-            map.serialize_entry("userAuthorization", &self.authorization)?;
-        }
-        map.end()
-    }
-}
 impl Source<'_> {
     /// Existing decimal_revision adapters allocate one u64 String at a time.
     /// Chrono0.4.45 DateTime<Utc> and UUID stream their formatting to this sink;
     /// native to_value collect_str backing is covered separately by graph growth.
     fn adapter_work(self) -> Result<usize, CopyError> {
         match self {
-            Self::Authority(_) | Self::Route(_) | Self::ResolutionMetadata { .. } => {
+            Self::Authority(_) | Self::Route(_) => {
                 let mut maximum = u64::MAX;
                 let mut digits = 1usize;
                 while maximum >= 10 {
@@ -614,18 +475,21 @@ fn canonical_diagnostic_peak() -> Result<usize, CopyError> {
     Ok(validation.max(add(counter, text_peak(encoded, 8)?)?))
 }
 
-/// Admit one original canonical_json call without moving its semantic checks.
-/// Declare this lease before the native call and keep it through the real consumer.
+/// Fund the exact UTF-8 buffer or a surviving canonicalization diagnostic.
 pub fn canonical_credit(original: &ByteBudget, value: &Value) -> Result<ByteLease, CopyError> {
+    reserve(
+        original,
+        measure(value)?.bytes.max(canonical_diagnostic_peak()?),
+    )
+}
+
+/// Retain both a native graph and its text when an upstream query builder clones metadata.
+pub fn metadata_credit(original: &ByteBudget, value: &Value) -> Result<ByteLease, CopyError> {
     let meter = measure(value)?;
-    let graph = meter.graph(false)?;
-    // Each nonempty map has >=1 colon. Its key Vec needs <=2*k+4
-    // slots; across all maps this is <=6*K, conservatively covering active paths.
-    let keys = Layout::array::<&String>(mul(meter.colons, 6)?)
-        .map_err(|_| CopyError::Capacity)?
-        .size();
-    let work = add(add(graph.peak, keys)?, text_peak(meter.bytes, 128)?)?;
-    reserve(original, work.max(canonical_diagnostic_peak()?))
+    reserve(
+        original,
+        add(meter.graph(false)?.peak, text_peak(meter.bytes, 128)?)?,
+    )
 }
 
 #[cfg(test)]

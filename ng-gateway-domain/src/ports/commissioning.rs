@@ -1,29 +1,43 @@
 //! The installed gateway owns all drafts. No method may issue a protocol request.
 
 use super::{
-    configuration_write::ConfigurationCommitAuthority,
+    channel_activation::Attempt,
+    configuration_write::{ConfigurationCommitAuthority, Pending},
+    engineering_publication::PublicationMeter,
     topology::{ChannelInput, ChannelTopologyInput},
 };
 use crate::{
     authentication::AuthenticatedPrincipal,
-    domain::commissioning::iec61850::{Project, Stored, Worksheet, WorksheetOrigin},
-    domain::commissioning::{
-        candidate::{Declaration, SelectionChange},
-        comparison, history, inventory,
-        limits::Assessed,
-        publication::{
-            AuthorizedReceipt, ChangeId, Confirmation, IntentDigest, Preview, Receipt,
-            ReviewContext,
+    domain::{
+        commissioning::{
+            candidate::{Declaration, SelectionChange},
+            comparison::{Fragment, Page as ComparisonPage, Query as ComparisonQuery, Resolve},
+            history::{Page as HistoryPage, Query as HistoryQuery},
+            iec61850::{MappingRef, Project, Worksheet, WorksheetOrigin},
+            inventory::{Request, Summary},
+            limits::{Assessed, Capacity, OriginalLimits},
+            publication::{
+                AuthorizedReceipt, ChangeId, Confirmation, IntentDigest, Preview, Receipt,
+                ReviewContext,
+            },
+            task::{ChannelScope, Operation, Options, Progress, Start},
+            verification::{
+                Fact, Inspection, Page, Query, Readback, Recheck, RunId, Start as VerificationStart,
+            },
+            Authority, CandidatePage, Draft, DraftPage, DraftVersion, Edit, List, NewDraft,
+            PageRequest, Source, Target,
         },
-        task::{ChannelScope, Operation, Progress, Start},
-        verification, Authority, CandidatePage, Draft, DraftVersion, Edit, NewDraft, PageRequest,
-        Source, Target,
+        configuration::{
+            edit::{Basis, Discard, Review},
+            ConfigurationChange,
+        },
+        control::{
+            access::{Access, Address, SetAccess},
+            feedback::Requirement,
+            ControlCapacity,
+        },
+        engineering_publication::{PublicationPreview, PublicationRequest},
     },
-    domain::control::{
-        access::{Access, Address, SetAccess},
-        ControlCapacity,
-    },
-    domain::engineering_publication::{PublicationPreview, PublicationRequest},
     error::NGResult,
     ports::engineering::EngineeringOutput,
     web::input::RequestInput,
@@ -31,11 +45,17 @@ use crate::{
 use async_trait::async_trait;
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease, DataLease},
-    allocation::Shared,
+    allocation::{Buffer, Shared},
 };
 use ng_gateway_sdk::{engineering::AssetDigest, ui_schema::workbook::commissioning::Table};
 use serde_json::value::RawValue;
-use std::{net::SocketAddr, sync::Arc, time::Instant};
+use std::{
+    fmt::{Debug, Formatter, Result as FmtResult},
+    mem::size_of,
+    net::SocketAddr,
+    sync::Arc,
+    time::Instant,
+};
 use uuid::Uuid;
 
 /// Captured at authenticated request entry. This context is never decoded from a payload.
@@ -55,7 +75,7 @@ pub enum Revision {
     /// Frozen per-item or filter selection.
     Select(SelectionChange),
     /// Resolve a single conflicting projection without changing its scope or grants.
-    Resolve(comparison::Resolve),
+    Resolve(Resolve),
     /// A manually entered declaration never carries observed samples.
     Manual {
         label: String,
@@ -94,23 +114,16 @@ pub struct DraftDetail {
 #[async_trait]
 pub trait Commissioning: Send + Sync {
     /// Release exactly one still-unsubmitted management preview.
-    async fn discard(
-        &self,
-        actor: Operator,
-        review: crate::domain::configuration::edit::Discard,
-    ) -> NGResult<()>;
+    async fn discard(&self, actor: Operator, review: Discard) -> NGResult<()>;
     /// Preview one permission-checked management form or complete parsed workbook.
     async fn propose(
         &self,
         actor: Operator,
-        basis: crate::domain::configuration::edit::Basis,
-        command: RequestInput<crate::domain::configuration::ConfigurationChange>,
-    ) -> RequestInput<NGResult<Assessed<crate::domain::configuration::edit::Review>>>;
+        basis: Basis,
+        command: RequestInput<ConfigurationChange>,
+    ) -> RequestInput<NGResult<Assessed<Review>>>;
     /// Current driver registrations and permitted local workflows, without opening transports.
-    async fn options(
-        &self,
-        actor: Operator,
-    ) -> NGResult<crate::domain::commissioning::task::Options>;
+    async fn options(&self, actor: Operator) -> NGResult<Options>;
     /// Recover only the authenticated worksheet selected by this draft and revision.
     async fn worksheet(
         &self,
@@ -127,23 +140,11 @@ pub trait Commissioning: Send + Sync {
         input: RequestInput<PublicationRequest>,
     ) -> RequestInput<NGResult<EngineeringOutput<PublicationPreview>>>;
     /// Query only a previously registered independent downstream reader.
-    async fn inspect(
-        &self,
-        actor: Operator,
-        request: verification::Readback,
-    ) -> NGResult<verification::Inspection>;
+    async fn inspect(&self, actor: Operator, request: Readback) -> NGResult<Inspection>;
     /// Start a new passive window on the same active binding. Never replay or poll devices.
-    async fn recheck(
-        &self,
-        actor: Operator,
-        request: verification::Recheck,
-    ) -> NGResult<verification::RunId>;
+    async fn recheck(&self, actor: Operator, request: Recheck) -> NGResult<RunId>;
     /// Read one authorized durable evidence page.
-    async fn verification(
-        &self,
-        actor: Operator,
-        query: verification::Query,
-    ) -> NGResult<verification::Page>;
+    async fn verification(&self, actor: Operator, query: Query) -> NGResult<Page>;
     /// Review per-application write grants for an installed target.
     async fn control_access(&self, actor: Operator, address: Address) -> NGResult<Access>;
     /// Revise application grants without reopening the physical connection.
@@ -174,11 +175,7 @@ pub trait Commissioning: Send + Sync {
     /// Create a resumable local draft for any of the three starting states.
     async fn open(&self, actor: Operator, input: NewDraft) -> NGResult<DraftVersion>;
     /// List resumable work for the actual caller.
-    async fn directory(
-        &self,
-        actor: Operator,
-        list: crate::domain::commissioning::List,
-    ) -> NGResult<crate::domain::commissioning::DraftPage>;
+    async fn directory(&self, actor: Operator, list: List) -> NGResult<DraftPage>;
     /// Read one local draft without network side effects.
     async fn detail(&self, actor: Operator, id: Uuid) -> NGResult<DraftDetail>;
     /// Apply edits and attach a source only after fully validating it.
@@ -189,21 +186,14 @@ pub trait Commissioning: Send + Sync {
         edit: Revision,
     ) -> NGResult<DraftVersion>;
     /// Read a bounded frozen page, never a live continuation.
-    async fn versions(&self, actor: Operator, query: history::Query) -> NGResult<history::Page>;
+    async fn versions(&self, actor: Operator, query: HistoryQuery) -> NGResult<HistoryPage>;
     /// Classify an immutable source before selection.
-    async fn inventory(
-        &self,
-        actor: Operator,
-        request: inventory::Request,
-    ) -> NGResult<inventory::Summary>;
+    async fn inventory(&self, actor: Operator, request: Request) -> NGResult<Summary>;
     /// Read a bounded page of an immutable source.
     async fn browse(&self, actor: Operator, request: PageRequest) -> NGResult<CandidatePage>;
     /// Validate the exact current target and freeze its impact without changing production.
-    async fn comparison(
-        &self,
-        actor: Operator,
-        query: comparison::Query,
-    ) -> NGResult<comparison::Page>;
+    async fn comparison(&self, actor: Operator, query: ComparisonQuery)
+        -> NGResult<ComparisonPage>;
     /// Prepare a complete publication and its immutable, paginated comparison.
     async fn review(&self, actor: Operator, version: DraftVersion) -> NGResult<Assessed<Preview>>;
     /// Submit one immutable, acknowledged change through the configuration owner.
@@ -220,16 +210,12 @@ pub trait Commissioning: Send + Sync {
 #[async_trait]
 pub trait CommissioningStore: Send + Sync {
     /// Read all three durable quota owners without enumerating historical rows.
-    async fn capacity(
-        &self,
-        access: Authority,
-        original: crate::domain::commissioning::limits::OriginalLimits,
-    ) -> NGResult<crate::domain::commissioning::limits::Capacity>;
+    async fn capacity(&self, access: Authority, original: OriginalLimits) -> NGResult<Capacity>;
     /// Keep the original exclusive draft claim through the writer's final decision.
     async fn discard_edit(
         &self,
         access: Authority,
-        review: crate::domain::configuration::edit::Discard,
+        review: Discard,
         claim: Arc<()>,
     ) -> NGResult<()>;
     /// Match an immutable management review under the current account and policy.
@@ -238,33 +224,28 @@ pub trait CommissioningStore: Send + Sync {
         access: Authority,
         version: DraftVersion,
         budget: &ByteBudget,
-    ) -> NGResult<Option<crate::domain::configuration::edit::Pending>>;
+    ) -> NGResult<Option<Pending>>;
     /// Append one independent comparison without changing an original delivery.
-    async fn inspection(&self, access: Authority, result: verification::Inspection)
-        -> NGResult<()>;
+    async fn inspection(&self, access: Authority, result: Inspection) -> NGResult<()>;
     /// Freeze a new production window before attaching to actual committed observations.
     async fn begin_window(
         &self,
-        start: verification::Start,
+        start: VerificationStart,
         budget: ByteBudget,
-    ) -> NGResult<Option<verification::Window>>;
+    ) -> NGResult<Option<Window>>;
     /// Persist a bounded immutable chunk, with summary counters in the same transaction.
-    async fn record(
-        &self,
-        run: verification::RunId,
-        entries: &[verification::Fact],
-    ) -> NGResult<()>;
+    async fn record(&self, run: RunId, entries: &[Fact]) -> NGResult<()>;
     /// Persist a monotone lower bound for missed originals while this window is active.
-    async fn checkpoint_gaps(&self, run: verification::RunId, gaps: u64) -> NGResult<()>;
+    async fn checkpoint_gaps(&self, run: RunId, gaps: u64) -> NGResult<()>;
     /// Close only this run. Recompute its terminal state from actual evidence.
-    async fn seal(&self, run: verification::RunId, gaps: u64, interrupted: bool) -> NGResult<()>;
+    async fn seal(&self, run: RunId, gaps: u64, interrupted: bool) -> NGResult<()>;
     /// Read header and keyset page under the same installation and authorization.
     async fn verification(
         &self,
         access: Authority,
-        query: verification::Query,
+        query: Query,
         max_bytes: usize,
-    ) -> NGResult<verification::Page>;
+    ) -> NGResult<Page>;
     /// Inspect one active control target under a verified policy revision.
     async fn control_access(&self, access: Authority, address: Address) -> NGResult<Access>;
     /// Verify the exact original preview and commit grants and audit together.
@@ -294,11 +275,7 @@ pub trait CommissioningStore: Send + Sync {
     ) -> NGResult<DraftVersion>;
 
     /// Return recent editable drafts for one account, newest first.
-    async fn drafts(
-        &self,
-        access: Authority,
-        list: crate::domain::commissioning::List,
-    ) -> NGResult<crate::domain::commissioning::DraftPage>;
+    async fn drafts(&self, access: Authority, list: List) -> NGResult<DraftPage>;
 
     /// Read a resumable draft, including an original submission after a lost response.
     async fn draft(&self, access: Authority, draft_id: Uuid) -> NGResult<Draft>;
@@ -307,14 +284,14 @@ pub trait CommissioningStore: Send + Sync {
     async fn sources(&self, access: Authority, version: DraftVersion) -> NGResult<Vec<Source>>;
 
     /// Keyset page of frozen, locally persisted items. Never fetches from a real device.
-    async fn versions(&self, access: Authority, query: history::Query) -> NGResult<history::Page>;
+    async fn versions(&self, access: Authority, query: HistoryQuery) -> NGResult<HistoryPage>;
     /// Compare one target with an immutable source.
     async fn inventory(
         &self,
         access: Authority,
-        request: inventory::Request,
+        request: Request,
         budget: ByteBudget,
-    ) -> NGResult<inventory::Summary>;
+    ) -> NGResult<Summary>;
     /// Materialize an authenticated page from one sealed source.
     async fn entries(&self, access: Authority, request: PageRequest) -> NGResult<CandidatePage>;
 
@@ -330,8 +307,8 @@ pub trait CommissioningStore: Send + Sync {
     async fn comparison(
         &self,
         access: Authority,
-        query: comparison::Query,
-    ) -> NGResult<comparison::Page>;
+        query: ComparisonQuery,
+    ) -> NGResult<ComparisonPage>;
     /// Read and compile an immutable candidate, including the writer and dependency proof.
     async fn prepare(
         &self,
@@ -353,11 +330,64 @@ pub trait CommissioningStore: Send + Sync {
     async fn receipt(&self, access: Authority, change_id: ChangeId) -> NGResult<Option<Receipt>>;
 }
 
+/// The retained byte reservation moves with the pages through write completion.
+pub struct Document {
+    /// Sealed fragments in deterministic order.
+    pub pages: Vec<Fragment>,
+    /// Process memory reservation, distinct from the writer's queue permit.
+    pub credit: ByteLease,
+}
+
+impl Document {
+    /// Actual heap and object size charged to the writer.
+    pub fn bytes(&self) -> usize {
+        self.pages.capacity() * size_of::<Fragment>()
+            + self.pages.iter().map(|p| p.body.capacity()).sum::<usize>()
+    }
+}
+
+impl Debug for Document {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        f.debug_struct("Document")
+            .field("pages", &self.pages.len())
+            .field("bytes", &self.bytes())
+            .finish()
+    }
+}
+
+/// Exact normalized proposal retained under the caller's original byte budget.
+pub struct Stored {
+    /// Draft-specific reference.
+    pub reference: MappingRef,
+    /// Original, typed publication selection.
+    pub request: String,
+    /// Charged through deserialization and complete model validation.
+    pub credit: ByteLease,
+}
+
+/// Frozen set of point identifiers admitted to one channel's real ingress.
+pub struct Window {
+    /// Server-issued identity.
+    pub id: RunId,
+    /// Host-issued owner. Never accepted from an API.
+    pub attempt: Attempt,
+    /// Sorted members of the actual projection.
+    pub points: Vec<i32>,
+    /// Time at which admission ends. The worker uses a monotonic deadline as well.
+    pub deadline_ms: i64,
+    /// Frozen subset of downstream destinations.
+    pub applications: Vec<(i32, i64)>,
+    /// Physical headroom for the projected scope.
+    pub credit: ByteLease,
+}
+
 /// Complete validated input and its opaque, single-use writer projection.
 /// The runtime can convert the models but cannot replace the SQL rows.
 pub struct Candidate {
     /// Exact additional history bytes for this prepared topology.
     pub history_bytes: usize,
+    /// Ordered proof requirements for final native conversion.
+    pub feedback: Buffer<Requirement>,
     /// Exact result bound to the operator's confirmation.
     pub preview: Preview,
     /// Connection material parameters, independent of runtime conversion.
@@ -383,7 +413,7 @@ pub struct Submission {
     /// Original control-ledger capacity.
     pub control_capacity: ControlCapacity,
     /// Shared recording authority for the writer's durable IEC publication quota.
-    pub publications: Arc<super::engineering_publication::PublicationMeter>,
+    pub publications: Arc<PublicationMeter>,
 }
 
 /// No alternate API or writer may install a reviewed topology.

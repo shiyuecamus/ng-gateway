@@ -14,6 +14,7 @@ use build_artifacts::{BuildManifest, BuildOutput, PackageInputs};
 use build_cohort::{BuildPublication, CohortKind, PublishedBuild};
 use build_inputs::BuildInputs;
 use clap::{Parser, Subcommand};
+use isolated_compiler::Compiler;
 use ng_gateway_ui_artifact::{UiArtifactStore, UiBuildLimits};
 use std::{
     collections::BTreeSet,
@@ -30,10 +31,13 @@ mod build_cohort;
 #[path = "../../ng-gateway-sdk/build_environment.rs"]
 mod build_environment;
 mod build_inputs;
+mod isolated_compiler;
 mod package;
 mod protocol_boundary;
 mod sdk;
 mod sdk_public_paths;
+#[path = "../../ng-gateway-sdk/build_identity/source_roles.rs"]
+mod source_roles;
 mod test_layout;
 mod verify;
 
@@ -47,7 +51,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Prepare a pinned XSD backend or a private native package.
+    /// Resolve product versions, stage native packages or prepare the Linux packager.
     Package {
         #[command(subcommand)]
         command: PackageAction,
@@ -214,6 +218,9 @@ struct BuildCommandArgs<'a> {
 fn main() -> ExitCode {
     if compiler_audit::requested() {
         return command_exit(compiler_audit::run());
+    }
+    if let Some(compiler) = Compiler::requested() {
+        return command_exit(compiler.run());
     }
     let cli = Cli::parse();
 

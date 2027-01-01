@@ -1,4 +1,8 @@
-use ng_gateway_models::control::{binding::ControlBinding, phase::ControlSendPhase};
+use ng_gateway_models::{
+    control::{binding::ControlBinding, phase::ControlSendPhase},
+    generation::{ConfigEpoch, SessionEpoch},
+    identity::OperationId,
+};
 use ng_gateway_sdk::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::Shared,
@@ -26,10 +30,16 @@ pub struct Journal {
 
 #[async_trait::async_trait]
 impl ControlProgress for Journal {
-    async fn validate_completion_evidence(&self, _: Value) -> DriverResult<()> {
-        Err(DriverError::ValidationError(
-            "unexpected audit-budget preflight".into(),
-        ))
+    async fn validate_completion_evidence(&self, evidence: Value) -> DriverResult<()> {
+        let size = serde_json::to_vec(&evidence)
+            .map_err(|e| DriverError::ValidationError(e.to_string()))?
+            .len();
+        if size > 16 * 1024 - 512 || !evidence["driverCompletion"]["evidence"].is_object() {
+            return Err(DriverError::ValidationError(
+                "invalid DNP3 completion bound".into(),
+            ));
+        }
+        Ok(())
     }
     async fn record_dispatch(&self, phase: ControlSendPhase) -> DriverResult<()> {
         self.phases.lock().await.push(phase);
@@ -91,23 +101,27 @@ impl Input {
     }
     /// Construct this fixture context with the original input token, without replacing its domain.
     pub fn context(&self, binding: ControlBinding, journal: Arc<Journal>) -> ControlContext {
-        let operation_id = Uuid::new_v4();
+        let operation_id = OperationId::try_from(Uuid::new_v4()).expect("fixture operation");
         ControlContext::new(
             ControlIdentity {
                 operation_id,
                 principal: Arc::from("local-peer-test"),
                 scope: Arc::from("control"),
-                idempotency_key: Arc::from(operation_id.to_string()),
+                idempotency_key: operation_id.to_string().parse().expect("fixture key"),
             },
             ControlTarget {
-                channel_id: 1,
-                device_id: 1,
+                channel_id: 1i32.try_into().expect("valid fixture channel_id"),
+                device_id: 1i32.try_into().expect("valid fixture device_id"),
                 binding,
-                authority_binding_revision: 1,
-                configuration_revision: 1,
+                authority_binding_revision: 1u64
+                    .try_into()
+                    .expect("valid fixture authority_binding_revision"),
+                configuration_revision: 1u64
+                    .try_into()
+                    .expect("valid fixture configuration_revision"),
                 generation: IngressGeneration {
-                    config_epoch: 1,
-                    session_epoch: 1,
+                    config_epoch: ConfigEpoch::initial(),
+                    session_epoch: SessionEpoch::initial(),
                 },
             },
             Instant::now() + Duration::from_secs(5),

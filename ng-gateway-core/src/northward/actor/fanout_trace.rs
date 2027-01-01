@@ -151,6 +151,7 @@ impl Selected {
             kind: match sample.update_kind {
                 SampleUpdateKind::Observation => "observation",
                 SampleUpdateKind::Freshness => "freshness",
+                SampleUpdateKind::SourceGap => "sourceGap",
             },
         })
     }

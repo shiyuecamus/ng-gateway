@@ -6,7 +6,7 @@ use bytes::Bytes;
 use chrono::Utc;
 use ng_gateway_domain::{
     domain::{
-        capability::CapabilityTarget,
+        capability::CapabilityInstallation,
         commissioning::{
             invalid,
             verification::{
@@ -17,13 +17,13 @@ use ng_gateway_domain::{
                 Inspection, Query, Readback, Row,
             },
         },
-        configuration::ConfigurationRevision,
     },
     error::{auth::AuthError, engineering::EngineeringError, NGError, NGResult},
     ports::commissioning::Operator,
 };
 use ng_gateway_models::{
     commissioning::{EvidenceKind, Finding},
+    identity::AppRevision,
     sample::PointSample,
 };
 use ng_gateway_sdk::delivery::readback::{Locator, Observation, Reader, Request};
@@ -322,14 +322,13 @@ impl CommissioningService {
         let id = reader.sink.id();
         let cancel = CancellationToken::new();
         let _retire = cancel.clone().drop_guard();
-        let revision = ConfigurationRevision::try_from(i64::try_from(reader.revision)?)
+        let revision = AppRevision::try_from(i64::try_from(reader.revision)?)
             .map_err(|_| invalid("invalid reader revision"))?;
         let binding = self
             .capabilities
             .bind(
-                CapabilityTarget::App(reader.app_id),
+                CapabilityInstallation::App(reader.app_id.try_into()?, revision),
                 vec![id.into()],
-                revision,
                 actor.principal.clone(),
                 deadline,
                 cancel,

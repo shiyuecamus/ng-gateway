@@ -62,18 +62,22 @@ async fn body_free_recovery_returns_only_the_authenticated_principals_original_i
         ("user:42", " ", "key"),
         ("user:42", "control", "\n"),
     ] {
-        assert!(matches!(
-            SqliteControlOperations::find_by_identity(
+        let result = match key.parse() {
+            Ok(checked) => SqliteControlOperations::find_by_identity(
                 &db,
                 principal,
                 scope,
-                key,
+                &checked,
                 &limits(),
-                &receiving
+                &receiving,
             )
-            .await,
-            Err(ControlError::InvalidInput(_))
-        ));
+            .await
+            .map(|_| ()),
+            Err(_) => {
+                super::received_identity_validation(principal, scope, key, &limits(), &receiving)
+            }
+        };
+        assert!(matches!(result, Err(ControlError::InvalidInput(_))));
     }
     db.close().await?;
     fixture.close().await?;

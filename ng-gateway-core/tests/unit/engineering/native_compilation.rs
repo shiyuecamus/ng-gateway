@@ -3,10 +3,7 @@
 use super::EngineeringService;
 use crate::{
     auth::tests::Fixture,
-    engineering::{
-        service::{Job as ServiceJob, Work},
-        tests::Validator,
-    },
+    engineering::service::{Job as ServiceJob, Work},
     request_input_fixture,
 };
 use fallible_collections::FallibleBox;
@@ -162,7 +159,6 @@ async fn native_c_compilation_keeps_original_worker_and_result_reservation(
     let auth = Fixture::new().await?;
     let directory = tempfile::tempdir()?;
     let settings = EngineeringSettings {
-        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         max_jobs: 1,
         ..EngineeringSettings::default()
@@ -271,7 +267,6 @@ async fn native_compilation_retains_host_count_and_bytes_after_lost_observer_and
     let auth = Fixture::new().await?;
     let directory = tempfile::tempdir()?;
     let settings = EngineeringSettings {
-        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         max_jobs: 1,
         ..EngineeringSettings::default()
@@ -353,7 +348,6 @@ async fn native_compilation_absolute_deadline_does_not_release_running_cpu_admis
     let auth = Fixture::new().await?;
     let directory = tempfile::tempdir()?;
     let settings = EngineeringSettings {
-        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         max_jobs: 1,
         ..EngineeringSettings::default()
@@ -418,7 +412,6 @@ async fn native_compilation_foreign_thread_enters_the_host_owner_and_cancellatio
     let auth = Fixture::new().await?;
     let directory = tempfile::tempdir()?;
     let settings = EngineeringSettings {
-        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         ..EngineeringSettings::default()
     };
@@ -471,7 +464,6 @@ async fn native_compilation_reserves_before_cpu_and_keeps_result_bytes_through_l
     let auth = Fixture::new().await?;
     let directory = tempfile::tempdir()?;
     let settings = EngineeringSettings {
-        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         ..EngineeringSettings::default()
     };
@@ -579,7 +571,6 @@ async fn native_compilation_reclaims_cached_models_without_releasing_live_graph_
     let principal = auth.ready().await?;
     let directory = tempfile::tempdir()?;
     let settings = EngineeringSettings {
-        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         max_model_bytes: 32 * 1024 * 1024,
         model_pool_bytes: 32 * 1024 * 1024,
@@ -714,7 +705,6 @@ async fn typed_http_receipt_survives_lost_observer_and_cancelled_stop_until_actu
         EngineeringSettings {
             asset_dir: directory.path().join("assets"),
             max_jobs: 1,
-            validator_path: Validator::from_environment()?.path,
             ..EngineeringSettings::default()
         },
         auth.asset_reader(),
@@ -780,7 +770,6 @@ fn native_input_and_model_survive_engineering_supervisor_teardown() -> Result<()
         EngineeringSettings {
             asset_dir: directory.path().join("assets"),
             max_jobs: 1,
-            validator_path: Validator::from_environment()?.path,
             ..EngineeringSettings::default()
         },
         auth.asset_reader(),
@@ -860,7 +849,6 @@ async fn native_publication_guard_and_authority_survive_waiter_abort() -> Result
         EngineeringSettings {
             asset_dir: directory.path().join("assets"),
             max_jobs: 1,
-            validator_path: Validator::from_environment()?.path,
             ..EngineeringSettings::default()
         },
         auth.asset_reader(),
@@ -910,7 +898,6 @@ async fn native_error_returns_authority_for_cleanup_and_panic_retires_it(
         EngineeringSettings {
             asset_dir: directory.path().join("assets"),
             max_jobs: 1,
-            validator_path: Validator::from_environment()?.path,
             ..EngineeringSettings::default()
         },
         auth.asset_reader(),
@@ -996,7 +983,6 @@ async fn native_asset_insert_failure_removes_orphan_and_recovers_original_admiss
         EngineeringSettings {
             asset_dir: assets.clone(),
             max_jobs: 1,
-            validator_path: Validator::from_environment()?.path,
             ..EngineeringSettings::default()
         },
         auth.asset_reader(),

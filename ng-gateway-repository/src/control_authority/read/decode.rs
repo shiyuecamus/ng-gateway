@@ -42,7 +42,10 @@ impl<'a> Receiving<'a> {
             authority_id: self.text(row, "authority_id")?.parse()?,
             label: self.string(self.text(row, "label")?)?,
             state: self.state(row)?,
-            revision: self.positive(row.try_get("", "revision")?)?,
+            revision: self
+                .positive(row.try_get("", "revision")?)?
+                .try_into()
+                .map_err(|_| self.invalid_route("invalid route revision"))?,
             created_at: self.date(row, "created_at")?,
             updated_at: self.date(row, "updated_at")?,
         })
@@ -55,12 +58,25 @@ impl<'a> Receiving<'a> {
     ) -> Result<ControlRouteBinding, ControlError> {
         Ok(ControlRouteBinding {
             authority_id: self.text(row, "authority_id")?.parse()?,
-            device_id: row.try_get("", "device_id")?,
-            channel_id: row.try_get("", "channel_id")?,
-            revision: self.positive(row.try_get("", "revision")?)?,
+            device_id: row
+                .try_get::<i32>("", "device_id")?
+                .try_into()
+                .map_err(|_| self.invalid_route("invalid route device_id"))?,
+            channel_id: row
+                .try_get::<i32>("", "channel_id")?
+                .try_into()
+                .map_err(|_| self.invalid_route("invalid route channel_id"))?,
+            revision: self
+                .positive(row.try_get("", "revision")?)?
+                .try_into()
+                .map_err(|_| self.invalid_route("invalid route revision"))?,
             authority_revision: row
                 .try_get::<Option<i64>>("", "authority_revision")?
-                .map(|value| self.positive(value))
+                .map(|value| {
+                    self.positive(value)?
+                        .try_into()
+                        .map_err(|_| self.invalid_route("invalid authority revision"))
+                })
                 .transpose()?,
             state: self.state(row)?,
             route_snapshot: json_copy::parse_into(
@@ -68,7 +84,10 @@ impl<'a> Receiving<'a> {
                 self.text(row, "route_snapshot")?,
                 self.output,
             )?,
-            configuration_fingerprint: self.string(self.text(row, "configuration_fingerprint")?)?,
+            configuration_fingerprint: self
+                .text(row, "configuration_fingerprint")?
+                .parse()
+                .map_err(|_| self.invalid_route("invalid route configuration fingerprint"))?,
             verified_by: self.optional_string(self.optional_text(row, "verified_by")?)?,
             verified_at: self.optional_date(row, "verified_at")?,
             verification_evidence: self
@@ -88,7 +107,11 @@ impl<'a> Receiving<'a> {
         Ok(ControlAuthorityEvent {
             id: self.positive(row.try_get("", "id")?)?,
             authority_id: self.text(row, "authority_id")?.parse()?,
-            device_id: row.try_get("", "device_id")?,
+            device_id: row
+                .try_get::<Option<i32>>("", "device_id")?
+                .map(TryInto::try_into)
+                .transpose()
+                .map_err(|_| self.invalid_route("invalid route device_id"))?,
             kind: self.string(self.text(row, "kind")?)?,
             principal: self.string(self.text(row, "principal")?)?,
             reason: self.string(self.text(row, "reason")?)?,
@@ -166,6 +189,13 @@ impl<'a> Receiving<'a> {
     }
 
     /// Admit the same required-NULL DbErr::Type message before constructing its String.
+    fn invalid_route(&self, message: &str) -> ControlError {
+        self.receiving
+            .format(format_args!("{message}"))
+            .map(ControlError::InvalidInput)
+            .unwrap_or(ControlError::ReceivingCapacity)
+    }
+
     fn null(&self, column: &'static str) -> ControlError {
         match self.receiving.format(format_args!(
             "A null value was encountered while decoding {column:?}"

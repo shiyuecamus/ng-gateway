@@ -1347,7 +1347,60 @@
       ],
       "current_changes": [],
       "source_sha256": "07ed1f8e6dbc2f2d13efe96c62b9febaf28187be26c84966c81a4a6e057d4b0d",
-      "manifest_sha256": "53243354c3f21cf5e5a67fef0d8a45803f150f6f8f62419459dad6a4ad9fd15e"
+      "manifest_sha256": "53243354c3f21cf5e5a67fef0d8a45803f150f6f8f62419459dad6a4ad9fd15e",
+      "reviewed_update": {
+        "manifest_blob": "ad99d0ca4e1197e4447737418eeaa5654002977e",
+        "manifest_sha256": "53243354c3f21cf5e5a67fef0d8a45803f150f6f8f62419459dad6a4ad9fd15e",
+        "source_sha256": "0ffce8497f56fce32c9d417ccd09dadcb8bfeba1f5efc537141c8a7f35b7d79d",
+        "replacements": {
+          "src/connection.rs": {
+            "baseline_blob": "a671ca9e133c560f8a77da56c744e92fbf9b0935",
+            "previous_sha256": "c5e9d2900a32975a9aa587eb34a60dba69e27e4469397933f63acb237f3d831c",
+            "sha256": "32b0d80a953ca468fceccb6409e3b2402343bdc40170dfd5664952bf44f481f1"
+          },
+          "src/consumer/association.rs": {
+            "baseline_blob": "c31b5a1eec0a2775b3eb032a4ad02c42ec2411c6",
+            "previous_sha256": "ed66ed3f81c321ff4e05042ea718f88d43cc29e2de8d7bcbf57b1e407dd67498",
+            "sha256": "662e0c7e5ad41aa30af6824609558b39f666180a55574c3fade0d3e09eb2ff60"
+          },
+          "src/consumer/data.rs": {
+            "baseline_blob": "38200c00dfcd46357fe2713208240b3a8848d373",
+            "previous_sha256": "5e46e9bbc7395c8f4eaf649089a3a1f1cfc9f8b81087c2271c5626e92a0b67d0",
+            "sha256": "1393e62e862d7d84b9f07227a051cfb737800ee80c36085ea02a409e33c505da"
+          },
+          "src/consumer/engine.rs": {
+            "baseline_blob": "6df276781a870c7748eb407061c7a4a0985f56a6",
+            "previous_sha256": "a09db61109b05474c19551ac136c4c07f26f43c7043c0a918dc0b436a60c549b",
+            "sha256": "094cb22bf0cd9f9fd8592f4b1c7ff9ffd05da52a63b785641c7060e1f3d8c2a1"
+          },
+          "src/consumer/message.rs": {
+            "baseline_blob": "442af6d0dd0b5e249e270b4a161977c6b5e4e3aa",
+            "previous_sha256": "6a4d828f222cb9fd9b40918cebc83c25ebb75d88197eb493d5cfde8a4879ea53",
+            "sha256": "9ff410da09e523c8e3795a80b520f108af654aa0c624c3d3bbc3d8cfc4f31790"
+          },
+          "src/consumer/mod.rs": {
+            "baseline_blob": "f115c1ae65bbf03b5c1f9ae3b3fbf370d3cab8df",
+            "previous_sha256": "38bc0b34febd74eb91cff682d60becaeda98289e3e6bd09d0f03a55b837b5114",
+            "sha256": "adac8163a26d1d67f715c562d83fde9c18dd18cc81827ac8ef902e7778f0bf51"
+          },
+          "src/consumer/topic.rs": {
+            "baseline_blob": "1fcfe9a9999eb7be566038a7894f738417b2aa76",
+            "previous_sha256": "978acca8644ee109415d96dc31769f541b334b88a7b4df9ec9eb24dc7c5a1031",
+            "sha256": "e76fc82e384bdf22797759f02d289c6bc85dd9d06c19a6cf6545985b889ebf09"
+          },
+          "src/message.rs": {
+            "baseline_blob": "990e7a29205bb089ccb0b28200839fdfed18100e",
+            "previous_sha256": "8f89b569cdb45658cc359726d717009026f55150ed0befaf6704ee8eeb9363b2",
+            "sha256": "23504b4b82f9a07b0e606c1334fa0aa07f53541c6422403581fd6b6218aa133c"
+          },
+          "src/producer.rs": {
+            "baseline_blob": "29e159feeb51c90d45a39ceb72f1c7b09500914a",
+            "previous_sha256": "b8e48afcfb6d2ec7c6903b95b26260f5a2df242e2f9b50d7a12ff24e13b3d0d2",
+            "sha256": "a5e465d549b6b1c53e69ca7d64a24c11aeae37e912ac3652129437117e231ae1"
+          }
+        },
+        "additions": {}
+      }
     },
     {
       "root": "rust-ethernet-ip",

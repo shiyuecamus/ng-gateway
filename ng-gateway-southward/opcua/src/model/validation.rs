@@ -4,6 +4,7 @@
 use super::{
     codec, invalid, scalar,
     schema::{MAX_DEPTH, MAX_FIELDS, MAX_TYPES},
+    MAX_RANK,
 };
 use crate::node_ref::OpcUaNodeRef;
 use ng_gateway_models::{
@@ -52,7 +53,7 @@ struct Walk<'a> {
 impl<'a> Walk<'a> {
     fn field(&mut self, arg: &'a Argument, depth: usize) -> DriverResult<usize> {
         if !text(&arg.name)
-            || !(-3..=16).contains(&arg.value_rank)
+            || !(-3..=MAX_RANK).contains(&arg.value_rank)
             || arg.dimensions.len() != arg.value_rank.max(0) as usize
             || arg.type_id.len() > 4096
         {

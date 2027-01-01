@@ -1,4 +1,5 @@
-use regex::Regex;
+use regex::{Error as RegexError, Regex};
+use workbook::Purpose;
 #[cfg(test)]
 #[path = "../../tests/unit/ui_schema/cell.rs"]
 mod cell_tests;
@@ -17,7 +18,8 @@ use rust_xlsxwriter::{
     Format, FormatPattern, Formula,
 };
 // Dedicated UI condition/operator types; decoupled from legacy metadata
-use crate::{error::DriverError, sdk::SDK_BOOT_CONTRACT};
+use crate::{error::DriverError, sdk::SDK_BOOT_CONTRACT, southward::types::AccessMode};
+use ng_gateway_models::value::data_type::DataType;
 use serde::{de::Error as DeserializeError, Deserialize, Deserializer, Serialize};
 use serde_json::{map::Entry, Map, Number, Value as Json};
 use std::{
@@ -103,17 +105,42 @@ macro_rules! ui_text {
     }};
 }
 
+/// Constraints on the targets a driver can configure. These never confer write authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlRestriction {
+    /// The native profile supports observation only.
+    ReadOnly,
+    /// Writes require driver-specific point bindings instead of generic actions.
+    PointsOnly,
+}
+
+/// Installed form and workbook metadata, shared by built-in and external drivers.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct DriverSchemas {
     pub channel: Vec<Node>,
     pub device: Vec<Node>,
     pub point: Vec<Node>,
     pub action: Vec<Node>,
+    /// An omitted restriction leaves admission to the driver. Empty parameter
+    /// fields are valid for a driver whose actions need no extra configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_restriction: Option<ControlRestriction>,
 }
 
 pub type PluginConfigSchemas = Vec<Node>;
 
 impl DriverSchemas {
+    /// Check the requested entity before issuing or parsing an import template.
+    pub fn check_template(&self, entity: FlattenEntity) -> Result<(), DriverError> {
+        if entity == FlattenEntity::Action && self.control_restriction.is_some() {
+            return Err(DriverError::CapabilityNotSupported {
+                capability_id: entity.to_string(),
+            });
+        }
+        Ok(())
+    }
+
     /// Parse one workbook using its qualified metadata before choosing localized headers or enums.
     /// Rows remain unvalidated until the caller applies this returned template's row rules.
     pub fn parse_template<R, F>(
@@ -128,7 +155,8 @@ impl DriverSchemas {
         R: IoRead + IoSeek,
         F: FnMut() -> Result<(), DriverError>,
     {
-        workbook::preflight(&mut reader, limits, workbook::Purpose::Template, &mut check)?;
+        self.check_template(entity)?;
+        workbook::preflight(&mut reader, limits, Purpose::Template, &mut check)?;
         let mut workbook = Xlsx::new(reader)
             .map_err(|error| DriverError::ExecutionError(format!("xlsx open: {error}")))?;
         let metadata = TemplateMetadata::try_from(&mut workbook)?;
@@ -163,7 +191,7 @@ impl DriverSchemas {
             FlattenEntity::DevicePoints => {
                 // Build combined template: device base + device driver + point base + point driver
                 // 1) Device base columns
-                Self::push_base_columns(FlattenEntity::Device, locale, &mut columns);
+                self.push_base_columns(FlattenEntity::Device, locale, &mut columns);
 
                 // 2) Device driver config columns (with prefix device_driver_config.)
                 Self::flatten_nodes(
@@ -176,7 +204,7 @@ impl DriverSchemas {
                 );
 
                 // 3) Point base columns
-                Self::push_base_columns(FlattenEntity::Point, locale, &mut columns);
+                self.push_base_columns(FlattenEntity::Point, locale, &mut columns);
 
                 // 4) Point driver config columns (with prefix driver_config.)
                 Self::flatten_nodes(
@@ -197,7 +225,7 @@ impl DriverSchemas {
                 };
 
                 // 1) Prepend base columns per entity (localized)
-                Self::push_base_columns(entity, locale, &mut columns);
+                self.push_base_columns(entity, locale, &mut columns);
                 Self::flatten_nodes(
                     nodes,
                     prefix,
@@ -297,7 +325,21 @@ impl DriverSchemas {
                         label: field.label.resolve(locale),
                         data_type: field.data_type.clone(),
                         rules: field.rules.clone(),
-                        when: field.when.clone(),
+                        when: field.when.as_ref().map(|rules| {
+                            rules
+                                .iter()
+                                .cloned()
+                                .map(|mut rule| {
+                                    if !matches!(
+                                        rule.target.as_str(),
+                                        "access_mode" | "data_type" | "param_data_type"
+                                    ) {
+                                        rule.target = format!("{prefix}{}", rule.target);
+                                    }
+                                    rule
+                                })
+                                .collect()
+                        }),
                         union_condition: condition.map(Arc::clone),
                         enum_items_localized,
                     });
@@ -344,7 +386,7 @@ impl DriverSchemas {
 
     /// Push base columns for each entity before driver schema columns.
     /// This ensures template headers place common fields first and support localization.
-    fn push_base_columns(entity: FlattenEntity, locale: &str, out: &mut Vec<FlattenColumn>) {
+    fn push_base_columns(&self, entity: FlattenEntity, locale: &str, out: &mut Vec<FlattenColumn>) {
         match entity {
             FlattenEntity::Device => {
                 // device_name
@@ -436,7 +478,7 @@ impl DriverSchemas {
                     key: "access_mode".to_string(),
                     label: Self::loc(locale, "访问模式", "Access Mode"),
                     data_type: UiDataType::Enum {
-                        items: Self::enum_items_access_mode(locale),
+                        items: self.enum_items_access_mode(),
                     },
                     rules: Some(Rules {
                         required: Some(RuleValue::Value(true)),
@@ -464,7 +506,7 @@ impl DriverSchemas {
                     out.push(FlattenColumn {
                         key: k.to_string(),
                         label: Self::loc(locale, l_zh, l_en),
-                        data_type: UiDataType::Float,
+                        data_type: UiDataType::Any,
                         rules: None,
                         when: None,
                         union_condition: None,
@@ -604,7 +646,7 @@ impl DriverSchemas {
                 out.push(FlattenColumn {
                     key: "param_min_value".to_string(),
                     label: Self::loc(locale, "最小值", "Min Value"),
-                    data_type: UiDataType::Float,
+                    data_type: UiDataType::Any,
                     rules: None,
                     when: None,
                     union_condition: None,
@@ -613,7 +655,7 @@ impl DriverSchemas {
                 out.push(FlattenColumn {
                     key: "param_max_value".to_string(),
                     label: Self::loc(locale, "最大值", "Max Value"),
-                    data_type: UiDataType::Float,
+                    data_type: UiDataType::Any,
                     rules: None,
                     when: None,
                     union_condition: None,
@@ -706,36 +748,25 @@ impl DriverSchemas {
     }
 
     /// Build localized enum items for AccessMode
-    fn enum_items_access_mode(_locale: &str) -> Vec<EnumItem> {
-        vec![
-            EnumItem {
-                key: Json::from(0),
-                label: UiText::Localized {
-                    locales: BTreeMap::from([
-                        ("zh-CN".to_string(), "只读".to_string()),
-                        ("en".to_string(), "Read".to_string()),
-                    ]),
-                },
-            },
-            EnumItem {
-                key: Json::from(1),
-                label: UiText::Localized {
-                    locales: BTreeMap::from([
-                        ("zh-CN".to_string(), "只写".to_string()),
-                        ("en".to_string(), "Write".to_string()),
-                    ]),
-                },
-            },
-            EnumItem {
-                key: Json::from(2),
-                label: UiText::Localized {
-                    locales: BTreeMap::from([
-                        ("zh-CN".to_string(), "读写".to_string()),
-                        ("en".to_string(), "Read/Write".to_string()),
-                    ]),
-                },
-            },
+    fn enum_items_access_mode(&self) -> Vec<EnumItem> {
+        let readonly = self.control_restriction == Some(ControlRestriction::ReadOnly);
+        [
+            (0, "Read", "只读"),
+            (1, "Write", "只写"),
+            (2, "Read/Write", "读写"),
         ]
+        .into_iter()
+        .filter(|(mode, _, _)| !readonly || *mode == 0)
+        .map(|(mode, en, zh)| EnumItem {
+            key: Json::from(mode),
+            label: UiText::Localized {
+                locales: BTreeMap::from([
+                    ("zh-CN".to_string(), zh.to_owned()),
+                    ("en".to_string(), en.to_owned()),
+                ]),
+            },
+        })
+        .collect()
     }
 
     /// Build localized enum items for DataType
@@ -1041,8 +1072,141 @@ pub struct UiProps {
     pub disabled: Option<bool>,
 }
 
+/// Inclusive integer limit derived from another field of the same model.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScaledMaximum {
+    pub field: String,
+    pub multiplier: u8,
+}
+
+/// One legal point representation for an enumerated driver option.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PointVariant {
+    pub key: u8,
+    pub access_mode: AccessMode,
+    pub data_types: Vec<DataType>,
+}
+
+/// Representation and grouping of one enumerated action parameter.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParameterVariant {
+    /// Original native selector value.
+    pub key: u8,
+    /// Wire types accepted by this selector.
+    pub data_types: Vec<DataType>,
+    /// Scope of parameter validation within one action.
+    pub role: ParameterRole,
+}
+
+/// Cross-field obligations attached to the action selector, in local config paths.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ParameterRole {
+    /// Permit the ordinary data transform.
+    Value,
+    /// Reject numeric scale, offset and negation.
+    Literal,
+    /// Require one procedure and unique addresses within each output family.
+    Output { index: String, procedure: String },
+    /// Require a single explicit confirmation at the fixed station address.
+    Confirmation { index: String },
+}
+
+/// A procedure belongs to one command, including nonadjacent parameter rows.
+pub struct OutputSelection<M> {
+    procedure: Option<M>,
+    addresses: BTreeSet<(u8, u16)>,
+    confirmation: bool,
+}
+impl<M> Default for OutputSelection<M> {
+    fn default() -> Self {
+        Self {
+            procedure: None,
+            addresses: BTreeSet::new(),
+            confirmation: false,
+        }
+    }
+}
+impl<M: Eq> OutputSelection<M> {
+    /// Reject a second procedure or the same output family and index twice.
+    pub fn output(&mut self, family: u8, index: u16, procedure: M) -> bool {
+        if self.confirmation
+            || self
+                .procedure
+                .as_ref()
+                .is_some_and(|prior| *prior != procedure)
+            || !self.addresses.insert((family, index))
+        {
+            return false;
+        }
+        self.procedure = Some(procedure);
+        true
+    }
+    /// Never infer confirmation from a default or combine it with another command.
+    pub fn confirmation(&mut self, index: u16, required: bool, has_default: bool) -> bool {
+        if self.confirmation || self.procedure.is_some() || index != 0 || !required || has_default {
+            return false;
+        }
+        self.confirmation = true;
+        true
+    }
+}
+
+/// Literal protocol units cannot be trimmed or silently normalized.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct UnitLimit {
+    pub bytes: u16,
+}
+
+impl UnitLimit {
+    /// Match the original UTF-8 octets, including surrounding whitespace.
+    pub fn accepts(self, unit: &str) -> bool {
+        !unit.is_empty()
+            && unit.len() <= usize::from(self.bytes)
+            && unit.trim() == unit
+            && !unit.chars().any(char::is_control)
+    }
+}
+
+/// The values supported by a specific channel service profile.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelValues {
+    /// Valid enum keys, without the translated labels.
+    Choices(Vec<Json>),
+    /// Inclusive integer intervals, including disjoint selectors.
+    Intervals(Vec<[u32; 2]>),
+}
+
+/// A channel field can be constrained by another channel field. The driver
+/// supplies every supported selector explicitly, including the default.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelProfile {
+    pub field: String,
+    pub cases: Vec<(Json, ChannelValues)>,
+    pub message: UiText,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Rules {
+    /// Channel-only constraints. Channel configuration has no spreadsheet row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_profile: Option<ChannelProfile>,
+    /// Reject noncanonical source text instead of silently changing a business key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_text: Option<UiText>,
+    /// The sibling field and the bound use the same exact integer scale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scaled_maximum: Option<ScaledMaximum>,
+    /// Literal, nonempty native unit with an exact UTF-8 byte bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_limit: Option<UnitLimit>,
+    /// Supported base data types and access modes per enum option.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point_variants: Option<Vec<PointVariant>>,
+    /// Supported input representations and grouping per operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameter_variants: Option<Vec<ParameterVariant>>,
     /// Whether the field is required. Prefer set here over Field.required
     pub required: Option<RuleValue<bool>>,
     /// Numeric bounds for Integer/Float
@@ -1319,6 +1483,24 @@ impl FlattenColumn {
         ) {
             return Err(DriverError::ValidationError(format!("invalid Excel cell at row {row}, field '{}': date/duration is not a numeric or Boolean scalar",self.key)));
         }
+        // Preserve the original cell kind for logical range binding. Excel
+        // numeric cells cannot establish the exact text of a wide integer.
+        if matches!(
+            self.key.as_str(),
+            "min_value" | "max_value" | "param_min_value" | "param_max_value"
+        ) {
+            return match cell {
+                CData::Empty => Ok(None),
+                CData::String(text) if text.is_empty() => Ok(None),
+                CData::String(text) => Ok(Some(Json::String(text.clone()))),
+                CData::Int(n) => Ok(Some(Json::from(*n))),
+                CData::Float(n) if n.is_finite() => Ok(Some(Json::from(*n))),
+                _ => Err(DriverError::ValidationError(format!(
+                    "row {row}: invalid numeric bound for {}",
+                    self.key
+                ))),
+            };
+        }
         Ok(DriverEntityTemplate::map_cell_to_json(cell, self, locale))
     }
     fn evaluate_when(op: &Operator, lhs: Option<&Json>, rhs: &Json) -> bool {
@@ -1523,11 +1705,37 @@ impl FlattenColumn {
     ///
     /// Behavior per requirements:
     /// - Locale uses '.' as decimal separator strictly
-    /// - Strings are trimmed; empty string => None if not required, error if required
+    /// - Ordinary strings are trimmed. Literal fields validate the original cell.
     /// - Enum matching is case-insensitive on both labels and string keys
     /// - Arrays are not supported
-    /// - `when` effects are ignored except `Require`/`Optional`, which override required
+    /// - Structural conditions reject supplied inactive data. Required overrides apply only to active fields.
     pub fn validate(&self, ctx: &ValidateRowContext<'_>) -> Result<Option<Json>, FieldError> {
+        let pattern = self.pattern().map_err(|_| FieldError {
+            row: ctx.row_index + 2,
+            field: self.key.clone(),
+            code: ValidationCode::Pattern,
+            message: format!("{} has an invalid validation pattern", self.label),
+        })?;
+        self.validate_cell(ctx, pattern.as_ref())
+    }
+
+    fn pattern(&self) -> Result<Option<Regex>, RegexError> {
+        self.rules
+            .as_ref()
+            .and_then(|r| r.pattern.as_ref())
+            .map(|rule| match rule {
+                RuleValue::Value(text) | RuleValue::WithMessage { value: text, .. } => {
+                    Regex::new(text)
+                }
+            })
+            .transpose()
+    }
+
+    fn validate_cell(
+        &self,
+        ctx: &ValidateRowContext<'_>,
+        pattern: Option<&Regex>,
+    ) -> Result<Option<Json>, FieldError> {
         // Required after applying `when` overrides
         let required = self.resolve_required(ctx);
 
@@ -1536,7 +1744,34 @@ impl FlattenColumn {
             return Ok(None);
         }
 
-        // Read and trim raw value (Option)
+        let enabled = self.when.iter().flatten().all(|condition| {
+            let applies = || {
+                Self::evaluate_when(
+                    &condition.operator,
+                    DriverEntityTemplate::get_value_by_path(ctx.values, &condition.target),
+                    &condition.value,
+                )
+            };
+            match condition.effect {
+                WhenEffect::If => applies(),
+                WhenEffect::IfNot => !applies(),
+                _ => true,
+            }
+        });
+        if !enabled {
+            if self
+                .read_and_trim_value(ctx, false)?
+                .is_some_and(|value| !value.is_null())
+            {
+                return Err(FieldError {
+                    row: ctx.row_index + 2,
+                    field: self.key.clone(),
+                    code: ValidationCode::TypeMismatch,
+                    message: format!("{} is inactive for the selected configuration", self.label),
+                });
+            }
+            return Ok(None);
+        }
         let raw_opt = self.read_and_trim_value(ctx, required)?;
         let raw = match raw_opt {
             Some(v) => v,
@@ -1548,6 +1783,16 @@ impl FlattenColumn {
 
         // Apply rule-based validations
         self.validate_rules_on(&normalized, ctx)?;
+        if let Some(pattern) = pattern {
+            if Self::to_string(&normalized).is_some_and(|value| !pattern.is_match(&value)) {
+                return Err(FieldError {
+                    row: ctx.row_index + 2,
+                    field: self.key.clone(),
+                    code: ValidationCode::Pattern,
+                    message: format!("{} does not match pattern", self.label),
+                });
+            }
+        }
 
         Ok(Some(normalized))
     }
@@ -1590,6 +1835,11 @@ impl FlattenColumn {
         match DriverEntityTemplate::get_value_by_path(ctx.values, &self.key) {
             Some(v) => {
                 if let Json::String(s) = v {
+                    if self.rules.as_ref().is_some_and(|rules| {
+                        rules.unit_limit.is_some() || rules.canonical_text.is_some()
+                    }) {
+                        return Ok(Some(v.clone()));
+                    }
                     let trimmed = s.trim();
                     if trimmed.is_empty() {
                         if required {
@@ -1770,6 +2020,67 @@ impl FlattenColumn {
         ctx: &ValidateRowContext<'_>,
     ) -> Result<(), FieldError> {
         if let Some(rules) = &self.rules {
+            let field_error = |code, reason: &str| FieldError {
+                row: ctx.row_index + 2,
+                field: self.key.clone(),
+                code,
+                message: format!("{} {reason}", self.label),
+            };
+            if rules.canonical_text.is_some()
+                && !normalized
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty() && s.trim() == s)
+            {
+                return Err(field_error(
+                    ValidationCode::Pattern,
+                    "requires nonempty text without surrounding whitespace",
+                ));
+            }
+            if let Some(limit) = rules.unit_limit {
+                if !normalized.as_str().is_some_and(|s| limit.accepts(s)) {
+                    return Err(field_error(
+                        ValidationCode::Length,
+                        "requires a literal native unit within its UTF-8 byte limit",
+                    ));
+                }
+            }
+            if let Some(limit) = &rules.scaled_maximum {
+                let owner = self
+                    .key
+                    .rsplit_once('.')
+                    .and_then(|(parent, _)| {
+                        DriverEntityTemplate::get_value_by_path(ctx.values, parent)
+                    })
+                    .and_then(Json::as_object)
+                    .unwrap_or(ctx.values);
+                let maximum = owner
+                    .get(&limit.field)
+                    .and_then(Json::as_u64)
+                    .and_then(|width| width.checked_mul(u64::from(limit.multiplier)));
+                if !maximum
+                    .zip(normalized.as_u64())
+                    .is_some_and(|(max, value)| value <= max)
+                {
+                    return Err(field_error(
+                        ValidationCode::Range,
+                        "exceeds the declared field width",
+                    ));
+                }
+            }
+            if let Some(variants) = &rules.point_variants {
+                let access = ctx.values.get("access_mode").and_then(Json::as_i64);
+                let kind = ctx.values.get("data_type").and_then(Json::as_i64);
+                if !variants.iter().any(|variant| {
+                    normalized.as_u64() == Some(u64::from(variant.key))
+                        && access == Some(variant.access_mode as i64)
+                        && variant.data_types.iter().any(|ty| kind == Some(*ty as i64))
+                }) {
+                    return Err(field_error(
+                        ValidationCode::TypeMismatch,
+                        "does not support the selected access mode and data type",
+                    ));
+                }
+            }
             if matches!(self.data_type, UiDataType::Integer | UiDataType::Float) {
                 if let Some(v) = FlattenColumn::to_f64(normalized) {
                     if let Some(rule) = &rules.min {
@@ -1830,25 +2141,6 @@ impl FlattenColumn {
                                 field: self.key.clone(),
                                 code: ValidationCode::Length,
                                 message: format!("{} length > {}", self.label, maxl),
-                            });
-                        }
-                    }
-                }
-            }
-
-            if let Some(rule) = &rules.pattern {
-                if let Some(s) = FlattenColumn::to_string(normalized) {
-                    let pat = match rule {
-                        RuleValue::Value(p) => p,
-                        RuleValue::WithMessage { value, .. } => value,
-                    };
-                    if let Ok(re) = Regex::new(pat) {
-                        if !re.is_match(&s) {
-                            return Err(FieldError {
-                                row: ctx.row_index + 2,
-                                field: self.key.clone(),
-                                code: ValidationCode::Pattern,
-                                message: format!("{} does not match pattern", self.label),
                             });
                         }
                     }
@@ -1917,23 +2209,6 @@ impl FlattenColumn {
                             });
                         }
                     }
-
-                    if let Some(rule) = &rules.pattern {
-                        let pat = match rule {
-                            RuleValue::Value(p) => p,
-                            RuleValue::WithMessage { value, .. } => value,
-                        };
-                        if let Ok(re) = Regex::new(pat) {
-                            if !re.is_match(&s) {
-                                return Err(FieldError {
-                                    row: ctx.row_index + 2,
-                                    field: self.key.clone(),
-                                    code: ValidationCode::Pattern,
-                                    message: format!("{} does not match pattern", self.label),
-                                });
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -1987,6 +2262,21 @@ impl DriverEntityTemplate {
     {
         limits.validate()?;
         self.check_validation_work(rows.len(), limits)?;
+        // Compile per admitted column, never per cell. Do not accept a malformed
+        // driver expression by silently omitting its validation.
+        let patterns = self
+            .columns
+            .iter()
+            .map(|column| {
+                check()?;
+                column.pattern().map_err(|_| {
+                    DriverError::ConfigurationError(format!(
+                        "invalid validation pattern for {}",
+                        column.key
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>, DriverError>>()?;
         let selector_columns = self.selector_columns()?;
         let selector_indices = selector_columns.iter().copied().collect::<BTreeSet<_>>();
         let total = rows.len();
@@ -2023,7 +2313,7 @@ impl DriverEntityTemplate {
                     locale,
                     values: &normalized_row,
                 };
-                let value = column.validate(&context);
+                let value = column.validate_cell(&context, patterns[*index].as_ref());
                 match value {
                     Ok(Some(value))
                         if discriminator
@@ -2091,7 +2381,7 @@ impl DriverEntityTemplate {
                     continue;
                 }
                 let present = Self::get_value_by_path(&normalized_row, &column.key);
-                match column.validate(&context) {
+                match column.validate_cell(&context, patterns[index].as_ref()) {
                     Ok(Some(value)) => {
                         if present != Some(&value) {
                             Self::insert_nested(&mut normalized_row, &column.key, value);
@@ -2113,6 +2403,7 @@ impl DriverEntityTemplate {
                 });
             }
         }
+        self.validate_parameters(&mut valids, &mut diagnostics, limits, &mut check)?;
         check()?;
         Ok(RowValidation {
             summary: ValidationSummary {
@@ -2125,6 +2416,90 @@ impl DriverEntityTemplate {
             errors: diagnostics.values,
             error_count: diagnostics.count,
         })
+    }
+
+    /// Resolve the same action grouping used by the review boundary. Keys and modes
+    /// borrow normalized rows; no additional owned configuration graph is constructed.
+    fn validate_parameters<F>(
+        &self,
+        rows: &mut Vec<ValidatedRow>,
+        diagnostics: &mut FieldDiagnostics,
+        limits: &TemplateReadLimits,
+        check: &mut F,
+    ) -> Result<(), DriverError>
+    where
+        F: FnMut() -> Result<(), DriverError>,
+    {
+        let Some((selector, variants)) = self
+            .columns
+            .iter()
+            .find_map(|c| Some((&c.key, c.rules.as_ref()?.parameter_variants.as_ref()?)))
+        else {
+            return Ok(());
+        };
+        let mut groups: BTreeMap<(&str, &str), OutputSelection<&str>> = BTreeMap::new();
+        let mut invalid = Vec::new();
+        for (position, row) in rows.iter().enumerate() {
+            check()?;
+            let values = &row.values;
+            let accepted = (|| {
+                let key = Self::get_value_by_path(values, selector)?.as_u64()?;
+                let variant = variants.iter().find(|v| u64::from(v.key) == key)?;
+                let ty = values.get("param_data_type")?.as_i64()?;
+                if !variant.data_types.iter().any(|t| *t as i64 == ty) {
+                    return None;
+                }
+                let name = values.get("action_name")?.as_str()?;
+                let command = values.get("command")?.as_str()?;
+                let config = values.get("driver_config")?.as_object()?;
+                let address = |path: &str| u16::try_from(config.get(path)?.as_u64()?).ok();
+                let present = |field: &str| values.get(field).is_some_and(|v| !v.is_null());
+                Some(match &variant.role {
+                    ParameterRole::Value => true,
+                    ParameterRole::Literal => {
+                        !present("param_transform_scale")
+                            && !present("param_transform_offset")
+                            && values.get("param_transform_negate").and_then(Json::as_bool)
+                                != Some(true)
+                    }
+                    ParameterRole::Output { index, procedure } => {
+                        groups.entry((name, command)).or_default().output(
+                            variant.key,
+                            address(index)?,
+                            config.get(procedure)?.as_str()?,
+                        )
+                    }
+                    ParameterRole::Confirmation { index } => {
+                        groups.entry((name, command)).or_default().confirmation(
+                            address(index)?,
+                            values.get("param_required")?.as_bool()?,
+                            present("param_default_value"),
+                        )
+                    }
+                })
+            })();
+            if accepted != Some(true) {
+                diagnostics.push(FieldError{row:row.row_index, field:selector.clone(),code:ValidationCode::TypeMismatch,
+                    message:"invalid parameter type, transform, confirmation or output address/procedure".into()},limits)?;
+                invalid
+                    .try_reserve(1)
+                    .map_err(|_| DriverError::ResourceExhausted {
+                        resource: "action validation rows".into(),
+                    })?;
+                invalid.push(position);
+            }
+        }
+        drop(groups);
+        if !invalid.is_empty() {
+            let mut rejected = invalid.into_iter().peekable();
+            let mut index = 0;
+            rows.retain(|_| {
+                let keep = rejected.next_if_eq(&index).is_none();
+                index += 1;
+                keep
+            });
+        }
+        Ok(())
     }
 
     fn check_validation_work(
@@ -2611,38 +2986,49 @@ impl DriverEntityTemplate {
                             })
                             .unwrap_or((None, None));
 
-                        let to_i32 = |v: f64| -> i32 {
-                            if v.is_finite() {
-                                let rounded = v.round();
-                                if rounded > i32::MAX as f64 {
-                                    i32::MAX
-                                } else if rounded < i32::MIN as f64 {
-                                    i32::MIN
-                                } else {
-                                    rounded as i32
-                                }
-                            } else if v.is_sign_positive() {
-                                i32::MAX
+                        // Excel whole-number formulas preserve unsigned 32-bit timing
+                        // limits and relative width references without narrowing to i32.
+                        let lower = min_opt.map(|v| Formula::new(v.ceil().to_string()));
+                        let mut upper = max_opt.map(|v| Formula::new(v.floor().to_string()));
+                        if let Some(scale) =
+                            col.rules.as_ref().and_then(|r| r.scaled_maximum.as_ref())
+                        {
+                            let prefix = col.key.rsplit_once('.').map_or("", |(base, _)| base);
+                            let key = if prefix.is_empty() {
+                                scale.field.clone()
                             } else {
-                                i32::MIN
-                            }
+                                format!("{prefix}.{}", scale.field)
+                            };
+                            let source = self
+                                .columns
+                                .iter()
+                                .position(|field| field.key == key)
+                                .ok_or_else(|| {
+                                    DriverError::ConfigurationError(format!(
+                                        "missing dependent column {key}"
+                                    ))
+                                })?;
+                            let derived = format!(
+                                "${}2*{}",
+                                Self::excel_col_letter(source),
+                                scale.multiplier
+                            );
+                            upper = Some(Formula::new(match max_opt {
+                                Some(limit) => format!("MIN({},{derived})", limit.floor()),
+                                None => derived,
+                            }));
+                        }
+                        let rule = match (lower, upper) {
+                            (Some(min), Some(max)) => DataValidationRule::Between(min, max),
+                            (Some(min), None) => DataValidationRule::GreaterThanOrEqualTo(min),
+                            (None, Some(max)) => DataValidationRule::LessThanOrEqualTo(max),
+                            _ => DataValidationRule::Between(
+                                Formula::new(i32::MIN.to_string()),
+                                Formula::new(i32::MAX.to_string()),
+                            ),
                         };
-
-                        let rule = match (min_opt, max_opt) {
-                            (Some(minf), Some(maxf)) => {
-                                DataValidationRule::Between(to_i32(minf), to_i32(maxf))
-                            }
-                            (Some(minf), None) => {
-                                DataValidationRule::GreaterThanOrEqualTo(to_i32(minf))
-                            }
-                            (None, Some(maxf)) => {
-                                DataValidationRule::LessThanOrEqualTo(to_i32(maxf))
-                            }
-                            _ => DataValidationRule::Between(i32::MIN, i32::MAX),
-                        };
-
                         let dv = DataValidation::new()
-                            .allow_whole_number(rule)
+                            .allow_whole_number_formula(rule)
                             .set_error_title("Invalid integer".to_string())
                             .map_err(|e| {
                                 DriverError::ExecutionError(format!("xlsx validation: {e}"))

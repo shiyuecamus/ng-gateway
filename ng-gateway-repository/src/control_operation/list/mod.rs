@@ -12,7 +12,7 @@ use futures_util::StreamExt;
 use ng_gateway_domain::ports::control_history::{
     ControlHistoryPage, ControlHistoryPosition, ControlHistoryRow, ControlOperationSearch,
 };
-use ng_gateway_models::control::state::ControlOperationState;
+use ng_gateway_models::{control::state::ControlOperationState, identity::OperationId};
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::{BackingOwner, Buffer, Shared},
@@ -27,8 +27,8 @@ use std::{
     alloc::Layout,
     fmt::{self, Arguments as FmtArguments, Result as FmtResult, Write},
     mem::size_of,
+    str::FromStr,
 };
-use uuid::Uuid;
 
 const SELECT: &str = "SELECT d.record_sequence,o.operation_id,o.principal,o.scope,o.channel_id,o.device_id,o.authority_id,o.state,o.created_at,o.updated_at";
 const SNAPSHOT: &str =
@@ -555,7 +555,7 @@ impl<'a> PageReceiving<'a> {
         let sequence = self.positive_sequence(row.try_get("", "record_sequence")?)?;
         Ok(ControlHistoryRow {
             record_sequence: sequence,
-            operation_id: Uuid::parse_str(self.text(row, "operation_id")?)
+            operation_id: OperationId::from_str(self.text(row, "operation_id")?)
                 .map_err(|_| self.invalid("invalid stored operation UUID"))?,
             principal: self.string(self.text(row, "principal")?)?,
             scope: self.string(self.text(row, "scope")?)?,

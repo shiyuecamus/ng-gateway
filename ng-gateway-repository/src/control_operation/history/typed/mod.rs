@@ -45,7 +45,12 @@ impl<'a> HistoryJson<'a> {
             .reserve(peak)
             .ok_or(ControlError::ReceivingCapacity)?;
         let mut data = original
-            .reserve(self.text.len())
+            .reserve(
+                self.text
+                    .len()
+                    .checked_add(3 * size_of::<usize>())
+                    .ok_or(ControlError::ReceivingCapacity)?,
+            )
             .ok_or(ControlError::ReceivingCapacity)?;
         let value = match serde_json::from_str::<ControlCancellation>(self.text) {
             Ok(value) => value,
@@ -58,7 +63,7 @@ impl<'a> HistoryJson<'a> {
         let retained = value
             .principal
             .capacity()
-            .checked_add(value.idempotency_key.capacity())
+            .checked_add(value.idempotency_key.backing())
             .and_then(|n| n.checked_add(value.reason.capacity()));
         let Some(retained) = retained else {
             drop(value);

@@ -152,6 +152,7 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for ObservedAllocator<A> {
 }
 
 /// Measure allocations in the actual host thread's synchronous execution scope.
+#[must_use = "dropping the scope discards its allocation interval"]
 pub struct HostAllocationScope {
     started: Instant,
     starting: AllocationCounts,
@@ -159,6 +160,7 @@ pub struct HostAllocationScope {
 }
 
 /// Read both original host timestamps and the allocator requests between them.
+#[must_use = "record or reject the completed allocation interval"]
 pub struct HostAllocationReading {
     /// Beginning of the synchronous measured work.
     pub started: Instant,

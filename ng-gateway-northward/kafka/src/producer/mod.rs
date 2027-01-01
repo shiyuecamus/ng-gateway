@@ -80,7 +80,27 @@ impl ProducerOwner {
                     let _span = span.enter();
                     let result = match NativeProducer::new(&config) {
                         Ok(producer) => {
-                            if ready.send(Ok(())).is_ok() {
+                            // Native construction proves no broker connection. Require
+                            // metadata from this exact client before publishing its handle.
+                            let available = producer
+                                .client
+                                .client()
+                                .fetch_metadata(None, Duration::from_secs(10))
+                                .map_err(|error| {
+                                    NorthwardError::from(NativeFailure::new(
+                                        "producer metadata",
+                                        error,
+                                    ))
+                                })
+                                .and_then(|metadata| {
+                                    if metadata.brokers().is_empty() {
+                                        Err(NorthwardError::NotConnected)
+                                    } else {
+                                        Ok(())
+                                    }
+                                });
+                            let usable = available.is_ok();
+                            if ready.send(available).is_ok() && usable {
                                 producer.run(
                                     rx,
                                     &runtime,
@@ -279,7 +299,7 @@ impl NativeProducer {
             queued,
             native,
             completion,
-            ..
+            deadline,
         } = request;
         let mut headers = OwnedHeaders::new_with_capacity(message.headers.len());
         for (name, value) in &message.headers {
@@ -294,6 +314,10 @@ impl NativeProducer {
             .headers(headers);
         if let Some(timestamp) = message.ts_ms {
             record = record.timestamp(timestamp);
+        }
+        if Instant::now() >= deadline {
+            completion.complete(Err(DeliveryError::TimedOut));
+            return Ok(());
         }
         // On refusal rdkafka returns the same record, including its headers.
         let result = self.client.send(record).map_err(|(error, _)| error);
@@ -314,6 +338,9 @@ impl NativeProducer {
                 drop(native);
                 let failure = match error {
                     KafkaError::MessageProduction(RDKafkaErrorCode::QueueFull) => queue_refused(),
+                    KafkaError::MessageProduction(RDKafkaErrorCode::MessageSizeTooLarge) => {
+                        DeliveryError::UnsentPayloadTooLarge
+                    }
                     _ => NativeFailure::new("enqueue", error.clone()).into(),
                 };
                 completion.complete(Err(failure));
@@ -364,6 +391,14 @@ impl NativeProducer {
             }
             let outcome = match report.error {
                 None => Ok(DeliveryConfirmation::BrokerAcknowledged),
+                // This one was already handed to librdkafka. The error is a
+                // terminal payload verdict, never proof for automatic splitting.
+                Some(error)
+                    if error.rdkafka_error_code()
+                        == Some(RDKafkaErrorCode::MessageSizeTooLarge) =>
+                {
+                    Err(DeliveryError::PayloadRejected(error.to_string()))
+                }
                 Some(error) => {
                     let native = NativeFailure::new("delivery", error.clone());
                     if failure.is_none() && !native.is_terminal() {
@@ -372,14 +407,16 @@ impl NativeProducer {
                         }
                     }
                     match (failure.as_ref(), error.rdkafka_error_code()) {
-                        (Some(failure), _) => Err(failure.clone().into()),
+                        // A producer-wide refusal can stop the client but does
+                        // not disprove an earlier broker-side effect.
                         (
                             _,
-                            Some(RDKafkaErrorCode::PurgeQueue | RDKafkaErrorCode::PurgeInflight),
-                        ) => Err(DeliveryError::Disconnected),
-                        (_, Some(RDKafkaErrorCode::MessageTimedOut)) => {
-                            Err(DeliveryError::TimedOut)
-                        }
+                            Some(
+                                RDKafkaErrorCode::PurgeInflight | RDKafkaErrorCode::MessageTimedOut,
+                            ),
+                        ) => Err(DeliveryError::OutcomeUnknown),
+                        (Some(failure), _) => Err(failure.clone().into()),
+                        (_, Some(RDKafkaErrorCode::PurgeQueue)) => Err(DeliveryError::Disconnected),
                         _ => Err(native.into()),
                     }
                 }
@@ -478,7 +515,12 @@ impl NativeProducer {
                 continue;
             }
             if let Err(error) = self.enqueue(request) {
-                if error != KafkaError::MessageProduction(RDKafkaErrorCode::QueueFull) {
+                if !matches!(
+                    error,
+                    KafkaError::MessageProduction(
+                        RDKafkaErrorCode::QueueFull | RDKafkaErrorCode::MessageSizeTooLarge
+                    )
+                ) {
                     let failure = NativeFailure::new("enqueue", error);
                     if failure.is_terminal() {
                         return Err(failure.into());

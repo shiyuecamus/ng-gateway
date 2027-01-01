@@ -1,7 +1,10 @@
 use ng_driver_cjt188::types::{
     Cjt188Channel, Cjt188ChannelConfig, Cjt188Connection, Cjt188Device, Cjt188Point, Cjt188Profile,
 };
-use ng_gateway_models::value::data_type::DataType;
+use ng_gateway_models::{
+    generation::{ConfigEpoch, SessionEpoch},
+    value::data_type::DataType,
+};
 use ng_gateway_sdk::{
     admission::ByteBudget,
     ingress::{
@@ -41,8 +44,8 @@ impl SampleIngress for TestIngress {
 
     fn generation(&self) -> Result<IngressGeneration, IngressError> {
         Ok(IngressGeneration {
-            config_epoch: 1,
-            session_epoch: 1,
+            config_epoch: ConfigEpoch::initial(),
+            session_epoch: SessionEpoch::initial(),
         })
     }
     fn accept(
@@ -145,7 +148,7 @@ pub fn build_profile_topology(
         device_type: "cjt188-simulator".to_string(),
         status: Status::Enabled,
         meter_type: MeterType::COLD_WATER,
-        address: device_address.to_string(),
+        address: device_address.parse().expect("valid meter address"),
     };
 
     let points: Vec<Cjt188Point> = point_dis

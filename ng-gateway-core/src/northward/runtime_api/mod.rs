@@ -75,11 +75,7 @@ impl NorthwardRuntimeApi for CoreNorthwardRuntimeApi {
         point_key: &str,
     ) -> NorthwardResult<Option<PointSnapshot>> {
         let index = self.southward.runtime_index();
-        let Some(point_id) = index.lookup_point_path_id(channel_name, device_name, point_key)
-        else {
-            return Ok(None);
-        };
-        let Some(entry) = index.point_entries_by_id.get(&point_id) else {
+        let Some(entry) = index.point_by_path(channel_name, device_name, point_key) else {
             return Ok(None);
         };
         Ok(self

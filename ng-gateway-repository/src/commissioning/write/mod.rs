@@ -10,13 +10,15 @@ use super::{
     SqliteCommissioning,
 };
 use crate::{
+    commissioning,
     persistence::begin_writer,
     writer::{WriteAdmission, WriteClass, WriteCommand, WriteCommit},
 };
 use async_trait::async_trait;
 use ng_gateway_domain::{
     domain::commissioning::{
-        invalid, limits::CommissioningSettings, Authority, DraftVersion, Edit, NewDraft, Target,
+        history::Reference, iec61850::MappingRef, invalid, limits::CommissioningSettings,
+        Authority, DraftVersion, Edit, NewDraft, Target,
     },
     error::{
         engineering::EngineeringError,
@@ -51,7 +53,7 @@ pub(super) enum Mutation {
 pub(super) enum Change {
     Target(String),
     Map {
-        reference: ng_gateway_domain::domain::commissioning::iec61850::MappingRef,
+        reference: MappingRef,
         request: String,
         target: String,
     },
@@ -97,11 +99,9 @@ impl Mutation {
             ));
         }
         let digest = Sha256::digest(serde_json::to_vec(&draft)?).into();
-        draft.target.restoration = draft.restore.map(|target| {
-            ng_gateway_domain::domain::commissioning::history::Reference {
-                target,
-                source: Uuid::new_v4(),
-            }
+        draft.target.restoration = draft.restore.map(|target| Reference {
+            target,
+            source: Uuid::new_v4(),
         });
         draft.target.validate(draft.channel_id, draft.device_id)?;
         let target = encode_target(&draft.target)?;
@@ -240,7 +240,7 @@ impl WriteCommand for Command {
         let result=async{
             authorize(&tx,self.access).await?;
             let owner=self.access.session.user_id;
-            let now=crate::commissioning::now_ms();
+            let now=commissioning::now_ms();
             let expires=now.checked_add(i64::from(self.limits.draft_ttl_secs)*1000).ok_or(WriterError::TooLarge)?;
             let version=match self.mutation{
                 Mutation::Create{request,digest,protocol,channel,device,empty,target}=>{

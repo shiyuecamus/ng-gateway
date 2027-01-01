@@ -10,7 +10,7 @@ use serde_json::{Deserializer as SerdeJsonDeserializer, Error as JsonError, Valu
 use std::{
     alloc::Layout,
     error::Error as StdError,
-    fmt::{self, Display, Formatter, Result as FmtResult, Write},
+    fmt::{Display, Formatter, Result as FmtResult},
 };
 
 /// Checked footprint arithmetic exceeded the representable admitted capacity.
@@ -123,14 +123,27 @@ pub fn value_bound_from_slice(input: &[u8], parent_depth: usize) -> Result<Value
         fn visit_bool<E: DeserializeError>(self, _: bool) -> Result<ValueBound, E> {
             Ok(ValueBound::default())
         }
-        fn visit_i64<E: DeserializeError>(self, _: i64) -> Result<ValueBound, E> {
-            Ok(ValueBound::default())
+        fn visit_i64<E: DeserializeError>(self, value: i64) -> Result<ValueBound, E> {
+            let retained = value.unsigned_abs().checked_ilog10().unwrap_or(0) as usize
+                + 1
+                + usize::from(value < 0);
+            Ok(ValueBound {
+                retained,
+                peak: retained.max(32),
+            })
         }
-        fn visit_u64<E: DeserializeError>(self, _: u64) -> Result<ValueBound, E> {
-            Ok(ValueBound::default())
+        fn visit_u64<E: DeserializeError>(self, value: u64) -> Result<ValueBound, E> {
+            let retained = value.checked_ilog10().unwrap_or(0) as usize + 1;
+            Ok(ValueBound {
+                retained,
+                peak: retained.max(32),
+            })
         }
         fn visit_f64<E: DeserializeError>(self, _: f64) -> Result<ValueBound, E> {
-            Ok(ValueBound::default())
+            Ok(ValueBound {
+                retained: 32,
+                peak: 32,
+            })
         }
         fn visit_str<E: DeserializeError>(self, text: &str) -> Result<ValueBound, E> {
             Ok(ValueBound {
@@ -308,23 +321,11 @@ pub fn owned_value_bound(value: &Value, maximum_work: usize) -> Result<(usize, u
                             .ok_or(BoundError::Capacity)
                     })
             }
-            Value::Number(number) => {
-                let mut token = NumberBytes(0);
-                write!(token, "{number}").map_err(|_| BoundError::Capacity)?;
-                Ok(token.0)
-            }
+            Value::Number(number) => Ok(number.as_str().len()),
             Value::Null | Value::Bool(_) => Ok(0),
         }
     }
     let mut work = 0;
     let bytes = visit(value, &mut work, 0, maximum_work)?;
     Ok((bytes, work))
-}
-
-struct NumberBytes(usize);
-impl Write for NumberBytes {
-    fn write_str(&mut self, token: &str) -> FmtResult {
-        self.0 = self.0.checked_add(token.len()).ok_or(fmt::Error)?;
-        Ok(())
-    }
 }

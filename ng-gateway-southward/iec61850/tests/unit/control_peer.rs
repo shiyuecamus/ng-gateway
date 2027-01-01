@@ -3,7 +3,7 @@
 //! disabled until the host's durable phase grants and runtime owner are wired.
 
 use super::configuration;
-use crate::association::{budget, Link};
+use crate::association::{budget, Link, Purpose};
 use anyhow::{anyhow, Result as AnyhowResult};
 use bytes::Bytes;
 use mms::{Limits, TypeSpecification};
@@ -345,7 +345,7 @@ async fn reference_peer_four_control_models_accept_our_real_mms_requests() -> An
     let deadline = Instant::now() + Duration::from_secs(5);
     link.establish(
         &config,
-        crate::association::Purpose::Acquisition(CollectionType::Collection),
+        Purpose::Acquisition(CollectionType::Collection),
         deadline,
         &CancellationToken::new(),
     )

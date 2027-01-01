@@ -56,7 +56,7 @@ impl Source {
             kind: ParsedSource::Document,
         })
     }
-    /// Reject byte/encoding contradictions before starting any external validator.
+    /// Reject byte/encoding contradictions before starting the XSD worker.
     pub fn parse_scl(original: Bytes, limits: Limits) -> Result<Self, EngineeringError> {
         if original.is_empty() || original.len() > limits.max_input_bytes {
             return Err(EngineeringError::Capacity("original XML bytes"));

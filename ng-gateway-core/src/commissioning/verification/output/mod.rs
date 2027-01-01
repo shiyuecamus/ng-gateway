@@ -1,20 +1,19 @@
 //! Scope actual output evidence to an exact activation, application revision and native ticket.
 
+use chrono::Utc;
+use fields::Index;
 mod fields;
 
 use super::WindowState;
 use crate::{commissioning::mailbox::Sender, northward::canonical_batch::CanonicalPointEntry};
 use ng_gateway_domain::{
-    domain::{
-        commissioning::verification::{
-            record::{Customer, Output, Receipt},
-            Fact,
-        },
-        configuration::ConfigurationRevision,
+    domain::commissioning::verification::{
+        record::{Customer, Output, Receipt},
+        Fact,
     },
     error::{engineering::EngineeringError, NGResult},
 };
-use ng_gateway_models::generation::ActivationGeneration;
+use ng_gateway_models::{generation::ActivationGeneration, identity::AppRevision};
 use ng_gateway_native::budget::HostBudgetProvider;
 use ng_gateway_runtime::admission::{ByteBudget, ByteLease};
 use ng_gateway_sdk::{
@@ -260,7 +259,7 @@ impl Attempt {
             boundary,
             originals,
             selected,
-            received_ms: chrono::Utc::now().timestamp_millis(),
+            received_ms: Utc::now().timestamp_millis(),
             _credit: self._credit,
         });
     }
@@ -285,7 +284,7 @@ impl Delivery {
     pub(super) fn facts(&self) -> NGResult<(Vec<Fact>, ByteLease)> {
         let budget = self._credit.budget();
         let mut credit = ByteLease::new(budget.clone());
-        let mut fields = fields::Index::new(&self.originals, &mut credit)?;
+        let mut fields = Index::new(&self.originals, &mut credit)?;
         let mut rows = Vec::new();
         if !credit.grow(self.selected.len() * (size_of::<Fact>() + 512)) {
             return Err(EngineeringError::Capacity("output paths").into());
@@ -293,8 +292,8 @@ impl Delivery {
         rows.try_reserve_exact(self.selected.len())
             .map_err(|_| EngineeringError::Capacity("output paths"))?;
         let invalid = || EngineeringError::Integrity("invalid installed delivery identity");
-        let application_revision = ConfigurationRevision::try_from(i64::try_from(self.revision)?)
-            .map_err(|_| invalid())?;
+        let application_revision =
+            AppRevision::try_from(i64::try_from(self.revision)?).map_err(|_| invalid())?;
         let app_instance = self
             .fencing
             .app_instance_id

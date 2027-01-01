@@ -1,7 +1,7 @@
 //! Join the guest observations with the Docker host's independent launch records.
 use super::{
     experiment::Environment,
-    trace::{self, History, Scope},
+    trace::{self, History, Scope, WorkerTrace},
 };
 use crate::{
     build_artifacts::is_sha256,
@@ -48,6 +48,8 @@ struct ObservedTrace {
     interpreter_execs: u64,
     inspected: u64,
     programs: BTreeMap<String, u64>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    iec_worker: Option<WorkerTrace>,
     original_sha256: String,
     links_sha256: String,
     images_sha256: String,
@@ -69,6 +71,7 @@ impl From<ObservedTrace> for Captured {
                 interpreter_execs: row.interpreter_execs,
                 inspected: row.inspected,
                 programs: row.programs,
+                iec_worker: row.iec_worker,
                 original_sha256: row.original_sha256,
                 links_sha256: row.links_sha256,
                 images_sha256: row.images_sha256,
@@ -115,6 +118,7 @@ impl Captured {
         ensure!(
             self.phase == phase
                 && self.environment == environment
+                && (phase == Phase::Execution || self.history.iec_worker.is_none())
                 && self.instance == instance
                 && self.observer_sha256 == verifier
                 && is_sha256(verifier),

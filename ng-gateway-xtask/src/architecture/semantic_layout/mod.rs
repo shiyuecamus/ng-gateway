@@ -1,4 +1,4 @@
-//! Derive the exact compilation mode and macro owners from current Cargo test units.
+//! Bind shared, test-only and measurement-only macros to their actual compiler contexts.
 use super::{semantic_queries::REGISTRY, semantic_receipt::checked_path, workspace::Workspace};
 use crate::verify::{discovery, evidence::read_json, release::capture::ReleaseSet};
 use anyhow::{ensure, Context, Result as AnyhowResult};
@@ -15,12 +15,22 @@ fn rows<'a>(row: &'a Value, name: &str) -> AnyhowResult<&'a [Value]> {
         .with_context(|| format!("Missing Cargo test field {name}"))
 }
 
+pub(super) const OBSERVER: &str = "ng-gateway-native/src/collection_observation.rs";
+pub(super) const NATIVE_ROOT: &str = "ng-gateway-native/src/lib.rs";
+
+#[derive(Debug)]
+struct MacroSelection {
+    tests: Value,
+    test_units: BTreeMap<PathBuf, PathBuf>,
+    measurement: Value,
+}
+
 fn select_macros(
     root: &Path,
     default: &Value,
     inputs: &Value,
     roots: &BTreeMap<PathBuf, Option<PathBuf>>,
-) -> AnyhowResult<(Value, BTreeMap<PathBuf, PathBuf>)> {
+) -> AnyhowResult<MacroSelection> {
     let mut covered = BTreeSet::new();
     for scope in default["scopes"]
         .as_object()
@@ -42,6 +52,7 @@ fn select_macros(
         }
     }
     let mut files = Vec::new();
+    let mut measured = Vec::new();
     let mut units = BTreeMap::new();
     for (name, hash) in inputs.as_object().context("Missing Release inventory")? {
         if hash.is_null()
@@ -77,8 +88,19 @@ fn select_macros(
             );
             owner.context("Missing test owner")?.0.clone()
         };
-        units.insert(path.to_owned(), unit);
-        files.push(json!({"file":name,"queries":queries}));
+        let entry = json!({"file":name,"queries":queries});
+        if name == OBSERVER {
+            // Absence in ordinary and test layouts is checked against both HIR graphs.
+            // Only the independent measurement run may discharge these authored sites.
+            ensure!(
+                unit == Path::new(NATIVE_ROOT),
+                "Wrong native observation owner"
+            );
+            measured.push(entry);
+        } else {
+            units.insert(path.to_owned(), unit);
+            files.push(entry);
+        }
     }
     ensure!(
         units
@@ -86,8 +108,18 @@ fn select_macros(
             .is_some_and(|p| p == Path::new("ng-gateway-sdk/src/lib.rs")),
         "The allocation observer must be bound to the SDK test crate"
     );
-    let registry = json!({"scopes":{"layout-in-tests":{"sources":["ng-gateway-xtask/semantic/src/expansions.rs"],"files":files}}});
-    Ok((registry, units))
+    ensure!(
+        measured.len() == 1,
+        "Missing native measurement macro source"
+    );
+    let implementation = "ng-gateway-xtask/semantic/src/expansions.rs";
+    Ok(MacroSelection {
+        tests: json!({"scopes":{"layout-in-tests":{"sources":[implementation],"files":files}}}),
+        test_units: units,
+        measurement: json!({"scopes":{"layout-in-measurement":{
+            "sources":[implementation, NATIVE_ROOT], "files":measured
+        }}}),
+    })
 }
 
 /// Actual test executables supply their own targets and enabled feature sets.
@@ -95,6 +127,7 @@ pub(super) struct Layout {
     pub(super) features: Vec<String>,
     pub(super) unit_features: BTreeMap<PathBuf, Vec<String>>,
     pub(super) configuration: Value,
+    pub(super) measurement: Value,
     pub(super) identity: Value,
     pub(super) products: BTreeMap<String, String>,
     source_units: BTreeMap<PathBuf, PathBuf>,
@@ -203,8 +236,7 @@ impl Layout {
         );
         release.verify(&executables)?;
         let default = discovery::registered(root, &root.join(REGISTRY))?;
-        let (configuration, source_units) =
-            select_macros(root, &default, &manifest["inputs_sha256"], &roots)?;
+        let selection = select_macros(root, &default, &manifest["inputs_sha256"], &roots)?;
         let features = enabled.into_iter().collect::<Vec<_>>();
         let mut identity = release.identity.clone();
         identity["test_units"] = json!(tests);
@@ -212,8 +244,9 @@ impl Layout {
         Ok(Self {
             features,
             unit_features,
-            configuration,
-            source_units,
+            configuration: selection.tests,
+            source_units: selection.test_units,
+            measurement: selection.measurement,
             identity,
             products,
         })

@@ -58,17 +58,7 @@ impl<'a> JsonScalar<'a> {
     ) -> StdResult<Option<NGValue>> {
         let capacity = match (self.expected, self.source.as_str()) {
             (DataType::String, Some(text)) => text.len(),
-            (DataType::Binary, Some(text)) => {
-                let text = text.trim();
-                if text.starts_with("0x") || text.starts_with("0X") {
-                    text.len().saturating_sub(2) / 2
-                } else {
-                    text.len()
-                        .checked_add(3)
-                        .and_then(|length| (length / 4).checked_mul(3))
-                        .ok_or(StdErrorKind::OutOfMemory)?
-                }
-            }
+            (DataType::Binary, Some(text)) => text.len() / 2,
             _ => 0,
         };
         // The decoded Vec can coexist with the exact-size allocation during shrink.

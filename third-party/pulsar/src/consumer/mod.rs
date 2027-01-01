@@ -87,7 +87,35 @@ pub struct Consumer<T: DeserializeMessage, Exe: Executor> {
     inner: InnerConsumer<T, Exe>,
 }
 
+/// A complete physical entry is either committed or still broker-owned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryDecision {
+    /// Require the broker's positive receipt.
+    Confirm,
+    /// Request complete redelivery without releasing the cursor.
+    Redeliver,
+}
+
 impl<T: DeserializeMessage, Exe: Executor> Consumer<T, Exe> {
+    /// Settle a complete entry from an exact subscription. The caller must
+    /// account for every member before passing the terminal member.
+    pub async fn settle_entry(
+        &mut self,
+        member: &Message<T>,
+        decision: EntryDecision,
+    ) -> Result<(), Error> {
+        let consumer = match &mut self.inner {
+            InnerConsumer::Single(single) => single,
+            InnerConsumer::Multi(multi) => multi
+                .consumers
+                .get_mut(&member.topic)
+                .ok_or(ConsumerError::Closed)?
+                .as_mut()
+                .get_mut(),
+        };
+        consumer.settle_entry(member, decision).await
+    }
+
     /// creates a [ConsumerBuilder] from a client instance
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub fn builder(pulsar: &Pulsar<Exe>) -> ConsumerBuilder<Exe> {

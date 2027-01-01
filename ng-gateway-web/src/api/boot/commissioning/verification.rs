@@ -1,10 +1,13 @@
 //! A browser can narrow a window and read facts, never upload evidence or request a data replay.
 
-use super::{operator, projection::decimal};
+use super::{
+    operator,
+    projection::{self, decimal},
+};
 use crate::{
     ingress::RequestJson,
     middleware::RequestContext,
-    response::{WebResponse, WebResult},
+    response::{error::WebError, WebResponse, WebResult},
     ManagementServices,
 };
 use actix_web::web::{Data, Path, Query};
@@ -16,7 +19,9 @@ use ng_gateway_contracts::management::{
     connection::DecimalU64,
 };
 use ng_gateway_domain::{
-    domain::commissioning::verification::{self, Readback, Recheck, Scope, Summary},
+    domain::commissioning::verification::{
+        Query as DomainVerificationQuery, Readback, Recheck, Scope, Summary,
+    },
     web::input::RequestInput,
 };
 use uuid::Uuid;
@@ -49,7 +54,7 @@ pub(super) async fn read(
     id: Path<Uuid>,
     query: Query<VerificationQuery>,
 ) -> WebResult<WebResponse<VerificationPage>> {
-    let query = verification::Query {
+    let query = DomainVerificationQuery {
         run_id: id.into_inner().try_into()?,
         after: query.after.unwrap_or(0),
         limit: query.limit.unwrap_or(64),
@@ -72,7 +77,7 @@ pub(super) async fn read(
                     point_id: entry.point_id,
                     device_id: entry.device_id,
                     key: entry.key,
-                    source: entry.source.map(super::projection::source_location),
+                    source: entry.source.map(projection::source_location),
                     first_qualified: entry.first_qualified,
                     first: entry.first,
                     subsequent_qualified: entry.subsequent_qualified,
@@ -110,11 +115,7 @@ pub(super) async fn start(
                 revision: i64::try_from(input.revision.0)
                     .ok()
                     .and_then(|n| n.try_into().ok())
-                    .ok_or_else(|| {
-                        crate::response::error::WebError::BadRequest(
-                            "invalid channel revision".into(),
-                        )
-                    })?,
+                    .ok_or_else(|| WebError::BadRequest("invalid channel revision".into()))?,
                 scope: Scope {
                     points: input.points,
                     applications: input.applications,

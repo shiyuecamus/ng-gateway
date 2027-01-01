@@ -1,4 +1,8 @@
 use bytes::Bytes;
+use commissioning::{
+    Context as CommissioningContext, Features, IsolatedTarget, ObservationScope, ReadExtension,
+    Session,
+};
 use serde_json::Value;
 use watch::Receiver;
 pub mod codec;
@@ -44,7 +48,8 @@ use ng_gateway_models::{
         method::{ActionTarget, MethodInput},
     },
     key::SnapshotScope,
-    value::{data_type::DataType, NGValue},
+    sample::FeedbackBasis,
+    value::{data_type::DataType, range::NumericBound, NGValue},
 };
 use std::{
     fmt::{Debug, Formatter, Result as FmtResult},
@@ -227,6 +232,7 @@ macro_rules! ng_driver_factory {
             description = Some($description),
             driver_type = $driver_type,
             factory_ty = __NgComponentDriverFactory,
+            converter_ty = $model_convert,
             metadata_fn = $metadata_fn,
             channel_capacity = 100 $(+ $cap * 0 + $cap)?
         );
@@ -370,13 +376,14 @@ macro_rules! ng_driver_factory {
             description = None,
             driver_type = $driver_type,
             factory_ty = __NgComponentDriverFactory,
+            converter_ty = $model_convert,
             metadata_fn = $metadata_fn,
             channel_capacity = 100 $(+ $cap * 0 + $cap)?
         );
     };
 
     // Private core to eliminate duplication. Accepts Option description.
-    (@core name = $name:expr, description = $desc_opt:expr, driver_type = $driver_type:expr, factory_ty = $factory:ty, metadata_fn = $metadata_fn:path, channel_capacity = $cap:expr) => {
+    (@core name = $name:expr, description = $desc_opt:expr, driver_type = $driver_type:expr, factory_ty = $factory:ty, converter_ty = $converter:ty, metadata_fn = $metadata_fn:path, channel_capacity = $cap:expr) => {
         #[doc(hidden)]
         pub const NG_DRIVER_TYPE: &str = $driver_type;
 
@@ -390,7 +397,7 @@ macro_rules! ng_driver_factory {
                 ::serde_json::to_vec(&md).unwrap_or_else(|_| ::std::vec::Vec::new())
             });
 
-        $crate::ng_native_artifact_entry_v4!(
+        $crate::ng_native_artifact_entry_v5!(
             $crate::ffi::abi::NG_PLUGIN_SOUTHWARD,
             NG_DRIVER_TYPE,
             $name,
@@ -399,7 +406,7 @@ macro_rules! ng_driver_factory {
             $crate::southward::log::set_log_sink,
             $crate::southward::log::set_max_level,
             $crate::southward::log::poll_log_retirement,
-            ng_gateway_create_factory_v4,
+            ng_gateway_create_factory_v5,
             $crate::ffi::factory::release::<
                 $crate::allocation::Shared<dyn $crate::southward::DriverFactory>,
             >,
@@ -415,7 +422,12 @@ macro_rules! ng_driver_factory {
             ::core::option::Option::Some($crate::ffi::southward_instance::collection::start),
             ::core::option::Option::Some($crate::ffi::southward_instance::collection::visit),
             ::core::option::Option::Some($crate::ffi::southward_instance::control::resolve),
-            ::core::option::Option::Some($crate::ffi::southward_instance::control::start)
+            ::core::option::Option::Some($crate::ffi::southward_instance::control::start),
+            if <$converter as $crate::supervision::converter::SouthwardModelConverter>::CHECK_BINDINGS.is_some() {
+                ::core::option::Option::Some($crate::ffi::driver_conversion::validate::<$converter>)
+            } else {
+                ::core::option::Option::None
+            }
         );
 
         /// One process-resident runtime is bound before any concrete factory storage.
@@ -423,7 +435,7 @@ macro_rules! ng_driver_factory {
         pub static LIBRARY_RUNTIME: $crate::ffi::runtime::LibraryRuntime =
             $crate::ffi::runtime::LibraryRuntime::new();
 
-        unsafe extern "C" fn ng_gateway_create_factory_v4(
+        unsafe extern "C" fn ng_gateway_create_factory_v5(
             bootstrap: $crate::ffi::abi::NgFactoryBootstrap,
             output: *mut $crate::ffi::abi::NgFactoryResult,
         ) -> u32 {
@@ -502,7 +514,7 @@ pub enum RuntimeDelta {
 /// # Async runtime semantics
 ///
 /// `create_driver` is asynchronous. When the host loads a `cdylib` driver,
-/// the macro-generated entrypoint (`ng_gateway_plugin_v4`) wraps the
+/// the macro-generated entrypoint (`ng_gateway_plugin_v5`) wraps the
 /// concrete factory in [`crate::ffi::runtime_aware::RuntimeAwareDriverFactory`], which:
 ///
 /// - spawns the inner construction future onto the driver's own
@@ -519,16 +531,16 @@ pub enum RuntimeDelta {
 #[async_trait]
 pub trait DriverFactory: DowncastSync + Send + Sync {
     /// Pure capabilities available without creating a channel or opening a connection.
-    fn commissioning_features(&self) -> commissioning::Features {
-        commissioning::Features::NONE
+    fn commissioning_features(&self) -> Features {
+        Features::NONE
     }
 
     /// Return a dormant session. No driver lifecycle, network or durable work is permitted here.
     fn prepare_isolated(
         &self,
-        _: commissioning::IsolatedTarget,
-        _: &commissioning::Context,
-    ) -> DriverResult<Arc<dyn commissioning::Session>> {
+        _: IsolatedTarget,
+        _: &CommissioningContext,
+    ) -> DriverResult<Arc<dyn Session>> {
         Err(DriverError::CapabilityNotSupported {
             capability_id: "commissioning.isolated".into(),
         })
@@ -597,7 +609,7 @@ pub trait Driver: DowncastSync + Send + Sync {
     /// On success the driver must call publish once at the receive boundary. All other drivers refuse.
     fn extend_reads(
         &self,
-        _: commissioning::ReadExtension<'_>,
+        _: ReadExtension<'_>,
         _: &mut dyn FnMut() -> DriverResult<()>,
     ) -> DriverResult<()> {
         Err(DriverError::CapabilityNotSupported {
@@ -606,10 +618,7 @@ pub trait Driver: DowncastSync + Send + Sync {
     }
 
     /// Bind only the currently installed connection. Never initiates or changes device traffic.
-    fn prepare_observation(
-        &self,
-        _: commissioning::ObservationScope,
-    ) -> DriverResult<Arc<dyn commissioning::Session>> {
+    fn prepare_observation(&self, _: ObservationScope) -> DriverResult<Arc<dyn Session>> {
         Err(DriverError::CapabilityNotSupported {
             capability_id: "commissioning.observe".into(),
         })
@@ -791,6 +800,12 @@ pub trait RuntimeDevice: DowncastSync + Send + Sync + Debug {
 
 /// Data point trait for protocol-specific data definitions
 pub trait RuntimePoint: DowncastSync + Send + Sync + Debug {
+    /// Declared proof available for passive control feedback. Unsupported
+    /// points cannot be enrolled, even when their values appear readable.
+    fn feedback_basis(&self) -> Option<FeedbackBasis> {
+        None
+    }
+
     /// Get the data point's unique identifier
     fn id(&self) -> i32;
 
@@ -828,10 +843,10 @@ pub trait RuntimePoint: DowncastSync + Send + Sync + Debug {
     fn unit(&self) -> Option<&str>;
 
     /// Get the data point's minimum value
-    fn min_value(&self) -> Option<f64>;
+    fn min_value(&self) -> Option<NumericBound>;
 
     /// Get the data point's maximum value
-    fn max_value(&self) -> Option<f64>;
+    fn max_value(&self) -> Option<NumericBound>;
 
     /// Get the logical-layer transform rules for this point.
     ///
@@ -894,10 +909,10 @@ pub trait RuntimeParameter: DowncastSync + Send + Sync + Debug {
     fn default_value(&self) -> Option<&Value>;
 
     /// Get the parameter's max value
-    fn max_value(&self) -> Option<f64>;
+    fn max_value(&self) -> Option<NumericBound>;
 
     /// Get the parameter's min value
-    fn min_value(&self) -> Option<f64>;
+    fn min_value(&self) -> Option<NumericBound>;
 
     /// Get the logical-layer transform rules for this parameter.
     fn transform(&self) -> &Transform;

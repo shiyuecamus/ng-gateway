@@ -4,7 +4,10 @@
 use self::{
     mqtt::Role,
     registry::upstream,
-    service::{commissioning, installation, Health},
+    service::{
+        commissioning::{self, events, stability},
+        installation, Health,
+    },
 };
 use anyhow::{bail, Result as AnyhowResult};
 use std::{env, process::ExitCode};
@@ -35,7 +38,7 @@ fn main() -> AnyhowResult<ExitCode> {
         #[cfg(target_os = "linux")]
         Some("hostapd") => hostapd::run(arguments),
         Some("rtu") => rtu::run(arguments),
-        Some("--nonet") => validator::run(arguments),
+        Some("--iec-xsd-v1") => validator::run(arguments),
         #[cfg(target_os = "linux")]
         Some("systemd") if arguments.next().is_none() => {
             service::systemd::run()?;
@@ -74,11 +77,11 @@ fn main() -> AnyhowResult<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Some("commissioning-events") if arguments.next().is_none() => {
-            commissioning::events::run()?;
+            events::run()?;
             Ok(ExitCode::SUCCESS)
         }
         Some("commissioning-stability") if arguments.next().is_none() => {
-            commissioning::stability::run()?;
+            stability::run()?;
             Ok(ExitCode::SUCCESS)
         }
         Some("commissioning-load") if arguments.next().is_none() => {
@@ -107,6 +110,10 @@ fn main() -> AnyhowResult<ExitCode> {
         }
         Some("hold-puback") if arguments.next().is_none() => {
             mqtt::serve(Role::Hold)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Some("replay-puback") if arguments.next().is_none() => {
+            mqtt::serve(Role::Replay)?;
             Ok(ExitCode::SUCCESS)
         }
         Some("observe-puback") if arguments.next().is_none() => {

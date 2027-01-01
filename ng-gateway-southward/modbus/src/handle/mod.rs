@@ -220,10 +220,8 @@ impl ModbusHandle {
                     + 260,
             )
             .await?;
-        let mut progress = WriteProgress {
-            total: plans.len(),
-            ..Default::default()
-        };
+        let mut progress = WriteProgress::new(plans.len());
+        context.preflight_batch(progress.completion_bound()).await?;
         let grant = tokio::select! {
             biased;
             _ = owner.cancellation().cancelled() => return Err(DriverError::ServiceUnavailable),
@@ -266,7 +264,7 @@ impl ModbusHandle {
                     if let Err(error) = lease.response_completed(2) {
                         return progress.outcome(Some(error.to_string()));
                     }
-                    progress.rejection = Some(format!("{exception:?}"));
+                    progress.exception(slave.0, &plan, exception, lease.written())?;
                     lease.complete();
                     return progress.outcome(None);
                 }
@@ -669,8 +667,8 @@ impl SouthwardHandle for ModbusHandle {
         context: ControlContext,
     ) -> DriverResult<ControlOutcome> {
         let authorization = context.target();
-        if authorization.channel_id != self.inner.id
-            || authorization.device_id != device.id()
+        if i32::from(authorization.channel_id) != self.inner.id
+            || i32::from(authorization.device_id) != device.id()
             || device.channel_id() != self.inner.id
         {
             return Err(DriverError::InvalidStateError(
@@ -716,8 +714,8 @@ impl SouthwardHandle for ModbusHandle {
         context: ControlContext,
     ) -> DriverResult<ControlOutcome> {
         let authorization = context.target();
-        if authorization.channel_id != self.inner.id
-            || authorization.device_id != device.id()
+        if i32::from(authorization.channel_id) != self.inner.id
+            || i32::from(authorization.device_id) != device.id()
             || device.channel_id() != self.inner.id
         {
             return Err(DriverError::InvalidStateError(

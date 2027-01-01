@@ -238,7 +238,7 @@ fn authority_value(receiving: &DataLease) -> TestResult<ControlAuthority> {
         authority_id: PhysicalAuthorityId::try_from(Uuid::from_u128(1))?,
         label: receiving.format(format_args!("Authority \"label\" 界\n"))?,
         state: ControlVerificationState::Unverified,
-        revision: i64::MAX as u64,
+        revision: i64::MAX.try_into()?,
         created_at: now,
         updated_at: now,
     })
@@ -260,17 +260,17 @@ fn route_value(receiving: &DataLease, verified: bool) -> TestResult<ControlRoute
     snapshot.push(Value::from(u64::MAX));
     Ok(ControlRouteBinding {
         authority_id: PhysicalAuthorityId::try_from(Uuid::from_u128(1))?,
-        channel_id: 11,
-        device_id: 12,
-        revision: i64::MAX as u64,
-        authority_revision: verified.then_some(i64::MAX as u64),
+        channel_id: 11.try_into()?,
+        device_id: 12.try_into()?,
+        revision: i64::MAX.try_into()?,
+        authority_revision: verified.then_some(i64::MAX.try_into()?),
         state: if verified {
             ControlVerificationState::Verified
         } else {
             ControlVerificationState::Unverified
         },
         route_snapshot: Value::Array(snapshot),
-        configuration_fingerprint: receiving.format(format_args!("{:064x}", 17))?,
+        configuration_fingerprint: format!("{:064x}", 17).parse()?,
         verified_by: verified
             .then(|| receiving.format(format_args!("user:17")))
             .transpose()?,

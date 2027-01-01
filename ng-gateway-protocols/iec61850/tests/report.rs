@@ -575,7 +575,10 @@ fn active_brcb_binding_rejects_overflow_identity_drift_and_reserved_entry_id(
     report.sequence_number = original_sequence;
     report.entry_id = Some(Cow::Borrowed(&[0; 8]));
     assert_eq!(binding.validate(&report), Err(Issue::ZeroEntryId));
+    report.entry_id = Some(Cow::Borrowed(&[1; 7]));
+    assert_eq!(binding.validate(&report), Err(Issue::EntryIdWidth));
     report.entry_id = Some(Cow::Borrowed(&[1; 8]));
+    assert_eq!(binding.validate(&report), Ok(()));
     report.members[0].reference = Some(Cow::Borrowed("wrong-member"));
     assert_eq!(binding.validate(&report), Err(Issue::DataReference(0)));
     report.members[0].reference = None;

@@ -1,15 +1,50 @@
 // ThingsBoard Gateway API message types
 
-use ng_gateway_sdk::error::NorthwardError;
+use chrono::{DateTime, Utc};
+use ng_gateway_models::identity::BusinessKey;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::collections::HashMap;
+use serde_json::{value::RawValue, Value};
+use uuid::Uuid;
 
-/// ThingsBoard attribute update notification
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TbAttributeChanged {
-    pub device: String,
-    pub data: HashMap<String, Value>,
+/// Only the outbound response has a top-level correlation. The broker may
+/// return our own publications on the same topic as commands.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ReceivedReply {
+    device: String,
+    #[serde(rename = "id")]
+    _id: i32,
+    data: Receipt,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Receipt {
+    accepted: bool,
+    operation: Option<Accepted>,
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Accepted {
+    operation_id: Uuid,
+    state: String,
+}
+
+impl ReceivedReply {
+    pub(super) fn complete(&self) -> bool {
+        !self.device.is_empty()
+            && match (&self.data.operation, &self.data.error) {
+                (Some(operation), None) => {
+                    self.data.accepted
+                        && !operation.operation_id.is_nil()
+                        && !operation.state.is_empty()
+                }
+                (None, Some(reason)) => !self.data.accepted && !reason.is_empty(),
+                _ => false,
+            }
+    }
 }
 
 /// ThingsBoard gateway RPC request
@@ -19,26 +54,29 @@ pub struct TbGatewayRpcRequest {
     pub params: Option<Value>,
 }
 
-/// ThingsBoard sub-device RPC request
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TbSubDeviceRpcRequest {
+/// Hold the original parameter token until the method selects its format.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TbSubDeviceRpcRequest<'a> {
     pub device: String,
-    pub data: TbRpcData,
+    #[serde(borrow)]
+    pub data: TbRpcData<'a>,
 }
 
-/// ThingsBoard RPC data structure
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TbRpcData {
+#[derive(Debug, Deserialize)]
+pub struct TbRpcData<'a> {
     pub id: i32,
     pub method: String,
-    pub params: Option<Value>,
+    #[serde(borrow)]
+    pub params: Option<&'a RawValue>,
 }
 
 /// The sole effectful sub-device intent format, carried inside ThingsBoard RPC params.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TbControlIntent {
-    pub idempotency_key: String,
+    pub idempotency_key: BusinessKey,
+    pub issued_at: DateTime<Utc>,
     pub parameters: Value,
 }
 
@@ -46,62 +84,8 @@ pub struct TbControlIntent {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TbPointControlIntent {
-    pub idempotency_key: String,
+    pub idempotency_key: BusinessKey,
+    pub issued_at: DateTime<Utc>,
     pub point_key: String,
     pub value: Value,
-}
-
-fn validate_business_key(key: &str) -> Result<(), NorthwardError> {
-    if key.trim().is_empty() || key.len() > 256 || key.chars().any(char::is_control) {
-        return Err(NorthwardError::InvalidMessageFormat {
-            reason: "idempotencyKey requires 1..=256 UTF-8 bytes without control characters".into(),
-        });
-    }
-    Ok(())
-}
-
-impl TryFrom<Option<Value>> for TbControlIntent {
-    type Error = NorthwardError;
-    fn try_from(value: Option<Value>) -> Result<Self, Self::Error> {
-        let invalid = |reason: String| NorthwardError::InvalidMessageFormat { reason };
-        let value = value.ok_or_else(|| {
-            invalid("Sub-device RPC requires params={idempotencyKey,parameters}".into())
-        })?;
-        let intent: Self = serde_json::from_value(value).map_err(|error| {
-            invalid(format!(
-                "Sub-device RPC params must be exactly {{idempotencyKey,parameters}}: {error}"
-            ))
-        })?;
-        validate_business_key(&intent.idempotency_key)?;
-        Ok(intent)
-    }
-}
-
-impl TryFrom<Option<Value>> for TbPointControlIntent {
-    type Error = NorthwardError;
-
-    fn try_from(value: Option<Value>) -> Result<Self, Self::Error> {
-        let invalid = |reason: String| NorthwardError::InvalidMessageFormat { reason };
-        let value = value.ok_or_else(|| {
-            invalid("Point RPC requires params={idempotencyKey,pointKey,value}".into())
-        })?;
-        let intent: Self = serde_json::from_value(value).map_err(|error| {
-            invalid(format!(
-                "Point RPC params must be exactly {{idempotencyKey,pointKey,value}}: {error}"
-            ))
-        })?;
-        validate_business_key(&intent.idempotency_key)?;
-        if intent.point_key.trim().is_empty() || intent.point_key.chars().any(char::is_control) {
-            return Err(invalid(
-                "pointKey must identify one configured point without control characters".into(),
-            ));
-        }
-        if !matches!(
-            intent.value,
-            Value::Bool(_) | Value::Number(_) | Value::String(_)
-        ) {
-            return Err(invalid("Point RPC value must be a JSON scalar".into()));
-        }
-        Ok(intent)
-    }
 }

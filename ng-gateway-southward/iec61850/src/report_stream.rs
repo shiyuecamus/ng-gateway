@@ -155,7 +155,7 @@ impl ActiveSource {
         reports: &[Report<'_>],
         received: DateTime<Utc>,
         context: &Context<'_>,
-    ) -> DriverResult<()> {
+    ) -> DriverResult<bool> {
         let setup = context
             .setups
             .get(source_index)
@@ -217,8 +217,8 @@ impl ActiveSource {
             }
         }
         plan.commit();
-        context.catalog.observe_report(patches.data());
-        Ok(())
+        patches.observe();
+        Ok(!patches.data().is_empty())
     }
 
     pub(crate) fn ingest(
@@ -237,12 +237,13 @@ impl ActiveSource {
                 "report stream source differs from its verified RCB",
             ));
         }
-        let outcome = self
+        let now_ms = self.elapsed_ms(observed_at)?;
+        let admitted = match self
             .assembler
-            .ingest(self.association, frame, self.elapsed_ms(observed_at)?)
-            .map_err(error)?;
-        match outcome {
-            SegmentsOutcome::Pending => Ok(()),
+            .ingest(self.association, frame, now_ms)
+            .map_err(error)?
+        {
+            SegmentsOutcome::Pending => return Ok(()),
             SegmentsOutcome::Single(report) => Self::apply_complete(
                 &mut self.order,
                 &mut self.scratch,
@@ -291,7 +292,12 @@ impl ActiveSource {
             SegmentsOutcome::ResyncRequired(cause) => Err(error(format!(
                 "report segment source requires resynchronization: {cause:?}"
             ))),
+        }?;
+        if let Some(entry) = self.assembler.admitted_prefix(admitted) {
+            context.catalog.reports[self.source_index]
+                .record_entry(context.generation, Some(entry))?;
         }
+        Ok(())
     }
 }
 

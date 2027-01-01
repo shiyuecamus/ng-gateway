@@ -290,6 +290,7 @@ fn write_submitted_points(output: &mut impl Write, points: &[SubmittedPoint]) ->
         let kind = match entry.update_kind {
             SampleUpdateKind::Observation => "observation",
             SampleUpdateKind::Freshness => "freshness",
+            SampleUpdateKind::SourceGap => "sourceGap",
         };
         let freshness = match entry.freshness {
             Freshness::Unknown => "unknown",
@@ -331,8 +332,8 @@ pub fn write() -> StdResult<()> {
             Event::Offer { batch } => {
                 let Batch { channel, identity } = batch;
                 let (config, session) = (
-                    identity.generation.config_epoch,
-                    identity.generation.session_epoch,
+                    identity.generation.config_epoch.get(),
+                    identity.generation.session_epoch.get(),
                 );
                 writeln!(
                     output,
@@ -349,8 +350,8 @@ pub fn write() -> StdResult<()> {
             } => {
                 let Batch { channel, identity } = batch;
                 let (config, session) = (
-                    identity.generation.config_epoch,
-                    identity.generation.session_epoch,
+                    identity.generation.config_epoch.get(),
+                    identity.generation.session_epoch.get(),
                 );
                 write!(output, "commit\t{at}\t{channel}\t{config}\t{session}\t{}\t{accepted}\t{unavailable}\t{changed}", identity.attempt)?;
                 write_points(&mut output, points)?;

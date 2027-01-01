@@ -2,12 +2,13 @@
 //!
 //! All entries live inside the host's [`ByteBudget`] with hard entry-count, byte, and TTL caps.
 //! - Key includes `(cache_projection_key, policy_generation, activation_generation, device_id,
-//!   base_version, version, format_version)` — never raw role names or user identifiers.
+//!   base_version, version, selection, fragment start, row and byte limits, format_version)` — never raw role names or user identifiers.
 //! - Dropping the final active subscriber immediately purges the cache and returns every byte.
 //! - Advancing `policy_generation` immediately evicts all entries from previous policy revisions.
 
 use super::common::LimitedBuffer;
-use ng_gateway_models::generation::PolicyGeneration;
+use ng_gateway_contracts::management::monitor::MonitorChange;
+use ng_gateway_models::{generation::PolicyGeneration, key::SnapshotScope};
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease},
     allocation::Shared,
@@ -34,29 +35,49 @@ const DEFAULT_MAX_ENTRY_BYTES: usize = 2 * 1024 * 1024;
 
 /// Canonical lookup key for a shared serialized monitor payload body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct SharedWsBodyKey {
+pub(super) struct SharedWsBodyKey {
     /// SHA-256 canonical digest of effective permission projection (never role name or user ID).
     pub cache_projection_key: [u8; 32],
     /// Authorization policy generation active at admission time.
     pub policy_generation: PolicyGeneration,
     /// Monotonic channel activation generation owning the device topology.
     pub activation_generation: u64,
+    /// The installation and full coverage are part of a resumable body identity.
+    pub channel_id: i32,
+    pub totals: [u32; 4],
     /// Target device identifier.
     pub device_id: i32,
     /// `None` for full `Snapshot`, `Some(base_version)` for `Delta`.
     pub base_version: Option<u64>,
     /// Exact device state version serialized in this body.
     pub version: u64,
+    /// Stable topology selection, without any private subscription data.
+    pub selection: [u8; 32],
+    /// First eligible relative slot.
+    pub start: u32,
+    pub part: u32,
+    pub row_limit: usize,
+    /// Exact capacity after writing the private envelope. Different capacities cannot share failures.
+    pub body_limit: usize,
     /// Wire contract format version.
     pub format_version: u16,
 }
 
-/// Immutable shared serialized JSON body (`{"activation_generation":...}`) with exact byte lease.
+/// Measured coverage of the complete records in a shared changes array.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct FragmentSpan {
+    pub(super) next_slot: u32,
+    pub(super) counts: [u32; 4],
+    pub(super) len: u32,
+}
+
+/// Immutable comma-separated change records and the exclusive resume position.
 ///
 /// Field drop order releases `json` before `_lease` returns credit to [`ByteBudget`].
 #[derive(Debug)]
-pub(crate) struct CachedWsBody {
+pub(super) struct CachedWsBody {
     json: String,
+    pub(super) span: FragmentSpan,
     _lease: ByteLease,
 }
 
@@ -68,17 +89,50 @@ impl CachedWsBody {
         Ok(Arc::clone(self))
     }
 
-    /// Borrow the serialized JSON object body (starting with `{` and ending with `}`).
+    /// Borrow the exact sequence of complete JSON records.
     pub(crate) fn as_str(&self) -> &str {
         self.json.as_ref()
     }
 }
 
-struct CacheWriter<'a> {
+pub(super) struct CacheWriter<'a> {
+    span: FragmentSpan,
     cache: &'a SharedWsBodyCache,
     buffer: LimitedBuffer,
 }
 
+impl CacheWriter<'_> {
+    /// Never retain a prefix of the next record or a dangling separator.
+    pub(super) fn append(
+        &mut self,
+        slot: u32,
+        scope: SnapshotScope,
+        change: &MonitorChange<'_>,
+    ) -> StdResult<bool> {
+        let checkpoint = self.buffer.len();
+        let result = (|| {
+            if self.span.len != 0 {
+                self.write_all(b",")?;
+            }
+            serde_json::to_writer(&mut *self, change).map_err(|error| {
+                IoError::from(error.io_error_kind().unwrap_or(StdErrorKind::InvalidData))
+            })
+        })();
+        match result {
+            Ok(()) => {
+                self.span.next_slot = slot.checked_add(1).ok_or(StdErrorKind::InvalidData)?;
+                self.span.counts[scope.index()] += 1;
+                self.span.len += 1;
+                Ok(true)
+            }
+            Err(error) if error.kind() == StdErrorKind::FileTooLarge && self.span.len != 0 => {
+                self.buffer.truncate(checkpoint);
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
 impl Write for CacheWriter<'_> {
     fn write(&mut self, bytes: &[u8]) -> StdResult<usize> {
         match self.buffer.write(bytes) {
@@ -444,12 +498,12 @@ impl SharedWsBodyCache {
     ///
     /// Never caches while `active_subscribers == 0`. Fails closed with `OutOfMemory` if
     /// the host [`ByteBudget`] cannot admit the encoded body.
-    pub(crate) async fn get_or_encode(
+    pub(super) async fn get_or_encode(
         &self,
         key: SharedWsBodyKey,
-        limit: usize,
-        encode: impl FnOnce(&mut dyn Write) -> StdResult<()>,
+        encode: impl FnOnce(&mut CacheWriter<'_>) -> StdResult<()>,
     ) -> StdResult<Arc<CachedWsBody>> {
+        let limit = key.body_limit;
         let waiter = {
             let mut state = self.lock_state();
             if Some(key.policy_generation) > state.highest_policy_generation {
@@ -544,7 +598,7 @@ impl SharedWsBodyCache {
     fn build_body(
         &self,
         limit: usize,
-        encode: impl FnOnce(&mut dyn Write) -> StdResult<()>,
+        encode: impl FnOnce(&mut CacheWriter<'_>) -> StdResult<()>,
     ) -> StdResult<Arc<CachedWsBody>> {
         let overhead = Layout::new::<[usize; 2]>()
             .extend(Layout::new::<CachedWsBody>())
@@ -558,6 +612,7 @@ impl SharedWsBodyCache {
                 .ok_or_else(|| StdErrorKind::OutOfMemory.into())
         })?;
         let mut writer = CacheWriter {
+            span: FragmentSpan::default(),
             cache: self,
             buffer: LimitedBuffer::admitted(limit, credit),
         };
@@ -565,8 +620,22 @@ impl SharedWsBodyCache {
         let (json, lease) = writer.buffer.into_admitted_text()?;
         Ok(Arc::new(CachedWsBody {
             json,
+            span: writer.span,
             _lease: lease,
         }))
+    }
+
+    /// Joining the last subscriber must release both the index and any
+    /// shared body still pinned by an encoder or the outgoing transport.
+    pub(crate) fn is_idle(&self) -> bool {
+        let state = self.lock_state();
+        self.active_subscribers.load(Ordering::Acquire) == 0
+            && state.entries.is_empty()
+            && state.order.is_empty()
+            && state.building.is_empty()
+            && state.index_capacity == 0
+            && state.retained_bytes == 0
+            && self.budget.used_bytes() == 0
     }
 
     /// Snapshot current cache statistics for diagnostics and verification.
@@ -600,8 +669,15 @@ mod tests {
             policy_generation: policy_gen.try_into().expect("positive test revision"),
             activation_generation: 1,
             device_id: 7,
+            channel_id: 1,
+            totals: [1, 0, 0, 0],
             base_version: None,
             version,
+            selection: [0; 32],
+            start: 0,
+            part: 0,
+            row_limit: 4096,
+            body_limit: 1024,
             format_version: 1,
         }
     }
@@ -622,26 +698,67 @@ mod tests {
         let first = Arc::clone(&cache);
         let first_calls = Arc::clone(&calls);
         let leader = spawn_blocking(move || {
-            runtime.block_on(first.get_or_encode(key, 1024, |out| {
-                first_calls.fetch_add(1, Ordering::Relaxed);
-                entered.send(()).map_err(|_| StdErrorKind::Interrupted)?;
-                proceed
-                    .recv_timeout(Duration::from_secs(10))
-                    .map_err(|_| StdErrorKind::TimedOut)?;
-                out.write_all(b"{}")
-            }))
+            runtime.block_on(first.get_or_encode(
+                SharedWsBodyKey {
+                    body_limit: 1024,
+                    ..key
+                },
+                |out| {
+                    first_calls.fetch_add(1, Ordering::Relaxed);
+                    entered.send(()).map_err(|_| StdErrorKind::Interrupted)?;
+                    proceed
+                        .recv_timeout(Duration::from_secs(10))
+                        .map_err(|_| StdErrorKind::TimedOut)?;
+                    out.write_all(b"{}")
+                },
+            ))
         });
         started.await?;
+        // The narrow producer is still blocked. A different envelope limit, filter
+        // or topology must not wait for, or share the outcome of, that flight.
+        for alternative in [
+            SharedWsBodyKey {
+                body_limit: 2048,
+                ..key
+            },
+            SharedWsBodyKey {
+                selection: [7; 32],
+                ..key
+            },
+            SharedWsBodyKey {
+                channel_id: 2,
+                ..key
+            },
+            SharedWsBodyKey {
+                totals: [2, 0, 0, 0],
+                ..key
+            },
+            SharedWsBodyKey { start: 1, ..key },
+            SharedWsBodyKey { part: 1, ..key },
+        ] {
+            let body = timeout(
+                Duration::from_secs(1),
+                cache.get_or_encode(alternative, |out| out.write_all(b"independent")),
+            )
+            .await??;
+            assert_eq!(body.as_str(), "independent");
+        }
         let mut tasks = JoinSet::new();
         for _ in 1..CLIENTS {
             let cache = Arc::clone(&cache);
             let calls = Arc::clone(&calls);
             tasks.spawn(async move {
                 cache
-                    .get_or_encode(key, 1024, |out| {
-                        calls.fetch_add(1, Ordering::Relaxed);
-                        out.write_all(b"{}")
-                    })
+                    .get_or_encode(
+                        SharedWsBodyKey {
+                            body_limit: 1024,
+                            ..key
+                        },
+                        |out| {
+                            calls.fetch_add(1, Ordering::Relaxed);
+                            out.write_all(b"{}")
+                        },
+                    )
                     .await
             });
         }
@@ -659,13 +776,25 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         let new_key = sample_key(1, 1, 2);
         let error = cache
-            .get_or_encode(new_key, 1, |out| out.write_all(b"{}"))
+            .get_or_encode(
+                SharedWsBodyKey {
+                    body_limit: 1,
+                    ..new_key
+                },
+                |out| out.write_all(b"{}"),
+            )
             .await
             .expect_err("frame exceeds limit");
         assert_eq!(error.kind(), StdErrorKind::FileTooLarge);
         assert_eq!(
             cache
-                .get_or_encode(new_key, 2, |out| out.write_all(b"{}"))
+                .get_or_encode(
+                    SharedWsBodyKey {
+                        body_limit: 2,
+                        ..new_key
+                    },
+                    |out| out.write_all(b"{}")
+                )
                 .await?
                 .as_str(),
             "{}"
@@ -683,28 +812,63 @@ mod tests {
         let guard = cache.register_subscriber();
         let contents = [b'x'; 8000];
         let first = cache
-            .get_or_encode(sample_key(1, 1, 1), contents.len(), |out| {
-                out.write_all(&contents)
-            })
+            .get_or_encode(
+                SharedWsBodyKey {
+                    body_limit: contents.len(),
+                    ..sample_key(1, 1, 1)
+                },
+                |out| out.write_all(&contents),
+            )
             .await?;
         let second = sample_key(1, 1, 2);
-        let encode = |out: &mut dyn Write| out.write_all(&contents);
+        let encode = |out: &mut CacheWriter<'_>| out.write_all(&contents);
         assert_eq!(
             cache
-                .get_or_encode(second, contents.len(), encode)
+                .get_or_encode(
+                    SharedWsBodyKey {
+                        body_limit: contents.len(),
+                        ..second
+                    },
+                    encode
+                )
                 .await
                 .expect_err("external reader retains quota")
                 .kind(),
             StdErrorKind::OutOfMemory
         );
         drop(first);
-        drop(cache.get_or_encode(second, contents.len(), encode).await?);
+        drop(
+            cache
+                .get_or_encode(
+                    SharedWsBodyKey {
+                        body_limit: contents.len(),
+                        ..second
+                    },
+                    encode,
+                )
+                .await?,
+        );
         let third = cache
-            .get_or_encode(sample_key(1, 1, 3), contents.len(), encode)
+            .get_or_encode(
+                SharedWsBodyKey {
+                    body_limit: contents.len(),
+                    ..sample_key(1, 1, 3)
+                },
+                encode,
+            )
             .await?;
         assert_eq!(third.as_str().len(), contents.len());
         assert!(cache.stats().evictions >= 2);
-        drop((guard, cache, third));
+        assert!(!cache.is_idle());
+        drop(guard);
+        assert_eq!(cache.stats().entries, 0);
+        assert!(
+            !cache.is_idle(),
+            "the last outgoing body still owns its charge"
+        );
+        drop(third);
+        assert!(cache.is_idle());
+        drop(cache);
         assert_eq!(parent.used_bytes(), original);
         Ok(())
     }
@@ -720,9 +884,13 @@ mod tests {
 
         // 0 subscribers: must never retain cached entries after caller drops the body.
         let uncached = cache
-            .get_or_encode(sample_key(1, 1, 10), 4096, |out| {
-                out.write_all(b"{\"v\":10}")
-            })
+            .get_or_encode(
+                SharedWsBodyKey {
+                    body_limit: 4096,
+                    ..sample_key(1, 1, 10)
+                },
+                |out| out.write_all(b"{\"v\":10}"),
+            )
             .await?;
         assert_eq!(cache.stats().entries, 0);
         drop(uncached);
@@ -737,10 +905,16 @@ mod tests {
         let key = sample_key(1, 1, 10);
         for _ in 0..128 {
             let body = cache
-                .get_or_encode(key, 4096, |out| {
-                    encode_calls += 1;
-                    out.write_all(b"{\"activation_generation\":\"1\",\"version\":\"10\"}")
-                })
+                .get_or_encode(
+                    SharedWsBodyKey {
+                        body_limit: 4096,
+                        ..key
+                    },
+                    |out| {
+                        encode_calls += 1;
+                        out.write_all(b"{\"activation_generation\":\"1\",\"version\":\"10\"}")
+                    },
+                )
                 .await?;
             assert_eq!(
                 body.as_str(),
@@ -753,10 +927,16 @@ mod tests {
 
         // Distinct permission projection never aliases cached body.
         let other = cache
-            .get_or_encode(sample_key(2, 1, 10), 4096, |out| {
-                encode_calls += 1;
-                out.write_all(b"{\"restricted\":true}")
-            })
+            .get_or_encode(
+                SharedWsBodyKey {
+                    body_limit: 4096,
+                    ..sample_key(2, 1, 10)
+                },
+                |out| {
+                    encode_calls += 1;
+                    out.write_all(b"{\"restricted\":true}")
+                },
+            )
             .await?;
         assert_eq!(other.as_str(), "{\"restricted\":true}");
         assert_eq!(encode_calls, 2);
@@ -770,9 +950,13 @@ mod tests {
 
         // Re-populate under policy_gen=2, then drop all 128 subscribers -> immediate full reclaim.
         let body = cache
-            .get_or_encode(sample_key(1, 2, 11), 4096, |out| {
-                out.write_all(b"{\"v\":11}")
-            })
+            .get_or_encode(
+                SharedWsBodyKey {
+                    body_limit: 4096,
+                    ..sample_key(1, 2, 11)
+                },
+                |out| out.write_all(b"{\"v\":11}"),
+            )
             .await?;
         drop(body);
         assert_eq!(cache.stats().entries, 1);

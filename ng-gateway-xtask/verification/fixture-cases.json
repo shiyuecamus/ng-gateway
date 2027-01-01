@@ -258,7 +258,10 @@
         "ng-gateway-repository/src/writer/mod.rs",
         "ng-gateway-repository/src/writer/queue.rs",
         "ng-gateway-repository/tests/unit/writer.rs",
+        "ng-gateway-xtask/verification/architecture/resource-contracts.iec-worker.json",
         "ng-gateway-xtask/verification/architecture/resource-contracts.json",
+        "ng-gateway-xtask/verification/architecture/resource-contracts.replay-source.json",
+        "ng-gateway-xtask/verification/architecture/resource-contracts.ingress-handoff.json",
         "ng-gateway-xtask/src/verify/cases/foundation.rs"
       ],
       "case": {

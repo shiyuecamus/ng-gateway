@@ -1,14 +1,18 @@
 use env::VarError;
 #[path = "../build_environment.rs"]
 mod build_environment;
+mod selection;
+mod source_roles;
 
 use build_environment::EnvironmentNames;
+use selection::Selection;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
     error::Error as StdError,
+    ffi::OsString,
     fs,
     io::ErrorKind as StdErrorKind,
     path::{Component, Path, PathBuf},
@@ -17,7 +21,7 @@ use std::{
 
 type BuildResult<T> = Result<T, Box<dyn StdError>>;
 
-pub const TRACKED_ENV: &[&str] = &[
+const TRACKED_ENV: &[&str] = &[
     "NG_GATEWAY_BUILD_CONTEXT",
     "NG_GATEWAY_BUILD_ROOT",
     "RUSTC",
@@ -38,6 +42,8 @@ pub const TRACKED_ENV: &[&str] = &[
 
 pub struct BuildIdentity {
     pub id: String,
+    /// The workspace publisher compares this with the emitted Cargo units.
+    pub compiler_selection: Option<String>,
     pub inputs: Vec<PathBuf>,
     /// Exact global names whose values participated in this cohort fingerprint.
     pub environment: Vec<String>,
@@ -100,15 +106,7 @@ fn cohort_directory(
     Ok((workspace != fs::canonicalize(manifest_dir)?).then(|| manifest_dir.to_path_buf()))
 }
 
-fn locked_workspace_metadata(cargo: &str, root: &Path, context: &Value) -> BuildResult<Value> {
-    let mut command = Command::new(cargo);
-    command.current_dir(root).args([
-        "metadata",
-        "--format-version=1",
-        "--locked",
-        "--filter-platform",
-        &env::var("TARGET")?,
-    ]);
+fn feature_arguments(command: &mut Command, context: &Value) -> BuildResult<()> {
     if !context.is_null() {
         let arguments = context
             .get("cargo_args")
@@ -141,6 +139,19 @@ fn locked_workspace_metadata(cargo: &str, root: &Path, context: &Value) -> Build
             }
         }
     }
+    Ok(())
+}
+
+fn locked_workspace_metadata(cargo: &str, root: &Path, context: &Value) -> BuildResult<Value> {
+    let mut command = Command::new(cargo);
+    command.current_dir(root).args([
+        "metadata",
+        "--format-version=1",
+        "--locked",
+        "--filter-platform",
+        &env::var("TARGET")?,
+    ]);
+    feature_arguments(&mut command, context)?;
     let metadata = command.output()?;
     if !metadata.status.success() {
         return Err(format!(
@@ -150,6 +161,43 @@ fn locked_workspace_metadata(cargo: &str, root: &Path, context: &Value) -> Build
         .into());
     }
     Ok(serde_json::from_slice(&metadata.stdout)?)
+}
+
+/// Bind compiler settings for both workspace and packaged SDKs. A target
+/// runner launches a finished binary and belongs to the execution receipt.
+fn collect_compiler_environment(
+    variables: impl IntoIterator<Item = (OsString, OsString)>,
+    fields: &mut BTreeMap<String, Vec<u8>>,
+    watched: &mut BTreeSet<String>,
+) -> BuildResult<()> {
+    watched.extend(TRACKED_ENV.iter().copied().map(str::to_owned));
+    for (key, value) in variables {
+        let Some(key) = key.to_str() else {
+            continue;
+        };
+        let selected = match key {
+            // The caller binds rustc -vV and the parsed build context separately.
+            "NG_GATEWAY_BUILD_ROOT" | "RUSTC" | "CARGO_TARGET_DIR" | "NG_GATEWAY_BUILD_CONTEXT" => {
+                false
+            }
+            "TARGET" | "HOST" | "PROFILE" | "OPT_LEVEL" | "DEBUG" => true,
+            name if name.starts_with("CARGO_TARGET_") => !name.ends_with("_RUNNER"),
+            _ => {
+                key.starts_with("CARGO_CFG_")
+                    || key.starts_with("CARGO_FEATURE_")
+                    || key.starts_with("CARGO_PROFILE_")
+                    || TRACKED_ENV.contains(&key)
+            }
+        };
+        if selected {
+            let value = value
+                .into_string()
+                .map_err(|_| format!("Build environment input {key} is not Unicode"))?;
+            watched.insert(key.to_owned());
+            fields.insert(format!("env/{key}"), value.into_bytes());
+        }
+    }
+    Ok(())
 }
 
 /// Bind a workspace cohort or an independently packaged SDK to its actual inputs.
@@ -176,6 +224,8 @@ pub fn build_identity(manifest_dir: &Path) -> BuildResult<BuildIdentity> {
         "Cargo.toml",
         "build.rs",
         "build_identity/mod.rs",
+        "build_identity/selection.rs",
+        "build_identity/source_roles.rs",
         "build_environment.rs",
         "boot-contract",
     ] {
@@ -189,13 +239,7 @@ pub fn build_identity(manifest_dir: &Path) -> BuildResult<BuildIdentity> {
             &mut watched,
         )?;
     }
-    collect_sources(
-        manifest_dir,
-        &manifest_dir.join("src"),
-        "compiled-sdk",
-        &mut fields,
-        &mut watched,
-    )?;
+    collect_modules(manifest_dir, "compiled-sdk", &mut fields, &mut watched)?;
 
     let rustc_path = env::var("RUSTC")?;
     let rustc = Command::new(&rustc_path).arg("-vV").output()?;
@@ -204,35 +248,11 @@ pub fn build_identity(manifest_dir: &Path) -> BuildResult<BuildIdentity> {
     }
     fields.insert("rustc".into(), rustc.stdout);
     watched.insert(PathBuf::from(rustc_path));
-    for (key, value) in env::vars_os() {
-        let Some(key) = key.to_str() else {
-            continue;
-        };
-        if matches!(key, "TARGET" | "HOST" | "PROFILE" | "OPT_LEVEL" | "DEBUG")
-            || key.starts_with("CARGO_CFG_")
-            || key.starts_with("CARGO_FEATURE_")
-            || key.starts_with("CARGO_PROFILE_")
-            || key.starts_with("CARGO_TARGET_")
-            || TRACKED_ENV.contains(&key)
-        {
-            // Workspace, compiler and output locations are not build semantics.
-            if !matches!(key, "NG_GATEWAY_BUILD_ROOT" | "RUSTC" | "CARGO_TARGET_DIR") {
-                println!("cargo:rerun-if-env-changed={key}");
-                // The parsed, normalized JSON is already fingerprinted as
-                // build-context. Key order and whitespace are not build inputs.
-                if key != "NG_GATEWAY_BUILD_CONTEXT" {
-                    let value = value
-                        .into_string()
-                        .map_err(|_| format!("Build environment input {key} is not Unicode"))?;
-                    fields.insert(format!("env/{key}"), value.into_bytes());
-                }
-            }
-        }
-    }
+    collect_compiler_environment(env::vars_os(), &mut fields, &mut environment)?;
 
     let Some(build_root) = cohort else {
-        fields.insert("identity-scope".into(), b"standalone-sdk".to_vec());
-        let header = manifest_dir.join("abi/ng_gateway_plugin_v4.h");
+        fields.insert("identity-scope".into(), b"standalone-sdk-v2".to_vec());
+        let header = manifest_dir.join("abi/ng_gateway_plugin_v5.h");
         collect_input(
             manifest_dir,
             &header,
@@ -258,8 +278,9 @@ pub fn build_identity(manifest_dir: &Path) -> BuildResult<BuildIdentity> {
         }
         return Ok(BuildIdentity {
             id: fingerprint(&fields),
+            compiler_selection: None,
             inputs: watched.into_iter().collect(),
-            environment: Vec::new(),
+            environment: environment.into_iter().collect(),
         });
     };
     let metadata = locked_workspace_metadata(&cargo, &build_root, &context)?;
@@ -307,19 +328,8 @@ pub fn build_identity(manifest_dir: &Path) -> BuildResult<BuildIdentity> {
         &mut environment_value,
     )?;
 
-    let packages = metadata["packages"]
-        .as_array()
-        .ok_or("Cargo metadata omitted packages")?;
-    let mut package_names = BTreeMap::new();
-    for package in packages {
-        let id = package["id"].as_str().ok_or("package without id")?;
-        let name = package["name"].as_str().ok_or("package without name")?;
-        let version = package["version"]
-            .as_str()
-            .ok_or("package without version")?;
-        let source = package["source"].as_str().unwrap_or("workspace");
-        let identity = format!("{name}@{version}#{source}");
-        package_names.insert(id, identity.clone());
+    let selected = Selection::resolve(&cargo, &root, &metadata, &context)?;
+    for (identity, package) in &selected.packages {
         if package["source"].is_null() {
             let manifest = PathBuf::from(
                 package["manifest_path"]
@@ -339,7 +349,7 @@ pub fn build_identity(manifest_dir: &Path) -> BuildResult<BuildIdentity> {
                     Ok(_) => collect_input(
                         package_root,
                         &path,
-                        &identity,
+                        identity,
                         &output,
                         &mut fields,
                         &mut watched,
@@ -348,22 +358,16 @@ pub fn build_identity(manifest_dir: &Path) -> BuildResult<BuildIdentity> {
                     Err(error) => return Err(error.into()),
                 }
             }
-            collect_sources(
-                package_root,
-                &package_root.join("src"),
-                &identity,
-                &mut fields,
-                &mut watched,
-            )?;
+            collect_modules(package_root, identity, &mut fields, &mut watched)?;
             // Embedded schema/include graphs are runtime interpretation inputs,
             // even though their bytes live outside Rust's source directory.
             let assets = package_root.join("assets");
-            collect_sources(package_root, &assets, &identity, &mut fields, &mut watched)?;
+            collect_sources(package_root, &assets, identity, &mut fields, &mut watched)?;
             if let Some(custom) = package["metadata"].get("ng-plugin-build") {
                 CustomInputs {
                     root: package_root,
                     declaration: custom,
-                    scope: &identity,
+                    scope: identity,
                     output: &output,
                 }
                 .collect(
@@ -375,22 +379,49 @@ pub fn build_identity(manifest_dir: &Path) -> BuildResult<BuildIdentity> {
             }
         }
     }
-    for node in metadata["resolve"]["nodes"]
-        .as_array()
-        .ok_or("Cargo metadata omitted resolved feature graph")?
-    {
-        let id = node["id"].as_str().ok_or("resolve node without id")?;
-        let name = package_names.get(id).ok_or("unknown resolved package")?;
-        fields.insert(
-            format!("features/{name}"),
-            serde_json::to_vec(&node["features"])?,
-        );
-    }
+    selected.bind(&mut fields)?;
     Ok(BuildIdentity {
         id: fingerprint(&fields),
+        compiler_selection: Some(selected.compiler_selection()?),
         inputs: watched.into_iter().collect(),
         environment: environment.into_iter().collect(),
     })
+}
+
+/// Module ownership is narrower than the raw, declared build inputs. Apply it
+/// only to Rust under src, leaving assets, generators and explicit roots intact.
+fn collect_modules(
+    root: &Path,
+    package: &str,
+    fields: &mut BTreeMap<String, Vec<u8>>,
+    watched: &mut BTreeSet<PathBuf>,
+) -> BuildResult<()> {
+    let mut originals = BTreeMap::new();
+    collect_sources(root, &root.join("src"), package, &mut originals, watched)?;
+    let prefix = format!("package/{package}/");
+    let mut sources = BTreeMap::new();
+    for (key, bytes) in &originals {
+        if key.ends_with(".rs") {
+            let path = key.strip_prefix(&prefix).ok_or("Mismatched package root")?;
+            sources.insert(PathBuf::from(path), bytes.as_slice());
+        } else {
+            fields.insert(key.clone(), bytes.clone());
+        }
+    }
+    let measured = env::var_os("CARGO_CFG_NG_MEASUREMENT").is_some();
+    source_roles::partition(&sources, measured, |path, image, _| {
+        if let Some(digest) = image {
+            fields.insert(
+                format!("rust/{package}/{}", path.display()),
+                digest.to_vec(),
+            );
+        } else {
+            // Existing source directories remain watched, including changes
+            // that turn an inactive module into a production dependency.
+            watched.remove(&root.join(path));
+        }
+    })?;
+    Ok(())
 }
 
 fn collect_sources(

@@ -23,7 +23,7 @@ use ng_gateway_models::{
         phase::ControlSendPhase,
     },
     generation::CapabilityVersion,
-    sample::PointSample,
+    sample::{PointSample, QualityValidity},
     value::{text::BoundedText, NGValue},
 };
 use ng_gateway_sdk::{
@@ -40,15 +40,22 @@ use ng_gateway_sdk::{
         RuntimePoint,
     },
 };
-use ng_proto_s7::{address::Address, planner::ReadPlan, scalar::ScalarType};
-use std::{mem, sync::Arc};
-use tokio::time::{timeout, Duration};
+use ng_proto_s7::{
+    address::Address,
+    planner::{ReadPlan, ReadStatus},
+    scalar::ScalarType,
+};
+use std::{
+    mem,
+    sync::{Arc, Weak},
+};
 use tracing::instrument;
 
 /// Precompiled immutable S7 collection plan for one channel group and negotiated session.
 #[derive(Debug)]
 struct CompiledS7Plan {
     cache_key: CollectionPlanCacheKey,
+    association: Weak<Connection>,
     devices: Box<[(i32, Arc<str>)]>,
     points: Box<[Arc<S7Point>]>,
     read_plan: Option<ReadPlan>,
@@ -124,21 +131,22 @@ impl SouthwardHandle for S7Handle {
     }
 
     fn session_capabilities(&self) -> Option<SessionCapabilities> {
-        let session = self.session.load_full()?;
+        let current = self.session.load();
+        let session = current.as_ref()?;
         let setup = session.negotiated_setup()?;
         Some(SessionCapabilities {
             version: CapabilityVersion::initial(),
             pdu_bytes: u32::from(setup.pdu_len),
             namespace_version: 0,
             max_items_per_request: session.max_items_per_request().min(u32::MAX as usize) as u32,
-            max_in_flight_requests: setup.amq_caller,
+            max_in_flight_requests: session.window_size(setup),
         })
     }
 
     fn compile_collection_plan(
         &self,
         items: &[CollectItem],
-        _expected: &Arc<CollectionPlan>,
+        expected: &Arc<CollectionPlan>,
         plan_key: CollectionPlanCacheKey,
         budget: &ByteBudget,
     ) -> DriverResult<Arc<dyn CompiledProtocolPlan>> {
@@ -206,10 +214,35 @@ impl SouthwardHandle for S7Handle {
             }
         }
 
+        // The wire planner orders addresses independently, then restores input
+        // ordinals (including aliases). Prepare that ordinal order only once.
+        if !s7_points.is_sorted_by_key(|point| point.id) {
+            s7_points.sort_unstable_by_key(|point| point.id);
+        }
+        if s7_points.len() != expected.points().len()
+            || s7_points
+                .iter()
+                .zip(expected.points())
+                .any(|(installed, point)| {
+                    installed.id != point.point_id
+                        || installed.device_id != point.device_id
+                        || installed.r#type != point.kind
+                        || installed.snapshot_scope() != point.scope
+                        || installed.key.as_str() != point.point_key.as_ref()
+                })
+        {
+            return Err(DriverError::ConfigurationError(
+                "S7 projection differs from the installed collection plan".into(),
+            ));
+        }
+
+        let session = self.load_session()?;
+        if !session.is_active() || self.session_capabilities() != Some(plan_key.capabilities) {
+            return Err(DriverError::ServiceUnavailable);
+        }
         let (read_plan, frames) = if s7_points.is_empty() {
             (None, Vec::new())
         } else {
-            let session = self.load_session()?;
             let addresses = s7_points.iter().map(|p| &p.address).collect::<Vec<_>>();
             let (plan, frames) =
                 session
@@ -229,6 +262,7 @@ impl SouthwardHandle for S7Handle {
         );
         Ok(Arc::new(CompiledS7Plan {
             cache_key: plan_key,
+            association: Arc::downgrade(&session),
             devices: devices.into_boxed_slice(),
             points,
             read_plan,
@@ -246,6 +280,20 @@ impl SouthwardHandle for S7Handle {
         let compiled = plan.downcast_ref::<CompiledS7Plan>().ok_or_else(|| {
             DriverError::ConfigurationError("Unexpected compiled S7 collection plan".into())
         })?;
+        let session = compiled
+            .association
+            .upgrade()
+            .ok_or(DriverError::ServiceUnavailable)?;
+        let current = || {
+            self.session
+                .load()
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(active, &session))
+                && session.is_active()
+        };
+        if !current() {
+            return Err(DriverError::ServiceUnavailable);
+        }
         let mut output = CollectionOutput::new(
             &context,
             compiled
@@ -260,52 +308,45 @@ impl SouthwardHandle for S7Handle {
                     return Ok(output);
                 };
 
-                let session = self.load_session()?;
-
-                // Outer deadline = 3x read_timeout (min 5 s) to cap the total duration when
-                // AMQ-bounded waves cause `ceil(N / AMQ) x read_timeout` latency.
-                let collect_timeout = Duration::from_millis(
-                    self.inner
-                        .connection_policy
-                        .read_timeout_ms
-                        .saturating_mul(3)
-                        .max(5000),
-                );
-                let results = match timeout(
-                    collect_timeout,
-                    session.execute_compiled_reads(
+                let results = session
+                    .execute_compiled_reads(
                         read_plan,
                         &compiled.frames,
                         context.deadline(),
                         context.cancellation().clone(),
-                    ),
-                )
-                .await
-                {
-                    Ok(Ok(r)) => r,
-                    Ok(Err(e)) => return Err(DriverError::ExecutionError(e.to_string())),
-                    Err(_) => return Err(DriverError::Timeout(collect_timeout)),
-                };
-
+                    )
+                    .await
+                    .map_err(|e| DriverError::ExecutionError(e.to_string()))?;
+                if !current() {
+                    return Err(DriverError::ServiceUnavailable);
+                }
                 let mut text = BoundedText::default();
                 for (p, it) in compiled.points.iter().zip(results.iter()) {
                     let (Some(v), Some(received_at)) = (it.item.value.as_ref(), it.received_at)
                     else {
+                        output.project(p.id, 0, |_| Ok(None))?;
                         continue;
                     };
                     let Some(value) =
                         S7Codec::prepare(v, p.logical_data_type(), &p.transform, &mut text)
                     else {
+                        output.project(p.id, 0, |_| Ok(None))?;
                         continue;
                     };
                     let heap_bytes = value.heap_bytes()?;
                     output.project(p.id, heap_bytes, |expected| {
-                        Ok(Some(PointSample::observed(
+                        let mut sample = PointSample::observed(
                             p.id,
                             Arc::clone(&expected.point_key),
                             NGValue::from(value),
                             received_at,
-                        )))
+                        );
+                        if it.item.status == ReadStatus::Segmented {
+                            // Successful independent text fragments cannot prove
+                            // one instantaneous value for control feedback.
+                            sample.source_quality.validity = QualityValidity::Questionable;
+                        }
+                        Ok(Some(sample))
                     })?;
                 }
                 Ok(output)
@@ -323,8 +364,8 @@ impl SouthwardHandle for S7Handle {
         context: ControlContext,
     ) -> DriverResult<ControlOutcome> {
         let authorization = context.target();
-        if authorization.channel_id != self.inner.id
-            || authorization.device_id != device.id()
+        if i32::from(authorization.channel_id) != self.inner.id
+            || i32::from(authorization.device_id) != device.id()
             || device.channel_id() != self.inner.id
         {
             return Err(DriverError::InvalidStateError(
@@ -367,6 +408,9 @@ impl SouthwardHandle for S7Handle {
         let writes = session
             .prepare_write_addresses_typed(&items)
             .map_err(|error| DriverError::ValidationError(error.to_string()))?;
+        context
+            .preflight_batch(control::completion_bound(&writes))
+            .await?;
         context.before_send(ControlSendPhase::Action).await?;
         control::outcome(
             session
@@ -383,8 +427,8 @@ impl SouthwardHandle for S7Handle {
         context: ControlContext,
     ) -> DriverResult<ControlOutcome> {
         let authorization = context.target();
-        if authorization.channel_id != self.inner.id
-            || authorization.device_id != device.id()
+        if i32::from(authorization.channel_id) != self.inner.id
+            || i32::from(authorization.device_id) != device.id()
             || device.channel_id() != self.inner.id
         {
             return Err(DriverError::InvalidStateError(
@@ -420,6 +464,9 @@ impl SouthwardHandle for S7Handle {
         let writes = session
             .prepare_write_addresses_typed(&[(&point.address, value)])
             .map_err(|error| DriverError::ValidationError(error.to_string()))?;
+        context
+            .preflight_batch(control::completion_bound(&writes))
+            .await?;
         context
             .before_send(ControlSendPhase::ParameterWrite)
             .await?;

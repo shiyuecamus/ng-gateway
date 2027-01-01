@@ -1,7 +1,7 @@
 //! Observe preparation of the original collection batches in the isolated performance host.
 
 use crate::performance_observer::{IngressCounts, IngressStart, Publication};
-use ng_gateway_native::operation::CollectionPrepareCall;
+use ng_gateway_native::collection_observation::Preparation;
 use ng_gateway_sdk::{collection::CollectionIdentity, measurement::AllocationCounts};
 use std::{
     env,
@@ -51,7 +51,7 @@ struct Row {
     end: Instant,
     success: bool,
     host: Option<AllocationCounts>,
-    callback: Option<CollectionPrepareCall>,
+    callback: Option<Preparation>,
 }
 
 /// Admit the bounded recording and its private phase marker before the isolated host starts.
@@ -122,18 +122,17 @@ impl Probe {
     pub(crate) fn native<T, E>(
         self,
         identity: CollectionIdentity,
-        work: impl FnOnce(&mut CollectionPrepareCall) -> Result<T, E>,
+        work: impl FnOnce() -> Result<T, E>,
     ) -> Result<T, E> {
-        let mut callback = CollectionPrepareCall::default();
         let allocations = IngressStart::now();
-        let result = work(&mut callback);
+        let (result, callback) = Preparation::observe(work);
         let observed = allocations.published(IngressCounts::default());
         self.record(
             "native_prepare",
             Some(identity),
             result.is_ok(),
             Some(observed),
-            Some(callback),
+            callback,
         );
         result
     }
@@ -144,7 +143,7 @@ impl Probe {
         identity: Option<CollectionIdentity>,
         success: bool,
         observed: Option<Publication>,
-        callback: Option<CollectionPrepareCall>,
+        callback: Option<Preparation>,
     ) {
         let (begin, end, host) = match observed {
             Some(interval) => (
@@ -243,13 +242,19 @@ pub fn write() -> StdResult<()> {
             row.event,
             row.phase,
             row.id,
-            optional(row.identity.map(|value| value.generation.config_epoch)),
-            optional(row.identity.map(|value| value.generation.session_epoch)),
+            optional(
+                row.identity
+                    .map(|value| value.generation.config_epoch.get())
+            ),
+            optional(
+                row.identity
+                    .map(|value| value.generation.session_epoch.get())
+            ),
             optional(row.identity.map(|value| value.attempt)),
             if row.success { "ok" } else { "failed" },
             optional(row.host.map(|value| value.requests)),
             optional(row.host.map(|value| value.bytes)),
-            optional(row.callback.map(|call| u64::from(call.entered))),
+            optional(row.callback.map(|call| call.calls)),
             optional(row.callback.and_then(|call| call.ordinal)),
         )?;
     }

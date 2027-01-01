@@ -1,11 +1,11 @@
 //! The delivery pair has one ordinary and one deliberately delayed route
 //! subscribed to the very same first device. Both routes exist on both sides.
-use super::{accounting, api, id, json_response, post, Host, Prepared};
+use super::{accounting, api, clock, id, json_response, post, Artifact, Host, Prepared};
 use anyhow::{ensure, Context, Result as AnyhowResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
-use tokio::time::{sleep, timeout_at};
+use tokio::time::{sleep, timeout_at, Instant as TokioInstant};
 use uuid::Uuid;
 
 /// These destinations are installed once. An unavailable sample must never
@@ -131,8 +131,19 @@ impl DrainPoll {
 
 /// Source, acquisition drain and five process samples keep their fixed windows.
 /// Only two consecutive, directly observed idle polls prove quiescence.
-pub(super) async fn drain(host: &Host, subscribers: &[Subscriber; 2]) -> AnyhowResult<Value> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+pub(super) async fn drain(
+    host: &Host,
+    subscribers: &[Subscriber; 2],
+    acquisition_end_ns: u64,
+) -> AnyhowResult<Value> {
+    let now = TokioInstant::now();
+    let elapsed = clock()
+        .checked_sub(acquisition_end_ns)
+        .context("Reversed acquisition clock")?;
+    let remaining = Duration::from_secs(30)
+        .checked_sub(Duration::from_nanos(elapsed))
+        .context("MQTT retirement window already expired")?;
+    let deadline = now + remaining;
     let mut previous = None;
     let mut idle = false;
     let mut unavailable = Vec::new();
@@ -142,11 +153,19 @@ pub(super) async fn drain(host: &Host, subscribers: &[Subscriber; 2]) -> AnyhowR
             accounting(host, Some(subscribers)).await
         }).await.with_context(|| format!("Missing consecutive idle queue readings after {} polls, unavailable={unavailable:?}",unavailable.len()))??;
         let poll = DrainPoll::deserialize(&current)?;
+        // A ready future can win a timeout race. Check the actual sample end.
+        ensure!(
+            current["end"]
+                .as_u64()
+                .and_then(|end| end.checked_sub(acquisition_end_ns))
+                .is_some_and(|ns| ns <= 30_000_000_000),
+            "MQTT retirement sample outside the original 30 second window"
+        );
         unavailable.push(poll.queue_unavailable);
         let drained = poll.idle();
         if drained && idle {
             return Ok(
-                json!({"polls":unavailable.len(),"unavailable":unavailable,"prior":previous,"terminal":current}),
+                json!({"acquisition_end_ns":acquisition_end_ns,"polls":unavailable.len(),"unavailable":unavailable,"prior":previous,"terminal":current}),
             );
         }
         idle = drained;
@@ -177,8 +196,7 @@ impl Routes {
                     .is_some_and(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())),
             "Unexpected station subscriber"
         );
-        let plugin =
-            super::install(host, super::Artifact::ThingsBoard, &self.plugin_sha256).await?;
+        let plugin = super::install(host, Artifact::ThingsBoard, &self.plugin_sha256).await?;
         let mut samples = Vec::new();
         for (index, port) in self.ports.iter().enumerate() {
             let name = format!("{}-{index}", self.client_prefix);

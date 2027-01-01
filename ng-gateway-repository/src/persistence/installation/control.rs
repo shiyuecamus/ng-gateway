@@ -64,6 +64,7 @@ const STATEMENTS: &[&str] = &[
         completion_fingerprint TEXT NULL CHECK(completion_fingerprint IS NULL OR (length(completion_fingerprint)=64 AND completion_fingerprint NOT GLOB '*[^0-9a-f]*')),
         cancellation_json TEXT NULL CHECK(cancellation_json IS NULL OR (json_valid(cancellation_json) AND json_type(cancellation_json)='object' AND length(CAST(cancellation_json AS BLOB))<=max_event_bytes)),
         target_snapshot TEXT NOT NULL CHECK(json_valid(target_snapshot)),
+        credential_generation INTEGER CHECK(credential_generation IS NULL OR (typeof(credential_generation)='integer' AND credential_generation>0)),
         channel_id INTEGER NOT NULL CHECK(typeof(channel_id)='integer' AND channel_id>0),
         device_id INTEGER NOT NULL CHECK(typeof(device_id)='integer' AND device_id>0),
         authority_id TEXT NOT NULL REFERENCES control_authority(authority_id) ON DELETE RESTRICT,
@@ -90,6 +91,9 @@ const STATEMENTS: &[&str] = &[
         created_at_key TEXT GENERATED ALWAYS AS (substr(created_at,1,19) || substr((CASE WHEN substr(created_at,20,1)='.' THEN substr(created_at,21,instr(substr(created_at,21),'+')-1) ELSE '' END) || '000000000',1,9)) VIRTUAL,
         updated_at TEXT NOT NULL CHECK(julianday(updated_at) IS NOT NULL),
         UNIQUE(principal,scope,idempotency_key),
+        CHECK((credential_generation IS NULL AND principal GLOB 'app:*' AND json_extract(target_snapshot,'$.userAuthorization') IS NULL)
+           OR (credential_generation IS NOT NULL AND principal IS 'user:'||json_extract(target_snapshot,'$.userAuthorization.userId')
+               AND CAST(credential_generation AS TEXT) IS json_extract(target_snapshot,'$.userAuthorization.credentialGeneration'))),
         CHECK((phase IS NULL AND phase_mask=0) OR (phase IS NOT NULL AND phase_mask>0)),
         CHECK(state NOT IN ('dispatching','selected','releasePending','releasePendingLate','awaitingTermination') OR phase IS NOT NULL),
         CHECK(state!='registered' OR (phase IS NULL AND phase_mask=0)),
@@ -192,6 +196,7 @@ const STATEMENTS: &[&str] = &[
             SELECT CASE WHEN NEW.operation_id IS NOT OLD.operation_id OR NEW.principal IS NOT OLD.principal
                 OR NEW.scope IS NOT OLD.scope OR NEW.idempotency_key IS NOT OLD.idempotency_key
                 OR NEW.client_request IS NOT OLD.client_request OR NEW.fingerprint IS NOT OLD.fingerprint
+                OR NEW.credential_generation IS NOT OLD.credential_generation
                 OR NEW.target_snapshot IS NOT OLD.target_snapshot OR NEW.channel_id IS NOT OLD.channel_id
                 OR NEW.device_id IS NOT OLD.device_id OR NEW.authority_id IS NOT OLD.authority_id
                 OR NEW.authority_binding_revision IS NOT OLD.authority_binding_revision OR NEW.binding_json IS NOT OLD.binding_json
@@ -423,4 +428,48 @@ const STATEMENTS: &[&str] = &[
                 AND e.kind='routeRemoved' AND json_extract(e.snapshot,'$.revision')=CAST(OLD.revision AS TEXT))
                 THEN RAISE(ABORT,'unbinding requires engineering audit') END;
         END"#,
+    r#"CREATE TABLE broker_ingress (
+        receipt_id TEXT PRIMARY KEY NOT NULL CHECK(length(receipt_id)=36),
+        application_id INTEGER NOT NULL CHECK(application_id>0),
+        app_revision INTEGER NOT NULL CHECK(app_revision>0),
+        position TEXT NOT NULL CHECK(json_valid(position) AND length(CAST(position AS BLOB)) BETWEEN 1 AND 8192),
+        payload_digest TEXT NOT NULL CHECK(length(payload_digest)=64 AND payload_digest NOT GLOB '*[^0-9a-f]*'),
+        payload_bytes INTEGER NOT NULL CHECK(payload_bytes>=0),
+        operation_id TEXT REFERENCES control_operation(operation_id) ON DELETE RESTRICT,
+        refusal TEXT CHECK(refusal IN ('malformed','missing_business_key','invalid_control','permission_denied','conflicting_intent','expired')),
+        denied_key BLOB CHECK(denied_key IS NULL OR length(denied_key)=32),
+        attempts INTEGER NOT NULL CHECK(attempts>0),
+        accepted_ms INTEGER NOT NULL CHECK(accepted_ms>0),
+        expires_ms INTEGER NOT NULL CHECK(expires_ms>accepted_ms),
+        retained_bytes INTEGER NOT NULL CHECK(retained_bytes>=length(CAST(position AS BLOB))+256),
+        CHECK((operation_id IS NULL)<>(refusal IS NULL)),
+        CHECK(denied_key IS NULL OR (refusal IS NOT NULL AND refusal IN ('permission_denied','invalid_control'))),
+        CHECK(refusal IS NOT 'permission_denied' OR denied_key IS NOT NULL),
+        CHECK(denied_key IS NULL OR retained_bytes>=length(CAST(position AS BLOB))+288),
+        UNIQUE(application_id,app_revision,position)
+    ) STRICT, WITHOUT ROWID"#,
+    r#"CREATE TABLE broker_ingress_usage (
+        refusals INTEGER PRIMARY KEY CHECK(refusals IN (0,1)),
+        records INTEGER NOT NULL CHECK(records>=0),
+        retained_bytes INTEGER NOT NULL CHECK(retained_bytes>=0)
+    ) STRICT"#,
+    r#"CREATE INDEX broker_ingress_denied_key ON broker_ingress(application_id,denied_key,expires_ms) WHERE denied_key IS NOT NULL"#,
+    r#"CREATE INDEX broker_ingress_expiration ON broker_ingress((refusal IS NOT NULL),expires_ms,receipt_id)"#,
+    r#"CREATE INDEX broker_ingress_operation ON broker_ingress(operation_id) WHERE operation_id IS NOT NULL"#,
+    r#"CREATE TRIGGER broker_ingress_account AFTER INSERT ON broker_ingress BEGIN
+        UPDATE broker_ingress_usage SET records=records+1,retained_bytes=retained_bytes+NEW.retained_bytes
+        WHERE refusals=(NEW.refusal IS NOT NULL);
+    END"#,
+    r#"CREATE TRIGGER broker_ingress_release AFTER DELETE ON broker_ingress BEGIN
+        UPDATE broker_ingress_usage SET records=records-1,retained_bytes=retained_bytes-OLD.retained_bytes
+        WHERE refusals=(OLD.refusal IS NOT NULL);
+    END"#,
+    r#"CREATE TRIGGER broker_ingress_immutable BEFORE UPDATE ON broker_ingress WHEN
+        NEW.receipt_id<>OLD.receipt_id OR NEW.application_id<>OLD.application_id OR NEW.app_revision<>OLD.app_revision
+        OR NEW.position<>OLD.position OR NEW.payload_digest<>OLD.payload_digest OR NEW.payload_bytes<>OLD.payload_bytes
+        OR NEW.operation_id IS NOT OLD.operation_id OR NEW.refusal IS NOT OLD.refusal OR NEW.accepted_ms<>OLD.accepted_ms
+        OR NEW.denied_key IS NOT OLD.denied_key
+        OR NEW.expires_ms<>OLD.expires_ms OR NEW.retained_bytes<>OLD.retained_bytes OR NEW.attempts<>OLD.attempts+1
+        BEGIN SELECT RAISE(ABORT,'immutable broker evidence'); END"#,
+    "INSERT INTO broker_ingress_usage VALUES(0,0,0),(1,0,0)",
 ];

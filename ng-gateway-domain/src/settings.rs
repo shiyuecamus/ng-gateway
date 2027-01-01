@@ -23,6 +23,7 @@ use ng_gateway_sdk::{
     error::DriverError, retry::RetryPolicy, ui_schema::workbook::TemplateReadLimits,
 };
 use ng_gateway_ui_manifest::UiManifestLimits;
+use ng_gateway_xsd::wire as xsd_wire;
 use rustls_pki_types::DnsName;
 use serde::{self, de::Error as DeserializeError, Deserialize, Deserializer, Serialize};
 use std::{
@@ -636,8 +637,6 @@ impl CapabilitySettings {
 pub struct EngineeringSettings {
     /// Private immutable source directory, relative to the runtime root when needed.
     pub asset_dir: PathBuf,
-    /// Absolute trusted W3C XSD validator executable.
-    pub validator_path: PathBuf,
     /// Absolute Linux resource-limit launcher applied before exec of the validator.
     pub prlimit_path: PathBuf,
     /// Maximum owned jobs; each job retains its slot through cleanup and join.
@@ -656,7 +655,7 @@ pub struct EngineeringSettings {
     pub validator_timeout_ms: u64,
     /// Aggregate stdout/stderr byte bound; excess output rejects the job.
     pub max_diagnostic_bytes: usize,
-    /// libxml2 allocation ceiling passed to the child validator.
+    /// Heap allocation ceiling enforced by the isolated Rust XSD worker.
     pub validator_heap_bytes: u64,
     /// Linux RLIMIT_AS ceiling including code, mappings, libraries and heap.
     pub validator_address_space_bytes: u64,
@@ -692,7 +691,6 @@ impl Default for EngineeringSettings {
     fn default() -> Self {
         Self {
             asset_dir: PathBuf::from(DATA_DIR).join("engineering"),
-            validator_path: PathBuf::from("/usr/bin/xmllint"),
             prlimit_path: PathBuf::from("/usr/bin/prlimit"),
             max_jobs: 2,
             max_cached_models: 8,
@@ -733,7 +731,6 @@ impl EngineeringSettings {
         EngineeringSourceQuotaLimits::from(self).validate()?;
         EngineeringValidatorQuotaLimits::from(self).validate()?;
         if self.asset_dir.as_os_str().is_empty()
-            || !self.validator_path.is_absolute()
             || !self.prlimit_path.is_absolute()
             || [
                 self.max_input_bytes,
@@ -756,7 +753,7 @@ impl EngineeringSettings {
     }
 }
 
-/// Original per-request and native XSD validator resource policy.
+/// Per-request and isolated Rust XSD worker resource policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EngineeringValidatorQuotaLimits {
@@ -788,16 +785,16 @@ impl EngineeringValidatorQuotaLimits {
     /// The original portable engineering lifetime ceiling in milliseconds.
     pub const MAX_TIMEOUT_MS: u64 = 300_000;
     /// The original maximum total diagnostic capture size.
-    pub const MAX_DIAGNOSTIC_BYTES: usize = 1024 * 1024;
-    /// Largest heap value the pinned xmllint command line can represent.
-    pub const MAX_EDITABLE_HEAP_BYTES: u64 = i32::MAX as u64;
+    pub const MAX_DIAGNOSTIC_BYTES: usize = xsd_wire::MAX_DIAGNOSTIC_BYTES;
+    /// The configured and editable worker heap share one ceiling.
+    pub const MAX_HEAP_BYTES: u64 = xsd_wire::MAX_HEAP_BYTES;
 
-    /// Keep the original startup invariants, including legacy values that may need repair.
+    /// Enforce the same worker bounds at startup and when editing its quota.
     pub fn validate(self) -> NGResult<()> {
         if !(1..=Self::MAX_TIMEOUT_MS).contains(&self.request_timeout_ms)
             || !(1..=self.request_timeout_ms).contains(&self.validator_timeout_ms)
             || !(1..=Self::MAX_DIAGNOSTIC_BYTES).contains(&self.max_diagnostic_bytes)
-            || !(1..=2 * 1024 * 1024 * 1024).contains(&self.validator_heap_bytes)
+            || !(1..=Self::MAX_HEAP_BYTES).contains(&self.validator_heap_bytes)
             || self.validator_address_space_bytes < self.validator_heap_bytes
         {
             return Err(NGError::ConfigurationError(
@@ -832,7 +829,7 @@ impl From<&EngineeringSettings> for EngineeringAssetQuotaLimits {
 
 impl EngineeringAssetQuotaLimits {
     /// The original portable bound for a complete newly admitted input.
-    pub const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
+    pub const MAX_INPUT_BYTES: usize = xsd_wire::MAX_INPUT_BYTES;
     /// The original hard ceiling on the number of retained catalog records.
     pub const MAX_ASSETS: usize = 100_000;
 
@@ -1323,10 +1320,65 @@ impl NetworkBusSettings {
     }
 }
 
+/// Delivery receipts are charged independently of accepted control operations.
+/// Refusals must not consume the last registration receipt.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BrokerLimits {
+    pub registrations: u32,
+    pub registration_bytes: u64,
+    pub refusals: u32,
+    pub refusal_bytes: u64,
+    pub redeliveries: u32,
+    pub retention_ms: u64,
+    pub maximum_age_ms: u64,
+    pub future_skew_ms: u64,
+}
+
+impl Default for BrokerLimits {
+    fn default() -> Self {
+        Self {
+            registrations: 100_000,
+            registration_bytes: 128 * 1024 * 1024,
+            refusals: 10_000,
+            refusal_bytes: 16 * 1024 * 1024,
+            redeliveries: 64,
+            retention_ms: 604_800_000,
+            maximum_age_ms: 86_400_000,
+            future_skew_ms: 30_000,
+        }
+    }
+}
+
+impl BrokerLimits {
+    /// Reject an unprotected expiry interval or storage counter overflow.
+    pub fn validate(self) -> NGResult<()> {
+        if self.registrations == 0
+            || self.refusals == 0
+            || self.redeliveries == 0
+            || !(256..=i64::MAX as u64).contains(&self.registration_bytes)
+            || !(256..=i64::MAX as u64).contains(&self.refusal_bytes)
+            || self.maximum_age_ms == 0
+            || self.retention_ms > i64::MAX as u64
+            || self
+                .maximum_age_ms
+                .checked_add(self.future_skew_ms)
+                .is_none_or(|age| age >= self.retention_ms)
+        {
+            return Err(NGError::ConfigurationError(
+                "invalid broker receipt capacity or retention window".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Startup limits for the shared control coordinator and retained audit.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ControlSettings {
+    /// Authenticated inbound broker admission and refusal windows.
+    pub broker: BrokerLimits,
     /// Short-lived validation and idempotency lookup admission, independent of active operations.
     pub max_preflight: usize,
     /// Serialized input budget retained by short-lived preflight work.
@@ -1350,6 +1402,7 @@ pub struct ControlSettings {
 impl Default for ControlSettings {
     fn default() -> Self {
         Self {
+            broker: BrokerLimits::default(),
             max_preflight: 32,
             max_preflight_bytes: 2 * 1024 * 1024,
             max_pending: 64,
@@ -1372,6 +1425,7 @@ impl Default for ControlSettings {
 
 impl ControlSettings {
     pub fn validate(&self) -> NGResult<()> {
+        self.broker.validate()?;
         ControlAdmissionQuotaLimits::from(self).validate()?;
         if self.max_operations == 0
             || self.max_operations > i64::MAX as u64

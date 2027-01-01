@@ -4,7 +4,10 @@
 use super::*;
 use crate::domain::control::ControlVerificationState;
 use chrono::{DateTime, Utc};
-use ng_gateway_models::control::{binding::PhysicalAuthorityId, state::ControlOperationState};
+use ng_gateway_models::{
+    control::{binding::PhysicalAuthorityId, state::ControlOperationState},
+    identity::BindingRevision,
+};
 use serde_json::json;
 use std::error::Error;
 use uuid::Uuid;
@@ -101,15 +104,16 @@ fn control_json_copies_match_native_clone_envelopes_and_formatted_route() -> Tes
 
     let time =
         DateTime::parse_from_rfc3339("2026-10-31T12:34:56.123456789+00:00")?.with_timezone(&Utc);
+    assert!(BindingRevision::try_from(u64::MAX).is_err());
     let route = ControlRouteBinding {
         authority_id: PhysicalAuthorityId::try_from(Uuid::from_u128(7))?,
-        channel_id: 1,
-        device_id: 7,
-        revision: u64::MAX,
-        authority_revision: Some(9),
+        channel_id: 1.try_into()?,
+        device_id: 7.try_into()?,
+        revision: i64::MAX.try_into()?,
+        authority_revision: Some(9_i64.try_into()?),
         state: ControlVerificationState::Unverified,
         route_snapshot: source,
-        configuration_fingerprint: "a".repeat(64),
+        configuration_fingerprint: "a".repeat(64).parse()?,
         verified_by: Some("operator\\\"\u{7f}".into()),
         verified_at: Some(time),
         verification_evidence: Some(json!({"empty": []})),
@@ -118,7 +122,10 @@ fn control_json_copies_match_native_clone_envelopes_and_formatted_route() -> Tes
     let expected = serde_json::to_value(&route)?;
     let copied = to_value(&receiving, Source::Route(&route))?;
     assert_eq!(*copied, expected);
-    assert_eq!(copied["revision"], u64::MAX.to_string());
+    assert_eq!(copied["revision"], i64::MAX.to_string());
+    assert_eq!(copied["configurationFingerprint"], "a".repeat(64));
+    assert_eq!(copied["channelId"], 1);
+    assert_eq!(copied["deviceId"], 7);
     assert_eq!(copied["authorityRevision"], "9");
     drop(copied);
     assert_eq!(

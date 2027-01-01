@@ -2,6 +2,7 @@
 
 use crate::error::NGError;
 use ng_gateway_error::engineering::DeclarationError;
+use ng_gateway_models::commissioning::Problem;
 use std::{error::Error as StdError, io::Error as IoError};
 
 impl From<DeclarationError> for NGError {
@@ -27,7 +28,7 @@ pub enum EngineeringError {
     Unchanged,
     /// Closed discovery failure classification with no private credential material.
     #[error("commissioning failed ({0})")]
-    Discovery(ng_gateway_models::commissioning::Problem),
+    Discovery(Problem),
     /// The exact pinned XSD rejected the complete document.
     #[error("engineering XML schema validation failed: {0}")]
     SchemaRejected(String),
@@ -40,7 +41,7 @@ pub enum EngineeringError {
     /// Shutdown has fenced all new engineering mutations.
     #[error("engineering service is stopping")]
     Stopping,
-    /// The external validator could not establish its required resource boundary.
+    /// The isolated worker could not establish an authoritative XSD result.
     #[error("engineering validator unavailable: {0}")]
     ValidatorUnavailable(String),
     /// One of the process pipes exceeded its cumulative output quota.

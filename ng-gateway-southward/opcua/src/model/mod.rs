@@ -1,13 +1,15 @@
 //! Bounded local projections of OPC UA metadata shared by isolated discovery
 //! and a targeted preflight of an already approved Method.
 
+use schema::Schema;
+use serde_json::value as json_value;
 pub(crate) mod codec;
 pub(crate) mod schema;
 pub(crate) mod validation;
 use crate::node_ref::OpcUaNodeRef;
 use futures::{pin_mut, StreamExt};
 use ng_gateway_models::{
-    control::method::{Argument, Method},
+    control::method::{Argument, DefaultInput, Method},
     value::data_type::DataType,
 };
 use ng_gateway_sdk::error::{DriverError, DriverResult};
@@ -24,10 +26,12 @@ use opcua_types::{
     StatusCode, TimestampsToReturn, Variant,
 };
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
+
+const MAX_RANK: i32 = 16;
 
 /// Method verification is fail-closed; it may not retry the browse on a new association.
 #[derive(Clone, Copy)]
@@ -104,7 +108,7 @@ pub(crate) struct Model<'a> {
     remaining: u32,
     max_read: usize,
     max_references: u32,
-    pub(crate) schema: Option<schema::Schema>,
+    pub(crate) schema: Option<Schema>,
 }
 
 impl<'a> Model<'a> {
@@ -277,7 +281,7 @@ impl<'a> Model<'a> {
             }
             trailing |= is_optional;
             let dimensions = arg.array_dimensions.clone().unwrap_or_default();
-            if !(-3..=16).contains(&arg.value_rank)
+            if !(-3..=MAX_RANK).contains(&arg.value_rank)
                 || arg.value_rank.max(0) as usize != dimensions.len()
             {
                 return Err(invalid("method rank and dimensions disagree"));
@@ -321,7 +325,7 @@ impl<'a> Model<'a> {
             )
             .await?;
         let mut names = HashSet::new();
-        let mut descriptions = std::collections::HashMap::new();
+        let mut descriptions = HashMap::new();
         for description in optional.iter() {
             if description.node_class != NodeClass::Variable
                 || !names.insert(description.browse_name.name.as_ref().to_owned())
@@ -420,17 +424,15 @@ impl<'a> Model<'a> {
                     declared,
                     remaining,
                 )?;
-                let encoded = serde_json::value::to_raw_value(&value)
-                    .map_err(|_| DriverError::DataAdmission)?;
+                let encoded =
+                    json_value::to_raw_value(&value).map_err(|_| DriverError::DataAdmission)?;
                 remaining = remaining
                     .checked_sub(encoded.get().len())
                     .ok_or(DriverError::DataAdmission)?;
-                signature
-                    .defaults
-                    .push(ng_gateway_models::control::method::DefaultInput {
-                        name: arg.name.clone(),
-                        value: encoded,
-                    });
+                signature.defaults.push(DefaultInput {
+                    name: arg.name.clone(),
+                    value: encoded,
+                });
             }
         }
         validation::check(&signature)?;

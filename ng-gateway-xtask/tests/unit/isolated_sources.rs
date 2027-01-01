@@ -41,7 +41,7 @@ fn inputs(mode: Environment) -> AnyhowResult<Value> {
     let trace = |phase: &str, owner: &str| {
         json!({"phase":phase,"environment":mode,"instance":owner.repeat(12),
         "observer_sha256":verifier,"traces":1,"processes":1,"attempts":1,"completed":1,
-        "interpreter_attempts":0,"interpreter_execs":0,"inspected":1,"programs":{"example":1},
+        "interpreter_attempts":0,"interpreter_execs":0,"inspected":1,"programs":{"example":1},"iec_worker":null,
         "original_sha256":"7".repeat(64),"links_sha256":"6".repeat(64),"images_sha256":"5".repeat(64)})
     };
     let mut row = json!({"environment":mode,"bootstrap":trace("bootstrap",core),

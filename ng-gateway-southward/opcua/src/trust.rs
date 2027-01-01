@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use std::os::unix::fs::PermissionsExt;
 use std::{
     fs::{self, Permissions},
-    io::ErrorKind,
+    io::ErrorKind as StdErrorKind,
     path::{Path, PathBuf},
 };
 
@@ -80,7 +80,7 @@ pub(super) fn application(
         .map_err(|_| invalid("OPC UA installation directory unavailable"))?;
     for part in ["pki", "opcua-client", key.as_str()] {
         if let Err(error) = dir.create_dir(part) {
-            if error.kind() != ErrorKind::AlreadyExists {
+            if error.kind() != StdErrorKind::AlreadyExists {
                 return Err(invalid("cannot create OPC UA application directory"));
             }
         }
@@ -95,12 +95,12 @@ pub(super) fn application(
     for (directory, file) in [("own", "cert.der"), ("private", "private.pem")] {
         let child = match dir.open_dir_nofollow(directory) {
             Ok(d) => d,
-            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) if e.kind() == StdErrorKind::NotFound => continue,
             Err(_) => return Err(invalid("unsafe OPC UA identity directory")),
         };
         match child.symlink_metadata(file) {
             Ok(meta) if meta.is_file() => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) if e.kind() == StdErrorKind::NotFound => {}
             _ => return Err(invalid("unsafe OPC UA application certificate or key")),
         }
     }

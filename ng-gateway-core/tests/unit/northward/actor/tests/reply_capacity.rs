@@ -4,7 +4,7 @@ use super::*;
 use crate::northward::latest_delivery;
 use ng_gateway_runtime::admission::ByteBudget;
 use ng_gateway_sdk::northward::{
-    model::{ClientRpcResponse, DeviceConnectedData},
+    model::{ClientRpcResponse, DeviceConnectedData, DeviceDisconnectedData},
     types::TargetType,
 };
 use tokio::sync::mpsc::Receiver;
@@ -26,6 +26,51 @@ fn lifecycle(device_id: i32) -> Arc<NorthwardData> {
         device_name: format!("device-{device_id}"),
         device_type: "test".into(),
     }))
+}
+
+/// The task was selected while active but is first polled after shutdown.
+#[tokio::test]
+async fn shutdown_before_event_issue_prevents_alarm_disconnect_and_reply() -> NGResult<()> {
+    for data in [
+        Arc::new(NorthwardData::Alarm(AlarmData::new(
+            8,
+            "test-device".into(),
+            "fixture".into(),
+            AlarmSeverity::Info,
+            "held".into(),
+        ))),
+        Arc::new(NorthwardData::DeviceDisconnected(DeviceDisconnectedData {
+            device_id: 8,
+            device_name: "test-device".into(),
+            device_type: "test".into(),
+        })),
+        reply("cutoff", 8),
+    ] {
+        let original = ByteBudget::try_new(ByteBudget::control_bytes()? + 1024 * 1024)?;
+        let (actor, mut submitted, _state) = fixture(original)?;
+        let request = DeliveryRequest {
+            delivery_id: Uuid::new_v4(),
+            data: data.into(),
+            deadline: Instant::now() + Duration::from_secs(1),
+            max_payload_bytes: actor.queue_policy.delivery_max_payload_bytes as usize,
+            fencing: DeliveryFencing::initial(actor.app_instance_id.get()),
+        };
+        let delivery = await_delivery(
+            actor.plugin.clone(),
+            request,
+            Submission::Active(actor.shutdown_token.clone()),
+        );
+        actor.fence_deliveries(None);
+        tokio::select! {
+            biased;
+            result = delivery => assert!(matches!(result, Err(failure)
+                if failure.error == DeliveryError::Cancelled && failure.withdrawn_before_issue)),
+            unexpected = submitted.recv() => panic!("event crossed shutdown: {}", unexpected.is_some()),
+            _ = time::sleep(Duration::from_secs(1)) => panic!("withdrawal stalled"),
+        }
+        assert!(submitted.try_recv().is_err());
+    }
+    Ok(())
 }
 
 /// Observe each boundary with a diagnostic that identifies the missing ticket.
@@ -238,7 +283,7 @@ async fn replies_admit_and_flush_while_ordinary_mailbox_and_buffer_are_full() ->
             .lock()
             .map_err(|_| poisoned())?
             .front()
-            .map(|(data, _)| data.device_id()),
+            .map(|(queued, _)| queued.data.device_id()),
         Some(7)
     );
     let mut replies = actor
@@ -250,7 +295,8 @@ async fn replies_admit_and_flush_while_ordinary_mailbox_and_buffer_are_full() ->
     let data = timeout(Duration::from_secs(1), replies.recv())
         .await
         .map_err(|_| NGError::DataAdmission)?
-        .ok_or(NGError::DataAdmission)?;
+        .ok_or(NGError::DataAdmission)?
+        .data;
     assert!(
         matches!(data.as_ref(),NorthwardData::RpcResponse(value) if value.request_id=="buffered")
     );

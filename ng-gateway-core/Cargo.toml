@@ -17,7 +17,7 @@ workspace = true
 [dependencies.ng-gateway-repository]
 workspace = true
 [dependencies.ng-gateway-sdk]
-version = "=0.6.0"
+version = "=0.7.0"
 
 [dependencies.ng-engineering-iec61850]
 path = "../ng-gateway-engineering/iec61850"
@@ -162,6 +162,14 @@ workspace = true
 [dev-dependencies.zbus]
 workspace = true
 features = ["proxy"]
+
+[dependencies.ng-gateway-xsd]
+workspace = true
+features = ["dialect"]
+
+[dev-dependencies.ng-gateway-xsd]
+workspace = true
+features = ["engine"]
 
 [dev-dependencies.ng-gateway-test-support]
 path = "../tests/support"

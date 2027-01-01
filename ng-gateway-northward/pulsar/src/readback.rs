@@ -17,7 +17,7 @@ use pulsar::{
     consumer::ExactConsumerBuild, message::proto::MessageIdData, Consumer, ConsumerMessageLimits,
     ConsumerOptions, Pulsar, SubType,
 };
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use std::{collections::BTreeMap, mem, path::Path, time::Duration};
 use tokio::{
     runtime::{Handle, RuntimeFlavor},
     sync::Semaphore,
@@ -117,7 +117,7 @@ pub(super) async fn read(
                     }
                     None=>Ok(Observation::Absent),
                     Some(Err(cause))=>{
-                        tracing::warn!(category=?std::mem::discriminant(&cause),"Output readback native consumer failure");
+                        tracing::warn!(category=?mem::discriminant(&cause),"Output readback native consumer failure");
                         Err(unavailable())
                     }
                 }

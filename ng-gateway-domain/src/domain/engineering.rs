@@ -1,13 +1,12 @@
 //! Boot engineering assets and operator-facing ingestion evidence.
 
 use crate::{
-    domain::configuration::ConfigurationRevision,
     enums::common::{AccessMode, DataPointType},
     error::engineering::EngineeringError,
 };
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use ng_gateway_models::value::data_type::DataType;
+use ng_gateway_models::{identity::ConfigurationRevision, value::data_type::DataType};
 use ng_gateway_sdk::engineering::{AssetDigest, CapturedDeclarationProvenance, NsdIdentity};
 use serde::{
     de::{Error as DeserializeError, SeqAccess, Visitor},

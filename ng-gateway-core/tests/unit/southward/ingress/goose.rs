@@ -5,6 +5,10 @@
 use super::{payload, sample, Fixture};
 use asn1::Limits as Asn1Limits;
 use chrono::Utc;
+use commissioning::{
+    Command as CommissioningCommand, Context as CommissioningContext,
+    Limits as CommissioningLimits, ObservationScope,
+};
 use group::{Context as GroupContext, Input as GroupInput, Limits as GroupLimits, Sources};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use ng_driver_iec61850::dispatch::IecConnector;
@@ -199,12 +203,12 @@ impl NativeFactoryFixture {
         let handle = supervisor
             .load_handle_at_generation(generation)
             .ok_or("no connected GOOSE handle")?;
-        let scope = commissioning::ObservationScope {
+        let scope = ObservationScope {
             channel_id: 1,
             revision: 1,
             device: Some("PlantDomain".into()),
             duration_ms: 5_000,
-            limits: commissioning::Limits {
+            limits: CommissioningLimits {
                 page: 7,
                 items: 128,
                 work: 128,
@@ -219,8 +223,8 @@ impl NativeFactoryFixture {
         ));
         let session = handle.prepare_observation(scope)?;
         let budget = ByteBudget::try_new(2 * 1024 * 1024)?;
-        let context = commissioning::Context {
-            generation: generation.session_epoch,
+        let context = CommissioningContext {
+            generation: generation.session_epoch.get(),
             deadline: Instant::now() + Duration::from_secs(5),
             revocations: None,
             cancel: Authority::new(budget.clone())?,
@@ -230,12 +234,12 @@ impl NativeFactoryFixture {
         };
         let before = budget.used_bytes();
         let opening = session
-            .execute(commissioning::Command::Open, context.clone())
+            .execute(CommissioningCommand::Open, context.clone())
             .await?;
         assert!(opening.entries.is_empty());
         assert!(matches!(
             session
-                .execute(commissioning::Command::Services, context.clone())
+                .execute(CommissioningCommand::Services, context.clone())
                 .await,
             Err(DriverError::InvalidStateError(_))
         ));
@@ -276,7 +280,7 @@ impl NativeFactoryFixture {
                 .timestamp_millis(),
         )?;
         let mut page = session
-            .execute(commissioning::Command::Stop, context.clone())
+            .execute(CommissioningCommand::Stop, context.clone())
             .await?;
         let mut count = 0u32;
         let mut last = 0;
@@ -309,13 +313,13 @@ impl NativeFactoryFixture {
             }
             assert!(count < 80);
             page = session
-                .execute(commissioning::Command::Next, context.clone())
+                .execute(CommissioningCommand::Next, context.clone())
                 .await?;
         }
         assert!((1..80).contains(&count));
         assert_eq!(last, last_received);
         session
-            .execute(commissioning::Command::Close, context.clone())
+            .execute(CommissioningCommand::Close, context.clone())
             .await?;
         assert_eq!(budget.used_bytes(), before);
         assert!(supervisor
@@ -989,8 +993,8 @@ fn source(generation: IngressGeneration, pool: &Arc<Pool>) -> TestResult<Guard> 
     Ok(Guard::new(
         Identity {
             scope: 1,
-            model_generation: generation.config_epoch,
-            capture_generation: generation.session_epoch,
+            model_generation: generation.config_epoch.get(),
+            capture_generation: generation.session_epoch.get(),
             source_index: 0,
         },
         Binding::new(
@@ -1408,11 +1412,17 @@ fn real_generation_retirement_preserves_a_newer_connection_and_rejects_a_foreign
     );
     for generation in [
         IngressGeneration {
-            config_epoch: current.config_epoch + 1,
+            config_epoch: current
+                .config_epoch
+                .checked_next()
+                .expect("test epoch can advance"),
             ..current
         },
         IngressGeneration {
-            session_epoch: current.session_epoch + 1,
+            session_epoch: current
+                .session_epoch
+                .checked_next()
+                .expect("test epoch can advance"),
             ..current
         },
     ] {

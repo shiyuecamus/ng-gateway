@@ -11,6 +11,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "unit/mqtt_reconnect/mod.rs"]
+mod reconnect;
+
 struct Relay(Child);
 impl Drop for Relay {
     fn drop(&mut self) {

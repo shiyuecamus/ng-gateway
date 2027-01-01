@@ -335,21 +335,54 @@ function checkCertificate() {
   assert.equal(validateOutput({ ...response, ip_addresses: '192.0.2.7' }), false);
 }
 
+function checkReceipts() {
+  const receipt = { transfer_id: 'abc92931-8682-4426-8b06-1c036713e635', part: 1, state: 'staged' };
+  const ack = { type: 'ack', sequence: '18446744073709551615', receipts: [receipt] };
+  assert.ok(validateInput(ack), JSON.stringify(validateInput.errors));
+  assert.ok(validateInput({ ...ack, receipts: [{ ...receipt, state: 'applied' }] }));
+  for (const invalid of [
+    { type: 'ack', sequence: '1' }, { ...ack, sequence: '01' },
+    { ...ack, sequence: '18446744073709551616' }, { ...ack, sequence: 1 },
+    { ...ack, receipts: [{ ...receipt, state: 'received' }] },
+    { ...ack, receipts: [{ ...receipt, part: -1 }] },
+  ]) assert.equal(validateInput(invalid), false);
+}
+
 function checkMonitor() {
-  assert.ok(validateInput({ type: 'subscribe', request_id: 'device', device_ids: [7] }));
+  checkReceipts();
+  const select = { type: 'subscribe', request_id: 'device', device_ids: [7] };
+  assert.equal(validateInput(select), false);
+  for (const selection of [
+    { kind: 'all' }, { kind: 'points', point_ids: [9, 10] },
+    { kind: 'page', offset: 0, limit: 20, scope: 'shared', query: '温度' },
+  ]) assert.ok(validateInput({ ...select, selection }), JSON.stringify(validateInput.errors));
   assert.ok(validateInput({ type: 'unsubscribe', request_id: 'device' }));
   assert.equal(validateInput({ type: 'subscribe', requestId: 'old', deviceIds: [7] }), false);
   assert.equal(validateInput({ type: 'unsubscribe', request_id: 'device', principal: 1 }), false);
   assert.ok(validateOutput(response), JSON.stringify(validateOutput.errors));
-  assert.ok(validateOutput({ type: 'subscribed', request_id: 'device', device_ids: [7] }));
+  assert.ok(validateOutput({
+    type: 'subscribed', request_id: 'device', subscription_id: response.header.subscription_id,
+    devices: [{device_id: 7, channel_id: 3, activation_generation: '1', matched: 2, selected: 2}],
+  }));
+  assert.equal(validateOutput({ type: 'subscribed', request_id: 'device', device_ids: [7] }), false);
   assert.equal(validateOutput({ type: 'subscribed', requestId: 'device', deviceIds: [7] }), false);
-  const sample = response.telemetry.clock;
+  const stopped = {
+    type: 'device_error', request_id: 'device', subscription_id: response.header.subscription_id,
+    device_id: 7, activation_generation: '1', code: 'item_too_large',
+  };
+  for (const code of ['item_too_large', 'transfer_limit', 'transfer_expired', 'coverage_gap']) {
+    assert.ok(validateOutput({ ...stopped, code }), JSON.stringify(validateOutput.errors));
+  }
+  for (const invalid of [{device_id: undefined}, {code:'applied'}, {subscription_id: undefined}, {part:0}]) {
+    assert.equal(validateOutput({ ...stopped, ...invalid }), false);
+  }
+  const sample = response.changes[0].sample;
   assert.equal(sample.origin.config_epoch, '18446744073709551615');
   assert.equal(sample.value, '9223372036854775807');
   assert.equal(sample.source_quality.raw.bit_len, 4);
   assert.equal(sample.time_quality.clock_failure, true);
-  assert.equal(response.telemetry.floating.value.ieee754_bits, '7fc00001');
-  const frame = (point) => ({ ...response, telemetry: { clock: point } });
+  assert.equal(response.changes[1].sample.value.ieee754_bits, '7fc00001');
+  const frame = (point) => ({ ...response, changes: [{...response.changes[0], sample: point}] });
   assert.equal(validateOutput(frame({ ...sample, value: 9_007_199_254_740_992 })), false);
   assert.equal(validateOutput(frame({ ...sample, sourceQuality: sample.source_quality })), false);
   assert.equal(validateOutput(frame({
@@ -359,27 +392,21 @@ function checkMonitor() {
   assert.equal(validateOutput(frame({
     ...sample, value_type: 14, value: '170141183460469231731687303715884105728',
   })), false);
-  // Validate delivery.15/17 Delta frame contract alongside Snapshot.
   const delta = {
-    type: 'delta',
-    request_id: 'device',
-    activation_generation: '1',
-    base_version: '10',
-    version: '12',
-    meta: response.meta,
-    telemetry_upserts: { clock: sample },
-    attributes_upserts: { client: {}, shared: {}, server: {} },
-    removed_telemetry: [],
-    removed_attributes: { client: [], shared: [], server: [] },
-    last_update: response.last_update,
+    ...response,
+    header: { ...response.header, transfer: {kind:'delta',base_version:'10'}, version:'12' },
+    changes: [{op: 'remove', scope:'telemetry', slot:0, point_id: 9, point_key:'clock'}],
   };
   assert.ok(validateOutput(delta), JSON.stringify(validateOutput.errors));
-  assert.equal(validateOutput({ ...delta, version: 12 }), false);
-  assert.equal(validateOutput({ ...delta, base_version: '18446744073709551616' }), false);
-  assert.equal(validateOutput({ ...delta, unexpected: true }), false);
+  for (const invalid of [
+    { ...delta, header: { ...delta.header, version: 12 } },
+    { ...delta, header: { ...delta.header, transfer:{kind:'delta',base_version:'18446744073709551616'} } },
+    { ...delta, boundary:'done' }, { ...delta, unexpected:true }, { ...delta, type:'delta' },
+  ]) assert.equal(validateOutput(invalid), false);
 }
 
 function checkMetrics() {
+  checkReceipts();
   assert.ok(validateInput({ type: 'subscribe', request_id: 'metrics', scope: 'global' }));
   assert.ok(validateInput({
     type: 'subscribe', request_id: 'app', scope: 'app', id: 8, interval_ms: '18446744073709551615',
@@ -700,6 +727,23 @@ function checkControl() {
   }
   assert.ok(validateOutput(response), JSON.stringify(validateOutput.errors));
   const operation = isDetail ? response.operation : response;
+  const snapshot = operation.target_snapshot;
+  const valid = (target_snapshot) => {
+    const candidate = { ...operation, target_snapshot };
+    return validateOutput(isDetail ? { ...response, operation: candidate } : candidate);
+  };
+  const { resolution } = snapshot;
+  const { target } = resolution;
+  assert.equal(target.kind, 'point');
+  assert.equal(target.input.logical.value, '00abff');
+  for (const invalid of [null, {}, { ...snapshot, format: 'legacy' }, { pointId: 5 },
+    { ...snapshot, resolution: { ...resolution, deviceId: 0 } },
+    { ...snapshot, resolution: { ...resolution, association: { configEpoch: '1', sessionEpoch: '0' } } },
+  ]) assert.equal(valid(invalid), false);
+  for (const invalid of [{ ...target, kind: 'other' }, { ...target, input: { ...target.input, actionId: 7 } },
+    ...['f', 'Ab', '0xab', 'ab ', 'gg', 12].map(value =>
+      ({ ...target, input: { ...target.input, logical: { dataType: 12, value } } })),
+  ]) assert.equal(valid({ ...snapshot, resolution: { ...resolution, target: invalid } }), false);
   const invalid = { ...operation, authority_binding_revision: 9007199254740992 };
   assert.equal(validateOutput(isDetail ? { ...response, operation: invalid } : invalid), false);
   const retired = { ...operation, operationId: operation.operation_id };
@@ -1106,7 +1150,7 @@ for (const [schema, title, file] of declarations) {
       : schema;
   const declaration = await compile(declarationSchema, title, {
     bannerComment: `// Generated from the Rust management ${contract} contract.`,
-    format: isActionAccess || resource === 'action' || isCommissioning || isNetwork || isEngineeringAsset || isEngineeringBrowse || isEngineeringCompare || isEngineeringPublication || (schema === output && (isMetrics || isMonitor)),
+    format: isActionAccess || resource === 'action' || isCommissioning || isNetwork || isEngineeringAsset || isEngineeringBrowse || isEngineeringCompare || isEngineeringPublication || (schema === output && (isMetrics || isMonitor || isControl || resource === 'control-submit')),
     unknownAny: true,
     strictIndexSignatures: true,
     unreachableDefinitions: false,

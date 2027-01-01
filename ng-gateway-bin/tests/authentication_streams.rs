@@ -39,7 +39,7 @@ use std::{
     fs::{self, File, Permissions},
     iter,
     net::TcpListener,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::{Child, Command, Stdio},
     time::Duration,
 };
@@ -174,7 +174,7 @@ async fn real_identity_routes_keep_positional_requests_and_private_responses() -
     );
     let ticket = ticket.json::<Value>().await?;
     let ticket = &ticket["data"];
-    assert_eq!(field(ticket, "protocol")?, "ng-gateway-boot");
+    assert_eq!(field(ticket, "protocol")?, "ng-gateway-stream.v2");
     assert!(field(ticket, "ticket_protocol")?.starts_with("ng-ticket."));
     assert!(field(ticket, "expires_in_ms")?.parse::<u64>()? > 0);
     assert!(ticket.get("token").is_none());
@@ -285,12 +285,6 @@ allowed_ws_origins = ["http://console.example"]
             if name.to_string_lossy().starts_with("NG_") {
                 command.env_remove(name);
             }
-        }
-        if let Some(validator) = std_env::var_os("NG__GENERAL__ENGINEERING__VALIDATOR_PATH") {
-            if !Path::new(&validator).is_absolute() {
-                return Err("engineering qualification requires an absolute validator path".into());
-            }
-            command.env("NG__GENERAL__ENGINEERING__VALIDATOR_PATH", validator);
         }
         // Per-fixture read-only tools never change the user's process environment.
         let tools = self.directory.path().join("native-tools");
@@ -473,7 +467,7 @@ allowed_ws_origins = ["http://console.example"]
                 .headers()
                 .get("Sec-WebSocket-Protocol")
                 .and_then(|value| value.to_str().ok()),
-            Some("ng-gateway-boot")
+            Some("ng-gateway-stream.v2")
         );
         Ok(socket)
     }
@@ -1539,6 +1533,115 @@ async fn batch(socket: &mut Socket) -> TestResult<Value> {
     })
     .await?
 }
+fn applied_metrics(frame: &Value) -> TestResult<Value> {
+    let messages = frame["messages"].as_array().ok_or("no metrics")?;
+    assert_eq!(messages.len(), 1);
+    let sample = &messages[0];
+    assert_eq!(sample["type"], "snapshot");
+    assert_eq!(sample["scope"], "global");
+    let _: Uuid = field(sample, "subscription_id")?.parse()?;
+    let transfer: Uuid = field(sample, "transfer_id")?.parse()?;
+    let _: i64 = field(sample, "ts")?.parse()?;
+    let _: u64 = field(&sample["data"]["metrics"], "total_collections")?.parse()?;
+    Ok(
+        json!({"type":"ack","sequence":frame["sequence"],"receipts":[{"part":0,"state":"applied","transfer_id":transfer}]}),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_stream_receipts_fence_replacement_sessions_and_incomplete_application() -> TestResult
+{
+    let mut gateway = GatewayProcess::start(3600, 15000, 128).await?;
+    let admin = gateway.bootstrap().await?;
+    let mut obsolete = gateway.ticket(&admin, "metrics").await?;
+    obsolete["protocol"] = json!("ng-gateway-boot");
+    http_rejected(
+        gateway.connect(&obsolete, "metrics", &gateway.origin).await,
+        401,
+    );
+    let subscribe = |request: &str| json!({"type":"subscribe","request_id":request,"scope":"global","interval_ms":"200"});
+    let mut original = None;
+    for fault in [
+        "missing",
+        "staged",
+        "wrong_part",
+        "old_connection",
+        "duplicate",
+        "foreign",
+        "conflicting_replay",
+        "old_selection",
+    ] {
+        let mut socket = gateway
+            .connect(
+                &gateway.ticket(&admin, "metrics").await?,
+                "metrics",
+                &gateway.origin,
+            )
+            .await?;
+        send(&mut socket, subscribe("A")).await?;
+        let first = batch(&mut socket).await?;
+        let original_receipt = applied_metrics(&first)?;
+        assert_eq!(first["sequence"], "1");
+        let mut bad = original_receipt.clone();
+        match fault {
+            "missing" => bad = json!({"type":"ack","sequence":"1"}),
+            "staged" => bad["receipts"][0]["state"] = json!("staged"),
+            "wrong_part" => bad["receipts"][0]["part"] = json!(1),
+            "old_connection" => bad = original.take().ok_or("missing prior receipt")?,
+            "duplicate" => {
+                bad["receipts"] = json!([
+                    original_receipt["receipts"][0],
+                    original_receipt["receipts"][0]
+                ])
+            }
+            "foreign" => bad["receipts"][0]["transfer_id"] = json!(Uuid::new_v4()),
+            "conflicting_replay" => {
+                send(&mut socket, original_receipt.clone()).await?;
+                send(&mut socket, original_receipt.clone()).await?;
+                let second = batch(&mut socket).await?;
+                assert_eq!(second["sequence"], "2");
+                send(&mut socket, original_receipt).await?;
+                send(&mut socket, applied_metrics(&second)?).await?;
+                let third = batch(&mut socket).await?;
+                assert_eq!(third["sequence"], "3");
+                bad = applied_metrics(&second)?;
+                bad["receipts"][0]["state"] = json!("staged");
+            }
+            "old_selection" => {
+                send(&mut socket, subscribe("B")).await?;
+                let second = batch(&mut socket).await?;
+                assert_eq!(second["sequence"], "2");
+                assert_eq!(second["messages"][0]["request_id"], "B");
+                assert_ne!(
+                    first["messages"][0]["subscription_id"],
+                    second["messages"][0]["subscription_id"]
+                );
+                send(&mut socket, original_receipt).await?;
+                send(&mut socket, applied_metrics(&second)?).await?;
+                let third = batch(&mut socket).await?;
+                assert_eq!(third["sequence"], "3");
+                bad["sequence"] = json!("3");
+            }
+            _ => return Err("unknown receipt fault".into()),
+        }
+        if fault == "missing" {
+            original = Some(applied_metrics(&first)?);
+        }
+        send(&mut socket, bad).await?;
+        let frame = time::timeout(Duration::from_secs(3), socket.next())
+            .await?
+            .ok_or("no notice")??;
+        let text = frame.to_text()?;
+        let notice: Value = serde_json::from_str(text)?;
+        assert_eq!(notice["type"], "error", "{fault}");
+        assert_eq!(notice["code"], "invalid_stream_request", "{fault}");
+        closed(&mut socket).await?;
+    }
+    gateway.stop().await?;
+    gateway.completed = true;
+    Ok(())
+}
+
 async fn closed(socket: &mut Socket) -> TestResult {
     time::timeout(Duration::from_secs(4), async {
         while let Some(message) = socket.next().await {
@@ -1643,7 +1746,7 @@ async fn real_gateway_sessions_tickets_flow_control_revocation_and_restart() -> 
     };
     let response: Value = serde_json::from_str(&response)?;
     assert_eq!(response["code"], "invalid_stream_request");
-    assert!(field(&response, "message")?.contains("Invalid metrics request"));
+    assert!(field(&response, "message")?.contains("Invalid or oversized WebSocket frame"));
     closed(&mut legacy).await?;
 
     let ticket = gateway.ticket(&admin, "metrics").await?;
@@ -1675,11 +1778,7 @@ async fn real_gateway_sessions_tickets_flow_control_revocation_and_restart() -> 
     )
     .await?;
     let first = batch(&mut active).await?;
-    send(
-        &mut active,
-        json!({"type":"ack","sequence":first["sequence"]}),
-    )
-    .await?;
+    send(&mut active, applied_metrics(&first)?).await?;
     assert_eq!(batch(&mut active).await?["sequence"], "2");
     let mut second = gateway
         .connect(
@@ -1854,11 +1953,7 @@ async fn real_permissions_user_disable_and_password_reset_revoke_live_streams() 
     )
     .await?;
     let first = batch(&mut stream).await?;
-    send(
-        &mut stream,
-        json!({"type":"ack","sequence":first["sequence"]}),
-    )
-    .await?;
+    send(&mut stream, applied_metrics(&first)?).await?;
     gateway
         .ok(
             Method::PUT,
@@ -1969,11 +2064,11 @@ async fn real_idle_stream_expiry_and_input_limits_cannot_keep_a_session_alive() 
     for (request, reason) in [
         (
             json!({"type":"subscribe","requestId":"legacy","deviceIds":[1]}),
-            "Invalid monitor request",
+            "Invalid or oversized WebSocket frame",
         ),
         (
-            json!({"type":"subscribe","request_id":"over-budget","device_ids":vec![1;129]}),
-            "Monitor subscription exceeds its limit",
+            json!({"type":"subscribe","request_id":"over-budget","device_ids":vec![1;129],"selection":{"kind":"all"}}),
+            "Invalid device count",
         ),
     ] {
         let mut invalid = gateway

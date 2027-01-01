@@ -5,7 +5,6 @@ use super::{
 };
 use crate::{
     auth::tests::Fixture as TestsFixture,
-    configuration::ChannelOperationGates,
     control::{tests::Fixture as ControlFixture, ControlCoordinator},
     control_runtime::{ControlPersistence, ControlRuntime},
     northward::manager::NGNorthwardManager,
@@ -15,12 +14,15 @@ use crate::{
     },
 };
 use control_request::ControlRequest as ControlRequestControlRequest;
-use dashmap::DashMap;
+use dashmap::{try_result::TryResult, DashMap};
 use ng_gateway_common::{log::control::LogControlRuntime, metrics::NGMetricsHub};
 use ng_gateway_domain::{
     authentication::AuthenticationAuthority,
     domain::{
-        control::{ControlRouteProposal, ControlVerification},
+        control::{
+            target::{Parameter, Resolution, ResolvedControlTarget, Scalar},
+            ControlRouteProposal, ControlVerification,
+        },
         control_request::{self, ControlCaller, ControlTargetExpectation, ControlValue},
         driver::{DriverArtifactIdentity, NewDriver},
         native_artifact::NativeImageLimits,
@@ -36,31 +38,40 @@ use ng_gateway_models::{
         phase::ControlSendPhase,
         state::ControlOperationState,
     },
+    identity::{BindingRevision, OperationId},
     value::{data_type::DataType, NGValue},
 };
 use ng_gateway_native::{
-    plugin_identity::resident::NativeImageRegistry,
+    plugin_identity::resident::{NativeImageRegistry, ResidentImage},
     southward_control::{ControlAuthority, ControlInvocation, ControlRequest},
 };
 use ng_gateway_runtime::{
     admission::{ByteBudget, ByteLease, DataLease},
     allocation::Shared,
+    execution::ProcessMemory,
 };
 use ng_gateway_sdk::{
     engineering,
     error::DriverError,
     ingress::{IngressGeneration, SampleIngress},
     revocation,
-    southward::types::Status,
+    southward::{
+        model::{ActionModel, PointModel},
+        types::Status,
+    },
 };
-use ng_gateway_test_support::sqlite_rows::{statement, ConfigurationRow};
+use ng_gateway_test_support::{
+    sqlite,
+    sqlite_rows::{statement, ConfigurationRow},
+};
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait};
 use serde_json::json;
 use std::{
     env,
     error::Error,
-    path::{Path, PathBuf},
-    sync::Arc,
+    path::PathBuf,
+    sync::{mpsc, Arc},
+    thread,
     time::{Duration, Instant},
 };
 use tokio::{
@@ -107,23 +118,26 @@ enum Authority {
     Revoked,
 }
 
-struct Installed {
+struct Installed<'a> {
+    point: &'a PointModel,
+    action: &'a ActionModel,
+    artifact: DriverArtifactIdentity,
     original: ControlFixture,
     instance: Shared<NativeObject>,
     device: Shared<NativeObject>,
     ingress: Arc<ChannelSampleIngress>,
     generation: IngressGeneration,
-    revision: u64,
+    revision: BindingRevision,
 }
 
-impl Installed {
+impl Installed<'_> {
     async fn launch(
         &self,
         id: u64,
         key: &str,
         command: Command,
         authority: Authority,
-    ) -> Result<Uuid, Box<dyn Error>> {
+    ) -> Result<OperationId, Box<dyn Error>> {
         let original = &self.original;
         let mut launch = original.launch(key, false, Duration::from_secs(8));
         let limits = *original.coordinator.capacity();
@@ -146,11 +160,54 @@ impl Installed {
                 end_exclusive: 127,
             }];
         }
+        // Bind the same IPC objects, ordered logical values and artifact that the
+        // independent peer will observe. A fixture's default device is unrelated.
+        let target = match &command {
+            Command::Point(_, value) => {
+                let logical = Scalar::try_from(value.clone())?;
+                ResolvedControlTarget::Point {
+                    point_id: self.point.id.try_into()?,
+                    point_key: self.point.key.clone(),
+                    point_name: self.point.name.clone(),
+                    wire: logical.clone(),
+                    logical,
+                }
+            }
+            Command::Action(_, values) => {
+                assert_eq!(self.action.inputs.len(), values.len());
+                let mut parameters = Vec::with_capacity(values.len());
+                for (input, value) in self.action.inputs.iter().zip(values) {
+                    let logical = Scalar::try_from(value.clone())?;
+                    parameters.push(Parameter {
+                        key: input.key.clone(),
+                        wire: logical.clone(),
+                        logical,
+                    });
+                }
+                ResolvedControlTarget::ParameterAction {
+                    action_id: self.action.id.try_into()?,
+                    action_name: self.action.name.clone(),
+                    command: self.action.command.clone(),
+                    parameters,
+                }
+            }
+        };
+        launch.registration.client_request = sqlite::intent(&serde_json::to_value(&target)?);
+        launch.registration.target_snapshot = Arc::new(Resolution {
+            channel_id: 1.try_into()?,
+            device_id: self.point.device_id.try_into()?,
+            channel_name: "native-modbus".into(),
+            device_name: "device".into(),
+            driver_artifact: self.artifact.clone(),
+            association: self.generation,
+            protocol_binding: None,
+            target,
+        });
         launch.registration.binding = binding.clone();
-        launch.registration.device_id = 10;
+        launch.registration.device_id = 10i32.try_into().expect("valid fixture device_id");
         launch.registration.authority_binding_revision = self.revision;
         launch.target.binding = binding;
-        launch.target.device_id = 10;
+        launch.target.device_id = 10i32.try_into().expect("valid fixture device_id");
         launch.target.authority_binding_revision = self.revision;
         launch.target.generation = self.generation;
         let ingress = Arc::clone(&self.ingress);
@@ -185,7 +242,7 @@ impl Installed {
 
     async fn check_dispatch(
         &self,
-        id: Uuid,
+        id: OperationId,
         phase: ControlSendPhase,
     ) -> Result<(), Box<dyn Error>> {
         let read = self.original.receiving()?;
@@ -198,6 +255,30 @@ impl Installed {
             .ok_or("native wire request has no durable operation")?;
         assert_eq!(operation.state, ControlOperationState::Dispatching);
         assert_eq!(operation.phase, Some(phase));
+        let resolved = &operation.target_snapshot.resolution;
+        assert_eq!(i32::from(resolved.device_id), self.point.device_id);
+        assert_eq!(resolved.association, self.generation);
+        assert_eq!(resolved.driver_artifact, self.artifact);
+        match (&resolved.target, phase) {
+            (ResolvedControlTarget::Point { point_id, .. }, ControlSendPhase::ParameterWrite) => {
+                assert_eq!(i32::from(*point_id), self.point.id)
+            }
+            (
+                ResolvedControlTarget::ParameterAction {
+                    action_id,
+                    parameters,
+                    ..
+                },
+                ControlSendPhase::Action,
+            ) => {
+                assert_eq!(i32::from(*action_id), self.action.id);
+                assert!(parameters
+                    .iter()
+                    .map(|p| p.key.as_str())
+                    .eq(["primary", "secondary"]));
+            }
+            _ => return Err("unexpected durable native target".into()),
+        }
         assert_eq!(
             events
                 .iter()
@@ -218,8 +299,8 @@ pub(super) async fn verify(
     instance: &Shared<NativeObject>,
     device: &Shared<NativeObject>,
     [point, action]: [&Shared<NativeObject>; 2],
-    artifact: &Path,
-    checksum: &str,
+    (point_model, action_model): (&PointModel, &ActionModel),
+    image: &ResidentImage,
     peer: &mut TcpStream,
 ) -> Result<(), Box<dyn Error>> {
     let original = ControlFixture::with_settings(ControlSettings::default()).await?;
@@ -234,13 +315,29 @@ pub(super) async fn verify(
     let authority_id = registration.target.binding.authority_id;
     let authority_budget = registration.input_credit.clone();
     drop(registration);
-    let artifact_path = artifact
+    assert_eq!(point_model.device_id, action_model.device_id);
+    let probe = image.driver_metadata(SourceType::BuiltIn)?;
+    let checksum = image.checksum();
+    assert_eq!(probe.checksum, checksum);
+    let artifact = DriverArtifactIdentity {
+        checksum: probe.checksum,
+        driver_type: probe.driver_type,
+        version: probe.version,
+        boot_contract: probe.boot_contract,
+        sdk_version: probe.sdk_version,
+        os_type: probe.os_type.into(),
+        os_arch: probe.os_arch.into(),
+        size: probe.size,
+    };
+    artifact.validate()?;
+    let artifact_path = image
+        .source_path()
         .to_str()
         .ok_or("native artifact path is not UTF-8")?;
     database.execute_raw(Statement::from_sql_and_values(
         DatabaseBackend::Sqlite,
         "UPDATE driver SET name='modbus', driver_type='modbus', path=?, checksum=?, size=? WHERE id=1",
-        vec![artifact_path.into(), checksum.into(), i64::try_from(artifact.metadata()?.len())?.into()],
+        vec![artifact_path.into(), checksum.into(), artifact.size.into()],
     )).await?;
     let channel_config = json!({
         "connection": {"kind": "tcp", "host": "127.0.0.1", "port": peer.local_addr()?.port()},
@@ -262,8 +359,8 @@ pub(super) async fn verify(
         .propose_route(
             ControlRouteProposal {
                 authority_id,
-                channel_id: 1,
-                device_id: 10,
+                channel_id: 1.try_into()?,
+                device_id: 10.try_into()?,
                 expected_revision: None,
                 route_snapshot: json!({"artifactSha256":checksum,"protocol":"modbus","unit":1}),
             },
@@ -275,7 +372,7 @@ pub(super) async fn verify(
         .await?;
     let verified = authorities
         .verify_route(
-            10,
+            10.try_into()?,
             route.revision,
             ControlVerification {
                 principal: "engineer:1".into(),
@@ -288,6 +385,9 @@ pub(super) async fn verify(
         .await?;
     assert_eq!(verified.authority_id, authority_id);
     let installed = Installed {
+        point: point_model,
+        action: action_model,
+        artifact,
         original,
         instance: instance.clone(),
         device: device.clone(),
@@ -435,7 +535,7 @@ async fn actual_core_modbus_control_records_its_grant_before_the_write(
             max_image_bytes: size,
             max_concurrent_loads: 1,
         },
-        &ng_gateway_runtime::execution::ProcessMemory::from(original.clone()),
+        &ProcessMemory::from(original.clone()),
         Default::default(),
         &RuntimePaths::capture(".").expect("absolute test installation root"),
     )?;
@@ -506,7 +606,6 @@ async fn actual_core_modbus_control_records_its_grant_before_the_write(
         host,
         Default::default(),
     )?;
-    let gates = Arc::new(ChannelOperationGates::default());
     let authorities = repository.control_authority();
     let control = ControlRuntime::new(
         Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
@@ -519,7 +618,6 @@ async fn actual_core_modbus_control_records_its_grant_before_the_write(
         },
         Arc::clone(&manager),
         Arc::clone(&northward),
-        gates,
     );
 
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
@@ -585,7 +683,7 @@ async fn actual_core_modbus_control_records_its_grant_before_the_write(
         .await?;
     let (mut peer, _) = timeout(Duration::from_secs(5), listener.accept()).await??;
 
-    let result: Result<(Uuid, [u8; 12]), Box<dyn Error>> = async {
+    let result: Result<(OperationId, [u8; 12]), Box<dyn Error>> = async {
         let authority = PhysicalAuthorityId::try_from(Uuid::new_v4())?;
         let engineer = format!("user:{}", principal.user_id);
         let limits = coordinator.capacity();
@@ -595,26 +693,27 @@ async fn actual_core_modbus_control_records_its_grant_before_the_write(
             evidence: json!({"artifactSha256":identity.checksum,"unit":1}),
         };
         authorities.create(authority, "isolated Modbus".into(), &engineer, limits, &receiving).await?;
-        authorities.verify(authority, 1, evidence(), limits, &receiving).await?;
+        authorities.verify(authority, 1_i64.try_into()?, evidence(), limits, &receiving).await?;
         let route = authorities.propose_route(ControlRouteProposal {
-                authority_id: authority, channel_id: 1, device_id: 10,
+                authority_id: authority, channel_id: 1.try_into()?, device_id: 10.try_into()?,
                 expected_revision: None,
                 route_snapshot: json!({"artifactSha256":identity.checksum,"protocol":"modbus","unit":1}),
             },
             &engineer, "Explicit isolated device route", limits, &receiving,
         ).await?;
-        authorities.verify_route(10, route.revision, evidence(), limits, &receiving).await?;
+        authorities.verify_route(10.try_into()?, route.revision, evidence(), limits, &receiving).await?;
 
         let request = request_input_fixture::input(&original, || (
-            ControlRequestControlRequest::PointWrite { point_id: 7, value: ControlValue::Json(json!(0xD00D)) },
+            ControlRequestControlRequest::PointWrite { point_id: 7.try_into().expect("fixture point"), value: ControlValue::Json(json!(0xD00D)) },
             ControlCaller {
+                broker: None,
                 user: Some(principal.clone()),
                 principal: engineer,
                 scope: "control".into(),
-                idempotency_key: "core-c-modbus-accepted".into(),
+                idempotency_key: "core-c-modbus-accepted".parse().expect("fixture key"),
                 timeout_ms: Some(8000),
-                expected_configuration_revision: Some(1),
-                expected_target: ControlTargetExpectation { channel_id:Some(1), device_id:Some(10) },
+                expected_configuration_revision: Some(1i64.try_into().expect("fixture revision")),
+                expected_target: ControlTargetExpectation { channel_id:Some(1.try_into().expect("fixture channel")), device_id:Some(10.try_into().expect("fixture device")) },
                 received_at: Instant::now(),
             },
         ))?;
@@ -645,6 +744,34 @@ async fn actual_core_modbus_control_records_its_grant_before_the_write(
                 time::sleep(Duration::from_millis(5)).await;
             }
         }).await??;
+        // A lifecycle writer takes the ingress fence before updating the
+        // channel index. A history reader must never pin that index and wait
+        // for the same fence, even while it is adding a live observation.
+        let ingress = manager.get_channel(1)
+            .map(|entry| Arc::clone(&entry.ingress))
+            .ok_or("missing live channel")?;
+        let history = repository.control_history_reader();
+        let retention = request_input_fixture::input(&original, || ())?.into_parts().retention;
+        let executor = Handle::current();
+        let (send, receive) = mpsc::sync_channel(1);
+        let guard = ingress.session.lock().map_err(|_| "session poisoned")?;
+        let (timely, available, complete) = thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let response = executor.block_on(control.details(history.as_ref(), id, &retention));
+                let _cancelled = send.send(());
+                response.map(|result| result.is_some_and(|details|
+                    details.operation.operation_id==id &&
+                    details.operation.state==ControlOperationState::ServiceAccepted))
+            });
+            let timely = receive.recv_timeout(Duration::from_secs(2)).is_ok();
+            let available = matches!(manager.runtime.index.channels.try_get_mut(&1), TryResult::Present(_));
+            drop(guard);
+            (timely, available, reader.join())
+        });
+        let complete = complete.map_err(|_| "control history reader panicked")??;
+        if !(timely && available && complete) {
+            return Err("history must complete without retaining a channel index guard behind the sample fence".into());
+        }
         Ok((id, packet))
     }.await;
     coordinator.shutdown().await?;

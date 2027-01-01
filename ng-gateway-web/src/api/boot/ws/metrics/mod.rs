@@ -1,5 +1,10 @@
 //! Coalesced metrics snapshots share the authenticated stream owner and ACK budget.
 use chrono::Utc;
+use ng_gateway_contracts::management::{
+    connection::{ApplicationState, StreamReceipt},
+    metrics::{DecimalI64, MetricsPayload, MetricsRequest, MetricsResponse, MetricsScope},
+};
+use uuid::Uuid;
 use web::{Data, Payload};
 mod projection;
 
@@ -14,9 +19,6 @@ use crate::{
     ManagementServices,
 };
 use actix_web::{web, Error as ActixError, HttpRequest, HttpResponse};
-use ng_gateway_contracts::management::metrics::{
-    DecimalI64, MetricsPayload, MetricsRequest, MetricsResponse, MetricsScope,
-};
 use ng_gateway_domain::{
     authentication::Permission,
     enums::common::{EntityType, Operation},
@@ -29,6 +31,7 @@ use std::{
 };
 
 struct Subscription {
+    subscription_id: Uuid,
     request_id: String,
     interval: Duration,
     due: Instant,
@@ -97,20 +100,21 @@ async fn validate(
 }
 async fn run(connection: &mut Connection) -> Result<(), WebError> {
     let mut subscriptions: BTreeMap<(MetricsScope, Option<i32>), Subscription> = BTreeMap::new();
+    let mut next = None;
     loop {
         match connection.event().await? {
             Event::Closed => return Ok(()),
-            Event::Ack(_) => {}
+            Event::Ack => {}
             Event::PolicyChanged => {
                 connection.require_endpoint().await?;
                 for (scope, id) in subscriptions.keys() {
                     validate(connection, *scope, *id).await?;
                 }
             }
-            Event::Text(text) => {
+            Event::Selection(command) => {
                 connection.require_endpoint().await?;
-                let command: MetricsRequest = serde_json::from_str(&text)
-                    .map_err(|_| WebError::BadRequest("Invalid metrics request".into()))?;
+                connection.discard_inflight();
+                let subscription_id = Uuid::new_v4();
                 let (request_id, scope, id) = match command {
                     MetricsRequest::Subscribe {
                         request_id,
@@ -138,6 +142,7 @@ async fn run(connection: &mut Connection) -> Result<(), WebError> {
                         subscriptions.insert(
                             (scope, id),
                             Subscription {
+                                subscription_id,
                                 request_id: request_id.clone(),
                                 interval: Duration::from_millis(
                                     interval_ms.map_or(1000, |value| value.0).clamp(200, 5000),
@@ -172,6 +177,7 @@ async fn run(connection: &mut Connection) -> Result<(), WebError> {
                 };
                 connection
                     .send(&MetricsResponse::<()>::Subscribed {
+                        subscription_id,
                         request_id: &request_id,
                         scope,
                         id,
@@ -186,10 +192,22 @@ async fn run(connection: &mut Connection) -> Result<(), WebError> {
                 let mut sources = Vec::new();
                 let mut apps = Vec::new();
                 let mut batch = connection.batch()?;
-                for ((scope, id), subscription) in &mut subscriptions {
-                    if subscription.due > Instant::now() {
+                let now = Instant::now();
+                let mut included = Vec::new();
+                let start = next
+                    .and_then(|key| subscriptions.keys().position(|item| *item == key))
+                    .unwrap_or(0);
+                let mut resume = None;
+                for (key @ (scope, id), subscription) in subscriptions
+                    .iter()
+                    .skip(start)
+                    .chain(subscriptions.iter().take(start))
+                {
+                    if subscription.due > now {
                         continue;
                     }
+                    let source_count = sources.len();
+                    let app_count = apps.len();
                     if let (MetricsScope::Channel | MetricsScope::Device, Some(channel)) =
                         (*scope, *id)
                     {
@@ -212,20 +230,32 @@ async fn run(connection: &mut Connection) -> Result<(), WebError> {
                         apps.push((id, instance));
                     }
                     validate(connection, *scope, *id).await?;
-                    append_snapshot(
-                        connection,
-                        &mut batch,
-                        *scope,
-                        *id,
-                        &subscription.request_id,
-                    )
-                    .await?;
-                    subscription.due = Instant::now() + subscription.interval;
+                    if !append_snapshot(connection, &mut batch, *scope, *id, subscription).await? {
+                        sources.truncate(source_count);
+                        apps.truncate(app_count);
+                        resume = Some(*key);
+                        break;
+                    }
+                    included.push(*key);
                 }
-                if !batch.is_empty() {
-                    connection
-                        .send_batch(batch, policy_generation, &sources, &apps)
-                        .await?;
+                if !batch.is_empty()
+                    && connection
+                        .send_batch(batch, policy_generation, sources, apps)
+                        .await?
+                {
+                    // If no item overflowed, start just after the last sender.
+                    // A timer firing a fraction early must not reset the round to key zero.
+                    next = resume.or_else(|| {
+                        included
+                            .last()
+                            .and_then(|last| subscriptions.keys().find(|key| *key > last).copied())
+                    });
+                    for key in included {
+                        let subscription = subscriptions
+                            .get_mut(&key)
+                            .ok_or(WebError::ServiceUnavailable)?;
+                        subscription.due = now + subscription.interval;
+                    }
                 }
             }
         }
@@ -236,8 +266,16 @@ async fn append_snapshot(
     batch: &mut Batch,
     scope: MetricsScope,
     id: Option<i32>,
-    request_id: &str,
-) -> Result<(), WebError> {
+    subscription: &Subscription,
+) -> Result<bool, WebError> {
+    let transfer_id = Uuid::new_v4();
+    let receipt = StreamReceipt {
+        transfer_id,
+        part: 0,
+        state: ApplicationState::Applied,
+    };
+    let subscription_id = subscription.subscription_id;
+    let request_id = &subscription.request_id;
     let ts = DecimalI64(Utc::now().timestamp_millis());
     let metrics = connection.state.metrics.as_ref();
     let payload: MetricsPayload<DeviceRows<'_>> = match (scope, id) {
@@ -279,20 +317,30 @@ async fn append_snapshot(
                 .streams
                 .traffic
                 .observe(TrafficPeak::SnapshotEntries, rows.len());
-            return batch.push(&MetricsResponse::Snapshot {
-                request_id,
-                ts,
-                payload: &MetricsPayload::Device {
-                    id: channel,
-                    data: DeviceRows { rows: &rows },
+            return batch.try_push_snapshot(
+                &MetricsResponse::Snapshot {
+                    transfer_id,
+                    subscription_id,
+                    request_id,
+                    ts,
+                    payload: &MetricsPayload::Device {
+                        id: channel,
+                        data: DeviceRows { rows: &rows },
+                    },
                 },
-            });
+                receipt,
+            );
         }
         _ => return Err(WebError::BadRequest("Invalid metrics scope".into())),
     };
-    batch.push(&MetricsResponse::Snapshot {
-        request_id,
-        ts,
-        payload: &payload,
-    })
+    batch.try_push_snapshot(
+        &MetricsResponse::Snapshot {
+            transfer_id,
+            subscription_id,
+            request_id,
+            ts,
+            payload: &payload,
+        },
+        receipt,
+    )
 }

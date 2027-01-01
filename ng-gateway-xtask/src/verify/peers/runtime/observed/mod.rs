@@ -12,6 +12,7 @@ use crate::{
     },
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
+use opcua::{Readbacks, Stage};
 use serde::{de::value::StrDeserializer, Deserialize, Serialize};
 use serde_json::{json, Error as JsonError, Map, Value};
 use std::{
@@ -474,7 +475,7 @@ enum Access {
 enum Probe {
     Service,
     Control(Access),
-    Commission(opcua::Stage),
+    Commission(Stage),
     Time(Freshness),
 }
 
@@ -501,17 +502,17 @@ fn required(
         for &role in roles {
             let modes: &[Probe] = match role {
                 Reference::OpcuaControl if file == "opcua-commissioning.spec.ts" => &[
-                    Probe::Commission(opcua::Stage::Restricted),
-                    Probe::Commission(opcua::Stage::Granted),
-                    Probe::Commission(opcua::Stage::Resubscribed),
-                    Probe::Commission(opcua::Stage::Regranted),
-                    Probe::Commission(opcua::Stage::Revoked),
-                    Probe::Commission(opcua::Stage::Applied),
-                    Probe::Commission(opcua::Stage::Cleared),
+                    Probe::Commission(Stage::Restricted),
+                    Probe::Commission(Stage::Granted),
+                    Probe::Commission(Stage::Resubscribed),
+                    Probe::Commission(Stage::Regranted),
+                    Probe::Commission(Stage::Revoked),
+                    Probe::Commission(Stage::Applied),
+                    Probe::Commission(Stage::Cleared),
                 ],
                 Reference::OpcuaControl if file == "iec104-interrogation.spec.ts" => &[
-                    Probe::Commission(opcua::Stage::Station101),
-                    Probe::Commission(opcua::Stage::Station110),
+                    Probe::Commission(Stage::Station101),
+                    Probe::Commission(Stage::Station110),
                 ],
                 Reference::OpcuaControl => &[
                     Probe::Control(Access::Write),
@@ -656,8 +657,8 @@ pub(in crate::verify) fn verify(
     let mut owners = BTreeSet::new();
     let mut times = Vec::new();
     let mut control_endpoint = None;
-    let mut commissioned = opcua::Readbacks::default();
-    let mut station = opcua::Readbacks::default();
+    let mut commissioned = Readbacks::default();
+    let mut station = Readbacks::default();
     for item in observations["sessions"]
         .as_array()
         .context("Missing reference children")?

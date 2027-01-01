@@ -1,9 +1,19 @@
 //! Retain only the reviewed members of the independent IEC catalogue releases.
-use crate::verify::{
-    abi::digest, evidence::read_json, execution::RunContext, peers::source::Build,
+use super::Native;
+use crate::{
+    build_artifacts::is_sha256,
+    verify::{
+        abi::digest,
+        evidence::{bounded_bytes, read_json},
+        execution::RunContext,
+        peers::source::Build,
+        schema_probe::{Assessment, Observation},
+    },
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
@@ -136,4 +146,130 @@ pub(super) fn verify(dir: &Path) -> AnyhowResult<()> {
         }
     }
     Ok(())
+}
+
+/// The publication editions differ from the schema version declared by all five originals.
+const SCHEMA: &str = "2017B6";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NamespaceProbe {
+    version: u32,
+    profile: String,
+    host_sha256: String,
+    originals: BTreeMap<String, Observation>,
+}
+
+/// Run before Playwright and check the same source bytes again after the UI journeys.
+pub(super) fn probe(
+    run: &RunContext,
+    work: &Path,
+    directory: &Path,
+    host: &Native,
+) -> AnyhowResult<Value> {
+    fs::create_dir(work)?;
+    host.verify()?;
+    let program = host.proof.manifest.host_filename()?;
+    let selected = host
+        .files
+        .get(program)
+        .context("Missing selected Gateway")?;
+    let path = host.directory.join(program);
+    let mut originals = BTreeMap::new();
+    for release in RELEASES {
+        for &(name, sha) in release.members {
+            let file = directory.join(release.slug).join(name);
+            let xml = bounded_bytes(&file, 8 * 1024 * 1024)?;
+            ensure!(
+                hex::encode(Sha256::digest(&xml)) == sha,
+                "IEC {} original changed before assessment: {name}",
+                release.slug
+            );
+            let stem = work.join(format!("original-{}", originals.len()));
+            let result = Assessment::capture(run, &stem, &path, SCHEMA, &xml)
+                .with_context(|| format!("IEC {} schema {SCHEMA}, member {name}", release.slug))?
+                .result;
+            result.check(sha, 0, 'V').with_context(|| {
+                format!("IEC {} failed {SCHEMA} acceptance: {name}", release.slug)
+            })?;
+            ensure!(
+                originals.insert(name.to_owned(), result).is_none(),
+                "Duplicate IEC original {name}"
+            );
+        }
+    }
+    host.verify()?;
+    verify(directory)?;
+    let proof = serde_json::to_value(NamespaceProbe {
+        version: 1,
+        profile: SCHEMA.into(),
+        host_sha256: selected.clone(),
+        originals,
+    })?;
+    review_probe(&proof, selected)?;
+    Ok(proof)
+}
+
+/// Authenticate against the independent IEC member digests, not the browser's own inventory.
+pub(in crate::verify) fn review_probe(value: &Value, host_sha256: &str) -> AnyhowResult<()> {
+    let proof =
+        NamespaceProbe::deserialize(value).context("Missing independent IEC assessments")?;
+    let members = expected();
+    ensure!(
+        proof.version == 1
+            && proof.profile == SCHEMA
+            && is_sha256(host_sha256)
+            && proof.host_sha256 == host_sha256
+            && proof.originals.len() == members.len(),
+        "Incomplete or mismatched IEC assessments for {SCHEMA}"
+    );
+    for (name, sha) in members {
+        proof
+            .originals
+            .get(name)
+            .with_context(|| format!("Missing IEC original {name}"))?
+            .check(sha, 0, 'V')
+            .with_context(|| format!("Wrong IEC {SCHEMA} assessment for {name}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{expected, review_probe};
+    use anyhow::{Context, Result as AnyhowResult};
+    use serde_json::{json, Value};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn a_browser_success_cannot_replace_one_of_the_original_namespace_assessments(
+    ) -> AnyhowResult<()> {
+        let host = "a".repeat(64);
+        let inputs = expected()
+            .into_iter()
+            .map(|(name, hash)| (name, json!({"input_sha256":hash,"code":0,"marker":"V"})))
+            .collect::<BTreeMap<_, _>>();
+        let proof =
+            json!({"version":1, "profile":"2017B6", "host_sha256":host, "originals":inputs});
+        review_probe(&proof, &host)?;
+        for (field, replacement) in [
+            ("/profile", json!("2017B5")),
+            ("/version", json!(2)),
+            ("/host_sha256", json!("f".repeat(64))),
+            ("/originals/ApplicableServiceNS.AppNS/code", json!(3)),
+            ("/originals/IEC_61850-8-1_2003A4.snsd/marker", json!("R")),
+            (
+                "/originals/IEC_61850-7-4_2007B6.nsd",
+                proof["originals"]["IEC_61850-7-3_2007B6.nsd"].clone(),
+            ),
+            ("/originals/IEC_61850-7-2_2007B6.nsd", Value::Null),
+        ] {
+            let mut changed = proof.clone();
+            *changed
+                .pointer_mut(field)
+                .context("Missing IEC test coordinate")? = replacement;
+            assert!(review_probe(&changed, &host).is_err(), "{field}");
+        }
+        Ok(())
+    }
 }

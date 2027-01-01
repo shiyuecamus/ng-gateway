@@ -19,10 +19,12 @@ use pulsar::{
     Error as PulsarError, Executor, Pulsar,
 };
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     time::{Duration, Instant},
 };
 use tokio::time;
+use tokio_util::sync::CancellationToken;
 
 /// Every native topic producer belongs to exactly one gateway connection attempt.
 pub struct ProducerCache<Exe: Executor> {
@@ -86,6 +88,8 @@ impl<Exe: Executor> ProducerCache<Exe> {
     /// Create a bounded topic producer and submit one already-batched host payload.
     pub(crate) async fn send(
         &mut self,
+        deadline: Instant,
+        cancel: &CancellationToken,
         topic: String,
         message: OutboundMessage,
         observer: Option<&Recorder>,
@@ -93,6 +97,16 @@ impl<Exe: Executor> ProducerCache<Exe> {
         if self.closing {
             return Err(DeliveryError::Disconnected);
         }
+        let authorized = || {
+            if cancel.is_cancelled() {
+                return Err(DeliveryError::Cancelled);
+            }
+            if Instant::now() >= deadline {
+                return Err(DeliveryError::TimedOut);
+            }
+            Ok(())
+        };
+        authorized()?;
         let key = message
             .partition_key
             .as_deref()
@@ -121,6 +135,7 @@ impl<Exe: Executor> ProducerCache<Exe> {
                 partitions
             }
         };
+        authorized()?;
         let physical_topic = if partitions == 0 {
             topic
         } else {
@@ -152,19 +167,28 @@ impl<Exe: Executor> ProducerCache<Exe> {
             self.topic_bytes += physical_bytes;
             self.producers.insert(physical_topic.clone(), producer);
         }
+        // Keep an uncancellable producer construction owned until it returns,
+        // including when the caller's send deadline expired during the lookup.
+        authorized()?;
         if let Some(observer) = observer {
             observer.retain(Output::PulsarTopic {
-                topic: std::borrow::Cow::Borrowed(&physical_topic),
+                topic: Cow::Borrowed(&physical_topic),
             });
         }
         let producer = self.producers.get_mut(&physical_topic).ok_or_else(|| {
             DeliveryError::ConfigurationRejected("native topic cache lost its producer".into())
         })?;
-        producer
-            .send_non_blocking(message)
+        authorized()?;
+        match producer
+            .submit_once(message, deadline, &|| authorized().is_ok())
             .await
-            .map_err(NativeFailure::from)
-            .map_err(DeliveryError::from)
+        {
+            Ok(receipt) => Ok(receipt),
+            Err(error) => {
+                authorized()?;
+                Err(NativeFailure::from(error).into())
+            }
+        }
     }
 
     fn check_budget(
@@ -251,9 +275,10 @@ mod tests {
         error::Error,
         process::Command,
         str as std_str,
-        time::{Duration, SystemTime, UNIX_EPOCH},
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
     use tokio::time;
+    use tokio_util::sync::CancellationToken;
 
     #[test]
     fn removed_native_batching_configuration_is_rejected() {
@@ -290,22 +315,54 @@ mod tests {
             properties: HashMap::new(),
             event_time: None,
         };
-        let receipt = cache.send(topic.clone(), message(), None).await?;
+        let receipt = cache
+            .send(
+                Instant::now() + Duration::from_secs(10),
+                &CancellationToken::new(),
+                topic.clone(),
+                message(),
+                None,
+            )
+            .await?;
         time::timeout(Duration::from_secs(10), receipt).await??;
         assert!(matches!(
-            cache.send(format!("{topic}-second"), message(), None).await,
+            cache
+                .send(
+                    Instant::now() + Duration::from_secs(10),
+                    &CancellationToken::new(),
+                    format!("{topic}-second"),
+                    message(),
+                    None
+                )
+                .await,
             Err(DeliveryError::ConfigurationRejected(_))
         ));
         cache.close().await?;
         assert!(cache.producers.is_empty());
         assert!(matches!(
-            cache.send(topic.clone(), message(), None).await,
+            cache
+                .send(
+                    Instant::now() + Duration::from_secs(10),
+                    &CancellationToken::new(),
+                    topic.clone(),
+                    message(),
+                    None
+                )
+                .await,
             Err(DeliveryError::Disconnected)
         ));
         let mut replacement = ProducerCache::new(client, config)?;
         time::timeout(
             Duration::from_secs(10),
-            replacement.send(topic, message(), None).await?,
+            replacement
+                .send(
+                    Instant::now() + Duration::from_secs(10),
+                    &CancellationToken::new(),
+                    topic,
+                    message(),
+                    None,
+                )
+                .await?,
         )
         .await??;
         replacement.close().await?;
@@ -319,6 +376,8 @@ mod tests {
         assert!(matches!(
             bytes_limited
                 .send(
+                    Instant::now() + Duration::from_secs(10),
+                    &CancellationToken::new(),
                     "persistent://public/default/too-long".into(),
                     message(),
                     None
@@ -451,7 +510,15 @@ mod tests {
         );
         time::timeout(
             Duration::from_secs(10),
-            cache.send(topic.clone(), message(), None).await?,
+            cache
+                .send(
+                    Instant::now() + Duration::from_secs(10),
+                    &CancellationToken::new(),
+                    topic.clone(),
+                    message(),
+                    None,
+                )
+                .await?,
         )
         .await??;
         let paused = PausedBroker::pause()?;
@@ -461,7 +528,15 @@ mod tests {
         ));
         assert_eq!(cache.producers.len(), 1);
         assert!(matches!(
-            cache.send(topic, message(), None).await,
+            cache
+                .send(
+                    Instant::now() + Duration::from_secs(10),
+                    &CancellationToken::new(),
+                    topic,
+                    message(),
+                    None
+                )
+                .await,
             Err(DeliveryError::Disconnected)
         ));
         drop(paused);
@@ -515,7 +590,15 @@ mod tests {
         for _ in 0..3 {
             time::timeout(
                 Duration::from_secs(10),
-                cache.send(topic.clone(), message(&key), None).await?,
+                cache
+                    .send(
+                        Instant::now() + Duration::from_secs(10),
+                        &CancellationToken::new(),
+                        topic.clone(),
+                        message(&key),
+                        None,
+                    )
+                    .await?,
             )
             .await??;
         }
@@ -537,7 +620,15 @@ mod tests {
             .await?;
         assert_eq!(stats["publishers"].as_array().map(Vec::len), Some(1));
         assert!(matches!(
-            cache.send(topic.clone(), message(&second_key), None).await,
+            cache
+                .send(
+                    Instant::now() + Duration::from_secs(10),
+                    &CancellationToken::new(),
+                    topic.clone(),
+                    message(&second_key),
+                    None
+                )
+                .await,
             Err(DeliveryError::ConfigurationRejected(_))
         ));
         assert_eq!(cache.producers.len(), 1);
@@ -558,7 +649,15 @@ mod tests {
             .error_for_status()?;
         time::timeout(
             Duration::from_secs(10),
-            cache.send(topic.clone(), message(&key), None).await?,
+            cache
+                .send(
+                    Instant::now() + Duration::from_secs(10),
+                    &CancellationToken::new(),
+                    topic.clone(),
+                    message(&key),
+                    None,
+                )
+                .await?,
         )
         .await??;
         assert_eq!(cache.routes.get(&topic), Some(&64));
@@ -567,7 +666,15 @@ mod tests {
         let mut replacement = ProducerCache::new(client.clone(), config)?;
         time::timeout(
             Duration::from_secs(10),
-            replacement.send(topic.clone(), message(&key), None).await?,
+            replacement
+                .send(
+                    Instant::now() + Duration::from_secs(10),
+                    &CancellationToken::new(),
+                    topic.clone(),
+                    message(&key),
+                    None,
+                )
+                .await?,
         )
         .await??;
         let next = RoutingPolicy::compute_partition_index_for_key(&key, 128);
@@ -585,7 +692,15 @@ mod tests {
             },
         )?;
         assert!(matches!(
-            byte_limited.send(topic.clone(), message(&key), None).await,
+            byte_limited
+                .send(
+                    Instant::now() + Duration::from_secs(10),
+                    &CancellationToken::new(),
+                    topic.clone(),
+                    message(&key),
+                    None
+                )
+                .await,
             Err(DeliveryError::ConfigurationRejected(_))
         ));
         assert!(byte_limited.producers.is_empty());

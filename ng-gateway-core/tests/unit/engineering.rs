@@ -1,10 +1,7 @@
 use super::{
-    browse::Browser,
-    input::Source,
-    mapping::Mapper,
-    quota_meter::EngineeringQuotaMeter,
-    service::EngineeringService,
-    validator::{Dialect, SchemaValidator},
+    assets::Assets, browse::Browser, input::Source, mapping::Mapper,
+    quota_meter::EngineeringQuotaMeter, service::EngineeringService, validator::SchemaValidator,
+    worker_fixture::FAULT_WORKER,
 };
 use crate::{auth::tests::Fixture, request_input_fixture};
 use bytes::Bytes;
@@ -17,8 +14,9 @@ use ng_gateway_domain::{
         NodeComponent, PointMapping, PrimitiveOrigin, ReportMapping, ReportPointMapping,
         ReportReservation, SelectionClass, XmlEncoding,
     },
-    enums::common::DataPointType,
-    error::{engineering::EngineeringError, NGError},
+    enums::common::{AccessMode, DataPointType},
+    error::{engineering::EngineeringError, lifecycle::StartupInterrupted, NGError},
+    lifecycle::StartupContext,
     ports::engineering::Engineering,
     settings::EngineeringSettings,
 };
@@ -29,6 +27,7 @@ use ng_gateway_sdk::{
 };
 #[cfg(unix)]
 use ng_gateway_test_support::peer::ValidatorFault;
+use ng_gateway_xsd::dialect::Dialect;
 use ng_proto_iec61850::{
     engineering::{
         observation::{self, Fcd, Input as ObservedInput, Limits as ObservedLimits},
@@ -40,18 +39,16 @@ use ng_proto_iec61850::{
 use observation::{Fcd as ObservationFcd, Input, Limits as ObservationLimits};
 use sha2::{Digest, Sha256};
 use std::{
-    env,
     error::Error as StdError,
     fs,
     io::Write,
-    path::PathBuf,
     str as std_str,
     sync::Arc,
     thread,
     time::{Duration, Instant as TimeInstant},
 };
 
-use tokio::{runtime::Handle, time::Instant};
+use tokio::{runtime::Handle, task, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 pub(super) const SOURCE: &str =
@@ -59,27 +56,6 @@ pub(super) const SOURCE: &str =
 
 const SYMBOLIC_SOURCE: &str =
     include_str!("../../../ng-gateway-protocols/iec61850/tests/fixtures/scl/symbolic.scd");
-
-/// Test configuration uses the same registered absolute validator setting as the real host.
-pub(super) struct Validator {
-    /// Explicit executable path; the service still performs real positive/negative probes.
-    pub path: PathBuf,
-}
-
-impl Validator {
-    /// An invalid explicit override fails; test setup never searches for a substitute backend.
-    pub fn from_environment() -> Result<Self, NGError> {
-        let path = env::var_os("NG__GENERAL__ENGINEERING__VALIDATOR_PATH")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| EngineeringSettings::default().validator_path);
-        if !path.is_absolute() {
-            return Err(NGError::ConfigurationError(
-                "test XSD validator setting must be absolute".into(),
-            ));
-        }
-        Ok(Self { path })
-    }
-}
 
 /// Supporting bytes persist without a model, validator dependency or activation authority.
 #[tokio::test]
@@ -91,21 +67,26 @@ async fn supporting_documents_keep_exact_bytes_and_never_compile_into_models(
     let database = auth.db.clone();
     let settings = EngineeringSettings {
         asset_dir: directory.path().join("assets"),
-        validator_path: PathBuf::from("/not-installed/xmllint"),
         ..EngineeringSettings::default()
     };
-    let service = EngineeringService::new(
-        settings.clone(),
-        auth.asset_reader(),
-        auth.capture_store(),
-        Handle::current(),
-        Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
-        auth.original_runtime.clone(),
-    )
-    .await?;
+    let service = FAULT_WORKER
+        .scope(
+            directory.path().join("missing-worker"),
+            EngineeringService::new(
+                settings.clone(),
+                auth.asset_reader(),
+                auth.capture_store(),
+                Handle::current(),
+                Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+                auth.original_runtime.clone(),
+            ),
+        )
+        .await?;
     assert!(service.status().document_import_available);
     assert!(!service.status().scl_import_available);
     assert!(!service.status().nsd_import_available);
+    assert!(!service.status().goose_source_plan_available);
+    assert!(service.status().mms_capture_available);
     let bytes = b"Opaque PICS laboratory material\0\xff".to_vec();
     let info = service
         .import_document(bytes.clone(), principal.clone())
@@ -252,7 +233,6 @@ async fn symbolic_array_sources_keep_durable_provenance_without_fabricating_miss
     let principal = auth.ready().await?;
     let database = auth.db.clone();
     let settings = EngineeringSettings {
-        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         ..EngineeringSettings::default()
     };
@@ -559,7 +539,6 @@ async fn offline_asset_upload_preview_original_and_restart_use_the_real_validato
     let principal = auth.ready().await?;
     let database = auth.db.clone();
     let settings = EngineeringSettings {
-        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         ..EngineeringSettings::default()
     };
@@ -624,7 +603,6 @@ async fn schema_or_semantic_failure_leaves_no_source_catalog_or_partial_model(
     let principal = auth.ready().await?;
     let database = auth.db.clone();
     let settings = EngineeringSettings {
-        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         ..EngineeringSettings::default()
     };
@@ -675,7 +653,6 @@ async fn utf16_upload_preserves_download_bytes_and_enforces_durable_quota(
     let principal = auth.ready().await?;
     let database = auth.db.clone();
     let settings = EngineeringSettings {
-        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         max_assets: 1,
         ..EngineeringSettings::default()
@@ -720,7 +697,6 @@ async fn missing_validator_and_changed_source_cannot_be_reported_as_valid(
     let principal = auth.ready().await?;
     let database = auth.db.clone();
     let settings = EngineeringSettings {
-        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         ..EngineeringSettings::default()
     };
@@ -746,18 +722,19 @@ async fn missing_validator_and_changed_source_cannot_be_reported_as_valid(
     ));
     service.shutdown().await?;
     drop(service);
-    let unavailable = EngineeringService::new(
-        EngineeringSettings {
-            validator_path: PathBuf::from("/nonexistent/validator"),
-            ..settings
-        },
-        auth.asset_reader(),
-        auth.capture_store(),
-        Handle::current(),
-        Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
-        auth.original_runtime.clone(),
-    )
-    .await?;
+    let unavailable = FAULT_WORKER
+        .scope(
+            directory.path().join("missing-worker"),
+            EngineeringService::new(
+                settings,
+                auth.asset_reader(),
+                auth.capture_store(),
+                Handle::current(),
+                Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+                auth.original_runtime.clone(),
+            ),
+        )
+        .await?;
     assert!(!unavailable.status().scl_import_available);
     assert!(unavailable.status().unavailable_reason.is_some());
     unavailable.shutdown().await?;
@@ -766,16 +743,112 @@ async fn missing_validator_and_changed_source_cannot_be_reported_as_valid(
     Ok(())
 }
 
+/// Unknown trees in the private asset root are never followed, removed or migrated.
+#[test]
+fn unowned_asset_directories_are_preserved_and_rejected() -> Result<(), Box<dyn StdError>> {
+    let root = tempfile::tempdir()?;
+    let foreign = root.path().join("unexpected");
+    fs::create_dir(&foreign)?;
+    let marker = foreign.join("unrelated");
+    fs::write(&marker, b"preserve")?;
+    let settings = EngineeringSettings {
+        asset_dir: root.path().to_path_buf(),
+        ..EngineeringSettings::default()
+    };
+    assert!(matches!(
+        Assets::open(settings, &[]),
+        Err(EngineeringError::Integrity(
+            "unexpected entry in private engineering directory"
+        ))
+    ));
+    assert_eq!(fs::read(marker)?, b"preserve");
+    Ok(())
+}
+
+/// A truncated or contradictory result cannot prove either side of a schema probe.
+#[test]
+fn verdicts_require_completed_input_and_matching_exit_and_output() -> Result<(), Box<dyn StdError>>
+{
+    let quota = Arc::new(EngineeringQuotaMeter::new());
+    let validator = SchemaValidator::new(EngineeringSettings::default(), Arc::clone(&quota))?;
+    for (exit, marker, sent, diagnostic) in [
+        (Some(0), b"".as_slice(), true, b"".as_slice()),
+        (Some(0), b"VV", true, b""),
+        (Some(0), b"V", false, b""),
+        (Some(0), b"V", true, b"stray"),
+        (Some(3), b"R", false, b""),
+        (Some(3), b"R", true, b""),
+        (Some(3), b"R", true, b"   "),
+        (Some(3), b"R", true, b"\xff"),
+        (Some(3), b"V", true, b""),
+        (Some(3), b"R", true, b"stray\nline"),
+        (Some(80), b"", true, b"stray"),
+        (Some(81), b"", true, b"stray"),
+        (Some(82), b"", true, b"stray"),
+        (Some(80), b"V", true, b""),
+        (Some(81), b"R", true, b""),
+        (Some(82), b"R", true, b""),
+        (Some(83), b"", true, b""),
+        (None, b"V", true, b""),
+    ] {
+        assert!(matches!(
+            validator.outcome(exit, sent, marker, diagnostic),
+            Err(EngineeringError::ValidatorUnavailable(_))
+        ));
+    }
+    assert!(matches!(
+        validator.outcome(Some(80), false, b"", b""),
+        Err(EngineeringError::Capacity("XSD worker heap"))
+    ));
+    assert!(matches!(
+        validator.outcome(Some(81), true, b"", b""),
+        Err(EngineeringError::Capacity("XSD worker allocations"))
+    ));
+    assert!(matches!(
+        validator.outcome(Some(82), true, b"", b""),
+        Err(EngineeringError::DiagnosticLimit)
+    ));
+    let counts = quota.snapshot();
+    assert_eq!(counts.refused_validator_heap, 1);
+    assert_eq!(counts.refused_validator_native_memory, 1);
+    assert_eq!(counts.refused_validator_diagnostics, 1);
+    assert_eq!(counts.refused_validator_deadlines, 0);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn contradictory_worker_verdicts_fail_in_the_real_subprocess() -> Result<(), Box<dyn StdError>>
+{
+    let directory = tempfile::tempdir()?;
+    for fault in [ValidatorFault::MissingVerdict, ValidatorFault::WrongVerdict] {
+        let validator = FAULT_WORKER.sync_scope(fault.install(directory.path())?, || {
+            SchemaValidator::new(
+                EngineeringSettings::default(),
+                Arc::new(EngineeringQuotaMeter::new()),
+            )
+        })?;
+        assert!(matches!(
+            validator
+                .validate(
+                    Dialect::Scl(Profile::Edition2_1),
+                    Bytes::from_static(b"<SCL/>"),
+                    6,
+                    CancellationToken::new(),
+                    Instant::now() + Duration::from_secs(2)
+                )
+                .await,
+            Err(EngineeringError::ValidatorUnavailable(_))
+        ));
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn validator_failure_cancellation_and_expired_input_have_owned_terminal_results(
 ) -> Result<(), Box<dyn StdError>> {
-    let directory = tempfile::tempdir()?;
     let quota = Arc::new(EngineeringQuotaMeter::new());
-    let validator = SchemaValidator::new(
-        EngineeringSettings::default(),
-        directory.path(),
-        Arc::clone(&quota),
-    )?;
+    let validator = SchemaValidator::new(EngineeringSettings::default(), Arc::clone(&quota))?;
     let cancelled = CancellationToken::new();
     cancelled.cancel();
     assert!(matches!(
@@ -783,6 +856,7 @@ async fn validator_failure_cancellation_and_expired_input_have_owned_terminal_re
             .validate(
                 Dialect::Scl(Profile::Edition2_1),
                 Bytes::from_static(b"<SCL/>"),
+                6,
                 &cancelled,
                 Instant::now() + Duration::from_secs(1)
             )
@@ -794,17 +868,109 @@ async fn validator_failure_cancellation_and_expired_input_have_owned_terminal_re
             .validate(
                 Dialect::Scl(Profile::Edition2_1),
                 Bytes::from_static(b"<SCL/>"),
-                &CancellationToken::new(),
+                6,
+                CancellationToken::new(),
                 Instant::now()
             )
             .await,
         Err(EngineeringError::Deadline)
     ));
     assert_eq!(quota.snapshot().refused_validator_deadlines, 1);
+    let expired = Instant::now();
+    let revoked = CancellationToken::new();
+    revoked.cancel();
+    assert!(matches!(
+        validator.check_authority(&revoked.into(), expired).await,
+        Err(EngineeringError::Stopping)
+    ));
+    assert_eq!(quota.snapshot().refused_validator_deadlines, 1);
+    assert!(matches!(
+        validator
+            .check_authority(&CancellationToken::new().into(), expired)
+            .await,
+        Err(EngineeringError::Deadline)
+    ));
+    assert_eq!(quota.snapshot().refused_validator_deadlines, 2);
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn revoked_process_startup_never_publishes_a_degraded_service(
+) -> Result<(), Box<dyn StdError>> {
+    let directory = tempfile::tempdir()?;
+    let auth = Fixture::new().await?;
+    for cancelled in [true, false] {
+        let token = CancellationToken::new();
+        if cancelled {
+            token.cancel();
+        }
+        let startup = StartupContext {
+            deadline: TimeInstant::now(),
+            cancellation: token.into(),
+        };
+        let result = EngineeringService::prepare(
+            &startup,
+            EngineeringSettings {
+                asset_dir: directory.path().join("assets"),
+                ..EngineeringSettings::default()
+            },
+            auth.asset_reader(),
+            auth.capture_store(),
+            Handle::current(),
+            Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+            auth.original_runtime.clone(),
+        )
+        .await;
+        match result {
+            Err(NGError::StartupInterrupted(StartupInterrupted::Cancelled)) => assert!(cancelled),
+            Err(NGError::StartupInterrupted(StartupInterrupted::Deadline { deadline })) => {
+                assert!(!cancelled);
+                assert_eq!(deadline, startup.deadline);
+            }
+            _ => return Err("interrupted process startup was not propagated".into()),
+        }
+    }
+    assert!(!directory.path().join("assets").exists());
+    auth.service.stop().await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn boot_probes_obey_the_original_deadline_and_revoke_an_active_child(
+) -> Result<(), Box<dyn StdError>> {
+    let directory = tempfile::tempdir()?;
+    let quota = Arc::new(EngineeringQuotaMeter::new());
+    let validator = FAULT_WORKER
+        .sync_scope(ValidatorFault::Deadline.install(directory.path())?, || {
+            SchemaValidator::new(EngineeringSettings::default(), Arc::clone(&quota))
+        })?;
+    let token = CancellationToken::new();
+    let mut startup = StartupContext {
+        deadline: TimeInstant::now() + Duration::from_millis(100),
+        cancellation: (&token).into(),
+    };
+    let began = TimeInstant::now();
+    assert!(matches!(
+        validator.probe(&startup).await,
+        Err(EngineeringError::Deadline)
+    ));
+    assert!(began.elapsed() < Duration::from_secs(2));
+    assert_eq!(quota.snapshot().refused_validator_deadlines, 1);
+    startup.deadline = TimeInstant::now() + Duration::from_secs(5);
+    let (outcome, ()) = tokio::join!(biased;
+        validator.probe(&startup),
+        async {
+            task::yield_now().await;
+            token.cancel();
+        }
+    );
+    assert!(matches!(outcome, Err(EngineeringError::Stopping)));
+    assert_eq!(quota.snapshot().refused_validator_deadlines, 1);
+    assert!(validator.unavailable_reason().is_none());
+    Ok(())
+}
+
 #[tokio::test]
 async fn validator_quota_observes_real_probe_refusals_and_preserves_recovery(
 ) -> Result<(), Box<dyn StdError>> {
@@ -812,7 +978,6 @@ async fn validator_quota_observes_real_probe_refusals_and_preserves_recovery(
     let auth = Fixture::new().await?;
     let _principal = auth.ready().await?;
     let defaults = EngineeringSettings {
-        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         ..EngineeringSettings::default()
     };
@@ -836,7 +1001,13 @@ async fn validator_quota_observes_real_probe_refusals_and_preserves_recovery(
         let snapshot = service.validator_quota_snapshot();
         assert!(snapshot.accepting);
         assert!(!snapshot.validator_ready);
+        #[cfg(not(target_os = "linux"))]
         assert!(snapshot.validator_address_space_bytes.is_none());
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            snapshot.validator_address_space_bytes.0,
+            defaults.validator_address_space_bytes
+        );
         assert_eq!(snapshot.validator_heap_bytes.0, heap);
         assert_eq!(snapshot.refused_validator_heap.0, expected_heap);
         assert_eq!(
@@ -849,8 +1020,53 @@ async fn validator_quota_observes_real_probe_refusals_and_preserves_recovery(
         assert_eq!(auth.asset_reader().usage().await?, (0, 0));
         service.shutdown().await?;
     }
+    let restored = EngineeringService::new(
+        defaults,
+        auth.asset_reader(),
+        auth.capture_store(),
+        Handle::current(),
+        Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+        auth.original_runtime.clone(),
+    )
+    .await?;
+    let recovered = restored.validator_quota_snapshot();
+    assert!(
+        recovered.validator_ready,
+        "{:?}",
+        restored.status().unavailable_reason
+    );
+    assert_eq!(recovered.refused_validator_heap.0, 0);
+    assert_eq!(recovered.refused_validator_diagnostics.0, 0);
+    restored.shutdown().await?;
     auth.service.stop().await?;
     auth.db.close().await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn header_id_probe_rejects_a_worker_blaming_the_supplied_uuid(
+) -> Result<(), Box<dyn StdError>> {
+    let directory = tempfile::tempdir()?;
+    let validator = FAULT_WORKER.sync_scope(
+        ValidatorFault::WrongRejection.install(directory.path())?,
+        || {
+            SchemaValidator::new(
+                EngineeringSettings::default(),
+                Arc::new(EngineeringQuotaMeter::new()),
+            )
+        },
+    )?;
+    let startup = StartupContext {
+        deadline: TimeInstant::now() + Duration::from_secs(10),
+        cancellation: CancellationToken::new().into(),
+    };
+    let error = validator.probe(&startup).await;
+    assert!(
+        matches!(&error, Err(EngineeringError::ValidatorUnavailable(reason))
+            if reason.contains("2007C5") && reason.contains("Header/1/1 @id")),
+        "wrong rejection passed the Header probe: {error:?}"
+    );
     Ok(())
 }
 
@@ -864,18 +1080,21 @@ async fn backend_rejecting_valid_unsigned_whitespace_cannot_admit_engineering_mo
     let principal = auth.ready().await?;
     let settings = EngineeringSettings {
         asset_dir: directory.path().join("assets"),
-        validator_path: backend,
         ..EngineeringSettings::default()
     };
-    let service = EngineeringService::new(
-        settings,
-        auth.asset_reader(),
-        auth.capture_store(),
-        Handle::current(),
-        Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
-        auth.original_runtime.clone(),
-    )
-    .await?;
+    let service = FAULT_WORKER
+        .scope(
+            backend,
+            EngineeringService::new(
+                settings,
+                auth.asset_reader(),
+                auth.capture_store(),
+                Handle::current(),
+                Arc::clone(&auth.service) as Arc<dyn AuthenticationAuthority>,
+                auth.original_runtime.clone(),
+            ),
+        )
+        .await?;
     assert!(service.status().document_import_available);
     assert!(!service.status().scl_import_available);
     assert!(!service.status().nsd_import_available);
@@ -901,25 +1120,71 @@ async fn backend_rejecting_valid_unsigned_whitespace_cannot_admit_engineering_mo
 
 #[cfg(unix)]
 #[tokio::test]
+async fn exiting_worker_charges_the_marker_and_diagnostic_together() -> Result<(), Box<dyn StdError>>
+{
+    let directory = tempfile::tempdir()?;
+    let worker = ValidatorFault::RejectWhitespace.install(directory.path())?;
+    let reason = "cvc-complex-type.4 Header/1/1 @id";
+    let input =
+        Bytes::from_static(b"<SCL xmlns='http://www.iec.ch/61850/2003/SCL'><Header/></SCL>");
+    for maximum in [reason.len() + 1, reason.len()] {
+        let quota = Arc::new(EngineeringQuotaMeter::new());
+        let settings = EngineeringSettings {
+            max_diagnostic_bytes: maximum,
+            ..EngineeringSettings::default()
+        };
+        let validator = FAULT_WORKER.sync_scope(worker.clone(), || {
+            SchemaValidator::new(settings, Arc::clone(&quota))
+        })?;
+        let result = validator
+            .validate(
+                Dialect::Scl(Profile::Edition1),
+                input.clone(),
+                input.len(),
+                CancellationToken::new(),
+                Instant::now() + Duration::from_secs(3),
+            )
+            .await;
+        let limited = maximum == reason.len();
+        if limited {
+            assert!(
+                matches!(result, Err(EngineeringError::DiagnosticLimit)),
+                "{result:?}"
+            );
+        } else {
+            assert!(
+                matches!(result, Err(EngineeringError::SchemaRejected(ref actual)) if actual == reason),
+                "{result:?}"
+            );
+        }
+        let counts = quota.snapshot();
+        assert_eq!(counts.refused_validator_diagnostics, u64::from(limited));
+        assert_eq!(counts.refused_validator_deadlines, 0);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn output_flood_and_live_timeout_do_not_detach_validator_owners(
 ) -> Result<(), Box<dyn StdError>> {
     let directory = tempfile::tempdir()?;
     let settings = EngineeringSettings {
-        validator_path: ValidatorFault::DiagnosticFlood.install(directory.path())?,
         max_diagnostic_bytes: 128,
         validator_timeout_ms: 2000,
         ..EngineeringSettings::default()
     };
-    let validator = SchemaValidator::new(
-        settings,
-        directory.path(),
-        Arc::new(EngineeringQuotaMeter::new()),
+    let quota = Arc::new(EngineeringQuotaMeter::new());
+    let validator = FAULT_WORKER.sync_scope(
+        ValidatorFault::DiagnosticFlood.install(directory.path())?,
+        || SchemaValidator::new(settings, Arc::clone(&quota)),
     )?;
     let flood = validator
         .validate(
             Dialect::Scl(Profile::Edition2_1),
             Bytes::from_static(b"<SCL/>"),
-            &CancellationToken::new(),
+            6,
+            CancellationToken::new(),
             Instant::now() + Duration::from_secs(3),
         )
         .await;
@@ -927,29 +1192,47 @@ async fn output_flood_and_live_timeout_do_not_detach_validator_owners(
         matches!(flood, Err(EngineeringError::DiagnosticLimit)),
         "unexpected flood outcome: {flood:?}"
     );
+    assert_eq!(quota.snapshot().refused_validator_diagnostics, 1);
     let settings = EngineeringSettings {
-        validator_path: ValidatorFault::Deadline.install(directory.path())?,
         validator_timeout_ms: 100,
         ..EngineeringSettings::default()
     };
-    let validator = SchemaValidator::new(
-        settings,
-        directory.path(),
-        Arc::new(EngineeringQuotaMeter::new()),
-    )?;
+    let quota = Arc::new(EngineeringQuotaMeter::new());
+    let validator = FAULT_WORKER
+        .sync_scope(ValidatorFault::Deadline.install(directory.path())?, || {
+            SchemaValidator::new(settings, Arc::clone(&quota))
+        })?;
     let started = Instant::now();
     assert!(matches!(
         validator
             .validate(
                 Dialect::Scl(Profile::Edition2_1),
                 Bytes::from_static(b"<SCL/>"),
-                &CancellationToken::new(),
+                6,
+                CancellationToken::new(),
                 Instant::now() + Duration::from_secs(1)
             )
             .await,
         Err(EngineeringError::Deadline)
     ));
     assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(quota.snapshot().refused_validator_deadlines, 1);
+    let cancelled = CancellationToken::new();
+    let (result, ()) = tokio::join!(
+        validator.validate(
+            Dialect::Scl(Profile::Edition2_1),
+            Bytes::from_static(b"<SCL/>"),
+            6,
+            &cancelled,
+            Instant::now() + Duration::from_secs(1)
+        ),
+        async {
+            task::yield_now().await;
+            cancelled.cancel();
+        }
+    );
+    assert!(matches!(result, Err(EngineeringError::Stopping)));
+    assert_eq!(quota.snapshot().refused_validator_deadlines, 1);
     Ok(())
 }
 
@@ -961,7 +1244,6 @@ async fn output_bytes_keep_their_reservation_and_release_only_after_the_last_clo
     let principal = auth.ready().await?;
     let database = auth.db.clone();
     let settings = EngineeringSettings {
-        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         max_jobs: 1,
         max_input_bytes: SOURCE.len(),
@@ -1274,7 +1556,6 @@ async fn paged_output_admission_survives_uncollected_reply_and_last_http_body_cl
     let principal = auth.ready().await?;
     let database = auth.db.clone();
     let settings = EngineeringSettings {
-        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         max_jobs: 1,
         max_browse_bytes: 4096,
@@ -1500,7 +1781,6 @@ async fn fcda_import_rejects_implicit_indices_and_maps_explicit_zero_without_per
     let principal = auth.ready().await?;
     let database = auth.db.clone();
     let settings = EngineeringSettings {
-        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         ..EngineeringSettings::default()
     };
@@ -1672,7 +1952,6 @@ async fn lowered_asset_limits_keep_existing_sources_readable_through_restart(
     let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let settings = EngineeringSettings {
-        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         max_input_bytes: 64 * 1024,
         max_assets: 2,
@@ -1759,7 +2038,6 @@ async fn complete_mapping_uses_durable_source_and_leases_output_without_creating
     let principal = auth.ready().await?;
     let database = auth.db.clone();
     let settings = EngineeringSettings {
-        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         max_jobs: 1,
         max_mapping_points: 2,
@@ -1896,10 +2174,7 @@ fn mapping_parameter_and_control_are_dedicated_intents_with_explicit_policy(
     };
     let combined = mapper.compile(AssetDigest::from([0; 32]), &both)?;
     let point = &combined.points[0];
-    assert_eq!(
-        point.access_mode,
-        ng_gateway_domain::enums::common::AccessMode::ReadWrite
-    );
+    assert_eq!(point.access_mode, AccessMode::ReadWrite);
     assert_eq!(
         point.driver_config["configuration"]["read"]["functionalConstraint"],
         "SP"
@@ -2133,7 +2408,6 @@ async fn native_source_reads_retain_bytes_and_graphs_and_verify_cached_originals
     let auth = Fixture::new().await?;
     let principal = auth.ready().await?;
     let settings = EngineeringSettings {
-        validator_path: Validator::from_environment()?.path,
         asset_dir: directory.path().join("assets"),
         ..EngineeringSettings::default()
     };

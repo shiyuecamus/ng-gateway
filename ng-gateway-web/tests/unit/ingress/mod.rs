@@ -3,7 +3,7 @@ use crate::{
         self,
         decode::{self, Decode, Failure, Fixed, Scope},
         owner::{Origin, Owner},
-        ApiJsonLimits, EngineeringRead, JsonPolicy, RequestArrival, RequestJson,
+        representation, ApiJsonLimits, EngineeringRead, JsonPolicy, RequestArrival, RequestJson,
     },
     middleware::RequestContext,
     response::{handler, WebResponse},
@@ -43,7 +43,11 @@ use actix_web::{
     body::MessageBody,
     dev::{Decompress, Payload},
     error::PayloadError,
-    http::{header, StatusCode},
+    http::{
+        header::{self, ContentEncoding},
+        StatusCode,
+    },
+    middleware::Compress,
     rt::{System, SystemRunner},
     test, web, App, HttpMessage, HttpResponse,
 };
@@ -876,8 +880,8 @@ async fn prepared_json_charges_the_actual_window_and_refuses_before_headers(
         App::new()
             .app_data(owner.clone())
             .wrap(middleware::from_fn(ingress::bind_output))
-            .wrap(middleware::from_fn(ingress::representation::prepare))
-            .wrap(middleware::Compress::default())
+            .wrap(middleware::from_fn(representation::prepare))
+            .wrap(Compress::default())
             .wrap(middleware::from_fn(ingress::capture_arrival))
             .route(
                 "/catalog",
@@ -900,14 +904,14 @@ async fn prepared_json_charges_the_actual_window_and_refuses_before_headers(
         .ok_or("pressure")?;
     let baseline = budget.used_bytes();
     for (header_value, expected) in [
-        ("br", header::ContentEncoding::Brotli),
-        ("br;q=0.1, gzip;q=1", header::ContentEncoding::Gzip),
-        ("deflate", header::ContentEncoding::Deflate),
-        ("identity", header::ContentEncoding::Identity),
+        ("br", ContentEncoding::Brotli),
+        ("br;q=0.1, gzip;q=1", ContentEncoding::Gzip),
+        ("deflate", ContentEncoding::Deflate),
+        ("identity", ContentEncoding::Identity),
     ] {
         let answer = test::call_service(&app, request(header_value)).await;
         assert_eq!(answer.status(), StatusCode::OK);
-        if expected == header::ContentEncoding::Identity {
+        if expected == ContentEncoding::Identity {
             assert!(!answer.headers().contains_key(header::CONTENT_ENCODING));
         } else {
             assert_eq!(
@@ -955,7 +959,7 @@ async fn prepared_json_charges_the_actual_window_and_refuses_before_headers(
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         response.headers().get(header::CONTENT_ENCODING),
-        Some(&header::ContentEncoding::Zstd.to_header_value())
+        Some(&ContentEncoding::Zstd.to_header_value())
     );
     let coded = test::read_body(response).await;
     assert!(!coded.is_empty());

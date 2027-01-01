@@ -411,12 +411,12 @@ mod tests {
     fn a_second_public_package_or_stale_dev_edge_blocks_staging() -> AnyhowResult<()> {
         let root = Path::new("/checkout");
         let contract = Contract {
-            version: "0.6.0".parse()?,
+            version: "0.7.0".parse()?,
             major: 4,
-            header: "abi/ng_gateway_plugin_v4.h".into(),
+            header: "abi/ng_gateway_plugin_v5.h".into(),
         };
         let items = PACKAGES.map(|name| {
-            json!({"id":name,"name":name,"version":"0.6.0","source":null,
+            json!({"id":name,"name":name,"version":"0.7.0","source":null,
             "manifest_path":root.join(name).join("Cargo.toml"),"dependencies":[]})
         });
         let run = |items: Vec<Value>| -> AnyhowResult<()> {

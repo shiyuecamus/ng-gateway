@@ -1,6 +1,10 @@
 //! One native writer/correlation boundary for physical commands and read services.
 
-use super::{confirmation, interrogation, TransportWritten};
+use super::{
+    confirmation,
+    interrogation::{self, Boundary},
+    TransportWritten,
+};
 use crate::connection::{
     confirmation::Pending as ConfirmationPending, interrogation::Pending as InterrogationPending,
 };
@@ -55,7 +59,7 @@ pub(super) fn receive(
     send: Sequence,
     receive: Sequence,
     acknowledged_count: u64,
-    boundary: interrogation::Boundary,
+    boundary: Boundary,
 ) -> bool {
     if matches!(
         asdu.identifier.type_id,

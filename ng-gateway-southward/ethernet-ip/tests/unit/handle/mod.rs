@@ -20,12 +20,15 @@ use crate::{
 use ng_gateway_models::{
     collection::{CollectionPlanCacheKey, SessionCapabilities},
     control::phase::ControlSendPhase,
-    generation::{ActivationGeneration, SessionGeneration},
+    generation::{ActivationGeneration, ConfigEpoch, SessionEpoch, SessionGeneration},
     value::{data_type::DataType, NGValue},
 };
 use ng_gateway_sdk::{
     admission::ByteBudget,
-    collection::{plan::CollectionPlan, CollectionContext, CollectionIdentity, CollectionOutcome},
+    collection::{
+        plan::CollectionPlan, CollectionContext, CollectionIdentity, CollectionOutcome,
+        PointCollectionStatus,
+    },
     control::{ControlBindingRequest, ControlOutcome},
     error::{DriverError, DriverResult},
     ingress::IngressGeneration,
@@ -115,8 +118,8 @@ async fn dropped_native_request_retires_epoch(control: bool) -> AnyhowResult<()>
     let collection = CollectionContext::new(
         CollectionIdentity {
             generation: IngressGeneration {
-                config_epoch: 1,
-                session_epoch: 1,
+                config_epoch: ConfigEpoch::initial(),
+                session_epoch: SessionEpoch::initial(),
             },
             attempt: 1,
         },
@@ -474,8 +477,8 @@ async fn local_string_limit_rejects_only_its_leaf_and_preserves_numeric_collecti
     let context = CollectionContext::new(
         CollectionIdentity {
             generation: IngressGeneration {
-                config_epoch: 1,
-                session_epoch: 1,
+                config_epoch: ConfigEpoch::initial(),
+                session_epoch: SessionEpoch::initial(),
             },
             attempt: 1,
         },
@@ -790,8 +793,8 @@ async fn more_poll_batches_than_pool_slots_start_native_io_without_admission_dea
     let context = CollectionContext::new(
         CollectionIdentity {
             generation: IngressGeneration {
-                config_epoch: 1,
-                session_epoch: 1,
+                config_epoch: ConfigEpoch::initial(),
+                session_epoch: SessionEpoch::initial(),
             },
             attempt: 1,
         },
@@ -1465,8 +1468,8 @@ async fn bit_aliases_share_one_physical_read_across_batch_and_pool_partitioning(
     let context = CollectionContext::new(
         CollectionIdentity {
             generation: IngressGeneration {
-                config_epoch: 1,
-                session_epoch: 1,
+                config_epoch: ConfigEpoch::initial(),
+                session_epoch: SessionEpoch::initial(),
             },
             attempt: 1,
         },
@@ -1562,8 +1565,8 @@ async fn device_metadata_is_charged_before_plan_allocation_or_native_io() -> Any
     let context = CollectionContext::new(
         CollectionIdentity {
             generation: IngressGeneration {
-                config_epoch: 1,
-                session_epoch: 1,
+                config_epoch: ConfigEpoch::initial(),
+                session_epoch: SessionEpoch::initial(),
             },
             attempt: 1,
         },
@@ -1718,8 +1721,8 @@ async fn packed_bool_collection_31_and_32_share_words_and_preserve_type_identity
         let context = CollectionContext::new(
             CollectionIdentity {
                 generation: IngressGeneration {
-                    config_epoch: 1,
-                    session_epoch: 1,
+                    config_epoch: ConfigEpoch::initial(),
+                    session_epoch: SessionEpoch::initial(),
                 },
                 attempt: 1,
             },
@@ -1797,8 +1800,8 @@ async fn numeric_first_alias_cannot_hide_text_storage_admitted_by_a_shared_targe
     let context = CollectionContext::new(
         CollectionIdentity {
             generation: IngressGeneration {
-                config_epoch: 1,
-                session_epoch: 1,
+                config_epoch: ConfigEpoch::initial(),
+                session_epoch: SessionEpoch::initial(),
             },
             attempt: 1,
         },
@@ -1879,8 +1882,8 @@ async fn physical_aliases_fit_a_bounded_native_work_scope() -> AnyhowResult<()> 
     let context = CollectionContext::new(
         CollectionIdentity {
             generation: IngressGeneration {
-                config_epoch: 1,
-                session_epoch: 1,
+                config_epoch: ConfigEpoch::initial(),
+                session_epoch: SessionEpoch::initial(),
             },
             attempt: 1,
         },
@@ -1983,8 +1986,8 @@ async fn structured_text_and_binary_aliases_use_one_physical_collection_value() 
         let context = CollectionContext::new(
             CollectionIdentity {
                 generation: IngressGeneration {
-                    config_epoch: 1,
-                    session_epoch: 1,
+                    config_epoch: ConfigEpoch::initial(),
+                    session_epoch: SessionEpoch::initial(),
                 },
                 attempt: 1,
             },
@@ -2192,8 +2195,8 @@ async fn local_native_metadata_quota_returns_quiescent_slot_without_retiring_poo
     let context = CollectionContext::new(
         CollectionIdentity {
             generation: IngressGeneration {
-                config_epoch: 1,
-                session_epoch: 1,
+                config_epoch: ConfigEpoch::initial(),
+                session_epoch: SessionEpoch::initial(),
             },
             attempt: 1,
         },
@@ -2274,8 +2277,8 @@ async fn queued_collection_cancel_or_deadline_preserves_active_slot_and_releases
             CollectionContext::new(
                 CollectionIdentity {
                     generation: IngressGeneration {
-                        config_epoch: 1,
-                        session_epoch: 1,
+                        config_epoch: ConfigEpoch::initial(),
+                        session_epoch: SessionEpoch::initial(),
                     },
                     attempt,
                 },
@@ -2452,8 +2455,8 @@ async fn original_count_and_request_partitioning_keep_actual_collection_point_id
             let context = CollectionContext::new(
                 CollectionIdentity {
                     generation: IngressGeneration {
-                        config_epoch: 1,
-                        session_epoch: 1,
+                        config_epoch: ConfigEpoch::initial(),
+                        session_epoch: SessionEpoch::initial(),
                     },
                     attempt: 1,
                 },
@@ -2511,6 +2514,120 @@ async fn original_count_and_request_partitioning_keep_actual_collection_point_id
             }
             assert!(fixture.pool.check().is_ok());
         }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn sparse_path_order_retains_identity_across_missing_reads() -> AnyhowResult<()> {
+    for mode in [MessagingMode::DirectCip, MessagingMode::UnconnectedSend] {
+        let (client, mut peer) = connected(mode).await?;
+        let mut fixture = ManagedFixture::new(client)?;
+        Arc::get_mut(&mut fixture.handle.inner)
+            .ok_or_else(|| anyhow::anyhow!("shared fixture channel"))?
+            .config
+            .batch_size = 1;
+        let mut points: Vec<Arc<dyn RuntimePoint>> = Vec::new();
+        for (id, tag) in [(3, "C"), (7, "A"), (1, "D"), (5, "B")] {
+            let mut point = fixture.point.as_ref().clone();
+            point.id = id;
+            point.key = format!("original-{id}");
+            point.target =
+                TagTarget::try_from((serde_json::json!({"tagName":tag}), DataType::Int32))?;
+            points.push(Arc::new(point));
+        }
+        let device: Arc<dyn RuntimeDevice> = Arc::clone(&fixture.device) as Arc<dyn RuntimeDevice>;
+        let items = [(device, Arc::<[Arc<dyn RuntimePoint>]>::from(points))];
+        let budget = &fixture.handle.staging;
+        let baseline = budget.used_bytes();
+        let plan = CollectionPlan::from_items(&items, budget.clone())?;
+        let key = CollectionPlanCacheKey {
+            activation_generation: ActivationGeneration::initial(),
+            session_generation: SessionGeneration::initial(),
+            capabilities: fixture
+                .handle
+                .session_capabilities()
+                .ok_or_else(|| anyhow::anyhow!("missing session"))?,
+            concurrency_profile: 1,
+        };
+        let compiled = fixture
+            .handle
+            .compile_collection_plan(&items, &plan, key, budget)?;
+        let retained = budget.used_bytes();
+        for attempt in 1..=3 {
+            let context = CollectionContext::new(
+                CollectionIdentity {
+                    generation: IngressGeneration {
+                        config_epoch: ConfigEpoch::initial(),
+                        session_epoch: SessionEpoch::initial(),
+                    },
+                    attempt,
+                },
+                Arc::clone(&plan),
+                Instant::now() + Duration::from_secs(2),
+                CancellationToken::new(),
+            )?;
+            let target = async {
+                for (tag, id) in [(b'A', 7i32), (b'B', 5), (b'C', 3), (b'D', 1)] {
+                    let request = data_request(&mut peer).await?;
+                    let start = if mode == MessagingMode::DirectCip {
+                        40
+                    } else {
+                        50
+                    };
+                    assert_eq!(
+                        &request[start..start + 8],
+                        &[0x4C, 2, 0x91, 1, tag, 0, 1, 0]
+                    );
+                    if attempt == 2 && tag == b'B' {
+                        reply(&mut peer, &request, Some(&[0xCC, 0, 5, 0])).await?;
+                    } else {
+                        let mut response = vec![0xCC, 0, 0, 0, 0xC4, 0];
+                        response.extend_from_slice(&(100 + id).to_le_bytes());
+                        reply(&mut peer, &request, Some(&response)).await?;
+                    }
+                }
+                Ok::<_, AnyhowError>(())
+            };
+            let (result, wire) = tokio::join!(
+                fixture.handle.execute_compiled_plan(&compiled, context),
+                target
+            );
+            wire?;
+            let outcome = result?;
+            assert_eq!(outcome.fully_observed(), attempt != 2);
+            let [NorthwardData::Telemetry(data)] = outcome.data() else {
+                anyhow::bail!("missing envelope")
+            };
+            let actual: Vec<_> = data.values.iter().map(|s| s.point_id).collect();
+            let expected: &[i32] = if attempt == 2 {
+                &[7, 3, 1]
+            } else {
+                &[7, 5, 3, 1]
+            };
+            assert_eq!(actual, expected);
+            for s in &data.values {
+                assert_eq!(s.value, Some(NGValue::Int32(100 + s.point_id)));
+                assert_eq!(s.point_key.as_ref(), format!("original-{}", s.point_id));
+            }
+            assert_eq!(
+                outcome
+                    .coverage()
+                    .iter()
+                    .map(|p| p.point_id)
+                    .collect::<Vec<_>>(),
+                [1, 3, 5, 7]
+            );
+            assert_eq!(
+                outcome.coverage()[2].status == PointCollectionStatus::Missing,
+                attempt == 2
+            );
+            drop(outcome);
+            assert_eq!(budget.used_bytes(), retained);
+            fixture.pool.check()?;
+        }
+        drop((compiled, plan));
+        assert_eq!(budget.used_bytes(), baseline);
     }
     Ok(())
 }

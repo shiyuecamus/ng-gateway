@@ -17,6 +17,7 @@ use crate::{
         measure_json_bytes, CanonicalPointEntry, CanonicalSampleBatch, RevisionToken,
         SelectedPoints,
     },
+    northward::manager::SnapshotAdmission,
 };
 use ng_gateway_domain::{
     domain::resource_quota::{
@@ -35,12 +36,16 @@ use ng_gateway_models::{
     key::{DeviceKey, PointKey, SnapshotScope},
     sample::SampleOrigin,
 };
-use ng_gateway_runtime::{admission::DataLease, allocation::Shared};
+use ng_gateway_runtime::{
+    admission::{ByteBudget, DataLease},
+    allocation::{Buffer, Shared},
+};
 use ng_gateway_sdk::{
     admission::DataLease as SdkDataLease,
     allocation::Shared as SdkShared,
     delivery::{
-        DeliveryConfirmation, DeliveryError, DeliveryFencing, DeliveryReceipt, DeliveryRequest,
+        DeliveryConfirmation, DeliveryError, DeliveryFencing, DeliveryPayload, DeliveryReceipt,
+        DeliveryRequest,
     },
     delivery_view::DeliverySelection,
     ingress::IngressGeneration,
@@ -52,8 +57,9 @@ use std::{
     fmt::{Debug, Formatter, Result as FmtResult},
     hash::{Hash, Hasher},
     mem,
-    num::NonZeroU64,
-    ops::Bound,
+    num::{NonZeroU32, NonZeroU64},
+    ops::{Bound, Range},
+    ptr,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -197,6 +203,8 @@ impl RetryTimerIndex {
 pub(crate) enum RejectionScope {
     /// A newer semantic payload revision may repair content or encoding.
     Revision,
+    /// The original effect is unknown. Session replay cannot resolve it.
+    Unconfirmed,
     /// Data changes alone cannot repair credentials, routing or configuration.
     Configuration,
 }
@@ -206,6 +214,9 @@ pub(crate) enum RejectionScope {
 pub(crate) struct DeliveryFailure {
     pub error: DeliveryError,
     pub scope: RejectionScope,
+    /// Only the negative decision of this attempt's final host gate proves withdrawal.
+    /// An identical error returned through a plugin is not such a decision.
+    pub(super) withdrawn_before_issue: bool,
     /// Actual terminal diagnostic data retires before its received responsibility.
     _receiving: Option<ComponentBackend<Shared<DataLease>, SdkShared<SdkDataLease>>>,
 }
@@ -216,6 +227,7 @@ impl Debug for DeliveryFailure {
             .debug_struct("DeliveryFailure")
             .field("error", &self.error)
             .field("scope", &self.scope)
+            .field("withdrawn_before_issue", &self.withdrawn_before_issue)
             .finish()
     }
 }
@@ -242,12 +254,14 @@ impl DeliveryFailure {
 impl From<DeliveryError> for DeliveryFailure {
     fn from(error: DeliveryError) -> Self {
         let scope = match &error {
+            DeliveryError::OutcomeUnknown => RejectionScope::Unconfirmed,
             DeliveryError::ConfigurationRejected(_) => RejectionScope::Configuration,
             _ => RejectionScope::Revision,
         };
         Self {
             error,
             scope,
+            withdrawn_before_issue: false,
             _receiving: None,
         }
     }
@@ -258,9 +272,27 @@ struct BlockedRevision {
     scope: RejectionScope,
 }
 
+/// Admission spans the offline buffer, blocked producers and the worker mailbox.
+/// The barrier is pinned until every reservation for the device has retired.
+#[derive(Default)]
+struct LifecycleBarrier {
+    count: usize,
+    revocations: u64,
+}
+
+/// A reservation transferred to the worker. Only connections are invalidated
+/// by a withdrawal; disconnects must still reach their original destination.
+#[derive(Clone)]
+pub(crate) struct QueuedEvent {
+    pub(super) data: Arc<NorthwardData>,
+    revocations: u64,
+}
+
 struct ConnectedDevice {
     data: Arc<NorthwardData>,
     bytes: usize,
+    /// The replay barrier references the very same retained payload.
+    replaying: bool,
 }
 
 /// Result of consuming terminal evidence, used for metrics without lying about ACKs.
@@ -305,7 +337,7 @@ struct AttemptRecord {
     traced: Option<TracedSelection>,
     evidence: Option<Attempt>,
     fencing: DeliveryFencing,
-    revisions: Vec<(PointKey, RevisionToken)>,
+    selection: Arc<SelectedPoints>,
     /// Only a byte-limited selection can supply a group packing hint.
     full_envelope: Option<DeliveryGroupKey>,
 }
@@ -314,20 +346,131 @@ struct AttemptRecord {
 /// traversal requests another pass after the current one reaches its end.
 #[derive(Default)]
 struct DeviceRepair {
+    retry_at: Option<Instant>,
+    /// Only a capacity wait can end early on newly reclaimable slots or released bytes.
+    capacity_wait: Option<RepairPressure>,
     lifecycle: bool,
     offset: u32,
+    /// A contended dirty range ends before the rest of the device.
+    end: Option<NonZeroU32>,
     rearmed: bool,
-    single_point: bool,
+    window: Option<NonZeroU32>,
+    saw_unindexed: bool,
+}
+
+/// Constant-time capacity evidence at the last refused cursor position.
+struct RepairPressure {
+    reclaimable: usize,
+    bytes: usize,
+    slots: usize,
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct RepairPosition {
+    pub retry_at: Option<Instant>,
     pub lifecycle: bool,
     pub device_id: i32,
     pub offset: u32,
     incarnation: Option<(DeviceKey, Option<IngressGeneration>)>,
     pub limit: u32,
     pub route: RouteGeneration,
+}
+
+/// A rejected payload stays in its authoritative store. Retain only
+/// the point identity, revision and cost under the original host budget.
+struct RetentionRefusal {
+    point: PointKey,
+    token: RevisionToken,
+    required: usize,
+    since: Instant,
+}
+
+struct Announcement {
+    identity: (DeviceKey, Option<IngressGeneration>),
+    refusals: Buffer<RetentionRefusal>,
+    /// When even the index cannot grow, the next update must reconcile
+    /// the whole device before its outstanding work can be cleared.
+    overflow: Option<Instant>,
+}
+
+impl Announcement {
+    fn pending(&self) -> bool {
+        !self.refusals.is_empty() || self.overflow.is_some()
+    }
+
+    fn refuse(&mut self, entry: &CanonicalPointEntry, limit: usize, original: &ByteBudget) -> bool {
+        let point = entry.point_key;
+        let required = entry.encoded_bytes();
+        let index = match self.refusals.binary_search_by_key(&point, |r| r.point) {
+            Ok(index) => {
+                let previous = &mut self.refusals[index];
+                if entry.token.precedes(&previous.token) {
+                    return false;
+                }
+                let changed = !previous.token.same_semantic_state(&entry.token)
+                    || previous.required != required;
+                previous.token = entry.token.clone();
+                previous.required = required;
+                return changed;
+            }
+            Err(index) => index,
+        };
+        let capacity = self.refusals.capacity();
+        if self.refusals.len() == capacity && capacity < limit {
+            let target = capacity.saturating_mul(2).max(1).min(limit);
+            if self.refusals.try_grow_capacity(original, target).is_err() {
+                return self.record_overflow();
+            }
+        }
+        if self
+            .refusals
+            .try_push_with(|| RetentionRefusal {
+                point,
+                token: entry.token.clone(),
+                required,
+                since: Instant::now(),
+            })
+            .is_err()
+        {
+            return self.record_overflow();
+        }
+        self.refusals[index..].rotate_right(1);
+        true
+    }
+
+    fn record_overflow(&mut self) -> bool {
+        if self.overflow.is_some() {
+            return false;
+        }
+        self.overflow = Some(Instant::now());
+        true
+    }
+
+    fn admitted(&mut self, batch: &CanonicalSampleBatch) {
+        if self.refusals.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for entry in &batch.entries {
+            if let Ok(index) = self
+                .refusals
+                .binary_search_by_key(&entry.point_key, |r| r.point)
+            {
+                let refusal = &mut self.refusals[index];
+                if !entry.token.precedes(&refusal.token) {
+                    refusal.required = 0;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return;
+        }
+        self.refusals.retain(|r| r.required != 0);
+        if self.refusals.is_empty() {
+            self.refusals = Buffer::default();
+        }
+    }
 }
 
 /// Latest values and destination confirmation are deliberately different states.
@@ -364,7 +507,8 @@ pub(crate) struct LatestDelivery {
     retry_timers: RetryTimerIndex,
     /// Per-sink independent repair set for devices deferred by this sink's own backpressure
     /// or pre-announcement state, never re-dirtying healthy sinks via southward `DirtyQueue`.
-    announced: HashMap<i32, (DeviceKey, Option<IngressGeneration>)>,
+    announced: HashMap<i32, Announcement>,
+    refused_devices: usize,
     repair_devices: BTreeMap<i32, DeviceRepair>,
     repair_after: Option<i32>,
     sweep_slot: Option<usize>,
@@ -383,7 +527,7 @@ pub(crate) struct LatestDelivery {
     reply_count: usize,
     /// Logical retained reply bytes; encoding peak is reserved separately by policy.
     reply_bytes: usize,
-    lifecycle_barriers: HashMap<i32, usize>,
+    lifecycle_barriers: HashMap<i32, LifecycleBarrier>,
     connected_devices: HashMap<i32, ConnectedDevice>,
     lifecycle_bytes: usize,
     replay_needed: HashSet<i32>,
@@ -415,6 +559,7 @@ impl LatestDelivery {
             runnable_groups: VecDeque::new(),
             retry_timers: RetryTimerIndex::default(),
             announced: HashMap::new(),
+            refused_devices: 0,
             repair_devices: BTreeMap::new(),
             repair_after: None,
             sweep_slot: None,
@@ -474,11 +619,27 @@ impl LatestDelivery {
 
     /// Record a device ID that requires independent local snapshot repair for this sink only.
     pub(crate) fn mark_repair_device(&mut self, device_id: i32) {
+        self.mark_repair_range(device_id, None);
+    }
+
+    /// Preserve already scheduled work. A new full-device obligation must
+    /// survive the end of a narrower range already being visited.
+    pub(super) fn mark_repair_range(&mut self, device_id: i32, offsets: Option<Range<u32>>) {
+        let offsets = offsets.filter(|span| !span.is_empty());
         if let Some(job) = self.repair_devices.get_mut(&device_id) {
-            job.rearmed = true;
+            if let (Some(end), Some(span)) = (job.end, offsets) {
+                job.offset = job.offset.min(span.start);
+                job.end = NonZeroU32::new(end.get().max(span.end));
+            } else {
+                job.rearmed = true;
+            }
         } else if self.repair_devices.len() < self.repair_capacity() {
-            self.repair_devices
-                .insert(device_id, DeviceRepair::default());
+            let mut repair = DeviceRepair::default();
+            if let Some(span) = offsets {
+                repair.offset = span.start;
+                repair.end = NonZeroU32::new(span.end);
+            }
+            self.repair_devices.insert(device_id, repair);
         } else {
             self.request_sweep();
         }
@@ -505,7 +666,21 @@ impl LatestDelivery {
         key: DeviceKey,
         source: Option<IngressGeneration>,
     ) {
-        if self.announced.insert(id, (key, source)) != Some((key, source)) {
+        if !self.is_announced(id, key, source) {
+            if self
+                .announced
+                .insert(
+                    id,
+                    Announcement {
+                        identity: (key, source),
+                        refusals: Buffer::default(),
+                        overflow: None,
+                    },
+                )
+                .is_some_and(|old| old.pending())
+            {
+                self.refused_devices -= 1;
+            }
             for hint in &mut self.split_groups {
                 if hint.is_some_and(|key| key.device_id == id) {
                     *hint = None;
@@ -522,7 +697,9 @@ impl LatestDelivery {
         key: DeviceKey,
         source: Option<IngressGeneration>,
     ) -> bool {
-        self.announced.get(&id) == Some(&(key, source))
+        self.announced
+            .get(&id)
+            .is_some_and(|a| a.identity == (key, source))
     }
 
     pub(super) fn repair_count(&self) -> usize {
@@ -590,15 +767,22 @@ impl LatestDelivery {
         let (&device_id, job) = next;
         self.repair_after = Some(device_id);
         Some(RepairPosition {
+            retry_at: job.retry_at.filter(|_| {
+                job.capacity_wait.as_ref().is_none_or(|prior| {
+                    self.reclaimable.len() <= prior.reclaimable
+                        && self.ordinary_bytes() >= prior.bytes
+                        && self.points.len() >= prior.slots
+                })
+            }),
             device_id,
             offset: job.offset,
             lifecycle: job.lifecycle,
-            incarnation: self.announced.get(&device_id).copied(),
-            limit: if job.single_point {
-                1
-            } else {
-                self.policy.latest_capacity.clamp(1, 64)
-            },
+            incarnation: self.announced.get(&device_id).map(|a| a.identity),
+            limit: job
+                .window
+                .map(NonZeroU32::get)
+                .unwrap_or_else(|| self.policy.latest_capacity.clamp(1, 64))
+                .min(job.end.map_or(u32::MAX, |end| end.get() - job.offset)),
             route: self.route_generation,
         })
     }
@@ -607,27 +791,199 @@ impl LatestDelivery {
         &mut self,
         position: RepairPosition,
         next: Option<u32>,
-        admitted: bool,
+        outcome: SnapshotAdmission,
     ) {
         if position.route != self.route_generation
-            || position.incarnation != self.announced.get(&position.device_id).copied()
+            || position.incarnation != self.announced.get(&position.device_id).map(|a| a.identity)
         {
             return;
         }
+        let pressure = (outcome == SnapshotAdmission::Capacity).then(|| RepairPressure {
+            reclaimable: self.reclaimable.len(),
+            bytes: self.ordinary_bytes(),
+            slots: self.points.len(),
+        });
         let Some(job) = self.repair_devices.get_mut(&position.device_id) else {
             return;
         };
-        if !admitted {
-            job.single_point = true;
-            return;
+        job.capacity_wait = pressure;
+        match outcome {
+            SnapshotAdmission::Deferred | SnapshotAdmission::Capacity => {
+                job.retry_at =
+                    Some(Instant::now() + Duration::from_millis(self.policy.delivery_retry_ms));
+                return;
+            }
+            SnapshotAdmission::Split => {
+                job.window = NonZeroU32::new((position.limit / 2).max(1));
+                job.retry_at = None;
+                return;
+            }
+            SnapshotAdmission::AwaitingAnnouncement if !position.lifecycle => {
+                // A nonblocking offer may have lost the ledger before checking the
+                // announcement. Hand the same cursor to the lifecycle path first.
+                job.lifecycle = true;
+                job.retry_at = None;
+                return;
+            }
+            SnapshotAdmission::Obsolete | SnapshotAdmission::AwaitingAnnouncement => {
+                self.repair_devices.remove(&position.device_id);
+                return;
+            }
+            SnapshotAdmission::Oversized
+            | SnapshotAdmission::Superseded
+            | SnapshotAdmission::Admitted => {}
         }
-        if let Some(offset) = next {
+        job.retry_at = None;
+        // Reopen progressively after a real split. A stream of large rows must
+        // not repeatedly rebuild 64 full samples only to fit a few of them.
+        job.window = match outcome {
+            SnapshotAdmission::Admitted => job
+                .window
+                .and_then(|limit| NonZeroU32::new(limit.get().saturating_mul(2)))
+                .filter(|limit| limit.get() < self.policy.latest_capacity.min(64)),
+            _ => None,
+        };
+        if let Some(offset) = next.filter(|offset| job.end.is_none_or(|end| *offset < end.get())) {
             job.offset = offset;
         } else if job.rearmed {
             *job = DeviceRepair::default();
         } else {
+            if job.end.is_none() && !job.saw_unindexed {
+                if let Some(device) = self.announced.get_mut(&position.device_id) {
+                    if device.overflow.take().is_some() && !device.pending() {
+                        self.refused_devices -= 1;
+                    }
+                }
+            }
             self.repair_devices.remove(&position.device_id);
+            self.refresh_pending_period(Instant::now);
         }
+    }
+
+    /// Only overflow loses individual identities and requires a rescan
+    /// on an arbitrary incoming change.
+    pub(super) fn has_unindexed_refusal(&self, device: i32) -> bool {
+        self.announced
+            .get(&device)
+            .is_some_and(|a| a.overflow.is_some())
+    }
+
+    /// Event payloads and live tickets are transient. A confirmed device
+    /// image, however, survives acknowledgement and limits every repair.
+    fn snapshot_limit(&self) -> usize {
+        self.retained_budget().saturating_sub(self.lifecycle_bytes)
+    }
+
+    fn wake_restored_capacity(&mut self, before: usize) {
+        let now = self.snapshot_limit();
+        if self.refused_devices == 0 || now <= before {
+            return;
+        }
+        let capacity = self.repair_capacity();
+        for (&device_id, device) in &self.announced {
+            if device.overflow.is_none()
+                && !device
+                    .refusals
+                    .iter()
+                    .any(|r| before < r.required && r.required <= now)
+            {
+                continue;
+            }
+            if let Some(job) = self.repair_devices.get_mut(&device_id) {
+                job.rearmed = true;
+            } else if self.repair_devices.len() < capacity {
+                self.repair_devices
+                    .insert(device_id, DeviceRepair::default());
+            } else {
+                self.request_sweep();
+                break;
+            }
+        }
+    }
+
+    /// Evaluate the actual retained cost (per point, including independent
+    /// envelope overhead), not just the length of one packed transport batch.
+    pub(super) fn retention_refusal(
+        &mut self,
+        batch: &CanonicalSampleBatch,
+        original: &ByteBudget,
+    ) -> Option<SnapshotAdmission> {
+        let limit = self.snapshot_limit();
+        let index_limit = self.repair_capacity();
+        if self.refused_devices != 0 {
+            if let Some(device) = self
+                .announced
+                .get(&batch.device_id)
+                .filter(|d| !d.refusals.is_empty())
+            {
+                if batch.entries.iter().any(|e| {
+                    device
+                        .refusals
+                        .binary_search_by_key(&e.point_key, |r| r.point)
+                        .is_ok_and(|index| e.token.precedes(&device.refusals[index].token))
+                }) {
+                    return Some(if batch.entries.len() == 1 {
+                        SnapshotAdmission::Superseded
+                    } else {
+                        SnapshotAdmission::Split
+                    });
+                }
+            }
+        }
+        if batch.entries.len() > self.policy.latest_capacity as usize {
+            let refusals = &mut self.observations.refusals.latest_slots.0;
+            *refusals = refusals.saturating_add(1);
+            return Some(SnapshotAdmission::Split);
+        }
+        let total = batch.retained_bytes;
+        if total <= limit {
+            return None;
+        }
+        let [entry] = batch.entries.as_ref() else {
+            return Some(SnapshotAdmission::Split);
+        };
+        let Some(device) = self.announced.get_mut(&batch.device_id) else {
+            return Some(SnapshotAdmission::AwaitingAnnouncement);
+        };
+        if self
+            .points
+            .get(&entry.point_key)
+            .and_then(|s| s.latest.as_ref())
+            .is_some_and(|old| entry.token.precedes(&old.token))
+        {
+            return Some(SnapshotAdmission::Superseded);
+        }
+        let was_pending = device.pending();
+        if device.refuse(entry, index_limit, original) {
+            self.refused_devices += usize::from(!was_pending);
+            let refusals = &mut self.observations.refusals.ordinary_retained_bytes.0;
+            *refusals = refusals.saturating_add(1);
+            tracing::warn!(destination=?self.destination,device_id=batch.device_id,point=?entry.point_key,revision=entry.token.semantic,required=total,limit,overflow=device.overflow.is_some(),"Point exceeds ordinary snapshot retention");
+        }
+        // A direct update may fail to obtain an index entry after a
+        // concurrent worker has passed this point. Its suffix is not proof
+        // that the entire device can now be forgotten.
+        if device.overflow.is_some()
+            && device
+                .refusals
+                .binary_search_by_key(&entry.point_key, |r| r.point)
+                .is_err()
+        {
+            if let Some(job) = self.repair_devices.get_mut(&batch.device_id) {
+                job.saw_unindexed = true;
+            }
+        }
+        // An older selected revision cannot become current merely because
+        // this one cannot be retained. Keep submitted tickets through receipt.
+        if self
+            .points
+            .get(&entry.point_key)
+            .and_then(|slot| slot.latest.as_ref())
+            .is_some_and(|old| !entry.token.precedes(&old.token))
+        {
+            self.retain(|old| old.point_key != entry.point_key);
+        }
+        Some(SnapshotAdmission::Oversized)
     }
 
     fn device_blocked(&self, device_id: i32) -> bool {
@@ -728,7 +1084,8 @@ impl LatestDelivery {
     }
 
     fn has_pending_work(&self) -> bool {
-        self.pending_latest != 0
+        self.refused_devices != 0
+            || self.pending_latest != 0
             || self.event_count != 0
             || self.reply_count != 0
             || !self.replay_needed.is_empty()
@@ -797,13 +1154,27 @@ impl LatestDelivery {
                 .map(|elapsed| QuotaAmount(elapsed.as_millis().min(u64::MAX as u128) as u64))
         };
         let last_completion = self.observations.last_completion;
+        let oldest_refused = (self.refused_devices != 0)
+            .then(|| {
+                self.announced
+                    .values()
+                    .flat_map(|d| {
+                        d.overflow
+                            .into_iter()
+                            .chain(d.refusals.iter().map(|r| r.since))
+                    })
+                    .min()
+            })
+            .flatten();
         AppQueueDeliveryProgress {
             completions: self.observations.completions,
             last_completion_age_ms: last_completion.and_then(age),
             has_pending_work: self.has_pending_work(),
-            no_progress_age_ms: self.pending_since.and_then(|started| {
-                let last_progress = last_completion.map_or(started, |last| started.max(last));
-                age(last_progress)
+            no_progress_age_ms: oldest_refused.and_then(age).or_else(|| {
+                self.pending_since.and_then(|started| {
+                    let last_progress = last_completion.map_or(started, |last| started.max(last));
+                    age(last_progress)
+                })
             }),
         }
     }
@@ -915,6 +1286,16 @@ impl LatestDelivery {
             }
             self.reclaimable.remove(&key);
         }
+        if self.refused_devices != 0 {
+            if let Some(device) = self
+                .announced
+                .get_mut(&batch.device_id)
+                .filter(|d| d.pending())
+            {
+                device.admitted(batch);
+                self.refused_devices -= usize::from(!device.pending());
+            }
+        }
         self.snapshot_admissions = self.snapshot_admissions.saturating_add(1);
         #[cfg(all(ng_measurement, unix))]
         if let Some(trace) = Handoff::active() {
@@ -1017,8 +1398,10 @@ impl LatestDelivery {
                 }
                 if reconfigured
                     || slot.blocked.as_ref().is_some_and(|blocked| {
-                        blocked.scope == RejectionScope::Revision
-                            && !blocked.token.same_semantic_state(&entry.token)
+                        matches!(
+                            blocked.scope,
+                            RejectionScope::Revision | RejectionScope::Unconfirmed
+                        ) && !blocked.token.same_semantic_state(&entry.token)
                     })
                 {
                     slot.blocked = None;
@@ -1094,7 +1477,9 @@ impl LatestDelivery {
                 self.observations.peaks.reply_bytes.max(self.reply_bytes);
             return Ok(true);
         }
-        let retained = if is_lifecycle(data) {
+        // Only a connect installs a second, persistent owner. A disconnect
+        // holds one event while the existing image is still charged.
+        let retained = if matches!(data, NorthwardData::DeviceConnected(_)) {
             bytes.saturating_mul(2)
         } else {
             bytes
@@ -1119,7 +1504,31 @@ impl LatestDelivery {
             *refusals = refusals.saturating_add(1);
             return Ok(false);
         }
-        if self.ordinary_bytes().saturating_add(retained) > self.retained_budget() {
+        // A lifecycle event must not be locked out by clean snapshots.
+        // Only acknowledged slots with an authoritative replay source
+        // are reclaimable. Dirty, unresolved and in-flight records stay.
+        let budget = self.retained_budget();
+        if is_lifecycle(data) && self.ordinary_bytes().saturating_add(retained) > budget {
+            let mut remaining = self.ordinary_bytes().saturating_add(retained) - budget;
+            for key in &self.reclaimable {
+                if let Some(entry) = self.points.get(key).and_then(|s| s.latest.as_ref()) {
+                    remaining = remaining.saturating_sub(entry.encoded_bytes());
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+            }
+            while remaining == 0 && self.ordinary_bytes().saturating_add(retained) > budget {
+                let Some(key) = self.reclaimable.pop_first() else {
+                    break;
+                };
+                if let Some(latest) = self.points.remove(&key).and_then(|slot| slot.latest) {
+                    self.latest_bytes -= latest.encoded_bytes();
+                    self.source_replay_required = true;
+                }
+            }
+        }
+        if self.ordinary_bytes().saturating_add(retained) > budget {
             let refusals = &mut self.observations.refusals.ordinary_retained_bytes.0;
             *refusals = refusals.saturating_add(1);
             return Ok(false);
@@ -1138,7 +1547,10 @@ impl LatestDelivery {
             .ordinary_bytes
             .max(self.ordinary_bytes());
         if is_lifecycle(data) {
-            *self.lifecycle_barriers.entry(data.device_id()).or_default() += 1;
+            self.lifecycle_barriers
+                .entry(data.device_id())
+                .or_default()
+                .count += 1;
         }
         Ok(true)
     }
@@ -1151,7 +1563,21 @@ impl LatestDelivery {
             self.refresh_pending_period(Instant::now);
             return Ok(());
         }
-        let bytes = if is_lifecycle(data) && !received {
+        let shared_replay = received
+            && is_lifecycle(data)
+            && self
+                .connected_devices
+                .get_mut(&data.device_id())
+                .is_some_and(|image| {
+                    if image.replaying && ptr::eq(image.data.as_ref(), data) {
+                        image.replaying = false;
+                        return true;
+                    }
+                    false
+                });
+        let bytes = if shared_replay {
+            0
+        } else if !received && matches!(data, NorthwardData::DeviceConnected(_)) {
             bytes.saturating_mul(2)
         } else {
             bytes
@@ -1161,9 +1587,9 @@ impl LatestDelivery {
         let mut unblocked_device = None;
         if is_lifecycle(data) {
             let device_id = data.device_id();
-            if let Some(count) = self.lifecycle_barriers.get_mut(&device_id) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
+            if let Some(barrier) = self.lifecycle_barriers.get_mut(&device_id) {
+                barrier.count = barrier.count.saturating_sub(1);
+                if barrier.count == 0 {
                     self.lifecycle_barriers.remove(&device_id);
                     unblocked_device = Some(device_id);
                 }
@@ -1176,6 +1602,70 @@ impl LatestDelivery {
         Ok(())
     }
 
+    /// The queued connect must still be the image owned by this exact
+    /// device. A disconnect, revocation or replacement retires that image.
+    pub(super) fn owns_connection(&self, data: &Arc<NorthwardData>) -> bool {
+        self.connected_devices
+            .get(&data.device_id())
+            .is_some_and(|image| Arc::ptr_eq(&image.data, data))
+    }
+
+    /// Retire unsubmitted or already settled work only. A replay may
+    /// still share bytes with its original lifecycle image.
+    pub(super) fn retire_connection(&mut self, data: &Arc<NorthwardData>) -> NGResult<()> {
+        let device = data.device_id();
+        if self.owns_connection(data) {
+            let before = self.snapshot_limit();
+            if let Some(image) = self.connected_devices.remove(&device) {
+                self.retire_image(&image);
+                self.replay_needed.remove(&device);
+            }
+            self.wake_restored_capacity(before);
+        }
+        self.release_event(data, true)
+    }
+
+    /// Snapshot membership while acquiring the byte and count reservation. A
+    /// different device's subscription edit does not invalidate this connection.
+    pub(super) fn queue_event(
+        &mut self,
+        data: &Arc<NorthwardData>,
+    ) -> NGResult<Option<QueuedEvent>> {
+        if !self.reserve_event(data)? {
+            return Ok(None);
+        }
+        let revocations = if matches!(data.as_ref(), NorthwardData::DeviceConnected(_)) {
+            self.lifecycle_barriers
+                .get(&data.device_id())
+                .map_or(u64::MAX, |barrier| barrier.revocations)
+        } else {
+            0
+        };
+        Ok(Some(QueuedEvent {
+            data: Arc::clone(data),
+            revocations,
+        }))
+    }
+
+    /// Reject withdrawn work before it can replace the current device image.
+    pub(super) fn receive_queued(
+        &mut self,
+        event: QueuedEvent,
+    ) -> NGResult<Option<Arc<NorthwardData>>> {
+        if matches!(event.data.as_ref(), NorthwardData::DeviceConnected(_))
+            && (event.revocations == u64::MAX
+                || !self
+                    .lifecycle_barriers
+                    .get(&event.data.device_id())
+                    .is_some_and(|barrier| barrier.revocations == event.revocations))
+        {
+            self.release_event(&event.data, false)?;
+            return Ok(None);
+        }
+        self.received_event(&event.data)?;
+        Ok(Some(event.data))
+    }
+
     /// Transfer the extra lifecycle reservation into the bounded reconnect image.
     pub(crate) fn received_event(&mut self, data: &Arc<NorthwardData>) -> NGResult<()> {
         if !is_lifecycle(data) {
@@ -1185,21 +1675,24 @@ impl LatestDelivery {
             data.as_ref(),
             self.policy.delivery_max_payload_bytes as usize,
         )?;
-        self.event_bytes = self.event_bytes.saturating_sub(bytes);
         let device_id = data.device_id();
+        let before = self.snapshot_limit();
         if let Some(old) = self.connected_devices.remove(&device_id) {
-            self.lifecycle_bytes = self.lifecycle_bytes.saturating_sub(old.bytes);
+            self.retire_image(&old);
         }
         if matches!(data.as_ref(), NorthwardData::DeviceConnected(_)) {
+            self.event_bytes = self.event_bytes.saturating_sub(bytes);
             self.connected_devices.insert(
                 device_id,
                 ConnectedDevice {
                     data: Arc::clone(data),
                     bytes,
+                    replaying: false,
                 },
             );
             self.lifecycle_bytes += bytes;
         }
+        self.wake_restored_capacity(before);
         if self.replay_needed.remove(&device_id) {
             self.wake_device_groups(device_id);
         }
@@ -1208,22 +1701,44 @@ impl LatestDelivery {
 
     /// Re-announce known connected devices before any new-session point delivery.
     pub(crate) fn next_replay_event(&mut self) -> NGResult<Option<Arc<NorthwardData>>> {
-        let candidate = self.replay_needed.iter().find_map(|device_id| {
-            if self.lifecycle_barriers.contains_key(device_id) {
-                return None;
-            }
-            self.connected_devices
-                .get(device_id)
-                .map(|device| Arc::clone(&device.data))
-        });
-        let Some(data) = candidate else {
-            return Ok(None);
-        };
-        if !self.reserve_event(&data)? {
+        if self.event_count >= self.ordinary_event_limit() {
             return Ok(None);
         }
-        self.received_event(&data)?;
+        let Some(id) = self.replay_needed.iter().copied().find(|id| {
+            !self.lifecycle_barriers.contains_key(id) && self.connected_devices.contains_key(id)
+        }) else {
+            return Ok(None);
+        };
+        let image = self
+            .connected_devices
+            .get_mut(&id)
+            .ok_or_else(|| NGError::Error("missing lifecycle replay image".into()))?;
+        let data = Arc::clone(&image.data);
+        image.replaying = true;
+        self.replay_needed.remove(&id);
+        self.lifecycle_barriers.insert(
+            id,
+            LifecycleBarrier {
+                count: 1,
+                revocations: 0,
+            },
+        );
+        self.event_count += 1;
+        self.observations.peaks.ordinary_events = self
+            .observations
+            .peaks
+            .ordinary_events
+            .max(self.event_count);
+        self.pending_since.get_or_insert_with(Instant::now);
         Ok(Some(data))
+    }
+
+    fn retire_image(&mut self, old: &ConnectedDevice) {
+        self.lifecycle_bytes -= old.bytes;
+        if old.replaying {
+            // The pending replay is now the last ordinary owner.
+            self.event_bytes += old.bytes;
+        }
     }
 
     /// Select one bounded batch in O(batch_size) from the front runnable group
@@ -1283,7 +1798,8 @@ impl LatestDelivery {
                 // Verify exact context equality in the astronomically rare case of a hash collision.
                 if let Some(initial) = first_entry.as_ref() {
                     if initial.device_name != entry.device_name
-                        || initial.metadata != entry.metadata
+                        || (!Arc::ptr_eq(&initial.context, &entry.context)
+                            && initial.context != entry.context)
                     {
                         group.points.push_front(key);
                         break;
@@ -1351,12 +1867,10 @@ impl LatestDelivery {
         }
         let first = first_entry?;
         let id = Uuid::new_v4();
-        let mut revisions = Vec::with_capacity(selected.len());
         for entry in &selected {
             if let Some(slot) = self.points.get_mut(&entry.point_key) {
                 slot.in_flight = Some(id);
             }
-            revisions.push((entry.point_key, entry.token.clone()));
         }
         #[cfg(ng_measurement)]
         if let Some(trace) = MappingDeliveryTrace::active() {
@@ -1373,11 +1887,12 @@ impl LatestDelivery {
         let traced = Handoff::active()
             .and_then(|trace| trace.select(self.destination, selected.iter().map(AsRef::as_ref)));
         let evidence = Attempt::select(self.destination, &selected);
-        let data: Arc<dyn DeliverySelection> = Arc::new(SelectedPoints {
+        let selection = Arc::new(SelectedPoints {
             context: first,
             entries: selected,
         });
-        let mut data = ng_gateway_sdk::delivery::DeliveryPayload::from(data);
+        let data: Arc<dyn DeliverySelection> = Arc::clone(&selection) as Arc<dyn DeliverySelection>;
+        let mut data = DeliveryPayload::from(data);
         if let Some(active) = &evidence {
             data = data.with_observer(active.log.clone());
         }
@@ -1388,7 +1903,7 @@ impl LatestDelivery {
                 traced,
                 evidence,
                 fencing,
-                revisions,
+                selection,
                 full_envelope,
             },
         );
@@ -1401,6 +1916,17 @@ impl LatestDelivery {
         })
     }
 
+    /// An unsubmitted selection has exactly one active host owner.
+    pub(super) fn pending_selection(
+        &self,
+        id: Uuid,
+        fencing: DeliveryFencing,
+    ) -> Option<&SelectedPoints> {
+        let record = self.attempts.get(&id)?;
+        (record.fencing == fencing && self.current_fencing() == Some(fencing))
+            .then_some(&record.selection)
+    }
+
     /// Apply terminal evidence only when attempt identity and full host fencing match the active epoch.
     pub(crate) fn complete(
         &mut self,
@@ -1409,12 +1935,7 @@ impl LatestDelivery {
         result: &Result<DeliveryReceipt, DeliveryFailure>,
         now: Instant,
     ) -> CompletionOutcome {
-        let Some(current) = self.current_fencing() else {
-            return CompletionOutcome::Obsolete;
-        };
-        if fencing != current {
-            return CompletionOutcome::Obsolete;
-        }
+        let current = self.current_fencing() == Some(fencing);
         if self
             .attempts
             .get(&id)
@@ -1425,7 +1946,7 @@ impl LatestDelivery {
         let Some(record) = self.attempts.remove(&id) else {
             return CompletionOutcome::Obsolete;
         };
-        let revisions = record.revisions;
+        let revisions = &record.selection.entries;
         let mismatch;
         let result = match result {
             Ok(receipt) if receipt.delivery_id != id => {
@@ -1447,13 +1968,15 @@ impl LatestDelivery {
         }
         // Only this typed refusal proves that nothing reached the transport or a local applier.
         // Every rejected selection strictly shrinks until it fits or one revision is irreducible.
-        let split = matches!(
-            result,
-            Err(DeliveryFailure {
-                error: DeliveryError::UnsentPayloadTooLarge,
-                ..
-            })
-        ) && revisions.len() > 1;
+        let split = current
+            && matches!(
+                result,
+                Err(DeliveryFailure {
+                    error: DeliveryError::UnsentPayloadTooLarge,
+                    ..
+                })
+            )
+            && revisions.len() > 1;
         #[cfg(all(ng_measurement, unix))]
         if let Some(traced) = record.traced {
             if split {
@@ -1466,6 +1989,7 @@ impl LatestDelivery {
         let mut refused_group = record.full_envelope.filter(|_| split);
         let next_limit = revisions.len().div_ceil(2);
         let outcome = match result {
+            _ if !current => CompletionOutcome::Obsolete,
             Err(_) if split => CompletionOutcome::Split,
             Ok(receipt) if receipt.confirmation == DeliveryConfirmation::NotApplicable => {
                 CompletionOutcome::NotApplicable
@@ -1474,21 +1998,17 @@ impl LatestDelivery {
                 self.record_completion(receipt.confirmation, now);
                 CompletionOutcome::Confirmed
             }
-            Err(DeliveryFailure {
-                error:
-                    DeliveryError::UnsentPayloadTooLarge
-                    | DeliveryError::PayloadRejected(_)
-                    | DeliveryError::ConfigurationRejected(_),
-                ..
-            }) => CompletionOutcome::Blocked,
+            Err(failure) if failure.error.blocks_retry() => CompletionOutcome::Blocked,
             Err(_) => CompletionOutcome::Retry,
         };
-        if let (Some(evidence), Ok(receipt)) = (record.evidence, result) {
+        if let (true, Some(evidence), Ok(receipt)) = (current, record.evidence, result) {
             evidence.confirmed(id, fencing, receipt.confirmation, now);
         }
         let mut any_blocked = false;
         let retry_deadline = now + Duration::from_millis(self.policy.delivery_retry_ms);
-        for (key, token) in revisions {
+        for selected in revisions {
+            let key = selected.point_key;
+            let token = &selected.token;
             let Some(slot) = self.points.get_mut(&key) else {
                 continue;
             };
@@ -1504,14 +2024,29 @@ impl LatestDelivery {
             };
             let mut schedule_retry = false;
             match result {
+                _ if !current => {
+                    // The old ticket exclusively held this slot until now.
+                    // Release that responsibility without advancing a newer
+                    // session or route, including when a revision was replaced.
+                    slot.dirty = true;
+                    if matches!(result,Err(f) if f.error==DeliveryError::OutcomeUnknown)
+                        && latest.token.same_semantic_state(token)
+                    {
+                        slot.blocked = Some(BlockedRevision {
+                            token: token.clone(),
+                            scope: RejectionScope::Unconfirmed,
+                        });
+                    }
+                }
                 Ok(_) => {
                     // Only clear dirty when both revision token and generational point key match.
-                    slot.dirty = latest.token != token;
+                    slot.dirty = latest.token != *token;
                 }
                 Err(_) if split => {
                     slot.dirty = true;
                     if let Some(group) = refused_group {
-                        if latest.token == token && DeliveryGroupKey::from_entry(&latest) == group {
+                        if latest.token == *token && DeliveryGroupKey::from_entry(&latest) == group
+                        {
                             self.split_groups[group.scope.index()] = refused_group.take();
                         }
                     }
@@ -1522,12 +2057,15 @@ impl LatestDelivery {
                 Err(DeliveryFailure {
                     error:
                         DeliveryError::UnsentPayloadTooLarge
+                        | DeliveryError::OutcomeUnknown
                         | DeliveryError::PayloadRejected(_)
                         | DeliveryError::ConfigurationRejected(_),
                     scope,
                     ..
                 }) if match scope {
-                    RejectionScope::Revision => latest.token.same_semantic_state(&token),
+                    RejectionScope::Revision | RejectionScope::Unconfirmed => {
+                        latest.token.same_semantic_state(token)
+                    }
                     RejectionScope::Configuration => {
                         latest.token.origin.config_epoch == token.origin.config_epoch
                     }
@@ -1615,32 +2153,8 @@ impl LatestDelivery {
         }
         self.route_generation = generation;
         self.split_groups.fill(None);
-        if self.attempts.is_empty() {
-            return;
-        }
-        self.attempts.clear();
-        let mut to_enqueue = Vec::new();
-        for (&key, slot) in &mut self.points {
-            if slot.in_flight.take().is_some() {
-                if let Some(latest) = slot.latest.as_ref() {
-                    slot.dirty = true;
-                    if slot.blocked.is_none() {
-                        let group_key = DeliveryGroupKey::from_entry(latest);
-                        if slot.schedule != ScheduleState::Ready(group_key) {
-                            slot.schedule = ScheduleState::Ready(group_key);
-                            to_enqueue.push((key, group_key));
-                        }
-                    }
-                } else {
-                    self.pending_latest = self.pending_latest.saturating_sub(1);
-                }
-            }
-        }
-        self.points.retain(|_, slot| slot.latest.is_some());
-        for (key, group_key) in to_enqueue {
-            self.retry_timers.remove(&key);
-            self.enqueue_ready(key, group_key);
-        }
+        // Existing dispatches remain exclusively owned until their terminal
+        // receipts. Their old fence cannot acknowledge the current route.
         self.refresh_pending_period(|| now);
     }
 
@@ -1670,10 +2184,9 @@ impl LatestDelivery {
 
     fn reset_attempts_for_replay(&mut self, now: Instant) {
         self.reclaimable.clear();
-        if mem::take(&mut self.source_replay_required) {
+        if mem::take(&mut self.source_replay_required) || self.refused_devices != 0 {
             self.request_sweep();
         }
-        self.attempts.clear();
         self.groups.clear();
         self.split_groups.fill(None);
         self.device_groups.clear();
@@ -1685,12 +2198,18 @@ impl LatestDelivery {
             .filter(|device_id| !self.lifecycle_barriers.contains_key(device_id))
             .copied()
             .collect();
-        self.points.retain(|_, slot| slot.latest.is_some());
+        self.points
+            .retain(|_, slot| slot.latest.is_some() || slot.in_flight.is_some());
         let mut to_enqueue = Vec::with_capacity(self.points.len());
         for (&key, slot) in &mut self.points {
-            slot.in_flight = None;
-            slot.blocked = None;
-            slot.dirty = true;
+            slot.schedule = ScheduleState::Idle;
+            if !matches!(&slot.blocked,Some(block) if block.scope==RejectionScope::Unconfirmed) {
+                slot.blocked = None;
+            }
+            slot.dirty = slot.latest.is_some();
+            if slot.in_flight.is_some() || slot.blocked.is_some() {
+                continue;
+            }
             if let Some(latest) = slot.latest.as_ref() {
                 let group_key = DeliveryGroupKey::from_entry(latest);
                 slot.schedule = ScheduleState::Ready(group_key);
@@ -1756,20 +2275,36 @@ impl LatestDelivery {
     }
 
     fn retain_lifecycle_devices(&mut self, keep: impl Fn(i32) -> bool) {
-        self.announced.retain(|id, _| keep(*id));
+        for (device, barrier) in &mut self.lifecycle_barriers {
+            if !keep(*device) {
+                barrier.revocations = barrier.revocations.saturating_add(1);
+            }
+        }
+        self.announced.retain(|id, device| {
+            if keep(*id) {
+                return true;
+            }
+            self.refused_devices -= usize::from(device.pending());
+            false
+        });
         for hint in &mut self.split_groups {
             if hint.is_some_and(|key| !keep(key.device_id)) {
                 *hint = None;
             }
         }
+        let before = self.snapshot_limit();
         self.connected_devices.retain(|device_id, device| {
             if keep(*device_id) {
                 return true;
             }
-            self.lifecycle_bytes = self.lifecycle_bytes.saturating_sub(device.bytes);
+            self.lifecycle_bytes -= device.bytes;
+            if device.replaying {
+                self.event_bytes += device.bytes;
+            }
             false
         });
         self.replay_needed.retain(|device_id| keep(*device_id));
+        self.wake_restored_capacity(before);
     }
 
     fn retain(&mut self, mut keep: impl FnMut(&CanonicalPointEntry) -> bool) {
@@ -1814,6 +2349,28 @@ impl LatestDelivery {
     fn total_ready_points(&self) -> usize {
         self.groups.values().map(|group| group.points.len()).sum()
     }
+
+    /// Identify exact permanently refused revisions separately from transient full queues.
+    #[cfg(test)]
+    pub(super) fn indexed_refusals(&self, device: i32) -> Vec<(PointKey, u64)> {
+        self.announced
+            .get(&device)
+            .map(|announcement| {
+                assert!(announcement.overflow.is_none(), "missing refusal index");
+                announcement
+                    .refusals
+                    .iter()
+                    .map(|row| (row.point, row.token.semantic))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Observe the original selection without polling or advancing the scheduler.
+    #[cfg(test)]
+    pub(super) fn selected_attempt(&self) -> Option<Uuid> {
+        self.attempts.keys().copied().next()
+    }
 }
 
 pub(crate) fn is_lifecycle(data: &NorthwardData) -> bool {
@@ -1834,14 +2391,15 @@ pub(crate) fn encoded_size(value: &impl Serialize, limit: usize) -> NGResult<usi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
+    use chrono::{DateTime, Utc};
     use ng_gateway_models::{sample::PointSample, value::NGValue};
     use ng_gateway_sdk::{
         delivery_view::{BorrowedValue, DeliveryView},
         ffi::northward_binary::{encoded_len, BinaryFrameError},
-        northward::model::DeviceConnectedData,
+        northward::model::{DeviceConnectedData, DeviceDisconnectedData},
     };
     use serde_json::Value;
+    use std::error::Error as StdError;
 
     fn batch_for(
         device_id: i32,
@@ -1929,7 +2487,10 @@ mod tests {
         assert!(ledger.admit(&dispatch(1, &[(1, 10)]), now)?);
         let old = ledger.next_attempt(now).expect("initial attempt");
         reset_session(&mut ledger, now);
-        let current = ledger.next_attempt(now).expect("new session attempt");
+        assert!(
+            ledger.next_attempt(now).is_none(),
+            "old native slot cannot be reused"
+        );
         assert_eq!(
             ledger.complete(
                 old.delivery_id,
@@ -1939,6 +2500,7 @@ mod tests {
             ),
             CompletionOutcome::Obsolete
         );
+        let current = ledger.next_attempt(now).expect("new session attempt");
         assert_eq!(
             ledger.complete(
                 current.delivery_id,
@@ -2082,6 +2644,599 @@ mod tests {
         let idle = ledger.quota_progress(at(2_100));
         assert_eq!(idle.no_progress_pressure(), Some(QuotaAmount(0)));
         assert_eq!(idle.completions.broker_acknowledged, QuotaAmount(2));
+        Ok(())
+    }
+
+    fn retained_batch(
+        revision: u64,
+        costs: &[(i32, usize)],
+    ) -> Result<Arc<CanonicalSampleBatch>, Box<dyn StdError>> {
+        let stamp = DateTime::from_timestamp_millis(1_700_000_000_000).ok_or("invalid time")?;
+        let build = |rows| {
+            CanonicalSampleBatch::from_test_parts(
+                7,
+                "test-device",
+                stamp,
+                SnapshotScope::Telemetry,
+                HashMap::new(),
+                rows,
+            )
+        };
+        let mut rows = Vec::new();
+        for &(point, bytes) in costs {
+            let sample = |len| {
+                (
+                    PointSample::observed(
+                        point,
+                        Arc::from("s"),
+                        NGValue::String(Arc::from("x".repeat(len))),
+                        stamp,
+                    ),
+                    revision,
+                    0,
+                )
+            };
+            let overhead = build(vec![sample(0)])?.retained_bytes;
+            rows.push(sample(
+                bytes.checked_sub(overhead).ok_or("invalid test size")?,
+            ));
+        }
+        let batch = build(rows)?;
+        for (entry, (_, bytes)) in batch.entries.iter().zip(costs) {
+            assert_eq!(entry.encoded_bytes(), *bytes);
+        }
+        Ok(batch)
+    }
+
+    fn full_lifecycle_ledger() -> Result<(LatestDelivery, Arc<NorthwardData>), Box<dyn StdError>> {
+        let policy = QueuePolicy {
+            delivery_max_in_flight: 2,
+            delivery_max_payload_bytes: 65536,
+            latest_max_bytes: 264 * 1024,
+            ..QueuePolicy::default()
+        };
+        policy.validate()?;
+        let mut ledger = test_ledger(policy);
+        let event = |len| {
+            NorthwardData::DeviceConnected(DeviceConnectedData {
+                device_id: 9,
+                device_name: "a".repeat(len),
+                device_type: "meter".into(),
+            })
+        };
+        let extra = 300usize
+            .checked_sub(encoded_size(&event(0), 65536)?)
+            .ok_or("event size")?;
+        let event = Arc::new(event(extra));
+        assert_eq!(ledger.retained_budget(), 8192);
+        assert!(ledger.reserve_event(&event)?);
+        ledger.received_event(&event)?;
+        ledger.release_event(&event, true)?;
+        assert_eq!((ledger.lifecycle_bytes, ledger.event_bytes), (300, 0));
+        let sample = dispatch(1, &[(1, 10)]);
+        ledger.set_announcement(7, sample.entries[0].device_key, None);
+        let registration = ledger.next_repair().ok_or("registration")?;
+        ledger.finish_repair(registration, None, SnapshotAdmission::Admitted);
+        Ok((ledger, event))
+    }
+
+    #[test]
+    fn permanent_lifecycle_cost_bounds_repair_and_rearms_on_release(
+    ) -> Result<(), Box<dyn StdError>> {
+        let original = ByteBudget::try_new(65536)?;
+        for size in [7891, 7892, 7893, 8100, 8192, 8193] {
+            let (mut ledger, _) = full_lifecycle_ledger()?;
+            let batch = retained_batch(1, &[(1, size)])?;
+            let outcome = ledger.retention_refusal(&batch, &original);
+            assert_eq!(
+                (
+                    ledger.retained_budget(),
+                    ledger.lifecycle_bytes,
+                    ledger.event_bytes
+                ),
+                (8192, 300, 0)
+            );
+            if size <= 7892 {
+                assert_eq!(outcome, None);
+                assert!(ledger.admit(&batch, Instant::now())?);
+                assert_eq!(ledger.ordinary_bytes(), size + 300);
+                continue;
+            }
+            assert_eq!(outcome, Some(SnapshotAdmission::Oversized));
+            assert!(ledger.quota_progress(Instant::now()).has_pending_work);
+            assert!(ledger.next_attempt(Instant::now()).is_none());
+            assert!(ledger.next_repair().is_none());
+            let generation = ledger.route_generation().checked_next().ok_or("route")?;
+            ledger.revoke_scope(generation, |id| id != 9, Instant::now());
+            assert_eq!(ledger.lifecycle_bytes, 0);
+            let next = ledger.next_repair();
+            if size <= 8192 {
+                let position = next.ok_or("restored budget did not wake waiting device")?;
+                assert_eq!(position.device_id, 7);
+                assert!(ledger.retention_refusal(&batch, &original).is_none());
+                assert!(ledger.admit(&batch, Instant::now())?);
+                ledger.finish_repair(position, None, SnapshotAdmission::Admitted);
+                let req = ledger.next_attempt(Instant::now()).ok_or("missing retry")?;
+                assert_eq!(
+                    ledger.complete(
+                        req.delivery_id,
+                        req.fencing,
+                        &acknowledged(req.delivery_id),
+                        Instant::now()
+                    ),
+                    CompletionOutcome::Confirmed
+                );
+                assert!(!ledger.quota_progress(Instant::now()).has_pending_work);
+            } else {
+                assert!(next.is_none());
+                assert!(ledger.quota_progress(Instant::now()).has_pending_work);
+            }
+            ledger.clear();
+            assert_eq!(ledger.ordinary_bytes(), 0);
+            assert!(!ledger.quota_progress(Instant::now()).has_pending_work);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repair_waits_only_for_the_capacity_that_was_missing() -> Result<(), Box<dyn StdError>> {
+        for cause in [SnapshotAdmission::Capacity, SnapshotAdmission::Deferred] {
+            let (mut ledger, _) = full_lifecycle_ledger()?;
+            let first = retained_batch(1, &[(1, 4050)])?;
+            let second = retained_batch(1, &[(2, 4050)])?;
+            assert!(ledger.admit(&first, Instant::now())?);
+            let request = ledger.next_attempt(Instant::now()).ok_or("first ticket")?;
+            ledger.mark_repair_device(7);
+            let cursor = ledger.next_repair().ok_or("second cursor")?;
+            if cause == SnapshotAdmission::Capacity {
+                assert!(!ledger.admit(&second, Instant::now())?);
+            }
+            ledger.finish_repair(cursor, None, cause);
+            let wait = ledger
+                .next_repair()
+                .ok_or("waiting")?
+                .retry_at
+                .ok_or("no backoff")?;
+            assert!(wait > Instant::now());
+            assert_eq!(
+                ledger.complete(
+                    request.delivery_id,
+                    request.fencing,
+                    &acknowledged(request.delivery_id),
+                    Instant::now()
+                ),
+                CompletionOutcome::Confirmed
+            );
+            let after = ledger.next_repair().ok_or("lost waiting repair")?;
+            assert_eq!(after.offset, cursor.offset);
+            assert_eq!(
+                after.retry_at,
+                (cause == SnapshotAdmission::Deferred).then_some(wait),
+                "cause={cause:?}"
+            );
+            if cause == SnapshotAdmission::Capacity {
+                assert!(ledger.admit(&second, Instant::now())?);
+                ledger.finish_repair(after, None, SnapshotAdmission::Admitted);
+                let second = ledger.next_attempt(Instant::now()).ok_or("second ticket")?;
+                assert_ne!(second.delivery_id, request.delivery_id);
+                assert_eq!(
+                    ledger.complete(
+                        second.delivery_id,
+                        second.fencing,
+                        &acknowledged(second.delivery_id),
+                        Instant::now()
+                    ),
+                    CompletionOutcome::Confirmed
+                );
+                assert!(!ledger.quota_progress(Instant::now()).has_pending_work);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn permanent_lifecycle_cost_splits_batch_but_temporary_event_does_not(
+    ) -> Result<(), Box<dyn StdError>> {
+        let original = ByteBudget::try_new(65536)?;
+        let (mut ledger, event) = full_lifecycle_ledger()?;
+        let batch = retained_batch(1, &[(1, 4050), (2, 4050)])?;
+        assert_eq!(batch.retained_bytes, 8100);
+        assert_eq!(
+            ledger.retention_refusal(&batch, &original),
+            Some(SnapshotAdmission::Split)
+        );
+        for point in [1, 2] {
+            let part = retained_batch(1, &[(point, 4050)])?;
+            assert_eq!(ledger.retention_refusal(&part, &original), None);
+            assert!(ledger.admit(&part, Instant::now())?);
+            let req = ledger.next_attempt(Instant::now()).ok_or("no split item")?;
+            assert_eq!(
+                ledger.complete(
+                    req.delivery_id,
+                    req.fencing,
+                    &acknowledged(req.delivery_id),
+                    Instant::now()
+                ),
+                CompletionOutcome::Confirmed
+            );
+        }
+        assert_eq!(
+            ledger
+                .quota_progress(Instant::now())
+                .completions
+                .broker_acknowledged
+                .0,
+            2
+        );
+        let exact = retained_batch(2, &[(1, 7892)])?;
+        assert!(ledger.reserve_event(&event)?);
+        assert_eq!(ledger.retention_refusal(&exact, &original), None);
+        assert!(!ledger.admit(&exact, Instant::now())?);
+        ledger.release_event(&event, false)?;
+        assert!(ledger.admit(&exact, Instant::now())?);
+        assert_eq!(ledger.ordinary_bytes(), 8192);
+        Ok(())
+    }
+
+    #[test]
+    fn reconnect_at_full_retention_reuses_the_same_lifecycle_owner() -> Result<(), Box<dyn StdError>>
+    {
+        let (mut ledger, event) = full_lifecycle_ledger()?;
+        let exact = retained_batch(1, &[(1, 7892)])?;
+        let now = Instant::now();
+        assert!(ledger.admit(&exact, now)?);
+        let req = ledger.next_attempt(now).ok_or("missing point")?;
+        assert_eq!(
+            ledger.complete(
+                req.delivery_id,
+                req.fencing,
+                &acknowledged(req.delivery_id),
+                now
+            ),
+            CompletionOutcome::Confirmed
+        );
+        assert_eq!(ledger.ordinary_bytes(), 8192);
+        ledger.set_session(None, now);
+        ledger.set_session(
+            Some(
+                SessionGeneration::initial()
+                    .checked_next()
+                    .ok_or("generation")?,
+            ),
+            now,
+        );
+        let replay = ledger
+            .next_replay_event()?
+            .ok_or("replay stalled by retained image")?;
+        assert!(Arc::ptr_eq(&event, &replay));
+        assert!(ledger.next_replay_event()?.is_none());
+        assert_eq!(ledger.ordinary_bytes(), 8192);
+        ledger.release_event(&replay, true)?;
+        assert_eq!(ledger.ordinary_bytes(), 8192);
+        ledger.clear();
+        assert_eq!(ledger.ordinary_bytes(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn distinct_retention_refusals_do_not_replace_each_other() -> Result<(), Box<dyn StdError>> {
+        let original = ByteBudget::try_new(65536)?;
+        let baseline = original.used_bytes();
+        let (mut ledger, _) = full_lifecycle_ledger()?;
+        let a = retained_batch(1, &[(1, 12288)])?;
+        let b = retained_batch(1, &[(2, 10240)])?;
+        for batch in [&a, &b, &a, &b] {
+            assert_eq!(
+                ledger.retention_refusal(batch, &original),
+                Some(SnapshotAdmission::Oversized)
+            );
+        }
+        assert_eq!(
+            ledger.quota_retention().refusals.ordinary_retained_bytes.0,
+            2
+        );
+        assert!(original.used_bytes() > baseline);
+        for point in [1, 2] {
+            let smaller = retained_batch(2, &[(point, 1024)])?;
+            assert_eq!(smaller.retained_bytes, 1024);
+            let entry = &smaller.entries[0];
+            let Some(NGValue::String(value)) = &entry.sample.value else {
+                return Err("wrong test payload".into());
+            };
+            assert!(!value.is_empty() && entry.encoded_bytes() > value.len());
+            assert!(ledger.retention_refusal(&smaller, &original).is_none());
+            assert!(ledger.admit(&smaller, Instant::now())?);
+            let req = ledger
+                .next_attempt(Instant::now())
+                .ok_or("missing smaller revision")?;
+            assert_eq!(
+                ledger.complete(
+                    req.delivery_id,
+                    req.fencing,
+                    &acknowledged(req.delivery_id),
+                    Instant::now()
+                ),
+                CompletionOutcome::Confirmed
+            );
+            assert_eq!(
+                ledger.quota_progress(Instant::now()).has_pending_work,
+                point == 1
+            );
+            let previous = if point == 1 { &a } else { &b };
+            assert_eq!(
+                ledger.retention_refusal(previous, &original),
+                Some(SnapshotAdmission::Superseded)
+            );
+            assert_eq!(original.used_bytes() > baseline, point == 1);
+        }
+        assert_eq!(
+            ledger.quota_retention().refusals.ordinary_retained_bytes.0,
+            2
+        );
+        assert!(ledger.next_repair().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_disconnect_can_retire_a_full_roster_without_reserving_another_image(
+    ) -> Result<(), Box<dyn StdError>> {
+        let (mut ledger, _) = full_lifecycle_ledger()?;
+        for id in 10..35 {
+            let mut record = DeviceConnectedData {
+                device_id: id,
+                device_name: String::new(),
+                device_type: "meter".into(),
+            };
+            let base = encoded_size(&NorthwardData::DeviceConnected(record.clone()), 65536)?;
+            record.device_name = "x".repeat(300usize.checked_sub(base).ok_or("connection size")?);
+            let connect = Arc::new(NorthwardData::DeviceConnected(record));
+            assert_eq!(encoded_size(connect.as_ref(), 65536)?, 300);
+            assert!(ledger.reserve_event(&connect)?);
+            ledger.received_event(&connect)?;
+            ledger.release_event(&connect, true)?;
+        }
+        assert_eq!(ledger.ordinary_bytes(), 7800);
+        for id in 9..35 {
+            let image = ledger
+                .connected_devices
+                .get(&id)
+                .ok_or("missing connection")?;
+            let NorthwardData::DeviceConnected(record) = image.data.as_ref() else {
+                return Err("unexpected lifecycle image".into());
+            };
+            let disconnect = Arc::new(NorthwardData::DeviceDisconnected(DeviceDisconnectedData {
+                device_id: id,
+                device_name: record.device_name.clone(),
+                device_type: record.device_type.clone(),
+            }));
+            let cost = encoded_size(disconnect.as_ref(), 65536)?;
+            let before = ledger.ordinary_bytes();
+            assert!(before + cost <= ledger.retained_budget());
+            // Cancellation before mailbox transfer must leave the old image intact.
+            assert!(
+                ledger.reserve_event(&disconnect)?,
+                "id={id}, occupied={before}, event={cost}"
+            );
+            assert_eq!(ledger.ordinary_bytes(), before + cost);
+            ledger.release_event(&disconnect, false)?;
+            assert_eq!(ledger.ordinary_bytes(), before);
+            assert!(ledger.reserve_event(&disconnect)?);
+            ledger.received_event(&disconnect)?;
+            assert_eq!(ledger.ordinary_bytes(), before + cost - 300);
+            ledger.release_event(&disconnect, true)?;
+            assert_eq!(ledger.ordinary_bytes(), before - 300);
+        }
+        assert_eq!((ledger.ordinary_bytes(), ledger.event_count), (0, 0));
+        assert!(ledger.lifecycle_barriers.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn lifecycle_image_and_queued_work_have_one_owner_each() -> Result<(), Box<dyn StdError>> {
+        let (mut ledger, event) = full_lifecycle_ledger()?;
+        let now = Instant::now();
+        reset_session(&mut ledger, now);
+        let replay = ledger.next_replay_event()?.ok_or("missing replay")?;
+        assert_eq!((ledger.event_bytes, ledger.lifecycle_bytes), (0, 300));
+        let disconnect = Arc::new(NorthwardData::DeviceDisconnected(DeviceDisconnectedData {
+            device_id: 9,
+            device_name: "test".into(),
+            device_type: "meter".into(),
+        }));
+        let bytes = encoded_size(&disconnect, 65536)?;
+        assert!(ledger.reserve_event(&disconnect)?);
+        ledger.received_event(&disconnect)?;
+        assert_eq!(
+            (ledger.event_bytes, ledger.lifecycle_bytes),
+            (bytes + 300, 0)
+        );
+        ledger.release_event(&replay, true)?;
+        assert_eq!(ledger.event_bytes, bytes);
+        ledger.release_event(&disconnect, true)?;
+        assert_eq!(ledger.ordinary_bytes(), 0);
+        assert!(!ledger.has_pending_work());
+        drop(replay);
+        assert_eq!(Arc::strong_count(&event), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn lifecycle_admission_reclaims_only_acknowledged_reconstructible_points(
+    ) -> Result<(), Box<dyn StdError>> {
+        let (mut ledger, event) = full_lifecycle_ledger()?;
+        let exact = retained_batch(1, &[(1, 7892)])?;
+        let now = Instant::now();
+        assert!(ledger.admit(&exact, now)?);
+        assert!(!ledger.reserve_event(&event)?);
+        let req = ledger.next_attempt(now).ok_or("selection")?;
+        assert!(!ledger.reserve_event(&event)?);
+        assert!(ledger
+            .pending_selection(req.delivery_id, req.fencing)
+            .is_some());
+        assert_eq!(
+            ledger.complete(
+                req.delivery_id,
+                req.fencing,
+                &acknowledged(req.delivery_id),
+                now
+            ),
+            CompletionOutcome::Confirmed
+        );
+        assert!(ledger.reserve_event(&event)?);
+        assert!(ledger.source_replay_required);
+        assert!(ledger.points.is_empty());
+        assert_eq!(ledger.ordinary_bytes(), 900);
+        ledger.received_event(&event)?;
+        ledger.release_event(&event, true)?;
+        assert_eq!(ledger.ordinary_bytes(), 300);
+        Ok(())
+    }
+
+    #[test]
+    fn refusal_index_exhaustion_preserves_a_visible_repair_obligation(
+    ) -> Result<(), Box<dyn StdError>> {
+        let (mut ledger, _) = full_lifecycle_ledger()?;
+        let budget = ByteBudget::try_new(65536)?;
+        let baseline = budget.used_bytes();
+        let pin = budget.reserve(budget.limit() - baseline).ok_or("pin")?;
+        let big = retained_batch(1, &[(1, 9000)])?;
+        assert_eq!(
+            ledger.retention_refusal(&big, &budget),
+            Some(SnapshotAdmission::Oversized)
+        );
+        assert!(ledger.has_unindexed_refusal(7));
+        assert!(ledger.quota_progress(Instant::now()).has_pending_work);
+        assert!(ledger.next_repair().is_none());
+        drop(pin);
+        let small = retained_batch(2, &[(1, 1024)])?;
+        assert!(ledger.admit(&small, Instant::now())?);
+        assert!(ledger.has_unindexed_refusal(7));
+        ledger.mark_repair_device(7);
+        let pass = ledger.next_repair().ok_or("repair")?;
+        ledger.finish_repair(pass, None, SnapshotAdmission::Admitted);
+        assert!(!ledger.has_unindexed_refusal(7));
+        assert_eq!(budget.used_bytes(), baseline);
+        Ok(())
+    }
+
+    #[test]
+    fn newer_singleton_during_repair_preserves_following_point_and_rearm(
+    ) -> Result<(), Box<dyn StdError>> {
+        let budget = ByteBudget::try_new(65536)?;
+        for (prior, latest) in [(8100, 12288), (12288, 1024)] {
+            let (mut ledger, _) = full_lifecycle_ledger()?;
+            let pending = retained_batch(1, &[(1, prior)])?;
+            let newer = retained_batch(2, &[(1, latest)])?;
+            let sibling = retained_batch(1, &[(2, 1024)])?;
+            ledger.mark_repair_device(7);
+            let observed = loop {
+                let cursor = ledger.next_repair().ok_or("lost initial cursor")?;
+                if cursor.limit == 1 {
+                    break cursor;
+                }
+                ledger.finish_repair(cursor, None, SnapshotAdmission::Split);
+            };
+            // A's fragment is already outside the ledger. A newer ordinary
+            // admission arrives before the worker can settle that fragment.
+            if latest > 7892 {
+                assert_eq!(
+                    ledger.retention_refusal(&newer, &budget),
+                    Some(SnapshotAdmission::Oversized)
+                );
+            } else {
+                assert_eq!(ledger.retention_refusal(&newer, &budget), None);
+                assert!(ledger.admit(&newer, Instant::now())?);
+            }
+            ledger.mark_repair_device(7);
+            let rejected = ledger
+                .retention_refusal(&pending, &budget)
+                .ok_or("older point admitted")?;
+            ledger.finish_repair(observed, Some(1), rejected);
+            let next = ledger
+                .next_repair()
+                .ok_or("A replaced while reading, B lost")?;
+            assert_eq!(next.offset, 1);
+            assert_eq!(ledger.retention_refusal(&sibling, &budget), None);
+            assert!(ledger.admit(&sibling, Instant::now())?);
+            ledger.finish_repair(next, None, SnapshotAdmission::Admitted);
+            let again = ledger.next_repair().ok_or("lost rearm")?;
+            assert_eq!(again.offset, 0);
+            ledger.finish_repair(again, None, SnapshotAdmission::Admitted);
+            let mut rows = Vec::new();
+            while let Some(req) = ledger.next_attempt(Instant::now()) {
+                let record = ledger
+                    .pending_selection(req.delivery_id, req.fencing)
+                    .ok_or("selected")?;
+                rows.extend(
+                    record
+                        .entries
+                        .iter()
+                        .map(|e| (e.sample.point_id, e.token.semantic)),
+                );
+                assert_eq!(
+                    ledger.complete(
+                        req.delivery_id,
+                        req.fencing,
+                        &acknowledged(req.delivery_id),
+                        Instant::now()
+                    ),
+                    CompletionOutcome::Confirmed
+                );
+            }
+            rows.sort_unstable();
+            let expected = if latest > 7892 {
+                vec![(2, 1)]
+            } else {
+                vec![(1, 2), (2, 1)]
+            };
+            assert_eq!(rows, expected);
+            ledger.clear();
+            assert_eq!(budget.used_bytes(), ByteBudget::control_bytes()?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn overflow_registered_behind_cursor_survives_the_old_tail() -> Result<(), Box<dyn StdError>> {
+        let (mut ledger, _) = full_lifecycle_ledger()?;
+        let budget = ByteBudget::try_new(65536)?;
+        ledger.mark_repair_device(7);
+        let first = ledger.next_repair().ok_or("first")?;
+        ledger.finish_repair(first, Some(1), SnapshotAdmission::Admitted);
+        let tail = ledger.next_repair().ok_or("tail")?;
+        let pin = budget
+            .reserve(budget.limit() - budget.used_bytes())
+            .ok_or("pin")?;
+        let a = retained_batch(1, &[(1, 8100)])?;
+        assert_eq!(
+            ledger.retention_refusal(&a, &budget),
+            Some(SnapshotAdmission::Oversized)
+        );
+        assert!(ledger.has_unindexed_refusal(7));
+        drop(pin);
+        ledger.finish_repair(tail, None, SnapshotAdmission::Admitted);
+        assert!(
+            ledger.quota_progress(Instant::now()).has_pending_work,
+            "older suffix erased a new refused prefix"
+        );
+        let route = ledger.route_generation().checked_next().ok_or("route")?;
+        ledger.revoke_scope(route, |id| id == 7, Instant::now());
+        let restored = ledger.next_repair().ok_or("recovery not rearmed")?;
+        assert_eq!(restored.offset, 0);
+        assert!(ledger.retention_refusal(&a, &budget).is_none());
+        assert!(ledger.admit(&a, Instant::now())?);
+        ledger.finish_repair(restored, None, SnapshotAdmission::Admitted);
+        let req = ledger.next_attempt(Instant::now()).ok_or("lost A")?;
+        assert_eq!(
+            ledger.complete(
+                req.delivery_id,
+                req.fencing,
+                &acknowledged(req.delivery_id),
+                Instant::now()
+            ),
+            CompletionOutcome::Confirmed
+        );
+        assert!(!ledger.has_unindexed_refusal(7));
         Ok(())
     }
 
@@ -2664,6 +3819,29 @@ mod tests {
     }
 
     #[test]
+    fn submitted_but_unproven_latest_is_not_automatically_retried() -> NGResult<()> {
+        let mut ledger = test_ledger(QueuePolicy::default());
+        let now = Instant::now();
+        ledger.admit(&dispatch(1, &[(1, 9)]), now)?;
+        let first = ledger.next_attempt(now).ok_or(NGError::DataAdmission)?;
+        assert_eq!(
+            ledger.complete(
+                first.delivery_id,
+                first.fencing,
+                &Err(DeliveryError::OutcomeUnknown.into()),
+                now
+            ),
+            CompletionOutcome::Blocked
+        );
+        let later = now + Duration::from_secs(60);
+        reset_session(&mut ledger, later);
+        assert!(ledger.next_attempt(later).is_none());
+        ledger.admit(&dispatch(2, &[(1, 10)]), later)?;
+        assert!(ledger.next_attempt(later).is_some());
+        Ok(())
+    }
+
+    #[test]
     fn retired_session_ack_and_permanent_failure_leave_the_replayed_revision_in_flight(
     ) -> NGResult<()> {
         let mut ledger = test_ledger(QueuePolicy::default());
@@ -2673,13 +3851,34 @@ mod tests {
             .next_attempt(now)
             .ok_or_else(|| NGError::Error("first attempt missing".into()))?;
         reset_session(&mut ledger, now);
+        assert!(ledger.next_attempt(now).is_none());
+        assert_eq!(
+            ledger.complete(
+                first.delivery_id,
+                first.fencing,
+                &acknowledged(first.delivery_id),
+                now
+            ),
+            CompletionOutcome::Obsolete
+        );
         let second = ledger
             .next_attempt(now)
             .ok_or_else(|| NGError::Error("second attempt missing".into()))?;
         reset_session(&mut ledger, now);
+        assert!(ledger.next_attempt(now).is_none());
+        assert_eq!(
+            ledger.complete(
+                second.delivery_id,
+                second.fencing,
+                &Err(DeliveryError::ConfigurationRejected("retired mapping".into()).into()),
+                now
+            ),
+            CompletionOutcome::Obsolete
+        );
         let current = ledger
             .next_attempt(now)
-            .ok_or_else(|| NGError::Error("replay missing".into()))?;
+            .ok_or_else(|| NGError::Error("current attempt missing".into()))?;
+        assert!(ledger.next_attempt(now).is_none());
         assert_eq!(
             ledger.complete(
                 first.delivery_id,
@@ -2693,12 +3892,11 @@ mod tests {
             ledger.complete(
                 second.delivery_id,
                 second.fencing,
-                &Err(DeliveryError::ConfigurationRejected("retired mapping".into()).into()),
+                &Err(DeliveryError::ConfigurationRejected("retired".into()).into()),
                 now
             ),
             CompletionOutcome::Obsolete
         );
-        assert!(ledger.next_attempt(now).is_none());
         assert_eq!(
             ledger.complete(
                 current.delivery_id,
@@ -2918,8 +4116,7 @@ mod tests {
         assert!(ledger.quota_progress(now).has_pending_work);
 
         ledger.set_route_generation(route_v2, now);
-        let re_routed = ledger.next_attempt(now).expect("re-routed attempt");
-        assert_eq!(re_routed.fencing.route_generation, route_v2);
+        assert!(ledger.next_attempt(now).is_none());
         assert_eq!(
             ledger.complete(
                 first.delivery_id,
@@ -2931,6 +4128,8 @@ mod tests {
         );
         assert!(ledger.quota_progress(now).has_pending_work);
 
+        let re_routed = ledger.next_attempt(now).expect("re-routed attempt");
+        assert_eq!(re_routed.fencing.route_generation, route_v2);
         let session_v2 = SessionGeneration::initial()
             .checked_next()
             .ok_or(NGError::DataAdmission)?;
@@ -2938,6 +4137,17 @@ mod tests {
         ledger.set_session(None, now);
         assert!(ledger.next_attempt(now).is_none());
         ledger.set_session(Some(session_v2), now);
+        assert!(ledger.next_attempt(now).is_none());
+        assert_eq!(
+            ledger.complete(
+                re_routed.delivery_id,
+                re_routed.fencing,
+                &acknowledged(re_routed.delivery_id),
+                now
+            ),
+            CompletionOutcome::Obsolete
+        );
+        assert!(ledger.quota_progress(now).has_pending_work);
         let replayed = ledger.next_attempt(now).expect("replayed attempt");
         assert_eq!(replayed.fencing.app_instance_id, 42);
         assert_eq!(replayed.fencing.sink_session_generation, session_v2);
@@ -2949,16 +4159,6 @@ mod tests {
                 .ok_or(NGError::DataAdmission)?
         );
 
-        assert_eq!(
-            ledger.complete(
-                re_routed.delivery_id,
-                re_routed.fencing,
-                &acknowledged(re_routed.delivery_id),
-                now
-            ),
-            CompletionOutcome::Obsolete
-        );
-        assert!(ledger.quota_progress(now).has_pending_work);
         assert_eq!(
             ledger.complete(
                 replayed.delivery_id,
@@ -3079,7 +4279,7 @@ mod tests {
         ledger.refill_repairs(1, |_| Some(7));
         let prefix = ledger.next_repair().ok_or(NGError::DataAdmission)?;
         assert_eq!(prefix.offset, 0);
-        ledger.finish_repair(prefix, Some(64), true);
+        ledger.finish_repair(prefix, Some(64), SnapshotAdmission::Admitted);
 
         // Two concurrent nonblocking offers for the prefix lost the race
         // with this destination. Their notifications may coalesce.
@@ -3089,10 +4289,10 @@ mod tests {
         let tail = ledger.next_repair().ok_or(NGError::DataAdmission)?;
         assert_eq!((tail.device_id, tail.offset), (7, 64));
         ledger.refill_repairs(1, |_| Some(7));
-        ledger.finish_repair(tail, None, true);
+        ledger.finish_repair(tail, None, SnapshotAdmission::Admitted);
         let retry = ledger.next_repair().ok_or(NGError::DataAdmission)?;
         assert_eq!((retry.device_id, retry.offset), (7, 0));
-        ledger.finish_repair(retry, None, true);
+        ledger.finish_repair(retry, None, SnapshotAdmission::Admitted);
         assert!(!ledger.has_repair_devices());
         Ok(())
     }
@@ -3107,21 +4307,21 @@ mod tests {
             ledger.mark_repair_device(id);
         }
         let first = ledger.next_repair().ok_or(NGError::DataAdmission)?;
-        ledger.finish_repair(first, None, false);
+        ledger.finish_repair(first, None, SnapshotAdmission::Split);
         assert!(ledger.admit(&dispatch(1, &[(1, 2)]), Instant::now())?);
         let other = ledger.next_repair().ok_or(NGError::DataAdmission)?;
         assert_eq!(other.device_id, 8);
-        ledger.finish_repair(other, None, true);
+        ledger.finish_repair(other, None, SnapshotAdmission::Admitted);
         ledger.refill_repairs(1, |_| Some(9));
         let overflow = ledger.next_repair().ok_or(NGError::DataAdmission)?;
         assert_eq!(overflow.device_id, 9);
-        ledger.finish_repair(overflow, None, true);
+        ledger.finish_repair(overflow, None, SnapshotAdmission::Admitted);
         let first = ledger.next_repair().ok_or(NGError::DataAdmission)?;
         assert_eq!((first.device_id, first.offset, first.limit), (7, 0, 1));
-        ledger.finish_repair(first, Some(1), true);
+        ledger.finish_repair(first, Some(1), SnapshotAdmission::Admitted);
         let rest = ledger.next_repair().ok_or(NGError::DataAdmission)?;
         assert_eq!(rest.offset, 1);
-        ledger.finish_repair(rest, None, true);
+        ledger.finish_repair(rest, None, SnapshotAdmission::Admitted);
         assert!(!ledger.has_repair_devices());
         Ok(())
     }
@@ -3163,13 +4363,13 @@ mod tests {
         assert!(ledger.admit(&batch_for(10, SnapshotScope::Telemetry, 1, &[(1, 11)]), now)?);
         assert!(ledger.admit(&batch_for(20, SnapshotScope::Telemetry, 1, &[(2, 22)]), now)?);
         ledger.mark_repair_device(20);
-        let in_flight_20 = {
+        let (in_flight_20, held_10) = {
             let a = ledger.next_attempt(now).expect("first attempt");
             let b = ledger.next_attempt(now).expect("second attempt");
             if a.data.view().device_id() == 20 {
-                a
+                (a, b)
             } else {
-                b
+                (b, a)
             }
         };
 
@@ -3187,6 +4387,17 @@ mod tests {
                 in_flight_20.delivery_id,
                 in_flight_20.fencing,
                 &acknowledged(in_flight_20.delivery_id),
+                now
+            ),
+            CompletionOutcome::Obsolete
+        );
+        // Revoking device 20 cannot steal device 10's original in-flight slot.
+        assert!(ledger.next_attempt(now).is_none());
+        assert_eq!(
+            ledger.complete(
+                held_10.delivery_id,
+                held_10.fencing,
+                &acknowledged(held_10.delivery_id),
                 now
             ),
             CompletionOutcome::Obsolete

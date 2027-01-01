@@ -3,6 +3,7 @@ use super::{
     cases::{registered, Case, CaseState},
     config, coordinates,
     evidence::Fingerprint,
+    gateway::driver,
     iec_assets,
 };
 use crate::{
@@ -13,8 +14,8 @@ use crate::{
     build_artifacts::is_sha256,
 };
 use anyhow::{ensure, Context, Result as AnyhowResult};
-use serde::{Deserialize, Serialize, Serializer};
-use serde_json::{json, Value};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -34,8 +35,8 @@ enum Assignment {
 struct Obligation {
     id: &'static str,
     owner: &'static str,
-    definition: Site,
-    caller: Site,
+    definition: Site<'static>,
+    caller: Site<'static>,
     migrated: bool,
     retired: &'static [&'static str],
     gates: &'static [(Assignment, &'static [&'static str])],
@@ -553,7 +554,7 @@ const OBLIGATIONS: &[Obligation] = &[
         gates: &[
             (
                 Assignment::Gate(Gate::Config),
-                &["homebrew_checks_the_formula_rendered_configuration"],
+                &["deployed_configuration_rejects_an_external_schema_program"],
             ),
             (
                 Assignment::Gate(Gate::System),
@@ -816,44 +817,131 @@ pub(super) struct Observation<'a> {
     pub(super) case: Option<&'a Case>,
 }
 
-#[derive(Default)]
-pub(super) struct Observations {
-    pub(super) items: Vec<Value>,
+#[derive(Default, Serialize)]
+pub(super) struct Observations<'a> {
+    pub(super) items: Vec<SourceItem<'a>>,
     pub(super) missing: Vec<String>,
+}
+
+/// The producer retains the difference between no execution and a failed execution.
+/// Omission is distinct from a field explicitly set to null.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SourceItem<'a> {
+    id: &'a str,
+    owner: &'a str,
+    #[serde(borrow)]
+    definition: Site<'a>,
+    #[serde(borrow)]
+    caller: Site<'a>,
+    retired_paths: Vec<&'a str>,
+    #[serde(borrow)]
+    migrated_callers: Vec<Site<'a>>,
+    #[serde(borrow)]
+    scenarios: Vec<Scenario<'a>>,
+}
+
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    input: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(input).map(Some)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Scenario<'a> {
+    scenario: &'a str,
+    state: CaseState,
+    #[serde(
+        default,
+        borrow,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    artifact: Option<&'a str>,
+    #[serde(
+        default,
+        borrow,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    artifact_sha256: Option<&'a str>,
+    #[serde(
+        default,
+        borrow,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    package: Option<&'a str>,
+    #[serde(
+        default,
+        borrow,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    target: Option<&'a str>,
+    #[serde(
+        default,
+        borrow,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    name: Option<&'a str>,
 }
 
 pub(super) fn observations<'a>(
     gate: Gate,
     observed: impl Fn(&str) -> Option<Observation<'a>>,
-) -> AnyhowResult<Observations> {
+) -> AnyhowResult<Observations<'a>> {
     let mut result = Observations::default();
     for (item, required) in assigned(gate) {
         let mut scenarios = Vec::with_capacity(required.len());
         for &name in required {
             let run = observed(name);
-            if !run
-                .as_ref()
-                .is_some_and(|v| v.state == CaseState::Passed && is_sha256(v.sha256))
-            {
+            if !run.as_ref().is_some_and(|v| {
+                v.state == CaseState::Passed
+                    && is_sha256(v.sha256)
+                    && !v.artifact.as_os_str().is_empty()
+            }) {
                 result.missing.push(format!("{}/{name}", item.id));
             }
-            scenarios.push(match run {
-                Some(Observation{state,artifact,sha256,case:Some(case)})=>{
-                    ensure!(case.id==name, "Different selected source scenario {name}");
-                    json!({"scenario":name,"state":state,"artifact":artifact,"artifact_sha256":sha256,
-                    "package":case.package,"target":case.target,"name":case.name})
-                }
-                Some(Observation{state,artifact,sha256,case:None})=>{
-                    ensure!(gate==Gate::Config,"Missing exact executable declaration for {name}");
-                    json!({"scenario":name,"state":state,"artifact":artifact,"artifact_sha256":sha256})
-                }
-                None=>json!({"scenario":name,"state":CaseState::Missing}),
+            let observed = run.as_ref();
+            let case = observed.and_then(|value| value.case);
+            if observed.is_some() {
+                ensure!(
+                    match case {
+                        Some(case) => gate != Gate::Config && case.id == name,
+                        None => gate == Gate::Config,
+                    },
+                    "Wrong executable declaration for {name}"
+                );
+            }
+            scenarios.push(Scenario {
+                scenario: name,
+                state: observed.map_or(CaseState::Missing, |value| value.state),
+                artifact: observed
+                    .map(|value| {
+                        value
+                            .artifact
+                            .to_str()
+                            .context("Non-UTF-8 scenario artifact")
+                    })
+                    .transpose()?,
+                artifact_sha256: observed.map(|value| value.sha256),
+                package: case.map(|c| c.package),
+                target: case.map(|c| c.target),
+                name: case.map(|c| c.name),
             });
         }
-        let migrated = item.migrated.then_some(item.caller);
-        result.items.push(json!({"id":item.id,"owner":item.owner,"definition":item.definition,
-            "caller":item.caller,"retired_paths":item.retired,"migrated_callers":migrated.as_slice(),
-            "scenarios":scenarios}));
+        result.items.push(SourceItem {
+            id: item.id,
+            owner: item.owner,
+            definition: item.definition,
+            caller: item.caller,
+            retired_paths: item.retired.to_vec(),
+            migrated_callers: item.migrated.then_some(item.caller).into_iter().collect(),
+            scenarios,
+        });
     }
     ensure!(
         !result.items.is_empty(),
@@ -863,127 +951,299 @@ pub(super) fn observations<'a>(
     Ok(result)
 }
 
-/// The closed scenario projection must retain the identity of the measured unit.
-#[derive(Deserialize)]
+/// Only the exact libtest declaration and executable are eligible for a source claim.
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Scenario<'a> {
-    scenario: &'a str,
+struct MeasuredCase<'a> {
+    id: &'a str,
+    package: &'a str,
+    target: &'a str,
+    source: &'a str,
+    name: &'a str,
+    #[serde(
+        default,
+        borrow,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    invariant: Option<&'a str>,
+    #[serde(
+        default,
+        borrow,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    groups: Option<Vec<&'a str>>,
     state: CaseState,
     artifact: &'a str,
     #[serde(borrow)]
     artifact_sha256: Fingerprint<'a>,
-    package: Option<&'a str>,
-    target: Option<&'a str>,
-    name: Option<&'a str>,
 }
 
-/// Reconcile the source rows against actual cases before shortening a local report.
-pub(super) fn confirm(gate: Gate, report: &Value) -> AnyhowResult<Vec<&'static str>> {
+#[derive(Deserialize)]
+struct Foundation<'a> {
+    suite: &'a str,
+    scope: &'a str,
+    selected_profile: &'a str,
+    passed: usize,
+    #[serde(borrow)]
+    cases: Vec<MeasuredCase<'a>>,
+    #[serde(borrow)]
+    source_items: Vec<SourceItem<'a>>,
+    missing_source_scenarios: Vec<&'a str>,
+}
+
+#[derive(Deserialize)]
+struct Configuration<'a> {
+    suite: &'a str,
+    scope: &'a str,
+    coverage: &'a str,
+    remaining: Vec<&'a str>,
+    tests: Vec<&'a str>,
+    test_executable: &'a str,
+    #[serde(borrow)]
+    executables_sha256: BTreeMap<&'a str, Fingerprint<'a>>,
+    #[serde(borrow)]
+    source_items: Vec<SourceItem<'a>>,
+    missing_source_scenarios: Vec<&'a str>,
+}
+
+#[derive(Deserialize)]
+struct Performance<'a> {
+    schema_version: u32,
+    suite: &'a str,
+    scope: &'a str,
+    profile: &'a str,
+    domain: &'a str,
+    #[serde(borrow)]
+    source_items: Vec<SourceItem<'a>>,
+}
+
+/// Keep the original JSON grammar at the report boundary. Serde also
+/// accepts structs as positional arrays and unit variants as null maps.
+/// Only the closed, independently verified columns have a canonical form.
+/// The rest of the suite has its own reader and must remain intact.
+fn canonical_rows<T: Serialize>(report: &Value, field: &str, rows: &[T]) -> AnyhowResult<()> {
+    let originals = report
+        .as_object()
+        .and_then(|object| object.get(field))
+        .and_then(Value::as_array)
+        .context("Missing ordered evidence records")?;
+    ensure!(
+        rows.len() == originals.len(),
+        "Mismatched evidence record count"
+    );
+    for (row, original) in rows.iter().zip(originals) {
+        ensure!(
+            original.is_object() && serde_json::to_value(row)? == *original,
+            "Noncanonical {field} record"
+        );
+    }
+    Ok(())
+}
+
+/// Claims are derived once from the selected suite's fully checked observations.
+#[derive(Default)]
+pub(super) struct Verified<'a> {
+    pub(super) sources: Vec<&'static str>,
+    pub(super) invariants: BTreeSet<&'a str>,
+}
+
+pub(super) fn confirm(gate: Gate, report: &Value) -> AnyhowResult<Verified<'_>> {
+    let mut verified = Verified::default();
     if matches!(gate, Gate::Architecture | Gate::Audit) {
-        // The semantic receipts for these two gates are verified against Selection.
-        let mut ids = assigned(gate.owner())
-            .map(|(item, _)| item.id)
-            .collect::<Vec<_>>();
-        ids.sort_unstable();
-        return Ok(ids);
+        // The independent semantic selection and both HIR receipts own these gates.
+        verified.sources = assigned(gate.owner()).map(|(item, _)| item.id).collect();
+        verified.sources.sort_unstable();
+        return Ok(verified);
     }
     let mut programs = BTreeMap::new();
-    if let Some(suite) = coordinates::suite(gate) {
+    let rows = if let Some(suite) = coordinates::suite(gate) {
+        let receipt = Foundation::deserialize(report)?;
         let cases = registered(suite);
-        let rows = report["cases"]
-            .as_array()
-            .context("No measured source cases")?;
         ensure!(
-            cases.len() == rows.len(),
-            "Wrong number of measured source cases"
+            receipt.suite == "foundation"
+                && receipt.scope == gate.scope()
+                && receipt.selected_profile == "release"
+                && receipt.missing_source_scenarios.is_empty()
+                && receipt.passed == cases.len()
+                && receipt.cases.len() == cases.len(),
+            "Incomplete or foreign foundation suite"
         );
-        for (case, row) in cases.into_iter().zip(rows) {
+        canonical_rows(report, "cases", &receipt.cases)?;
+        for (case, row) in cases.into_iter().zip(receipt.cases) {
             ensure!(
-                row["id"] == case.id
-                    && row["package"] == case.package
-                    && row["target"] == case.target
-                    && row["name"] == case.name
-                    && CaseState::deserialize(&row["state"])? == CaseState::Passed,
+                row.id == case.id
+                    && row.package == case.package
+                    && row.target == case.target
+                    && row.name == case.name
+                    && row.source == case.source
+                    && row.invariant == case.invariant
+                    && row.groups.as_deref() == (!case.groups.is_empty()).then_some(case.groups)
+                    && row.state == CaseState::Passed
+                    && !row.artifact.is_empty(),
                 "Unverified selected test {}",
                 case.id
             );
-            let unit = (case.package, case.target, case.name);
+            if gate == Gate::System {
+                verified.invariants.extend(row.invariant);
+            }
+            let owner = (Some(row.package), Some(row.target), Some(row.name));
             ensure!(
-                programs.insert(case.id, (unit, row)).is_none(),
+                programs
+                    .insert(row.id, (row.artifact, row.artifact_sha256, owner))
+                    .is_none(),
                 "Repeated source case"
             );
         }
-    }
-    let rows = report["source_items"]
-        .as_array()
-        .context("Missing source responsibilities")?;
+        receipt.source_items
+    } else if gate == Gate::Config {
+        let receipt = Configuration::deserialize(report)?;
+        ensure!(
+            receipt.suite == "foundation"
+                && receipt.scope == gate.scope()
+                && receipt.coverage == "complete"
+                && receipt.remaining.is_empty()
+                && receipt.missing_source_scenarios.is_empty()
+                && !receipt.test_executable.is_empty()
+                && receipt.tests.len() == config::TESTS.len()
+                && receipt.tests.iter().copied().collect::<BTreeSet<_>>()
+                    == BTreeSet::from(config::TESTS),
+            "Incomplete or substituted deployment tests"
+        );
+        let digest = *receipt
+            .executables_sha256
+            .get(receipt.test_executable)
+            .context("Missing configuration test executable")?;
+        for id in receipt.tests {
+            programs.insert(id, (receipt.test_executable, digest, (None, None, None)));
+        }
+        receipt.source_items
+    } else {
+        let receipt = Performance::deserialize(report)?;
+        ensure!(
+            gate == Gate::Performance
+                && receipt.suite == "gateway"
+                && receipt.domain == "foundation"
+                && receipt.schema_version == driver::SCHEMA_VERSION
+                && receipt.scope == gate.scope()
+                && receipt.profile == "release",
+            "Unbound performance suite"
+        );
+        receipt.source_items
+    };
+    canonical_rows(report, "source_items", &rows)?;
     let mut expected = assigned(gate)
         .map(|(item, required)| (item.id, (item, required)))
         .collect::<BTreeMap<_, _>>();
-    let mut verified = Vec::with_capacity(expected.len());
     for row in rows {
-        let id = row["id"].as_str().context("Missing source ID")?;
+        let id = row.id;
         let (item, required) = expected
             .remove(id)
             .context("Repeated or foreign source ID")?;
-        let scenarios = row["scenarios"]
-            .as_array()
-            .context("Missing source observations")?;
         ensure!(
-            row["owner"] == item.owner
-                && row["definition"] == json!(item.definition)
-                && row["caller"] == json!(item.caller)
-                && row["retired_paths"] == json!(item.retired)
-                && row["migrated_callers"]
-                    == json!(item.migrated.then_some(item.caller).as_slice())
-                && scenarios.len() == required.len(),
+            row.owner == item.owner
+                && row.definition == item.definition
+                && row.caller == item.caller
+                && row.retired_paths == item.retired
+                && row.migrated_callers == item.migrated.then_some(item.caller).as_slice()
+                && row.scenarios.len() == required.len(),
             "Substituted source responsibility {id}"
         );
-        for (raw, &test) in scenarios.iter().zip(required) {
-            let observed = Scenario::deserialize(raw)?;
+        for (observed, &test) in row.scenarios.iter().zip(required) {
+            let &(path, sha, owner) = programs.get(test).context("No selected test")?;
             ensure!(
-                observed.state == CaseState::Passed && observed.scenario == test,
-                "Missing or failed {id} scenario {test}"
+                observed.state == CaseState::Passed
+                    && observed.scenario == test
+                    && observed.artifact == Some(path)
+                    && observed.artifact_sha256 == Some(sha.into())
+                    && (observed.package, observed.target, observed.name) == owner,
+                "Missing or substituted source scenario {id}/{test}"
             );
-            let owner = (observed.package, observed.target, observed.name);
-            if gate == Gate::Config {
-                ensure!(
-                    owner == (None, None, None)
-                        && config::TESTS.contains(&test)
-                        && report["test_executable"] == observed.artifact
-                        && report["tests"]
-                            .as_array()
-                            .is_some_and(|tests| tests.iter().any(|t| t == test))
-                        && Fingerprint::try_from(&report["executables_sha256"][observed.artifact])?
-                            == observed.artifact_sha256,
-                    "Wrong configuration test for {id}/{test}"
-                );
-            } else {
-                let &((package, target, name), result) =
-                    programs.get(test).context("No selected test")?;
-                ensure!(
-                    owner == (Some(package), Some(target), Some(name))
-                        && result["artifact"] == observed.artifact
-                        && Fingerprint::try_from(&result["artifact_sha256"])?
-                            == observed.artifact_sha256,
-                    "Different executable or libtest for {id}/{test}"
-                );
-            }
         }
-        verified.push(item.id);
+        verified.sources.push(item.id);
     }
     ensure!(
-        expected.is_empty() && !verified.is_empty(),
+        expected.is_empty() && !verified.sources.is_empty(),
         "Unobserved source responsibilities"
     );
-    verified.sort_unstable();
+    verified.sources.sort_unstable();
     Ok(verified)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{claims, source_ids, Gate};
+    use crate::verify::cases::Suite;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn audited_members_keep_their_independent_responsibilities() {
+        let gates: &[(Gate, &[&str])] = &[
+            (Gate::Architecture, &["T09", "T57", "T58", "T65"]),
+            (Gate::Audit, &["T09", "T57", "T58", "T65"]),
+            (
+                Gate::Contracts,
+                &[
+                    "T03", "T05", "T06", "T07", "T08", "T32", "T54", "T57", "T65",
+                ],
+            ),
+            (Gate::Config, &["T10", "T16", "T57", "T59"]),
+            (Gate::Schema, &["T06", "T08", "T19", "T50", "T57", "T60"]),
+            (
+                Gate::System,
+                &[
+                    "T04", "T06", "T10", "T11", "T14", "T16", "T19", "T32", "T50", "T57", "T59",
+                    "T60",
+                ],
+            ),
+            (Gate::Performance, &["T57", "T59"]),
+        ];
+        for &(gate, ids) in gates {
+            assert!(claims(gate).into_keys().eq(ids.iter().copied()), "{gate:?}");
+        }
+        let rules = BTreeSet::from([
+            "AR001", "AR002", "AR003", "AR004", "AR005", "AR006", "AR007", "AR008", "AR009",
+            "CT001", "CT002", "CT003", "CT004", "CT005", "CT006", "CT007", "CT008", "FD002",
+            "FD003", "FD004", "FD005", "FD006", "FD007", "RS001", "RS002", "RS003", "RS004",
+            "RS005", "RS006", "RS007", "RS008",
+        ]);
+        assert_eq!(super::RULES.iter().copied().collect::<BTreeSet<_>>(), rules);
+        assert_eq!(super::RULES.len(), rules.len());
+        let cases = super::registered(Suite::Foundation);
+        let witnesses = [
+            ("INV01", "batch-rejection"),
+            ("INV02", "retired-delivery-ack"),
+            ("INV03", "repeated-observation-time"),
+            ("INV04", "native-sql-argument-retirement"),
+            ("INV05", "physical-claim-transaction"),
+            ("INV06", "alarm-transaction-retry"),
+            ("INV07", "topology-clear-parent-scope-and-owner"),
+            ("INV08", "mutable-replacement-denies-before-copy"),
+            ("INV09", "startup-constructor-retirement"),
+            ("INV10", "northward-owned-sender-replacement"),
+            ("INV11", "retired-architecture-commands"),
+            ("INV12", "web-tls-managed-der-owning-reload"),
+            ("INV13", "iec104-kernel-independent-apci-vectors"),
+            ("INV14", "app-delete-rollback-cause"),
+            ("INV15", "control-registry-closes-admission"),
+        ];
+        assert_eq!(
+            cases
+                .iter()
+                .filter_map(|case| case.invariant)
+                .collect::<BTreeSet<_>>(),
+            witnesses.iter().map(|(invariant, _)| *invariant).collect()
+        );
+        for (invariant, case) in witnesses {
+            assert!(
+                cases
+                    .iter()
+                    .any(|entry| entry.id == case && entry.invariant == Some(invariant)),
+                "{invariant}/{case}"
+            );
+        }
+    }
 
     #[test]
     fn delivery_claims_cover_the_registered_inventory() {
