@@ -3,8 +3,6 @@
 pub mod collection_plan;
 
 use self::collection_plan::NativeCollectionPlan;
-#[cfg(ng_measurement)]
-use crate::collection_observation::{self, Event as CollectionEvent};
 use crate::{
     budget::HostBudgetProvider,
     capability_invoke::CapabilityCallbacks,
@@ -175,8 +173,6 @@ pub struct NativeObject {
     lifecycle: Option<InstanceLifecycle<NorthwardServices>>,
     southward_lifecycle: Option<SouthwardLifecycle>,
     collection_visit: Option<VisitCollection>,
-    #[cfg(ng_measurement)]
-    observed_collection: Option<CollectionIdentity>,
     material_bytes: Option<RetainedBytes>,
 }
 
@@ -261,8 +257,6 @@ impl NativeObject {
             lifecycle: None,
             southward_lifecycle: None,
             collection_visit: None,
-            #[cfg(ng_measurement)]
-            observed_collection: None,
             material_bytes: None,
         })
     }
@@ -522,10 +516,6 @@ impl Drop for NativeObject {
     fn drop(&mut self) {
         // SAFETY: Only this final owner returns the original tagged address to its image.
         let status = unsafe { (self.release)(self.borrow()) };
-        #[cfg(ng_measurement)]
-        if let Some(identity) = self.observed_collection {
-            CollectionEvent::Release { status }.record(identity, Instant::now());
-        }
         if status != NG_STATUS_OK {
             tracing::error!(status, "original image refused object release");
         }
@@ -1357,10 +1347,8 @@ impl NativeOperation {
                     ) => {
                         match callbacks.collection {
                             Some(collection) => {
-                                #[cfg(ng_measurement)]
-                                let started = collection_observation::start();
                                 // SAFETY: The original instance, exact plan and deadline are retained through dispatch.
-                                let status = unsafe {
+                                unsafe {
                                     (collection.start)(
                                         plan.instance.borrow(),
                                         NgSouthwardCollectionRequest {
@@ -1373,17 +1361,7 @@ impl NativeOperation {
                                         },
                                         output,
                                     )
-                                };
-                                #[cfg(ng_measurement)]
-                                if let Some(started) = started {
-                                    let finished = Instant::now();
-                                    CollectionEvent::Entry {
-                                        ns: finished.duration_since(started).as_nanos(),
-                                        status,
-                                    }
-                                    .record(*identity, finished);
                                 }
-                                status
                             }
                             None => NG_STATUS_INVALID_BUFFER,
                         }
@@ -1846,11 +1824,6 @@ unsafe fn receive(
                     OperationInput::Collect { .. } => {
                         reception.callbacks.collection.map(|call| call.visit)
                     }
-                    _ => None,
-                },
-                #[cfg(ng_measurement)]
-                observed_collection: match &reception.input {
-                    OperationInput::Collect { identity, .. } => Some(*identity),
                     _ => None,
                 },
                 material_bytes: match &reception.input {

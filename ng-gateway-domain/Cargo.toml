@@ -15,7 +15,7 @@ workspace = true
 [dependencies.ng-gateway-error]
 workspace = true
 [dependencies.ng-gateway-sdk]
-version = "=0.7.0"
+version = "0.7.0"
 
 # Date and Time
 [dependencies.chrono]
@@ -23,7 +23,7 @@ workspace = true
 
 # Actix Web
 [dependencies.http]
-version = "=0.2.12"
+version = "0.2.12"
 [dependencies.url]
 workspace = true
 [dependencies.validator]
@@ -90,7 +90,7 @@ workspace = true
 workspace = true
 
 [dependencies.fallible_collections]
-version = "=0.5.2"
+version = "0.5.2"
 default-features = false
 
 [dependencies.anyhow]

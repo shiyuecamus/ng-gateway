@@ -23,8 +23,7 @@ Passive producers use `Tap::offer` for one fact or `Tap::offer_batch` for a boun
 The selector borrows native data, checks the active scope and quotes the heap cost.
 Return `Ok(None)` for an unrelated sample. Only the admitted builder may clone payloads.
 A rejected in-scope observation contributes a gap even if there is no later sample.
-Production binaries use their platform allocator. Instrumentation belongs to the
-isolated measurement build and is unavailable to consumer code.
+Production binaries use their platform allocator.
 
 ## What you can build
 
@@ -171,13 +170,13 @@ different feature set prevents publication. The profile, compiler, target,
 build flags, UI selection, SDK sources, ABI header, embedded IEC rules and
 declared generator inputs still participate. Development-only dependencies
 and separate test suites do not enter the production graph. Rust syntax
-determines which modules and inline declarations belong only to tests or
-measurement. The ordinary identity hashes the original bytes of active
-declarations in order. A shared module stays bound when any ordinary caller
-uses it. Unknown feature predicates retain their inputs. A measurement build
-also binds its active measurement sources. Verification records the separate
-method inputs and the complete release records both identities. The SDK
-archive carries the same build logic for independent consumers.
+determines which modules and inline declarations belong only to tests.
+The build identity hashes the original bytes of active declarations in order.
+A shared module stays bound when any production caller uses it. Unknown
+feature predicates retain their inputs. The release manifest records the
+product build ID. Keep test results and their inputs with the separate
+qualification evidence. The SDK archive carries the same build logic for
+independent consumers.
 
 Build the host and its built-in libraries together when changing identity
 versions. A previous built-in library cannot be mixed with the new host.

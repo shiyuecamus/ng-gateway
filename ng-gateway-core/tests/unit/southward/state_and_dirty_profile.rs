@@ -1,8 +1,4 @@
-//! Release performance profiler for collection dense state, CoW snapshots, and dirty queue.
-//!
-//! Invoked by `cargo xtask verify performance --suite components` against the compiled Release
-//! test binary so every measurement reflects real workspace optimization flags,
-//! physical `ByteBudget` leases, and hierarchical dirty-bitmap scan counts.
+//! Atomic publication, dirty offsets, and retained ownership under concurrent reads.
 
 use super::{
     directory::SlotMutation,
@@ -26,26 +22,25 @@ use ng_gateway_sdk::{
     },
     transform::Transform,
 };
-use serde_json::{json, Value as JsonValue};
 use std::{
-    env,
     error::Error,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::AtomicUsize,
+        mpsc::{sync_channel, TryRecvError},
         Arc,
     },
     thread,
-    time::Instant,
+    time::Duration,
 };
 
 #[derive(Debug)]
-struct ProfileDevice {
+struct TestDevice {
     id: i32,
     channel_id: i32,
     name: String,
 }
 
-impl RuntimeDevice for ProfileDevice {
+impl RuntimeDevice for TestDevice {
     fn id(&self) -> i32 {
         self.id
     }
@@ -55,7 +50,7 @@ impl RuntimeDevice for ProfileDevice {
     }
 
     fn device_type(&self) -> &str {
-        "collection-profile"
+        "collection-test"
     }
 
     fn channel_id(&self) -> i32 {
@@ -68,7 +63,7 @@ impl RuntimeDevice for ProfileDevice {
 }
 
 #[derive(Debug)]
-struct ProfilePoint {
+struct TestPoint {
     id: i32,
     device_id: i32,
     key: String,
@@ -76,7 +71,7 @@ struct ProfilePoint {
     transform: Transform,
 }
 
-impl RuntimePoint for ProfilePoint {
+impl RuntimePoint for TestPoint {
     fn id(&self) -> i32 {
         self.id
     }
@@ -122,42 +117,11 @@ impl RuntimePoint for ProfilePoint {
     }
 }
 
-struct LatencySummary {
-    p50_ns: u64,
-    p95_ns: u64,
-    p99_ns: u64,
-    max_ns: u64,
-    ops_per_sec: f64,
-}
-
-fn summarize_latencies(mut samples_ns: Vec<u64>, total_elapsed_ns: u64) -> LatencySummary {
-    samples_ns.sort_unstable();
-    let pick = |pct: usize| -> u64 {
-        if samples_ns.is_empty() {
-            return 0;
-        }
-        let rank = (samples_ns.len() * pct).div_ceil(100).max(1);
-        samples_ns[rank.min(samples_ns.len()) - 1]
-    };
-    let ops_per_sec = if total_elapsed_ns == 0 {
-        0.0
-    } else {
-        (samples_ns.len() as f64) * 1_000_000_000.0 / (total_elapsed_ns as f64)
-    };
-    LatencySummary {
-        p50_ns: pick(50),
-        p95_ns: pick(95),
-        p99_ns: pick(99),
-        max_ns: samples_ns.last().copied().unwrap_or(0),
-        ops_per_sec,
-    }
-}
-
-fn new_profile_budget(extra_bytes: usize) -> Result<ByteBudget, Box<dyn Error>> {
+fn test_budget(extra_bytes: usize) -> Result<ByteBudget, Box<dyn Error>> {
     let root = ByteBudget::control_bytes()?;
     let total = root
         .checked_add(extra_bytes)
-        .ok_or("profile byte budget overflow")?;
+        .ok_or("test byte budget overflow")?;
     Ok(ByteBudget::try_new(total)?)
 }
 
@@ -175,7 +139,7 @@ fn build_channel_store(
     let mut next_point_id = channel_id.saturating_mul(10_000_000);
     for d in 0..device_count {
         let dev_id = channel_id.saturating_mul(1_000_000) + i32::try_from(d + 1)?;
-        devices.push(ProfileDevice {
+        devices.push(TestDevice {
             id: dev_id,
             channel_id,
             name: format!("dev-{dev_id}"),
@@ -183,7 +147,7 @@ fn build_channel_store(
         let mut pts: Vec<Arc<dyn RuntimePoint>> = Vec::with_capacity(points_per_device);
         for p in 0..points_per_device {
             next_point_id += 1;
-            pts.push(Arc::new(ProfilePoint {
+            pts.push(Arc::new(TestPoint {
                 id: next_point_id,
                 device_id: dev_id,
                 key: format!("p-{p}"),
@@ -204,7 +168,7 @@ fn build_channel_store(
         .collect();
     let outcome = directory.activate_channel(ChannelActivationInput {
         channel_id,
-        channel_name: "collection-profile",
+        channel_name: "collection-test",
         report_type: ReportType::Change,
         devices: inputs,
     })?;
@@ -237,11 +201,10 @@ fn commit_slot_range(
     count: u32,
     tick: u64,
     value_fn: impl Fn(u32, u64) -> NGValue,
-) -> Result<usize, Box<dyn Error>> {
+) -> Result<(), Box<dyn Error>> {
     let version = store.load_full();
     let now = Utc::now();
     let mut updates = Vec::with_capacity(count as usize);
-    let mut logical_sum = 0usize;
     for offset in 0..count {
         let local_slot = start_slot + offset;
         let meta = version
@@ -255,7 +218,6 @@ fn commit_slot_range(
             _ => 0,
         };
         let logical_bytes = 128 + payload_bytes;
-        logical_sum += logical_bytes;
         let sample = PointSample::observed(meta.point_id, Arc::clone(&meta.point_key), value, now);
         let (next_state, old_logical_bytes, semantic_changed) = store.project_against_version(
             &version,
@@ -270,102 +232,52 @@ fn commit_slot_range(
                 local_slot,
                 state: next_state,
             },
-            #[cfg(ng_measurement)]
-            point_id: meta.point_id,
             old_logical_bytes,
             new_logical_bytes: logical_bytes,
             semantic_changed,
         });
     }
-    store.commit_updates(
-        quota_owner,
-        updates,
-        || Ok(()),
-        #[cfg(ng_measurement)]
-        false,
-    )?;
-    Ok(logical_sum)
+    store.commit_updates(quota_owner, updates, || Ok(()))?;
+    Ok(())
 }
 
-fn emit_record(record: JsonValue) {
-    println!("COLLECTION_PERF_JSON:{record}");
-}
-
-fn run_fixed_dirty_scale_devices(run_idx: usize) -> Result<(), Box<dyn Error>> {
+#[test]
+#[ignore = "builds up to 100,000 devices with 6.4 million points"]
+fn fixed_dirty_scale_devices() -> Result<(), Box<dyn Error>> {
     let iterations = 64u64;
     for device_count in [100usize, 1_000, 10_000, 50_000, 100_000] {
-        let memory = new_profile_budget(256 * 1024 * 1024)?;
-        let baseline = memory.used_bytes();
+        let memory = test_budget(256 * 1024 * 1024)?;
         let dir = SlotDirectory::new();
         let queue = Arc::new(DirtyQueue::new());
         let (store, quota) =
             build_channel_store(&dir, &queue, &memory, 1, device_count, 64, DataType::UInt32)?;
         let target_slot = u32::try_from((device_count - 1) * 64 + 31)?;
 
-        // Warmup 1 write + drain so initial page allocation is separated from steady-state CoW cost.
         commit_slot_range(&store, &quota, target_slot, 1, 1, |_, t| {
             NGValue::UInt32(t as u32)
         })?;
         let _ = queue.dequeue_batch(256);
 
-        let mut latencies = Vec::with_capacity(iterations as usize);
-        let mut words_max = 0u64;
-        let mut cow_delta_max = 0usize;
-        let mut peak_retained = memory.used_bytes();
-        let started = Instant::now();
         for tick in 2..(2 + iterations) {
             let held_prev = store.load_full();
-            let before_bytes = memory.used_bytes();
-            let t0 = Instant::now();
             commit_slot_range(&store, &quota, target_slot, 1, tick, |_, t| {
                 NGValue::UInt32(t as u32)
             })?;
-            let (drained, words) = queue.dequeue_counted(256);
-            let elapsed = t0.elapsed().as_nanos() as u64;
-            let after_bytes = memory.used_bytes();
+            let drained = queue.dequeue_batch(256);
             if drained.len() != 1 || drained[0].dirty_offsets != vec![31] {
                 return Err("fixed-dirty scale-devices lost exact dirty offset".into());
             }
-            words_max = words_max.max(words);
-            let delta = after_bytes.saturating_sub(before_bytes);
-            cow_delta_max = cow_delta_max.max(delta);
-            peak_retained = peak_retained.max(after_bytes);
-            latencies.push(elapsed);
             drop(held_prev);
         }
-        let total_ns = started.elapsed().as_nanos() as u64;
-        let summary = summarize_latencies(latencies, total_ns);
-        let retained_before_drop = memory.used_bytes();
-        drop(store);
-        let post_drop_bytes = memory.used_bytes();
-
-        emit_record(json!({
-            "workload": "fixed_1_dirty_scale_devices",
-            "run": run_idx,
-            "devices": device_count,
-            "points_per_device": 64,
-            "dirty_points": 1,
-            "iterations": iterations,
-            "words_scanned_per_drain": words_max,
-            "cow_copied_bytes_max": cow_delta_max,
-            "retained_bytes_peak": peak_retained.saturating_sub(baseline),
-            "retained_bytes_steady": retained_before_drop.saturating_sub(baseline),
-            "post_drop_leak_bytes": post_drop_bytes.saturating_sub(baseline),
-            "p50_ns": summary.p50_ns,
-            "p95_ns": summary.p95_ns,
-            "p99_ns": summary.p99_ns,
-            "max_ns": summary.max_ns,
-            "ops_per_sec": summary.ops_per_sec,
-        }));
     }
     Ok(())
 }
 
-fn run_fixed_dirty_scale_points(run_idx: usize) -> Result<(), Box<dyn Error>> {
+#[test]
+fn fixed_dirty_scale_points() -> Result<(), Box<dyn Error>> {
     let iterations = 64u64;
     for points_per_device in [64usize, 1_024, 16_384, 100_000] {
-        let memory = new_profile_budget(256 * 1024 * 1024)?;
-        let baseline = memory.used_bytes();
+        let memory = test_budget(256 * 1024 * 1024)?;
         let dir = SlotDirectory::new();
         let queue = Arc::new(DirtyQueue::new());
         let (store, quota) = build_channel_store(
@@ -384,66 +296,29 @@ fn run_fixed_dirty_scale_points(run_idx: usize) -> Result<(), Box<dyn Error>> {
         })?;
         let _ = queue.dequeue_batch(64);
 
-        let mut latencies = Vec::with_capacity(iterations as usize);
-        let mut words_max = 0u64;
-        let mut cow_delta_max = 0usize;
-        let mut peak_retained = memory.used_bytes();
-        let started = Instant::now();
         for tick in 2..(2 + iterations) {
             let held_prev = store.load_full();
-            let before_bytes = memory.used_bytes();
-            let t0 = Instant::now();
             commit_slot_range(&store, &quota, target_slot, 1, tick, |_, t| {
                 NGValue::UInt32(t as u32)
             })?;
-            let (drained, words) = queue.dequeue_counted(64);
-            let elapsed = t0.elapsed().as_nanos() as u64;
-            let after_bytes = memory.used_bytes();
+            let drained = queue.dequeue_batch(64);
             if drained.len() != 1 || drained[0].dirty_offsets != vec![target_slot] {
                 return Err("fixed-dirty scale-points lost exact dirty offset".into());
             }
-            words_max = words_max.max(words);
-            cow_delta_max = cow_delta_max.max(after_bytes.saturating_sub(before_bytes));
-            peak_retained = peak_retained.max(after_bytes);
-            latencies.push(elapsed);
             drop(held_prev);
         }
-        let total_ns = started.elapsed().as_nanos() as u64;
-        let summary = summarize_latencies(latencies, total_ns);
-        let retained_steady = memory.used_bytes();
-        drop(store);
-        let post_drop_bytes = memory.used_bytes();
-
-        emit_record(json!({
-            "workload": "fixed_1_dirty_scale_points",
-            "run": run_idx,
-            "devices": 1,
-            "points_per_device": points_per_device,
-            "dirty_points": 1,
-            "iterations": iterations,
-            "words_scanned_per_drain": words_max,
-            "cow_copied_bytes_max": cow_delta_max,
-            "retained_bytes_peak": peak_retained.saturating_sub(baseline),
-            "retained_bytes_steady": retained_steady.saturating_sub(baseline),
-            "post_drop_leak_bytes": post_drop_bytes.saturating_sub(baseline),
-            "p50_ns": summary.p50_ns,
-            "p95_ns": summary.p95_ns,
-            "p99_ns": summary.p99_ns,
-            "max_ns": summary.max_ns,
-            "ops_per_sec": summary.ops_per_sec,
-        }));
     }
     Ok(())
 }
 
-fn run_batch_shapes(run_idx: usize) -> Result<(), Box<dyn Error>> {
+#[test]
+fn dirty_batch_shapes() -> Result<(), Box<dyn Error>> {
     for (name, count, iterations) in [
         ("sparse_update", 1u32, 128u64),
         ("full_page_update", 64u32, 128u64),
         ("full_channel_update", 1_000u32, 64u64),
     ] {
-        let memory = new_profile_budget(256 * 1024 * 1024)?;
-        let baseline = memory.used_bytes();
+        let memory = test_budget(256 * 1024 * 1024)?;
         let dir = SlotDirectory::new();
         let queue = Arc::new(DirtyQueue::new());
         let (store, quota) =
@@ -454,70 +329,32 @@ fn run_batch_shapes(run_idx: usize) -> Result<(), Box<dyn Error>> {
         })?;
         let _ = queue.dequeue_batch(64);
 
-        let mut latencies = Vec::with_capacity(iterations as usize);
-        let mut cow_delta_max = 0usize;
-        let mut words_max = 0u64;
-        let mut peak_retained = memory.used_bytes();
-        let started = Instant::now();
         for tick in 2..(2 + iterations) {
             let held_prev = store.load_full();
-            let before_bytes = memory.used_bytes();
-            let t0 = Instant::now();
             commit_slot_range(&store, &quota, 0, count, tick, |slot, t| {
                 NGValue::UInt32(slot.wrapping_add(t as u32))
             })?;
-            let (drained, words) = queue.dequeue_counted(64);
-            let elapsed = t0.elapsed().as_nanos() as u64;
-            let after_bytes = memory.used_bytes();
+            let drained = queue.dequeue_batch(64);
             if drained.len() != 1 || drained[0].dirty_offsets.len() != count as usize {
                 return Err(format!("{name}: unexpected drained offset count").into());
             }
-            words_max = words_max.max(words);
-            cow_delta_max = cow_delta_max.max(after_bytes.saturating_sub(before_bytes));
-            peak_retained = peak_retained.max(after_bytes);
-            latencies.push(elapsed);
             drop(held_prev);
         }
-        let total_ns = started.elapsed().as_nanos() as u64;
-        let summary = summarize_latencies(latencies, total_ns);
-        drop(store);
-        let post_drop_bytes = memory.used_bytes();
-
-        emit_record(json!({
-            "workload": name,
-            "run": run_idx,
-            "devices": 1,
-            "points_per_device": 1000,
-            "dirty_points": count,
-            "iterations": iterations,
-            "words_scanned_per_drain": words_max,
-            "cow_copied_bytes_max": cow_delta_max,
-            "retained_bytes_peak": peak_retained.saturating_sub(baseline),
-            "post_drop_leak_bytes": post_drop_bytes.saturating_sub(baseline),
-            "p50_ns": summary.p50_ns,
-            "p95_ns": summary.p95_ns,
-            "p99_ns": summary.p99_ns,
-            "max_ns": summary.max_ns,
-            "ops_per_sec": summary.ops_per_sec,
-        }));
     }
     Ok(())
 }
 
-fn run_long_payload_billing(run_idx: usize) -> Result<(), Box<dyn Error>> {
+#[test]
+fn detached_payload_retains_credit_until_dropped() -> Result<(), Box<dyn Error>> {
     let iterations = 48u64;
     let payload_len = 32 * 1024usize;
-    let memory = new_profile_budget(256 * 1024 * 1024)?;
+    let memory = test_budget(256 * 1024 * 1024)?;
     let baseline = memory.used_bytes();
     let dir = SlotDirectory::new();
     let queue = Arc::new(DirtyQueue::new());
     let (store, quota) = build_channel_store(&dir, &queue, &memory, 4, 1, 2, DataType::Binary)?;
 
-    let mut latencies = Vec::with_capacity(iterations as usize);
-    let mut peak_retained = baseline;
-    let started = Instant::now();
     for tick in 1..=iterations {
-        let t0 = Instant::now();
         let byte = (tick & 0xff) as u8;
         commit_slot_range(&store, &quota, 0, 1, tick, |_, _| {
             NGValue::Binary(BinaryValue::from(vec![byte; payload_len]))
@@ -535,184 +372,117 @@ fn run_long_payload_billing(run_idx: usize) -> Result<(), Box<dyn Error>> {
         if both_held < 2 * payload_len {
             return Err("detached long payload dropped physical billing prematurely".into());
         }
-        peak_retained = peak_retained.max(memory.used_bytes());
         drop(held_sample);
         let after_old_drop = memory.used_bytes().saturating_sub(baseline);
         if after_old_drop >= both_held {
             return Err("dropping detached long payload did not return physical credit".into());
         }
         let _ = queue.dequeue_batch(16);
-        latencies.push(t0.elapsed().as_nanos() as u64);
     }
-    let total_ns = started.elapsed().as_nanos() as u64;
-    let summary = summarize_latencies(latencies, total_ns);
-    drop(store);
-    let post_drop_bytes = memory.used_bytes();
-
-    emit_record(json!({
-        "workload": "long_payload_and_old_reader",
-        "run": run_idx,
-        "payload_bytes": payload_len,
-        "iterations": iterations,
-        "retained_bytes_peak": peak_retained.saturating_sub(baseline),
-        "post_drop_leak_bytes": post_drop_bytes.saturating_sub(baseline),
-        "p50_ns": summary.p50_ns,
-        "p95_ns": summary.p95_ns,
-        "p99_ns": summary.p99_ns,
-        "max_ns": summary.max_ns,
-        "ops_per_sec": summary.ops_per_sec,
-    }));
-    Ok(())
-}
-
-fn run_config_churn_concurrent_readers(run_idx: usize) -> Result<(), Box<dyn Error>> {
-    let reloads = 32u64;
-    let memory = new_profile_budget(256 * 1024 * 1024)?;
-    let baseline = memory.used_bytes();
-    let dir = Arc::new(SlotDirectory::new());
-    let queue = Arc::new(DirtyQueue::new());
-    let (initial_store, mut quota) =
-        build_channel_store(&dir, &queue, &memory, 5, 16, 16, DataType::UInt32)?;
-    let active_store = Arc::new(ArcSwap::from(initial_store));
-    let stop = Arc::new(AtomicBool::new(false));
-    let reads_completed = Arc::new(AtomicUsize::new(0));
-    let reader_error = Arc::new(AtomicBool::new(false));
-
-    let reader_store = Arc::clone(&active_store);
-    let reader_stop = Arc::clone(&stop);
-    let reader_count = Arc::clone(&reads_completed);
-    let reader_err = Arc::clone(&reader_error);
-    let reader = thread::spawn(move || {
-        while !reader_stop.load(Ordering::Acquire) {
-            let store = reader_store.load();
-            let ver = store.load();
-            // Atomic cross-device consistency check: either all 16 devices see the same version
-            // or none have data yet (never a torn half-batch!).
-            let mut seen_val: Option<u32> = None;
-            for dev_idx in 0..16u32 {
-                let slot = dev_idx * 16;
-                if let Some(view) = ver.slot_by_local(slot) {
-                    if let Some(NGValue::UInt32(v)) = view.slot.value.to_ng_value() {
-                        match seen_val {
-                            None => seen_val = Some(v),
-                            Some(prev) if prev != v => {
-                                reader_err.store(true, Ordering::Release);
-                                return;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            reader_count.fetch_add(1, Ordering::Relaxed);
-        }
-    });
-
-    let mut latencies = Vec::with_capacity(reloads as usize);
-    let mut peak_retained = baseline;
-    let started = Instant::now();
-    for gen_idx in 1..=reloads {
-        let t0 = Instant::now();
-        let (next_store, next_quota) =
-            build_channel_store(&dir, &queue, &memory, 5, 16, 16, DataType::UInt32)?;
-        // Atomic cross-device batch writing identical value across all 16 devices.
-        let version = next_store.load_full();
-        let now = Utc::now();
-        let mut updates = Vec::with_capacity(16);
-        for dev_idx in 0..16u32 {
-            let local_slot = dev_idx * 16;
-            let meta = version
-                .topology
-                .point(local_slot)
-                .ok_or("missing churn slot")?;
-            let sample = PointSample::observed(
-                meta.point_id,
-                Arc::clone(&meta.point_key),
-                NGValue::UInt32(gen_idx as u32),
-                now,
-            );
-            let (next_state, old_bytes, changed) = next_store.project_against_version(
-                &version,
-                local_slot,
-                meta.fixed_scope(),
-                &sample,
-                128,
-                gen_idx,
-            )?;
-            updates.push(StagedSlotUpdate {
-                mutation: SlotMutation {
-                    local_slot,
-                    state: next_state,
-                },
-                #[cfg(ng_measurement)]
-                point_id: meta.point_id,
-                old_logical_bytes: old_bytes,
-                new_logical_bytes: 128,
-                semantic_changed: changed,
-            });
-        }
-        next_store.commit_updates(
-            &next_quota,
-            updates,
-            || Ok(()),
-            #[cfg(ng_measurement)]
-            false,
-        )?;
-        active_store.store(Arc::clone(&next_store));
-        quota = next_quota;
-        let drained = queue.dequeue_batch(64);
-        if drained.len() != 16 {
-            stop.store(true, Ordering::Release);
-            let _ = reader.join();
-            return Err("config churn did not deliver all 16 new-generation dirty devices".into());
-        }
-        peak_retained = peak_retained.max(memory.used_bytes());
-        latencies.push(t0.elapsed().as_nanos() as u64);
-    }
-
-    stop.store(true, Ordering::Release);
-    reader
-        .join()
-        .map_err(|_| "concurrent snapshot reader panicked")?;
-    if reader_error.load(Ordering::Acquire) {
-        return Err(
-            "concurrent reader observed torn cross-device state during config churn".into(),
-        );
-    }
-    let total_ns = started.elapsed().as_nanos() as u64;
-    let summary = summarize_latencies(latencies, total_ns);
-    drop(active_store);
-    let _ = quota;
-    let post_drop_bytes = memory.used_bytes();
-
-    emit_record(json!({
-        "workload": "config_churn_concurrent_readers",
-        "run": run_idx,
-        "reloads": reloads,
-        "concurrent_reads": reads_completed.load(Ordering::Acquire),
-        "torn_reads": usize::from(reader_error.load(Ordering::Acquire)),
-        "retained_bytes_peak": peak_retained.saturating_sub(baseline),
-        "post_drop_leak_bytes": post_drop_bytes.saturating_sub(baseline),
-        "p50_ns": summary.p50_ns,
-        "p95_ns": summary.p95_ns,
-        "p99_ns": summary.p99_ns,
-        "max_ns": summary.max_ns,
-        "ops_per_sec": summary.ops_per_sec,
-    }));
     Ok(())
 }
 
 #[test]
-#[ignore = "invoked by xtask verify performance --suite components in Release mode"]
-fn collection_state_and_dirty_performance_matrix() -> Result<(), Box<dyn Error>> {
-    let run_idx = env::var("NG_COLLECTION_PERF_RUN")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(1);
-    run_fixed_dirty_scale_devices(run_idx)?;
-    run_fixed_dirty_scale_points(run_idx)?;
-    run_batch_shapes(run_idx)?;
-    run_long_payload_billing(run_idx)?;
-    run_config_churn_concurrent_readers(run_idx)?;
-    Ok(())
+fn concurrent_readers_observe_consistent_device_updates_during_churn() -> Result<(), Box<dyn Error>>
+{
+    let reloads = 32u64;
+    let memory = test_budget(256 * 1024 * 1024)?;
+    let dir = Arc::new(SlotDirectory::new());
+    let queue = Arc::new(DirtyQueue::new());
+    let (initial_store, mut _quota) =
+        build_channel_store(&dir, &queue, &memory, 5, 16, 16, DataType::UInt32)?;
+    let active_store = ArcSwap::from(initial_store);
+    thread::scope(|scope| -> Result<(), Box<dyn Error>> {
+        let (start, published) = sync_channel(0);
+        let (report, observed) = sync_channel(0);
+        let reader_store = &active_store;
+        scope.spawn(move || {
+            if published.recv().is_err() {
+                return;
+            }
+            let mut previous = None;
+            while matches!(published.try_recv(), Err(TryRecvError::Empty)) {
+                let store = reader_store.load();
+                let ver = store.load();
+                let mut generation = None;
+                for dev_idx in 0..16u32 {
+                    let view = ver
+                        .slot_by_local(dev_idx * 16)
+                        .expect("published device slot");
+                    let Some(NGValue::UInt32(value)) = view.slot.value.to_ng_value() else {
+                        panic!("missing or invalid generation for device {dev_idx}");
+                    };
+                    assert_eq!(
+                        *generation.get_or_insert(value),
+                        value,
+                        "torn device update"
+                    );
+                }
+                if generation != previous {
+                    if report.send(generation).is_err() {
+                        return;
+                    }
+                    previous = generation;
+                }
+            }
+        });
+
+        for gen_idx in 1..=reloads {
+            let (next_store, next_quota) =
+                build_channel_store(&dir, &queue, &memory, 5, 16, 16, DataType::UInt32)?;
+            // Atomic cross-device batch writing identical value across all 16 devices.
+            let version = next_store.load_full();
+            let now = Utc::now();
+            let mut updates = Vec::with_capacity(16);
+            for dev_idx in 0..16u32 {
+                let local_slot = dev_idx * 16;
+                let meta = version
+                    .topology
+                    .point(local_slot)
+                    .ok_or("missing churn slot")?;
+                let sample = PointSample::observed(
+                    meta.point_id,
+                    Arc::clone(&meta.point_key),
+                    NGValue::UInt32(gen_idx as u32),
+                    now,
+                );
+                let (next_state, old_bytes, changed) = next_store.project_against_version(
+                    &version,
+                    local_slot,
+                    meta.fixed_scope(),
+                    &sample,
+                    128,
+                    gen_idx,
+                )?;
+                updates.push(StagedSlotUpdate {
+                    mutation: SlotMutation {
+                        local_slot,
+                        state: next_state,
+                    },
+                    old_logical_bytes: old_bytes,
+                    new_logical_bytes: 128,
+                    semantic_changed: changed,
+                });
+            }
+            next_store.commit_updates(&next_quota, updates, || Ok(()))?;
+            active_store.store(Arc::clone(&next_store));
+            _quota = next_quota;
+            if gen_idx == 1 {
+                start.send(())?;
+            }
+            assert_eq!(
+                observed.recv_timeout(Duration::from_secs(5))?,
+                Some(u32::try_from(gen_idx)?)
+            );
+            let drained = queue.dequeue_batch(64);
+            assert_eq!(
+                drained.len(),
+                16,
+                "all new-generation devices must be dirty"
+            );
+        }
+
+        drop(start);
+        Ok(())
+    })
 }

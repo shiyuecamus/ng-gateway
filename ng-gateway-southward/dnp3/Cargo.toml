@@ -10,7 +10,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 ng-gateway-models.workspace = true
-ng-gateway-sdk = "=0.7.0"
+ng-gateway-sdk = "0.7.0"
 anyhow = { version = "1.0.104" }
 arc-swap = { version = "1.9.2" }
 tokio = { version = "1.53.3", features = ["full", "tracing"] }
@@ -20,11 +20,12 @@ serde_json = { version = "1.0.154" }
 async-trait = { version = "0.1.92" }
 tokio-util = { version = "0.7.20", features = ["rt", "io", "codec"] }
 tracing = { version = "0.1.44" }
-bytes = { version = "=1.12.1" }
+bytes = { version = "1.12.1" }
 thiserror = { version = "2.0.21" }
 tracing-subscriber = { version = "0.3.23" }
 chrono = { version = "0.4.45" }
 tokio-serial = { version = "5.5.0" }
+# PIN-REASON: deny.toml limits the license exception to dnp3 1.7.0. Review it before changing versions.
 dnp3 = { version = "=1.7.0", default-features = false, features = ["unstable", "serial", "tls-aws-lc"] }
 rustls-pki-types.workspace = true
 sha2.workspace = true

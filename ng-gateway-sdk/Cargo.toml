@@ -44,7 +44,7 @@ toml_edit = { workspace = true, features = ["serde"] }
 [dependencies]
 ng-gateway-models.workspace = true
 ng-gateway-plugin-wire.workspace = true
-fallible_collections = { version = "=0.5.2", default-features = false }
+fallible_collections = { version = "0.5.2", default-features = false }
 maitake-sync = { workspace = true }
 # Serialization
 serde = { version = "1.0.229", features = ["derive", "rc"] }
@@ -104,13 +104,13 @@ hex = { version = "0.4.3" }
 # Excel read/write
 rust_xlsxwriter = { version = "0.100.0" }
 calamine = { version = "0.38.0" }
-zip = { version = "=9.0.5", default-features = false, features = ["deflate"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 quick-xml = { workspace = true, features = ["encoding"] }
 regex = { version = "1.13.1" }
 
 tokio-util = { version = "0.7.20", features = ["rt"] }
-safer_owning_ref = "=0.5.1"
-triomphe = { version = "=0.1.17", default-features = false, features = ["std", "stable_deref_trait"] }
+safer_owning_ref = "0.5.1"
+triomphe = { version = "0.1.17", default-features = false, features = ["std", "stable_deref_trait"] }
 
 # Lock-free pointer swap for hot-path handles (supervision).
 arc-swap = { version = "1.9.2" }

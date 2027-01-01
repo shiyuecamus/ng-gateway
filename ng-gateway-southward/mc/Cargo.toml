@@ -11,7 +11,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 ng-gateway-models.workspace = true
 ng-proto-mc = { path = "../../ng-gateway-protocols/mc" }
-ng-gateway-sdk = "=0.7.0"
+ng-gateway-sdk = "0.7.0"
 tokio = { version = "1.53.3", features = ["full", "tracing"] }
 serde.workspace = true
 serde_json = { version = "1.0.154" }
@@ -21,7 +21,7 @@ arc-swap = { version = "1.9.2" }
 futures = { version = "0.3.34" }
 tokio-util = { version = "0.7.20", features = ["rt", "io"] }
 tracing = { version = "0.1.44" }
-bytes = { version = "=1.12.1", features = ["serde"] }
+bytes = { version = "1.12.1", features = ["serde"] }
 
 [dev-dependencies.ng-gateway-test-support]
 path = "../../tests/support"

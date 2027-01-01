@@ -19,7 +19,7 @@ uuid.workspace = true
 validator.workspace = true
 
 [dev-dependencies]
-schemars = "=1.1.0"
+schemars = "1.1.0"
 
 [lints]
 workspace = true

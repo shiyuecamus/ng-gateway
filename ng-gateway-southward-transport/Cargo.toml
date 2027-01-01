@@ -10,7 +10,7 @@ description = "Bounded native transport establishment for the built-in southward
 [dependencies]
 ng-gateway-sdk.workspace = true
 # Safe OS interface selection for explicitly isolated commissioning sockets.
-socket2 = { version = "=0.6.5", features = ["all"] }
+socket2 = { version = "0.6.5", features = ["all"] }
 ng-gateway-models.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

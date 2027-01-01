@@ -10,8 +10,6 @@
 //! reports `session_capabilities() == None` (handshake or capability discovery
 //! incomplete), cached plans are invalidated and reuse is strictly refused.
 
-#[cfg(ng_measurement)]
-use crate::collector::preparation_observer::Probe;
 use crate::{
     native_operation::ComponentBackend,
     southward::{
@@ -27,8 +25,6 @@ use ng_gateway_domain::error::{NGError, NGResult};
 use ng_gateway_models::collection::CollectionPlanCacheKey;
 use ng_gateway_native::operation::collection_plan::NativeCollectionPlan;
 use ng_gateway_runtime::allocation::Shared;
-#[cfg(ng_measurement)]
-use ng_gateway_sdk::collection::CollectionIdentity;
 use ng_gateway_sdk::{
     admission::ByteLease,
     allocation::Buffer,
@@ -62,17 +58,6 @@ pub(crate) struct CompiledGroupPlan {
     pub(crate) expected: Arc<CollectionBinding>,
     /// Compiled protocol-level batching/addressing plan.
     pub(crate) backend: CompiledGroupBackend,
-    /// Optional preparation probe captured on compile miss for first-use observation.
-    #[cfg(ng_measurement)]
-    pub(crate) first_use_probe: Mutex<Option<Probe>>,
-}
-
-#[cfg(ng_measurement)]
-impl CompiledGroupPlan {
-    /// Claim the one-shot first-use probe if this compiled plan has not yet executed.
-    pub(crate) fn take_first_use_probe(&self) -> Option<Probe> {
-        self.first_use_probe.lock().take()
-    }
 }
 
 /// Immutable compiled collection plan for an entire channel under one cache key.
@@ -285,15 +270,8 @@ fn compile_channel_plan(
     let mut backend_bytes = 0usize;
     for range in ranges {
         let group = &items[range];
-        #[cfg(ng_measurement)]
-        let probe = Probe::offer();
         let expected = ingress
-            .collection_plan(
-                cycle,
-                group,
-                #[cfg(ng_measurement)]
-                probe,
-            )
+            .collection_plan(cycle, group)
             .map_err(|error| NGError::DriverError(error.to_string()))?;
         if expected.capabilities != cache_key.capabilities
             || !expected.matches_installation(driver, revision, generation, &state.topology)
@@ -307,32 +285,9 @@ fn compile_channel_plan(
 
         let (backend, group_bytes) = match driver.backend() {
             ComponentBackend::Native(native) => {
-                #[cfg(ng_measurement)]
-                let next_attempt = ingress
-                    .peek_next_attempt()
+                let native_plan = native
+                    .prepare_collection(group, Arc::clone(expected.plan()), generation, cache_key)
                     .map_err(|error| NGError::DriverError(error.to_string()))?;
-                #[cfg(ng_measurement)]
-                let compile_identity = CollectionIdentity {
-                    generation,
-                    attempt: next_attempt,
-                };
-                let prepare = || {
-                    native.prepare_collection(
-                        group,
-                        Arc::clone(expected.plan()),
-                        generation,
-                        cache_key,
-                    )
-                };
-                #[cfg(ng_measurement)]
-                let native_plan = match probe {
-                    Some(probe) => probe.native(compile_identity, prepare),
-                    None => prepare(),
-                };
-                #[cfg(not(ng_measurement))]
-                let native_plan = prepare();
-                let native_plan =
-                    native_plan.map_err(|error| NGError::DriverError(error.to_string()))?;
                 let bytes = native_plan.retained_bytes();
                 (CompiledGroupBackend::Native(native_plan), bytes)
             }
@@ -356,8 +311,6 @@ fn compile_channel_plan(
             device_ids,
             expected,
             backend,
-            #[cfg(ng_measurement)]
-            first_use_probe: Mutex::new(probe),
         })?;
     }
 

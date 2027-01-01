@@ -7,8 +7,6 @@ use ng_gateway_runtime::{
 use tokio::runtime::Handle;
 pub mod bus;
 pub(crate) mod commissioning;
-#[cfg(all(ng_measurement, unix))]
-pub mod commissioning_observation;
 pub mod index;
 pub(crate) mod ingress;
 pub(crate) mod internal;
@@ -22,8 +20,6 @@ pub(crate) mod native_models;
 pub mod observations;
 pub mod observer;
 mod queries;
-#[cfg(ng_measurement)]
-pub mod snapshot_observation;
 pub(crate) mod state;
 pub(crate) mod topology;
 

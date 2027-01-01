@@ -11,11 +11,11 @@ anyhow = "1.0.104"
 cap-fs-ext = { workspace = true }
 cap-std = { workspace = true }
 clap = { version = "4.6.7", features = ["derive"] }
-flate2 = { version = "=1.1.10", default-features = false, features = ["rust_backend"] }
-goblin = { version = "=0.10.7", default-features = false, features = ["std", "elf32", "elf64", "mach32", "mach64", "endian_fd"] }
-scroll = "=0.13.0"
-semver = { version = "=1.0.27", features = ["serde"] }
-tar = { version = "=0.4.46", default-features = false }
+flate2 = { version = "1.1.10", default-features = false, features = ["rust_backend"] }
+goblin = { version = "0.10.7", default-features = false, features = ["std", "elf32", "elf64", "mach32", "mach64", "endian_fd"] }
+scroll = "0.13.0"
+semver = { version = "1.0.27", features = ["serde"] }
+tar = { version = "0.4.46", default-features = false }
 ng-gateway-ui-artifact = { workspace = true }
 serde.workspace = true
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }

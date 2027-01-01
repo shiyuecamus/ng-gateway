@@ -1,7 +1,5 @@
 //! Decode a borrowed producer batch into the original host's pending ingress domain.
 
-#[cfg(ng_measurement)]
-use crate::collection_observation;
 use crate::{budget::HostBudgetProvider, endpoint::Endpoint};
 use ng_gateway_models::sample::{PointSample, SampleUpdateKind};
 use ng_gateway_runtime::{
@@ -231,8 +229,6 @@ pub(crate) enum BatchTarget<'a> {
         plan: &'a CollectionPlan,
         coverage: &'a [PointCollectionResult],
         stage: &'a mut StagePoint<'a>,
-        #[cfg(ng_measurement)]
-        point_key_copy_bytes: &'a mut u64,
     },
 }
 
@@ -338,8 +334,6 @@ impl BatchTarget<'_> {
             batch.entries = Buffer::try_with_capacity(pending, count)
                 .map_err(|_| abi::NG_STATUS_SAMPLE_CAPACITY)?;
         }
-        #[cfg(ng_measurement)]
-        let measure_copies = collection_observation::measure_copies();
         for entry in 0..source.envelope_count {
             let mut candidate = MaybeUninit::<NgSampleBatchEnvelope>::zeroed();
             // SAFETY: The source retains its data and initializes the whole result on success.
@@ -414,27 +408,14 @@ impl BatchTarget<'_> {
                         }
                     })?;
                     match (&mut self, expected) {
-                        (
-                            Self::Collection {
-                                stage,
-                                #[cfg(ng_measurement)]
-                                point_key_copy_bytes,
-                                ..
-                            },
-                            Some((ordinal, key, status)),
-                        ) => {
+                        (Self::Collection { stage, .. }, Some((ordinal, key, status))) => {
                             let actual = match sample.update_kind {
                                 SampleUpdateKind::Observation => PointCollectionStatus::Observed,
                                 SampleUpdateKind::Freshness | SampleUpdateKind::SourceGap => {
                                     PointCollectionStatus::Unavailable
                                 }
                             };
-                            let borrowed = Arc::ptr_eq(key, &sample.point_key);
-                            #[cfg(ng_measurement)]
-                            if measure_copies && !borrowed {
-                                **point_key_copy_bytes += raw.point_key.len;
-                            }
-                            if actual != status || !borrowed {
+                            if actual != status || !Arc::ptr_eq(key, &sample.point_key) {
                                 return Err(NG_STATUS_INVALID_BUFFER);
                             }
                             // The received sample drops before its working credit.

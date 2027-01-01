@@ -235,8 +235,6 @@ enum Staging<'a> {
 pub(super) struct PreparedBatches<'work> {
     /// All validated, projected slot updates across all touched devices in this channel batch.
     pub(super) updates: Vec<StagedSlotUpdate>,
-    /// Distinct device count represented in `updates` (used by two-device publication proofs).
-    pub(super) device_count: usize,
     /// Last field: retains pending-ingress credit through preparation, commit, and rollback.
     _staging: Staging<'work>,
 }
@@ -277,7 +275,6 @@ impl<'work> PreparedBatches<'work> {
 
         let mut owner = Self {
             updates: Vec::new(),
-            device_count: 0,
             _staging: staging,
         };
         reserve_exact(&mut owner.updates, staged_capacity, limit)?;
@@ -380,7 +377,6 @@ impl<'work> PreparedBatches<'work> {
         };
         for envelope in data.iter() {
             owner.prepare_envelope(&mut env_ctx, envelope, &mut batch_new_bytes)?;
-            owner.device_count += 1;
         }
         Ok(owner)
     }
@@ -491,8 +487,6 @@ impl<'work> PreparedBatches<'work> {
                 local_slot: meta.local_slot,
                 state: next_state,
             },
-            #[cfg(ng_measurement)]
-            point_id: sample.point_id,
             old_logical_bytes,
             new_logical_bytes,
             semantic_changed,
@@ -528,8 +522,6 @@ impl<'work> PreparedBatches<'work> {
                 local_slot: meta.local_slot,
                 state: next_state,
             },
-            #[cfg(ng_measurement)]
-            point_id: meta.point_id,
             old_logical_bytes,
             new_logical_bytes: old_logical_bytes,
             semantic_changed,
@@ -648,13 +640,10 @@ mod tests {
                     local_slot: 0,
                     state: slot,
                 },
-                #[cfg(ng_measurement)]
-                point_id: 7,
                 old_logical_bytes: 0,
                 new_logical_bytes: 0,
                 semantic_changed: true,
             }],
-            device_count: 1,
             _staging: Staging::Owned { _lease: staging },
         };
         drop(owner);

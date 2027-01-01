@@ -12,7 +12,7 @@ dialect = ["dep:ng-proto-iec61850"]
 engine = ["dialect", "dep:xsd-schema", "dep:iri-string", "dep:percent-encoding"]
 
 [dependencies]
-iri-string = { version = "=0.7.14", optional = true }
+iri-string = { version = "0.7.14", optional = true }
 percent-encoding = { workspace = true, optional = true }
 ng-proto-iec61850 = { path = "../ng-gateway-protocols/iec61850", optional = true }
 xsd-schema = { workspace = true, optional = true }

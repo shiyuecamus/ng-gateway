@@ -99,7 +99,6 @@ impl PreparedBatches<'static> {
             slots.sort_unstable();
         }
         let mut previous = None;
-        let mut device_count = 0;
         for group in slots.chunk_by(|a, b| a == b) {
             let meta = version
                 .topology
@@ -122,7 +121,6 @@ impl PreparedBatches<'static> {
                     ));
                 }
                 previous = Some(device_id);
-                device_count += 1;
             }
         }
         drop(slots);
@@ -135,7 +133,6 @@ impl PreparedBatches<'static> {
             .ok_or_else(|| PreparationFailure::projection(exhausted()))?;
         let mut owner = Self {
             updates: Vec::new(),
-            device_count,
             _staging: Staging::Owned { _lease: lease },
         };
         reserve_exact(&mut owner.updates, patches.len(), limit)
@@ -214,8 +211,6 @@ impl PreparedBatches<'static> {
                     local_slot: view.meta.local_slot,
                     state: next_state,
                 },
-                #[cfg(ng_measurement)]
-                point_id: patch.point_id,
                 old_logical_bytes,
                 new_logical_bytes,
                 semantic_changed,

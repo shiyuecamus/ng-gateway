@@ -5,8 +5,6 @@
 //! original [`ByteBudget`]. Hot-path deliveries execute zero template parsing and zero JMESPath
 //! expression compilation.
 
-#[cfg(ng_measurement)]
-use super::mapping_observer::MappingObservation;
 use super::{
     encode_mapped_output, ControlledWriter, RenderContext, UplinkEventKind, UplinkPayloadConfig,
 };
@@ -61,18 +59,8 @@ impl CompiledUplinkPayload {
                 include_meta: *include_meta,
             }),
             UplinkPayloadConfig::MappedJson { config, limits } => {
-                let compile = || {
-                    limits.validate_config(config)?;
-                    CompiledMappedJson::compile_config(config, limits, control)
-                };
-                #[cfg(ng_measurement)]
-                let compiled = {
-                    let (mut compiled, trace) = MappingObservation::compile(compile)?;
-                    compiled.activation_trace = trace;
-                    compiled
-                };
-                #[cfg(not(ng_measurement))]
-                let compiled = compile()?;
+                limits.validate_config(config)?;
+                let compiled = CompiledMappedJson::compile_config(config, limits, control)?;
                 Ok(Self::MappedJson {
                     compiled: Arc::new(compiled),
                 })
@@ -142,9 +130,6 @@ impl CompiledUplinkPayload {
                 output,
             ),
             Self::MappedJson { compiled } => {
-                #[cfg(ng_measurement)]
-                let observation =
-                    MappingObservation::begin(|| (ctx.app_id, view, compiled.activation_trace));
                 let mapped = compiled
                     .apply_delivery_view(
                         ctx.plugin_type.as_ref(),
@@ -153,14 +138,8 @@ impl CompiledUplinkPayload {
                         view,
                         &ctx.control,
                     )
-                    .map_err(EncodeError::Mapping);
-                #[cfg(ng_measurement)]
-                if let Some(observer) = observation {
-                    return observer.encode(output, |writer| {
-                        mapped.and_then(|value| encode_mapped_output(value, view, writer))
-                    });
-                }
-                mapped.and_then(|value| encode_mapped_output(value, view, output))
+                    .map_err(EncodeError::Mapping)?;
+                encode_mapped_output(mapped, view, output)
             }
         }
     }

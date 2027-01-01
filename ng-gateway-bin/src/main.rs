@@ -1,8 +1,6 @@
 #![forbid(unsafe_code)]
 
 use clap::Parser;
-#[cfg(ng_measurement)]
-use ng_gateway_app::observations::ObservationRun;
 use ng_gateway_app::{
     application::{deadline::ProcessDeadline, Application},
     installation,
@@ -16,11 +14,7 @@ use ng_gateway_domain::{
 };
 use ng_gateway_native::engineering_heap::WorkerAllocator;
 use ng_gateway_runtime::execution::{ProcessMemory, RuntimeOwner};
-#[cfg(ng_measurement)]
-use ng_gateway_sdk::measurement::ObservedAllocator;
 use ng_gateway_sdk::sdk::SDK_BUILD_ID;
-#[cfg(all(test, not(ng_measurement)))]
-use ng_gateway_test_support::measurement::ObservedAllocator;
 use ng_gateway_xsd::{self as xsd, wire::MODE};
 #[cfg(not(target_os = "linux"))]
 use std::alloc::System;
@@ -59,14 +53,8 @@ const PLATFORM: PlatformAllocator = Jemalloc;
 #[cfg(not(target_os = "linux"))]
 const PLATFORM: PlatformAllocator = System;
 
-#[cfg(not(any(test, ng_measurement)))]
 #[global_allocator]
 static GLOBAL: WorkerAllocator<PlatformAllocator> = WorkerAllocator::new(PLATFORM);
-
-#[cfg(any(test, ng_measurement))]
-#[global_allocator]
-static GLOBAL: WorkerAllocator<ObservedAllocator<PlatformAllocator>> =
-    WorkerAllocator::new(ObservedAllocator::host(PLATFORM));
 
 /// NG Gateway - High-performance IoT gateway platform
 ///
@@ -182,8 +170,6 @@ fn serve(
 ) -> NGResult<()> {
     let (owner, memory) = build_runtime(&settings)?;
     let execution = owner.context().clone();
-    #[cfg(ng_measurement)]
-    let observations = ObservationRun::start();
     let outcome = owner.runtime().block_on(async {
         let application = Application::start(
             settings,
@@ -201,20 +187,13 @@ fn serve(
     });
     drop(owner);
     let publication = deadline.publish_exit(outcome.is_ok());
-    let outcome = match (outcome, publication) {
+    match (outcome, publication) {
         (outcome, Ok(())) => outcome,
         (Ok(()), Err(publication)) => Err(publication.into()),
         (Err(primary), Err(publication)) => Err(IoError::other(format!(
             "process failed ({primary}); its terminal receipt could not be published ({publication})"
         )).into()),
-    };
-    #[cfg(ng_measurement)]
-    if let Some(observations) = observations {
-        if let Some(until) = deadline.retired() {
-            observations.finish_before(outcome.is_ok(), until);
-        }
     }
-    outcome
 }
 
 #[cfg(test)]
@@ -224,37 +203,8 @@ mod tests {
     };
     use ng_gateway_domain::error::lifecycle::ProcessStateError;
     use ng_gateway_runtime::admission::ByteBudget;
-    #[cfg(ng_measurement)]
-    use ng_gateway_sdk::measurement::HostAllocationScope;
-    #[cfg(not(ng_measurement))]
-    use ng_gateway_test_support::measurement::HostAllocationScope;
-    use std::{env, hint::black_box, io::Error as IoError};
+    use std::env;
     use uuid::Uuid;
-
-    #[test]
-    fn host_counts_original_allocations() -> NGResult<()> {
-        let mut bytes = Vec::<u8>::new();
-        let outer = HostAllocationScope::begin();
-        bytes.try_reserve_exact(8).map_err(IoError::other)?;
-        let initial_capacity = bytes.capacity();
-        bytes.extend_from_slice(&[7, 3, 9, 2]);
-        let inner = HostAllocationScope::begin();
-        bytes.try_reserve_exact(64).map_err(IoError::other)?;
-        black_box(&bytes);
-        let inner = inner.finish();
-        let outer = outer.finish();
-
-        assert_eq!(bytes, [7, 3, 9, 2]);
-        assert_eq!(inner.counts.requests, 1);
-        assert_eq!(outer.counts.requests, 2);
-        assert_eq!(inner.counts.bytes, bytes.capacity() as u64);
-        assert_eq!(
-            outer.counts.bytes,
-            inner.counts.bytes + initial_capacity as u64
-        );
-        assert!(outer.started <= inner.started && inner.finished <= outer.finished);
-        Ok(())
-    }
 
     /// The wrong execution context is refused before process claim or filesystem effects.
     #[test]

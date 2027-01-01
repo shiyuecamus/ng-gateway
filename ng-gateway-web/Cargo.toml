@@ -21,7 +21,7 @@ workspace = true
 [dependencies.ng-gateway-domain]
 workspace = true
 [dependencies.ng-gateway-sdk]
-version = "=0.7.0"
+version = "0.7.0"
 
 # Actix
 [dependencies.actix-web]
@@ -147,7 +147,7 @@ workspace = true
 workspace = true
 
 [dependencies.hmac]
-version = "=0.13.0"
+version = "0.13.0"
 
 [dependencies.thiserror]
 workspace = true
@@ -197,7 +197,7 @@ default-features = false
 workspace = true
 
 [dependencies.fallible_collections]
-version = "=0.5.2"
+version = "0.5.2"
 default-features = false
 
 [dependencies.maitake-sync]
@@ -207,7 +207,7 @@ workspace = true
 workspace = true
 
 [dev-dependencies.zip]
-version = "=9.0.5"
+version = "9.0.5"
 default-features = false
 
 [dev-dependencies.ng-gateway-error]

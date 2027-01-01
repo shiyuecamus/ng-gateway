@@ -566,7 +566,7 @@ fn conditional_modules_and_inline_tests_have_distinct_originals() -> BuildResult
     let source = r###"
         //! 工程
         pub const PRODUCT: &str = "#[cfg(test)]";
-        #[cfg(any(test, ng_measurement))]
+        #[cfg(all(test, feature = "normal"))]
         mod counters;
         #[cfg(all(test, target_os = "macos"))]
         mod checks;
@@ -587,34 +587,33 @@ fn conditional_modules_and_inline_tests_have_distinct_originals() -> BuildResult
         #[cfg(not(test))]
         fn active() {}
     "###;
-    let inspect =
-        |body: &str, counters: &[u8], checks: &[u8], shared: &[u8], measured| -> BuildResult<_> {
-            let files = BTreeMap::from([
-                (PathBuf::from("src/lib.rs"), body.as_bytes()),
-                (PathBuf::from("src/counters.rs"), counters),
-                (
-                    PathBuf::from("src/checks/mod.rs"),
-                    b"mod fixture;".as_slice(),
-                ),
-                (PathBuf::from("src/checks/fixture.rs"), checks),
-                (PathBuf::from("src/shared.rs"), shared),
-                (PathBuf::from("src/by_path.rs"), shared),
-            ]);
-            let mut product = BTreeMap::new();
-            let mut methods = BTreeMap::new();
-            source_roles::partition(&files, measured, |path, image, method| {
-                if let Some(value) = image {
-                    product.insert(path.to_path_buf(), value);
-                }
-                if let Some(value) = method {
-                    methods.insert(path.to_path_buf(), value);
-                }
-            })?;
-            Ok((product, methods))
-        };
+    let inspect = |body: &str, counters: &[u8], checks: &[u8], shared: &[u8]| -> BuildResult<_> {
+        let files = BTreeMap::from([
+            (PathBuf::from("src/lib.rs"), body.as_bytes()),
+            (PathBuf::from("src/counters.rs"), counters),
+            (
+                PathBuf::from("src/checks/mod.rs"),
+                b"mod fixture;".as_slice(),
+            ),
+            (PathBuf::from("src/checks/fixture.rs"), checks),
+            (PathBuf::from("src/shared.rs"), shared),
+            (PathBuf::from("src/by_path.rs"), shared),
+        ]);
+        let mut product = BTreeMap::new();
+        let mut methods = BTreeMap::new();
+        source_roles::partition(&files, |path, image, method| {
+            if let Some(value) = image {
+                product.insert(path.to_path_buf(), value);
+            }
+            if let Some(value) = method {
+                methods.insert(path.to_path_buf(), value);
+            }
+        })?;
+        Ok((product, methods))
+    };
     let base = b"fn baseline() {}";
     let next = b"fn changed() {}";
-    let ordinary = inspect(source, base, base, base, false)?;
+    let ordinary = inspect(source, base, base, base)?;
     assert_eq!(
         ordinary.0.keys().map(PathBuf::as_path).collect::<Vec<_>>(),
         [
@@ -624,43 +623,36 @@ fn conditional_modules_and_inline_tests_have_distinct_originals() -> BuildResult
         ]
     );
     for variant in [
-        inspect(source, next, base, base, false)?,
-        inspect(source, base, next, base, false)?,
-        inspect(&source.replace("坏", "已改"), base, base, base, false)?,
+        inspect(source, next, base, base)?,
+        inspect(source, base, next, base)?,
+        inspect(&source.replace("坏", "已改"), base, base, base)?,
     ] {
         assert_eq!(variant.0, ordinary.0);
         assert_ne!(variant.1, ordinary.1);
     }
     for changed in [
-        inspect(source, base, base, next, false)?,
+        inspect(source, base, base, next)?,
         inspect(
             &source.replace("fn active()", "fn other()"),
             base,
             base,
             base,
-            false,
         )?,
         inspect(
             &source.replace("\"#[cfg(test)]\"", "\"changed\""),
             base,
             base,
             base,
-            false,
-        )?,
-        inspect(
-            &source.replace("any(test, ng_measurement)", "any(test, feature=\"normal\")"),
-            base,
-            base,
-            base,
-            false,
         )?,
     ] {
         assert_ne!(changed.0, ordinary.0);
     }
-    let measured = inspect(source, base, base, base, true)?;
-    assert!(measured.0.contains_key(Path::new("src/counters.rs")));
-    assert_ne!(measured.0, inspect(source, next, base, base, true)?.0);
-    assert_eq!(measured.0, inspect(source, base, next, base, true)?.0);
+    let optional = source.replace("all(test, feature", "any(test, feature");
+    let selected = inspect(&optional, base, base, base)?.0;
+    assert_ne!(selected, ordinary.0);
+    assert!(selected.contains_key(Path::new("src/counters.rs")));
+    assert_ne!(selected, inspect(&optional, next, base, base)?.0);
+    assert_eq!(selected, inspect(&optional, base, next, base)?.0);
     Ok(())
 }
 
@@ -681,7 +673,7 @@ fn included_bytes_and_unknown_owners_cannot_be_masked_by_test_declarations() -> 
             ),
         ]);
         let mut retained = BTreeMap::new();
-        source_roles::partition(&files, false, |path, image, _| {
+        source_roles::partition(&files, |path, image, _| {
             if let Some(value) = image {
                 retained.insert(path.to_owned(), value);
             }

@@ -22,16 +22,15 @@ use syn::{
 };
 
 /// Unknown target or feature predicates cannot justify dropping input.
-fn enabled(meta: &Meta, measured: bool) -> Option<bool> {
+fn enabled(meta: &Meta) -> Option<bool> {
     match meta {
         Meta::Path(name) if name.is_ident("test") => Some(false),
-        Meta::Path(name) if name.is_ident("ng_measurement") => Some(measured),
         Meta::List(list) => {
             let terms = list
                 .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
                 .ok()?;
             if list.path.is_ident("not") && terms.len() == 1 {
-                return Some(!enabled(terms.first()?, measured)?);
+                return Some(!enabled(terms.first()?)?);
             }
             let all = list.path.is_ident("all");
             if !all && !list.path.is_ident("any") {
@@ -39,7 +38,7 @@ fn enabled(meta: &Meta, measured: bool) -> Option<bool> {
             }
             let mut value = Some(all);
             for term in terms {
-                match enabled(&term, measured) {
+                match enabled(&term) {
                     Some(result) if result != all => return Some(result),
                     None => value = None,
                     _ => {}
@@ -54,7 +53,7 @@ fn enabled(meta: &Meta, measured: bool) -> Option<bool> {
 /// A target-dependent path can coexist with the default module and a
 /// test-only alias. Keep every possible ordinary edge, without guessing a
 /// target feature or following the path on disk.
-fn attribute_paths(meta: &Meta, measured: bool, paths: &mut Vec<PathBuf>) {
+fn attribute_paths(meta: &Meta, paths: &mut Vec<PathBuf>) {
     match meta {
         Meta::NameValue(pair) if pair.path.is_ident("path") => {
             if let Expr::Lit(value) = &pair.value {
@@ -67,9 +66,9 @@ fn attribute_paths(meta: &Meta, measured: bool, paths: &mut Vec<PathBuf>) {
             if let Ok(terms) = list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
             {
                 let mut terms = terms.iter();
-                if terms.next().and_then(|meta| enabled(meta, measured)) != Some(false) {
+                if terms.next().and_then(enabled) != Some(false) {
                     for conditional in terms {
-                        attribute_paths(conditional, measured, paths);
+                        attribute_paths(conditional, paths);
                     }
                 }
             }
@@ -78,13 +77,13 @@ fn attribute_paths(meta: &Meta, measured: bool, paths: &mut Vec<PathBuf>) {
     }
 }
 
-fn excluded(attrs: &[Attribute], measured: bool) -> bool {
+fn excluded(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|attr| {
         attr.path().is_ident("test")
             || (attr.path().is_ident("cfg")
                 && attr
                     .parse_args::<Meta>()
-                    .is_ok_and(|meta| enabled(&meta, measured) == Some(false)))
+                    .is_ok_and(|meta| enabled(&meta) == Some(false)))
     })
 }
 
@@ -100,7 +99,6 @@ struct Syntax<'a> {
     file: &'a Path,
     directory: PathBuf,
     inline: bool,
-    measured: bool,
     active: bool,
     module: Module,
 }
@@ -121,7 +119,7 @@ fn resolve(parent: &Path, name: &Path) -> PathBuf {
 impl Syntax<'_> {
     fn enter(&mut self, attrs: &[Attribute], owner: &impl Spanned) -> bool {
         let active = self.active;
-        if active && excluded(attrs, self.measured) {
+        if active && excluded(attrs) {
             let span: Span = owner.span();
             self.module.inactive.push(span.byte_range());
             self.active = false;
@@ -168,7 +166,7 @@ impl<'ast> Visit<'ast> for Syntax<'_> {
         };
         let mut paths = Vec::new();
         for attribute in &node.attrs {
-            attribute_paths(&attribute.meta, self.measured, &mut paths);
+            attribute_paths(&attribute.meta, &mut paths);
         }
         let explicit = node.attrs.iter().any(|attr| attr.path().is_ident("path"));
         let mut candidates = paths
@@ -227,7 +225,7 @@ impl<'ast> Visit<'ast> for Syntax<'_> {
     }
 }
 
-fn inspect(file: &Path, bytes: &[u8], measured: bool) -> Result<Module, String> {
+fn inspect(file: &Path, bytes: &[u8]) -> Result<Module, String> {
     let parent = file.parent().ok_or("source without parent")?;
     let stem = file.file_stem().ok_or("source without stem")?;
     let directory = if matches!(stem.to_str(), Some("lib" | "main" | "mod")) {
@@ -246,8 +244,7 @@ fn inspect(file: &Path, bytes: &[u8], measured: bool) -> Result<Module, String> 
     let mut syntax = Syntax {
         file,
         directory,
-        measured,
-        active: !excluded(&parsed.attrs, measured),
+        active: !excluded(&parsed.attrs),
         inline: false,
         module: Module::default(),
     };
@@ -298,13 +295,12 @@ fn parts(bytes: &[u8], spans: &[Range<usize>]) -> Result<(Option<Hash>, Option<H
 /// A reachable ordinary edge wins over any inactive module alias.
 pub(crate) fn partition(
     files: &BTreeMap<PathBuf, &[u8]>,
-    measured: bool,
     mut emit: impl FnMut(&Path, Option<Hash>, Option<Hash>),
 ) -> Result<(), String> {
     let mut modules = BTreeMap::new();
     let mut children = BTreeSet::new();
     for (file, bytes) in files {
-        let module = inspect(file, bytes, measured)?;
+        let module = inspect(file, bytes)?;
         children.extend(module.children.iter().map(|(child, _)| child.clone()));
         modules.insert(file, module);
     }

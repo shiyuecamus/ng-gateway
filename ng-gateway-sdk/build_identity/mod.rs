@@ -408,8 +408,7 @@ fn collect_modules(
             fields.insert(key.clone(), bytes.clone());
         }
     }
-    let measured = env::var_os("CARGO_CFG_NG_MEASUREMENT").is_some();
-    source_roles::partition(&sources, measured, |path, image, _| {
+    source_roles::partition(&sources, |path, image, _| {
         if let Some(digest) = image {
             fields.insert(
                 format!("rust/{package}/{}", path.display()),

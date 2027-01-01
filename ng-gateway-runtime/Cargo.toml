@@ -10,13 +10,13 @@ description = "Aggregate byte admission and owned cancellation for gateway runti
 [dependencies]
 ng-gateway-models.workspace = true
 bytes = { workspace = true }
-fallible_collections = { version = "=0.5.2", default-features = false }
+fallible_collections = { version = "0.5.2", default-features = false }
 maitake-sync.workspace = true
 tokio = { version = "1.53.3", features = ["sync", "macros", "rt", "time"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
-triomphe = { version = "=0.1.17", default-features = false, features = ["std", "stable_deref_trait", "unsize"] }
-unsize = "=1.1.0"
-safer_owning_ref = "=0.5.1"
+triomphe = { version = "0.1.17", default-features = false, features = ["std", "stable_deref_trait", "unsize"] }
+unsize = "1.1.0"
+safer_owning_ref = "0.5.1"
 thiserror = "2.0.21"
 
 [dev-dependencies]

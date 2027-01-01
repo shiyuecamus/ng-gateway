@@ -2,14 +2,6 @@
 //! bounded replaceable retry timers, shared canonical sample admission, and full
 //! generation fencing.
 
-#[cfg(all(ng_measurement, unix))]
-use super::commissioning_observation::{
-    Handoff, Outcome as HandoffOutcome, Selected as TracedSelection,
-};
-#[cfg(ng_measurement)]
-use super::mapped_delivery_observation::MappingDeliveryTrace;
-#[cfg(ng_measurement)]
-use crate::dirty_observation;
 use crate::{
     commissioning::verification::output::Attempt,
     native_operation::ComponentBackend,
@@ -29,8 +21,6 @@ use ng_gateway_domain::{
     },
     error::{NGError, NGResult},
 };
-#[cfg(ng_measurement)]
-use ng_gateway_models::value::NGValue;
 use ng_gateway_models::{
     generation::{RepairGeneration, RouteGeneration, SessionGeneration},
     key::{DeviceKey, PointKey, SnapshotScope},
@@ -333,8 +323,6 @@ struct DeliveryObservations {
 /// Active in-flight delivery attempt bound to its exact host fencing identity,
 /// generational point keys, and sample revisions.
 struct AttemptRecord {
-    #[cfg(all(ng_measurement, unix))]
-    traced: Option<TracedSelection>,
     evidence: Option<Attempt>,
     fencing: DeliveryFencing,
     selection: Arc<SelectedPoints>,
@@ -1297,43 +1285,6 @@ impl LatestDelivery {
             }
         }
         self.snapshot_admissions = self.snapshot_admissions.saturating_add(1);
-        #[cfg(all(ng_measurement, unix))]
-        if let Some(trace) = Handoff::active() {
-            let newer = batch.entries.iter().filter_map(|item| {
-                let previous = self
-                    .points
-                    .get(&item.point_key)
-                    .and_then(|slot| slot.latest.as_deref());
-                if previous
-                    .is_some_and(|old| item.token == old.token || item.token.precedes(&old.token))
-                {
-                    return None;
-                }
-                Some((item.as_ref(), previous))
-            });
-            trace.admit(self.destination, newer);
-        }
-        #[cfg(ng_measurement)]
-        if let Some(trace) = MappingDeliveryTrace::active() {
-            let accepted = batch.entries.iter().filter_map(|entry| {
-                let previous = self
-                    .points
-                    .get(&entry.point_key)
-                    .and_then(|slot| slot.latest.as_deref());
-                if previous.is_some_and(|old| entry.token.precedes(&old.token)) {
-                    return None;
-                }
-                let predecessor = previous
-                    .filter(|old| old.token.origin == entry.token.origin)
-                    .map_or(0, |old| old.token.observation);
-                Some((entry.as_ref(), predecessor))
-            });
-            trace.admitted(
-                self.app_instance_id.get(),
-                self.route_generation.get(),
-                accepted,
-            );
-        }
         for entry in batch.entries.iter() {
             let key = entry.point_key;
             let next_group = DeliveryGroupKey::from_entry(entry);
@@ -1367,29 +1318,6 @@ impl LatestDelivery {
                             .min(MAX_POINTS_PER_QUANTUM);
                     }
                     self.reclaimable.remove(&key);
-                    #[cfg(ng_measurement)]
-                    if dirty_observation::enabled() {
-                        if let (
-                            true,
-                            Some(NGValue::UInt16(previous)),
-                            Some(NGValue::UInt16(next)),
-                        ) = (
-                            slot.in_flight.is_some()
-                                || (slot.dirty
-                                    && slot.blocked.is_none()
-                                    && !matches!(slot.schedule, ScheduleState::Idle)),
-                            current.sample.value.as_ref(),
-                            entry.sample.value.as_ref(),
-                        ) {
-                            dirty_observation::superseded(
-                                slot.in_flight,
-                                entry.sample.point_id,
-                                *previous,
-                                *next,
-                                now,
-                            );
-                        }
-                    }
                     slot.dirty = true;
                     if matches!(slot.schedule, ScheduleState::RetryScheduled) {
                         cancel_retry = true;
@@ -1751,8 +1679,6 @@ impl LatestDelivery {
         self.promote_due_retries(now);
 
         let max_payload = self.policy.delivery_max_payload_bytes as usize;
-        #[cfg(ng_measurement)]
-        let mut visited = 0usize;
         let mut selected: Vec<Arc<CanonicalPointEntry>> = Vec::new();
         let mut first_entry: Option<Arc<CanonicalPointEntry>> = None;
         let mut full_envelope = None;
@@ -1777,10 +1703,6 @@ impl LatestDelivery {
                 let Some(key) = group.points.pop_front() else {
                     break;
                 };
-                #[cfg(ng_measurement)]
-                {
-                    visited += 1;
-                }
                 let Some(slot) = self.points.get_mut(&key) else {
                     continue;
                 };
@@ -1861,10 +1783,6 @@ impl LatestDelivery {
             }
         }
 
-        #[cfg(ng_measurement)]
-        if dirty_observation::enabled() {
-            dirty_observation::scanned(visited, 0, selected.len(), now);
-        }
         let first = first_entry?;
         let id = Uuid::new_v4();
         for entry in &selected {
@@ -1872,20 +1790,6 @@ impl LatestDelivery {
                 slot.in_flight = Some(id);
             }
         }
-        #[cfg(ng_measurement)]
-        if let Some(trace) = MappingDeliveryTrace::active() {
-            trace.selected(
-                self.app_instance_id.get(),
-                self.route_generation.get(),
-                first.timestamp.timestamp_millis(),
-                &selected,
-            );
-        }
-        #[cfg(ng_measurement)]
-        dirty_observation::submitted(id, selected.iter().map(|entry| &entry.sample), now);
-        #[cfg(all(ng_measurement, unix))]
-        let traced = Handoff::active()
-            .and_then(|trace| trace.select(self.destination, selected.iter().map(AsRef::as_ref)));
         let evidence = Attempt::select(self.destination, &selected);
         let selection = Arc::new(SelectedPoints {
             context: first,
@@ -1899,8 +1803,6 @@ impl LatestDelivery {
         self.attempts.insert(
             id,
             AttemptRecord {
-                #[cfg(all(ng_measurement, unix))]
-                traced,
                 evidence,
                 fencing,
                 selection,
@@ -1958,14 +1860,6 @@ impl LatestDelivery {
             }
             other => other,
         };
-        #[cfg(ng_measurement)]
-        if dirty_observation::enabled() {
-            dirty_observation::completed(
-                id,
-                matches!(result, Ok(receipt) if receipt.confirmation == DeliveryConfirmation::BrokerAcknowledged),
-                now,
-            );
-        }
         // Only this typed refusal proves that nothing reached the transport or a local applier.
         // Every rejected selection strictly shrinks until it fits or one revision is irreducible.
         let split = current
@@ -1977,15 +1871,6 @@ impl LatestDelivery {
                 })
             )
             && revisions.len() > 1;
-        #[cfg(all(ng_measurement, unix))]
-        if let Some(traced) = record.traced {
-            if split {
-                traced.finish(HandoffOutcome::UnsentSplit);
-            } else if matches!(result, Ok(receipt) if receipt.confirmation==DeliveryConfirmation::BrokerAcknowledged)
-            {
-                traced.finish(HandoffOutcome::Acknowledged);
-            }
-        }
         let mut refused_group = record.full_envelope.filter(|_| split);
         let next_limit = revisions.len().div_ceil(2);
         let outcome = match result {
@@ -2081,8 +1966,6 @@ impl LatestDelivery {
                 Err(_) => {
                     slot.dirty = true;
                     schedule_retry = true;
-                    #[cfg(ng_measurement)]
-                    dirty_observation::scheduled_retry(latest.sample.point_id, now);
                 }
             }
             let mut enqueue_group = None;

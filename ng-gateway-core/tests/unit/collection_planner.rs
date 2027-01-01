@@ -1560,7 +1560,6 @@ fn empty_slot_rejection_prevents_first_publication_by_a_late_poll() -> TestResul
 }
 
 #[test]
-#[cfg(not(ng_measurement))]
 fn write_only_hole_preserves_sparse_capture_without_comparison_sort() -> TestResult {
     for width in [4, 130] {
         let harness = Harness::with_layout("planner-fixture", &[10], width, Some(2))?;

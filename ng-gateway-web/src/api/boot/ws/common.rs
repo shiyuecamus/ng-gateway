@@ -1,6 +1,4 @@
 //! Shared flow control: one unacknowledged latest-state batch and no detached writers.
-#[cfg(ng_measurement)]
-use crate::observation::Monitor;
 use crate::{
     ingress,
     response::error::WebError,
@@ -80,8 +78,6 @@ pub(super) struct Connection {
     inflight: Option<AcknowledgementWait>,
     // Only the most recently applied batch may be replayed. Never retain its live slot.
     accepted: Option<(u64, Vec<StreamReceipt>)>,
-    #[cfg(ng_measurement)]
-    observed_monitor: Option<Monitor>,
     admission: StreamAdmission,
     authority: Arc<dyn AuthenticationAuthority>,
     policy: Receiver<i64>,
@@ -123,25 +119,6 @@ async fn admit_when_ready<S: Sink<Message> + Unpin>(
 }
 
 impl Connection {
-    #[cfg(ng_measurement)]
-    pub(super) fn record_subscription(&mut self, label: &str) {
-        self.observed_monitor = Monitor::subscribed(label, || {
-            self.admission.session.principal.credential_generation
-        });
-    }
-
-    #[cfg(ng_measurement)]
-    pub(super) fn record_acceptance(
-        &self,
-        subscription: uuid::Uuid,
-        receipt: StreamReceipt,
-        cursor: Option<ng_gateway_domain::ports::observation::ObservationCursor>,
-    ) {
-        if let Some(monitor) = self.observed_monitor {
-            monitor.acknowledged(self.sequence, subscription, receipt, cursor);
-        }
-    }
-
     pub(super) fn current_policy_generation(&self) -> Result<PolicyGeneration, WebError> {
         PolicyGeneration::try_from(*self.policy.borrow()).map_err(|_| WebError::Unauthorized)
     }
@@ -260,19 +237,11 @@ impl Connection {
             ));
         }
         let sequence = batch.sequence;
-        #[cfg(ng_measurement)]
-        let measured = self
-            .observed_monitor
-            .map(|monitor| (monitor, batch.receipts.len()));
         let EncodedBatch {
             bytes,
             receipts,
             lease,
         } = batch.finish()?;
-        #[cfg(ng_measurement)]
-        if let Some((monitor, count)) = measured {
-            monitor.encoded(sequence, count, bytes.len(), bytes.capacity());
-        }
         let deadline = self.output_deadline();
         let state = &self.state;
         let admission = &self.admission;
@@ -545,20 +514,12 @@ impl Connection {
         let Some(deadline) = Instant::now().checked_add(self.state.streams.close_timeout) else {
             return;
         };
-        let _retired = if time::timeout_at(deadline.into(), self.session.close(Some(reason)))
+        if time::timeout_at(deadline.into(), self.session.close(Some(reason)))
             .await
             .is_ok_and(|result| result.is_ok())
         {
             // The transport owner drops its sender after native output retires.
-            time::timeout_at(deadline.into(), self.transport_retired)
-                .await
-                .is_ok()
-        } else {
-            false
-        };
-        #[cfg(ng_measurement)]
-        if let Some(monitor) = self.observed_monitor {
-            monitor.closed(failed, _retired, self.sequence);
+            let _ = time::timeout_at(deadline.into(), self.transport_retired).await;
         }
     }
 }
@@ -619,8 +580,6 @@ where
         retired_through: 0,
         inflight: None,
         accepted: None,
-        #[cfg(ng_measurement)]
-        observed_monitor: None,
         rate_window: Instant::now(),
         messages_received: 0,
     };

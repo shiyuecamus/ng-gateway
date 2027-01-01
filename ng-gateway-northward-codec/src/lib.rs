@@ -4,7 +4,5 @@
 pub mod codec;
 pub mod downlink;
 pub mod mapping;
-#[cfg(ng_measurement)]
-pub mod observation;
 pub mod payload;
 pub mod template;

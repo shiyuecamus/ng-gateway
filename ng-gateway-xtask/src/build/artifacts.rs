@@ -95,48 +95,19 @@ pub(crate) fn open_regular(
     Ok(file)
 }
 
-/// Development-only inputs, diagnostics and retired runner names that cannot
-/// occur in a published Host, driver or plugin. Package and cohort verification
-/// share the same streaming check, including partial reads.
+/// Keep fault injection, test-only locks and external XML validators out of
+/// published host, driver and plugin images, even across partial reads.
 const PRIVATE_IMAGE_MARKERS: &[&str] = &[
-    "NG_MEASURE_",
-    "NG_GATEWAY_MAPPING_DELIVERY_TRACE",
-    "NG_GATEWAY_OBSERVATION_STATUS",
-    "NG_GATEWAY_IMAGE_OBSERVATION_VALID",
     "NG_GATEWAY_ISOLATED_ABORT_TRIGGER",
     "NG_GATEWAY_TEST_LOCK_TARGET",
     "NG_GATEWAY_TEST_LOCK_BUSY",
-    "NG_MONITOR_RETIRED",
-    "NGRCB002",
-    "NGCOM001",
-    "NGOUT003",
-    "UA_CHUNK ",
-    "UA_SCAN ",
-    "audit_probe ",
-    "globalThis.gapState",
-    "globalThis.longMonitor",
-    "globalThis.finishGap",
-    "ng_measurement",
     "ng_abort_test",
-    "Auth.policy.load",
-    "Auth.session.gate-lock",
-    "Auth.session.validate",
-    "Auth.session.entries-and-release",
-    "Core.permission",
-    "Core.reserve",
-    "Core.reply-channel",
-    "Core.registry-lock",
-    "Core.registry-spawn-and-release",
-    "ALLOCATION_LABELS",
     "NG_COLD64_NULL_ORDINAL",
-    "allocation_observation.rs",
     "ng-lifecycle-fault-compiler",
-    "ng-mms-receipt-compiler",
     "controlled Release panic after readiness",
     "abort_after_ready",
     "monitor_pause.rs",
     "CommitPause",
-    "MetadataCounts",
     "NG__GENERAL__ENGINEERING__VALIDATOR_PATH",
     "libxml2.",
     "xmllint",
@@ -181,7 +152,7 @@ fn checksum(
                     .iter()
                     .any(|marker| window[start..].starts_with(marker))
             {
-                bail!("The selected image contains internal measurement or fault injection code");
+                bail!("The selected image contains a private build marker");
             }
         }
         hasher.update(&buffer[tail..end]);
@@ -643,16 +614,16 @@ mod tests {
     }
 
     #[test]
-    fn refuse_instrumented_images_across_read_boundaries() -> anyhow::Result<()> {
+    fn refuse_test_lock_markers_across_read_boundaries() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
         let directory = Dir::open_ambient_dir(root.path(), ambient_authority())?;
         let name = OsStr::new("ng-gateway-bin");
         let mut bytes = vec![0; 1024 * 1024 - 3];
-        bytes.extend_from_slice(b"NG_GATEWAY_OBSERVATION_STATUS");
+        bytes.extend_from_slice(b"NG_GATEWAY_TEST_LOCK_TARGET");
         fs::write(root.path().join(name), &bytes)?;
         assert!(ArtifactReceipt::capture(&directory, name).is_err());
         bytes.truncate(1024 * 1024 - 3);
-        bytes.extend_from_slice(b"NG_GATEWAY_REGULAR_OBSERVATION");
+        bytes.extend_from_slice(b"NG_GATEWAY_TEST_LOCK");
         fs::write(root.path().join(name), &bytes)?;
         let (receipt, _) = ArtifactReceipt::capture(&directory, name)?;
         assert_eq!(receipt.sha256, hex::encode(Sha256::digest(&bytes)));
@@ -1091,48 +1062,19 @@ mod tests {
 
     /// A marker can straddle any short read, including the first or last byte.
     #[test]
-    fn measurement_markers_remain_forbidden_across_physical_read_boundaries() -> anyhow::Result<()>
-    {
+    fn private_markers_remain_forbidden_across_short_reads() -> anyhow::Result<()> {
         let identity = "7".repeat(64);
         for marker in [
-            "NG_MEASURE_IEC104_GAP_GATE",
-            "NG_GATEWAY_OBSERVATION_STATUS",
-            "NG_GATEWAY_MAPPING_DELIVERY_TRACE",
             "NG_GATEWAY_ISOLATED_ABORT_TRIGGER",
-            "NG_MONITOR_RETIRED",
-            "NGRCB002",
-            "UA_CHUNK app=",
-            "UA_SCAN app=",
-            "audit_probe monitor",
-            "globalThis.gapState",
-            "globalThis.longMonitor",
-            "globalThis.finishGap",
-            "NG_GATEWAY_IMAGE_OBSERVATION_VALID",
             "NG_GATEWAY_TEST_LOCK_TARGET",
             "NG_GATEWAY_TEST_LOCK_BUSY",
-            "controlled Release panic after readiness",
-            "ng_measurement",
             "ng_abort_test",
-            "Auth.policy.load",
-            "Auth.session.gate-lock",
-            "Auth.session.validate",
-            "Auth.session.entries-and-release",
-            "Core.permission",
-            "Core.reserve",
-            "Core.reply-channel",
-            "Core.registry-lock",
-            "Core.registry-spawn-and-release",
-            "ALLOCATION_LABELS",
             "NG_COLD64_NULL_ORDINAL",
-            "allocation_observation.rs",
-            "NGOUT003",
-            "NGCOM001",
             "ng-lifecycle-fault-compiler",
-            "ng-mms-receipt-compiler",
+            "controlled Release panic after readiness",
             "abort_after_ready",
-            "CommitPause",
-            "MetadataCounts",
             "monitor_pause.rs",
+            "CommitPause",
             "NG__GENERAL__ENGINEERING__VALIDATOR_PATH",
             "libxml2.dylib",
             "xmllint",
@@ -1143,7 +1085,7 @@ mod tests {
                 let Err(error) = checksum(&mut parts, None, Some(&identity)) else {
                     anyhow::bail!("accepted private image marker {marker} split at {at}");
                 };
-                assert!(error.to_string().contains("internal measurement"));
+                assert!(error.to_string().contains("private build marker"));
             }
         }
         let normal = format!("NG_GATEWAY_BUILD_CONTEXT {identity} UA server");

@@ -22,7 +22,7 @@ workspace = true
 [dependencies.ng-gateway-domain]
 workspace = true
 [dependencies.ng-gateway-sdk]
-version = "=0.7.0"
+version = "0.7.0"
 [dependencies.ng-gateway-utils]
 workspace = true
 
@@ -42,7 +42,7 @@ workspace = true
 
 # Actix
 [dependencies.http]
-version = "=0.2.12"
+version = "0.2.12"
 
 # JWT
 [dependencies.tokio]

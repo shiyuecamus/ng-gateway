@@ -775,7 +775,7 @@ async fn core_delivery(case: DeliveryCase) -> TestResult {
         .collect()};
         let batch = CanonicalSampleBatch::from_test_parts(
             if counter {1}else{11},
-            if counter {"RTU_0_0"}else{"abi-meter"},
+            if counter {"abi-counter"}else{"abi-meter"},
             tick,
             SnapshotScope::Telemetry,
             HashMap::new(),
@@ -1005,7 +1005,7 @@ async fn core_delivery(case: DeliveryCase) -> TestResult {
         assert_eq!(confirmed.configuration_revision.0, 1);
         if case == DeliveryCase::ShutdownBeforeAdmission {
             let second = CanonicalSampleBatch::from_test_parts(
-                1, "RTU_0_0", tick, SnapshotScope::Telemetry, HashMap::new(),
+                1, "abi-counter", tick, SnapshotScope::Telemetry, HashMap::new(),
                 vec![(PointSample::observed(51, Arc::from("counter"), NGValue::Int16(31674), tick), 2, 0)],
             )?;
             let (installed, actual) = capture_observations(&manager, activation.id, &second)?;

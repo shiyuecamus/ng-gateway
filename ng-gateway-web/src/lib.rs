@@ -10,12 +10,8 @@ mod commissioning_cursor;
 mod extractors;
 mod history_cursor;
 mod middleware;
-#[cfg(ng_measurement)]
-pub mod observation;
 mod rbac;
 mod response;
-#[cfg(ng_measurement)]
-pub mod snapshot_observation;
 mod static_ui;
 mod streams;
 mod tls;

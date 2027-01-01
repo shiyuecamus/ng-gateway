@@ -24,8 +24,6 @@ use super::{
     },
     SouthwardRuntime,
 };
-#[cfg(ng_measurement)]
-use crate::dirty_observation::DirtyBatch;
 use arc_swap::ArcSwapOption;
 use chrono::Utc;
 use ng_gateway_common::metrics::{southward::SouthwardChannelMetricHandles, NGMetricsHub};
@@ -907,14 +905,7 @@ impl ChannelSampleIngress {
                     }
                 };
             let result = self
-                .commit_batches(
-                    &runtime,
-                    &store,
-                    prepared,
-                    PublicationAuthority::Push(None),
-                    #[cfg(ng_measurement)]
-                    None,
-                )
+                .commit_batches(&runtime, &store, prepared, PublicationAuthority::Push(None))
                 .map(|accepted| accepted.receipt);
             if matches!(
                 &result,
@@ -967,8 +958,6 @@ impl ChannelSampleIngress {
             store,
             prepared,
             PublicationAuthority::Push(deadline),
-            #[cfg(ng_measurement)]
-            None,
         )
         .map_err(PreparationFailure::from)
     }
@@ -979,16 +968,11 @@ impl ChannelSampleIngress {
         store: &ChannelStateStore,
         batches: PreparedBatches<'_>,
         authority: PublicationAuthority<'_>,
-        #[cfg(ng_measurement)] observation: Option<&mut DirtyBatch>,
     ) -> Result<TimedIngressReceipt, IngressError> {
         let mut admitted_at = Instant::now();
-        #[cfg(ng_measurement)]
-        let record_changes = observation.is_some();
         let updates = batches.updates;
-        let commit_receipt = store.commit_updates(
-            &runtime.retained_state_quota,
-            updates,
-            || {
+        let commit_receipt =
+            store.commit_updates(&runtime.retained_state_quota, updates, || {
                 if let PublicationAuthority::Poll(context, binding) = &authority {
                     binding.validate_installation(
                         runtime,
@@ -998,16 +982,7 @@ impl ChannelSampleIngress {
                 }
                 admitted_at = Instant::now();
                 authority.admit(admitted_at)
-            },
-            #[cfg(ng_measurement)]
-            record_changes,
-        )?;
-        #[cfg(ng_measurement)]
-        if let Some(observer) = observation {
-            for change in commit_receipt.changes {
-                observer.changed(change.point_id, change.uint16_value);
-            }
-        }
+            })?;
         Ok(TimedIngressReceipt {
             receipt: IngressReceipt {
                 accepted_samples: commit_receipt.accepted_samples,

@@ -231,9 +231,6 @@ pub(crate) struct CanonicalSampleBatch {
     pub(crate) batch_encoded_bytes: usize,
     /// Exact logical charge if the destination retains each point independently.
     pub(super) retained_bytes: usize,
-    /// Count of distinct logical envelopes (1 for telemetry-only or attributes-only, 2 for both).
-    #[cfg(ng_measurement)]
-    pub(crate) envelope_count: usize,
 }
 
 impl CanonicalSampleBatch {
@@ -384,8 +381,6 @@ impl CanonicalSampleBatch {
             entries: entries.into_boxed_slice(),
             batch_encoded_bytes,
             retained_bytes,
-            #[cfg(ng_measurement)]
-            envelope_count,
         }))
     }
 
@@ -464,8 +459,6 @@ impl CanonicalSampleBatch {
         let batch_encoded_bytes = overhead
             .saturating_add(total_sample_bytes)
             .saturating_add(comma_overhead);
-        #[cfg(ng_measurement)]
-        let envelope_count = usize::from(!entries.is_empty());
         Ok(Arc::new(Self {
             device_id,
             current_source,
@@ -474,8 +467,6 @@ impl CanonicalSampleBatch {
                 .saturating_add(total_sample_bytes),
             entries: entries.into_boxed_slice(),
             batch_encoded_bytes,
-            #[cfg(ng_measurement)]
-            envelope_count,
         }))
     }
 }

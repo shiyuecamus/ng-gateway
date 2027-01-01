@@ -93,7 +93,7 @@ inputs = ["Cargo.lock", "Cargo.toml", "rust-toolchain.toml", "Cross.toml", ".car
 env = ["CC", "CXX", "AR", "CFLAGS", "CXXFLAGS", "LDFLAGS", "PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR", "PKG_CONFIG_SYSROOT_DIR"]
 
 [workspace.lints.rust]
-unexpected_cfgs = { level = "deny", check-cfg = ["cfg(ng_measurement)"] }
+unexpected_cfgs = "deny"
 
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "deny"
@@ -176,16 +176,16 @@ pkcs5 = { path = "./third-party/pkcs5" }
 path = "./ng-gateway-storage"
 [workspace.dependencies.ng-gateway-error]
 path = "./ng-gateway-error"
-version = "=0.7.0"
+version = "0.7.0"
 [workspace.dependencies.ng-gateway-utils]
 path = "./ng-gateway-utils"
 [workspace.dependencies.ng-gateway-models]
 path = "./ng-gateway-models"
-version = "=0.7.0"
+version = "0.7.0"
 
 [workspace.dependencies.ng-gateway-plugin-wire]
 path = "./ng-gateway-plugin-wire"
-version = "=0.7.0"
+version = "0.7.0"
 
 [workspace.dependencies.ng-gateway-plugin-runtime]
 path = "./ng-gateway-plugin-runtime"
@@ -212,7 +212,7 @@ path = "./ng-gateway-xsd"
 
 # The xsd11 build supplies XML Schema regular expressions. Runtime semantics stay at 1.0.
 [workspace.dependencies.xsd-schema]
-version = "=0.4.1"
+version = "0.4.1"
 default-features = false
 features = ["xsd11"]
 
@@ -233,7 +233,7 @@ default-features = false
 
 [workspace.dependencies.ng-gateway-sdk]
 path = "./ng-gateway-sdk"
-version = "=0.7.0"
+version = "0.7.0"
 
 # SCL tokenization uses an audited, already resolved XML reader without async/serde.
 [workspace.dependencies.quick-xml]
@@ -265,9 +265,9 @@ version = "0.4.6"
 [workspace.dependencies.tokio-stream]
 version = "0.1.19"
 [workspace.dependencies.futures]
-version = "=0.3.34"
+version = "0.3.34"
 [workspace.dependencies.futures-util]
-version = "=0.3.34"
+version = "0.3.34"
 [workspace.dependencies.dashmap]
 version = "6.2.1"
 
@@ -287,7 +287,7 @@ version = "0.25.17"
 # Serialization Support
 [workspace.dependencies.bytes]
 features = ["serde"]
-version = "=1.12.1"
+version = "1.12.1"
 [workspace.dependencies.bytestring]
 features = ["serde"]
 version = "1.5.1"
@@ -316,11 +316,11 @@ version = "0.2.191"
 
 # Verification tools select only the Unix interfaces they actually use.
 [workspace.dependencies.rustix]
-version = "=1.1.6"
+version = "1.1.6"
 default-features = false
 features = ["std"]
 [workspace.dependencies.signal-hook]
-version = "=0.3.18"
+version = "0.3.18"
 default-features = false
 
 # Console / Terminal
@@ -344,17 +344,17 @@ version = "1.0.104"
 # Actix
 [workspace.dependencies.actix-web]
 features = ["rustls-0_23"]
-version = "=4.18.2"
+version = "4.18.2"
 [workspace.dependencies.actix-files]
-version = "=0.7.1"
+version = "0.7.1"
 [workspace.dependencies.actix-service]
 version = "2.0.3"
 [workspace.dependencies.actix-rt]
 version = "2.15.0"
 [workspace.dependencies.actix-cors]
-version = "=0.7.2"
+version = "0.7.2"
 [workspace.dependencies.actix-multipart]
-version = "=0.8.5"
+version = "0.8.5"
 [workspace.dependencies.actix-multipart-derive]
 version = "0.8.1"
 
@@ -375,7 +375,7 @@ default-features = false
 features = ["aws_lc_rs"]
 
 [workspace.dependencies.actix-ws]
-version = "=0.4.0"
+version = "0.4.0"
 
 # WebSockets over Tokio
 [workspace.dependencies.tokio-tungstenite]
@@ -475,7 +475,7 @@ version = "0.10.3"
 version = "0.12.5"
 
 [workspace.dependencies.maitake-sync]
-version = "=0.3.0"
+version = "0.3.0"
 default-features = false
 
 # Encoding and Decoding
@@ -487,7 +487,7 @@ version = "0.11.1"
 # Protocols
 [workspace.dependencies.rumqttc-v4-next]
 features = ["use-rustls"]
-version = "=0.34.0"
+version = "0.34.0"
 [workspace.dependencies.tokio-modbus]
 default-features = false
 features = ["tcp", "rtu"]
@@ -495,19 +495,19 @@ version = "0.17.0"
 [workspace.dependencies.tokio-serial]
 version = "5.5.0"
 [workspace.dependencies.async-opcua-client]
-version = "=0.19.0"
+version = "0.19.0"
 [workspace.dependencies.async-opcua-core]
-version = "=0.19.0"
+version = "0.19.0"
 [workspace.dependencies.async-opcua-crypto]
-version = "=0.19.0"
+version = "0.19.0"
 [workspace.dependencies.async-opcua-server]
-version = "=0.19.0"
+version = "0.19.0"
 [workspace.dependencies.async-opcua-types]
-version = "=0.19.0"
+version = "0.19.0"
 
 # Atomic Arc swapping for lock-free hot-path reads of session handles
 [workspace.dependencies.arc-swap]
-version = "=1.9.3"
+version = "1.9.3"
 features = ["rwlock-strategy"]
 
 # File System
@@ -585,11 +585,7 @@ debug = false
 opt-level = 3
 
 # ─── Release ─────────────────────────────────────────────────────────────
-# Fault injection and measurement inherit the production optimization profile.
 [profile.fault-injection]
-inherits = "release"
-
-[profile.measurement]
 inherits = "release"
 
 [profile.release]
@@ -626,16 +622,16 @@ codegen-units = 16
 [workspace.dependencies.ng-gateway-ui-artifact]
 path = "./ng-gateway-ui-artifact"
 [workspace.dependencies.cap-std]
-version = "=4.0.3"
+version = "4.0.3"
 default-features = false
 
 [workspace.dependencies.rust-embed]
-version = "=8.13.0"
+version = "8.13.0"
 default-features = false
 features = ["debug-embed", "deterministic-timestamps", "interpolate-folder-path"]
 
 [workspace.dependencies.cap-fs-ext]
-version = "=4.0.3"
+version = "4.0.3"
 default-features = false
 features = ["std"]
 
@@ -643,38 +639,38 @@ features = ["std"]
 path = "./ng-gateway-ui-manifest"
 
 [workspace.dependencies.hashbrown]
-version = "=0.17.1"
+version = "0.17.1"
 default-features = false
 
 [workspace.dependencies.memchr]
-version = "=2.8.0"
+version = "2.8.0"
 default-features = false
 features = ["std"]
 
 [workspace.dependencies.mime_guess]
-version = "=2.0.5"
+version = "2.0.5"
 default-features = false
 
 [workspace.dependencies.ng-gateway-compression]
 path = "./ng-gateway-compression"
 
 [workspace.dependencies.brotli]
-version = "=9.0.0"
+version = "9.0.0"
 default-features = false
 features = ["std"]
 
 [workspace.dependencies.miniz_oxide]
-version = "=0.8.9"
+version = "0.8.9"
 default-features = false
 features = ["with-alloc"]
 
 [workspace.dependencies.crc32fast]
-version = "=1.5.0"
+version = "1.5.0"
 default-features = false
 features = ["std"]
 
 [workspace.dependencies.zstd-sys]
-version = "=2.1.2"
+version = "2.1.2"
 default-features = false
 features = ["experimental", "vendored"]
 
@@ -687,7 +683,7 @@ default-features = false
 
 # Reviewed IEC104 octet declarations and raw-preserving closed enum conversions.
 [workspace.dependencies.bitfield-struct]
-version = "=0.13.0"
+version = "0.13.0"
 [workspace.dependencies.num_enum]
-version = "=0.7.6"
+version = "0.7.6"
 default-features = false

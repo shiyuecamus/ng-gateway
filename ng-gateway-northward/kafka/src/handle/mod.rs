@@ -5,13 +5,6 @@
 //! to the session publisher task via a bounded queue, and all routing templates and
 //! JMESPath mappings are pre-compiled once at activation time in [`CompiledUplinkPlan`].
 
-#[cfg(ng_measurement)]
-use mapping_observer::Sample;
-#[cfg(ng_measurement)]
-use ng_gateway_sdk::delivery_view::DeliveryView;
-#[cfg(ng_measurement)]
-mod mapping_observer;
-
 use async_trait::async_trait;
 use ng_gateway_northward_codec::{
     mapping::control::MappingControl,
@@ -223,30 +216,10 @@ impl NorthwardHandle for KafkaHandle {
                 .saturating_sub(routing_bytes)
                 .saturating_sub(property_bytes),
         );
-        #[cfg(ng_measurement)]
-        let observation = Sample::begin(|| {
-            let first = match view {
-                DeliveryView::Telemetry(data) => data.values.get(0),
-                DeliveryView::Attributes(data) => data.first_sample(),
-                _ => None,
-            };
-            route.payload.is_mapped().then(|| {
-                (
-                    self.app_id,
-                    topic.as_str(),
-                    ctx.ts.timestamp_millis(),
-                    first.map_or(0, |p| p.point_id),
-                )
-            })
-        });
-        let encoded = route
+        route
             .payload
-            .encode(&ctx, view, self.runtime.as_ref(), &mut payload);
-        #[cfg(ng_measurement)]
-        if let Some(observation) = observation {
-            observation.finish(encoded.is_ok());
-        }
-        encoded.map_err(NorthwardError::from)?;
+            .encode(&ctx, view, self.runtime.as_ref(), &mut payload)
+            .map_err(NorthwardError::from)?;
         let payload: Vec<u8> = payload.into_exact_vec();
 
         let ts_ms = ctx.ts.timestamp_millis();

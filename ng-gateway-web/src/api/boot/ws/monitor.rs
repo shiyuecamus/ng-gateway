@@ -5,8 +5,6 @@ use super::{
     shared_cache::SubscriberGuard,
     transfer::{Advance, Audience, Transfer, TransferError, MAX_AGE},
 };
-#[cfg(ng_measurement)]
-use crate::snapshot_observation::{self, RetainedReader};
 use crate::{
     response::error::WebError,
     streams::{
@@ -31,8 +29,6 @@ use ng_gateway_domain::{
 use ng_gateway_models::generation::PolicyGeneration;
 use ng_gateway_runtime::admission::ByteLease;
 use sha2::{Digest, Sha256};
-#[cfg(any(ng_measurement, test))]
-use std::sync::Arc;
 use std::{mem::size_of, slice, time::Instant};
 use uuid::Uuid;
 use web::{Data, Payload};
@@ -124,18 +120,8 @@ struct Subscription {
     probe: usize,
     long_turn: bool,
     pending: Vec<(usize, Advance)>,
-    #[cfg(ng_measurement)]
-    retained: Option<RetainedReader>,
     _guard: SubscriberGuard,
     _storage: ByteLease,
-}
-
-#[cfg(ng_measurement)]
-impl Drop for Subscription {
-    fn drop(&mut self) {
-        self.devices.clear();
-        snapshot_observation::release(&mut self.retained, &self.request_id);
-    }
 }
 
 /// Upgrade an authenticated WebSocket request to the monitor stream.
@@ -303,8 +289,6 @@ impl Subscription {
             probe: 0,
             long_turn: false,
             pending: Vec::with_capacity(MAX_FROZEN),
-            #[cfg(ng_measurement)]
-            retained: None,
             _guard: connection.state.monitor_body_cache.register_subscriber(),
             _storage: storage,
         };
@@ -312,8 +296,6 @@ impl Subscription {
         streams
             .traffic
             .observe(TrafficPeak::Subscriptions, subscription.devices.len());
-        #[cfg(ng_measurement)]
-        connection.record_subscription(&subscription.request_id);
         connection
             .send(&MonitorResponse::Subscribed {
                 request_id: &subscription.request_id,
@@ -344,8 +326,6 @@ impl Subscription {
         let mut more = false;
         for (index, advance) in self.pending.drain(..) {
             let device = &mut self.devices[index];
-            #[cfg(ng_measurement)]
-            let receipt = advance.receipt;
             if device.expired(Instant::now()) {
                 device
                     .stop(
@@ -394,8 +374,6 @@ impl Subscription {
             } else {
                 more = true;
             }
-            #[cfg(ng_measurement)]
-            connection.record_acceptance(self.id, receipt, device.applied);
         }
         if more {
             connection.schedule_continuation();
@@ -476,17 +454,11 @@ impl Subscription {
                 if !single_part && count > MAX_FROZEN && frozen == MAX_FROZEN - 1 {
                     continue;
                 }
-                let acquire = || {
-                    connection
-                        .state
-                        .runtime_observation
-                        .observe_device(&device.projection, device.applied)
-                };
-                #[cfg(ng_measurement)]
-                let (observed, cost) = snapshot_observation::measure(acquire);
-                #[cfg(not(ng_measurement))]
-                let observed = acquire();
-                let Some(observation) = observed else {
+                let Some(observation) = connection
+                    .state
+                    .runtime_observation
+                    .observe_device(&device.projection, device.applied)
+                else {
                     if !connection
                         .state
                         .runtime_observation
@@ -518,14 +490,6 @@ impl Subscription {
                 {
                     return Err(stale());
                 }
-                #[cfg(ng_measurement)]
-                snapshot_observation::observe(
-                    &mut self.retained,
-                    &self.request_id,
-                    state.device_id(),
-                    Arc::clone(&state),
-                    cost,
-                );
                 device.unapplied_since.get_or_insert_with(Instant::now);
                 device.transfer = Some(Transfer::new(state, base)?);
                 frozen += 1;
@@ -677,7 +641,11 @@ mod tests {
     use ng_gateway_models::{key::SnapshotScope, sample::PointSample, value::NGValue};
     use ng_gateway_runtime::admission::ByteBudget;
     use serde_json::Value;
-    use std::{error::Error, sync::RwLock, time::Duration};
+    use std::{
+        error::Error,
+        sync::{Arc, RwLock},
+        time::Duration,
+    };
 
     struct FixtureDeviceState {
         device_id: i32,
@@ -712,10 +680,6 @@ mod tests {
 
         fn last_update(&self) -> Option<DateTime<Utc>> {
             self.last_update
-        }
-
-        fn version_header_bytes(&self) -> Option<usize> {
-            None
         }
 
         fn scope_count(&self, scope: SnapshotScope) -> usize {
@@ -821,6 +785,129 @@ mod tests {
 
     fn batch(budget: &ByteBudget, seq: u64) -> Result<Batch, WebError> {
         Batch::new(seq, MIB, Arc::new(StreamTraffic::default()), budget)
+    }
+
+    fn shared_state(
+        points: i32,
+        version: u64,
+    ) -> Result<Arc<dyn ObservedDeviceState>, Box<dyn Error>> {
+        let mut state = fixed_fixture(points)?;
+        state.version = version;
+        for (index, (key, sample)) in state.telemetry.iter_mut().enumerate() {
+            let value = match index {
+                0 => NGValue::Int64(9_007_199_254_740_995 + i64::try_from(version)?),
+                1 => NGValue::UInt64(u64::MAX),
+                _ => NGValue::Float64(10.0 + index as f64 + version as f64 * 0.1),
+            };
+            *sample = PointSample::observed(
+                sample.point_id,
+                Arc::clone(key),
+                value,
+                sample.received_time.ok_or("missing sample time")?,
+            );
+        }
+        Ok(Arc::new(state))
+    }
+
+    #[tokio::test]
+    async fn subscribers_share_one_body_per_version_and_keep_private_headers(
+    ) -> Result<(), Box<dyn Error>> {
+        let ticks = 120_u64;
+        for subscribers in [0_u64, 1, 32, 128] {
+            for (points, delta) in [(2, true), (128, false)] {
+                let budget = ByteBudget::try_new(32 * MIB)?;
+                let cache = Arc::new(SharedWsBodyCache::new(&budget, 8 * MIB)?);
+                let baseline = budget.used_bytes();
+                let guards: Vec<_> = (0..subscribers)
+                    .map(|_| cache.register_subscriber())
+                    .collect();
+                let ids: Vec<_> = (0..subscribers)
+                    .map(|index| format!("sub-{index:03}"))
+                    .collect();
+                for tick in 1..=ticks {
+                    let version = 10 + tick * 2;
+                    let state = shared_state(points, version)?;
+                    for id in &ids {
+                        let mut transfer =
+                            Transfer::new(Arc::clone(&state), delta.then_some(version - 2))?;
+                        let mut batch = batch(&budget, tick)?;
+                        let mut target = audience(id);
+                        let subscription = Uuid::new_v4();
+                        target.subscription_id = subscription;
+                        let advance = transfer
+                            .append(&mut batch, &cache, target, 4096)
+                            .await?
+                            .ok_or("missing fragment")?;
+                        let frame = batch.finish()?;
+                        assert!(std::str::from_utf8(&frame.bytes)?.contains(id));
+                        if tick == 1 || tick == ticks {
+                            let wire: Value = serde_json::from_slice(&frame.bytes)?;
+                            let header = &wire["messages"][0]["header"];
+                            assert_eq!(header["request_id"], id.as_str());
+                            assert_eq!(header["subscription_id"], subscription.to_string());
+                        }
+                        assert_eq!(
+                            transfer
+                                .acknowledge(advance)
+                                .ok_or("incomplete transfer")?
+                                .version,
+                            version
+                        );
+                    }
+                }
+                let stats = cache.stats();
+                assert_eq!(stats.misses, if subscribers == 0 { 0 } else { ticks });
+                assert_eq!(stats.hits, ticks * subscribers.saturating_sub(1));
+                drop(guards);
+                assert_eq!(cache.stats().entries, 0);
+                assert_eq!(budget.used_bytes(), baseline);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn policy_rotation_keeps_permission_projections_isolated() -> Result<(), Box<dyn Error>> {
+        let budget = ByteBudget::try_new(32 * MIB)?;
+        let cache = Arc::new(SharedWsBodyCache::new(&budget, 8 * MIB)?);
+        let baseline = budget.used_bytes();
+        let guards: Vec<_> = (0..128).map(|_| cache.register_subscriber()).collect();
+        let state = shared_state(32, 100)?;
+        for generation in 1..=40_i64 {
+            for subscriber in 0..128 {
+                let mut transfer = Transfer::new(Arc::clone(&state), Some(98))?;
+                let mut batch = batch(&budget, 1)?;
+                let mut target = audience("churn");
+                target.subscription_id = Uuid::new_v4();
+                target.permission.policy_generation = generation.try_into()?;
+                target.permission.cache_projection_key = if subscriber < 64 {
+                    [0x11; 32]
+                } else {
+                    [0x22; 32]
+                };
+                let advance = transfer
+                    .append(&mut batch, &cache, target, 4096)
+                    .await?
+                    .ok_or("missing fragment")?;
+                let _frame = batch.finish()?;
+                assert_eq!(
+                    transfer
+                        .acknowledge(advance)
+                        .ok_or("incomplete transfer")?
+                        .version,
+                    100
+                );
+            }
+            assert_eq!(cache.stats().misses, u64::try_from(generation)? * 2);
+            cache.invalidate_for_policy_generation((generation + 1).try_into()?);
+            let stats = cache.stats();
+            assert_eq!(stats.entries, 0);
+            assert_eq!(stats.misses, u64::try_from(generation)? * 2);
+            assert_eq!(stats.hits, u64::try_from(generation)? * 126);
+        }
+        drop(guards);
+        assert_eq!(budget.used_bytes(), baseline);
+        Ok(())
     }
 
     #[tokio::test]

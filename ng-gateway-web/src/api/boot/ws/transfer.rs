@@ -62,8 +62,6 @@ struct Progress {
 /// This candidate position is held by the exact in-flight batch. A failed
 /// authorization check or discarded batch cannot mutate the source cursor.
 pub(super) struct Advance {
-    #[cfg(ng_measurement)]
-    pub(super) receipt: StreamReceipt,
     progress: Progress,
     boundary: FragmentBoundary,
 }
@@ -261,12 +259,7 @@ impl Transfer {
             state,
         };
         batch.finish_fragment(body.as_str(), boundary, receipt)?;
-        Ok(Some(Advance {
-            progress,
-            boundary,
-            #[cfg(ng_measurement)]
-            receipt,
-        }))
+        Ok(Some(Advance { progress, boundary }))
     }
 
     fn encode(&self, writer: &mut CacheWriter<'_>, row_limit: usize) -> StdResult<()> {

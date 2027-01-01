@@ -23,11 +23,6 @@ use std::{
     ptr,
 };
 
-#[cfg(ng_measurement)]
-use crate::collection_observation::{self, Event as CollectionEvent};
-#[cfg(ng_measurement)]
-use std::time::Instant;
-
 pub(crate) type VisitCollection = unsafe extern "C" fn(NgNativeObject, NgCollectionReceiver) -> u32;
 
 #[derive(Clone, Copy)]
@@ -46,9 +41,6 @@ pub(crate) struct CollectionCallbacks {
 /// into the caller's private staging. No pointer into the source survives.
 pub struct ReceivedCollection {
     coverage: Buffer<PointCollectionResult>,
-    envelopes: usize,
-    #[cfg(ng_measurement)]
-    point_key_copy_bytes: u64,
 }
 
 struct Receiver<'a> {
@@ -57,8 +49,6 @@ struct Receiver<'a> {
     pending: &'a ByteBudget,
     stage: &'a mut StagePoint<'a>,
     disposition: Disposition<ReceivedCollection>,
-    #[cfg(ng_measurement)]
-    callbacks: Option<usize>,
 }
 
 /// Exactly one synchronous offer is allowed. A producer returning success
@@ -99,17 +89,6 @@ impl ReceivedCollection {
         &self.coverage
     }
 
-    /// Number of nonempty source envelopes accepted by the host.
-    pub fn envelopes(&self) -> usize {
-        self.envelopes
-    }
-
-    /// Retained point-key bytes copied by the actual C sample decoder.
-    #[cfg(ng_measurement)]
-    pub fn point_key_copy_bytes(&self) -> u64 {
-        self.point_key_copy_bytes
-    }
-
     /// # Safety
     /// The verified originating image and exact outcome stay live through the call.
     pub(crate) unsafe fn read(
@@ -129,11 +108,7 @@ impl ReceivedCollection {
             pending: pending.host(),
             stage,
             disposition: Disposition(None),
-            #[cfg(ng_measurement)]
-            callbacks: collection_observation::enabled().then_some(0),
         };
-        #[cfg(ng_measurement)]
-        let started = collection_observation::start();
         // SAFETY: The verified visitor borrows the exact object and exclusive synchronous receiver.
         let status = unsafe {
             visit(
@@ -144,27 +119,7 @@ impl ReceivedCollection {
                 },
             )
         };
-        let result = receiver.disposition.finish(status)?;
-        #[cfg(ng_measurement)]
-        if let Some((started, callbacks)) = started.zip(receiver.callbacks) {
-            let finished = Instant::now();
-            CollectionEvent::Receive {
-                ns: finished.duration_since(started).as_nanos(),
-                callbacks,
-                envelopes: result.envelopes,
-                points: result
-                    .coverage
-                    .iter()
-                    .filter(|p| p.status != PointCollectionStatus::Missing)
-                    .count(),
-                // Only coverage survives in the decoder. The caller owns
-                // commit staging and its independent pending-domain lease.
-                lease_bytes: result.coverage.admitted_bytes(),
-                key_copy_bytes: result.point_key_copy_bytes,
-            }
-            .record(context.identity(), finished);
-        }
-        Ok(result)
+        receiver.disposition.finish(status)
     }
 
     /// # Safety
@@ -234,25 +189,14 @@ impl ReceivedCollection {
                 .map_err(|_| NG_STATUS_SAMPLE_CAPACITY)?;
         }
         drop(offered);
-        let envelopes =
-            usize::try_from(raw.samples.envelope_count).map_err(|_| NG_STATUS_INVALID_BUFFER)?;
-        #[cfg(ng_measurement)]
-        let mut point_key_copy_bytes = 0;
         let target = BatchTarget::Collection {
             plan: context.plan(),
             coverage: &coverage,
             stage,
-            #[cfg(ng_measurement)]
-            point_key_copy_bytes: &mut point_key_copy_bytes,
         };
         // SAFETY: Both sample callbacks remain borrowed within the original visitor.
         unsafe { target.decode(raw.samples, budget) }?;
-        Ok(Self {
-            coverage,
-            envelopes,
-            #[cfg(ng_measurement)]
-            point_key_copy_bytes,
-        })
+        Ok(Self { coverage })
     }
 }
 
@@ -261,10 +205,6 @@ unsafe extern "C" fn receive(context: *mut c_void, raw: NgCollectionResult) -> u
     let Some(receiver) = (unsafe { context.cast::<Receiver<'_>>().as_mut() }) else {
         return NG_STATUS_INVALID_BUFFER;
     };
-    #[cfg(ng_measurement)]
-    if let Some(callbacks) = &mut receiver.callbacks {
-        *callbacks = callbacks.saturating_add(1);
-    }
     receiver.disposition.receive(|| {
         // SAFETY: The original issuer lends the outcome while retaining its complete backing.
         unsafe {

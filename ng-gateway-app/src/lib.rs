@@ -7,6 +7,4 @@ mod build;
 mod bundles;
 pub mod context;
 pub mod installation;
-#[cfg(ng_measurement)]
-pub mod observations;
 mod run;

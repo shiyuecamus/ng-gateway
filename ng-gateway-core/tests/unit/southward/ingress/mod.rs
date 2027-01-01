@@ -2385,21 +2385,24 @@ fn snapshot_readers_cannot_observe_a_batch_between_device_envelopes() -> Result<
             None,
         )
         .map_err(|failure| failure.cause)?;
-        assert_eq!(prepared.device_count, 2);
+        {
+            let version = store.load();
+            let devices = prepared.updates.iter().map(|update| {
+                version
+                    .topology
+                    .point(update.mutation.local_slot)
+                    .map(|meta| meta.device_id)
+            });
+            assert!(devices.eq([Some(10), Some(11)]));
+        }
         // Observe the real final admission boundary after staging both
         // device mutations, while the state writer still owns its credits.
-        store.commit_updates(
-            &runtime.retained_state_quota,
-            prepared.updates,
-            || {
-                staged.send(()).map_err(|_| IngressError::Unavailable)?;
-                authorized
-                    .recv_timeout(Duration::from_secs(5))
-                    .map_err(|_| IngressError::Unavailable)
-            },
-            #[cfg(ng_measurement)]
-            false,
-        )
+        store.commit_updates(&runtime.retained_state_quota, prepared.updates, || {
+            staged.send(()).map_err(|_| IngressError::Unavailable)?;
+            authorized
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|_| IngressError::Unavailable)
+        })
     });
     reader.recv_timeout(Duration::from_secs(5))?;
     let pending_during_publication = fixture.manager.runtime.pending_ingress.host().used_bytes();
@@ -4039,8 +4042,6 @@ fn collection_metadata_denial_stales_coverage_fences_old_results_and_recovers(
                 .ingress
                 .collection_cycle(fixture.ingress.generation()?)?,
             &items,
-            #[cfg(ng_measurement)]
-            None,
         )?,
         Instant::now() + Duration::from_secs(2),
         CancellationToken::new(),
@@ -4064,8 +4065,6 @@ fn collection_metadata_denial_stales_coverage_fences_old_results_and_recovers(
                 .ingress
                 .collection_cycle(fixture.ingress.generation()?)?,
             &items,
-            #[cfg(ng_measurement)]
-            None,
         ),
         Err(IngressError::BudgetExceeded {
             scope: "collection metadata",
@@ -4125,8 +4124,6 @@ fn collection_metadata_denial_stales_coverage_fences_old_results_and_recovers(
                 .ingress
                 .collection_cycle(fixture.ingress.generation()?)?,
             &items,
-            #[cfg(ng_measurement)]
-            None,
         )?,
         Instant::now() + Duration::from_secs(2),
         CancellationToken::new(),
@@ -4199,8 +4196,6 @@ fn collection_binding_one_byte_short_retires_an_older_attempt() -> Result<(), Bo
                 .ingress
                 .collection_cycle(fixture.ingress.generation()?)?,
             &items,
-            #[cfg(ng_measurement)]
-            None,
         )
     };
     let baseline = budget.used_bytes();
@@ -5311,8 +5306,6 @@ fn empty_batch_enforces_deadline_and_cancellation() -> Result<(), Box<dyn Error>
             &fixture.manager.runtime.retained_state_quota,
             Vec::new(),
             || Err(IngressError::AdmissionExpired),
-            #[cfg(ng_measurement)]
-            false,
         ),
         Err(IngressError::AdmissionExpired)
     ));
@@ -5320,8 +5313,6 @@ fn empty_batch_enforces_deadline_and_cancellation() -> Result<(), Box<dyn Error>
         &fixture.manager.runtime.retained_state_quota,
         Vec::new(),
         || Ok(()),
-        #[cfg(ng_measurement)]
-        false,
     )?;
     assert_eq!(receipt.accepted_samples, 0);
     assert_eq!(receipt.changed_samples, 0);
@@ -5657,7 +5648,6 @@ fn failed_disposition_leaf_one_byte_short() -> Result<(), Box<dyn Error>> {
 }
 
 /// Protocol groups can interleave device IDs, attribute namespaces and sparse IDs.
-#[cfg(not(ng_measurement))]
 #[test]
 fn established_groups_resolve_by_ordinal_even_with_missing_points() -> Result<(), Box<dyn Error>> {
     for (stride, interleaved, mixed) in [
@@ -6077,7 +6067,6 @@ fn failed_cycle_preserves_newer_observations_and_unpublished_attempts() -> Resul
     Ok(())
 }
 
-#[cfg(not(ng_measurement))]
 #[test]
 fn sparse_cold_missing_uses_only_the_existing_staging_span() -> Result<(), Box<dyn Error>> {
     for n in [4, 130] {

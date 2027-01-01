@@ -10,8 +10,6 @@ use super::{
     pages::{SlotState, DEFAULT_PAGE_SIZE},
     slots::{ChannelTopologySnapshot, DeviceSlotMeta, PointStaticMeta},
 };
-#[cfg(ng_measurement)]
-use crate::dirty_observation;
 use crate::{northward::canonical_batch::CanonicalSampleBatch, southward::NGSouthwardManager};
 use chrono::{DateTime, Utc};
 use ng_gateway_domain::{
@@ -860,10 +858,6 @@ impl ObservedDeviceState for VersionedDeviceState {
         self.last_update
     }
 
-    fn version_header_bytes(&self) -> Option<usize> {
-        Some(self.version._version_lease.bytes())
-    }
-
     fn scope_count(&self, scope: SnapshotScope) -> usize {
         self.scope_counts[scope.index()]
     }
@@ -1161,12 +1155,6 @@ impl NGSouthwardManager {
                     version.topology.report_type,
                     offsets,
                 ) {
-                    #[cfg(ng_measurement)]
-                    dirty_observation::built(
-                        drained.device_id,
-                        || canonical.entries.len(),
-                        canonical.envelope_count,
-                    );
                     dispatches.push(canonical);
                 }
             };

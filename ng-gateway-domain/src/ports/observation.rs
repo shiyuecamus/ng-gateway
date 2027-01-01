@@ -70,9 +70,6 @@ pub trait ObservedDeviceState: Send + Sync {
     fn version(&self) -> u64;
     /// Last gateway update timestamp for this device, absent for an empty baseline.
     fn last_update(&self) -> Option<DateTime<Utc>>;
-    /// Physical byte charge of the immutable version header pinned by this view.
-    /// Shared pages and variable payloads have separate leases. Unmetered sources return None.
-    fn version_header_bytes(&self) -> Option<usize>;
     /// Number of entries emitted in `scope` for this observation (full snapshot or delta).
     fn scope_count(&self, scope: SnapshotScope) -> usize;
     /// Visit the inclusive slot suffix. A break must stop the tree walk, not

@@ -77,7 +77,6 @@ use serde_json::json;
 use std::{
     env,
     error::Error as StdError,
-    fs,
     io::{Error as IoError, Result as StdResult},
     path::PathBuf,
     sync::Arc,
@@ -631,25 +630,7 @@ async fn verify_collection(
     let stale_capabilities = SessionCapabilities::static_default();
     assert_ne!(capabilities, stale_capabilities);
     let prepare = |key, plan| {
-        let invoke = || {
-            NativeCollectionPlan::prepare(
-                instance.clone(),
-                1,
-                ingress_generation,
-                key,
-                devices,
-                plan,
-            )
-        };
-        #[cfg(ng_measurement)]
-        {
-            let (result, trace) =
-                ng_gateway_native::collection_observation::Preparation::observe(invoke);
-            assert_eq!(trace.map(|event| event.calls), Some(1));
-            result
-        }
-        #[cfg(not(ng_measurement))]
-        invoke()
+        NativeCollectionPlan::prepare(instance.clone(), 1, ingress_generation, key, devices, plan)
     };
     // On the actual driver a stale session and a foreign point key have
     // distinct wire statuses. Only the original binding can be executed.
@@ -941,28 +922,6 @@ async fn actual_core_southward_collector_owns_native_channel_and_transported_val
     .await??;
     assert!(manager.get_channel(1).is_none());
     let transaction = received?;
-    if let Some(path) = env::var_os("NG_MEASURE_COLLECTION_IMAGE_TSV") {
-        let trace = fs::read_to_string(path)?;
-        let mut rows = trace.lines();
-        assert_eq!(
-            rows.next(),
-            Some("ng-gateway.foundation.collection-image.v1")
-        );
-        assert_eq!(rows.next(), Some("ordinal\tallocations\tallocated_bytes"));
-        let mut callbacks = 0usize;
-        for row in rows {
-            let fields = row.split('\t').collect::<Vec<_>>();
-            let [ordinal, requests, bytes] = fields.as_slice() else {
-                return Err("invalid image allocation observation".into());
-            };
-            callbacks += 1;
-            assert_eq!(ordinal.parse::<usize>()?, callbacks);
-            let requests = requests.parse::<u64>()?;
-            assert!(requests > 0 && bytes.parse::<u64>()? >= requests);
-        }
-        assert!(callbacks > 0);
-        println!("OBSERVED_NATIVE_IMAGE_ALLOCATIONS\t{callbacks}");
-    }
     println!("OBSERVED_CORE_MODBUS_C_ABI\t{}\t{transaction}\tconverted-and-installed-unstarted\tfunction-3-unit-1-address-125\tcurrent-u16-23235\tcollector-and-driver-joined-eof", identity.checksum);
     Ok(())
 }

@@ -1,11 +1,7 @@
 //! Per-app event ordering and latest-state delivery with independently polled receipts.
 
 use bytes::Bytes;
-#[cfg(ng_measurement)]
-use fanout_trace::{Activity, Selected};
 use parking_lot::Mutex as ParkingLotMutex;
-#[cfg(ng_measurement)]
-pub mod fanout_trace;
 
 use super::{
     bus::{NorthwardEventSubmission, NorthwardEventsBus},
@@ -1797,8 +1793,6 @@ impl Worker {
                         }
                     };
                     let Some(request) = request else { break };
-                    #[cfg(ng_measurement)]
-                    let observed = Selected::from_request(&request);
                     spawn_attempt(
                         &mut tickets,
                         &mut owners,
@@ -1807,16 +1801,6 @@ impl Worker {
                         AttemptKind::Latest,
                         self.submission(None),
                     );
-                    #[cfg(ng_measurement)]
-                    if let Some(observed) = observed {
-                        let (limit, available) = self.data_tx.mailbox_slots();
-                        Activity {
-                            active: owners.len(),
-                            ordinary: events.len(),
-                            mailbox: limit.saturating_sub(available),
-                        }
-                        .submitted(self.app_id, observed);
-                    }
                     window.take(AttemptKind::Latest);
                 }
             }
@@ -1943,16 +1927,6 @@ impl Worker {
             }
         };
         if let Some(owner) = owners.remove(&task_id) {
-            #[cfg(ng_measurement)]
-            if fanout_trace::enabled() && matches!(owner.kind, AttemptKind::Latest) {
-                let (limit, available) = self.data_tx.mailbox_slots();
-                Activity {
-                    active: owners.len(),
-                    ordinary: events.len(),
-                    mailbox: limit.saturating_sub(available),
-                }
-                .completed(self.app_id, owner.id, result.as_ref().ok());
-            }
             if draining {
                 let mut drain = self.retirement.lock();
                 match &result {

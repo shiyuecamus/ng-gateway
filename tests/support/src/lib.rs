@@ -2,8 +2,6 @@
 
 pub mod control_context;
 pub mod identity;
-#[path = "../../../ng-gateway-sdk/src/measurement.rs"]
-pub mod measurement;
 pub mod native_budget;
 pub mod native_logging;
 #[cfg(unix)]

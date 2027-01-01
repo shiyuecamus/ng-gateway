@@ -10,20 +10,11 @@ use crate::southward::{
     state::{slots::ChannelTopologySnapshot, snapshot::DefaultStateVersion, ChannelStateStore},
     SouthwardRuntime,
 };
-#[cfg(ng_measurement)]
-use crate::{
-    collector::preparation_observer::Probe,
-    dirty_observation::DirtyBatch,
-    performance_observer::{self, IngressCounts, IngressStart},
-    southward::{snapshot_observation, state::pages::SlotValue},
-};
 use arc_swap::Guard;
 use chrono::Utc;
 use ng_gateway_models::{
     collection::SessionCapabilities, commissioning::Protocol, sample::Freshness,
 };
-#[cfg(ng_measurement)]
-use ng_gateway_native::collection_observation;
 use ng_gateway_native::{collection::ReceivedCollection, operation::NativeObject};
 use ng_gateway_runtime::allocation::Buffer;
 use ng_gateway_sdk::{
@@ -158,14 +149,6 @@ impl<'a> PollingResult<'a> {
             Self::Rust(outcome) => outcome.coverage(),
         }
     }
-
-    #[cfg(ng_measurement)]
-    fn point_key_copy_bytes(&self) -> u64 {
-        match self {
-            Self::Native { received, .. } => received.point_key_copy_bytes(),
-            Self::Rust(_) => 0,
-        }
-    }
 }
 
 /// The collector retains this guard until authoritative host disposition.
@@ -195,8 +178,6 @@ impl CollectionAttempt {
             &self.binding,
             outcome.identity(),
             PollingResult::Rust(&outcome),
-            #[cfg(ng_measurement)]
-            IngressStart::observe(),
         );
         self.settle(result)
     }
@@ -206,8 +187,6 @@ impl CollectionAttempt {
         mut self,
         outcome: &NativeObject,
     ) -> Result<CollectionReceipt, IngressError> {
-        #[cfg(ng_measurement)]
-        let ingress_started = IngressStart::observe();
         let result = (|| {
             let runtime = self.ingress.runtime()?;
             let store = self.ingress.require_state_store()?;
@@ -253,8 +232,6 @@ impl CollectionAttempt {
                     store: &store,
                     version,
                 },
-                #[cfg(ng_measurement)]
-                ingress_started,
             )
         })();
         self.settle(result)
@@ -328,32 +305,31 @@ impl ChannelSampleIngress {
         &self,
         cycle: &CollectionCycle,
         items: &[CollectItem],
-        #[cfg(ng_measurement)] probe: Option<Probe>,
     ) -> Result<Arc<CollectionBinding>, IngressError> {
         let runtime = self.runtime()?;
         let topology = &cycle.before.topology;
         let generation = cycle.generation;
-        let build = || {
-            let plan = CollectionPlan::from_items_with_resolver(
-                items,
-                runtime.pending_ingress.sdk().clone(),
-                |_device_id, point_id, _kind| {
-                    let meta = topology.point_by_id(point_id).ok_or_else(|| {
-                        DriverError::ValidationError("unregistered collection point".into())
-                    })?;
-                    Ok((meta.key, meta.fixed_scope()))
-                },
-            )
-            .map_err(|error| match error {
-                DriverError::ResourceExhausted { .. } => IngressError::BudgetExceeded {
-                    scope: "collection metadata",
-                    limit: runtime.pending_ingress.host().limit(),
-                },
-                _ => IngressError::InvalidSample {
-                    point_id: 0,
-                    reason: "invalid collection coverage",
-                },
-            })?;
+        let result = CollectionPlan::from_items_with_resolver(
+            items,
+            runtime.pending_ingress.sdk().clone(),
+            |_device_id, point_id, _kind| {
+                let meta = topology.point_by_id(point_id).ok_or_else(|| {
+                    DriverError::ValidationError("unregistered collection point".into())
+                })?;
+                Ok((meta.key, meta.fixed_scope()))
+            },
+        )
+        .map_err(|error| match error {
+            DriverError::ResourceExhausted { .. } => IngressError::BudgetExceeded {
+                scope: "collection metadata",
+                limit: runtime.pending_ingress.host().limit(),
+            },
+            _ => IngressError::InvalidSample {
+                point_id: 0,
+                reason: "invalid collection coverage",
+            },
+        })
+        .and_then(|plan| {
             let binding = self.bind_collection(plan)?;
             if binding.generation != generation
                 || !binding.topology.ptr_eq(&Arc::downgrade(topology))
@@ -361,14 +337,7 @@ impl ChannelSampleIngress {
                 return Err(IngressError::ObsoleteGeneration);
             }
             Ok(binding)
-        };
-        #[cfg(not(ng_measurement))]
-        let result = build();
-        #[cfg(ng_measurement)]
-        let result = match probe {
-            Some(probe) => probe.coverage(build),
-            None => build(),
-        };
+        });
         if matches!(result, Err(IngressError::BudgetExceeded { .. })) {
             // Only the live readable configuration can authorize the failure set.
             // Rejection of one descriptor aborts this entire unstarted channel poll.
@@ -474,8 +443,8 @@ impl ChannelSampleIngress {
         Ok(meta.local_slot)
     }
 
-    /// Preview the next positive collection attempt identifier for preparation tracing.
-    #[cfg(any(test, ng_measurement))]
+    /// Check whether a rejected plan consumed an attempt identifier.
+    #[cfg(test)]
     pub(crate) fn peek_next_attempt(&self) -> Result<u64, IngressError> {
         let session = self.session.lock().map_err(|_| IngressError::Unavailable)?;
         session
@@ -658,7 +627,6 @@ impl ChannelSampleIngress {
         binding: &CollectionBinding,
         identity: CollectionIdentity,
         result: PollingResult<'_>,
-        #[cfg(ng_measurement)] ingress_started: Option<IngressStart>,
     ) -> Result<CollectionReceipt, IngressError> {
         let runtime = self.runtime()?;
         let session = self.session.lock().map_err(|_| IngressError::Unavailable)?;
@@ -669,28 +637,12 @@ impl ChannelSampleIngress {
             return Err(IngressError::CollectionExpired);
         }
         let coverage = result.coverage();
-        #[cfg(ng_measurement)]
-        let mut ingress = ingress_started.map(|start| {
-            (
-                start,
-                IngressCounts {
-                    point_key_copy_bytes: result.point_key_copy_bytes(),
-                    ..IngressCounts::default()
-                },
-            )
-        });
         if identity != context.identity()
             || coverage.len() != context.expected().len()
             || !coverage
                 .iter()
                 .zip(context.expected())
-                .all(|(actual, expected)| {
-                    #[cfg(ng_measurement)]
-                    if let Some((_, counts)) = &mut ingress {
-                        counts.checks += 1;
-                    }
-                    actual.point_id == expected.point_id
-                })
+                .all(|(actual, expected)| actual.point_id == expected.point_id)
         {
             return Err(IngressError::ObsoleteCollection);
         }
@@ -708,10 +660,10 @@ impl ChannelSampleIngress {
                 (batches, store.load())
             }
             PollingResult::Native {
-                received,
-                mut batches,
+                batches,
                 store: original,
                 version,
+                ..
             } => {
                 if !Arc::ptr_eq(&store, original) {
                     return Err(IngressError::ObsoleteGeneration);
@@ -724,17 +676,12 @@ impl ChannelSampleIngress {
                 {
                     return Err(IngressError::ObsoleteCollection);
                 }
-                batches.device_count = received.envelopes();
                 (batches, version)
             }
         };
         let mut failed_points = 0;
         let mut observations = 0;
         for (index, coverage) in coverage.iter().enumerate() {
-            #[cfg(ng_measurement)]
-            if let Some((_, counts)) = &mut ingress {
-                counts.dispositions += 1;
-            }
             match coverage.status {
                 PointCollectionStatus::Observed => observations += 1,
                 PointCollectionStatus::Missing => {
@@ -776,81 +723,17 @@ impl ChannelSampleIngress {
         }
         drop(latest);
         drop(version);
-        #[cfg(ng_measurement)]
-        let devices = snapshot_observation::publication_devices(|| batches.device_count);
-        #[cfg(ng_measurement)]
-        let mut dirty = DirtyBatch::offered(self.channel_id, || context.identity());
-        let _committed = self.commit_batches(
+        self.commit_batches(
             &runtime,
             &store,
             batches,
             PublicationAuthority::Poll(context, binding),
-            #[cfg(ng_measurement)]
-            dirty.as_mut(),
         )?;
-        #[cfg(ng_measurement)]
-        let ingress_published = ingress.map(|(start, counts)| start.published(counts));
-        #[cfg(ng_measurement)]
-        let (dirty, native_at) = {
-            let mut at = ingress_published.as_ref().map(|sample| sample.published);
-            let dirty = dirty.map(|capture| (capture, *at.get_or_insert_with(Instant::now)));
-            (dirty, collection_observation::publication_time(at))
-        };
         for local in binding.slots.iter() {
             session.collections.invalidate(local);
         }
         self.bus.notify();
-        {
-            #[cfg(ng_measurement)]
-            if let Some(devices) = devices {
-                let latest = store.load();
-                snapshot_observation::published(context, devices, observations, |_, point| {
-                    let view = latest.slot_by_point_id(point)?;
-                    match view.slot.value {
-                        SlotValue::UInt16(value) => Some(value),
-                        _ => None,
-                    }
-                });
-            }
-            drop(session);
-            #[cfg(ng_measurement)]
-            if let Some((dirty, at)) = dirty {
-                dirty.committed(
-                    observations,
-                    failed_points,
-                    _committed.receipt.changed_samples,
-                    at,
-                );
-            }
-            #[cfg(ng_measurement)]
-            if let Some(at) = native_at {
-                collection_observation::published(context.identity(), at, observations, || {
-                    let Some(first) = context.expected().first() else {
-                        return 0;
-                    };
-                    let latest = store.load();
-                    context
-                        .expected()
-                        .iter()
-                        .filter(|point| {
-                            let address = point
-                                .point_key
-                                .strip_prefix("p1-0-")
-                                .and_then(|value| value.parse::<u16>().ok());
-                            let val = latest
-                                .slot_by_point_id(point.point_id)
-                                .map(|view| &view.slot.value);
-                            point.device_id == first.device_id
-                                && matches!(val, Some(SlotValue::UInt16(value)) if Some(*value) == address)
-                        })
-                        .count()
-                });
-            }
-            #[cfg(ng_measurement)]
-            if let Some(published) = ingress_published {
-                performance_observer::record(published, observations, failed_points);
-            }
-        }
+        drop(session);
         Ok(CollectionReceipt {
             accepted_samples: observations,
             failed_points,

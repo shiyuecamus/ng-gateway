@@ -36,8 +36,6 @@ pub mod operation;
 mod owned;
 pub mod point_metadata;
 pub mod point_sample;
-#[cfg(ng_measurement)]
-mod preparation_measurement;
 pub mod revocation;
 pub mod runtime;
 pub mod runtime_aware;

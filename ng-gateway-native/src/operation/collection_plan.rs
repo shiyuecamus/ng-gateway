@@ -1,8 +1,6 @@
 //! Bind an immutable native collection plan to its issuing driver and original host inputs.
 
 use super::{NativeObject, NativeOperation, OperationInput};
-#[cfg(ng_measurement)]
-use crate::collection_observation;
 use crate::{factory::FactoryError, southward_instance::SouthwardDeviceObjects};
 use ng_gateway_models::collection::CollectionPlanCacheKey;
 use ng_gateway_runtime::allocation::{Buffer, PreparedShared, Shared};
@@ -97,8 +95,6 @@ impl NativeCollectionPlan {
         };
         let mut raw = NgNativeObject::absent();
         let status = SouthwardDeviceObjects::with_table(devices, original, |devices| {
-            #[cfg(ng_measurement)]
-            collection_observation::preparing();
             // SAFETY: The original host keeps the issuing image, models and keys live through preparation.
             unsafe {
                 (callbacks.prepare)(

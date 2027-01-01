@@ -1940,56 +1940,60 @@ async fn serve_embedded_ui(uri: Uri, req_headers: HeaderMap) -> Response {
 
 ---
 
-## 六、清除“测试自证肿瘤”全量清单
+## 六、清除生产测量插桩与硬编码测试点名
 
-现网为迎合 `ng-gateway-xtask` 白盒自证校验，通过 `#[cfg(ng_measurement)]` 穿透 **53 个源码文件（含 52 个首方文件与测试）**，挂载 **12 个专用测量环境变量**，甚至在生产热路径中硬编码特定测试点名与 26 MB 预分配二进制追踪缓冲区。重构将**一次性连根拔除，实现生产代码零测量条件编译**。
+S1.2 以 `refactor/v1` 的 `d9b60e82` 为基线。S1.1 移除旧验证工具后，首方 Rust 源码与测试中仍有 **40 个文件、214 处测量条件编译**。另有 SDK 构建身份分类、测试夹具和镜像扫描表引用该标识。按模块的生产调用关系决定去留，不能按文件名批量删除。
 
-### 6.1 根清单与 Profile 清理点
+### 6.1 编译与构建边界
 
-- [`Cargo.toml#L96-L97`](../../../Cargo.toml#L96-L97)：删除 `unexpected_cfgs = { level = "deny", check-cfg = ["cfg(ng_measurement)"] }` 中的 `cfg(ng_measurement)` 豁免声明；
-- [`Cargo.toml#L595-L596`](../../../Cargo.toml#L595-L596)：彻底删除 `[profile.measurement]` 与 `[profile.fault-injection]`。
+- 在[根清单](../../../Cargo.toml)中删除 `[profile.measurement]`，将 `[workspace.lints.rust]` 下的 `unexpected_cfgs` 设为 `"deny"`。首方成员继承工作区 lint。不得从 Cargo 别名、构建脚本或 `check-cfg` 重新注册 `ng_measurement`。独立的故障注入不属于本次测量清理。
+- [SDK 构建身份](../../../ng-gateway-sdk/build_identity/source_roles.rs)去掉测量模式。测试专属源文件不进入产品身份，生产代码共享的模块和无法静态判定的 feature 输入仍参与计算。
+- [镜像扫描](../../../ng-gateway-xtask/src/build/artifacts.rs)清退测量标记，保留故障注入、测试锁和外部 XML 校验器的发布限制。跨读取边界的拒绝测试与 SDK 身份校验继续运行。
 
-### 6.2 12 个 `NG_MEASURE_*` 环境变量与专用观测模块（全部整文件删除）
+### 6.2 专用测量模块与生产模块的边界
 
-在 [`ng-gateway-app/src/observations/mod.rs#L29-L43`](../../../ng-gateway-app/src/observations/mod.rs#L29-L43) 中集中挂载的 **12 个专用环境变量**及分散在各 crate 的额外变量（`NG_MEASURE_COLLECTION_PREPARE_PHASE`、`NG_MEASURE_COLLECTION_IMAGE_TSV`）全部随下表专用观测文件一并删除：
+基线中有 14 个 `NG_MEASURE_*` 开关，另有 `NG_GATEWAY_OBSERVATION_STATUS`、`NG_GATEWAY_MAPPING_DELIVERY_TRACE` 和 `NG_GATEWAY_IMAGE_OBSERVATION_VALID`。下表列出应整删的 **17 个专用源文件**。路径相对于各包的 `src/`，文件名按删除前版本记录。
 
-| 环境变量 | 绑定专用观测文件（整文件删除） | LOC | 恶性硬编码/污染证据 |
-|---|---|---:|---|
-| `NG_GATEWAY_OBSERVATION_STATUS` | [`ng-gateway-app/src/observations/mod.rs`](../../../ng-gateway-app/src/observations/mod.rs) | 133 | 退出期独立起线程刷盘回执，拦截主进程生命周期 |
-| `NG_MEASURE_INGRESS_SAMPLES` | [`ng-gateway-core/src/performance_observer.rs`](../../../ng-gateway-core/src/performance_observer.rs) | 358 | 侵入南向采集热路径记录逐批微秒样本 |
-| `NG_MEASURE_COMMISSIONING_SAMPLES` | [`ng-gateway-core/src/southward/commissioning_observation.rs`](../../../ng-gateway-core/src/southward/commissioning_observation.rs) | 170 | 南向投运专用白盒钩子 |
-| `NG_MEASURE_COMMISSIONING_HANDOFF` | [`ng-gateway-core/src/northward/commissioning_observation.rs`](../../../ng-gateway-core/src/northward/commissioning_observation.rs) | 209 | **硬编码 `device_name != "RTU_0_0"`（L162）+ 预分配 26 MB (`2*1000*250*2*26`，L21) + 自定义魔数 `b"NGOUT003"`（L207）** |
-| `NG_MEASURE_COLLECTION_PREPARE_TSV` / `*_PHASE` | [`ng-gateway-core/src/collector/preparation_observer.rs`](../../../ng-gateway-core/src/collector/preparation_observer.rs) | 262 | 采集准备阶段专用 TSV 写盘记录器 |
-| `NG_MEASURE_FANOUT_ACTOR_TRACE` | [`ng-gateway-core/src/northward/actor/fanout_trace.rs`](../../../ng-gateway-core/src/northward/actor/fanout_trace.rs) | 204 | 北向扇出 Actor 专用 TSV 追踪文件 |
-| `NG_MEASURE_DIRTY_TRACE` | [`ng-gateway-core/src/dirty_observation.rs`](../../../ng-gateway-core/src/dirty_observation.rs) | 397 | **硬编码 `NGValue::UInt16`、`MAX_ROWS = 200_000`、`MAX_CHANGED_POINTS = 100`** |
-| `NG_GATEWAY_MAPPING_DELIVERY_TRACE` | [`ng-gateway-core/src/northward/mapped_delivery_observation.rs`](../../../ng-gateway-core/src/northward/mapped_delivery_observation.rs) | 347 | **硬编码 `sample.point_key.strip_prefix("p1-0-")`（L128）+ `NGValue::UInt16` + `MAX_ROWS = 65_536`** |
-| `NG_MEASURE_SNAPSHOT_PUBLICATIONS` | [`ng-gateway-core/src/southward/snapshot_observation.rs`](../../../ng-gateway-core/src/southward/snapshot_observation.rs) | 131 | 状态快照发布次数专用探针 |
-| `NG_MEASURE_SNAPSHOT_READERS` | [`ng-gateway-web/src/snapshot_observation.rs`](../../../ng-gateway-web/src/snapshot_observation.rs) | 216 | Web 监控快照读路径专用探针 |
-| `NG_MEASURE_MONITOR_TRACE` | [`ng-gateway-web/src/observation.rs`](../../../ng-gateway-web/src/observation.rs) | 198 | WebSocket 实时监控帧追踪写盘 |
-| `NG_MEASURE_NATIVE_ABI_TRACE` | [`ng-gateway-native/src/collection_observation.rs`](../../../ng-gateway-native/src/collection_observation.rs) + [`native/src/observer.rs`](../../../ng-gateway-native/src/observer.rs) + [`sdk/src/ffi/observer.rs`](../../../ng-gateway-sdk/src/ffi/observer.rs) + [`sdk/src/ffi/preparation_measurement.rs`](../../../ng-gateway-sdk/src/ffi/preparation_measurement.rs) + [`sdk/src/measurement.rs`](../../../ng-gateway-sdk/src/measurement.rs) | 828 | 随 C ABI v5 与 `ng-gateway-native` 整块删除 |
-| *(其余辅助白盒观测文件)* | [`core/src/observer.rs`](../../../ng-gateway-core/src/observer.rs)、[`core/src/southward/observations.rs`](../../../ng-gateway-core/src/southward/observations.rs)、[`core/src/engineering/observed.rs`](../../../ng-gateway-core/src/engineering/observed.rs)、[`northward-codec/src/observation.rs`](../../../ng-gateway-northward-codec/src/observation.rs)、[`sdk/src/southward/commissioning/observation.rs`](../../../ng-gateway-sdk/src/southward/commissioning/observation.rs) | 1,638 | 全部白盒测试自证专用文件，整文件删除 |
-
-> **特别揪出的热路径硬编码污点**：除专用观测文件外，[`ng-gateway-core/src/southward/ingress/collection.rs#L838`](../../../ng-gateway-core/src/southward/ingress/collection.rs#L838) 竟在南向核心采集入站函数中直接写着 `.strip_prefix("p1-0-")`！必须连同该文件全部 23 处 `#[cfg(ng_measurement)]` 一并清除。
-
-### 6.3 全部 53 个含 `#[cfg(ng_measurement)]` 源码文件精确清理矩阵
-
-按 Crate 分组列出仓内每一处 `#[cfg(ng_measurement)]`（共 53 个文件、210 处出现点），确保重构收尾时 `rg "ng_measurement"` 结果为 **0**：
-
-| Crate | 文件路径与精确 `#[cfg(ng_measurement)]` 出现次数 | 清理动作 |
+| 包 | 专用源文件 | 清理范围 |
 |---|---|---|
-| **`ng-gateway-app` (1)** | [`src/lib.rs`](../../../ng-gateway-app/src/lib.rs) (1) | Crate 合并入 `ng-gateway-bin`，删除 `observations` 挂载 |
-| **`ng-gateway-bin` (1)** | [`src/main.rs`](../../../ng-gateway-bin/src/main.rs) (9) | 删除 `ObservationRun::start`/`finish_before` 及全局分配器观测钩子 |
-| **`ng-gateway-core` 生产 (15)** | [`src/southward/ingress/collection.rs`](../../../ng-gateway-core/src/southward/ingress/collection.rs) (23，含硬编码 `"p1-0-"`)、[`src/southward/state/mod.rs`](../../../ng-gateway-core/src/southward/state/mod.rs) (19)、[`src/northward/latest_delivery.rs`](../../../ng-gateway-core/src/northward/latest_delivery.rs) (18)、[`src/collection/plan.rs`](../../../ng-gateway-core/src/collection/plan.rs) (11)、[`src/collector/mod.rs`](../../../ng-gateway-core/src/collector/mod.rs) (9)、[`src/southward/ingress/mod.rs`](../../../ng-gateway-core/src/southward/ingress/mod.rs) (7)、[`src/northward/actor/mod.rs`](../../../ng-gateway-core/src/northward/actor/mod.rs) (5)、[`src/performance_observer.rs`](../../../ng-gateway-core/src/performance_observer.rs) (5)、[`src/northward/canonical_batch.rs`](../../../ng-gateway-core/src/northward/canonical_batch.rs) (4)、[`src/southward/ingress/preparation/mod.rs`](../../../ng-gateway-core/src/southward/ingress/preparation/mod.rs) (3)、[`src/lib.rs`](../../../ng-gateway-core/src/lib.rs) (2)、[`src/northward/mod.rs`](../../../ng-gateway-core/src/northward/mod.rs) (2)、[`src/southward/mod.rs`](../../../ng-gateway-core/src/southward/mod.rs) (2)、[`src/southward/state/snapshot.rs`](../../../ng-gateway-core/src/southward/state/snapshot.rs) (2)、[`src/southward/ingress/preparation/patches.rs`](../../../ng-gateway-core/src/southward/ingress/preparation/patches.rs) (1) | 剥离全部条件编译探针、`*Receipt`/`*Trace` 字段与 `performance_observer.rs`；保留纯 Prometheus 指标计数 |
-| **`ng-gateway-core` 测试 (5)** | [`tests/unit/southward/ingress/mod.rs`](../../../ng-gateway-core/tests/unit/southward/ingress/mod.rs) (9)、[`tests/unit/southward/state_and_dirty_profile.rs`](../../../ng-gateway-core/tests/unit/southward/state_and_dirty_profile.rs) (4)、[`tests/unit/northward/delivery_profile.rs`](../../../ng-gateway-core/tests/unit/northward/delivery_profile.rs) (2)、[`tests/unit/southward/ingress/native_driver/mod.rs`](../../../ng-gateway-core/tests/unit/southward/ingress/native_driver/mod.rs) (2)、[`tests/unit/collection_planner.rs`](../../../ng-gateway-core/tests/unit/collection_planner.rs) (1) | 改写为标准业务单元测试与 `criterion` 独立微基准，删除测量环境分支 |
-| **`ng-gateway-web` (4)** | [`src/api/boot/ws/monitor.rs`](../../../ng-gateway-web/src/api/boot/ws/monitor.rs) (11)、[`src/api/boot/ws/common.rs`](../../../ng-gateway-web/src/api/boot/ws/common.rs) (8)、[`src/api/boot/ws/transfer.rs`](../../../ng-gateway-web/src/api/boot/ws/transfer.rs) (2)、[`src/lib.rs`](../../../ng-gateway-web/src/lib.rs) (2) | 迁移至 Axum WebSocket 时直接删除所有测量追踪钩子与 `observation.rs` / `snapshot_observation.rs` |
-| **`ng-gateway-northward-codec` (4)** | [`src/payload/compiled.rs`](../../../ng-gateway-northward-codec/src/payload/compiled.rs) (5)、[`src/mapping/mod.rs`](../../../ng-gateway-northward-codec/src/mapping/mod.rs) (3)、[`src/payload/mod.rs`](../../../ng-gateway-northward-codec/src/payload/mod.rs) (2)、[`src/lib.rs`](../../../ng-gateway-northward-codec/src/lib.rs) (1) | 删除 `src/observation.rs` 及编解码热路径条件分支 |
-| **`ng-gateway-native` (5)** | [`src/collection/mod.rs`](../../../ng-gateway-native/src/collection/mod.rs) (12)、[`src/operation/mod.rs`](../../../ng-gateway-native/src/operation/mod.rs) (7)、[`src/sample_batch/mod.rs`](../../../ng-gateway-native/src/sample_batch/mod.rs) (5)、[`src/operation/collection_plan.rs`](../../../ng-gateway-native/src/operation/collection_plan.rs) (2)、[`src/lib.rs`](../../../ng-gateway-native/src/lib.rs) (1) | 整 Crate 删除（随 C ABI v5 退役） |
-| **`ng-gateway-sdk` (6)** | [`src/ffi/southward_instance/collection.rs`](../../../ng-gateway-sdk/src/ffi/southward_instance/collection.rs) (2)、[`tests/support/sdk_build_identity.rs`](../../../ng-gateway-sdk/tests/support/sdk_build_identity.rs) (2)、[`build_identity/source_roles.rs`](../../../ng-gateway-sdk/build_identity/source_roles.rs) (1)、[`src/ffi/mod.rs`](../../../ng-gateway-sdk/src/ffi/mod.rs) (1)、[`src/ffi/northward_binary.rs`](../../../ng-gateway-sdk/src/ffi/northward_binary.rs) (1)、[`src/lib.rs`](../../../ng-gateway-sdk/src/lib.rs) (1) | 随旧 `ng-gateway-sdk` 退役并重构为 `ng-gateway-spi` 彻底清除 |
-| **驱动/北向/协议 (3)** | [`ng-gateway-northward/kafka/src/handle/mod.rs`](../../../ng-gateway-northward/kafka/src/handle/mod.rs) (5)、[`ng-gateway-southward/modbus/src/lib.rs`](../../../ng-gateway-southward/modbus/src/lib.rs) (3)、[`ng-gateway-protocols/cjt188/tests/admission.rs`](../../../ng-gateway-protocols/cjt188/tests/admission.rs) (1) | 清理 `#[cfg(ng_measurement)]` 探针与全局分配器测试钩子 |
-| **`ng-gateway-xtask` (9)** | [`src/verify/profilers/mod.rs`](../../../ng-gateway-xtask/src/verify/profilers/mod.rs) (4)、[`src/architecture/compiler_audit/qualification.rs`](../../../ng-gateway-xtask/src/architecture/compiler_audit/qualification.rs) (2)、[`src/build_artifacts.rs`](../../../ng-gateway-xtask/src/build_artifacts.rs) (2)、[`src/architecture/compiler_audit/mod.rs`](../../../ng-gateway-xtask/src/architecture/compiler_audit/mod.rs) (1)、[`src/isolated_compiler.rs`](../../../ng-gateway-xtask/src/isolated_compiler.rs) (1)、[`src/verify/gateway/assembly/mod.rs`](../../../ng-gateway-xtask/src/verify/gateway/assembly/mod.rs) (1)、[`src/verify/gateway/commissioning/images/mod.rs`](../../../ng-gateway-xtask/src/verify/gateway/commissioning/images/mod.rs) (1)、[`src/verify/release/inputs.rs`](../../../ng-gateway-xtask/src/verify/release/inputs.rs) (1)、[`tests/unit/mms_observer.rs`](../../../ng-gateway-xtask/tests/unit/mms_observer.rs) (1) | 随 `xtask` 96% 瘦身整块删除 |
+| `ng-gateway-app` | `observations/mod.rs` | 测量开关、退出期写盘线程和状态回执 |
+| `ng-gateway-core` | `performance_observer.rs`、`collector/preparation_observer.rs`、`dirty_observation.rs` | 入站采样、采集准备与脏点追踪 |
+| `ng-gateway-core` | `northward/commissioning_observation.rs`、`northward/mapped_delivery_observation.rs`、`northward/actor/fanout_trace.rs` | 交付跟踪、扇出追踪、`NGOUT003`、`RTU_0_0` 与预分配缓冲区 |
+| `ng-gateway-core` | `southward/commissioning_observation.rs`、`southward/snapshot_observation.rs` | 投运测量样本与快照发布探针 |
+| `ng-gateway-native` | `collection_observation.rs` | 原生采集阶段跟踪 |
+| `ng-gateway-sdk` | `measurement.rs`、`ffi/preparation_measurement.rs` | 分配计数器、镜像采集准备记录 |
+| `ng-gateway-northward-codec` | `observation.rs`、`payload/mapping_observer/mod.rs` | 映射追踪与镜像测量回执 |
+| `ng-gateway-northward/kafka` | `handle/mapping_observer.rs` | Kafka 映射分配追踪 |
+| `ng-gateway-web` | `observation.rs`、`snapshot_observation.rs` | WebSocket 监控帧追踪与快照读探针 |
 
-**替代可观测性基线（零侵入生产二进制）**：
-- 吞吐、延迟与端到端数据一致性压测统一采用**黑盒集成测试夹具**：启动真实生产 Release 二进制 `ng-gateway-bin` ↔ 外部协议模拟器（Modbus/IEC 104/OPC UA）↔ 外部消费端（Kafka/MQTT），通过 `/metrics`（Prometheus 直方图与计数器）与下游实际落盘消息完成独立验收，彻底消灭“测量版本 ≠ 生产版本”的自证悖论。
+**以下六个模块有正常生产调用，S1.2 必须保留。** 后续 ABI 或协议迁移按各自阶段的设计实施。
+
+| 生产模块 | 必须保留的业务路径 |
+|---|---|
+| [Core 连接监督](../../../ng-gateway-core/src/observer.rs) | 南北向 `CompositeObserver` 分发连接状态、失败与退避事件，保留正常日志和指标。 |
+| [Core 采集交接](../../../ng-gateway-core/src/southward/observations.rs) | `ObservationQueue` 在采集提交边界有序交接已接纳的观测批次。 |
+| [Core 工程原件](../../../ng-gateway-core/src/engineering/observed.rs) | `observed::compile` 校验 MMS 原件来源并重放工程声明。 |
+| [Native 宿主回调](../../../ng-gateway-native/src/observer.rs) | `ObserverProvider` 安装宿主监督回调，维护连接快照、指标和重连行为。 |
+| [SDK 原生回调](../../../ng-gateway-sdk/src/ffi/observer.rs) | `NativeObserver` 在现行 ABI 上传递状态、失败与退避报告。 |
+| [SDK 投运观察](../../../ng-gateway-sdk/src/southward/commissioning/observation.rs) | IEC 104、IEC 61850 和 OPC UA 通过 `Tap` 提交有界的生产观测数据。保留[窗口与分页契约测试](../../../ng-gateway-sdk/tests/commissioning_observation.rs)。 |
+
+### 6.3 混合文件与测试清理矩阵
+
+统计仅计实际的条件编译属性，包含正向、反向和组合条件。测试字符串中的模拟源码、构建脚本和扫描表另行检查。
+
+| 包 | 文件数 | 条件编译处数 | 生产分支与测试要求 |
+|---|---:|---:|---|
+| App、Bin | 2 | 10 | 删除测量生命周期和分配器包装，保留平台分配器、进程截止时间和退出回执。 |
+| Core | 20 | 131 | 移除采集、发布、投运和交付探针，删除入站 `p1-0-` 路径。保留采集校验、快照、投运核验、交付确认、重试与常规指标。 |
+| Native | 5 | 27 | 保留采集覆盖、指针归属和协议数量校验。 |
+| SDK | 3 | 4 | 去掉测量模块及 FFI 采集准备探针，保留现行协议契约。 |
+| Northward Codec、Kafka | 5 | 16 | 保留编码、路由、预算、交付结果与错误传递。 |
+| Web | 4 | 23 | 保留权限投影、缓存隔离、批次确认与关闭等待。 |
+| Modbus | 1 | 3 | 去掉镜像内的测量分配器。 |
+
+删除仅验证回执、测量分配器和追踪文件的测试。将旧性能用例中的脏点、扇出、编码与 WebSocket 业务断言保留为独立测试。CJ/T 188 的 `fabricating_measurements` 和 SDK 的 `changing_measurements` 分别验证协议原始字段与编码长度，均属于正常契约测试。
+
+吞吐、延迟和端到端一致性采用外部黑盒夹具验证。以生产 Release 二进制连接独立协议对端和下游消费者，结合 `/metrics` 与下游实际消息核对结果。
 
 ---
 

@@ -11,8 +11,6 @@ pub(crate) mod pages;
 pub(crate) mod slots;
 pub(crate) mod snapshot;
 
-#[cfg(ng_measurement)]
-use self::pages::SlotValue;
 #[cfg(test)]
 use self::snapshot::ChannelStateVersion;
 use self::{
@@ -22,15 +20,11 @@ use self::{
     slots::{ChannelTopologySnapshot, SlotDirectorySnapshot},
     snapshot::{DefaultStateVersion, PreparedEmptyVersion, SlotView},
 };
-#[cfg(all(ng_measurement, unix))]
-use super::commissioning_observation::Start;
 use super::{
     bus::SouthwardDataBus,
     ingress::capacity::{BatchReservation, ChannelRetainedBudget, RetainedStateQuotaOwner},
     observations::ObservationQueue,
 };
-#[cfg(ng_measurement)]
-use crate::northward::mapped_delivery_observation::MappingDeliveryTrace;
 use crate::{
     commissioning::verification::{capture::Recorder, output::Routes},
     control::feedback::tracking::{Watch, Watches},
@@ -67,9 +61,6 @@ use std::{
 pub(crate) struct StagedSlotUpdate {
     /// The same update backing is consumed by the CoW page builder.
     pub(crate) mutation: SlotMutation,
-    /// Database point identifier.
-    #[cfg(ng_measurement)]
-    pub(crate) point_id: i32,
     /// Previously charged logical bytes in the current version (`0` if newly populated).
     pub(crate) old_logical_bytes: usize,
     /// Newly charged logical bytes for `next_state`.
@@ -103,8 +94,6 @@ impl StagedSlotUpdate {
                 local_slot: u32::MAX,
                 state: SlotState::empty(),
             },
-            #[cfg(ng_measurement)]
-            point_id: 0,
             old_logical_bytes: 0,
             new_logical_bytes: 0,
             semantic_changed: false,
@@ -127,16 +116,6 @@ impl BorrowMut<SlotMutation> for StagedSlotUpdate {
     }
 }
 
-/// Per-point change summary returned by an atomic commit for observability traces.
-#[derive(Clone, Copy, Debug)]
-#[cfg(ng_measurement)]
-pub(crate) struct CommittedChangeRecord {
-    /// Database point identifier.
-    pub(crate) point_id: i32,
-    /// Optional `u16` scalar value (used by foundation/collection dirty observation proofs).
-    pub(crate) uint16_value: Option<u16>,
-}
-
 /// Result summary of one atomic [`ChannelStateStore`] commit.
 #[derive(Debug)]
 pub(crate) struct StateCommitReceipt {
@@ -144,9 +123,6 @@ pub(crate) struct StateCommitReceipt {
     pub(crate) accepted_samples: usize,
     /// Number of slots whose semantic state changed.
     pub(crate) changed_samples: usize,
-    /// Semantic change records emitted during publication.
-    #[cfg(ng_measurement)]
-    pub(crate) changes: Buffer<CommittedChangeRecord>,
 }
 
 #[derive(Default)]
@@ -493,10 +469,7 @@ impl ChannelStateStore {
         quota_owner: &RetainedStateQuotaOwner,
         mut updates: Vec<StagedSlotUpdate>,
         admit_check: impl FnOnce() -> Result<(), IngressError>,
-        #[cfg(ng_measurement)] record_changes: bool,
     ) -> Result<StateCommitReceipt, IngressError> {
-        #[cfg(all(ng_measurement, unix))]
-        let observation = Start::capture(self.channel_id);
         let mut writer = self.write_lock.lock();
         if self.has_pending_loss() {
             return Err(IngressError::Unavailable);
@@ -506,8 +479,6 @@ impl ChannelStateStore {
             return Ok(StateCommitReceipt {
                 accepted_samples: 0,
                 changed_samples: 0,
-                #[cfg(ng_measurement)]
-                changes: Buffer::default(),
             });
         }
 
@@ -542,20 +513,8 @@ impl ChannelStateStore {
         };
         // Retain original ordinals only for consumers that need them after page construction.
         let needs_ordinals = writer.commissioning.is_some();
-        #[cfg(ng_measurement)]
-        let mapping = MappingDeliveryTrace::active();
-        #[cfg(ng_measurement)]
-        let needs_ordinals = needs_ordinals || mapping.is_some();
-        #[cfg(all(ng_measurement, unix))]
-        let needs_ordinals = needs_ordinals || observation.is_some();
         let mut ordinals = if needs_ordinals {
             Buffer::try_with_capacity(&self.memory, accepted_samples).map_err(capacity)?
-        } else {
-            Buffer::default()
-        };
-        #[cfg(ng_measurement)]
-        let mut changes = if record_changes {
-            Buffer::try_with_capacity(&self.memory, changed_samples).map_err(capacity)?
         } else {
             Buffer::default()
         };
@@ -565,19 +524,6 @@ impl ChannelStateStore {
         for item in &mut updates {
             if item.semantic_changed {
                 item.mutation.state.state_changed_at = commit_now;
-                #[cfg(ng_measurement)]
-                if record_changes {
-                    let uint16_value = match item.mutation.state.value {
-                        SlotValue::UInt16(v) => Some(v),
-                        _ => None,
-                    };
-                    changes
-                        .try_push_with(|| CommittedChangeRecord {
-                            point_id: item.point_id,
-                            uint16_value,
-                        })
-                        .map_err(capacity)?;
-                }
             }
             if needs_ordinals {
                 let local = item.mutation.local_slot;
@@ -620,26 +566,11 @@ impl ChannelStateStore {
 
         // Final authority recheck right before visibility: expiry/cancellation drops
         // `next_version` and `reservation` with zero observable mutation.
-        #[cfg(ng_measurement)]
-        let trace = mapping.map(MappingDeliveryTrace::publication);
         admit_check()?;
 
         // Single atomic publication point: readers never observe a partial cross-device update.
         let handoff = frame.map(|(queue, frame)| (queue, frame, Instant::now()));
         self.current.store(Arc::clone(&next_version));
-        #[cfg(all(ng_measurement, unix))]
-        if let Some(capture) = observation {
-            capture.committed(&next_version, &ordinals, accepted_samples);
-        }
-        #[cfg(ng_measurement)]
-        if let Some(mut trace) = trace {
-            trace.published(
-                &current,
-                &next_version,
-                &ordinals,
-                commit_now.timestamp_millis(),
-            );
-        }
         reservation.commit();
         if let Some((queue, frame, admitted_at)) = handoff {
             queue.publish(
@@ -671,8 +602,6 @@ impl ChannelStateStore {
         Ok(StateCommitReceipt {
             accepted_samples,
             changed_samples,
-            #[cfg(ng_measurement)]
-            changes,
         })
     }
 
@@ -1024,4 +953,4 @@ pub(crate) fn map_sample_rejection(reason: SampleRejection) -> IngressError {
 
 #[cfg(test)]
 #[path = "../../../tests/unit/southward/state_and_dirty_profile.rs"]
-mod performance_profile;
+mod state_and_dirty_tests;

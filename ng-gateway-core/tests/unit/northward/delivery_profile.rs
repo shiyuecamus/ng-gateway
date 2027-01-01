@@ -1,9 +1,4 @@
-//! Release performance profiler for delivery compiled routing, shared canonical batches,
-//! per-sink latest-state isolation, fair scheduling, bounded retry timers, and versioned observation.
-//!
-//! Invoked by `cargo xtask verify performance --suite components` against the compiled Release
-//! test binary so every measurement reflects real workspace optimization flags and
-//! exact `ByteBudget` physical memory accounting.
+//! Routing, delivery isolation, retry scheduling, and versioned snapshots.
 
 use super::{
     canonical_batch::CanonicalSampleBatch,
@@ -41,14 +36,13 @@ use ng_gateway_sdk::{
     },
     transform::Transform,
 };
-use serde_json::{json, Value as JsonValue};
 use std::{
-    collections::HashMap,
-    env,
+    collections::{HashMap, HashSet},
     error::Error,
     num::NonZeroU64,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::AtomicUsize,
+        mpsc::{sync_channel, TryRecvError},
         Arc,
     },
     thread,
@@ -57,13 +51,13 @@ use std::{
 use uuid::Uuid;
 
 #[derive(Debug)]
-struct ProfileDevice {
+struct TestDevice {
     id: i32,
     channel_id: i32,
     name: String,
 }
 
-impl RuntimeDevice for ProfileDevice {
+impl RuntimeDevice for TestDevice {
     fn id(&self) -> i32 {
         self.id
     }
@@ -73,7 +67,7 @@ impl RuntimeDevice for ProfileDevice {
     }
 
     fn device_type(&self) -> &str {
-        "delivery-profile"
+        "delivery-test"
     }
 
     fn channel_id(&self) -> i32 {
@@ -86,7 +80,7 @@ impl RuntimeDevice for ProfileDevice {
 }
 
 #[derive(Debug)]
-struct ProfilePoint {
+struct TestPoint {
     id: i32,
     device_id: i32,
     key: String,
@@ -94,7 +88,7 @@ struct ProfilePoint {
     transform: Transform,
 }
 
-impl RuntimePoint for ProfilePoint {
+impl RuntimePoint for TestPoint {
     fn id(&self) -> i32 {
         self.id
     }
@@ -140,48 +134,11 @@ impl RuntimePoint for ProfilePoint {
     }
 }
 
-struct LatencySummary {
-    p50_ns: u64,
-    p95_ns: u64,
-    p99_ns: u64,
-    ops_per_sec: f64,
-}
-
-fn summarize_latencies(
-    mut samples_ns: Vec<u64>,
-    total_elapsed_ns: u64,
-    total_ops: usize,
-) -> LatencySummary {
-    samples_ns.sort_unstable();
-    let pick = |pct: usize| -> u64 {
-        if samples_ns.is_empty() {
-            return 0;
-        }
-        let rank = (samples_ns.len() * pct).div_ceil(100).max(1);
-        samples_ns[rank.min(samples_ns.len()) - 1]
-    };
-    let ops_per_sec = if total_elapsed_ns == 0 {
-        0.0
-    } else {
-        (total_ops as f64) * 1_000_000_000.0 / (total_elapsed_ns as f64)
-    };
-    LatencySummary {
-        p50_ns: pick(50),
-        p95_ns: pick(95),
-        p99_ns: pick(99),
-        ops_per_sec,
-    }
-}
-
-fn emit_record(record: JsonValue) {
-    println!("DELIVERY_NORTHWARD_JSON:{record}");
-}
-
-fn new_profile_budget(extra_bytes: usize) -> Result<ByteBudget, Box<dyn Error>> {
+fn test_budget(extra_bytes: usize) -> Result<ByteBudget, Box<dyn Error>> {
     let root = ByteBudget::control_bytes()?;
     let total = root
         .checked_add(extra_bytes)
-        .ok_or("profile byte budget overflow")?;
+        .ok_or("test byte budget overflow")?;
     Ok(ByteBudget::try_new(total)?)
 }
 
@@ -205,7 +162,7 @@ fn build_channel_store(
     let mut next_point_id = channel_id.saturating_mul(10_000_000);
     for d in 0..device_count {
         let dev_id = channel_id.saturating_mul(1_000_000) + i32::try_from(d + 1)?;
-        devices.push(ProfileDevice {
+        devices.push(TestDevice {
             id: dev_id,
             channel_id,
             name: format!("dev-{dev_id}"),
@@ -213,7 +170,7 @@ fn build_channel_store(
         let mut pts: Vec<Arc<dyn RuntimePoint>> = Vec::with_capacity(points_per_device);
         for p in 0..points_per_device {
             next_point_id += 1;
-            pts.push(Arc::new(ProfilePoint {
+            pts.push(Arc::new(TestPoint {
                 id: next_point_id,
                 device_id: dev_id,
                 key: format!("p-{p}"),
@@ -235,7 +192,7 @@ fn build_channel_store(
 
     let outcome = directory.activate_channel(ChannelActivationInput {
         channel_id,
-        channel_name: "delivery-profile",
+        channel_name: "delivery-test",
         report_type: ReportType::Change,
         devices: inputs,
     })?;
@@ -294,25 +251,17 @@ fn commit_slot_range(
                 local_slot,
                 state: next_state,
             },
-            #[cfg(ng_measurement)]
-            point_id: meta.point_id,
             old_logical_bytes,
             new_logical_bytes: logical_bytes,
             semantic_changed,
         });
     }
-    store.commit_updates(
-        quota_owner,
-        updates,
-        || Ok(()),
-        #[cfg(ng_measurement)]
-        false,
-    )?;
+    store.commit_updates(quota_owner, updates, || Ok(()))?;
     Ok(())
 }
 
-fn profile_sink_fanout(run_id: usize, sink_count: usize) -> Result<(), Box<dyn Error>> {
-    let memory = new_profile_budget(64 * 1024 * 1024)?;
+fn check_sink_fanout(sink_count: usize) -> Result<(), Box<dyn Error>> {
+    let memory = test_budget(64 * 1024 * 1024)?;
     let baseline = memory.used_bytes();
     let router = SubscriptionRouter::new(memory.clone());
     let directory = SlotDirectory::new();
@@ -354,15 +303,8 @@ fn profile_sink_fanout(run_id: usize, sink_count: usize) -> Result<(), Box<dyn E
     }
 
     let updates = 500usize;
-    let mut route_lat = Vec::with_capacity(updates);
-    let mut batch_lat = Vec::with_capacity(updates);
-    let mut fanout_lat = Vec::with_capacity(updates);
-    let mut batches_built = 0usize;
     let mut total_deliveries = 0usize;
-    let mut shared_ptr_verified = sink_count <= 1;
-    let mut peak_retained = 0usize;
 
-    let wall_start = Instant::now();
     for iter in 0..updates {
         let dev_idx = iter % device_count;
         let pt_idx = iter % points_per_device;
@@ -378,13 +320,10 @@ fn profile_sink_fanout(run_id: usize, sink_count: usize) -> Result<(), Box<dyn E
             |_, tick| NGValue::Float64(100.0 + (tick as f64) * 0.25),
         )?;
 
-        let t_route = Instant::now();
         let table = router.load_table();
         let targets = table.targets_for_device(dev_id);
         assert_eq!(targets.len(), sink_count);
-        route_lat.push(u64::try_from(t_route.elapsed().as_nanos())?);
 
-        let t_batch = Instant::now();
         let version = store.load_full();
         let dirty_offsets = [u32::try_from(pt_idx)?];
         let canonical = CanonicalSampleBatch::from_state_version(
@@ -394,56 +333,37 @@ fn profile_sink_fanout(run_id: usize, sink_count: usize) -> Result<(), Box<dyn E
             Some(&dirty_offsets),
         )
         .ok_or("canonical batch must build for changed slot")?;
-        batches_built += 1;
-        batch_lat.push(u64::try_from(t_batch.elapsed().as_nanos())?);
+        assert_eq!(canonical.entries.len(), 1);
+        assert_eq!(canonical.entries[0].device_id, dev_id);
 
-        let t_fanout = Instant::now();
         let now = Instant::now();
         for target in targets {
             let slot_idx = usize::try_from(target.app_id - 1)?;
             let ledger = &mut ledgers[slot_idx].1;
             assert!(ledger.admit(&canonical, now)?);
         }
-        if sink_count > 1 && !shared_ptr_verified {
-            let mut all_shared = true;
-            for idx in 1..sink_count {
-                if !ledgers[0]
-                    .1
-                    .shares_point_entry_with(&ledgers[idx].1, canonical.entries[0].point_key)
-                {
-                    all_shared = false;
-                    break;
-                }
-            }
+        for (_, other) in ledgers.iter().skip(1) {
             assert!(
-                all_shared,
-                "all sinks must share exact CanonicalPointEntry Arc"
+                ledgers[0]
+                    .1
+                    .shares_point_entry_with(other, canonical.entries[0].point_key),
+                "all sinks must share the same canonical point entry"
             );
-            shared_ptr_verified = true;
         }
         for (_, ledger) in &mut ledgers {
-            if let Some(req) = ledger.next_attempt(now) {
-                let outcome = ledger.complete(
-                    req.delivery_id,
-                    req.fencing,
-                    &acknowledged_receipt(req.delivery_id),
-                    now,
-                );
-                assert_eq!(outcome, CompletionOutcome::Confirmed);
-                total_deliveries += 1;
-            }
+            let req = ledger.next_attempt(now).ok_or("missing fanout delivery")?;
+            let outcome = ledger.complete(
+                req.delivery_id,
+                req.fencing,
+                &acknowledged_receipt(req.delivery_id),
+                now,
+            );
+            assert_eq!(outcome, CompletionOutcome::Confirmed);
+            total_deliveries += 1;
         }
-        fanout_lat.push(u64::try_from(t_fanout.elapsed().as_nanos())?);
-        peak_retained = peak_retained.max(memory.used_bytes().saturating_sub(baseline));
     }
-    let wall_ns = u64::try_from(wall_start.elapsed().as_nanos())?;
-    assert_eq!(
-        batches_built, updates,
-        "CanonicalSampleBatch must build ONCE per device update"
-    );
     assert_eq!(total_deliveries, updates * sink_count);
 
-    // Full resource reclamation verification.
     router.clear();
     drop(ledgers);
     drop(store);
@@ -454,34 +374,14 @@ fn profile_sink_fanout(run_id: usize, sink_count: usize) -> Result<(), Box<dyn E
         post_drop_leak, 0,
         "northward fanout must return 100% ByteBudget on drop"
     );
-
-    let route_summary = summarize_latencies(route_lat, wall_ns, updates);
-    let batch_summary = summarize_latencies(batch_lat, wall_ns, batches_built);
-    let fanout_summary = summarize_latencies(fanout_lat, wall_ns, total_deliveries);
-
-    emit_record(json!({
-        "run": run_id,
-        "workload": format!("sink_fanout_{sink_count}"),
-        "sinks": sink_count,
-        "updates": updates,
-        "batches_built": batches_built,
-        "total_deliveries": total_deliveries,
-        "shared_arc_ptr_verified": shared_ptr_verified,
-        "route_lookup_p50_ns": route_summary.p50_ns,
-        "route_lookup_p99_ns": route_summary.p99_ns,
-        "batch_build_p50_ns": batch_summary.p50_ns,
-        "batch_build_p99_ns": batch_summary.p99_ns,
-        "fanout_p50_ns": fanout_summary.p50_ns,
-        "fanout_p95_ns": fanout_summary.p95_ns,
-        "fanout_p99_ns": fanout_summary.p99_ns,
-        "ops_per_sec": (fanout_summary.ops_per_sec * 100.0).round() / 100.0,
-        "peak_retained_bytes": peak_retained,
-        "post_drop_leak_bytes": post_drop_leak
-    }));
     Ok(())
 }
 
-fn profile_slow_sink_isolation(run_id: usize, sink_count: usize) -> Result<(), Box<dyn Error>> {
+fn check_slow_sink_isolation(
+    sink_count: usize,
+    point_index: impl Fn(usize) -> usize,
+    expected_points: usize,
+) -> Result<(), Box<dyn Error>> {
     assert!(sink_count >= 2);
     let healthy_count = sink_count - 1;
     let route_gen = RouteGeneration::initial();
@@ -509,15 +409,15 @@ fn profile_slow_sink_isolation(run_id: usize, sink_count: usize) -> Result<(), B
     let updates = 300usize;
     let mut healthy_deliveries = 0usize;
     let mut healthy_blocked = 0usize;
-    let mut healthy_lat = Vec::with_capacity(updates);
+    let mut offered = HashSet::new();
+    let mut timed_out = 0;
     let mut degraded_retry_max = 0usize;
     let base_time = Instant::now();
-    let wall_start = Instant::now();
 
     for iter in 0..updates {
         let now = base_time + Duration::from_millis(u64::try_from(iter)?);
         let dev_id = i32::try_from((iter % 32) + 1)?;
-        let pt_id = i32::try_from((iter % 8) + 1)?;
+        let pt_id = i32::try_from(point_index(iter) + 1)?;
         let now_utc = Utc::now();
         let sample = PointSample::observed(
             pt_id,
@@ -535,6 +435,7 @@ fn profile_slow_sink_isolation(run_id: usize, sink_count: usize) -> Result<(), B
         )?;
 
         // Degraded sink experiences timeouts and repair deferrals independently.
+        offered.insert(batch.entries[0].point_key);
         let admitted_degraded = degraded.admit(&batch, now)?;
         if !admitted_degraded {
             degraded.mark_repair_device(dev_id);
@@ -547,14 +448,26 @@ fn profile_slow_sink_isolation(run_id: usize, sink_count: usize) -> Result<(), B
                 now,
             );
             assert_eq!(outcome, CompletionOutcome::Retry);
+            timed_out += 1;
+        }
+        if iter == 0 {
+            assert_eq!(
+                degraded.next_retry_deadline(),
+                Some(now + Duration::from_millis(policy.delivery_retry_ms))
+            );
+            assert!(degraded.next_attempt(now).is_none());
         }
         if iter % 50 == 25 {
             degraded.mark_repair_device(dev_id);
         }
-        degraded_retry_max = degraded_retry_max.max(degraded.retry_timer_count());
+        let timers = degraded.retry_timer_count();
+        assert!(
+            timers <= offered.len(),
+            "more retry timers than distinct points"
+        );
+        degraded_retry_max = degraded_retry_max.max(timers);
 
         // Healthy sinks remain completely unblocked and deliver 100% of updates immediately.
-        let t_healthy = Instant::now();
         for ledger in &mut healthy {
             assert!(!ledger.has_repair_devices());
             if !ledger.admit(&batch, now)? {
@@ -574,42 +487,27 @@ fn profile_slow_sink_isolation(run_id: usize, sink_count: usize) -> Result<(), B
             assert_eq!(outcome, CompletionOutcome::Confirmed);
             healthy_deliveries += 1;
         }
-        healthy_lat.push(u64::try_from(t_healthy.elapsed().as_nanos())?);
     }
-    let wall_ns = u64::try_from(wall_start.elapsed().as_nanos())?;
     let healthy_expected = updates * healthy_count;
     assert_eq!(
         healthy_blocked, 0,
         "slow sink must never block healthy sinks"
     );
     assert_eq!(healthy_deliveries, healthy_expected);
+    assert_eq!(offered.len(), expected_points);
+    assert!(timed_out > 0, "the degraded sink must attempt delivery");
     assert!(
-        degraded_retry_max <= 32 * 8,
-        "retry timers must stay bounded <= unique points"
+        degraded_retry_max > 0,
+        "the degraded sink must schedule retries"
     );
     assert!(degraded.has_repair_devices());
     assert!(healthy.iter().all(|l| !l.has_repair_devices()));
-
-    let healthy_summary = summarize_latencies(healthy_lat, wall_ns, healthy_deliveries);
-
-    emit_record(json!({
-        "run": run_id,
-        "workload": format!("slow_sink_isolation_{sink_count}"),
-        "sinks": sink_count,
-        "healthy_sinks": healthy_count,
-        "healthy_deliveries": healthy_deliveries,
-        "healthy_expected": healthy_expected,
-        "healthy_blocked_events": healthy_blocked,
-        "healthy_p50_ns": healthy_summary.p50_ns,
-        "healthy_p99_ns": healthy_summary.p99_ns,
-        "ops_per_sec": (healthy_summary.ops_per_sec * 100.0).round() / 100.0,
-        "degraded_retry_timers_max": degraded_retry_max,
-        "degraded_retry_timers_bound": 32 * 8,
-    }));
     Ok(())
 }
 
-fn profile_group_fair_and_retry_index(run_id: usize) -> Result<(), Box<dyn Error>> {
+#[test]
+fn large_batches_allow_other_devices_to_progress_and_retries_replace_timers(
+) -> Result<(), Box<dyn Error>> {
     let route_gen = RouteGeneration::initial();
     let policy = QueuePolicy {
         delivery_max_in_flight: 16,
@@ -730,14 +628,10 @@ fn profile_group_fair_and_retry_index(run_id: usize) -> Result<(), Box<dyn Error
     }
     assert_eq!(retry_ledger.retry_timer_count(), 512);
 
-    // Measure 200 due probes popping only the 1 earliest due entry and re-failing it (O(log D)).
-    let mut probe_lat = Vec::with_capacity(200);
-    let wall_start = Instant::now();
     for probe in 0..200u64 {
         let due_at = retry_ledger
             .next_retry_deadline()
             .ok_or("expected scheduled retry deadline")?;
-        let t_p = Instant::now();
         let req = retry_ledger
             .next_attempt(due_at)
             .ok_or("earliest due entry must pop")?;
@@ -747,147 +641,132 @@ fn profile_group_fair_and_retry_index(run_id: usize) -> Result<(), Box<dyn Error
             &Err(DeliveryError::TimedOut.into()),
             due_at + Duration::from_millis(probe % 3 + 1),
         );
-        probe_lat.push(u64::try_from(t_p.elapsed().as_nanos())?);
     }
-    let wall_ns = u64::try_from(wall_start.elapsed().as_nanos())?;
     let retry_len = retry_ledger.retry_timer_count();
     assert_eq!(
         retry_len, 512,
         "re-arming must replace existing timer with 0 duplicates"
     );
-    let probe_summary = summarize_latencies(probe_lat, wall_ns, 200);
-
-    emit_record(json!({
-        "run": run_id,
-        "workload": "group_fair_and_retry_index",
-        "small_devices_before_large_finishes": small_before_large_done,
-        "retry_timers_active": retry_len,
-        "retry_due_probe_p50_ns": probe_summary.p50_ns,
-        "retry_due_probe_p99_ns": probe_summary.p99_ns,
-        "ops_per_sec": (probe_summary.ops_per_sec * 100.0).round() / 100.0,
-    }));
     Ok(())
 }
 
-fn profile_route_churn_and_fencing(run_id: usize) -> Result<(), Box<dyn Error>> {
-    let memory = new_profile_budget(16 * 1024 * 1024)?;
+#[test]
+fn route_churn_preserves_snapshots_and_rejects_obsolete_acks() -> Result<(), Box<dyn Error>> {
+    let memory = test_budget(16 * 1024 * 1024)?;
     let baseline = memory.used_bytes();
-    let router = Arc::new(SubscriptionRouter::new(memory.clone()));
-    let stop = Arc::new(AtomicBool::new(false));
-    let torn = Arc::new(AtomicUsize::new(0));
-    let reads = Arc::new(AtomicUsize::new(0));
-
+    let router = SubscriptionRouter::new(memory.clone());
     let sub_init = SubscriptionInfo::new(&memory, 1, false, Some(&[10, 20]), 10)?;
     router.update(sub_init)?;
 
-    let r_reader = Arc::clone(&router);
-    let stop_reader = Arc::clone(&stop);
-    let torn_reader = Arc::clone(&torn);
-    let reads_reader = Arc::clone(&reads);
-    let handle = thread::spawn(move || {
-        let mut last_gen = 0u64;
-        while !stop_reader.load(Ordering::Acquire) {
-            let table = r_reader.load_table();
-            let current_gen = table.route_generation.get();
-            if current_gen < last_gen {
-                torn_reader.fetch_add(1, Ordering::Relaxed);
+    thread::scope(|scope| -> Result<(), Box<dyn Error>> {
+        let (stop, stopping) = sync_channel::<()>(0);
+        let (report, observed) = sync_channel(0);
+        let r_reader = &router;
+        let mut previous = router.route_generation();
+        scope.spawn(move || {
+            while matches!(stopping.try_recv(), Err(TryRecvError::Empty)) {
+                let table = r_reader.load_table();
+                let generation = table.route_generation;
+                assert!(generation >= previous, "route generation moved backwards");
+                let t10 = table.targets_for_device(10);
+                let t20 = table.targets_for_device(20);
+                assert_eq!(t10.len(), 1);
+                assert_eq!(t10[0].app_id, 1);
+                assert_eq!(t10[0].route_generation, generation);
+                assert!(table.permits(1, 10));
+                if table.permits(1, 20) {
+                    assert_eq!(t20, t10);
+                } else {
+                    assert!(t20.is_empty());
+                }
+                if generation != previous {
+                    if report.send((generation, !t20.is_empty())).is_err() {
+                        return;
+                    }
+                    previous = generation;
+                }
             }
-            last_gen = current_gen;
-            let t10 = table.targets_for_device(10);
-            let t20 = table.targets_for_device(20);
-            // Under alternating [10,20] vs [10], device 10 is ALWAYS permitted while route exists.
-            if t10.is_empty() && !t20.is_empty() {
-                torn_reader.fetch_add(1, Ordering::Relaxed);
-            }
-            reads_reader.fetch_add(1, Ordering::Relaxed);
-        }
-    });
+        });
 
-    let mut ledger = LatestDelivery::new(
-        QueuePolicy::default(),
-        NonZeroU64::MIN,
-        router.app_route_generation(1),
-    );
-    let now = Instant::now();
-    ledger.set_session(Some(SessionGeneration::initial()), now);
-
-    let churn_ops = 100usize;
-    let mut obsolete_acks = 0usize;
-    let wall_start = Instant::now();
-    for step in 0..churn_ops {
-        let now_utc = Utc::now();
-        let batch = CanonicalSampleBatch::from_test_parts(
-            20,
-            "dev-20",
-            now_utc,
-            SnapshotScope::Telemetry,
-            HashMap::new(),
-            vec![(
-                PointSample::observed(
-                    1,
-                    Arc::from("p1"),
-                    NGValue::Int64(i64::try_from(step + 1)?),
-                    now_utc,
-                ),
-                u64::try_from(step + 1)?,
-                0,
-            )],
-        )?;
-        assert!(ledger.admit(&batch, now)?);
-        let in_flight = ledger
-            .next_attempt(now)
-            .ok_or("expected in-flight attempt")?;
-
-        // Rotate route removing device 20, then re-adding [10, 20].
-        let sub_narrow = SubscriptionInfo::new(&memory, 1, false, Some(&[10]), 10)?;
-        router.update(sub_narrow)?;
-        let narrow_gen = router.app_route_generation(1);
-        ledger.revoke_scope(narrow_gen, |d| d == 10, now);
-
-        let late = ledger.complete(
-            in_flight.delivery_id,
-            in_flight.fencing,
-            &acknowledged_receipt(in_flight.delivery_id),
-            now,
+        let mut ledger = LatestDelivery::new(
+            QueuePolicy::default(),
+            NonZeroU64::MIN,
+            router.app_route_generation(1),
         );
-        if late == CompletionOutcome::Obsolete {
-            obsolete_acks += 1;
+        let now = Instant::now();
+        ledger.set_session(Some(SessionGeneration::initial()), now);
+
+        let churn_ops = 100usize;
+        let mut obsolete_acks = 0usize;
+        for step in 0..churn_ops {
+            let now_utc = Utc::now();
+            let batch = CanonicalSampleBatch::from_test_parts(
+                20,
+                "dev-20",
+                now_utc,
+                SnapshotScope::Telemetry,
+                HashMap::new(),
+                vec![(
+                    PointSample::observed(
+                        1,
+                        Arc::from("p1"),
+                        NGValue::Int64(i64::try_from(step + 1)?),
+                        now_utc,
+                    ),
+                    u64::try_from(step + 1)?,
+                    0,
+                )],
+            )?;
+            assert!(ledger.admit(&batch, now)?);
+            let in_flight = ledger
+                .next_attempt(now)
+                .ok_or("expected in-flight attempt")?;
+
+            // Rotate route removing device 20, then re-adding [10, 20].
+            let sub_narrow = SubscriptionInfo::new(&memory, 1, false, Some(&[10]), 10)?;
+            router.update(sub_narrow)?;
+            let narrow_gen = router.app_route_generation(1);
+            assert_eq!(
+                observed.recv_timeout(Duration::from_secs(5))?,
+                (narrow_gen, false)
+            );
+            ledger.revoke_scope(narrow_gen, |d| d == 10, now);
+
+            let late = ledger.complete(
+                in_flight.delivery_id,
+                in_flight.fencing,
+                &acknowledged_receipt(in_flight.delivery_id),
+                now,
+            );
+            if late == CompletionOutcome::Obsolete {
+                obsolete_acks += 1;
+            }
+
+            let sub_wide = SubscriptionInfo::new(&memory, 1, false, Some(&[10, 20]), 10)?;
+            router.update(sub_wide)?;
+            let wide_gen = router.app_route_generation(1);
+            assert_eq!(
+                observed.recv_timeout(Duration::from_secs(5))?,
+                (wide_gen, true)
+            );
+            ledger.set_route_generation(wide_gen, now);
         }
-
-        let sub_wide = SubscriptionInfo::new(&memory, 1, false, Some(&[10, 20]), 10)?;
-        router.update(sub_wide)?;
-        ledger.set_route_generation(router.app_route_generation(1), now);
-    }
-    let wall_ns = u64::try_from(wall_start.elapsed().as_nanos())?;
-    stop.store(true, Ordering::Release);
-    handle.join().map_err(|_| "route reader thread panicked")?;
-
-    let torn_reads = torn.load(Ordering::Relaxed);
-    let total_reads = reads.load(Ordering::Relaxed);
-    assert_eq!(torn_reads, 0, "compiled route snapshots must never tear");
-    assert_eq!(obsolete_acks, churn_ops);
+        assert_eq!(obsolete_acks, churn_ops);
+        drop(stop);
+        Ok(())
+    })?;
 
     router.clear();
-    drop(ledger);
     drop(router);
     let post_drop_leak = memory.used_bytes().saturating_sub(baseline);
     assert_eq!(post_drop_leak, 0);
-
-    emit_record(json!({
-        "run": run_id,
-        "workload": "route_churn_and_fencing",
-        "churn_ops": churn_ops,
-        "concurrent_reads": total_reads,
-        "torn_reads": torn_reads,
-        "obsolete_acks_rejected": obsolete_acks,
-        "ops_per_sec": ((churn_ops as f64) * 1_000_000_000.0 / (wall_ns.max(1) as f64) * 100.0).round() / 100.0,
-        "post_drop_leak_bytes": post_drop_leak
-    }));
     Ok(())
 }
 
-fn profile_observation_multi_version_delta(run_id: usize) -> Result<(), Box<dyn Error>> {
-    let memory = new_profile_budget(32 * 1024 * 1024)?;
+#[test]
+fn observation_returns_multi_version_deltas_and_promotes_bulk_updates() -> Result<(), Box<dyn Error>>
+{
+    let memory = test_budget(32 * 1024 * 1024)?;
     let baseline = memory.used_bytes();
     let directory = SlotDirectory::new();
     let dirty_queue = Arc::new(DirtyQueue::new());
@@ -914,10 +793,7 @@ fn profile_observation_multi_version_delta(run_id: usize) -> Result<(), Box<dyn 
         _ => return Err("initial observation must be Snapshot".into()),
     };
 
-    // Measure O(1) Unchanged check latency.
-    let mut unchanged_lat = Vec::with_capacity(200);
     for _ in 0..200 {
-        let t0 = Instant::now();
         let obs = VersionedDeviceState::observe(
             Arc::clone(&v_base),
             dev_id,
@@ -925,13 +801,9 @@ fn profile_observation_multi_version_delta(run_id: usize) -> Result<(), Box<dyn 
             Some(base_cursor),
         );
         assert!(matches!(obs, Some(DeviceObservation::Unchanged)));
-        unchanged_lat.push(u64::try_from(t0.elapsed().as_nanos())?);
     }
 
-    // Mutate A in v+1 and B in v+2, then observe from base_cursor -> exact 2-point Delta!
-    let mut delta_lat = Vec::with_capacity(200);
-    let mut delta_emitted_points = 0usize;
-    let wall_start = Instant::now();
+    // The cursor predates both updates, so the delta must include both points.
     for iter in 0..200u64 {
         let snap_before = store.load_full();
         let cursor =
@@ -943,34 +815,28 @@ fn profile_observation_multi_version_delta(run_id: usize) -> Result<(), Box<dyn 
                 _ => return Err("missing cursor".into()),
             };
 
-        // Step 1: update point A (slot 0).
         commit_slot_range(&store, &owner, 0, 1, iter * 2 + 2, |_, tick| {
             NGValue::Float64(1000.0 + (tick as f64))
         })?;
 
-        // Step 2: update point B (slot 1).
         commit_slot_range(&store, &owner, 1, 1, iter * 2 + 3, |_, tick| {
             NGValue::Float64(2000.0 + (tick as f64))
         })?;
 
         let snap_after = store.load_full();
-        let t0 = Instant::now();
         let obs =
             VersionedDeviceState::observe(snap_after, dev_id, ObservationSlots::All, Some(cursor));
-        delta_lat.push(u64::try_from(t0.elapsed().as_nanos())?);
         match obs {
             Some(DeviceObservation::Delta {
                 base_version,
                 state,
             }) => {
                 assert_eq!(base_version, cursor.version);
-                delta_emitted_points = state.scope_count(SnapshotScope::Telemetry);
-                assert_eq!(delta_emitted_points, 2);
+                assert_eq!(state.scope_count(SnapshotScope::Telemetry), 2);
             }
             _ => return Err("multi-version A+B update must produce exact 2-point Delta".into()),
         }
     }
-    let wall_ns = u64::try_from(wall_start.elapsed().as_nanos())?;
 
     // Mutate 40/100 points (>30%) and verify automatic full Snapshot promotion.
     let pre_bulk = store.load_full();
@@ -997,40 +863,18 @@ fn profile_observation_multi_version_delta(run_id: usize) -> Result<(), Box<dyn 
     drop(dirty_queue);
     let post_drop_leak = memory.used_bytes().saturating_sub(baseline);
     assert_eq!(post_drop_leak, 0);
-
-    let unchanged_summary = summarize_latencies(unchanged_lat, wall_ns, 200);
-    let delta_summary = summarize_latencies(delta_lat, wall_ns, 200);
-
-    emit_record(json!({
-        "run": run_id,
-        "workload": "observation_multi_version_delta",
-        "unchanged_p50_ns": unchanged_summary.p50_ns,
-        "unchanged_p99_ns": unchanged_summary.p99_ns,
-        "delta_2pt_p50_ns": delta_summary.p50_ns,
-        "delta_2pt_p99_ns": delta_summary.p99_ns,
-        "delta_emitted_points": delta_emitted_points,
-        "snapshot_fallback_triggered": fallback_triggered,
-        "post_drop_leak_bytes": post_drop_leak
-    }));
     Ok(())
 }
 
 #[test]
-#[ignore = "Release delivery northward performance profiler invoked by xtask verify performance --suite components"]
 fn delivery_northward_fanout_and_isolation_matrix() -> Result<(), Box<dyn Error>> {
-    let run_id = env::var("NG_DELIVERY_PERF_RUN")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(1);
-
     for sinks in [1usize, 4, 16] {
-        profile_sink_fanout(run_id, sinks)?;
+        check_sink_fanout(sinks)?;
     }
     for sinks in [4usize, 16] {
-        profile_slow_sink_isolation(run_id, sinks)?;
+        // Repeat the same points during backoff, then exercise all eight points per device.
+        check_slow_sink_isolation(sinks, |i| i % 8, 32)?;
+        check_slow_sink_isolation(sinks, |i| (i / 32) % 8, 32 * 8)?;
     }
-    profile_group_fair_and_retry_index(run_id)?;
-    profile_route_churn_and_fencing(run_id)?;
-    profile_observation_multi_version_delta(run_id)?;
     Ok(())
 }
